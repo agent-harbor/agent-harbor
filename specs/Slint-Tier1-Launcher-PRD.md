@@ -147,7 +147,10 @@ the launcher's UX for them (approved 2026-11-21 by Zahary Karadjov).
 - Very short captures, empty/silent captures, microphone-denied errors, and
   transcription failures surface as explicit errors in the tray/menu state and optional
   launcher status, without losing the captured audio until the retry/discard
-  decision is made.
+  decision is made. The retry window is bounded: a failed clip is kept
+  owner-only for 24 hours, then deleted, and a transcribed clip is deleted at
+  once unless `save_audio` keeps recordings
+  ([Voice Activation → Recordings on disk](Voice-Activation.md#desktop-recordings-on-disk)).
 - Hold-to-talk is inactive while conflicting secure input states are detected,
   while another capture is in progress, or while the configured shortcut cannot
   be registered. Diagnostics must explain the conflict.

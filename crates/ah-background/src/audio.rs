@@ -6,11 +6,17 @@
 //! Tier-1 captures audio and reports state, but hands the WAV payload to
 //! `ah task --voice-prompt-file` so transcription, domain correction, intent
 //! parsing, and Manager Agent routing stay in the same path as the CLI.
+//!
+//! The WAV files live in [`ah_voice::VoiceCaptureStore`]: an owner-only
+//! (`0700`) directory of owner-only (`0600`) clips, tightened at startup and
+//! swept periodically. A clip is deleted once it has been transcribed unless
+//! `save_audio` keeps recordings for `keep_audio_days`; one whose
+//! transcription failed stays only for the store's retry window (issue #571).
 
 use ah_process_output::ReliableOutput;
 use std::{
     ffi::OsString,
-    fs,
+    num::NonZeroU16,
     path::{Path, PathBuf},
     process::{Command, ExitStatus, Stdio},
     sync::{
@@ -19,10 +25,12 @@ use std::{
         mpsc,
     },
     thread,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
-use ah_voice::{AudioDeviceSelection, VadOptions};
+use ah_voice::{
+    AudioDeviceSelection, VadOptions, VoiceCaptureOutcome, VoiceCaptureRetention, VoiceCaptureStore,
+};
 #[cfg(test)]
 use ah_voice::{ThresholdVadBackend, VadBackend, VadStreamChunk};
 use anyhow::{Context, anyhow};
@@ -37,9 +45,15 @@ pub const VOICE_SILENCE_TIMEOUT_MS_ENV_VAR: &str = "AH_BACKGROUND_VOICE_SILENCE_
 pub const VOICE_MAX_CAPTURE_SECONDS_ENV_VAR: &str = "AH_BACKGROUND_VOICE_MAX_CAPTURE_SECONDS";
 pub const VOICE_MICROPHONE_DEVICE_ENV_VAR: &str = "AH_BACKGROUND_VOICE_MICROPHONE_DEVICE";
 pub const VOICE_SAVE_AUDIO_ENV_VAR: &str = "AH_BACKGROUND_VOICE_SAVE_AUDIO";
+pub const VOICE_KEEP_AUDIO_DAYS_ENV_VAR: &str = "AH_BACKGROUND_VOICE_KEEP_AUDIO_DAYS";
 
 const DEFAULT_SILENCE_TIMEOUT: Duration = Duration::from_millis(1_500);
 const DEFAULT_MAX_CAPTURE_DURATION: Duration = Duration::from_secs(120);
+
+/// How often the resident audio loop re-runs the capture sweep, so a clip
+/// whose transcription failed outlives the retry window by at most this much
+/// even when the launcher runs for weeks.
+const VOICE_CAPTURE_SWEEP_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VoiceDesktopConfig {
@@ -53,7 +67,16 @@ pub struct VoiceDesktopConfig {
     pub silence_timeout: Duration,
     pub max_capture_duration: Duration,
     pub microphone_device: AudioDeviceSelection,
+    /// Keep recordings after they have been transcribed, for
+    /// `keep_audio_days` (debugging). Off by default: each clip is deleted
+    /// once transcribed.
     pub save_audio: bool,
+    /// How many days `save_audio` keeps a recording.
+    pub keep_audio_days: NonZeroU16,
+    /// Where clips are written; `None` is
+    /// [`VoiceCaptureStore::default_dir`]. Tests point it at a temporary
+    /// directory.
+    pub capture_dir: Option<PathBuf>,
 }
 
 impl Default for VoiceDesktopConfig {
@@ -67,7 +90,9 @@ impl Default for VoiceDesktopConfig {
             silence_timeout: DEFAULT_SILENCE_TIMEOUT,
             max_capture_duration: DEFAULT_MAX_CAPTURE_DURATION,
             microphone_device: AudioDeviceSelection::Default,
-            save_audio: true,
+            save_audio: false,
+            keep_audio_days: ah_voice::voice_captures::default_voice_capture_keep_days(),
+            capture_dir: None,
         }
     }
 }
@@ -110,7 +135,21 @@ impl VoiceDesktopConfig {
         if let Some(value) = env(VOICE_SAVE_AUDIO_ENV_VAR) {
             config.save_audio = parse_bool(VOICE_SAVE_AUDIO_ENV_VAR, &value)?;
         }
+        if let Some(value) = env(VOICE_KEEP_AUDIO_DAYS_ENV_VAR) {
+            config.keep_audio_days = parse_days(VOICE_KEEP_AUDIO_DAYS_ENV_VAR, &value)?;
+        }
         Ok(config)
+    }
+
+    /// The retention policy `save_audio` and `keep_audio_days` select.
+    pub fn capture_retention(&self) -> VoiceCaptureRetention {
+        VoiceCaptureRetention::from_save_audio(self.save_audio, self.keep_audio_days)
+    }
+
+    /// The store hold-to-talk and always-on clips are written to.
+    pub fn capture_store(&self) -> VoiceCaptureStore {
+        let dir = self.capture_dir.clone().unwrap_or_else(VoiceCaptureStore::default_dir);
+        VoiceCaptureStore::new(dir, self.capture_retention())
     }
 
     pub fn set_leader(&mut self, value: &str) -> anyhow::Result<()> {
@@ -434,6 +473,10 @@ fn run_audio_entry_loop(
     active_hold_to_talk: Arc<Mutex<Option<CaptureControl>>>,
     before_handoff: Option<BeforeHandoffHook>,
 ) {
+    // The startup pass: clips an older build kept at 0644 in a 0755
+    // directory become owner-only, and those past the retention policy go.
+    let capture_store = config.capture_store();
+    sweep_voice_captures(&capture_store, &event_tx);
     let mut active: Option<ActiveCapture> = None;
     let start_always_on = || {
         let control = CaptureControl::new();
@@ -448,7 +491,15 @@ fn run_audio_entry_loop(
     };
     let mut always_on_stop = config.always_on_enabled.then(start_always_on);
 
-    while let Ok(command) = rx.recv() {
+    loop {
+        let command = match rx.recv_timeout(VOICE_CAPTURE_SWEEP_INTERVAL) {
+            Ok(command) => command,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                sweep_voice_captures(&capture_store, &event_tx);
+                continue;
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
         match command {
             AudioEntryCommand::HoldToTalkPressed if active.is_some() => {
                 let _ = event_tx.send(AudioEntryEvent::Error(
@@ -611,6 +662,53 @@ fn clear_active_capture(
     }
 }
 
+/// Tighten the capture directory and its clips and delete the clips past
+/// the retention policy, reporting what could not be done as audio errors.
+fn sweep_voice_captures(store: &VoiceCaptureStore, event_tx: &mpsc::Sender<AudioEntryEvent>) {
+    match store.prepare() {
+        Ok(report) => {
+            for (path, error) in report.errors {
+                let _ = event_tx.send(AudioEntryEvent::Error(format!(
+                    "voice capture sweep: {}: {error}",
+                    path.display()
+                )));
+            }
+        }
+        Err(err) => {
+            let _ = event_tx.send(AudioEntryEvent::Error(format!(
+                "voice capture directory {}: {err}",
+                store.dir().display()
+            )));
+        }
+    }
+}
+
+/// Write a clip to the private capture store, or report why it could not be.
+fn write_capture_file(
+    store: &VoiceCaptureStore,
+    kind: &str,
+    wav_data: &[u8],
+) -> anyhow::Result<PathBuf> {
+    store
+        .write(kind, wav_data)
+        .with_context(|| format!("writing {kind} capture in {}", store.dir().display()))
+}
+
+/// Apply the retention policy once a clip's hand-off has ended.
+fn finish_capture(
+    store: &VoiceCaptureStore,
+    wav_path: &Path,
+    outcome: VoiceCaptureOutcome,
+    event_tx: &mpsc::Sender<AudioEntryEvent>,
+) {
+    if let Err(err) = store.finish(wav_path, outcome) {
+        let _ = event_tx.send(AudioEntryEvent::Error(format!(
+            "discarding voice capture {}: {err}",
+            wav_path.display()
+        )));
+    }
+}
+
 #[cfg(test)]
 fn spawn_hold_to_talk_capture_with_capture(
     config: VoiceDesktopConfig,
@@ -675,7 +773,8 @@ fn spawn_hold_to_talk_capture_with_control(
             if control.is_cancelled() {
                 return;
             }
-            let wav_path = match write_capture_file("hold-to-talk", &wav_data) {
+            let store = config.capture_store();
+            let wav_path = match write_capture_file(&store, "hold-to-talk", &wav_data) {
                 Ok(path) => path,
                 Err(err) => {
                     let _ = event_tx.send(AudioEntryEvent::State(TrayAudioState::Failed));
@@ -687,7 +786,7 @@ fn spawn_hold_to_talk_capture_with_control(
                 hook();
             }
             if !control.try_begin_handoff() {
-                let _ = fs::remove_file(&wav_path);
+                finish_capture(&store, &wav_path, VoiceCaptureOutcome::Discarded, &event_tx);
                 return;
             }
 
@@ -697,21 +796,33 @@ fn spawn_hold_to_talk_capture_with_control(
                 Ok(text) if !text.trim().is_empty() => {
                     let _ = event_tx.send(AudioEntryEvent::Transcript { text });
                     let _ = event_tx.send(AudioEntryEvent::State(TrayAudioState::Idle));
-                    if !config.save_audio {
-                        let _ = fs::remove_file(&wav_path);
-                    }
+                    // Deleted now unless `save_audio` keeps recordings.
+                    finish_capture(
+                        &store,
+                        &wav_path,
+                        VoiceCaptureOutcome::Transcribed,
+                        &event_tx,
+                    );
                 }
                 Ok(_) => {
                     let _ = event_tx.send(AudioEntryEvent::State(TrayAudioState::Cancelled));
                     let _ = event_tx.send(AudioEntryEvent::Error(
                         "no speech was recognized".to_owned(),
                     ));
-                    let _ = fs::remove_file(&wav_path);
+                    finish_capture(&store, &wav_path, VoiceCaptureOutcome::Discarded, &event_tx);
                 }
                 Err(err) => {
-                    // The clip stays on disk so the failure can be retried.
+                    // The clip stays on disk so the failure can be retried,
+                    // for the store's retry window only: the sweep deletes
+                    // it afterwards.
                     let _ = event_tx.send(AudioEntryEvent::State(TrayAudioState::Failed));
                     let _ = event_tx.send(AudioEntryEvent::Error(format!("{err:#}")));
+                    finish_capture(
+                        &store,
+                        &wav_path,
+                        VoiceCaptureOutcome::TranscriptionFailed,
+                        &event_tx,
+                    );
                 }
             }
         })
@@ -730,6 +841,7 @@ fn spawn_always_on_listener_with_capture(
         .spawn(move || {
             let vad_options = always_on_vad_options(&config);
             let leader_phrase = config.leader_phrase();
+            let store = config.capture_store();
             while !stop.load(Ordering::SeqCst) {
                 let _ = event_tx.send(AudioEntryEvent::State(TrayAudioState::ListeningEnabled));
                 let stop_requested = || stop.load(Ordering::SeqCst);
@@ -753,7 +865,7 @@ fn spawn_always_on_listener_with_capture(
                 }
 
                 let _ = event_tx.send(AudioEntryEvent::State(TrayAudioState::Processing));
-                let wav_path = match write_capture_file("always-on", &wav_data) {
+                let wav_path = match write_capture_file(&store, "always-on", &wav_data) {
                     Ok(path) => path,
                     Err(err) => {
                         let _ = event_tx.send(AudioEntryEvent::State(TrayAudioState::Failed));
@@ -782,10 +894,14 @@ fn spawn_always_on_listener_with_capture(
                     }
                 }
                 // The listener hears everything said near the microphone;
-                // only speech addressed to Agent Harbor may be kept.
-                if !(sent && config.save_audio) {
-                    let _ = fs::remove_file(&wav_path);
-                }
+                // only speech addressed to Agent Harbor may be kept, and only
+                // when `save_audio` keeps recordings.
+                let outcome = if sent {
+                    VoiceCaptureOutcome::Transcribed
+                } else {
+                    VoiceCaptureOutcome::Discarded
+                };
+                finish_capture(&store, &wav_path, outcome, &event_tx);
             }
         })
         .expect("spawn Tier-1 always-on audio worker")
@@ -854,24 +970,6 @@ pub fn wav_data_is_effectively_empty_or_silent(wav_data: &[u8]) -> bool {
     peak < 0.003
 }
 
-fn write_capture_file(kind: &str, wav_data: &[u8]) -> anyhow::Result<PathBuf> {
-    let dir = audio_capture_dir();
-    fs::create_dir_all(&dir)
-        .with_context(|| format!("creating audio capture directory {}", dir.display()))?;
-    let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
-    let path = dir.join(format!("{kind}-{}-{timestamp}.wav", std::process::id()));
-    fs::write(&path, wav_data)
-        .with_context(|| format!("writing {kind} capture {}", path.display()))?;
-    Ok(path)
-}
-
-fn audio_capture_dir() -> PathBuf {
-    dirs::cache_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join("agent-harbor")
-        .join("voice-captures")
-}
-
 pub fn always_on_memory_reservation_bytes(config: &VoiceDesktopConfig) -> usize {
     if !config.always_on_enabled {
         return 0;
@@ -914,6 +1012,18 @@ pub fn parse_seconds(flag: &str, value: &str) -> anyhow::Result<Duration> {
     Ok(Duration::from_secs(seconds))
 }
 
+/// Parse a whole number of days, at least one (a keep window of zero days
+/// is spelled `save_audio = false`).
+pub fn parse_days(flag: &str, value: &str) -> anyhow::Result<NonZeroU16> {
+    let days = value.trim().parse::<u16>().with_context(|| {
+        format!(
+            "{flag} must be a whole number of days from 1 to {}",
+            u16::MAX
+        )
+    })?;
+    NonZeroU16::new(days).ok_or_else(|| anyhow!("{flag} must be greater than zero"))
+}
+
 pub fn parse_audio_device_selection(
     flag: &str,
     value: &str,
@@ -940,6 +1050,7 @@ mod tests {
     use std::process::ExitStatus;
     use std::sync::atomic::AtomicUsize;
     use std::sync::{Condvar, Mutex};
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     struct RecordingAudioCapture {
         wav_data: Vec<u8>,
@@ -1133,6 +1244,63 @@ mod tests {
             leader_phrase: &str,
         ) -> anyhow::Result<ExitStatus> {
             self.record_call(wav_path, Some(leader_phrase))
+        }
+    }
+
+    /// A runner that records, at the moment `ah task` would read the clip,
+    /// who could read it: the clip's and its directory's permission bits.
+    #[derive(Default)]
+    struct PermissionProbeRunner {
+        probes: Mutex<Vec<ClipProbe>>,
+    }
+
+    #[derive(Clone, Debug)]
+    struct ClipProbe {
+        path: PathBuf,
+        /// `st_mode & 0o7777` of the clip, and of its directory (0 where
+        /// there are no POSIX modes).
+        file_mode: u32,
+        dir_mode: u32,
+    }
+
+    impl PermissionProbeRunner {
+        fn probe(&self, wav_path: &Path) {
+            #[cfg(unix)]
+            let (file_mode, dir_mode) = {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = |path: &Path| {
+                    fs::metadata(path)
+                        .map(|metadata| metadata.permissions().mode() & 0o7777)
+                        .unwrap_or(u32::MAX)
+                };
+                (
+                    mode(wav_path),
+                    mode(wav_path.parent().expect("clip has a directory")),
+                )
+            };
+            #[cfg(not(unix))]
+            let (file_mode, dir_mode) = (0, 0);
+            self.probes.lock().expect("probe lock").push(ClipProbe {
+                path: wav_path.to_path_buf(),
+                file_mode,
+                dir_mode,
+            });
+        }
+
+        fn probes(&self) -> Vec<ClipProbe> {
+            self.probes.lock().expect("probe lock").clone()
+        }
+    }
+
+    impl AudioCommandRunner for PermissionProbeRunner {
+        fn run_voice_prompt_file(&self, wav_path: &Path) -> anyhow::Result<ExitStatus> {
+            self.probe(wav_path);
+            Ok(success_status())
+        }
+
+        fn transcribe_voice_prompt_file(&self, wav_path: &Path) -> anyhow::Result<String> {
+            self.probe(wav_path);
+            Ok(DICTATED_TEXT.to_owned())
         }
     }
 
@@ -1472,6 +1640,203 @@ mod tests {
         .expect_err("ambiguous microphone device selection should be rejected");
 
         assert!(err.to_string().contains(VOICE_MICROPHONE_DEVICE_ENV_VAR));
+    }
+
+    // ---- Issue #571: recordings are private and short-lived ---------------
+    //
+    // The first two tests use the default configuration and only the seams
+    // the pre-fix code already had, so they ran (and failed) against it: the
+    // clip was 0644 in a 0755 directory and was kept forever.
+
+    #[test]
+    fn hold_to_talk_clip_is_owner_only_and_deleted_once_transcribed_by_default() {
+        let runner = Arc::new(PermissionProbeRunner::default());
+        let (event_tx, event_rx) = mpsc::channel();
+        let config = VoiceDesktopConfig {
+            max_capture_duration: Duration::from_secs(1),
+            ..VoiceDesktopConfig::default()
+        };
+
+        let worker = spawn_hold_to_talk_capture_with_capture(
+            config,
+            Arc::new(AtomicBool::new(false)),
+            event_tx,
+            runner.clone(),
+            Arc::new(RecordingAudioCapture::new(audible_wav())),
+        );
+        worker.join().expect("hold-to-talk worker joins");
+
+        let probes = runner.probes();
+        assert_eq!(probes.len(), 1, "one transcription of one clip");
+        let clip = &probes[0];
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                clip.file_mode,
+                0o600,
+                "clip {} must be owner-only",
+                clip.path.display()
+            );
+            assert_eq!(clip.dir_mode, 0o700, "capture directory must be owner-only");
+        }
+        assert!(
+            event_rx
+                .try_iter()
+                .any(|event| matches!(event, AudioEntryEvent::Transcript { .. }))
+        );
+        assert!(
+            !clip.path.exists(),
+            "a transcribed clip is deleted by default: {}",
+            clip.path.display()
+        );
+    }
+
+    #[test]
+    fn always_on_sent_clip_is_owner_only_and_deleted_by_default() {
+        let runner = Arc::new(PermissionProbeRunner::default());
+        let (event_tx, event_rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let config = VoiceDesktopConfig {
+            always_on_enabled: true,
+            max_capture_duration: Duration::from_secs(1),
+            ..VoiceDesktopConfig::default()
+        };
+
+        let worker = spawn_always_on_listener_with_capture(
+            config,
+            stop.clone(),
+            event_tx,
+            runner.clone(),
+            Arc::new(RecordingAudioCapture::new(audible_wav()).block_after_first_call()),
+        );
+        wait_for_state(&event_rx, TrayAudioState::Sent);
+        // The next listening round starts only after the clip was handled.
+        wait_for_state(&event_rx, TrayAudioState::ListeningEnabled);
+        stop.store(true, Ordering::SeqCst);
+        worker.join().expect("always-on worker joins");
+
+        let probes = runner.probes();
+        assert_eq!(probes.len(), 1, "one hand-off of one clip");
+        let clip = &probes[0];
+        #[cfg(unix)]
+        {
+            assert_eq!(clip.file_mode, 0o600, "clip {}", clip.path.display());
+            assert_eq!(clip.dir_mode, 0o700, "capture directory");
+        }
+        assert!(
+            !clip.path.exists(),
+            "a delivered always-on clip is deleted by default: {}",
+            clip.path.display()
+        );
+    }
+
+    #[test]
+    fn voice_desktop_config_deletes_clips_by_default_and_parses_keep_days() {
+        let default = VoiceDesktopConfig::default();
+        assert!(!default.save_audio);
+        assert_eq!(
+            default.capture_retention(),
+            VoiceCaptureRetention::DeleteAfterTranscription
+        );
+
+        let kept = VoiceDesktopConfig::from_env_values(|key| match key {
+            VOICE_SAVE_AUDIO_ENV_VAR => Some("true".to_owned()),
+            VOICE_KEEP_AUDIO_DAYS_ENV_VAR => Some(" 7 ".to_owned()),
+            _ => None,
+        })
+        .expect("parse keep settings");
+        assert_eq!(
+            kept.capture_retention(),
+            VoiceCaptureRetention::KeepDays(NonZeroU16::new(7).expect("non-zero"))
+        );
+
+        for bad in ["0", "-1", "seven", "65536"] {
+            let err = VoiceDesktopConfig::from_env_values(|key| {
+                (key == VOICE_KEEP_AUDIO_DAYS_ENV_VAR).then(|| bad.to_owned())
+            })
+            .expect_err("invalid keep days rejected");
+            assert!(
+                err.to_string().contains(VOICE_KEEP_AUDIO_DAYS_ENV_VAR),
+                "{bad}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn hold_to_talk_keeps_a_transcribed_clip_only_when_save_audio_is_on() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let runner = Arc::new(PermissionProbeRunner::default());
+        let (event_tx, _event_rx) = mpsc::channel();
+        let config = VoiceDesktopConfig {
+            save_audio: true,
+            keep_audio_days: NonZeroU16::new(2).expect("non-zero"),
+            capture_dir: Some(root.path().join("voice-captures")),
+            max_capture_duration: Duration::from_secs(1),
+            ..VoiceDesktopConfig::default()
+        };
+
+        spawn_hold_to_talk_capture_with_capture(
+            config,
+            Arc::new(AtomicBool::new(false)),
+            event_tx,
+            runner.clone(),
+            Arc::new(RecordingAudioCapture::new(audible_wav())),
+        )
+        .join()
+        .expect("hold-to-talk worker joins");
+
+        let probes = runner.probes();
+        assert_eq!(probes.len(), 1);
+        let clip = &probes[0];
+        assert!(
+            clip.path.starts_with(root.path()),
+            "{}",
+            clip.path.display()
+        );
+        assert!(
+            clip.path.exists(),
+            "kept for debugging: {}",
+            clip.path.display()
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&clip.path).expect("stat clip").permissions().mode();
+            assert_eq!(mode & 0o7777, 0o600, "a kept clip stays owner-only");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn controller_startup_tightens_legacy_captures_to_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().expect("tempdir");
+        let dir = root.path().join("voice-captures");
+        fs::create_dir(&dir).expect("create legacy capture dir");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).expect("chmod legacy dir");
+        let legacy = dir.join("hold-to-talk-1-1700000000000.wav");
+        fs::write(&legacy, audible_wav()).expect("write legacy clip");
+        fs::set_permissions(&legacy, fs::Permissions::from_mode(0o644)).expect("chmod legacy");
+        let (event_tx, _event_rx) = mpsc::channel();
+
+        let _controller = AudioEntryController::spawn_with_capture(
+            VoiceDesktopConfig {
+                capture_dir: Some(dir.clone()),
+                ..test_voice_config(false)
+            },
+            event_tx,
+            Arc::new(RecordingCommandRunner::default()),
+            Arc::new(RecordingAudioCapture::new(audible_wav())),
+        );
+
+        let mode = |path: &Path| fs::metadata(path).expect("stat").permissions().mode() & 0o7777;
+        wait_until("startup tightening of legacy captures", || {
+            mode(&dir) == 0o700 && mode(&legacy) == 0o600
+        });
+        assert!(
+            legacy.exists(),
+            "a clip inside the retry window survives startup"
+        );
     }
 
     #[test]

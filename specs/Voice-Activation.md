@@ -129,6 +129,32 @@ GlobalShortcuts portal when available, and microphone capture stays on CPAL.
 Outstanding macOS and Windows work is tracked in
 [Desktop-Audio-Platform-Backlog.md](../docs/research/Desktop-Audio-Platform-Backlog.md).
 
+<a id="desktop-recordings-on-disk"></a>
+**Recordings on disk.** Tier-1 hands each clip to `ah task --voice-prompt-file` as a WAV file
+(`ah_voice::VoiceCaptureStore`), in `<cache>/agent-harbor/voice-captures`:
+`$XDG_CACHE_HOME/agent-harbor/voice-captures` (default `~/.cache/…`) on Linux,
+`~/Library/Caches/agent-harbor/voice-captures` on macOS and
+`%LOCALAPPDATA%\agent-harbor\voice-captures` on Windows. Without a cache directory it is a
+per-user `agent-harbor-voice-captures-<uid>` directly in the system temp directory.
+
+- The directory is created mode `0700` and each clip with `O_CREAT|O_EXCL|O_NOFOLLOW` and mode
+  `0600`, then `fchmod`ed to `0600` before its first byte is written, so no umask and no instant
+  leaves a clip readable by another local user. A directory that is a symlink or belongs to
+  another user is refused, and nothing is recorded to it. On Windows the per-user profile's
+  inherited owner-only ACL applies.
+- At startup, and hourly while it runs, Tier-1 tightens the directory and every file in it to
+  owner-only (what older builds left at `0755`/`0644`) and deletes the clips past the retention
+  policy.
+- **Retention.** A clip is deleted once it has been transcribed. `save_audio = true` keeps clips
+  for debugging, for `keep_audio_days` (30 by default) after they were recorded. A clip whose
+  transcription failed stays for a 24-hour retry window (or the keep window, if longer), then is
+  deleted. Speech the always-on listener heard that was not addressed to Agent Harbor is deleted
+  at once, whatever the setting.
+
+_Issue #571 (security fix, 2026-12-11): recordings were kept forever at `0644` in a `0755`
+directory. The private modes, the startup tightening and delete-after-transcription as the
+default (`save_audio` was `true`) await the owner's approval._
+
 The wake phrase is the Manager's name followed by the request, with no fixed
 word in between. For example, a user who named the Manager Vega says:
 
@@ -731,7 +757,8 @@ hold_to_talk_shortcut = "Super+Alt+Space"
 leader_suffix = ""             # optional word required after the name
 max_capture_secs = 120
 onset_window_ms = 500          # a leader name must start this soon after the VAD speech onset
-save_audio = true
+save_audio = false             # keep recordings after transcription (debugging); see Recordings on disk
+keep_audio_days = 30           # how long save_audio keeps a recording
 ```
 
 _`onset_window_ms`, and the presence window as Notification Routing's option: approved 2026-11-30

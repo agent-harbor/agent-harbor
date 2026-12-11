@@ -42,6 +42,7 @@ pub mod transcript;
 pub mod transcription;
 pub mod tts;
 pub mod vad;
+pub mod voice_captures;
 pub mod whisper_local;
 
 pub use artifacts::{VoiceArtifactKind, VoiceArtifactRecord, VoiceArtifactStore};
@@ -136,6 +137,9 @@ pub use tts::{
     default_synthesis_artifact_path, persist_synthesis_artifact,
 };
 pub use vad::{ONNX_VAD_ID, OnnxVadBackend, THRESHOLD_VAD_ID, ThresholdVadBackend};
+pub use voice_captures::{
+    VoiceCaptureOutcome, VoiceCaptureRetention, VoiceCaptureStore, VoiceCaptureSweepReport,
+};
 
 /// The `kind` of a backend entry served by a self-hosted OpenAI-compatible
 /// audio server, by URL (Voice-Backend-System.md § Self-Hosted Server Backends).

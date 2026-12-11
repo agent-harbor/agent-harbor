@@ -65,11 +65,12 @@ pub use animation::{
 };
 pub use audio::{
     ALWAYS_ON_AUDIO_ENV_VAR, AhCliAudioCommandRunner, AudioCommandRunner, AudioEntryCommand,
-    AudioEntryController, AudioEntryEvent, HOLD_TO_TALK_HOTKEY_ENV_VAR, VOICE_LEADER_ENV_VAR,
-    VOICE_LEADER_SUFFIX_ENV_VAR, VOICE_MAX_CAPTURE_SECONDS_ENV_VAR,
-    VOICE_MICROPHONE_DEVICE_ENV_VAR, VOICE_SAVE_AUDIO_ENV_VAR, VOICE_SILENCE_TIMEOUT_MS_ENV_VAR,
-    VoiceDesktopConfig, always_on_memory_reservation_bytes, default_hold_to_talk_hotkey_string,
-    parse_audio_device_selection, wav_data_is_effectively_empty_or_silent,
+    AudioEntryController, AudioEntryEvent, HOLD_TO_TALK_HOTKEY_ENV_VAR,
+    VOICE_KEEP_AUDIO_DAYS_ENV_VAR, VOICE_LEADER_ENV_VAR, VOICE_LEADER_SUFFIX_ENV_VAR,
+    VOICE_MAX_CAPTURE_SECONDS_ENV_VAR, VOICE_MICROPHONE_DEVICE_ENV_VAR, VOICE_SAVE_AUDIO_ENV_VAR,
+    VOICE_SILENCE_TIMEOUT_MS_ENV_VAR, VoiceDesktopConfig, always_on_memory_reservation_bytes,
+    default_hold_to_talk_hotkey_string, parse_audio_device_selection,
+    wav_data_is_effectively_empty_or_silent,
 };
 pub use autostart::{
     APP_ID, APP_NAME, APPIMAGE_BACKGROUND_PROCESS_ARG, AutostartAction, AutostartError,
@@ -433,7 +434,13 @@ Voice options (<BOOL> is true/false, yes/no, on/off or 1/0):
       default, id:<device-id> or name:<device-name>. Env:
       AH_BACKGROUND_VOICE_MICROPHONE_DEVICE. Default: default.
   --voice-save-audio[=<BOOL>], --no-voice-save-audio
-      Keep captured audio. Env: AH_BACKGROUND_VOICE_SAVE_AUDIO. Default: on.
+      Keep recordings after transcription, for --voice-keep-audio-days.
+      Env: AH_BACKGROUND_VOICE_SAVE_AUDIO. Default: off: each recording is
+      deleted once transcribed. Recordings are owner-only (0700/0600), in
+      <user cache dir>/agent-harbor/voice-captures.
+  --voice-keep-audio-days <DAYS>
+      Days --voice-save-audio keeps a recording. Env:
+      AH_BACKGROUND_VOICE_KEEP_AUDIO_DAYS. Default: 30.
 
 Tray options:
   --tray-animation=<BOOL>, --no-tray-animation
@@ -632,6 +639,16 @@ impl Tier1Config {
                 config.voice.save_audio = true;
             } else if arg == "--no-voice-save-audio" {
                 config.voice.save_audio = false;
+            } else if let Some(value) = arg.strip_prefix("--voice-keep-audio-days=") {
+                config.voice.keep_audio_days = audio::parse_days("--voice-keep-audio-days", value)?;
+            } else if arg == "--voice-keep-audio-days" {
+                let value = args
+                    .next()
+                    .ok_or_else(|| anyhow!("--voice-keep-audio-days requires a value"))?
+                    .into_string()
+                    .map_err(|_| anyhow!("--voice-keep-audio-days value must be valid UTF-8"))?;
+                config.voice.keep_audio_days =
+                    audio::parse_days("--voice-keep-audio-days", &value)?;
             } else if let Some(value) = arg.strip_prefix("--tray-animation=") {
                 config.tray.animation_enabled = audio::parse_bool("--tray-animation", value)?;
             } else if arg == "--no-tray-animation" {
@@ -5998,6 +6015,8 @@ mod tests {
             "--voice-max-capture-seconds=30",
             "--voice-microphone-device=name:Desk Microphone",
             "--no-voice-save-audio",
+            "--voice-keep-audio-days",
+            "9",
         ])
         .expect("valid audio options");
 
@@ -6010,6 +6029,7 @@ mod tests {
             ah_voice::AudioDeviceSelection::Name("Desk Microphone".to_string())
         );
         assert!(!config.voice.save_audio);
+        assert_eq!(config.voice.keep_audio_days.get(), 9);
     }
 
     #[test]
@@ -6406,6 +6426,7 @@ mod tests {
             "--voice-microphone-device",
             "--voice-save-audio",
             "--no-voice-save-audio",
+            "--voice-keep-audio-days",
             "--tray-animation",
             "--no-tray-animation",
             "--tray-target-tokens-per-sec",

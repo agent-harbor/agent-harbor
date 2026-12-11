@@ -38,6 +38,21 @@ ah voice say "All milestone tests passed on Linux, macOS, and Windows."
 - **Hold-to-Talk Shortcut**: Hold the configured global shortcut from any window, speak your task or question, and release to transcribe and dispatch via `ah task --voice-input` or the Manager Agent.
 - **Leader-Keyword / Trigger-Word Mode**: Continuously listens locally using low-power Voice Activity Detection (VAD) and local streaming ASR; speaking your configured trigger phrase wakes the launcher to capture a new chat or task prompt.
 
+### Where recordings live, and for how long
+
+The background process writes each hold-to-talk (and always-on) clip to a WAV file only while it is transcribed:
+
+| Platform | Directory                                                                                     |
+| :------- | :-------------------------------------------------------------------------------------------- |
+| Linux    | `$XDG_CACHE_HOME/agent-harbor/voice-captures` (by default `~/.cache/agent-harbor/voice-captures`) |
+| macOS    | `~/Library/Caches/agent-harbor/voice-captures`                                                |
+| Windows  | `%LOCALAPPDATA%\agent-harbor\voice-captures`                                                  |
+
+- **Private.** The directory is owner-only (`0700`) and every recording owner-only (`0600`), whatever your umask; on Windows the folder inherits your profile's owner-only permissions. Recordings an older version left readable to other users (`0755`/`0644`) are tightened when the background process starts.
+- **Deleted after transcription** by default. Speech the always-on listener heard that was not addressed to Agent Harbor is always deleted.
+- **Failed transcriptions** keep their recording for 24 hours so that it can be retried (`ah task create --voice-prompt-file <wav>`); then it is deleted.
+- **Keeping recordings for debugging:** `--voice-save-audio` (or `AH_BACKGROUND_VOICE_SAVE_AUDIO=true`) keeps them for 30 days, or for `--voice-keep-audio-days <DAYS>` (`AH_BACKGROUND_VOICE_KEEP_AUDIO_DAYS`). Expired recordings are deleted at startup and hourly while the background process runs.
+
 ---
 
 ## Local ASR, TTS, and VAD Models
