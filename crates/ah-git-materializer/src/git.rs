@@ -41,50 +41,149 @@ pub fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
         .map_err(|e| format!("cannot run git: {e}"))?;
     if !output.status.success() {
         // The arguments name the repository URL, and Git's stderr may repeat
-        // it (or the URL an `insteadOf` rewrote it to): neither reaches the
-        // error with its user information (#664).
-        return Err(redact_userinfo(&format!(
-            "git {} failed: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
+        // it, with or without its scheme (or the URL an `insteadOf` rewrote
+        // it to): neither reaches the error with its user information (#664).
+        return Err(redact_userinfo(
+            &format!(
+                "git {} failed: {}",
+                args.join(" "),
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
+            args,
+        ));
     }
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
 /// `text` with the user information (`user[:password]@`, RFC 3986
 /// § 3.2.1, <https://www.rfc-editor.org/rfc/rfc3986#section-3.2.1>) of every
-/// `scheme://` URL in it removed, and the scheme, host, port and path kept:
-/// `https://user:token@host/repo` becomes `https://host/repo`.
+/// URL it quotes, and of every URL of `urls`, removed wherever it appears,
+/// and the rest kept: `https://user:token@host/repo` becomes
+/// `https://host/repo`.
 ///
 /// A repository URL, as a membership file or a request writes it, may embed a
-/// credential, and Git's own messages may repeat the URL. This is the one
+/// credential, and Git's own messages may repeat it. This is the one
 /// redaction of the adapter (#664): every error and log line that can carry a
-/// URL passes through it. It takes a single URL or a whole message.
+/// URL passes through it. `urls` are the URLs the failing operation was
+/// given: their user information is removed even where the message repeats
+/// it without the `scheme://` before it, as Git does for `git://`
+/// (`unable to look up user:password@host`) and ssh does for `ssh://`
+/// (`user:password@host: Permission denied`).
 ///
-/// A URL's authority ends at the first `/` or whitespace after `://` (a `/`
-/// ends it for Git and curl too, so a password holds one only
-/// percent-encoded), and its user information is everything before the
-/// authority's **last** `@`. No other character ends the authority, so a
-/// password with an unencoded `@`, `?`, `#` or quote in it is still removed
-/// whole; the price is that text glued to a URL that has no path, such as
-/// `https://host,a@b`, loses what precedes its `@` too. Git's scp-like
-/// `user@host:path` holds no password and is left as it is.
-pub fn redact_userinfo(text: &str) -> String {
-    let mut redacted = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(scheme_end) = rest.find("://") {
-        let (head, tail) = rest.split_at(scheme_end + "://".len());
-        redacted.push_str(head);
-        let authority_end =
-            tail.find(|c: char| c == '/' || c.is_whitespace()).unwrap_or(tail.len());
-        rest = match tail[..authority_end].rfind('@') {
-            Some(userinfo_end) => &tail[userinfo_end + 1..],
-            None => tail,
-        };
+/// A quoted URL is the text after `scheme://` up to the next whitespace;
+/// extra slashes after `://` are skipped, as curl skips them. Its authority
+/// ends at the first `/`, `?` or `#`, and its user information is everything
+/// before the authority's **last** `@`. An authority without `@` that is not
+/// a plain `host[:port]` (`user:pass` of `https://user:pass/word@host/…`)
+/// means an unencoded `/`, `?` or `#` in a password: the user information
+/// then runs to the URL's last `@`. When the user information holds a
+/// password of four characters or more, that password is also removed on
+/// its own, as written and percent-decoded, whole and cut at its first `/`:
+/// Git hands an `ssh://` URL's authority to ssh decoded and cut there.
+///
+/// What it cannot tell from a host, and keeps: the user information of a URL
+/// whose password holds an unencoded `/` after nothing but digits
+/// (`https://user:12/34@host/…` reads as `host:port/path`) or whose user name
+/// holds one (`https://to/ken@host/…`), and Git's scp-like `user@host:path`,
+/// which holds no password. The price of the rules above is that text glued
+/// to a URL without a path, such as `https://host,a@b`, loses what precedes
+/// its `@` too.
+pub fn redact_userinfo(text: &str, urls: &[&str]) -> String {
+    let given = urls.iter().filter_map(|url| url.split_once("://")).map(|(_, rest)| rest);
+    let quoted = text.match_indices("://").map(|(at, separator)| {
+        let tail = &text[at + separator.len()..];
+        &tail[..tail.find(char::is_whitespace).unwrap_or(tail.len())]
+    });
+    let mut fragments: Vec<String> = given.chain(quoted).flat_map(credential_fragments).collect();
+    // The longest first, so `user:password@` goes whole before `password`.
+    fragments.sort_by_key(|fragment| std::cmp::Reverse(fragment.len()));
+    fragments.iter().fold(text.to_string(), |redacted, fragment| {
+        redacted.replace(fragment.as_str(), "")
+    })
+}
+
+/// The shortest password [`redact_userinfo`] removes on its own, outside its
+/// `user:password@`: removing a shorter one wherever it appears would cut
+/// words of the message apart (`p` of `https`).
+const SHORTEST_REMOVED_PASSWORD: usize = 4;
+
+/// What of the user information of the URL whose text after `scheme://` is
+/// `after_scheme` must not reach a message (see [`redact_userinfo`]).
+fn credential_fragments(after_scheme: &str) -> Vec<String> {
+    let Some(range) = userinfo_range(after_scheme) else {
+        return Vec::new();
+    };
+    let userinfo = &after_scheme[range];
+    let mut fragments = vec![userinfo.to_string()];
+    // `userinfo` ends with its `@`.
+    if let Some((_, password)) = userinfo[..userinfo.len() - 1].split_once(':') {
+        for whole in [password.to_string(), percent_decoded(password)] {
+            fragments.extend(whole.split_once('/').map(|(cut, _)| cut.to_string()));
+            fragments.push(whole);
+        }
+        fragments.retain(|fragment| {
+            fragment.ends_with('@') || fragment.len() >= SHORTEST_REMOVED_PASSWORD
+        });
     }
-    redacted.push_str(rest);
-    redacted
+    fragments
+}
+
+/// The byte range of the user information, with its `@`, in `after_scheme`,
+/// the text of a URL after its `scheme://` (see [`redact_userinfo`]).
+fn userinfo_range(after_scheme: &str) -> Option<std::ops::Range<usize>> {
+    let start = after_scheme.len() - after_scheme.trim_start_matches('/').len();
+    let rest = &after_scheme[start..];
+    let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+    let end = match authority.rfind('@') {
+        Some(at) => at,
+        None if is_host_and_port(authority) => return None,
+        None => rest.rfind('@')?,
+    };
+    Some(start..start + end + 1)
+}
+
+/// Whether `authority`, which holds no `@`, is a plain `host`, `host:port`,
+/// `[address]` or `[address]:port` (RFC 3986 § 3.2.2-3.2.3); `user:pass`
+/// is not.
+fn is_host_and_port(authority: &str) -> bool {
+    let port = match authority.strip_prefix('[') {
+        Some(literal) => match literal.split_once(']') {
+            Some((_, "")) => return true,
+            Some((_, after)) => after.strip_prefix(':'),
+            None => None,
+        },
+        None => match authority.split_once(':') {
+            Some((_, port)) => Some(port),
+            None => return true,
+        },
+    };
+    port.is_some_and(|port| port.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// `text` with its `%XX` escapes decoded (RFC 3986 § 2.1), or `text` as it
+/// is when the result is not UTF-8.
+fn percent_decoded(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        let escaped = (bytes[index] == b'%')
+            .then(|| bytes.get(index + 1..index + 3))
+            .flatten()
+            .filter(|hex| hex.iter().all(u8::is_ascii_hexdigit))
+            .and_then(|hex| u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok());
+        match escaped {
+            Some(byte) => {
+                decoded.push(byte);
+                index += 3;
+            }
+            None => {
+                decoded.push(bytes[index]);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8(decoded).unwrap_or_else(|_| text.to_string())
 }
 
 /// Whether `text` is a full SHA-1 or SHA-256 object ID.
@@ -161,9 +260,9 @@ pub fn fetch_pin(bare: &Path, url: &str, revision: &str) -> Result<String, Strin
                 &["rev-parse", "--verify", &format!("{revision}^{{commit}}")],
             )
             .map_err(|_| {
-                format!(
-                    "commit {revision} is not reachable from {}",
-                    redact_userinfo(url)
+                redact_userinfo(
+                    &format!("commit {revision} is not reachable from {url}"),
+                    &[url],
                 )
             })?
         }
@@ -281,8 +380,8 @@ pub fn tree_directories(repo: &Path, commit: &str) -> Result<Vec<String>, String
 mod tests {
     //! # Mocks
     //!
-    //! None: [`redact_userinfo`] is a pure function of its text. Its use on
-    //! every failing path is tested end to end in
+    //! None: [`redact_userinfo`] is a pure function of its arguments. Its use
+    //! on every failing path is tested end to end in
     //! `tests/url_userinfo_redaction.rs`.
 
     use super::redact_userinfo;
@@ -300,41 +399,59 @@ mod tests {
                 "https://user:se%40cret@host:8443/org/repo.git",
                 "https://host:8443/org/repo.git",
             ),
-            // Unencoded `@`, `?`, `#` and quotes do not end the user
-            // information early: the authority's last `@` does.
+            // Unencoded `@`, `?`, `#`, `/` and quotes do not end the user
+            // information early: the last `@` before the host does.
             ("https://user:se@cr@et@host/repo", "https://host/repo"),
             ("https://user:s?e#c'r\"et@host/repo", "https://host/repo"),
+            ("https://user:secret/x@host/repo", "https://host/repo"),
+            ("https://user:secret?x@host/repo", "https://host/repo"),
+            ("https://user:secret#x@host/repo", "https://host/repo"),
+            // Extra slashes, which curl skips.
+            ("https:///user:secret@host/repo", "https:///host/repo"),
+            // An `@` in the query of a URL with user information.
+            (
+                "https://user:secret@host/repo?ref=a@b",
+                "https://host/repo?ref=a@b",
+            ),
+            ("https://u:token@h?x=a@b", "https://h?x=a@b"),
             ("ssh://git@host:22/repo", "ssh://host:22/repo"),
             (
                 "http://user:secret@[::1]:8080/repo",
                 "http://[::1]:8080/repo",
             ),
             ("https://user:secret@host", "https://host"),
+            ("https://usér:sécret@hôst/répo", "https://hôst/répo"),
             ("file://user:secret@/srv/repo.git", "file:///srv/repo.git"),
-            // The documented price of the rule above: text glued to a URL
-            // without a path loses what precedes its `@`.
+            // The documented price of the rules: text glued to a URL without
+            // a path loses what precedes its `@`.
             ("https://host,a@b", "https://b"),
         ] {
-            assert_eq!(redact_userinfo(url), expected, "{url}");
+            assert_eq!(redact_userinfo(url, &[]), expected, "{url}");
+            assert_eq!(redact_userinfo(url, &[url]), expected, "{url} (given)");
             // Redacting twice changes nothing more.
-            assert_eq!(redact_userinfo(expected), expected, "{expected}");
+            assert_eq!(redact_userinfo(expected, &[]), expected, "{expected}");
         }
     }
 
     /// Text without user information is returned as it is: a URL without
-    /// it, an `@` in a URL's path, Git's scp-like syntax (which holds no
-    /// password) and plain text.
+    /// it, an `@` in a URL's path or query, Git's scp-like syntax (which
+    /// holds no password) and plain text.
     #[test]
     fn redaction_keeps_text_without_userinfo() {
         for text in [
             "https://host/repo",
             "https://host/org/repo@v1.git",
+            "https://host:8443/org/repo@v1.git",
+            "http://[::1]/a@b",
+            "https://host?q=a@b",
+            "file:///srv/a@b/repo.git",
             "git@host:org/repo.git",
             "mail user@example.invalid, then ://",
             "",
             "café ://",
         ] {
-            assert_eq!(redact_userinfo(text), text);
+            assert_eq!(redact_userinfo(text, &[]), text);
+            assert_eq!(redact_userinfo(text, &[text]), text);
         }
     }
 
@@ -346,11 +463,68 @@ mod tests {
             redact_userinfo(
                 "git fetch -- https://user:secret@host/repo +main:refs/ah/fetch/1 failed: \
                  fatal: unable to access 'https://user:secret@host/repo/': refused; \
-                 then \"http://bot:token@mirror\" and ssh://git@host:22/r"
+                 then \"http://bot:token@mirror\" and ssh://git@host:22/r",
+                &[],
             ),
             "git fetch -- https://host/repo +main:refs/ah/fetch/1 failed: \
              fatal: unable to access 'https://host/repo/': refused; \
              then \"http://mirror\" and ssh://host:22/r"
+        );
+    }
+
+    /// The user information of a given URL goes wherever the message repeats
+    /// it without its scheme (Git for `git://`, ssh for `ssh://`), cut at an
+    /// unencoded `/` or percent-decoded, as Git hands it to ssh; so does that
+    /// of a URL the message quotes. A password shorter than four characters
+    /// is removed only with its `user:`.
+    #[test]
+    fn redaction_follows_the_userinfo_of_a_given_url_without_its_scheme() {
+        for (text, url, expected) in [
+            (
+                "fatal: unable to look up user:secret@host (port 9418)",
+                "git://user:secret@host/repo",
+                "fatal: unable to look up host (port 9418)",
+            ),
+            (
+                "user:secret@host:2222: Permission denied (publickey).",
+                "ssh://user:secret@host:2222/repo",
+                "host:2222: Permission denied (publickey).",
+            ),
+            (
+                "user:secret: Permission denied (publickey).",
+                "ssh://user:secret/x@host/repo",
+                "user:: Permission denied (publickey).",
+            ),
+            (
+                "user:se@cr: Permission denied (publickey).",
+                "ssh://user:se%40cr%2Fet@host/repo",
+                "user:: Permission denied (publickey).",
+            ),
+            (
+                "git fetch -- https://user:secret x@host/repo failed",
+                "https://user:secret x@host/repo",
+                "git fetch -- https://host/repo failed",
+            ),
+            (
+                "could not read Password for 'https://secret@host': prompts disabled",
+                "https://secret@host/repo",
+                "could not read Password for 'https://host': prompts disabled",
+            ),
+            (
+                "https://u:p@h/r: http failed for u:p@h",
+                "https://u:p@h/r",
+                "https://h/r: http failed for h",
+            ),
+        ] {
+            assert_eq!(redact_userinfo(text, &[url]), expected, "{text}");
+        }
+        // A URL the message quotes counts as given.
+        assert_eq!(
+            redact_userinfo(
+                "ssh://user:secret@host/repo: user:secret@host: Permission denied",
+                &[],
+            ),
+            "ssh://host/repo: host: Permission denied"
         );
     }
 }

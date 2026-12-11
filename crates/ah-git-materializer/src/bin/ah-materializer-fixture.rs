@@ -123,10 +123,13 @@ impl Fixture {
         } else {
             Err(ProtocolError::new(
                 code,
-                redact_userinfo(&format!(
-                    "probe: no credential for {url}: {}",
-                    String::from_utf8_lossy(&output.stderr).trim()
-                )),
+                redact_userinfo(
+                    &format!(
+                        "probe: no credential for {url}: {}",
+                        String::from_utf8_lossy(&output.stderr).trim()
+                    ),
+                    &[url.as_str()],
+                ),
             ))
         }
     }

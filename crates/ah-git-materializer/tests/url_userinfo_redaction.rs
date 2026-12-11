@@ -22,7 +22,9 @@
 //! `GIT_CONFIG_COUNT` (<https://git-scm.com/docs/git-config#ENVIRONMENT>), set
 //! on the child alone. `git clone` reads no repository's configuration, so an
 //! in-process clone is given a `file://` URL with the same user information
-//! instead, which Git ignores for a local repository.
+//! instead, which Git ignores for a local repository. Over `ssh://`, the
+//! binaries run a stand-in for ssh (`GIT_SSH_COMMAND`, set on the child) that
+//! answers as OpenSSH does, naming the host it was given.
 //!
 //! The tests use POSIX paths and `sh`, so the file is Unix-only; the
 //! redaction itself is tested on every platform by `git::tests`.
@@ -53,6 +55,16 @@ const SECRET: &str = "secret";
 const REDACTED: &str = "https://host/repo";
 /// A full commit ID that no repository of these tests has.
 const ABSENT_COMMIT: &str = "1111111111111111111111111111111111111111";
+/// The same user information spelled so that the authority seems to end
+/// before its `@`: extra slashes after `://` (which curl skips), and an
+/// unencoded `/`, `?`, `#` or space in the password.
+const MALFORMED: [(&str, &str); 5] = [
+    ("extra slashes", "https:///user:secret@host/repo"),
+    ("'/' in the password", "https://user:secret/x@host/repo"),
+    ("'?' in the password", "https://user:secret?x@host/repo"),
+    ("'#' in the password", "https://user:secret#x@host/repo"),
+    ("a space in the password", "https://user:secret x@host/repo"),
+];
 
 /// A per-test log under the target directory, named on failure only.
 struct TestLog {
@@ -66,6 +78,15 @@ impl TestLog {
             .join("test-logs")
             .join("url-userinfo-redaction");
         std::fs::create_dir_all(&dir).expect("log directory");
+        // The errors name paths under these directories: the needle must not
+        // be in them, or every check would fail for the wrong reason.
+        for place in [dir.clone(), std::env::temp_dir()] {
+            assert!(
+                !place.display().to_string().contains(SECRET),
+                "{} contains {SECRET:?}: run the tests elsewhere",
+                place.display()
+            );
+        }
         let path = dir.join(format!("{name}-{}.log", std::process::id()));
         let file = std::fs::File::create(&path).expect("log file");
         Self { path, file }
@@ -263,21 +284,17 @@ fn git_operations_never_report_the_url_userinfo() {
     cache_rewriting_url(&unreachable, &missing);
     let reachable = root.join("reachable.git");
     cache_rewriting_url(&reachable, &source);
-    // A transport whose own message repeats a URL with its user information,
-    // as Git's stderr may: there the URL is in stderr alone, not in the
-    // arguments.
-    let echoing = root.join("echoing.git");
-    std::fs::create_dir_all(&echoing).expect("cache directory");
-    setup_git(&echoing, &["init", "--quiet", "--bare"]);
-    setup_git(&echoing, &["config", "ssh.variant", "simple"]);
-    setup_git(
-        &echoing,
-        &[
-            "config",
-            "core.sshCommand",
-            &format!("sh -c 'echo fatal: cannot reach {URL} >&2; exit 128' --"),
-        ],
-    );
+    for (_, url) in MALFORMED {
+        setup_git(
+            &unreachable,
+            &[
+                "config",
+                "--add",
+                &format!("url.{}.insteadOf", missing.display()),
+                url,
+            ],
+        );
+    }
 
     // The control: through the same cache and URL, Git does reach the
     // repository, so each failure below is the one its name says.
@@ -318,15 +335,12 @@ fn git_operations_never_report_the_url_userinfo() {
             Some(REDACTED.to_string()),
         ),
         (
-            "Git's stderr repeats a URL",
-            git::remote_head_branch(&echoing, "ssh://host/repo").map(|_| ()),
-            Some(REDACTED.to_string()),
-        ),
-        (
             "clone_at: the URL names no repository",
             git::clone_at(&file_url(&missing), &commit, &root.join("clone-1")),
             Some(file_url_redacted(&missing)),
         ),
+        // Git names the clone's remote `origin` here, not its URL, today:
+        // checked all the same, as a message that could name it.
         (
             "clone_at: the commit is not in the clone",
             git::clone_at(&file_url(&source), ABSENT_COMMIT, &root.join("clone-2")),
@@ -336,6 +350,22 @@ fn git_operations_never_report_the_url_userinfo() {
     for (path, outcome, names) in failures {
         let error = outcome.expect_err(path);
         log.check(path, &error, names.as_deref());
+    }
+    for (spelling, url) in MALFORMED {
+        for (operation, outcome) in [
+            (
+                "fetch_pin",
+                git::fetch_pin(&unreachable, url, "main").map(|_| ()),
+            ),
+            (
+                "remote_has_branch",
+                git::remote_has_branch(&unreachable, url, "main").map(|_| ()),
+            ),
+        ] {
+            let path = format!("{operation}: {spelling}");
+            let error = outcome.expect_err(&path);
+            log.check(&path, &error, Some("host/repo"));
+        }
     }
 }
 
@@ -392,6 +422,13 @@ fn adapter_operations_never_report_the_url_userinfo() {
         (
             "resolve: a member's url is invalid",
             membership(&format!("-{URL}"), ""),
+            None,
+            ErrorCode::InvalidMembership,
+            Some(REDACTED),
+        ),
+        (
+            "resolve: a URL stands where a repository ID belongs",
+            membership("https://host/app", &format!("depends-on = [\"{URL}\"]")),
             None,
             ErrorCode::InvalidMembership,
             Some(REDACTED),
@@ -493,11 +530,19 @@ fn adapter_operations_never_report_the_url_userinfo() {
     );
 }
 
+/// A stand-in for ssh that refuses as OpenSSH does, naming the host Git gave
+/// it (`user:password@host`, cut at the URL's first `/` and percent-decoded):
+/// `user:secret@host: Permission denied (publickey).`. With
+/// `GIT_SSH_VARIANT=simple`, Git passes it the host, then the command.
+const SSH_STAND_IN: &str = "sh -c 'echo \"$1: Permission denied (publickey).\" >&2; exit 255' --";
+
 /// Run `program args…` with `request` on stdin, as a preparer does, with Git
 /// rewriting [`URL`] to `target` (a local path) through the child's
 /// environment alone, and with no user or system Git configuration and no
-/// askpass program, so no credential helper of the host answers. Returns the
-/// exit code, stdout and stderr.
+/// askpass program, so no credential helper of the host answers. Over
+/// `ssh://`, Git runs [`SSH_STAND_IN`]; no variable of the host that would
+/// change the transport or add traces reaches the child. Returns the exit
+/// code, stdout and stderr.
 fn run(
     program: &str,
     args: &[&str],
@@ -514,8 +559,17 @@ fn run(
             format!("url.{}.insteadOf", target.display()),
         )
         .env("GIT_CONFIG_VALUE_0", URL)
+        .env("GIT_SSH_COMMAND", SSH_STAND_IN)
+        .env("GIT_SSH_VARIANT", "simple")
         .env_remove("GIT_ASKPASS")
         .env_remove("SSH_ASKPASS")
+        .env_remove("GIT_SSH")
+        .env_remove("GIT_PROXY_COMMAND")
+        .env_remove("GIT_ALLOW_PROTOCOL")
+        .env_remove("GIT_TRACE")
+        .env_remove("GIT_TRACE_PACKET")
+        .env_remove("GIT_TRACE_CURL")
+        .env_remove("GIT_CURL_VERBOSE")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -550,15 +604,18 @@ fn the_binaries_never_report_the_url_userinfo() {
     let destination = root.join("destination");
     std::fs::create_dir_all(&destination).expect("destination");
 
-    let resolve = json!({
-        "protocol_version": PROTOCOL_VERSION,
-        "operation": "resolve",
-        "config": {},
-        "params": {
-            "source": { "repository": URL, "revision": "main" },
-            "cache_dir": root.join("cache").display().to_string(),
-        },
-    });
+    let resolve_from = |source: &str| {
+        json!({
+            "protocol_version": PROTOCOL_VERSION,
+            "operation": "resolve",
+            "config": {},
+            "params": {
+                "source": { "repository": source, "revision": "main" },
+                "cache_dir": root.join("cache").display().to_string(),
+            },
+        })
+    };
+    let resolve = resolve_from(URL);
     // The clone is rewritten too: the environment reaches every Git command.
     let materialize = json!({
         "protocol_version": PROTOCOL_VERSION,
@@ -597,28 +654,73 @@ fn the_binaries_never_report_the_url_userinfo() {
         "--credential-url",
         "https://secret@host/repo",
     ];
-    let runs: [(&str, &str, &[&str], &Value); 5] = [
-        ("ah-git-materializer resolve", adapter, &[], &resolve),
+    // Over `ssh://`, ssh's refusal names the user information without the
+    // scheme, cut at an unencoded `/` or percent-decoded as Git hands it on
+    // (`%63` is `c`: that password reads `secret` only decoded).
+    let over_ssh = [
+        ("ssh", resolve_from("ssh://user:secret@host/repo")),
         (
-            "ah-git-materializer materialize",
+            "ssh, '/' in the password",
+            resolve_from("ssh://user:secret/x@host/repo"),
+        ),
+        (
+            "ssh, a percent-encoded password",
+            resolve_from("ssh://user:se%63ret@host/repo"),
+        ),
+    ];
+    let mut runs: Vec<(String, &str, &[&str], &Value, &str)> = vec![
+        (
+            "ah-git-materializer resolve".into(),
+            adapter,
+            &[],
+            &resolve,
+            REDACTED,
+        ),
+        (
+            "ah-git-materializer materialize".into(),
             adapter,
             &[],
             &materialize,
+            REDACTED,
         ),
-        ("ah-git-materializer plan", adapter, &[], &plan),
-        ("ah-materializer-fixture resolve", fixture, &[], &resolve),
         (
-            "ah-materializer-fixture credential probe",
+            "ah-git-materializer plan".into(),
+            adapter,
+            &[],
+            &plan,
+            REDACTED,
+        ),
+        (
+            "ah-materializer-fixture resolve".into(),
+            fixture,
+            &[],
+            &resolve,
+            REDACTED,
+        ),
+        (
+            "ah-materializer-fixture credential probe".into(),
             fixture,
             &probe,
             &resolve,
+            REDACTED,
         ),
     ];
-    for (path, program, args, request) in runs {
+    for (name, request) in &over_ssh {
+        runs.push((
+            format!("ah-git-materializer resolve, {name}"),
+            adapter,
+            &[],
+            request,
+            "ssh://host/repo",
+        ));
+    }
+    for (path, program, args, request, names) in runs {
         let (code, stdout, stderr) = run(program, args, request, &missing);
         log.line(format!("{path}: exit {code:?}"));
+        // Neither binary writes to stderr today: checked as a log that could
+        // name the URL.
         log.check(&format!("{path}: stderr"), &stderr, None);
-        log.check(&format!("{path}: stdout"), &stdout, Some(REDACTED));
+        log.check(&format!("{path}: stdout"), &stdout, Some(names));
         assert_eq!(
             code,
             Some(1),

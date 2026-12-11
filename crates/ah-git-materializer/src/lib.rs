@@ -123,7 +123,7 @@ fn config_of(config: &Value) -> Result<GitMaterializerConfig, ProtocolError> {
     serde_json::from_value(config.clone()).map_err(|e| {
         ProtocolError::new(
             ErrorCode::InvalidConfiguration,
-            git::redact_userinfo(&e.to_string()),
+            git::redact_userinfo(&e.to_string(), &[]),
         )
     })
 }
@@ -141,7 +141,7 @@ fn data_of(snapshot: &ResolutionSnapshot) -> Result<SnapshotData, ProtocolError>
     serde_json::from_value(snapshot.data.clone()).map_err(|e| {
         ProtocolError::new(
             ErrorCode::InvalidRequest,
-            git::redact_userinfo(&format!("snapshot data: {e}")),
+            git::redact_userinfo(&format!("snapshot data: {e}"), &[]),
         )
     })
 }

@@ -128,13 +128,25 @@ impl Membership {
         // A TOML error quotes the offending line, which may be a `url` with
         // user information (#664).
         let membership: Membership =
-            toml::from_str(text).map_err(|e| redact_userinfo(&e.to_string()))?;
+            toml::from_str(text).map_err(|e| redact_userinfo(&e.to_string(), &[]))?;
         membership.check()?;
         Ok(membership)
     }
 
     /// Internal consistency: valid IDs and paths, every reference defined.
+    ///
+    /// An error quotes what it refuses, which may be a repository URL, or a
+    /// URL written where an ID belongs: none carries user information
+    /// (#664).
     pub fn check(&self) -> Result<(), String> {
+        self.check_entries().map_err(|error| {
+            let urls: Vec<&str> =
+                self.repositories.values().map(|repo| repo.url.as_str()).collect();
+            redact_userinfo(&error, &urls)
+        })
+    }
+
+    fn check_entries(&self) -> Result<(), String> {
         for (id, repo) in &self.repositories {
             if !valid_id(id) {
                 return Err(format!(
@@ -148,10 +160,7 @@ impl Membership {
                 ));
             }
             if repo.url.trim().is_empty() || repo.url.starts_with('-') {
-                return Err(format!(
-                    "repository {id} has an invalid url {:?}",
-                    redact_userinfo(&repo.url)
-                ));
+                return Err(format!("repository {id} has an invalid url {:?}", repo.url));
             }
             if repo.git_ref.trim().is_empty() || repo.git_ref.starts_with('-') {
                 return Err(format!(
