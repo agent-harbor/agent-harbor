@@ -768,4 +768,61 @@ mod tests {
             "a file that does not exist"
         );
     }
+
+    /// Runs only as the child of the test below. It writes the stand-in
+    /// `systemctl` it is given — here, where no other test forks while the
+    /// script is open for writing, which would make it busy to `execve`
+    /// (`ETXTBSY`) — and prints what [`user_manager_reachable`] answers with
+    /// the `PATH` this process was started with.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn user_manager_reachable_helper() {
+        let Some(stand_in) = std::env::var_os("AH_USER_MANAGER_STAND_IN") else {
+            return;
+        };
+        let exit = std::env::var("AH_USER_MANAGER_EXIT").expect("the stand-in's exit code");
+        let stand_in = std::path::PathBuf::from(stand_in);
+        std::fs::write(
+            &stand_in,
+            format!("#!/bin/sh\n[ \"$*\" = '--user show-environment' ] || exit 9\nexit {exit}\n"),
+        )
+        .expect("stand-in systemctl");
+        std::fs::set_permissions(&stand_in, std::fs::Permissions::from_mode(0o755))
+            .expect("executable");
+        let answer = format!("reachable={}\n", user_manager_reachable());
+        io::Write::write_all(&mut io::stdout(), answer.as_bytes()).expect("print");
+    }
+
+    /// A user manager is reachable exactly when `systemctl --user
+    /// show-environment` succeeds: a stand-in `systemctl` first on `PATH`
+    /// succeeds, then fails. `PATH` is changed only for a child test process,
+    /// since every test thread here shares this process's.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[serial_test::parallel(process_state)]
+    fn the_user_manager_is_reachable_exactly_when_systemctl_answers() {
+        use ah_process_output::ReliableOutput as _;
+        for (exit, expected) in [(0, "reachable=true"), (1, "reachable=false")] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = std::env::join_paths(std::iter::once(dir.path().to_path_buf()).chain(
+                std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+            ))
+            .expect("PATH");
+            let output = Command::new(std::env::current_exe().expect("this test binary"))
+                .args([
+                    "--exact",
+                    "runner_env::tests::user_manager_reachable_helper",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env("AH_USER_MANAGER_STAND_IN", dir.path().join("systemctl"))
+                .env("AH_USER_MANAGER_EXIT", exit.to_string())
+                .env("PATH", path)
+                .stdin(std::process::Stdio::null())
+                .reliable_output()
+                .expect("run the helper");
+            let seen = String::from_utf8_lossy(&output.stdout);
+            assert!(seen.contains(expected), "{expected}: {seen}");
+        }
+    }
 }
