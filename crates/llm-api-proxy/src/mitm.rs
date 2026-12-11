@@ -2062,7 +2062,10 @@ pub(crate) trait UpstreamRequestHooks: Send + Sync {
     /// Observe one finished exchange (for per-capture-session logs). `detour`
     /// is the account its last attempt was sent on when that was a detour
     /// ([`ReplayDecision::Detour`]), not the connection's own account.
-    fn record_exchange(&self, capture: &MitmCapture, detour: Option<&str>);
+    /// `login_rejected` is whether the answer passed on to the agent was the
+    /// provider refusing its login
+    /// ([`crate::notification_socket::passes_on_login_rejection`], NI-AREQ3).
+    fn record_exchange(&self, capture: &MitmCapture, detour: Option<&str>, login_rejected: bool);
 
     /// Observe one finished inference exchange with its bodies, for its usage
     /// record (`specs/LLM-Request-Capture.md` LRC-AREQ1): the remote proxy
@@ -3125,18 +3128,19 @@ fn mitm_probe_template(
 /// Nothing is sent for any other answer
 /// ([`crate::notification_socket::passes_on_login_rejection`]: the
 /// provider's own `401`, not a local answer, not the organization refusal)
-/// or without a listener.
-fn emit_login_rejected(context: &MitmProxyContext, capture: &MitmCapture, body: &[u8]) {
-    let Some(tx) = context.event_tx.as_ref() else {
-        return;
-    };
+/// or without a listener. Returns whether the answer was one, for the
+/// capture session's log (remote mode, [`publish_capture`]).
+fn emit_login_rejected(context: &MitmProxyContext, capture: &MitmCapture, body: &[u8]) -> bool {
     if !crate::notification_socket::passes_on_login_rejection(
         capture.status,
         capture.local_answer,
         body,
     ) {
-        return;
+        return false;
     }
+    let Some(tx) = context.event_tx.as_ref() else {
+        return true;
+    };
     let session_id = context.cost_capture.attribution.ah_session_id.clone().unwrap_or_default();
     let event = crate::notification_socket::LoginRejectedData {
         session_id: session_id.into_bytes(),
@@ -3151,6 +3155,7 @@ fn emit_login_rejected(context: &MitmProxyContext, capture: &MitmCapture, body: 
     if let Err(error) = crate::notification_socket::send_login_rejected_event(tx, event) {
         tracing::warn!(%error, "Could not publish the login-rejected notification");
     }
+    true
 }
 
 /// Publish one request's (or WebSocket turn's) absorbed-overload episode:
@@ -3418,12 +3423,17 @@ fn traffic_response_head(
 /// Hand a finished exchange to the capture channel and to the connection's
 /// upstream hooks; `detour` is the account a detoured last attempt was
 /// sent on ([`ReplayDecision::Detour`]), which the hooks log it against.
-fn publish_capture(context: &MitmProxyContext, capture: &MitmCapture, detour: Option<&str>) {
+fn publish_capture(
+    context: &MitmProxyContext,
+    capture: &MitmCapture,
+    detour: Option<&str>,
+    login_rejected: bool,
+) {
     if let Some(tx) = &context.capture_tx {
         let _ = tx.send(capture.clone());
     }
     if let Some(hooks) = &context.upstream_hooks {
-        hooks.record_exchange(capture, detour);
+        hooks.record_exchange(capture, detour, login_rejected);
     }
 }
 
@@ -4079,7 +4089,7 @@ where
     );
     emit_overload_absorbed(&context, &capture, &overload);
     emit_overload_hold(&context, &capture, &overload);
-    emit_login_rejected(&context, &capture, &response_summary);
+    let login_rejected = emit_login_rejected(&context, &capture, &response_summary);
     // Account Limits Dashboard AL8: an agent's own usage call.
     record_account_usage_body(
         &context,
@@ -4088,7 +4098,7 @@ where
         &headers,
         &response_summary,
     );
-    publish_capture(&context, &capture, detour.as_deref());
+    publish_capture(&context, &capture, detour.as_deref(), login_rejected);
     publish_usage(
         &context,
         inference_endpoint,
@@ -4567,7 +4577,7 @@ async fn handle_h2_request(
     );
     emit_overload_absorbed(&context, &capture, &overload);
     emit_overload_hold(&context, &capture, &overload);
-    emit_login_rejected(&context, &capture, &response_summary);
+    let login_rejected = emit_login_rejected(&context, &capture, &response_summary);
     // Account Limits Dashboard AL8: an agent's own usage call.
     record_account_usage_body(
         &context,
@@ -4576,7 +4586,7 @@ async fn handle_h2_request(
         &headers,
         &response_summary,
     );
-    publish_capture(&context, &capture, detour.as_deref());
+    publish_capture(&context, &capture, detour.as_deref(), login_rejected);
     publish_usage(
         &context,
         inference_endpoint,
@@ -5523,7 +5533,7 @@ where
         usage_headers: UsageHeaders::default(),
         local_answer: false,
     };
-    publish_capture(&context, &capture, None);
+    publish_capture(&context, &capture, None, false);
     drop(plaintext_request_body);
     drop(plaintext_response_body);
     release_plaintext_exchange(&context, plaintext_exchange.as_ref()).await;
@@ -8491,7 +8501,9 @@ async fn warm_feed_turn(
         usage_headers: UsageHeaders::keep(&agent_headers, &owned_header_pairs(&answer_headers)),
         local_answer: false,
     };
-    publish_capture(context, &capture, detour.as_deref());
+    // A refused WebSocket upgrade reaches the agent as the MITM's own `502`,
+    // never as the provider's `401`.
+    publish_capture(context, &capture, detour.as_deref(), false);
     publish_usage(context, true, &capture, &body, &answer, detour.as_deref());
     if let Some(gate) = context.spend_gate.as_ref() {
         let dialect = ah_llm_cost::UsageDialect::from_path(&capture.path);
@@ -13080,7 +13092,13 @@ mod tests {
             Box::pin(async {})
         }
 
-        fn record_exchange(&self, _capture: &MitmCapture, _detour: Option<&str>) {}
+        fn record_exchange(
+            &self,
+            _capture: &MitmCapture,
+            _detour: Option<&str>,
+            _login_rejected: bool,
+        ) {
+        }
 
         fn record_usage(
             &self,

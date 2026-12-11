@@ -653,8 +653,10 @@ impl UpstreamRequestHooks for AuthHostHooks {
         Box::pin(async {})
     }
 
-    fn record_exchange(&self, capture: &MitmCapture, _detour: Option<&str>) {
-        self.session.record_exchange(capture, &self.account_label());
+    fn record_exchange(&self, capture: &MitmCapture, _detour: Option<&str>, _login_rejected: bool) {
+        // An auth host's exchange is a login's own refresh, not an agent
+        // request whose login the provider refused.
+        self.session.record_exchange(capture, &self.account_label(), false);
     }
 }
 
