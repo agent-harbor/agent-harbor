@@ -9,6 +9,8 @@
 //! - A vault stays in format 1 until its user runs the migration step, which
 //!   re-seals each object at rest bound at its ledger version + 1, refuses a
 //!   payload stored under another object's id, and round-trips.
+//! - Objects that never sync (session credentials, payment methods) are bound
+//!   at version 0, which no relay object has, and stay out of the ledger.
 //! - A copy relabelled with another version, moved to another object id, or a
 //!   tombstone replayed at a later version does not open; a format-1 copy on
 //!   a migrated vault is a downgrade; an older format-2 file at rest is
@@ -196,6 +198,67 @@ fn the_step_binds_each_object_at_its_next_version_and_round_trips() {
     assert!(
         vault.migrate_to_format_2().is_err(),
         "the step runs only on a vault not migrated"
+    );
+}
+
+/// Objects that never sync (a session credential, a payment method) are bound
+/// at version 0 and stay out of the ledger: the migration step re-seals one
+/// written before it, and one written after it is sealed in format 2 at 0.
+/// Each opens, and none can be installed as a relay's copy: no relay object
+/// has version 0, and under any other version the copy does not open.
+#[test]
+fn local_only_objects_are_bound_at_version_0_and_never_installed_from_a_relay() {
+    let log =
+        TestLog::new("local_only_objects_are_bound_at_version_0_and_never_installed_from_a_relay");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut vault = vault_in(&dir);
+    let before = vault
+        .seal_session_credential("before", &token("session-1"))
+        .expect("seal a session credential");
+    let migration = vault.migrate_to_format_2().expect("the migration step");
+    log.line(format!("migration: {migration:?}"));
+    assert_eq!(migration.resealed, vec![before.clone()]);
+    let after = vault
+        .seal_session_credential("after", &token("session-2"))
+        .expect("seal a session credential after the step");
+    let card = vault
+        .seal_payment_method("card", &token("card-1"))
+        .expect("seal a payment method after the step");
+
+    for (id, payload) in [
+        (&before, token("session-1")),
+        (&after, token("session-2")),
+        (&card, token("card-1")),
+    ] {
+        let sealed = file(&vault, id);
+        log.line(format!(
+            "{id}: format {:?}, bound {:?}",
+            sealed.format(),
+            sealed.bound_version
+        ));
+        assert_eq!(
+            (sealed.format(), sealed.bound_version),
+            (ObjectFormat::Format2, Some(0)),
+            "{id}"
+        );
+        assert!(
+            vault.read_sync_state().expect("ledger").get(id).is_none(),
+            "{id} stays out of the ledger"
+        );
+        assert_eq!(vault.open_object(id).expect("open"), payload, "{id}");
+        for version in [0, 1, 2] {
+            let served = vault.open_pulled_object(&sealed, id, version);
+            log.line(format!("{id} served at {version}: {served:?}"));
+            assert!(served.is_err(), "{id} installed from a relay at {version}");
+        }
+    }
+    assert_eq!(
+        vault.open_session_credential("before").expect("open"),
+        token("session-1")
+    );
+    assert_eq!(
+        vault.open_payment_method("card").expect("open"),
+        token("card-1")
     );
 }
 
