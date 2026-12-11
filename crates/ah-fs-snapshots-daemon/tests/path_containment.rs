@@ -502,6 +502,64 @@ async fn contain_valid_paths_under_the_user_root_are_served() {
     );
 }
 
+/// audit-mgr #565: the root of a `HostFs` backstore is not the daemon's to
+/// make. Only the mount point was contained, and the daemon then ran
+/// `create_dir_all` as root on whatever root the request named, so any peer
+/// had root make 0755 directories anywhere (here under the stand-in `/etc`).
+/// The host, run as the requester, makes its store itself. Whatever the
+/// response, `/etc` is as it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn contain_fuse_hostfs_root_is_not_created_by_the_daemon() {
+    let _lock = ENV_LOCK.lock().await;
+    let root = Root::new();
+    let state = root.state();
+    let (uid, gid) = requester();
+    let log = log_path("contain_fuse_hostfs_root_is_not_created_by_the_daemon");
+    let store = root.etc.join("deep/new");
+    let mount_point = root.user_root(uid).join("hostfs-mnt");
+    let mut request = fuse_request(&mount_point, uid, gid);
+    if let Request::MountAgentHarborFsFuse(mount) = &mut request {
+        mount.backstore = AgentHarborFsFuseBackstore::HostFs(
+            ah_fs_snapshots_daemon::types::AgentHarborFsHostFsBackstore {
+                root: store.to_string_lossy().into_owned().into_bytes(),
+                prefer_native_snapshots: false,
+            },
+        );
+    }
+
+    let before = root.snapshot();
+    let response = send(&state, request, uid, gid).await;
+    let after = root.snapshot();
+    let unmounted = send(
+        &state,
+        Request::UnmountAgentHarborFsFuse(mount_point.to_string_lossy().into_owned().into_bytes()),
+        uid,
+        gid,
+    )
+    .await;
+    let after_unmount = root.snapshot();
+    std::fs::write(
+        &log,
+        format!(
+            "response: {response:?}\nunmount: {unmounted:?}\nbefore: {before:?}\n\
+             after: {after:?}\nafter unmount: {after_unmount:?}\n"
+        ),
+    )
+    .unwrap();
+
+    assert!(
+        !root.etc.join("deep").exists(),
+        "the daemon made the requested HostFs root under /etc; log {}",
+        log.display()
+    );
+    assert_eq!(
+        (&after, &after_unmount),
+        (&before, &before),
+        "the stand-in /etc changed; log {}",
+        log.display()
+    );
+}
+
 /// Mount points under `dir` now (field 5 of `/proc/self/mountinfo`; empty
 /// where there is no such file).
 fn mounts_under(dir: &Path) -> Vec<String> {

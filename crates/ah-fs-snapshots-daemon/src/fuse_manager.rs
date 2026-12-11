@@ -931,7 +931,13 @@ fn backstore_from_request(
         AgentHarborFsFuseBackstore::HostFs(opts) => {
             let root = path_from_bytes(&opts.root)
                 .map_err(|e| FuseError::runtime(format!("invalid HostFs root: {e}")))?;
-            fs::create_dir_all(&root)?;
+            // The daemon never makes the root itself (audit-mgr #565): it
+            // used to `create_dir_all` it as root, so any peer had root make
+            // 0755 directories wherever it named (under `/etc`, say). The
+            // host opens the store and makes what is missing of it
+            // (`agentharborfs_core::persist::Store::open`) with the rights
+            // it runs with: the requester's wherever the supervisor drops
+            // privileges to it (`spawn_agentharborfs_host`).
             // A disk backstore is a persistent store: a host the supervisor
             // restarts (or the next daemon) reopens every snapshot and branch
             // (AgentHarborFS-Persistence.md). In-memory and tmpfs backstores
