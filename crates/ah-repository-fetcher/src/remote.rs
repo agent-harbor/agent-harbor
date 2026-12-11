@@ -424,4 +424,38 @@ mod tests {
         assert!(!valid_remote_name("--upload-pack=x"));
         assert!(valid_remote_name("origin"));
     }
+
+    /// A path (absolute, relative, or with a colon after a slash) and a
+    /// `file://` URL name a local repository; a network URL, the scp-like
+    /// SSH form and a remote helper do not.
+    #[test]
+    fn local_urls_are_paths_and_file_urls() {
+        for local in [
+            "/srv/r.git",
+            "../r.git",
+            "r",
+            "./a:b",
+            "file:///srv/r.git",
+            "FILE:///srv/r.git",
+        ] {
+            assert!(is_local_url(local), "{local}");
+        }
+        for network in [
+            "https://h/o/r",
+            "ssh://h/o/r",
+            "git@h:o/r",
+            "host:o/r",
+            "ext::sh -c id",
+        ] {
+            assert!(!is_local_url(network), "{network}");
+        }
+    }
+
+    /// The scp-like SSH form names a path after its colon
+    /// (`[user@]host:path`): a host and a colon alone are not an SSH URL.
+    #[test]
+    fn an_scp_like_ssh_url_names_a_path() {
+        assert!(is_ssh_url("host:p") && is_ssh_url("git@host:p"));
+        assert!(!is_ssh_url("host:") && !is_ssh_url("git@host:"));
+    }
 }

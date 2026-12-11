@@ -128,4 +128,19 @@ mod tests {
             );
         }
     }
+
+    /// The `-c` options a served credential hands the round's network
+    /// commands are exactly the ones the credential source gave, in order:
+    /// the helper the source named, not another one and not none.
+    #[test]
+    fn a_served_credential_hands_the_round_the_options_it_was_given() {
+        let options = vec![
+            "credential.helper=cache --socket /tmp/x/socket".to_string(),
+            "credential.useHttpPath=true".to_string(),
+        ];
+        let served = ServedCredential::new(options.clone(), ()).expect("credential settings");
+        assert_eq!(served.config(), options.as_slice());
+        let empty = ServedCredential::new(Vec::new(), ()).expect("no settings");
+        assert!(empty.config().is_empty());
+    }
 }

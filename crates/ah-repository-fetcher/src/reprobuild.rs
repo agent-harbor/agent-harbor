@@ -1002,4 +1002,80 @@ mod tests {
             PathBuf::from("/c/forge.test/acme/widget.git.repro-lock")
         );
     }
+
+    /// Retention reads only the pool records the fetcher names, one per
+    /// remote id (`<fetcher dir>/.reprobuild-pools/<org>/<remote id>`,
+    /// § "Reprobuild clone-cache mode", rule 8): any other file in that
+    /// directory is neither answered as a retired remote nor deleted,
+    /// however old it claims to be.
+    #[test]
+    fn retention_reads_only_records_named_by_a_remote_id() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let daemon_root = dir.path().join("fetcher");
+        let clones = ReprobuildClones::new(
+            dir.path().join("clones"),
+            DaemonMirrors::new(&daemon_root, crate::mirror::MirrorFilter::BlobNone),
+        )
+        .expect("clone caches");
+        let records = daemon_root.join(".reprobuild-pools").join("org-a");
+        std::fs::create_dir_all(&records).expect("records directory");
+        let pool = dir.path().join("clones/forge.test/acme/widget.git");
+        let stray = records.join("notes.txt");
+        std::fs::write(&stray, format!("0\n{}\n", pool.display())).expect("stray file");
+
+        let retired = clones
+            .retire_unused(
+                &GitRunner::inherited("git"),
+                "org-a",
+                &BTreeSet::new(),
+                Duration::ZERO,
+            )
+            .expect("retirement");
+        assert!(retired.is_empty(), "{retired:?}");
+        assert!(
+            stray.is_file(),
+            "a file the fetcher did not name was deleted"
+        );
+    }
+
+    /// The fetcher id (§ "Reprobuild clone-cache mode", rule 2) is a random
+    /// 16-hex-character id generated once and kept in
+    /// `<daemon root>/.fetcher-id`: a later construction (a restarted
+    /// daemon) reads the same id back, and it names the fetcher's namespace
+    /// in every pool. A file holding anything else is refused, not replaced.
+    #[test]
+    fn the_fetcher_id_is_generated_once_and_kept() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let clones = |daemon_root: &Path| {
+            ReprobuildClones::new(
+                dir.path().join("clones"),
+                DaemonMirrors::new(daemon_root, crate::mirror::MirrorFilter::BlobNone),
+            )
+        };
+        let daemon_root = dir.path().join("fetcher");
+        let first = clones(&daemon_root).expect("first construction");
+        let id = first.fetcher_id().to_string();
+        assert_eq!(id.len(), 16, "{id}");
+        assert!(
+            id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "{id}"
+        );
+        let kept = std::fs::read_to_string(daemon_root.join(FETCHER_ID_FILE)).expect("id file");
+        assert_eq!(kept, format!("{id}\n"));
+        assert_eq!(
+            first.namespace("org-a"),
+            format!("{POOL_NAMESPACE_PREFIX}/{id}/org-a")
+        );
+        let restarted = clones(&daemon_root).expect("a later construction");
+        assert_eq!(restarted.fetcher_id(), id, "the id is kept");
+
+        let damaged = dir.path().join("damaged");
+        std::fs::create_dir_all(&damaged).expect("mkdir");
+        std::fs::write(damaged.join(FETCHER_ID_FILE), "not-an-id\n").expect("write");
+        assert!(clones(&damaged).is_err(), "a file holding no id is refused");
+        assert_eq!(
+            std::fs::read_to_string(damaged.join(FETCHER_ID_FILE)).expect("still there"),
+            "not-an-id\n"
+        );
+    }
 }
