@@ -195,6 +195,7 @@ impl ManagerTuiArgs {
         // One model for S and every fork: the workspace's `manager.model`
         // (Manager-Agent.md § The seed script, "One model").
         seed.model = crate::manager_seeded_launch::workspace_manager_model(&workspace)?;
+        seed.model_fallback = crate::manager_seeded_launch::workspace_model_fallback(&workspace)?;
         if self.print_seed {
             // Variable names only: their values may be private.
             print_json_value(crate::manager_seeded_launch::printed_seed(&seed))?;

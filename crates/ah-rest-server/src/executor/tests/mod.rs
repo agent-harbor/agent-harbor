@@ -17879,3 +17879,45 @@ async fn connector_check_route_counts_an_image_starting_point_as_a_hand_off() ->
     std::fs::write(&log_path, log)?;
     Ok(())
 }
+
+/// `settings.modelFallback = false` on the Manager's own launch becomes
+/// `CLAUDE_CODE_NO_MODEL_FALLBACK=1` (`manager.model-fallback`); `true` or no
+/// setting adds nothing; on a launch that is not the Manager's it is refused,
+/// as `managerFeed` is, and a value that is not a boolean is refused.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn task_executor_manager_model_fallback_setting_becomes_the_claude_switch()
+-> anyhow::Result<()> {
+    let db = Arc::new(Database::open_in_memory().await?);
+    let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let session_with = |setting: Option<serde_json::Value>| {
+        let session_store = Arc::clone(&session_store);
+        async move {
+            let mut request = make_request();
+            request.agents[0].agent.software = AgentSoftware::Claude;
+            if let Some(value) = setting {
+                request.agents[0].settings =
+                    serde_json::from_value(serde_json::json!({ "modelFallback": value }))?;
+            }
+            let session_id = session_store.create_session(&request).await?.pop().unwrap();
+            anyhow::Ok(session_store.get_session(&session_id).await?.expect("session").session)
+        }
+    };
+    let held = session_with(Some(serde_json::json!(false))).await?;
+    assert_eq!(
+        manager_model_fallback_env(&held, true)?,
+        vec![("CLAUDE_CODE_NO_MODEL_FALLBACK".to_string(), "1".to_string())]
+    );
+    let error = manager_model_fallback_env(&held, false).expect_err("not the Manager's launch");
+    assert!(
+        error.to_string().contains("Manager's own launches"),
+        "{error}"
+    );
+    for free in [Some(serde_json::json!(true)), None] {
+        let session = session_with(free).await?;
+        assert!(manager_model_fallback_env(&session, true)?.is_empty());
+    }
+    let bad = session_with(Some(serde_json::json!("no"))).await?;
+    assert!(manager_model_fallback_env(&bad, true).is_err());
+    Ok(())
+}
