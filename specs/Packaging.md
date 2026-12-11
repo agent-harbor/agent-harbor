@@ -1,6 +1,6 @@
 # Agent Harbor Packaging
 
-<!-- cspell:words LASTEXITCODE lsregister msiexec NAVIMATICS WDAC accesspointd dearmored espeak followerd GGML ggml gpasswd gpgcheck gpgkey HKLM Intune Kokoro lessac libclang libonnxruntime onnxruntime phonemize postupgrade preremove preun preupgrade SLES soname Zorin pullable NSPR ALSA Pango Xcomposite Xdamage Xext Xfixes Xrandr alsa MSIRESTARTMANAGERCONTROL UPGRADINGPRODUCTCODE osslsigncode csops tzdata Rekor libcudart libcublas libcublasLt libnvblas cccl libnvjpeg ctranslate cuSPARSELt cuobjdump nvdisasm ptxas NVTX NCCL torchvision rpmsign addsign rpmkeys EPEL optdepend optdepends noarch preinst autoremoved -->
+<!-- cspell:words abuild LASTEXITCODE lsregister msiexec NAVIMATICS WDAC accesspointd dearmored espeak followerd GGML ggml gpasswd gpgcheck gpgkey HKLM Intune Kokoro lessac libclang libonnxruntime onnxruntime phonemize postupgrade preremove preun preupgrade SLES soname Zorin pullable NSPR ALSA Pango Xcomposite Xdamage Xext Xfixes Xrandr alsa MSIRESTARTMANAGERCONTROL UPGRADINGPRODUCTCODE osslsigncode csops tzdata Rekor libcudart libcublas libcublasLt libnvblas cccl libnvjpeg ctranslate cuSPARSELt cuobjdump nvdisasm ptxas NVTX NCCL torchvision rpmsign addsign rpmkeys EPEL optdepend optdepends noarch preinst autoremoved -->
 
 ## Overview
 
@@ -1149,8 +1149,8 @@ built, in a container of that distribution: `agent-harbor` from each of them. Th
 check does not start the GUI ([System Dependencies](#system-dependencies)). It then runs `ah --version` and `oq --version`, and
 checks that `/usr/bin/ah` and `/usr/bin/oq` belong to the installed package
 (`scripts/lib/verify-installed-cli.sh`). A failure stops the release before anything is
-published. While the Arch and Alpine repositories are unsigned, these installs skip signature
-checks.
+published. Approved 2026-12-11, ☐ not implemented: these installs check signatures in every format, the Arch and
+Alpine ones included ([Signed Arch and Alpine repositories](#signed-arch-and-alpine-repositories)).
 
 - **The release gate.** The last job of `release.yml`, `public-channels-gate`, calls
   the reusable workflow `public-channels-gate.yml` with the release tag (or, for a
@@ -2458,7 +2458,8 @@ files that clients and probes read are listed in
 its signed `Release` file, YUM through its signed metadata and a signature on each `.rpm`
 ([RPM package signatures](#rpm-package-signatures)). Alpine uses
 RSA keys (not GPG) per apk conventions. The release workflow currently builds the Arch and
-Alpine repositories unsigned (see [Observed state](#observed-state-2026-11-13)).
+Alpine repositories unsigned (see [Observed state](#observed-state-2026-11-13)); approved 2026-12-11, ☐ not implemented:
+both are signed ([Signed Arch and Alpine repositories](#signed-arch-and-alpine-repositories)).
 
 The repositories are built from the nFPM packages only (`packaging/nfpm/*.yaml`),
 with at most one file per format, package name and architecture, so a name and a
@@ -2477,25 +2478,20 @@ package's own header, not its file name: `dpkg-deb -f`, `rpm -qp`, and the
   is refused);
 - a file whose name does not begin with its header name.
 
-An installed host moves to the current packages by the package manager's ordinary
-upgrade through these relations. No removal is involved, so no final-removal script
-runs. The packages' `preremove` treats removal as final: it stops and disables the
-snapshot daemon and deletes the uninstalling user's login units
-([Package Script Rules](#package-script-rules)).
+_Approved 2026-12-11 by ZK (remove old package relations)._ It replaces the table of
+relations to earlier packages. ☐ Not implemented. No
+package declares a relation to a package Agent Harbor no longer builds: no `Replaces:`,
+`Breaks:`, `Conflicts:` or `Obsoletes:` naming `agent-harbor-cli` or `agent-harbor-gui`,
+and no `agent-harbor-fs` `Replaces:`/`Breaks: agent-harbor (<< …)` for the files
+`agent-harbor` carried before BPP-M2p. Those relations existed only to upgrade hosts that
+had installed the earlier packages, and Agent Harbor had not shipped to end users
+(operator decision, 2026-12-11: remove them, including the `agent-harbor-cli` conflict
+kept on 2026-11-21).
 
-| Installed                                                                | deb                                                                                                     | rpm                                                                      | Arch                                                                                                                                             | apk                                                   |
-| ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------- |
-| `agent-harbor` before BPP-M2p (carried the five `agent-harbor-fs` files) | `agent-harbor-fs` has `Replaces:` and `Breaks: agent-harbor (<< <version>)`, so it takes its files back | none: the files change owner within the one transaction                  | none: `agent-harbor` drops its conflict with `agent-harbor-fs`, and pacman checks file ownership against the packages left after the transaction | `agent-harbor-fs` has `replaces=agent-harbor`         |
-| electron-builder's `agent-harbor` (up to v0.6.17)                        | ordinary upgrade (same name, lower version)                                                             | ordinary upgrade                                                         | —                                                                                                                                                | —                                                     |
-| `agent-harbor-gui` (electron-builder, before 2026-04-24)                 | `Conflicts:` and `Replaces: agent-harbor-gui`                                                           | `Obsoletes: agent-harbor-gui`                                            | `conflicts=`, `replaces=agent-harbor-gui`                                                                                                        | `!agent-harbor-gui`                                   |
-| `agent-harbor-cli` (retired; a development machine only)                 | `Conflicts:` and `Replaces: agent-harbor-cli`: `apt install agent-harbor` removes it                    | `Conflicts: agent-harbor-cli`: `dnf install --allowerasing agent-harbor` | `conflicts=agent-harbor-cli`: pacman asks to remove it                                                                                           | `!agent-harbor-cli`: `apk del agent-harbor-cli` first |
-
-The last row is the plain conflict IS-M9 declared, kept so that a development
-machine with the retired `agent-harbor-cli` can switch. That switch is a removal,
-so the old package's final-removal script runs: the snapshot daemon's socket must
-be enabled again, and the login units registered again. No user has the package,
-so no migration is provided. The install script does not name or remove it
-([Native Installation Flow](#native-installation-flow), step 5).
+`tests/nfpm_package_relations_test.py` checks, in every format, that the only relations
+are the dependencies between the current packages. A development machine that still has
+`agent-harbor-cli` or `agent-harbor-gui` removes it by hand before installing
+`agent-harbor`, as the developer documentation says.
 
 #### RPM package signatures
 
@@ -2580,7 +2576,8 @@ writes a keyring, a `signed-by=` line or a `gpgkey=` line.
 - **Served keyring.** The repository roots serve the same keys as
   `agent-harbor-archive-keyring.pgp` (binary) and `agent-harbor-archive-keyring.asc`
   (armoured), the names the guideline gives. They replace `gpg-key.asc`.
-- **Arch and Alpine** stay outside it while their repositories are unsigned.
+- **Arch and Alpine** have their own keyring packages
+  ([Signed Arch and Alpine repositories](#signed-arch-and-alpine-repositories), approved 2026-12-11, ☐ not implemented).
 
 ##### The install script
 
@@ -2633,6 +2630,31 @@ In K, `packaging/keys/` gains the new key, and the keyring package installs both
 signing is unchanged. In N, both keys sign the metadata for at least 60 days; each
 `.rpm` keeps one signature. In N+1, the new key alone signs, and the old key leaves
 `packaging/keys/`. infra renders the second key's secrets for the overlap.
+
+#### Signed Arch and Alpine repositories
+
+_Approved 2026-12-11 by ZK (signed Arch and Alpine repositories)._ The operator decided on 2026-12-11 to sign both
+repositories, with no `TrustAll` and no `--allow-untrusted` anywhere. It follows the
+guideline's pacman and apk section, [Package Repository Signing Keys][mdg-keys] §4
+(approved the same day). ☐ Not implemented.
+
+| Repository | Signed with                                                                                                                                                                                         | Keyring package                                                                                                                                                                                                         |
+| ---------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Arch       | the release key: each package has a detached `.sig`; the database is signed with `repo-add --sign`, and `agent-harbor.db.sig` and `agent-harbor.files.sig` are real files in each `$arch` directory | `agent-harbor-keyring`: `/usr/share/pacman/keyrings/agent-harbor.gpg`, `agent-harbor-trusted` and `agent-harbor-revoked`, built from `packaging/keys/`; its install scriptlet runs `pacman-key --populate agent-harbor` |
+| Alpine     | an RSA 4096 key sealed in infra (`release-apk-signing`): `abuild-sign -t RSA256` on `APKINDEX.tar.gz` and on each package                                                                           | `agent-harbor-keys`: `/etc/apk/keys/<keyname>.rsa.pub`, from `packaging/keys/apk/`                                                                                                                                      |
+
+- Both keyring packages are built at the release version, like the `.deb` and `.rpm`
+  one, and `agent-harbor` depends on them at that version in its Arch and `.apk`
+  packages.
+- The Arch repository root serves the release keyring as `agent-harbor-archive-keyring.asc`,
+  like the APT and YUM roots. The Alpine root serves `keys/<keyname>.rsa.pub`, the file
+  the package installs.
+- infra mints the RSA key and seals its private half and its name. The release job
+  refuses to sign with an RSA key whose public half is not in `packaging/keys/apk/`.
+- Before upload, `build-and-upload-repos` installs from both repositories with signature
+  checking on, as it does for APT and YUM.
+- `scripts/verify-arch-repo.sh` and `scripts/verify-alpine-repo.sh` fail on a missing
+  or invalid signature: of the database, of a package, or of `APKINDEX.tar.gz`.
 
 ### Linux Hot-Upgrade Requirements
 
@@ -4028,8 +4050,11 @@ Every host that is not NixOS takes this flow ([Installation Method Selection](#i
 3. **Install the prerequisites** that are missing: `ca-certificates`; `curl` when neither `curl`
    nor `wget` is present; and `gnupg` for APT. They go through the same confirmation as step 4.
 
-4. **Add the repository and its key.** `SKIP_GPG_CHECK=true`, a test hook, skips the key and marks
-   the repository trusted.
+4. **Add the repository and its key.** _Approved 2026-12-11 by ZK (delete SKIP_GPG_CHECK)._ ☐ Not implemented. It replaces the
+   `SKIP_GPG_CHECK=true` test hook that skipped the key and marked the repository trusted: the
+   script has no way to skip a key, in production or in a test. A test bundle is built by
+   `scripts/bundle-install-script.sh` from a throwaway keys directory, so it pins the throwaway
+   keys that sign the test repositories and nothing else.
    - APT: `${APT_REPO_URL}/gpg-key.asc`, dearmored into `/etc/apt/keyrings/agent-harbor.gpg`;
      `/etc/apt/sources.list.d/agent-harbor.list` holds
      `deb [signed-by=/etc/apt/keyrings/agent-harbor.gpg] ${APT_REPO_URL} stable main`.
@@ -4037,14 +4062,18 @@ Every host that is not NixOS takes this flow ([Installation Method Selection](#i
      `/etc/yum.repos.d/agent-harbor.repo` with `repo_gpgcheck=1` and `gpgcheck=1`: the repository
      metadata is signed (`repodata/repomd.xml.asc`), and so is each package
      ([RPM package signatures](#rpm-package-signatures)).
-   - Pacman: an `[agent-harbor]` section with `Server = ${ARCH_REPO_URL}/$arch` in
-     `/etc/pacman.conf`, and the key `${ARCH_REPO_URL}/gpg-key.asc` added with `pacman-key`.
-   - APK: `${APK_REPO_URL}/v3.19/main` in `/etc/apk/repositories`, and the key
-     `${APK_REPO_URL}/keys/agent-harbor.rsa.pub` in `/etc/apk/keys/`.
-   - While a repository's key answers 404 (the Arch and Alpine repositories in the
-     [Observed state](#observed-state-2026-11-13)), the script installs no unverified package. It
-     stops with exit status 1 before any change and prints the manual configuration for an unsigned
-     repository (`SigLevel = Never`; `apk add --allow-untrusted`) and why.
+   - Pacman (approved 2026-12-11, ☐ not implemented, [Signed Arch and Alpine repositories](#signed-arch-and-alpine-repositories)):
+     the script downloads `${ARCH_REPO_URL}/agent-harbor-archive-keyring.asc` and refuses it
+     unless every key in it is pinned. It runs `pacman-key --init` if the keyring has no
+     local key, then `pacman-key --add` the file and `pacman-key --lsign-key` each pinned
+     fingerprint. `/etc/pacman.conf` gains an `[agent-harbor]` section with
+     `SigLevel = Required DatabaseRequired` and `Server = ${ARCH_REPO_URL}/$arch`.
+   - APK (approved 2026-12-11, ☐ not implemented): the script downloads `${APK_REPO_URL}/keys/<keyname>.rsa.pub` and
+     refuses it unless its SHA-256 is pinned. It writes the file to `/etc/apk/keys/`
+     under the same name, only while no package owns it (`apk info --who-owns`), and adds
+     `${APK_REPO_URL}/v3.19/main` to `/etc/apk/repositories`.
+   - The script never writes `SigLevel = Optional`, `TrustAll` or `Never`, never passes
+     `--allow-untrusted`, and has no option to skip a key.
    - `${APT_REPO_URL}`, `${YUM_REPO_URL}`, `${ARCH_REPO_URL}` and `${APK_REPO_URL}` default to the
      production URLs and are overridden only by the tests.
    - Approved 2026-12-11, ☐ not implemented
@@ -4056,14 +4085,16 @@ Every host that is not NixOS takes this flow ([Installation Method Selection](#i
 5. **Install or upgrade** `agent-harbor` and `tmux`:
    - APT: `apt-get update`, then `apt-get install -y agent-harbor tmux`.
    - DNF/YUM: `dnf install -y agent-harbor tmux`, then `dnf upgrade -y agent-harbor`.
-   - Pacman: `pacman -Syu --needed --noconfirm agent-harbor tmux`. This is a full upgrade, because
-     Arch does not support partial upgrades.
-   - APK: `apk update`, then `apk add --upgrade agent-harbor tmux`.
+   - Pacman: `pacman -Syu --needed --noconfirm agent-harbor-keyring agent-harbor tmux`. This
+     is a full upgrade, because Arch does not support partial upgrades.
+   - APK: `apk update`, then `apk add --upgrade agent-harbor-keys agent-harbor tmux`.
+   - (Approved 2026-12-11, ☐ not implemented: the keyring package names on these two lines.)
 
    The script names no other package and removes none. A host with an `agent-harbor-fs` alone
    gets `agent-harbor` beside it, which depends on it. The retired `agent-harbor-cli` is not
-   handled: on the development machines that have it, the package manager's conflict applies
-   ([Linux Package Repositories](#linux-package-repositories)).
+   handled: a development machine that has it removes it by hand first
+   ([Linux Package Repositories](#linux-package-repositories); approved 2026-12-11, replacing
+   "the package manager's conflict applies"; ☐ not implemented).
 
    `agent-harbor` installs `ah`, `oq`, `ah-fs-snapshots-daemon`, the daemon's service (the
    socket-activated systemd units in the `.deb`, `.rpm` and Arch packages; the OpenRC service
@@ -4559,7 +4590,8 @@ This prevents redundant daemon installation and FSKit activation prompts for ins
 **Automated tests:**
 
 - `ci.yml` `verify-install-script` (`scripts/verify-install-script-e2e.sh`): the bundled script, piped
-  into `sh` as users run it, installs from unsigned test repositories built from the run's packages, in
+  into `sh` as users run it, installs from test repositories built from the run's packages (approved 2026-12-11, ☐ not implemented:
+  signed with throwaway keys that a test bundle pins, not unsigned), in
   the production layout, on Ubuntu, Debian, Fedora, Rocky Linux, Arch and Alpine. `ah --version`,
   `oq --version` and `ah --help` then work.
 - `install-script-distro-test.yml` (`tests/install-script-distro-test/`): a branch's bundle against the
