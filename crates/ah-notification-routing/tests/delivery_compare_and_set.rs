@@ -1,0 +1,335 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! An acknowledgement made while a notification is being delivered is kept.
+//!
+//! `/acknowledge` moves a delivery to `acknowledged`, a terminal delivery state
+//! (`specs/Public/Notification-Routing.md` § "Inbox State Machine" and
+//! § "Notifications"). The router stores a notification before it delivers it,
+//! so the inbox lists it, and its recipient can acknowledge it, while a sink is
+//! still delivering it. The router's own transitions that follow the sink's
+//! answer (`delivering` → `delivered`, or `failed`) must then leave the
+//! acknowledged delivery as it is: the Spend Circuit-Breakers trip escalation
+//! reads "acknowledged" from the deliveries, and a lost acknowledgement pages the
+//! next person although the recipient took the page
+//! (`specs/Spend-Circuit-Breakers.md` § "Workspace-Template Circuit Breaker",
+//! "Escalation").
+//!
+//! The sink here acknowledges the notification from inside `Sink::deliver`, the
+//! widest form of that window, so the interleaving is deterministic rather than
+//! a race the test hopes to hit. The store-level scenario drives the same
+//! transitions directly against every terminal state.
+//!
+//! Every scenario runs on both inbox backends: the SQLite file, and PostgreSQL
+//! (the single-owner PostgreSQL mode, `src/postgres_inbox.rs`). The PostgreSQL
+//! half needs `DATABASE_URL` (`support/postgres_cluster.rs`) and refuses to pass
+//! without it.
+
+use ah_notification_routing::{
+    BasicNotificationRouter, Delivery, DeliveryReceipt, DeliveryState, NewNotification,
+    Notification, NotificationRouter, NotificationState, NotificationStore, ResponsePayload, Sink,
+    SinkCapabilities, SinkError, SinkKind, SinkRegistry, WEBUI_INBOX_SINK_ID, WebUiInboxSink,
+};
+use async_trait::async_trait;
+use std::sync::{Arc, Mutex};
+
+#[path = "support/postgres_cluster.rs"]
+mod postgres_cluster;
+
+const ORG: &str = "org-cas";
+
+/// Which store keeps the inbox tables.
+#[derive(Debug, Clone, Copy)]
+enum Backend {
+    Sqlite,
+    Postgres,
+}
+
+/// A migrated store on `backend`. The temporary directory holds the SQLite
+/// file (the per-host file the PostgreSQL mode keeps for the agent queue), so
+/// it lives as long as the store.
+struct Fixture {
+    store: Arc<NotificationStore>,
+    _dir: tempfile::TempDir,
+}
+
+async fn store_on(backend: Backend) -> Fixture {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("inbox.sqlite");
+    let store = NotificationStore::open_at_url(&format!("sqlite:{}", path.display()))
+        .await
+        .expect("open the SQLite store");
+    let store = match backend {
+        Backend::Sqlite => store,
+        Backend::Postgres => {
+            let (_name, url) = postgres_cluster::fresh_database().await;
+            let store = store
+                .with_postgres_hub_at_url(&url)
+                .await
+                .expect("move the inbox to PostgreSQL");
+            assert!(store.inbox_in_postgres(), "the inbox is in PostgreSQL");
+            store
+        }
+    };
+    Fixture {
+        store: Arc::new(store),
+        _dir: dir,
+    }
+}
+
+fn notification(expect_response: bool) -> NewNotification {
+    serde_json::from_value(serde_json::json!({
+        "recipient": {"kind": "user", "id": "user-1"},
+        "kind": "ErrorEscalation",
+        "urgency": "High",
+        "source": {"kind": "infrastructure", "component": "delivery_compare_and_set-test"},
+        "payload": {
+            "title": "A spend breaker tripped",
+            "body": "body",
+            "body_format": "markdown",
+            "attachments": [],
+            "extras": {}
+        },
+        "expect_response": expect_response,
+        "idempotency_key": null
+    }))
+    .expect("a valid NewNotification")
+}
+
+/// What [`AcknowledgingSink`] answers the router after it acknowledged.
+#[derive(Debug, Clone, Copy)]
+enum SinkAnswer {
+    Delivered,
+    Failed,
+}
+
+/// The WebUI inbox sink, except that while it delivers, the recipient
+/// acknowledges the notification through the store, as `POST
+/// /api/v1/notifications/{id}/acknowledge` does. It then answers the router
+/// with `answer`.
+struct AcknowledgingSink {
+    inner: WebUiInboxSink,
+    store: Arc<NotificationStore>,
+    answer: SinkAnswer,
+    /// The notification acknowledged, and its delivery's state when the
+    /// acknowledgement was made: the proof that it was made during the
+    /// delivery, not before or after it.
+    acknowledged: Mutex<Option<(uuid::Uuid, DeliveryState)>>,
+}
+
+impl AcknowledgingSink {
+    fn new(store: Arc<NotificationStore>, answer: SinkAnswer) -> Arc<Self> {
+        Arc::new(Self {
+            inner: WebUiInboxSink::new(store.clone()),
+            store,
+            answer,
+            acknowledged: Mutex::new(None),
+        })
+    }
+
+    /// The notification the sink acknowledged, and its delivery's state then.
+    fn acknowledged(&self) -> Option<(uuid::Uuid, DeliveryState)> {
+        *self.acknowledged.lock().expect("lock")
+    }
+}
+
+fn sink_error(error: impl std::fmt::Display) -> SinkError {
+    SinkError::Internal(error.to_string())
+}
+
+#[async_trait]
+impl Sink for AcknowledgingSink {
+    fn sink_id(&self) -> &str {
+        self.inner.sink_id()
+    }
+
+    fn sink_kind(&self) -> SinkKind {
+        self.inner.sink_kind()
+    }
+
+    fn capabilities(&self) -> SinkCapabilities {
+        self.inner.capabilities()
+    }
+
+    async fn deliver(
+        &self,
+        notif: &Notification,
+        delivery: &Delivery,
+        sink_config: &serde_json::Value,
+    ) -> Result<DeliveryReceipt, SinkError> {
+        let receipt = self.inner.deliver(notif, delivery, sink_config).await?;
+        let state = self.store.get_delivery(delivery.id).await.map_err(sink_error)?.state;
+        *self.acknowledged.lock().expect("lock") = Some((notif.id, state));
+        self.store
+            .acknowledge_notification(ORG, notif.id, Some("user-1"), None)
+            .await
+            .map_err(sink_error)?;
+        match self.answer {
+            SinkAnswer::Delivered => Ok(receipt),
+            SinkAnswer::Failed => Err(SinkError::Transient(
+                "the provider timed out after the recipient acknowledged".to_string(),
+            )),
+        }
+    }
+
+    async fn retract(&self, delivery: &Delivery) -> Result<(), SinkError> {
+        self.inner.retract(delivery).await
+    }
+
+    async fn is_available(&self) -> bool {
+        self.inner.is_available().await
+    }
+}
+
+/// A router over `fixture`'s store whose only sink is `sink`.
+fn router_with(fixture: &Fixture, sink: Arc<AcknowledgingSink>) -> BasicNotificationRouter {
+    let registry = SinkRegistry::new();
+    registry.register(sink);
+    BasicNotificationRouter::new(fixture.store.clone(), registry, ORG.to_string())
+}
+
+/// The scenario of the defect: the router's `delivered` transition after the
+/// sink returns must not overwrite the acknowledgement the recipient made while
+/// the sink was delivering.
+async fn the_router_keeps_an_acknowledgement_made_during_delivery(backend: Backend) {
+    let fixture = store_on(backend).await;
+    let sink = AcknowledgingSink::new(fixture.store.clone(), SinkAnswer::Delivered);
+    let router = router_with(&fixture, sink.clone());
+
+    let published = router.publish(notification(false)).await.expect("publish");
+
+    assert_eq!(
+        sink.acknowledged(),
+        Some((published.id, DeliveryState::Delivering)),
+        "the acknowledgement was made while the router was delivering"
+    );
+    let deliveries = fixture.store.list_deliveries(published.id).await.expect("list");
+    assert_eq!(deliveries.len(), 1, "one sink, one delivery");
+    assert_eq!(
+        deliveries[0].state,
+        DeliveryState::Acknowledged,
+        "the router's delivered transition overwrote the acknowledgement"
+    );
+    assert!(
+        deliveries[0].responded_at.is_some(),
+        "the acknowledgement's time is kept"
+    );
+    assert_eq!(
+        published.state,
+        NotificationState::Completed,
+        "a notification that expects no response completes"
+    );
+}
+
+/// The same, when the sink fails after the recipient acknowledged: the
+/// router's `failed` transition must not overwrite the acknowledgement either.
+async fn the_router_keeps_an_acknowledgement_made_during_a_failed_delivery(backend: Backend) {
+    let fixture = store_on(backend).await;
+    let sink = AcknowledgingSink::new(fixture.store.clone(), SinkAnswer::Failed);
+    let router = router_with(&fixture, sink.clone());
+
+    let error = router.publish(notification(false)).await.expect_err("the only sink failed");
+
+    let (id, state) = sink.acknowledged().expect("the sink acknowledged the notification");
+    assert_eq!(
+        state,
+        DeliveryState::Delivering,
+        "the acknowledgement was made while the router was delivering ({error})"
+    );
+    let deliveries = fixture.store.list_deliveries(id).await.expect("list");
+    assert_eq!(deliveries.len(), 1, "one sink, one delivery");
+    assert_eq!(
+        deliveries[0].state,
+        DeliveryState::Acknowledged,
+        "the router's failed transition overwrote the acknowledgement"
+    );
+}
+
+/// The payload a move to `state` records: a response for `responded`, nothing
+/// otherwise.
+fn response_for(state: DeliveryState) -> Option<ResponsePayload> {
+    (state == DeliveryState::Responded).then(|| ResponsePayload::Selection {
+        choice_id: "stop".to_string(),
+    })
+}
+
+/// Store level: once a delivery is terminal, the transitions the router makes
+/// around a sink call (`delivering`, then `delivered` or `failed`) leave the
+/// whole row as it is, whatever terminal state it is in and whoever recorded
+/// it first.
+async fn the_routers_transitions_leave_a_terminal_delivery_as_it_is(backend: Backend) {
+    let fixture = store_on(backend).await;
+    let store = &fixture.store;
+    for terminal in [
+        DeliveryState::Acknowledged,
+        DeliveryState::Responded,
+        DeliveryState::Failed,
+        DeliveryState::Superseded,
+        DeliveryState::Expired,
+    ] {
+        let notif = store.create_notification(ORG, &notification(true)).await.expect("create");
+        let delivery =
+            store.create_delivery(notif.id, WEBUI_INBOX_SINK_ID).await.expect("delivery");
+        store
+            .update_delivery_state(delivery.id, DeliveryState::Delivering, None)
+            .await
+            .expect("delivering");
+        store
+            .update_delivery_state(delivery.id, terminal, response_for(terminal).as_ref())
+            .await
+            .expect("the first terminal state is recorded");
+        let recorded = store.get_delivery(delivery.id).await.expect("get");
+        assert_eq!(
+            recorded.state, terminal,
+            "{backend:?}: {terminal:?} was recorded"
+        );
+
+        for later in [
+            DeliveryState::Delivering,
+            DeliveryState::Delivered,
+            DeliveryState::Failed,
+        ] {
+            if later == terminal {
+                continue;
+            }
+            let _ = store
+                .update_delivery_state(delivery.id, later, None)
+                .await
+                .expect("a refused move is not an error");
+            assert_eq!(
+                store.get_delivery(delivery.id).await.expect("get"),
+                recorded,
+                "{backend:?}: a move to {later:?} changed the {terminal:?} delivery"
+            );
+        }
+    }
+}
+
+/// Each scenario as one test per backend: `sqlite::<scenario>` and
+/// `postgres::<scenario>`.
+macro_rules! on_both_backends {
+    ($($scenario:ident),+ $(,)?) => {
+        mod sqlite {
+            $(
+                #[tokio::test(flavor = "multi_thread")]
+                async fn $scenario() {
+                    super::$scenario(super::Backend::Sqlite).await;
+                }
+            )+
+        }
+        mod postgres {
+            $(
+                #[tokio::test(flavor = "multi_thread")]
+                async fn $scenario() {
+                    super::$scenario(super::Backend::Postgres).await;
+                }
+            )+
+        }
+    };
+}
+
+on_both_backends!(
+    the_router_keeps_an_acknowledgement_made_during_delivery,
+    the_router_keeps_an_acknowledgement_made_during_a_failed_delivery,
+    the_routers_transitions_leave_a_terminal_delivery_as_it_is,
+);

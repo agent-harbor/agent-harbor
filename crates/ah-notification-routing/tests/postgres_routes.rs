@@ -41,33 +41,9 @@ use sqlx::postgres::PgConnectOptions;
 use sqlx::{ConnectOptions, Connection, Row};
 use std::str::FromStr;
 
-fn admin_url() -> String {
-    std::env::var("DATABASE_URL").expect(
-        "DATABASE_URL must name a real PostgreSQL (scripts/with-ephemeral-postgres.sh); refusing \
-         a vacuous pass",
-    )
-}
-
-/// A fresh database of its own in the cluster, and the URL that reaches it.
-async fn fresh_database() -> (String, String) {
-    let name = format!("nr_{}", uuid::Uuid::new_v4().simple());
-    let mut admin = PgConnectOptions::from_str(&admin_url())
-        .expect("parse DATABASE_URL")
-        .connect()
-        .await
-        .expect("connect as the cluster superuser");
-    sqlx::query(&format!("CREATE DATABASE {name}"))
-        .execute(&mut admin)
-        .await
-        .expect("create db");
-    admin.close().await.expect("close");
-    let url = PgConnectOptions::from_str(&admin_url())
-        .expect("parse DATABASE_URL")
-        .database(&name)
-        .to_url_lossy()
-        .to_string();
-    (name, url)
-}
+#[path = "support/postgres_cluster.rs"]
+mod postgres_cluster;
+use postgres_cluster::fresh_database;
 
 async fn pg_count(url: &str, sql: &str) -> i64 {
     let mut connection = PgConnectOptions::from_str(url)
