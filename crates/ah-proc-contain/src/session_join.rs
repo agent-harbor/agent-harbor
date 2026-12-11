@@ -174,4 +174,31 @@ mod tests {
         assert_eq!(status, JOIN_FAILED_EXIT);
         assert!(!started, "the command was started although the join failed");
     }
+
+    /// Without its argument the mode is not entered: this test binary was
+    /// not started in it.
+    #[test]
+    fn without_its_argument_the_mode_is_not_entered() {
+        assert_eq!(run_if_requested(), None);
+    }
+
+    /// A request that names no cgroup, or no command, or a cgroup that cannot
+    /// be joined, fails closed with [`JOIN_FAILED_EXIT`] and runs nothing.
+    /// The command named is a program that does not exist, so that a join
+    /// wrongly taken for done shows as its own status (127) instead of
+    /// replacing this test process.
+    #[test]
+    fn an_incomplete_or_unjoinable_request_fails_closed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing = dir.path().join("no-such-cgroup").join("cgroup.procs");
+        let program = dir.path().join("no-such-program");
+        let requests = [
+            vec![],
+            vec![missing.clone().into_os_string()],
+            vec![missing.into_os_string(), program.into_os_string()],
+        ];
+        for rest in requests {
+            assert_eq!(join_and_exec(&rest), JOIN_FAILED_EXIT, "{rest:?}");
+        }
+    }
 }
