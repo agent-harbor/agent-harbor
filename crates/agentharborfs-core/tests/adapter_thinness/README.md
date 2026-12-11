@@ -65,7 +65,11 @@ Files are measured by extension: `.rs` as Rust, `.swift` as Swift, `.c` and
 and `build.rs` are not adapter code. FSKit includes the FFI translation layer
 (`agentharborfs-ffi`): only the FSKit adapter traverses it, the 2026-07-30
 audit counted it with the adapter, and M0's swallows were split across it and
-the Swift.
+the Swift. Of FSKit's 17 swallow sites in today's baseline, 3 are in
+`agentharborfs-ffi` (its `[adapters.fskit.parts.ffi]` entry in
+`baseline.toml`). The ratchet holds FSKit's total, so a swallow removed from
+the Swift can be traded for one added in the FFI layer; enforcing
+`agentharborfs-ffi` as a separate row is a follow-up for M2.
 
 ## Counting method
 
