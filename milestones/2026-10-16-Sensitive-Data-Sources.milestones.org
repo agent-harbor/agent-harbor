@@ -398,7 +398,7 @@ store that the History Sidebar Filters (HSF) and History Backfill Robustness
   status: passing 2026-12-11 (Linux)
 - test_name: a_host_an_older_build_migrated_loses_its_plaintext_backup_at_the_next_start
   file: crates/ah-local-db/tests/sds3_migration.rs
-  description: Issue #71, existing installs. An older build left its world-readable backup and a marker it wrote without checking anything. The new build's next start takes the copy over, checks it against daemon.sqlite and against the backup itself, removes the backup and records the copy as verified. This holds with the legacy tables in place and with them dropped (the hub's case, where the backup is the only other copy).
+  description: Issue #71, existing installs. An older build left its world-readable backup and a marker it wrote without checking anything. The new build's next start takes the copy over, checks it against daemon.sqlite and against the backup itself, removes the backup and records the copy as verified. This holds with the legacy tables in place and with them dropped (the hub's case, where the backup is the only other copy), and whether the open takes the copy over (the server's) or only checks it (=ah chat-history='s): a complete copy needs no takeover.
   status: passing 2026-12-11 (Linux)
 - test_name: a_session_deleted_on_a_host_an_older_build_migrated_stays_deleted, on_the_hub_a_session_deleted_since_does_not_keep_the_plaintext_backup
   file: crates/ah-local-db/tests/sds3_migration.rs
@@ -406,7 +406,23 @@ store that the History Sidebar Filters (HSF) and History Backfill Robustness
   status: passing 2026-12-11 (Linux)
 - test_name: a_session_an_older_build_removed_without_a_deletion_record_is_copied_back
   file: crates/ah-local-db/tests/sds3_migration.rs
-  description: Issue #71, landing-mgr's ruling of 2026-12-11. A chat-session record a host an older build migrated lacks, with no deletion record in daemon.sqlite, is taken as one that build's copy missed: the takeover copies it (from the legacy tables, or once they are dropped, from the backup), records no tombstone, verifies the copy and removes the backup. A session that build deleted without any record of it therefore comes back.
+  description: Issue #71, landing-mgr's ruling of 2026-12-11. A chat-session record a host an older build migrated lacks, with no deletion record in daemon.sqlite or the server's, is taken as one that build's copy missed: the takeover copies it (from the legacy tables, or once they are dropped, from the backup), records no tombstone, verifies the copy and removes the backup. A session that build deleted without any record of it therefore comes back.
+  status: passing 2026-12-11 (Linux)
+- test_name: a_session_an_older_build_deleted_with_only_a_recording_marker_stays_deleted
+  file: crates/ah-local-db/tests/sds3_migration.rs
+  description: Issue #71, landing-mgr's ruling of 2026-12-11 on the deletion marker. A session an older build deleted through the server left the recording's deleted.json (every server deletion since 2026-11-11 when a recordings directory exists) and no deletion row in daemon.sqlite. The server's open passes its check of those markers (=TakeoverOptions::deleted_elsewhere=): the takeover backfills a tombstone, so the session is not copied back and, on the hub, not written back into daemon.sqlite from the backup; the copy verifies and the backup is removed. This holds with the legacy tables in place and with them dropped.
+  status: passing 2026-12-11 (Linux)
+- test_name: an_open_without_the_servers_deletions_leaves_an_older_copy_to_the_servers_open
+  file: crates/ah-local-db/tests/sds3_migration.rs
+  description: Issue #71. An open not given the server's deletions (no =HistoryOpenOptions::take_over=: =ah chat-history='s, and the server's until it passes its check) only checks an older build's copy. Finding it incomplete, it copies nothing, so a session deleted with only a recording marker is not brought back, and it keeps the older build's marker and the backup (0600). The server's open in the same process start then takes the copy over with its markers: the session stays deleted and the copy verifies.
+  status: passing 2026-12-11 (Linux)
+- test_name: an_unreadable_record_is_passed_over_and_reported_when_the_operator_asks
+  file: crates/ah-local-db/tests/sds3_migration.rs
+  description: Issue #71, fleet-review-1's Low of 2026-12-11. With =TakeoverOptions::skip_unreadable_records=, the takeover passes over a record whose payload does not decrypt (the control's backup-only conversation), lists it in history.sqlite.sds3-skipped (0600, one line per record), and the check does not count it: the copy verifies and the backup is removed, instead of the takeover failing at every start.
+  status: passing 2026-12-11 (Linux)
+- test_name: a_takeover_that_refills_the_dropped_legacy_tables_flags_drop_legacy_history_to_run_again
+  file: crates/ah-local-db/tests/sds3_migration.rs
+  description: Issue #71, fleet-review-1's Low of 2026-12-11. On a host where drop-legacy-history dropped the legacy tables, a takeover that writes a record only the backup holds back into them raises history.sqlite.sds3-legacy-refilled (=legacy_tables_refilled_beside=), and =drop_legacy_history_tables_only= clears it; a takeover that writes nothing back raises none.
   status: passing 2026-12-11 (Linux)
 - test_name: a_record_written_after_an_older_builds_copy_is_taken_over, a_record_an_older_builds_copy_missed_is_copied_from_its_backup
   file: crates/ah-local-db/tests/sds3_migration.rs
@@ -430,7 +446,7 @@ store that the History Sidebar Filters (HSF) and History Backfill Robustness
   status: passing 2026-12-11 (Linux)
 - test_name: a_backup_holding_a_record_that_cannot_be_copied_is_kept_owner_only_and_stops_the_later_steps
   file: crates/ah-local-db/tests/sds3_migration.rs
-  description: The control. The backup holds a record that history.sqlite lacks and that cannot be copied: the older build's copy missed it, the legacy tables were dropped since, and the record does not decrypt. The start tightens the backup to 0600 and keeps it, and keeps the older build's marker for the next start; drop-legacy-history and encrypt-database refuse, and the database is not converted. Renamed from a_backup_holding_records_history_lacks_is_kept_owner_only_and_stops_the_later_steps: a record that can be copied is now copied (a_record_an_older_builds_copy_missed_is_copied_from_its_backup).
+  description: The control. The backup holds a record that history.sqlite lacks and that cannot be copied: the older build's copy missed it, the legacy tables were dropped since, and the record does not decrypt; the operator has not asked to skip unreadable records. The start tightens the backup to 0600 and keeps it, and keeps the older build's marker for the next start; drop-legacy-history and encrypt-database refuse, and the database is not converted. Renamed from a_backup_holding_records_history_lacks_is_kept_owner_only_and_stops_the_later_steps: a record that can be copied is now copied (a_record_an_older_builds_copy_missed_is_copied_from_its_backup).
   status: passing 2026-12-11 (Linux)
 - test_name: a_copy_that_finishes_but_checks_incomplete_is_recorded_unverified_and_stops_the_later_steps
   file: crates/ah-local-db/tests/sds3_migration.rs
