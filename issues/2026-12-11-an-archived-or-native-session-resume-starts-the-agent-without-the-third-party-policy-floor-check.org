@@ -48,6 +48,15 @@
   Whether a session under a grant can reach these paths was not checked. If
   it can, every floor key is skipped, and this is high.
 
+  Two more agents run outside =AgentStartArgs::run=, and neither applies
+  the floor: =ah acp agent claude-web= (=cloud::acp_agent::run_with_config=)
+  and =ah acp agent chat= (=chat_acp_agent::run=). They start no local agent
+  process: the first drives a Claude Code for web session, the second drives
+  =ah ask= turns through the Electron automation host. Reached through
+  =ah acp client --acp-agent-cmd=, the outer launch takes the check; an
+  editor driving them directly does not. Whether the floor applies to them
+  was not checked.
+
 * Expected
 
   Every launcher that can start an agent goes through the same floor check,
@@ -58,9 +67,9 @@
 
   Found by reading code at agents bb2ee510df. Nothing was run.
   - =crates/ah-cli/src/agent/start.rs=:
-    - lines 9856-9969: =run=, then =run_launch=, then
+    - lines 9867 and 9980: =run=, then =run_launch=, which calls
       =enforce_third_party_policy_floor=;
-    - 9691-9830: the check, with =report.into_result()= at 9816.
+    - 9702: the check, with =report.into_result()= at 9827.
   - =crates/ah-cli/src/session_cmd.rs=: line 1723. =ah session resume=
     calls =resume_archived_session=.
   - =crates/ah-cli/src/session_resume_archived.rs=:
@@ -72,6 +81,10 @@
       =ah agent record --headless … -- <argv>=.
   - =crates/ah-cli/src/server/archived_resume_executor.rs=: line 225.
   - =crates/ah-cli/src/server/native_resume_executor.rs=: line 182.
+  - =crates/ah-cli/src/acp.rs=: line 165 (=AcpAgentArgs::run=, =ah acp
+    agent=); =crates/ah-cli/src/cloud/acp_agent.rs=: line 129;
+    =crates/ah-cli/src/chat_acp_agent.rs=: line 108. None of the three
+    references the floor.
   - No existing issue covers it. Searched =issues/= for these functions,
     and for resume together with the policy floor.
 
