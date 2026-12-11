@@ -26,7 +26,8 @@
 
 use ah_rest_api_contract::{
     InboxAreqApproval, InboxCallVerdict, InboxInteractiveCommand, InboxItem, InboxItemKind,
-    InboxManagerDisposition, InboxSecurityApproval, InboxSecurityGate, ManagerDispositionKind,
+    InboxManagerDisposition, InboxNote, InboxSecurityApproval, InboxSecurityGate,
+    ManagerDispositionKind,
 };
 use serde_json::{Value, json};
 
@@ -125,6 +126,40 @@ fn a_calls_verdict_to_confirm_is_a_call_verdict_item() {
     );
 }
 
+/// An unreviewed rough note (`specs/REST-Service/API.md` § Inbox,
+/// `unreviewed_note`): no session, its id `note:<note id>`, its `note` block,
+/// and a `null` excerpt when transcription failed.
+#[test]
+fn an_unreviewed_note_is_an_item_without_a_session() {
+    let mut wire = item(
+        "unreviewed_note",
+        json!({ "note": {
+            "id": "0f8c2a4e-1111-4c3b-9d0e-2a1b3c4d5e6f",
+            "capturedAt": "2026-12-07T10:00:00Z",
+            "surface": "phone-app",
+            "excerpt": null
+        } }),
+    );
+    wire.as_object_mut().expect("an object").remove("session");
+    wire["id"] = json!("note:0f8c2a4e-1111-4c3b-9d0e-2a1b3c4d5e6f");
+    let read = round_trip(&wire);
+    assert_eq!(read.kind, InboxItemKind::UnreviewedNote);
+    assert!(read.session.is_none());
+    assert_eq!(
+        read.note,
+        Some(InboxNote {
+            id: "0f8c2a4e-1111-4c3b-9d0e-2a1b3c4d5e6f".to_string(),
+            captured_at: "2026-12-07T10:00:00Z".parse().expect("time"),
+            surface: "phone-app".to_string(),
+            excerpt: None,
+        })
+    );
+    // The excerpt is written as `null`, not left out: "null when
+    // transcription failed".
+    let written = serde_json::to_value(&read).expect("write");
+    assert_eq!(written["note"]["excerpt"], Value::Null);
+}
+
 #[test]
 fn a_command_handed_to_a_person_is_an_interactive_command_item() {
     let wire = item(
@@ -213,6 +248,7 @@ fn an_item_without_the_new_blocks_is_written_without_them() {
     let wire = item("ended_turn", json!({}));
     let read = round_trip(&wire);
     assert!(read.security.is_none() && read.areq.is_none() && read.command.is_none());
-    assert!(read.call.is_none());
+    assert!(read.call.is_none() && read.note.is_none());
+    assert!(read.session.is_some());
     assert!(read.last_message.is_none() && read.manager_disposition.is_none());
 }

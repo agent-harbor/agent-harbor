@@ -1,0 +1,110 @@
+#+TITLE: The REST API spec lists the voice read-back routes, the note distilling and proposal routes, and the transcription request's =promptContext=, =gaze= and =readBack= fields as served, though the server has none of them and drops the fields without a word
+# cspell:ignore readbacks
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ b7b7b366b
+  :area: specs/REST-Service/API.md § Voice Input, TTS, and Calls; crates/ah-rest-server/src/server.rs (voice routes); crates/ah-rest-server/src/handlers/voice.rs (=TranscriptionJsonRequest=, =transcribe_json=)
+  :spec: specs/REST-Service/API.md § Voice Input, TTS, and Calls; specs/Voice-Read-Back.md (status, § The ReadBack Record); specs/Voice-Dictation-Intents.md (status, § What OK Commits, § Distilling Notes)
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-top-10, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+
+  =specs/REST-Service/API.md= § Voice Input, TTS, and Calls marks what is not
+  built: "☐ =display=" (=:7527@b7b7b366b=), "☐ ={ "records": [...] }="
+  (=:7537=), "Not built yet: the =owner= filter" (=:7507=). These entries
+  carry no such mark:
+
+  - =POST /api/v1/voice/readbacks/{readBackId}/answer= and =/confirm=
+    (=:7495-7496=);
+  - =POST /api/v1/voice/notes/distil= (=:7510=), =POST
+    /api/v1/voice/notes/proposals= (=:7512=), and =GET
+    /api/v1/voice/notes/proposals=, =/accept=, =/drop= and =PATCH= (=:7513=);
+  - on =POST /api/v1/voice/transcriptions/json= (=:7494=), the optional
+    =promptContext=, =gaze= with =gazeContext= (a refused record "is answered
+    =400=") and =readBack: true=, "which returns a =ReadBack=".
+
+  The server routes none of the read-back, distil or proposal paths: the
+  voice routes are =/voice/transcriptions=, =/json=, =/tts/*=, =/always-on*=,
+  =/notes= (upload, list), =/notes/:note_id/audio=, =/notes/:note_id=
+  (delete), the call, ring, surface and verdict routes
+  (=crates/ah-rest-server/src/server.rs:1497-1610@b7b7b366b=). A request to
+  any of them is a 404.
+
+  The JSON transcription request takes two fields:
+
+  #+begin_example
+  pub struct TranscriptionJsonRequest {
+      pub audio_base64: String,
+      pub content_type: Option<String>,
+  }
+  #+end_example
+
+  (=crates/ah-rest-server/src/handlers/voice.rs:60-65@b7b7b366b=), with no
+  =deny_unknown_fields=. So =promptContext=, =gaze=, =gazeContext= and
+  =readBack= are accepted and ignored: the answer is the bare
+  =TranscriptionResponse= (=:254-267=), a gaze record with raw coordinates
+  gets =200= rather than the promised =400=, and no prompt reaches the
+  recogniser (=transcribe_audio_bytes= passes default options, =:1166-1173=).
+
+  The voice specs say this is unbuilt: Voice-Read-Back and
+  Voice-Dictation-Intents are "☐ Planned." (=specs/Voice-Read-Back.md:11=,
+  =specs/Voice-Dictation-Intents.md:11=), and the plan lists the confirm
+  route as work to do (VUC-I3 and VUC-T7b, "the REST confirm route") and the
+  distil step as PHN-M5, =planned= (=milestones/2026-11-27-Agent-Harbor-Phone.milestones.org=).
+  Voice-Dictation-Intents nevertheless points to the API for the confirm
+  route's id ("The id is what =POST /api/v1/voice/readbacks/{readBackId}/confirm=
+  returns", =:165-166=).
+
+* Expected
+
+  The API spec says which of its routes are served, the way the same section
+  already does for =display=, =records= and =owner=. Proposed: mark the
+  read-back routes, the distil and proposal routes, and the three
+  transcription fields as not built (☐), as the voice specs and the plan
+  have them; until the fields are built, the server either refuses them
+  (=400=, naming the field) or the spec says they are ignored.
+
+* Evidence
+
+  Found by reading the specs and code at b7b7b366b; nothing was built or run.
+  Inferred, not measured.
+
+  - =rg -n 'readbacks|notes/distil|notes/proposals' crates/ webui/app/src js-libs/rest-client/src=:
+    nothing in the server, the contract or the clients (the WebUI's
+    =readbacks= are a call's events, not this route).
+  - =rg -n -i 'promptContext|prompt_context' crates/ah-rest-api-contract/src js-libs/rest-client/src=:
+    nothing.
+  - Read =server.rs:1495-1640= (the voice routes) and =handlers/voice.rs:58-66=,
+    =594-623=, =1151-1249=.
+  - Searched =issues/= and the audit claim ledger for =readbacks=,
+    =promptContext= and =notes/distil=: only mentions in the two 2026-12-10
+    read-back records below, which note the missing route in passing.
+
+* Related
+
+  - issues/2026-12-10-the-launcher-hands-an-always-on-wake-to-a-cli-path-that-creates-a-task-with-no-read-back.org
+  - issues/2026-12-10-auto-submit-and-go-ahead-now-phrases-let-an-ambient-desk-wake-commit-without-waiting-for-ok.org
+  - issues/2026-12-11-webui-prd-endpoint-lists-name-routes-the-server-does-not-serve.org
+    (the same kind of gap in another spec's endpoint list)
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Expected: each read-back, distil and proposal route and each of the three
+  transcription fields is either served or marked not built (☐) in API.md.
+  Check, against a test hub (=crates/ah-rest-server/tests/voice.rs= has the
+  set-up): =POST /api/v1/voice/readbacks/x/confirm= and =POST
+  /api/v1/voice/notes/distil= answer 404; =POST
+  /api/v1/voice/transcriptions/json= with =readBack: true= answers a bare
+  transcript, and with a =gaze= record carrying raw coordinates answers 200.
+  Each is an exact status or shape comparison, and today each holds while
+  API.md lists the item unmarked. Control: the served =GET
+  /api/v1/voice/notes= answers on the same hub, so a 404 is the missing route
+  and not the set-up.

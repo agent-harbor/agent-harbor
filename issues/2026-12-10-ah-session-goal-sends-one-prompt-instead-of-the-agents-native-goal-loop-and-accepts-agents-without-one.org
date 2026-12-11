@@ -1,0 +1,105 @@
+#+TITLE: ah session goal sends one "[ah:goal]" prompt instead of starting the agent's native persistent-goal mode, and accepts agents the spec says have none
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/Agent-Capability-Model.md, crates/ah-cli/src/session_cmd.rs, crates/ah-cli/src/session_feature.rs, crates/ah-scenario-format/src/agent_question/modes.rs
+  :kind: divergence
+  :severity: medium
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Agent-Capability-Model.md vs ah-cli session feature commands
+  :END:
+
+* Observed
+
+  The spec. =specs/Agent-Capability-Model.md= § "=ah session <feature>=
+  Commands" → "Design" (lines 695-698 @0abed1535a):
+
+  #+begin_quote
+  - **`ah session goal <session-id> "<objective>"`** — start a persistent-objective loop
+    (Codex `/goal`); the objective maps to the agent's native goal mechanism.
+  - **`ah session loop <session-id> [...]`** — start an autonomous loop where the agent
+    supports one.
+  #+end_quote
+
+  § "Capability-derived feedback" (lines 713-715):
+
+  #+begin_quote
+  - `ah session goal <id>` on Claude → `error: Claude Code 2.1.137 does not support a
+  persistent-goal mode (/goal is Codex-only). Supported features for this session:
+  plan, ...`
+  #+end_quote
+
+  The mode table (§ "Web-Bootstrapped Modes/Tools", line 211) gives Codex's
+  goal entry as "=/goal <obj>= or =--goal=".
+
+  The code. =crates/ah-scenario-format/src/agent_question/modes.rs=, =MODES=:
+  =goal= and =loop= are listed as tools of the *default* mode (entry =None=)
+  of Codex (line 114), Claude Code (line 152), Grok, OpenCode, Goose and
+  others; the comment (lines 106-112) says they "are AH-orchestrated, not
+  native agent slash-commands". =crates/ah-cli/src/session_feature.rs=,
+  =resolve_session_feature= (lines 165-172) maps them to
+  =FeatureAction::LoopDriver=. =crates/ah-cli/src/session_cmd.rs=,
+  =run_session_feature= (lines 5115-5130 @0abed1535a) then sends one prompt
+  through =prompt_session=:
+
+  #+begin_example
+  [ah:goal] Persistent objective for this session: {objective}
+  [ah:loop] Continue the persistent-objective loop toward the goal.
+  #+end_example
+
+  Nothing reads the =[ah:goal]= / =[ah:loop]= markers (=rg 'ah:goal|ah:loop' crates=
+  finds only these two lines), and no loop is started: the agent receives
+  one user turn. Codex's =/goal= is not sent (=rg '"/goal' crates tests= finds
+  only an unrelated Grok Build test). For Claude Code,
+  =resolve_session_feature(Claude, _, "goal", _)= resolves to a drive (the
+  unit test =test_ah_session_goal_drives_supported_agent= asserts the same for
+  =loop= on Claude), so the spec's example error never appears; the agent
+  that is refused is Gemini (=test_ah_session_feature_unsupported_reports_capability_message=).
+
+  =milestones/Agent-Capability-Model.milestones.org= CM2 (completed) describes
+  the AH loop-driver design; the spec was not updated and lists no such gap.
+
+* Expected
+
+  Per the spec: =ah session goal= starts a persistent-objective loop through
+  the agent's native goal mechanism (Codex =/goal=), and on an agent without
+  one (Claude Code) fails with a capability-derived message naming the
+  agent, version and feature.
+
+* Evidence
+
+  Inferred from reading at 0abed1535a; nothing was run. Read: the spec
+  sections above; =modes.rs= (=MODES=, =resolve_feature=);
+  =session_feature.rs= (=resolve_session_feature=, its tests);
+  =session_cmd.rs= (=run_session_feature=); the CM2 milestone. Unchanged at
+  =origin/agents= =e7c6710207=.
+
+* Suggested direction
+
+  Decide which is meant. If the AH loop driver is the design, the spec's
+  § Design, its Claude example and the =goal=/=loop= rows need rewriting, and
+  the command should actually start the Long-Horizon loop driver rather than
+  send a one-off marked prompt the agent may ignore. If the native mechanism
+  is meant, record Codex's =goal= mode with its =/goal= entry, drive it, and
+  refuse agents with no goal mode.
+
+* Related
+
+  [[file:2026-12-10-ah-session-plan-and-mode-report-success-without-driving-the-agent-into-the-mode.org]]
+  (the same command family; a different defect: native modes are not
+  driven). =specs/Long-Horizon-Task-Execution.md= (the loop driver the code
+  comment cites). No open issue found (searched =issues/= for =ah session goal=,
+  =LoopDriver=, =ah:goal=).
+
+* Confirmation
+
+  Not yet confirmed. Test idea: unit test in
+  =crates/ah-cli/src/session_feature.rs=: =resolve_session_feature(AgentSoftware::Claude,
+  "2.1.137", "goal", "obj")= is not a drive and its message names Claude Code,
+  =2.1.137= and =goal= (fails today: it is =Drive(LoopDriver)=). CLI
+  integration test against the mock REST server: =ah session goal <codex-session>
+  "obj"= delivers =/goal obj= to the session (fails today: it delivers
+  =[ah:goal] Persistent objective for this session: obj=). Exact string
+  comparison; platform-independent.

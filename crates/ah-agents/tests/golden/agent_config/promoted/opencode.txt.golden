@@ -1,0 +1,67 @@
+launch arguments:
+environment:
+  OPENCODE_CONFIG=<root>/session/session-settings/opencode-config.json
+  OPENCODE_DISABLE_CLAUDE_CODE=1
+files:
+  -- <root>/session/session-settings/opencode-config.json (LaunchArgument)
+     {
+       "agent": {
+         "build": {
+           "steps": 8
+         }
+       },
+       "compaction": {
+         "auto": true
+       },
+       "lsp": {
+         "rust-analyzer": {
+           "command": [
+             "rust-analyzer"
+           ],
+           "extensions": [
+             ".rs"
+           ]
+         }
+       },
+       "permission": {
+         "question": "deny"
+       },
+       "shell": "/bin/bash",
+       "snapshot": false
+     }
+managed-home settings merged key by key:
+report:
+  disabled-tools web-fetch | partial | offered, refused: a bare `deny` rule web-fetch: webfetch: *
+  subagent-delegation | partial | offered, refused: a bare `deny` rule subagent: task: *
+  web-search | partial | offered, refused: a bare `deny` rule web-search: websearch: *
+  checkpointing | delivered | `snapshot` = false in the session's OpenCode configuration (OPENCODE_CONFIG)
+  compaction.threshold | unsupported | the agent takes it as tokens of the launch model's context window, and that window is not recorded for this launch's model
+  compaction.auto | delivered | `compaction.auto` = true in the session's OpenCode configuration (OPENCODE_CONFIG)
+  context-window | unsupported | OpenCode sets a model's limits per provider model only
+  max-turns | partial | per agent (`agent.build.steps`, the default agent), and the limit forces a text-only answer; `agent.build.steps` = 8 in the session's OpenCode configuration (OPENCODE_CONFIG)
+  headless-timeout | unsupported | OpenCode has no run time limit
+  session-retention-days | unsupported | OpenCode has no session retention setting
+  prompt-history | unsupported | OpenCode has no prompt-history switch
+  session-titles | unsupported | OpenCode has no session-title switch
+  ask-user | partial | offered, refused: `permission.question = "deny"` refuses the question tool's calls; `permission.question` = "deny" in the session's OpenCode configuration (OPENCODE_CONFIG)
+  output-style | unsupported | OpenCode has no output style
+  context.read-other-agents | delivered | OPENCODE_DISABLE_CLAUDE_CODE=1 in the agent's environment
+  shell | delivered | `shell` = "/bin/bash" in the session's OpenCode configuration (OPENCODE_CONFIG)
+  shell-timeout-secs | unsupported | OpenCode has no shell timeout setting
+  tool-environment.inherit | unsupported | OpenCode has no tool-environment policy
+  tool-environment.exclude | unsupported | OpenCode has no tool-environment policy
+  additional-directories /opt/shared | unsupported | OpenCode has no additional-directory setting
+  dangerous-command-guard | unsupported | OpenCode has no destructive-command confirmation
+  ui.vim-mode | unsupported | OpenCode has no vim mode
+  ui.show-thinking | unsupported | OpenCode has no thinking display setting
+  ui.show-costs | unsupported | OpenCode has no cost display setting
+  ui.tips | unsupported | OpenCode has no tips setting
+  ui.screen | unsupported | OpenCode has no screen setting
+  ui.transcript-detail | unsupported | OpenCode has no transcript detail setting
+  agent-sandbox.enabled | unsupported | weakening: OpenCode has no sandbox of its own
+  agent-sandbox.filesystem | unsupported | weakening: OpenCode has no sandbox of its own
+  agent-sandbox.denied-paths | unsupported | weakening: OpenCode has no sandbox of its own
+  agent-sandbox.network | unsupported | weakening: OpenCode has no sandbox of its own
+  agent-sandbox.allowed-domains | unsupported | OpenCode has no sandbox of its own
+  lsp.enabled | delivered | holds with no setting: the agent's default
+  lsp.servers.rust-analyzer | delivered | `lsp.rust-analyzer` in the session's OpenCode configuration (OPENCODE_CONFIG)

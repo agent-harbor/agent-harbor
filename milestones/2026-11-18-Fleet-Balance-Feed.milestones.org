@@ -235,7 +235,7 @@
 
 ** FBAL-M3: REST snapshot and the balance SSE event
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: FBAL-M2
    :complexity: medium
    :requires: os.linux os.macos
@@ -243,27 +243,60 @@
 
    This is the contract STL-M14 reads.
 
+   Outcome (2026-12-09): =GET /api/v1/fleet/balance= is validated against the snapshot schema;
+   the =balance= event fires on a state change at once and otherwise at most once per sample
+   interval, the latest snapshot always arriving; a caller without fleet visibility gets the
+   403 document on both routes; an unknown operator verdict no longer makes a pool =unknown=
+   while no operator source exists; tray-tagged reads of both routes do not hold the daemon
+   awake; the REST API index describes both routes. Scope moved out on 2026-12-09
+   (agent-upgrades): =balance:deficit= to FBAL-M11 (it waits on a notification-routing fix) and
+   the backlog of the daemon's registered workspaces to FBAL-M12.
+   - *Caveat (FM8):* with the production providers every executor's host room is =unknown=
+     (no host-measures source), so a pool that has executors still reads =unknown=; the
+     operator rule helps only pools without executors until host measures exist.
+
+   Decided by agent-upgrades 2026-12-07 (design choices the operator may
+   overrule; recorded in Balance-Model.md, Fleet-Popup.md and
+   Auto-Daemonization.md):
+   - Until an operator-signal source exists, an unknown operator verdict is
+     left out of the pool state and reported only under =unknown.operator=;
+     otherwise every live pool stays =unknown= for good.
+   - A state change is a change in the set of =(pool, state)= pairs, a pool
+     appearing or disappearing included. At most one event per sample interval
+     otherwise.
+   - =balance:deficit= is a level-triggered notification to the operator and
+     the fleet manager's inbox (woken when it starts or clears); on 2026-12-09
+     it moved to FBAL-M11 with urgency Medium. =balance:unknown= moves to
+     FBAL-M6, which supplies its names.
+   - The tray tag covers the two balance routes. Giving the Background Process
+     the GUI token belongs to STL / fleet-popup
+     (=issues/2026-12-07-the-background-process-has-no-gui-token-for-the-fleet-balance.org=).
+   - With no server: this host's compute stays =unknown= (no host-measures
+     source); the backlog comes from the daemon's registered workspaces;
+     aggregating connected servers is FBAL-M10.
+
 *** Deliverables
-    - [ ] Tests first for the response shape against the JSON Schema from FBAL-M0.
-    - [ ] =GET /api/v1/fleet/balance= returns the current snapshot.
-    - [ ] A =balance= event on the fleet event stream fires on every state change and at most once per sample interval otherwise.
-    - [ ] The level-triggered conditions =balance:deficit:<pool>:<resource>= and =balance:unknown:<pool>= (Balance-Model.md § Binding resource and state, § Deficits).
-    - [ ] Requests from the tray are tagged as tray traffic so they do not hold the daemon awake (STL-M3).
-    - [ ] The endpoint and event are added to the REST API spec index.
-    - [ ] With no server the snapshot is the local machine's alone (Fleet-Popup.md, Data feed): compute from this host, inference from the local account store, backlog from the local workspaces.
+    - [X] Tests first for the response shape against the JSON Schema from FBAL-M0.
+    - [X] =GET /api/v1/fleet/balance= returns the current snapshot.
+    - [X] A =balance= event on the fleet event stream fires on every state change and at most once per sample interval otherwise.
+    - Moved to FBAL-M11 (agent-upgrades, 2026-12-09): the level-triggered condition =balance:deficit:<pool>:<resource>=. (=balance:unknown:<pool>= moved to FBAL-M6, agent-upgrades 2026-12-07.)
+    - [X] Until an operator-signal source exists, an unknown operator verdict does not make a pool =unknown=; it is counted under =unknown.operator= only.
+    - [X] Requests from the tray to =/fleet/balance= and =/fleet/events= are honoured as tray traffic, so they do not hold the daemon awake (STL-M3; Auto-Daemonization.md amended 2026-12-07).
+    - [X] The endpoint and event are added to the REST API spec index.
+    - [X] With no server the snapshot is the local machine's alone (Fleet-Popup.md, Data feed): inference from the local account store; this host's compute stays =unknown= until a host-measures source exists. The backlog of the daemon's registered workspaces moved to FBAL-M12 (agent-upgrades, 2026-12-09); until then it stays =unknown=.
 
 *** Verification
     - test_name: e2e_balance_endpoint_matches_the_schema
       description: A running daemon with fixture executors answers the endpoint with a document that validates against the schema.
-      status: pending
+      status: passing
 
     - test_name: e2e_balance_event_fires_on_state_change_and_not_more_than_once_per_interval
       description: Two state changes produce two events; unchanged state produces one per interval.
-      status: pending
+      status: passing
 
     - test_name: test_balance_endpoint_refuses_a_caller_without_visibility
       description: A caller who may not see the fleet gets the documented refusal.
-      status: pending
+      status: passing
 
 *** Modules to Study & Entry Points
     - =crates/ah-rest-server= routes and its SSE streams.
@@ -280,11 +313,46 @@
    The popup lists up to two remedies; this milestone gives it a record to
    read. It does not create remedies by itself: each remedy kind is a later plan.
 
+   Decided by agent-upgrades 2026-12-09 (design choices the operator may
+   overrule):
+   - The Remedies.md amendments made after its 2026-11-26 approval (the new
+     lifecycle edges, ranking out under the same id, own verification and
+     =inconclusive=, condition 4 "any pool", the default autonomy) are
+     approved by the operator, 2026-12-10 (relayed by agent-upgrades).
+   - § Ranking is implemented. Re-offering after =unverified= or
+     =inconclusive= creates a new record; an accepted remedy runs to its end.
+   - =near_limit= is not served until operator signals exist (the popup's
+     fallback stands); condition 4 is computed and tested in the model.
+   - Configuration: in-code defaults, then matching =[fleet-balance]= keys.
+   - History: base samples plus =running=, =ready= and =waiting_on_operator=;
+     =quota_expired=, =backlog_starved= and =operator_bound= waste
+     (=executor_idle= waits for FBAL-M9, =away_unused= for FBAL-M7); a history
+     schema; 7 days raw, hourly rollups kept 400 days; no =detail=executors=.
+   - Metrics: Balance-Model.md's list without the executor-idle counter, on
+     the hub's =--metrics-listen= only.
+   - =ah fleet balance= targets the local daemon by default (=--server= picks
+     another); =--history=, =--watch= and the =Backlog low:= line come later.
+   - =GET /fleet/remedies= serves the popup's projection for
+     =?status=offered= and the full record otherwise; it is an
+     =account-limits= data endpoint and tray-tagged; =href= is null until the
+     remedy page is specified. =GET {id}=, dismissal and the =remedy= event are
+     here; acceptance is FBAL-M5's.
+   - Moved out: admission reserves to the rental plan (its policy spec,
+     Compute-Remedies.md, is a draft and needs a provisioner; no rental plan
+     exists yet, so the deliverable and its test wait for it); the
+     =remedy:<id>= notification to FBAL-M11.
+   - Open follow-up (FBAL-M4-WSCAP, 2026-12-10): condition 4's exemption for a
+     remedy "kept from the offers only by the workspace's cap" (Remedies.md
+     § Near the practical limit) has no mechanism yet: the workspace cap on a
+     capacity has no configuration or model. Until one exists every open
+     remedy counts, which errs towards =remedies-left=
+     (=near_limit.rs=, =reasonable_remedies_exhausted=).
+
 *** Deliverables
-    - [ ] Tests first for the remedy record and its lifecycle (Remedies.md), without any remedy kind, including ranking out (=offered= back to =proposed= under the same id), dismissal from =in_progress= and =waiting_on_person=, and =waiting_on_person= failing on a cancelled or expired request.
-    - [ ] =near_limit= computed for the fleet: condition 4 of Remedies.md § Near the practical limit counts the remedies of every pool.
-    - [ ] A remedy policy's admission reserves one unit and the option's highest cost to month end against its caps in one transaction per enabling scope (Remedies.md § Spend authority, Admission reserves), for the rental policy's =monthly-cap= and =max-executors=.
-    - [ ] =GET= of the remedies for the popup, in the shape Fleet-Popup.md uses.
+    - [X] Tests first for the remedy record and its lifecycle (Remedies.md), without any remedy kind, including ranking out (=offered= back to =proposed= under the same id), dismissal from =in_progress= and =waiting_on_person=, and =waiting_on_person= failing on a cancelled or expired request.
+    - [X] =near_limit= computed for the fleet: condition 4 of Remedies.md § Near the practical limit counts the remedies of every pool.
+    - Moved to the rental plan (agent-upgrades, 2026-12-09): a remedy policy's admission reserves one unit and the option's highest cost to month end against its caps in one transaction per enabling scope (Remedies.md § Spend authority, Admission reserves), for the rental policy's =monthly-cap= and =max-executors=.
+    - [X] =GET= of the remedies for the popup, in the shape Fleet-Popup.md uses.
     - [ ] =GET /api/v1/fleet/balance/history= with samples and waste events.
     - [ ] The metrics listed in Balance-Model.md Interfaces.
     - [ ] =ah fleet balance= against the endpoint.
@@ -292,19 +360,23 @@
 *** Verification
     - test_name: test_remedy_lifecycle_transitions_follow_the_spec
       description: Each allowed transition succeeds and each other one is refused.
-      status: pending
+      status: passing
+      note: crates/ah-fleet-balance/tests/remedies.rs; evidence/m4b-fix-green-1.log (2026-12-11).
 
     - test_name: test_an_action_with_its_own_verification_can_end_inconclusive
       description: A remedy kind that defines its own verification (Remedies.md § Lifecycle, Verification) ends =done= then =inconclusive= when its verification cannot judge, and is offered again after its window; the generic supply rule does not mark it =verified=. Control: a kind with the generic rule ends =verified= on the supply move.
-      status: pending
+      status: passing
+      note: crates/ah-fleet-balance/tests/remedies.rs; evidence/m4b-fix-green-1.log (2026-12-11).
 
     - test_name: test_near_limit_is_withheld_while_another_pool_has_a_remedy
       description: Operator binds =any= with high autonomy and a full load, and a macOS pool has a compute remedy open; the state is =remedies-left=, not =near-practical-limit=.
-      status: pending
+      status: passing
+      note: crates/ah-fleet-balance/tests/remedies.rs; evidence/m4b-fix-green-1.log (2026-12-11).
 
     - test_name: test_concurrent_rental_admissions_never_pass_the_caps
       description: Two admissions under one policy with one free unit and room for one month's cost; exactly one provisions, and a failed provisioning releases its reservation.
-      status: pending
+      status: moved
+      note: Moved with admission reserves to the rental plan, which is not written yet (agent-upgrades, 2026-12-09).
 
     - test_name: test_window_rollover_records_a_quota_expired_event
       description: A rollover with known unused quota records one event of the expected size.
@@ -365,7 +437,8 @@
     - [ ] Inference supply: each window's =sessions_w= is the minimum over the periods that overlap the horizon (replaces =inference.rs= =window_sessions=; a reset at the evaluation instant skips the empty period instead of returning infinity).
     - [ ] Compute supply: =C_executor = working_sessions + spare_sessions=; the executor input distinguishes sessions waiting on the operator (=compute.rs= =ExecutorCompute::supply=).
     - [ ] Inference by agent family: accounts carry their agent family, work its eligible families, and inference is assigned like compute; quota no work may use is reported as the family's surplus.
-    - [ ] An =unknown= pool is listed with its unknown and offline executors and accounts, the input of the =balance:unknown:<pool>= condition (FBAL-M3 raises it).
+    - [ ] An =unknown= pool is listed with its unknown and offline executors and accounts.
+    - [ ] The level-triggered condition =balance:unknown:<pool>= is raised from that list, as =balance:deficit= is (moved here from FBAL-M3 by agent-upgrades, 2026-12-07). Its paragraph in Balance-Model.md is still a proposal (2026-11-30) awaiting the operator's approval; build it once approved.
 
 *** Verification
     - test_name: spare_compute_goes_to_the_pool_only_that_executor_can_serve
@@ -485,6 +558,84 @@
 
 *** Modules to Study & Entry Points
     - =crates/ah-rest-server/src/executor_presence.rs= and =crates/ah-rest-server/src/fleet_balance/gather.rs=.
+
+** FBAL-M10: Aggregate the connected servers' balances
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FBAL-M3
+   :complexity: medium
+   :requires: os.linux
+   :END:
+
+   Added 2026-12-07 (agent-upgrades). Fleet-Popup.md Data feed: the per-user
+   daemon "aggregates the connected servers the same way it aggregates the
+   token rollup" (Auto-Daemonization.md, Local scope vs. fleet scope). FBAL-M3
+   serves the local machine's balance only.
+
+*** Deliverables
+    - [ ] Tests first: a per-user daemon connected to two servers serves a balance that combines theirs with its own, per the token rollup's scope rules; an unreachable server falls back as the rollup does.
+    - [ ] The combined snapshot validates against the schema and keeps the =unknown= counts of every source.
+
+*** Verification
+    - test_name: e2e_the_local_balance_aggregates_the_connected_servers
+      description: A daemon with two connected servers serves one snapshot whose pools and counts combine all three.
+      status: pending
+
+*** Modules to Study & Entry Points
+    - =specs/Auto-Daemonization.md= § Local scope vs. fleet scope; the token rollup's aggregation code.
+
+** FBAL-M11: Raise balance:deficit as a level-triggered notification
+   :PROPERTIES:
+   :status: blocked
+   :depends_on: FBAL-M3
+   :complexity: medium
+   :requires: os.linux
+   :END:
+
+   Moved out of FBAL-M3 on 2026-12-09 (agent-upgrades). It waits on a
+   notification-routing fix: a level-triggered notification that expects no
+   response is terminal right after delivery, so every evaluation re-creates it
+   and a retraction finds nothing
+   (=issues/2026-12-08-a-level-triggered-notification-that-expects-no-response-is-recreated-on-every-pass.org=,
+   owner notification routing). Decided: the router keeps a level-triggered kind
+   live until it is retracted or expires (option 1). Urgency Medium (the routing
+   model has no "Normal"). Two notifications, one to the operator and one to the
+   fleet manager, with distinct correlation ids. The manager is woken when the
+   condition starts or clears once a wake mechanism exists.
+
+*** Deliverables
+    - [ ] Tests first: a deficit raises one notification per recipient, updates it in place while it changes, and retracts it when it clears; no duplicates across samples; an =unknown= pool raises none; an operator deficit is never raised while the operator is =away=.
+    - [ ] A =NotificationKind= for the condition, evaluated after each aggregator sample per organization; an organization dropped from sampling retracts its live deficits.
+    - [ ] The manager is woken on start and clear (Fleet-Capacity.md § Delivery, Manager-Agent.md § Triggers) once that mechanism exists.
+
+*** Verification
+    - test_name: test_a_deficit_is_raised_updated_and_retracted
+      description: A deficit appears, grows and clears; each recipient sees one notification updated in place and then retracted.
+      status: pending
+
+** FBAL-M12: Backlog from the daemon's registered workspaces
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FBAL-M3
+   :complexity: medium
+   :requires: os.linux
+   :END:
+
+   Moved out of FBAL-M3 on 2026-12-09 (agent-upgrades). Fleet-Popup.md Data
+   feed: with no server the backlog comes from the daemon's registered
+   workspaces. Nothing records their local checkout paths today
+   (=WorkspaceCatalog= and the enrollment records hold ids only). Decided
+   (option a): record the canonical checkout root when =ah workspace enroll=
+   runs inside a checkout.
+
+*** Deliverables
+    - [ ] Tests first: =ah workspace enroll= inside a checkout records its root; the balance sums the ready work of every recorded root whose marker names a catalog workspace.
+    - [ ] No recorded workspace leaves the backlog =unknown=; one unreadable workspace makes it =unknown=, never 0.
+
+*** Verification
+    - test_name: e2e_the_backlog_sums_the_registered_workspaces
+      description: A daemon with two enrolled checkouts reports the ready work of both; removing one checkout's files makes the backlog unknown.
+      status: pending
 
 * References
   - =~/ah/tray-audit.md= and =~/ah/tray-decisions.md= (Q3).

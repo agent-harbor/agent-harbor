@@ -1,0 +1,33 @@
+#+TITLE: The org chart's heading is 20 px semibold, its load error has no Retry and its empty state no action
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/app/src/components/org-chart/OrgChartPageView.tsx= (=OrgChartPageView=)
+  :spec: =specs/Design-System/WebUI/dashboard.md= DASH-39, DASH-50
+  :severity: low -- three numbered details of a secondary view differ
+  :END:
+
+* Observed
+
+  - Heading: =<h2 class="text-xl font-semibold text-heading">= (=OrgChartPageView.tsx:47@0abed1535a=) — 20 px / 600.
+  - Load error: a =role="alert"= box with the message only (lines 97-104), no Retry.
+  - No workspaces: a =<p>= "No workspaces yet. Create one from the workspace switcher." (lines 110-113), no action.
+
+* Expected
+
+  specs/Design-System/WebUI/dashboard.md:250-256@0abed1535a (DASH-39): "content heading 24 px bold `h2` ... no workspaces (empty state with action), load error (inline error + Retry)"; DASH-50 (specs/Design-System/WebUI/dashboard.md:329@0abed1535a): "page heading (Org chart) 24 px/700".
+
+* Evidence
+
+  Read of OrgChartPageView.tsx:44-113@0abed1535a. Inferred from code reading at 0abed1535a; nothing was run.
+
+* Reproduction / test idea
+
+  Stories =pages-org-chart--load-error= and =--no-workspaces=: expect a Retry button / an action button; =--department-owner-live=: h2 computed 24 px / 700.
+
+* Related
+
+  —

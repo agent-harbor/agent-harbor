@@ -1,0 +1,497 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Sandbox Profiles SBP-M4: a sandbox setting no Linux `local` launch path
+//! enforces is refused before anything is launched, naming the field, never
+//! silently ignored (`specs/Sandboxing/Sandbox-Spec.md` § "Backend
+//! admission"; `milestones/2026-09-29-Sandbox-Profiles.milestones.org`,
+//! SBP-M4).
+//!
+//! Each case runs the real `ah` binary, `ah sandbox` or `ah agent start`,
+//! with one setting at a value its launch path was measured not to enforce
+//! (from inside the sandbox, against an unconfined control): `containers =
+//! false` (nested user namespaces are still created), `vms = false` (no
+//! launcher reads it), `debug = false` (ptrace is not denied), a
+//! `mmap-exec` policy other than `allow` or an allowlist (no launcher reads
+//! them) and, under `ah agent start`, `tmpfs-size` (its `/tmp` keeps a fixed
+//! size). The setting comes from a flag, from an `AH_SANDBOX_*` variable or
+//! from the user configuration. Each must exit `2` with
+//! `sandbox_field_not_enforced`, the field's name and "not enforced on this
+//! backend yet", and the command it was given must not have run: it would
+//! have created a marker file in the workspace, and the marker is absent.
+//!
+//! Controls: the same launch with no setting runs the command (the marker
+//! appears), so an absent marker is the refusal, not a command that could
+//! never run; and the values the path enforces are admitted and run:
+//! `ah sandbox --tmpfs-size`, `--allow-kvm yes`, and `--no-escape`, whose
+//! refusal waits on the REST `local-sandbox` substrate's specification.
+//! `ah_sandbox_enforces_tmpfs_size` observes the one value admitted because
+//! it is enforced: `ah sandbox`'s private `/tmp` refuses a write beyond
+//! `--tmpfs-size` that it takes at the default size, and the host takes.
+//!
+//! **Mocks, and why.** `ah agent start` launches a stand-in `claude`
+//! (`AH_CLAUDE_BINARY`, a shell script) whose only act is to create the
+//! marker, as `agent_start_configured_limits_linux.rs` does: the question is
+//! whether the launch reaches the agent at all. Everything else is real:
+//! the `ah` binary, the resolver, admission, and for the controls the
+//! sandbox and its delegated cgroup.
+//!
+//! Run with `just test-rust-package-focused ah-cli -E
+//! "binary_id(=ah-cli::sandbox_unenforced_refusals_linux)"`.
+
+#![cfg(target_os = "linux")]
+
+use ah_process_output::ReliableOutput as _;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+const AH: &str = env!("CARGO_BIN_EXE_ah");
+
+/// The file the launched command creates in its workspace.
+const MARKER: &str = "launched.marker";
+
+/// The test's scratch tree and log.
+struct Harness {
+    scratch: tempfile::TempDir,
+    log_path: PathBuf,
+    log: std::fs::File,
+}
+
+impl Harness {
+    fn new(test: &str) -> Self {
+        let scratch = tempfile::Builder::new()
+            .prefix("ah-unenforced-")
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+            .expect("scratch dir");
+        for dir in ["home/ah", "bin"] {
+            std::fs::create_dir_all(scratch.path().join(dir)).expect("scratch subdir");
+        }
+        let log_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-logs/sandbox_unenforced_refusals_linux");
+        std::fs::create_dir_all(&log_dir).expect("log dir");
+        let log_path = log_dir.join(format!("{test}-{}.log", std::process::id()));
+        let log = std::fs::File::create(&log_path).expect("log file");
+        Self {
+            scratch,
+            log_path,
+            log,
+        }
+    }
+
+    fn home(&self) -> PathBuf {
+        self.scratch.path().join("home")
+    }
+
+    fn note(&mut self, msg: impl AsRef<str>) {
+        let _ = writeln!(self.log, "{}", msg.as_ref());
+    }
+
+    fn record(&mut self, what: &str, out: &Output) {
+        self.note(format!(
+            "== {what}: {:?}\n-- stdout --\n{}\n-- stderr --\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+
+    fn fail(&mut self, msg: impl AsRef<str>) -> ! {
+        self.note(format!("FAILED: {}", msg.as_ref()));
+        let size = std::fs::metadata(&self.log_path).map(|m| m.len()).unwrap_or(0);
+        panic!(
+            "{}\nfull log: {} ({size} bytes)",
+            msg.as_ref(),
+            self.log_path.display()
+        );
+    }
+
+    /// A fresh git workspace for one launch (`ah agent start` needs a
+    /// repository; `ah sandbox` does not mind one).
+    fn workspace(&mut self, name: &str) -> PathBuf {
+        let ws = self.scratch.path().join(format!("ws-{name}"));
+        std::fs::create_dir_all(&ws).expect("workspace");
+        for args in [
+            vec!["init", "-q"],
+            vec![
+                "-c",
+                "user.name=T",
+                "-c",
+                "user.email=test-user",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "x",
+            ],
+        ] {
+            let status = Command::new("git").args(&args).current_dir(&ws).status().expect("git");
+            if !status.success() {
+                self.fail(format!("git {args:?} in {}", ws.display()));
+            }
+        }
+        ws
+    }
+
+    /// Write (or, with `None`, remove) the user configuration `ah` reads
+    /// (`$AH_HOME/config.toml`).
+    fn user_config(&self, toml: Option<&str>) {
+        let path = self.home().join("ah").join("config.toml");
+        match toml {
+            Some(text) => std::fs::write(&path, text).expect("user configuration"),
+            None => {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+
+    /// An `ah` command with the scratch `$HOME` and `AH_HOME`, no inherited
+    /// session sockets and no inherited `AH_SANDBOX_*` setting.
+    fn ah(&self, ws: &Path) -> Command {
+        let mut command = Command::new(AH);
+        command
+            .current_dir(ws)
+            .env("HOME", self.home())
+            .env("AH_HOME", self.home().join("ah"))
+            .env("RUST_LOG", "warn")
+            .env("AH_LEAK_GC_ENABLED", "0")
+            .env("AH_CMDTRACE_LOG", "0")
+            .env("STACKABLE_HOOKS_LOG", "0")
+            .env_remove("XDG_CACHE_HOME")
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("CARGO_HOME")
+            .env_remove("AH_SANDBOX_PROFILE")
+            .env_remove("AH_SANDBOX_DEBUG")
+            .env_remove("AH_SANDBOX_VIA_DAEMON")
+            .env_remove("AH_TASK_MANAGER_SOCKET")
+            .env_remove("AH_CMDTRACE_SOCKET")
+            .env_remove("AH_CMDTRACE_SESSION_SOCKET")
+            .env_remove("AH_CMDTRACE_PARENT_SOCKET")
+            .env_remove("AH_RECORDER_IPC_SOCKET")
+            .env_remove("AH_NOTIFICATION_SOCKET")
+            .env_remove("AH_BRANCH_ID")
+            .env_remove("AH_BRANCH_PATH")
+            .env_remove("IN_AGENT_SHELL")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command
+    }
+}
+
+/// Where a setting comes from.
+#[derive(Clone, Copy, Debug)]
+enum Source<'a> {
+    /// Command-line flags.
+    Flags(&'a [&'a str]),
+    /// An environment variable and its value.
+    Env(&'a str, &'a str),
+    /// The user configuration's text.
+    Config(&'a str),
+}
+
+/// A launch path under test.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Launcher {
+    Sandbox,
+    AgentStart,
+}
+
+/// Run one launch of `path` with `source` in a fresh workspace; the command
+/// it runs creates [`MARKER`] there. Returns the output and whether the
+/// marker exists afterwards.
+fn launch(h: &mut Harness, label: &str, path: Launcher, source: Source<'_>) -> (Output, bool) {
+    let ws = h.workspace(label);
+    let marker = ws.join(MARKER);
+    let mut command = h.ah(&ws);
+    let (flags, env, config): (&[&str], Option<(&str, &str)>, Option<&str>) = match source {
+        Source::Flags(flags) => (flags, None, None),
+        Source::Env(name, value) => (&[], Some((name, value)), None),
+        Source::Config(text) => (&[], None, Some(text)),
+    };
+    h.user_config(config);
+    if let Some((name, value)) = env {
+        command.env(name, value);
+    }
+    match path {
+        Launcher::Sandbox => {
+            command
+                .arg("sandbox")
+                .args(flags)
+                .args(["--fs-snapshots", "disable", "--", "/bin/sh", "-c"])
+                .arg(format!("touch {}", marker.display()));
+        }
+        Launcher::AgentStart => {
+            let agent = h.scratch.path().join("bin").join(format!("claude-{label}"));
+            std::fs::write(
+                &agent,
+                format!(
+                    "#!/bin/sh\n\
+                     if [ \"$1\" = \"--version\" ]; then echo '1.2.3 (Claude Code)'; exit 0; fi\n\
+                     touch {}\n",
+                    marker.display()
+                ),
+            )
+            .expect("stand-in agent");
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755))
+                    .expect("chmod");
+            }
+            command
+                .args(["agent", "start", "--agent", "claude", "--sandbox"])
+                .args(flags)
+                .args([
+                    "--non-interactive",
+                    "--no-record",
+                    "--working-copy",
+                    "in-place",
+                    "--prompt",
+                    "hi",
+                    "--cwd",
+                ])
+                .arg(&ws)
+                .env("AH_CLAUDE_BINARY", &agent)
+                .env("ANTHROPIC_API_KEY", "sk-ant-not-a-real-key");
+        }
+    }
+    let out = command.reliable_output().expect("ah");
+    h.record(&format!("{path:?} [{label}] {source:?}"), &out);
+    h.user_config(None);
+    (out, marker.exists())
+}
+
+/// The launch must be refused naming `field`, and nothing launched.
+fn expect_refused(h: &mut Harness, label: &str, path: Launcher, source: Source<'_>, field: &str) {
+    let (out, launched) = launch(h, label, path, source);
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    if launched {
+        h.fail(format!(
+            "{path:?} {source:?}: the command ran, so the setting was ignored rather than refused"
+        ));
+    }
+    if out.status.code() != Some(2) {
+        h.fail(format!(
+            "{path:?} {source:?}: exit {:?}, not 2 (sandbox_field_not_enforced)",
+            out.status
+        ));
+    }
+    for needle in [
+        "sandbox_field_not_enforced",
+        &format!("`{field}`"),
+        "not enforced on this backend yet",
+    ] {
+        if !stderr.contains(needle) {
+            h.fail(format!(
+                "{path:?} {source:?}: stderr does not name {needle:?}: {stderr}"
+            ));
+        }
+    }
+}
+
+/// The launch must run its command.
+fn expect_launched(h: &mut Harness, label: &str, path: Launcher, source: Source<'_>) {
+    let (out, launched) = launch(h, label, path, source);
+    if !launched || !out.status.success() {
+        h.fail(format!(
+            "{path:?} {source:?}: exit {:?}, marker {launched}; the control must run its \
+             command (vacuity)",
+            out.status
+        ));
+    }
+}
+
+/// The unenforced values both launch paths refuse, by flag.
+const REFUSED_ON_BOTH: &[(&str, &[&str], &str)] = &[
+    (
+        "containers-no",
+        &["--allow-containers", "no"],
+        "nesting.containers",
+    ),
+    ("vms-no", &["--allow-vms", "no"], "nesting.vms"),
+    ("debug-no", &["--debug", "no"], "process.debug"),
+    (
+        "mmap-deny",
+        &["--mmap-exec-policy", "deny"],
+        "process.mmap_exec.policy",
+    ),
+    (
+        "mmap-allowlist",
+        &[
+            "--mmap-exec-policy",
+            "deny-with-allowlist",
+            "--mmap-exec-allow",
+            "/usr/bin/env",
+        ],
+        "process.mmap_exec.policy",
+    ),
+    (
+        "mmap-allow-only",
+        &["--mmap-exec-allow", "/usr/bin/env"],
+        "process.mmap_exec.allowlist",
+    ),
+];
+
+#[test]
+fn ah_sandbox_refuses_each_unenforced_value_before_launching() {
+    let mut h = Harness::new("ah_sandbox_refuses_each_unenforced_value_before_launching");
+    expect_launched(
+        &mut h,
+        "sandbox-control",
+        Launcher::Sandbox,
+        Source::Flags(&[]),
+    );
+    for (label, flags, field) in REFUSED_ON_BOTH {
+        expect_refused(
+            &mut h,
+            &format!("sandbox-{label}"),
+            Launcher::Sandbox,
+            Source::Flags(flags),
+            field,
+        );
+    }
+    expect_refused(
+        &mut h,
+        "sandbox-env-debug",
+        Launcher::Sandbox,
+        Source::Env("AH_SANDBOX_DEBUG", "no"),
+        "process.debug",
+    );
+    expect_refused(
+        &mut h,
+        "sandbox-config-containers",
+        Launcher::Sandbox,
+        Source::Config("[sandbox]\ncontainers = false\n"),
+        "nesting.containers",
+    );
+    // What `ah sandbox` enforces (or still admits) runs; that it enforces
+    // `--tmpfs-size` is `ah_sandbox_enforces_tmpfs_size`.
+    for (label, flags) in [
+        ("sandbox-tmpfs", &["--tmpfs-size", "8M"][..]),
+        ("sandbox-kvm-yes", &["--allow-kvm", "yes"][..]),
+        ("sandbox-no-escape", &["--no-escape"][..]),
+    ] {
+        expect_launched(&mut h, label, Launcher::Sandbox, Source::Flags(flags));
+    }
+}
+
+#[test]
+fn ah_agent_start_refuses_each_unenforced_value_before_launching() {
+    let mut h = Harness::new("ah_agent_start_refuses_each_unenforced_value_before_launching");
+    expect_launched(
+        &mut h,
+        "agent-control",
+        Launcher::AgentStart,
+        Source::Flags(&[]),
+    );
+    for (label, flags, field) in REFUSED_ON_BOTH {
+        expect_refused(
+            &mut h,
+            &format!("agent-{label}"),
+            Launcher::AgentStart,
+            Source::Flags(flags),
+            field,
+        );
+    }
+    // `ah agent start` keeps a fixed-size /tmp: `tmpfs-size` is refused
+    // there, from a flag or the configuration.
+    expect_refused(
+        &mut h,
+        "agent-tmpfs",
+        Launcher::AgentStart,
+        Source::Flags(&["--tmpfs-size", "8M"]),
+        "filesystem.tmpfs_size",
+    );
+    expect_refused(
+        &mut h,
+        "agent-config-tmpfs",
+        Launcher::AgentStart,
+        Source::Config("[sandbox]\ntmpfs-size = \"64m\"\n"),
+        "filesystem.tmpfs_size",
+    );
+    expect_refused(
+        &mut h,
+        "agent-env-debug",
+        Launcher::AgentStart,
+        Source::Env("AH_SANDBOX_DEBUG", "no"),
+        "process.debug",
+    );
+    // A memory limit alone moves `tmpfs-size`'s default, not a setting of
+    // it: admitted.
+    expect_launched(
+        &mut h,
+        "agent-memory-only",
+        Launcher::AgentStart,
+        Source::Flags(&["--memory-max", "2G"]),
+    );
+}
+
+/// The absolute path of `program` on `PATH`, so the script below does not
+/// depend on the sandbox's `PATH`. Links are kept: coreutils is one
+/// multi-call binary that dispatches on the name it is run as.
+fn tool(program: &str) -> String {
+    let output = Command::new("sh")
+        .args(["-c", &format!("command -v {program}")])
+        .reliable_output()
+        .expect("sh");
+    let found = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    assert!(
+        output.status.success() && found.starts_with('/'),
+        "this test needs `{program}` on PATH"
+    );
+    found
+}
+
+/// `ah sandbox`'s `tmpfs_size` cell is ✓ (which is why it is admitted there):
+/// under `--tmpfs-size 8M` a 16 MiB write into `/tmp` fails, while the same
+/// write succeeds in a sandbox at the default size and on the host (the
+/// unconfined control).
+#[test]
+fn ah_sandbox_enforces_tmpfs_size() {
+    let mut h = Harness::new("ah_sandbox_enforces_tmpfs_size");
+    let (dd, rm) = (tool("dd"), tool("rm"));
+    let fill = |out: &Path| {
+        format!(
+            "if {dd} if=/dev/zero of=/tmp/ah-unenforced-fill bs=1M count=16 2>/dev/null; \
+             then echo fill=ok; else echo fill=failed; fi > {out}; {rm} -f /tmp/ah-unenforced-fill",
+            out = out.display()
+        )
+    };
+    let observe = |h: &mut Harness, label: &str, flags: Option<&[&str]>| -> String {
+        let ws = h.workspace(label);
+        let out_file = ws.join("fill.out");
+        let out = match flags {
+            Some(flags) => h
+                .ah(&ws)
+                .arg("sandbox")
+                .args(flags)
+                .args(["--fs-snapshots", "disable", "--", "/bin/sh", "-c"])
+                .arg(fill(&out_file))
+                .reliable_output()
+                .expect("ah sandbox"),
+            None => Command::new("/bin/sh")
+                .args(["-c", &fill(&out_file)])
+                .current_dir(&ws)
+                .reliable_output()
+                .expect("host control"),
+        };
+        h.record(label, &out);
+        let seen = std::fs::read_to_string(&out_file).unwrap_or_default();
+        h.note(format!("{label}: {seen}"));
+        seen.trim().to_string()
+    };
+    let host = observe(&mut h, "tmpfs-host", None);
+    let default = observe(&mut h, "tmpfs-default", Some(&[]));
+    let small = observe(&mut h, "tmpfs-8m", Some(&["--tmpfs-size", "8M"]));
+    if host != "fill=ok" || default != "fill=ok" {
+        h.fail(format!(
+            "control: a 16 MiB write into /tmp must succeed on the host ({host:?}) and at the \
+             default size ({default:?}) (vacuity)"
+        ));
+    }
+    if small != "fill=failed" {
+        h.fail(format!(
+            "--tmpfs-size 8M: a 16 MiB write into /tmp gave {small:?}, not fill=failed"
+        ));
+    }
+}

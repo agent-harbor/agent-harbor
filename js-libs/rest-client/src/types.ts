@@ -1471,7 +1471,9 @@ export type InboxItemKind =
   | 'areq_approval'
   | 'interactive_command'
   // A call's verdict to confirm (Inbox-Prioritization.md; not listed by the server yet).
-  | 'call_verdict';
+  | 'call_verdict'
+  // A rough note the user has not reviewed (Inbox-Prioritization.md § Inbox Items).
+  | 'unreviewed_note';
 
 /** Why an inbox item is boosted one level. */
 export type InboxBoostReason = 'cache_warm' | 'recent';
@@ -1481,7 +1483,13 @@ export interface InboxItem {
   /** Stable while the item waits. */
   id: string;
   kind: InboxItemKind;
-  session: {
+  /**
+   * The session the item belongs to. Absent on an item no session raised: an
+   * `unreviewed_note`, and a `call_verdict` of a call no session started; its
+   * `explanation` names it then (API.md § Inbox). `inboxSessionLabel` and
+   * `inboxItemTitle` name every item.
+   */
+  session?: {
     id: string;
     title?: string;
     host?: string;
@@ -1524,6 +1532,13 @@ export interface InboxItem {
    */
   server?: string;
   /**
+   * The base URL of the connected server the item lives on, alongside
+   * `server` (any path prefix kept; no userinfo, query, fragment or trailing
+   * `/`). An item with no `session` opens under it: an `unreviewed_note` at
+   * `<serverOrigin>/notes?note=<id>`. Absent for the daemon's own items.
+   */
+  serverOrigin?: string;
+  /**
    * The request the agent parked under, when it named one: the feedback
    * request an answer to the item resolves (not an LLM request id).
    */
@@ -1550,6 +1565,20 @@ export interface InboxItem {
   command?: InboxInteractiveCommand;
   /** The call of a `call_verdict` item (not listed by the server yet). */
   call?: InboxCallVerdict;
+  /** The note of an `unreviewed_note` item; opened at `/notes?note=<id>` on its hub (under `serverOrigin` for a connected server's). */
+  note?: InboxNote;
+}
+
+/** The rough note an `unreviewed_note` item stands for (API.md § Inbox). */
+export interface InboxNote {
+  /** The note's id (the capturing client's UUID); the item's id is `note:<id>`. */
+  id: string;
+  /** When the note was captured (ISO 8601). */
+  capturedAt: string;
+  /** Where it was captured (`phone-app`, `webui`, …). */
+  surface: string;
+  /** The start of its redacted transcript, at most 120 characters; null when transcription failed. */
+  excerpt: string | null;
 }
 
 /** The call a `call_verdict` item's verdict is of; answered through
@@ -4739,6 +4768,27 @@ export interface AcceptInvitationResponse {
 }
 
 /**
+ * An invitation as `GET /api/v1/auth/invite/:token` describes it, before it is
+ * accepted (the platform's `InvitationDetailsResponse`).
+ */
+export interface InvitationDetailsResponse {
+  /** The inviting organization's display name. */
+  orgName: string;
+  /** The inviting organization's slug. */
+  orgSlug: string;
+  /** The address the invitation was sent to. */
+  email: string;
+  /** The role the invitation grants on acceptance. */
+  role: string;
+  /** When the invitation expires, ISO-8601 UTC. */
+  expiresAt: string;
+  /** `pending` (acceptable), `accepted` (already used) or `expired`. */
+  status: 'pending' | 'accepted' | 'expired';
+  /** The inviter's display name, when the server reports it. */
+  inviterName?: string;
+}
+
+/**
  * Request body for refreshing an access token.
  */
 export interface RefreshTokenRequest {
@@ -7204,8 +7254,12 @@ export interface CreateFeedbackRequest {
   attachments?: FeedbackAttachment[];
   /** Agent-supplied structured context */
   context?: unknown;
-  /** Optional session ID that created this request */
-  sessionId?: string;
+  /**
+   * The session that asks. Every feedback request names its session, so an
+   * async request is an inbox item of that session; the server refuses a
+   * request without it with `400`.
+   */
+  sessionId: string;
   /** Optional content directory metadata */
   contentDir?: string;
   /** Human-friendly timeout metadata */
@@ -10150,6 +10204,12 @@ export interface AccountResetCredits {
   device_id: string;
   /** The provider's field mapping is confirmed (Codex); `false` while unconfirmed (U, Claude). */
   confirmed?: boolean;
+  /** Every banked reset, usable now or not (Claude's grants; CLD-M10, AL-AREQ17). */
+  banked_count?: number | null;
+  /** When the soonest banked reset expires (Unix ms). */
+  expires_at_ms?: number | null;
+  /** The windows the soonest-expiring grant clears. */
+  expiring_window?: string | null;
 }
 
 /** One credential minted in an account (Q90). Never a secret. */
@@ -10697,6 +10757,21 @@ export interface OrgRoleNode {
   /** The role grants every category (`"*"`) */
   grantsAll: boolean;
   spendEnvelope?: SpendEnvelopeNode;
+  /** The role's spend this month; absent when the spend ledger was not read */
+  periodSpend?: RoleSpendNode;
+}
+
+/**
+ * A role's accumulated spend in the current calendar month (UTC), from the
+ * spend ledger's `role` scope (`RoleSpendNode`). API-equivalent USD.
+ */
+export interface RoleSpendNode {
+  /** `0` when the ledger was read and the role spent nothing */
+  spentUsd: number;
+  /** `spent / envelope * 100`; absent without a finite envelope */
+  envelopeUsedPercent?: number;
+  /** `100 - envelopeUsedPercent`, floored at zero; absent with it */
+  envelopeRemainingPercent?: number;
 }
 
 /** One person of the topology (`OrgPersonNode`). */

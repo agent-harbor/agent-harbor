@@ -646,6 +646,20 @@ Implements WHOME-AREQ9 for session search (operator 2026-11-18/19).
     store's account-key migration (Chat-History-Account-Key-Migration.md
     §3 step 11). That is HBR8's outstanding operator step in
     milestones/2026-10-18-History-Backfill-Robustness.milestones.org.
+- Governing spec sections (approved 2026-12-08 by session-search-mgr,
+  fsa-mgr may object; operator decisions HSS-AREQ10 and §10 question 13 of
+  Chat-History-Sync-State.md): specs/Hub-Synced-Session-Search.md HSS-AREQ10
+  and "On-demand chat sync and browser-automation chats (HSS6)": sync in
+  "=ah chat-history sync=" (and specs/CLI/chat-history.md "ah chat-history
+  sync"), the route in "The ingestion route"
+  (=crates/ah-rest-server/src/handlers/chat_history_import.rs=, never
+  =handlers/sessions.rs=), browser chats in "Browser-automation chats are
+  indexed when they are created" (with specs/Browser-Automation/README.md
+  "The =submitResearchBrief= result" and
+  specs/Encrypted-Chat-History-Database.md §5.2), and =source:= in "The
+  =source:= key on the hub" (with specs/Encrypted-Chat-History-Database.md
+  "A coding session's source on its index entry (HSS6)" and
+  specs/Federated-Session-Search.md §5).
 - [ ] =ah chat-history sync [--service chatgpt|...]=: an on-demand
   operation that imports exported or scraped chats into the hub index, safe
   to re-run (no duplicates).
@@ -670,8 +684,41 @@ Implements WHOME-AREQ9 for session search (operator 2026-11-18/19).
   differ; the HSS3 JSON output must not promise a score that is comparable
   across hubs unless that issue is fixed.
 *** Verification
-- test_name: chat sync idempotence
-  description: Two runs of the sync over the same export produce one hub entry per chat; an automated browser chat is searchable without running the sync.
+- test_name: chat_sync_idempotence
+  description: Two syncs of the same store leave one hub entry per chat; the second sends nothing; =--all= sends everything, the hub answers =unchanged= for each and changes no row; a chat sent from two devices of the vault is one entry. On SQLite and on a single-owner PostgreSQL hub.
+  status: pending
+- test_name: chat_sync_batches_resume_after_a_failed_batch
+  description: A batch that fails leaves the earlier ones acknowledged, and the next run sends only the rest.
+  status: pending
+- test_name: chat_import_route_refuses_another_vaults_bundle
+  description: Another vault's bundle is refused =wrong-recipient= or =unknown-source= without unlocking the vault, and a bundle of the hub's vault while it is locked is refused =vault-locked=; nothing is written (HSS-AREQ10).
+  status: pending
+- test_name: chat_import_route_refuses_a_session_capability_token
+  description: A session capability token is refused 403 and nothing is written; the API key and a token with the =chat_history_import= scope are admitted.
+  status: pending
+- test_name: chat_import_route_is_scoped_to_the_tenant_and_member
+  description: The rows land under tenant zero's member on SQLite and under =single-user= on the single-owner PostgreSQL hub; a multi-tenant server answers 501 before it reads the body.
+  status: pending
+- test_name: browser_chat_is_searchable_without_sync
+  description: An =ah ask= through the fake automation host is found on the hub by =source:browser= and a phrase of its answer, with no sync run; a continued ask appends its turns to the same entry.
+  status: pending
+- test_name: browser_chat_without_account_id_is_not_indexed
+  description: Without a =providerAccountId= the ask succeeds and reports =account-id-unavailable=; nothing is written locally or on the hub.
+  status: pending
+- test_name: private_ask_is_not_indexed_as_a_chat
+  description: A =--private= ask writes no chat locally and sends nothing to the hub.
+  status: pending
+- test_name: browser_chat_send_failure_is_retried_by_the_next_ask
+  description: With the hub unreachable an ask reports =hub-unreachable=; the next ask's send carries both chats, and both are found on the hub.
+  status: pending
+- test_name: browser_chat_survives_a_later_backfill
+  description: A backfilled copy with a source capture replaces the body, keeps =agent_ask=, and stays one entry.
+  status: pending
+- test_name: source_filter_operator_matrix
+  description: A hub seeded with one item of each source returns exactly the matching items for each =source:= value, its negation and alternatives, through the route's parameters and through =q=; chat hits are ordered among coding hits by tier, then phrase, then recency, on both backends.
+  status: pending
+- test_name: coding_source_is_written_and_filled_on_both_backends
+  description: =ah-local-db=: an entry of a native and of an imported session carries =native= and =imported=; an entry with NULL is filled by the catch-up without a re-render; the CHECK refuses a value on a chat row; a filter by each value finds only its entries past the candidate cap.
   status: pending
 
 ** HSS7: Acceptance runbook on the hub

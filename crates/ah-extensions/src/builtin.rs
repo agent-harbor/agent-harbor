@@ -611,6 +611,107 @@ fn private_temp_cache_root() -> Result<PathBuf> {
     }
 }
 
+/// The most manifest texts [`parsed_manifest`] keeps. Each ah-lib tier
+/// contributes one text per built-in; when an edited overlay brings this many,
+/// the cache starts over rather than grow.
+const MANIFEST_CACHE_CAPACITY: usize = 256;
+
+/// What parsing one manifest text gave: the validated manifest, or the error's
+/// chain of messages, outermost first.
+type ParsedManifest = std::result::Result<ExtensionManifest, Vec<String>>;
+
+/// The parsed manifests by their text. Every configuration resolution
+/// discovers the built-ins, and parsing and validating their manifests was
+/// most of its cost (a daemon resolves its configuration every few seconds),
+/// while the texts rarely change. The text is the key, so an edited manifest
+/// is parsed again; validation reads nothing but the manifest, so a text gives
+/// the same result every time. Each text is parsed once, however many threads
+/// discover it together: they wait on its one cell.
+static MANIFEST_CACHE: std::sync::LazyLock<ManifestCells> =
+    std::sync::LazyLock::new(Default::default);
+
+/// One cell per manifest text, filled by the first thread to parse it.
+type ManifestCells = std::sync::Mutex<
+    std::collections::HashMap<String, std::sync::Arc<std::sync::OnceLock<ParsedManifest>>>,
+>;
+
+static MANIFEST_CACHE_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MANIFEST_CACHE_MISSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How the built-in manifests were read since the process started: `hits`
+/// reused a parsed text, `misses` parsed one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ManifestCacheCounts {
+    /// Reads served a manifest parsed before.
+    pub hits: u64,
+    /// Reads that parsed their manifest's text.
+    pub misses: u64,
+}
+
+/// The built-in manifest cache's counts so far, for a periodic log line.
+pub fn manifest_cache_counts() -> ManifestCacheCounts {
+    use std::sync::atomic::Ordering;
+    ManifestCacheCounts {
+        hits: MANIFEST_CACHE_HITS.load(Ordering::Relaxed),
+        misses: MANIFEST_CACHE_MISSES.load(Ordering::Relaxed),
+    }
+}
+
+/// The validated manifest `text` holds, parsed at most once per text
+/// ([`MANIFEST_CACHE`]). An error comes back with the same messages a fresh
+/// parse gives.
+fn parsed_manifest(text: String) -> Result<ExtensionManifest> {
+    use std::sync::atomic::Ordering;
+    let cell = {
+        let mut entries = MANIFEST_CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key: &str = &text;
+        match entries.get(key) {
+            Some(cell) => std::sync::Arc::clone(cell),
+            None => {
+                if entries.len() >= MANIFEST_CACHE_CAPACITY {
+                    entries.clear();
+                }
+                let cell = std::sync::Arc::new(std::sync::OnceLock::new());
+                entries.insert(key.to_string(), std::sync::Arc::clone(&cell));
+                cell
+            }
+        }
+    };
+    let mut parsed_here = false;
+    let parsed = cell.get_or_init(|| {
+        parsed_here = true;
+        parse_manifest(&text)
+    });
+    if parsed_here {
+        MANIFEST_CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
+    } else {
+        MANIFEST_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
+    }
+    match parsed {
+        Ok(manifest) => Ok(manifest.clone()),
+        Err(chain) => {
+            let mut messages = chain.iter().rev();
+            let mut error = anyhow::anyhow!(messages.next().cloned().unwrap_or_default());
+            for message in messages {
+                error = error.context(message.clone());
+            }
+            Err(error)
+        }
+    }
+}
+
+/// Parse and validate one manifest text.
+fn parse_manifest(text: &str) -> ParsedManifest {
+    #[cfg(test)]
+    tests::note_parse(text);
+    fn parse(text: &str) -> Result<ExtensionManifest> {
+        let manifest: ExtensionManifest = toml::from_str(text).context("parse the manifest")?;
+        manifest.validate()?;
+        Ok(manifest)
+    }
+    parse(text).map_err(|error| error.chain().map(ToString::to_string).collect())
+}
+
 /// Read and validate one built-in's manifest from wherever it resolved.
 fn read_builtin(name: &str, dir: AssetDir) -> Result<BuiltinExtension> {
     let tier = dir.tier();
@@ -640,9 +741,7 @@ fn read_builtin(name: &str, dir: AssetDir) -> Result<BuiltinExtension> {
             (text, Location::Embedded(files))
         }
     };
-    let manifest: ExtensionManifest =
-        toml::from_str(&manifest_text).context("parse the manifest")?;
-    manifest.validate()?;
+    let manifest = parsed_manifest(manifest_text)?;
     if manifest.name != name {
         bail!(
             "its manifest is named '{}', but a built-in's manifest name must match its directory",
@@ -725,6 +824,155 @@ fn materialize_embedded(
 mod tests {
     use super::*;
     use crate::store::DirExtensionStore;
+
+    /// How many times each manifest text was parsed ([`parse_manifest`]).
+    /// Tests share the process-wide cache, so each counts only the texts it
+    /// wrote, which name it.
+    static PARSES: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, usize>>> =
+        std::sync::LazyLock::new(Default::default);
+
+    pub(super) fn note_parse(text: &str) {
+        *PARSES.lock().unwrap().entry(text.to_string()).or_default() += 1;
+    }
+
+    fn parses_of(text: &str) -> usize {
+        PARSES.lock().unwrap().get(text).copied().unwrap_or_default()
+    }
+
+    /// The manifest texts under `root`'s built-ins.
+    fn manifest_texts(root: &Path) -> Vec<String> {
+        let mut texts: Vec<String> = std::fs::read_dir(root.join(BUILTIN_CATEGORY))
+            .unwrap()
+            .map(|entry| {
+                std::fs::read_to_string(entry.unwrap().path().join(EXTENSION_MANIFEST_FILENAME))
+                    .unwrap()
+            })
+            .collect();
+        texts.sort();
+        texts
+    }
+
+    /// The built-ins of `catalog` named with `prefix`: name, tier, manifest.
+    fn entries_named(
+        catalog: &BuiltinCatalog,
+        prefix: &str,
+    ) -> Vec<(String, AssetTier, ExtensionManifest)> {
+        catalog
+            .entries()
+            .filter(|entry| entry.name.starts_with(prefix))
+            .map(|entry| (entry.name.clone(), entry.tier, entry.manifest.clone()))
+            .collect()
+    }
+
+    /// Hub Hot-Path Performance A1: a configuration resolution discovers the
+    /// built-ins every time, and a second discovery of the same manifests
+    /// parses none of them again, yet lists the same built-ins.
+    #[test]
+    fn a_second_discovery_parses_no_manifest_again() {
+        let overlay = tempfile::tempdir().unwrap();
+        for name in ["a1-once-alpha", "a1-once-beta", "a1-once-gamma"] {
+            write_builtin(overlay.path(), name, Some(true));
+        }
+        let ah_lib = AhLib::new(None, Some(overlay.path().into()));
+        let first = BuiltinCatalog::discover(&ah_lib);
+        let second = BuiltinCatalog::discover(&ah_lib);
+        for text in manifest_texts(overlay.path()) {
+            assert_eq!(
+                parses_of(&text),
+                1,
+                "discover parsed a manifest again: {text}"
+            );
+        }
+        let listed = entries_named(&first, "a1-once-");
+        assert_eq!(listed.len(), 3, "{:?}", first.problems());
+        assert_eq!(entries_named(&second, "a1-once-"), listed);
+    }
+
+    /// Two threads discovering the same manifests at once parse each one once,
+    /// and both list them whole.
+    #[test]
+    fn concurrent_discoveries_parse_each_manifest_once() {
+        let overlay = tempfile::tempdir().unwrap();
+        for name in ["a1-together-alpha", "a1-together-beta"] {
+            write_builtin(overlay.path(), name, None);
+        }
+        let ah_lib = AhLib::new(None, Some(overlay.path().into()));
+        let start = std::sync::Barrier::new(2);
+        let [first, second] = std::thread::scope(|scope| {
+            let discover = || {
+                start.wait();
+                entries_named(&BuiltinCatalog::discover(&ah_lib), "a1-together-")
+            };
+            let a = scope.spawn(discover);
+            let b = scope.spawn(discover);
+            [a.join().unwrap(), b.join().unwrap()]
+        });
+        for text in manifest_texts(overlay.path()) {
+            assert_eq!(
+                parses_of(&text),
+                1,
+                "discover parsed a manifest again: {text}"
+            );
+        }
+        assert_eq!(first.len(), 2);
+        assert_eq!(first, second);
+    }
+
+    /// An edited manifest is parsed again: the catalog shows the new text.
+    #[test]
+    fn an_edited_manifest_is_read_anew() {
+        let overlay = tempfile::tempdir().unwrap();
+        write_builtin(overlay.path(), "a1-edited", Some(true));
+        let ah_lib = AhLib::new(None, Some(overlay.path().into()));
+        let before = BuiltinCatalog::discover(&ah_lib);
+        assert_eq!(
+            before.get("a1-edited").unwrap().default_enabled(),
+            Some(true)
+        );
+
+        write_builtin(overlay.path(), "a1-edited", Some(false));
+        let after = BuiltinCatalog::discover(&ah_lib);
+        assert_eq!(
+            after.get("a1-edited").unwrap().default_enabled(),
+            Some(false),
+            "a changed manifest was served from the cache"
+        );
+        let [text] = manifest_texts(overlay.path()).try_into().unwrap();
+        assert_eq!(parses_of(&text), 1);
+    }
+
+    /// A manifest that does not parse is reported, with its parser's
+    /// message, on every discovery, not only the one that parsed it.
+    #[test]
+    fn an_unparsable_manifest_is_reported_on_every_discovery() {
+        let overlay = tempfile::tempdir().unwrap();
+        let dir = overlay.path().join(BUILTIN_CATEGORY).join("a1-broken");
+        std::fs::create_dir_all(&dir).unwrap();
+        let text = "name = \"a1-broken\"\nversion = \n";
+        std::fs::write(dir.join(EXTENSION_MANIFEST_FILENAME), text).unwrap();
+        let fresh = format!(
+            "{:#}",
+            toml::from_str::<ExtensionManifest>(text).unwrap_err()
+        );
+        let ah_lib = AhLib::new(None, Some(overlay.path().into()));
+        let problems = |catalog: &BuiltinCatalog| -> Vec<String> {
+            catalog
+                .problems()
+                .iter()
+                .filter(|problem| problem.contains("a1-broken"))
+                .cloned()
+                .collect()
+        };
+        let first = problems(&BuiltinCatalog::discover(&ah_lib));
+        let second = problems(&BuiltinCatalog::discover(&ah_lib));
+        assert_eq!(first.len(), 1, "{first:?}");
+        assert!(
+            first[0].contains("parse the manifest") && first[0].contains(fresh.trim()),
+            "the problem lost its cause: {first:?} / {fresh}"
+        );
+        assert_eq!(second, first, "the problem lost its cause");
+        assert_eq!(parses_of(text), 1);
+    }
 
     fn write_builtin(root: &Path, name: &str, default_enabled: Option<bool>) {
         let dir = root.join(BUILTIN_CATEGORY).join(name);

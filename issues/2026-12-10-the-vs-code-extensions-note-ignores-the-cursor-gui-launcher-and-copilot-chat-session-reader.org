@@ -1,0 +1,62 @@
+#+TITLE: The VS Code extensions note says to use the Cursor and Copilot CLIs "not the extension", ignoring Agent Harbor's Cursor GUI launcher and Copilot Chat session reader
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 0abed1535a29 (spec-vs-implementation audit, code reading; not run)
+  :area: =specs/3rd-Party-Agents/VS-Code-Extensions-Note.md= (§ "Cursor VS Code Extension", § "GitHub Copilot VS Code Extension")
+  :kind: stale
+  :severity: low
+  :source: audit-ah-3p-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The note's per-extension guidance reads as if Agent Harbor has no IDE
+  integration for either product: "*Agent Harbor integration*: Use
+  cursor-cli, not the VS Code extension." and, for Copilot, "*Agent Harbor
+  integration*: Use standalone CLI, not extension."
+
+  At 0abed1535a29 Agent Harbor integrates both IDE products:
+
+  - =AgentSoftware::Cursor= ("Cursor GUI agent") is a direct launcher
+    (=has_direct_launcher()= in =crates/ah-domain-types/src/agent.rs=),
+    exposed as =ah cursor-gui= (=crates/ah-cli/src/agent_launchers.rs=,
+    =crates/ah-cli/src/main.rs=), and =specs/3rd-Party-Agents/Cursor.md=
+    documents it.
+  - =AgentType::CopilotChat= (=crates/ah-core/src/observed_events.rs=) and
+    =crates/ah-agents/src/session_watchers/copilot_chat.rs= read VS Code
+    Copilot Chat sessions (read-only ingestion).
+
+  The note mentions neither.
+
+* Expected
+
+  Not specified. Proposed: the two sections name what Agent Harbor does
+  with each IDE today (Cursor: launched by =ah cursor-gui= per
+  =Cursor.md=; Copilot Chat: sessions read, not launched) and link to the
+  owning specs, keeping the CLI recommendation for headless use.
+
+* Evidence
+
+  Inferred from reading at 0abed1535a29 (re-checked at 70a2eb2caeb7); nothing was run.
+
+  - =grep -n 'Agent Harbor integration' specs/3rd-Party-Agents/VS-Code-Extensions-Note.md=
+  - =grep -n 'Cursor GUI' crates/ah-domain-types/src/agent.rs=
+  - =ls crates/ah-agents/src/session_watchers/copilot_chat.rs=
+
+  Severity: low (documentation).
+
+* Related
+
+  - The ah-cli-a audit claimed a separate defect in =ah cursor-gui='s sandbox flags (audit-claim ledger; not yet filed).
+  - =2026-12-10-the-vs-code-extensions-note-counts-windsurf-crush-and-groq-among-twelve-integrated-cli-agents.org=
+
+* Confirmation
+
+  Not yet confirmed.
+
+  No program run can demonstrate this: it is documentation text the code has
+  moved past. It is confirmed by an independent reader re-checking the quotes
+  in * Observed against the cited code at the current tip, and closed by the
+  edit to the document.

@@ -1,0 +1,82 @@
+#+TITLE: Fleet-Popup.md still specifies the header burn sparkline, an Accounts capacity row and the balance square without marking them superseded
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: specs/Fleet-Balance/Fleet-Popup.md; crates/ah-background/src/fleet_popup/view_model.rs (=header_rows=, =capacity_rows=)
+  :spec: specs/Fleet-Balance/Fleet-Popup.md § Layout, § Header, § Accessibility, § Testing Strategy
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-fb, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  Fleet-Popup.md marks some passages it no longer means as superseded (the
+  headline, bars and square of § Balance; § Fleet). Others it leaves
+  unmarked, and those contradict its own amendments and Fleet-Summary.md's
+  design status:
+
+  1. *Header burn sparkline.* § Header: "Under it, a 24 px sparkline of the
+     last hour's burn rate with the target as a thin solid line at two
+     thirds of its height". The 2026-11-24 amendment lists "the burn
+     sparkline" as current. Fleet-Summary.md's design status marks "the
+     header's burn sparkline" Superseded (2026-11-25): the Token burn
+     indicator is that plot. The popup draws no header sparkline.
+  2. *An "Accounts" row.* The amended 2026-11-25 layout drawing labels a
+     capacity row "Accounts ... 22". § Balance's own 2026-11-25 amendment
+     says the capacities are You, *Inference*, Machines and Ready work
+     ("'Accounts' is no longer a capacity name"). The popup labels the row
+     "Inference".
+  3. *The balance square.* § Accessibility says "the square carries the
+     name Fleet-Summary.md → Accessibility gives it". § Testing Strategy
+     requires "Balance square. Fixture snapshots … render the square's
+     documented corners in both themes". The square is superseded and
+     removed from the code (Fleet-Summary.md design status).
+
+  An implementer of STL-M13/M14 working from this approved document would
+  add a sparkline above the indicators, or write square tests.
+
+* Expected
+
+  Each superseded passage marked superseded, or removed, as § Balance's
+  headline, bars and square already are. Specifically:
+  - § Header without the sparkline;
+  - the layout's row "Inference";
+  - § Accessibility naming the four capacity rows only;
+  - § Testing Strategy without the square.
+  The old drill-down link =agent-harbor://fleet/<factor>= of § Balance is
+  covered by the deep-link draft.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  At agents 3ea0520f05:
+  - =specs/Fleet-Balance/Fleet-Popup.md=: lines 223-229 (header sparkline), 204 (layout "Accounts"), 245-249 ("'Accounts' is no longer a capacity name"), 386-390 (accessibility: the square), 427-429 (testing: the square)
+  - =specs/Fleet-Balance/Fleet-Summary.md=: line 82 (design status: the header's burn sparkline and the square superseded; "the square is removed from the code"), 762-771
+  - =crates/ah-background/src/fleet_popup/view_model.rs=: lines 540-587 (=header_rows=: no sparkline), 1099-1101 (=capacity_rows=: =capacity_name= "Inference")
+
+* Related
+
+  Cross-session claim (ah-ds-a, 2026-12-10):
+  =issues/2026-12-10-fleet-summary-and-fleet-popup-still-call-the-dialog-under-redesign-after-it-was-settled.org=
+  covers the "under redesign" wording, not these passages. See also
+  =2026-12-10-fleet-summary-keeps-superseded-text-that-contradicts-its-settled-rules.org=
+  and
+  =2026-12-10-the-fleet-summary-specifies-the-tray-deep-links-into-the-dialog-in-two-incompatible-forms.org=
+  (same audit).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  A spec review only. After the fix, this search finds no line outside a
+  passage marked superseded; today it finds lines 204, 223, 388 and 427:
+
+  : rg -n 'Accounts   |24 px sparkline|square carries|Balance square\.' specs/Fleet-Balance/Fleet-Popup.md
+
+  Negative control: § Balance's superseded record ("Bars", "the balance
+  square") stays, marked.

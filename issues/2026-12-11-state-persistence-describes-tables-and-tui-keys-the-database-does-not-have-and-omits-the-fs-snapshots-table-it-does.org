@@ -1,0 +1,99 @@
+#+TITLE: State-Persistence describes tables and TUI keys the database does not have, and denies the fs_snapshots table it does
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-local-db/migrations/ (20260921000001_genesis); crates/ah-tui/src/settings.rs (default_agents)
+  :spec: =specs/State-Persistence.md= "Schema-ownership index", "SQL Schema (SQLite dialect)", "TUI State Persistence", "Server Executor State", "Filesystem Snapshots"
+  :severity: low
+  :kind: divergence
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+  The specification calls itself the owner of the base local schema
+  (=specs/State-Persistence.md:5@56b0a9b1b7=, =:60-68=). Read against the
+  migrations at =56b0a9b1b7= (218 tables, lineage starting at
+  =20260921000001_genesis=):
+
+  1. The four server executor tables the index assigns to "this file"
+     (=executors=, =executor_capabilities=, =executor_metadata=,
+     =executor_history=, =:68=, defined at =:262-314=) exist in no
+     migration and no code reads them. The executor tables that do exist are
+     others (=executor_gateways=, =executor_session_assignments=,
+     =executor_features=, =executor_team_authorizations=, ...,
+     =20260921000001_genesis.up.sql:555-640@56b0a9b1b7=). The "Persistent
+     State" and "State Synchronization" rules (load identities and
+     capabilities from these tables at startup, write enrollments to them)
+     have nothing to act on.
+  2. An =fs_snapshots= table exists (=genesis.up.sql:653-662@56b0a9b1b7=), is
+     written and read by =FsSnapshotStore=
+     (=crates/ah-local-db/src/models.rs:4669-4860@56b0a9b1b7=), and backs the
+     REST session snapshot routes (=crates/ah-rest-server/src/handlers/sessions.rs:1371-1515@56b0a9b1b7=).
+  3. =tasks= is keyed by a text id with =prompt=, =workspace_path=, =status=
+     and timestamps, and a session points at its task (=sessions.task_id=);
+     the specification's =tasks.session_id=, =branch=, =delivery=,
+     =instances=, =labels= and =browser_*= columns do not exist
+     (=genesis.up.sql:1527-1534=, =:1384-1404@56b0a9b1b7=). =drafts= has
+     =models=, not =agents= (=:490-498=). =sessions.repo_id=, =agent_id= and
+     =runtime_id= are nullable, and =sessions.status= holds the
+     =SessionStatus= values (=queued= ... =interrupted=), not
+     =created|running|failed|succeeded|cancelled=.
+  4. No code sets or reads =PRAGMA user_version=, and the migration
+     =20260618000002_add_instance_leases= is not in the lineage;
+     =instance_leases= is created by the genesis migration
+     (=genesis.up.sql:715=).
+  5. Nothing reads or writes the =kv= keys =tui.last_agents=,
+     =tui.last_repository= or =tui.last_branch=; =KvStore= has no caller
+     outside =ah-local-db=. A new TUI draft takes its agents from the
+     configuration key =default-agents= (=crates/ah-tui/src/settings.rs:3070-3092@56b0a9b1b7=),
+     which confirming a selection does not update.
+
+* Expected
+  =specs/State-Persistence.md:5@56b0a9b1b7=: "It defines ... the base local
+  SQL schema used by the local state database"; =:68=: the executor tables
+  are owned by "this file". =:390@56b0a9b1b7=: "The local SQLite database
+  does not include an =fs_snapshots= table", and =:392=: snapshot
+  enumeration "queries the provider directly rather than relying on a local
+  mirror". =:124= =PRAGMA user_version = 3;= and =:342-343= "migration
+  =20260618000002_add_instance_leases=, schema =user_version= 3", which
+  =:396= itself contradicts ("recorded in its tracking table, not =PRAGMA
+  user_version=").
+  =:241-251@56b0a9b1b7= ("TUI State Persistence"): last selected agents in
+  =kv= (=user=, =tui.last_agents=), "Automatically updated whenever a user
+  confirms agent selection", last repository =tui.last_repository=, last
+  branch per repository =tui.last_branch= (=repo-user=).
+
+* Evidence
+  Read at agents 56b0a9b1b7; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Comparison of the specification with the migrations and code at
+  =56b0a9b1b7=; nothing run. For example:
+  =grep -h -o -E '^CREATE TABLE [a-z_]+' crates/ah-local-db/migrations/*.up.sql | grep -c executor= finds no =executors= /
+  =executor_capabilities= / =executor_metadata= / =executor_history=, and
+  =rg 'tui\.last_' crates/= finds nothing.
+
+* Related
+  - ah-top-1 recorded that § "Relationship to Prior Drafts" still says there
+    is no local daemon and the CLI writes SQLite directly (cross-session
+    ledger); ah-top-5 recorded the =state.db= location of Local-Mode.md.
+  - =milestones/2026-11-24-Hub-Hot-Path-Performance.milestones.org= HHP-M9
+    plans the page-cache sizing of § "Concurrency and Locking"; not part of
+    this record.
+  - Searched =issues/= for =executor_capabilities=, =fs_snapshots=,
+    =user_version=, =tui.last_= and the cross-session ledger; no record.
+
+* Confirmation
+  Not yet confirmed. For items 1-4, a doc check: assert that every table
+  =specs/State-Persistence.md= assigns to "this file" (=executors=,
+  =executor_capabilities=, =executor_metadata=, =executor_history=) has a
+  =CREATE TABLE= in =crates/ah-local-db/migrations/=, and that a table the
+  migrations create (=fs_snapshots=) is not denied at :390; both fail today.
+  Control: the same check for =instance_leases= and =drafts= passes. Test
+  idea for item 5: choose two
+  agents in a TUI draft, quit, restart, open a new draft: per the
+  specification the two agents are preselected; per the code the
+  =default-agents= configuration decides. Control: with =default-agents=
+  set, a new draft preselects those agents today.

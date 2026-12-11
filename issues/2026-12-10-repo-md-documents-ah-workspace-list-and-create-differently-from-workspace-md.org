@@ -1,0 +1,56 @@
+#+TITLE: =specs/CLI/repo.md= documents =ah workspace list= and =ah workspace create= differently from =specs/CLI/workspace.md= and the binary
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =specs/CLI/repo.md=, =specs/CLI/workspace.md=, =crates/ah-cli/src/workspace_cmd.rs= (=WorkspaceCommands::List=, =WorkspaceCommands::Create=, =run_create=)
+  :spec: =specs/CLI/repo.md= § "ah workspace list", "ah workspace create", lines 245-273 @0abed1535a; =specs/CLI/workspace.md= § "ah workspace list" lines 29-42, § "ah workspace create" lines 336-347 @0abed1535a
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  Two spec files define the same commands:
+
+  - =specs/CLI/repo.md:257-268@0abed1535a=: =ah workspace create [OPTIONS]
+    <DIR_OR_URL>...=, =--name= "required in local mode", =--description=;
+    local mode "creates/updates a named workspace ... with the provided
+    repositories; ... git URLs are recorded"; server mode "proxies to
+    REST". Line 251: =ah workspace list= with =--agent codex-cloud= lists
+    Codex Cloud workspaces.
+  - =specs/CLI/workspace.md:339-347@0abed1535a=: =ah workspace create
+    <PATH> [OPTIONS]= places an =.ah-workspace= marker, =--name= optional,
+    refused when a marker exists; =ah workspace list [--format]= lists the
+    catalog.
+
+  The binary follows =workspace.md=: =WorkspaceCommands::Create { path,
+  name }= (=crates/ah-cli/src/workspace_cmd.rs:65-72=), =List { format,
+  target }= (=:35-40=). No =DIR_OR_URL...=, =--description= or
+  =--agent= exists there.
+
+* Expected
+
+  One definition. =workspace.md= is the command group's own file and
+  matches the code; the =repo.md= sections should be removed or replaced
+  by a link.
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Spec reading of both files at 0abed1535a and of the clap definitions.
+
+* Related
+
+  None found.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  =ah workspace create --name x --description y ~/a ~/b= is refused
+  (=unexpected argument '--description'=).

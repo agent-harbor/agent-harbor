@@ -462,6 +462,40 @@ impl LaunchAccountAffinity {
         Ok(())
     }
 
+    /// Record the workspace facts of this launch (`facts`: the repositories
+    /// the workspace includes and whether the session's view is a subset of
+    /// it, [`crate::agent::repo_llm_policy::launch_workspace_facts`]) on the
+    /// session's exposure record, beside the exposure set
+    /// (`specs/Credentials-Management.md`, "History exposure, in general" and
+    /// "What the record holds, and how it grows"). Every launch of a known
+    /// session records them, whatever account it runs on (ambient
+    /// credentials, the remote proxy's) and whether or not a policy restricts
+    /// the workspace; a continuation's launch records its own. They decide
+    /// nothing about which account the launch may use, so a failure to record
+    /// them is logged, never a launch failure.
+    pub async fn record_workspace_facts(
+        &self,
+        record: &SessionRecord,
+        facts: &ah_domain_types::WorkspaceFacts,
+    ) {
+        let Some(store) = self.store() else {
+            return;
+        };
+        match store.record_workspace_facts(&record.id, facts).await {
+            Ok(true) => {
+                debug!(session_id = %record.id, ?facts, "Recorded the launch's workspace facts")
+            }
+            Ok(false) => warn!(
+                session_id = %record.id,
+                "The session has no row to record the launch's workspace facts on"
+            ),
+            Err(error) => warn!(
+                session_id = %record.id,
+                "Could not record the launch's workspace facts: {error}"
+            ),
+        }
+    }
+
     /// Record the launch's account notice (FC10, rule 5: which accounts it
     /// considered and which it picked) on the session's durable event log, as
     /// a log event (`warn` when it starts on an account at its limit, `info`

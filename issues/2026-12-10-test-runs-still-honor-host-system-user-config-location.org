@@ -1,0 +1,70 @@
+#+TITLE: Under a test run the host system file is withheld, but its `user-config-location` still decides the user config path
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a29
+  :area: crates/config-core/src/paths.rs (resolve_user_config_path_with_reason, read_system_user_config_location, host_layers_withheld)
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-top-2, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =load_all_with_workspace_file= (=crates/config-core/src/lib.rs:735@0abed1535a29=) skips the
+  system layer when =paths::host_layers_withheld(&paths.system)= is true, and
+  =managed_config_path_with_source= (=paths.rs:454=) does the same for the managed file.
+  =resolve_user_config_path_with_reason= (=paths.rs:221=) has no such check. When
+  =AH_HOME= and =AH_USER_CONFIG_LOCATION= are unset it calls
+  =read_system_user_config_location(system_path)= (=paths.rs:495=), which reads the real
+  =/etc/agent-harbor/config.toml=, and uses its =user-config-location= value:
+  #+begin_src rust
+  .or_else(|| {
+      read_system_user_config_location(system_path)
+          .and_then(non_empty)
+          .map(|value| (UserConfigLocationSource::SystemKey, value))
+  })
+  #+end_src
+  =discover_paths= (=paths.rs:19=) passes the user path it gets this way to the loader and to every
+  user-scope writer. The only other
+  =host_layers_withheld= callers are the two above (=rg -n host_layers_withheld crates=).
+
+  Severity: on a host whose system file sets user-config-location, a test
+  without AH_HOME reads and writes the operator's real user config.
+
+* Expected
+
+  =specs/Configuration.md:348-358@0abed1535a29= (§"Host layers under a test run"): "under a
+  test run (=NEXTEST= or =AH_TEST_HARNESS= set and not =0=, or a non-empty
+  =AH_TEST_SUITE_RUN_ID=) the loader does not read the machine's real system file, nor the
+  managed file derived from it". §"Choosing the user configuration location"
+  (lines 68-70) gets the location from that file ("the loader reads the **system layer first**,
+  takes =user-config-location= from it").
+
+* Evidence
+
+  Found by reading code at 0abed1535a29; nothing was run. Re-checked unchanged
+  at 3ea0520f0533.
+
+  - Read =paths.rs:200-345=, =:436-499= and =lib.rs:716-760=.
+  - Example: a fleet host whose =/etc/agent-harbor/config.toml= sets
+    =user-config-location = "/home/op/dotfiles/ah/config.toml"= (an absolute path, which does not
+    depend on =HOME=). A nextest test that sets =HOME=/=XDG_CONFIG_HOME= to a temp dir but leaves
+    =AH_HOME= unset then loads, and with =ah config set= writes, the operator's real file.
+    This is inferred from the code; it was not run.
+
+* Related
+
+  - issues/2026-12-03-test-daemons-signed-in-to-the-production-hub-through-the-hosts-managed-config-security.org (the same kind of host-layer leak)
+  - milestones/2026-10-13-Self-Hosted-Fleet.milestones.org (M8, user-config-location)
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test idea: in =paths.rs= tests, have =resolve_user_config_path_with_reason= take an injected
+  env plus a "real system path" (as =host_layers_withheld_with= does). Under =NEXTEST=1= with the
+  real system path holding =user-config-location=, assert that the result is
+  =PlatformDefault=. Today it is =SystemKey=.

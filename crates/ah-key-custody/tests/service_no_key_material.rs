@@ -64,6 +64,10 @@ fn assert_no_key_material(response: &Response, context: &str) {
     let payload: Vec<u8> = match response {
         Response::Served(mac) => mac.to_vec(),
         Response::Content(bytes) => bytes.clone(),
+        // The decision service's answers (APR-AREQ14): a public key, a
+        // signature, or nothing.
+        Response::DecisionKey(bytes) | Response::Signature(bytes) => bytes.clone(),
+        Response::Done => Vec::new(),
         Response::Refused(refusal) => refusal.detail.clone().into_bytes(),
     };
     assert!(

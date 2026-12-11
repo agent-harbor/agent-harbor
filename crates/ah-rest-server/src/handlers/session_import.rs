@@ -671,6 +671,7 @@ fn session_record(session_id: &str, request: &SessionImportRequest) -> SessionRe
         history_exposed_repositories: Vec::new(),
         priority: Default::default(),
         origin_front_end: Default::default(),
+        workspace_facts: None,
         governing_data_sources: Vec::new(),
     }
 }

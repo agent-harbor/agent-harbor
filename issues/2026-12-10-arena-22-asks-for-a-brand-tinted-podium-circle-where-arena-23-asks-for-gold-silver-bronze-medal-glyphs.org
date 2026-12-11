@@ -1,0 +1,37 @@
+#+TITLE: ARENA-22 asks for a brand-tinted podium circle where ARENA-23, ARENA-73 and ARENA-91 ask for gold/silver/bronze medal glyphs
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =specs/Design-System/WebUI/arena-leaderboard.md= (ARENA-22, ARENA-23)
+  :spec: =specs/Design-System/WebUI/arena-leaderboard.md= ARENA-22, ARENA-23, ARENA-73, ARENA-91, § 2.2
+  :severity: low -- the spec contradicts itself; the code follows ARENA-22, so ARENA-23 can never pass
+  :END:
+
+* Observed
+
+  The spec gives two incompatible rank treatments, and =Rank= (webui/app/src/pages/leaderboard/LeaderboardPageView.tsx:50-62@0abed1535a)
+  implements the first: "the podium (1-3) in a tinted 20 px circle (a fill, no ring), no emoji (ARENA-23)"
+  (=bg-brand/15 font-semibold text-heading=, =aria-label="Rank N"=).
+
+* Expected
+
+  arena-leaderboard.md:131-132@0abed1535a (ARENA-22): "The podium ranks (1–3) are a brand-tinted circle without a ring."
+  arena-leaderboard.md:133-136 (ARENA-23): "Top three marked by a shape and a word, not emoji only: a 20 px medal glyph
+  (SVG, gold / silver / bronze tones with ≥ 3:1) plus the digit, `aria-label="Rank 1"`." ARENA-73 (226-227) and
+  ARENA-91 (249-250) also assume medal glyphs. One of the two must go: either drop ARENA-23/73/91's medals in favour
+  of the tinted circle (the code today), or drop ARENA-22's last sentence.
+
+* Evidence
+
+  Read of arena-leaderboard.md and LeaderboardPageView.tsx at 0abed1535a. =git log -3 -- specs/Design-System/WebUI/arena-leaderboard.md= shows recent edits (4e76e17b5c, 2026-12-01) that did not reconcile the two.
+
+* Reproduction / test idea
+
+  Not a code test: a spec review decides. Then a vitest on =Rank= asserts the chosen form.
+
+* Related
+
+  spec-audit.md FEED-35/ARENA-23 (no emoji).

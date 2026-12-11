@@ -31,7 +31,7 @@ fn seed(watches: bool) -> SeedAssembly {
         watches: if watches {
             vec![ManagerSeedWatch {
                 name: "fleet-events".into(),
-                command: "ah agent monitor".into(),
+                command: "ah agent notifications".into(),
                 description: None,
             }]
         } else {
@@ -40,6 +40,9 @@ fn seed(watches: bool) -> SeedAssembly {
         env: BTreeMap::from([("PATH".into(), "/tools/bin".into())]),
         operator_env: BTreeMap::from([("TMUX".into(), "/tmp/tmux-1/default,1,0".into())]),
         sandbox: ManagerSandbox::LocalWithNetwork,
+        account: None,
+        model: None,
+        model_fallback: true,
     }
 }
 
@@ -139,7 +142,7 @@ fn watches_are_armed_through_the_forks_first_message() {
     )
     .unwrap();
     let message = watches_message(&seed(true)).unwrap();
-    assert!(message.contains("`ah agent monitor`") && message.contains("re-arm"));
+    assert!(message.contains("`ah agent notifications`") && message.contains("re-arm"));
     assert!(with.fork.args.contains(&message));
     let without = plan(
         &seed(false),
@@ -229,6 +232,52 @@ fn every_process_states_the_sandbox() {
     );
 }
 
+/// S and the operator's fork run on the launch's one account (`--account`,
+/// before the agent's own arguments), and the registration pins the event
+/// forks to it: Claude Code's native fork works only on one account
+/// (Manager-Agent.md). Without one, no process names an account.
+#[test]
+fn every_process_runs_on_the_launchs_one_account() {
+    let launcher_part = |args: &[String]| -> Vec<String> {
+        args.iter().take_while(|a| *a != "--").cloned().collect()
+    };
+    let with = |account: Option<&str>| {
+        let mut seed = seed(false);
+        seed.account = account.map(String::from);
+        plan(
+            &seed,
+            Path::new("/home/op/dotfiles"),
+            Path::new("/state"),
+            S,
+            F,
+            &resume,
+        )
+        .unwrap()
+    };
+    let pinned = with(Some("work_a"));
+    for args in [&pinned.baseline.args, &pinned.fork.args] {
+        let ours = launcher_part(args);
+        assert!(
+            ours.windows(2).any(|w| w == ["--account", "work_a"]),
+            "{ours:?}"
+        );
+    }
+    assert_eq!(pinned.launch_config.account.as_deref(), Some("work_a"));
+    assert_eq!(
+        registration(&pinned, Path::new("/home/op/m/manager"))["launchConfig"]["account"],
+        "work_a"
+    );
+    let unpinned = with(None);
+    for args in [&unpinned.baseline.args, &unpinned.fork.args] {
+        assert!(!launcher_part(args).contains(&"--account".to_string()));
+    }
+    assert!(
+        registration(&unpinned, Path::new("/home/op/m/manager"))["launchConfig"]
+            .get("account")
+            .is_none()
+    );
+}
+
 /// The ledger decides: a hand-off for S, a failure with its reason, or
 /// neither; records of other conversations are ignored.
 #[test]
@@ -294,4 +343,219 @@ fn this_build_ah_is_the_package_wrapper_when_there_is_one() {
     let wrapper = dir.path().join(if cfg!(windows) { "ah.exe" } else { "ah" });
     std::fs::write(&wrapper, b"").unwrap();
     assert_eq!(this_build_ah(&wrapped), wrapper);
+}
+
+/// `ah manager tui` takes the Manager's one account, or the strategy that
+/// chooses it, but not both.
+#[test]
+fn the_tui_takes_an_account_or_a_strategy() {
+    use clap::Parser as _;
+    #[derive(clap::Parser)]
+    struct Tui {
+        #[command(flatten)]
+        args: crate::manager::ManagerTuiArgs,
+    }
+    let tui = Tui::try_parse_from(["tui", "--workspace", "/w", "--account", "work_a"]).unwrap();
+    assert_eq!(tui.args.account.as_deref(), Some("work_a"));
+    let tui = Tui::try_parse_from([
+        "tui",
+        "--workspace",
+        "/w",
+        "--accounts-strategy",
+        "balanced",
+    ])
+    .unwrap();
+    assert!(tui.args.accounts_strategy.is_some());
+    assert!(
+        Tui::try_parse_from([
+            "tui",
+            "--workspace",
+            "/w",
+            "--account",
+            "a",
+            "--accounts-strategy",
+            "balanced",
+        ])
+        .is_err()
+    );
+}
+
+/// S and the operator's fork run the launch's one model (`--model`, before the
+/// agent's own arguments), the registration names it so the host runs every
+/// event fork on it, and `--print-seed` shows it (Manager-Agent.md § The seed
+/// script, "One model"). Without one, no process names a model, and each runs
+/// the agent's default.
+#[test]
+fn every_process_runs_the_launchs_one_model() {
+    let launcher_part = |args: &[String]| -> Vec<String> {
+        args.iter().take_while(|a| *a != "--").cloned().collect()
+    };
+    let with = |model: Option<&str>| {
+        let mut seed = seed(false);
+        seed.model = model.map(String::from);
+        let launch = plan(
+            &seed,
+            Path::new("/home/op/dotfiles"),
+            Path::new("/state"),
+            S,
+            F,
+            &resume,
+        )
+        .unwrap();
+        (seed, launch)
+    };
+    let (seed, named) = with(Some("opus"));
+    for args in [&named.baseline.args, &named.fork.args] {
+        let ours = launcher_part(args);
+        assert!(
+            ours.windows(2).any(|w| w == ["--model", "opus"]),
+            "{ours:?}"
+        );
+    }
+    assert_eq!(named.launch_config.model.as_deref(), Some("opus"));
+    assert_eq!(
+        registration(&named, Path::new("/home/op/m/manager"))["launchConfig"]["model"],
+        "opus"
+    );
+    assert_eq!(printed_seed(&seed)["model"], "opus");
+    let (seed, unnamed) = with(None);
+    for args in [&unnamed.baseline.args, &unnamed.fork.args] {
+        assert!(!args.contains(&"--model".to_string()), "{args:?}");
+    }
+    assert!(
+        registration(&unnamed, Path::new("/home/op/m/manager"))["launchConfig"]
+            .get("model")
+            .is_none()
+    );
+    assert!(printed_seed(&seed)["model"].is_null());
+}
+
+/// The launch reads `manager.model` from the workspace's own configuration
+/// (`<workspace>/.agents/config.toml`, `[manager] model`), as `ah config show
+/// manager.model` run there does, and finds none in a workspace that sets
+/// none. Fleet smoke on m4, 2026-12-10: `[manager] model = "opus"` in the
+/// workspace left the seeded launch without `--model`.
+#[test]
+#[serial_test::serial(env)]
+fn the_launch_reads_the_workspaces_manager_model() {
+    let _env = crate::test_env::EnvSnapshot::take();
+    let home = tempfile::tempdir().expect("tempdir");
+    for (var, value) in [
+        ("HOME", home.path().as_os_str()),
+        ("AH_HOME", home.path().join("ah").as_os_str()),
+        ("XDG_CONFIG_HOME", home.path().join("config").as_os_str()),
+    ] {
+        unsafe { std::env::set_var(var, value) };
+    }
+    for var in [
+        crate::manager_session_agent::MANAGER_MODEL_ENV_VAR,
+        ah_rest_server::task_config::TASK_CONFIG_ENV,
+    ] {
+        unsafe { std::env::remove_var(var) };
+    }
+    let workspace = |config: &str| {
+        let root = tempfile::tempdir_in(home.path()).expect("workspace");
+        std::fs::create_dir_all(root.path().join(".git")).expect(".git");
+        std::fs::create_dir_all(root.path().join(".agents")).expect(".agents");
+        std::fs::write(root.path().join(".agents/config.toml"), config).expect("config");
+        root
+    };
+    let pinned = workspace("[manager]\nmodel = \"opus\"\n");
+    assert_eq!(
+        workspace_manager_model(pinned.path()).expect("resolves").as_deref(),
+        Some("opus")
+    );
+    let unset = workspace("");
+    assert_eq!(
+        workspace_manager_model(unset.path()).expect("resolves"),
+        None
+    );
+}
+
+/// With `manager.model-fallback = false`, S, the operator's fork and the
+/// registered launch configuration (so every event fork) carry
+/// `CLAUDE_CODE_NO_MODEL_FALLBACK=1`, and `--print-seed` says so; with the
+/// default, none of them does (Manager-Agent.md § The seed script, "When the
+/// model is refused").
+#[test]
+fn a_seeded_manager_without_model_fallback_holds_every_process_to_its_model() {
+    let with = |model_fallback: bool| {
+        let mut seed = seed(false);
+        seed.model = Some("opus".into());
+        seed.model_fallback = model_fallback;
+        let launch = plan(
+            &seed,
+            Path::new("/home/op/dotfiles"),
+            Path::new("/state"),
+            S,
+            F,
+            &resume,
+        )
+        .unwrap();
+        (seed, launch)
+    };
+    let (seed, held) = with(false);
+    assert_eq!(
+        held.baseline.env_set.get("CLAUDE_CODE_NO_MODEL_FALLBACK").map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(
+        held.fork.env_set.get("CLAUDE_CODE_NO_MODEL_FALLBACK").map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(
+        registration(&held, Path::new("/home/op/m/manager"))["launchConfig"]["env"]["CLAUDE_CODE_NO_MODEL_FALLBACK"],
+        "1"
+    );
+    assert_eq!(printed_seed(&seed)["modelFallback"], false);
+    let (seed, free) = with(true);
+    assert!(!free.baseline.env_set.contains_key("CLAUDE_CODE_NO_MODEL_FALLBACK"));
+    assert!(!free.fork.env_set.contains_key("CLAUDE_CODE_NO_MODEL_FALLBACK"));
+    assert!(
+        registration(&free, Path::new("/home/op/m/manager"))["launchConfig"]
+            .get("env")
+            .and_then(|env| env.get("CLAUDE_CODE_NO_MODEL_FALLBACK"))
+            .is_none()
+    );
+    assert_eq!(printed_seed(&seed)["modelFallback"], true);
+}
+
+/// The launch reads `manager.model-fallback` from the workspace's own
+/// configuration, `true` when it sets none, and refuses a value that is not a
+/// boolean, naming its layer.
+#[test]
+#[serial_test::serial(env)]
+fn the_launch_reads_the_workspaces_model_fallback() {
+    let _env = crate::test_env::EnvSnapshot::take();
+    let home = tempfile::tempdir().expect("tempdir");
+    for (var, value) in [
+        ("HOME", home.path().as_os_str()),
+        ("AH_HOME", home.path().join("ah").as_os_str()),
+        ("XDG_CONFIG_HOME", home.path().join("config").as_os_str()),
+    ] {
+        unsafe { std::env::set_var(var, value) };
+    }
+    for var in [
+        crate::manager_session_agent::MANAGER_MODEL_FALLBACK_ENV_VAR,
+        ah_rest_server::task_config::TASK_CONFIG_ENV,
+    ] {
+        unsafe { std::env::remove_var(var) };
+    }
+    let workspace = |config: &str| {
+        let root = tempfile::tempdir_in(home.path()).expect("workspace");
+        std::fs::create_dir_all(root.path().join(".git")).expect(".git");
+        std::fs::create_dir_all(root.path().join(".agents")).expect(".agents");
+        std::fs::write(root.path().join(".agents/config.toml"), config).expect("config");
+        root
+    };
+    let held = workspace("[manager]\nmodel-fallback = false\n");
+    assert!(!workspace_model_fallback(held.path()).expect("resolves"));
+    let unset = workspace("");
+    assert!(workspace_model_fallback(unset.path()).expect("resolves"));
+    let bad = workspace("[manager]\nmodel-fallback = \"maybe\"\n");
+    let error = format!(
+        "{:#}",
+        workspace_model_fallback(bad.path()).expect_err("refused")
+    );
+    assert!(error.contains("[manager] model-fallback"), "{error}");
 }

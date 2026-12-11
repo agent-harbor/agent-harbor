@@ -1529,6 +1529,7 @@ fn parent_record(id: &str, work: &std::path::Path) -> SessionRecord {
             priority: Default::default(),
             origin_front_end: Default::default(),
             governing_data_sources: Vec::new(),
+            workspace_facts: None,
         },
         id,
         chrono::Utc::now().to_rfc3339(),

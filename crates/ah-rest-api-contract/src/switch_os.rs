@@ -216,6 +216,15 @@ pub struct SwitchOsAccountHandoff {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[cfg_attr(feature = "utoipa", schema(value_type = Vec<Object>))]
     pub governing_data_sources: Vec<ah_domain_types::DataSourceGovernance>,
+    /// The workspace facts of the session's launch, recorded beside the
+    /// exposure set (`repositories`, the repositories the workspace includes;
+    /// `view_is_subset`, whether the session's view is a subset of it). They
+    /// do not decide which accounts may take the session over, and a fork or
+    /// seed does not inherit them: its own launch records its facts. Absent
+    /// from a handoff written before they were recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "utoipa", schema(value_type = Option<Object>))]
+    pub workspace_facts: Option<ah_domain_types::WorkspaceFacts>,
 }
 
 impl SwitchOsAccountHandoff {
@@ -228,12 +237,16 @@ impl SwitchOsAccountHandoff {
             effective_allowed_accounts: affinity.effective_allowed_accounts.clone(),
             history_exposed_repositories: affinity.history_exposed_repositories.clone(),
             governing_data_sources: affinity.governing_data_sources.clone(),
+            workspace_facts: affinity.workspace_facts.clone(),
         }
     }
 
     /// The handoff as a [`SessionAccountAffinity`] (without lineage), so its
     /// `permits` check is the one every other affinity path uses, and a seed
-    /// inherits it as a fork inherits its parent's affinity.
+    /// inherits it as a fork inherits its parent's affinity (the exposure set,
+    /// not the workspace facts, which
+    /// [`SessionAccountAffinity::inherited_by_fork`] leaves to the child's
+    /// own launch).
     pub fn policy(&self) -> SessionAccountAffinity {
         SessionAccountAffinity {
             associated_account: self.associated_account.clone(),
@@ -243,6 +256,7 @@ impl SwitchOsAccountHandoff {
             effective_allowed_accounts: self.effective_allowed_accounts.clone(),
             history_exposed_repositories: self.history_exposed_repositories.clone(),
             governing_data_sources: self.governing_data_sources.clone(),
+            workspace_facts: self.workspace_facts.clone(),
         }
     }
 }

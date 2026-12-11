@@ -308,11 +308,16 @@ impl MuseAgent {
     /// installed into the operator's own home would outlive the session and
     /// fire in every later Muse session there.
     pub fn snapshot_hooks_config_override(snapshot_cmd: &str) -> String {
-        let hooks = serde_json::json!([{
+        let hooks = serde_json::Value::Array(vec![Self::snapshot_hook_group(snapshot_cmd)]);
+        format!("hooks.PostToolUse={hooks}")
+    }
+
+    /// The `PostToolUse` matcher group of [`Self::snapshot_hooks_config_override`].
+    fn snapshot_hook_group(snapshot_cmd: &str) -> serde_json::Value {
+        serde_json::json!({
             "matcher": ".*",
             "hooks": [{ "type": "command", "command": format!("{snapshot_cmd} || true") }]
-        }]);
-        format!("hooks.PostToolUse={hooks}")
+        })
     }
 
     /// Install and trust the AH snapshot plugin in an isolated launch home
@@ -391,7 +396,7 @@ impl MuseAgent {
     async fn prepare_snapshot_hook(
         &self,
         config: &AgentLaunchConfig,
-    ) -> AgentResult<Option<String>> {
+    ) -> AgentResult<Option<serde_json::Value>> {
         let Some(snapshot_cmd) = config.snapshot_cmd.as_deref() else {
             return Ok(None);
         };
@@ -403,12 +408,30 @@ impl MuseAgent {
             self.install_snapshot_plugin(config, &snapshot_cmd).await?;
             Ok(None)
         } else {
-            Ok(Some(Self::snapshot_hooks_config_override(&snapshot_cmd)))
+            Ok(Some(Self::snapshot_hook_group(&snapshot_cmd)))
         }
     }
 
-    fn apply_hook_override(cmd: &mut Command, hook_override: &Option<String>) {
-        if let Some(setting) = hook_override {
+    /// The `-c hooks.<Event>=…` settings of a launch: Agent Harbor's own
+    /// snapshot group (a host-home launch), then the Shared Agent
+    /// Configuration hook entries (`specs/Shared-Agent-Configuration/Hooks.md`),
+    /// one setting per event, since a second `-c` for an event replaces the
+    /// first ([`crate::agent_config::hooks::registration::muse_hook_overrides`]).
+    fn hook_overrides(
+        own_snapshot_group: Option<serde_json::Value>,
+        config: &AgentLaunchConfig,
+    ) -> Vec<String> {
+        let own: Vec<(&'static str, serde_json::Value)> =
+            own_snapshot_group.into_iter().map(|group| ("PostToolUse", group)).collect();
+        let shared = config.agent_config_hooks.as_ref().filter(|hooks| {
+            hooks.registration
+                == ah_scenario_format::agent_question::config_facet::HookRegistration::MuseConfigFlag
+        });
+        crate::agent_config::hooks::registration::muse_hook_overrides(&own, shared)
+    }
+
+    fn apply_hook_override(cmd: &mut Command, hook_overrides: &[String]) {
+        for setting in hook_overrides {
             cmd.arg("-c").arg(setting);
         }
     }
@@ -460,6 +483,21 @@ impl MuseAgent {
     /// (spec "Known issues"), so the outer one is the only one.
     fn ah_owns_containment(config: &AgentLaunchConfig) -> bool {
         config.unrestricted
+    }
+
+    /// Whether Muse's own sandbox is turned off for this launch: where Agent
+    /// Harbor owns containment, unless `agent-config.agent-sandbox` decided
+    /// the sandbox itself (its flags arrive among the agent-config
+    /// arguments: `--sandbox-network`, `--permission-profile`, or its own
+    /// `--disable-sandbox`; `crate::agent_config::agent_sandbox`).
+    fn disables_own_sandbox(config: &AgentLaunchConfig) -> bool {
+        Self::ah_owns_containment(config)
+            && !config.agent_config_args.iter().any(|arg| {
+                matches!(
+                    arg.as_str(),
+                    "--sandbox-network" | "--permission-profile" | "--disable-sandbox"
+                )
+            })
     }
 
     /// True when `name` is one of the provider variables Muse must not see.
@@ -518,7 +556,7 @@ impl MuseAgent {
     fn apply_session_flags(cmd: &mut Command, config: &AgentLaunchConfig, headless: bool) {
         cmd.arg("--trust-workspace");
         cmd.arg("--approval-judge").arg("off");
-        if Self::ah_owns_containment(config) {
+        if Self::disables_own_sandbox(config) {
             cmd.arg("--disable-sandbox");
         }
         if headless || Self::ah_owns_containment(config) {
@@ -686,7 +724,8 @@ impl MuseAgent {
             );
         }
         Self::seed_settings(&config).await?;
-        let hook_override = self.prepare_snapshot_hook(&config).await?;
+        let hook_override =
+            Self::hook_overrides(self.prepare_snapshot_hook(&config).await?, &config);
 
         let mut cmd = binary_resolver::agent_command(&self.binary_path);
         Self::apply_env(&mut cmd, &config);
@@ -754,11 +793,14 @@ impl MuseAgent {
                     cmd.arg("--json");
                 }
                 Self::apply_session_flags(&mut cmd, &config, true);
-                // Reminder agents add model calls of their own on every turn,
-                // and foreign personal context would import the host's Claude
-                // and Codex rules; both are `exec`-only switches.
+                // Reminder agents add model calls of their own on every turn
+                // (an `exec`-only switch). Other agents' personal rules and
+                // skills follow `agent-config.context.read-other-agents`
+                // alone, in every launch mode (`-c context.foreign_personal_*`
+                // among the agent-config arguments); unset, Muse keeps its
+                // default (Session-Settings.md § Delivery of session
+                // settings).
                 cmd.arg("--disable-reminders");
-                cmd.arg("--no-foreign-personal-context");
                 if let Some(url) = Self::base_url(&config) {
                     cmd.arg("--base-url").arg(url);
                 }
@@ -779,7 +821,7 @@ impl MuseAgent {
             MuseLaunchMode::Serve => {
                 cmd.arg("serve");
                 cmd.arg("--trust-workspace");
-                if Self::ah_owns_containment(&config) {
+                if Self::disables_own_sandbox(&config) {
                     cmd.arg("--disable-sandbox");
                 }
                 Self::apply_model(&mut cmd, &config);
@@ -1515,6 +1557,30 @@ mod tests {
             &format!("restricted TUI argv: {restricted_args:?}"),
         );
 
+        // SAC-M11: `agent-config.agent-sandbox` decides the sandbox when it
+        // passes its flags, so the launcher passes no `--disable-sandbox`;
+        // and other agents' personal context follows
+        // `context.read-other-agents` alone (no `exec` switch of the
+        // launcher's).
+        let mut sandboxed = config();
+        sandboxed.agent_config_args = vec![
+            "--sandbox-network".to_string(),
+            "restricted".to_string(),
+            "-c".to_string(),
+            "context.foreign_personal_rules=false".to_string(),
+        ];
+        let sandboxed = agent.prepare_launch(sandboxed).await.unwrap();
+        let sandboxed_args = args(&sandboxed);
+        log.check(
+            !sandboxed_args.iter().any(|a| a == "--disable-sandbox")
+                && sandboxed_args.windows(2).any(|w| w == ["--sandbox-network", "restricted"])
+                && !sandboxed_args.iter().any(|a| a == "--no-foreign-personal-context")
+                && sandboxed_args
+                    .windows(2)
+                    .any(|w| w == ["-c", "context.foreign_personal_rules=false"]),
+            &format!("agent-sandbox exec argv: {sandboxed_args:?}"),
+        );
+
         // exec, text and json.
         let exec_text = agent.prepare_launch(config()).await.unwrap();
         let expected_exec = |json: bool| {
@@ -1532,7 +1598,6 @@ mod tests {
                 "--model",
                 "muse-test",
                 "--disable-reminders",
-                "--no-foreign-personal-context",
                 "--base-url",
                 "http://127.0.0.1:4010/v1",
                 "--reasoning-effort",

@@ -1,0 +1,35 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Three router answers, one per question, for a warm one-shot session. Each
+# is a `StructuredOutput` call (see router-answer.yaml), then the turn's text.
+name: oneshot_warm_three
+initialPrompt: Route this message
+timeline:
+  - agentToolUse:
+      toolName: StructuredOutput
+      args: { kind: manager, reason: first }
+      result: Structured output provided successfully
+      status: ok
+  - llmResponse:
+      - assistant:
+          - content: '{"kind":"manager","reason":"first"}'
+            relativeTime: 50
+  - agentToolUse:
+      toolName: StructuredOutput
+      args: { kind: web_chat, reason: second }
+      result: Structured output provided successfully
+      status: ok
+  - llmResponse:
+      - assistant:
+          - content: '{"kind":"web_chat","reason":"second"}'
+            relativeTime: 50
+  - agentToolUse:
+      toolName: StructuredOutput
+      args: { kind: manager, reason: third }
+      result: Structured output provided successfully
+      status: ok
+  - llmResponse:
+      - assistant:
+          - content: '{"kind":"manager","reason":"third"}'
+            relativeTime: 50

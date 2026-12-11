@@ -1,10 +1,17 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! The fleet balance aggregated from the live fleet (milestone FBAL-M2 of
-//! `milestones/2026-11-18-Fleet-Balance-Feed.milestones.org`;
-//! `specs/Fleet-Balance/Balance-Model.md`, Snapshot additions;
-//! `specs/Fleet-Capacity.md`, Signal 2 and Surfaces).
+//! The fleet balance aggregated from the live fleet (milestones FBAL-M2 and
+//! FBAL-M3 of `milestones/2026-11-18-Fleet-Balance-Feed.milestones.org`;
+//! `specs/Fleet-Balance/Balance-Model.md`, Interfaces and Snapshot
+//! additions; `specs/Fleet-Capacity.md`, Signal 2 and Surfaces).
+//!
+//! FBAL-M3's contract tests are here too: every document the server serves
+//! (the snapshot with and without `detail`, and the `balance` event's data)
+//! is validated against the spec's own JSON Schema
+//! (`specs/Schemas/fleet-balance-snapshot.v1.schema.json`, [`snapshot_schema`]),
+//! the refusal of a caller who may not see the fleet, and the rate of the
+//! `balance` event against the real aggregator. They add no test double.
 //!
 //! What is real: the server state of [`MockServerDependencies`] (its SQLite
 //! database, with the account-limit store, the gateway leases, the issued
@@ -208,6 +215,7 @@ struct ScriptedOperator;
 impl OperatorSignalsProvider for ScriptedOperator {
     fn operator(&self, _org_id: &str) -> OperatorInput {
         OperatorInput {
+            source_present: true,
             verdict: OperatorVerdict::Room,
             observed_present_hours: 0.0,
             attention: AttentionSignals::None,
@@ -312,11 +320,18 @@ async fn host_workspace(state: &AppState, root: &Path) {
     write_workspace_config(root, &marker).expect("write .ah-workspace");
 }
 
-/// Write `text` at `rel` under `root`.
+/// Write `text` at `rel` under `root`, atomically: through a hidden sibling
+/// that is renamed over the file, so a sample that reads the checkout while
+/// a test rewrites a plan sees the old plan or the new one, never a torn
+/// one (the rate test samples while it rewrites).
 fn write_file(root: &Path, rel: &str, text: &str) {
     let path = root.join(rel);
-    std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
-    std::fs::write(path, text).expect("write");
+    let dir = path.parent().expect("parent");
+    std::fs::create_dir_all(dir).expect("mkdir");
+    let name = path.file_name().expect("file name").to_string_lossy();
+    let staged = dir.join(format!(".{name}.staged"));
+    std::fs::write(&staged, text).expect("write");
+    std::fs::rename(&staged, &path).expect("rename into place");
 }
 
 /// The e2e backlog leg's fixture milestones file: `M0`, then ten milestones
@@ -641,6 +656,37 @@ async fn settled_count(source: &FleetBalanceSource, quiet: Duration) -> u64 {
         }
         count = now;
     }
+}
+
+/// The validator of the snapshot schema, compiled as the contract's fixture
+/// test compiles it (`ah-rest-api-contract/tests/fleet_balance_fixtures.rs`):
+/// draft 2020-12, with formats asserted (`date-time`), since the schema's
+/// Z-suffix pattern alone would accept `garbageZ`.
+fn snapshot_schema() -> jsonschema::Validator {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../specs/Schemas/fleet-balance-snapshot.v1.schema.json");
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+    let schema: Value = serde_json::from_str(&text)
+        .unwrap_or_else(|error| panic!("parse {}: {error}", path.display()));
+    jsonschema::options()
+        .with_draft(jsonschema::Draft::Draft202012)
+        .should_validate_formats(true)
+        .build(&schema)
+        .expect("compile the snapshot schema")
+}
+
+/// Asserts that `instance`, served as `what`, is valid under `schema`.
+fn assert_matches_the_schema(schema: &jsonschema::Validator, what: &str, instance: &Value) {
+    let errors: Vec<String> = schema
+        .iter_errors(instance)
+        .map(|error| format!("{error} at {}", error.instance_path))
+        .collect();
+    assert!(
+        errors.is_empty(),
+        "{what} breaks the snapshot schema:\n{}\n{instance}",
+        errors.join("\n")
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -2148,21 +2194,17 @@ fn bearer(org: &str, roles: &[&str]) -> String {
     format!("Bearer {token}")
 }
 
-/// A caller who may not enumerate the organization's executors is refused
-/// with the documented `403` problem document, which names no executor; an
-/// entitled caller of organization B never sees organization A's executors,
-/// and A's sees its own.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_balance_visibility_follows_the_executor_list() {
-    let mut log = TestLog::new("visibility");
+/// A multi-tenant server with JWT authentication whose organization
+/// [`ORG_A`] has an executor in the presence registry and a host in the host
+/// registry; [`ORG_B`] has neither.
+async fn server_with_a_fleet_in_org_a() -> TestServer {
     let mut config = server_config(DeploymentMode::MultiTenant);
     config.jwt_secret = Some(TEST_JWT_SECRET.to_string());
     let mut state = state_for(&config).await;
-    let source = FleetBalanceSource::computed(FleetBalanceSettings {
+    state.fleet_balance = Some(FleetBalanceSource::computed(FleetBalanceSettings {
         config: config_with_interval(chrono::Duration::milliseconds(300)),
         ..FleetBalanceSettings::default()
-    });
-    state.fleet_balance = Some(source.clone());
+    }));
     state
         .executor_presence
         .register_in_org(
@@ -2176,70 +2218,100 @@ async fn test_balance_visibility_follows_the_executor_list() {
     state
         .host_registry
         .register(AvailableHost::new("host-of-a", OperatingSystem::Linux).with_tenant_id(ORG_A));
-    let server = TestServer::start(config, state).await;
-    let url = server.url(FLEET_BALANCE_PATH);
+    TestServer::start(config, state).await
+}
 
-    // Unentitled: a credential with no organization role.
-    let unentitled = bearer(ORG_A, &[]);
-    let (status, body) = get_json(&url, &unentitled, &mut log).await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-    assert!(
-        body["type"].as_str().is_some_and(|t| t.ends_with("/fleet-balance/forbidden")),
-        "the documented problem type: {body}"
-    );
-    assert_eq!(body["status"], 403);
-    let text = body.to_string();
-    assert!(
-        !text.contains("exec-of-a") && !text.contains("host-of-a"),
-        "{text}"
-    );
-    // The stream is refused too. Only the status line and headers are read
-    // before the verdict: an accepted request would open an endless SSE
-    // stream, so reading its body would hang the test until the runner's
-    // timeout instead of failing it here with the status that was served.
-    let events_url = server.url(FLEET_EVENTS_PATH);
-    let response = Client::new()
-        .get(&events_url)
-        .header(reqwest::header::AUTHORIZATION, &unentitled)
-        .send()
-        .await
-        .expect("send the stream request");
-    let status = response.status();
-    log.record(format!("GET {events_url} -> {status}"));
-    assert_eq!(
-        status,
-        StatusCode::FORBIDDEN,
-        "the stream must be refused, not opened (content-type {:?})",
-        response.headers().get(reqwest::header::CONTENT_TYPE)
-    );
-    // A refusal is a finite problem document; the bound only guards against
-    // a regression that streams one.
-    let text = tokio::time::timeout(Duration::from_secs(5), response.text())
-        .await
-        .expect("the refusal body ends")
-        .expect("read the refusal body");
-    log.record(format!("GET {events_url} -> {status}: {text}"));
-    let body: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-    assert!(
-        body["type"].as_str().is_some_and(|t| t.ends_with("/fleet-balance/forbidden")),
-        "the documented problem type: {body}"
-    );
-    assert!(
-        !text.contains("exec-of-a") && !text.contains("host-of-a"),
-        "{text}"
-    );
-
-    let for_a = poll_balance(
-        &url,
+/// Waits until organization A's snapshot lists both of its machines, read by
+/// an entitled caller, and returns it.
+async fn snapshot_of_org_a(server: &TestServer, log: &mut TestLog) -> Value {
+    poll_balance(
+        &server.url(FLEET_BALANCE_PATH),
         &bearer(ORG_A, &["admin"]),
-        &mut log,
+        log,
         "A's snapshot",
         |status, body| {
             status == StatusCode::OK
                 && body["fleet"]["machines"]["executors"].as_array().is_some_and(|e| e.len() == 2)
         },
     )
-    .await;
+    .await
+}
+
+/// Asserts the documented refusal of a caller who may not see the fleet: a
+/// `403` RFC 9457 problem document (`application/problem+json`) of type
+/// `.../errors/fleet-balance/forbidden` that names none of A's machines.
+fn assert_fleet_refusal(what: &str, status: StatusCode, content_type: &str, text: &str) {
+    assert_eq!(status, StatusCode::FORBIDDEN, "{what}: {text}");
+    assert_eq!(content_type, "application/problem+json", "{what}: {text}");
+    let body: Value = serde_json::from_str(text).unwrap_or(Value::Null);
+    assert_eq!(
+        body["type"], "https://docs.agent-harbor.com/errors/fleet-balance/forbidden",
+        "{what}: the documented problem type: {text}"
+    );
+    assert_eq!(body["status"], 403, "{what}: {text}");
+    assert!(
+        !text.contains("exec-of-a") && !text.contains("host-of-a"),
+        "{what}: the refusal names no machine: {text}"
+    );
+}
+
+/// FBAL-M3 (Balance-Model.md, Interfaces: visibility follows
+/// Fleet-Capacity.md → Surfaces): a caller who may not enumerate the
+/// organization's executors (here a credential of organization A with no
+/// organization role) gets the documented refusal from
+/// `GET /api/v1/fleet/balance`, with and without `detail`, and from the
+/// fleet event stream, though A's snapshot exists and lists its machines.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_balance_endpoint_refuses_a_caller_without_visibility() {
+    let mut log = TestLog::new("refusal");
+    let server = server_with_a_fleet_in_org_a().await;
+    // The snapshot a refusal could leak exists before the refused reads.
+    snapshot_of_org_a(&server, &mut log).await;
+    let unentitled = bearer(ORG_A, &[]);
+
+    for path in [
+        FLEET_BALANCE_PATH.to_string(),
+        format!("{FLEET_BALANCE_PATH}?detail=accounts,executors"),
+        FLEET_EVENTS_PATH.to_string(),
+    ] {
+        let url = server.url(&path);
+        let response = Client::new()
+            .get(&url)
+            .header(reqwest::header::AUTHORIZATION, &unentitled)
+            .send()
+            .await
+            .expect("send the request");
+        let status = response.status();
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        // An accepted stream request would open an endless SSE stream, so
+        // the body is read with a bound: a refusal is a finite problem
+        // document, and a regression that streams fails here with what was
+        // served instead of hanging until the runner's timeout.
+        let text = tokio::time::timeout(Duration::from_secs(5), response.text())
+            .await
+            .unwrap_or_else(|_| panic!("{path}: the body did not end ({status} {content_type})"))
+            .expect("read the body");
+        log.record(format!("GET {url} -> {status} {content_type}: {text}"));
+        assert_fleet_refusal(&path, status, &content_type, &text);
+    }
+}
+
+/// An entitled caller sees its own organization's fleet only: organization
+/// A's caller sees A's machines, and B's caller never sees them. (The
+/// refusal of a caller who may not see the fleet is
+/// [`test_balance_endpoint_refuses_a_caller_without_visibility`].)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_balance_visibility_follows_the_executor_list() {
+    let mut log = TestLog::new("visibility");
+    let server = server_with_a_fleet_in_org_a().await;
+    let url = server.url(FLEET_BALANCE_PATH);
+
+    let for_a = snapshot_of_org_a(&server, &mut log).await;
     let names: Vec<&str> = for_a["fleet"]["machines"]["executors"]
         .as_array()
         .expect("listed")
@@ -2629,4 +2701,338 @@ async fn e2e_each_scarce_resource_is_named_binding() {
     assert_eq!(any["compute"].as_f64(), Some(22.0), "{body}");
     next_balance_in_state(&mut events, "inference", &mut log).await;
     assert_eq!(body["fleet"]["accounts"]["in_rotation"], 2, "{body}");
+}
+
+// ---------------------------------------------------------------------------
+// FBAL-M3: the served documents match the schema
+// ---------------------------------------------------------------------------
+
+/// The next frame of `stream` within `within`, logged; `None` if none comes.
+async fn frame_within(
+    stream: &mut mpsc::UnboundedReceiver<Frame>,
+    within: Duration,
+    log: &mut TestLog,
+) -> Option<Frame> {
+    let frame = tokio::time::timeout(within, stream.recv()).await.ok()?;
+    let frame = frame.expect("the stream is open");
+    log.record(format!("SSE {}: {}", frame.event, frame.data));
+    Some(frame)
+}
+
+/// FBAL-M3's contract (Balance-Model.md, Snapshot shape): a running server
+/// with two enrolled executors (Signal 1 scripted), an account with a limit
+/// window, the operator and a hosted checkout with ready work answers
+/// `GET /api/v1/fleet/balance` without `detail`, with
+/// `detail=accounts,executors`, and the stream's `balance` event, each with
+/// a document valid under the spec's JSON Schema. The breakdown arrays are
+/// asserted present and filled, so their part of the schema is exercised.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_balance_endpoint_matches_the_schema() {
+    let mut log = TestLog::new("schema");
+    let schema = snapshot_schema();
+    let mut config = server_config(DeploymentMode::SingleUser);
+    let checkout = hosted_checkout_dir(&mut config);
+    let mut state = state_for(&config).await;
+    host_workspace(&state, checkout.path()).await;
+    write_file(checkout.path(), FIXTURE_PLAN, &fixture_plan("completed"));
+    register_gateway_node(&state).await;
+    let hosts = Arc::new(ScriptedHosts::default());
+    for id in ["exec-linux-1", "exec-linux-2"] {
+        enroll(&state, ORG, id, vec![feature("os.linux")]).await;
+        hosts.set(id, reading(Some(2)));
+    }
+    record_window(
+        &state,
+        window(
+            "claude:schema",
+            WindowKind::Rolling5h,
+            WindowStatus::Ok,
+            Some(10.0),
+            Some(now_ms() + 3 * HOUR_MS),
+            now_ms(),
+        ),
+    )
+    .await;
+    state.fleet_balance = Some(FleetBalanceSource::computed(FleetBalanceSettings {
+        // A whole second: the snapshot serves the interval in whole seconds,
+        // and the schema's minimum is 1 (a sub-second interval serves 0).
+        config: config_with_interval(chrono::Duration::seconds(1)),
+        host_measures: hosts,
+        operator: Arc::new(ScriptedOperator),
+        ..FleetBalanceSettings::default()
+    }));
+    let server = TestServer::start(config, state).await;
+    let url = server.url(FLEET_BALANCE_PATH);
+
+    let plain = poll_balance(
+        &url,
+        &server.ui,
+        &mut log,
+        "a snapshot of the enrolled fleet",
+        |status, body| {
+            status == StatusCode::OK
+                && body["fleet"]["machines"]["executors"].as_array().is_some_and(|e| e.len() == 2)
+                && body["fleet"]["accounts"]["in_rotation"] == 1
+        },
+    )
+    .await;
+    assert!(
+        plain.get("accounts").is_none() && plain.get("executors").is_none(),
+        "no breakdown without detail: {plain}"
+    );
+    assert_matches_the_schema(&schema, "GET without detail", &plain);
+
+    let (status, detailed) = get_json(
+        &format!("{url}?detail=accounts,executors"),
+        &server.ui,
+        &mut log,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{detailed}");
+    assert!(
+        detailed["accounts"].as_array().is_some_and(|rows| !rows.is_empty()),
+        "the account rows: {detailed}"
+    );
+    assert!(
+        detailed["executors"].as_array().is_some_and(|rows| rows.len() == 2),
+        "the executor rows: {detailed}"
+    );
+    assert_matches_the_schema(&schema, "GET with detail=accounts,executors", &detailed);
+
+    let mut events = subscribe(&server.url(FLEET_EVENTS_PATH), &server.ui).await;
+    let frame = frame_within(&mut events, WAIT, &mut log).await.expect("the event on connect");
+    assert_eq!(frame.event, BALANCE_EVENT);
+    assert_matches_the_schema(&schema, "the balance event's data", &frame.data);
+}
+
+// ---------------------------------------------------------------------------
+// FBAL-M3: the rate of the balance event
+// ---------------------------------------------------------------------------
+
+/// The sample interval of the rate test, and so the throttle's interval.
+///
+/// Why six seconds: the test asserts that a state change arrives within
+/// half an interval (3 s) of the last event, while the throttle would hold
+/// it for the whole interval; a change-driven sample takes the 50 ms
+/// debounce plus one gathering (tens of milliseconds on SQLite), so 3 s is
+/// a wide margin on a loaded host. The quiet window it asserts for an
+/// unchanged state is the same half interval, measured from the client's
+/// receipt of the last event, which is never earlier than the server's
+/// send. And six seconds keeps the whole test (one interval plus the two
+/// changes) well under the 30 s after which unheartbeated executors would
+/// start to go stale.
+const RATE_INTERVAL: Duration = Duration::from_secs(6);
+
+/// Makes the aggregator sample now (after its debounce) and again every
+/// 100 ms until the next frame of `stream` comes or `deadline` passes, and
+/// returns that frame. The inbox's change signal is a production trigger of
+/// a sample (`fleet_balance::aggregator`).
+async fn nudged_frame_before(
+    stream: &mut mpsc::UnboundedReceiver<Frame>,
+    inbox_signal: &tokio::sync::Notify,
+    deadline: tokio::time::Instant,
+    log: &mut TestLog,
+) -> Option<Frame> {
+    while tokio::time::Instant::now() < deadline {
+        inbox_signal.notify_waiters();
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if let Some(frame) = frame_within(stream, left.min(Duration::from_millis(100)), log).await {
+            return Some(frame);
+        }
+    }
+    None
+}
+
+/// The rule of Balance-Model.md, Interfaces, against the real aggregator: a
+/// `balance` event on every state change, and at most once per sample
+/// interval otherwise.
+///
+/// The fleet is the e2e's (two executors with one slot each, two accounts at
+/// 10% of their 5-hour window): compute binds. Re-sampling it many times
+/// within one interval sends nothing until the interval ends, and then one
+/// event with a newer snapshot. Then reopening the fixture plan's `M0`
+/// (backlog binds) and completing it again (compute binds) are two state
+/// changes, each sent at once although the last event is less than an
+/// interval old.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_balance_event_fires_on_state_change_and_not_more_than_once_per_interval() {
+    let mut log = TestLog::new("rate");
+    let half = RATE_INTERVAL / 2;
+    let mut config = server_config(DeploymentMode::SingleUser);
+    let checkout = hosted_checkout_dir(&mut config);
+    let mut state = state_for(&config).await;
+    host_workspace(&state, checkout.path()).await;
+    write_file(checkout.path(), FIXTURE_PLAN, &fixture_plan("completed"));
+    register_gateway_node(&state).await;
+    let hosts = Arc::new(ScriptedHosts::default());
+    for id in ["exec-linux-1", "exec-linux-2"] {
+        enroll(&state, ORG, id, vec![feature("os.linux")]).await;
+        hosts.set(id, reading(Some(1)));
+    }
+    let interval = chrono::Duration::from_std(RATE_INTERVAL).expect("interval");
+    let source = FleetBalanceSource::computed(FleetBalanceSettings {
+        config: config_with_interval(interval),
+        host_measures: hosts,
+        operator: Arc::new(ScriptedOperator),
+        change_debounce: Duration::from_millis(50),
+        ..FleetBalanceSettings::default()
+    });
+    state.fleet_balance = Some(source.clone());
+    let inbox_signal = state.inbox.change_signal();
+    let token = service_token(&state).await;
+    let server = TestServer::start(config, state).await;
+    let provider = InferenceProvider::start().await;
+    let proxy = ProxyLimitReporter::new(&server, &token);
+    provider.script(0.10, now_ms() + 3 * HOUR_MS);
+    proxy.relay_one_turn_per_account(&provider, &mut log).await;
+    let body = poll_balance(
+        &server.url(FLEET_BALANCE_PATH),
+        &server.ui,
+        &mut log,
+        "compute binding",
+        |status, body| status == StatusCode::OK && pool_any(body)["state"] == "compute",
+    )
+    .await;
+    assert_eq!(
+        body["sample_interval_seconds"],
+        RATE_INTERVAL.as_secs(),
+        "{body}"
+    );
+
+    // On connect: the current snapshot.
+    let mut events = subscribe(&server.url(FLEET_EVENTS_PATH), &server.ui).await;
+    let first = frame_within(&mut events, WAIT, &mut log).await.expect("the event on connect");
+    let connected = tokio::time::Instant::now();
+    assert_eq!(first.event, BALANCE_EVENT);
+    assert_eq!(pool_any(&first.data)["state"], "compute", "{}", first.data);
+
+    // The same state, re-sampled many times within the first half interval:
+    // no event in that half.
+    let before = source.published();
+    for _ in 0..15 {
+        inbox_signal.notify_waiters();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let resampled = source.published() - before;
+    log.record(format!("re-sampled {resampled} times"));
+    assert!(
+        resampled >= 5,
+        "the aggregator re-sampled the unchanged fleet: {resampled}"
+    );
+    let early = tokio::time::timeout_at(connected + half, events.recv()).await;
+    assert!(
+        early.is_err(),
+        "an unchanged state was sent within the interval: {early:?}"
+    );
+
+    // When the interval ends: one event, with a newer snapshot.
+    let trailing = frame_within(&mut events, WAIT, &mut log)
+        .await
+        .expect("the held snapshot is sent when the interval ends");
+    let trailing_at = tokio::time::Instant::now();
+    assert_eq!(trailing.event, BALANCE_EVENT);
+    assert_eq!(
+        pool_any(&trailing.data)["state"],
+        "compute",
+        "{}",
+        trailing.data
+    );
+    assert_ne!(
+        trailing.data["at"], first.data["at"],
+        "the event carries a newer sample"
+    );
+
+    // Two state changes, each within half an interval of the last event.
+    write_file(checkout.path(), FIXTURE_PLAN, &fixture_plan("planned"));
+    let backlog = nudged_frame_before(&mut events, &inbox_signal, trailing_at + half, &mut log)
+        .await
+        .expect("the change to backlog is sent at once");
+    let backlog_at = tokio::time::Instant::now();
+    assert_eq!(backlog.event, BALANCE_EVENT);
+    assert_eq!(
+        pool_any(&backlog.data)["state"],
+        "backlog",
+        "the only event is the change: {}",
+        backlog.data
+    );
+
+    write_file(checkout.path(), FIXTURE_PLAN, &fixture_plan("completed"));
+    let compute = nudged_frame_before(&mut events, &inbox_signal, backlog_at + half, &mut log)
+        .await
+        .expect("the change back to compute is sent at once");
+    assert_eq!(compute.event, BALANCE_EVENT);
+    assert_eq!(
+        pool_any(&compute.data)["state"],
+        "compute",
+        "the only event is the change: {}",
+        compute.data
+    );
+}
+
+// ---------------------------------------------------------------------------
+// FBAL-M3: an unknown operator verdict without a source
+// ---------------------------------------------------------------------------
+
+/// FBAL-M3 (Balance-Model.md, Binding resource and state, design choice of
+/// agent-upgrades 2026-12-07): a running server with the production
+/// providers (no operator-signal source: `UnmeasuredOperator`) and a sane
+/// fleet reports its pool in a known state, with the operator counted under
+/// `unknown.operator` and no operator supply.
+///
+/// The fleet has no enrolled executor: the production Signal 1
+/// (`UnmeasuredHosts`) reports every enrolled executor `unknown`, which is a
+/// reason for `unknown` of its own (more than 30% of the executors) that
+/// this decision does not touch. What it has is an account with a fresh
+/// 5-hour window and a hosted checkout with ready work, which the production
+/// providers read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_the_default_providers_report_a_known_state_with_the_operator_unknown() {
+    let mut log = TestLog::new("operator-unknown");
+    let mut config = server_config(DeploymentMode::SingleUser);
+    let checkout = hosted_checkout_dir(&mut config);
+    let mut state = state_for(&config).await;
+    host_workspace(&state, checkout.path()).await;
+    write_file(checkout.path(), FIXTURE_PLAN, &fixture_plan("planned"));
+    register_gateway_node(&state).await;
+    record_window(
+        &state,
+        window(
+            "claude:default-providers",
+            WindowKind::Rolling5h,
+            WindowStatus::Ok,
+            Some(10.0),
+            Some(now_ms() + 3 * HOUR_MS),
+            now_ms(),
+        ),
+    )
+    .await;
+    state.fleet_balance = Some(FleetBalanceSource::computed(FleetBalanceSettings {
+        config: config_with_interval(chrono::Duration::seconds(1)),
+        ..FleetBalanceSettings::default()
+    }));
+    let server = TestServer::start(config, state).await;
+
+    let body = poll_balance(
+        &server.url(FLEET_BALANCE_PATH),
+        &server.ui,
+        &mut log,
+        "a snapshot with the account and the ready work",
+        |status, body| {
+            status == StatusCode::OK
+                && body["fleet"]["accounts"]["in_rotation"] == 1
+                && body["fleet"]["work"]["ready"].as_u64().is_some_and(|ready| ready > 0)
+        },
+    )
+    .await;
+    let any = pool_any(&body);
+    assert_eq!(any["unknown"]["operator"], 1, "{body}");
+    assert_eq!(body["total"]["unknown"]["operator"], 1, "{body}");
+    assert_eq!(body["operator"]["verdict"], "unknown", "{body}");
+    assert!(any["operator"].is_null(), "no operator supply: {body}");
+    assert_eq!(any["unknown"]["executors"], 0, "{body}");
+    assert_eq!(any["unknown"]["backlog"], 0, "{body}");
+    assert_ne!(
+        any["state"], "unknown",
+        "the unknown operator alone does not make the pool unknown: {body}"
+    );
 }

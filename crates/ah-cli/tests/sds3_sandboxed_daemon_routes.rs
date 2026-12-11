@@ -8,7 +8,7 @@
 //!
 //! - `ah agent notification-hook` drains its session's queue through the
 //!   daemon's session-queue route (`POST /api/v1/session-queue/native-hook`).
-//! - `ah agent monitor` streams its own session's queue, records its presence
+//! - `ah agent notifications` streams its own session's queue, records its presence
 //!   and its deliveries, and withdraws, through the same route's `monitor`
 //!   reader.
 //! - A retained snapshot's resource intent is committed, allocated and closed

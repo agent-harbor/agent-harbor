@@ -883,12 +883,20 @@ pub struct ParticipantOrigin {
     /// The peer session id, for a `PeerAgent` sender.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer_session_id: Option<String>,
+    /// The host the server records for the peer session, for a `PeerAgent`
+    /// sender the server authenticated as a session (ANC-AREQ7); named in its
+    /// tag line. `None` when the server records none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_host: Option<String>,
 }
 
 impl ParticipantOrigin {
     /// True when no provenance detail is set (the common owner case).
     pub fn is_empty(&self) -> bool {
-        self.channel.is_none() && self.platform_handle.is_none() && self.peer_session_id.is_none()
+        self.channel.is_none()
+            && self.platform_handle.is_none()
+            && self.peer_session_id.is_none()
+            && self.peer_host.is_none()
     }
 }
 
@@ -970,6 +978,13 @@ impl Participant {
     /// sanitized (control characters and header-breaking `]` / newlines removed)
     /// so a hostile display name cannot break framing.
     pub fn attribution_header(&self) -> String {
+        // Another agent's message is tagged in the fleet tooling's style, so
+        // a turn it starts is never read as the operator's own
+        // (`specs/Agent-Notification-Channel.md` ANC-AREQ7, "The fallback
+        // mimics the fleet tooling").
+        if self.kind == ParticipantKind::PeerAgent {
+            return agent_message_tag(&self.display_name, self.origin.peer_host.as_deref());
+        }
         let name = sanitize_inline(&self.display_name);
         match self.role_label() {
             Some(role) => format!("[from: {name} ({role})]"),
@@ -1002,6 +1017,52 @@ guessing.";
 
 /// Collapse a display name / label to a single safe inline token: strip control
 /// characters and the delimiter characters (`]`, `<`, `>`, newlines) that could
+/// The first line of a typed message from another agent (ANC-AREQ7):
+/// `[agent message from <session name> (<host>) via Agent Harbor, not typed by
+/// the operator]`. `host` is the server's record of the sending session, and
+/// `(host not reported)` without one. Both names are reduced to
+/// [`tag_identifier`] characters, so neither can close the tag or start a
+/// line.
+pub fn agent_message_tag(session_name: &str, host: Option<&str>) -> String {
+    let host = host.map_or_else(|| "host not reported".to_string(), tag_identifier);
+    format!(
+        "[{AGENT_MESSAGE_TAG_OPENING} {} ({host}) via Agent Harbor, not typed by the operator]",
+        tag_identifier(session_name)
+    )
+}
+
+/// The tag opening an agent's message where no Agent Harbor server
+/// authenticated the sender: the sending client's claim, worded as one
+/// (ANC-AREQ7, option (ii)). `host` is `None` or blank when not reported.
+pub fn agent_message_claim_tag(session: &str, host: Option<&str>) -> String {
+    let host = host
+        .filter(|host| !host.trim().is_empty())
+        .map_or_else(|| "host not reported".to_string(), tag_identifier);
+    format!(
+        "[{AGENT_MESSAGE_TAG_OPENING} {} ({host}), as the sending client says; not typed by \
+         the operator]",
+        tag_identifier(session)
+    )
+}
+
+/// The words every agent message tag opens with, after its `[`.
+pub const AGENT_MESSAGE_TAG_OPENING: &str = "agent message from";
+
+/// `name` as a tag names it: letters, digits, `.`, `_`, `-` and spaces kept,
+/// every other character replaced with `_` (ANC-AREQ7).
+pub fn tag_identifier(name: &str) -> String {
+    name.trim()
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || matches!(c, '.' | '_' | '-' | ' ') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
 /// break a host-generated header or envelope tag.
 fn sanitize_inline(s: &str) -> String {
     s.chars()
@@ -1046,23 +1107,24 @@ pub fn escape_participant_framing(body: &str) -> String {
         out = out.replace(&format!("</{tag}>"), &format!("&lt;/{tag}&gt;"));
         out = out.replace(&format!("<{tag}"), &format!("&lt;{tag}"));
     }
-    // Attribution-header lookalikes: neutralize any `[from:` token (case
-    // insensitive) so a body line can never be mistaken for a host header.
-    neutralize_from_token(&out)
+    // Attribution-header lookalikes: neutralize any `[from:` token, and any
+    // agent message tag (case insensitive), so a body line can never be
+    // mistaken for a host header.
+    neutralize_token(&neutralize_token(&out, "[from:"), "[agent message")
 }
 
-/// Replace every case-insensitive `[from:` token with a neutralized, auditable
-/// form (`&#91;from:`) so it cannot be read as a host-generated attribution
-/// header.
-fn neutralize_from_token(s: &str) -> String {
-    const NEEDLE: &str = "[from:";
+/// Replace every case-insensitive `needle` (an ASCII token opening with `[`)
+/// with a neutralized, auditable form (`&#91;` and the rest of the token), so
+/// it cannot be read as a host-generated header.
+fn neutralize_token(s: &str, needle: &str) -> String {
     let lower = s.to_ascii_lowercase();
     let mut out = String::with_capacity(s.len());
     let mut i = 0;
     while i < s.len() {
-        if lower[i..].starts_with(NEEDLE) {
-            out.push_str("&#91;from:");
-            i += NEEDLE.len();
+        if lower[i..].starts_with(needle) {
+            out.push_str("&#91;");
+            out.push_str(&s[i + 1..i + needle.len()]);
+            i += needle.len();
         } else {
             let ch = s[i..].chars().next().expect("i is a char boundary");
             out.push(ch);
@@ -1124,7 +1186,11 @@ pub fn attributed_message_body(framed: &str) -> &str {
     while let Some(line_end) = rest.find('\n') {
         let line = &rest[..line_end];
         rest = &rest[line_end + 1..];
-        if line.starts_with("[from: ") && line.ends_with(']') {
+        let agent_tag = line
+            .strip_prefix('[')
+            .is_some_and(|tag| tag.starts_with(AGENT_MESSAGE_TAG_OPENING))
+            && line.ends_with("not typed by the operator]");
+        if (line.starts_with("[from: ") && line.ends_with(']')) || agent_tag {
             body = rest;
         }
     }
@@ -3000,7 +3066,18 @@ pub struct SessionPromptRequest {
 pub struct SessionPromptResponse {
     #[serde(rename = "sessionId")]
     pub session_id: String,
+    /// Absent from a `202` relayed answer (`relayed`), which commits nothing:
+    /// it reads as `false`, and `relayed` says why.
+    #[serde(default)]
     pub accepted: bool,
+    /// `true` on a direct session's `202` answer: the hub handed the prompt
+    /// to the session's machine, which has not answered yet. Neither a
+    /// commit nor a refusal; the machine's answer arrives on the session's
+    /// event stream as a [`PromptDeliveryEvent`] and answers a retry with
+    /// the same `operationId` (`specs/REST-Service/API.md` § Send Prompt to
+    /// Existing Session, "A direct session"). Absent otherwise.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub relayed: bool,
     /// Stable journal identity for an attempted delivery. Absent when no
     /// operation was created (for example, context-limit rejection).
     #[serde(
@@ -3016,6 +3093,16 @@ pub struct SessionPromptResponse {
         skip_serializing_if = "Option::is_none"
     )]
     pub delivery_state: Option<String>,
+    /// How far the message got into the agent: `accepted`, `delivered` or
+    /// `processed` (`specs/REST-Service/API.md` § Send Prompt to Existing
+    /// Session, `promptStatus`, a proposed amendment of 2026-12-08). Absent
+    /// when the prompt was not accepted, and from servers that predate it.
+    #[serde(
+        rename = "promptStatus",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub prompt_status: Option<String>,
     #[serde(rename = "stopReason", skip_serializing_if = "Option::is_none")]
     pub stop_reason: Option<String>,
     /// Human-readable cause behind a `stopReason`, when the server knows one:
@@ -3111,6 +3198,30 @@ pub struct SessionDeliveryOperationResponse {
     pub sender: String,
     /// The delivered text, as the sender wrote it.
     pub message: String,
+    /// How far the message got into the agent: `accepted`, `delivered` or
+    /// `processed`, as on the prompt response (`specs/REST-Service/API.md`,
+    /// `promptStatus`). For a message delivered on the session's notification
+    /// channel (ANC-AREQ7), `delivered` means the agent's reader wrote the
+    /// pointer into it and `processed` that the session read the text here.
+    /// Absent from servers that predate it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_status: Option<String>,
+}
+
+/// Query of `GET /api/v1/sessions/{id}/delivery-operations/{operation_id}`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::IntoParams, utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionDeliveryReadQuery {
+    /// The session reading the message, when it is the session the message
+    /// was addressed to: the read is recorded as that session's retrieval of
+    /// a message delivered on its notification channel, which makes it
+    /// `processed`. Best-effort, like a read receipt: the reader names itself
+    /// (`ah session delivery` run inside the session sends its
+    /// `AH_SESSION_ID`), and it is recorded only when it names the addressed
+    /// session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retrieved_by: Option<String>,
 }
 
 /// Task creation response
@@ -3460,6 +3571,13 @@ pub struct SessionActivity {
     /// `legacy-park` (a recorder that predates the state, read from its park).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_source: Option<String>,
+    /// For `waiting_on_operator`, the wait's reason, named as the inbox
+    /// item's `kind` (`blocked_question`, `permission_gate`,
+    /// `login_request`, `login_expired`, `ended_turn`, …;
+    /// `specs/Session-Activity-States.md` § An expired login). Absent for
+    /// any other state, and from servers that predate it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_reason: Option<String>,
     /// When the session entered `state`, in epoch milliseconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_since: Option<u64>,
@@ -3633,6 +3751,42 @@ pub struct SessionCacheWarmthEvent {
 /// The SSE event type of a [`SessionCacheWarmthEvent`] frame.
 pub const CACHE_WARMTH_SSE_EVENT: &str = "cache_warmth";
 
+/// What became of a prompt the server relayed to a direct session's machine
+/// and answered `202 relayed` for (`specs/REST-Service/API.md` § Send Prompt
+/// to Existing Session, "A direct session"), on the session's event stream
+/// as SSE event [`PROMPT_DELIVERY_SSE_EVENT`]. Like `cache_warmth` it is not
+/// a timeline event: never persisted or replayed, and a client that decodes
+/// only `session` frames skips it. Exactly one of `answer`, `code` and
+/// `promptStatus` is set: the machine's answer, its silence, or a later
+/// status change of a prompt it answered.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct PromptDeliveryEvent {
+    pub session_id: String,
+    pub operation_id: String,
+    /// The HTTP status the machine answered with; `503` with `code`.
+    pub status: u16,
+    /// The machine's answer, as its own prompt route answers (a
+    /// [`SessionPromptResponse`] or a refusal), when it answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<serde_json::Value>,
+    /// `origin_no_answer` when the machine's stream dropped, or the wait
+    /// ended, before it answered: the prompt may or may not have been
+    /// delivered, and a retry with the same `operationId` is answered by the
+    /// machine's journal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    /// A later change the machine reported for a prompt it already answered
+    /// (or is still delivering): `delivered` or `processed`, as
+    /// `promptStatus` on the prompt response.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_status: Option<String>,
+}
+
+/// The SSE event type of a [`PromptDeliveryEvent`] frame.
+pub const PROMPT_DELIVERY_SSE_EVENT: &str = "prompt_delivery";
+
 /// What an inbox item waits on (`specs/Inbox-Prioritization.md`
 /// § "Inbox Items"). The spelling of `ah inbox list --kind`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -3648,6 +3802,10 @@ pub enum InboxItemKind {
     PermissionGate,
     /// The agent waits on a login.
     LoginRequest,
+    /// The agent's own login expired, which ended its turn; the item goes to
+    /// credential rotation (`specs/Session-Activity-States.md` § An expired
+    /// login, NI-AREQ3).
+    LoginExpired,
     /// The agent waits on a person's approval of an irreversible outward
     /// step it prepared (`specs/Interactive-Login-Requests.md` APR-AREQ1).
     ApprovalRequest,
@@ -3678,6 +3836,11 @@ pub enum InboxItemKind {
     /// [`InboxItem::call`]; it is answered through
     /// `POST /api/v1/voice/calls/{callId}/verdicts/{n}`.
     CallVerdict,
+    /// A rough note the user has not reviewed yet
+    /// (`specs/Inbox-Prioritization.md` § Inbox Items): one item per note,
+    /// with no session. Its details are [`InboxItem::note`]; it has no answer
+    /// route, and the client opens the Notes page focused on the note.
+    UnreviewedNote,
 }
 
 /// The gate a [`InboxItemKind::SecurityApproval`] item waits on.
@@ -3716,6 +3879,28 @@ pub struct InboxAreqApproval {
     pub title: String,
 }
 
+/// The rough note an [`InboxItemKind::UnreviewedNote`] item stands for
+/// (`specs/REST-Service/API.md` § Inbox).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct InboxNote {
+    /// The note's id, the capturing client's UUID; the item's id is
+    /// `note:<id>`.
+    pub id: String,
+    /// When the note was captured.
+    pub captured_at: DateTime<Utc>,
+    /// Where it was captured (`phone-app`, `webui`, …).
+    pub surface: String,
+    /// The start of its redacted transcript, at most
+    /// [`INBOX_NOTE_EXCERPT_CHARS`] characters; `None` (`null` on the wire)
+    /// when transcription failed.
+    pub excerpt: Option<String>,
+}
+
+/// The most characters an [`InboxNote::excerpt`] holds.
+pub const INBOX_NOTE_EXCERPT_CHARS: usize = 120;
+
 /// The call a [`InboxItemKind::CallVerdict`] item's verdict is of
 /// (`specs/REST-Service/API.md` § Inbox).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -3728,6 +3913,38 @@ pub struct InboxCallVerdict {
     pub n: u64,
     /// The call's title.
     pub title: String,
+}
+
+/// The credential rotation of an [`InboxItemKind::LoginExpired`] item
+/// (`specs/Session-Activity-States.md` § An expired login): what rotation did
+/// about the session's expired login, and what it leaves to the operator.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct InboxLoginRotation {
+    /// `rotating` while rotation runs; `login_requested` once it could not
+    /// switch the account and raised a login request to renew the login
+    /// ([`InboxLoginRotation::login_request_id`]), whose completion resumes
+    /// the session; `needs_operator` when it could do neither. A rotation
+    /// that switched the account, or whose login request completed, resumes
+    /// the session, whose wait then leaves the inbox.
+    pub outcome: String,
+    /// Why rotation left the item to the operator: `holder_unreachable` (no
+    /// remote proxy of the organization serves the session, such as the
+    /// agent's own login behind this host's local proxy), `no_alternate`,
+    /// `pinned` (the session was launched with a named account), or the
+    /// switch's other failure codes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The login request rotation raised to renew the session's login
+    /// (`GET /api/v1/login-requests/{id}`), for `login_requested`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_request_id: Option<String>,
+    /// What the operator can do besides completing the login request:
+    /// `send_login` (send `/login` to the agent, whose sign-in then waits as
+    /// a `login` prompt).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<String>,
 }
 
 /// The command a [`InboxItemKind::InteractiveCommand`] item was handed over
@@ -3954,8 +4171,16 @@ pub struct InboxItem {
     /// The item's id, stable while it waits.
     pub id: String,
     pub kind: InboxItemKind,
-    pub session: InboxSessionSummary,
-    /// The session's user-set level.
+    /// The session the item belongs to. Absent on an item no session raised:
+    /// an [`InboxItemKind::UnreviewedNote`], and a
+    /// [`InboxItemKind::CallVerdict`] of a call no session started; the
+    /// item's `explanation` names it then (`specs/REST-Service/API.md`
+    /// § Inbox).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<InboxSessionSummary>,
+    /// The session's user-set level; an item without a session has its own
+    /// (an unreviewed note's is `[voice.notes] inbox_priority` when the note
+    /// was stored).
     pub priority: ah_domain_types::SessionPriority,
     /// The level the item is ordered at: its priority, raised one step while
     /// boosted, never to `urgent`.
@@ -3985,6 +4210,14 @@ pub struct InboxItem {
     /// the daemon's own items. The pair (`server`, `id`) identifies an item.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server: Option<String>,
+    /// The base URL of the connected server the item lives on, alongside
+    /// `server`: the catalog entry's `url` with any path prefix, and no
+    /// userinfo, query, fragment or trailing `/`. A client opens an item with
+    /// no `session` under it (an `unreviewed_note` at
+    /// `<serverOrigin>/notes?note=<id>`). Absent for the daemon's own items
+    /// (`specs/REST-Service/API.md` § Inbox; approved 2026-12-10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_origin: Option<String>,
     /// The request the agent parked under, when it named one: the feedback
     /// request an answer to the item resolves (not an LLM request id). A
     /// Manager's scheduler on another server reads it, and so this and the
@@ -4016,9 +4249,16 @@ pub struct InboxItem {
     /// The command of an [`InboxItemKind::InteractiveCommand`] item.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<InboxInteractiveCommand>,
+    /// The credential rotation of an [`InboxItemKind::LoginExpired`] item
+    /// (`specs/Session-Activity-States.md` § An expired login).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation: Option<InboxLoginRotation>,
     /// The call of a [`InboxItemKind::CallVerdict`] item.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub call: Option<InboxCallVerdict>,
+    /// The note of an [`InboxItemKind::UnreviewedNote`] item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<InboxNote>,
     /// For an [`InboxItemKind::EndedTurn`] item, the agent's last message
     /// of the turn, bounded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4130,8 +4370,14 @@ pub const VIEWING_HEARTBEAT_INTERVAL: std::time::Duration = std::time::Duration:
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct InboxClaimRequest {
-    /// The session id of the deciding Manager.
-    pub claimant: String,
+    /// The session id of the deciding Manager, or a scheduler's
+    /// `evaluation-scheduler:` key. Every caller names it except a Manager
+    /// session claiming with its own token, whose claimant is its own session
+    /// id: for that caller it may be left out, and naming any other claimant
+    /// is refused `403` (`specs/REST-Service/API.md` § Claim an inbox item, "A
+    /// Manager session's own claim").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claimant: Option<String>,
 }
 
 /// An inbox item's claim: who holds it and when it lapses. The answer to a
@@ -4413,6 +4659,43 @@ pub struct WorkspaceInfo {
         skip_serializing_if = "Option::is_none"
     )]
     pub bound_clone: Option<BoundClone>,
+    /// Whether the session opted into continuous snapshots: the launch's own
+    /// decision (the one it exports to its agent as `AH_CONTINUOUS_SNAPSHOTS`),
+    /// or, for a session the REST server creates from a request, `on` when
+    /// the request names a provider in `snapshot_provider`
+    /// (`specs/CLI/README.md` § "Session Workspace Recording",
+    /// `specs/FS-Snapshots/FS-Snapshots-Overview.md` § "Continuous snapshots
+    /// are opt-in"). The REST server's automatic per-event snapshots read
+    /// this, never `snapshot_provider`. Absent (a record written before the
+    /// key existed, or one that names neither value) means off
+    /// ([`Self::continuous_snapshots_on`]).
+    #[serde(
+        rename = "continuousSnapshots",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "ContinuousSnapshots::deserialize_lenient"
+    )]
+    pub continuous_snapshots: Option<ContinuousSnapshots>,
+    /// For an AgentHarborFS workspace, the transport its branch was made
+    /// through (`fuse`, FUSE-T included; `fskit`; `winfsp`; `interpose`),
+    /// provider metadata recorded beside the branch id
+    /// (`specs/CLI/README.md` § "Session Workspace Recording"). Consumers
+    /// that label the session's snapshots or report what they capture read
+    /// it. `None` for every other provider and for a record that predates
+    /// the key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<String>,
+    /// For an AgentHarborFS workspace, the `ah branch` id of the branch the
+    /// agent works in: the provider metadata a launch records beside
+    /// [`Self::transport`] as the workspace record's `branchId`
+    /// (`specs/CLI/README.md` § "Session Workspace Recording"). `ah session
+    /// show` names it on the session's `Isolated:` line. It only reads the
+    /// record back; the session's own `agentharborfsBranchId`
+    /// ([`Session::agentharborfs_branch_id`]) is a separate field and keeps
+    /// its meaning. `None` for every other provider and for a record that
+    /// predates the key.
+    #[serde(rename = "branchId", default, skip_serializing_if = "Option::is_none")]
+    pub branch_id: Option<String>,
 }
 
 impl WorkspaceInfo {
@@ -4423,6 +4706,62 @@ impl WorkspaceInfo {
     /// isolated run that failed to record is never shown as a confirmed
     /// in-place run.
     pub const UNRECORDED_PROVIDER: &'static str = "unrecorded";
+
+    /// Whether this record says the session opted into continuous snapshots.
+    /// A record without the key is off.
+    #[must_use]
+    pub fn continuous_snapshots_on(&self) -> bool {
+        self.continuous_snapshots == Some(ContinuousSnapshots::On)
+    }
+}
+
+/// A session's continuous-snapshot opt-in as its workspace record carries it
+/// (`continuousSnapshots`: `on` or `off`; [`WorkspaceInfo::continuous_snapshots`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum ContinuousSnapshots {
+    /// The session opted in.
+    On,
+    /// The session did not opt in.
+    Off,
+}
+
+impl ContinuousSnapshots {
+    /// `On` for a launch or request that opted in, `Off` otherwise.
+    #[must_use]
+    pub fn from_opted_in(opted_in: bool) -> Self {
+        if opted_in { Self::On } else { Self::Off }
+    }
+
+    /// The recorded spelling, `on` or `off`.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::On => "on",
+            Self::Off => "off",
+        }
+    }
+
+    /// Read a recorded `continuousSnapshots` without failing the record it
+    /// is part of: a value that is neither `on` nor `off` (or not a string)
+    /// reads as not recorded, which means off, rather than making the whole
+    /// workspace record unreadable.
+    fn deserialize_lenient<'de, D>(deserializer: D) -> Result<Option<Self>, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+        Ok(
+            value.as_ref().and_then(serde_json::Value::as_str).and_then(|text| {
+                match text.trim().to_ascii_lowercase().as_str() {
+                    "on" => Some(Self::On),
+                    "off" => Some(Self::Off),
+                    _ => None,
+                }
+            }),
+        )
+    }
 }
 
 /// A namespaced home clone bound over a session's workspace path
@@ -6281,8 +6620,12 @@ pub struct SessionProxySilenceEvent {
         deserialize_with = "session_event_json::deserialize_utf8"
     )]
     pub detail: Vec<u8>,
-    /// The `interventionId` of the open `AntiHaltingMonitor` incident this
-    /// silence is linked to, when one explains it; empty otherwise. UTF-8.
+    /// The open incident this silence is linked to, when one explains it;
+    /// empty otherwise. UTF-8. Either the `interventionId` of an open
+    /// `AntiHaltingMonitor` incident, or the provider overload the session
+    /// is held or stopped on: `overload-resume:<episodeId>` for an open
+    /// `OverloadResume` episode, `overload-sequence:<sequenceId>` for a held
+    /// sequence.
     #[serde(
         rename = "linkedInterventionId",
         serialize_with = "session_event_json::serialize_utf8",
@@ -6301,6 +6644,210 @@ pub struct SessionProxySilenceEvent {
     pub unattended: bool,
     /// Unix timestamp.
     pub timestamp: u64,
+}
+
+/// [`SessionProxyOverloadHoldEvent::phase`]: the proxy stopped absorbing an
+/// overload and handed it to the agent as a retryable error.
+pub const OVERLOAD_HOLD_PHASE_HANDED_OFF: &str = "handed_off";
+/// [`SessionProxyOverloadHoldEvent::phase`]: an answer that was not a
+/// hand-off reached the agent, which ends the held sequence.
+pub const OVERLOAD_HOLD_PHASE_ENDED: &str = "ended";
+/// [`SessionProxyOverloadHoldEvent::phase`]: an error other than the
+/// overload the proxy holds answered a request of the sequence. The
+/// sequence goes on: it ends only with an answer (`ended`), so a turn the
+/// agent resumes after the failure still ends it.
+pub const OVERLOAD_HOLD_PHASE_FAILED: &str = "failed";
+/// [`SessionProxyOverloadHoldEvent::outcome`] of an ended sequence: the
+/// answer was a success (2xx; on the Responses WebSocket a
+/// `response.completed`), the only answer that ends one.
+pub const OVERLOAD_HOLD_OUTCOME_ANSWERED: &str = "answered";
+
+/// A held provider-overload sequence of the session (HD-AREQ6,
+/// `specs/Halt-Discovery.md` § "Resuming after an overload the proxy could
+/// not absorb").
+///
+/// A sequence is the overload hold of one agent turn across every request
+/// the agent sends for it: it begins with the first overload of a request
+/// the proxy hands back to the agent (each re-send then opens a fresh proxy
+/// budget) and ends when a successful answer reaches the agent. One
+/// `handed_off` event is recorded per delivered hand-off, one `failed` event
+/// per other error answering a request of the sequence (which goes on), and
+/// one `ended` event when the sequence ends; each carries how long the
+/// sequence has held the turn so far (`heldMs`). A hand-off is not a prevented halt:
+/// the overload reached the agent.
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionProxyOverloadHoldEvent {
+    /// The sequence; every event of one sequence carries it, and an
+    /// `OverloadResume` episode opened after it names it. UTF-8.
+    #[serde(
+        rename = "sequenceId",
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub sequence_id: Vec<u8>,
+    /// [`OVERLOAD_HOLD_PHASE_HANDED_OFF`], [`OVERLOAD_HOLD_PHASE_FAILED`] or
+    /// [`OVERLOAD_HOLD_PHASE_ENDED`]. UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub phase: Vec<u8>,
+    /// For `ended`: [`OVERLOAD_HOLD_OUTCOME_ANSWERED`]; empty for
+    /// `handed_off` and `failed`. UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub outcome: Vec<u8>,
+    /// The proxy path and transport of the request: `rewriting-http`,
+    /// `rewriting-websocket`, `mitm-http` or `mitm-websocket`. UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub transport: Vec<u8>,
+    /// For `handed_off`: the overloads the proxy retried for this request
+    /// before handing the next one back. Zero for `ended`.
+    pub attempts: u32,
+    /// For `handed_off`: the backoff this request waited, ms.
+    #[serde(rename = "waitedMs")]
+    pub waited_ms: u64,
+    /// For `handed_off`: the retry delay handed to the agent, seconds.
+    #[serde(rename = "retryAfterSecs")]
+    pub retry_after_secs: u64,
+    /// Hand-offs delivered in the sequence so far, this one included.
+    pub handoffs: u32,
+    /// How long the sequence has held the turn: from the first overload of
+    /// its first handed-off request to this event, ms (on the proxy's
+    /// clock).
+    #[serde(rename = "heldMs")]
+    pub held_ms: u64,
+    /// Unix timestamp (milliseconds).
+    pub timestamp: u64,
+}
+
+/// [`SessionOverloadResumeEvent::state`]: the episode opened.
+pub const OVERLOAD_RESUME_STATE_OPENED: &str = "opened";
+/// [`SessionOverloadResumeEvent::state`]: the episode closed.
+pub const OVERLOAD_RESUME_STATE_CLOSED: &str = "closed";
+/// [`SessionOverloadResumeEvent::state`]: one scheduled wake of the open
+/// episode, written once the wake's provider probe has an outcome
+/// ([`SessionOverloadResumeEvent::attempt`],
+/// [`SessionOverloadResumeEvent::probe`],
+/// [`SessionOverloadResumeEvent::prompted`]).
+pub const OVERLOAD_RESUME_STATE_WAKE: &str = "wake";
+/// [`SessionOverloadResumeEvent::reason`] of an opened episode: the agent's
+/// turn ended after an overload hand-off, with no successful LLM traffic
+/// between them.
+pub const OVERLOAD_RESUME_OPENED_TURN_ENDED_AFTER_HANDOFF: &str = "turn_ended_after_handoff";
+
+/// An overload-resume episode of the session (HD-AREQ6,
+/// `specs/Halt-Discovery.md` § "The recorder resumes the session").
+///
+/// The recorder opens one when the agent's turn ends after the proxy handed
+/// it a provider overload, with no successful LLM traffic since; the
+/// episode is what the recorder then retries the session under, and it
+/// closes for one of the stop conditions the spec lists.
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionOverloadResumeEvent {
+    /// The episode; its `opened` and `closed` events share it. UTF-8.
+    #[serde(
+        rename = "episodeId",
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub episode_id: Vec<u8>,
+    /// [`OVERLOAD_RESUME_STATE_OPENED`], [`OVERLOAD_RESUME_STATE_WAKE`] or
+    /// [`OVERLOAD_RESUME_STATE_CLOSED`]. UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub state: Vec<u8>,
+    /// Why it opened ([`OVERLOAD_RESUME_OPENED_TURN_ENDED_AFTER_HANDOFF`]) or
+    /// closed (`llm_traffic_succeeded`, `human_input`, `session_ended`,
+    /// `attempts_exhausted`, `abandoned`); empty for a
+    /// [`OVERLOAD_RESUME_STATE_WAKE`]. UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub reason: Vec<u8>,
+    /// The held sequence whose hand-off stopped the turn
+    /// ([`SessionProxyOverloadHoldEvent::sequence_id`]). UTF-8.
+    #[serde(
+        rename = "sequenceId",
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub sequence_id: Vec<u8>,
+    /// Hand-offs the sequence had delivered when the turn ended.
+    pub handoffs: u32,
+    /// How long the sequence had held the turn at its last hand-off, ms.
+    #[serde(rename = "heldMs")]
+    pub held_ms: u64,
+    /// Unix timestamp (milliseconds).
+    pub timestamp: u64,
+    /// A wake: which scheduled wake of the episode this is, from 1. `0`
+    /// otherwise.
+    #[serde(default)]
+    pub attempt: u32,
+    /// A wake: what the provider probe found (`recovered`, `overloaded`,
+    /// `failed`, `unanswered` or `no_sequence`). Empty otherwise. UTF-8.
+    #[serde(
+        default,
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub probe: Vec<u8>,
+    /// A wake: whether the probe's outcome has the recorder type the resume
+    /// prompt next (only a `recovered` probe). The event is written before
+    /// the prompt is typed: it records the decision, not the keystrokes.
+    /// `false` otherwise.
+    #[serde(default)]
+    pub prompted: bool,
+    /// A close: the scheduled wakes the episode took. `0` otherwise.
+    #[serde(default)]
+    pub attempts: u32,
+}
+
+impl SessionOverloadResumeEvent {
+    /// The event in one line, for the views that list session events:
+    /// `opened: turn_ended_after_handoff`, `wake 2: probe overloaded`,
+    /// `wake 3: probe recovered, typing the prompt`,
+    /// `closed: attempts_exhausted after 3 wakes`. A wake has no reason, so
+    /// it shows its attempt and probe instead.
+    pub fn summary(&self) -> String {
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+        if self.state == OVERLOAD_RESUME_STATE_WAKE.as_bytes() {
+            let probe = if self.probe.is_empty() {
+                "unknown".to_string()
+            } else {
+                text(&self.probe)
+            };
+            let prompted = if self.prompted {
+                ", typing the prompt"
+            } else {
+                ""
+            };
+            format!("wake {}: probe {probe}{prompted}", self.attempt)
+        } else if self.state == OVERLOAD_RESUME_STATE_CLOSED.as_bytes() {
+            let wakes = if self.attempts == 1 { "wake" } else { "wakes" };
+            format!(
+                "closed: {} after {} {wakes}",
+                text(&self.reason),
+                self.attempts
+            )
+        } else {
+            format!("{}: {}", text(&self.state), text(&self.reason))
+        }
+    }
 }
 
 /// Context files tracking event — reports which files are in the agent's context.
@@ -6572,6 +7119,13 @@ pub enum AwaitingInputKind {
     /// No kind was recorded for this wait.
     #[default]
     Unknown,
+    /// The turn ended because the provider no longer accepts the agent's
+    /// login (`specs/Session-Activity-States.md` § An expired login). The
+    /// wait outlives the agent and goes to credential rotation. Appended
+    /// after every earlier variant (wire rule 3,
+    /// `specs/Session-Events.md` § Wire compatibility of the SSZ union): a
+    /// peer that predates it drops the refinement and keeps the park.
+    LoginExpired,
 }
 
 /// Session-lifecycle event: the session requested input and parked, going
@@ -6823,6 +7377,7 @@ impl SessionParticipantEvent {
                 channel: opt(&self.origin_channel),
                 platform_handle: opt(&self.origin_platform_handle),
                 peer_session_id: opt(&self.origin_peer_session_id),
+                peer_host: None,
             },
         }
     }
@@ -7274,6 +7829,57 @@ pub struct SessionBudgetOverrideApprovedEvent {
     pub timestamp: u64,
 }
 
+/// Spend circuit-breaker: no cap blocks a session paused by budget any more,
+/// so its budget hold is cleared without an approval
+/// (`specs/Spend-Circuit-Breakers.md` § "Release when no cap blocks"). The
+/// window it was paused by rolled over, or the policy no longer caps that
+/// window in the tripped unit. It names the ceiling that tripped; no
+/// `spend_budget_overrides` row stands behind it. It releases the session's
+/// budget pause as [`SessionBudgetOverrideApprovedEvent`] does, and the
+/// session's `SessionResumed` (deliverer `system`) follows it.
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionBudgetConstraintExpiredEvent {
+    /// The scope of the ceiling that tripped, spelled as in
+    /// [`SessionBudgetCircuitBreakerTrippedEvent::scope`]. UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub scope: Vec<u8>,
+    /// The window of the ceiling that tripped. UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub window: Vec<u8>,
+    /// The unit that tripped. UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub unit: Vec<u8>,
+    /// When the hold was cleared: Unix timestamp in milliseconds, like the
+    /// other session-lifecycle events.
+    pub timestamp: u64,
+}
+
+impl SessionBudgetConstraintExpiredEvent {
+    /// The release of the ceiling `pause` stood on, at `timestamp`
+    /// (milliseconds since the Unix epoch).
+    #[must_use]
+    pub fn of_pause(pause: &BudgetPauseState, timestamp: u64) -> Self {
+        Self {
+            scope: pause.scope.as_bytes().to_vec(),
+            window: pause.window.as_bytes().to_vec(),
+            unit: pause.unit.as_bytes().to_vec(),
+            timestamp,
+        }
+    }
+}
+
 /// Objective event: the long-horizon loop driver respawned a fresh dispatcher
 /// session to continue a campaign that would otherwise have ended (the "outer
 /// restart loop", see `specs/Long-Horizon-Task-Execution.md`).
@@ -7655,8 +8261,8 @@ pub struct SessionAccountHandoffEvent {
     /// [`crate::switch_os::SwitchOsAccountHandoff`] (`associated_account`,
     /// `associated_provider`, `effective_allowed_providers`,
     /// `effective_allowed_accounts`, `history_exposed_repositories`,
-    /// `governing_data_sources`). Stored as JSON bytes so the SSZ union stays
-    /// a flat list; the JSON surface renders the object.
+    /// `governing_data_sources`, `workspace_facts`). Stored as JSON bytes so
+    /// the SSZ union stays a flat list; the JSON surface renders the object.
     #[cfg_attr(feature = "utoipa", schema(value_type = Object))]
     #[serde(
         serialize_with = "session_event_json::serialize_json_bytes",
@@ -8768,6 +9374,23 @@ pub enum SessionEvent {
     /// the session store before it is published. Appended last so every
     /// earlier SSZ union index is unchanged.
     SessionSupervision(SessionSupervisionEvent),
+    /// Spend circuit-breaker: no cap blocks the budget-paused session any
+    /// more, and its hold is cleared without an approval
+    /// (`specs/Spend-Circuit-Breakers.md` § "Release when no cap blocks").
+    /// Appended last so every earlier SSZ union index is unchanged; a reader
+    /// that does not know it drops it.
+    BudgetConstraintExpired(SessionBudgetConstraintExpiredEvent),
+    /// A held provider-overload sequence: a hand-off the proxy delivered to
+    /// the agent, or the answer that ended the sequence (HD-AREQ6,
+    /// `specs/Halt-Discovery.md` § "Resuming after an overload the proxy
+    /// could not absorb"). Appended last so every earlier SSZ union index is
+    /// unchanged; a reader that does not know it drops it.
+    ProxyOverloadHold(SessionProxyOverloadHoldEvent),
+    /// An overload-resume episode opened or closed by the recorder (HD-AREQ6,
+    /// `specs/Halt-Discovery.md` § "The recorder resumes the session").
+    /// Appended last so every earlier SSZ union index is unchanged; a reader
+    /// that does not know it drops it.
+    OverloadResume(SessionOverloadResumeEvent),
 }
 
 /// The command a [`SessionEvent::CommandHandedToPerson`] hands over: the
@@ -9242,6 +9865,19 @@ pub fn replay_account_lineage<'a>(
 /// `SessionAccountHandoff`, with the account of any `SessionAccountSwitched`
 /// recorded after it. `None` when the events carry no handoff, as a
 /// recording written before the recording carried it does not.
+///
+/// Each handoff is folded into the ones before it with the merge the
+/// session's row applies to every write
+/// ([`ah_domain_types::SessionAccountAffinity::keep_exposure_of`];
+/// `specs/Credentials-Management.md`, "History exposure, in general" and
+/// "What the record holds, and how it grows"): the exposure record never
+/// shrinks and every writer merges. So the exposed repositories and the
+/// governing data sources are unioned, the allow-lists only narrow, the
+/// workspace facts are the latest a handoff carried (one that carries none
+/// keeps them), and the account and provider are the last handoff's. A
+/// session that two writers see (the producer of its launch, and a REST
+/// store whose row holds less, such as the empty handoff) so replays to its
+/// whole exposure whichever wrote last.
 pub fn replay_account_handoff<'a>(
     events: impl IntoIterator<Item = &'a SessionEvent>,
 ) -> Option<crate::switch_os::SwitchOsAccountHandoff> {
@@ -9252,7 +9888,13 @@ pub fn replay_account_handoff<'a>(
                 // A payload this build cannot decode is skipped rather than
                 // dropping the handoff already reconstructed.
                 if let Some(recorded) = event.account_handoff() {
-                    handoff = Some(recorded);
+                    let mut merged = recorded.policy();
+                    if let Some(earlier) = &handoff {
+                        merged.keep_exposure_of(&earlier.policy());
+                    }
+                    handoff = Some(crate::switch_os::SwitchOsAccountHandoff::from_affinity(
+                        &merged,
+                    ));
                 }
             }
             SessionEvent::SessionAccountSwitched(switched) => {
@@ -9399,6 +10041,9 @@ impl SessionEvent {
             SessionEvent::SessionResumedKind(event) => event.timestamp,
             // Unix milliseconds, like the other session-lifecycle events.
             SessionEvent::SessionSupervision(event) => event.timestamp,
+            SessionEvent::BudgetConstraintExpired(event) => event.timestamp,
+            SessionEvent::ProxyOverloadHold(event) => event.timestamp,
+            SessionEvent::OverloadResume(event) => event.timestamp,
         }
     }
 
@@ -10378,6 +11023,32 @@ impl SessionEvent {
             count: leaves.iter().map(|leaf| leaf.count).sum(),
             leaves,
             timestamp,
+        })
+    }
+
+    /// An overload-resume episode event (HD-AREQ6, `specs/Halt-Discovery.md`
+    /// § "The recorder resumes the session"); `timestamp` in milliseconds.
+    pub fn overload_resume(
+        episode_id: impl Into<String>,
+        state: impl Into<String>,
+        reason: impl Into<String>,
+        sequence_id: impl Into<String>,
+        handoffs: u32,
+        held_ms: u64,
+        timestamp: u64,
+    ) -> Self {
+        Self::OverloadResume(SessionOverloadResumeEvent {
+            episode_id: episode_id.into().into_bytes(),
+            state: state.into().into_bytes(),
+            reason: reason.into().into_bytes(),
+            sequence_id: sequence_id.into().into_bytes(),
+            handoffs,
+            held_ms,
+            timestamp,
+            attempt: 0,
+            probe: Vec::new(),
+            prompted: false,
+            attempts: 0,
         })
     }
 
@@ -13246,6 +13917,18 @@ pub struct TaskControlAffectedSession {
     pub id: String,
     /// Session status after the operation.
     pub status: SessionStatus,
+    /// The mechanism that paused a supervised session the daemon launched or
+    /// adopted, one of the containment controller's mechanism names:
+    /// `cgroup-freeze` (its session cgroup was frozen), `signal-stop` (its
+    /// process tree was stopped with signals) or `job-suspend` (every
+    /// process of its Job Object was suspended). Present only in the answer
+    /// of a pause of such a session.
+    #[serde(
+        rename = "pauseMechanism",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub pause_mechanism: Option<String>,
 }
 
 /// A session skipped during task-level lifecycle fan-out.
@@ -13289,7 +13972,10 @@ pub struct TaskControlResponse {
     #[serde(rename = "skippedSessions", default)]
     pub skipped_sessions: Vec<TaskControlSkippedSession>,
     /// Per-session failures. A non-empty list is returned with aggregate
-    /// `status = "partial"` and HTTP 502.
+    /// `status = "partial"` and HTTP 502, or HTTP 409 when no session was
+    /// affected and every failure is a refusal that changed nothing (a pause
+    /// or resume of a daemon-launched session that no mechanism can pause or
+    /// resume).
     #[serde(rename = "failedSessions", default)]
     pub failed_sessions: Vec<TaskControlFailedSession>,
     /// Human-readable message about the operation result
@@ -13553,6 +14239,11 @@ impl std::fmt::Display for FeedbackStatus {
     }
 }
 
+/// The refusal of a feedback request that names no session
+/// ([`CreateFeedbackRequest::validate_contract`]).
+pub const FEEDBACK_SESSION_REQUIRED: &str =
+    "sessionId is required: every feedback request names the session that asks it";
+
 /// Request body for creating a new feedback request.
 ///
 /// POST /api/v1/tasks/{id}/feedback
@@ -13590,12 +14281,22 @@ pub struct CreateFeedbackRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context: Option<serde_json::Value>,
 
-    /// Optional session ID that created this request
+    /// The session that asks. Every feedback request names its session, so an
+    /// async request is an inbox item of that session; a request without it
+    /// is refused with `400`.
+    //
+    // Required on the wire (`specs/REST-Service/API.md` § "Create a feedback
+    // request"), and enforced by `validate_contract`. It is an `Option` in
+    // Rust only so a request that omits it is read and then refused with a
+    // problem naming the field, rather than rejected by the JSON extractor
+    // with a generic deserialization error.
     #[serde(
         rename = "sessionId",
         alias = "session_id",
+        default,
         skip_serializing_if = "Option::is_none"
     )]
+    #[cfg_attr(feature = "utoipa", schema(required = true, value_type = String))]
     pub session_id: Option<String>,
 
     /// Path to directory containing HTML content (relative to .ah/feedback/)
@@ -13692,9 +14393,25 @@ impl CreateFeedbackRequest {
             .unwrap_or_default()
     }
 
-    /// Validate feedback-type-specific request fields that cannot be expressed
-    /// with field-level validators alone.
+    /// The session the request names, if it names a non-blank one.
+    #[must_use]
+    pub fn named_session(&self) -> Option<&str> {
+        self.session_id.as_deref().map(str::trim).filter(|session| !session.is_empty())
+    }
+
+    /// Validate the request as the wire contract requires it: the body
+    /// ([`Self::validate_body`]) and the `sessionId` every request names.
     pub fn validate_contract(&self) -> Result<(), String> {
+        if self.named_session().is_none() {
+            return Err(FEEDBACK_SESSION_REQUIRED.to_string());
+        }
+        self.validate_body()
+    }
+
+    /// Validate feedback-type-specific request fields that cannot be expressed
+    /// with field-level validators alone — everything [`Self::validate_contract`]
+    /// checks except the asking session.
+    pub fn validate_body(&self) -> Result<(), String> {
         if let Some(questions) = &self.questions {
             // Related options (specs/Agent-Feedback.md § "Related options"):
             // the questions replace `options`, and a request in which some

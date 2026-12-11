@@ -2408,6 +2408,10 @@ pub struct AppState {
     /// installs none and answers `501`. Tests may instead publish scripted
     /// snapshots through [`crate::fleet_balance::fleet_balance_channel`].
     pub fleet_balance: Option<crate::fleet_balance::FleetBalanceSource>,
+    /// The stored changes of the Fleet Balance remedies, which the fleet
+    /// event stream sends as `remedy` events (Remedies.md § REST; FBAL-M4,
+    /// [`crate::fleet_remedies`]).
+    pub fleet_remedy_events: crate::fleet_remedies::RemedyEvents,
 
     /// Multi-server tray aggregator (Remote-Mode M4).
     ///
@@ -2470,6 +2474,11 @@ pub struct AppState {
 
     /// Signer/verifier for task-scoped Manager SDK credentials.
     pub sdk_tokens: Arc<SdkTokenIssuer>,
+
+    /// SDS5: the session listener this server's launched sessions are told,
+    /// and the one it bound itself until `Server::bind` serves it
+    /// ([`crate::data_auth::SessionListenerSlot`]).
+    pub session_listener: crate::data_auth::SessionListenerSlot,
 
     /// The exporters of the session telemetry ingest
     /// ([`crate::handlers::telemetry_ingest`]): one per distinct session

@@ -1,4 +1,5 @@
 <!-- cspell:ignore throught -->
+<!-- cspell:words WNOTES -->
 
 # Inbox Prioritization
 
@@ -86,6 +87,7 @@ manager's **draft answer** is shown on the item once it exists
 | Ended turn awaiting the user | stopped                    | yes           |
 | Permission gate              | stopped                    | yes           |
 | Login request                | stopped or degraded        | yes           |
+| Expired login                | stopped, rotation runs     | yes           |
 | Approval request             | stopped                    | yes           |
 | Async feedback request       | still working              | no            |
 | Budget approval required     | paused by budget           | yes           |
@@ -93,6 +95,7 @@ manager's **draft answer** is shown on the item once it exists
 | AREQ approval                | the Manager waits          | no            |
 | ☐ Interactive command        | a command waits on a TTY   | yes           |
 | Call verdict to confirm      | none (the call has ended)  | no            |
+| Unreviewed note              | none (no agent waits)      | no            |
 
 Only a **stopped** session lets its cache age: a running agent keeps refreshing its
 prefix with every request. The cache-warmth boost below therefore applies to every
@@ -139,7 +142,7 @@ session's page.
   Manager's session keeps running, so no cache ages.
 - **Interactive command** (`interactive_command`): a command the agent started
   that waits on a terminal prompt and was handed to a person
-  ([Agent-Anti-Halting.md → AAH-AREQ5](Agent-Anti-Halting.md#aah-areq5-the-agent-hands-a-stuck-interactive-command-to-a-person-through-the-inbox-statusproposed)).
+  ([Agent-Anti-Halting.md → AAH-AREQ5](Agent-Anti-Halting.md#aah-areq5-the-agent-hands-a-stuck-interactive-command-to-a-person-through-the-inbox-statusapproved)).
   The item carries `command {id, commandLine, classification, reason,
 lastOutput, pty}`; the agent may be working or stopped, and a stopped agent's
   cache ages.
@@ -208,6 +211,54 @@ user has not yet confirmed or discarded
   (`callId`, `n`, `title`) and, when a session raised the call, `session`.
 
 _Approved 2026-12-05 by ZK (call_verdict inbox kind)._
+
+An **unreviewed note** (`unreviewed_note`) is a rough note the user has
+not yet reviewed ([Communication-Channels.md → Rough Notes](Communication-Channels.md#rough-notes),
+"Listing").
+
+- **One item per note.** A note's item enters the inbox when the hub stores the note, and
+  leaves when the note is reviewed or deleted, on any surface. The hub stores a note once its
+  transcription has finished or failed, so an item never shows a transcript still pending, and
+  a note's transcript does not change while the note is unreviewed (review edits the proposals
+  distilled from it, not the note).
+- **Its priority is set at creation.** The item takes the level of
+  `[voice.notes] inbox_priority` (`low`, `normal` or `high`; default `low`) when the note is
+  stored, and keeps it: changing the setting affects the notes captured afterwards.
+- **It does not await input.** No agent waits on it, so it raises neither the desktop app's
+  "needs input" notification nor a push, and no `SessionCacheExpiring`.
+- **It is ranked by the existing rules** ([Order](#order)), with no cache or recency boost. It
+  sorts with the async feedback requests in rule 4, after the items whose agent is stopped,
+  and rule 6 puts the older notes first.
+- **Many notes.** The items are not grouped. At the default `low`, a busy day of notes sits
+  below every `normal` item, oldest first, so Next walks them in the order they were
+  captured, after the waits of the agents. The Notes page shows them all at once.
+- **Its identity** is `note:<note id>`, fixed by the hub that stores the note. A note id is
+  the capturing client's UUID, so the item id contains no `@` and never reads as
+  `<session>@<enteredAt>`. The hub keeps the capturing user with the note: an upload repeating
+  an id is the same note only from that user, and another user's upload with it is refused
+  ([API.md → Voice Input, TTS, and Calls](REST-Service/API.md#voice-input-tts-and-calls),
+  `POST /api/v1/voice/notes`). In a fleet's inbox the pair (`server`, `id`) identifies it.
+- **It belongs to no session.** Like a call verdict that no session raised, it has no
+  `session`, and every client shows an item without one.
+- **Only the user acts on it.** Opening it opens the Notes page focused on that note
+  (`/notes?note=<note id>`,
+  [WebUI-PRD.md → WNOTES-AREQ1](WebUI-PRD.md#wnotes-areq1-the-notes-page-lists-the-rough-notes)),
+  on the hub that holds it. It cannot be claimed and has no Manager to stop: the Manager's
+  evaluation scheduler skips it, and distilling runs on the user's request or schedule.
+- **Whose inbox.** Notes are the user's own, so the item is in the inbox of the user who
+  captured the note, within the organization that holds it. A read filtered to a project or
+  scoped to a team does not list it. A fleet's inbox
+  ([A fleet's inbox through the local daemon](#a-fleets-inbox-through-the-local-daemon))
+  lists it when the daemon's credential for that server (`[servers.<name>]`) is the
+  credential of the user who captured the note, and the merge keeps the item although it has
+  no session to open.
+- **What it shows.** Its explanation is "Note · <the start of its transcript>", or "Note ·
+  couldn't transcribe", and how long it has waited ("waiting 2 hours"). The item carries
+  `note` (`id`, `capturedAt`, `surface`, `excerpt`).
+
+_Approved 2026-12-07 by ZK (mobile-pwa, unreviewed_note inbox item); the operator's decision:
+"one item per note. The priority at creation should be configurable. low by default is
+OK")._
 
 ## Session Priority
 
@@ -689,7 +740,10 @@ in `crates/ah-rest-server/src/inbox.rs` with the pure selector in `crates/ah-inb
 - **Kinds.** A question whose options carry ACP permission kinds is a permission
   gate ([Agent-Question-Automation.md → Answering a permission gate](Agent-Question-Automation.md#answering-a-permission-gate));
   any other question or a pending-question refinement is a blocked question; a
-  login request is a login request; any other park is an ended turn. A pending
+  login request is a login request; a park refined as `login_expired` is an
+  expired login, handed to credential rotation
+  ([Session-Activity-States.md § An expired login](Session-Activity-States.md#an-expired-login));
+  any other park is an ended turn. A pending
   question no question event explains is listed as a blocked question, and the
   Manager treats it as a gate. A native agent's tool-approval dialog the recorder
   recognizes is listed as a blocked question until its options are marked.
@@ -704,9 +758,16 @@ in `crates/ah-rest-server/src/inbox.rs` with the pure selector in `crates/ah-inb
   the typical manager review and reframing as the standard blocking questions that the
   harnesses support. If the feedback requests ends up reaching the operator, the
   difference in the operator UI is that it is now pointless to display the agent session
-  as it's likely moved on to other things." Every feedback request names its session
-  (operator, 2026-11-27;
+  as it's likely moved on to other things." Every feedback request an agent sends names
+  its session (operator, 2026-11-27;
   [Agent-Feedback.md → Create the request](Agent-Feedback.md#1-create-the-request)).
+  ☐ A request the server raises may name none (a human-response wait's), and is still an
+  item (operator, 2026-12-04, q6). It has no `session`, names its task (`taskId`), and
+  its id is `feedback:<requestId>`, since no session can carry it. It ranks at the
+  default priority, as it has no session whose priority it could take. **Next** opens it
+  on its task's page, where the parts that need a session (the activity feed, the
+  instructions composer, the terminal) are empty or absent and its form works as usual.
+  _Approved 2026-12-10 by ZK (ah-manager-questions q6: sessionless inbox requests)._
   ☐ An item the Manager owns while its reframed question is open is not listed; the
   reframed question takes its place, with its priority and entry time
   ([Manager-Agent.md → A sub-agent's question](Manager-Agent.md#a-sub-agents-question-answer-reframe-or-pass-on-fm-areq55)).
@@ -729,7 +790,11 @@ on its `GET /api/v1/inbox`: its own items and every connected server's.
   credential it already uses for that server's sessions, and nothing else of
   the server's: the merge is computed from the served items.
 - **Tagging.** An item from a server carries `server` (the `[servers.<name>]`
-  name); a local item has none. The pair (`server`, `id`) identifies the item,
+  name) and `serverOrigin`
+  (that catalog entry's `url`, a base URL that keeps any path prefix, under which a client
+  opens an item without a session; _Approved 2026-12-10 by ZK (mobile-pwa: serverOrigin,
+  caller-own notes, notes as drafts)._);
+  a local item has neither. The pair (`server`, `id`) identifies the item,
   since ids are unique only on their own server.
 - **Order.** The stake that ranks items within a level never leaves a server
   (it is not part of the response), so the merged order cannot be recomputed
@@ -751,7 +816,9 @@ on its `GET /api/v1/inbox`: its own items and every connected server's.
   until the index lists it. The response does not count such items yet
   (`degraded` names a server that could not be read, which this one was);
   `issues/2026-11-06-the-daemon-inbox-serves-hub-items-whose-session-it-answers-404-for.org`
-  records the open question.
+  records the open question. An item with no `session` (an `unreviewed_note`, or a
+  `call_verdict` no session raised) is not checked against the index and is kept
+  (_Approved 2026-12-07 by ZK (mobile-pwa, unreviewed_note inbox item)._).
 - **An unreachable server.** Its items are left out and the response lists it
   in `degraded` (`{ "server": "<name>", "reason": "..." }`), so a client can
   say that the inbox is incomplete instead of showing the items as answered.
@@ -763,7 +830,12 @@ on its `GET /api/v1/inbox`: its own items and every connected server's.
   of a fleet session) is the server's own, sent with the catalog entry's
   credential and answered with the server's session plus its origin labels;
   the daemon refuses an invalid body itself, and relays the server's refusal
-  or answers 503 when the server is not reachable.
+  or answers 503 when the server is not reachable. An item with no `session`
+  (_Approved 2026-12-07 by ZK (mobile-pwa, unreviewed_note inbox item)._) is opened on
+  its `server`'s origin, the item's `serverOrigin` (an `unreviewed_note` at
+  `<serverOrigin>/notes?note=<note id>`),
+  and its priority cannot be changed: a priority is a session's, and the item
+  has none.
 
 (_Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._ See
 [Manager-Agent.md → The evaluation scheduler](Manager-Agent.md#the-evaluation-scheduler),
@@ -830,7 +902,9 @@ Alt+[ key, listed in the shortcut help
   or, for an async feedback request, its session's page with the request's row
   opened at the top of the central column, where its prepared content
   ([Agent-Feedback.md](Agent-Feedback.md)) is shown
-  ([TDP-AREQ22](WebUI-Task-Details-Page.md#tdp-areq22-outstanding-feedback-requests-are-rows-at-the-top-of-the-central-column)).
+  ([TDP-AREQ22](WebUI-Task-Details-Page.md#tdp-areq22-outstanding-feedback-requests-are-rows-at-the-top-of-the-central-column));
+  ☐ or, for a request that names no session (q6), its task's page the same way.
+  _Approved 2026-12-10 by ZK (ah-manager-questions q6: sessionless inbox requests)._
 - **Prev** walks back through the items visited in this inbox session, as before.
 
 The notifications icon keeps its counter and the two urgency levels. Answering an

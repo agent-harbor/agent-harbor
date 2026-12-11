@@ -176,6 +176,7 @@ pub mod notification_capability;
 pub mod oauth_key_exchange;
 pub mod one_shot;
 pub mod os_keyring;
+pub mod overload_timing;
 pub mod passthrough_args;
 pub(crate) mod paths;
 pub mod pending_request;
@@ -759,6 +760,7 @@ mod tests {
             passthrough_args: Vec::new(),
             agent_config_args: Vec::new(),
             agent_config_permissions: None,
+            agent_config_hooks: None,
             resumed_session_file: None,
             credential_helpers_disabled: false,
             allowed_tools: None,

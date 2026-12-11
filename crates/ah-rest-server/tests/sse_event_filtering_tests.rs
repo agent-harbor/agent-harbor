@@ -117,6 +117,7 @@ async fn spawn_test_server() -> (String, Arc<dyn SessionStore>, JoinHandle<()>) 
         ahr_event_writers: None,
         tray_metrics: None,
         fleet_balance: None,
+        fleet_remedy_events: Default::default(),
         multi_server_tray: None,
         servers_catalog_observer: None,
         task_context_files: std::sync::Arc::new(
@@ -128,6 +129,7 @@ async fn spawn_test_server() -> (String, Arc<dyn SessionStore>, JoinHandle<()>) 
         handoff_hosts: Default::default(),
         onboarding: None,
         sdk_tokens: Arc::new(ah_rest_server::sdk_auth::SdkTokenIssuer::new_ephemeral()),
+        session_listener: Default::default(),
         session_exporters: Default::default(),
         ui_auth: Default::default(),
         data_access: Default::default(),
@@ -623,6 +625,7 @@ fn event_type_name(event: &SessionEvent) -> &'static str {
         SessionEvent::SpendWarning(_) => "SpendWarning",
         SessionEvent::BudgetCircuitBreakerTripped(_) => "BudgetCircuitBreakerTripped",
         SessionEvent::BudgetOverrideApproved(_) => "BudgetOverrideApproved",
+        SessionEvent::BudgetConstraintExpired(_) => "BudgetConstraintExpired",
         SessionEvent::LlmTrafficCapReached(_) => "LlmTrafficCapReached",
         SessionEvent::ProxySilence(_) => "ProxySilence",
         SessionEvent::InvestigationVerdict(_) => "InvestigationVerdict",
@@ -645,6 +648,8 @@ fn event_type_name(event: &SessionEvent) -> &'static str {
         // The derived prevented-halts level the hub publishes (PHM-AREQ1).
         SessionEvent::PreventedHalts(_) => "PreventedHalts",
         SessionEvent::RunnerReport(_) => "RunnerReport",
+        SessionEvent::ProxyOverloadHold(_) => "ProxyOverloadHold",
+        SessionEvent::OverloadResume(_) => "OverloadResume",
         SessionEvent::SessionAccountHandoff(_) => "SessionAccountHandoff",
         SessionEvent::CommandHandedToPerson(_) => "CommandHandedToPerson",
         SessionEvent::CommandReturned(_) => "CommandReturned",

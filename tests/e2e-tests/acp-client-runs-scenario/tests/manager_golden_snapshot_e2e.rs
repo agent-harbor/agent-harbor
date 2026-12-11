@@ -1091,7 +1091,7 @@ async fn run_deadline_evaluation_for_agent(agent_type: AgentType, permitted: boo
                 // nothing is called for `Nothing`.
                 if let DeadlineStep::Deliver(action) = &step {
                     let carried = DecisionOutcome {
-                        consent: ConsentDecision::Act(action.clone()),
+                        consent: ConsentDecision::Act(action.as_ref().clone()),
                         ..outcome.clone()
                     };
                     deliver_manager_decision(

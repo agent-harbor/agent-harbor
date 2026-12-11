@@ -40,6 +40,7 @@ export {
 } from './DeviceVerificationView.js';
 export {
   InviteAcceptView,
+  type InviteAcceptInvitation,
   type InviteAcceptViewProps,
   type InviteAcceptViewState,
 } from './InviteAcceptView.js';

@@ -1,0 +1,44 @@
+#+TITLE: A corrupted model shows its engine as =waiting=, not =digest-mismatch=, in =/health= and =/v1/node=
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-inference-node/src/supervisor.rs= (=EngineState=)
+  :severity: low
+  :classification: DIFFERS
+  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :END:
+
+* Observed
+
+  =EngineState= (crates/ah-inference-node/src/supervisor.rs:45-61@0abed1535a) has
+  =Pending=, =Waiting=, =LicenseRequired=, =Starting=, =Ready=, =Failed= and =Stopped=; no
+  digest-mismatch state. A lease that fails on a digest mismatch becomes
+  =Waiting { reason }=, as tests/node.rs:291-323
+  (=a_corrupted_model_keeps_its_engine_from_starting=) asserts. Only =models list= shows
+  =digest-mismatch= (src/models.rs:263-264, src/main.rs:450).
+
+* Expected
+
+  specs/Inference-Node.md:103 and :107@0abed1535a (IN-AREQ2): "the node reports the mismatch
+  and the capability is down"; "Observed by. A test that corrupts one byte of a cached model
+  and checks that the capability reports =digest-mismatch= and does not start."
+
+* Evidence
+
+  Code reading at 0abed1535a, re-checked at 61eecd26de, unchanged (code read, not run). The existing
+  test is the spec's test with the opposite expectation.
+
+* Related
+
+  - milestones/2026-11-27-Inference-Node.milestones.org IN1 ("Model manager and catalog", planned)
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it: change the existing test in
+  =crates/ah-inference-node/tests/node.rs= (=a_corrupted_model_keeps_its_engine_from_starting=)
+  to assert a =digest-mismatch= state in =/health= and =/v1/node= after one byte of the cached
+  model is corrupted, and that the engine does not start. It fails today because the engine
+  reports =waiting=. Control: the same node with an intact model reports the engine as
+  starting or ready, and =models list= already shows =digest-mismatch= for the corrupted file.

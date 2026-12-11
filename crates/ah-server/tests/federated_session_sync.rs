@@ -822,6 +822,68 @@ async fn test_adaptive_streaming_elevates_and_downgrades_on_demand() {
     server.abort();
 }
 
+/// What fills a server connection's stream budget (2026-12-09: devices'
+/// connections closed after the hub's 200-stream limit filled; the hub's own
+/// logs cannot say with what). The daemon counts its long-lived streams on
+/// each server by kind, in the server's status row: the lifecycle feed, and
+/// an elevated session's event and PTY streams while a consumer holds it,
+/// counted down when the last consumer goes, however it goes.
+#[tokio::test(flavor = "current_thread")]
+async fn the_status_row_counts_the_long_lived_streams_on_the_connection_by_kind() {
+    let _log = TestLog::new("open-streams-by-kind");
+    let counters = Arc::new(StreamCounters::default());
+    let (addr, server) = start_stand_in(counters.clone());
+    let pool = ServerConnectionPool::new(pool_config(), Arc::new(CatalogOnlyResolver));
+    pool.reconcile(&catalog(&format!("http://{addr}")));
+    let broker = UpstreamBroker::with_config(pool.clone(), sync_config(), stream_config());
+    eventually(
+        Duration::from_secs(10),
+        "the remote session in the index",
+        || broker.index().server_of(REMOTE_SESSION).is_some(),
+    )
+    .await;
+    let open = |kind: &str| {
+        pool.status_of("hub")
+            .and_then(|status| status.open_streams.get(kind).copied())
+            .unwrap_or(0)
+    };
+    eventually(Duration::from_secs(5), "the lifecycle feed counted", || {
+        open("lifecycle_feed") == 1
+    })
+    .await;
+    assert_eq!(open("elevated_events"), 0, "nothing elevated yet");
+
+    let (mut consumer, served) = connect_consumer(&broker);
+    let (id, _) = subscribe_session_events_on_stream(&mut consumer, 1, REMOTE_SESSION, "")
+        .await
+        .expect("subscribe");
+    until_event(&mut consumer, id, ElevatedStreamKind::Pty).await;
+    eventually(
+        Duration::from_secs(5),
+        "the elevation's two streams counted",
+        || open("elevated_events") == 1 && open("elevated_pty") == 1,
+    )
+    .await;
+    let row = serde_json::to_value(pool.status_of("hub").expect("pooled")).expect("a row");
+    assert_eq!(row["open_streams"]["elevated_pty"], 1, "{row}");
+
+    // The consumer goes without unsubscribing: both are counted down, and the
+    // feed is still counted.
+    drop(consumer);
+    eventually(
+        Duration::from_secs(5),
+        "the elevation's streams counted down",
+        || open("elevated_events") == 0 && open("elevated_pty") == 0,
+    )
+    .await;
+    assert_eq!(open("lifecycle_feed"), 1);
+    let _ = tokio::time::timeout(Duration::from_secs(5), served).await;
+
+    broker.shutdown();
+    pool.shutdown();
+    server.abort();
+}
+
 /// hub-perf (0.6.18): an elevation opened without a cursor replayed the
 /// session's whole history (3-4 M events of a long direct session, on every
 /// `ah session view`). A new elevation asks the server for the session's

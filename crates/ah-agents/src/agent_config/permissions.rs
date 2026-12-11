@@ -9,8 +9,9 @@
 //! `approval-mode` are translated into the launched agent's native form:
 //! Claude Code's process `--settings` `permissions`, Codex's Starlark
 //! `prefix_rule`s, a Gemini CLI policy file, OpenCode's `permission` object,
-//! Grok Build's `--deny`. Support, the form and the rule kinds a form can
-//! express are the capability model's configuration facet
+//! Grok Build's `--deny`, Copilot CLI's `--deny-tool`. Support, the form
+//! and the rule kinds a form can express are the capability model's
+//! configuration facet
 //! (`config_facet::PERMISSION_RECORDS`); the native tool names are the one
 //! neutral tool mapping ([`super::tools`]); the bytes and where they go are
 //! rendered here.
@@ -543,6 +544,7 @@ fn bare_tool(agent: AgentSoftware, file: PermissionRuleFile, tool: &str) -> Tran
         PermissionRuleFile::CodexPrefixRules => {
             return Err("Codex's rules match shell command prefixes only".to_string());
         }
+        PermissionRuleFile::CopilotFlags => return Err(COPILOT_UNMEASURED_RULE.to_string()),
     };
     Ok((rules, fit))
 }
@@ -559,6 +561,7 @@ fn shell_rule(agent: AgentSoftware, file: PermissionRuleFile, pattern: &str) -> 
             let (words, fit) = codex_prefix(pattern)?;
             Ok((vec![NativeRule::Prefix(words)], fit))
         }
+        PermissionRuleFile::CopilotFlags => Err(COPILOT_UNMEASURED_RULE.to_string()),
         PermissionRuleFile::GeminiPolicy => {
             let tool = native_tool(agent, "shell")
                 .names()
@@ -616,6 +619,7 @@ fn path_rule(
             };
             Ok((vec![NativeRule::Text(format!("{key}({glob})"))], fit))
         }
+        PermissionRuleFile::CopilotFlags => copilot_path_rule(tool, glob),
         _ => Err(format!("{}'s path rules are not recorded", agent.cli_arg())),
     }
 }
@@ -632,6 +636,38 @@ fn mcp_rule(
             Ok((vec![NativeRule::Text(name)], Fit::Exact))
         }
         _ => Err(format!("{}'s MCP rules are not recorded", agent.cli_arg())),
+    }
+}
+
+/// Why a Copilot CLI rule kind other than the measured one is refused.
+const COPILOT_UNMEASURED_RULE: &str = "only a Copilot CLI `read(**/<file name>)` deny was measured (1.0.105); other rule shapes \
+     are not delivered";
+
+/// A neutral path rule as Copilot CLI's `read(<glob>)` (`--deny-tool`).
+/// Measured on 1.0.105: `read(**/secret.txt)` refused the `view` of
+/// `notes/secret.txt` under `--allow-all-tools`. Only that shape, `**/`
+/// followed by one literal file name, is delivered: Copilot CLI documents
+/// that a relative path matches by trailing path components
+/// (`copilot help permissions`), and how it reads other globs was not
+/// measured, so any other glob, and a path rule on another tool (its
+/// `write(…)` among them), is refused, a `deny` thus reported as a
+/// weakening rather than delivered as something that may match less.
+fn copilot_path_rule(tool: &str, glob: &str) -> Translation {
+    let literal_name = glob.strip_prefix("**/").filter(|name| {
+        !name.is_empty()
+            && !name.chars().any(|c| {
+                matches!(
+                    c,
+                    '/' | '\\' | '*' | '?' | '[' | ']' | '{' | '}' | '(' | ')'
+                )
+            })
+    });
+    match (tool, literal_name) {
+        ("read", Some(name)) => Ok((
+            vec![NativeRule::Text(format!("read(**/{name})"))],
+            Fit::Exact,
+        )),
+        _ => Err(COPILOT_UNMEASURED_RULE.to_string()),
     }
 }
 
@@ -1052,6 +1088,17 @@ struct Decided {
     detail: String,
     weakening: bool,
     native: Vec<NativeRule>,
+    /// For a tool removal that falls back to a bare `deny` rule (SAC-M11,
+    /// `promoted_forms::deny_fallbacks`): the report line's key and name.
+    /// `permissions.strict` governs only configured rules, not these.
+    fallback: Option<(String, String)>,
+}
+
+impl Decided {
+    /// Whether `permissions.strict` applies to this rule.
+    fn strict_applies(&self, strict: bool) -> bool {
+        strict && self.fallback.is_none()
+    }
 }
 
 impl ConceptEmitter for Permissions {
@@ -1108,6 +1155,18 @@ impl ConceptEmitter for Permissions {
                 decided.push(decide_rule(list, sourced, target, posture));
             }
         }
+        // Tool removals the agent can take only as a bare `deny` rule
+        // (SAC-M11, `Session-Settings.md` § Tools and shell): decided and
+        // delivered exactly as a configured `deny` rule is, never wider.
+        for fallback in super::promoted_forms::deny_fallbacks(inputs.resolution, target) {
+            let sourced = Sourced {
+                value: fallback.tool.clone(),
+                layer: fallback.layer.clone(),
+            };
+            let mut rule = decide_rule(List::Deny, &sourced, target, posture);
+            rule.fallback = Some((fallback.key, fallback.name));
+            decided.push(rule);
+        }
 
         // A native rule outside the launch can outrank a delivered one
         // (Gemini CLI's admin tier, OpenCode's merged order): `deny`, then
@@ -1125,7 +1184,7 @@ impl ConceptEmitter for Permissions {
         // Render and place what is delivered.
         let mut collected = Collected::default();
         for rule in &decided {
-            if rule.result.reached_agent() && !(strict && rule.weakening) {
+            if rule.result.reached_agent() && !(rule.strict_applies(strict) && rule.weakening) {
                 collected.list_mut(rule.list).extend(rule.native.iter().cloned());
             }
         }
@@ -1138,7 +1197,8 @@ impl ConceptEmitter for Permissions {
             &mut native,
         );
         for mut rule in decided {
-            let delivered_here = rule.result.reached_agent() && !(strict && rule.weakening);
+            let delivered_here =
+                rule.result.reached_agent() && !(rule.strict_applies(strict) && rule.weakening);
             if delivered_here && !rule.native.is_empty() {
                 if let Err(reason) = &placed {
                     rule.result = ReportResult::Unsupported;
@@ -1255,6 +1315,23 @@ fn place_rules(
             ));
             Ok(())
         }
+        PermissionRuleFile::CopilotFlags => {
+            // Deny rules only: the facet records Copilot CLI's allow rules
+            // unverified and its ask rules unsupported, so neither reaches
+            // here.
+            let mut args = Vec::new();
+            for (list, native_rules) in rules.lists() {
+                if list != List::Deny {
+                    continue;
+                }
+                for text in texts(native_rules) {
+                    args.push("--deny-tool".to_string());
+                    args.push(text);
+                }
+            }
+            delivery.pass_arguments(args);
+            Ok(())
+        }
         PermissionRuleFile::GrokFlags => {
             let mut args = Vec::new();
             for (list, native_rules) in rules.lists() {
@@ -1369,12 +1446,13 @@ fn place_gemini_policy(
 }
 
 /// The launch flag that carries `file`'s form to the agent, if one does:
-/// Claude Code's process `--settings`, Grok Build's `--deny`, Gemini CLI's
-/// `--policy`. Codex's workspace file and OpenCode's variable ride none.
+/// Claude Code's process `--settings`, Grok Build's `--deny`, Copilot CLI's
+/// `--deny-tool`, Gemini CLI's `--policy`. Codex's workspace file and OpenCode's variable ride none.
 fn file_flag(file: PermissionRuleFile) -> Option<&'static str> {
     match file {
         PermissionRuleFile::ClaudeSettings => Some("--settings"),
         PermissionRuleFile::GrokFlags => Some("--deny"),
+        PermissionRuleFile::CopilotFlags => Some("--deny-tool"),
         PermissionRuleFile::GeminiPolicy => Some("--policy"),
         PermissionRuleFile::CodexPrefixRules | PermissionRuleFile::OpenCodePermission => None,
     }
@@ -2317,6 +2395,7 @@ fn decide_rule(
         detail: String::new(),
         weakening: false,
         native: Vec::new(),
+        fallback: None,
     };
     let refuse = |mut decided: Decided, reason: String| {
         decided.weakening = list.narrows();
@@ -2408,6 +2487,9 @@ fn decide_rule(
 /// `strict` a `deny` or `ask` line is `required`, a weakening one
 /// `unsupported`, so the launch fails before the agent starts.
 fn rule_line(rule: Decided, strict: bool) -> ReportLine {
+    if let Some((key, name)) = rule.fallback.clone() {
+        return fallback_line(rule, key, name);
+    }
     let mut result = rule.result;
     let mut detail = rule.detail;
     if rule.weakening {
@@ -2426,6 +2508,46 @@ fn rule_line(rule: Decided, strict: bool) -> ReportLine {
         native_name: None,
         layer: rule.sourced.layer.to_string(),
         required: strict && rule.list.narrows(),
+    }
+}
+
+/// The report line of a tool removal delivered as a bare `deny` rule: at
+/// best `partial` (the tool stays offered and its calls are refused), and,
+/// like a `deny` rule, a weakening when the agent enforces it less than
+/// asked.
+fn fallback_line(rule: Decided, key: String, name: String) -> ReportLine {
+    const OFFERED: &str = "offered, refused: a bare `deny` rule";
+    let (result, detail) = match rule.result {
+        ReportResult::Delivered | ReportResult::Partial => (
+            ReportResult::Partial,
+            if rule.weakening {
+                format!(
+                    "{OFFERED} {}; {WEAKENING}{}",
+                    rule.sourced.value, rule.detail
+                )
+            } else {
+                format!("{OFFERED} {}: {}", rule.sourced.value, rule.detail)
+            },
+        ),
+        other => (
+            other,
+            format!(
+                "{}the bare `deny` rule {} the removal falls back to: {}",
+                if rule.weakening { WEAKENING } else { "" },
+                rule.sourced.value,
+                rule.detail
+            ),
+        ),
+    };
+    ReportLine {
+        key,
+        kind: "setting".to_string(),
+        name,
+        result,
+        detail,
+        native_name: None,
+        layer: rule.sourced.layer.to_string(),
+        required: false,
     }
 }
 
@@ -2525,7 +2647,7 @@ mod tests {
     #[test]
     fn claude_lists_are_appended_to_the_adapters_own() {
         let mut settings =
-            serde_json::json!({"permissions": {"allow": ["Bash(ah agent monitor)"]}});
+            serde_json::json!({"permissions": {"allow": ["Bash(ah agent notifications)"]}});
         let native = NativePermissions {
             settings: vec![(
                 "permissions".into(),
@@ -2537,7 +2659,7 @@ mod tests {
         assert_eq!(
             settings,
             serde_json::json!({"permissions": {
-                "allow": ["Bash(ah agent monitor)", "Read"],
+                "allow": ["Bash(ah agent notifications)", "Read"],
                 "deny": ["Bash(git push*)"],
             }})
         );
@@ -2978,6 +3100,7 @@ mod tests {
                 key: "bash".into(),
                 pattern: "x".into(),
             }],
+            fallback: None,
         };
         let mut allow = decided(List::Allow, ReportResult::Delivered);
         apply_native_override(&mut allow, &outranking);

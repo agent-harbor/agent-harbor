@@ -1,0 +1,55 @@
+#+TITLE: =ah health= recommends zellij 0.43.1 or older, though the minimum is now 0.44
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-04
+  :observed_in: agent-harbor @ 0aaae65891 with the =m3-open-tools= working tree (M3 of =milestones/2026-11-17-TUI-Workspace-Tools.milestones.org=), with specs commit 379f5cb1ee merged
+  :area: =crates/ah-cli/src/health/formatters/guidance/zellij.rs=
+  :severity: low (wrong advice; nothing breaks, but a user who follows it loses the split routine's real zellij panes)
+  :END:
+
+* Observed
+
+  =get_zellij_version_guidance= treats =RECOMMENDED_VERSION= (="0.43.1"=)
+  as a ceiling:
+
+  - a version equal to or older than 0.43.1 is reported as recommended or
+    compatible, with "Recommended version: 0.43.1 or older";
+  - a newer one, 0.44.x included, is reported as "This version may not be
+    fully compatible", with "Recommended: version 0.43.1 or older";
+  - a version that does not parse as =major.minor.patch= is also reported
+    as not compatible.
+
+* Expected
+
+  =specs/Terminal-Multiplexers/Zellij.md= § Detection and Version
+  Compatibility (specs commit 379f5cb1ee, approved by the operator
+  2026-12-04): the minimum is Zellij 0.44, the first release with
+  =zellij action list-panes=. Below it, =specs/Clickable-Identifiers.md=
+  § Split routine treats zellij as unable to split and opens views inside
+  the viewer. The guidance should advise 0.44 or newer, and flag a release
+  below 0.44 as missing =list-panes=. It should not warn about newer
+  releases.
+
+* Evidence
+
+  Read from the code: =RECOMMENDED_VERSION= and =get_zellij_version_guidance=
+  in =crates/ah-cli/src/health/formatters/guidance/zellij.rs= ("Recommended
+  version: {} or older", "This version may not be fully compatible").
+
+* Notes
+
+  - =ZellijMultiplexer::can_split_a_chosen_pane= (=crates/ah-mux/src/zellij.rs=,
+    =ZELLIJ_SPLIT_MIN_VERSION=) is the code that applies the 0.44 minimum.
+    The health guidance could share its version comparison if
+    the crate graph allows it (=ah-cli= already depends on =ah-mux=).
+  - Found while implementing M3. M3 leaves =ah health= alone because the
+    health command is outside the workspace-tools milestone.
+
+* Related
+
+  - =milestones/2026-11-17-TUI-Workspace-Tools.milestones.org= M3
+    (Follow-up Tasks)
+  - =specs/Terminal-Multiplexers/Zellij.md= § Detection and Version
+    Compatibility

@@ -331,7 +331,11 @@ async fn test_ni_m3_the_inbox_lists_a_recording_only_session() {
     };
     let org = ah_local_db::DEFAULT_TENANT_ID;
     let listed = |inbox: InboxResponse| {
-        inbox.items.into_iter().map(|item| item.session.id).collect::<Vec<_>>()
+        inbox
+            .items
+            .into_iter()
+            .map(|item| item.session.expect("a session item").id)
+            .collect::<Vec<_>>()
     };
 
     let state = state_in(crate::config::DeploymentMode::SingleUser).await;
@@ -431,7 +435,11 @@ async fn test_ni_m3_a_parked_recording_older_than_the_list_window_stays_in_the_i
     crate::recording_summaries::catch_up(&state).await.expect("recording summaries");
     let org = ah_local_db::DEFAULT_TENANT_ID;
     let ids = |inbox: InboxResponse| {
-        inbox.items.into_iter().map(|item| item.session.id).collect::<Vec<_>>()
+        inbox
+            .items
+            .into_iter()
+            .map(|item| item.session.expect("a session item").id)
+            .collect::<Vec<_>>()
     };
 
     let inbox = inbox_for(&state, &FilterQuery::default(), org, None, true)
@@ -533,7 +541,11 @@ async fn test_ni_m3_the_inbox_does_not_read_the_recordings_of_store_backed_sessi
     .await
     .expect("inbox");
     assert_eq!(decodes(), folded, "the inbox decodes no recording");
-    let recorded = inbox.items.iter().filter(|item| item.session.id == recording_only).count();
+    let recorded = inbox
+        .items
+        .iter()
+        .filter(|item| item.session.as_ref().expect("a session item").id == recording_only)
+        .count();
     assert_eq!(recorded, 1, "the recording-only session, from its summary");
 }
 
@@ -1148,6 +1160,33 @@ fn test_inbox_title_skips_placeholder_prompts() {
     );
 }
 
+/// `serverOrigin` is the catalog entry's base URL: scheme, host, port and any
+/// path prefix, with no userinfo, query, fragment or trailing `/`
+/// (`specs/REST-Service/API.md` § Inbox). A URL a browser could not open (not
+/// `http`/`https`, no host, unparseable) gives none, rather than a link that
+/// leads nowhere.
+#[test]
+fn server_origin_is_the_catalog_base_url() {
+    for (url, origin) in [
+        ("https://hub.example", Some("https://hub.example")),
+        ("https://hub.example/", Some("https://hub.example")),
+        ("http://10.0.0.5:8080", Some("http://10.0.0.5:8080")),
+        ("https://h.example/ah/", Some("https://h.example/ah")),
+        ("https://h.example/a/b", Some("https://h.example/a/b")),
+        (
+            "https://user:secret@h.example/ah?token=t#frag",
+            Some("https://h.example/ah"),
+        ),
+        ("HTTPS://Hub.Example:443/", Some("https://hub.example")),
+        ("ftp://h.example", None),
+        ("unix:/run/ah.sock", None),
+        ("not a url", None),
+        ("", None),
+    ] {
+        assert_eq!(server_origin(url).as_deref(), origin, "{url:?}");
+    }
+}
+
 /// A wire item for the merge tests: `id` on its server, at `priority`,
 /// boosted until `boost_until` (seconds after T0) when given, entered at
 /// `entered` seconds.
@@ -1155,7 +1194,7 @@ fn wire(id: &str, priority: SessionPriority, boost_until: Option<u64>, entered: 
     InboxItem {
         id: id.to_string(),
         kind: InboxItemKind::EndedTurn,
-        session: InboxSessionSummary {
+        session: Some(InboxSessionSummary {
             id: id.to_string(),
             title: None,
             host: None,
@@ -1163,7 +1202,7 @@ fn wire(id: &str, priority: SessionPriority, boost_until: Option<u64>, entered: 
             status: SessionStatus::Stopped,
             handle: None,
             label: String::new(),
-        },
+        }),
         priority,
         effective_priority: priority,
         boost: boost_until.map(|until| InboxBoost {
@@ -1178,6 +1217,7 @@ fn wire(id: &str, priority: SessionPriority, boost_until: Option<u64>, entered: 
         cache_warmth: None,
         budget: None,
         server: None,
+        server_origin: None,
         request_id: None,
         manager: None,
         manager_role: None,
@@ -1186,8 +1226,10 @@ fn wire(id: &str, priority: SessionPriority, boost_until: Option<u64>, entered: 
         areq: None,
         command: None,
         call: None,
+        note: None,
         last_message: None,
         manager_disposition: None,
+        rotation: None,
     }
 }
 
@@ -1382,6 +1424,7 @@ fn test_a_budget_pause_holds_until_an_approval_or_a_resume() {
             timestamp: at(20),
         },
     );
+    let events_len = events.len();
     let mut released = events.clone();
     released.push(approved);
     assert!(
@@ -1396,6 +1439,24 @@ fn test_a_budget_pause_holds_until_an_approval_or_a_resume() {
     assert!(
         WaitFold::of(&resumed).waiting().is_none(),
         "a resume releases it"
+    );
+    // A release when no cap blocks (`specs/Spend-Circuit-Breakers.md`
+    // § "Release when no cap blocks") releases it too, before the system's
+    // resume that follows it: a release into a session with no live
+    // process records no resume of its own.
+    let mut expired = released.clone();
+    expired.truncate(events_len);
+    expired.push(SessionEvent::BudgetConstraintExpired(
+        ah_rest_api_contract::SessionBudgetConstraintExpiredEvent {
+            scope: b"campaign".to_vec(),
+            window: b"per_campaign".to_vec(),
+            unit: b"usd".to_vec(),
+            timestamp: at(20),
+        },
+    ));
+    assert!(
+        WaitFold::of(&expired).waiting().is_none(),
+        "a release when no cap blocks releases it"
     );
     // A cancellation dismisses it, as it dismisses every wait.
     let cancelled = WaitFold::of(&[budget_trip(10, 0)]);
@@ -1588,7 +1649,11 @@ async fn test_a_legacy_park_store_session_is_an_inbox_item() {
     )
     .await
     .expect("inbox");
-    let items = inbox.items.iter().map(|item| item.session.id.as_str()).collect::<Vec<_>>();
+    let items = inbox
+        .items
+        .iter()
+        .map(|item| item.session.as_ref().expect("a session item").id.as_str())
+        .collect::<Vec<_>>();
     assert_eq!(items, vec![id.as_str()], "the park is an item");
     assert_eq!(inbox.items[0].id, format!("{id}@{}", at(10)));
 }
@@ -1715,14 +1780,18 @@ async fn agreeing_views(state: &AppState, ids: &[&str]) -> (HashMap<String, View
         .unwrap_or_else(|_| panic!("{id} reads back"))
         .0
         .session;
-        let item = inbox.items.iter().find(|item| item.session.id == *id).map(|item| {
-            let kind = serde_json::to_value(item.kind)
-                .expect("kind")
-                .as_str()
-                .expect("a kind is a string")
-                .to_string();
-            (kind, item.id.clone())
-        });
+        let item = inbox
+            .items
+            .iter()
+            .find(|item| item.session.as_ref().expect("a session item").id == *id)
+            .map(|item| {
+                let kind = serde_json::to_value(item.kind)
+                    .expect("kind")
+                    .as_str()
+                    .expect("a kind is a string")
+                    .to_string();
+                (kind, item.id.clone())
+            });
         let view = Views {
             list: (
                 in_list.activity.awaiting_input,
@@ -2161,7 +2230,7 @@ async fn test_wait_state_backfill_progress_and_no_lost_live_event() {
     // The backfill replays the racer; a live resume is stored meanwhile and
     // starts its row. The replay, which saw only the question, is not written
     // over it.
-    let replayed = crate::wait_state::rebuild_row(pool, &source, "backfill-racer")
+    let replayed = crate::wait_state::rebuild_row(pool, &source, "backfill-racer", "test")
         .await
         .expect("rebuild")
         .expect("a readable history");
@@ -2228,7 +2297,11 @@ async fn test_wait_state_backfill_progress_and_no_lost_live_event() {
     assert_eq!(racer.origin, ah_local_db::WaitStateOrigin::Backfill);
     assert!(!racer.needs_input, "the live event survived the backfill");
     // The items: the parks no resume followed, and the partial session.
-    let mut listed = inbox.items.iter().map(|item| item.session.id.clone()).collect::<Vec<_>>();
+    let mut listed = inbox
+        .items
+        .iter()
+        .map(|item| item.session.as_ref().expect("a session item").id.clone())
+        .collect::<Vec<_>>();
     listed.sort();
     let mut expected = ids
         .iter()
@@ -2336,7 +2409,7 @@ fn local_item(session: &str, entered: u64) -> WaitingItem {
 fn fleet_item(session: &str, entered: u64) -> InboxItem {
     let mut item = wire(session, SessionPriority::Normal, None, entered);
     item.id = format!("{session}@{}", at(entered));
-    item.session.status = SessionStatus::Running;
+    item.session.as_mut().expect("a session item").status = SessionStatus::Running;
     item
 }
 
@@ -2362,7 +2435,7 @@ fn scheduler_items_carry_their_server() {
         ..Default::default()
     });
     question.manager_role = Some("manager".into());
-    question.session.status = SessionStatus::Running;
+    question.session.as_mut().expect("a session item").status = SessionStatus::Running;
     let read = scheduler_inbox(
         vec![local_item("own", 1)],
         time(10),
@@ -2588,10 +2661,10 @@ async fn test_restart_with_status_drift_answers_in_100ms_for_5k_sessions() {
     );
     for item in &inbox.items {
         assert_eq!(
-            item.session.status,
+            item.session.as_ref().expect("a session item").status,
             SessionStatus::Interrupted,
             "{}",
-            item.session.id
+            item.session.as_ref().expect("a session item").id
         );
     }
     // The idle drifted rows are caught up in the background.
@@ -3060,5 +3133,210 @@ fn test_a_handed_over_commands_text_is_bounded() {
     assert_eq!(
         held.last_output.last().map(String::as_str),
         Some(lines.last().unwrap().as_str())
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Unreviewed notes (`specs/Inbox-Prioritization.md` § Inbox Items,
+// `unreviewed_note`; `specs/REST-Service/API.md` § Inbox). Pure functions over
+// a note record; the served inbox is covered over HTTP by
+// `tests/voice_notes_users.rs`.
+// ---------------------------------------------------------------------------
+
+fn note_record(
+    transcript: Option<&str>,
+    priority: ah_voice::NoteInboxPriority,
+) -> crate::voice_notes::NoteRecord {
+    crate::voice_notes::NoteRecord {
+        id: "0f8c2a4e-1111-4c3b-9d0e-2a1b3c4d5e6f".to_string(),
+        captured_at: "2026-12-07T10:00:00Z".parse().expect("time"),
+        received_at: "2026-12-07T10:00:05Z".parse().expect("time"),
+        surface: "phone-app".to_string(),
+        context: None,
+        transcript: transcript.map(str::to_string),
+        transcription_error: transcript.is_none().then(|| "no provider".to_string()),
+        redactions: 0,
+        status: crate::voice_notes::NoteStatus::Unreviewed,
+        audio_kept: true,
+        user: None,
+        inbox_priority: priority,
+    }
+}
+
+#[test]
+fn a_notes_item_is_note_and_its_id_without_a_session_at_its_stored_priority() {
+    let (candidate, context) = note_item(note_record(
+        Some("rotate the deploy key"),
+        ah_voice::NoteInboxPriority::Normal,
+    ));
+    assert_eq!(candidate.id, "note:0f8c2a4e-1111-4c3b-9d0e-2a1b3c4d5e6f");
+    assert!(
+        !candidate.id.contains('@'),
+        "never read as <session>@<enteredAt>"
+    );
+    assert_eq!(candidate.session_id, None);
+    assert_eq!(candidate.kind, Kind::UnreviewedNote);
+    assert_eq!(candidate.priority, SessionPriority::Normal);
+    assert_eq!(
+        candidate.entered_at,
+        "2026-12-07T10:00:00Z".parse::<DateTime<Utc>>().unwrap()
+    );
+    assert!(candidate.warmth.is_none());
+    assert!(context.session.is_none() && context.status.is_none());
+    let note = context.note.expect("the note block");
+    assert_eq!(note.excerpt.as_deref(), Some("rotate the deploy key"));
+    assert_eq!(note.surface, "phone-app");
+    // The claims and the scheduler read no session from it.
+    assert_eq!(crate::inbox_claims::item_session(&candidate.id), None);
+}
+
+#[test]
+fn a_notes_item_is_named_by_its_note_before_how_long_it_waited() {
+    let now: DateTime<Utc> = "2026-12-07T12:00:00Z".parse().unwrap();
+    let wire = |transcript| {
+        let (candidate, context) =
+            note_item(note_record(transcript, ah_voice::NoteInboxPriority::Low));
+        let ranked = ah_inbox::rank([candidate], &ah_inbox::SelectorConfig::default(), now);
+        wire_item(ranked.into_iter().next().expect("ranked"), context)
+    };
+    let heard = wire(Some("rotate the deploy key"));
+    assert_eq!(
+        heard.explanation,
+        "Note · rotate the deploy key · waiting 2 hours"
+    );
+    assert!(heard.session.is_none());
+    assert_eq!(
+        heard.kind,
+        ah_rest_api_contract::InboxItemKind::UnreviewedNote
+    );
+    let failed = wire(None);
+    assert_eq!(
+        failed.explanation,
+        "Note · couldn't transcribe · waiting 2 hours"
+    );
+    assert_eq!(failed.note.expect("note").excerpt, None);
+}
+
+#[test]
+fn a_notes_excerpt_is_its_transcripts_start_at_most_120_characters() {
+    assert_eq!(
+        note_excerpt("  rotate \n the   key "),
+        Some("rotate the key".to_string())
+    );
+    assert_eq!(note_excerpt("   "), None);
+    let long = "word ".repeat(60);
+    let excerpt = note_excerpt(&long).expect("excerpt");
+    assert!(excerpt.chars().count() <= ah_rest_api_contract::INBOX_NOTE_EXCERPT_CHARS);
+    assert!(
+        excerpt.ends_with('…') && !excerpt.ends_with(" …"),
+        "{excerpt}"
+    );
+    let exact = "x".repeat(120);
+    assert_eq!(note_excerpt(&exact), Some(exact.clone()));
+    // Characters, not bytes: a multi-byte transcript is cut on a boundary.
+    let wide = "ж".repeat(200);
+    assert_eq!(note_excerpt(&wide).expect("excerpt").chars().count(), 120);
+}
+
+/// NI-AREQ3 (approved 2026-12-10): a turn that ends on an expired login is a
+/// wait of its own kind, `login_expired`. The recorder parks it with the
+/// `SessionAwaitingInputKind` refinement and publishes `waiting_on_operator`
+/// with `reason: "login_expired"`. Like a question it outlives the agent
+/// (only `cancelled` and `reclaimed` dismiss it) and is released by a resume
+/// or by a published state other than `waiting_on_operator` and `ended`. The
+/// session view names it as `state_reason`.
+///
+/// @tag inbox-prioritization
+/// @tag unit
+/// @spec specs/Session-Activity-States.md#an-expired-login
+#[test]
+fn test_ni_areq3_an_expired_login_is_its_own_wait_and_outlives_the_agent() {
+    let published = |offset: u64, state: &str, reason: Option<&str>| {
+        let reason = reason.map(|r| format!(r#","reason":"{r}""#)).unwrap_or_default();
+        SessionEvent::session_activity_observation(
+            ah_agent_activity::STATE_EVENT,
+            format!(
+                r#"{{"state":"{state}","source":"claude-task-ledger","since":{}{reason}}}"#,
+                at(offset)
+            ),
+            at(offset),
+        )
+    };
+    let mut expired = vec![published(10, "waiting_on_operator", Some("login_expired"))];
+    expired.extend(SessionEvent::awaiting_input_pair(
+        "claude-stop-hook",
+        AwaitingInputKind::LoginExpired,
+        at(10),
+    ));
+
+    let fold = WaitFold::of(&expired);
+    let waiting = fold.waiting().expect("an expired login waits on the operator");
+    assert_eq!(waiting.kind, Kind::LoginExpired);
+    assert_eq!(waiting.since, time(10));
+
+    // The session view names the wait's reason; an ended turn names its own.
+    let mut activity = ah_rest_api_contract::SessionActivity::default();
+    fold.project(&mut activity, Some(&SessionStatus::Running));
+    assert_eq!(activity.state.as_deref(), Some("waiting_on_operator"));
+    assert_eq!(activity.state_reason.as_deref(), Some("login_expired"));
+    assert!(activity.awaiting_input);
+    let mut activity = ah_rest_api_contract::SessionActivity::default();
+    WaitFold::of([&parked(10)]).project(&mut activity, Some(&SessionStatus::Running));
+    assert_eq!(activity.state_reason.as_deref(), Some("ended_turn"));
+    let mut activity = ah_rest_api_contract::SessionActivity::default();
+    WaitFold::of([&parked(10), &published(11, "working", None)])
+        .project(&mut activity, Some(&SessionStatus::Running));
+    assert_eq!(activity.state_reason, None, "no wait, no reason");
+
+    // It outlives the agent's exit and the statuses that only say so, as a
+    // question does; a turn end would end on `completed`.
+    for exit in [
+        SessionStatus::Stopped,
+        SessionStatus::Interrupted,
+        SessionStatus::Completed,
+        SessionStatus::Failed,
+        SessionStatus::Finished,
+    ] {
+        let mut events = expired.clone();
+        events.push(published(20, "ended", None));
+        events.push(status(21, exit.clone()));
+        let fold = WaitFold::of(&events);
+        assert_eq!(
+            fold.waiting().map(|w| w.kind),
+            Some(Kind::LoginExpired),
+            "an expired login then {exit:?}"
+        );
+        assert!(fold.waiting_in(Some(&exit)).is_some(), "in {exit:?}");
+    }
+    for dismissal in [SessionStatus::Cancelled, SessionStatus::Reclaimed] {
+        let mut events = expired.clone();
+        events.push(status(21, dismissal.clone()));
+        assert!(WaitFold::of(&events).waiting().is_none(), "{dismissal:?}");
+    }
+
+    // Credential rotation resumes the session: the resume, or the restored
+    // agent's own state, releases the wait.
+    let mut resumed = expired.clone();
+    resumed.push(SessionEvent::session_resumed(
+        SessionDeliverer::System,
+        at(30),
+    ));
+    assert!(WaitFold::of(&resumed).waiting().is_none());
+    let mut working = expired.clone();
+    working.push(published(30, "working", None));
+    assert!(WaitFold::of(&working).waiting().is_none());
+
+    // A refinement that names an expired login after a plain turn end's park
+    // is the more specific wait, and the kind survives a later plain park.
+    let mut refined = vec![parked(10)];
+    refined.extend(SessionEvent::awaiting_input_pair(
+        "claude-stop-hook",
+        AwaitingInputKind::LoginExpired,
+        at(11),
+    ));
+    refined.push(parked(12));
+    assert_eq!(
+        WaitFold::of(&refined).waiting().map(|w| w.kind),
+        Some(Kind::LoginExpired)
     );
 }

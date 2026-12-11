@@ -35,21 +35,23 @@ text.
 
 ## Native forms
 
-A snapshot of the [configuration facet](README.md#capability-facets-and-the-launch-report)
-taken from the survey's documentation and source on 2026-12-04; unmeasured, so
-every row is `unverified` until the implementing milestone measures it.
+A snapshot of the [configuration facet](README.md#capability-facets-and-the-launch-report),
+measured on 2026-12-07 against the installed agents ([Promoted-Keys-Measurements.md](../../docs/research/Agent-Configuration-Survey-2026-12/Promoted-Keys-Measurements.md#language-servers); SAC-M11, approval:
+pending); Qwen Code (not installed) keeps its documentation facts.
 
-| Agent       | Servers                                                                                                                 | `enabled`              |
-| ----------- | ----------------------------------------------------------------------------------------------------------------------- | ---------------------- |
-| OpenCode    | `lsp.<name>` (`command`, `extensions`, `env`) in 1.19 (V1); V2 accepts the key and runs nothing, so `unsupported` on V2 | `lsp: false`           |
-| Crush       | `lsp add <name> --command … --args … --env …` in the session `crushrc`                                                  | `option auto-lsp`      |
-| Grok Build  | `$GROK_HOME/lsp.json` (the `.lsp.json` shape: `command`, `args`, `extensionToLanguage`)                                 | `[features] lsp_tools` |
-| Qwen Code   | `.lsp.json` in the session home                                                                                         | `tools.lspEnabled`     |
-| Copilot CLI | `$COPILOT_HOME/lsp-config.json` (shape not yet read)                                                                    | unverified             |
-| Claude Code | a session plugin's `.lsp.json` (`--plugin-dir`)                                                                         | unverified             |
+| Agent       | Servers                                                                                                                                                                                                    | `enabled`                                                                                                    |
+| ----------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| OpenCode    | `lsp.<name>` (`command`, `extensions`, `env`) in 1.19 (V1), in the session's configuration; V2 (2.x) accepts the key and runs nothing, so `unsupported`                                                    | `lsp: false`                                                                                                 |
+| Grok Build  | `$GROK_HOME/lsp.json` (the `.lsp.json` shape: `command`, `args`, `extensionToLanguage`, `env`), in the managed home                                                                                        | `partial`: `[features] lsp_tools = false` hides the `lsp` tool only; diagnostics run while `lsp.json` exists |
+| Qwen Code   | `.lsp.json` in the session home (documentation)                                                                                                                                                            | `tools.lspEnabled` (documentation)                                                                           |
+| Copilot CLI | `$COPILOT_HOME/lsp-config.json`: `{"lspServers": {"<name>": {"command", "args", "fileExtensions": {".rs": "rust"}}}}` (`fileExtensions` required; `env` has no form, `partial` for a server that sets one) | unsupported (`lsp.enabled` is an unknown key)                                                                |
+| Claude Code | a session plugin's `.lsp.json` (`--plugin-dir`; `command`, `args`, `extensionToLanguage`, `env`)                                                                                                           | unsupported (`ENABLE_LSP_TOOL` is listed, but how it is read was not found)                                  |
 
 `unsupported`: Codex, Gemini CLI, Cursor CLI, Amp, Goose, Antigravity, Muse,
-ZCode, MiniMax Code, Kimi Code.
+MiniMax Code; ZCode is `unverified`. Crush's `lsp add` (measured) has no
+Agent Harbor launcher. The agents that read every server from one file get
+that file once, holding every server of the launch; it is created by the
+delivery rules and never replaces an existing file (`location-occupied`).
 
 ## Example
 

@@ -4020,3 +4020,304 @@ async fn a_users_send_that_fails_gives_the_items_back() {
     assert_eq!(status, 200, "the item is given back: {body}");
     composing.llm.gate.add_permits(1);
 }
+
+// ---------------------------------------------------------------------------
+// What the Manager did with an item (FM-AREQ55): `managerDisposition`
+
+impl Fixture {
+    /// `session_id`'s item (the item `item` when given) as `GET
+    /// /api/v1/inbox` lists it once it carries a `managerDisposition`, or as
+    /// it reads when `within` has passed (`Null` when there is no such item).
+    async fn item_with_disposition_within(
+        &self,
+        session_id: &str,
+        item: Option<&str>,
+        within: Duration,
+        log: &mut TestLog,
+    ) -> serde_json::Value {
+        let until = tokio::time::Instant::now() + within;
+        loop {
+            let inbox = inbox_listing(self).await;
+            let found = inbox["items"]
+                .as_array()
+                .expect("items")
+                .iter()
+                .find(|listed| {
+                    listed["session"]["id"] == session_id
+                        && item.is_none_or(|item| listed["id"] == item)
+                })
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+            if !found["managerDisposition"].is_null() || tokio::time::Instant::now() >= until {
+                log.record(format!("{session_id}'s item: {found}"));
+                return found;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}
+
+/// The audit a scripted reframe or pass-on carries.
+const AUDIT: &str =
+    r#""spec_refs":["specs/Build.md#cache"],"sources":["https://example.com/caching"]"#;
+
+/// FM-AREQ55: a pass-on ends the scheduler's work on the wait. The item is
+/// left for the developer as the agent's own: nothing reaches the session
+/// held on its question, the item stays listed, and `GET /api/v1/inbox`
+/// serves the record on it as `managerDisposition` (`passed_on`, the time,
+/// the deciding Manager, the reason, the spec references and the sources,
+/// no reframed request). The wait is not re-planned, as a delivered decision
+/// is not: hours past the acting bias the Manager has been asked once.
+///
+/// @tag inbox-prioritization
+/// @spec specs/Manager-Agent.md#a-sub-agents-question-answer-reframe-or-pass-on-fm-areq55
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_a_pass_on_is_recorded_on_the_item_and_not_planned_again() {
+    let mut log = TestLog::new("pass-on");
+    let fixture = Fixture::start_with(ScriptedManagerLlm::new().with(
+        ManagerSituation::AnswerImplementerQuestion,
+        format!(
+            r#"{{"action":"pass_on","reason":"The developer decides the cache policy.",{AUDIT}}}"#
+        ),
+    ))
+    .await;
+    let (session_id, item) = fixture.held_on_question().await;
+
+    fixture.at(ChronoDuration::minutes(54));
+    let listed = fixture
+        .item_with_disposition_within(&session_id, Some(&item), DUE, &mut log)
+        .await;
+    assert_eq!(listed["id"], item, "the item stays listed: {listed}");
+    let disposition = &listed["managerDisposition"];
+    assert_eq!(disposition["kind"], "passed_on", "{listed}");
+    assert_eq!(
+        disposition["reason"], "The developer decides the cache policy.",
+        "{listed}"
+    );
+    assert_eq!(
+        disposition["specRefs"],
+        serde_json::json!(["specs/Build.md#cache"]),
+        "{listed}"
+    );
+    assert_eq!(
+        disposition["sources"],
+        serde_json::json!(["https://example.com/caching"]),
+        "{listed}"
+    );
+    assert!(
+        disposition.get("reframedRequestId").is_none(),
+        "only a reframe names a request: {listed}"
+    );
+    assert!(
+        disposition["forkSessionId"].as_str().is_some_and(|id| !id.is_empty()),
+        "the deciding Manager is named: {listed}"
+    );
+    let at: DateTime<Utc> =
+        serde_json::from_value(disposition["at"].clone()).expect("the time it was passed on");
+    assert_eq!(at, fixture.now + ChronoDuration::minutes(54), "{listed}");
+    assert!(
+        fixture.controller.injected_frames(&session_id).await.is_empty(),
+        "nothing reaches the session held on its question"
+    );
+
+    // Past the acting bias (2 h) and well beyond: a deferral would be asked
+    // again there; a pass-on is not.
+    for hours in [3, 10] {
+        fixture.at(ChronoDuration::hours(hours));
+        tokio::time::sleep(QUIET).await;
+    }
+    let asked = fixture.llm.recorded_prompts().len();
+    log.record(format!("asked {asked} time(s)"));
+    assert_eq!(asked, 1, "a passed-on wait is not planned again");
+    let listed = fixture
+        .item_with_disposition_within(&session_id, Some(&item), DUE, &mut log)
+        .await;
+    assert_eq!(
+        listed["managerDisposition"]["kind"], "passed_on",
+        "the record stays on the item: {listed}"
+    );
+}
+
+/// FM-AREQ55: a reframe is recorded on the original item with the request
+/// the server finds reframing it (the one whose `reframes` names the item),
+/// not the id the Manager's reply names, and with the Manager session that
+/// raised it (the request's `sessionId`, which the server sets to the
+/// Manager's own session). Nothing reaches the session, and its own
+/// question stays open for the developer.
+///
+/// @tag inbox-prioritization
+/// @spec specs/Manager-Agent.md#a-sub-agents-question-answer-reframe-or-pass-on-fm-areq55
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_a_reframe_is_recorded_with_the_request_that_reframes_the_item() {
+    use ah_domain_types::AutoAnswerCategory;
+    use ah_local_db::{
+        CreateFeedbackRequestParams, FeedbackRequestId, FeedbackRequestStore, FeedbackStatus,
+        FeedbackType, TenantContext,
+    };
+    let mut log = TestLog::new("reframe");
+    let fixture = Fixture::start_with(ScriptedManagerLlm::new().with(
+        ManagerSituation::AnswerImplementerQuestion,
+        format!(
+            r#"{{"action":"reframe","reason":"The specs leave the cache policy open.","reframed_request_id":"999999",{AUDIT}}}"#
+        ),
+    ))
+    .await;
+    let (session_id, feedback) =
+        fixture.parked_on_feedback(&[AutoAnswerCategory::Questions], &[]).await;
+    let item = fixture.item_of(&session_id).await;
+
+    // The fork's reframed question, as `POST /api/v1/tasks/{id}/feedback`
+    // stores it for a Manager token: on the item's task, raised as the
+    // Manager's session, `reframes` naming the item.
+    let tenant = TenantContext::default();
+    let store = FeedbackRequestStore::new(fixture.harness.db.pool(), &tenant);
+    let reframed = store
+        .create_reframing(
+            &CreateFeedbackRequestParams {
+                questions: None,
+                task_id: session_id.clone(),
+                feedback_type: FeedbackType::Question,
+                question: "Keep the build cache across branches?".into(),
+                options: None,
+                attachments: None,
+                context: None,
+                session_id: Some("mgr-fork-reframer".into()),
+                content_dir: None,
+                timeout: None,
+                expires_at: None,
+                origin: None,
+            },
+            &serde_json::json!({
+                "inboxItemId": item,
+                "sessionId": session_id,
+                "requestId": feedback.to_string(),
+            }),
+        )
+        .await
+        .expect("create the reframed question")
+        .id
+        .0;
+
+    fixture.at(ChronoDuration::hours(2));
+    let listed = fixture
+        .item_with_disposition_within(&session_id, Some(&item), DUE, &mut log)
+        .await;
+    let disposition = &listed["managerDisposition"];
+    assert_eq!(disposition["kind"], "reframed", "{listed}");
+    assert_eq!(
+        disposition["reframedRequestId"],
+        reframed.to_string(),
+        "the request that reframes the item, not the reply's id: {listed}"
+    );
+    assert_eq!(
+        disposition["forkSessionId"], "mgr-fork-reframer",
+        "the Manager session that raised it: {listed}"
+    );
+    assert_eq!(
+        disposition["reason"], "The specs leave the cache policy open.",
+        "{listed}"
+    );
+    assert_eq!(
+        disposition["specRefs"],
+        serde_json::json!(["specs/Build.md#cache"]),
+        "{listed}"
+    );
+    assert_eq!(
+        store
+            .get(FeedbackRequestId(feedback))
+            .await
+            .expect("read the agent's request")
+            .map(|record| record.status),
+        Some(FeedbackStatus::Pending),
+        "the agent's own question stays open"
+    );
+    assert!(
+        fixture.delivered(&session_id).await.is_empty(),
+        "nothing reaches the session"
+    );
+}
+
+/// FM-AREQ55: a delivered answer is recorded on the item as `answered`. A
+/// native TUI question is answered through its recorder, and stays listed
+/// until the recorder reports the session resumed, so the record is read
+/// on the item it answered.
+///
+/// @tag inbox-prioritization
+/// @spec specs/Manager-Agent.md#a-sub-agents-question-answer-reframe-or-pass-on-fm-areq55
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_an_answer_is_recorded_on_the_item() {
+    use ah_domain_types::AutoAnswerCategory;
+    use ah_rest_api_contract::ManagerRequest;
+    let mut log = TestLog::new("answered");
+    let fixture = Fixture::start_with(ScriptedManagerLlm::new().with(
+        ManagerSituation::AnswerImplementerQuestion,
+        format!(
+            r#"{{"action":"answer_blocking_question","answer":"JWT (Recommended)","rationale":"specs/Auth.md settles it.",{AUDIT}}}"#
+        ),
+    ))
+    .await;
+    let mut request = RestHarness::sample_task_request();
+    request.manager = Some(ManagerRequest {
+        auto_answer: vec![AutoAnswerCategory::Questions],
+        ..ManagerRequest::default()
+    });
+    let session_id = fixture.running_session_with(request).await;
+    let frames = fixture.native_question_frames_of(&session_id, &[], &mut log).await;
+    assert_eq!(
+        frames,
+        [InjectedFrame::ManagerQuestionAnswer(
+            b"JWT (Recommended)".to_vec()
+        )],
+        "premise: the answer was delivered"
+    );
+
+    let listed = fixture.item_with_disposition_within(&session_id, None, DUE, &mut log).await;
+    let disposition = &listed["managerDisposition"];
+    assert_eq!(disposition["kind"], "answered", "{listed}");
+    assert_eq!(
+        disposition["reason"], "specs/Auth.md settles it.",
+        "{listed}"
+    );
+    assert_eq!(
+        disposition["sources"],
+        serde_json::json!(["https://example.com/caching"]),
+        "{listed}"
+    );
+    assert!(disposition.get("reframedRequestId").is_none(), "{listed}");
+}
+
+/// A `continue` records nothing on the item: its delivered evaluation's
+/// record carries no disposition, and no read of the item serves one. The
+/// twins above show the record is written and served when there is one.
+///
+/// @tag inbox-prioritization
+/// @spec specs/Manager-Agent.md#a-sub-agents-question-answer-reframe-or-pass-on-fm-areq55
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_a_continue_records_no_disposition() {
+    let mut log = TestLog::new("continue-no-disposition");
+    let fixture = Fixture::start().await;
+    let (session_id, _) = fixture.ended_turn().await;
+
+    fixture.at(ChronoDuration::minutes(54));
+    let delivered = fixture.delivered_within(&session_id, DUE, &mut log).await;
+    assert_eq!(delivered.len(), 1, "premise: continued: {delivered:?}");
+    let until = tokio::time::Instant::now() + QUIET;
+    while tokio::time::Instant::now() < until {
+        let records = ah_local_db::ManagerItemEvaluations::all(fixture.harness.db.pool())
+            .await
+            .expect("read the scheduler's records");
+        for record in records.iter().filter(|record| record.session_id == session_id) {
+            assert_eq!(record.disposition, None, "{record:?}");
+        }
+        let inbox = inbox_listing(&fixture).await;
+        for item in inbox["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .filter(|item| item["session"]["id"] == session_id)
+        {
+            assert!(item["managerDisposition"].is_null(), "{item}");
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}

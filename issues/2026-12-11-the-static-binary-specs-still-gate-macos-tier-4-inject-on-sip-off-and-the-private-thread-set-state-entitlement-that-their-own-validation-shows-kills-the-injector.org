@@ -1,0 +1,79 @@
+#+TITLE: The static-binary specs still gate macOS Tier 4 inject on SIP-off and the private thread-set-state entitlement that their own validation shows kills the injector
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/Static-Binary-Command-Interception.md (§ macOS), specs/Static-Binary-Command-Interception.macOS.md (§ Acceptance), milestones/Static-Binary-Command-Interception.milestones.org (M8)
+  :spec: =specs/Static-Binary-Command-Interception.macOS.md= "Acceptance", "Empirical validation (2026-07-19, this repository's dev host)", "Decision — a tiered strategy" (Tier 4)
+  :severity: low
+  :kind: contradiction
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+  No code implements Tier 4 (=rg 'task_for_pid|thread_set_state|mach_vm_write'=
+  finds only the hang-diagnosis and process-inspection crates). The defect is
+  in the documents that will guide that work. They state two incompatible
+  requirement sets for the same mechanism:
+
+  Old requirements, still present:
+  - =specs/Static-Binary-Command-Interception.md:255-259@56b0a9b1b7= (§ macOS):
+    cross-process injection "requires the **private, un-shippable**
+    =com.apple.private.thread-set-state= entitlement plus SIP-off plus the
+    target carrying =get-task-allow=".
+  - Same file, lines 280-281 (tier list): "**Tier 4 — cross-process inject**
+    (dev/CI only; SIP-off + the private =com.apple.private.thread-set-state=;
+    our own =get-task-allow= builds)."
+  - =specs/Static-Binary-Command-Interception.macOS.md:447-450@56b0a9b1b7=
+    (§ Acceptance): Tier 4 is "gated on ... a SIP-off host + private
+    entitlement".
+  - =milestones/Static-Binary-Command-Interception.milestones.org= M8, open
+    deliverable: "Tier 4 (inject): gated on ... a SIP-off host".
+
+  Validated requirements in the macOS spec:
+  - Lines 35-43 (Correction 2026-07-19): the cross-process inject "works with
+    **SIP enabled** and needs **no** private entitlement; the only gate is the
+    target's =get-task-allow=".
+  - Lines 131-138 (results table): an injector with =cs.debugger= plus the
+    private =thread-set-state= entitlement is "**injector killed at launch**
+    (SIGKILL/137, zero output) — AMFI rejects it".
+  - Lines 150-157 and 397-411 (Tier 4): works SIP-on, "no private
+    entitlement"; adding =com.apple.private.thread-set-state= "**breaks
+    launch**".
+  - Line 418-419 says the macOS document "supersedes" the parent spec's
+    § macOS note, but the parent still carries the old gate.
+
+* Expected
+  One requirement set. Per the macOS spec's own measurements, Tier 4 needs a
+  target signed with =get-task-allow= (and, for a real hardened app, hardened
+  runtime dropped), works with SIP on, and must NOT carry the private
+  =thread-set-state= entitlement. The parent spec's § macOS and tier list, the
+  macOS Acceptance line, and the M8 deliverable should say so, or mark the
+  older statements as superseded.
+
+* Evidence
+  Read at agents 56b0a9b1b7; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from reading the three documents side by side (lines above). Risk:
+  following the Acceptance line or the parent's Tier 4 bullet, an
+  implementer signs the injector with =com.apple.private.thread-set-state=,
+  which the macOS spec measured as an AMFI kill at launch under SIP-on.
+
+* Related
+  - =issues/2026-12-11-the-macos-mach-o-sniffer-reads-the-first-fat-slice-and-classes-every-hardened-binary-immune-unlike-the-rules-the-macos-spec-gives.org=
+    (same document, Tier 1).
+  - Searched =issues/= and the audit ledger for "thread-set-state", "Tier 4",
+    "SIP-off", "get-task-allow". Only an unrelated codetracer entitlement
+    record.
+
+* Confirmation
+  Not yet confirmed. No code implements Tier 4, so the test is a doc check:
+  a grep over the parent spec, the macOS spec's § Acceptance and the M8
+  deliverable that fails where any of them still states SIP-off or the
+  private =com.apple.private.thread-set-state= entitlement as a Tier 4
+  requirement without marking it superseded. It fails today at the parent
+  spec's lines 255-259 and 280-281, the macOS spec's 447-450 and M8.
+  Control: the macOS spec's Correction (lines 35-43) and Tier 4 section
+  (lines 397-411) pass the same check.

@@ -1,0 +1,45 @@
+#+TITLE: Dashboard task cards show made-up activity rows, progress and an "Iteration N" milestone built from loop metadata
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/app/src/components/task-feed/task/TaskFeedTasksSection.tsx= (=taskActivity=, =taskProgress=, =taskCardProps=)
+  :spec: =specs/Design-System/WebUI/dashboard.md= DASH-10, DASH-11, § 2.3 Task card
+  :severity: medium -- the card states progress and live activity that no source reported (DASH-11's "no invented milestone")
+  :END:
+
+* Observed
+
+  =taskActivity= (webui/app/src/components/task-feed/task/TaskFeedTasksSection.tsx:103-127@0abed1535a) returns three fixed rows built from the task record, not from
+  events: =`Phase: ${phase}`= with elapsed ="now"=, =`Strategy: ${task.loop_type}`= with the iteration
+  number as "elapsed", and =`Sessions: ... active ${shortId(...)}`=. =taskProgress=
+  (webui/app/src/components/task-feed/task/TaskFeedTasksSection.tsx:140-148@0abed1535a) returns ={ completed: 1, total: 1 }= for a completed task and
+  ={ completed: task.iteration, total: task.iteration + 1 }= otherwise, and =taskCardProps= sets
+  =currentMilestone: `Iteration ${task.iteration + 1}`= (webui/app/src/components/task-feed/task/TaskFeedTasksSection.tsx:171@0abed1535a). The total is invented
+  (always one more than done), so every running task's bar reads e.g. "3/4 · Iteration 4".
+  Conversely, =TaskCard= renders no activity block at all when =activity= is empty
+  (webui/shared/src/components/task-feed/session/TaskCard.tsx:450@0abed1535a =<Show when={props.activity.length > 0}>=).
+
+* Expected
+
+  specs/Design-System/WebUI/dashboard.md:126-130@0abed1535a (DASH-11): "A field with no data is absent (no "—", no empty pill, no invented
+  milestone). An active card's activity block always keeps the height of its three rows ... before the
+  session's first event the rows are blank placeholders". DASH-10 (specs/Design-System/WebUI/dashboard.md:119-125@0abed1535a): "progress bar +
+  current milestone ... **exactly 3** fixed-height activity rows for active cards" and § 1 item 3: "three
+  live activity rows".
+
+* Evidence
+
+  Read of webui/app/src/components/task-feed/task/TaskFeedTasksSection.tsx:103-173@0abed1535a and webui/shared/src/components/task-feed/session/TaskCard.tsx:450-461@0abed1535a. Inferred from code reading at 0abed1535a; nothing was run.
+
+* Reproduction / test idea
+
+  vitest on =TaskFeedTasksSection=: a running task with =iteration: 3= and no milestone data must render no
+  =card-progress-row= and no "Iteration" text; its activity block must hold three blank rows until the
+  active session reports an event (then the session's real lines).
+
+* Related
+
+  WebUI-PRD.md § Task Card Live Activity Display; SessionCardView already pads blank rows (=SessionCardView.tsx:633-660=).

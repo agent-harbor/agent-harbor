@@ -18,7 +18,6 @@ arg --disable-sandbox
 arg --approval-mode
 arg never
 arg --disable-reminders
-arg --no-foreign-personal-context
 arg --base-url
 arg http://127.0.0.1:9/v1
 arg say ok

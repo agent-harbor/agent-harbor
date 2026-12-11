@@ -42,6 +42,7 @@
 
 let
   cfg = config.services.agent-harbor.key-custody;
+  decisions = cfg.approvalDecisions.enable;
 
   # The systemd unit name. Keep in lockstep with `ah server key-custody enable`,
   # which would `systemctl enable ${unitName}` and expects the unit at
@@ -130,6 +131,26 @@ in
       '';
     };
 
+    approvalDecisions.enable = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      example = true;
+      description = ''
+        Hold approval front-ends' decision keys on this host
+        (`specs/Interactive-Login-Requests.md` APR-AREQ12 to APR-AREQ15): the
+        broker creates each key in the TPM and signs a decision only after
+        polkit has authenticated the person for
+        `dev.agentharbor.approvals.decide`.
+
+        Turning it on starts the broker at boot with `--decision-keys`, lets it
+        reach `/dev/tpmrm0` (and nothing else of /dev) through the `tss`
+        group, puts the served person's user in `tss` (APR-AREQ13), turns on
+        the host's TPM support and polkit, and lets the broker's uid alone ask
+        polkit about another process. Needs `servedUser`. Each host turns it
+        on in its own configuration (APR-AREQ15).
+      '';
+    };
+
     socketMode = lib.mkOption {
       type = lib.types.str;
       default = "0600";
@@ -148,19 +169,52 @@ in
         assertion = lib.hasPrefix "/" (toString cfg.stateDir);
         message = "services.agent-harbor.key-custody.stateDir must be an absolute path";
       }
+      {
+        assertion = !decisions || cfg.servedUser != null;
+        message = "services.agent-harbor.key-custody.approvalDecisions needs servedUser: the person whose decisions the broker signs, and who is put in the tss group (APR-AREQ13)";
+      }
     ];
 
     # Provision the service user + group even when `enable = false`, so the
     # dormant-package contract holds (as for the enrollment daemon).
-    users.users.${cfg.user} = {
-      isSystemUser = true;
-      group = cfg.user;
-      description = "Agent Harbor key-custody service user";
-      home = cfg.stateDir;
-      createHome = false;
-      shell = "/sbin/nologin";
-    };
+    users.users = lib.mkMerge [
+      {
+        ${cfg.user} = {
+          isSystemUser = true;
+          group = cfg.user;
+          description = "Agent Harbor key-custody service user";
+          home = cfg.stateDir;
+          createHome = false;
+          shell = "/sbin/nologin";
+          # APR-AREQ14: the broker opens the TPM resource manager itself.
+          extraGroups = lib.optional decisions "tss";
+        };
+      }
+      # APR-AREQ13: the person's user reaches /dev/tpmrm0 through tss. NixOS's
+      # TPM support makes the resource manager `root:tss 0660`.
+      (lib.mkIf (decisions && cfg.servedUser != null) {
+        ${cfg.servedUser}.extraGroups = [ "tss" ];
+      })
+    ];
     users.groups.${cfg.user} = { };
+
+    security.tpm2.enable = lib.mkIf decisions true;
+
+    # APR-AREQ14: the broker asks polkit to authenticate the person, with the
+    # front-end's process as the subject. polkit lets a caller ask about a
+    # process of another user only with this authorization, granted here to
+    # the broker's uid alone.
+    security.polkit.enable = lib.mkIf decisions true;
+    security.polkit.extraConfig = lib.mkIf decisions ''
+      // Agent Harbor key custody (APR-AREQ14): the broker asks about the
+      // front-end process that requests a decision signature.
+      polkit.addRule(function(action, subject) {
+        if (action.id == "org.freedesktop.policykit.check-authorization" &&
+            subject.user == "${cfg.user}") {
+          return polkit.Result.YES;
+        }
+      });
+    '';
 
     # Make `ah` available system-wide so `ah server key-custody enable` resolves
     # without a separate `environment.systemPackages` entry.
@@ -179,7 +233,7 @@ in
 
       # Dormant by default: `ah server key-custody enable` flips this at runtime
       # via `systemctl enable --now ${unitName}`.
-      wantedBy = lib.optional cfg.enable "multi-user.target";
+      wantedBy = lib.optional (cfg.enable || decisions) "multi-user.target";
 
       after = [ "local-fs.target" ];
 
@@ -190,7 +244,8 @@ in
           + " --state-dir ${toString cfg.stateDir}"
           + " --socket /run/${cfg.runtimeDir}/custody.sock"
           + " --socket-mode ${cfg.socketMode}"
-          + lib.optionalString (cfg.servedUser != null) " --served-user ${cfg.servedUser}";
+          + lib.optionalString (cfg.servedUser != null) " --served-user ${cfg.servedUser}"
+          + lib.optionalString decisions " --decision-keys";
 
         User = cfg.user;
         Group = cfg.user;
@@ -213,7 +268,12 @@ in
         # requires and nothing more.
         NoNewPrivileges = true;
         PrivateTmp = true;
-        PrivateDevices = true;
+        # With decision keys, /dev/tpmrm0 alone (APR-AREQ14); otherwise no
+        # device at all.
+        PrivateDevices = !decisions;
+        DevicePolicy = lib.mkIf decisions "closed";
+        DeviceAllow = lib.mkIf decisions [ "/dev/tpmrm0 rw" ];
+        SupplementaryGroups = lib.optional decisions "tss";
         ProtectSystem = "strict";
         ProtectHome = true;
         ProtectKernelTunables = true;

@@ -98,3 +98,42 @@ directory, and a launch with a session event channel (a task manager socket)
 also sends it as an `info` `log` session event with tool execution id
 `ah-agent-config-report`. A launch with an undeliverable `required = true` item fails before
 the agent starts, and its error carries the report.
+
+### ah agent-hook run
+
+> **Status:** ☐ Implemented by SAC-M5 (`crates/ah-cli/src/agent_hook.rs`, the
+> shim library `crates/ah-agents/src/agent_config/hooks/shim.rs`); awaiting
+> approval of the SAC-M5 spec changes.
+
+```text
+ah agent-hook run --session <SNAPSHOT> --digest <SHA256> <HOOK-ID>
+
+DESCRIPTION
+  The hook shim of Shared Agent Configuration (../Shared-Agent-Configuration/Hooks.md).
+  Agent Harbor registers it in the launched agent's own hook configuration,
+  one entry per hook; the agent runs it, not the user. It reads the agent's
+  native hook payload on standard input, translates it into the neutral
+  payload, runs the hook's command with it, and answers in the agent's
+  native form: exit status 2 with the reason alone on standard error for a
+  deny, exit status 0 otherwise. Where an agent documents a JSON answer the
+  shim writes it on standard output too: Cursor CLI's and Copilot CLI's deny
+  beside exit status 2, and Antigravity CLI's deny and allow (`{}`) with
+  exit status 0.
+
+  The hook's command, matcher, timeout and on-failure policy are read from
+  the session's hook snapshot, which the launch wrote after the consent gate,
+  never from the live configuration. A snapshot whose digest is not DIGEST is
+  refused (the answer is a deny), so an edit made during the session cannot
+  change what a hook runs.
+
+OPTIONS
+  --session <SNAPSHOT>  The session's hook snapshot
+                        (`<AH_HOME>/agent-config/sessions/<id>/hooks/session.json`).
+  --digest <SHA256>     The snapshot's digest, `sha256:<hex>`, as the
+                        registration carries it.
+```
+
+`HOOK-ID` is the hook's `id`. The command runs on the argv fast path, before
+the configuration, logging and the runtime are set up, so nothing but its
+answer reaches its standard error (`AH_HOOK_FAST_PATH=0` sends it down the
+ordinary path, which runs the same code).

@@ -1,0 +1,86 @@
+#+TITLE: =ah plan= runs single-pass generation on every live run and ignores =--iterations=, =--related-spec=, =--no-final-review= and =--auto-answer=
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/plan.rs= (=PlanNewArgs::run_in_this_process=), =ah-lib/loops/rigid/plan.ts= (the non-dry-run body), =packages/workflow-sdk/src/plan.ts= (=parseIterationMode=)
+  :severity: high
+  :classification: DIFFERS
+  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :END:
+
+* Observed
+
+  =PlanNewArgs::run_in_this_process= (crates/ah-cli/src/plan.rs:741-835@0abed1535a)
+  forwards the flags to =ah exec plan= (=ExecArgs::for_workflow("plan", args)=, :831).
+  It forwards =--iterations=, =--no-final-review= and =--related-spec= (:799-810).
+  It never forwards =--auto-answer=: the field is parsed (:275-281) and read only by
+  =PlanArgs::resolved_auto_answer= (:79-81), whose only callers are the precedence
+  tests in crates/ah-cli/tests/auto_answer_m5.rs.
+
+  In ah-lib/loops/rigid/plan.ts@0abed1535a, =iterations=, =related-spec= and the
+  outer-agent template (=OUTER_AGENT_TEMPLATE=) are read only inside the =--dry-run=
+  branch (:351-374). Every live run takes the path below it (:376-415): it renders
+  =milestone-planning.md= (:391) and makes one =askOne= chat call (:405), then writes
+  the reply (:407). No =POST /api/v1/tasks= request is built, no =taskExecutor= and
+  no =manager.autoAnswer= are set, and no refinement follows. =--all= and
+  =--with-agents= still fan out through =askOptionsFromFlags=, so the single
+  orchestrator provider of decision D4 is not enforced.
+
+  ah-lib/workflows/milestone-planning.md:3-6 describes itself as the template
+  "invoked by =ah plan --iterations=1=", "the legacy mode", yet every live run uses it.
+
+  The live path also validates nothing: =parseIterationMode=
+  (packages/workflow-sdk/src/plan.ts:24) is called only at plan.ts:353 (dry run), and
+  =parse_iteration_mode= (plan.rs:628) only from =PlanNewArgs::iteration_mode= (:659).
+  =ah plan --iterations=0 "x"= and =--iterations=banana= reach a provider and exit 0.
+
+  The TUI plan modal (crates/ah-tui/src/view_model/plan_modal.rs, through
+  =ah_workflows::plan_resolver::resolve_plan=) does build the outer-agent task
+  request, so the CLI and TUI surfaces produce different requests.
+
+* Expected
+
+  specs/Iterative-Planning.md@0abed1535a:
+  - § Surfaces, :33-34: "all three end up producing the same REST request to the
+    agent-harbor backend."
+  - § Flags, :71: "=--iterations {1|auto|N}= | =auto= | ... =auto= = generate, then
+    refine until the plan passes its coherence gate. =N= = exactly N review-and-fix
+    cycles followed by one final review-only pass." :74 =--related-spec=, :77
+    =--no-final-review=.
+  - :88: "The string =0= is rejected."
+  - § Loop Driver dispatch, :194-207: "=ah plan new= builds a =POST /api/v1/tasks=
+    request ... with: =prompt=: the substituted outer-agent prompt ...
+    =taskExecutor.engine=: ="agent-harbor"= ... =manager.autoAnswer=: the resolved
+    =--auto-answer= category set".
+  - § Exit codes, :238-239: =1= for "malformed flags".
+
+  specs/Iterative-Planning-Decisions.md:82 (D4): "Iterative mode forces a single
+  orchestrator provider." :107-109 (D5): the default is =auto=.
+
+* Evidence
+
+  Code reading at 0abed1535a, re-checked at 61eecd26de, unchanged (code read, not run). The regression
+  dates from =d734e994d= ("port ah plan new onto the ah ask primitive"). IP-M16
+  (milestones/Iterative-Planning.milestones.org:1225, planned) covers only the
+  =auto= → refine step and exit =5=; its premise (:1234-1236, "Today =auto= is
+  =IterationMode::Auto=: the single planning agent reviews and stops") is not what
+  runs. crates/ah-cli/tests/ip_m13_plan_dry_run.rs covers =--dry-run= only.
+
+* Related
+
+  - issues/2026-11-29-plan-iterations-n-promises-exactly-n-review-and-fix-rounds-while-the-outer-agent-stops-at-the-first-clean-review.org (the prompt's semantics)
+  - milestones/Iterative-Planning.milestones.org IP-M16
+  - 2026-12-10-a-plan-directive-in-a-task-description-runs-the-generation-script-instead-of-substituting-the-outer-agent-prompt.org
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it: a test in =crates/ah-cli/tests= that runs
+  =ah plan --iterations=3 --related-spec specs/X.md --auto-answer none "goal"= against a
+  scripted provider and asserts the request carries the outer-agent text with
+  =ITERATIONS=3=, the related spec, and =autoAnswer= =none=. It fails today: the provider
+  receives =milestone-planning.md=. A second test: =ah plan --iterations=0 "x"= exits 1
+  before any provider is contacted; today it reaches a provider and exits 0. Control:
+  =ah plan --dry-run --iterations=3= on the same arguments already reads the outer-agent
+  template (=ip_m13_plan_dry_run.rs=), and the TUI plan modal builds the outer-agent request.

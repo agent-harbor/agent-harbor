@@ -153,7 +153,6 @@ fn bypass_routes() -> Vec<(Method, &'static str)> {
         (post.clone(), "/conversation-dispatches/d-1/approve"),
         (post.clone(), "/conversation-dispatches/d-1/reject"),
         (post.clone(), "/proposals/p-1/approve"),
-        (post.clone(), "/inbox/items/i-1/claim"),
         (post.clone(), "/tasks/{t}/stop"),
         (Method::DELETE, "/tasks/{t}"),
     ]
@@ -459,6 +458,8 @@ fn the_allowlist_is_exactly_the_documented_set() {
         "GET /inbox",
         "GET /inbox/events",
         "GET /initiatives",
+        "DELETE /inbox/items/:item_id/claim",
+        "POST /inbox/items/:item_id/claim",
         "GET /manager/conversations",
         "GET /manager/conversations/:id",
         "GET /manager/conversations/:id/turns",

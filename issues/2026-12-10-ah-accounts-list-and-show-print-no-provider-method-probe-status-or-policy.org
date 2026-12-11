@@ -1,0 +1,52 @@
+#+TITLE: `ah accounts list` and `show` print no provider, method, probe status or policy
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-cli/src/accounts.rs
+  :kind: divergence
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Account-Onboarding.md vs crates/ah-cli/src/accounts.rs
+  :END:
+
+* Observed
+  =crates/ah-cli/src/accounts.rs= =account_view= (lines 473-490@0abed1535a) builds the only
+  record that =list= and =show= print. Its fields are `label`, `agent`, `accountId`, `aliases`,
+  `status`, `credentialKind`, `standing` and `standingLine`. =list_lines= (lines 527-557) prints
+  the account id, status and credential kind. =show= prints the same record as pretty JSON.
+
+  There is no provider, onboarding method, probe status or account policy. A MiniMax key account
+  therefore lists as `opencode:minimax  active  static-key`, which names the agent (OpenCode), not
+  the provider. Nothing records the probe outcome: =onboard_key_with= stores only the account,
+  with `status = Active`.
+
+* Expected
+  specs/Account-Onboarding.md §CLI (lines 198-199@0abed1535a): "**`list`, `show`, `remove`** are
+  thin over the account registry and `ah credentials status` and `remove`. They print the
+  provider, the method, the probe status and the policy, never a secret."
+
+* Evidence
+  Inferred from reading =accounts.rs= (=account_view=, =list=, =list_lines=, =show=) and
+  =crates/ah-credentials/src/onboarding.rs= =onboard_key_with= (no probe status persisted) at
+  0abed1535a; nothing was run.
+
+  Re-checked at f358c1fb7f: still present.
+
+* Suggested direction
+  Two options:
+  - Store the provider, method and probe status on the account at seal time, and join the
+    account policy (=config_core::account_policy_store=) into =account_view=.
+  - Narrow the spec sentence to what is printed today.
+
+* Related
+  specs/Account-Onboarding.md OB3; specs/Fleet-Account-Repo-Policy.md (policy store).
+
+* Confirmation
+  Not yet confirmed. Test idea, for an =ah-cli= integration test on a temp credentials root,
+  exact key check, all platforms:
+  1. Seal a MiniMax key through =onboard_key= with the loopback provider and `--only open-source
+     --scope user`.
+  2. Run `ah accounts show minimax --json`.
+  3. Assert the object has `provider == "minimax"`, `method == "api_key"`, a `probe.status`, and a
+     `policy` naming `open-source`. Today none of these keys is present.

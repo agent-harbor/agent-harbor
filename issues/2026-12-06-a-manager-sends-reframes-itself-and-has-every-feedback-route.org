@@ -42,7 +42,22 @@
     reframed request on. Reframing it needs the decision to cross the
     substrate as other decisions do (Manager-Agent.md § The evaluation
     scheduler, "Sessions on other servers").
-  - *The Manager's own actions* (MQ2): the reframe and pass-on
-    =ManagerActionKind=s and the disposition record on the item
-    (=InboxManagerDisposition=). The Manager tool treats a =400= on
-    =reframes= as "the item is no longer waiting; nothing to do".
+  - *Built (MQ2):* the =reframe= and =pass_on= =ManagerActionKind=s,
+    which every consent boundary allows and which send nothing into the
+    session. The evaluation scheduler records =answered=, =reframed= and
+    =passed_on= on the item (=InboxManagerDisposition=, kept in
+    =manager_item_evaluations.disposition=), and =GET /api/v1/inbox= serves
+    it as =managerDisposition=. A pass-on or a reframe ends the scheduler's
+    work on the wait. A reframe names the request whose =reframes= names the
+    item, and that request's session as the deciding Manager.
+  - *Ownership.* The original item stays listed while its reframed question
+    is open; the scheduler does not skip an owned item, and **Ask the
+    agent's question instead** is not offered.
+  - *The draft step* (=time-to-prepare-draft=, =proposed=) is not built.
+  - *The deciding fork of an answer or a pass-on.* =ManagerLlm::respond=
+    does not report the Manager session that replied, so
+    =forkSessionId= names the scheduler's claimant for those.
+  - *A =400= on =reframes=.* No Manager tool creates feedback requests yet
+    (=ah feedback= has no create, =ah-rest-client= no create call), so
+    nothing reports a =400= on =reframes= as "the item is no longer
+    waiting; nothing to do".

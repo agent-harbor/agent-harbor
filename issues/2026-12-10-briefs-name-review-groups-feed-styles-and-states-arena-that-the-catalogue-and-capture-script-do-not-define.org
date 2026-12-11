@@ -1,0 +1,74 @@
+#+TITLE: Briefs name review groups feed-styles and states-arena that the catalogue and the capture script do not define
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =specs/Design-System/WebUI/benchmarks.md= (Benchmark sets per review group); =specs/Design-System/WebUI/arena-leaderboard.md= (§ 9); =webui/app/scripts/design-review-groups.ts= (group keys)
+  :spec: =specs/Design-System/WebUI/README.md= (Review group catalogue); =specs/Design-System/WebUI-Design-Brief.md= (Review groups, Benchmarks)
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  The group ids are "stable; the capture tool (=just webui-screenshot-stories
+  --group <id>=) and the reviews use them" (=README.md:81-82@70a2eb2cae=). Two
+  names in the briefs are not ids of the catalogue or of
+  =design-review-groups.ts=:
+
+  - [ ] *1. =feed-styles= vs =activity-feed-gui=.*
+    =benchmarks.md:362@70a2eb2cae= keys a benchmark set =feed-styles=, and
+    =:26= links "[feed-styles](activity-feed-gui.md)". =activity-feed-gui.md:1396@70a2eb2cae=
+    (FST-18) says "Group. =feed-styles= (README catalogue)", and
+    =activity-feed.md:754= targets "each style in =feed-styles=".
+    The catalogue (=README.md:84-102=) and =WebUI-Design-Brief.md:507= name the
+    group =activity-feed-gui=, and so does the script
+    (=design-review-groups.ts:210@70a2eb2cae=). No =feed-styles= group exists.
+    A reviewer handed "the matching benchmark set" for =activity-feed-gui=
+    (=WebUI-Design-Brief.md:551-553=) finds no row in benchmarks.md.
+
+  - [ ] *2. =states-arena= vs =states-arena-leaderboard=.*
+    =arena-leaderboard.md:5@70a2eb2cae= ("Review groups: … =states-arena="),
+    =:270= (heading "=states-arena=") and =:309= ("Target ≥ 8/10 for
+    =states-arena=").
+    The script defines =states-arena-leaderboard= (=design-review-groups.ts:574@70a2eb2cae=),
+    and =campaign-results.md:49= rates that name. =states-arena= appears
+    nowhere else.
+
+  Severity: low. A reviewer or the capture tool looking up a group by its
+  catalogue id finds no benchmark set or no captures.
+
+* Expected
+
+  One id per group, the catalogue's, in every brief and in the script.
+  Proposed: rename =feed-styles= to =activity-feed-gui= in benchmarks.md (set key
+  and link text), FST-18 and activity-feed.md's target (keeping =feed-styles-r<N>=
+  only as the historical capture folder name), and =states-arena= to
+  =states-arena-leaderboard= in arena-leaderboard.md.
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - =git grep -n 'feed-styles\|states-arena' origin/agents -- specs/ webui/app/scripts/=.
+  - Spec text and script comparison; nothing run.
+
+* Related
+
+  - =specs/Design-System/WebUI/activity-feed.md:718= records that the
+    =feed-styles= group compared proposed styles on 2026-11-24, which suggests
+    the group was renamed later and these references were missed.
+
+* Confirmation
+
+  Not yet confirmed. A program can detect this, because it is a
+  cross-reference: a lint beside =webui/app/scripts/design-review-groups.ts=
+  that collects the review-group ids the briefs name (benchmarks.md's set
+  keys, FST-18's "Group.", activity-feed.md's target, arena-leaderboard.md's
+  "Review groups:" line and its §9 headings) and asserts that each is a group
+  id of =design-review-groups.ts= and of the README catalogue. It fails today
+  on =feed-styles= and =states-arena=, and passes once the briefs use the
+  catalogue's ids.

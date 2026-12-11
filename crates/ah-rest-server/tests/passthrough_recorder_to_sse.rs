@@ -131,6 +131,7 @@ impl PassthroughRecorderTestHarness {
             ahr_event_writers: None,
             tray_metrics: None,
             fleet_balance: None,
+            fleet_remedy_events: Default::default(),
             multi_server_tray: None,
             servers_catalog_observer: None,
             task_context_files: std::sync::Arc::new(
@@ -142,6 +143,7 @@ impl PassthroughRecorderTestHarness {
             handoff_hosts: Default::default(),
             onboarding: None,
             sdk_tokens: Arc::new(ah_rest_server::sdk_auth::SdkTokenIssuer::new_ephemeral()),
+            session_listener: Default::default(),
             session_exporters: Default::default(),
             ui_auth: Default::default(),
             data_access: Default::default(),

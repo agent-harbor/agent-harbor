@@ -593,6 +593,9 @@ fn connector_session_descriptor(
         ),
         workspace_path: absolute_workspace(workspace),
         workspace_provider: None,
+        // The connector session prepares no snapshot workspace, so it records
+        // no continuous-snapshots decision (read as off).
+        continuous_snapshots: None,
         agent: Some(agent),
         workers: Vec::new(),
         priority: Default::default(),

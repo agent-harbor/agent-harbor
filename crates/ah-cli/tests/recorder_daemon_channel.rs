@@ -124,6 +124,14 @@ impl Fixture {
     /// (so a viewer scrolled to any position shows it), then append every line
     /// its terminal delivers to [`Fixture::received`] until it reads `QUIT`.
     /// A watchdog bounds its life so a failed cell cannot leak it.
+    ///
+    /// Like Claude Code it enables bracketed paste and reports its turn
+    /// boundaries through the recorder's activity hook (the
+    /// `ah agent fs snapshot --activity` command Claude Code's `Stop` and
+    /// `UserPromptSubmit` hooks run): its turn ends when it waits for a line,
+    /// and starts when it reads one. A delivered prompt is typed only at that
+    /// boundary (`specs/Session-Lifecycle.md` § Unified Delivery). The paste
+    /// markers a line arrives in are not part of it.
     fn write_fake_agent(&self) {
         let path = self.bin.join("claude");
         ah_test_process_tree::write_executable(
@@ -133,11 +141,18 @@ impl Fixture {
                  case \"$1\" in --version) echo '1.2.3 (Claude Code)'; exit 0 ;; esac\n\
                  printf '%s\\n' \"$AH_SESSION_ID\" >> {ids}\n\
                  ( sleep 150; kill $$ 2>/dev/null ) &\n\
+                 hook() {{ [ -n \"$AH_RECORDER_IPC_SOCKET\" ] && \"${{AH_BIN:-ah}}\" agent fs snapshot \
+                 --recorder-socket \"$AH_RECORDER_IPC_SOCKET\" --activity \"$1\" >/dev/null 2>&1; }}\n\
+                 printf '\\033[?2004h'\n\
                  i=0; while [ $i -lt 40 ]; do printf '%s %s\\n' {marker} $i; i=$((i+1)); done\n\
-                 while IFS= read -r line; do\n\
+                 hook awaiting-input\n\
+                 while IFS= read -r raw; do\n\
+                 line=$(printf '%s' \"$raw\" | sed 's/\\x1b\\[20[01]~//g')\n\
+                 hook resumed\n\
                  printf '%s\\n' \"$line\" >> {received}\n\
                  printf 'agent-got:%s\\n' \"$line\"\n\
                  [ \"$line\" = QUIT ] && exit 0\n\
+                 hook awaiting-input\n\
                  done\n",
                 ids = self.session_ids.display(),
                 marker = READY_MARKER,
@@ -1011,6 +1026,149 @@ fn a_detached_launch_streams_its_terminal_and_takes_a_prompt() {
     assert!(
         replay.contains("agent-got:hello-steer"),
         "the agent's reaction to the prompt must reach /pty live; got {replay:?}"
+    );
+}
+
+/// The defect agent-upgrades found on a fleet lane (2026-12-08): `ah session
+/// prompt` to a Claude Code session whose composer held an unsent note was
+/// answered at once, while the text was typed after the note, in the same
+/// composer, and never submitted. The server wrote the prompt and a carriage
+/// return to the terminal raw, whatever the agent was doing.
+///
+/// Here the session's composer holds a draft when the prompt arrives. The
+/// prompt must wait: nothing reaches the agent while the draft is there. When
+/// the person submits the draft, the agent takes it as its own turn, and at
+/// the boundary after it the recorder types the prompt as a turn of its own:
+/// the agent reads exactly two lines, the draft and the prompt, never one
+/// line holding both. `ah session prompt` returns only then, delivered, and a
+/// retry of the same operation reports it processed, since the recorder saw
+/// the turn it submitted start (`specs/Session-Lifecycle.md` § Unified
+/// Delivery; `specs/REST-Service/API.md`, `promptStatus`).
+#[test]
+fn a_prompt_to_a_composer_holding_a_draft_waits_and_is_one_turn_of_its_own() {
+    let fixture = Fixture::new("draft-then-prompt");
+    let status = fixture.launch(&["--detach"]).status().expect("run ah claude --detach");
+    assert!(
+        status.success(),
+        "ah claude --detach failed; log: {}",
+        fixture.log_ref()
+    );
+    let session_id = fixture.wait_for_session_id();
+    let origin = fixture.rest_origin();
+    let _ = read_pty(&origin, &session_id, READY_MARKER, Duration::from_secs(30));
+
+    // A person types a note into the agent's composer and does not submit it.
+    let attach = |input: &str| {
+        fixture.run_in_terminal(
+            &fixture.work,
+            &["session", "attach", &session_id],
+            Some((100, 30)),
+            Some((input, Duration::from_secs(2))),
+            READY_MARKER,
+            Duration::from_secs(20),
+        )
+    };
+    let _ = attach("DRAFT-NOTE");
+
+    // The prompt arrives while the draft is there.
+    let prompt = fixture
+        .ah(&fixture.work)
+        .args(["--json", "session", "prompt", &session_id, "HUB-PROMPT"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start ah session prompt");
+    std::thread::sleep(Duration::from_secs(5));
+    let while_drafted = std::fs::read_to_string(&fixture.received).unwrap_or_default();
+
+    // The person submits the note: its own turn, then the boundary after it.
+    let _ = attach("\r");
+    let prompt = ah_process_output::ReliableWaitWithOutput::reliable_wait_with_output(prompt)
+        .expect("ah session prompt finishes");
+    let received = fixture.wait_for_received("HUB-PROMPT", Duration::from_secs(30));
+    let prompt_stdout = String::from_utf8_lossy(&prompt.stdout).into_owned();
+    let response: serde_json::Value =
+        serde_json::from_str(prompt_stdout.trim()).unwrap_or(serde_json::Value::Null);
+    let operation_id = response["operationId"].as_str().unwrap_or_default().to_string();
+
+    // The same operation again: the settled outcome, now processed, and the
+    // agent is not handed it twice.
+    std::thread::sleep(Duration::from_secs(2));
+    let retry = fixture
+        .ah(&fixture.work)
+        .args([
+            "--json",
+            "session",
+            "prompt",
+            &session_id,
+            "HUB-PROMPT",
+            "--operation-id",
+            &operation_id,
+        ])
+        .reliable_output()
+        .expect("retry ah session prompt");
+    let retry_response: serde_json::Value =
+        serde_json::from_slice(&retry.stdout).unwrap_or(serde_json::Value::Null);
+    std::thread::sleep(Duration::from_secs(2));
+    let after_retry = std::fs::read_to_string(&fixture.received).unwrap_or_default();
+
+    let _ = fixture
+        .ah(&fixture.work)
+        .args(["session", "prompt", &session_id, "QUIT"])
+        .reliable_output();
+    fixture.wait_for_received("QUIT", Duration::from_secs(30));
+    let owner_marker = fixture
+        .ah_home
+        .join("detached-runs")
+        .join(&session_id)
+        .join("ah-review-run.owner");
+    let settled_by = Instant::now() + Duration::from_secs(30);
+    while owner_marker.exists() && Instant::now() < settled_by {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    fixture.stop_daemon();
+
+    assert!(
+        !while_drafted.contains("HUB-PROMPT"),
+        "the prompt reached the agent while its composer held a draft; the agent read \
+         {while_drafted:?}; log: {}",
+        fixture.log_ref()
+    );
+    let lines: Vec<&str> = received
+        .lines()
+        .map(|line| line.trim_end_matches('\r'))
+        .filter(|line| !line.is_empty())
+        .collect();
+    assert_eq!(
+        lines,
+        vec!["DRAFT-NOTE", "HUB-PROMPT"],
+        "the draft and the prompt must be two turns, the prompt exactly once and never \
+         appended to the draft; prompt stdout: {prompt_stdout}; stderr: {}; log: {}",
+        String::from_utf8_lossy(&prompt.stderr),
+        fixture.log_ref()
+    );
+    assert!(prompt.status.success(), "prompt failed: {prompt_stdout}");
+    assert_eq!(response["deliveryState"], "delivered", "{prompt_stdout}");
+    assert!(
+        matches!(
+            response["promptStatus"].as_str(),
+            Some("delivered" | "processed")
+        ),
+        "the prompt is reported delivered: {prompt_stdout}"
+    );
+    assert_eq!(
+        retry_response["promptStatus"],
+        "processed",
+        "the recorder saw the prompt's turn start; retry stdout: {}",
+        String::from_utf8_lossy(&retry.stdout)
+    );
+    assert_eq!(
+        after_retry
+            .lines()
+            .filter(|line| line.trim_end_matches('\r') == "HUB-PROMPT")
+            .count(),
+        1,
+        "a retried operation is never typed twice: {after_retry:?}"
     );
 }
 

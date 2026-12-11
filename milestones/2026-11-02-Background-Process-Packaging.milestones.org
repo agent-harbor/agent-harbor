@@ -3779,10 +3779,10 @@
 ** BPP-M5: The macOS app's bundled claude-code-acp runs without Nix (K1)
    :PROPERTIES:
    :status: in_progress
-   :depends_on: BPP-M1
+   :depends_on: BPP-M1; AHE-M3 (ah-node)
    :complexity: medium
    :requires: macos
-   :next_steps: Blocked on an operator decision (2026-11-24). The release dry runs 45320467851 and 45414257822 failed "Check bundled claude-code-acp (app)". The cause is that afterPack disables the RunAsNode Electron fuse, as specs/Sensitive-Store-Key-Custody.md Client hardening requires, so the launcher's ELECTRON_RUN_AS_NODE=1 is ignored (issues/2026-11-24-the-signed-macos-apps-bundled-claude-code-acp-is-killed-with-sigkill-when-the-release-check-starts-it.org). The operator must choose: re-enable RunAsNode on macOS, or revise K1 (a). The check now names the fuse at once. After the decision is implemented, a release dry run must pass the step; then delete the issue files and complete this milestone. The fleet signing job runs the same check on its first dispatch (BPP-M4 (a)).
+   :next_steps: Waits for AHE-M3. The Sensitive-Data-Sources owner kept the RunAsNode fuse off (2026-11-25), and the operator chose Agent Harbor's own Electron with its ah-node gate and no interim runtime (2026-12-06), so macOS releases wait for AHE-M3. K1 (b) (Packaging.md PKG-AREQ11, proposed 2026-12-06): claude-code-acp, the ah-lib workflows and Appium run on ah-node. With AHE-M3: the launcher execs ah-node, launch.mjs and the ELECTRON_RUN_AS_NODE bootstrap go, the check verifies the fuse and ah-node's signature, and the automatic Node.js choice uses ah-node. Then a release dry run must pass "Check bundled claude-code-acp (app)"; then delete the issue file and complete this milestone.
    :END:
 
    Approved: on 2026-11-23 the operator, Zahary Karadjov, decided K1 (a) (=bpp-answers-2026-11-23.md= Part 2, on =bpp-macos-claude-code-acp-question.md=): "bundle claude-code-acp's JS and run it with Electron's own Node (ELECTRON_RUN_AS_NODE=1) through a relative launcher". The bundled AI agents on macOS belong to this campaign: the DMG's =Contents/Resources/cli/= is BPP-M1's release path and the fleet bundle's agents are BPP-M4's (PKG-AREQ8 item 9, A5); no other campaign's milestone or spec names the issue.
@@ -3794,9 +3794,15 @@
     - [x] Both bundles get it: electron-builder.yml ships =claude-code-acp-runtime/= for the DMG; the fleet bundle stages into its =cli/= directly and requires the runtime's files.
     - [x] Signing: release.yml's "Sign App Bundle" and =scripts/fleet_sign_macos.py= give =claude-code-acp-runtime/claude= =entitlements.mac.claude-code.plist=, the set Anthropic signs Claude Code with; rcodesign signs it with the rest of the bundle, inside out. The main executable runs as Node.js with the host app's existing =allow-jit= and =allow-unsigned-executable-memory=.
     - [x] =scripts/check-macos-claude-code-acp.sh= checks the signed app under =env -i=; release.yml runs it before the DMG, the fleet job in its verification.
+    - [ ] K1 (b), with AHE-M3: the launcher execs ah-node on the adapter's entry point; launch.mjs and the ELECTRON_RUN_AS_NODE bootstrap are removed; the check verifies the fuse is off and ah-node's identifier and entitlements; NodejsInterpreter::Auto and ah ask use ah-node and never the Electron executable.
     - [ ] A macOS release job passes "Check bundled claude-code-acp (app)".
 
 *** Spec Changes
+    - spec: specs/Packaging.md; specs/Computer-Use/Computer-Use.md
+      sections: Packaging.md PKG-AREQ11 (new), PKG-AREQ5 (amendment note), PKG-AREQ7 (Observed by), PKG-AREQ8 item 9, macOS App Bundle Structure (the automatic Node.js choice, the layout and "Bundled AI agents"), Entitlements ("ah-node"); Computer-Use.md § Electron Node.js Runtime
+      summary: K1 (b) replaces K1 (a). The macOS app runs claude-code-acp, the ah-lib workflows and Appium on ah-node, the gated entry point of Agent Harbor's own Electron (Agent-Harbor-Electron.md), and never runs Electron as Node.js; no other runtime is bundled, so macOS releases wait for AHE-M3. PKG-AREQ5's evidence came from a bundle without fuses. PKG-AREQ7 reads the Electron version from the framework's Info.plist. Appium runs on node on PATH on Linux and Windows.
+      commits: (this change)
+      approval: Approved 2026-12-07 by ZK (BPP AHE), with its widening to Linux and Windows (on the operator's decision of 2026-12-06, ZK, relayed by voice-mgr: own Electron, no interim)
     - spec: specs/Packaging.md
       sections: macOS App Bundle Structure (the layout and "Bundled AI agents"); Entitlements ("Bundled Claude Code"); PKG-AREQ8 item 9
       summary: Records K1 (a) and how it is built. Amendments where the decision was silent: the bundle runs the pinned claude-code-default (the executable the Nix wrapper names), not the SDK's own per-platform Claude Code, which is left out; the launcher sets CLAUDE_CODE_EXECUTABLE, DISABLE_AUTOUPDATER and DISABLE_INSTALLATION_CHECKS as the Nix wrappers do; a bootstrap removes ELECTRON_RUN_AS_NODE before the adapter runs; the bundled Claude Code is signed with the five entitlements upstream signs it with; the adapter's terminal-auth _meta methods name the app's executable and would open the app (Agent Harbor does not run them).

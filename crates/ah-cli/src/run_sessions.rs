@@ -79,6 +79,80 @@ use tracing::{debug, warn};
 /// The status a run's session row carries while it is going.
 const STATUS_RUNNING: &str = "running";
 
+/// What a launch records about the workspace it prepared on its session row
+/// (`specs/CLI/README.md` § "Session Workspace Recording"), written by
+/// [`RunSessions::record_workspace`] into the row's `runtime_config`
+/// `workspace` object, the shape the REST projection reads back as
+/// `ah_rest_api_contract::WorkspaceInfo`.
+///
+/// It is also the `RecordWorkspace` wire operation's body
+/// (`crate::session_write::SessionOp::RecordWorkspace`), so every field
+/// added after the first release defaults when an older launcher omits it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WorkspaceRecord {
+    /// The provider that made the workspace (`zfs`, `btrfs`, `agentharborfs`,
+    /// `git`), or `in_place` for a genuinely in-place working copy. A record
+    /// of what made it, never the session's opt-in to continuous snapshots
+    /// (that is [`Self::continuous_snapshots`]).
+    pub provider: String,
+    /// Where the agent sees its workspace (`mountPath`), "where the agent's
+    /// processes run" (`specs/CLI/README.md` § "Session Workspace
+    /// Recording"). For a working copy bound over the source path in the
+    /// agent's mount namespace (a direct launch's ZFS/Btrfs `cow-overlay`
+    /// clone, and on Linux an AgentHarborFS branch made through the kernel
+    /// transport: [`agentharborfs_branch_is_bound_over_source`]) that is the
+    /// source path; for any other AgentHarborFS branch (interpose, or off
+    /// Linux), the host-visible branch directory the agent works in.
+    pub mount_path: PathBuf,
+    /// The working copy's own path and dataset, for a working copy bound
+    /// over `mount_path` (`boundClone`): what `ah session run` binds over it
+    /// again (`crate::session_run`). The dataset is empty for an
+    /// AgentHarborFS branch, whose cleanup token names none.
+    pub bound_clone: Option<(PathBuf, String)>,
+    /// The resolved working-copy mode (`WorkingCopyMode::as_str`), kept as
+    /// `workingCopy`. Absent from a launcher that predates it.
+    #[serde(default)]
+    pub working_copy: Option<String>,
+    /// An AgentHarborFS workspace's `ah branch` id, provider metadata kept as
+    /// `branchId`. Absent for every other provider, and from a launcher that
+    /// predates it.
+    #[serde(default)]
+    pub branch_id: Option<String>,
+    /// An AgentHarborFS workspace's transport ([`agentharborfs_transport`]:
+    /// `fuse`, `fskit`, `winfsp`, `interpose`), provider metadata kept as
+    /// `transport` beside the branch id. Absent for every other provider, and
+    /// from a launcher that predates it.
+    #[serde(default)]
+    pub transport: Option<String>,
+    /// The launch's opt-in to continuous snapshots, the decision it exports
+    /// to its agent as `AH_CONTINUOUS_SNAPSHOTS`, kept as
+    /// `continuousSnapshots` (`specs/FS-Snapshots/FS-Snapshots-Overview.md`
+    /// § "Continuous snapshots are opt-in"). The REST server's automatic
+    /// per-event snapshots read it. `None` when the launch's value was
+    /// decided by an orchestrator's `--continuous-snapshots` override, and
+    /// from a launcher that predates it; a record without it is off. Written
+    /// only where the row's record has none
+    /// ([`RunSessions::record_workspace_direct`]).
+    #[serde(default)]
+    pub continuous_snapshots: Option<ah_rest_api_contract::ContinuousSnapshots>,
+}
+
+impl WorkspaceRecord {
+    /// A record of `provider` at `mount_path` and nothing else; the launch
+    /// fills in what it knows.
+    pub fn new(provider: impl Into<String>, mount_path: impl Into<PathBuf>) -> Self {
+        Self {
+            provider: provider.into(),
+            mount_path: mount_path.into(),
+            bound_clone: None,
+            working_copy: None,
+            branch_id: None,
+            transport: None,
+            continuous_snapshots: None,
+        }
+    }
+}
+
 /// The name a launch asks its session to be given (`--name`, with
 /// `--replace`; `specs/Session-Handles.md` SH-AREQ1, SH-AREQ5).
 ///
@@ -182,6 +256,11 @@ pub struct LaunchRunDescriptor<'a> {
     /// provider and `ah session diff` reads the branch; `None` keeps the REST
     /// projection's default for a run in the checkout itself.
     pub workspace_provider: Option<&'a str>,
+    /// The launch's opt-in to continuous snapshots, recorded beside
+    /// `workspace_provider` as `continuousSnapshots` when the run acts in a
+    /// branch (`specs/CLI/README.md` § "Session Workspace Recording"). `None`
+    /// records no decision, which reads as off.
+    pub continuous_snapshots: Option<ah_rest_api_contract::ContinuousSnapshots>,
     /// The agent the work will use, when the run knows one. `None` for a run
     /// whose agent is chosen per sub-session rather than once.
     pub agent: Option<AgentSoftware>,
@@ -523,6 +602,7 @@ impl RunSessions {
             prompt: review_task_prompt(summary, reviewers),
             workspace_path: repo_root,
             workspace_provider: None,
+            continuous_snapshots: None,
             agent: Some(agent),
             workers: reviewers,
             // `ah review` takes no `--priority`; its run starts at the default.
@@ -1382,7 +1462,7 @@ impl RunSessions {
     /// mapping and answers `None` for both resource-axis states, so using it
     /// here would have read a legitimately `finished` child as live and
     /// rewritten it. One vocabulary decides "has this ended", and it is the
-    /// same one `ah agent monitor` exits on.
+    /// same one `ah agent notifications` exits on.
     ///
     /// Silent when a child row cannot be read: this is a best-effort registrar
     /// (see the module header), and a status that could not be fetched is not a
@@ -1702,31 +1782,19 @@ impl RunSessions {
     }
 
     /// [`Self::record_workspace_direct`] through the daemon while one runs.
-    pub async fn record_workspace(
-        &self,
-        provider: &str,
-        mount_path: &Path,
-        bound_clone: Option<(&Path, &str)>,
-        working_copy: Option<&str>,
-    ) {
-        let op = SessionOp::RecordWorkspace {
-            provider: provider.to_string(),
-            mount_path: mount_path.to_path_buf(),
-            bound_clone: bound_clone.map(|(path, name)| (path.to_path_buf(), name.to_string())),
-            working_copy: working_copy.map(str::to_string),
-        };
+    pub async fn record_workspace(&self, record: &WorkspaceRecord) {
+        let op = SessionOp::RecordWorkspace(record.clone());
         match self.routed(op).await {
             Some(reply) => Self::settle("record the workspace", reply),
-            None => {
-                self.record_workspace_direct(provider, mount_path, bound_clone, working_copy)
-                    .await
-            }
+            None => self.record_workspace_direct(record).await,
         }
     }
 
-    /// Record the resolved workspace provider — and, for a namespaced clone
-    /// bound over the workspace path, its dataset and clone path — onto this
-    /// run's session row, at workspace-prep time.
+    /// Record the workspace this run's launch prepared ([`WorkspaceRecord`]:
+    /// the resolved provider, where the agent sees the workspace, a bound
+    /// clone's path and dataset, the working-copy mode, an AgentHarborFS
+    /// branch's id and transport, and the launch's opt-in to continuous
+    /// snapshots) onto this run's session row, at workspace-prep time.
     ///
     /// [`Self::register_launch`] writes the row BEFORE the workspace clone
     /// exists, and sets a provider only for a `--branch` launch. So an
@@ -1741,22 +1809,11 @@ impl RunSessions {
     /// launch already wrote. `in_place` is recorded only for a genuinely
     /// in-place working copy; anything else records its real provider.
     ///
-    /// `mount_path` is where the agent sees its workspace. For a clone bound
-    /// over the source path in the agent's mount namespace (a direct launch's
-    /// ZFS/Btrfs `cow-overlay` workspace) that is the source path, and
-    /// `bound_clone` names the clone's own path and dataset — what
-    /// `ah session run` binds over it again (`crate::session_run`).
-    /// `working_copy` is the resolved working-copy mode
-    /// (`WorkingCopyMode::as_str`: `cow-overlay`, `worktree`, `in-place`), kept
-    /// as `workingCopy` (`specs/CLI/README.md` § "Session Workspace
-    /// Recording"); the REST projection does not read it.
-    pub(crate) async fn record_workspace_direct(
-        &self,
-        provider: &str,
-        mount_path: &Path,
-        bound_clone: Option<(&Path, &str)>,
-        working_copy: Option<&str>,
-    ) {
+    /// The keys are those of `specs/CLI/README.md` § "Session Workspace
+    /// Recording": `snapshotProvider`, `mountPath`, `boundClone`,
+    /// `workingCopy`, `branchId`, `transport` and `continuousSnapshots`. The
+    /// REST projection reads all but `workingCopy` and `branchId`.
+    pub(crate) async fn record_workspace_direct(&self, record: &WorkspaceRecord) {
         if self.writes_suspended("recording the resolved workspace provider") {
             return;
         }
@@ -1771,48 +1828,38 @@ impl RunSessions {
             }
         };
         let sessions = ah_local_db::SessionStore::new(self.db().database().pool(), &tenant);
-        let Ok(Some(mut record)) = sessions.get(&self.run_id).await else {
+        let Ok(Some(mut row)) = sessions.get(&self.run_id).await else {
             return;
         };
         // Merge into the existing runtime_config, preserving its other keys
-        // (`unit`, `worker_noun`, the worker list). The `workspace` object is
-        // the shape `parse_persisted_runtime_config` reads back as
-        // `WorkspaceInfo` (`snapshotProvider`, `mountPath`, `boundClone`).
-        let mut map: serde_json::Map<String, serde_json::Value> = record
+        // (`unit`, `worker_noun`, the worker list).
+        let mut map: serde_json::Map<String, serde_json::Value> = row
             .runtime_config
             .as_deref()
             .and_then(|raw| serde_json::from_str(raw).ok())
             .unwrap_or_default();
-        let mut workspace = serde_json::Map::new();
-        workspace.insert(
-            "snapshotProvider".to_string(),
-            serde_json::Value::String(provider.to_string()),
-        );
-        workspace.insert(
-            "mountPath".to_string(),
-            serde_json::Value::String(mount_path.to_string_lossy().into_owned()),
-        );
-        if let Some((clone_path, dataset)) = bound_clone {
-            workspace.insert(
-                "boundClone".to_string(),
-                serde_json::json!({
-                    "clonePath": clone_path.to_string_lossy(),
-                    "dataset": dataset,
-                }),
-            );
-        }
-        if let Some(working_copy) = working_copy {
-            workspace.insert(
-                "workingCopy".to_string(),
-                serde_json::Value::String(working_copy.to_string()),
-            );
+        let mut workspace = workspace_record_json(record);
+        // The opt-in already on the record stands: the REST server records it
+        // for a session it creates (`on` when the request names a provider),
+        // and the agent it launches is told `--continuous-snapshots off` only
+        // to keep the agent's own hook quiet, because the server takes those
+        // snapshots (`specs/FS-Snapshots/FS-Snapshots-Overview.md`
+        // § "Continuous snapshots are opt-in"). A launcher writes its decision
+        // only where the record has none.
+        if let Some(existing) = map
+            .get("workspace")
+            .and_then(|workspace| workspace.get(CONTINUOUS_SNAPSHOTS_KEY))
+            .filter(|value| value.as_str().is_some_and(|value| !value.trim().is_empty()))
+            .cloned()
+        {
+            workspace.insert(CONTINUOUS_SNAPSHOTS_KEY.to_string(), existing);
         }
         map.insert(
             "workspace".to_string(),
             serde_json::Value::Object(workspace),
         );
-        record.runtime_config = Some(serde_json::Value::Object(map).to_string());
-        if let Err(error) = sessions.update(&record).await {
+        row.runtime_config = Some(serde_json::Value::Object(map).to_string());
+        if let Err(error) = sessions.update(&row).await {
             self.write_failed(
                 "record the resolved workspace provider",
                 &format_args!("{error:#}"),
@@ -2427,6 +2474,128 @@ pub(crate) fn clone_dataset_from_cleanup_token(token: &str) -> Option<String> {
     None
 }
 
+/// The transport an AgentHarborFS branch was made through, the `transport` a
+/// launch records in the workspace's provider metadata (`specs/CLI/README.md`
+/// § "Session Workspace Recording"): `fuse` (FUSE-T on macOS included),
+/// `fskit`, `winfsp` or `interpose`. Every AgentHarborFS workspace gets one,
+/// so the REST server's per-event snapshots can always tell a direct launch's
+/// branch apart (`ah_rest_server::auto_snapshot::session_snapshot_provider`).
+///
+/// The transport is chosen by `ah branch create`, which the launch runs; what
+/// it hands back that says which one it took is the shape of the branch's
+/// cleanup token (`ah_fs_snapshots`' `agentharborfs:interpose…` tokens for an
+/// interpose branch, `agentharborfs:fuse:` for a branch of the daemon's
+/// kernel-transport mount: FUSE, FUSE-T on macOS, WinFsp on Windows; an FSKit
+/// session's token is an opaque id, which on macOS no other transport uses).
+/// Where the token cannot say (none was handed back), the launch's own
+/// selector decides (`selector`, its `--fs-snapshots` or the configured one:
+/// `agentharborfs-fskit`, `agentharborfs-interpose`,
+/// `agentharborfs-fuse`/`-winfsp`), and a bare `agentharborfs` the
+/// platform's default (FSKit on macOS, WinFsp on Windows, FUSE elsewhere).
+/// `os` is `std::env::consts::OS`, injected so every platform's rule is
+/// unit-tested here.
+///
+/// Known limit, accepted for TUI Workspace Tools M2: on macOS every opaque
+/// token reads as `fskit`, but an FSKit session is not the only one with an
+/// opaque token. A branch made from a snapshot of an interpose session gets
+/// one from `generate_unique_id` (`ah_fs_snapshots`'
+/// `AgentHarborFsProvider::branch_from_snapshot`), so that branch is labelled
+/// `fskit`. The fix is for `ah branch create` to report the transport it
+/// used (issues/2026-12-01-ah-branch-create-does-not-report-the-agentharborfs-transport-it-used-so-a-branch-of-an-interpose-snapshot-reads-as-fskit.org).
+pub(crate) fn agentharborfs_transport(
+    selector: crate::tui::FsSnapshotsType,
+    cleanup_token: &str,
+    os: &str,
+) -> &'static str {
+    use crate::tui::FsSnapshotsType;
+    let kernel = if os == "windows" { "winfsp" } else { "fuse" };
+    let token = cleanup_token.trim();
+    if token.starts_with("agentharborfs:interpose") {
+        // `agentharborfs:interpose:` and Windows' `agentharborfs:interpose-direct:`.
+        return "interpose";
+    }
+    if token.starts_with("agentharborfs:fuse:") {
+        return kernel;
+    }
+    if os == "macos" && !token.is_empty() {
+        return "fskit";
+    }
+    match selector {
+        FsSnapshotsType::AgentHarborFsInterpose => "interpose",
+        FsSnapshotsType::AgentHarborFsFskit => "fskit",
+        FsSnapshotsType::AgentHarborFsFuse => kernel,
+        _ => match os {
+            "macos" => "fskit",
+            _ => kernel,
+        },
+    }
+}
+
+/// Whether a launch binds an AgentHarborFS branch made through `transport`
+/// ([`agentharborfs_transport`]) over the source path, as it binds a ZFS or
+/// Btrfs clone, on `os` (`std::env::consts::OS`, injected so every
+/// platform's rule is unit-tested here).
+///
+/// Only on Linux, and only a branch of the kernel transport's mount (`fuse`):
+/// that branch is an ordinary directory at another path, which the
+/// path-preserving view binds over the repository
+/// (`specs/FS-Snapshots/FS-Snapshots-Overview.md`, "Adaptations vs the legacy
+/// plan"; `specs/CLI/snapshot.md` § `ah branch exec`, "Working directory and
+/// path preservation"). An interpose branch is already seen at the source
+/// path by the processes bound to it, and off Linux there is no mount
+/// namespace to bind in (FSKit, WinFsp, FUSE-T on macOS): the agent runs in
+/// the branch directory.
+pub(crate) fn agentharborfs_branch_is_bound_over_source(transport: &str, os: &str) -> bool {
+    os == "linux" && transport == "fuse"
+}
+
+/// The workspace record's key for the session's opt-in to continuous snapshots.
+const CONTINUOUS_SNAPSHOTS_KEY: &str = "continuousSnapshots";
+
+/// The `workspace` object [`RunSessions::record_workspace_direct`] writes for
+/// `record`, in the shape `parse_persisted_runtime_config` reads back as the
+/// REST session's `WorkspaceInfo`.
+fn workspace_record_json(record: &WorkspaceRecord) -> serde_json::Map<String, serde_json::Value> {
+    let mut workspace = serde_json::Map::new();
+    workspace.insert(
+        "snapshotProvider".to_string(),
+        serde_json::Value::String(record.provider.clone()),
+    );
+    workspace.insert(
+        "mountPath".to_string(),
+        serde_json::Value::String(record.mount_path.to_string_lossy().into_owned()),
+    );
+    if let Some((clone_path, dataset)) = &record.bound_clone {
+        workspace.insert(
+            "boundClone".to_string(),
+            serde_json::json!({
+                "clonePath": clone_path.to_string_lossy(),
+                "dataset": dataset,
+            }),
+        );
+    }
+    let optional = [
+        ("workingCopy", record.working_copy.as_deref()),
+        ("branchId", record.branch_id.as_deref()),
+        ("transport", record.transport.as_deref()),
+        (
+            CONTINUOUS_SNAPSHOTS_KEY,
+            record
+                .continuous_snapshots
+                .map(ah_rest_api_contract::ContinuousSnapshots::as_str),
+        ),
+    ];
+    for (key, value) in optional {
+        if let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) {
+            workspace.insert(
+                key.to_string(),
+                serde_json::Value::String(value.to_string()),
+            );
+        }
+    }
+    workspace
+}
+
 /// Write a launch's `--name` and `--replace` into its row's runtime
 /// configuration, where `ah_local_db::session_handles::HandleRequest::
 /// from_runtime_config` reads them back when the row is inserted.
@@ -2488,13 +2657,15 @@ fn run_runtime_config(descriptor: &LaunchRunDescriptor<'_>) -> String {
     }
     if let Some(provider) = descriptor.workspace_provider {
         // The shape `parse_persisted_runtime_config` reads back as the REST
-        // session's `WorkspaceInfo` (`snapshotProvider`, `mountPath`).
+        // session's `WorkspaceInfo` (`snapshotProvider`, `mountPath`), with
+        // the launch's opt-in to continuous snapshots.
+        let record = WorkspaceRecord {
+            continuous_snapshots: descriptor.continuous_snapshots,
+            ..WorkspaceRecord::new(provider, descriptor.workspace_path)
+        };
         map.insert(
             "workspace".to_string(),
-            serde_json::json!({
-                "snapshotProvider": provider,
-                "mountPath": descriptor.workspace_path.to_string_lossy(),
-            }),
+            serde_json::Value::Object(workspace_record_json(&record)),
         );
     }
     serde_json::Value::Object(map).to_string()
@@ -2599,6 +2770,7 @@ pub(crate) fn blank_record(id: &str) -> SessionRecord {
         history_exposed_repositories: Vec::new(),
         priority: Default::default(),
         origin_front_end: Default::default(),
+        workspace_facts: None,
         governing_data_sources: Vec::new(),
     }
 }
@@ -2691,6 +2863,7 @@ impl From<&LaunchRunDescriptor<'_>> for LaunchWire {
             prompt: descriptor.prompt.clone(),
             workspace_path: descriptor.workspace_path.to_path_buf(),
             workspace_provider: descriptor.workspace_provider.map(str::to_string),
+            continuous_snapshots: descriptor.continuous_snapshots,
             agent: descriptor.agent,
             workers: descriptor.workers.to_vec(),
             priority: descriptor.priority,
@@ -3099,15 +3272,15 @@ mod tests {
         // any workspace clone exists and with no provider.
         runs.register_run("merge test", dir.path(), AgentSoftware::Acp, &[]).await;
         // The preparing process records the resolved provider + bound clone.
-        runs.record_workspace(
-            "zfs",
-            std::path::Path::new("/home/op/agent-harbor"),
-            Some((
-                std::path::Path::new("/home/op/agent-harbor"),
-                "zfs_root/root/home-ah_branch_branch-x",
+        runs.record_workspace(&WorkspaceRecord {
+            bound_clone: Some((
+                "/home/op/agent-harbor".into(),
+                "zfs_root/root/home-ah_branch_branch-x".to_string(),
             )),
-            Some("cow-overlay"),
-        )
+            working_copy: Some("cow-overlay".to_string()),
+            continuous_snapshots: Some(ah_rest_api_contract::ContinuousSnapshots::Off),
+            ..WorkspaceRecord::new("zfs", "/home/op/agent-harbor")
+        })
         .await;
         let tenant = TenantContext::default();
         let store = ah_local_db::SessionStore::new(runs.db().database().pool(), &tenant);
@@ -3127,8 +3300,295 @@ mod tests {
         assert_eq!(ws.mount_path, "/home/op/agent-harbor");
         let bound = ws.bound_clone.expect("bound clone recorded");
         assert_eq!(bound.dataset, "zfs_root/root/home-ah_branch_branch-x");
-        // The resolved working-copy mode is kept beside them.
+        // The resolved working-copy mode is kept beside them, and the
+        // launch's opt-in to continuous snapshots, which the REST projection
+        // reads.
         assert_eq!(cfg["workspace"]["workingCopy"], "cow-overlay", "{cfg}");
+        assert_eq!(cfg["workspace"]["continuousSnapshots"], "off", "{cfg}");
+        assert_eq!(
+            ws.continuous_snapshots,
+            Some(ah_rest_api_contract::ContinuousSnapshots::Off)
+        );
+        assert!(cfg["workspace"].get("transport").is_none(), "{cfg}");
+    }
+
+    /// A direct AgentHarborFS launch records the host-visible branch
+    /// directory its agent works in as the workspace path, the provider
+    /// `agentharborfs`, no bound clone, and the branch's id and transport
+    /// beside the working-copy mode and the opt-in.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn record_workspace_keeps_an_agentharborfs_branch_directory_and_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.sqlite");
+        let run_id = "record-workspace-agentharborfs";
+        let runs = RunSessions::with_database_path(&path, run_id).await.unwrap();
+        runs.register_run("afs test", dir.path(), AgentSoftware::Acp, &[]).await;
+        let branch_dir = "/run/user/1000/agentharborfs-d2d91b8d/branches/3ca19cc1890942e8";
+        runs.record_workspace(&WorkspaceRecord {
+            working_copy: Some("cow-overlay".to_string()),
+            branch_id: Some("br-1".to_string()),
+            transport: Some("fuse".to_string()),
+            continuous_snapshots: Some(ah_rest_api_contract::ContinuousSnapshots::On),
+            ..WorkspaceRecord::new("agentharborfs", branch_dir)
+        })
+        .await;
+        let tenant = TenantContext::default();
+        let store = ah_local_db::SessionStore::new(runs.db().database().pool(), &tenant);
+        let row = store.get(run_id).await.unwrap().unwrap();
+        let cfg: serde_json::Value =
+            serde_json::from_str(row.runtime_config.as_deref().unwrap()).unwrap();
+        let ws: ah_rest_api_contract::WorkspaceInfo =
+            serde_json::from_value(cfg["workspace"].clone()).unwrap();
+        assert_eq!(ws.snapshot_provider, "agentharborfs");
+        assert_eq!(ws.mount_path, branch_dir);
+        assert!(ws.bound_clone.is_none(), "{cfg}");
+        assert_eq!(ws.transport.as_deref(), Some("fuse"), "{cfg}");
+        assert!(ws.continuous_snapshots_on(), "{cfg}");
+        assert_eq!(cfg["workspace"]["workingCopy"], "cow-overlay", "{cfg}");
+        assert_eq!(cfg["workspace"]["branchId"], "br-1", "{cfg}");
+        assert_eq!(cfg["workspace"]["transport"], "fuse", "{cfg}");
+        assert_eq!(cfg["workspace"]["continuousSnapshots"], "on", "{cfg}");
+    }
+
+    /// A record with no opt-in decision writes no `continuousSnapshots` key,
+    /// which every reader takes as off.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn record_workspace_without_a_decision_writes_no_opt_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.sqlite");
+        let run_id = "record-workspace-no-decision";
+        let runs = RunSessions::with_database_path(&path, run_id).await.unwrap();
+        runs.register_run("no decision", dir.path(), AgentSoftware::Acp, &[]).await;
+        runs.record_workspace(&WorkspaceRecord::new("in_place", "/w/repo")).await;
+        let tenant = TenantContext::default();
+        let store = ah_local_db::SessionStore::new(runs.db().database().pool(), &tenant);
+        let row = store.get(run_id).await.unwrap().unwrap();
+        let cfg: serde_json::Value =
+            serde_json::from_str(row.runtime_config.as_deref().unwrap()).unwrap();
+        assert!(
+            cfg["workspace"].get("continuousSnapshots").is_none(),
+            "{cfg}"
+        );
+        let ws: ah_rest_api_contract::WorkspaceInfo =
+            serde_json::from_value(cfg["workspace"].clone()).unwrap();
+        assert!(!ws.continuous_snapshots_on(), "{cfg}");
+    }
+
+    /// A `--branch` launch registers its row with the branch's provider and
+    /// its opt-in to continuous snapshots, and the REST server takes no
+    /// per-event snapshots of it, even recorded `on`.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_branch_launch_registers_its_opt_in_beside_the_provider() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.sqlite");
+        for (run_id, decision, expected) in [
+            (
+                "branch-launch-on",
+                Some(ah_rest_api_contract::ContinuousSnapshots::On),
+                Some("on"),
+            ),
+            (
+                "branch-launch-off",
+                Some(ah_rest_api_contract::ContinuousSnapshots::Off),
+                Some("off"),
+            ),
+            ("branch-launch-none", None, None),
+        ] {
+            let runs = RunSessions::with_database_path(&path, run_id).await.unwrap();
+            runs.register_launch(&LaunchRunDescriptor {
+                unit: "claude",
+                role: "launch",
+                worker_noun: "workers",
+                prompt: "p".to_string(),
+                workspace_path: std::path::Path::new("/w/branch"),
+                workspace_provider: Some("zfs"),
+                continuous_snapshots: decision,
+                agent: Some(AgentSoftware::Claude),
+                workers: &[],
+                priority: ah_domain_types::SessionPriority::default(),
+                origin_front_end: Default::default(),
+                description: None,
+                name: None,
+                manager: None,
+            })
+            .await;
+            let tenant = TenantContext::default();
+            let store = ah_local_db::SessionStore::new(runs.db().database().pool(), &tenant);
+            let row = store.get(run_id).await.unwrap().unwrap();
+            let cfg: serde_json::Value =
+                serde_json::from_str(row.runtime_config.as_deref().unwrap()).unwrap();
+            assert_eq!(cfg["workspace"]["snapshotProvider"], "zfs", "{cfg}");
+            assert_eq!(
+                cfg["workspace"]["continuousSnapshots"].as_str(),
+                expected,
+                "{run_id}: {cfg}"
+            );
+            // The REST server, reading the row as after a restart, takes no
+            // per-event snapshots of a launch's session, even one recorded
+            // `on`: the launch's own hook takes them.
+            use ah_rest_server::models::SessionStore as _;
+            let server = ah_rest_server::models::DatabaseSessionStore::new(std::sync::Arc::new(
+                ah_local_db::Database::open_sqlite_path(&path, &ah_local_db::PoolConfig::default())
+                    .await
+                    .unwrap(),
+            ));
+            let internal = server.get_session(run_id).await.unwrap().expect("the server reads it");
+            assert_eq!(
+                internal.session.workspace.continuous_snapshots_on(),
+                expected == Some("on"),
+                "{run_id}: vacuity, the server reads the recorded opt-in"
+            );
+            assert_eq!(
+                ah_rest_server::auto_snapshot::session_snapshot_provider(
+                    &internal.session,
+                    internal.creator()
+                ),
+                None,
+                "{run_id}: no server snapshots of a --branch launch's session"
+            );
+        }
+    }
+
+    /// The transport a launch records for its AgentHarborFS workspace: what
+    /// `ah branch create` took, as its cleanup token says (interpose; the
+    /// kernel transport's mount, which is FUSE, FUSE-T on macOS and WinFsp on
+    /// Windows; an FSKit session's opaque id on macOS), else the launch's own
+    /// selector, else the platform's default. Every case names one.
+    #[test]
+    fn an_agentharborfs_cleanup_token_names_the_transport_recorded() {
+        use crate::tui::FsSnapshotsType::{
+            AgentHarborFs, AgentHarborFsFskit, AgentHarborFsFuse, AgentHarborFsInterpose, Auto,
+        };
+        let fuse_token = "agentharborfs:fuse:53b996fc00000002:/run/user/1000/agentharborfs:dev";
+        let fskit_token = "01HVZ6K9T1N8S6M3V3Q3F0X5B7";
+        let cases = [
+            // (selector, token, os, transport)
+            (AgentHarborFs, fuse_token, "linux", "fuse"),
+            (AgentHarborFs, fuse_token, "macos", "fuse"),
+            (AgentHarborFs, fuse_token, "windows", "winfsp"),
+            (AgentHarborFsFskit, fuse_token, "macos", "fuse"),
+            (
+                AgentHarborFs,
+                "agentharborfs:interpose:agentharborfs-session:abc",
+                "linux",
+                "interpose",
+            ),
+            (
+                AgentHarborFs,
+                "agentharborfs:interpose:agentharborfs-session:abc",
+                "macos",
+                "interpose",
+            ),
+            (
+                AgentHarborFs,
+                "agentharborfs:interpose-direct:C:\\repo",
+                "windows",
+                "interpose",
+            ),
+            // FSKit: its session's token is an opaque id, which on macOS no
+            // other transport uses.
+            (AgentHarborFs, fskit_token, "macos", "fskit"),
+            (AgentHarborFsFskit, fskit_token, "macos", "fskit"),
+            (Auto, fskit_token, "macos", "fskit"),
+            // No token handed back: the launch's selector, then the platform.
+            (AgentHarborFsFskit, "", "macos", "fskit"),
+            (AgentHarborFsInterpose, "", "linux", "interpose"),
+            (AgentHarborFsFuse, "", "macos", "fuse"),
+            (AgentHarborFsFuse, "", "windows", "winfsp"),
+            (AgentHarborFs, "", "macos", "fskit"),
+            (AgentHarborFs, "", "windows", "winfsp"),
+            (AgentHarborFs, "", "linux", "fuse"),
+            (Auto, "", "linux", "fuse"),
+        ];
+        for (selector, token, os, expected) in cases {
+            assert_eq!(
+                agentharborfs_transport(selector, token, os),
+                expected,
+                "{selector:?} {token:?} on {os}"
+            );
+        }
+    }
+
+    /// On Linux a kernel-transport (FUSE) AgentHarborFS branch is bound over
+    /// the source path; an interpose branch, and every transport off Linux
+    /// (FUSE-T on macOS included), runs in its branch directory.
+    #[test]
+    fn only_a_linux_kernel_transport_agentharborfs_branch_is_bound_over_the_source() {
+        let cases = [
+            // (transport, os, bound)
+            ("fuse", "linux", true),
+            ("interpose", "linux", false),
+            ("fuse", "macos", false),
+            ("fskit", "macos", false),
+            ("interpose", "macos", false),
+            ("winfsp", "windows", false),
+            ("interpose", "windows", false),
+        ];
+        for (transport, os, bound) in cases {
+            assert_eq!(
+                agentharborfs_branch_is_bound_over_source(transport, os),
+                bound,
+                "{transport} on {os}"
+            );
+        }
+        // What a Linux launch derives from its branch's cleanup token.
+        use crate::tui::FsSnapshotsType::{AgentHarborFs, AgentHarborFsInterpose};
+        let fuse_token = "agentharborfs:fuse:53b996fc00000002:/run/user/1000/agentharborfs:dev";
+        let interpose_token = "agentharborfs:interpose:agentharborfs-session:abc";
+        assert!(agentharborfs_branch_is_bound_over_source(
+            agentharborfs_transport(AgentHarborFs, fuse_token, "linux"),
+            "linux"
+        ));
+        assert!(!agentharborfs_branch_is_bound_over_source(
+            agentharborfs_transport(AgentHarborFsInterpose, interpose_token, "linux"),
+            "linux"
+        ));
+    }
+
+    /// The opt-in already on a row's workspace record stands: a launcher's
+    /// record keeps it (the REST server's `on` for a session it created,
+    /// whose agent is launched `--continuous-snapshots off`), and writes its
+    /// own decision only where the record has none.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn record_workspace_keeps_the_opt_in_already_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.sqlite");
+        let run_id = "record-workspace-keeps-opt-in";
+        let runs = RunSessions::with_database_path(&path, run_id).await.unwrap();
+        runs.register_run("keeps opt-in", dir.path(), AgentSoftware::Acp, &[]).await;
+        let read = || async {
+            let tenant = TenantContext::default();
+            let store = ah_local_db::SessionStore::new(runs.db().database().pool(), &tenant);
+            let row = store.get(run_id).await.unwrap().unwrap();
+            serde_json::from_str::<serde_json::Value>(row.runtime_config.as_deref().unwrap())
+                .unwrap()["workspace"]
+                .clone()
+        };
+        // No record yet: the launcher's decision is written.
+        runs.record_workspace(&WorkspaceRecord {
+            continuous_snapshots: Some(ah_rest_api_contract::ContinuousSnapshots::On),
+            ..WorkspaceRecord::new("zfs", "/w/repo")
+        })
+        .await;
+        assert_eq!(read().await["continuousSnapshots"], "on");
+        // A later record with another decision, or none, keeps it.
+        for later in [Some(ah_rest_api_contract::ContinuousSnapshots::Off), None] {
+            runs.record_workspace(&WorkspaceRecord {
+                continuous_snapshots: later,
+                ..WorkspaceRecord::new("agentharborfs", "/w/branch")
+            })
+            .await;
+            let workspace = read().await;
+            assert_eq!(
+                workspace["continuousSnapshots"], "on",
+                "{later:?}: {workspace}"
+            );
+            assert_eq!(workspace["mountPath"], "/w/branch", "the rest is rewritten");
+        }
     }
 
     /// A seeded parent's affinity: bound to `work`, with a repository in its
@@ -3223,6 +3683,56 @@ mod tests {
         let kept = store.account_affinity(run_id).await.unwrap().unwrap();
         assert_eq!(kept.associated_account.as_deref(), Some("personal"));
         assert!(kept.history_exposed_repositories.is_empty(), "{kept:?}");
+    }
+
+    /// FM2 Spec Changes record 23 (`specs/Credentials-Management.md`, "What
+    /// the record holds, and how it grows"): a seeded session records the
+    /// workspace facts of its own launch and inherits its parent's exposure
+    /// set, not its parent's facts, whichever of the two writes reaches its
+    /// row first (the seed's inherited affinity, or the launch's facts).
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_seeded_session_records_its_own_workspace_facts_and_inherits_the_parents_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.sqlite");
+        let tenant = TenantContext::default();
+        let mut parent = seed_parent_affinity();
+        parent.workspace_facts = Some(ah_domain_types::WorkspaceFacts {
+            repositories: vec!["repo-a".to_string(), "repo-parked".to_string()],
+            view_is_subset: true,
+        });
+        let own = ah_domain_types::WorkspaceFacts {
+            repositories: vec!["repo-b".to_string()],
+            view_is_subset: false,
+        };
+        for (run_id, launch_first) in [("seed-then-launch", false), ("launch-then-seed", true)] {
+            let runs = RunSessions::with_database_path(&path, run_id).await.unwrap();
+            runs.register_run("seed test", dir.path(), AgentSoftware::Codex, &[]).await;
+            let store = ah_local_db::SessionStore::new(runs.db().database().pool(), &tenant);
+            if launch_first {
+                assert!(store.record_workspace_facts(run_id, &own).await.unwrap());
+            }
+            let affinity = crate::session_seed::seed_affinity(&parent, 42);
+            assert_eq!(
+                affinity.workspace_facts, None,
+                "{run_id}: the parent's are not inherited"
+            );
+            runs.record_seed(&seed_record("parent-facts"), Some(affinity)).await;
+            if !launch_first {
+                assert!(store.record_workspace_facts(run_id, &own).await.unwrap());
+            }
+            let row = store.account_affinity(run_id).await.unwrap().unwrap();
+            assert_eq!(
+                row.workspace_facts,
+                Some(own.clone()),
+                "{run_id}: its own launch's facts"
+            );
+            assert_eq!(
+                row.history_exposed_repositories,
+                vec!["repo-a".to_string()],
+                "{run_id}: the parent's exposure set"
+            );
+        }
     }
 
     #[test]
@@ -3389,6 +3899,7 @@ mod tests {
             prompt: "in-place launch in a large workspace".to_string(),
             workspace_path: &workspace,
             workspace_provider: None,
+            continuous_snapshots: None,
             agent: Some(AgentSoftware::Claude),
             workers: &[],
             priority: ah_domain_types::SessionPriority::default(),
@@ -3509,6 +4020,7 @@ mod tests {
             prompt: "stopped in-place launch".to_string(),
             workspace_path: &workspace,
             workspace_provider: None,
+            continuous_snapshots: None,
             agent: Some(AgentSoftware::Claude),
             workers: &[],
             priority: ah_domain_types::SessionPriority::default(),
@@ -3611,6 +4123,7 @@ mod tests {
             prompt: "in-place launch".to_string(),
             workspace_path: &workspace,
             workspace_provider: None,
+            continuous_snapshots: None,
             agent: Some(AgentSoftware::Claude),
             workers: &[],
             priority: ah_domain_types::SessionPriority::default(),
@@ -3997,7 +4510,7 @@ mod tests {
     ///
     /// 1. One child's exit moves one row. A surviving batch fails here,
     ///    because it would move both.
-    /// 2. The moved row is terminal by the vocabulary `ah agent monitor`
+    /// 2. The moved row is terminal by the vocabulary `ah agent notifications`
     ///    exits on, and carries no outcome. Both halves matter: terminal so a
     ///    reader leaves, outcome-free so nothing reads a verdict out of it.
     /// 3. Release adds the verdict, and does not touch the sibling.
@@ -4259,6 +4772,7 @@ mod tests {
             prompt: "say something".to_string(),
             workspace_path: workspace,
             workspace_provider: None,
+            continuous_snapshots: None,
             agent: Some(AgentSoftware::Claude),
             workers: &[],
             priority: ah_domain_types::SessionPriority::default(),

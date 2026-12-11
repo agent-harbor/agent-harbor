@@ -124,6 +124,7 @@ impl StoreRecorder {
             codex_workspace: None,
         };
         let session = InternalSession {
+            created_from_request: false,
             session: Session {
                 id: id.to_string(),
                 // The Manager serves the default organization
@@ -144,6 +145,9 @@ impl StoreRecorder {
                     resources: None,
                 },
                 workspace: WorkspaceInfo {
+                    branch_id: None,
+                    continuous_snapshots: None,
+                    transport: None,
                     snapshot_provider: "in_place".to_string(),
                     snapshot_preference: Vec::new(),
                     mount_path: self.workdir.clone(),

@@ -67,6 +67,14 @@ fn run(args: &[String]) -> Result<String, String> {
             let response = client.request(&request).map_err(|error| error.to_string())?;
             Ok(response.encode())
         }
+        ["line", socket, line] => {
+            // Any request line, decision requests included (APR-AREQ14).
+            let request = Request::parse(line)?;
+            let mut client =
+                Client::connect(Path::new(socket)).map_err(|error| error.to_string())?;
+            let response = client.request(&request).map_err(|error| error.to_string())?;
+            Ok(response.encode())
+        }
         ["fetch", socket, id] => {
             let id = id.parse::<u64>().map_err(|_| "the id is not a number".to_string())?;
             let mut client =

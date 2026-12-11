@@ -1,0 +1,66 @@
+#+TITLE: On macOS an agent launched in the sandbox is not given its =AH_SESSION_ID=
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-07
+  :observed_in: agent-harbor =agents= @ =d045763689=, m3 (macOS 26.5, Apple silicon), a debug =ah= built from a clean detached worktree of it; first seen on =m2-mac= @ =688b4c5dee= (TUI Workspace Tools M2)
+  :area: =crates/ah-cli/src/agent/start.rs= (the macOS sandbox arm of =ah agent start=; =INTERNAL_ENV_VARS= and =scrub_internal_env_vars=)
+  :owner: =specs/Agent-Anti-Halting.md= (OS-level process association, =AH_SESSION_ID=)
+  :severity: medium (a sandboxed agent on macOS cannot name its own session: =ah session …= commands it runs, notification hooks and the session tag sweep all lose it)
+  :END:
+
+* Observed
+
+  =ah claude --sandbox-mode static --working-copy in-place --fs-snapshots
+  disable -- -p …=, with a stand-in =claude= (=AH_CLAUDE_BINARY=), on its
+  own daemon in an isolated =AH_HOME=. The stand-in prints its environment.
+  =AH_SESSION_ID= is not set at all:
+
+  #+begin_example
+  DIAG AH_SESSION_ID=[unset] set=
+  DIAG printf rc=0
+  DIAG mv rc=0
+  DIAG env AH_SESSION_FORK_SOCKET=/Users/Shared/.aht-dabcd160/run-75333/session-run-TIjJ80/sockets/fork-OP8dtTIOgWvj/fork.sock
+  …/agent/claude: line 10: …/outside-the-sandbox/agent-probe: Operation not permitted
+  SESSION-RUN-PROBE-5e19
+  #+end_example
+
+  The sandbox itself works (the write outside the workspace is refused),
+  and the agent can write in its workspace. The same launch with
+  =--no-sandbox= hands the agent its session id
+  (=e2e_session_run_local_runs_in_the_workspace= passes), and on Linux the
+  sandboxed launch does too (=e2e_session_run_is_not_sandboxed= passes
+  there).
+
+  Likely cause, read from the code and not confirmed by instrumentation:
+  =AH_SESSION_ID= is one of the =INTERNAL_ENV_VARS= that
+  =scrub_internal_env_vars= removes before the agent starts. The Linux
+  sandbox arm adds this launch's own id back after its allowlist
+  (=env_vars.push(("AH_SESSION_ID", session_id))=). The macOS sandbox arm
+  starts the agent with this process's environment after the scrub and sets
+  no =AH_SESSION_ID=.
+
+* Expected
+
+  =specs/Agent-Anti-Halting.md= (OS-level process association): "Every
+  process spawned in an Agent Harbor session inherits
+  =AH_SESSION_ID=<session_id>= in its kernel environment block", whatever
+  launched it, on macOS and Linux. A sandboxed agent on macOS should
+  receive this launch's own session id, as the Linux sandbox arm gives it.
+
+* Evidence
+
+  - =tests/e2e-tests/launcher-commands/tests/session_run.rs=,
+    =e2e_session_run_is_not_sandboxed=, built for macOS on a clean detached
+    worktree of =origin/agents= =d045763689= on m3, with the file's gate
+    widened to =cfg(unix)=, its macOS fixture root moved to the system
+    temporary directory (see
+    =issues/2026-12-07-a-daemon-socket-path-too-long-for-sun-path-is-misreported-as-another-process-serving-it.org=),
+    and the stand-in made to print its environment: the launch succeeds, and
+    the test fails with "the agent was handed its session id". 3 run, 2
+    passed (the local and remote cases), 1 failed, through
+    =scripts/run-test-suite.sh= (TUI Workspace Tools M2 macOS review,
+    2026-12-07).
+  - On =m2-mac= the test stays =cfg(target_os = "linux")= until this is
+    fixed; its documentation points here.

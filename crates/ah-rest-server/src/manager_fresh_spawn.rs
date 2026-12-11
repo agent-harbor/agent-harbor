@@ -28,6 +28,7 @@
 //! A multi-tenant server installs one Manager per tenant, when the tenant
 //! first needs it ([`ensure_installed`]).
 
+use ah_domain_types::manager_feed_launch::{MODEL_FALLBACK_SETTING, NO_MODEL_FALLBACK_ENV};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -366,7 +367,7 @@ impl FreshSpawnHost {
             self.state.config.manager_executor.as_deref(),
             prompt,
             role,
-            settings,
+            with_model_fallback(settings, self.state.config.manager_model_fallback),
             parent,
         )
     }
@@ -519,6 +520,37 @@ pub struct FixedDir<'a> {
     pub unpinned_runs_here: bool,
 }
 
+/// The environment the long-lived ACP host's Manager session starts with:
+/// the server's agent variables, and with `manager.model-fallback = false`
+/// `CLAUDE_CODE_NO_MODEL_FALLBACK=1`, which holds the session to its model.
+fn manager_acp_env(config: &crate::config::ServerConfig) -> Vec<(String, String)> {
+    let mut env = config.execution.agent_env_overrides.clone();
+    if !config.manager_model_fallback {
+        env.push((NO_MODEL_FALLBACK_ENV.to_string(), "1".to_string()));
+    }
+    env
+}
+
+/// `settings` with `settings.modelFallback = false` added when
+/// `manager.model-fallback` is false (`model_fallback`): the session then fails
+/// a turn whose model is refused rather than continue on another (the
+/// executor turns the setting into `CLAUDE_CODE_NO_MODEL_FALLBACK=1`). A fork
+/// of a baseline launched from the command line follows its launch
+/// configuration's `env` instead, so it gets no setting.
+pub fn with_model_fallback(
+    mut settings: serde_json::Map<String, serde_json::Value>,
+    model_fallback: bool,
+) -> serde_json::Map<String, serde_json::Value> {
+    if !model_fallback && feed_launch(&settings).is_none_or(|launch| launch.launch_config.is_none())
+    {
+        settings.insert(
+            MODEL_FALLBACK_SETTING.to_string(),
+            serde_json::Value::Bool(false),
+        );
+    }
+    settings
+}
+
 /// The task request of one Manager session: `prompt` for `choice`'s agent
 /// and model, labelled with its Manager `role`, with `settings` on its agent
 /// entry when there are any. It is built as any task's is: it names an
@@ -534,9 +566,16 @@ pub fn manager_task_request(
     settings: serde_json::Map<String, serde_json::Value>,
     parent: Option<&str>,
 ) -> serde_json::Value {
+    // A fork of a baseline launched from the command line runs the model its
+    // launch configuration names (the workspace's `manager.model`), as S
+    // does, rather than the host's own Manager model (Manager-Agent.md §
+    // The seed script, "One model").
+    let model = feed_launch(&settings)
+        .and_then(|launch| launch.model().map(String::from))
+        .or_else(|| choice.model.clone());
     let mut agent = serde_json::json!({
         "agent": { "software": choice.agent },
-        "model": choice.model.clone().unwrap_or_default(),
+        "model": model.unwrap_or_default(),
     });
     let executor = manager_executor(&settings, configured_executor);
     let (fixed_workdir, run_in_fixed_dir) = (fixed.path, fixed.unpinned_runs_here);
@@ -550,6 +589,15 @@ pub fn manager_task_request(
     // sandbox off (operator ruling 2026-12-04). A task without `sandbox` runs
     // unsandboxed, which is what the host's own Manager keeps doing.
     let sandbox = feed_launch(&settings).and_then(|launch| launch.sandbox());
+    // Every fork runs on the account the baseline's launch configuration
+    // pins (`settings.account`, the REST `--account`): Claude Code's native
+    // fork works only on one account (Manager-Agent.md).
+    let mut settings = settings;
+    if let Some(account) =
+        feed_launch(&settings).and_then(|launch| launch.account().map(String::from))
+    {
+        settings.insert("account".to_string(), serde_json::Value::String(account));
+    }
     let workdir = if feed_launch(&settings).is_some() {
         Some(launch_workdir(&settings).unwrap_or_else(|| fixed_workdir.to_string()))
     } else if run_in_fixed_dir && executor.is_none() {
@@ -1013,7 +1061,7 @@ fn acp_host(
         log_dir: spawn.feed_state.join("acp-host-logs"),
         request_timeout: ACP_REQUEST_TIMEOUT,
         recorder: Some(recorder.clone()),
-        env: state.config.execution.agent_env_overrides.clone(),
+        env: manager_acp_env(&state.config),
     };
     // agy's feeds are real model turns: nothing answers them, so there is
     // no ledger to check, and nothing registers with the feed stage.
@@ -1367,5 +1415,163 @@ mod tests {
             .is_none()
         );
         assert!(request(None).get("sandbox").is_none());
+    }
+
+    /// Every event fork of a baseline whose launch configuration pins an
+    /// account runs on that account (`agents[].settings.account`, the REST
+    /// `--account`): Claude Code's native fork works only on one account
+    /// (Manager-Agent.md). Without a pin the request names no account.
+    #[test]
+    fn a_launch_configurations_account_pins_every_event_fork() {
+        let choice = ManagerAgentChoice {
+            agent: AgentSoftware::Claude,
+            model: None,
+        };
+        let request = |launch_config: serde_json::Value| {
+            let mut settings = serde_json::Map::new();
+            settings.insert(
+                "managerFeed".to_string(),
+                serde_json::json!({
+                    "conversation": "4b8d6c3e-2f1a-4c5d-9e7f-0a1b2c3d4e5f",
+                    "launch": "fork",
+                    "stateDir": "/state",
+                    "launchConfig": launch_config,
+                }),
+            );
+            manager_task_request(
+                &choice,
+                FixedDir {
+                    path: "/var/lib/ah/manager-workdir",
+                    unpinned_runs_here: true,
+                },
+                None,
+                "evaluate".to_string(),
+                "evaluation",
+                settings,
+                None,
+            )
+        };
+        let pinned = request(serde_json::json!({ "workdir": "/w", "account": "work_a" }));
+        assert_eq!(pinned["agents"][0]["settings"]["account"], "work_a");
+        let unpinned = request(serde_json::json!({ "workdir": "/w" }));
+        assert!(unpinned["agents"][0]["settings"].get("account").is_none());
+    }
+
+    /// Every event fork of a baseline whose launch configuration names a
+    /// model runs that model (`agents[].model`), whatever the host's own
+    /// Manager model is: S runs the workspace's `manager.model`, and its forks
+    /// must too (Manager-Agent.md § The seed script, "One model"). Without
+    /// one, the host's choice stands, and without that the agent's default.
+    #[test]
+    fn a_launch_configurations_model_runs_every_event_fork() {
+        let request = |host_model: Option<&str>, launch_config: serde_json::Value| {
+            let choice = ManagerAgentChoice {
+                agent: AgentSoftware::Claude,
+                model: host_model.map(String::from),
+            };
+            let mut settings = serde_json::Map::new();
+            settings.insert(
+                "managerFeed".to_string(),
+                serde_json::json!({
+                    "conversation": "4b8d6c3e-2f1a-4c5d-9e7f-0a1b2c3d4e5f",
+                    "launch": "fork",
+                    "stateDir": "/state",
+                    "launchConfig": launch_config,
+                }),
+            );
+            manager_task_request(
+                &choice,
+                FixedDir {
+                    path: "/var/lib/ah/manager-workdir",
+                    unpinned_runs_here: true,
+                },
+                None,
+                "evaluate".to_string(),
+                "evaluation",
+                settings,
+                None,
+            )
+        };
+        let named = request(
+            Some("sonnet"),
+            serde_json::json!({ "workdir": "/w", "model": "opus" }),
+        );
+        assert_eq!(named["agents"][0]["model"], "opus");
+        let named = request(
+            None,
+            serde_json::json!({ "workdir": "/w", "model": "opus" }),
+        );
+        assert_eq!(named["agents"][0]["model"], "opus");
+        let unnamed = request(Some("sonnet"), serde_json::json!({ "workdir": "/w" }));
+        assert_eq!(unnamed["agents"][0]["model"], "sonnet");
+        let neither = request(None, serde_json::json!({ "workdir": "/w" }));
+        assert_eq!(neither["agents"][0]["model"], "");
+    }
+
+    /// With `manager.model-fallback = false`, an unseeded Manager session's
+    /// task request carries `settings.modelFallback = false`; a fork of a
+    /// seeded baseline does not (its launch configuration's `env` decides);
+    /// with the default, no request carries it.
+    #[test]
+    fn an_unseeded_manager_session_without_model_fallback_asks_for_none() {
+        let choice = ManagerAgentChoice {
+            agent: AgentSoftware::Claude,
+            model: Some("opus".to_string()),
+        };
+        let request = |settings: serde_json::Map<String, serde_json::Value>, fallback: bool| {
+            manager_task_request(
+                &choice,
+                FixedDir {
+                    path: "/var/lib/ah/manager-workdir",
+                    unpinned_runs_here: true,
+                },
+                None,
+                "evaluate".to_string(),
+                "evaluation",
+                with_model_fallback(settings, fallback),
+                None,
+            )
+        };
+        let held = request(serde_json::Map::new(), false);
+        assert_eq!(held["agents"][0]["settings"]["modelFallback"], false);
+        let free = request(serde_json::Map::new(), true);
+        assert!(
+            free["agents"][0]
+                .get("settings")
+                .is_none_or(|s| s.get("modelFallback").is_none())
+        );
+        let mut seeded = serde_json::Map::new();
+        seeded.insert(
+            "managerFeed".to_string(),
+            serde_json::json!({
+                "conversation": "4b8d6c3e-2f1a-4c5d-9e7f-0a1b2c3d4e5f",
+                "launch": "fork",
+                "stateDir": "/state",
+                "launchConfig": { "workdir": "/w" },
+            }),
+        );
+        let fork = request(seeded, false);
+        assert!(fork["agents"][0]["settings"].get("modelFallback").is_none());
+    }
+
+    /// With `manager.model-fallback = false`, the long-lived ACP host's
+    /// Manager session starts with `CLAUDE_CODE_NO_MODEL_FALLBACK=1` after the
+    /// server's agent variables; with the default it does not.
+    #[test]
+    fn the_acp_hosts_session_without_model_fallback_is_held_to_its_model() {
+        let mut config = crate::config::ServerConfig::default();
+        config.execution.agent_env_overrides = vec![("A".to_string(), "1".to_string())];
+        assert_eq!(
+            manager_acp_env(&config),
+            vec![("A".to_string(), "1".to_string())]
+        );
+        config.manager_model_fallback = false;
+        assert_eq!(
+            manager_acp_env(&config),
+            vec![
+                ("A".to_string(), "1".to_string()),
+                ("CLAUDE_CODE_NO_MODEL_FALLBACK".to_string(), "1".to_string()),
+            ]
+        );
     }
 }

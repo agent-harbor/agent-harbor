@@ -2,32 +2,33 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! A sandboxed `ah agent start` holding a session token but no daemon session
-//! listener starts its agent
-//! (issue `2026-12-06-a-sandboxed-launch-with-a-session-token-but-no-session-listener-never-starts-its-agent.org`).
+//! listener refuses to start its agent.
 //!
-//! A server that binds no token-only session listener (a REST server run on
-//! its own, as `manager_full_loop_e2e` runs one) launches each session with
-//! its capability token (`AH_SESSION_TOKEN`) and no `AH_DAEMON_SESSION_URL`
-//! (`ah_rest_server::data_auth::SessionCapabilities::environment`). Such a
-//! session reaches no daemon route: inside the sandbox the token crosses
-//! alone and no listener port is opened (`sandbox_daemon_session_access`).
-//! Its browser is reached only through that listener
-//! (`specs/Browser-Automation/Browser-Command.md`), so it has no browser
-//! network to narrow. Before the fix the launch tried to narrow it anyway
-//! (`narrow_executor_session_browser_network`), failed to build a listener
-//! client and never started the agent, so every leaf session of such a
-//! server ended at start-up once a task without a `sandbox` ran under
-//! `local`.
+//! Every server that launches sessions serves them a token-only session
+//! listener and tells each session its address (`AH_DAEMON_SESSION_URL`)
+//! beside its capability token (`AH_SESSION_TOKEN`)
+//! (`ah_rest_server::data_auth::SessionCapabilities::environment`): the
+//! session listener is the only daemon port a sandboxed session may reach
+//! (SDS5), and the daemon or server that launched the session records it
+//! (`specs/Auto-Daemonization.md`). A sandboxed launch with no browser
+//! network reports that narrowing to the daemon through the listener before
+//! its agent starts (`narrow_executor_session_browser_network`,
+//! `specs/Browser-Automation/Browser-Command.md`), and it does not start the
+//! agent when the report is not recorded. A token without a listener is
+//! therefore a launch the daemon cannot have made: the launcher refuses it
+//! with the refusal of `history_cmd::client::session_credentials_from`, and
+//! the agent never runs. The server side, that a server binds its session
+//! listener and names it to the sessions it launches, is tested in
+//! `ah-rest-server` (`server_binds_its_session_listener`).
 //!
 //! Three cells, each a real `ah` binary launching a real Linux sandbox
 //! (no network, so the browser gets none):
-//! - token, no listener: the stand-in agent runs and the launch does not
-//!   report the missing listener (red before the fix);
+//! - token, no listener: the launch refuses and the stand-in agent never runs;
 //! - token and a listener: the launch reports `{"network":"none"}` to
 //!   `POST /api/v1/browser-network` with the session's token before the
-//!   agent starts (the fix must not drop the narrowing where it applies);
+//!   agent starts;
 //! - token and a listener that refuses the report: the agent never starts
-//!   (the narrowing still fails closed).
+//!   (the narrowing fails closed).
 //!
 //! Mocked: the agent (a shell-script `claude`, as in
 //! `agent_start_configured_limits_linux.rs`) and the session listener, a
@@ -213,17 +214,19 @@ fn launch(h: &mut Harness, session_url: Option<&str>) -> Launch {
 }
 
 #[test]
-fn a_session_token_without_a_listener_still_starts_the_agent() {
-    let mut h = Harness::new("a_session_token_without_a_listener_still_starts_the_agent");
+fn a_session_token_without_a_listener_keeps_the_agent_from_starting() {
+    let mut h = Harness::new("a_session_token_without_a_listener_keeps_the_agent_from_starting");
     let launched = launch(&mut h, None);
-    if launched.output.contains(NO_LISTENER_REFUSAL) {
+    // Vacuity: the refusal names the missing listener, so the agent did not
+    // stay away for some other reason (a sandbox that failed to start).
+    if !launched.output.contains(NO_LISTENER_REFUSAL) {
         h.fail(
-            "the launch refused a session token without a session listener; such a session \
-             reaches no daemon route, so it has no browser network to narrow",
+            "the launch did not refuse a session token without a session listener; it must not \
+             start an agent whose narrowed browser network it cannot report",
         );
     }
-    if !launched.started {
-        h.fail("the stand-in agent never ran in the sandbox");
+    if launched.started {
+        h.fail("the stand-in agent ran although its launch had no session listener to report to");
     }
 }
 

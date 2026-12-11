@@ -1,0 +1,43 @@
+#+TITLE: The verify-email loading state is a 16 px spinner reading "Checking your verification link…", with no static icon under reduced motion
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/shared/src/components/sign-in/VerifyEmailView.tsx= (=VerifyEmailView=)
+  :spec: =specs/Design-System/WebUI/auth.md= AUTH-50, AUTH-113, § 2.6 Email verification
+  :severity: low -- size and copy of a transient state
+  :END:
+
+* Observed
+
+  webui/shared/src/components/sign-in/VerifyEmailView.tsx:35-41@0abed1535a:
+
+  #+begin_src tsx
+  <p role="status" class="flex items-center gap-2.5 text-sm text-text-secondary">
+    <span class="h-4 w-4 shrink-0 animate-spin rounded-full border-2 border-brand border-t-transparent" aria-hidden="true" />
+    Checking your verification link…
+  </p>
+  #+end_src
+
+  The spinner is 16 px, left-aligned in a row (not centred), and under reduced motion the global rule in app.css
+  stops the animation but leaves the same three-quarter ring (no static icon).
+
+* Expected
+
+  specs/Design-System/WebUI/auth.md:189-191@0abed1535a (AUTH-50): "Loading: a 24–32 px spinner and "Verifying your
+  email…" (14 px `--text-secondary`), centred; the spinner stops under reduced motion and is replaced by a static
+  icon plus the words." AUTH-113 (auth.md:297-299) repeats the static-icon rule.
+
+* Evidence
+
+  Read of VerifyEmailView.tsx. Inferred from code reading.
+
+* Reproduction / test idea
+
+  Story =pages-auth-verifyemail--loading=: assert the spinner box is 24–32 px and the text "Verifying your email…"; with =prefers-reduced-motion: reduce= emulated, assert a static icon replaces the ring.
+
+* Related
+
+  baseline-review.md states-auth item 14 (the pre-migration loading state).

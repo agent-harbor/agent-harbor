@@ -1,0 +1,104 @@
+#+TITLE: The harness notifications (harbor/sub_agent_*, delegation_*, orchestration_*) are never sent, and the ACP bridge could not read them in the form the spec and the emitters use
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/ACP.extensions.md, packages/coding-agent-harness/src/acp-server.ts, packages/delegating-agent-harness/src, packages/workspace-manager-harness/src, crates/ah-acp-bridge/src/parsing.rs, crates/ah-acp-bridge/src/translation.rs
+  :kind: divergence
+  :severity: medium
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/ACP.extensions.md vs packages/*-harness and crates/ah-acp-bridge
+  :END:
+
+* Observed
+  Spec, =specs/ACP.extensions.md= § "Notifications (Harbor → Client)" (line
+  469@0abed1535a): "These ride on the regular `session/update` SSE/WebSocket
+  stream with `update.type = \"custom\"` and `customType = \"harbor/*\"`".
+  § "Harness Notifications" (line 485): "These notifications are emitted by
+  the TypeScript harness types when they operate as ACP servers", listing
+  =harbor/sub_agent_spawned= … =harbor/orchestration_specs_searched=; and
+  (line 508): "These events are translated to typed `SessionEvent::SubAgent`,
+  `SessionEvent::Delegation`, and `SessionEvent::Orchestration` variants by
+  the ACP bridge, then flow through the standard SSE pipeline to the WebUI.
+  The WebUI renders them as activity cards".
+
+  Code at 0abed1535a, three independent breaks:
+  1. *Nothing emits them.* =AcpServerEmitter= in
+     =packages/coding-agent-harness/src/acp-server.ts= defines
+     =emitSubAgent= (line 75), =emitDelegation= (line 87) and
+     =emitOrchestration= (line 99), but nothing calls them:
+     =rg -n 'emitSubAgent|emitDelegation|emitOrchestration' --glob '!**/node_modules/**' .=
+     finds only the definitions, and the delegating and workspace-manager
+     harnesses (=packages/delegating-agent-harness/src=,
+     =packages/workspace-manager-harness/src=) contain no =harbor/= string.
+  2. *The emitters' wire form cannot be parsed by the bridge.* They send
+     =session/update= with ={ sessionUpdate: 'custom', customType: 'harbor/sub_agent_<kind>', payload: {...} }=
+     (lines 76-83), as the spec says. The bridge parses =session/update= into
+     the ACP schema's =SessionNotification=
+     (=crates/ah-acp-bridge/src/parsing.rs=, =parse_request_or_notification=,
+     the =SESSION_UPDATE_METHOD= arm), whose =SessionUpdate= enum
+     (=vendor/agent-client-protocol-schema/rust/client.rs= lines 39-60) is
+     internally tagged on =sessionUpdate= and has no =custom= variant, so the
+     message is a parse error, not an event.
+  3. *The bridge translates a different form.* =acp_message_to_session_events=
+     (=crates/ah-acp-bridge/src/translation.rs=, the =AcpMessage::ExtNotification=
+     arm, lines 105-200) maps =method= values =harbor/sub_agent_*=,
+     =harbor/delegation_*=, =harbor/orchestration_*= to the typed events, and
+     reads =subAgentId= etc. from the top of =params=. An =ExtNotification= is
+     produced only for an underscore-prefixed method (=parsing.rs=,
+     =method.strip_prefix('_')=), i.e. a JSON-RPC notification named
+     =_harbor/sub_agent_spawned= with the fields at the top level — neither
+     the spec's form nor the emitters' (which nest them under =payload=).
+     The bridge's tests (=test_translate_harbor_sub_agent_spawned=, line 910;
+     the delegation test, line 968) construct =AcpMessage::ExtNotification=
+     directly and never parse a wire message, so they do not see 2 or 3.
+
+  =milestones/Harness-Types.milestones.org= M3 marks
+  "Emit =harbor/sub_agent_spawned=, … notifications" and
+  "Emit =harbor/delegation_started=, …" =[x]= (lines 141-142), with its
+  verification tests =status: pending=.
+
+  So the activity cards the spec describes for delegation and orchestration
+  can never appear.
+
+* Expected
+  § "Harness Notifications": the harnesses emit these notifications, and the
+  ACP bridge turns them into =SessionEvent::SubAgent= / =Delegation= /
+  =Orchestration=, in one agreed wire form.
+
+* Evidence
+  Inferred from reading at 0abed1535a; nothing was run. Read
+  =specs/ACP.extensions.md= § Notifications, =packages/coding-agent-harness/src/acp-server.ts=,
+  the delegating and workspace-manager harness sources (grep),
+  =crates/ah-acp-bridge/src/parsing.rs= and =translation.rs=, the vendored
+  =SessionUpdate= enum, and =milestones/Harness-Types.milestones.org= M3.
+  Unchanged at the GitHub tip f358c1fb7f (=crates/ah-acp-bridge/src/lib.rs=
+  gained lines there, none about these notifications). No issue or claim
+  records it.
+
+* Suggested direction
+  Pick one wire form and use it on both sides. Either keep the spec's
+  =session/update= + =sessionUpdate: "custom"= form and pre-parse it in the
+  bridge before schema deserialization (reading =customType= and =payload=),
+  or change the spec and the emitter to =_harbor/<name>= extension
+  notifications with flat params, which the bridge already handles. Then
+  call the emitters from the delegating and manager harness loops, and add a
+  bridge test that parses the raw JSON line.
+
+* Related
+  - [[file:../specs/ACP.extensions.md][ACP.extensions.md]] § "Notifications", § "Harness Notifications".
+  - [[file:../milestones/Harness-Types.milestones.org][Harness-Types.milestones.org]] M3.
+  - =2026-12-10-acp-extensions-gives-the-snapshot-and-branch-methods-two-names-ah-and-harbor.org= (this audit).
+
+* Confirmation
+  Not yet confirmed. Two tests:
+  1. In =crates/ah-acp-bridge= (unit): feed
+     =parse_acp_message= the JSON the emitter writes,
+     ={"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"custom","customType":"harbor/sub_agent_spawned","payload":{"subAgentId":"a","parentSessionId":"p"}}}}=,
+     then =acp_message_to_session_events=; assert one =SessionEvent::SubAgent=
+     with =subAgentId= ="a"=. Today parsing fails.
+  2. In the delegating harness's tests: run one delegation with a mock
+     sub-agent and a captured ACP stdout; assert a =harbor/sub_agent_spawned=
+     and a =harbor/delegation_completed= notification were written. Today
+     none is.
+  Exact assertions; platform independent.

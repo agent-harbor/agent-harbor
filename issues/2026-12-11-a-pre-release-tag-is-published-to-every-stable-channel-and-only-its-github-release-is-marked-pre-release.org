@@ -1,0 +1,124 @@
+#+TITLE: A pre-release tag is published to every stable channel, and only its GitHub release is marked pre-release
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ b7b7b366b
+  :area: .github/workflows/release.yml (=build-and-upload-repos=, =stage-homebrew-tap-release-assets=, =publish=), scripts/build-apt-repo.sh, scripts/upload-macos-cloudflare.sh, scripts/upload-windows-cloudflare.sh, scripts/upload-linux-portable-cloudflare.sh
+  :spec: specs/Versioning-Strategy.md § Pre-Release Versions
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-top-10, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+
+  =release.yml= runs on every pushed tag that matches =v*=
+  (=.github/workflows/release.yml:71-74@b7b7b366b=), so a pre-release tag
+  such as =v1.0.0-rc1= runs the full release. The workflow treats a
+  pre-release differently in exactly two places, and both are the GitHub
+  release's flag: =prerelease: ${{ contains(github.ref_name, '-rc') || ... }}=
+  (=:3005=) and =IS_PRERELEASE="--prerelease"= for the public repository's
+  =gh release create= (=:3026-3038=).
+
+  Every other publishing step runs for it the same way as for =vX.Y.Z=:
+
+  - =build-and-upload-repos= (=:2376-2392=): its =if:= tests only
+    =dry_run=, =republish_tag= and the build jobs' results. It builds the
+    APT repository with =just build-apt-repo dist/packages dist/apt-repo=,
+    whose codename defaults to =stable= (=scripts/build-apt-repo.sh:108@b7b7b366b=),
+    builds the YUM, Alpine and Arch repositories the same way, and uploads
+    all of them (=just upload-repos=, =:2620=).
+  - =stage-homebrew-tap-release-assets= (=:2638-2646=): runs on any
+    =refs/tags/v= ref and updates the cask.
+  - The publish job uploads the macOS CLI tarballs and DMGs to =macos/v<ver>/=
+    and to the =macos/latest/= aliases with no version check
+    (=:3071-3082=; =scripts/upload-macos-cloudflare.sh:154-188=,
+    =:235-237=). It also uploads the Linux portable tarballs (=:3059=) and
+    the signed Windows MSIs (=:3106-3115=).
+
+  =rg -n -i 'prerelease|pre-release|-rc|beta|alpha'= over the five upload
+  and repository scripts finds nothing.
+
+  On Windows the pre-release also blocks the release it precedes.
+  =upload-windows-cloudflare.sh= compares versions by "the first three
+  numbers only", after cutting everything from the first =-=
+  (=compare_versions=, =scripts/upload-windows-cloudflare.sh:200-216@b7b7b366b=).
+  =v1.0.0-rc1= moves =windows/latest/SHA256SUMS= to =1.0.0-rc1= when the
+  current latest is older. Then =v1.0.0= compares equal to it, its
+  SHA256SUMS bytes differ, and the job stops: "windows/latest/SHA256SUMS already names
+  1.0.0-rc1 with other content; it is not overwritten. Nothing was uploaded."
+  (=:265-267=). The final release is never published on that channel.
+
+  The repository has carried such a tag before (=v0.3.20-rc.1=), and the
+  spec tells maintainers to make them ("Create pre-release tags manually",
+  =git push origin v1.0.0-rc1=).
+
+* Expected
+
+  =specs/Versioning-Strategy.md:410-411@b7b7b366b=: "Pre-release versions are
+  marked as "Pre-release" in GitHub Releases and are not promoted to the
+  stable package repositories."
+
+  The same rule for the server images: =specs/Packaging.md:5474-5476@b7b7b366b=
+  (§ Server role images, Tags): "A prerelease =vX.Y.Z-<pre>= pushes
+  =X.Y.Z-<pre>= and =next=", not =latest=.
+
+  A pre-release tag publishes its GitHub release (marked pre-release) and its
+  versioned files. It does not reach the =stable= APT codename, the YUM,
+  Alpine and Arch repositories, the Homebrew cask, or any =latest= alias. A
+  later =vX.Y.Z= of the same three numbers publishes normally.
+
+* Evidence
+
+  Inferred from code at b7b7b366b, not measured.
+
+  - Read: =release.yml= triggers, =build-and-upload-repos=,
+    =stage-homebrew-tap-release-assets=, the publish job's upload steps
+    (=:2999-3120=); =scripts/upload-windows-cloudflare.sh= (header,
+    =sums_version=, =compare_versions=, the latest decision);
+    =scripts/upload-macos-cloudflare.sh= (=upload_artifact=);
+    =scripts/build-apt-repo.sh= (=CODENAME=).
+  - =git tag -l 'v*-*'= lists =v0.3.20-rc.1=.
+  - Searches: =rg -il 'pre-?release|release candidate|-rc' issues/= (no
+    record of this).
+  - Not checked: whether the WiX MSI build accepts a pre-release version.
+    If it does not, the Windows part fails earlier, at the build.
+
+* Suggested direction
+
+  Compute =is_prerelease= once from the tag (SemVer: anything after the
+  patch number). Skip =build-and-upload-repos=, the Homebrew staging and
+  every =latest= write for a pre-release, or route them to a separate
+  codename or path (=next=). Make =compare_versions= order =1.0.0-rc1= below
+  =1.0.0= (SemVer section 11), or keep pre-releases out of
+  =windows/latest/= altogether.
+
+* Related
+
+  - specs/Packaging.md PKG-AREQ1 ("every public channel serves the latest
+    release", proposed)
+  - docs/Release-Checklist.md § version tags (=v1.0.0-rc1= "marked as
+    pre-release")
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Workflow test (no publishing): a lint-job test that parses
+  =.github/workflows/release.yml= and asserts that =build-and-upload-repos=,
+  =stage-homebrew-tap-release-assets= and the macOS and Windows upload steps
+  carry a pre-release condition. It fails today: none does.
+
+  Script test: run =scripts/upload-windows-cloudflare.sh= with
+  =WINDOWS_UPLOAD_RCLONE_CONFIG= pointing at a local rclone remote. Publish
+  =1.0.0-rc1=, then =1.0.0=, and assert that the second run succeeds and
+  =windows/latest/SHA256SUMS= names =1.0.0=. Today the second run exits 1
+  with "already names 1.0.0-rc1 with other content", and =latest= still
+  names the pre-release. Control: publishing =1.0.0= then =1.0.1= the same
+  way moves =latest= to =1.0.1= today.
+
+  Release dry run: dispatch =release.yml= on a =v0.0.0-rc1= tag with
+  =dry_run= set, and read the repository and alias paths the dry-run steps
+  print. They name =stable= and =latest=.

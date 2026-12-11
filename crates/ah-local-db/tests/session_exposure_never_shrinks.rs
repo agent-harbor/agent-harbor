@@ -18,6 +18,9 @@
 //! allow-list; a narrower allow-list is written. The account binding itself is
 //! not exposure and is replaced as before.
 //!
+//! Record 23 adds the workspace facts of the session's launch, which the row
+//! records beside that set and not in it.
+//!
 //! # Mocks
 //!
 //! None. The scenario runs against the real migrations and the real
@@ -31,7 +34,9 @@
 #[path = "support/test_log.rs"]
 mod test_log;
 
-use ah_domain_types::{AccountLineageReason, DataSourceGovernance, SessionAccountAffinity};
+use ah_domain_types::{
+    AccountLineageReason, DataSourceGovernance, SessionAccountAffinity, WorkspaceFacts,
+};
 use ah_local_db::{
     Database, PoolConfig, PostgresConfig, SessionRecord, SessionStore, SslMode, TenantContext,
     TenantId,
@@ -230,22 +235,18 @@ async fn exercise(log: &mut TestLog, store: &SessionStore, backend: &str) {
     assert_eq!(after.effective_allowed_accounts, None, "{backend}");
 }
 
-#[tokio::test]
-async fn test_the_exposure_record_never_shrinks_through_a_whole_affinity_write() {
-    let mut log = TestLog::new("r23a-exposure-never-shrinks");
+/// The two backends every scenario here runs on: a SQLite file (kept alive
+/// by the returned directory) and the mandatory PostgreSQL of
+/// `DATABASE_URL`, in a fresh organization.
+async fn backends(tag: &str) -> (tempfile::TempDir, Database, Database, TenantContext) {
     sqlx::any::install_default_drivers();
-
     let dir = tempfile::tempdir().expect("tempdir");
-    let sqlite = Database::open_sqlite_path(&dir.path().join("r23a.db"), &PoolConfig::default())
-        .await
-        .expect("open SQLite");
-    exercise(
-        &mut log,
-        &SessionStore::new(sqlite.pool(), &TenantContext::default()),
-        "sqlite",
+    let sqlite = Database::open_sqlite_path(
+        &dir.path().join(format!("{tag}.db")),
+        &PoolConfig::default(),
     )
-    .await;
-
+    .await
+    .expect("open SQLite");
     let url = std::env::var("DATABASE_URL").expect(
         "DATABASE_URL must name the ephemeral PostgreSQL the test recipes provide; refusing a \
          vacuous pass",
@@ -274,12 +275,169 @@ async fn test_the_exposure_record_never_shrinks_through_a_whole_affinity_write()
          ON CONFLICT (id) DO NOTHING",
     )
     .bind(&org)
-    .bind(fresh("r23a"))
+    .bind(fresh(tag))
     .execute(postgres.pool())
     .await
     .expect("seed an org");
     let tenant = TenantContext::new(TenantId::new(org).expect("tenant uuid"));
+    (dir, sqlite, postgres, tenant)
+}
+
+#[tokio::test]
+async fn test_the_exposure_record_never_shrinks_through_a_whole_affinity_write() {
+    let mut log = TestLog::new("r23a-exposure-never-shrinks");
+    let (_dir, sqlite, postgres, tenant) = backends("r23a").await;
     exercise(
+        &mut log,
+        &SessionStore::new(sqlite.pool(), &TenantContext::default()),
+        "sqlite",
+    )
+    .await;
+    exercise(
+        &mut log,
+        &SessionStore::new(postgres.pool(), &tenant),
+        "postgres",
+    )
+    .await;
+}
+
+/// FM2 Spec Changes record 23 (`specs/Credentials-Management.md`, "What the
+/// record holds, and how it grows"): the row records the workspace facts of
+/// the session's launch (the repositories the workspace includes, and
+/// whether the view is a subset of it) beside the exposure set. A repository
+/// the view parks is in the facts and not in the exposure set, and recording
+/// the facts changes neither the set nor the allow-lists. The facts survive
+/// every write that does not carry them (`record_account_affinity` of a
+/// child's inherited affinity, the upsert of a projection, a data-source
+/// read, an account switch); a later launch of the session records its own.
+async fn exercise_workspace_facts(log: &mut TestLog, store: &SessionStore, backend: &str) {
+    let launch = WorkspaceFacts {
+        repositories: strings(&["repo-api", "repo-personal"]),
+        view_is_subset: true,
+    };
+    let id = fresh("r23b-facts");
+    let mut record = SessionRecord::new(&id, "running", "2026-12-07T08:00:00Z");
+    record.set_account_affinity(affinity(
+        ACCOUNT_A,
+        &["repo-api"],
+        Some(&[ACCOUNT_A, ACCOUNT_B]),
+        None,
+        1,
+    ));
+    store.insert(&record).await.expect("insert");
+    assert_eq!(
+        row(store, &id).await.workspace_facts,
+        None,
+        "{backend}: none yet"
+    );
+    assert!(
+        store.record_workspace_facts(&id, &launch).await.expect("record the facts"),
+        "{backend}: the facts land"
+    );
+    let after = row(store, &id).await;
+    log.record(format!(
+        "{backend}: after record_workspace_facts: {after:?}"
+    ));
+    assert_eq!(after.workspace_facts, Some(launch.clone()), "{backend}");
+    assert_eq!(
+        after.history_exposed_repositories,
+        strings(&["repo-api"]),
+        "{backend}: the parked repository is not exposed"
+    );
+    assert_eq!(
+        after.effective_allowed_accounts,
+        Some(strings(&[ACCOUNT_A, ACCOUNT_B])),
+        "{backend}: the facts do not narrow who may take the session over"
+    );
+    assert_eq!(
+        store.account_affinity(&id).await.expect("read").and_then(|a| a.workspace_facts),
+        Some(launch.clone()),
+        "{backend}: the affinity a handoff is made from carries them"
+    );
+
+    // Writes that carry no facts keep them.
+    assert!(
+        store
+            .record_account_affinity(&id, &affinity(ACCOUNT_A, &["repo-docs"], None, None, 2))
+            .await
+            .expect("write")
+    );
+    let mut projection = SessionRecord::new(&id, "running", "2026-12-07T08:00:00Z");
+    projection.set_account_affinity(affinity(ACCOUNT_A, &[], None, None, 3));
+    store.insert(&projection).await.expect("upsert a projection");
+    store
+        .insert(&SessionRecord::new(&id, "running", "2026-12-07T08:00:00Z"))
+        .await
+        .expect("upsert an account-less projection");
+    store.record_data_source_read(&id, &finance()).await.expect("read a source");
+    store
+        .record_account_switch(
+            &id,
+            ACCOUNT_B,
+            Some(PROVIDER),
+            AccountLineageReason::RateLimit,
+            4,
+        )
+        .await
+        .expect("switch");
+    let after = row(store, &id).await;
+    log.record(format!(
+        "{backend}: after the writes without facts: {after:?}"
+    ));
+    assert_eq!(
+        after.workspace_facts,
+        Some(launch.clone()),
+        "{backend}: no write without facts drops them"
+    );
+    // The merge puts the incoming write's repositories first.
+    assert_eq!(
+        after.history_exposed_repositories,
+        strings(&["repo-docs", "repo-api"]),
+        "{backend}: the set grew, the facts' parked repository is not in it"
+    );
+
+    // A later launch of the session (a resume) records its own facts, and an
+    // upsert that carries facts records them too.
+    let resumed = WorkspaceFacts {
+        repositories: strings(&["repo-api", "repo-personal", "repo-docs"]),
+        view_is_subset: false,
+    };
+    assert!(store.record_workspace_facts(&id, &resumed).await.expect("relaunch"));
+    assert_eq!(
+        row(store, &id).await.workspace_facts,
+        Some(resumed),
+        "{backend}"
+    );
+    let mut upsert = SessionRecord::new(&id, "running", "2026-12-07T08:00:00Z");
+    upsert.workspace_facts = Some(WorkspaceFacts::default());
+    store.insert(&upsert).await.expect("upsert with facts");
+    assert_eq!(
+        row(store, &id).await.workspace_facts,
+        Some(WorkspaceFacts::default()),
+        "{backend}: recorded empty facts are kept apart from none"
+    );
+
+    // An unknown session has no row to record them on.
+    assert!(
+        !store
+            .record_workspace_facts(&fresh("r23b-absent"), &launch)
+            .await
+            .expect("no row"),
+        "{backend}"
+    );
+}
+
+#[tokio::test]
+async fn test_the_row_records_the_launchs_workspace_facts_beside_the_exposure_set() {
+    let mut log = TestLog::new("r23b-workspace-facts");
+    let (_dir, sqlite, postgres, tenant) = backends("r23b").await;
+    exercise_workspace_facts(
+        &mut log,
+        &SessionStore::new(sqlite.pool(), &TenantContext::default()),
+        "sqlite",
+    )
+    .await;
+    exercise_workspace_facts(
         &mut log,
         &SessionStore::new(postgres.pool(), &tenant),
         "postgres",

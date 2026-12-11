@@ -1,7 +1,7 @@
 ---
 title: Hosted Tenant Isolation
 status: Draft
-last_updated: 2026-11-29
+last_updated: 2026-12-11
 ---
 
 # Hosted Tenant Isolation
@@ -457,6 +457,28 @@ Two more groups join the registry later:
   database: by the operator's decision of 2026-11-17, moves from OSS into
   the commercial platform wait for it, and no import path is built into
   today's shared tables.
+
+### ☐ Planned: call records
+
+`voice_call_records`, the hub's call records
+([Voice-Channel.md → Records](Voice-Channel.md#records)), is a request-signed
+tenant relation (class R): forced row-level security keyed by `org_id`, SELECT,
+INSERT and UPDATE for the request login, and nothing for either worker, since
+only request traffic records a call and reads the history.
+
+- It joins `REQUEST_SIGNED_TENANT_TABLES`, so a `full-current` migration
+  converges its floor and grant;
+- it joins `REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES`, so a hosted server whose
+  posture for it drifts refuses to start;
+- `platform`'s cross-tenant test reads and writes it as another organization and
+  finds nothing.
+
+_Approved 2026-12-09 by ZK (call-surfaces open decisions of 2026-12-08, item 2: request-signed)._
+
+**Proposed 2026-12-09, for ZK's review:** each row also names the user the call
+rang (`user_id`), and an owner policy, as the history's `ah_history_owner`, shows
+each member of an organization only their own calls. A call's brief and
+transcript are that user's, as their chats are.
 
 ## SECURITY DEFINER resolvers
 
@@ -1450,11 +1472,15 @@ host or network. This is the network counterpart of
 
 One classifier decides what is global, for every server-side connection to a
 supplied destination (`ah_rest_server::outbound_address`): the repository state
-fetcher below, the egress proxy of the project materializers' fetches
-([Workspace-Repositories.md](Workspace-Repositories.md#project-materializer-protocol),
-"Isolation of each operation"), the GitLab install flow's `platform_base_url` guard, and the chat
+fetcher below, the GitLab install flow's `platform_base_url` guard, and the chat
 channels' install validation and workers, which connect to a tenant's IMAP and
-SMTP hosts (Email), IRC server and Matrix homeserver. Each resolves the host
+SMTP hosts (Email), IRC server and Matrix homeserver. ☐ Planned (WA9 in
+[2026-10-06-Workspace-and-Execution-Profiles.milestones.org](../milestones/2026-10-06-Workspace-and-Execution-Profiles.milestones.org)):
+the project materializers' fetches leave through an egress proxy that applies
+the same classifier
+([Workspace-Repositories.md](Workspace-Repositories.md#project-materializer-protocol),
+"Isolation of each operation"). Not built: the materializers' fetches are not
+yet held to the classifier. Each user of the classifier resolves the host
 once, refuses it when any resolved address is not global and not allow-listed,
 and pins the connection to the vetted address. Not global, and refused: `0.0.0.0/8`,
 loopback (`127.0.0.0/8`, `::1`), private (`10.0.0.0/8`, `172.16.0.0/12`,

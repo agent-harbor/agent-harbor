@@ -292,13 +292,19 @@ pub fn validate_env_name(name: &str) -> Result<(), String> {
     }
 }
 
-/// An agent, as the `--agent` option spells it (`claude`, `codex`,
-/// `cursor-cli`, …): anything `AgentSoftware::from_str_flexible` accepts.
+/// An agent, as Shared Agent Configuration names it (`claude`, `cursor`,
+/// `cursor-cli`, `agy`, …; `Agent-Specific.md` § Agent names): a name or an
+/// alias of [`super::agents::CONFIG_AGENT_NAMES`], exactly. The `ah <agent>`
+/// launcher spellings are not read here: `cursor` is the Cursor GUI in
+/// configuration and the Cursor CLI on the command line.
 pub fn validate_agent_name(name: &str) -> Result<(), String> {
-    if ah_domain_types::AgentSoftware::from_str_flexible(name).is_some() {
+    if super::agents::config_agent(name).is_some() {
         Ok(())
     } else {
-        Err(format!("`{name}` is not an agent Agent Harbor launches"))
+        Err(format!(
+            "`{name}` is not an agent name of Shared Agent Configuration (one of {})",
+            super::agents::accepted_spellings()
+        ))
     }
 }
 
@@ -529,9 +535,286 @@ pub fn layer_faults(layer: &serde_json::Value) -> Vec<(String, String)> {
     };
     match serde_json::from_value::<AgentConfigSection>(section.clone()) {
         Ok(section) => section_faults(&section),
-        Err(_) => Vec::new(),
+        // The schema check reports the table that does not match; for the
+        // agents' tables, say which agent a misplaced key belongs to and
+        // which names are reserved (`Agent-Specific.md` § The agent table).
+        Err(_) => raw_agents_faults(section),
     }
 }
+
+/// The faults of `agent-config.agents` that only the written document
+/// shows, because the typed table refuses to load: a name that is not an
+/// agent (a reserved one named so), and a key of one agent set under
+/// another (`agents.claude.model-verbosity`: "an error naming both").
+fn raw_agents_faults(section: &serde_json::Value) -> Vec<(String, String)> {
+    use super::agents::{
+        RESERVED_AGENTS, accepted_spellings, canonical_agent, owner_of, specific_key,
+    };
+    let mut faults = Faults::default();
+    let Some(agents) = section.get("agents").and_then(serde_json::Value::as_object) else {
+        return Vec::new();
+    };
+    for (name, table) in agents {
+        let Some(agent) = canonical_agent(name) else {
+            let problem = if RESERVED_AGENTS.contains(&name.as_str()) {
+                format!("`{name}` is reserved for a launcher to come; no launcher exists yet")
+            } else {
+                format!(
+                    "`{name}` is not an agent name of Shared Agent Configuration (one of {})",
+                    accepted_spellings()
+                )
+            };
+            faults.push(format!("agents.{name}"), problem);
+            continue;
+        };
+        let entries = table.as_object().cloned().unwrap_or_default();
+        for (key, value) in &entries {
+            let mut alone = serde_json::Map::new();
+            alone.insert(key.clone(), value.clone());
+            let fits = super::agents::fits_agent_table(agent, &serde_json::Value::Object(alone));
+            if fits {
+                continue;
+            }
+            if specific_key(agent, key).is_some() || owner_of(key).is_none() {
+                // The agent's own key or a common one, with a value that does
+                // not fit it (an unknown key is the schema check's to name).
+                if !unknown_common_key(key) {
+                    faults.push(
+                        format!("agents.{name}.{key}"),
+                        "the value does not fit the key (its type or its allowed values)".into(),
+                    );
+                }
+                continue;
+            }
+            if let Some(owner) = owner_of(key) {
+                faults.push(
+                    format!("agents.{name}.{key}"),
+                    format!("`{key}` is a key of {owner}, not of {agent}"),
+                );
+            }
+        }
+    }
+    faults.into_inner()
+}
+
+/// Whether `key` is neither an agent table's common key nor any agent's own
+/// key: a misspelling, which the schema check reports as unexpected.
+fn unknown_common_key(key: &str) -> bool {
+    use super::agents::SPECIFIC_KEYS;
+    !super::agents::is_common_key(key) && !SPECIFIC_KEYS.iter().any(|spec| spec.key == key)
+}
+
+/// The faults of the typed `agent-config.agents` table: an agent spelled
+/// twice, the per-agent forms (checked as the shared keys are), the
+/// per-agent-only keys, the agent's own keys and the native pass-through.
+fn agents_faults(faults: &mut Faults, table: &super::schema::AgentsTable) {
+    use super::agents::{CONFIG_AGENT_NAMES, DEPRECATED_ALIASES, agent_views};
+    let views = agent_views(table);
+    // One agent written under two of its spellings (`cursor` and
+    // `cursor-gui`, `antigravity-cli` and `agy`) in one layer: the layer is
+    // at fault, whichever spelling it meant (`Agent-Specific.md` § Agent
+    // names). Each spelling after the first is reported at its own key.
+    for agent in CONFIG_AGENT_NAMES {
+        let spellings: Vec<&str> =
+            views.iter().filter(|v| v.agent == agent.name).map(|v| v.spelling).collect();
+        if let [first, rest @ ..] = spellings.as_slice() {
+            for spelling in rest {
+                faults.push(
+                    format!("agents.{spelling}"),
+                    format!(
+                        "`{first}` and `{spelling}` are the same agent (`{}`); this layer sets both",
+                        agent.name
+                    ),
+                );
+            }
+        }
+    }
+    for view in &views {
+        let base = format!("agents.{}", view.spelling);
+        // The per-agent forms, checked exactly as the shared keys are.
+        for (key, problem) in section_faults(&view.section) {
+            let rest = key.strip_prefix(&format!("{AGENT_CONFIG_SECTION}.")).unwrap_or(&key);
+            faults.push(format!("{base}.{rest}"), problem);
+        }
+        let only = &view.per_agent_only;
+        if let Some(model) = &only.model {
+            faults.nonempty(&format!("{base}.model"), model);
+        }
+        if let Some(models) = &only.fallback_models {
+            let key = format!("{base}.fallback-models");
+            if models.len() > MAX_FALLBACK_MODELS {
+                faults.push(
+                    key.clone(),
+                    format!("at most {MAX_FALLBACK_MODELS} fallback models are tried"),
+                );
+            }
+            for (index, model) in models.iter().enumerate() {
+                faults.nonempty(&format!("{key}.{index}"), model);
+            }
+        }
+        if let Some(model) = &only.secondary_model {
+            faults.nonempty(&format!("{base}.secondary-model"), model);
+        }
+        for alias in DEPRECATED_ALIASES.iter().filter(|alias| alias.agent == view.agent) {
+            let set = alias
+                .alias
+                .split('.')
+                .try_fold(
+                    &serde_json::Value::Object(view.specific.clone()),
+                    |value, part| value.get(part),
+                )
+                .is_some();
+            let replacement_set = match alias.key {
+                "secondary-model" => only.secondary_model.is_some(),
+                _ => false,
+            };
+            if set && replacement_set {
+                faults.push(
+                    format!("{base}.{}", alias.alias),
+                    format!(
+                        "the deprecated `{}` and `{}` are one key; this layer sets both",
+                        alias.alias, alias.key
+                    ),
+                );
+            }
+        }
+        specific_faults(faults, &base, &view.specific);
+        native_faults(faults, &format!("{base}.native"), &view.native);
+        for (id, file) in &view.native_files {
+            if let Some(file) = file.as_object() {
+                native_faults(faults, &format!("{base}.native-files.{id}"), file);
+            }
+        }
+    }
+}
+
+/// The checks of the agent-specific keys the schema cannot state.
+fn specific_faults(
+    faults: &mut Faults,
+    base: &str,
+    specific: &serde_json::Map<String, serde_json::Value>,
+) {
+    for (name, formatter) in specific
+        .get("formatters")
+        .and_then(serde_json::Value::as_object)
+        .into_iter()
+        .flatten()
+    {
+        let key = format!("{base}.formatters.{name}");
+        if let Err(problem) = validate_item_name(name) {
+            faults.push(key.clone(), problem);
+        }
+        let toggle = formatter
+            .as_object()
+            .is_some_and(|table| table.len() == 1 && table.contains_key("enabled"));
+        if toggle {
+            continue;
+        }
+        let command = formatter.get("command").and_then(serde_json::Value::as_array);
+        if command.is_none_or(|argv| {
+            argv.first()
+                .and_then(serde_json::Value::as_str)
+                .is_none_or(|p| p.trim().is_empty())
+        }) {
+            faults.push(
+                format!("{key}.command"),
+                "a formatter definition needs a command (argv) with a program first".into(),
+            );
+        }
+    }
+    for (name, _) in specific
+        .get("model-aliases")
+        .and_then(serde_json::Value::as_object)
+        .into_iter()
+        .flatten()
+    {
+        if name.trim().is_empty() {
+            faults.push(
+                format!("{base}.model-aliases"),
+                "an alias name is not empty".into(),
+            );
+        }
+    }
+    for list in [
+        "builtin-extensions",
+        "recipe-paths",
+        "search-paths",
+        "secret-env-vars",
+    ] {
+        for (index, entry) in specific
+            .get(list)
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            if entry.as_str().is_none_or(|text| text.trim().is_empty()) {
+                faults.push(
+                    format!("{base}.{list}.{index}"),
+                    "the value is empty".into(),
+                );
+            }
+        }
+    }
+    if let Some(repo) = specific.get("recipe-repo").and_then(serde_json::Value::as_str) {
+        let valid = repo.split_once('/').is_some_and(|(owner, name)| {
+            !owner.is_empty() && !name.is_empty() && !name.contains('/')
+        });
+        if !valid {
+            faults.push(
+                format!("{base}.recipe-repo"),
+                "a recipe repository is `owner/repo`".into(),
+            );
+        }
+    }
+    if let Some(name) = specific.get("model-variant").and_then(serde_json::Value::as_str) {
+        faults.nonempty(&format!("{base}.model-variant"), name);
+    }
+    if let Some(language) = specific.get("language").and_then(serde_json::Value::as_str) {
+        faults.nonempty(&format!("{base}.language"), language);
+    }
+}
+
+/// The checks of a native table (`Agent-Specific.md` § The native
+/// pass-through, Values): a TOML date or time has no JSON or YAML form, and
+/// a key is not empty.
+fn native_faults(
+    faults: &mut Faults,
+    key: &str,
+    table: &serde_json::Map<String, serde_json::Value>,
+) {
+    for (name, value) in table {
+        let path = format!(
+            "{key}.{}",
+            super::launcher_owned::dotted_native_path(std::slice::from_ref(name))
+        );
+        if name.is_empty() {
+            faults.push(path, "a native key is not empty".into());
+            continue;
+        }
+        native_value_faults(faults, &path, value);
+    }
+}
+
+fn native_value_faults(faults: &mut Faults, path: &str, value: &serde_json::Value) {
+    match value {
+        serde_json::Value::Object(inner) if inner.contains_key(TOML_DATETIME_KEY) => faults.push(
+            path.to_string(),
+            "a TOML date or time has no JSON or YAML form; write it as a string".into(),
+        ),
+        serde_json::Value::Object(inner) => native_faults(faults, path, inner),
+        serde_json::Value::Array(items) => {
+            for (index, item) in items.iter().enumerate() {
+                native_value_faults(faults, &format!("{path}.{index}"), item);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The member a TOML date or time becomes when the `toml` crate's value is
+/// serialized as JSON (the configuration loader's TOML-to-JSON conversion).
+const TOML_DATETIME_KEY: &str = "$__toml_private_datetime";
 
 /// The problems of one typed section (see [`layer_faults`]).
 pub fn section_faults(section: &AgentConfigSection) -> Vec<(String, String)> {
@@ -571,23 +854,31 @@ pub fn section_faults(section: &AgentConfigSection) -> Vec<(String, String)> {
             }
         }
     }
-    for (agent, settings) in &section.agents {
-        if let Err(problem) = validate_agent_name(agent) {
-            faults.push(format!("agents.{agent}"), problem);
-        }
-        if let Some(model) = &settings.model {
-            faults.nonempty(&format!("agents.{agent}.model"), model);
-        }
-    }
+    agents_faults(&mut faults, &section.agents);
     for (tier, models) in [
         ("fast", &section.model_tiers.fast),
         ("balanced", &section.model_tiers.balanced),
         ("strongest", &section.model_tiers.strongest),
     ] {
+        let mut written: Vec<(&str, &str)> = Vec::new();
         for (agent, model) in models.iter().flatten() {
             let key = format!("model-tiers.{tier}.{agent}");
             if let Err(problem) = validate_agent_name(agent) {
                 faults.push(key.clone(), problem);
+            }
+            // Two spellings of one agent in one layer's tier, as in the
+            // agent table (`Agent-Specific.md` § Agent names).
+            if let Some(canonical) = super::agents::canonical_agent(agent) {
+                if let Some((first, _)) = written.iter().find(|(_, seen)| *seen == canonical) {
+                    faults.push(
+                        key.clone(),
+                        format!(
+                            "`{first}` and `{agent}` are the same agent (`{canonical}`); \
+                             this layer sets both"
+                        ),
+                    );
+                }
+                written.push((agent, canonical));
             }
             faults.nonempty(&key, model);
         }
@@ -610,7 +901,218 @@ pub fn section_faults(section: &AgentConfigSection) -> Vec<(String, String)> {
             );
         }
     }
+    promoted_key_faults(&mut faults, section);
     faults.into_inner()
+}
+
+/// The checks of the keys SAC-M11 promoted from the agent-specific survey
+/// (`Session-Settings.md` § Session behaviour, § Tools and shell, the
+/// promoted `ui.*` keys and the per-agent model keys; `Agent-Sandbox.md`;
+/// `LSP.md`).
+fn promoted_key_faults(faults: &mut Faults, section: &AgentConfigSection) {
+    if let Some(threshold) = section.compaction.threshold {
+        if !(threshold > 0.0 && threshold <= 1.0) {
+            faults.push(
+                "compaction.threshold".into(),
+                "the threshold is a share of the context window: above 0 and at most 1".into(),
+            );
+        }
+    }
+    for (key, value) in [
+        ("max-turns", section.max_turns.map(u64::from)),
+        (
+            "session-retention-days",
+            section.session_retention_days.map(u64::from),
+        ),
+        (
+            "shell-timeout-secs",
+            section.shell_timeout_secs.map(u64::from),
+        ),
+        ("context-window", section.context_window),
+    ] {
+        if value == Some(0) {
+            faults.push(key.into(), "the value is at least 1".into());
+        }
+    }
+    if let Some(timeout) = &section.headless_timeout {
+        if let Err(problem) = parse_duration_secs(timeout) {
+            faults.push("headless-timeout".into(), problem);
+        }
+    }
+    if let Some(style) = &section.output_style {
+        faults.nonempty("output-style", style);
+    }
+    for (name, entry) in &section.output_styles {
+        let key = format!("output-styles.{name}");
+        if let Err(problem) = validate_item_name(name) {
+            faults.push(key.clone(), problem);
+        }
+        if entry.is_toggle() {
+            continue;
+        }
+        faults.description(&key, &entry.description);
+        faults.exactly_one(
+            &key,
+            ("prompt", &entry.prompt),
+            ("prompt-file", &entry.prompt_file),
+        );
+        faults.agents(&key, &entry.agents);
+    }
+    for (index, tool) in section.disabled_tools.iter().flatten().enumerate() {
+        if let Err(problem) = parse_neutral_tool(tool) {
+            faults.push(format!("disabled-tools.{index}"), problem);
+        }
+    }
+    if let Some(shell) = &section.shell {
+        faults.nonempty("shell", shell);
+    }
+    for (index, glob) in section.tool_environment.exclude.iter().flatten().enumerate() {
+        let valid = !glob.is_empty()
+            && glob.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '*' | '?'));
+        if !valid {
+            faults.push(
+                format!("tool-environment.exclude.{index}"),
+                "a variable-name glob holds only ASCII letters, digits, `_`, `*` and `?`".into(),
+            );
+        }
+    }
+    for (index, path) in section.additional_directories.iter().flatten().enumerate() {
+        if let Err(problem) = validate_host_path(path) {
+            faults.push(format!("additional-directories.{index}"), problem);
+        }
+    }
+    let sandbox = &section.agent_sandbox;
+    for (index, path) in sandbox.writable_paths.iter().flatten().enumerate() {
+        if let Err(problem) = validate_host_path(path) {
+            faults.push(format!("agent-sandbox.writable-paths.{index}"), problem);
+        }
+    }
+    for (index, glob) in sandbox.denied_paths.iter().flatten().enumerate() {
+        faults.nonempty(&format!("agent-sandbox.denied-paths.{index}"), glob);
+    }
+    for (list, domains) in [
+        ("allowed-domains", &sandbox.allowed_domains),
+        ("denied-domains", &sandbox.denied_domains),
+    ] {
+        for (index, host) in domains.iter().flatten().enumerate() {
+            if let Err(problem) = validate_host_glob(host) {
+                faults.push(format!("agent-sandbox.{list}.{index}"), problem);
+            }
+        }
+    }
+    for (name, server) in &section.lsp.servers {
+        lsp_server_faults(faults, name, server);
+    }
+    if let Some(editor) = &section.ui.editor {
+        if editor.first().is_none_or(|program| program.trim().is_empty()) {
+            faults.push(
+                "ui.editor".into(),
+                "the editor command needs a program as its first element".into(),
+            );
+        }
+    }
+}
+
+/// The most fallback models a per-agent `fallback-models` lists
+/// (`Session-Settings.md` § Model and reasoning effort).
+pub const MAX_FALLBACK_MODELS: usize = 3;
+
+/// A duration of a non-interactive run (`headless-timeout`): a whole,
+/// positive number followed by `s`, `m` or `h` (`"90s"`, `"30m"`, `"2h"`), in
+/// seconds. The agents' own duration syntaxes (Go's `time.ParseDuration` for
+/// Antigravity, MiniMax Code's `30s`/`2m`) all accept this subset.
+pub fn parse_duration_secs(text: &str) -> Result<u64, String> {
+    let problem = || {
+        "a duration is a whole number followed by `s`, `m` or `h` (`\"30m\"`), above zero"
+            .to_string()
+    };
+    let unit = text.chars().last().ok_or_else(problem)?;
+    let factor = match unit {
+        's' => 1,
+        'm' => 60,
+        'h' => 3600,
+        _ => return Err(problem()),
+    };
+    let digits = &text[..text.len() - 1];
+    if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
+        return Err(problem());
+    }
+    let amount: u64 = digits.parse().map_err(|_| problem())?;
+    amount.checked_mul(factor).filter(|secs| *secs > 0).ok_or_else(problem)
+}
+
+/// A path on the host outside the workspace: absolute, or `~/`-relative.
+fn validate_host_path(path: &str) -> Result<(), String> {
+    let absolute = path.starts_with('/')
+        || path.starts_with("~/")
+        || (path.as_bytes().get(1) == Some(&b':')
+            && path.as_bytes().get(2).is_some_and(|c| *c == b'\\' || *c == b'/'));
+    if !absolute {
+        return Err("the path is absolute or starts with `~/`".to_string());
+    }
+    if path.split(['/', '\\']).any(|component| component == "..") {
+        return Err("the path holds a `..` component".to_string());
+    }
+    Ok(())
+}
+
+/// A host glob of a sandbox domain list: letters, digits, `-`, `.` and `*`.
+fn validate_host_glob(host: &str) -> Result<(), String> {
+    if !host.is_empty()
+        && host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '*'))
+    {
+        Ok(())
+    } else {
+        Err("a host glob holds only letters, digits, `-`, `.` and `*`".to_string())
+    }
+}
+
+fn lsp_server_faults(faults: &mut Faults, name: &str, entry: &super::schema::LspServerEntry) {
+    let key = format!("lsp.servers.{name}");
+    if let Err(problem) = validate_item_name(name) {
+        faults.push(key.clone(), problem);
+    }
+    if entry.is_toggle() {
+        return;
+    }
+    match &entry.command {
+        None => faults.push(key.clone(), "a definition needs a `command`".into()),
+        Some(argv) if argv.first().is_none_or(|program| program.trim().is_empty()) => faults.push(
+            format!("{key}.command"),
+            "the command needs a program as its first element".into(),
+        ),
+        Some(_) => {}
+    }
+    match &entry.languages {
+        None => faults.push(key.clone(), "a definition needs `languages`".into()),
+        Some(languages) if languages.is_empty() => {
+            faults.push(format!("{key}.languages"), "`languages` is empty".into())
+        }
+        Some(languages) => {
+            for (extension, language) in languages {
+                let valid = extension.len() > 1
+                    && extension.starts_with('.')
+                    && extension[1..]
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+                if !valid {
+                    faults.push(
+                        format!("{key}.languages"),
+                        format!("`{extension}` is not a file extension such as `.rs`"),
+                    );
+                }
+                faults.nonempty(&format!("{key}.languages.{extension}"), language);
+            }
+        }
+    }
+    for variable in entry.env.iter().flat_map(|env| env.keys()) {
+        if let Err(problem) = validate_env_name(variable)
+            .and_then(|()| super::launcher_env::validate_not_launcher_owned(variable))
+        {
+            faults.push(format!("{key}.env.{variable}"), problem);
+        }
+    }
+    faults.agents(&key, &entry.agents);
 }
 
 /// Faults keyed under `agent-config.`.

@@ -719,7 +719,8 @@ impl<'a> TaskStore<'a> {
                    starting_point_fallback_reason,
                    associated_account, associated_provider, account_lineage,
                    effective_allowed_providers, effective_allowed_accounts,
-                   history_exposed_repositories, priority, origin_front_end, governing_data_sources
+                   history_exposed_repositories, priority, origin_front_end, governing_data_sources,
+                   workspace_facts
             FROM sessions WHERE task_id = ? AND CAST(org_id AS TEXT) = ?{team_clause}
             ORDER BY started_at ASC
             "#
@@ -815,7 +816,8 @@ impl<'a> TaskStore<'a> {
                    starting_point_fallback_reason,
                    associated_account, associated_provider, account_lineage,
                    effective_allowed_providers, effective_allowed_accounts,
-                   history_exposed_repositories, priority, origin_front_end, governing_data_sources
+                   history_exposed_repositories, priority, origin_front_end, governing_data_sources,
+                   workspace_facts
             FROM sessions
             WHERE CAST(org_id AS TEXT) = ? AND task_id IS NOT NULL{team_clause}
             ORDER BY task_id ASC, id ASC
@@ -975,6 +977,16 @@ pub struct SessionRecord {
     /// writes (a lifecycle upsert never changes it).
     #[serde(default)]
     pub governing_data_sources: Vec<ah_domain_types::DataSourceGovernance>,
+    /// The workspace facts of the session's launch (the repositories the
+    /// workspace includes, and whether the session's view is a subset of
+    /// it), recorded beside the exposure set and not in it
+    /// (`specs/Credentials-Management.md`, "What the record holds, and how it
+    /// grows"). `None` until a launch records them. Written with the affinity
+    /// ([`SessionStore::record_account_affinity`],
+    /// [`SessionStore::record_workspace_facts`], an upsert that carries them);
+    /// a write that carries none keeps the row's.
+    #[serde(default)]
+    pub workspace_facts: Option<ah_domain_types::WorkspaceFacts>,
 }
 
 impl SessionRecord {
@@ -1027,6 +1039,7 @@ impl SessionRecord {
             priority: ah_domain_types::SessionPriority::default(),
             origin_front_end: ah_domain_types::OriginFrontEnd::default(),
             governing_data_sources: Vec::new(),
+            workspace_facts: None,
         }
     }
 
@@ -1040,6 +1053,7 @@ impl SessionRecord {
             effective_allowed_accounts: self.effective_allowed_accounts.clone(),
             history_exposed_repositories: self.history_exposed_repositories.clone(),
             governing_data_sources: self.governing_data_sources.clone(),
+            workspace_facts: self.workspace_facts.clone(),
         }
     }
 
@@ -1052,6 +1066,7 @@ impl SessionRecord {
         self.effective_allowed_accounts = affinity.effective_allowed_accounts;
         self.history_exposed_repositories = affinity.history_exposed_repositories;
         self.governing_data_sources = affinity.governing_data_sources;
+        self.workspace_facts = affinity.workspace_facts;
     }
 }
 
@@ -1062,10 +1077,28 @@ impl SessionRecord {
 /// account.
 pub const LIVE_ACCOUNT_SESSION_STATUSES: &[&str] = &["provisioning", "running", "resuming"];
 
+/// FHA-M9 (G2): a session that ends loses its executor route row in the same
+/// transaction as its status, so a route never outlives its session
+/// (`specs/Durable-Execution-State-and-HA.md` § 4, "Route rows name a
+/// session's executor").
+async fn forget_route_when_ended(
+    conn: &mut sqlx::AnyConnection,
+    session_id: &str,
+    status: &str,
+) -> crate::Result<()> {
+    let ended = crate::task_operations::TERMINAL_SESSION_STATUSES
+        .split(',')
+        .any(|quoted| quoted.trim().trim_matches('\'') == status);
+    if ended {
+        crate::ExecutorSessionRouteStore::delete_on(conn, session_id).await?;
+    }
+    Ok(())
+}
+
 /// The `sessions` columns that make up a session's account affinity.
 const SESSION_AFFINITY_COLUMNS: &str = "associated_account, associated_provider, account_lineage, \
      effective_allowed_providers, effective_allowed_accounts, history_exposed_repositories, \
-     governing_data_sources";
+     governing_data_sources, workspace_facts";
 
 /// SDS7: refuse an affinity whose bound account (on `provider`, else its
 /// recorded provider) falls outside a data source in its governing set.
@@ -1124,6 +1157,7 @@ fn affinity_from_row(
             row.try_get("governing_data_sources")?,
             "governing_data_sources",
         )?,
+        workspace_facts: decode_workspace_facts(row.try_get("workspace_facts")?)?,
     })
 }
 
@@ -1145,6 +1179,29 @@ fn started_after(started_at: &str, instant: &str) -> bool {
 
 fn encode_json_list<T: Serialize>(items: &[T]) -> crate::Result<String> {
     Ok(serde_json::to_string(items)?)
+}
+
+/// Encode the nullable `workspace_facts` column: `NULL` when no launch
+/// recorded them, else the facts' JSON object.
+fn encode_workspace_facts(
+    facts: Option<&ah_domain_types::WorkspaceFacts>,
+) -> crate::Result<Option<String>> {
+    Ok(facts.map(serde_json::to_string).transpose()?)
+}
+
+/// Decode the nullable `workspace_facts` column (`NULL`: not recorded);
+/// malformed JSON is an error naming the column.
+fn decode_workspace_facts(
+    raw: Option<String>,
+) -> crate::Result<Option<ah_domain_types::WorkspaceFacts>> {
+    match raw.as_deref().map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(text) => serde_json::from_str(text).map(Some).map_err(|error| {
+            crate::Error::generic(format!(
+                "sessions.workspace_facts holds malformed JSON: {error}"
+            ))
+        }),
+    }
 }
 
 /// Encode a nullable allow-list column: `NULL` means unrestricted.
@@ -1719,6 +1776,10 @@ pub struct SessionStore {
     tenant: crate::tenant::TenantContext,
     /// Active team sub-scope (Org-Team OT4). See [`TaskStore::with_team`].
     team: Option<crate::tenant::TeamId>,
+    /// The hub replica that owns the sessions this store inserts
+    /// ([`Self::with_owner_node`]); `None` on a single-node server, which owns
+    /// every session and records no owner.
+    owner_node: Option<String>,
 }
 
 #[async_trait::async_trait]
@@ -1971,7 +2032,7 @@ const SESSION_LIST_COLUMNS: &str = "id, task_id, role, project_id, repo_id, work
     head_snapshot_id, starting_point_selection_kind, starting_point_artifact_identity, \
     starting_point_fallback_reason, associated_account, associated_provider, account_lineage, \
     effective_allowed_providers, effective_allowed_accounts, history_exposed_repositories, \
-    priority, origin_front_end, governing_data_sources";
+    priority, origin_front_end, governing_data_sources, workspace_facts";
 
 /// The statement counting the rows of a listing (its `total`).
 pub(crate) fn session_list_count_sql(
@@ -2050,6 +2111,7 @@ impl SessionStore {
             database: None,
             tenant: tenant.clone(),
             team: None,
+            owner_node: None,
         }
     }
 
@@ -2061,6 +2123,7 @@ impl SessionStore {
             database: Some(database.clone()),
             tenant: tenant.clone(),
             team: None,
+            owner_node: None,
         }
     }
 
@@ -2075,6 +2138,15 @@ impl SessionStore {
     /// Refine this store to an active team sub-scope (Org-Team OT4).
     pub fn with_team(mut self, team: Option<crate::tenant::TeamId>) -> Self {
         self.team = team;
+        self
+    }
+
+    /// Record `owner_node` as the owning hub replica of every session this
+    /// store inserts, in the insert's own transaction
+    /// ([`crate::SessionOwnerStore`]; FHA-M8 G1). `None`, the default, records
+    /// no owner: a single-node server owns every session.
+    pub fn with_owner_node(mut self, owner_node: Option<String>) -> Self {
+        self.owner_node = owner_node;
         self
     }
 
@@ -2096,7 +2168,8 @@ impl SessionStore {
                    starting_point_fallback_reason,
                    associated_account, associated_provider, account_lineage,
                    effective_allowed_providers, effective_allowed_accounts,
-                   history_exposed_repositories, priority, origin_front_end, governing_data_sources
+                   history_exposed_repositories, priority, origin_front_end, governing_data_sources,
+                   workspace_facts
             FROM sessions
             LIMIT 0
             "#,
@@ -2468,9 +2541,10 @@ impl SessionStore {
                 starting_point_fallback_reason,
                 associated_account, associated_provider, account_lineage,
                 effective_allowed_providers, effective_allowed_accounts,
-                history_exposed_repositories, priority, origin_front_end, governing_data_sources
+                history_exposed_repositories, priority, origin_front_end, governing_data_sources,
+                workspace_facts
             )
-            VALUES (?, {tenant_id_expression}, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, {tenant_id_expression}, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 org_id = excluded.org_id,
                 team_id = excluded.team_id,
@@ -2540,7 +2614,13 @@ impl SessionStore {
                 -- upsert, which may not know it, never changes a recorded
                 -- origin, and fills one in only for a row that had none.
                 origin_front_end = CASE WHEN sessions.origin_front_end = 'unknown'
-                    THEN excluded.origin_front_end ELSE sessions.origin_front_end END
+                    THEN excluded.origin_front_end ELSE sessions.origin_front_end END,
+                -- The launch's workspace facts (Credentials-Management.md,
+                -- "What the record holds, and how it grows"): not exposure,
+                -- so not under the binding's CASEs above. An upsert that
+                -- carries facts records them; one that carries none keeps
+                -- the row's (the merge bound above already did so).
+                workspace_facts = COALESCE(excluded.workspace_facts, sessions.workspace_facts)
             WHERE sessions.org_id = excluded.org_id
             "#
         );
@@ -2593,12 +2673,20 @@ impl SessionStore {
             .bind(record.priority.as_str())
             .bind(record.origin_front_end.as_str())
             .bind(encode_json_list(&affinity.governing_data_sources)?)
+            .bind(encode_workspace_facts(affinity.workspace_facts.as_ref())?)
             .execute(&mut *conn)
             .await?;
         if result.rows_affected() != 1 {
             return Err(crate::Error::generic(
                 "session id already belongs to another tenant",
             ));
+        }
+        // The owning hub replica (FHA-M8 G1), in the same transaction, so no
+        // replica ever sees this session without its owner: a peer's startup
+        // reconciliation would otherwise leave it alone forever, or, before
+        // this table existed, interrupt it.
+        if let Some(owner_node) = self.owner_node.as_deref() {
+            crate::SessionOwnerStore::record_owner_on(&mut *conn, &record.id, owner_node).await?;
         }
         // The session's handle (Session-Handles.md SH-AREQ1), in the same
         // transaction: a refused name rolls the row back with it. Only SQLite
@@ -2707,7 +2795,8 @@ impl SessionStore {
                    starting_point_fallback_reason,
                    associated_account, associated_provider, account_lineage,
                    effective_allowed_providers, effective_allowed_accounts,
-                   history_exposed_repositories, priority, origin_front_end, governing_data_sources
+                   history_exposed_repositories, priority, origin_front_end, governing_data_sources,
+                   workspace_facts
             FROM sessions WHERE id = ? AND CAST(org_id AS TEXT) = ?
             "#,
         );
@@ -2738,7 +2827,8 @@ impl SessionStore {
                    starting_point_fallback_reason,
                    associated_account, associated_provider, account_lineage,
                    effective_allowed_providers, effective_allowed_accounts,
-                   history_exposed_repositories, priority, origin_front_end, governing_data_sources
+                   history_exposed_repositories, priority, origin_front_end, governing_data_sources,
+                   workspace_facts
             FROM sessions WHERE task_id = ? AND CAST(org_id AS TEXT) = ?
             ORDER BY started_at ASC
             "#,
@@ -2811,6 +2901,7 @@ impl SessionStore {
                 row.try_get("governing_data_sources")?,
                 "governing_data_sources",
             )?,
+            workspace_facts: decode_workspace_facts(row.try_get("workspace_facts")?)?,
             priority: Self::priority_from_row(row)?,
             // Unlike `priority` this column has no CHECK (an extension's
             // front-end id is open-ended), so a value that does not parse
@@ -2950,6 +3041,7 @@ impl SessionStore {
             .bind(self.tenant.org_id().as_str())
             .execute(tx.as_mut())
             .await?;
+        forget_route_when_ended(tx.as_mut(), session_id, status).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -2984,8 +3076,50 @@ impl SessionStore {
             query = query.bind(*expected);
         }
         let result = query.execute(tx.as_mut()).await?;
+        let moved = result.rows_affected() == 1;
+        // FHA-M8 (G1): a move into a live status takes ownership in the same
+        // transaction, so no hub replica sees the session live without the
+        // owner that runs it.
+        if moved {
+            self.record_live_owner_on(tx.as_mut(), session_id, status).await?;
+            forget_route_when_ended(tx.as_mut(), session_id, status).await?;
+        }
         tx.commit().await?;
-        Ok(result.rows_affected() == 1)
+        Ok(moved)
+    }
+
+    /// Claim a `queued` session for execution: move it to `provisioning`, only
+    /// if it is still `queued`, and in the same transaction make this store's
+    /// owner node ([`Self::with_owner_node`]) its owner. Returns whether this
+    /// call claimed it.
+    ///
+    /// The replica whose executor runs a session owns it, whichever replica
+    /// inserted it (FHA-M8 G1): any replica's executor may claim a queued row
+    /// of the shared database, and the runner and recording then live with
+    /// that replica, so only it can tell after a restart whether the session
+    /// still runs. Without an owner node this is [`Self::transition_status`].
+    pub async fn claim_queued(&self, session_id: &str) -> crate::Result<bool> {
+        let Some(owner_node) = self.owner_node.as_deref() else {
+            return self.transition_status(session_id, "queued", "provisioning").await;
+        };
+        let mut tx = self.begin_operation().await?;
+        let sql = portable_conn(
+            tx.as_mut(),
+            "UPDATE sessions SET status = 'provisioning' WHERE id = ? \
+             AND CAST(org_id AS TEXT) = ? AND status = 'queued'",
+        );
+        let claimed = sqlx::query(&sql)
+            .bind(session_id)
+            .bind(self.tenant.org_id().as_str())
+            .execute(tx.as_mut())
+            .await?
+            .rows_affected()
+            == 1;
+        if claimed {
+            crate::SessionOwnerStore::take_on(tx.as_mut(), session_id, owner_node).await?;
+        }
+        tx.commit().await?;
+        Ok(claimed)
     }
 
     /// Move a session from status `from` to `to`, only if it is still in
@@ -3179,8 +3313,31 @@ impl SessionStore {
             .bind(self.tenant.org_id().as_str())
             .execute(tx.as_mut())
             .await?;
+        let revived = result.rows_affected() == 1;
+        if revived {
+            self.record_live_owner_on(tx.as_mut(), session_id, "running").await?;
+        }
         tx.commit().await?;
-        Ok(result.rows_affected() == 1)
+        Ok(revived)
+    }
+
+    /// When this store has an owner node ([`Self::with_owner_node`]) and
+    /// `status` is live (`provisioning`, `running` or `resuming`), make the
+    /// owner node the owner of `session_id` on `conn`, the transaction of the
+    /// move (FHA-M8 G1: every path that makes a session live records its
+    /// owner in that transaction). Nothing otherwise.
+    async fn record_live_owner_on(
+        &self,
+        conn: &mut sqlx::AnyConnection,
+        session_id: &str,
+        status: &str,
+    ) -> crate::Result<()> {
+        if let Some(owner_node) = self.owner_node.as_deref() {
+            if LIVE_ACCOUNT_SESSION_STATUSES.contains(&status) {
+                crate::SessionOwnerStore::take_on(conn, session_id, owner_node).await?;
+            }
+        }
+        Ok(())
     }
 
     /// Mark active VM/devcontainer launch sessions for this tenant as failed.
@@ -3190,6 +3347,45 @@ impl SessionStore {
     /// any persisted VM session still in `provisioning` or `running` is orphaned:
     /// the old request future and presence registry are gone, so the session can
     /// no longer progress to a truthful terminal state.
+    /// [`Self::mark_active_vm_sessions_failed`], limited to the sessions in
+    /// `only` when it is `Some`: a hub replica fails only the VM sessions it
+    /// owns, never a peer's (FHA-M8 G1). `None` fails every one, as a
+    /// single-node server does.
+    pub async fn mark_active_vm_sessions_failed_among(
+        &self,
+        ended_at: &str,
+        only: Option<&std::collections::HashSet<String>>,
+    ) -> crate::Result<u64> {
+        let Some(only) = only else {
+            return self.mark_active_vm_sessions_failed(ended_at).await;
+        };
+        let mut tx = self.begin_operation().await?;
+        let sql = portable_conn(
+            tx.as_mut(),
+            r#"
+            UPDATE sessions
+            SET status = 'failed',
+                ended_at = COALESCE(ended_at, ?)
+            WHERE CAST(org_id AS TEXT) = ?
+              AND id = ?
+              AND id LIKE 'vm-session-%'
+              AND status IN ('provisioning', 'running')
+            "#,
+        );
+        let mut failed = 0;
+        for session_id in only {
+            failed += sqlx::query(&sql)
+                .bind(ended_at)
+                .bind(self.tenant.org_id().as_str())
+                .bind(session_id)
+                .execute(tx.as_mut())
+                .await?
+                .rows_affected();
+        }
+        tx.commit().await?;
+        Ok(failed)
+    }
+
     pub async fn mark_active_vm_sessions_failed(&self, ended_at: &str) -> crate::Result<u64> {
         let mut tx = self.begin_operation().await?;
         let sql = portable_conn(
@@ -3294,6 +3490,32 @@ impl SessionStore {
         Ok(())
     }
 
+    /// Set the row's `started_at` to `started_at` (RFC 3339) only while it
+    /// holds the epoch (1970-01-01), which is no start: a daemon registered
+    /// that when an event without a time of its own read as 1970. A start
+    /// the row already knows is never replaced. Returns whether it was set.
+    pub async fn replace_epoch_started_at(
+        &self,
+        session_id: &str,
+        started_at: &str,
+    ) -> crate::Result<bool> {
+        let mut tx = self.begin_operation().await?;
+        let sql = portable_conn(
+            tx.as_mut(),
+            "UPDATE sessions SET started_at = ? \
+             WHERE id = ? AND CAST(org_id AS TEXT) = ? AND started_at LIKE '1970-01-01T%'",
+        );
+        let updated = sqlx::query(&sql)
+            .bind(started_at)
+            .bind(session_id)
+            .bind(self.tenant.org_id().as_str())
+            .execute(tx.as_mut())
+            .await?
+            .rows_affected();
+        tx.commit().await?;
+        Ok(updated > 0)
+    }
+
     /// Replace the row's `runtime_config` alone, leaving its lifecycle and
     /// agent columns as they are: a direct session's re-registration
     /// (`PUT /api/v1/sessions/{id}/direct`) rewrites the host and description
@@ -3386,6 +3608,33 @@ impl SessionStore {
         let merged = self.affinity_merged_with_row_on(tx.as_mut(), session_id, affinity).await?;
         refuse_binding_outside_governing_sources(&merged, None)?;
         let written = self.write_account_affinity_on(tx.as_mut(), session_id, &merged).await?;
+        tx.commit().await?;
+        Ok(written)
+    }
+
+    /// Record the workspace facts of a launch of the session (the
+    /// repositories the workspace includes, and whether the session's view is
+    /// a subset of it) on its row, beside the exposure set
+    /// (`specs/Credentials-Management.md`, "What the record holds, and how it
+    /// grows"). A launch records its own facts, so they replace any an
+    /// earlier launch of the session recorded (a resume launches again); the
+    /// exposure set, the allow-lists and the binding are left as the row has
+    /// them, so recording the facts never changes which accounts may take the
+    /// session over. Returns `false` when no row of this tenant has
+    /// `session_id`.
+    pub async fn record_workspace_facts(
+        &self,
+        session_id: &str,
+        facts: &ah_domain_types::WorkspaceFacts,
+    ) -> crate::Result<bool> {
+        let mut tx = self.begin_operation().await?;
+        self.lock_session_row(tx.as_mut(), session_id).await?;
+        let Some(mut affinity) = self.affinity_on(tx.as_mut(), session_id).await? else {
+            tx.commit().await?;
+            return Ok(false);
+        };
+        affinity.workspace_facts = Some(facts.clone());
+        let written = self.write_account_affinity_on(tx.as_mut(), session_id, &affinity).await?;
         tx.commit().await?;
         Ok(written)
     }
@@ -3524,7 +3773,8 @@ impl SessionStore {
             UPDATE sessions
             SET associated_account = ?, associated_provider = ?, account_lineage = ?,
                 effective_allowed_providers = ?, effective_allowed_accounts = ?,
-                history_exposed_repositories = ?, governing_data_sources = ?
+                history_exposed_repositories = ?, governing_data_sources = ?,
+                workspace_facts = ?
             WHERE id = ? AND CAST(org_id AS TEXT) = ?
             "#,
         );
@@ -3540,6 +3790,7 @@ impl SessionStore {
             )?)
             .bind(encode_json_list(&affinity.history_exposed_repositories)?)
             .bind(encode_json_list(&affinity.governing_data_sources)?)
+            .bind(encode_workspace_facts(affinity.workspace_facts.as_ref())?)
             .bind(session_id)
             .bind(self.tenant.org_id().as_str())
             .execute(&mut *conn)
@@ -3772,7 +4023,8 @@ impl SessionStore {
                    starting_point_fallback_reason,
                    associated_account, associated_provider, account_lineage,
                    effective_allowed_providers, effective_allowed_accounts,
-                   history_exposed_repositories, priority, origin_front_end, governing_data_sources
+                   history_exposed_repositories, priority, origin_front_end, governing_data_sources,
+                   workspace_facts
             FROM sessions
             WHERE CAST(org_id AS TEXT) = ?{team_clause}
             ORDER BY started_at DESC
@@ -3819,7 +4071,8 @@ impl SessionStore {
                    starting_point_fallback_reason,
                    associated_account, associated_provider, account_lineage,
                    effective_allowed_providers, effective_allowed_accounts,
-                   history_exposed_repositories, priority, origin_front_end, governing_data_sources
+                   history_exposed_repositories, priority, origin_front_end, governing_data_sources,
+                   workspace_facts
             FROM sessions
             WHERE CAST(org_id AS TEXT) = ?{team_clause} AND status = ?
             ORDER BY started_at DESC
@@ -5310,6 +5563,10 @@ pub struct FeedbackRequestFilter {
     pub feedback_type: Option<FeedbackType>,
     /// Filter by session ID
     pub session_id: Option<String>,
+    /// Only the requests whose `reframes` names this inbox item: the
+    /// Manager's reframed questions of it (`specs/Manager-Agent.md`
+    /// FM-AREQ55).
+    pub reframes_item_id: Option<String>,
     /// Maximum number of results to return
     pub limit: Option<i64>,
     /// Number of results to skip (for pagination)
@@ -5904,6 +6161,15 @@ impl<'a> FeedbackRequestStore<'a> {
             sql.push_str(" AND origin_channel = ?");
         }
 
+        if filter.reframes_item_id.is_some() {
+            // `reframes` is JSONB on PostgreSQL and JSON text on SQLite.
+            sql.push_str(if is_postgres {
+                " AND reframes ->> 'inboxItemId' = ?"
+            } else {
+                " AND json_extract(reframes, '$.inboxItemId') = ?"
+            });
+        }
+
         match filter.order {
             FeedbackRequestOrder::NewestCreated => {
                 sql.push_str(" ORDER BY created_at DESC, id DESC");
@@ -5964,6 +6230,10 @@ impl<'a> FeedbackRequestStore<'a> {
 
         if let Some(ref origin_channel) = filter.origin_channel {
             query = query.bind(origin_channel);
+        }
+
+        if let Some(ref item_id) = filter.reframes_item_id {
+            query = query.bind(item_id);
         }
 
         let rows = query.fetch_all(tx.as_mut()).await?;
@@ -6485,6 +6755,30 @@ impl<'a> FeedbackRequestStore<'a> {
     ) -> crate::Result<Option<FeedbackRequestRecord>> {
         let exploration_json = serde_json::to_string(exploration)?;
         let mut tx = self.begin_operation().await?;
+        let is_postgres = crate::db_time::conn_is_postgres(tx.as_mut());
+        let org_expression = if is_postgres { "CAST(? AS UUID)" } else { "?" };
+        // Take the write lock before the read. The update below is
+        // conditional on what this transaction reads, so it must not read
+        // first: on SQLite (WAL) a transaction that has read cannot wait for
+        // the write lock, because another writer's commit makes its snapshot
+        // stale, and SQLite answers SQLITE_BUSY_SNAPSHOT ("database is
+        // locked") at once, whatever the busy timeout. A write as the first
+        // statement is retried under the busy timeout with a fresh snapshot,
+        // as `BEGIN IMMEDIATE` would be
+        // (<https://www.sqlite.org/rescode.html#busy_snapshot>). On
+        // PostgreSQL it takes the row lock, so two explorers are ordered.
+        let lock = portable_conn(
+            tx.as_mut(),
+            &format!(
+                "UPDATE feedback_requests SET updated_at = updated_at \
+                 WHERE id = ? AND org_id = {org_expression}"
+            ),
+        );
+        sqlx::query(&lock)
+            .bind(id.0)
+            .bind(self.tenant.org_id().as_str())
+            .execute(tx.as_mut())
+            .await?;
         let current = self
             .get_on(tx.as_mut(), id)
             .await?
@@ -6493,8 +6787,6 @@ impl<'a> FeedbackRequestStore<'a> {
             let _ = tx.rollback().await;
             return Ok(None);
         }
-        let is_postgres = crate::db_time::conn_is_postgres(tx.as_mut());
-        let org_expression = if is_postgres { "CAST(? AS UUID)" } else { "?" };
         let json_expression = if is_postgres { "CAST(? AS JSONB)" } else { "?" };
         let timestamp_expression = if is_postgres {
             "CAST(? AS TIMESTAMPTZ)"
@@ -9404,6 +9696,185 @@ mod tests {
         let config: serde_json::Value =
             serde_json::from_str(row.agent_config.as_deref().unwrap()).unwrap();
         assert_eq!(config["model"], "sonnet", "{config}");
+    }
+
+    /// FHA-M8 G1: a hub replica's session store records the replica as the
+    /// owner of each session it inserts, in the insert's transaction, and a
+    /// second insert of the same session (the task handler and the session
+    /// store persist it in either order) does not move it. A store with no
+    /// owner, as on a single-node server, records none.
+    ///
+    /// Fails if the owner row is missing, moved, or written without an owner.
+    #[tokio::test]
+    async fn a_replica_records_itself_as_the_owner_of_the_sessions_it_inserts() {
+        let db = setup_test_db().await;
+        let tenant = TenantContext::default();
+        let on_a = SessionStore::new(db.pool(), &tenant).with_owner_node(Some("a".into()));
+        let on_b = SessionStore::new(db.pool(), &tenant).with_owner_node(Some("b".into()));
+        let single = SessionStore::new(db.pool(), &tenant);
+        on_a.insert(&SessionRecord::new(
+            "s-a",
+            "running",
+            "2026-12-01T00:00:00Z",
+        ))
+        .await
+        .expect("insert on a");
+        on_b.insert(&SessionRecord::new(
+            "s-a",
+            "running",
+            "2026-12-01T00:00:00Z",
+        ))
+        .await
+        .expect("insert the same session again on b");
+        single
+            .insert(&SessionRecord::new(
+                "s-none",
+                "running",
+                "2026-12-01T00:00:00Z",
+            ))
+            .await
+            .expect("insert with no owner");
+        let owners = crate::SessionOwnerStore::new(db.pool());
+        assert_eq!(owners.owner_of("s-a").await.unwrap().as_deref(), Some("a"));
+        assert_eq!(owners.owner_of("s-none").await.unwrap(), None);
+    }
+
+    /// FHA-M8 G1: the replica whose executor claims a queued session owns
+    /// it, whichever replica inserted it; a lost claim moves nothing.
+    ///
+    /// Fails if ownership stays with the inserting replica after another
+    /// replica's executor claimed the session, or moves on a lost claim.
+    #[tokio::test]
+    async fn the_replica_that_claims_a_queued_session_owns_it() {
+        let db = setup_test_db().await;
+        let tenant = TenantContext::default();
+        let on_a = SessionStore::new(db.pool(), &tenant).with_owner_node(Some("a".into()));
+        let on_b = SessionStore::new(db.pool(), &tenant).with_owner_node(Some("b".into()));
+        on_a.insert(&SessionRecord::new("q", "queued", "2026-12-01T00:00:00Z"))
+            .await
+            .expect("insert on a");
+        assert!(on_b.claim_queued("q").await.expect("b claims"));
+        assert!(!on_a.claim_queued("q").await.expect("a's claim loses"));
+        let owners = crate::SessionOwnerStore::new(db.pool());
+        assert_eq!(owners.owner_of("q").await.unwrap().as_deref(), Some("b"));
+        assert_eq!(on_a.get("q").await.unwrap().unwrap().status, "provisioning");
+    }
+
+    /// FHA-M8 G1: every path that makes a session live records its owner in
+    /// the same transaction. A dormant session resumed through the
+    /// compare-and-set on replica `a` is owned by `a` the moment it is
+    /// `resuming`, so a replica `b` starting then adopts nothing; a revived
+    /// session (interrupted, back to running) likewise. A move into a status
+    /// that is not live records nothing.
+    ///
+    /// Fails if the move and the owner are separate writes (b would adopt a
+    /// session a is resuming).
+    #[tokio::test]
+    async fn a_live_transition_records_its_owner_in_the_same_transaction() {
+        let db = setup_test_db().await;
+        let tenant = TenantContext::default();
+        let on_a = SessionStore::new(db.pool(), &tenant).with_owner_node(Some("a".into()));
+        let single = SessionStore::new(db.pool(), &tenant);
+        for (id, status) in [
+            ("dormant", "dormant"),
+            ("stopped", "interrupted"),
+            ("q", "queued"),
+        ] {
+            single
+                .insert(&SessionRecord::new(id, status, "2026-12-04T00:00:00Z"))
+                .await
+                .expect("insert with no owner");
+        }
+        let owners = crate::SessionOwnerStore::new(db.pool());
+
+        assert!(on_a.compare_and_set_status("dormant", &["dormant"], "resuming").await.unwrap());
+        assert!(on_a.revive_interrupted_session("stopped").await.unwrap());
+        assert!(on_a.compare_and_set_status("q", &["queued"], "queued").await.unwrap());
+        assert_eq!(
+            owners.owner_of("dormant").await.unwrap().as_deref(),
+            Some("a")
+        );
+        assert_eq!(
+            owners.owner_of("stopped").await.unwrap().as_deref(),
+            Some("a")
+        );
+        assert_eq!(
+            owners.owner_of("q").await.unwrap(),
+            None,
+            "not live: no owner"
+        );
+        assert!(
+            owners.adopt_unowned("b").await.unwrap().is_empty(),
+            "a replica starting now adopts none of a's live sessions"
+        );
+    }
+
+    /// FHA-M9 G2: a session that ends loses its executor route row, through
+    /// either status write; a session that stays live keeps it. Fails if a
+    /// route row could outlive its session.
+    #[tokio::test]
+    async fn an_ended_session_loses_its_executor_route() {
+        let db = setup_test_db().await;
+        let tenant = TenantContext::default();
+        let store = SessionStore::new(db.pool(), &tenant);
+        let routes = crate::ExecutorSessionRouteStore::new(db.pool());
+        for id in ["ended-by-update", "ended-by-cas", "still-running"] {
+            store
+                .insert(&SessionRecord::new(id, "running", "2026-12-06T00:00:00Z"))
+                .await
+                .expect("insert");
+            routes
+                .upsert(&crate::ExecutorSessionRoute {
+                    session_id: id.to_string(),
+                    org_id: None,
+                    executor_id: "exec".to_string(),
+                    executor_session_id: id.to_string(),
+                })
+                .await
+                .unwrap();
+        }
+        store
+            .update_status("ended-by-update", "completed", Some("2026-12-06T01:00:00Z"))
+            .await
+            .unwrap();
+        assert!(
+            store
+                .compare_and_set_status("ended-by-cas", &["running"], "failed")
+                .await
+                .unwrap()
+        );
+        store.update_status("still-running", "running", None).await.unwrap();
+        assert_eq!(routes.get("ended-by-update").await.unwrap(), None);
+        assert_eq!(routes.get("ended-by-cas").await.unwrap(), None);
+        assert!(routes.get("still-running").await.unwrap().is_some());
+    }
+
+    /// FHA-M8 G1: a hub replica fails only the active VM sessions it owns.
+    ///
+    /// Fails if a session outside the owned set is failed, or one inside it
+    /// is left running.
+    #[tokio::test]
+    async fn mark_active_vm_sessions_failed_among_fails_only_the_owned_sessions() {
+        let db = setup_test_db().await;
+        let tenant = TenantContext::default();
+        let store = SessionStore::new(db.pool(), &tenant);
+        for id in ["vm-session-mine", "vm-session-peers"] {
+            test_insert_minimal_session_row(db.pool(), id, tenant.org_id().as_str())
+                .await
+                .expect("insert session row");
+        }
+        let mine = std::collections::HashSet::from(["vm-session-mine".to_string()]);
+        let failed = store
+            .mark_active_vm_sessions_failed_among("2026-12-01T00:00:00Z", Some(&mine))
+            .await
+            .expect("fail owned VM sessions");
+        assert_eq!(failed, 1);
+        let status = |id: &'static str| {
+            let store = &store;
+            async move { store.get(id).await.unwrap().unwrap().status }
+        };
+        assert_eq!(status("vm-session-mine").await, "failed");
+        assert_eq!(status("vm-session-peers").await, "running");
     }
 
     #[tokio::test]

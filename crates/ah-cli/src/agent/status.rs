@@ -515,6 +515,16 @@ impl AgentStatusArgs {
                     String::from_utf8_lossy(&e.approved_by)
                 );
             }
+            SessionEvent::BudgetConstraintExpired(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                println!(
+                    "[{}] BUDGET_CONSTRAINT_EXPIRED ({} {} {})",
+                    timestamp,
+                    String::from_utf8_lossy(&e.scope),
+                    String::from_utf8_lossy(&e.window),
+                    String::from_utf8_lossy(&e.unit)
+                );
+            }
             SessionEvent::ProxyRateLimitAbsorbed(e) => {
                 let timestamp = format_timestamp(e.timestamp);
                 println!(
@@ -769,6 +779,22 @@ impl AgentStatusArgs {
             // A runner's report to its daemon, never stored (Agent Session
             // Supervision §3.3).
             SessionEvent::RunnerReport(_) => {}
+            SessionEvent::ProxyOverloadHold(e) => {
+                println!(
+                    "[{}] PROVIDER_OVERLOAD {}: {} hand-offs, held {} ms",
+                    format_timestamp(e.timestamp / 1000),
+                    String::from_utf8_lossy(&e.phase),
+                    e.handoffs,
+                    e.held_ms
+                );
+            }
+            SessionEvent::OverloadResume(e) => {
+                println!(
+                    "[{}] OVERLOAD_RESUME {}",
+                    format_timestamp(e.timestamp / 1000),
+                    e.summary()
+                );
+            }
             // The account handoff a migration or a seed reads from the
             // recording, not a timeline entry this listing prints.
             SessionEvent::SessionAccountHandoff(_) => {}

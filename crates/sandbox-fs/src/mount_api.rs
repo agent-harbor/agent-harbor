@@ -207,6 +207,77 @@ pub(crate) enum ListedMount {
 /// `statx` mask bit for `stx_mnt_id` (<linux/stat.h>, Linux 5.8).
 const STATX_MNT_ID: libc::c_uint = 0x0000_1000;
 
+/// The kernel's `struct statx`, as `include/uapi/linux/stat.h` lays it out
+/// (<https://man7.org/linux/man-pages/man2/statx.2.html>).
+///
+/// Declared here rather than taken from `libc` because the `libc` crate
+/// defines `statx` and `struct statx` for musl only under its `musl_v1_2_3`
+/// cfg, which the static musl release build (`ah-musl-static`) does not set:
+/// with `libc::statx` that build failed to compile (release dry run
+/// 47895189469). The layout is the kernel's ABI, the same under every C
+/// library, and the call goes through `syscall(SYS_statx, ...)`, which both
+/// glibc and musl provide.
+#[repr(C)]
+struct KernelStatx {
+    stx_mask: u32,
+    stx_blksize: u32,
+    stx_attributes: u64,
+    stx_nlink: u32,
+    stx_uid: u32,
+    stx_gid: u32,
+    stx_mode: u16,
+    spare0: u16,
+    stx_ino: u64,
+    stx_size: u64,
+    stx_blocks: u64,
+    stx_attributes_mask: u64,
+    /// `stx_atime`, `stx_btime`, `stx_ctime`, `stx_mtime`: each a
+    /// `struct statx_timestamp` of 16 bytes.
+    timestamps: [[u64; 2]; 4],
+    stx_rdev_major: u32,
+    stx_rdev_minor: u32,
+    stx_dev_major: u32,
+    stx_dev_minor: u32,
+    stx_mnt_id: u64,
+    /// The rest of the 256 bytes the kernel reserves (`stx_dio_mem_align`
+    /// onwards); never read here.
+    spare: [u64; 13],
+}
+
+// The kernel ABI: 256 bytes, with `stx_mnt_id` at offset 0x90.
+const _: () = assert!(std::mem::size_of::<KernelStatx>() == 0x100);
+const _: () = assert!(std::mem::offset_of!(KernelStatx, stx_mnt_id) == 0x90);
+
+/// The id of the mount `fd` is on, from `statx(fd, "", AT_EMPTY_PATH,
+/// STATX_MNT_ID)`. An error when the call fails, and `Unsupported` when the
+/// kernel does not report the mount id (it needs Linux 5.8 or later).
+fn statx_mount_id(fd: BorrowedFd<'_>) -> std::io::Result<u64> {
+    // SAFETY: an all-zero `KernelStatx` is a valid value (plain integers).
+    let mut stx: KernelStatx = unsafe { std::mem::zeroed() };
+    // SAFETY: `stx` is valid, writable storage of the size statx(2) fills;
+    // the empty path with AT_EMPTY_PATH makes it describe `fd` itself.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_statx,
+            fd.as_raw_fd(),
+            c"".as_ptr(),
+            libc::AT_EMPTY_PATH,
+            STATX_MNT_ID,
+            &mut stx as *mut KernelStatx,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if stx.stx_mask & STATX_MNT_ID == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "statx did not report a mount id (Linux 5.8 or later is required)",
+        ));
+    }
+    Ok(stx.stx_mnt_id)
+}
+
 /// Open the mount `mount_id` at `mount_point` without following any
 /// symbolic link (`openat2` with `RESOLVE_NO_SYMLINKS`),
 /// and confirm by `statx(STATX_MNT_ID)` that the descriptor is on that very
@@ -249,28 +320,7 @@ pub(crate) fn open_listed_mount(mount_point: &Path, mount_id: u64) -> std::io::R
     }
     // SAFETY: the kernel returned a fresh file descriptor we now own.
     let fd = unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) };
-    // SAFETY: `stx` is valid storage for statx(2); the empty path with
-    // AT_EMPTY_PATH makes it describe `fd` itself.
-    let mut stx: libc::statx = unsafe { std::mem::zeroed() };
-    let rc = unsafe {
-        libc::statx(
-            fd.as_raw_fd(),
-            c"".as_ptr(),
-            libc::AT_EMPTY_PATH,
-            STATX_MNT_ID,
-            &mut stx,
-        )
-    };
-    if rc != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    if stx.stx_mask & STATX_MNT_ID == 0 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "statx did not report a mount id (Linux 5.8 or later is required)",
-        ));
-    }
-    if stx.stx_mnt_id != mount_id {
+    if statx_mount_id(fd.as_fd())? != mount_id {
         return Ok(ListedMount::Unreachable(
             "another mount is at its path (covered or replaced)",
         ));
@@ -702,18 +752,33 @@ mod tests {
     /// The mount id of the filesystem `path` is on, as statx reports it.
     fn mount_id_of(path: &Path) -> u64 {
         let fd = open_directory_no_symlinks(path).expect("open");
-        let mut stx: libc::statx = unsafe { std::mem::zeroed() };
-        let rc = unsafe {
-            libc::statx(
-                fd.as_raw_fd(),
-                c"".as_ptr(),
-                libc::AT_EMPTY_PATH,
-                super::STATX_MNT_ID,
-                &mut stx,
-            )
-        };
-        assert_eq!(rc, 0, "statx");
-        stx.stx_mnt_id
+        super::statx_mount_id(fd.as_fd()).expect("statx")
+    }
+
+    /// The raw `statx` call and its own `struct statx` read the same mount id
+    /// the kernel reports for the descriptor in `/proc/self/fdinfo/<fd>`
+    /// (`mnt_id:`, proc(5)), an independent source. Release dry run
+    /// 47895189469 failed because `libc::statx` does not exist on musl;
+    /// this pins the replacement against the kernel on every target.
+    #[test]
+    fn statx_mount_id_matches_the_kernels_fdinfo() {
+        for path in ["/", "/proc", "/dev"] {
+            let fd = open_directory_no_symlinks(Path::new(path)).expect("open");
+            let fdinfo = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", fd.as_raw_fd()))
+                .expect("fdinfo");
+            let expected: u64 = fdinfo
+                .lines()
+                .find_map(|line| line.strip_prefix("mnt_id:"))
+                .expect("fdinfo has mnt_id")
+                .trim()
+                .parse()
+                .expect("mnt_id is a number");
+            assert_eq!(
+                super::statx_mount_id(fd.as_fd()).expect("statx"),
+                expected,
+                "{path}"
+            );
+        }
     }
 
     /// A listed mount point that became a symbolic link, or that sits below

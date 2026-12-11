@@ -1,0 +1,97 @@
+#+TITLE: The approved never-block discard branches are not built, while the sandboxing specs report the sandbox as implemented
+# cspell:words subvolume
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: crates/sandbox-fs/src/policy.rs (=plan_write_policy=, static plan); crates/ah-config-types/src/sandbox.rs (=SandboxConfig=, no =discard= keys); crates/ah-cli (no =ah session discard-review=)
+  :spec: specs/Sandboxing/Agent-Harbor-Sandboxing-Strategies.md § Implementation Status, § 3.1, § 3.2; specs/Sandboxing/Local-Sandboxing-on-Linux.md § Implementation Status, § 5.5
+  :kind: gap
+  :severity: medium
+  :source: audit-ah-sandboxing, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  Strategies § 3.1 (approved 2026-12-06), its Linux realization § 5.5
+  (approved 2026-12-06) and Strategies § 3.2 (approved 2026-12-10) have no
+  implementation in the tree:
+
+  - The static posture still seals =/= and re-opens only the workspace,
+    =--mount-rw= paths, the private =/tmp= and =/dev/shm=, the overlays and
+    =/proc= (=plan_write_policy=, =seal_root: true=). A write to =$HOME= or
+    =/var/tmp= fails with =EROFS=. Dynamic mode still writes user-writable
+    host paths on the host.
+  - Nothing reads =/proc/self/mountinfo= for user-writable mounts, probes for
+    a witness, or branches a ZFS dataset or Btrfs subvolume at startup. No
+    configuration key =sandbox.discard.probe-depth=,
+    =sandbox.discard.max-branched-datasets=, =sandbox.discard.overlay-upper=,
+    =sandbox.discard.review-fetch-timeout=, =…review-export-timeout=,
+    =…review-hold=, =…export-retention= or =…export-max-size= exists.
+  - There is no =ah session discard-review= (nor its =export= and =ack=
+    subcommands), no =AH_DISCARD_EXPORTS= and no =discard-exports/= directory.
+  - None of § 5.5's gating tests exists
+    (=t_static_sandbox_write_to_user_writable_home_lands_in_discard_branch=,
+    =t_zfs_writable_dataset_is_branched_at_startup_and_destroyed_at_exit=,
+    =t_branch_cap_falls_back_to_overlay=,
+    =t_rest_job_discard_branches_destroyed_on_delete=,
+    =t_unbranchable_user_writable_path_is_reported=), and no milestone tracks
+    the work.
+
+  The specs do not mark this as planned. Strategies' Implementation Status
+  reads "Status: Implemented (=✓=)". The Linux spec's Implementation Status
+  marks static mode and session sandboxes =✓= and lists only the dynamic
+  supervisor as =🚧=; § 5.5 itself says only, under its tests, that "each
+  fails on the current tree".
+
+* Expected
+
+  Strategies § 3.1: "Inside the sandbox, a write to a path succeeds exactly
+  when the launching user could write that path on the host … Any other path
+  the launching user can write — a *discard branch* created at startup — not
+  kept." § 3.2: "Before the branch is destroyed, the session's review lists
+  each Git repository the session wrote to and what would be lost with it."
+  Linux § 5.5: "Every posture applies it: static mode, dynamic mode and the
+  REST =local-sandbox= jobs."
+
+  Until it is built, both Implementation Status sections should list § 3.1,
+  § 3.2 and § 5.5 as planned (and Strategies should not read "Implemented"),
+  so a reader does not take the never-block principle as the current
+  behaviour.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  At agents 3ea0520f05:
+  - specs/Sandboxing/Agent-Harbor-Sandboxing-Strategies.md:5-10, 53-76,
+    148-232, 234-452.
+  - specs/Sandboxing/Local-Sandboxing-on-Linux.md:6-19, 262-432 (406: "Each
+    fails on the current tree").
+  - crates/sandbox-fs/src/policy.rs:358-372 (the static writable list,
+    =seal_root: true=).
+  - crates/ah-config-types/src/sandbox.rs:178 (=SandboxConfig=: no
+    =discard= table).
+  - =git grep= at 3ea0520f05 for =discard-review=, =AH_DISCARD_EXPORTS=,
+    =max-branched-datasets= and the five test names: no hit in crates/ or
+    tests/.
+
+* Related
+
+  - Privileged-Daemon.md "Discard branches of writable datasets" (another
+    audit's scope) describes the daemon side.
+  - Agent-Safety-Prompts milestone S6 (the end-of-session review § 3.2
+    extends).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Run § 5.5's first gating test as written: a static sandbox writes a new
+  file in =$HOME= outside every designated directory. Check: the write
+  succeeds inside and the host has no such file after exit. Today the write
+  fails with =EROFS=. Negative controls (as § 5.5 lists): a workspace write
+  persists, a write to =/etc= fails, =~/.ssh= stays hidden, the protected
+  configuration stays read-only.

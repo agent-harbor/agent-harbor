@@ -106,26 +106,60 @@ impl AttachPlacement {
 
 /// The placement already attached to `session_id`, if any.
 ///
-/// Pane markers are authoritative where the backend keeps them apart from
-/// window titles (tmux pane options, zellij pane names). Otherwise — no
-/// markers at all, or markers that are window titles (GNU screen), where a
-/// window placement keeps its own title instead of a marker — the first
-/// window whose title contains `title` (the session's default window title
-/// when `None`) is reported. A failure to list windows in the fallback is
-/// treated as "none found": the worst case is a second window, never a
-/// refusal to open the first.
+/// See [`find_marked_placement`]; the title searched when the backend has no
+/// separate pane markers is `title`, or the session's default window title
+/// when `None`.
 pub fn find_attach_placement(
     mux: &(impl Multiplexer + ?Sized),
     session_id: &str,
     title: Option<&str>,
 ) -> Result<Option<TaggedPane>, AwMuxError> {
-    match mux.find_tagged_panes(ATTACH_SESSION_MARKER, session_id) {
+    let title = title.map(ToOwned::to_owned).unwrap_or_else(|| attach_window_title(session_id));
+    Ok(find_marked_placement(
+        mux,
+        ATTACH_SESSION_MARKER,
+        session_id,
+        &title,
+    )?)
+}
+
+/// The first live pane marked `key = value`, if any: the find half of every
+/// find-then-focus placement (attachments here, workspace tools in
+/// [`crate::workspace_tool_placement`]).
+///
+/// Pane markers are authoritative where the backend keeps them apart from
+/// window titles (tmux pane options, zellij pane names). Otherwise — no
+/// markers at all, or markers that are window titles (GNU screen), where a
+/// window placement keeps its own title instead of a marker — the first
+/// window whose title is exactly `title` is reported
+/// ([`Multiplexer::list_windows_titled`]; a substring match would take the
+/// window of session `s-10` for that of `s-1`), as a [`TaggedPane`] whose
+/// pane is the window itself. A failure to list windows in the fallback, or
+/// is treated as "none found"; a backend that cannot match a title exactly
+/// falls back to its substring lookup ([`Multiplexer::list_windows`]), as
+/// before exact matching existed. The worst case is a second window, never a
+/// refusal to open the first; only the substring fallback can still take
+/// another session's window (`s-10`'s for `s-1`).
+pub fn find_marked_placement(
+    mux: &(impl Multiplexer + ?Sized),
+    key: &str,
+    value: &str,
+    title: &str,
+) -> Result<Option<TaggedPane>, MuxError> {
+    match mux.find_tagged_panes(key, value) {
         Ok(panes) if !panes.is_empty() => Ok(panes.into_iter().next()),
         Ok(_) if !mux.pane_markers_replace_window_titles() => Ok(None),
-        Ok(_) | Err(MuxError::NotAvailable(_)) => {
-            let title =
-                title.map(ToOwned::to_owned).unwrap_or_else(|| attach_window_title(session_id));
-            match mux.list_windows(Some(&title)) {
+        Ok(_) | Err(MuxError::NotAvailable(_)) => match mux.list_windows_titled(title) {
+            Ok(windows) => Ok(windows.into_iter().next().map(|window| TaggedPane {
+                pane: window.clone(),
+                window,
+            })),
+            // Backends without an exact-title lookup (iTerm2, Ghostty, Tilix,
+            // Windows Terminal, the editor backends) keep the substring
+            // lookup they had before exact matching existed, so a second
+            // press still focuses there; the `s-1`/`s-10` collision remains
+            // on those backends only (M3 Follow-up Tasks).
+            Err(MuxError::NotAvailable(_)) => match mux.list_windows(Some(title)) {
                 Ok(windows) => Ok(windows.into_iter().next().map(|window| TaggedPane {
                     pane: window.clone(),
                     window,
@@ -134,13 +168,23 @@ pub fn find_attach_placement(
                     tracing::warn!(
                         multiplexer = mux.id(),
                         error = %err,
-                        "could not list windows to find an existing attachment; opening a new one"
+                        marker = key,
+                        "could not list windows to find an existing placement; opening a new one"
                     );
                     Ok(None)
                 }
+            },
+            Err(err) => {
+                tracing::warn!(
+                    multiplexer = mux.id(),
+                    error = %err,
+                    marker = key,
+                    "could not list windows to find an existing placement; opening a new one"
+                );
+                Ok(None)
             }
-        }
-        Err(err) => Err(err.into()),
+        },
+        Err(err) => Err(err),
     }
 }
 
@@ -219,9 +263,9 @@ pub fn open_or_focus_attach<M: Multiplexer>(
     })
 }
 
-/// Bring an existing placement to the front, best effort: an attachment that
+/// Bring an existing placement to the front, best effort: a placement that
 /// is already open and cannot be focused is still not duplicated.
-fn focus_existing(mux: &(impl Multiplexer + ?Sized), existing: &TaggedPane) {
+pub(crate) fn focus_existing(mux: &(impl Multiplexer + ?Sized), existing: &TaggedPane) {
     if let Err(err) = mux.focus_window(&existing.window) {
         tracing::debug!(multiplexer = mux.id(), error = %err, "focus_window failed");
     }
@@ -297,6 +341,15 @@ mod tests {
                 .borrow()
                 .iter()
                 .filter(|(_, t)| title.is_none_or(|title| t.contains(title)))
+                .map(|(id, _)| id.clone())
+                .collect())
+        }
+        fn list_windows_titled(&self, title: &str) -> Result<Vec<WindowId>, MuxError> {
+            Ok(self
+                .windows
+                .borrow()
+                .iter()
+                .filter(|(_, t)| t == title)
                 .map(|(id, _)| id.clone())
                 .collect())
         }

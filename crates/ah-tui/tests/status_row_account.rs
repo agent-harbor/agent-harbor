@@ -697,14 +697,18 @@ fn default_layout() -> StatusBarLayout {
 }
 
 /// The Agent Activity view's template before M16, which names `{runway}`.
+///
+/// Its `{leader}` keeps the caption's wording of before SVSB-AREQ20 as the
+/// template's text, `then key`, which a user's template may write.
 const RUNWAY_ACTIVITY_TEMPLATE: &str = "{inbox} {next} {new} {help} {spacer} {model} {cost} \
                                         {cost-rate} {runway} {context} {halts} {changes} \
-                                        {shared} {spacer} {tools} {switch} {acp} {leader}";
+                                        {shared} {spacer} {tools} {switch} {acp} {leader} then key";
 
-/// The native live recorder's template before M16, which names `{runway}`.
+/// The native live recorder's template before M16, which names `{runway}`,
+/// with the caption's wording of before SVSB-AREQ20 as the leader's text.
 const RUNWAY_TEMPLATE: &str = "{inbox} {next} {new} {help} {spacer} {model} {cost} {cost-rate} \
                                {runway} {context} {halts} {changes} {shared} {spacer} {tools} \
-                               {switch} {leader}";
+                               {switch} {leader} then key";
 
 // ---------------------------------------------------------------------------
 // The runway segment

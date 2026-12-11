@@ -1,0 +1,23 @@
+-- Copyright 2026 Schelling Point Labs Inc
+-- SPDX-License-Identifier: AGPL-3.0-only
+
+-- The workspace facts of a session's launch (specs/Credentials-Management.md,
+-- "History exposure, in general" and "What the record holds, and how it
+-- grows"; FM2 Spec Changes record 23, approved 2026-12-07).
+--
+-- The workspace metadata seeds a session's exposure record at session start
+-- with the repositories the workspace includes and whether the session's
+-- view is a subset of it. These facts are recorded beside the exposure set,
+-- not in it: a repository the workspace includes and the view parks never
+-- entered the session's context, so it does not narrow which accounts may
+-- take the session over (history_exposed_repositories stays GovernedRepos(S)).
+--
+-- * `workspace_facts`: NULL until a launch records them, else a JSON object
+--   ah_domain_types::WorkspaceFacts ({repositories?, view_is_subset?}). A
+--   launch of the session writes its own (ah_local_db::SessionStore::
+--   record_workspace_facts), replacing an earlier launch's; every other
+--   affinity write that carries none keeps the row's. A fork, resume or seed
+--   inherits its parent's exposure set, not these.
+--
+-- Rows written before this migration read as unrecorded (NULL).
+ALTER TABLE sessions ADD COLUMN workspace_facts TEXT;

@@ -1,0 +1,43 @@
+#+TITLE: The brand guide says the logo has six rows of circles, but its own diagram and every logo asset have five
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/Brand-Style-Guide.md
+  :kind: contradiction
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Brand-Style-Guide.md vs scripts/app_icon/icon.py and the logo assets
+  :END:
+
+* Observed
+  specs/Brand-Style-Guide.md § Logo (line 73@0abed1535a): "The logo is a
+  diamond-shaped pattern of filled circles arranged in six rows". The diagram
+  right below (lines 76-82) labels row 1 to row 5, and the § Logo Gradient
+  table (lines 142-155) places c1..c12 in "Top", "Row 2", "Row 3", "Row 4" and
+  "Bottom": five rows.
+
+  The assets have five rows: =scripts/app_icon/icon.py= =DOT_CENTRES=
+  (lines 38-44@0abed1535a) uses y = 23.5, 77.5, 130.5, 184.5, 237.5;
+  =apps/agent-harbor.com/public/logo.png= and
+  =assets/agent-harbor-logo-ascii.txt= show five rows.
+
+* Expected
+  The brand guide's description of the logo agrees with its diagram: five rows.
+
+* Evidence
+  Inferred from reading at 0abed1535a; nothing was run. Unchanged at
+  origin/agents e7c6710207.
+
+* Suggested direction
+  Change "six rows" to "five rows".
+
+* Related
+  2026-12-10-the-tray-icon-and-loading-page-draw-a-13-dot-mark-that-the-gui-spec-calls-the-logo-but-the-logo-has-12-dots.org
+  (same audit; the logo's dot count).
+
+* Confirmation
+  Not yet confirmed. A spec lint is enough: a test in
+  scripts/app_icon/test_app_icon.py that counts the distinct y values of
+  =DOT_CENTRES= (5) and asserts the brand guide's § Logo sentence names the same
+  number. Exact comparison; any platform.

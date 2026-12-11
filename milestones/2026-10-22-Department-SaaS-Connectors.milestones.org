@@ -5095,6 +5095,12 @@
       commits: none yet (proposed 2026-12-01 on branch gated-dropin)
       approval: _Approved 2026-12-01 by ZK (drop-in package)._
 
+    - spec: specs/Department-SaaS-Connectors.md
+      sections: Drop-In Gated Executors (Surface 3: "The list is judged whole")
+      summary: A paginated wrapped `tools/list` is withheld from the agent, and a `tools/call` before the first list is refused.
+      commits: the gateway hook (b058bdf700, agents 24331dba192b); the text approved 2026-12-07
+      approval: _Approved 2026-12-07 by ZK (M9 list rules)._
+
 ** M10: HTTP Gate for REST APIs in the Egress Broker
    :PROPERTIES:
    :status: planned

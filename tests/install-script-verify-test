@@ -158,4 +158,42 @@ done
 ISH_ENV=()
 refuse_malformed "linux --version '../../evil'" "$apt_bin" "$ubuntu" "../../evil"
 
-ish_finish install-script-verify "the install verifies ah, oq, agentharborfs-fuse and the Electron app and fails on a broken one; --version is refused on Linux before any command and selects the DMG on macOS"
+# --- ripgrep: a soft dependency, named with its fix when it is missing ------
+# specs/Packaging.md § System Dependencies, "agent-harbor-ai-tools" (approved
+# 2026-12-10): after an install, a host without `rg` on PATH is told that
+# nothing fails and how to install it for its distribution. The fake PATH has
+# no rg unless the case adds one.
+note="ripgrep (rg) is not installed"
+rg_case() { # rg_case WHAT BIN OS_RELEASE FIX
+  ish_run "$2" "$3" "stdin:dash" "$bundle" --yes
+  expect_rc "$1" 0
+  expect_contains "$1" "$out" "$note"
+  expect_contains "$1" "$out" "$4"
+  clean_installed "$2"
+}
+rg_case "rg apt" "$apt_bin" "$ubuntu" "sudo apt-get install ripgrep"
+rg_case "rg fedora" "$(bin_for rg-fedora dnf rpm)" "$(osr rg-fedora ID=fedora)" "sudo dnf install ripgrep"
+rg_case "rg rocky" "$(bin_for rg-rocky dnf rpm)" "$(osr rg-rocky ID=rocky ID_LIKE="rhel centos fedora")" \
+  "enable EPEL (https://docs.fedoraproject.org/en-US/epel/getting-started/), then: sudo dnf install ripgrep"
+rg_case "rg arch" "$(bin_for rg-arch pacman)" "$(osr rg-arch ID=arch)" "sudo pacman -S ripgrep"
+
+# With rg on PATH there is no note, and a dry run (which installs nothing)
+# prints none either.
+printf '#!/bin/sh\nexit 0\n' >"${apt_bin}/rg"
+chmod +x "${apt_bin}/rg"
+ish_run "$apt_bin" "$ubuntu" "stdin:dash" "$bundle" --yes
+expect_rc "rg present" 0
+expect_lacks "rg present" "$out" "$note"
+clean_installed "$apt_bin"
+rm -f "${apt_bin:?}/rg"
+ish_run "$apt_bin" "$ubuntu" "stdin:dash" "$bundle" --dry-run
+expect_lacks "rg dry run" "$out" "$note"
+
+# The hints the bundle runs above, and the two it cannot reach here (Alpine
+# needs bash installed first; an unknown host is refused before installing).
+for pair in "alpine|sudo apk add ripgrep" "unknown|install ripgrep"; do
+  got="$(bash -c 'source "$1/install/lib/common.sh"; ripgrep_fix_hint "$2"' _ "$root" "${pair%%|*}" 2>&1)"
+  if [[ "$got" == "${pair#*|}" ]]; then pass; else fail "[rg hint ${pair%%|*}] got '${got}', want '${pair#*|}'"; fi
+done
+
+ish_finish install-script-verify "the install verifies ah, oq, agentharborfs-fuse and the Electron app and fails on a broken one; --version is refused on Linux before any command and selects the DMG on macOS; a host without ripgrep is told how to install it"

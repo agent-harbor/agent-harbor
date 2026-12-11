@@ -26,6 +26,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use ah_domain_types::manager_feed_launch::NO_MODEL_FALLBACK_ENV;
 use ah_domain_types::manager_feed_launch::{
     ManagerFeedLaunch, ManagerFeedLaunchKind, ManagerLaunchConfig,
 };
@@ -119,12 +120,21 @@ pub fn plan(
     for (name, value) in SEED_AGENT_ENV {
         env.insert((*name).to_string(), (*value).to_string());
     }
+    // `manager.model-fallback = false`: S and every fork fail a turn whose
+    // model is refused rather than continue on another (Manager-Agent.md §
+    // The seed script, "When the model is refused"). In the environment they
+    // share, so the launch configuration carries it to the event forks.
+    if !seed.model_fallback {
+        env.insert(NO_MODEL_FALLBACK_ENV.to_string(), "1".to_string());
+    }
     let launch_config = ManagerLaunchConfig {
         workdir: Some(cwd.to_path_buf()),
         env: env.clone(),
         append_system_prompt_file: Some(system_prompt_file.clone()),
         pinned_executor: None,
         sandbox: seed.sandbox,
+        account: seed.account.clone(),
+        model: seed.model.clone(),
     };
     let shared_config = launch_config.clone();
     let common = |args: &mut Vec<String>| {
@@ -145,6 +155,16 @@ pub fn plan(
         // 2026-12-04): stated, never left to the launching user's defaults,
         // since remote mode refuses the sandbox without the network.
         args.extend(seed.sandbox.launcher_args());
+        // One account for S and every fork: Claude Code's native fork works
+        // only on one account (Manager-Agent.md).
+        if let Some(account) = &seed.account {
+            args.extend(["--account".to_string(), account.clone()]);
+        }
+        // One model for S and every fork: the workspace's `manager.model`
+        // (Manager-Agent.md § The seed script, "One model").
+        if let Some(model) = &seed.model {
+            args.extend(["--model".to_string(), model.clone()]);
+        }
     };
 
     let baseline_launch = ManagerFeedLaunch {
@@ -289,6 +309,57 @@ fn this_build_ah(running: &Path) -> std::path::PathBuf {
     } else {
         running.to_path_buf()
     }
+}
+
+/// The workspace's `manager.model`, as the standard precedence chain
+/// resolves it from `workspace` (`AH_MANAGER_MODEL`, then the repo-user,
+/// repo, workspace, user and system `[manager] model`): the model S and every
+/// fork of it run (Manager-Agent.md § The seed script, "One model"). `None`
+/// when no layer sets it, and each process runs the agent's default.
+///
+/// # Errors
+///
+/// The configuration cannot be loaded, or a layer holds a value that is not a
+/// model name.
+pub fn workspace_manager_model(workspace: &Path) -> Result<Option<String>> {
+    let config = crate::config::load_config(Some(&workspace.to_string_lossy()), None, None)
+        .context("loading the workspace's configuration for manager.model")?;
+    let (_, model) =
+        crate::manager_session_agent::layered_manager_agent(None, None, &config.provenance)?;
+    Ok(model)
+}
+
+/// The workspace's `manager.model-fallback`, as the standard precedence
+/// chain resolves it from `workspace` (`true` when no layer sets it): whether
+/// Claude Code may run S and its forks on another model when theirs is
+/// refused.
+///
+/// # Errors
+///
+/// The configuration cannot be loaded, or a layer holds a value that is not a
+/// boolean.
+pub fn workspace_model_fallback(workspace: &Path) -> Result<bool> {
+    let config = crate::config::load_config(Some(&workspace.to_string_lossy()), None, None)
+        .context("loading the workspace's configuration for manager.model-fallback")?;
+    crate::manager_session_agent::layered_model_fallback(&config.provenance)
+}
+
+/// What `ah manager tui --print-seed` prints: the script, system prompt,
+/// allowed tools, watches, the names of the inherited variables (their
+/// values may be private), the sandbox, the model and whether Claude Code may
+/// substitute another.
+pub fn printed_seed(seed: &SeedAssembly) -> serde_json::Value {
+    serde_json::json!({
+        "script": seed.script,
+        "systemPrompt": seed.system_prompt,
+        "allowedTools": seed.allowed_tools,
+        "watches": seed.watches,
+        "inheritedEnv": seed.env.keys().collect::<Vec<_>>(),
+        "operatorEnv": seed.operator_env.keys().collect::<Vec<_>>(),
+        "sandbox": seed.sandbox.as_str(),
+        "model": seed.model,
+        "modelFallback": seed.model_fallback,
+    })
 }
 
 /// The body that registers S with the local server, so its Manager forks S

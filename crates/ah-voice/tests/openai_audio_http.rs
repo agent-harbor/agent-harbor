@@ -353,3 +353,31 @@ async fn a_control_url_entry_reaches_the_engine_on_the_manifest_port() {
         "nothing but the manifest went to the control port"
     );
 }
+
+/// A server that streams its WAV (Kokoro-FastAPI does by default) cannot know
+/// the data length when it writes the header, so it writes a placeholder
+/// (0xFFFFFFFF here). The client takes the length from the bytes it received.
+/// Found by IN2's live check against the voice executor on 2026-12-07.
+#[tokio::test]
+async fn a_streamed_wav_with_a_placeholder_length_is_accepted() {
+    let mut streamed = wav(15, 24_000);
+    // RIFF chunk size at 4..8 and the data chunk size at 40..44 (the canonical
+    // 44-byte header hound writes).
+    streamed[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+    streamed[40..44].copy_from_slice(&u32::MAX.to_le_bytes());
+    let (base, _) = start(Seen {
+        speech_body: Some(streamed),
+        ..Default::default()
+    })
+    .await;
+    let mut def = definition("streamed", &base);
+    def.voice = Some("af_heart".into());
+    let tts = OpenAiAudioTtsBackend::from_backend_definition(&def).unwrap();
+    let out = tts.synthesize("Hello.", TtsOptions::default()).await.unwrap();
+    assert_eq!(out.sample_rate_hz, 24_000);
+    assert_eq!(out.channels, 1);
+    assert_eq!(
+        out.duration_ms, 1500,
+        "the length comes from the received bytes"
+    );
+}

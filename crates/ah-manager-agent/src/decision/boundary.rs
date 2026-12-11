@@ -152,13 +152,20 @@ impl ConsentBoundary {
         }
     }
 
-    /// Whether a given action kind is permitted by this boundary.
+    /// Whether a given action kind is permitted by this boundary. A reframe
+    /// and a pass-on are permitted by every boundary: they decide nothing for
+    /// the user.
     pub fn allows(&self, kind: ManagerActionKind) -> bool {
         match kind {
             ManagerActionKind::Continue => self.allow_continue,
             ManagerActionKind::ContinueWhileAskingAsync => self.allow_async_feedback,
             ManagerActionKind::AnswerBlockingQuestion => self.allow_answer_blocking,
             ManagerActionKind::MakeProductDecision => self.allow_product_decision,
+            // Neither decides anything for the user: a reframe asks the
+            // developer, a pass-on leaves the question with them. Whether the
+            // Manager evaluates the item at all is the session's consent,
+            // checked before it is asked (FM-AREQ55).
+            ManagerActionKind::Reframe | ManagerActionKind::PassOn => true,
         }
     }
 
@@ -225,6 +232,10 @@ mod tests {
             answer: Some("Use SQLite.".into()),
             decision: None,
             rationale: None,
+            reason: None,
+            spec_refs: Vec::new(),
+            sources: Vec::new(),
+            reframed_request_id: None,
         }
     }
 
@@ -240,6 +251,34 @@ mod tests {
         assert!(d.is_act());
     }
 
+    /// FM-AREQ55: a reframe or a pass-on decides nothing for the user, so
+    /// every boundary allows both, down to one that consents to nothing
+    /// else (not even `continue`) and at a permission gate. Whether the
+    /// Manager evaluates the item at all is the session's consent, checked
+    /// before it is asked.
+    #[test]
+    fn reframe_and_pass_on_are_allowed_by_every_boundary() {
+        let nothing = ConsentBoundary {
+            allow_continue: false,
+            allow_async_feedback: false,
+            allow_answer_blocking: false,
+            allow_answer_permission: false,
+            allow_product_decision: false,
+        };
+        for boundary in [
+            nothing,
+            ConsentBoundary::conservative(),
+            ConsentBoundary::permissive(),
+            consent_boundary_from_categories(&[]),
+            consent_boundary_from_categories(&[AutoAnswerCategory::Questions])
+                .for_gate(Some(QuestionGate::Permission)),
+        ] {
+            for kind in [ManagerActionKind::Reframe, ManagerActionKind::PassOn] {
+                assert!(boundary.allows(kind), "{kind:?} under {boundary:?}");
+            }
+        }
+    }
+
     #[test]
     fn continue_is_allowed_even_conservatively() {
         let cont = ManagerAction {
@@ -249,6 +288,10 @@ mod tests {
             answer: None,
             decision: None,
             rationale: None,
+            reason: None,
+            spec_refs: Vec::new(),
+            sources: Vec::new(),
+            reframed_request_id: None,
         };
         assert!(ConsentBoundary::conservative().evaluate(cont).is_act());
     }

@@ -126,6 +126,12 @@ in
       description = "Per-user directory where the NixOS user activation hook creates indirect GC-root symlinks for live Agent Harbor runtime roots.";
     };
 
+    recoveryTimeoutSecs = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 180;
+      description = "How long the user activation waits, after a hand-over that failed and left no daemon, for the startup service it starts to bring one up, before it fails and reports that no daemon serves.";
+    };
+
     nixStoreBin = lib.mkOption {
       type = lib.types.str;
       default = "${pkgs.nix}/bin/nix-store";
@@ -232,6 +238,7 @@ in
           --runtime-pin ${doubleQuote daemonGcRootShell}
       }
 
+      agent_harbor_activation_status=0
       if [ -n "''${XDG_RUNTIME_DIR:-}" ] && [ -S "''${XDG_RUNTIME_DIR}/bus" ]; then
         ${lib.escapeShellArg "${pkgs.systemd}/bin/systemd-run"} \
           --user \
@@ -244,9 +251,49 @@ in
             --storage-mode external-immutable \
             --runtime-channel nix \
             --activation-store ${doubleQuote activationStoreShell} \
-            --runtime-pin ${doubleQuote daemonGcRootShell}
+            --runtime-pin ${doubleQuote daemonGcRootShell} ||
+          agent_harbor_activation_status=$?
       else
-        agent_harbor_activate_installed_version
+        agent_harbor_activate_installed_version || agent_harbor_activation_status=$?
+      fi
+
+      # Recovery belongs to this script and comes after the hand-over ended
+      # (Daemon-Hot-Upgrades.md § Nix, NixOS). The startup service the switch
+      # starts meanwhile exits beside a hand-over in progress, so a hand-over
+      # that failed with no daemon left serving is recovered here, once: start
+      # the startup service and wait for a daemon. A hand-over and recovery
+      # that both fail fail this script, so the switch reports it.
+      if [ "$agent_harbor_activation_status" -ne 0 ]; then
+        agent_harbor_ah=${lib.escapeShellArg "${cfg.package}/bin/ah"}
+        if "$agent_harbor_ah" server status >/dev/null 2>&1; then
+          echo "agent-harbor: the installed-version activation failed (exit $agent_harbor_activation_status); a daemon still serves" >&2
+          exit "$agent_harbor_activation_status"
+        fi
+        ${
+          if cfg.enableService then
+            ''
+              if [ -n "''${XDG_RUNTIME_DIR:-}" ] && [ -S "''${XDG_RUNTIME_DIR}/bus" ]; then
+                ${lib.escapeShellArg "${pkgs.systemd}/bin/systemctl"} --user start agent-harbor-daemon.service || true
+                agent_harbor_waited=0
+                while [ "$agent_harbor_waited" -lt ${toString cfg.recoveryTimeoutSecs} ]; do
+                  if "$agent_harbor_ah" server status >/dev/null 2>&1; then
+                    echo "agent-harbor: warning: the installed-version activation failed (exit $agent_harbor_activation_status) and left no daemon; the startup service started one" >&2
+                    exit 0
+                  fi
+                  sleep 1
+                  agent_harbor_waited=$((agent_harbor_waited + 1))
+                done
+              fi
+            ''
+          else
+            ""
+        }
+        if ! "$agent_harbor_ah" server autostart status --json 2>/dev/null | grep -q '"run_at_startup": *true'; then
+          echo "agent-harbor: the installed-version activation failed (exit $agent_harbor_activation_status) and left no daemon; run at startup is off, so none serves until the next ah command" >&2
+          exit 0
+        fi
+        echo "agent-harbor: error: the installed-version activation failed (exit $agent_harbor_activation_status) and its recovery started no daemon; no Agent Harbor daemon serves" >&2
+        exit 1
       fi
     '';
 

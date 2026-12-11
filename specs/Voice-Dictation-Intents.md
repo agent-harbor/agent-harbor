@@ -193,6 +193,13 @@ _Approved 2026-11-27 by Zahary Karadjov (relayed by voice-mgr; the phone proposa
 - Distilling, on a fixture of notes with a key: proposal intent accuracy, merge precision and
   recall, and the share of notes no proposal cites. _Approved 2026-11-27 by Zahary Karadjov (relayed by voice-mgr; the phone proposal, rough notes)._
 
+The bars a parser must meet before it ships, as starting points that evidence may revise:
+
+- **Intent accuracy:** at least 90 %, on typed and on spoken input each, and no project or spec
+  draft approved by the parse alone.
+- **`TaskDraft` structuring:** at least 85 % of the key's fields right, and no invented value (a
+  field value that is in neither the dictation nor its context). _Approved 2026-12-07 by ZK (VUC milestones-to-specs)._
+
 ## Cross-References
 
 - [Voice Read-Back](Voice-Read-Back.md) — what the user confirms before a commit.

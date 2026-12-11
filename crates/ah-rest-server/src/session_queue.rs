@@ -7,7 +7,7 @@
 //! item 9, option (b); `specs/Agent-Notification-Channel.md` § "The drain
 //! endpoint").
 //!
-//! `ah agent notification-hook` and the session's own `ah agent monitor` run
+//! `ah agent notification-hook` and the session's own `ah agent notifications` run
 //! inside the agent's sandbox, which never holds the daemon key: they must not
 //! open `daemon.sqlite` there. When the launch bound no drain endpoint for
 //! them, or it is gone, they speak the same drain protocol

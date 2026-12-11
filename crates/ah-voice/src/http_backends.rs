@@ -182,6 +182,72 @@ impl Server {
     }
 }
 
+/// The sample rate, channel count and frame count of a WAV answer.
+///
+/// A server that streams its WAV (Kokoro-FastAPI does by default) writes the
+/// header before it knows the length, with a placeholder in the RIFF and
+/// `data` chunk sizes. When the strict reader refuses the header, the RIFF
+/// chunks are read directly
+/// (<https://www.mmsp.ece.mcgill.ca/Documents/AudioFormats/WAVE/WAVE.html>):
+/// the `data` chunk runs to the end of what was received, and both sizes are
+/// rewritten in `data` to the true lengths, so the audio handed on is a
+/// well-formed WAV.
+fn wav_facts(data: &mut [u8]) -> std::result::Result<(u32, u16, u64), String> {
+    if let Ok(reader) = hound::WavReader::new(Cursor::new(&*data)) {
+        let spec = reader.spec();
+        return Ok((
+            spec.sample_rate,
+            spec.channels,
+            u64::from(reader.duration()),
+        ));
+    }
+    if data.len() < 12 || &data[0..4] != b"RIFF" || &data[8..12] != b"WAVE" {
+        return Err("no RIFF/WAVE header".into());
+    }
+    let u16_at = |d: &[u8], i: usize| u16::from_le_bytes([d[i], d[i + 1]]);
+    let u32_at = |d: &[u8], i: usize| u32::from_le_bytes([d[i], d[i + 1], d[i + 2], d[i + 3]]);
+    let mut format: Option<(u16, u32, u16)> = None;
+    let mut at = 12;
+    while at + 8 <= data.len() {
+        let id = &data[at..at + 4];
+        let size = u32_at(data, at + 4) as usize;
+        let body = at + 8;
+        if id == b"fmt " {
+            if body + 16 > data.len() {
+                return Err("a truncated fmt chunk".into());
+            }
+            format = Some((
+                u16_at(data, body + 2),
+                u32_at(data, body + 4),
+                u16_at(data, body + 12),
+            ));
+        } else if id == b"data" {
+            let (channels, sample_rate, block_align) =
+                format.ok_or("a data chunk before the fmt chunk")?;
+            if block_align == 0 || sample_rate == 0 {
+                return Err("a fmt chunk with no sample size or rate".into());
+            }
+            let received = data.len() - body;
+            let length = if size > received { received } else { size };
+            let length = length - length % usize::from(block_align);
+            if size > received {
+                let total = u32::try_from(data.len() - 8).map_err(|_| "a WAV over 4 GiB")?;
+                let length32 = u32::try_from(length).map_err(|_| "a WAV over 4 GiB")?;
+                data[4..8].copy_from_slice(&total.to_le_bytes());
+                data[at + 4..at + 8].copy_from_slice(&length32.to_le_bytes());
+            }
+            return Ok((
+                sample_rate,
+                channels,
+                (length / usize::from(block_align)) as u64,
+            ));
+        }
+        // Chunks are padded to an even length.
+        at = body.saturating_add(size).saturating_add(size % 2);
+    }
+    Err("no data chunk".into())
+}
+
 /// `base` with its port replaced by `port`.
 pub(crate) fn with_port(base: &str, port: u16) -> Option<String> {
     let mut url = url::Url::parse(base).ok()?;
@@ -642,18 +708,16 @@ impl TtsBackend for OpenAiAudioTtsBackend {
                 body.trim()
             )));
         }
-        let data = response.bytes().await.map_err(|e| http_error(&url, e))?.to_vec();
+        let mut data = response.bytes().await.map_err(|e| http_error(&url, e))?.to_vec();
         // The format is the server's claim; the WAV header is the evidence.
-        let reader = hound::WavReader::new(Cursor::new(&data))
+        let (sample_rate, channels, frames) = wav_facts(&mut data)
             .map_err(|e| VoiceError::Model(format!("{url}: the answer is not WAV audio: {e}")))?;
-        let spec = reader.spec();
-        let frames = u64::from(reader.duration());
-        let duration_ms = frames * 1000 / u64::from(spec.sample_rate.max(1));
+        let duration_ms = frames * 1000 / u64::from(sample_rate.max(1));
         Ok(AudioOutput {
             data,
             format: AudioFormat::Wav,
-            sample_rate_hz: spec.sample_rate,
-            channels: spec.channels,
+            sample_rate_hz: sample_rate,
+            channels,
             duration_ms,
             backend_id: self.id.clone(),
         })

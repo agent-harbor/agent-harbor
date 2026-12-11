@@ -2614,3 +2614,11 @@ each declares its default enablement, which is the lowest-precedence value of it
 - A built-in whose manifest is missing, ambiguous, invalid, reserved or named
   differently from its directory is left out and reported by
   `ah extensions list`.
+- **Parsed once per text.** Every configuration resolution discovers the
+  built-ins, and a daemon resolves its configuration every few seconds, so a
+  process parses and validates each manifest text once and reuses the result
+  while that text is unchanged (an edited manifest is parsed again; a manifest
+  that does not parse is reported on every discovery with the same message).
+  The daemon logs its reads every ten minutes while they change
+  (`built-in manifest reads since the start`, `hits` and `misses`, on the
+  `ah_hub_perf` target).

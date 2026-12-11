@@ -11,8 +11,10 @@ use async_trait::async_trait;
 pub mod conformance;
 pub mod error;
 pub mod grant_router;
+pub mod linux_local;
 pub mod path_classifier;
 pub mod path_policy_builder;
+pub mod spec_admission;
 
 pub use conformance::{
     ConformanceOs, ConformanceResult, ConformanceTrustRoot, DemonstratedDenial, IsolationMechanism,

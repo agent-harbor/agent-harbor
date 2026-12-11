@@ -1,0 +1,134 @@
+#+TITLE: `containers = false` does not deny user-namespace creation in a Linux local sandbox
+# cspell:words userns unshare seccomp
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-09
+  :observed_in: agent-harbor agents @ 23337bfa5e (code); the measurement ran on the `sbp` branch (working tree on d24a162d0a, which carries the same code), 2026-12-08, Linux
+  :area: crates/ah-cli/src/sandbox.rs (=create_sandbox=), crates/sandbox-core/src/process/mod.rs (=hide_prohibited_devices=, =with_risky_syscalls_denied=), crates/sandbox-devices
+  :spec: specs/Sandboxing/Local-Sandboxing-on-Linux.md §9, §10, §23; specs/CLI/sandbox.md § Sandbox Profile Selection and Shared Flags (enforcement before backend admission); specs/Sandboxing/Sandbox-Spec.md § Backend admission
+  :kind: defect
+  :severity: medium (a nesting restriction has no effect on what a rootless container runtime needs first)
+  :source: Sandbox Profiles SBP-M4, the in-sandbox measurement of Linux =local='s unmeasured fields
+  :END:
+
+* Observed
+
+  With =--allow-containers no= (=sandbox.containers = false=, the spec's
+  =nesting.containers = false=), a workload in an =ah sandbox= creates a
+  nested user namespace, exactly as it can on the host. A rootless container
+  runtime needs that first.
+
+  *Measured.* An in-sandbox probe ran through the real =ah= binary on Linux:
+  =CARGO_BIN_EXE_ah=, built by the test harness from the agent-harbor =sbp=
+  branch (working tree on d24a162d0a), 2026-12-08. The test was
+  =e2e_linux_local_unmeasured_fields_through_ah=, which is not in the tree.
+  The probe's lines for this field, with every tool named by its absolute
+  path:
+
+  #+begin_src sh
+  for d in fuse kvm; do
+    if [ -e /dev/$d ]; then t=$(stat -L -c %t:%T /dev/$d); else t=absent; fi
+    if ( exec 3<>/dev/$d ) 2>/dev/null; then o=open; else o=denied; fi
+    echo "dev_$d=$t,$o" >> "$out"
+  done
+  if unshare -U true 2>/dev/null; then echo userns=ok; else echo userns=denied; fi >> "$out"
+  #+end_src
+
+  Observed (=1:3= is =/dev/null=, the bind that covers a hidden device):
+
+  #+begin_example
+  host control:                                dev_fuse=a:e5,open  userns=ok
+  ah sandbox --allow-containers no (tight):    dev_fuse=1:3,open   userns=ok
+  ah sandbox --allow-containers yes (wide):    dev_fuse=a:e5,open  userns=ok
+
+  ah sandbox: nesting.containers: RED: --allow-containers no: a nested user namespace (unshare -U) is created
+  #+end_example
+
+  =/dev/fuse= is hidden with =no= and present with =yes=, so that half of the
+  setting works. The user namespace is not denied.
+
+  *Why, from the code.* In =create_sandbox= (=crates/ah-cli/src/sandbox.rs=)
+  =allow_containers= reaches two places:
+
+  - =ProcessConfig::allow_containers=, which only adds =/dev/fuse= to the
+    devices =hide_prohibited_devices= covers
+    (=crates/sandbox-core/src/process/mod.rs= line 3337; =ah sandbox= sets it
+    at =crates/ah-cli/src/sandbox.rs= line 2495);
+  - =Sandbox::with_container_devices= / =with_container_and_vm_devices=
+    (=sandbox.rs= 5564–5572), which selects a =sandbox_devices::DeviceConfig=.
+    =DeviceManager::setup_container_devices= only logs whether =/dev/fuse=
+    exists.
+
+  Neither one restricts namespace creation. The sandbox-core mechanism that
+  does is =ProcessManager::with_risky_syscalls_denied=: its deny-risky
+  program denies =unshare=/=setns= and =clone= with a =CLONE_NEW*= flag
+  (Local-Sandboxing-on-Linux §10). Only the session sandbox uses it
+  (=crates/sandbox-core/src/session.rs= line 516). =create_sandbox= never
+  calls it, and its own seccomp block is never compiled (see the first
+  related issue). No =user.max_user_namespaces= limit is written inside the
+  sandbox's user namespace either (no code in =sandbox-*= or =ah-cli= writes
+  it). The workload runs with an empty bounding set and =NO_NEW_PRIVS=, and
+  neither stops an unprivileged =unshare(CLONE_NEWUSER)=.
+
+* Expected
+
+  Local-Sandboxing-on-Linux §9: containers inside the sandbox are "allowed by
+  default and can be disabled per session". §23 "Containers mode" lists what
+  enabling them provides (=/dev/fuse=, a delegated cgroup subtree, storage
+  directories). §10: the seccomp policy denies "namespace creation beyond
+  initial setup".
+
+  specs/CLI/sandbox.md § Sandbox Profile Selection and Shared Flags says that
+  before backend admission "the launch paths enforce … nesting". Sandbox-Spec
+  § Backend admission: a backend "never ignores the field".
+
+  What =containers = false= denies beyond =/dev/fuse= is not stated as a
+  list. Not specified. Proposed: with =containers = false=, creating a user
+  namespace inside the sandbox fails (=EPERM=), as the session sandbox's
+  deny-risky filter already makes it fail. With =true= it succeeds, as on the
+  host.
+
+  The operator's decision on whether Linux =local= enforces or refuses the
+  =nesting= fields is pending (SBP-M4). Until it is made, the =sbp= branch's
+  admission matrix admits them as "☐ measure".
+
+* Where
+
+  - =crates/ah-cli/src/sandbox.rs=: =create_sandbox= (5470), the device
+    selection (5564–5572), =ProcessConfig { …, allow_containers, … }= (2486–2495).
+  - =crates/sandbox-core/src/process/mod.rs=: =hide_prohibited_devices=
+    (3337, =container_only_devices = ["/dev/fuse"]=), =with_risky_syscalls_denied= (1394).
+  - =crates/sandbox-core/src/session.rs=: =with_risky_syscalls_denied(true)= (516).
+  - =crates/sandbox-devices/src/lib.rs=: =setup_container_devices= (288).
+
+* Impact
+
+  - CLI: =--allow-containers no= on =ah sandbox= (and on =ah agent start=,
+    whose containers setting has its own defect; see the second related
+    issue).
+  - Configuration: =sandbox.containers = false=, =AH_SANDBOX_CONTAINERS=0=,
+    and the profiles that set it. The third-party confinement profile sets it
+    too, but launch paths refuse =confinement= today.
+  - REST =local-sandbox= jobs: =allowContainers: false= hides =/dev/fuse= and
+    leaves user namespaces available.
+
+* Suggested direction
+
+  Deny namespace creation in a =containers = false= sandbox with the
+  mechanism that already exists (=with_risky_syscalls_denied=, or a
+  containers-aware variant of it, since =containers = true= needs user
+  namespaces for rootless podman, §23.1). An alternative is a
+  =user.max_user_namespaces= of 0 written in the sandbox's user namespace
+  after setup. Measure both values from inside against an unconfined control.
+  Or, when the operator decides so, refuse =containers = false= on Linux
+  =local= until it is enforced.
+
+* Related
+
+  - [[file:2026-12-09-ah-cli-never-compiles-its-seccomp-setup-so-debug-no-and-dynamic-mode-install-no-filter.org]]
+  - [[file:2026-12-09-ah-agent-start-ignores-containers-true-and-always-hides-dev-fuse.org]]
+  - [[file:2026-12-09-no-linux-local-launcher-reads-vms-mmap-exec-or-escape.org]]
+  - [[file:../milestones/2026-09-29-Sandbox-Profiles.milestones.org][Sandbox Profiles milestones]],
+    SBP-M4 (Linux =local= admission and its measurement).

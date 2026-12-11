@@ -1,0 +1,70 @@
+#+TITLE: The terminal traffic view says "No LLM traffic recorded for this session yet." whatever the availability, and tells a remote-proxy session to turn on record-llm-traffic-in-ahr
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-tui/src/llm_traffic/render.rs= (=draw_list=, the header), =crates/ah-tui/src/llm_traffic/mod.rs= (=render_list_text=)
+  :severity: medium
+  :classification: MISSING
+  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :END:
+
+* Observed
+
+  =draw_list= (crates/ah-tui/src/llm_traffic/render.rs:488-493@455b516656)
+  prints the fixed string "No LLM traffic recorded for this session yet." when
+  =app.all= is empty, whatever the session's availability. =rg -n availability
+  crates/ah-tui/src/llm_traffic crates/ah-cli/src/session_traffic.rs= finds
+  nothing, so the terminal view never reads the availability report.
+
+  The header (render.rs:415-419) and the plain =ah session traffic --list= text
+  (=render_list_text=, crates/ah-tui/src/llm_traffic/mod.rs:467-472) say
+  "metadata only: set [monitoring] record-llm-traffic-in-ahr = true for bodies"
+  whenever =captured= is false. That includes remote-proxy sessions, where the
+  setting cannot add bodies because the proxy records none.
+
+  =--list --json= is correct: =TrafficList= serializes =availability=.
+
+  This is the false "none" of the 2026-11-06 report that started
+  LLM-Traffic-Sources, on the terminal surface. A session whose proxy log could
+  not be read, or whose relay has not reported, is shown as having no traffic.
+
+* Expected
+
+  - specs/LLM-Traffic-Sources.md:61-66@0abed1535a (LTS-AREQ1): "'No traffic'
+    is said only when every source the session used was read and held nothing
+    ... When any source could not be read, the surfaces say which one and why,
+    and do not say 'none'."
+  - :460-461@0abed1535a (§ Surfaces): "**Terminal view** (=ah session
+    traffic=). The same availability text in its empty state".
+  - :456-458@0abed1535a: "A =metadata= state with proxy records explains that
+    the proxy records no bodies."
+  - :535-536@0abed1535a (§ What is left) deferred this until the terminal view
+    was "on =agents= (llm-traffic-viz)". That precondition is met:
+    milestones/2026-11-04-LLM-Traffic-Visualizer.milestones.org M1 and M2 are
+    =completed=.
+
+* Evidence
+
+  Code reading at 0abed1535a, unchanged at 455b516656; re-checked at 455b516656, code
+  read, not run. No test covers the terminal empty state. The WebUI has the matching test
+  (=llm traffic page never says no traffic unless availability is none=,
+  webui/app/src/__tests__/llm-traffic-sources.test.tsx:128).
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it: a =TestBackend= render test in
+  crates/ah-tui (next to the llm_traffic tests) of the list for
+  =ah session traffic --ahr <recording with only a remote-relay llm_traffic_sources
+  declaration and an unreachable proxy status>=, asserting the availability =detail=
+  (which source could not be read, and why) and not "No LLM traffic recorded…"; and a
+  second case with proxy records in the =metadata= state, asserting the header and
+  =render_list_text= explain that the proxy records no bodies instead of telling the
+  user to set =record-llm-traffic-in-ahr=. Today both show the fixed strings. Control: a
+  recording whose every source was read and held nothing still says "No LLM traffic
+  recorded…", which passes today.

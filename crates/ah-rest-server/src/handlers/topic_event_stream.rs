@@ -334,13 +334,13 @@ async fn whole_history(
                 events,
                 store_event_count,
                 ..
-            } = load_session_events_with_ahr(state, session_id).await;
+            } = load_session_events_with_ahr(state, session_id, "topic_history").await;
             // Uploads the store did not number interleave with its
             // own events by time: positions are no stable ids.
             (events.len() <= store_event_count)
                 .then(|| (1..).map(EventId::from).zip(events).collect())
         }
-        Numbering::Producer => Some(producer_history(state, session_id).await),
+        Numbering::Producer => Some(producer_history(state, session_id, "topic_history").await),
     }
 }
 
@@ -365,10 +365,13 @@ fn state_positions(state: &AppState) -> PositionReader {
                             state.session_store.get_session_events(&session_id).await.ok()?;
                         (1..).map(EventId::from).zip(events).collect()
                     }
-                    Numbering::Producer => producer_history(&state, &session_id).await,
+                    Numbering::Producer => {
+                        producer_history(&state, &session_id, "topic_state_positions").await
+                    }
                 };
                 let LoadedSessionEvents { events: merged, .. } =
-                    load_session_events_with_ahr(&state, &session_id).await;
+                    load_session_events_with_ahr(&state, &session_id, "topic_state_positions")
+                        .await;
                 legacy_position(&numbered, &merged, id)
             })
         },
@@ -401,8 +404,12 @@ pub(crate) fn legacy_position(
 /// gives its events: an uploaded event its record's `event_idx`, the hub's
 /// own event `p.k` from its stored row (`k` its `session_events.seq`, `p` the
 /// anchor stored with it). One read of the recording and of the rows.
-async fn producer_history(state: &AppState, session_id: &str) -> Vec<(EventId, SessionEvent)> {
-    super::sessions::count_history_load("session_events", session_id);
+async fn producer_history(
+    state: &AppState,
+    session_id: &str,
+    caller: &'static str,
+) -> Vec<(EventId, SessionEvent)> {
+    super::sessions::count_history_load("session_events", caller, session_id);
     let rows = match ah_local_db::SessionEventStore::new(state.db.pool())
         .read_after(session_id, 0)
         .await

@@ -129,14 +129,17 @@ pub fn staleness(reading: Option<&CloudAccountUsageRecord>, now_ms: i64) -> Opti
     if now_ms - reading.observed_at_ms > FRESH_FOR_MS {
         return Some(Staleness::TooOld);
     }
+    // An account without a five-hour cap has no `five_hour` window (absent,
+    // or null in `/api/oauth/usage`; 18 of 28 accounts on 2026-12-10): that
+    // is no limit, not a missing reading. The weekly window is always there.
+    let Some(seven) = &reading.seven_day else {
+        return Some(Staleness::NoWindow(SEVEN_DAY));
+    };
     for (name, window) in [
-        (FIVE_HOUR, &reading.five_hour),
-        (SEVEN_DAY, &reading.seven_day),
+        (FIVE_HOUR, reading.five_hour.as_ref()),
+        (SEVEN_DAY, Some(seven)),
     ] {
-        let Some(window) = window else {
-            return Some(Staleness::NoWindow(name));
-        };
-        if window.resets_at_ms.is_some_and(|reset| reset <= now_ms) {
+        if window.is_some_and(|w| w.resets_at_ms.is_some_and(|reset| reset <= now_ms)) {
             return Some(Staleness::RolledOver(name));
         }
     }
@@ -308,7 +311,14 @@ mod tests {
         r.five_hour = None;
         assert_eq!(
             staleness(Some(&r), NOW),
-            Some(Staleness::NoWindow(FIVE_HOUR))
+            None,
+            "no five-hour window is no five-hour cap"
+        );
+        let mut r = reading(NOW);
+        r.seven_day = None;
+        assert_eq!(
+            staleness(Some(&r), NOW),
+            Some(Staleness::NoWindow(SEVEN_DAY))
         );
         let mut r = reading(NOW);
         r.seven_day = window(0.1, NOW, "allowed");

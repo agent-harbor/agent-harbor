@@ -40,6 +40,7 @@ pub mod binding_ledger;
 pub mod blocking_question_bridge;
 pub mod bootstrap_token;
 pub mod bot_supervisor;
+pub mod boundary_prompts;
 pub mod branch_git;
 pub mod branch_maintenance_catalog;
 pub mod branch_maintenance_command_builder;
@@ -51,7 +52,9 @@ pub mod browser_network;
 pub mod budget;
 pub mod budget_approval;
 pub mod budget_pause;
+pub mod budget_release;
 pub mod cache_warmth;
+pub mod call_records;
 pub(crate) mod campaign_telemetry;
 pub mod changes_source;
 pub mod channel_inbound;
@@ -101,6 +104,7 @@ pub mod fleet_assignment;
 pub mod fleet_balance;
 pub mod fleet_feed;
 pub mod fleet_lifecycle_relay;
+pub mod fleet_remedies;
 pub mod fleet_upstream;
 pub mod gate_decisions;
 pub mod gateway_event_ingest;
@@ -129,12 +133,14 @@ pub mod irc_inbound;
 pub mod launch_fence;
 pub mod linear_inbound;
 pub mod local_vm_image_launcher;
+pub mod login_rotation;
 pub mod manager_acp_host;
 pub mod manager_acp_launch;
 pub mod manager_acp_recorder;
 pub mod manager_channel_handler;
 pub mod manager_consent;
 pub mod manager_conversation_reply;
+pub mod manager_conversation_stream;
 pub mod manager_conversation_summary;
 pub mod manager_conversations;
 pub mod manager_event_forks;
@@ -200,9 +206,11 @@ pub mod reconnect_window;
 pub mod recording_summaries;
 pub mod recording_upload_auth;
 pub mod registry_credentials_provider;
+pub mod replica_forward;
 pub mod report_outcomes;
 pub mod repository_fetcher;
 pub mod request_activity;
+pub(crate) mod responsibility_feed;
 pub mod resume_machinery;
 pub mod review_record;
 pub mod roster;
@@ -232,6 +240,7 @@ pub mod session_list_filters;
 pub mod session_presence;
 pub(crate) mod session_prompt;
 pub mod session_queue;
+pub mod session_sender;
 pub mod session_snapshot_intents;
 pub(crate) mod session_status_mirror;
 pub mod share_metering;
@@ -256,6 +265,9 @@ pub mod switch_os_materialize;
 /// Session-Leadership-Migration — the deployment-supplied boundaries that make
 /// `switch-os` reachable over REST (see [`handlers::switch_os`]).
 pub mod switch_os_wiring;
+/// Per-task configuration resolution: one resolver of a task's
+/// configuration, shared by the executor and the launcher it starts.
+pub mod task_config;
 /// Task-Orchestration-SDK M16 — the plan as a durable graph the server
 /// schedules, rather than a call stack in a Manager process that a restart
 /// loses.
@@ -296,6 +308,7 @@ pub mod vm_session_launcher;
 pub mod voice_engine;
 pub mod voice_notes;
 pub mod voice_rings;
+pub mod voice_surfaces;
 pub(crate) mod wait_facts_watch;
 pub mod wait_state;
 pub mod watch;

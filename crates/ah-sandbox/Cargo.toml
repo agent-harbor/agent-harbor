@@ -37,3 +37,18 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
+
+# The Linux `local` lowering renders sandbox-core's configuration
+# (`linux_local`); sandbox-core is a sandbox crate with no configuration
+# dependency (`ah-domain-types/tests/dependency_boundary.rs`).
+[target.'cfg(target_os = "linux")'.dependencies]
+sandbox-core = { workspace = true }
+
+# `tests/spec_admission_linux.rs`: the end-to-end measurement of the Linux
+# `local` cells (the production grant sink stands in for the egress broker).
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+ah-egress-broker = { workspace = true }
+ah-process-output = { workspace = true }
+libc = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["rt"] }

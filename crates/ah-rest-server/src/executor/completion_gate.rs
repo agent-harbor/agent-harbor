@@ -153,7 +153,7 @@ impl TaskExecutor {
     }
 
     /// Give the executor the notification store whose queues the sessions'
-    /// `ah agent monitor` reads, so a not-met verdict reaches the agent
+    /// `ah agent notifications` reads, so a not-met verdict reaches the agent
     /// (TCC-AREQ7). Without one the verdict is still recorded and the session
     /// still continued, and a warning says the agent was not told.
     pub fn with_notification_store(
@@ -450,7 +450,14 @@ impl TaskExecutor {
             Err(error) => return CompletionCommit::Refused(error.to_string()),
         };
         match store.commit_terminal(&state, obligation.claim_epoch).await {
-            Ok(true) => CompletionCommit::Committed,
+            Ok(true) => {
+                // The obligation is terminal (SS-2): nothing will recover the
+                // session, so its one-off key goes now (Agent Session
+                // Supervision §3.1 rule 3, "Deletion"), whatever status the
+                // session is published with next.
+                self.session_store.forget_session_llm_credential(&session.id).await;
+                CompletionCommit::Committed
+            }
             Ok(false) => CompletionCommit::Refused(
                 "the obligation changed before the commit (a newer claim or epoch won)".to_string(),
             ),

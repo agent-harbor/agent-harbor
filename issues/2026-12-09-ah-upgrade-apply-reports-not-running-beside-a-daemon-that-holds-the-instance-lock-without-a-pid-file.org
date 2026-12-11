@@ -1,0 +1,102 @@
+#+TITLE: ah upgrade apply reports "not running" beside a daemon that holds the instance lock and has published no PID file yet
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-09
+  :observed_in: agent-harbor agents @ e51759d9ca (code reading; the LU lead read the same path on 58b88310cb)
+  :area: crates/ah-cli/src/upgrade_cmd.rs (=apply_daemon_step=, =plan_daemon_step=)
+  :spec: specs/Daemon-Hot-Upgrades.md (the activation command's bullets), specs/Live-Upgrades.md § CLI (=apply= step (1))
+  :kind: defect
+  :severity: medium
+  :source: lu-m7, while filing the unreadable-PID-file issue, 2026-12-09
+  :END:
+
+* Observed
+
+  Found by reading code. Nothing was run, and no host has been seen in this
+  state through =apply=.
+
+  Step (1) of =ah upgrade apply= (=apply_daemon_step=,
+  =crates/ah-cli/src/upgrade_cmd.rs= line 707) reads the per-user daemon's
+  PID file at line 709. With no PID file it has no daemon, so
+  =plan_daemon_step= (line 686) returns =Done(NotRunning)=. The step prints
+  =daemon\tnot running (nothing to hand over; the next client starts the
+  installed version)= and exits 0.
+
+  The step returns before =hand_over_daemon= runs. So the activation's wait
+  for a starting daemon never runs either (=wait_for_starting_daemon=,
+  =crates/ah-cli/src/daemon/activate.rs= line 960, added for the 2026-12-08
+  issue below). That wait applies when a daemon holds the instance lock
+  (=ah_server::pidfile::daemon_instance_running=) but has not published its
+  PID file. Such a daemon is running: it is starting, which can take minutes
+  (247 s on arch, 2026-12-08), or an =ah= of another build started it on
+  demand. =apply= leaves it running its own build, and the host reports
+  success.
+
+  This is the same input as the 2026-12-08 issue, a daemon holding the lock
+  with no PID file, reached through =apply= instead of
+  =ah server activate-installed-version=. The 2026-12-08 fix sits behind the
+  check that returns early, so this path does not reach it.
+
+* Expected
+
+  Daemon-Hot-Upgrades.md (the activation command's bullets): with no PID
+  file or a stale one, the command only publishes the pointer, *unless a
+  daemon holds the instance lock*. It then waits for the PID file (up to
+  300 s, =AH_DAEMON_ACTIVATION_START_WAIT_SECS=) and hands the daemon over. If
+  the lock is released without a PID file, only the pointer is published. If
+  the wait runs out, it fails and publishes nothing.
+
+  Live-Upgrades.md § CLI: step (1) "is the activation", and "with no daemon
+  running there is nothing to hand over". A daemon that holds the instance
+  lock is running.
+
+  So step (1) with no PID file and the instance lock held does not report
+  =not running= and exit 0. It does what the activation does: it waits,
+  then reports the hand-over, or fails the step when the wait runs out.
+
+* Evidence
+
+  - =crates/ah-cli/src/upgrade_cmd.rs= at agents e51759d9ca: lines 686
+    (=plan_daemon_step=: no daemon gives =Done(NotRunning)=), 707 and 709
+    (=apply_daemon_step=).
+  - =crates/ah-cli/src/daemon/activate.rs= at the same commit: line 482
+    (=activate_primary= calls =wait_for_starting_daemon= when no PID file is
+    found) and line 960 (=wait_for_starting_daemon=).
+  - =crates/ah-server/src/pidfile.rs=: =daemon_instance_running=.
+
+* Suggested direction
+
+  Before step (1) reports =not running=, check
+  =daemon_instance_running(pid_file)=. When a daemon holds the lock, go to
+  =hand_over_daemon=, whose activation already waits for the PID file, and
+  report what it did. Line 716 rereads the PID file after the hand-over; check
+  that a daemon still holding the lock there is not reported as not running
+  either.
+
+* Related
+
+  - Issue
+    =2026-12-08-an-activation-that-hands-nothing-over-returns-0-while-a-daemon-without-a-pid-file-runs=
+    (resolved by 0339d883fe): the same input for the activation command.
+    This issue is the =apply= path that returns before reaching that fix.
+  - Issue
+    =2026-12-09-ah-upgrade-status-and-apply-read-a-daemon-pid-file-that-cannot-be-read-as-no-daemon-runs=
+    (branch =lu-m7-pidfile-issue=): the same step reads a PID file that
+    cannot be read as no daemon. It is a different input with a different
+    expected result (fail with the reason, without waiting).
+
+* Confirmation
+
+  A test that fails today:
+  =apply_does_not_report_not_running_while_a_daemon_holds_the_instance_lock=
+  (=upgrade_cmd.rs=).
+  - Setup: a temporary directory with no PID file. The test holds the
+    instance lock of that PID file (an exclusive lock on its instance lock
+    file, as a starting daemon does) and sets
+    =AH_DAEMON_ACTIVATION_START_WAIT_SECS= to a few seconds.
+  - Check: =apply_daemon_step= does not return =NotRunning=. While the lock
+    is held through the wait, it returns =Failed= naming the instance lock.
+  - Negative control: the same setup without the lock held returns
+    =NotRunning=.

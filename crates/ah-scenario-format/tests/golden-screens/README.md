@@ -190,6 +190,18 @@ answered. `test_copilot_folder_trust_dialog_is_not_a_permission_gate` in
 `../agent_question_tui.rs` asserts the recognizer reads it as a dialog with
 those three options, not as a permission gate.
 
+## Claude Code's folder-trust dialog
+
+`claude_2_1_322_folder_trust.screen` is a capture (`tmux capture-pane`, 80×24)
+of Claude Code 2.1.322 started in a new temporary folder: the "Accessing
+workspace:" dialog naming the folder, its "Quick safety check" question, and
+the unnumbered `❯ No, exit` and `Yes, I trust this folder`. Claude Code shows it
+again at a relaunch whose folder it has not recorded as trusted. The temporary
+folder's path is left as captured. It was dismissed with Esc, so nothing was
+trusted. `test_claude_folder_trust_dialog_is_recognized_as_a_dialog` in
+`../agent_question_tui.rs` asserts the recognizer reads it as a dialog with
+those two options, its heading and its folder, not as a permission gate.
+
 ## Codex CLI's command approval
 
 `codex_0_169_0_permission_prompt.screen` is a capture (`tmux capture-pane`,
@@ -200,3 +212,57 @@ command?" with the reason, the command and three numbered options under its `›
 cursor. Nothing was answered. `test_codex_command_approval_is_a_permission_gate`
 in `../agent_question_tui.rs` asserts the recognizer reads it as a permission
 gate with those three options.
+
+## Codex CLI's sign-in menu
+
+`codex_0_167_1_sign_in.screen` is a capture (`tmux capture-pane`, 80×24) of
+Codex CLI 0.167.1 started with no credentials in a temporary directory. It
+stops at its sign-in menu: a welcome line, "Choose how you want to use Codex."
+and three numbered options with a description under each, the first under the
+`>` cursor. Nothing was chosen. The pane's ten blank rows below the hint are
+left out: a 24-row file ends in a newline that scrolls the 24-row test screen up
+one row, which would push the welcome line off it. `test_codex_sign_in_menu_is_recognized_as_a_dialog`
+in `../agent_question_tui.rs` asserts the recognizer reads it as a dialog with
+those options.
+
+## Gemini CLI's authentication dialog
+
+`gemini_0_68_0_sign_in.screen` is a capture (`tmux capture-pane`, 80×24) of
+Gemini CLI 0.68.0 started with no credentials in a temporary directory. Its
+"Get started" box asks "How would you like to authenticate for this project?"
+with three numbered options, the first under the `●` marker, and shows the
+message of the failed Google sign-in under them. Nothing was chosen.
+`test_gemini_authentication_dialog_is_recognized_as_a_dialog` in
+`../agent_question_tui.rs` asserts the recognizer reads it as a dialog with
+those options and that message.
+
+## Claude Code's plan approval
+
+`claude_2_1_322_plan_approval.screen` and `claude_2_1_322_plan_approval_whole.screen`
+are captures (`tmux capture-pane`) of Claude Code 2.1.322 started with
+`--permission-mode plan` in a temporary directory holding a one-function
+`calc.py`, and asked to plan a second function. Claude stops at its
+`ExitPlanMode` dialog: "Ready to code?", the plan between two dashed rules,
+"Would you like to proceed?" and three numbered options, the last taking typed
+feedback. The first is 80×24: the plan does not fit, so its box has no closing
+rule and shows a `↓`. The second is 80×50 and holds a shorter plan whole. Each
+leaves out the pane's first row, the tail of the request above the dialog: a
+file of the pane's height ends in a newline that scrolls the test screen up
+one row. The plan was not approved; Escape left the dialog.
+`test_claude_plan_approval_is_recognized_as_a_plan_approval` and
+`test_claude_plan_approval_carries_the_whole_plan` in `../agent_question_tui.rs`
+assert the recognizer reads them as plan approvals, with the plan as the
+`detail` only when it is whole.
+
+## Codex CLI's plan approval
+
+`codex_0_169_0_plan_approval.screen` is a capture (`tmux capture-pane`, 80×24)
+of Codex CLI 0.169.0 switched to Plan mode (`/plan`) in a temporary directory
+holding a one-function `calc.py`, and asked to plan a second function. Codex
+shows the "Proposed Plan" in its transcript and opens "Implement this plan?"
+under it, with three numbered options and a description beside each, the
+second wrapped onto a second row. It leaves out the pane's first row, the
+user's request, for the reason given above. "No, stay in Plan mode" was
+chosen. `test_codex_plan_approval_is_recognized_as_a_plan_approval` in
+`../agent_question_tui.rs` asserts the recognizer reads it as a plan approval
+with the plan as the `detail`.

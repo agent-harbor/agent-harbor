@@ -35,7 +35,7 @@ strict: delivered launches
 line deny shell(git push*) | unsupported | weakening: unverified: not measured: the agent is not installed on the measuring host | required=false
 strict: unsupported fails the launch
 == copilot 1.0.105
-line deny shell(git push*) | unsupported | weakening: unverified: not measured: the agent is not installed on the measuring host | required=false
+line deny shell(git push*) | unsupported | weakening: shell-pattern rules: unverified: not measured | required=false
 strict: unsupported fails the launch
 == cursor-cli 2026.11.10-731fb78
 line deny shell(git push*) | unsupported | weakening: unverified: not measured: the Cursor CLI's agent stream is protobuf and no capture server for it was available on the measuring host (its `--force` is documented as allowing commands "unless explicitly denied") | required=false

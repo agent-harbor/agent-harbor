@@ -102,7 +102,9 @@ const CONTEXT: &str = "30% ctx";
 /// rate, long idle (the request completed at the epoch's first millisecond).
 const COST: &str = "$0.18";
 const RATE: &str = "$0.00/h";
-const CAPTION: &str = "Ctrl+6 then key";
+/// The leader caption: the `{leader}` widget and the default template's text
+/// after it (SVSB-AREQ20), then its compact form, the text shortened to `…`.
+const CAPTION: &str = "Ctrl+6 then";
 const CAPTION_SHORT: &str = "Ctrl+6 \u{2026}";
 /// The model of the fixture's request (`claude-sonnet-4-5`) as the `model`
 /// widget names it (SVSB-AREQ14, assets/model-names.json).
@@ -327,30 +329,32 @@ const AGENTS: [(AgentSoftware, usize); 2] = [(AgentSoftware::Claude, 2), (AgentS
 
 /// The live recorder's left group: the leader caption, then New
 /// conversation and All shortcuts by their post-leader keys (SVSB-AREQ14,
-/// the operator's decision of 2026-12-02); the caption is docked (two
-/// spaces).
+/// the operator's decision of 2026-12-02); the caption ends in the
+/// template's text, so one space follows it (SVSB-AREQ20).
 fn live_left(caption: &str) -> String {
-    format!("{caption}  {LIVE_SHORTCUTS}")
+    format!("{caption} {LIVE_SHORTCUTS}")
 }
 
-/// M16: the native live recorder's default row, `{leader:5} {new:20}
-/// {help:40} {inbox:95} {next:90} {tools:10} {switch:35} {spacer} {model:75}
-/// {cost:80} {cost-rate:50} {context:85} {halts:70} {changes:65}
+/// M17 (SVSB-AREQ20; M16's test of the same rows, brought to the new
+/// caption): the native live recorder's default row, `{leader:5} then
+/// {new:20} {help:40} {inbox:95} {next:90} {tools:10} {switch:35} {spacer}
+/// {model:75} {cost:80} {cost-rate:50} {context:85} {halts:70} {changes:65}
 /// {shared:60}` (§ Layout), for Claude Code (gutter 2) and Codex (gutter 1),
 /// with snapshots on and off, at 80, 120 and 200 columns: exact rows.
 ///
-/// The leader caption is the row's first item, the shortcuts follow it, and
-/// the indicators end at the right gutter; nothing is centred and there is
-/// no runway (SVSB-AREQ17). 200 columns show both groups whole. At 120 the
-/// labels shorten (the caption, the halts and the changes) and, with
-/// snapshots on, nothing else needs to go. At 80 New conversation (20) drops,
-/// then All shortcuts (40) and the caption with it, the last leader command
-/// gone: the indicators are kept before any shortcut. Without snapshots there
-/// is no changes segment (SVSB-AREQ1) and no New conversation (SVSB-AREQ18).
-/// No row has a scroll position (SVSB-AREQ2).
+/// The leader caption `Ctrl+6 then` is the row's first item, the shortcuts
+/// follow it one space on, and the indicators end at the right gutter;
+/// nothing is centred and there is no runway (SVSB-AREQ17). 200 columns show
+/// both groups whole. At 120 the labels shorten (`then` to `…`, the halts and
+/// the changes) and, with snapshots on, nothing else needs to go. At 80 New
+/// conversation (20) drops, then All shortcuts (40) and the caption with it,
+/// the last leader command gone: the indicators are kept before any
+/// shortcut. Without snapshots there is no changes segment (SVSB-AREQ1) and
+/// no New conversation (SVSB-AREQ18). No row has a scroll position
+/// (SVSB-AREQ2), and the word `key` is gone (SVSB-AREQ20).
 #[test]
-fn m16_default_rows_at_80_120_and_200_columns() {
-    let mut log = TestLog::new("m16_default_rows_at_80_120_and_200_columns");
+fn m17_default_rows_at_80_120_and_200_columns() {
+    let mut log = TestLog::new("m17_default_rows_at_80_120_and_200_columns");
     for (agent, inset) in AGENTS {
         for snapshots in [FsSnapshotMode::Enabled, FsSnapshotMode::Disabled] {
             let on = snapshots == FsSnapshotMode::Enabled;
@@ -366,21 +370,14 @@ fn m16_default_rows_at_80_120_and_200_columns() {
                         "",
                         &indicators(&sep(HALTS, CHANGES)),
                     ),
-                    // Codex's narrower gutters leave room for the changes'
-                    // disk size.
+                    // The compact caption leaves room for the changes' disk
+                    // size in both agents' gutters.
                     (true, 120) => expected_row(
                         width,
                         inset,
                         &live_left(CAPTION_SHORT),
                         "",
-                        &indicators(&sep(
-                            HALTS_COMPACT,
-                            if inset == 2 {
-                                CHANGES_NO_DISK
-                            } else {
-                                "5 changes \u{00B7} 412 MB"
-                            },
-                        )),
+                        &indicators(&sep(HALTS_COMPACT, "5 changes \u{00B7} 412 MB")),
                     ),
                     (true, _) => expected_row(
                         width,
@@ -394,7 +391,7 @@ fn m16_default_rows_at_80_120_and_200_columns() {
                     (false, 200 | 120) => expected_row(
                         width,
                         inset,
-                        &format!("{CAPTION}  {HELP}"),
+                        &format!("{CAPTION} {HELP}"),
                         "",
                         &indicators(HALTS),
                     ),
@@ -402,12 +399,13 @@ fn m16_default_rows_at_80_120_and_200_columns() {
                     (false, _) => expected_row(
                         width,
                         inset,
-                        &format!("{CAPTION_SHORT}  {HELP}"),
+                        &format!("{CAPTION_SHORT} {HELP}"),
                         "",
                         &indicators(HALTS_COMPACT),
                     ),
                 };
                 assert_eq!(row, expected, "{agent:?}, {snapshots:?}, {width} columns");
+                assert!(!row.contains("key"), "SVSB-AREQ20: {row:?}");
                 // No runway (SVSB-AREQ17) and no centred group: whatever the
                 // row shows ends at the right gutter.
                 assert!(!row.contains('\u{27f3}'), "{row:?}");
@@ -464,7 +462,7 @@ fn m16_new_conversation_is_offered_only_where_it_can_act() {
         assert_eq!(row.contains("New conversation"), offered, "{case}: {row:?}");
         // Vacuity guard: the rest of the left group is there either way.
         assert!(
-            row.contains(&format!("{CAPTION}  ")) && row.contains(HELP),
+            row.contains(&format!("{CAPTION} ")) && row.contains(HELP),
             "{case}: {row:?}"
         );
 
@@ -781,9 +779,9 @@ impl WorkspaceTools for RecordingTools {
         &mut self,
         tool: WorkspaceTool,
         opening: ToolOpening,
-    ) -> Result<(), WorkspaceToolError> {
+    ) -> Result<ah_tui::workspace_tools::ToolOpened, WorkspaceToolError> {
         self.calls.lock().unwrap().push((tool, opening));
-        Ok(())
+        Ok(ah_tui::workspace_tools::ToolOpened::Placed)
     }
 }
 
@@ -824,7 +822,7 @@ fn status_row_tools_widget_lists_configured_tools() {
     let width = 202;
     let tools = RecordingTools::with(&[WorkspaceTool::Terminal, WorkspaceTool::Editor]);
     let right = indicators(&sep(HALTS, CHANGES));
-    let left = |tail: &str| format!("{CAPTION}  {LIVE_SHORTCUTS}{tail}");
+    let left = |tail: &str| format!("{CAPTION} {LIVE_SHORTCUTS}{tail}");
 
     // The Agent Activity view of the live recorder.
     let mut session = live_session(width, AgentSoftware::Claude, FsSnapshotMode::Enabled);
@@ -1070,7 +1068,7 @@ fn status_row_tools_widget_has_no_keys_without_a_leader() {
             !row.contains("t Shell") && !row.contains("g Changes") && !row.contains("e Editor"),
             "no chip carries a key: {row:?}"
         );
-        assert!(!row.contains("then key"), "no leader caption: {row:?}");
+        assert!(!row.contains("Ctrl+6"), "no leader caption: {row:?}");
 
         let changes = column_of(&row, "Changes ");
         let outcome = click(&mut session, changes + 1);

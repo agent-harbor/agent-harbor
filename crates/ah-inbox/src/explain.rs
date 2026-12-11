@@ -17,7 +17,15 @@ use crate::selector::{BoostReason, RankedItem};
 
 /// The explanation of `item` at `now`, for example "High priority · cache
 /// warm, 3:12 left" or "Normal priority, raised · stopped 2 minutes ago".
+///
+/// An item no agent waits on ([`crate::InboxItemKind::awaits_no_agent`]: a
+/// call's verdict, a rough note) is explained by how long it has waited
+/// alone ("waiting 2 hours"): the server names the item before it ("Note ·
+/// <its transcript's start>").
 pub fn explanation(item: &RankedItem, now: DateTime<Utc>) -> String {
+    if item.candidate.kind.awaits_no_agent() {
+        return format!("waiting {}", span(now - item.candidate.entered_at));
+    }
     let mut line = format!("{} priority", capitalized(item.candidate.priority.as_str()));
     if item.raised() {
         line.push_str(", raised");

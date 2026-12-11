@@ -713,6 +713,9 @@ async fn insert_poisoned_task_session_with_branch(
             resources: None,
         },
         workspace: WorkspaceInfo {
+            branch_id: None,
+            continuous_snapshots: None,
+            transport: None,
             snapshot_provider: "in_place".to_string(),
             snapshot_preference: Vec::new(),
             mount_path: "/tmp/poisoned-cross-tenant-session".to_string(),
@@ -759,6 +762,7 @@ async fn insert_poisoned_task_session_with_branch(
         .session_store
         .insert_session(
             InternalSession {
+                created_from_request: false,
                 extensions_request: None,
                 manager_request: None,
                 provisioned_workspace_cleanup: None,
@@ -6134,6 +6138,7 @@ async fn test_rate_limit_per_tenant_isolation() {
     let config = RateLimitConfig {
         requests_per_minute: 3,
         burst_size: 1,
+        ..RateLimitConfig::default()
     };
     let state = RateLimitState::new(config);
 
@@ -6184,6 +6189,7 @@ async fn test_http_rate_limit_isolation_uses_resolved_tenant_context() {
         rate_limit: RateLimitConfig {
             requests_per_minute: 2,
             burst_size: 1,
+            ..RateLimitConfig::default()
         },
         enable_cors: true,
         ..Default::default()

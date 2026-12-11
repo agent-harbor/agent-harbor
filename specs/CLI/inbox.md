@@ -154,7 +154,7 @@ OPTIONS
 ```
 
 `--executor`, `--status` and `--launched-by` mean the same here as on `ah session list`
-and `ah agent monitor` ([Fleet-Monitoring.md](../Fleet-Monitoring.md), draft, awaiting
+and `ah agent notifications` ([Fleet-Monitoring.md](../Fleet-Monitoring.md), draft, awaiting
 operator approval). `--executor` is repeatable and takes globs on names, which extends
 `ah session attach --executor <ID>`.
 

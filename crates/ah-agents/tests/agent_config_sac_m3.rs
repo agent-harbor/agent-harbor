@@ -154,6 +154,7 @@ impl Launch {
             resolution,
             extensions: Vec::new(),
             consent: &NoConsent,
+            hook_runtime: Default::default(),
         };
         plan(
             &inputs,

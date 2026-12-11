@@ -1,0 +1,77 @@
+#+TITLE: The account limits spec still puts a "Portal" group with "Account limits" in the tasks view's top bar, which TDP-AREQ6 removed
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/Account-Limits-Dashboard.md, specs/WebUI-Task-Details-Page.md, webui/app/src/components/layout/Navbar.tsx, webui/app/src/lib/nav-registry.ts
+  :kind: contradiction
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Account-Limits-Dashboard.md vs webui Navbar / nav-registry
+  :END:
+
+* Observed
+  specs/Account-Limits-Dashboard.md, § Electron app, "The deep link and the top bar (AL46)",
+  lines 6690-6693@0abed1535a: "The tasks view's top bar (`Navbar`, the primary navigation) has a
+  "Portal" group of links beside Analytics and Settings, holding "Account limits"
+  (`/portal/account-limits`)."
+
+  The same spec says this in three more places:
+  - "As implemented (AL46)", lines 6722-6725@0abed1535a: "`getHomePortalNavItems` over
+    `HOME_PORTAL_HREFS` (`['/portal/account-limits']`); `Navbar.tsx` renders them as the "Portal"
+    group (`role="group"`, test ids `nav-portal-<page>`)".
+  - AL47, line 6734@0abed1535a: "The top bar's "Portal" group now holds, beside the pinned
+    "Account limits" link, a "Portal pages" menu".
+  - The Implementation Status row "Electron deep link and top-bar entry", line 129@0abed1535a.
+
+  specs/WebUI-Task-Details-Page.md, § TDP-AREQ6, lines 325-337@0abed1535a ("✓ Implemented"),
+  says the opposite: "Neither link is in the top bar. … they are entries of the hamburger menu
+  (TDP-AREQ8). On routes that still render the global `Navbar` … the same links move out of it
+  into the same menu".
+
+  The code follows TDP-AREQ6:
+  - webui/app/src/components/layout/Navbar.tsx:121-125@0abed1535a (comment in =Navbar=):
+    "Portal, Account limits, Analytics, Org & Heartbeat and Settings are entries of the hamburger
+    menu … not controls here". The component renders no Portal group.
+  - =rg -n 'nav-portal-' webui/app/src= finds nothing.
+  - webui/app/src/lib/nav-registry.ts has no =HOME_PORTAL_HREFS=. It has
+    =HOME_PORTAL_EXCLUDED_HREFS= (:230) and =HOME_PINNED_PORTAL_HREFS= (:258), and its
+    =getHomePortalNavItems= (:250) now returns every portal page, not just account limits.
+  - webui/app/src/components/layout/__tests__/Navbar-account-limits.test.tsx:52-60@0abed1535a
+    asserts that "Account limits" is *not* in the top bar (=banner=) and that it is a link
+    =nav-menu-portal/account-limits= in the opened hamburger menu.
+
+* Expected
+  The account limits spec should describe how the page is reached today. The operator's AL46
+  goal, "the tasks view … had no way to the page", is still met, but now through the hamburger
+  menu (TDP-AREQ6/TDP-AREQ8). The spec should not keep a top-bar design and symbol names that a
+  later, implemented operator decision reversed.
+
+* Evidence
+  Inferred from reading the code at 0abed1535a. Nothing was run. Read: the spec sections cited,
+  WebUI-Task-Details-Page.md § TDP-AREQ6, =Navbar.tsx=, =nav-registry.ts=, and the Navbar
+  account-limits test. Searched: =rg -n 'nav-portal-|HOME_PORTAL_HREFS' webui/app/src=, which
+  finds no code hit.
+
+  Re-checked at f358c1fb7f: still present.
+
+* Suggested direction
+  Fix the spec. In § Electron app (AL46, As implemented (AL46), AL47) and in the status row,
+  say that "Account limits" and the portal pages are entries of the hamburger menu
+  (TDP-AREQ6/8), with "Account limits" pinned there through =HOME_PINNED_PORTAL_HREFS=. Name
+  the current symbols and test ids, and link TDP-AREQ6 as the decision that superseded the
+  top-bar group.
+
+* Related
+  specs/WebUI-Task-Details-Page.md TDP-AREQ6, TDP-AREQ8;
+  milestones/2026-11-05-WebUI-Task-Details-Page.milestones.org M1;
+  specs/WebUI-PRD.md § Portal navigation from the home screen; AL46/AL47 in
+  milestones/2026-11-04-Account-Limits-Dashboard-Hub-and-Later.milestones.org.
+
+* Confirmation
+  Not yet confirmed. The code side is already pinned by
+  webui/app/src/components/layout/__tests__/Navbar-account-limits.test.tsx (no "Account limits"
+  link in the banner). To confirm the spec defect, a reviewer checks that
+  specs/Account-Limits-Dashboard.md lines 6690-6737 no longer mention a top-bar "Portal" group,
+  =HOME_PORTAL_HREFS= or =nav-portal-<page>=. The check is textual and the same on every
+  platform.

@@ -9,7 +9,7 @@
 //! A taken-over (`auto_background`) command normally belongs to the agent,
 //! and the manager's watchdog terminates it after
 //! `[anti_halting.interactive_background] timeout` without interaction. When
-//! the agent (or, later, the fallback routing) hands it to a person, the
+//! the agent (or the watchdog's fallback routing) hands it to a person, the
 //! command becomes an `interactive_command` inbox item and its deadline is
 //! **suspended**: a person answering a password prompt is not an agent that
 //! forgot the command. Handing it back makes it the agent's again with the
@@ -50,6 +50,107 @@ pub const MAX_REASON_CHARS: usize = 300;
 /// The reason an item gets when the agent gave none and the command printed
 /// nothing to quote.
 pub const NO_OUTPUT_REASON: &str = "The agent asked for a person";
+
+/// The reason of an item the agent did not open: the watchdog handed the
+/// command to a person itself (the fallback routing of AAH-AREQ5, ICH1 D3).
+pub const FALLBACK_REASON: &str = "The agent did not hand it over";
+
+/// How long the watchdog keeps a command with a person whose tree it found
+/// gone open for its exit to be reported, when the owner reports exits
+/// ([`BackgroundProcessManager::with_exit_reports`](crate::BackgroundProcessManager::with_exit_reports)).
+///
+/// The keeper that reaps a relayed command does so a moment after the
+/// command's last process leaves the tree, and sends its wait status after
+/// that; closing the item on the first tick that finds the tree gone would
+/// report the end with no status.
+pub const EXIT_REPORT_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How a taken-over command's root process ended: the two outcomes of a
+/// wait status, which are told apart (an exit code is not a signal).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandExit {
+    /// It exited with this code.
+    Code(i32),
+    /// This signal killed it.
+    Signal(i32),
+}
+
+impl CommandExit {
+    /// Read a raw `waitpid` status: an exit code, or the signal that killed
+    /// the process. `None` for a status that is neither (stopped, continued).
+    #[must_use]
+    pub fn from_wait_status(status: i32) -> Option<Self> {
+        if libc::WIFEXITED(status) {
+            Some(Self::Code(libc::WEXITSTATUS(status)))
+        } else if libc::WIFSIGNALED(status) {
+            Some(Self::Signal(libc::WTERMSIG(status)))
+        } else {
+            None
+        }
+    }
+
+    /// The exit code, when it exited with one.
+    #[must_use]
+    pub fn code(self) -> Option<i32> {
+        match self {
+            Self::Code(code) => Some(code),
+            Self::Signal(_) => None,
+        }
+    }
+
+    /// The signal that killed it, when one did.
+    #[must_use]
+    pub fn signal(self) -> Option<i32> {
+        match self {
+            Self::Signal(signal) => Some(signal),
+            Self::Code(_) => None,
+        }
+    }
+
+    /// The signal's name (`SIGTERM`), when one killed it and this platform
+    /// names that number.
+    #[must_use]
+    pub fn signal_name(self) -> Option<&'static str> {
+        let signal = self.signal()?;
+        nix::sys::signal::Signal::try_from(signal)
+            .ok()
+            .map(nix::sys::signal::Signal::as_str)
+    }
+}
+
+/// What a **secret prompt** contains, lower case; the prompt line is matched
+/// ignoring case (`specs/Agent-Anti-Halting.md` § "Handing a command to a
+/// person", "Routing without the agent").
+pub const SECRET_PROMPT_PATTERNS: [&str; 5] = [
+    "password:",
+    "passphrase",
+    "verification code",
+    "are you sure you want to continue connecting",
+    "[sudo] password for",
+];
+
+/// The longest the agent is given to hand a command showing a secret prompt
+/// over itself, with its own `--reason`, before the watchdog does. It is half
+/// the command's timeout when that is shorter ([`secret_prompt_grace`]).
+pub const MAX_SECRET_PROMPT_GRACE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Whether `prompt` — the last non-empty line of a command's screen, the line
+/// it waits on — asks for a secret or a trust confirmation
+/// ([`SECRET_PROMPT_PATTERNS`], ignoring case).
+#[must_use]
+pub fn is_secret_prompt(prompt: &str) -> bool {
+    let prompt = prompt.to_lowercase();
+    SECRET_PROMPT_PATTERNS.iter().any(|pattern| prompt.contains(pattern))
+}
+
+/// How long a secret prompt waits for the agent before the watchdog hands
+/// the command to a person: half of `timeout`, at most
+/// [`MAX_SECRET_PROMPT_GRACE`].
+#[must_use]
+pub fn secret_prompt_grace(timeout: std::time::Duration) -> std::time::Duration {
+    (timeout / 2).min(MAX_SECRET_PROMPT_GRACE)
+}
 
 /// What the `interactive_command` inbox item carries, captured when the
 /// command was handed to a person
@@ -124,10 +225,14 @@ pub enum HandoverTransition {
     Ended {
         /// The item that closed.
         item: HandoverItem,
-        /// The exit code, when the manager knows it (an owner recorded it
-        /// with [`BackgroundProcessManager::update_status`](crate::BackgroundProcessManager::update_status));
-        /// `None` when the tree was found gone, or was terminated.
-        exit_code: Option<i32>,
+        /// How the command's root ended, when the manager knows it: its owner
+        /// recorded it ([`BackgroundProcessManager::record_exit`](crate::BackgroundProcessManager::record_exit),
+        /// or an exit code through
+        /// [`BackgroundProcessManager::update_status`](crate::BackgroundProcessManager::update_status)).
+        /// `None` when the tree was found gone with nothing recorded (past
+        /// [`EXIT_REPORT_GRACE`] for an owner that reports exits), or was
+        /// terminated.
+        exit: Option<CommandExit>,
         /// Whether Agent Harbor terminated the tree (`kill`, removal,
         /// session end) rather than it exiting by itself.
         terminated: bool,
@@ -175,7 +280,8 @@ pub enum HandoverRefusal {
     NoTerminal,
     /// The command is already with a person (`ask-user`).
     AlreadyWithPerson,
-    /// The command is not with a person (`hand-back`).
+    /// The command is not with a person (`hand-back`, and a person's keys or
+    /// kill).
     NotWithPerson,
 }
 
@@ -213,7 +319,10 @@ pub enum HandoverError {
         handed_over_at_ms: u64,
     },
     /// See [`HandoverRefusal::NotWithPerson`].
-    #[error("background process {0} is not with a person; there is nothing to hand back")]
+    #[error(
+        "background process {0} is not with a person: it is the agent's, so there is nothing to \
+         hand back, and a person's keys or kill do not reach it"
+    )]
     NotWithPerson(String),
 }
 
@@ -311,6 +420,31 @@ mod tests {
             item_reason(Some("a\u{1b}[31mb"), &[]),
             "a[31mb",
             "no terminal escape reaches the card"
+        );
+    }
+
+    #[test]
+    fn a_secret_prompt_is_matched_ignoring_case() {
+        for prompt in [
+            "[sudo] password for x:",
+            "Password:",
+            "Enter passphrase for key '/home/x/.ssh/id_ed25519':",
+            "Verification code:",
+            "Are you sure you want to continue connecting (yes/no/[fingerprint])?",
+            "PASSWORD: ",
+        ] {
+            assert!(is_secret_prompt(prompt), "{prompt:?}");
+        }
+        for prompt in ["Continue? [y/N]", "password changed", "Name:", ""] {
+            assert!(!is_secret_prompt(prompt), "{prompt:?}");
+        }
+        assert_eq!(
+            secret_prompt_grace(std::time::Duration::from_secs(300)),
+            MAX_SECRET_PROMPT_GRACE
+        );
+        assert_eq!(
+            secret_prompt_grace(std::time::Duration::from_secs(3)),
+            std::time::Duration::from_millis(1500)
         );
     }
 

@@ -1,0 +1,66 @@
+launch arguments:
+  --ah-agent-config-native-settings
+  {"cli":{"show_tips":false},"compat":{"claude":{"agents":false,"hooks":false,"mcps":false,"rules":false,"skills":false},"cursor":{"agents":false,"hooks":false,"mcps":false,"rules":false,"skills":false}},"disable_web_search":true,"features":{"ask_user_question":false,"lsp_tools":true},"keys":{"vim":"all"},"sandbox":{"profile":"agent-harbor"},"session":{"auto_compact_threshold_percent":75},"shell_environment_policy":{"exclude":["GITHUB_TOKEN"],"inherit":"core"},"storage":{"cleanup_ttl_days":21},"toolset":{"bash":{"timeout_secs":120}},"ui":{"show_thinking_blocks":true,"tool_call_density":"compact-grouped"}}
+  --max-turns
+  8
+  --no-subagents
+  --add-dir
+  /opt/shared
+  --disallowed-tools
+  web_fetch
+environment:
+files:
+  -- <root>/home/.grok/sandbox.toml (ManagedHome)
+     # Agent Harbor agent-config agent-sandbox for this session
+     [profiles.agent-harbor]
+     deny = ["**/.env"]
+     extends = "workspace"
+     restrict_network = true
+  -- <root>/home/.grok/lsp.json (ManagedHome)
+     {
+       "rust-analyzer": {
+         "args": [],
+         "command": "rust-analyzer",
+         "extensionToLanguage": {
+           ".rs": "rust"
+         }
+       }
+     }
+managed-home settings merged key by key:
+  -- <root>/home/.grok/config.toml (Toml)
+     {"cli":{"show_tips":false},"compat":{"claude":{"agents":false,"hooks":false,"mcps":false,"rules":false,"skills":false},"cursor":{"agents":false,"hooks":false,"mcps":false,"rules":false,"skills":false}},"disable_web_search":true,"features":{"ask_user_question":false,"lsp_tools":true},"keys":{"vim":"all"},"sandbox":{"profile":"agent-harbor"},"session":{"auto_compact_threshold_percent":75},"shell_environment_policy":{"exclude":["GITHUB_TOKEN"],"inherit":"core"},"storage":{"cleanup_ttl_days":21},"toolset":{"bash":{"timeout_secs":120}},"ui":{"show_thinking_blocks":true,"tool_call_density":"compact-grouped"}}
+report:
+  checkpointing | unsupported | Grok Build's /rewind does not restore files on disk
+  compaction.threshold | delivered | `session.auto_compact_threshold_percent` = 75 in the managed home's $GROK_HOME/config.toml (merged into the Grok launcher's rewrite; removed at teardown) (75 percent)
+  compaction.auto | unsupported | Grok Build has no automatic-compaction switch
+  context-window | unsupported | Grok Build sets a context window per model id (`[model.<id>] context_window`), not one for every unknown model
+  max-turns | delivered | `--max-turns 8`
+  headless-timeout | unsupported | Grok Build has no run time limit
+  session-retention-days | delivered | `storage.cleanup_ttl_days` = 21 in the managed home's $GROK_HOME/config.toml (merged into the Grok launcher's rewrite; removed at teardown)
+  prompt-history | unsupported | Grok Build has no prompt-history switch
+  session-titles | unsupported | unverified: `[features] title_refresh` is an early-session title refresh, not a plain switch for titling
+  ask-user | delivered | `features.ask_user_question` = false in the managed home's $GROK_HOME/config.toml (merged into the Grok launcher's rewrite; removed at teardown)
+  output-style | unsupported | Grok Build has no output style
+  context.read-other-agents | delivered | `compat.claude.skills` = false in the managed home's $GROK_HOME/config.toml (merged into the Grok launcher's rewrite; removed at teardown), `compat.claude.rules` = false in the managed home's $GROK_HOME/config.toml (merged into the Grok launcher's rewrite; removed at teardown), `compat.claude.agents` = false in the managed home's $GROK_HOME/config.toml (merged into the Grok launcher's rewrite; removed at teardown), `compat.claude.mcps` = false in the managed home's $GROK_HOME/config.toml (merged into the Grok launcher's rewrite; removed at teardown), `compat.claude.hooks` = false in the managed home's $GROK_HOME/config.toml (merged into the Grok launcher's rewrite; removed at teardown), `compat.cursor.skills` = false in the managed home's $GROK_HOME/config.toml (merged into the Grok launcher's rewrite; removed at teardown), `compat.cursor.rules` = false in the managed home's $GROK_HOME/config.toml (merged into the Grok launcher's rewrite; removed at teardown), `compat.cursor.agents` = false in the managed home's $GROK_HOME/config.toml (merged into the Grok launcher's rewrite; removed at teardown), `compat.cursor.mcps` = false in the managed home's $GROK_HOME/config.toml (merged into the Grok launcher's rewrite; removed at teardown), `compat.cursor.hooks` = false in the managed home's $GROK_HOME/config.toml (merged into the Grok launcher's rewrite; removed at teardown)
+  disabled-tools web-fetch | delivered | `web_fetch` removed with `--disallowed-tools`
+  subagent-delegation | delivered | `--no-subagents`
+  web-search | delivered | `disable_web_search` = true in the managed home's $GROK_HOME/config.toml (merged into the Grok launcher's rewrite; removed at teardown)
+  shell | unsupported | Grok Build has no shell setting
+  shell-timeout-secs | delivered | `toolset.bash.timeout_secs` = 120 in the managed home's $GROK_HOME/config.toml (merged into the Grok launcher's rewrite; removed at teardown)
+  tool-environment.inherit | delivered | `shell_environment_policy.inherit` = "core" in the managed home's $GROK_HOME/config.toml (merged into the Grok launcher's rewrite; removed at teardown)
+  tool-environment.exclude | delivered | `shell_environment_policy.exclude` gains ["GITHUB_TOKEN"] in the managed home's $GROK_HOME/config.toml (merged into the Grok launcher's rewrite; removed at teardown)
+  additional-directories /opt/shared | delivered | `--add-dir /opt/shared`
+  dangerous-command-guard | unsupported | Grok Build has no switch: always-approve approves its built-in list
+  ui.vim-mode | partial | `[keys] vim = "all"` (prompt editing) is experimental; `keys.vim` = "all" in the managed home's $GROK_HOME/config.toml (merged into the Grok launcher's rewrite; removed at teardown)
+  ui.show-thinking | delivered | `ui.show_thinking_blocks` = true in the managed home's $GROK_HOME/config.toml (merged into the Grok launcher's rewrite; removed at teardown)
+  ui.show-costs | unsupported | Grok Build has no cost display setting
+  ui.tips | delivered | `cli.show_tips` = false in the managed home's $GROK_HOME/config.toml (merged into the Grok launcher's rewrite; removed at teardown)
+  ui.screen | unsupported | unverified: the values of `[ui] screen_mode` were not recorded
+  ui.transcript-detail | delivered | `ui.tool_call_density` = "compact-grouped" in the managed home's $GROK_HOME/config.toml (merged into the Grok launcher's rewrite; removed at teardown)
+  agent-sandbox.enabled | delivered | `[sandbox] profile` = "agent-harbor" in the managed home's $GROK_HOME/config.toml (merged into the Grok launcher's rewrite; removed at teardown)
+  agent-sandbox.filesystem | delivered | holds with no setting: carried by the `enabled` line's `[sandbox] profile`
+  agent-sandbox.denied-paths | partial | on Linux a glob covers the files present at launch (bubblewrap); `deny` in the `[profiles.agent-harbor]` profile of the managed home's $GROK_HOME/sandbox.toml
+  agent-sandbox.network | partial | network allow-list → restricted (no domain list); `restrict_network` blocks child processes on Linux only; `restrict_network = true` in the `[profiles.agent-harbor]` profile of the managed home's $GROK_HOME/sandbox.toml
+  agent-sandbox.allowed-domains | unsupported | a Grok sandbox profile has no domain list (the agent stays stricter than asked)
+  lsp.enabled | partial | `[features] lsp_tools = false` hides the `lsp` tool only; diagnostics still run while `lsp.json` exists; `features.lsp_tools` = true in the managed home's $GROK_HOME/config.toml (merged into the Grok launcher's rewrite; removed at teardown)
+  lsp.servers.rust-analyzer | delivered | the managed home's $GROK_HOME/lsp.json

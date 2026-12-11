@@ -46,10 +46,65 @@ pub const DEFAULT_COLS: u16 = 80;
 /// Default emulated terminal rows.
 pub const DEFAULT_ROWS: u16 = 24;
 
+/// How many chunks of output a terminal watcher may have waiting before it
+/// is dropped ([`TerminalSession::watch`]).
+pub const WATCH_QUEUE_CHUNKS: usize = 256;
+
 /// The emulated screen state behind a [`TerminalSession`], driven by the
 /// process's output.
 struct ScreenState {
     parser: vt100::Parser,
+    /// Who follows the output as it is written ([`TerminalSession::watch`]).
+    watchers: Vec<Watcher>,
+    /// How many reader threads still read the process's output. At zero the
+    /// terminal is closed: its watchers are let go, and no new one is taken.
+    open_readers: usize,
+}
+
+/// One follower of a terminal's output.
+struct Watcher {
+    output: std::sync::mpsc::SyncSender<Vec<u8>>,
+    /// Set when the follower is dropped for falling behind, so it can tell
+    /// that from the terminal closing.
+    lagged: Arc<AtomicBool>,
+}
+
+/// A follower of a terminal ([`TerminalSession::watch`]): the screen as it
+/// was when the watch began, and every chunk the process wrote after it.
+pub struct ScreenWatch {
+    /// The terminal's width.
+    pub cols: u16,
+    /// The terminal's height.
+    pub rows: u16,
+    /// The escape sequences that repaint the screen as it was when the watch
+    /// began: its visible contents, their attributes, the cursor and the
+    /// input modes (not the scrollback).
+    pub screen: Vec<u8>,
+    /// Every chunk the process wrote after the screen, in order. It
+    /// disconnects when the terminal closes (the process closed it, or the
+    /// command was terminated or removed) or when the follower fell
+    /// [`WATCH_QUEUE_CHUNKS`] behind ([`Self::lagged`]).
+    pub output: std::sync::mpsc::Receiver<Vec<u8>>,
+    lagged: Arc<AtomicBool>,
+}
+
+impl ScreenWatch {
+    /// Whether [`Self::output`] disconnected because the follower fell
+    /// behind, rather than because the terminal closed.
+    #[must_use]
+    pub fn lagged(&self) -> bool {
+        self.lagged.load(Ordering::Acquire)
+    }
+}
+
+impl std::fmt::Debug for ScreenWatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScreenWatch")
+            .field("cols", &self.cols)
+            .field("rows", &self.rows)
+            .field("screen_bytes", &self.screen.len())
+            .finish_non_exhaustive()
+    }
 }
 
 /// Where a [`TerminalSession`]'s input goes.
@@ -167,7 +222,11 @@ impl TerminalSession {
         let mut parser = vt100::Parser::new(rows, cols, 0);
         let mut previous = 0u8;
         feed(&mut parser, prior_output, translate_prior, &mut previous);
-        let screen = Arc::new(Mutex::new(ScreenState { parser }));
+        let screen = Arc::new(Mutex::new(ScreenState {
+            parser,
+            watchers: Vec::new(),
+            open_readers: sources.len(),
+        }));
         let total_bytes = Arc::new(AtomicU64::new(prior_output.len() as u64));
         let stop = Arc::new(AtomicBool::new(false));
         let mut session = Self {
@@ -264,6 +323,52 @@ impl TerminalSession {
             }
         }
         Ok(())
+    }
+
+    /// How many bytes the process has written to its screen (the prior output
+    /// included): a counter that grows whenever the screen may have changed,
+    /// and only after the screen shows the bytes it counts.
+    #[must_use]
+    pub fn total_bytes(&self) -> u64 {
+        self.total_bytes.load(Ordering::Acquire)
+    }
+
+    /// The prompt the process waits on: the last non-empty line of its
+    /// screen, if any.
+    #[must_use]
+    pub fn prompt_line(&self) -> Option<String> {
+        self.snapshot(1).recent_output.pop()
+    }
+
+    /// Follow the terminal: its screen now, as escape sequences that repaint
+    /// it, and every chunk the process writes from here on (the inbox card's
+    /// PTY stream, `watch_terminal`). The screen and the start of the
+    /// following are taken under the screen's lock, so no chunk is in both
+    /// and none falls between them.
+    ///
+    /// `None` once the terminal has closed: the process closed its end, or
+    /// the session is being dropped.
+    #[must_use]
+    pub fn watch(&self) -> Option<ScreenWatch> {
+        let mut state = self.screen.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.open_readers == 0 || self.stop.load(Ordering::Relaxed) {
+            return None;
+        }
+        let (rows, cols) = state.parser.screen().size();
+        let screen = state.parser.screen().state_formatted();
+        let (output, receiver) = std::sync::mpsc::sync_channel(WATCH_QUEUE_CHUNKS);
+        let lagged = Arc::new(AtomicBool::new(false));
+        state.watchers.push(Watcher {
+            output,
+            lagged: Arc::clone(&lagged),
+        });
+        Some(ScreenWatch {
+            cols,
+            rows,
+            screen,
+            output: receiver,
+            lagged,
+        })
     }
 
     /// A snapshot of the current terminal screen, at most `max_lines` trailing
@@ -389,10 +494,27 @@ impl Drop for TerminalSession {
     }
 }
 
-/// Reader-thread body: poll a terminal master or an output pipe and feed
-/// readable bytes into the screen emulator until the process closes it or the
-/// session is dropped.
+/// Reader-thread body: [`read_until_closed`], then, when this was the last
+/// reader of the terminal, let its watchers go (their streams end).
 fn read_into_screen(
+    fd: OwnedFd,
+    translate_newlines: bool,
+    screen: &Arc<Mutex<ScreenState>>,
+    total_bytes: &Arc<AtomicU64>,
+    stop: &Arc<AtomicBool>,
+) {
+    read_until_closed(fd, translate_newlines, screen, total_bytes, stop);
+    let mut state = screen.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    state.open_readers = state.open_readers.saturating_sub(1);
+    if state.open_readers == 0 {
+        state.watchers.clear();
+    }
+}
+
+/// Poll a terminal master or an output pipe and feed readable bytes into the
+/// screen emulator, and to the terminal's watchers, until the process closes
+/// it or the session is dropped.
+fn read_until_closed(
     fd: OwnedFd,
     translate_newlines: bool,
     screen: &Arc<Mutex<ScreenState>>,
@@ -461,8 +583,26 @@ fn read_into_screen(
             return; // EOF: the process closed its end
         }
         let data = &buf[..n as usize];
-        total_bytes.fetch_add(n as u64, Ordering::Relaxed);
-        let mut state = screen.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        feed(&mut state.parser, data, translate_newlines, &mut previous);
+        {
+            let mut state = screen.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            feed(&mut state.parser, data, translate_newlines, &mut previous);
+            // Under the same lock as the screen, so a watch taken between two
+            // reads starts exactly after the first. A follower whose queue is
+            // full is let go rather than waited for: the reader never blocks
+            // on a viewer.
+            state.watchers.retain(|watcher| match watcher.output.try_send(data.to_vec()) {
+                Ok(()) => true,
+                Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                    watcher.lagged.store(true, Ordering::Release);
+                    false
+                }
+                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => false,
+            });
+        }
+        // Counted only once the screen shows them (released to the
+        // `Acquire` load of `TerminalSession::total_bytes`): the watchdog's
+        // secret-prompt check renders a screen once per new count, so a count
+        // ahead of the screen could hide a prompt printed in one write.
+        total_bytes.fetch_add(n as u64, Ordering::Release);
     }
 }

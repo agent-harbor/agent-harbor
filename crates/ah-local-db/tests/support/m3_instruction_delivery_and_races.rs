@@ -26,6 +26,13 @@
 //! - The source session of a continuation is started through M1's
 //!   `FaultInjectedStart`, which allocates no real process (its justification
 //!   is in the M1 file).
+//! - The terminal race's replacement-stop confirmation (M4) is a value the
+//!   test writes, not one a real stop produced: what is under test here is
+//!   the store's gate (a terminal commit naming a fence waits for a recorded
+//!   stop of that fence's replacement, and a stop of another fence or epoch
+//!   is refused). The physical stop of a real process tree, and its record,
+//!   is `test_session_supervision_fenced_replacement_is_stopped_before_terminal`
+//!   in `crates/ah-session-supervision`.
 
 use super::*;
 use ah_domain_types::session_supervision::{
@@ -564,6 +571,26 @@ async fn test_session_supervision_instruction_generation_idempotent() -> Result<
     result.with_context(|| log.hint())
 }
 
+/// A replacement-stop confirmation as `ah_session_supervision::replacement_stop`
+/// records it after the containment controller confirmed the tree gone.
+fn replacement_stop(fence_id: &str, epoch: u64) -> ah_local_db::ReplacementStopConfirmation {
+    ah_local_db::ReplacementStopConfirmation {
+        fence_id: fence_id.to_string(),
+        execution_epoch: epoch,
+        runner_pid: 4242,
+        runner_start_ticks: 77,
+        runner_boot_id: "boot:test".to_string(),
+        runner: ah_local_db::ReplacementRunnerRetirement::Signalled,
+        execution: ah_local_db::ReplacementExecutionAbsence::ConfirmedGone {
+            cgroup: "/sys/fs/cgroup/test/session".to_string(),
+            root_pid: 4243,
+            root_start_ticks: 78,
+            signalled: true,
+            proved_by: ah_local_db::ReplacementAbsenceBoundary::SessionCgroup,
+        },
+    }
+}
+
 fn completion_terminal_state(session_id: &str, epoch: u64) -> SessionObligationState {
     terminal_state(session_id, epoch, ObservedExecution::Recovering)
 }
@@ -635,7 +662,37 @@ async fn test_session_supervision_terminal_race_cancels_recovery_before_launch()
                 anyhow::ensure!(store.fence_recovery_replacement(&session, &key, "a-third-fence").await.is_err());
                 let outcome = store.commit_terminal(&terminal, authority.claim_epoch).await;
                 if fence_matches {
-                    anyhow::ensure!(matches!(outcome, Ok(true)), "{backend}: fenced replacement then terminal: {outcome:?}");
+                    // M4: the fence the terminal record names is not enough;
+                    // the replacement must be recorded stopped physically.
+                    anyhow::ensure!(
+                        matches!(outcome, Err(ah_local_db::Error::Conflict(_))),
+                        "{backend}: a fenced replacement not recorded stopped refuses terminal publication: {outcome:?}"
+                    );
+                    anyhow::ensure!(store.get(&session).await?.context("row")?.desired_progress() == DesiredProgress::Progressing);
+                    let confirmation = replacement_stop(&fence, authority.execution_epoch);
+                    let other_fence = ah_local_db::ReplacementStopConfirmation { fence_id: "a-third-fence".to_string(), ..confirmation.clone() };
+                    let other_epoch = ah_local_db::ReplacementStopConfirmation { execution_epoch: authority.execution_epoch + 1, ..confirmation.clone() };
+                    for wrong in [&other_fence, &other_epoch] {
+                        let refused = store.record_replacement_stop(&session, &key, wrong).await;
+                        anyhow::ensure!(
+                            matches!(refused, Err(ah_local_db::Error::Conflict(_))),
+                            "{backend}: a stop of another fence or epoch is refused: {refused:?}"
+                        );
+                    }
+                    let stopped = store.record_replacement_stop(&session, &key, &confirmation).await?;
+                    anyhow::ensure!(
+                        stopped.replacement_stop.as_ref() == Some(&confirmation) && stopped.replacement_stopped_at.is_some(),
+                        "{backend}: the stop is recorded on the attempt: {stopped:?}"
+                    );
+                    anyhow::ensure!(store.record_replacement_stop(&session, &key, &confirmation).await? == stopped, "{backend}: a replay returns the record");
+                    let different = ah_local_db::ReplacementStopConfirmation { runner_pid: confirmation.runner_pid + 1, ..confirmation.clone() };
+                    anyhow::ensure!(
+                        matches!(store.record_replacement_stop(&session, &key, &different).await, Err(ah_local_db::Error::Conflict(_))),
+                        "{backend}: a different confirmation is refused"
+                    );
+                    let outcome = store.commit_terminal(&terminal, authority.claim_epoch).await;
+                    anyhow::ensure!(matches!(outcome, Ok(true)), "{backend}: fenced and stopped replacement then terminal: {outcome:?}");
+                    checks += 5;
                 } else {
                     anyhow::ensure!(
                         matches!(outcome, Err(ah_local_db::Error::Conflict(_))),

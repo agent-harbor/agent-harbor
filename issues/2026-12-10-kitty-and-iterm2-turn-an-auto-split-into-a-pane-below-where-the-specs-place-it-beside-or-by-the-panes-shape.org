@@ -1,0 +1,57 @@
+#+TITLE: kitty and iTerm2 turn an =auto= split into a pane below, where the specs place it beside the current pane or by the pane's shape
+# cspell:ignore hsplit
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 6f500b6726
+  :area: crates/ah-mux/src/kitty.rs (=split_pane=), crates/ah-mux/src/iterm2.rs (=split_pane=)
+  :spec: =specs/Clickable-Identifiers.md= § Split routine (Layout); =specs/CLI/session.md= § PLACEMENT; =specs/Terminal-Multiplexers/Kitty.md= § Capabilities Summary
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-tmux, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+  - kitty maps =SplitDirection::Auto= to =--location hsplit= ("Fall back to horizontal split for
+    now", =crates/ah-mux/src/kitty.rs:773-777@6f500b6726=), a window below; iTerm2 maps it to
+    =split horizontally= (=crates/ah-mux/src/iterm2.rs:343-347@6f500b6726=), also below.
+  - =Auto= is what =--split auto=, a launch with split mode =auto= and the default
+    =session-viewer.side-split-direction= become (=crates/ah-tui-multiplexer/src/view_placement.rs:51-70@6f500b6726=;
+    =crates/ah-tui/src/workspace_tools.rs:560-563@6f500b6726=).
+  - Kitty.md:47 lists =--location=split=, kitty's own choice by the window's shape; the backend does
+    not use it. (Tilix passes =session-add-auto=, =tilix.rs:223=; tmux opens =Auto= beside, =tmux.rs:1381=.)
+
+  Impact: =session-viewer.side-split-direction= defaults to =auto=, so under kitty and iTerm2 every
+  tool split stacks below the viewer even in a wide window, and =ah session attach --split auto=
+  opens below.
+
+* Expected
+  - =specs/CLI/session.md:577-578@6f500b6726=: "=vertical= and =auto= beside it".
+  - =specs/Clickable-Identifiers.md:709-710@6f500b6726=: "=session-viewer.side-split-direction=
+    (=auto= by default, which follows the pane's shape)".
+  The two pages describe =auto= differently (always beside for an attachment, by shape for a side
+  split); both rule out "always below".
+  - =specs/Terminal-Multiplexers/Kitty.md:47@6f500b6726=: "=--location=hsplit|vsplit|split=".
+
+* Evidence
+  Nothing was run: the finding is inferred from reading the code and the specifications at
+  agent-harbor 6f500b6726.
+  Inferred from code reading, not executed. kitty 0.47.0's =kitty/launch.py= (installed on the audit
+  host) documents =--location= =vsplit=, =hsplit= and =split= as "a vertical, horizontal or automatic
+  split with the currently active window".
+  - =rg -n 'SplitDirection::Auto =>' crates/ah-mux/src/=
+
+* Related
+  - WezTerm maps =Auto= to =--bottom= (=crates/ah-mux/src/wezterm.rs:674-676@6f500b6726=); left to the
+    WezTerm part of this audit.
+  - =issues/2026-12-10-windows-terminal-md-swaps-split-pane-h-and-v-and-the-backend-follows-it-so-its-splits-are-the-reverse-of-every-other-backends.org=
+
+* Confirmation
+  Not yet confirmed.
+
+  With a fake =kitty= that logs its argv, =split_pane(.., SplitDirection::Auto, ..)= logs
+  =--location hsplit= today; expected =--location split=. For iTerm2, compare the target session's
+  =columns= and =rows= and split =vertically= when it is wider than tall (or always beside, if the
+  pages settle on CLI/session.md's rule).

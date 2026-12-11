@@ -207,6 +207,9 @@ pub async fn run(config: BridgeConfig) {
             prepare: prepare_tx,
             answer: answer_tx,
             interrupt: interrupt_tx,
+            // The passthrough backend owns no composition model, so it hosts
+            // no prompt gate and never offers to take delivered prompts.
+            prompt: None,
         },
         spool,
         daemon_sockets,

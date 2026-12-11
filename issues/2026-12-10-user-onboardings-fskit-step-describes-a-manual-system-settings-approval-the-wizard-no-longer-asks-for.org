@@ -1,0 +1,73 @@
+#+TITLE: User-Onboarding.md's FSKit step describes a manual System Settings approval with polling; the wizard enables the extension itself, as Packaging.md says
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f0
+  :area: specs/User-Onboarding.md § GUI Step 6 "FSKit Extension Activation"; electron-app/src/renderer/onboarding/fskit-activation-screen.tsx; crates/ah-rest-server/src/handlers/onboard.rs (=enable_fskit=); crates/agentharborfs/src/modes/fskit_enablement.rs
+  :spec: specs/User-Onboarding.md § GUI Step 6; specs/Packaging.md PKG-AREQ8 items 2 and 7
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-top-10, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The GUI's FSKit step enables the extension as soon as it opens
+  (=onMount= → =enableFskit()=,
+  =electron-app/src/renderer/onboarding/fskit-activation-screen.tsx:51-55@3ea0520f0=)
+  through =POST /api/onboard/enable-fskit=
+  (=crates/ah-rest-server/src/handlers/onboard.rs:1040-1063@3ea0520f0=). That
+  writes the extension's bundle ID into the per-user =enabledModules.plist=,
+  signals =fskit_agent= and checks =pluginkit=, with no consent in System
+  Settings (=crates/agentharborfs/src/modes/fskit_enablement.rs:4-38=; the
+  endpoint's doc: "replaces the broken OSSystemExtensionManager approach. No
+  admin privileges required."). The screen offers "Skip for Now" and "Retry"
+  on failure and "Continue" on success. It does not poll, shows no System
+  Settings instructions, has no "Learn More" or "I've Already Activated", and
+  the step plan does not check the macOS version
+  (=electron-app/src/main/onboarding-wizard/step-plan.ts:215=,
+  =needsFskit: isMac && !status.fskit_extension?.activated=).
+
+  This is the mechanism =specs/Packaging.md= requires (PKG-AREQ8 item 2, "enabling
+  the extension with =ah system enable-extensions=, which writes the per-user
+  enabled-modules setting ... and reloads =fskit_agent=", corrected by P8-2,
+  approved 2026-11-23; item 7: "=ah system enable-extensions=, which needs no
+  consent in System Settings").
+
+* Expected
+
+  =specs/User-Onboarding.md:1731-1786@3ea0520f0= (GUI Step 6) still describes the
+  approval flow: "Platform is macOS 15.4+"; "macOS requires manual approval for
+  system extensions"; instructions to "Click "Allow" next to "System software
+  from Schelling Point Labs Inc""; buttons "Activate Extension", "Learn More",
+  "I've Already Activated"; "Poll activation status every 2 seconds (up to 5
+  minutes timeout)"; "On timeout: Offer "Continue Checking" or "Skip for Now"".
+
+  The two specs disagree about how the extension is activated; the code follows
+  Packaging.md.
+
+* Evidence
+
+  Found by reading code at 3ea0520f0; nothing was run.
+
+  - Read: the screen, the endpoint, =fskit_enablement.rs= module docs,
+    =specs/Packaging.md:330-350= and =:398-406=.
+  - Not a code defect as far as read; the fix is to rewrite GUI Step 6 (and
+    =specs/User-Onboarding.md:2018-2020=, "FSKit activation: macOS 15.4+ only",
+    if the version gate is dropped) to the enabled-modules mechanism, or to say
+    why the wizard should still ask for an approval.
+
+* Related
+
+  - issues/2026-12-10-get-onboard-status-reports-placeholder-values-for-the-daemon-multiplexer-paths-config-paths-and-fskit-id.org (the step's =bundle_id=)
+
+* Confirmation
+
+  Not yet confirmed.
+
+  No program run can demonstrate this: it is documentation text the code has
+  moved past. It is confirmed by an independent reader re-checking the quotes
+  in * Observed against the cited code at the current tip, and closed by the
+  edit to the document.

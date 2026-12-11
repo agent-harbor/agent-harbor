@@ -382,21 +382,9 @@ pub fn leader_label(keymap: &KeymapConfig, form: LeaderForm) -> Option<String> {
     })
 }
 
-/// The status row's caption naming the resolved leader: `Ctrl+6 then key`
-/// (LRK-AREQ5, `specs/Session-Viewer-Status-Bar.md` SVSB-AREQ14): the
-/// post-leader keys the shortcut widgets show are typed after it. `None`
-/// when the leader has no binding.
-pub fn leader_caption(keymap: &KeymapConfig, form: LeaderForm) -> Option<String> {
-    leader_label(keymap, form).map(|leader| format!("{leader} then key"))
-}
-
-/// The caption's compact form, `Ctrl+6 …`, which the status row shows when
-/// it is too narrow for [`leader_caption`] (SVSB-AREQ14).
-pub fn leader_caption_short(keymap: &KeymapConfig, form: LeaderForm) -> Option<String> {
-    leader_label(keymap, form).map(|leader| format!("{leader} \u{2026}"))
-}
-
-/// The leader alone (`Ctrl+6`).
+/// The leader alone (`Ctrl+6`): the status row's `{leader}` widget, which
+/// the default templates follow with the text `then` (LRK-AREQ5,
+/// `specs/Session-Viewer-Status-Bar.md` SVSB-AREQ20).
 pub fn leader_caption_key(keymap: &KeymapConfig, form: LeaderForm) -> Option<String> {
     leader_label(keymap, form)
 }
@@ -897,15 +885,10 @@ mod tests {
                 "Esc Cancel",
             ]
         );
-        assert_eq!(
-            leader_caption(&keymap, LeaderForm::Plain).as_deref(),
-            Some("Ctrl+6 then key")
-        );
         let no_leader = KeymapConfig {
             ah_leader: Some(Vec::new()),
             ..KeymapConfig::default()
         };
-        assert_eq!(leader_caption(&no_leader, LeaderForm::Plain), None);
         assert_eq!(leader_caption_key(&no_leader, LeaderForm::Plain), None);
         assert_eq!(
             leader_caption_key(&keymap, LeaderForm::Plain).as_deref(),
@@ -1001,16 +984,6 @@ mod tests {
         ];
         for (term_program, os, leader) in cases {
             let form = LeaderForm::for_host(term_program, os);
-            assert_eq!(
-                leader_caption(&keymap, form),
-                Some(format!("{leader} then key")),
-                "{term_program:?} on {os}"
-            );
-            assert_eq!(
-                leader_caption_short(&keymap, form),
-                Some(format!("{leader} \u{2026}")),
-                "{term_program:?} on {os}"
-            );
             assert_eq!(
                 leader_caption_key(&keymap, form).as_deref(),
                 Some(leader),

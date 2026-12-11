@@ -14,8 +14,10 @@
 //! reconnects later finds that mark as its session's latest word and the
 //! daemon adopts the session again: it records `running` and clears the row's
 //! end. A session that ended any other way — its own terminal status, its
-//! agent's exit (`ExitStatus` / `PtyExit`), the disconnect marker after a live
-//! recorder left — carries no such mark and is never revived.
+//! agent's exit (`ExitStatus` / `PtyExit`) — carries no such mark and is never
+//! revived. One the disconnect marker interrupted while the daemon ran is
+//! revived by its returning recorder too, unless its agent's exit is recorded
+//! or an operator stopped it (`RecordingAggregator::adopt_reconnected_session`).
 //!
 //! Recordings written before the mark existed read as ended by their
 //! `stopped`, as before. Recordings a daemon before NI-OD5 marked carry a
@@ -64,6 +66,11 @@ pub struct RecordedLifecycle {
     pub stopped_by_startup_reconciliation_at: Option<u64>,
     /// The agent's exit is recorded after the latest status event.
     pub exited: bool,
+    /// The agent's exit is recorded after the latest `running` status: the
+    /// execution ended, whatever status was written after it (the startup
+    /// reconciliation interrupts such a session without its mark). A
+    /// returning recorder does not revive it.
+    pub exited_since_running: bool,
 }
 
 impl RecordedLifecycle {
@@ -84,11 +91,15 @@ impl RecordedLifecycle {
                         SessionStatus::Interrupted | SessionStatus::Stopped
                     )
                 });
+                if status.status == SessionStatus::Running {
+                    self.exited_since_running = false;
+                }
                 self.latest_status = Some(status.status.clone());
                 self.exited = false;
             }
             SessionEvent::Log(SessionLogEvent { message, .. }) if is_exit_log(message) => {
                 self.exited = true;
+                self.exited_since_running = true;
             }
             _ => {}
         }
@@ -270,90 +281,14 @@ fn process_start_unix_secs(_pid: u32) -> Option<i64> {
     None
 }
 
-/// The file in a session's recording directory naming the process of its
-/// attested recorder ([`record_recorder_process`]).
-pub const RECORDER_PROCESS_FILE: &str = "recorder-process.json";
-
-/// The recorder process a daemon saw register a session's control link: its
-/// pid, and on Linux its start time, so a reused pid is not mistaken for it.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct RecorderProcess {
-    pub pid: u32,
-    /// `/proc/<pid>/stat` field 22 (start time in clock ticks since boot).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub start_ticks: Option<u64>,
-}
-
-impl RecorderProcess {
-    /// The process `pid` as it is now.
-    pub fn of(pid: u32) -> Self {
-        Self {
-            pid,
-            start_ticks: process_start_ticks(pid),
-        }
-    }
-
-    /// Whether this process still runs: the pid is alive and, where the
-    /// start time was recorded, started at that time.
-    pub fn alive(&self) -> bool {
-        crate::pidfile::is_pid_alive(self.pid)
-            && match self.start_ticks {
-                Some(recorded) => process_start_ticks(self.pid) == Some(recorded),
-                None => true,
-            }
-    }
-}
-
+// The attested recorder's record lives in `ah_core::recorder_process`, where
+// the REST server's session view reads it too; re-exported for this crate's
+// callers.
 #[cfg(target_os = "linux")]
-fn process_start_ticks(pid: u32) -> Option<u64> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    // The command name (field 2) is parenthesized and may contain spaces and
-    // parentheses, so fields are counted from the last `)`: field 3 is the
-    // first after it, and the start time is field 22.
-    let after_name = &stat[stat.rfind(')')? + 1..];
-    after_name.split_whitespace().nth(22 - 3)?.parse().ok()
-}
-
-#[cfg(not(target_os = "linux"))]
-fn process_start_ticks(_pid: u32) -> Option<u64> {
-    None
-}
-
-/// Record that the recorder of `session_id` is the process `pid`
-/// (`specs/Live-Upgrades.md` § Daemon replacement: a restart stops only a
-/// session whose runner is gone). Written when an attested recorder
-/// registers its control link, read by the next daemon's startup
-/// reconciliation ([`recorded_recorder_alive`]).
-pub fn record_recorder_process(recordings_dir: &Path, session_id: &str, pid: u32) -> Result<()> {
-    if !is_safe_session_id_component(session_id) {
-        anyhow::bail!("session id {session_id:?} is not a safe path component");
-    }
-    let dir = recordings_dir.join(session_id);
-    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-    if std::fs::symlink_metadata(&dir).is_ok_and(|metadata| !metadata.is_dir()) {
-        anyhow::bail!("{} is not a directory", dir.display());
-    }
-    let path = dir.join(RECORDER_PROCESS_FILE);
-    // A fresh name opened with `create_new` (`O_EXCL`), so neither a planted
-    // symlink nor a concurrent registration of the same session redirects or
-    // interleaves the write; the rename replaces the record atomically.
-    let tmp = dir.join(format!(
-        "{RECORDER_PROCESS_FILE}.{}.{}.tmp",
-        std::process::id(),
-        chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
-    ));
-    let write = || -> std::io::Result<()> {
-        use std::io::Write as _;
-        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-        file.write_all(&serde_json::to_vec(&RecorderProcess::of(pid))?)?;
-        std::fs::rename(&tmp, &path)
-    };
-    if let Err(error) = write() {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(error).with_context(|| format!("writing {}", path.display()));
-    }
-    Ok(())
-}
+use ah_core::recorder_process::process_start_ticks;
+pub use ah_core::recorder_process::{
+    RECORDER_PROCESS_FILE, RecorderProcess, record_recorder_process, recorded_recorder_alive,
+};
 
 /// The key of a runner's activation-store live reference that holds its
 /// [`RecorderProcess::start_ticks`], so a reader can tell the runner from a
@@ -361,25 +296,10 @@ pub fn record_recorder_process(recordings_dir: &Path, session_id: &str, pid: u32
 /// § Defects, "Stale runner references").
 pub const RUNNER_PROCESS_START_TICKS: &str = "process_start_ticks";
 
-/// Whether the recorder last recorded for `session_id` still runs. No record,
-/// an unreadable one, or an unsafe id: no.
-pub fn recorded_recorder_alive(recordings_dir: &Path, session_id: &str) -> bool {
-    if !is_safe_session_id_component(session_id) {
-        return false;
-    }
-    let path = recordings_dir.join(session_id).join(RECORDER_PROCESS_FILE);
-    if !std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_file()) {
-        return false;
-    }
-    std::fs::read(&path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<RecorderProcess>(&bytes).ok())
-        .is_some_and(|process| process.alive())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ah_rest_api_contract::SessionLogLevel;
 
     fn status(status: SessionStatus, at: u64) -> SessionEvent {
         SessionEvent::status(status, at)
@@ -392,6 +312,32 @@ mod tests {
             None,
             5,
         )
+    }
+
+    /// An exit recorded after the session last ran stays recorded through
+    /// the statuses written after it, until the session runs again.
+    #[test]
+    fn an_exit_since_the_session_last_ran_survives_later_statuses() {
+        let exit = SessionEvent::log(SessionLogLevel::Info, "[exit] status=0".into(), None, 2);
+        let ran_exited_interrupted = RecordedLifecycle::from_events(&[
+            SessionEvent::status(SessionStatus::Running, 1),
+            exit.clone(),
+            SessionEvent::status(SessionStatus::Interrupted, 3),
+        ]);
+        assert!(ran_exited_interrupted.exited_since_running);
+        assert!(!ran_exited_interrupted.exited);
+        let ran_again = RecordedLifecycle::from_events(&[
+            SessionEvent::status(SessionStatus::Running, 1),
+            exit,
+            SessionEvent::status(SessionStatus::Interrupted, 3),
+            SessionEvent::status(SessionStatus::Running, 4),
+        ]);
+        assert!(!ran_again.exited_since_running);
+        let interrupted_without_exit = RecordedLifecycle::from_events(&[
+            SessionEvent::status(SessionStatus::Running, 1),
+            SessionEvent::status(SessionStatus::Interrupted, 3),
+        ]);
+        assert!(!interrupted_without_exit.exited_since_running);
     }
 
     #[test]

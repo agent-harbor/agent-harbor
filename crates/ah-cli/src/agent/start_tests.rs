@@ -2815,13 +2815,14 @@ fn request_capture_env_zero_disables_default_capture() {
     );
 }
 
-/// A launch that points the agent at an endpoint of its own keeps it: the
-/// default does not wrap it, because capture routes only production hosts
-/// and Claude's wrapper would replace `ANTHROPIC_BASE_URL`. Requiring
-/// capture still wraps it, which hermetic tests rely on.
+/// A launch that points the agent at an endpoint of its own is captured by
+/// default, and its traffic goes to that endpoint (HL24,
+/// specs/LLM-Request-Capture.md § "When capture runs"); a launch given an
+/// Agent Harbor proxy (`--llm-api-proxy-url`) is not wrapped, since that proxy
+/// captures itself, and requiring capture does not change either.
 #[test]
 #[serial_test::serial(env)]
-fn request_capture_default_keeps_a_launch_with_its_own_endpoint() {
+fn request_capture_default_wraps_a_launch_with_its_own_endpoint() {
     let _env = crate::test_env::EnvSnapshot::take();
     let _log = create_test_log("request-capture-default-own-endpoint");
     let _env = clear_request_capture_env();
@@ -2829,20 +2830,16 @@ fn request_capture_default_keeps_a_launch_with_its_own_endpoint() {
     let llm_api = capture_test_args("claude", &["--llm-api", "http://127.0.0.1:18081"]);
     let proxy_url = capture_test_args("claude", &["--llm-api-proxy-url", "http://127.0.0.1:18082"]);
     let plain = capture_test_args("claude", &[]);
-    assert!(!llm_api.request_capture_should_wrap_agent(AgentSoftware::Claude));
+    assert!(llm_api.request_capture_should_wrap_agent(AgentSoftware::Claude));
     assert!(!proxy_url.request_capture_should_wrap_agent(AgentSoftware::Claude));
     {
         let _base = EnvVarGuard::set("ANTHROPIC_BASE_URL", "http://127.0.0.1:18083");
-        assert!(!plain.request_capture_should_wrap_agent(AgentSoftware::Claude));
-        // Another agent's base-URL variable is not this agent's endpoint.
-        assert!(
-            capture_test_args("codex", &[]).request_capture_should_wrap_agent(AgentSoftware::Codex)
-        );
+        assert!(plain.request_capture_should_wrap_agent(AgentSoftware::Claude));
     }
 
     let _required = EnvVarGuard::set("AH_REQUEST_CAPTURE", "1");
     assert!(llm_api.request_capture_should_wrap_agent(AgentSoftware::Claude));
-    assert!(proxy_url.request_capture_should_wrap_agent(AgentSoftware::Claude));
+    assert!(!proxy_url.request_capture_should_wrap_agent(AgentSoftware::Claude));
 }
 
 #[test]
@@ -4250,6 +4247,36 @@ fn sandbox_environment_keeps_the_developers_tool_cache_locations() {
         Some("/home/dev/.cache/ah/cargo-target/0123"),
         "FSS-AREQ-WARM5: the launcher's build-output location is preserved unchanged"
     );
+}
+
+/// HD-AREQ7: the recorder's cap on one turn's total overload hold reaches
+/// the capture proxy inside the Linux sandbox, beside its declaration that
+/// it reads the overload notices.
+#[cfg(target_os = "linux")]
+#[test]
+#[serial_test::parallel(env)]
+fn sandbox_environment_keeps_the_recorders_overload_declarations() {
+    let parent = [
+        (
+            ah_domain_types::overload_timing::OVERLOAD_MAX_TURN_HOLD_ENV,
+            "3600000",
+        ),
+        ("AH_NOTIFICATION_OVERLOAD_HOLD", "/run/notify/events.sock"),
+        ("AH_NOTIFICATION_LOGIN_REJECTED", "/run/notify/events.sock"),
+    ]
+    .map(|(key, value)| (key.to_string(), value.to_string()));
+    let environment: HashMap<String, String> =
+        build_sandbox_process_environment(parent, std::iter::empty())
+            .into_iter()
+            .collect();
+    assert_eq!(
+        environment
+            .get(ah_domain_types::overload_timing::OVERLOAD_MAX_TURN_HOLD_ENV)
+            .map(String::as_str),
+        Some("3600000")
+    );
+    assert!(environment.contains_key("AH_NOTIFICATION_OVERLOAD_HOLD"));
+    assert!(environment.contains_key("AH_NOTIFICATION_LOGIN_REJECTED"));
 }
 
 /// Exercise launch resolution, not just the native-policy helper.
@@ -8539,6 +8566,7 @@ async fn test_mcp_config_tilde_expansion() {
         prefix_normalization: None,
         launch_affinity: Default::default(),
         proxy_note: None,
+        launch_prompt_recorder: None,
         notification_section_follow_up: None,
         adopted_session_row: None,
         launch_stop_signals: None,
@@ -8697,6 +8725,7 @@ async fn test_mcp_config_absolute_path() {
         prefix_normalization: None,
         launch_affinity: Default::default(),
         proxy_note: None,
+        launch_prompt_recorder: None,
         notification_section_follow_up: None,
         adopted_session_row: None,
         launch_stop_signals: None,
@@ -9987,6 +10016,62 @@ fn an_ah_home_daemons_direct_route_hands_run_and_the_sandbox_carries_only_run() 
 /// Before, the macOS arm named neither task-manager socket, so the Harbor ACP
 /// wrapper's connect was refused with `EPERM`.
 ///
+/// SDS7 (operator ruling 2026-12-07): a sandboxed host-home launch withholds
+/// the projection root from the agent. The rule was dropped once without a
+/// test noticing (7915bc0590 discarded `deny_read`'s result; fixed in
+/// 744f6f313a, issue
+/// `2026-12-08-the-macos-launch-drops-the-projection-roots-deny-rule-and-agents-does-not-compile-for-darwin`),
+/// so the generated Seatbelt profile itself is checked: it denies reading and
+/// writing the root by every form Seatbelt matches it by, the path it is
+/// reached through and its resolved form. The root is reached through a
+/// symbolic link, as `/var/folders/…` reaches `/private/var/folders/…`.
+///
+/// @tag sandbox
+/// @spec specs/Sensitive-Data-Sources.md
+/// @spec specs/Sandboxing/Local-Sandboxing-on-macOS.md
+#[cfg(target_os = "macos")]
+#[test]
+fn the_macos_profile_denies_the_host_home_projection_root() {
+    let scratch = tempfile::tempdir().expect("scratch directory");
+    let real = scratch.path().join("real");
+    std::fs::create_dir_all(real.join("projections")).expect("real projection root");
+    let linked = scratch.path().join("linked");
+    std::os::unix::fs::symlink(&real, &linked).expect("link to the real directory");
+    let root = linked.join("projections");
+    let home = root.join("codex-1234");
+    std::fs::create_dir_all(&home).expect("a projection home");
+    let exposure = host_home_projection::SandboxProjectionExposure {
+        hidden_root: root.clone(),
+        writable_homes: vec![home],
+    };
+
+    let config = exposure.deny_hidden_root(ah_macos_launcher::LauncherConfig::new(vec![
+        "/usr/bin/true".to_string(),
+    ]));
+    let profile = ah_macos_launcher::seatbelt_profile_text(&config);
+
+    let resolved = root.canonicalize().expect("canonical projection root");
+    assert_ne!(resolved, root, "precondition: the root resolves elsewhere");
+    for form in [&root, &resolved] {
+        for rule in ["file-read*", "file-write*"] {
+            let deny = format!("(deny {rule} (subpath \"{}\"))", form.display());
+            assert!(
+                profile.contains(&deny),
+                "the profile lacks `{deny}`:\n{profile}"
+            );
+        }
+    }
+    // Negative control: a profile built without the exposure denies neither.
+    let bare =
+        ah_macos_launcher::seatbelt_profile_text(&ah_macos_launcher::LauncherConfig::new(vec![
+            "/usr/bin/true".to_string(),
+        ]));
+    assert!(
+        !bare.contains(&resolved.display().to_string()),
+        "anti-vacuity: the bare profile names the root:\n{bare}"
+    );
+}
+
 /// Real directories and socket paths, no mocks: the helper's only input from
 /// the world is how each path resolves.
 ///
@@ -12494,6 +12579,7 @@ fn vm_orch_test_args(
         prefix_normalization: None,
         launch_affinity: Default::default(),
         proxy_note: None,
+        launch_prompt_recorder: None,
         notification_section_follow_up: None,
         adopted_session_row: None,
         launch_stop_signals: None,
@@ -14602,7 +14688,7 @@ fn a_nested_launch_binds_its_notification_readers_to_its_own_session() {
     );
 }
 
-/// Agent notification channel M9: the first-response `ah agent monitor`
+/// Agent notification channel M9: the first-response `ah agent notifications`
 /// bootstrap is resolved only for a session whose traffic passes an LLM API
 /// proxy and whose agent's background stream-watching tool the capability
 /// record verifies for the version it reports. Nothing else is probed: an
@@ -14681,7 +14767,9 @@ async fn the_monitor_bootstrap_is_resolved_only_for_a_proxied_verified_stream_ag
     assert!(
         spec.command.contains("--session=ses_m9")
             && spec.command.contains(&format!("--database={}", binding.database().display()))
-            && spec.command.starts_with("AH_SESSION_ID=ses_m9 /opt/ah/bin/ah agent monitor"),
+            && spec
+                .command
+                .starts_with("AH_SESSION_ID=ses_m9 /opt/ah/bin/ah agent notifications"),
         "{}",
         spec.command
     );
@@ -16073,6 +16161,7 @@ async fn the_tui_injection_decision_is_handed_to_the_recorder_over_its_ipc_socke
         agent_version: Some("2.1.272".into()),
         boundary: Some(InjectionBoundary::NextTurn),
         reason: None,
+        idle_backstop: None,
     };
     let recorder = tokio::spawn(async move {
         let mut seen = Vec::new();
@@ -19383,6 +19472,211 @@ fn the_launch_resolves_the_monitor_rearm_bounds_from_the_repository_config() {
     );
 }
 
+/// What the REST server's automatic per-event snapshots do once an ACP launch
+/// has recorded its workspace, read back by a restarted server
+/// (`specs/FS-Snapshots/FS-Snapshots-Overview.md` § "Continuous snapshots are
+/// opt-in"; issues/2026-11-29-the-acp-launch-path-records-its-resolved-provider-which-opts-an-auto-launch-into-rest-per-event-snapshots.org).
+/// The server snapshots only a session it created itself from a request, and
+/// only when the record says `on`; every launch that records its own
+/// workspace snapshots through its own hook.
+///
+/// - A REST session the server created from a request naming a provider
+///   (recorded `on`), whose agent the executor launches with
+///   `--continuous-snapshots off`, keeps the server's per-event snapshots
+///   after the agent has recorded its AgentHarborFS workspace, both in the
+///   server that created it and in a fresh store (a restarted server, nothing
+///   cached).
+/// - A direct ACP launch in place that opted in (`--fs-snapshots zfs`, recorded
+///   `on`) takes none from the server.
+/// - A direct `auto` ACP launch that resolved to ZFS records `zfs` and `off`,
+///   and takes none.
+///
+/// Real `RunSessions` writes into a real SQLite database, which the REST
+/// server's own `DatabaseSessionStore` created the REST session in and reads
+/// back. Nothing is mocked.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn an_acp_launch_record_keeps_the_rest_opt_in_and_records_its_own_off() {
+    use ah_rest_server::models::SessionStore as _;
+    let _env = crate::test_env::EnvSnapshot::take();
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        args: AgentStartArgs,
+    }
+    assert_eq!(
+        crate::continuous_snapshots::configured_fs_snapshots(),
+        None,
+        "this test assumes no configured fs-snapshots selector in the unit-test process"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("daemon.sqlite");
+
+    async fn server_store(path: &Path) -> ah_rest_server::models::DatabaseSessionStore {
+        let db = ah_local_db::Database::open_sqlite_path(path, &ah_local_db::PoolConfig::default())
+            .await
+            .unwrap();
+        ah_rest_server::models::DatabaseSessionStore::new(std::sync::Arc::new(db))
+    }
+    async fn server_snapshots(
+        store: &ah_rest_server::models::DatabaseSessionStore,
+        session_id: &str,
+    ) -> (
+        ah_rest_api_contract::WorkspaceInfo,
+        Option<ah_fs_snapshots::SnapshotProviderKind>,
+    ) {
+        let internal = store
+            .get_session(session_id)
+            .await
+            .unwrap()
+            .expect("the server reads the session");
+        let provider = ah_rest_server::auto_snapshot::session_snapshot_provider(
+            &internal.session,
+            internal.creator(),
+        );
+        (internal.session.workspace, provider)
+    }
+
+    // A REST session the server creates from a request naming
+    // `agentharborfs`: recorded `on`, created from a request.
+    let request: ah_rest_api_contract::CreateTaskRequest =
+        serde_json::from_value(serde_json::json!({
+            "prompt": "a REST session",
+            "repo": { "mode": "none" },
+            "runtime": { "type": "local" },
+            "agents": [serde_json::to_value(ah_domain_types::AgentChoice {
+                agent: ah_domain_types::AgentSoftwareBuild {
+                    software: AgentSoftware::Acp,
+                    version: "latest".to_string(),
+                },
+                model: "default".to_string(),
+                count: 1,
+                settings: HashMap::new(),
+                display_name: None,
+                acp_stdio_launch_command: None,
+                tier: None,
+            })
+            .unwrap()],
+            "output": serde_json::to_value(ah_rest_api_contract::OutputConfig::default()).unwrap(),
+            "working_copy_mode": "agentharborfs",
+            "workspace_path": "/w/repo",
+        }))
+        .expect("a task request");
+    let server = server_store(&path).await;
+    let rest_id = server
+        .create_session(&request)
+        .await
+        .expect("the server creates the session")
+        .pop()
+        .expect("a session id");
+    let (_, before) = server_snapshots(&server, &rest_id).await;
+    assert_eq!(
+        before,
+        Some(ah_fs_snapshots::SnapshotProviderKind::AgentHarborFs),
+        "vacuity: before its agent records anything the server snapshots the session"
+    );
+    let executor_launch = Wrapper::parse_from([
+        "cmd",
+        "--agent",
+        "acp",
+        "--fs-snapshots",
+        "agentharborfs",
+        "--continuous-snapshots",
+        "off",
+    ])
+    .args;
+    let handed = PreparedWorkspace {
+        exec_path: PathBuf::from("/run/user/1000/agentharborfs-d2d91b8d/branches/b1"),
+        working_copy: WorkingCopyMode::CowOverlay,
+        provider: ah_fs_snapshots::SnapshotProviderKind::AgentHarborFs,
+        cleanup_token: "agentharborfs:fuse:b1:/run/user/1000/agentharborfs-d2d91b8d".to_string(),
+    };
+    let record = executor_launch.acp_workspace_record(&handed);
+    assert_eq!(record.continuous_snapshots, None, "{record:?}");
+    let runs = crate::run_sessions::RunSessions::with_database_path(&path, &rest_id)
+        .await
+        .expect("a session database");
+    runs.record_workspace(&record).await;
+    let restarted = server_store(&path).await;
+    for (when, store) in [
+        ("the server that created it", &server),
+        ("a restarted server", &restarted),
+    ] {
+        let (workspace, provider) = server_snapshots(store, &rest_id).await;
+        if std::ptr::eq(store, &restarted) {
+            assert_eq!(
+                workspace.mount_path,
+                handed.exec_path.to_string_lossy(),
+                "{when}: the agent's record is what is read: {workspace:?}"
+            );
+        }
+        assert!(
+            workspace.continuous_snapshots_on(),
+            "{when}: the server's opt-in survives the agent's record: {workspace:?}"
+        );
+        assert_eq!(
+            provider,
+            Some(ah_fs_snapshots::SnapshotProviderKind::AgentHarborFs),
+            "{when}: the server keeps snapshotting the REST session: {workspace:?}"
+        );
+    }
+
+    // Direct ACP launches: a launcher registered the row and the launch
+    // recorded its own workspace.
+    let in_place = PreparedWorkspace {
+        exec_path: PathBuf::from("/w/repo"),
+        working_copy: WorkingCopyMode::InPlace,
+        provider: ah_fs_snapshots::SnapshotProviderKind::Zfs,
+        cleanup_token: "zfs:inplace:/w/repo".to_string(),
+    };
+    let zfs = PreparedWorkspace {
+        exec_path: PathBuf::from("/w/repo"),
+        working_copy: WorkingCopyMode::CowOverlay,
+        provider: ah_fs_snapshots::SnapshotProviderKind::Zfs,
+        cleanup_token: "zfs:branch:pool/w-ah_branch_x".to_string(),
+    };
+    for (direct_id, flags, handed, provider, opt_in) in [
+        (
+            "acp-record-direct-in-place-on",
+            &["--working-copy", "in-place", "--fs-snapshots", "zfs"][..],
+            &in_place,
+            "in_place",
+            ah_rest_api_contract::ContinuousSnapshots::On,
+        ),
+        (
+            "acp-record-direct-auto",
+            &["--fs-snapshots", "auto"][..],
+            &zfs,
+            "zfs",
+            ah_rest_api_contract::ContinuousSnapshots::Off,
+        ),
+    ] {
+        let runs = crate::run_sessions::RunSessions::with_database_path(&path, direct_id)
+            .await
+            .expect("a session database");
+        runs.register_run("direct launch", dir.path(), AgentSoftware::Acp, &[]).await;
+        let mut argv = vec!["cmd", "--agent", "acp"];
+        argv.extend(flags);
+        let direct_launch = Wrapper::parse_from(argv).args;
+        runs.record_workspace(&direct_launch.acp_workspace_record(handed)).await;
+        let (workspace, server_provider) =
+            server_snapshots(&server_store(&path).await, direct_id).await;
+        assert_eq!(
+            workspace.snapshot_provider, provider,
+            "{direct_id}: {workspace:?}"
+        );
+        assert_eq!(
+            workspace.continuous_snapshots,
+            Some(opt_in),
+            "{direct_id}: the launch's own decision: {workspace:?}"
+        );
+        assert_eq!(
+            server_provider, None,
+            "{direct_id}: the server takes no per-event snapshots of a launch's session"
+        );
+    }
+}
+
 /// A seeded launch (`ah session new --seed-from`, `crate::session_seed`)
 /// composes its role and task into its first turn, as a fresh launch does,
 /// although it resumes a session file: the seed carries only the parent's
@@ -19464,4 +19758,586 @@ async fn test_a_seeded_launch_composes_its_role_and_task_first_turn() {
         .await
         .unwrap();
     assert_eq!(config.prompt.as_deref(), Some("SEED-TASK"));
+}
+
+/// Operator ruling 2026-12-07: a sandboxed host-home launch takes `--account`
+/// and projects the account as an unsandboxed one does. Claude's accounts
+/// reach Claude Code in the environment (Agent Harbor reads the projected
+/// file before the sandbox starts); a Codex login is read from its projection
+/// home, which is the one directory of the projection root the sandbox
+/// exposes, writable. The launcher releases the home when the agent exits.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn a_sandboxed_host_home_launch_projects_its_account() {
+    let _env = crate::test_env::EnvSnapshot::take();
+    let _log = create_test_log("sandboxed-host-home-account");
+    let fixture = Hl5Fixture::new().await;
+    let before = fixture.host_agent_state();
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        args: AgentStartArgs,
+    }
+    let sandboxed = |agent: AgentSoftware, account: &str| {
+        let mut args = Wrapper::parse_from([
+            "cmd".to_string(),
+            "--agent".to_string(),
+            agent.cli_arg().to_string(),
+            "--home-isolation".to_string(),
+            "host".to_string(),
+            "--working-copy".to_string(),
+            "in-place".to_string(),
+            "--cwd".to_string(),
+            fixture.work.path().to_string_lossy().into_owned(),
+            "--prompt".to_string(),
+            "hello".to_string(),
+            "--non-interactive".to_string(),
+            "--account".to_string(),
+            account.to_string(),
+        ])
+        .args;
+        set_test_sandbox(&mut args, "local");
+        assert!(args.sandboxed());
+        args
+    };
+    for (agent, account, carrier, value) in [
+        (
+            AgentSoftware::Claude,
+            "hl5-claude-setup",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            HL5_CLAUDE_SETUP_TOKEN,
+        ),
+        (
+            AgentSoftware::Claude,
+            "hl5-claude-oauth",
+            "ANTHROPIC_AUTH_TOKEN",
+            HL5_CLAUDE_OAUTH_TOKEN,
+        ),
+    ] {
+        let args = sandboxed(agent, account);
+        let resolved = args.resolve_credentials(None).await.expect("credentials resolve");
+        let config = args
+            .build_agent_config(agent, &resolved)
+            .await
+            .unwrap_or_else(|error| panic!("{account}: projected in the sandbox: {error:#}"));
+        let cmd = ah_agents::agent_by_name(agent.cli_arg())
+            .expect("adapter")
+            .prepare_launch(config)
+            .await
+            .unwrap_or_else(|error| panic!("{account}: launch prepares: {error}"));
+        assert_eq!(
+            hl5_effective_env(&cmd, carrier).as_deref(),
+            Some(value),
+            "{account}"
+        );
+        AgentStartArgs::release_host_home_projections_of_this_process().await;
+        assert!(fixture.projection_homes().is_empty(), "{account}: released");
+    }
+
+    let args = sandboxed(AgentSoftware::Codex, "hl5-codex-chatgpt");
+    let resolved = args.resolve_credentials(None).await.expect("credentials resolve");
+    let config = args
+        .build_agent_config(AgentSoftware::Codex, &resolved)
+        .await
+        .unwrap_or_else(|error| panic!("codex: projected in the sandbox: {error:#}"));
+    let homes = fixture.projection_homes();
+    assert_eq!(homes.len(), 1, "one projection home: {homes:?}");
+    let codex_home = config
+        .env_vars
+        .iter()
+        .find(|(key, _)| key == "CODEX_HOME")
+        .map(|(_, value)| PathBuf::from(value))
+        .expect("CODEX_HOME names the projection");
+    assert!(
+        codex_home.starts_with(&homes[0]),
+        "{codex_home:?} in {homes:?}"
+    );
+    let exposure = host_home_projection::sandbox_projection_exposure()
+        .expect("a sandboxed launch holding a projection exposes it");
+    assert_eq!(exposure.hidden_root, fixture.projection_root());
+    assert_eq!(
+        exposure
+            .writable_homes
+            .iter()
+            .map(|h| h.canonicalize().unwrap())
+            .collect::<Vec<_>>(),
+        vec![homes[0].canonicalize().unwrap()],
+        "only this launch's home is exposed"
+    );
+    AgentStartArgs::release_host_home_projections_of_this_process().await;
+    assert!(fixture.projection_homes().is_empty(), "codex: released");
+    assert!(host_home_projection::sandbox_projection_exposure().is_none());
+    assert!(
+        hl5_changed_paths(&before, &fixture.host_agent_state()).is_empty(),
+        "the caller's native agent paths changed"
+    );
+}
+
+/// Without `--account`, a sandboxed host-home launch chooses among the
+/// agent's stored accounts by the policy, as an unsandboxed one does
+/// (operator ruling 2026-12-07), instead of keeping the agent's own login.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn a_sandboxed_host_home_launch_chooses_a_stored_account() {
+    let _env = crate::test_env::EnvSnapshot::take();
+    let _log = create_test_log("sandboxed-host-home-choice");
+    let fixture = Hl5Fixture::with_accounts(
+        hl5_accounts()
+            .into_iter()
+            .filter(|(name, _, _)| *name == "hl5-claude-oauth")
+            .collect(),
+        &[],
+    )
+    .await;
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        args: AgentStartArgs,
+    }
+    let mut args = Wrapper::parse_from([
+        "cmd",
+        "--agent",
+        "claude",
+        "--home-isolation",
+        "host",
+        "--working-copy",
+        "in-place",
+        "--cwd",
+        fixture.work.path().to_str().expect("utf-8"),
+        "--prompt",
+        "hello",
+        "--non-interactive",
+    ])
+    .args;
+    set_test_sandbox(&mut args, "local");
+    let resolved = args.resolve_credentials(None).await.expect("credentials resolve");
+    let ResolvedCredentials::Account(chosen) = &resolved else {
+        panic!("the sandboxed launch chooses a stored account, not the agent's own login");
+    };
+    assert_eq!(chosen.name, "hl5-claude-oauth");
+    let config = args
+        .build_agent_config(AgentSoftware::Claude, &resolved)
+        .await
+        .unwrap_or_else(|error| panic!("the chosen account is projected: {error:#}"));
+    let cmd = ah_agents::agent_by_name("claude")
+        .expect("adapter")
+        .prepare_launch(config)
+        .await
+        .expect("launch prepares");
+    assert_eq!(
+        hl5_effective_env(&cmd, "ANTHROPIC_AUTH_TOKEN").as_deref(),
+        Some(HL5_CLAUDE_OAUTH_TOKEN)
+    );
+    AgentStartArgs::release_host_home_projections_of_this_process().await;
+}
+
+/// The seeded Manager launch chooses its one account before S starts, by the
+/// policy a host-home launch of Claude Code uses (operator ruling
+/// 2026-12-07): a setup token or a claude.ai login alike; without a stored
+/// Claude account it pins none.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn the_seeded_launch_chooses_one_account_it_can_carry() {
+    use crate::agent::launch_credentials::{SeededLaunchAccount, choose_seeded_launch_account};
+    let _env = crate::test_env::EnvSnapshot::take();
+    let _log = create_test_log("seeded-launch-account");
+    let only = |name: &'static str| {
+        hl5_accounts()
+            .into_iter()
+            .filter(move |(account, _, _)| *account == name)
+            .collect()
+    };
+    {
+        for name in ["hl5-claude-setup", "hl5-claude-oauth"] {
+            let fixture = Hl5Fixture::with_accounts(only(name), &[]).await;
+            assert_eq!(
+                choose_seeded_launch_account(fixture.work.path(), None).await.expect("chooses"),
+                SeededLaunchAccount::Chosen(name.into())
+            );
+        }
+    }
+    {
+        let fixture = Hl5Fixture::with_accounts(only("hl5-codex-chatgpt"), &[]).await;
+        assert_eq!(
+            choose_seeded_launch_account(fixture.work.path(), None).await.expect("chooses"),
+            SeededLaunchAccount::NoStoredAccount
+        );
+    }
+}
+
+/// Every agent gets a managed home of its own: no two agents share
+/// `$AH_HOME/agents/<name>`, and none lands in a catch-all directory. Amp and
+/// Qwen Code once shared `agents/unknown`, so one agent's delivered
+/// configuration and login landed in the other's home
+/// (`issues/2026-12-08-amp-and-qwen-share-the-managed-home-agents-unknown.org`;
+/// `specs/Shared-Agent-Configuration/README.md` § "Delivery", rule 2).
+#[test]
+fn every_agent_has_a_distinct_managed_home() {
+    let root = std::path::Path::new("/ah-home");
+    let mut seen = std::collections::HashMap::new();
+    for agent in AgentSoftware::all() {
+        let home = AgentStartArgs::managed_agent_home_path(root, *agent);
+        assert_eq!(
+            home.parent(),
+            Some(root.join("agents").as_path()),
+            "{agent:?}: {home:?}"
+        );
+        assert_ne!(
+            home.file_name().and_then(|name| name.to_str()),
+            Some("unknown"),
+            "{agent:?} has no home of its own"
+        );
+        if let Some(other) = seen.insert(home.clone(), *agent) {
+            panic!(
+                "{agent:?} and {other:?} share the managed home {}",
+                home.display()
+            );
+        }
+    }
+    // The homes already on disk keep their names.
+    for (agent, name) in [
+        (AgentSoftware::Claude, "claude"),
+        (AgentSoftware::CursorCli, "cursor-cli"),
+        (AgentSoftware::AntiGravity, "agy"),
+        (AgentSoftware::MinimaxCode, "minimax-code"),
+        (AgentSoftware::Amp, "amp"),
+        (AgentSoftware::Qwen, "qwen"),
+    ] {
+        assert_eq!(AgentStartArgs::managed_agent_home_name(agent), name);
+    }
+    assert!(seen.len() >= 20, "every variant is covered: {}", seen.len());
+}
+
+/// The seeded Manager launch's up-front choice skips an account the operator
+/// disabled (`ah credentials disable`, MAS-AREQ8), whichever of two Claude
+/// accounts it is; with only a disabled account it pins none (step-0 smoke
+/// 7, 2026-12-08: the launch chose a disabled account twice).
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn the_seeded_launch_never_chooses_a_disabled_account() {
+    use crate::agent::launch_credentials::{SeededLaunchAccount, choose_seeded_launch_account};
+    use ah_credentials::standing::{StandingChange, StandingSource, StandingState, set_standing};
+    let _env = crate::test_env::EnvSnapshot::take();
+    let _log = create_test_log("seeded-launch-disabled-account");
+    let claude: Vec<_> = hl5_accounts()
+        .into_iter()
+        .filter(|(_, agent, _)| *agent == AgentSoftware::Claude)
+        .collect();
+    let disable = |name: &'static str| async move {
+        set_standing(
+            &ah_credentials::CredentialsConfig::default(),
+            name,
+            AgentSoftware::Claude,
+            StandingChange {
+                state: StandingState::Disabled,
+                detail: "organization refuses subscription access".into(),
+                source: StandingSource::Operator,
+                actor: "test/operator".into(),
+            },
+            1_765_152_000_000,
+        )
+        .await
+        .expect("disable the account");
+    };
+    for (disabled, other) in [
+        ("hl5-claude-setup", "hl5-claude-oauth"),
+        ("hl5-claude-oauth", "hl5-claude-setup"),
+    ] {
+        let fixture = Hl5Fixture::with_accounts(claude.clone(), &[]).await;
+        disable(disabled).await;
+        assert_eq!(
+            choose_seeded_launch_account(fixture.work.path(), None).await.expect("chooses"),
+            SeededLaunchAccount::Chosen(other.into()),
+            "with {disabled} disabled"
+        );
+    }
+    let only: Vec<_> =
+        claude.iter().filter(|(n, _, _)| *n == "hl5-claude-setup").cloned().collect();
+    let fixture = Hl5Fixture::with_accounts(only, &[]).await;
+    disable("hl5-claude-setup").await;
+    assert_eq!(
+        choose_seeded_launch_account(fixture.work.path(), None).await.expect("chooses"),
+        SeededLaunchAccount::NoStoredAccount
+    );
+}
+
+/// SAC-M8 (operator decision, 2026-12-09; Commands.md "A command as the
+/// launch prompt"): a headless launch whose prompt names a delivered command
+/// reports it `partial` exactly when the first turn the launch composes
+/// carries the session preamble in front of the line. Claude Code has a
+/// system-prompt channel, so its headless turn is the line alone and the
+/// command stays `delivered`; Codex and Gemini CLI have none, so the
+/// preamble precedes the line and the command is `partial`. The compositions
+/// are the launch's own (`build_agent_config`), not restated.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn a_headless_command_prompt_is_partial_only_behind_the_preamble() {
+    use ah_agents::agent_config::report::{LaunchReport, ReportLine, ReportResult};
+    let _env = crate::test_env::EnvSnapshot::take();
+    let _profile = crate::test_env::TestUserProfile::enter();
+    use super::super::account_resolution::ResolvedCredentials;
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        args: AgentStartArgs,
+    }
+    const TYPED: &str = "/review src/lib.rs";
+    for (agent, name, expected) in [
+        (AgentSoftware::Claude, "claude", ReportResult::Delivered),
+        (AgentSoftware::Codex, "codex", ReportResult::Partial),
+        (AgentSoftware::Gemini, "gemini", ReportResult::Partial),
+    ] {
+        let args = Wrapper::parse_from([
+            "cmd",
+            "--agent",
+            name,
+            "--prompt",
+            TYPED,
+            "--non-interactive",
+        ])
+        .args;
+        assert!(args.launch_is_one_shot(agent), "{name}: headless");
+        let config = args
+            .build_agent_config(agent, &ResolvedCredentials::EnvironmentFallback)
+            .await
+            .unwrap();
+        let mut report = LaunchReport::new(name, None);
+        report.push(ReportLine {
+            key: "agent-config.commands.review".into(),
+            kind: "command".into(),
+            name: "review".into(),
+            result: ReportResult::Delivered,
+            detail: "written".into(),
+            native_name: Some("/review".into()),
+            layer: "user layer".into(),
+            required: false,
+        });
+        crate::agent_config_launch::report_headless_command_prompt(
+            &mut report,
+            TYPED,
+            config.prompt.as_deref(),
+            false,
+        );
+        assert_eq!(
+            report.lines[0].result, expected,
+            "{name}: first turn {:?}",
+            config.prompt
+        );
+    }
+}
+
+/// SAC-M8 (operator decision, 2026-12-09; `specs/Configuration.md` § "The
+/// launch prompt of an `assembly` launch"): the launch that handed the
+/// recorder its prompt tells it when the agent starts, with the token the
+/// recorder handed it, so the prompt's hold starts then. A launch that handed
+/// over nothing sends nothing.
+#[tokio::test]
+async fn the_recorder_holding_the_launch_prompt_learns_when_the_agent_starts() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let socket = tmp.path().join("recorder.sock");
+    let (server, mut commands) = ah_recorder::ipc::IpcServer::start(
+        ah_recorder::ipc::IpcServerConfig {
+            socket_path: socket.clone(),
+            daemon_spawner: None,
+        },
+        std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+    )
+    .await
+    .expect("start the recorder's IPC server");
+    let recorder = tokio::spawn(async move {
+        let mut tokens = Vec::new();
+        while let Some(command) = commands.recv().await {
+            match command {
+                ah_recorder::ipc::IpcCommand::LaunchPromptAgentStarted { token, response_tx } => {
+                    tokens.push(token);
+                    let _ = response_tx.send(ah_recorder::ipc::Response::success(0, 0, 0));
+                }
+                ah_recorder::ipc::IpcCommand::Shutdown => break,
+                other => panic!("unexpected request {other:?}"),
+            }
+        }
+        tokens
+    });
+    report_agent_start_to_recorder(None).await;
+    report_agent_start_to_recorder(Some(&(socket.clone(), "token-1".to_string()))).await;
+    server.shutdown().await;
+    assert_eq!(
+        recorder.await.expect("recorder task"),
+        vec!["token-1".to_string()]
+    );
+}
+
+/// SAC-M8 (`specs/Configuration.md` § "The launch prompt of an `assembly`
+/// launch"): which launches have their prompt typed as a user message of its
+/// own after the session preamble's turn.
+///
+/// The first turn without the prompt is offered only for an interactive
+/// launch with a prompt, of an agent with no system-prompt channel: it is
+/// the composed turn with the prompt taken off its end. A headless launch, an
+/// empty start (whose preamble rides its first follow-up, delivered once) and
+/// Claude Code (a channel) are offered none. The recorder can type it only
+/// where the agent's TUI contract is verified for the version it reports, and
+/// hooks it needs installed only in a managed home; and a turn that does not
+/// end with the prompt on a line of its own is never split.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn a_launch_prompt_is_typed_only_where_the_recorder_sees_the_first_turn_end() {
+    use ah_agents::notification_capability::{TuiTurnSignal, TurnHookFormat};
+    let _env = crate::test_env::EnvSnapshot::take();
+    let _profile = crate::test_env::TestUserProfile::enter();
+    use super::super::account_resolution::ResolvedCredentials;
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        args: AgentStartArgs,
+    }
+    let parse = |extra: &[&str]| {
+        let mut argv = vec!["cmd"];
+        argv.extend_from_slice(extra);
+        Wrapper::parse_from(argv).args
+    };
+    const TYPED: &str = "/review src/lib.rs";
+    const HEADING: &str = "# Agent Harbor Environment System Instructions";
+
+    // An interactive launch with a prompt: the composed turn without it.
+    let typed = parse(&["--agent", "codex", "--prompt", TYPED]);
+    let config = typed
+        .build_agent_config(
+            AgentSoftware::Codex,
+            &ResolvedCredentials::EnvironmentFallback,
+        )
+        .await
+        .unwrap();
+    let composed = config.prompt.clone().expect("the composed first turn");
+    let first_turn = typed
+        .first_turn_before_typed_launch_prompt(AgentSoftware::Codex, &config, false)
+        .unwrap()
+        .expect("an interactive launch with a prompt types it");
+    assert!(first_turn.starts_with(HEADING), "{first_turn}");
+    assert!(!first_turn.contains(TYPED), "{first_turn}");
+    assert_eq!(composed, format!("{first_turn}\n\n{TYPED}"));
+    // Headless: nothing to type into.
+    assert_eq!(
+        typed
+            .first_turn_before_typed_launch_prompt(AgentSoftware::Codex, &config, true)
+            .unwrap(),
+        None,
+        "a headless launch keeps its prompt in its one turn"
+    );
+
+    // An empty start: no first turn, and its first follow-up carries the
+    // preamble.
+    let empty = parse(&["--agent", "codex"]);
+    let config = empty
+        .build_agent_config(
+            AgentSoftware::Codex,
+            &ResolvedCredentials::EnvironmentFallback,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        empty
+            .first_turn_before_typed_launch_prompt(AgentSoftware::Codex, &config, false)
+            .unwrap(),
+        None
+    );
+    assert!(
+        empty
+            .role_preamble_for_first_follow_up()
+            .unwrap()
+            .is_some_and(|preamble| preamble.starts_with(HEADING)),
+        "the first follow-up carries the preamble"
+    );
+
+    // Claude Code has a system-prompt channel: its first turn is the prompt.
+    let claude = parse(&["--agent", "claude", "--prompt", TYPED]);
+    let config = claude
+        .build_agent_config(
+            AgentSoftware::Claude,
+            &ResolvedCredentials::EnvironmentFallback,
+        )
+        .await
+        .unwrap();
+    assert_eq!(config.prompt.as_deref(), Some(TYPED));
+    assert_eq!(
+        claude
+            .first_turn_before_typed_launch_prompt(AgentSoftware::Claude, &config, false)
+            .unwrap(),
+        None
+    );
+
+    // The recorder sees the first turn end only under a verified contract.
+    assert_eq!(
+        launch_prompt_turn_signal(AgentSoftware::Copilot, Some("1.0.40"), true),
+        Ok(TuiTurnSignal::Install(TurnHookFormat::Copilot))
+    );
+    assert_eq!(
+        launch_prompt_turn_signal(AgentSoftware::Copilot, Some("1.0.105"), true),
+        Ok(TuiTurnSignal::Install(TurnHookFormat::Copilot)),
+        "the highest verified version (measured in SAC-M8 against the stand-in)"
+    );
+    assert!(
+        launch_prompt_turn_signal(AgentSoftware::Copilot, Some("1.0.106"), true).is_err(),
+        "a version outside the verified range"
+    );
+    assert!(
+        launch_prompt_turn_signal(AgentSoftware::Copilot, None, true).is_err(),
+        "an unknown version"
+    );
+    assert!(
+        launch_prompt_turn_signal(AgentSoftware::Copilot, Some("1.0.40"), false).is_err(),
+        "installed hooks need a managed home"
+    );
+    assert_eq!(
+        launch_prompt_turn_signal(AgentSoftware::Codex, Some("0.162.1"), false),
+        Ok(TuiTurnSignal::NotNeeded),
+        "Codex's boundary needs no installed hook"
+    );
+    assert!(
+        launch_prompt_turn_signal(AgentSoftware::Amp, Some("0.0.1794369644"), true).is_err(),
+        "no contract for Amp"
+    );
+    // Grok Build's turn signal is its installed hooks, verified from 1.0.40
+    // to the installed 1.0.77 (measured in SAC-M8: the recorder saw its first
+    // turn end through them and typed the prompt as a turn of its own); a
+    // later release is not verified, so it keeps the prompt behind the
+    // preamble.
+    assert_eq!(
+        launch_prompt_turn_signal(AgentSoftware::Grok, Some("1.0.52"), true),
+        Ok(TuiTurnSignal::Install(TurnHookFormat::Grok))
+    );
+    assert_eq!(
+        launch_prompt_turn_signal(AgentSoftware::Grok, Some("1.0.77"), true),
+        Ok(TuiTurnSignal::Install(TurnHookFormat::Grok)),
+        "Grok Build 1.0.77, the highest verified version"
+    );
+    assert!(
+        launch_prompt_turn_signal(AgentSoftware::Grok, Some("1.0.78"), true).is_err(),
+        "a Grok Build release after the verified range"
+    );
+
+    // Only a turn that ends with the prompt, on a line of its own, behind
+    // something, is split; the broker's preambles join with one newline.
+    assert_eq!(
+        first_turn_without_launch_prompt(&format!("BASE\n\nTASK\n\n{TYPED}"), TYPED).as_deref(),
+        Some("BASE\n\nTASK")
+    );
+    assert_eq!(
+        first_turn_without_launch_prompt(&format!("SUDO\n{TYPED}"), TYPED).as_deref(),
+        Some("SUDO")
+    );
+    assert_eq!(first_turn_without_launch_prompt(TYPED, TYPED), None);
+    assert_eq!(
+        first_turn_without_launch_prompt("BASE\n\nsomething else", TYPED),
+        None
+    );
+    assert_eq!(
+        first_turn_without_launch_prompt(&format!("BASE{TYPED}"), TYPED),
+        None
+    );
+    assert_eq!(
+        first_turn_without_launch_prompt(&format!("\n\n{TYPED}"), TYPED),
+        None
+    );
+    assert_eq!(first_turn_without_launch_prompt("BASE\n\n", ""), None);
 }

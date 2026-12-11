@@ -1,0 +1,47 @@
+#+TITLE: The Executive expand row has no work line, the wrong label, and no closing row
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3f2dea326c
+  :area: webui/shared/src/components/activity-feed/ActivityFeedView.tsx
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-top-3, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =ExecutiveSummary=
+  (=webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1927@3f2dea326c=)
+  shows no work line, labels the control "Hide the turn's N events", and
+  renders no closing second row.
+
+* Expected
+
+  =specs/Executive-Turn-Summary.md= AREQ9 (:405-412@3f2dea326c).
+
+* Evidence
+
+  Found by reading code at 3f2dea326c; nothing was run.
+
+  Read only (the section-7 reviewer's report). Audit item ETS-5 in
+  =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test: a component test beside the activity-feed tests
+  (=webui/app/src/components/activity-feed/__tests__/=) that renders an
+  Executive summary for a turn with a few edits and commands, and asserts
+  that the expand row carries the turn's work line
+  (=Worked 2m · read 6 files · ran 4 commands= in the spec's example); that once expanded it reads "Hide this turn's
+  events"; and that a second copy of it closes the expanded list. All
+  three fail today. Control: the collapsed label "Show everything in this
+  turn (N events)" already matches.
