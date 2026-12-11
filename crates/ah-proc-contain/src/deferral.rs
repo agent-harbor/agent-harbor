@@ -497,22 +497,15 @@ impl TerminationDeferral {
     }
 }
 
-/// A non-blocking, close-on-exec pipe; `None` if one cannot be made (the
-/// deferral still records, and a waiter falls back to its deadline).
+/// A non-blocking pipe, close-on-exec from the moment it exists
+/// ([`crate::cloexec::pipe`], #666), so a child another thread forks while it
+/// is made does not keep either end; `None` if one cannot be made (the
+/// deferral still records, and a waiter falls back to its deadline). The ends
+/// are kept for the life of the process ([`WAKE`]).
 fn wake_pipe() -> Option<(libc::c_int, libc::c_int)> {
-    let mut fds = [0; 2];
-    // SAFETY: pipe(2) into a valid array; fcntl on the new descriptors.
-    unsafe {
-        if libc::pipe(fds.as_mut_ptr()) != 0 {
-            return None;
-        }
-        for fd in fds {
-            let flags = libc::fcntl(fd, libc::F_GETFL);
-            libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
-            libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
-        }
-    }
-    Some((fds[0], fds[1]))
+    use std::os::fd::IntoRawFd as _;
+    let (read, write) = crate::cloexec::pipe(libc::O_NONBLOCK).ok()?;
+    Some((read.into_raw_fd(), write.into_raw_fd()))
 }
 
 /// See [`TerminationDeferral::watch`]. It answers `None` once the deferral

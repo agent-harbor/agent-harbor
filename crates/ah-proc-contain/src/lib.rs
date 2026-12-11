@@ -253,6 +253,9 @@ mod tests {
     }
 }
 
+// Pipes and received descriptors that are close-on-exec from creation (#666).
+#[cfg(unix)]
+mod cloexec;
 #[cfg(unix)]
 pub mod command_supervisor;
 #[cfg(unix)]
@@ -269,6 +272,10 @@ pub mod runner_env;
 pub mod session_join;
 #[cfg(unix)]
 pub mod stdin_handoff;
+// The race of #666 (descriptors made while another thread spawns), for the
+// tests of each place that makes one.
+#[cfg(all(test, target_os = "linux"))]
+mod test_inheritance;
 #[cfg(all(test, unix))]
 mod test_log;
 #[cfg(unix)]

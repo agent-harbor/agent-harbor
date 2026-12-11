@@ -152,6 +152,13 @@ pub fn send_fds<S: AsRawFd>(socket: &S, fds: &[RawFd], data: &[u8]) -> io::Resul
 /// `send_fds`. The returned file descriptors are owned by the calling process
 /// and must be closed when no longer needed.
 ///
+/// They are close-on-exec from the moment the kernel installs them
+/// (`MSG_CMSG_CLOEXEC`, [`crate::cloexec`], #666), so a child another thread
+/// spawns while they are held does not inherit them. A command meant to have
+/// one gets it as a standard stream ([`std::process::Stdio::from`], which
+/// duplicates it into place in the child) or by clearing the flag in its own
+/// child, between `fork` and `exec`.
+///
 /// # Arguments
 ///
 /// * `socket` - The Unix socket to receive from
@@ -223,9 +230,11 @@ pub fn recv_fds<S: AsRawFd>(
     msg.msg_controllen = cmsg_space as _;
     msg.msg_flags = 0;
 
-    // Receive the message
+    // Receive the message. The descriptors are installed close-on-exec
+    // (`crate::cloexec::RECVMSG_FLAGS`): without the flag they would be
+    // inheritable for as long as this process holds them.
     let sock_fd = socket.as_raw_fd();
-    let ret = unsafe { libc::recvmsg(sock_fd, &mut msg, 0) };
+    let ret = unsafe { libc::recvmsg(sock_fd, &mut msg, crate::cloexec::RECVMSG_FLAGS) };
 
     if ret < 0 {
         return Err(io::Error::last_os_error());
@@ -259,6 +268,11 @@ pub fn recv_fds<S: AsRawFd>(
             cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
         }
     }
+    // Where `recvmsg` has no flag for it, each is marked right away; on an
+    // error every received descriptor is closed as `received_fds` drops.
+    for fd in &received_fds {
+        crate::cloexec::after_receive(fd)?;
+    }
 
     debug!(
         fd_count = received_fds.len(),
@@ -266,4 +280,43 @@ pub fn recv_fds<S: AsRawFd>(
     );
 
     Ok((received_fds, data_len))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use crate::test_log::{ensure, logged};
+
+    /// #666: a received descriptor is close-on-exec from the moment the kernel
+    /// installs it, so a child that another thread spawns while this one holds
+    /// it does not inherit it ([`crate::test_inheritance`]). Received without
+    /// `MSG_CMSG_CLOEXEC`, it was inheritable for as long as it was held: a
+    /// recorded launch's standard input, or a PTY slave, in any child.
+    #[test]
+    fn a_child_another_thread_spawns_never_holds_a_received_descriptor() {
+        logged(
+            "a_child_another_thread_spawns_never_holds_a_received_descriptor",
+            |log| {
+                // What is sent: a pipe the standard library makes close-on-exec
+                // atomically, so a child holding its inode holds a received copy.
+                let (sent, _writer) = std::io::pipe().map_err(|e| format!("pipe: {e}"))?;
+                let held = crate::test_inheritance::children_holding_what_was_made(log, || {
+                    let (from, to) = std::os::unix::net::UnixStream::pair()?;
+                    send_fds(&from, &[sent.as_raw_fd()], b"x")?;
+                    let mut data = [0u8; 1];
+                    let (received, _) = recv_fds(&to, 1, &mut data)?;
+                    if received.len() != 1 {
+                        return Err(io::Error::other("no descriptor received"));
+                    }
+                    Ok(received)
+                })?;
+                ensure!(
+                    log,
+                    held.is_empty(),
+                    "a child another thread spawned held these received pipes (inodes): {held:?}"
+                );
+                Ok(())
+            },
+        );
+    }
 }

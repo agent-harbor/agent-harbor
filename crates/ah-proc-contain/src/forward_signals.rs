@@ -457,7 +457,7 @@ impl Drop for Forwarding {
 /// and it shows in `ps` with the launcher's command line.
 #[cfg(target_os = "macos")]
 mod parent_death {
-    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
+    use std::os::fd::{AsRawFd as _, OwnedFd, RawFd};
     use std::os::unix::process::CommandExt as _;
 
     use nix::libc;
@@ -572,22 +572,11 @@ mod parent_death {
     }
 
     /// A pipe whose ends are closed on `exec`: the command and the watchdog
-    /// use them only before it (the watchdog never execs).
+    /// use them only before it (the watchdog never execs). Made by
+    /// [`crate::cloexec::pipe`], the one place that marks a pipe close-on-exec
+    /// (#666; on this platform right after it is made, see there).
     fn cloexec_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
-        let mut fds: [RawFd; 2] = [-1; 2];
-        // SAFETY: a two-element buffer, as pipe(2) takes.
-        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        // SAFETY: pipe(2) returned two fresh descriptors, owned from here.
-        let (read, write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
-        for fd in [&read, &write] {
-            // SAFETY: plain fcntl on a descriptor we own.
-            if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-        }
-        Ok((read, write))
+        crate::cloexec::pipe(0)
     }
 
     /// The command's side, between `fork` and `exec`: send the watchdog its

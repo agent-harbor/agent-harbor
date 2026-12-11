@@ -263,33 +263,22 @@ mod unix {
         Ok(serde_json::from_slice(&payload)?)
     }
 
-    /// A pipe holding `values`, closed for writing; the read end closes on exec.
+    /// A pipe holding `values`, closed for writing. Both ends are close-on-exec
+    /// from the moment they exist ([`crate::cloexec::pipe`], #666): a child
+    /// another thread forks while this runs cannot keep the read end across its
+    /// `exec` and read the values written after. Only a command
+    /// [`attach_descriptor`] names inherits it, in its own child.
     pub fn open_descriptor(values: &LaunchSecrets) -> io::Result<OwnedFd> {
         let payload = encode(values)?;
-        let (read, write) = cloexec_pipe()?;
+        let (read, write) = crate::cloexec::pipe(0)?;
         File::from(write).write_all(&payload)?;
         Ok(read)
     }
 
-    fn cloexec_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
-        let mut fds = [0 as RawFd; 2];
-        // SAFETY: `fds` has room for the two descriptors `pipe` writes.
-        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: `pipe` succeeded, so each is an open descriptor nothing else owns.
-        let pair = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
-        for fd in [&pair.0, &pair.1] {
-            // SAFETY: an open descriptor and a valid command.
-            if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
-                return Err(io::Error::last_os_error());
-            }
-        }
-        Ok(pair)
-    }
-
     /// Have `command`, and only it, inherit `read`, named by [`FD_ENV`]. Keep `read`
-    /// open until the command has been spawned, then drop it.
+    /// open until the command has been spawned, then drop it. The flag that
+    /// keeps every other child from inheriting it is cleared in `command`'s own
+    /// child, between `fork` and `exec`, and nowhere else.
     pub fn attach_descriptor(command: &mut std::process::Command, read: &OwnedFd) {
         use std::os::unix::process::CommandExt;
         let fd = read.as_raw_fd();
@@ -412,6 +401,33 @@ mod tests {
         assert!(
             status.success(),
             "a child it was not attached to has descriptor {fd} open"
+        );
+    }
+
+    /// #666: the secrets pipe is close-on-exec from the moment it exists, so a
+    /// child that another thread spawns while this one makes the pipe never
+    /// holds it ([`crate::test_inheritance`]). A `pipe` followed by
+    /// `fcntl(FD_CLOEXEC)` left a window in which such a child kept the read
+    /// end across its `exec`, and could read the secrets written into it next.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_child_another_thread_spawns_never_holds_the_secrets_pipe() {
+        use crate::test_log::{ensure, logged};
+        logged(
+            "a_child_another_thread_spawns_never_holds_the_secrets_pipe",
+            |log| {
+                let values = both();
+                let held = crate::test_inheritance::children_holding_what_was_made(log, || {
+                    Ok(vec![open_descriptor(&values)?])
+                })?;
+                ensure!(
+                    log,
+                    held.is_empty(),
+                    "a child another thread spawned held these launch-secrets pipes (inodes): \
+                     {held:?}"
+                );
+                Ok(())
+            },
         );
     }
 
