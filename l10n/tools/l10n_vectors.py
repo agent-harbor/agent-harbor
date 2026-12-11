@@ -104,6 +104,7 @@ PLURALS = [
     ("", "n", "{$n} file", "{$n} files"),
     ("sidebar", "count", "{$count} file", "{$count} files"),
     ("", "count", "One hunk selected", "{$count} hunks selected"),
+    ("", "count", "{$count} reply", "{$count} replies"),  # the spec's reference vector
 ]
 
 
