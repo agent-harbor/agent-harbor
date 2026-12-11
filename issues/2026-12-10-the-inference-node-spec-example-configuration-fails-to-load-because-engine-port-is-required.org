@@ -1,0 +1,41 @@
+#+TITLE: The Inference-Node spec's example configuration does not load: an engine's =port= is required, and the Components table's default ports are never applied
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-inference-node/src/config.rs= (=EngineConfig::port=)
+  :severity: low
+  :classification: DIFFERS
+  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :END:
+
+* Observed
+
+  =EngineConfig::port= is =pub port: u16= with no serde default
+  (crates/ah-inference-node/src/config.rs:225-226@0abed1535a). No code maps a capability to
+  a default port. Loading the spec's example fails with "missing field =port=".
+
+* Expected
+
+  specs/Inference-Node.md@0abed1535a, § Components :315-323 gives a "Default port" per
+  component (LLM 8080, STT 8771, TTS 8772, talker 8770, ...), and :325 says "The ports are
+  today's, so that consumers need no change". The § Configuration example (:338-354) has
+  two engines and neither sets =port=.
+
+* Evidence
+
+  Code reading at 0abed1535a, unchanged at 61eecd26de (re-checked at 61eecd26de; code read,
+  not run).
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it: a unit test in
+  =crates/ah-inference-node/src/config.rs= that feeds the spec's TOML block (§ Configuration,
+  :338-354) to =ConfigFile::load= and expects it to load, with the LLM on 8080 and the talker
+  on 8770. It fails today with "missing field =port=". Control: the same block with an explicit
+  =port= on each engine loads today.

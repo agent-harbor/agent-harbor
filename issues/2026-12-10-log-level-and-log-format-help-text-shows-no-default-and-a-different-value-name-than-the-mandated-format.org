@@ -1,0 +1,51 @@
+#+TITLE: --log-level and --log-format help text shows no [default: …] and a different value name than the mandated format
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-logging/src/lib.rs= (=CliLoggingArgs=)
+  :severity: low
+  :classification: DIFFERS
+  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :END:
+
+* Observed
+
+  =CliLoggingArgs= (crates/ah-logging/src/lib.rs:402-422@0abed1535a) declares =log_level:
+  Option<CliLogLevel>= and =log_format: Option<LogFormat>= with
+  =help = "Log verbosity level (default: info)"= / ="Log output format (default: plaintext)"=,
+  no =value_name= and no clap default. clap therefore renders =--log-level <LOG_LEVEL>= and
+  =--log-format <LOG_FORMAT>=, puts the default in the prose instead of =[default: …]=, and
+  gives =--log-dir= the text "Directory for log files (default: platform specific)".
+
+* Expected
+
+  specs/Logging-Guidelines.md:644-657@0abed1535a (§ Help Text Standards): "CLI help text MUST
+  follow these conventions:"
+  =--log-level <LEVEL>     Log verbosity level [default: info] [possible values: error, warn, info, debug, trace]=,
+  =--log-format <FORMAT>   Log output format [default: plaintext] [possible values: plaintext, json]=,
+  =--log-dir <DIR>         Directory for log files=, =--log-file <FILE>       Log filename=.
+
+  The value names can be set with =value_name=; the =[default: …]= text needs care because
+  the default level differs per binary and build (=ah= uses =debug= in debug builds), so the
+  spec may need to say the shown default is per binary.
+
+* Evidence
+
+  Code reading at 0abed1535a, unchanged when re-checked at 61eecd26de (code read, not run). No
+  test checks the help text.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed. Reproduction that would show the expected behaviour:
+  =ah --help | grep -- --log-= prints =--log-level <LEVEL>= and =--log-format <FORMAT>= with
+  =[default: …]= and =[possible values: …]=, and =--log-dir <DIR>= / =--log-file <FILE>= with
+  the mandated text. Today it prints =<LOG_LEVEL>= / =<LOG_FORMAT>= and the default in prose.
+  A test of this kind belongs in =crates/ah-logging= (render the clap help of a command that
+  flattens =CliLoggingArgs=). Control: the same help output lists the =--log-level= flag at
+  all, which passes today.
