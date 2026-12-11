@@ -729,4 +729,84 @@ mod tests {
         let not_supported = KeySendError::NotSupported;
         assert!(not_supported.to_string().contains("not supported"));
     }
+
+    /// What the key-sending functions write is exactly what the process at
+    /// the other end reads: the text's bytes, a special key's control byte,
+    /// a response followed by Enter, and a key sequence in order. Every
+    /// other test here sends to an invalid or closed descriptor, so a
+    /// successful write reported as a failure went unnoticed.
+    #[cfg(unix)]
+    #[test]
+    fn sent_input_arrives_byte_for_byte() {
+        use std::io::Read;
+        use std::os::fd::AsRawFd;
+
+        let (read_end, write_end) = nix::unistd::pipe().expect("pipe");
+        let fd = write_end.as_raw_fd();
+        send_keys(fd, "yes").expect("text is written");
+        send_special_key(fd, SpecialKey::CtrlC).expect("a special key is written");
+        send_response(fd, "hunter2").expect("a response is written");
+        send_key_sequence(fd, &[SpecialKey::Tab, SpecialKey::Escape])
+            .expect("a key sequence is written");
+        drop(write_end);
+
+        let mut received = Vec::new();
+        std::fs::File::from(read_end).read_to_end(&mut received).expect("read the pipe");
+        assert_eq!(received, b"yes\x03hunter2\r\t\x1b");
+    }
+
+    /// Only a negative descriptor is refused as invalid: descriptor 0 is an
+    /// open descriptor like any other (empty input writes nothing to it).
+    #[cfg(unix)]
+    #[test]
+    fn descriptor_zero_is_not_refused_as_invalid() {
+        assert!(send_keys(0, "").is_ok());
+    }
+
+    /// Each key's description starts with the key's display name and differs
+    /// from every other key's, so the list an agent is shown
+    /// ([`crate::available_special_keys`]) tells the keys apart.
+    #[test]
+    fn each_key_description_names_its_key_and_differs_from_the_others() {
+        let mut seen = std::collections::HashSet::new();
+        for key in SpecialKey::all() {
+            let description = key.description();
+            assert!(
+                description.starts_with(key.display_name()),
+                "{key:?}: {description:?}"
+            );
+            assert!(
+                seen.insert(description),
+                "{key:?} shares its description {description:?}"
+            );
+        }
+        assert_eq!(seen.len(), 6, "one description per key");
+    }
+
+    /// A key sequence is empty exactly when it would send nothing: a new
+    /// one, or one of only empty text. A lone key, or any text, is input.
+    #[test]
+    fn a_key_sequence_is_empty_only_when_it_sends_nothing() {
+        assert!(KeySequence::new().is_empty());
+        assert!(KeySequence::from_text("").text("").is_empty());
+        assert!(!KeySequence::new().enter().is_empty());
+        assert!(!KeySequence::new().key(SpecialKey::CtrlC).is_empty());
+        assert!(!KeySequence::from_text("y").is_empty());
+    }
+
+    /// A person's keys are empty only when they carry no bytes (the REST
+    /// layer refuses an empty request).
+    #[test]
+    fn person_keys_are_empty_only_without_bytes() {
+        assert!(PersonKeys::new(Vec::new()).is_empty());
+        assert!(!PersonKeys::new(b"\r".to_vec()).is_empty());
+    }
+
+    /// The most a person may type in one request is the 16384 bytes
+    /// `specs/REST-Service/API.md` (`POST …/commands/{commandId}/keys`, "1 to
+    /// 16384 of them") promises; the REST layer enforces this constant.
+    #[test]
+    fn a_person_may_send_up_to_16384_bytes_at_once() {
+        assert_eq!(MAX_PERSON_KEYS_BYTES, 16_384);
+    }
 }
