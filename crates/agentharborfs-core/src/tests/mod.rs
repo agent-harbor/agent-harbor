@@ -98,6 +98,11 @@ mod windows_directory_times;
 #[cfg(windows)]
 mod windows_metadata;
 
+/// The defaults and names `config` hands the hosts that build an `FsConfig`.
+mod config_contract;
+/// Which directory `workspace::detect_workspace_root` calls a workspace.
+mod workspace_detection;
+
 fn test_core() -> FsCore {
     let config = FsConfig {
         case_sensitivity: CaseSensitivity::Sensitive,
