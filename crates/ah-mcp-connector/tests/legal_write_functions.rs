@@ -1219,3 +1219,152 @@ async fn a_session_side_docusign_write_sends_nothing_with_the_session_credential
     assert!(requests.is_empty(), "{requests:?}");
     assert!(connects.is_empty(), "{connects:?}");
 }
+
+/// Each write tool's `inputSchema` states the text rules its write function
+/// checks (§ Legal and knowledge connector handlers, "Write tools": "Each
+/// `inputSchema` rejects unknown keys and the function checks the same
+/// rules", "Text arguments have the stated character bounds and may not be
+/// blank"). Every bounded text field nested in the PandaDoc create (a
+/// recipient's `role`, `first_name` and `last_name`, a template variable's
+/// `name` and `value`) and in the DocuSign draft (`email_subject`,
+/// `email_blurb`, a template role's `role_name` and signer `name`) is listed
+/// in `write-gated` mode as a string of 1 to its bound characters that holds
+/// a non-blank character (`pattern: \S`); and the function accepts exactly
+/// that many characters and refuses one more, or a blank value, as invalid
+/// arguments. Listing sends nothing.
+#[tokio::test]
+async fn each_legal_write_schema_states_the_text_bounds_its_function_checks() {
+    let create = "pandadoc.documents.create_from_template";
+    let draft = "docusign.envelopes.create_draft";
+    let mut session = Session::start(
+        SUITE,
+        "write-schema-text-bounds",
+        &["docusign-pandadoc", "--mode", "write-gated"],
+        FixtureSet::default(),
+        &[],
+    )
+    .await;
+    let answer = session
+        .connector
+        .request(
+            &json!({"jsonrpc": "2.0", "id": 1000, "method": "tools/list"}),
+            &mut session.log,
+        )
+        .await;
+    let schema = |tool: &str| -> Value {
+        answer["result"]["tools"]
+            .as_array()
+            .and_then(|tools| tools.iter().find(|entry| entry["name"] == tool))
+            .map(|entry| entry["inputSchema"].clone())
+            .unwrap_or_else(|| panic!("{tool} is listed: {answer}"))
+    };
+    let (create_schema, draft_schema) = (schema(create), schema(draft));
+    // The tool, where its schema lists the field, where the arguments hold
+    // it, and its bound in characters.
+    let cases = [
+        (
+            create,
+            "/properties/recipients/items/properties/role",
+            "/recipients/0/role",
+            docusign_pandadoc::MAX_RECIPIENT_TEXT_CHARS,
+        ),
+        (
+            create,
+            "/properties/recipients/items/properties/first_name",
+            "/recipients/0/first_name",
+            docusign_pandadoc::MAX_RECIPIENT_TEXT_CHARS,
+        ),
+        (
+            create,
+            "/properties/recipients/items/properties/last_name",
+            "/recipients/0/last_name",
+            docusign_pandadoc::MAX_RECIPIENT_TEXT_CHARS,
+        ),
+        (
+            create,
+            "/properties/tokens/items/properties/name",
+            "/tokens/0/name",
+            docusign_pandadoc::MAX_TOKEN_NAME_CHARS,
+        ),
+        (
+            create,
+            "/properties/tokens/items/properties/value",
+            "/tokens/0/value",
+            docusign_pandadoc::MAX_TOKEN_VALUE_CHARS,
+        ),
+        (
+            draft,
+            "/properties/email_subject",
+            "/email_subject",
+            docusign_pandadoc::MAX_EMAIL_SUBJECT_CHARS,
+        ),
+        (
+            draft,
+            "/properties/email_blurb",
+            "/email_blurb",
+            docusign_pandadoc::MAX_EMAIL_BLURB_CHARS,
+        ),
+        (
+            draft,
+            "/properties/template_roles/items/properties/role_name",
+            "/template_roles/0/role_name",
+            docusign_pandadoc::MAX_TEMPLATE_ROLE_TEXT_CHARS,
+        ),
+        (
+            draft,
+            "/properties/template_roles/items/properties/name",
+            "/template_roles/0/name",
+            docusign_pandadoc::MAX_TEMPLATE_ROLE_TEXT_CHARS,
+        ),
+    ];
+    for (tool, schema_at, argument_at, bound) in cases {
+        let listed = if tool == create {
+            &create_schema
+        } else {
+            &draft_schema
+        };
+        let field = listed.pointer(schema_at).cloned().unwrap_or(Value::Null);
+        assert_eq!(
+            (
+                &field["type"],
+                &field["minLength"],
+                &field["maxLength"],
+                &field["pattern"]
+            ),
+            (&json!("string"), &json!(1), &json!(bound), &json!("\\S")),
+            "{tool} {schema_at}: {field}"
+        );
+        let checked = |value: String| {
+            let mut arguments = if tool == create {
+                pandadoc_create_arguments()
+            } else {
+                docusign_draft_arguments()
+            };
+            *arguments.pointer_mut(argument_at).expect("the field is in the valid arguments") =
+                Value::String(value);
+            let arguments = arguments.as_object().expect("an object").clone();
+            if tool == create {
+                docusign_pandadoc::document_from_template_body(&arguments).map(|_| ())
+            } else {
+                docusign_pandadoc::draft_envelope_request(&arguments).map(|_| ())
+            }
+        };
+        assert!(
+            checked("é".repeat(bound)).is_ok(),
+            "{tool} {argument_at}: {bound} characters are accepted"
+        );
+        for refused in ["é".repeat(bound + 1), "   ".to_string()] {
+            let result = checked(refused.clone());
+            assert!(
+                matches!(
+                    result,
+                    Err(ah_mcp_connector::ToolError::InvalidArguments(_))
+                ),
+                "{tool} {argument_at} ({} characters): {result:?}",
+                refused.chars().count()
+            );
+        }
+    }
+    let requests = session.finish().await;
+    assert!(requests.is_empty(), "{requests:?}");
+}

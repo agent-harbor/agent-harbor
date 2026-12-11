@@ -36,7 +36,7 @@ mod common;
 
 use ah_mcp_connector::connectors::{docusign_pandadoc, google_workspace, notion};
 use ah_mcp_connector::test_support::FixtureSet;
-use common::{Session, assert_reads, legal_fixtures, manifest_tiers};
+use common::{Session, TestLog, assert_reads, legal_fixtures, manifest_tiers};
 use serde_json::{Value, json};
 
 const SUITE: &str = "legal_connectors";
@@ -701,4 +701,406 @@ async fn a_missing_legal_credential_is_a_tool_error_and_sends_nothing() {
             "{handler}: {connects:?}"
         );
     }
+}
+
+/// The `tools/list` entry of `tool` as the session's server lists it.
+async fn listed_tool(s: &mut Session, tool: &str) -> Value {
+    let answer = s
+        .connector
+        .request(
+            &json!({"jsonrpc": "2.0", "id": 1000, "method": "tools/list"}),
+            &mut s.log,
+        )
+        .await;
+    answer["result"]["tools"]
+        .as_array()
+        .and_then(|tools| tools.iter().find(|entry| entry["name"] == tool))
+        .cloned()
+        .unwrap_or_else(|| panic!("{tool} is listed: {answer}"))
+}
+
+/// `tools/call` of `tool` with `arguments` too large to log (the log notes
+/// their size only); the whole answer.
+async fn call_unlogged(s: &mut Session, id: u64, tool: &str, arguments: Value) -> Value {
+    let mut line = serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+        "params": {"name": tool, "arguments": arguments}}))
+    .expect("serialize");
+    line.push(b'\n');
+    s.log.note(&format!(
+        ">> tools/call {tool}: {} bytes, not logged",
+        line.len()
+    ));
+    s.connector.write_raw_unlogged(&line).await;
+    s.connector.answer(&mut s.log).await
+}
+
+/// Fail with a short message when `actual` is not `expected`, both written
+/// to the test log (they can be tens of kilobytes).
+fn assert_same(log: &mut TestLog, what: &str, actual: &Value, expected: &Value) {
+    if actual != expected {
+        log.note(&format!("{what}\nactual:   {actual}\nexpected: {expected}"));
+        panic!("{what}: the answer differs from the expected one (both are in the test log)");
+    }
+}
+
+/// `legal.clauses.diff` takes each Markdown text up to 512 KiB
+/// ([`docusign_pandadoc::MAX_DIFF_MARKDOWN`] characters) and its input schema
+/// says so (§ Legal and knowledge connector handlers, "Clause diff": "each at
+/// most 512 KiB"): each text is a string of 1 to 524288 characters, only
+/// `document_markdown` is required and no other key is accepted. A text of
+/// exactly that length is accepted, as the document or as the playbook; one
+/// character more is `-32602`. Nothing is sent.
+#[tokio::test]
+async fn the_clause_diff_takes_each_text_up_to_its_advertised_bound() {
+    let mut s = start_session(
+        "clause-diff-bounds",
+        &["docusign-pandadoc", "--mode", "read-only"],
+        FixtureSet::default(),
+        &[],
+    )
+    .await;
+    assert_eq!(docusign_pandadoc::MAX_DIFF_MARKDOWN, 512 * 1024);
+    let tool = listed_tool(&mut s, "legal.clauses.diff").await;
+    let schema = &tool["inputSchema"];
+    assert_eq!(schema["required"], json!(["document_markdown"]), "{tool}");
+    assert_eq!(schema["additionalProperties"], false, "{tool}");
+    for key in ["document_markdown", "playbook_markdown"] {
+        let field = &schema["properties"][key];
+        assert_eq!(
+            (&field["type"], &field["minLength"], &field["maxLength"]),
+            (
+                &json!("string"),
+                &json!(1),
+                &json!(docusign_pandadoc::MAX_DIFF_MARKDOWN)
+            ),
+            "{key}: {tool}"
+        );
+    }
+
+    let at_most = "x".repeat(docusign_pandadoc::MAX_DIFF_MARKDOWN);
+    let over = "x".repeat(docusign_pandadoc::MAX_DIFF_MARKDOWN + 1);
+    // The document at the bound: one unsegmented clause, against the template.
+    let answer = call_unlogged(
+        &mut s,
+        2000,
+        "legal.clauses.diff",
+        json!({"document_markdown": at_most}),
+    )
+    .await;
+    assert_eq!(answer["result"]["isError"], false, "{answer}");
+    let record = &answer["result"]["structuredContent"]["record"];
+    assert_eq!(
+        (
+            &record["document_segmented"],
+            &record["summary"]["document_clauses"]
+        ),
+        (&json!(false), &json!(1)),
+        "{answer}"
+    );
+    // The playbook at the bound replaces the template.
+    let answer = call_unlogged(
+        &mut s,
+        2001,
+        "legal.clauses.diff",
+        json!({"document_markdown": "## Pricing\n\nOne flat cap.\n", "playbook_markdown": at_most}),
+    )
+    .await;
+    assert_eq!(answer["result"]["isError"], false, "{answer}");
+    let record = &answer["result"]["structuredContent"]["record"];
+    assert_eq!(record["playbook"], "provided", "{answer}");
+    assert_eq!(record["summary"]["playbook_clauses"], 1, "{answer}");
+    // One character more, either text: refused.
+    for (id, arguments) in [
+        (2002, json!({"document_markdown": over})),
+        (
+            2003,
+            json!({"document_markdown": "## Pricing\n", "playbook_markdown": over}),
+        ),
+    ] {
+        let answer = call_unlogged(&mut s, id, "legal.clauses.diff", arguments).await;
+        assert!(invalid(&answer), "{answer}");
+    }
+    let connects = s.proxy.connects();
+    let requests = s.finish().await;
+    assert!(requests.is_empty() && connects.is_empty(), "{connects:?}");
+}
+
+/// Body lines `"{prefix} 1."` to `"{prefix} {count}."`.
+fn numbered_lines(prefix: &str, count: usize) -> Vec<String> {
+    (1..=count).map(|i| format!("{prefix} {i}.")).collect()
+}
+
+/// A Markdown text of `## ` clauses, each heading followed by its body lines.
+fn clauses_markdown(clauses: &[(&str, &[String])]) -> String {
+    clauses
+        .iter()
+        .map(|(heading, lines)| format!("## {heading}\n\n{}\n", lines.join("\n")))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The clause diff (§ Legal and knowledge connector handlers, "Clause diff";
+/// [`ah_mcp_connector::connectors::contract_clauses`]) pairs clauses by
+/// heading and, for each pair, diffs the bodies line by line:
+///
+/// - the line diff is minimal, a longest common subsequence: as many lines
+///   are unchanged as the two bodies share in order (a line inserted before
+///   two repeated lines leaves both unchanged; two lines dropped from the
+///   front leave the two that follow unchanged), each run of removals before
+///   the additions that replace it, and the counts are those of the redline;
+/// - a pair with more than 1500 body lines on either side
+///   ([`ah_mcp_connector::connectors::contract_clauses::MAX_DIFF_LINES`]) is
+///   reported with its line counts only, `diffed: false`, and counted as
+///   changed (its line counts differ); a pair of exactly 1500 lines is still
+///   diffed.
+///
+/// The whole record is asserted, summary included. The tool sends nothing.
+#[tokio::test]
+async fn clause_diffs_are_minimal_and_bounded_at_1500_lines_a_clause() {
+    use ah_mcp_connector::connectors::contract_clauses::MAX_DIFF_LINES;
+    assert_eq!(MAX_DIFF_LINES, 1500);
+    let lines = |items: &[&str]| -> Vec<String> { items.iter().map(|s| s.to_string()).collect() };
+    let cap = "Liability is capped at fees paid.";
+    let carve_outs = numbered_lines("Carve-out", MAX_DIFF_LINES - 1);
+    let liability: Vec<String> =
+        std::iter::once(cap.to_string()).chain(carve_outs.clone()).collect();
+    // Each clause: its heading, the playbook's body, the document's body.
+    let clauses: [(&str, Vec<String>, Vec<String>); 5] = [
+        (
+            "Payment",
+            lines(&["Reserved.", "Reserved."]),
+            lines(&["Late fee 2%.", "Reserved.", "Reserved."]),
+        ),
+        (
+            "Renewal",
+            lines(&["Reserved.", "Late fee 2%.", "Net 30.", "Reserved."]),
+            lines(&["Net 30.", "Reserved."]),
+        ),
+        (
+            "Warranty",
+            numbered_lines("Warranty term", MAX_DIFF_LINES + 1),
+            lines(&["Warranty term 1."]),
+        ),
+        (
+            "Indemnity",
+            lines(&["Each party indemnifies the other."]),
+            numbered_lines("Indemnity term", MAX_DIFF_LINES + 1),
+        ),
+        ("Liability", lines(&[cap]), liability),
+    ];
+    let playbook =
+        clauses_markdown(&clauses.iter().map(|(h, p, _)| (*h, p.as_slice())).collect::<Vec<_>>());
+    let document =
+        clauses_markdown(&clauses.iter().map(|(h, _, d)| (*h, d.as_slice())).collect::<Vec<_>>());
+
+    let diffed =
+        |heading: &str, sizes: (usize, usize), counts: (usize, usize, usize), redline: String| {
+            json!({"status": "matched", "playbook_clause": heading, "document_clause": heading,
+               "match_score": "1.00", "playbook_lines": sizes.0, "document_lines": sizes.1,
+               "diffed": true, "unchanged_lines": counts.0, "removed_lines": counts.1,
+               "added_lines": counts.2, "redline": redline})
+        };
+    let counted_only = |heading: &str, sizes: (usize, usize)| {
+        json!({"status": "matched", "playbook_clause": heading, "document_clause": heading,
+               "match_score": "1.00", "playbook_lines": sizes.0, "document_lines": sizes.1,
+               "diffed": false})
+    };
+    let liability_redline = std::iter::once(cap.to_string())
+        .chain(carve_outs.iter().map(|line| format!("{{++{line}++}}")))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let expected = json!({
+        "playbook": "provided",
+        "playbook_title": null,
+        "document_title": null,
+        "document_segmented": true,
+        "clauses": [
+            diffed("Payment", (2, 3), (2, 0, 1), "{++Late fee 2%.++}\nReserved.\nReserved.".into()),
+            diffed("Renewal", (4, 2), (2, 2, 0), "{--Reserved.--}\n{--Late fee 2%.--}\nNet 30.\nReserved.".into()),
+            counted_only("Warranty", (MAX_DIFF_LINES + 1, 1)),
+            counted_only("Indemnity", (1, MAX_DIFF_LINES + 1)),
+            diffed("Liability", (1, MAX_DIFF_LINES), (1, 0, MAX_DIFF_LINES - 1), liability_redline),
+        ],
+        "summary": {"playbook_clauses": 5, "document_clauses": 5, "matched": 5, "changed": 5,
+                    "missing": 0, "extra": 0},
+    });
+
+    let mut s = start_session(
+        "clause-diff-minimal-bounded",
+        &["docusign-pandadoc", "--mode", "read-only"],
+        FixtureSet::default(),
+        &[],
+    )
+    .await;
+    let answer = call_unlogged(
+        &mut s,
+        2000,
+        "legal.clauses.diff",
+        json!({"document_markdown": document, "playbook_markdown": playbook}),
+    )
+    .await;
+    assert_eq!(answer["result"]["isError"], false, "{answer}");
+    let record = answer["result"]["structuredContent"]["record"].clone();
+    for (index, entry) in expected["clauses"].as_array().unwrap().iter().enumerate() {
+        assert_same(
+            &mut s.log,
+            &format!("clause {index} ({})", entry["playbook_clause"]),
+            &record["clauses"][index],
+            entry,
+        );
+    }
+    assert_same(&mut s.log, "the whole record", &record, &expected);
+    let connects = s.proxy.connects();
+    let requests = s.finish().await;
+    assert!(requests.is_empty() && connects.is_empty(), "{connects:?}");
+}
+
+/// The Drive comments path `comment_page` reads, for one page.
+fn comments_path(document: &str, token: Option<&str>) -> String {
+    format!(
+        "/drive/v3/files/{document}/comments?fields=comments%28id%2Cauthor%28displayName%2CemailAddress%29%2Ccontent%2CquotedFileContent%28value%29%2Cresolved%2Cdeleted%2CcreatedTime%2CmodifiedTime%2Creplies%28id%2Cauthor%28displayName%2CemailAddress%29%2Ccontent%2Caction%2Cdeleted%2CcreatedTime%29%29%2CnextPageToken&pageSize=100&includeDeleted=false{}",
+        token.map(|token| format!("&pageToken={token}")).unwrap_or_default()
+    )
+}
+
+/// `gdocs.documents.markdown` (§ Legal and knowledge connector handlers,
+/// "Google Docs as Markdown"; [`google_workspace::document_markdown`]):
+/// `TITLE` is a level-1 heading, `HEADING_1` to `HEADING_5` are levels 2 to
+/// 6 and `HEADING_6` is level 6 too. Its comment threads are read at most
+/// five pages of 100 ([`google_workspace::MAX_COMMENT_PAGES`]): a document
+/// whose fifth page still names a next one is read five pages, never the
+/// sixth, and says `comments_truncated: true`; one whose fifth page is its
+/// last says `false`. The exchanges exist only for this test (an in-test
+/// fixture set).
+#[tokio::test]
+async fn google_docs_keep_every_heading_level_and_read_at_most_five_comment_pages() {
+    assert_eq!(google_workspace::MAX_COMMENT_PAGES, 5);
+    let paragraph = |style: &str, text: &str| {
+        json!({"paragraph": {"elements": [{"textRun": {"content": format!("{text}\n"), "textStyle": {}}}],
+                             "paragraphStyle": {"namedStyleType": style}}})
+    };
+    let headed = json!({"documentId": "doc-headings", "title": "MSA", "revisionId": "rev1", "body": {"content": [
+        paragraph("TITLE", "Master Services Agreement"),
+        paragraph("HEADING_1", "Fees"),
+        paragraph("HEADING_2", "Invoices"),
+        paragraph("HEADING_3", "Late fees"),
+        paragraph("HEADING_4", "Interest"),
+        paragraph("HEADING_5", "Rate"),
+        paragraph("HEADING_6", "Cap"),
+        paragraph("NORMAL_TEXT", "Body."),
+    ]}});
+    let mut fixtures = vec![
+        json!({"method": "GET", "path": "/v1/documents/doc-headings?suggestionsViewMode=SUGGESTIONS_INLINE", "body": headed}),
+        json!({"method": "GET", "path": "/v1/documents/doc-five-pages?suggestionsViewMode=SUGGESTIONS_INLINE",
+               "body": {"documentId": "doc-five-pages", "body": {"content": [paragraph("NORMAL_TEXT", "Short.")]}}}),
+    ];
+    // Five pages of one comment each; the fifth page of `doc-headings` still
+    // names a sixth, the fifth of `doc-five-pages` does not.
+    for document in ["doc-headings", "doc-five-pages"] {
+        for page in 1..=5 {
+            let token = (page > 1).then(|| format!("t{page}"));
+            let next = (page < 5 || document == "doc-headings").then(|| format!("t{}", page + 1));
+            fixtures.push(json!({"method": "GET", "path": comments_path(document, token.as_deref()),
+                "body": {"comments": [{"id": format!("c{page}"), "author": {"displayName": "Dana Lee"},
+                                       "content": format!("Comment {page}"), "resolved": false,
+                                       "createdTime": "2026-11-12T10:00:00.000Z", "replies": []}],
+                         "nextPageToken": next}}));
+        }
+    }
+    let fixtures = FixtureSet::from_json(&Value::Array(fixtures).to_string()).expect("fixtures");
+    let mut s = start_session(
+        "google-headings-comment-pages",
+        &["google-workspace", "--mode", "read-only"],
+        fixtures,
+        &[("GOOGLE_WORKSPACE_ACCESS_TOKEN", GOOGLE_TOKEN)],
+    )
+    .await;
+
+    let ids = |record: &Value| -> Vec<Value> {
+        record["comments"]
+            .as_array()
+            .map(|c| c.iter().map(|c| c["source_id"].clone()).collect())
+            .unwrap_or_default()
+    };
+    let five = json!(["c1", "c2", "c3", "c4", "c5"]);
+    let document = s
+        .read(
+            "gdocs.documents.markdown",
+            json!({"document_id": "doc-headings"}),
+        )
+        .await;
+    let record = &document["record"];
+    assert_eq!(
+        record["markdown"],
+        "# Master Services Agreement\n\n## Fees\n\n### Invoices\n\n#### Late fees\n\n\
+         ##### Interest\n\n###### Rate\n\n###### Cap\n\nBody.\n"
+    );
+    assert_eq!(Value::Array(ids(record)), five, "{document}");
+    assert_eq!(record["comments_truncated"], true, "{document}");
+    let document = s
+        .read(
+            "gdocs.documents.markdown",
+            json!({"document_id": "doc-five-pages"}),
+        )
+        .await;
+    let record = &document["record"];
+    assert_eq!(record["markdown"], "Short.\n");
+    assert_eq!(Value::Array(ids(record)), five, "{document}");
+    assert_eq!(record["comments_truncated"], false, "{document}");
+
+    let requests = s.finish().await;
+    let drive: Vec<_> = requests
+        .iter()
+        .filter(|r| r.tunnel.as_deref() == Some("www.googleapis.com:443"))
+        .cloned()
+        .collect();
+    let expected: Vec<String> = ["doc-headings", "doc-five-pages"]
+        .iter()
+        .flat_map(|document| {
+            (1..=5).map(move |page| {
+                comments_path(document, (page > 1).then(|| format!("t{page}")).as_deref())
+            })
+        })
+        .collect();
+    assert_eq!(
+        assert_reads(&drive, "www.googleapis.com", GOOGLE_TOKEN),
+        expected
+    );
+    assert_eq!(
+        requests.len(),
+        drive.len() + 2,
+        "two document reads: {requests:#?}"
+    );
+}
+
+/// A Notion block tree as Markdown (§ Legal and knowledge connector
+/// handlers, "Notion mirror"; [`notion::blocks_markdown`]): a quote is a
+/// `> ` block quote, and a code block is a fence that names its language as
+/// Notion names it, `c++` and `objective-c` included.
+#[test]
+fn notion_quotes_and_code_languages_render_as_markdown() {
+    let mut log = TestLog::new(SUITE, "notion-quotes-and-code");
+    let rich = |text: &str| json!([{"type": "text", "plain_text": text, "annotations": {}}]);
+    let block = |kind: &str, payload: Value| json!({"object": "block", "type": kind, kind: payload, "has_children": false});
+    let blocks = [
+        block(
+            "quote",
+            json!({"rich_text": rich("Time is of the essence.")}),
+        ),
+        block(
+            "code",
+            json!({"rich_text": rich("int cap = 120000;"), "language": "c++"}),
+        ),
+        block(
+            "code",
+            json!({"rich_text": rich("NSInteger cap;"), "language": "objective-c"}),
+        ),
+    ];
+    let markdown = notion::blocks_markdown(&blocks);
+    log.note(&markdown);
+    assert_eq!(
+        markdown,
+        "> Time is of the essence.\n\n```c++\nint cap = 120000;\n```\n\n\
+         ```objective-c\nNSInteger cap;\n```\n"
+    );
 }
