@@ -33,15 +33,16 @@ make ubuntu-image-multiarch IMAGE=ghcr.io/agent-harbor/ah-linux-ubuntu-base TAG=
 
 ## Offline / test (local APT repo)
 
-Spin up a local APT repo serving `agent-harbor_*.deb` from the
-workspace's nfpm output (see `packaging/nfpm/`), bind-mount it into
-the build context, then:
+Build a signed local APT repository from the workspace's nfpm output
+with `scripts/build-test-repos.sh` (it signs with a throwaway key), bundle
+the installer with `scripts/bundle-install-script.sh --keys-dir
+<test-repos>/keys` so it pins that key, bind-mount both into the build
+context, then:
 
 ```bash
 make ubuntu-image-aarch64 \
   INSTALLER_URL=file:///srv/installer/install.sh \
-  APT_REPO_URL=file:///srv/local-apt \
-  SKIP_GPG_CHECK=true
+  APT_REPO_URL=file:///srv/local-apt
 ```
 
 The SC15 harness's

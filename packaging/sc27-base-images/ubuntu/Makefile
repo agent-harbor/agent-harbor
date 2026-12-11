@@ -27,12 +27,10 @@ IMAGE         ?= ah-linux-ubuntu-base
 TAG           ?= dev
 INSTALLER_URL ?= https://install.agent-harbor.com/install.sh
 APT_REPO_URL  ?= https://apt.agent-harbor.com
-SKIP_GPG_CHECK ?= false
 
 BUILD_ARGS = \
 	--build-arg INSTALLER_URL=$(INSTALLER_URL) \
-	--build-arg APT_REPO_URL=$(APT_REPO_URL) \
-	--build-arg SKIP_GPG_CHECK=$(SKIP_GPG_CHECK)
+	--build-arg APT_REPO_URL=$(APT_REPO_URL)
 
 .PHONY: ubuntu-image-aarch64 ubuntu-image-x86_64 ubuntu-image-multiarch help
 

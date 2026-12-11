@@ -4183,8 +4183,9 @@ Every host that is not NixOS takes this flow ([Installation Method Selection](#i
 4. **Add the repository and its key.** _Approved 2026-12-11 by ZK (delete SKIP_GPG_CHECK)._ The
    script has no way to skip a key, in production or in a test. A test bundle is built by
    `scripts/bundle-install-script.sh` from a throwaway keys directory, so it pins the throwaway
-   keys that sign the test repositories and nothing else. Implemented for every route; the
-   script no longer reads `SKIP_GPG_CHECK`.
+   keys that sign the test repositories and nothing else. Implemented for every route: nothing
+   in the script, the test harnesses or the base-image builds reads `SKIP_GPG_CHECK`; a local
+   repository for an image build is signed by `scripts/build-test-repos.sh`.
    - APT: `${APT_REPO_URL}/agent-harbor-archive-keyring.pgp`, checked against the pinned
      fingerprints and written to `/usr/share/keyrings/agent-harbor-archive-keyring.pgp` while no
      package owns that path; `/etc/apt/sources.list.d/agent-harbor.list` holds
