@@ -1,3 +1,5 @@
+<!-- cspell:words gids getpwnam getgrnam overflowuid overflowgid PEERGROUPS peergroups PEERPIDFD getgrouplist xucred reuid regid usedbysnapshots -->
+
 # Privileged Daemon (`ah-fs-snapshots-daemon`)
 
 <!-- cspell:words PEERGROUPS -->
@@ -92,6 +94,9 @@ The rule applies to these requests, which are every `Request` variant whose payl
 This is the rule the daemon has always stated for sandbox launches. Before 2026-12-01 it was applied only to `LaunchAgentHarborFsSandbox` and (uid only) `RegisterDecisionToken`; the FUSE and interpose mounts used the requested identity unchecked, so a peer able to open the socket could have the root daemon run a FUSE host as root or an interpose daemon as another user (`issues/2026-12-01-the-snapshot-daemon-runs-fuse-and-interpose-hosts-as-whatever-uid-the-request-names.org`).
 
 Clients therefore name an identity they hold. A non-root AgentHarborFS client names its effective uid, and the workspace directory's group when it holds that group (as its effective gid, or on Linux as a supplementary group), otherwise its effective gid. A root client names the workspace directory's owner, as before. The macOS sandbox launch and the FUSE helpers name the caller's effective uid and gid.
+
+Per-principal scoping of the ZFS dataset allowlist by socket credentials is
+planned in [Per-principal ZFS dataset scoping](#per-principal-zfs-dataset-scoping).
 
 ---
 
@@ -295,3 +300,518 @@ If the daemon crashes:
 4. **Orphan cleanup** — Implement a persistent session registry (e.g., PID file directory) so that a restarted daemon can detect and clean up orphaned sessions and chroot environments.
 5. **Audit logging** — Log all privileged operations with the requesting user's identity (from socket peer credentials) for security audit trails.
 6. **Input rejection** — Use strict UTF‑8 validation (reject rather than replace invalid bytes). Enforce path length limits.
+
+---
+
+## Planned Changes
+
+### Per-principal ZFS dataset scoping
+
+[status:approved] Approved, 2026-12-06, by the operator, Zahary Karadjov (relayed by
+rq-reform-mgr). Not yet implemented.
+
+**Problem.** Today the ZFS allowlist is one flat list
+(`--allowed-zfs-dataset`, the NixOS option
+`services.agent-harbor.snapshotDaemon.allowedZfsDatasets`), and every peer that
+can connect to the socket may use every entry. Connecting is gated by the
+socket's group (`snapshotDaemon.accessGroup`; `allowedUsers` only adds users to
+that group), so access is all-or-nothing. A host whose list must hold a dataset
+that carries user homes or service databases cannot give a less trusted account,
+such as a CI sandbox account, only a dataset of its own: adding the account to
+the access group hands it the large dataset too. Running a second daemon
+instance is not an acceptable way around that. This section makes each allowed
+dataset name the principals that may use it.
+
+**The sandbox principle.** Under
+[Agent Harbor Sandboxing Strategies §3.1](Agent-Harbor-Sandboxing-Strategies.md#31-the-sandbox-never-blocks-development-progress-statusapproved),
+a sandbox launch also asks the daemon to branch every mounted
+dataset that the launching user can write, so that writes outside the
+workspace land in a discard branch
+([Local Sandboxing on Linux §5.5](Local-Sandboxing-on-Linux.md)). Most of
+those datasets are on no allowlist: a user's home dataset, a shared dataset
+with a world‑writable directory. The allowlist, which an operator writes by
+hand, cannot enumerate them. So this section has two parts: the allowlist
+scoping below, for the datasets an operator names, and
+[Discard branches of writable datasets](#discard-branches-of-writable-datasets),
+a narrower authority that the daemon grants from the principal's own write
+access, verified by the daemon itself.
+
+**Non-goals.** Btrfs paths (`--allowed-btrfs-path`) keep their flat meaning in
+this change (see Open Questions). The socket gate, the owned-resource rules and
+the authorization of the requests that name no dataset are unchanged.
+
+#### Terms
+
+- **Principal**: what the daemon authorizes, derived from the peer's socket
+  credentials: a uid, a primary gid and a set of supplementary gids.
+- **Flat entry**: an allowlist entry that names no principal. It means what
+  every entry means today: any peer that passed the socket gate.
+- **Scoped entry**: an allowlist entry that names one or more users or groups.
+  Only those principals may use it.
+- **Scope of a principal**: the union of the flat entries and the scoped
+  entries that name the principal.
+
+#### Configuration shape
+
+**Daemon flags.** `--allowed-zfs-dataset <DATASET>` (repeatable) keeps its
+exact meaning and becomes the flat entry. A new repeatable flag adds scoped
+entries:
+
+```text
+--allowed-zfs-dataset-for <PRINCIPAL>=<DATASET>
+
+PRINCIPAL := user:<name> | group:<name> | uid:<number> | gid:<number>
+```
+
+- `=` separates the principal from the dataset because neither a dataset name
+  (the characters `[A-Za-z0-9_.:-]` and `/`) nor an account name can contain
+  it. `:` cannot be the separator, because dataset names may contain it.
+- The same dataset may appear in several `--allowed-zfs-dataset-for` flags; its
+  principals are their union.
+- `user:` and `group:` names are resolved to ids once, at startup
+  (`getpwnam`, `getgrnam`). A name that does not resolve makes the daemon
+  **refuse to start**, naming the flag. A scoped entry that silently granted
+  nothing would surface much later, as a refusal naming an account the operator
+  believes is configured; a start failure shows in the service manager's status
+  when the configuration is applied. `uid:` and `gid:` take a number and need
+  no resolution, for ids no account database names.
+- The daemon also refuses to start when a dataset appears both as a flat entry
+  and in a scoped entry (the scoping would be void), when a `<DATASET>` fails
+  the dataset-name validation requests already get, or when a principal names
+  the kernel overflow uid or gid (`/proc/sys/kernel/overflowuid`,
+  `overflowgid`). An id with no mapping into the daemon's user namespace reads
+  as the overflow id, so it identifies no one.
+- There is no configuration file. Flags work unchanged in the packaged systemd
+  and OpenRC units (`AH_FS_SNAPSHOTS_DAEMON_OPTS`) and in the NixOS
+  `ExecStart`, and they add no root-owned file whose permissions would become
+  part of the policy.
+- The policy is read at startup only. A changed policy takes effect when the
+  daemon next starts: under socket activation, after its idle exit
+  (`--idle-exit-after`) or an explicit restart. **Narrowing** a principal's
+  scope is therefore not applied to a daemon that is already running; an
+  operator who revokes access restarts the service.
+
+**NixOS module.** Each element of `snapshotDaemon.allowedZfsDatasets` is either
+a string (a flat entry, today's meaning) or an attribute set:
+
+```nix
+services.agent-harbor.snapshotDaemon = {
+  accessGroup = "agent-harbor";
+  allowedUsers = [ "<operator>" "<ci-user>" ];
+  allowedZfsDatasets = [
+    # Flat: every member of accessGroup, as today.
+    "<pool>/<shared-dataset>"
+    # Scoped: only the named users and groups.
+    { dataset = "<pool>/<large-dataset>"; users = [ "<operator>" ]; groups = [ "<admins>" ]; }
+    { dataset = "<pool>/<ci-dataset>"; users = [ "<ci-user>" ]; }
+  ];
+};
+```
+
+- Type: `listOf (either nonEmptyStr (submodule { dataset; users; groups; }))`.
+  `users` and `groups` are lists of account names (`accountNameType`) that
+  default to `[ ]`.
+- A string renders `--allowed-zfs-dataset <dataset>` exactly as today, so a
+  configuration made only of strings produces a byte-identical `ExecStart`, and
+  an existing host changes nothing.
+- An attribute set renders one `--allowed-zfs-dataset-for user:<u>=<dataset>`
+  per user and one `--allowed-zfs-dataset-for group:<g>=<dataset>` per group.
+- Assertions: every `dataset` passes the existing `isZfsDataset` check; an
+  attribute set whose `users` and `groups` are both empty fails evaluation (a
+  flat entry is spelled as a string, so an empty set is never read as
+  "everyone"); a dataset may not appear both as a string and in an attribute
+  set; a `dataset` may not contain the provider's sibling marker `-ah_`.
+- `allowedUsers` and `accessGroup` keep their meaning: they control who can
+  connect. Naming a user in a scoped entry does **not** add it to the access
+  group. The module emits a `warnings` entry for a user named in a scoped entry
+  that is neither in `allowedUsers` nor in
+  `users.groups.<accessGroup>.members`, because such a user cannot reach the
+  daemon at all. Membership managed outside the module, for example through a
+  directory service, makes that warning a false alarm, which is why it is not
+  an assertion.
+- The empty list keeps emitting the explicit deny-all value.
+- The module's start-up preflight, which already checks the packaged daemon's
+  `--help` for `--allowed-zfs-dataset`, also requires
+  `--allowed-zfs-dataset-for` whenever a scoped entry is configured, and fails
+  the start with a message saying the package is too old. A scoped entry is
+  never degraded to a flat one for an older daemon, because that would widen
+  it.
+
+#### Identifying the principal
+
+The daemon captures the peer's credentials once per connection, at accept, and
+uses them for every request on that connection:
+
+- **uid and primary gid** from `SO_PEERCRED`, as today (`PeerCred`).
+- **Supplementary groups** from `SO_PEERGROUPS` (Linux 4.13 and later), which
+  returns the groups the kernel recorded for the peer **at `connect()`**: the
+  same snapshot `SO_PEERCRED` reports.
+
+Neither `/proc/<pid>/status` nor `getgrouplist` is used:
+
+- `/proc/<pid>/status` reads the groups of whatever process holds that pid
+  **now**. The connecting process may have exited and its pid been reused by a
+  process of another, possibly more privileged, user; it may have handed the
+  connected socket to another process; or it may have changed its groups after
+  connecting. Each of these attributes the wrong groups to the connection. A
+  pidfd (`SO_PEERPIDFD`) removes the reuse race but still reads the current
+  groups, not those at connect.
+- `getgrouplist` reads the **group database**, not the process's credentials.
+  It grants a group the process has dropped (a sandbox that clears its
+  supplementary groups to shed authority would get it back), it disagrees with
+  the socket gate, which the kernel checks against the process's credentials,
+  and it makes a root daemon depend on name-service lookups (directory
+  services, their timeouts) on every connection.
+
+`SO_PEERGROUPS` agrees with the socket gate by construction: the kernel
+checked the socket's permissions against the same credentials when it accepted
+the connection.
+
+**User namespaces.** Both options translate the peer's ids into the daemon's
+user namespace, the initial one for the system service. A process that is root
+inside a sandbox's user namespace is reported as the host account that owns
+the namespace, so a sandboxed agent is the same principal as the user who
+launched it and cannot claim more. An id with no mapping reads as the overflow
+uid or gid, which matches no entry (see above). The connecting pid is not used
+for authorization, so pid namespaces do not matter.
+
+**When credentials are unavailable.** If `SO_PEERCRED` fails, the principal is
+unidentified: only flat entries apply, and every scoped entry is refused. If
+only `SO_PEERGROUPS` fails, the principal is the uid and primary gid alone, and
+`group:` entries match the primary gid only. Both cases fail toward fewer
+permissions and log at `warn`.
+
+**macOS.** The daemon reads `LOCAL_PEERCRED` (`struct xucred`: the uid and the
+groups captured at connect, which the kernel truncates to 16) instead of
+`getpeereid`. A peer whose group list was truncated matches `group:` entries
+only through the groups it reports.
+
+**Root.** A peer with uid 0 is authorized for every configured entry, flat or
+scoped, and never beyond them. Root could run `zfs` itself, but the allowlist
+stays the daemon's own boundary, as today.
+
+#### Authorization
+
+A **dataset-naming request** is permitted only when every dataset it names, and
+every dataset the daemon derives from it and then changes, is within the scope
+of the requesting principal. A dataset is within an entry when it is:
+
+- the entry's dataset itself, or a snapshot of it (`<dataset>@…`);
+- a descendant (`<dataset>/…`);
+- a sibling clone or branch: `<dataset>-…` for a flat entry (unchanged), but
+  only `<dataset>-ah_…` for a scoped entry. The provider names its sibling
+  datasets `-ah_clone_…` and `-ah_branch_…`, and the narrower rule keeps a
+  scoped entry for `<pool>/<ci>` from covering another principal's
+  `<pool>/<ci>-other`.
+
+`CreateZfsOwned` keeps its narrower rule: a strict descendant of an entry in
+scope. An entry covers all its descendants whatever other entries say; there
+are no carve-outs. A connection has one principal, so a request that names two
+datasets (a snapshot and the clone made from it) is refused when either is
+outside that principal's scope.
+
+| Request                                                                            | Datasets checked                                                                                                        |
+| ---------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| `ListZfsSnapshots`                                                                 | the dataset                                                                                                             |
+| `ZfsListSnapshot`                                                                  | the snapshot's dataset                                                                                                  |
+| `SnapshotZfsOwned`                                                                 | the source and the snapshot                                                                                             |
+| `CloneZfsOwned`                                                                    | the source snapshot and the clone                                                                                       |
+| `CreateZfsOwned`                                                                   | the new dataset (strict descendant)                                                                                     |
+| `DeleteZfsOwned`, `UnmountZfsOwned`                                                | the target                                                                                                              |
+| `DeleteZfsExact`, `UnmountZfsExact`, `ConfirmZfsAbsentExact`                       | the target                                                                                                              |
+| `PrepareZfsCloneTeardownExact`                                                     | the target and, before any change, every dataset it would promote or delete (the promoted clone, snapshots, the origin) |
+| `RenewZfsLease`                                                                    | every target                                                                                                            |
+| `ValidateZfsDataset`, `ValidateZfsOwnedProtocol`, `ValidateZfsOwnedCreateProtocol` | the dataset, for this principal                                                                                         |
+| `CloneZfs`, `SnapshotZfs`, `DeleteZfs`, `SetMountpointZfs`, `UnmountZfs` (legacy)  | none: still refused unconditionally                                                                                     |
+
+The validation requests answer **for the requesting principal**, so ZFS
+auto-detection in `ah` stops offering ZFS for a dataset the user may not use,
+as it already does for a dataset outside the allowlist.
+
+**Requests that name no dataset** need only the socket gate, as today, and keep
+their existing per-request checks: `Ping`; the AgentHarborFS FUSE and interpose
+requests (`MountAgentHarborFsFuse`, `UnmountAgentHarborFsFuse`,
+`StatusAgentHarborFsFuse`, `MountAgentHarborFsInterpose`,
+`MountAgentHarborFsInterposeWithHints`, `UnmountAgentHarborFsInterpose`,
+`StatusAgentHarborFsInterpose`); `LaunchAgentHarborFsSandbox`,
+`RegisterDecisionToken` and `RunElevated`, which already tie the target uid to
+the peer or to a decision token; `ResetFskit` and `RecoverAgentHarborFsWedge`
+(macOS); and the Btrfs requests, which keep the flat Btrfs allowlist.
+
+**Exhaustive classification.** One function classifies requests: it matches
+every `Request` variant without a wildcard arm and returns the datasets to
+check, or none. A new variant does not compile until it is classified.
+
+**The ownership rules are kept.** Scope is checked first and the owned-resource
+rules after it, unchanged: destructive and lease requests still act only on
+resources whose locally set `ah:owner` and `ah:lifecycle` match (and, for the
+exact requests, `ah:branch` and `ah:lease-id`). `ah:owner` names the
+deployment, not a principal, so two principals that share an entry can still
+tear down each other's owned resources in it. Principals with disjoint scopes
+cannot reach each other's resources at all.
+
+**Unrestricted mode.** `--unrestricted` still applies only when no ZFS entry of
+either kind is configured.
+
+#### Discard branches of writable datasets
+
+[status:approved] Approved, 2026-12-06, by the operator, Zahary Karadjov (relayed by
+rq-reform-mgr). Not yet implemented.
+
+**What is branched, and who asks.** At sandbox startup the launcher, running
+as the launching user, discovers the mounted datasets that user can write,
+each with a **witness**: a directory in the dataset that the user can write
+(Local Sandboxing on Linux §5.5, "Discovery"). It sends them in one
+`BranchDiscardDatasets { sandbox, entries: [{ dataset, mountpoint, witness }] }`
+request over its own connection. The principal is the connection's, from
+`SO_PEERCRED` and `SO_PEERGROUPS` as above. Nothing in the request names a
+uid. The daemon answers with one result per entry: a branch, or the reason
+it refused that entry, in which case the launcher overlays the mount instead
+(§5.5). One refused entry never fails the launch.
+
+**When the daemon branches a dataset.** Every check holds, each made by the
+daemon itself:
+
+1. **The host opted in.** The dataset is in a pool named by
+   `--discard-branch-pool <POOL>` (repeatable; NixOS
+   `snapshotDaemon.discardBranches.pools`). With no pool named, the daemon
+   refuses every entry and sandboxes use overlays. This is a new privileged
+   power, branching datasets that no allowlist names, so a host turns it on
+   explicitly.
+2. **The dataset is what the launcher says.** It is mounted, in the daemon's
+   view of the mount table, at the `mountpoint` the request names, and it is
+   a filesystem dataset, not a snapshot, a volume or a clone the daemon made
+   for a sandbox (`ah:lifecycle` set).
+3. **The principal can write it.** The daemon opens the witness beneath the
+   mount point (`openat2` with `RESOLVE_BENEATH`, `RESOLVE_NO_SYMLINKS` and
+   `RESOLVE_NO_MAGICLINKS`, `O_PATH | O_DIRECTORY`), requires the directory's
+   device to be the dataset's own (a witness on a nested mount does not
+   count), and checks write access **as the principal**: a short‑lived child
+   process takes the peer's uid, primary gid and supplementary groups
+   (`setgroups`, `setresgid`, `setresuid`) and calls
+   `faccessat(fd, "", W_OK, AT_EMPTY_PATH | AT_EACCESS)`. Mode bits, ACLs and
+   group membership are evaluated by the kernel exactly as for the user's own
+   write. The launcher's own probe is never trusted.
+4. **No operator decision gives the dataset to someone else.** When the
+   dataset or an ancestor is in a scoped allowlist entry
+   (`--allowed-zfs-dataset-for`) that does not name the principal, the entry
+   is refused, even when a witness exists: the operator has said whose
+   dataset it is. A flat entry, or no entry, leaves the decision to check 3.
+5. **The bounds hold.** The request's entries are at most
+   `--discard-branch-max-per-launch` (default 16), and the principal's live
+   discard branches stay at most `--discard-branch-max-per-principal`
+   (default 64). A dataset with a `quota` refuses a branch when its free
+   space under that quota is below `--discard-branch-min-free` (default 1 GiB),
+   because the branch's snapshot is charged to the dataset (`usedbysnapshots`
+   counts against `quota`) and could fill the quota of the people who own it.
+
+**How it is branched.** All accepted datasets are snapshotted in one atomic
+`zfs snapshot`, so they share one point in time. Each is then cloned as
+`<dataset>-ah_discard_<sandbox>` with `canmount=noauto`, the locally set
+properties `ah:lifecycle=discard`, `ah:sandbox=<id>` and
+`ah:owner-uid=<principal uid>`, and the snapshot carries the same. The daemon
+mounts the clone in a private, root‑owned `0700` staging directory with
+`nosuid` and `nodev`, takes a detached copy (`open_tree(OPEN_TREE_CLONE)`),
+unmounts the staging mount, and passes the detached mount to the launcher
+over the connection (`SCM_RIGHTS`). The launcher attaches it over the
+original mount point inside the sandbox's mount namespace only. The clone is
+never mounted where another user could reach it. Files keep their owners and
+modes, so the sandbox can read and write in the branch exactly what the user
+could on the host, and nothing more.
+
+**What a discard branch can never do.** The source dataset is never changed:
+no rollback, rename, promote, property change or destroy. A discard branch
+is never promoted, renamed or exposed through another request. Only its
+creator destroys it: `DestroyDiscardBranches { sandbox }` acts only on
+resources whose `ah:owner-uid` is the peer's uid and whose `ah:sandbox`
+matches (root may destroy any), and the orphan reclaim at startup destroys
+discard branches whose sandbox no longer exists.
+
+**How this protects one user's datasets from another's sandboxes.**
+
+- A principal branches only datasets it can write, as checked by the kernel
+  against its own credentials. Another user's private dataset (a home
+  directory with mode `0700`) has no directory the principal can write, so
+  it is never branched for that principal, and its path in the sandbox stays
+  as the host has it.
+- A dataset an operator scoped to other principals is never branched, even
+  where the principal could write a directory in it.
+- A branch of a shared dataset shows the principal only what the host's
+  permissions already show it, mounted `nosuid` and `nodev`, in its own
+  mount namespace.
+- Branches are destroyed only by their creator, and the per‑principal caps
+  and the quota rule keep one user's sandboxes from exhausting a dataset or
+  pool that others use.
+- What a discard branch cannot hide: its snapshot is visible in the dataset's
+  `.zfs/snapshot` directory to every user who can read the dataset, as a
+  point‑in‑time copy with the same permissions; it reveals no file content
+  those users could not already read at that moment.
+
+**Cost.** For a launch that branches N datasets, the daemon creates N
+snapshots and N clones and later destroys both: 2N objects per sandbox, and
+2NM on a host running M sandboxes. On a file‑backed test pool the one atomic
+snapshot is cheap, while each clone and each teardown take a large fraction
+of a second, growing linearly with N, so N is what the caps bound. The
+method, to repeat on a target host's test dataset: create N child datasets,
+time one `zfs snapshot` of all N, N `zfs clone`s, then N clone and snapshot
+destroys, for N = 1, 8, 32. Space: a clone is free until written, and its
+snapshot pins only the blocks the host frees on the source while the sandbox
+lives. Each sandbox's status reports, per branch, the snapshot's `used` and
+the clone's `written`. Listing time and transaction‑group sync time grow with
+the pool's object count, which is one more reason for the global bound
+`--discard-branch-max-live` (default 512).
+
+**Tests that gate it.** Each fails on the current tree, which has no such
+request, and passes after.
+
+Unit tests in `crates/ah-fs-snapshots-daemon`:
+
+- `discard_branch_requires_a_named_pool`
+- `discard_branch_refuses_a_witness_on_a_nested_mount_or_through_a_symlink`
+- `discard_branch_access_is_checked_with_the_peers_credentials` (the check
+  runs in a child with the peer's uid, gid and groups; a group‑writable
+  witness passes only with the group)
+- `scoped_entry_for_another_principal_refuses_a_discard_branch`
+- `discard_branch_caps_per_launch_per_principal_and_live`
+- `discard_branch_quota_rule_refuses_below_min_free`
+- `discard_branches_are_destroyed_only_by_their_creator`
+- `every_request_variant_is_classified` covers the two new requests.
+
+Integration tests in
+`crates/ah-fs-snapshots-daemon/tests/discard_branches.rs`, on the ZFS test
+dataset only, with the root daemon and the two numeric principals of the
+scoping tests:
+
+- `each_principal_branches_its_own_writable_dataset`: the test creates two
+  child datasets owned by principals A and B, each `0700`. A branches its
+  own and receives a mount whose writes do not reach the source. Negative
+  control: A's request for B's dataset is refused, and nothing of B's is
+  snapshotted.
+- `a_shared_dataset_with_a_world_writable_directory_is_branched`: a root‑owned
+  child dataset with a sticky `1777` directory is branched for A, with that
+  directory as the witness.
+- `a_forged_witness_is_refused`: a symlink in A's dataset pointing into B's
+  dataset, and a witness on a dataset mounted inside A's, are both refused.
+- `another_principal_cannot_destroy_a_discard_branch`: B's
+  `DestroyDiscardBranches` for A's sandbox destroys nothing; A's does.
+- `no_branch_is_mounted_where_another_user_can_reach_it`: while A's branch
+  lives, no mount of it appears in the host's mount table.
+
+#### Errors, logging and metrics
+
+- A refusal is a `Response::Error` whose message names the refused dataset and
+  the principal (`uid <n> (<name>)`, `gid <n>` and the supplementary gids),
+  lists the datasets **this principal** may use, and says which configuration
+  grants a dataset to a principal (`--allowed-zfs-dataset-for`, or a scoped
+  `allowedZfsDatasets` entry on NixOS). It does not list entries scoped to
+  other principals: that would disclose the host's datasets and accounts to a
+  peer that was refused them.
+- Every refusal logs at `warn` with `operation = "dataset_restriction_denied"`,
+  the existing event, so existing log searches keep working. Its fields are
+  `dataset`, `request`, `peer_uid`, `peer_gid`, `peer_groups`,
+  `principal_source` (`peercred+peergroups`, `peercred` or `unavailable`) and
+  the whole configured policy. Only root can read the daemon's log, so it may
+  hold what the message withholds.
+- A permitted dataset-naming request logs the matched entry at `debug`.
+- At startup the daemon logs each entry with its resolved principals at `info`.
+- The daemon exports no metrics today, and this change adds none.
+
+#### Tests that gate the change
+
+Each is written first and fails on the current tree.
+
+Unit tests of the policy, as a pure function of the principal, the request and
+the entries, in `crates/ah-fs-snapshots-daemon`:
+
+- `flat_entry_authorizes_every_connected_peer`
+- `user_entry_authorizes_only_that_uid`
+- `group_entry_matches_the_primary_or_a_supplementary_gid`
+- `scoped_entry_covers_snapshots_descendants_and_ah_siblings_only`: a scoped
+  `<pool>/<a>` refuses `<pool>/<a>-other` and permits `<pool>/<a>-ah_clone_1`
+- `root_peer_is_bounded_by_the_union_of_entries`
+- `unidentified_peer_matches_only_flat_entries`
+- `peer_without_groups_matches_group_entries_by_primary_gid_only`
+- `overflow_ids_match_no_entry`
+- `clone_requires_snapshot_and_clone_in_the_peers_scope`
+- `teardown_prepare_refuses_a_promotion_outside_the_peers_scope`
+- `every_request_variant_is_classified` (table-driven over every variant)
+- `refusal_names_dataset_and_principal_and_hides_other_principals_entries`
+- `scoped_flag_parsing_rejects_malformed_principals_and_datasets`
+- `unresolvable_principal_name_refuses_startup`
+- `dataset_both_flat_and_scoped_refuses_startup`
+
+Daemon integration tests in
+`crates/ah-fs-snapshots-daemon/tests/dataset_scoping.rs`, on the ZFS test pool
+([Test-Filesystem.md](../Test-Filesystem.md)). The test starts its own root
+daemon through the same `sudo` route `scripts/start-ah-fs-snapshots-daemon.sh`
+uses, on a private socket, with scoped entries for two descendants of the test
+dataset that it creates. It connects through real sockets as two principals
+with numeric ids that no account uses, each client started with
+`sudo -n setpriv --reuid … --regid … --clear-groups` (or `--groups` for the
+group case). `SO_PEERCRED` and `SO_PEERGROUPS` are thus exercised as in
+production, and no test account has to exist. Like the other real-ZFS tests,
+it fails rather than skips when the test dataset or `sudo` is missing.
+
+- `two_principals_each_use_only_their_own_dataset`: each principal snapshots,
+  clones, renews and deletes on its own dataset through the owned requests;
+  each of those requests is refused on the other's dataset with a message
+  naming the dataset and the principal; `ValidateZfsOwnedProtocol` answers
+  accordingly.
+- `group_principal_is_read_from_peer_groups`: a client whose supplementary
+  groups include the scoped group may use its dataset; the same uid connecting
+  without that group may not.
+- `flat_allowlist_behaviour_is_unchanged`: with only `--allowed-zfs-dataset`,
+  both principals may use the dataset, as today.
+
+NixOS module tests, in the `agent-harbor/nixpkgs` fork's
+`nixos/tests/agent-harbor.nix`, beside its existing `evaluationSucceeds`
+assertions and fake-daemon argument checks:
+
+- a configuration of strings renders the same daemon arguments as before;
+- a scoped entry renders one `--allowed-zfs-dataset-for` per user and group;
+- evaluation fails for an entry with no users and no groups, an invalid
+  `dataset`, a dataset both flat and scoped, and a `dataset` containing `-ah_`;
+- the preflight fails the start when a scoped entry is configured and the
+  packaged daemon's `--help` lacks `--allowed-zfs-dataset-for`.
+
+#### Open Questions
+
+- **Decision Needed:** Should Btrfs paths (`--allowed-btrfs-path`,
+  `allowedBtrfsPaths`) get the same scoping now, for symmetry, or stay flat
+  until a host needs it? Under the sandbox principle, Btrfs discard branches
+  (writable subvolume snapshots) take the same witness check as ZFS ones
+  whatever is decided here. Options: (a) keep the Btrfs allowlist flat and
+  apply the witness check to Btrfs discard branches [recommended]; (b) also
+  scope the Btrfs allowlist now.
+
+- **Decision Needed:** Should flat entries also narrow their sibling rule from
+  `<dataset>-…` to `<dataset>-ah_…`? That closes the same over-breadth for flat
+  entries, but changes behaviour on existing hosts.
+
+- **Decision Needed:** Should the daemon record the creating principal on the
+  resources it creates (a locally set `ah:` property) and require that
+  principal for destructive requests, so principals that share an entry cannot
+  tear down each other's resources? Discard branches already do
+  (`ah:owner-uid`). Options: (a) extend `ah:owner-uid` to every owned resource
+  [recommended: one rule, and the sandbox principle multiplies the resources
+  principals share a pool with]; (b) discard branches only.
+
+- **Decision Needed:** Should a policy change apply without a restart (a policy
+  file re-read on a signal), so that revoking access waits neither for the idle
+  exit nor for a restart that ends live mounts?
+
+- **Decision Needed:** Discard branches are off until an operator names a
+  pool (`--discard-branch-pool`). Options: (a) off by default, sandboxes use
+  overlays until a pool is named [recommended: it is a new privileged power,
+  and the overlay fallback never blocks a write]; (b) on for every pool that
+  holds an allowlisted dataset; (c) on for every pool.
+
+- **Decision Needed:** A dataset with a `quota` close to full: (a) refuse its
+  discard branch below `--discard-branch-min-free` and overlay it instead
+  [recommended]; (b) branch it anyway, and let the snapshot's space count
+  against the quota while the sandbox lives.
+
+- **Resolved finding:** `MountAgentHarborFsFuse` took the FUSE host's `uid`
+  and `gid` from the request without tying them to the peer. The daemon now
+  authorizes the requested identity against the peer's credentials, as
+  `LaunchAgentHarborFsSandbox` does.

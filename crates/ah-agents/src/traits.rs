@@ -190,9 +190,10 @@ pub struct AgentLaunchConfig {
     ///
     /// Claude Code starts its conversation under the pinned id
     /// (`--session-id`), which is how the proxy recognises the session's own
-    /// top-level conversation, and is allowed to run exactly the bootstrapped
-    /// command under its Bash permission rules, which is what the harness
-    /// checks a `Monitor` command against — nothing broader. Every other
+    /// top-level conversation, and is allowed to run the bootstrapped command,
+    /// alone or with further arguments (the proxy's re-arm appends
+    /// `--since <id>`), under its Bash permission rules, which is what the
+    /// harness checks a `Monitor` command against — nothing broader. Every other
     /// adapter **ignores this field**; only Claude Code has a verified
     /// background stream-watching tool.
     pub monitor_bootstrap: Option<crate::notification_capability::MonitorBootstrapLaunch>,
@@ -206,6 +207,36 @@ pub struct AgentLaunchConfig {
     /// each element reaches the agent as exactly one argv element. See
     /// [`crate::passthrough_args`] and `specs/CLI/direct-launchers.md`.
     pub passthrough_args: Vec<String>,
+
+    /// Arguments Shared Agent Configuration's delivery rule 1 adds to the
+    /// launch (`specs/Shared-Agent-Configuration/README.md` § "Delivery"):
+    /// the session-owned directory the agent reads translated artifacts from,
+    /// such as Claude Code's `--add-dir <session dir>`
+    /// ([`crate::agent_config::AgentConfigPlan::launch_args`]). An adapter
+    /// whose agent has a rule-1 location appends them where they parse as its
+    /// own options; every other adapter has none to receive.
+    pub agent_config_args: Vec<String>,
+
+    /// Shared Agent Configuration's permission rules and approval mode in
+    /// the agent's own terms (SAC-M6,
+    /// `specs/Shared-Agent-Configuration/Permissions.md`): members the
+    /// adapter merges into the settings it already passes for the process
+    /// (Claude Code's `--settings`, OpenCode's `OPENCODE_CONFIG_CONTENT`),
+    /// and whether a configured approval mode replaces the adapter's
+    /// unattended flag ([`crate::agent_config::permissions`]). `None`, the
+    /// case of every launch with no `agent-config.permissions`, leaves the
+    /// launch exactly as it was; launch arguments travel in
+    /// [`Self::agent_config_args`].
+    pub agent_config_permissions: Option<crate::agent_config::permissions::NativePermissions>,
+
+    /// Shared Agent Configuration hook entries the adapter merges into the
+    /// hook configuration it passes for Agent Harbor's own hooks, after them
+    /// (`specs/Shared-Agent-Configuration/Hooks.md` § Native registration;
+    /// [`crate::agent_config::hooks::registration`]). Set only for an agent
+    /// whose facet records a launch form (Claude Code's `--settings`, Codex
+    /// CLI's `-c hooks={…}`, Muse Code's `-c hooks.<Event>=…`).
+    pub agent_config_hooks:
+        Option<crate::agent_config::hooks::registration::LaunchHookRegistration>,
 
     /// The seeded session a resumed launch continues
     /// (`ah <agent> --resume-session-file`): the native session file the
@@ -380,6 +411,12 @@ pub trait AgentExecutor: Send + Sync {
     /// we preserve the current log file path via the `AH_LOG_FILE` environment variable.
     /// This ensures the exec'd process continues logging to the same file.
     async fn exec(&self, config: AgentLaunchConfig) -> AgentResult<()> {
+        // Department SaaS Connectors M7f: no capture wrapper runs around an
+        // exec'd agent, so it must not carry connector shield patterns.
+        crate::request_capture::refuse_unwrapped_exec_with_department_shield_patterns(
+            crate::request_capture::process_env,
+        )
+        .map_err(AgentError::ConfigurationError)?;
         let pipe_stdio = should_pipe_exec_stdio(self.name(), &config);
         let mut cmd = self.prepare_launch(config).await?;
         // Log the command being executed
@@ -641,6 +678,9 @@ impl AgentLaunchConfig {
             turn_hooks: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
+            agent_config_args: Vec::new(),
+            agent_config_permissions: None,
+            agent_config_hooks: None,
             resumed_session_file: None,
             credential_helpers_disabled: false,
         }

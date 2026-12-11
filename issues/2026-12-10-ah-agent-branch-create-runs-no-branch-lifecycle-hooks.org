@@ -1,0 +1,55 @@
+#+TITLE: =ah agent branch create= runs no =[branch]= pre-create or post-create hook
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =crates/ah-cli/src/agent/branch.rs= (=create_branch=)
+  :spec: =specs/CLI/server.md= § ah agent branch (note), line 3890 @0abed1535a; =specs/Configuration.md= § =[branch]= Section, line 5408 @70a2eb2cae
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =create_branch= (=crates/ah-cli/src/agent/branch.rs:366@0abed1535a=)
+  resolves the snapshot, records the resource intent
+  (=provision_branch_intent=), allocates the branch over the AgentHarborFS
+  control transport and enters it. Nothing in =branch.rs= reads the
+  =[branch]= configuration or runs a hook. The hook runner
+  (=run_branch_hook("pre-create" …)= / ="post-create"=) and the
+  =--branch-pre-create= / =--branch-post-create= overrides exist only in
+  =crates/ah-cli/src/rest_branch_cmd.rs= (around lines 1390-1580), i.e. on the
+  =ah branch create= path.
+
+* Expected
+
+  =specs/CLI/server.md:3889-3891@0abed1535a= (§ ah agent branch): "Both
+  create branches through the same resource-intent ledger, both honor the
+  =[branch]= lifecycle hooks, and both stack with =ah sandbox=."
+  =specs/Configuration.md:5410-5412@70a2eb2cae= (§ =[branch]= Section): the
+  two hooks "bracket the creation of an isolated branch by =ah branch create=
+  (and =ah agent branch create= …)".
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run. Line references given
+  @0abed1535a are unchanged at 70a2eb2cae.
+
+  Inferred from code reading: =grep -n 'pre_create\|post_create\|pre-create\|post-create\|run_branch_hook' crates/ah-cli/src/agent/branch.rs=
+  returns nothing; the same grep over =rest_branch_cmd.rs= finds the runner.
+
+* Related
+
+  - =specs/CLI/snapshot.md= § ah branch (the path that does run the hooks).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Set =[branch] pre-create = "touch /tmp/pre-hook-ran"= in the configuration,
+  run =ah agent branch create --no-enter= against a mounted AgentHarborFS,
+  and observe that =/tmp/pre-hook-ran= is not created (it is with
+  =ah branch create=).

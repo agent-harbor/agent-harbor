@@ -33,6 +33,28 @@
 //!   again before temporary credentials expire.
 //! - Signs every request with SigV4 ([`crate::sigv4`]), the session token
 //!   included in the signed headers.
+//! - On an adapter that mints sessions, tags everything it creates (the
+//!   instance, its volumes and network interface, an image and its
+//!   snapshots) with the contract's tags in the create call itself
+//!   (AWC-AREQ4, [`crate::aws_tags`]), refuses an explicitly requested
+//!   deadline later than `limits.max_deadline` allows before any AWS call
+//!   ([`AwsEc2Orchestrator::with_deadline`], AWC-AREQ5 L5), and clamps a
+//!   session's lifetime deadline to that cap
+//!   ([`AwsEc2Orchestrator::with_session_deadline`]).
+//! - On such an adapter also applies the contract's launch parameters
+//!   ([`crate::aws_launch_contract`]): the region and instance-type
+//!   allowlists, `InstanceInitiatedShutdownBehavior=terminate` and the
+//!   guest's dead-man in the user data on every launch, and a per-run
+//!   security group admitting the configured ingress only; teardown is
+//!   proven by [`crate::aws_teardown`].
+//! - It also refuses a launch that would take the account's `ah:managed`
+//!   instances past `limits.instances` or their vCPUs past `limits.vcpus`,
+//!   counted from the account before any create call ([`crate::aws_limits`]).
+//! - On such an adapter, appends every resource id a create call made (the
+//!   per-run security group's included) to the run's **ledger**
+//!   ([`crate::aws_ledger`]) and syncs it before the create returns, and
+//!   tears the run down from it ([`AwsEc2Orchestrator::teardown_run`]),
+//!   recording what it removed (AWC-AREQ5 L1).
 //!
 //! # SDK choice
 //!
@@ -68,6 +90,7 @@ use ah_vm::{
     ExecOptions, ExecResult, SshEndpoint, VmCreateOptions, VmError, VmId, VmInfo, VmOrchestrator,
     VmState,
 };
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 pub use crate::aws_credentials::{
@@ -78,11 +101,19 @@ use crate::aws_images::{
     BaseImageRequest, Ec2Image, PLAIN_BASE_OWNER, SessionImageLookup, lookup_base_image_at,
     plain_base_name_prefix, select_plain_base_image_at,
 };
+use crate::aws_launch_contract::{
+    AwsNetwork, INGRESS_PORT, check_allowlists, check_volume_size, with_dead_man,
+};
+use crate::aws_ledger::{LAYER_TEARDOWN, LedgerEvent, LedgerRecord, RunLedger, default_ledger_dir};
+use crate::aws_limits::AwsLimitUsage;
 use crate::aws_plain_base::{PlainBaseAccess, plain_base_user_data};
-use crate::aws_provisioner::ProvisionerStore;
+use crate::aws_provisioner::{ProvisionerStore, find_provisioner_credential};
 use crate::aws_session::{
     AwsCredentialConfig, AwsSessionContext, CredentialSelection, ResolvedCredentialSource,
     SessionMinter,
+};
+use crate::aws_tags::{
+    AwsLimits, check_deadline, contract_tags, format_deadline, push_tag_specification,
 };
 use crate::carrier::{BootstrapCarrier, choose_carrier};
 use crate::creds::{CloudCredentials, CredentialSource, CredentialsError};
@@ -175,6 +206,20 @@ pub const AWS_LAUNCH_CONFIG_KEYS: &[&str] = &[
     // A nested table read by `AwsCredentialConfig::from_config_table`
     // (`[cloud.aws.credential]`), not a launch parameter.
     "credential",
+    // A nested table read by `AwsLimits::from_config_table`
+    // (`[cloud.aws.limits]`), not a launch parameter.
+    "limits",
+    // A nested table read by `AwsNetwork::from_config_table`
+    // (`[cloud.aws.network]`), not a launch parameter.
+    "network",
+    // Nested tables read by `aws_doctor::DoctorParameters::from_config_table`
+    // (`[cloud.aws.reaper]`, `.budget`, `.boundary`, `.doctor`): what
+    // `ah cloud aws doctor` checks the account against, not launch
+    // parameters.
+    "reaper",
+    "budget",
+    "boundary",
+    "doctor",
 ];
 
 impl AwsLaunchOptions {
@@ -289,7 +334,7 @@ impl AwsLaunchOptions {
                 ));
             }
         };
-        Ok(Self {
+        let options = Self {
             instance_type: string("instance-type")?,
             subnet_id: string("subnet-id")?,
             security_group_ids: groups,
@@ -301,8 +346,102 @@ impl AwsLaunchOptions {
             require_imdsv2: boolean("require-imdsv2")?,
             associate_public_ip: boolean("associate-public-ip")?,
             plain_base_ah_binary,
-        })
+        };
+        options.validate()?;
+        Ok(options)
     }
+
+    /// Refuse a network, key pair or instance profile reference EC2 could
+    /// never accept, naming its `[cloud.aws]` key
+    /// (`specs/Cloud-VM-Adapters.md` § "Launch parameters"). The adapter
+    /// only references these resources (it creates none of them), so a
+    /// malformed one is refused when the configuration is read (before any
+    /// AWS call), and a launch's overlaid options again before its session
+    /// is minted and before any create call, rather than by EC2 after the
+    /// launch has created its per-run security group.
+    ///
+    /// - `subnet-id` is `subnet-` followed by lowercase letters and digits,
+    ///   and each `security-group-ids` entry `sg-` likewise: `RunInstances`
+    ///   takes group **ids** (`SecurityGroupId.N`), never names.
+    /// - `key-name` is at most 255 ASCII characters, none a control
+    ///   character (EC2's key pair name constraint).
+    /// - `iam-instance-profile` is an instance profile's ARN
+    ///   (`arn:<partition>:iam::<account>:instance-profile/[<path>/]<name>`)
+    ///   or its name: 1 to 128 of IAM's name characters (letters, digits and
+    ///   `+=,.@_-`).
+    ///
+    /// References: <https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_RunInstances.html>,
+    /// <https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_CreateKeyPair.html>,
+    /// <https://docs.aws.amazon.com/IAM/latest/APIReference/API_InstanceProfile.html>.
+    pub fn validate(&self) -> Result<(), String> {
+        fn resource_id(key: &str, value: &str, prefix: &str, example: &str) -> Result<(), String> {
+            let well_formed = value.strip_prefix(prefix).is_some_and(|rest| {
+                !rest.is_empty()
+                    && rest.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            });
+            if well_formed {
+                Ok(())
+            } else {
+                Err(format!(
+                    "cloud.aws.{key} must be an id such as \"{example}\", not \"{value}\""
+                ))
+            }
+        }
+        if let Some(subnet) = &self.subnet_id {
+            resource_id("subnet-id", subnet, "subnet-", "subnet-0123456789abcdef0")?;
+        }
+        for group in &self.security_group_ids {
+            resource_id("security-group-ids", group, "sg-", "sg-0123456789abcdef0")?;
+        }
+        if let Some(key) = &self.key_name {
+            if key.is_empty()
+                || key.len() > 255
+                || !key.bytes().all(|b| b.is_ascii() && !b.is_ascii_control())
+            {
+                return Err(format!(
+                    "cloud.aws.key-name must be 1 to 255 printable ASCII characters, not \"{key}\""
+                ));
+            }
+        }
+        if let Some(profile) = &self.iam_instance_profile {
+            if !is_instance_profile_reference(profile) {
+                return Err(format!(
+                    "cloud.aws.iam-instance-profile must be an instance profile's name or its ARN \
+                     (arn:aws:iam::<account>:instance-profile/<name>), not \"{profile}\""
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// An IAM instance profile's name (1 to 128 of `[A-Za-z0-9+=,.@_-]`), or its
+/// ARN, `arn:<partition>:iam::<12-digit account>:instance-profile/` followed
+/// by an optional path and such a name
+/// (<https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_identifiers.html>).
+fn is_instance_profile_reference(value: &str) -> bool {
+    fn is_name(name: &str) -> bool {
+        (1..=128).contains(&name.len())
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"+=,.@_-".contains(&b))
+    }
+    if !value.starts_with("arn:") {
+        return is_name(value);
+    }
+    let parts: Vec<&str> = value.splitn(6, ':').collect();
+    let [_, partition, service, region, account, resource] = parts.as_slice() else {
+        return false;
+    };
+    let Some(path_and_name) = resource.strip_prefix("instance-profile/") else {
+        return false;
+    };
+    let name = path_and_name.rsplit('/').next().unwrap_or_default();
+    partition.starts_with("aws")
+        && *service == "iam"
+        && region.is_empty()
+        && account.len() == 12
+        && account.bytes().all(|b| b.is_ascii_digit())
+        && is_name(name)
+        && path_and_name.bytes().all(|b| (0x21..=0x7e).contains(&b))
 }
 
 // ---------------------------------------------------------------------------
@@ -336,6 +475,30 @@ pub struct AwsEc2Config {
     /// launch through a shared adapter mints with its own context instead
     /// ([`AwsEc2Orchestrator::for_launch`]).
     pub session: Option<AwsSessionContext>,
+    /// `[cloud.aws.limits]`: the limits `ah` enforces itself (AWC-AREQ5 L5),
+    /// among them `limits.max_deadline`
+    /// ([`AwsEc2Orchestrator::with_deadline`]).
+    pub limits: AwsLimits,
+    /// `[cloud.aws.network]`: what the per-run security group of a contract
+    /// launch admits ([`crate::aws_launch_contract::AwsNetwork`]).
+    pub network: AwsNetwork,
+    /// The directory of the run ledgers ([`crate::aws_ledger`]); `None` is
+    /// the documented default, `<state>/cloud/aws/ledger`
+    /// ([`crate::aws_ledger::default_ledger_dir`]). Tests point it at a
+    /// temporary directory.
+    pub ledger_dir: Option<PathBuf>,
+    /// The doctor's launch gate (AWC-AREQ6,
+    /// [`crate::aws_doctor_gate::LaunchGate`]): every launch is refused
+    /// before any AWS call unless the last `ah cloud aws doctor` result
+    /// admits it. `None` applies no gate: the default, and every
+    /// configuration with an EC2 endpoint override (the host's configuration
+    /// reader sets it only for real launches).
+    pub launch_gate: Option<crate::aws_doctor_gate::LaunchGate>,
+    /// The operator's override of the gate for one launch
+    /// ([`crate::aws_doctor_gate::DoctorOverride`]), shared by every adapter
+    /// derived from this configuration and used up by the first launch it
+    /// admits.
+    pub doctor_override: Option<crate::aws_doctor_gate::DoctorOverride>,
 }
 
 impl Default for AwsEc2Config {
@@ -348,6 +511,11 @@ impl Default for AwsEc2Config {
             credential_refresh_margin: DEFAULT_REFRESH_MARGIN,
             credential: AwsCredentialConfig::default(),
             session: None,
+            limits: AwsLimits::default(),
+            network: AwsNetwork::default(),
+            ledger_dir: None,
+            launch_gate: None,
+            doctor_override: None,
         }
     }
 }
@@ -368,6 +536,21 @@ pub struct AwsEc2Orchestrator {
     /// The credential source this adapter resolved
     /// ([`Self::from_credential_config`]); `None` with fixed credentials.
     credential_source: Option<ResolvedCredentialSource>,
+    /// A deadline a caller explicitly requested, already checked against
+    /// `limits.max_deadline` ([`Self::with_deadline`]); the `deadline` tag of
+    /// everything this adapter creates. `None` when none was requested: the
+    /// deadline is then [`Self::session_deadline`] clamped to the cap, else
+    /// the request time plus `limits.max_deadline` ([`Self::contract_tags`]).
+    deadline: Option<DateTime<Utc>>,
+    /// The session's lifetime deadline, which the server derives (its launch
+    /// plus the deployment's maximum session lifetime) rather than a caller
+    /// requests ([`Self::with_session_deadline`]). It is clamped to the
+    /// request time plus `limits.max_deadline`, never refused.
+    session_deadline: Option<DateTime<Utc>>,
+    /// When the launch asked for this adapter ([`Self::for_launch`]): the
+    /// request time a launch with no deadline counts its default from. `None`
+    /// on an adapter built for no launch, which counts from its create call.
+    requested_at: Option<DateTime<Utc>>,
 }
 
 /// One instance of a `DescribeInstances` response.
@@ -389,6 +572,11 @@ pub struct Ec2Instance {
     pub launch_time: Option<String>,
     /// `tagSet`.
     pub tags: BTreeMap<String, String>,
+    /// The `volumeId` of every `blockDeviceMapping` item's `ebs` (empty while
+    /// a `RunInstances` response's instance is still `pending`).
+    pub volume_ids: Vec<String>,
+    /// The `networkInterfaceId` of every `networkInterfaceSet` item.
+    pub network_interface_ids: Vec<String>,
 }
 
 impl AwsEc2Orchestrator {
@@ -423,6 +611,9 @@ impl AwsEc2Orchestrator {
             http,
             minter: None,
             credential_source: None,
+            deadline: None,
+            session_deadline: None,
+            requested_at: None,
         })
     }
 
@@ -476,23 +667,39 @@ impl AwsEc2Orchestrator {
     /// ([`AwsCredentialConfig::resolve_source`], the manager's decision of
     /// 2026-11-27): a configured source is used as configured; with no
     /// `[cloud.aws.credential]` table, the vault credential
-    /// (`vault-static-key`) wins whenever `store` holds the credential
-    /// `credential.vault-name` names, and only otherwise does the legacy chain
-    /// run, under the [`crate::aws_session::LEGACY_AMBIENT_LABEL`] label.
+    /// (`vault-static-key`) wins whenever `store` holds a credential of kind
+    /// `aws-provisioner`, whatever its name, and only otherwise does the
+    /// legacy chain run, under the [`crate::aws_session::LEGACY_AMBIENT_LABEL`]
+    /// label. Which vault credential is chosen is
+    /// [`crate::aws_provisioner::find_provisioner_credential`]'s rule: the
+    /// only one of the kind, else the one `credential.vault-name` pins; with
+    /// several and no pin the adapter is not built, and the error names them.
     ///
     /// The resolved source is logged (a warning for a source that mints no
     /// session) and kept for [`Self::credential_source`]. Construction
-    /// performs no network I/O and opens no secret: whether the vault holds
-    /// the credential is read from its object ids.
+    /// performs no network I/O. To learn the kinds it opens the vault's AWS
+    /// service credentials and parses only their name, service and kind; no
+    /// secret is kept.
     pub fn from_credential_config(
         env: AwsEnvironment,
         mut config: AwsEc2Config,
         store: Option<Arc<dyn ProvisionerStore>>,
     ) -> Result<Self, VmError> {
         let vault_holds_credential = match (&config.credential.selection, &store) {
-            (CredentialSelection::ContractDefault, Some(store)) => store
-                .contains(&config.credential.vault_name)
-                .map_err(|e| VmError::OperationFailed(format!("aws creds: {e}")))?,
+            (CredentialSelection::ContractDefault, Some(store)) => {
+                let chosen = find_provisioner_credential(
+                    store.as_ref(),
+                    config.credential.vault_name.as_deref(),
+                )
+                .map_err(|e| VmError::OperationFailed(format!("aws creds: {e}")))?;
+                // Pin the choice, so the minter loads the credential that
+                // decided the source.
+                let holds = chosen.is_some();
+                if holds {
+                    config.credential.vault_name = chosen;
+                }
+                holds
+            }
             _ => false,
         };
         let resolved = config.credential.resolve_source(vault_holds_credential);
@@ -603,14 +810,20 @@ impl AwsEc2Orchestrator {
     /// name or narrow, and the result shares this adapter's credentials.
     /// Performs no network I/O and reads no secret.
     pub fn for_launch(&self, context: AwsSessionContext) -> Result<Self, VmError> {
-        let creds = match &self.minter {
+        // The launch keeps its own minter: it is the one whose context names
+        // the run and session the contract's tags carry, and whose session's
+        // principal is the `owner` tag ([`Self::contract_tags`]).
+        let (creds, minter) = match &self.minter {
             Some(minter) => {
-                let launch = minter
-                    .for_launch(context.clone())
-                    .map_err(|e| VmError::OperationFailed(format!("aws creds: {e}")))?;
-                Arc::new(Arc::new(launch).provider(self.config.credential_refresh_margin))
+                let launch = Arc::new(
+                    minter
+                        .for_launch(context.clone())
+                        .map_err(|e| VmError::OperationFailed(format!("aws creds: {e}")))?,
+                );
+                let provider = launch.clone().provider(self.config.credential_refresh_margin);
+                (Arc::new(provider), Some(launch))
             }
-            None => self.creds.clone(),
+            None => (self.creds.clone(), None),
         };
         let mut config = self.config.clone();
         config.session = Some(context);
@@ -619,9 +832,429 @@ impl AwsEc2Orchestrator {
             region_override: self.region_override.clone(),
             config,
             http: self.http.clone(),
-            minter: self.minter.clone(),
+            minter,
             credential_source: self.credential_source,
+            // A launch names its own deadline ([`Self::with_deadline`]);
+            // without one it defaults to this request time plus the cap.
+            deadline: None,
+            session_deadline: None,
+            requested_at: Some(Utc::now()),
         })
+    }
+
+    /// This adapter with the deadline the launch's session requested
+    /// (AWC-AREQ4's `deadline` tag), checked now against
+    /// `limits.max_deadline` ([`Self::with_deadline_requested_at`]).
+    pub fn with_deadline(self, deadline: DateTime<Utc>) -> Result<Self, VmError> {
+        self.with_deadline_requested_at(deadline, Utc::now())
+    }
+
+    /// This adapter with `deadline` as the deadline of everything it creates,
+    /// or a refusal when `deadline` is later than `requested_at` plus
+    /// `limits.max_deadline` (AWC-AREQ5 L5 as amended: IAM cannot compare a
+    /// tag with the current time, so `ah` refuses a longer deadline before it
+    /// calls AWS). Performs no network I/O, so a refused launch makes no AWS
+    /// call at all. The cap is counted from `requested_at`, the moment the
+    /// launch asks for the deadline, never from an earlier session start.
+    pub fn with_deadline_requested_at(
+        mut self,
+        deadline: DateTime<Utc>,
+        requested_at: DateTime<Utc>,
+    ) -> Result<Self, VmError> {
+        check_deadline(deadline, requested_at, self.config.limits.max_deadline)
+            .map_err(VmError::OperationFailed)?;
+        self.deadline = Some(deadline);
+        self.requested_at = Some(requested_at);
+        Ok(self)
+    }
+
+    /// The deadline [`Self::with_deadline`] set; `None` when none was.
+    pub fn deadline(&self) -> Option<DateTime<Utc>> {
+        self.deadline
+    }
+
+    /// This adapter with the session's **lifetime** deadline: the hard end of
+    /// the session the server derives from its launch (the launch plus the
+    /// deployment's maximum session lifetime, 24 hours by default), which the
+    /// session's token and instance lease carry. It is not a deadline a
+    /// caller requested, so it is never refused: what the launch creates is
+    /// tagged with the earlier of it and the request time plus
+    /// `limits.max_deadline`, and a clamp is logged with both values
+    /// ([`Self::contract_tags`]). The REST launch already clamps the
+    /// session's deadline to the cap before its lease and token are recorded
+    /// (`VmSessionLauncher::max_instance_deadline`), so this clamp is a
+    /// defence in depth for a caller that did not.
+    pub fn with_session_deadline(mut self, deadline: DateTime<Utc>) -> Self {
+        self.session_deadline = Some(deadline);
+        self
+    }
+
+    /// `limits.max_deadline`: the longest deadline anything this adapter
+    /// creates may carry, counted from the request. A launcher clamps the
+    /// session's own deadline to it before the session's lease and token
+    /// are recorded, when the adapter mints contract sessions
+    /// ([`Self::mints_sessions`]).
+    pub fn max_deadline(&self) -> Duration {
+        self.config.limits.max_deadline
+    }
+
+    /// `limits.instances` and `limits.vcpus` with the account's current
+    /// `ah:managed` instances and their vCPUs, counted from the account the
+    /// way a launch counts them ([`crate::aws_limits`]); what the doctor
+    /// (AWP3) reports.
+    pub fn limit_usage(&self) -> Result<AwsLimitUsage, VmError> {
+        crate::aws_limits::limit_usage(
+            &|action: &str, params: Vec<(String, String)>| self.call_owned(action, params),
+            &self.config.limits,
+            &self.config.credential.tag_prefix,
+        )
+    }
+
+    /// The adapter's configuration.
+    pub fn config(&self) -> &AwsEc2Config {
+        &self.config
+    }
+
+    /// Mint (or reuse) this adapter's session and return its principal (the
+    /// `AssumedRoleUser` ARN); `None` on an adapter that mints no session or
+    /// whose source reports none. What the doctor's credential check runs.
+    pub fn session_principal(&self) -> Result<Option<String>, VmError> {
+        let Some(minter) = &self.minter else {
+            return Ok(None);
+        };
+        self.creds
+            .current()
+            .map_err(|e| VmError::OperationFailed(format!("aws creds: {e}")))?;
+        Ok(minter.principal())
+    }
+
+    /// The doctor's launch gate (AWC-AREQ6): `Ok` when no gate is configured
+    /// ([`AwsEc2Config::launch_gate`]) or the last doctor result admits a
+    /// launch, or when the configured override names every reason that
+    /// blocks it (used up and recorded then). Reads only local state: no AWS
+    /// call. Every create path calls it first; a launcher may call it before
+    /// its own image lookups too.
+    pub fn check_launch_gate(&self) -> Result<(), VmError> {
+        let Some(gate) = &self.config.launch_gate else {
+            return Ok(());
+        };
+        crate::aws_doctor_gate::check_gate(
+            gate,
+            self.config.doctor_override.as_ref(),
+            self.run_id(),
+            Utc::now(),
+        )
+        .map_err(VmError::OperationFailed)
+    }
+
+    /// The doctor's canary launch: this (launch) adapter without the gate
+    /// (the doctor runs it once its read-only checks passed, before any
+    /// result is stored). Everything else of a contract launch applies, the
+    /// guest's dead-man included (AWC-AREQ6).
+    pub(crate) fn for_doctor_canary(mut self) -> Self {
+        self.config.launch_gate = None;
+        self.config.doctor_override = None;
+        self
+    }
+
+    /// The lifetime deadline [`Self::with_session_deadline`] set.
+    pub fn session_deadline(&self) -> Option<DateTime<Utc>> {
+        self.session_deadline
+    }
+
+    /// The deadline the contract's `deadline` tag carries: an explicitly
+    /// requested one as it is (it passed the cap check); else the session's
+    /// lifetime deadline, clamped to the request time plus
+    /// `limits.max_deadline` (logged when it clamps); else that cap itself,
+    /// the default for a launch that names none (logged; the manager's
+    /// decisions of 2026-12-03). Nothing outlives the cap.
+    fn resolve_deadline(&self, context: &AwsSessionContext) -> Result<DateTime<Utc>, VmError> {
+        if let Some(deadline) = self.deadline {
+            return Ok(deadline);
+        }
+        let max = self.config.limits.max_deadline;
+        let requested_at = self.requested_at.unwrap_or_else(Utc::now);
+        let cap = chrono::Duration::from_std(max)
+            .ok()
+            .and_then(|cap| requested_at.checked_add_signed(cap))
+            .ok_or_else(|| {
+                VmError::OperationFailed(format!("limits.max_deadline {max:?} is out of range"))
+            })?;
+        match self.session_deadline {
+            Some(session) if session <= cap => Ok(session),
+            Some(session) => {
+                tracing::info!(
+                    run = %context.run_id,
+                    session = %context.session_id,
+                    session_deadline = %format_deadline(session),
+                    deadline = %format_deadline(cap),
+                    max_deadline_secs = max.as_secs(),
+                    "the session's lifetime deadline is beyond limits.max_deadline: the \
+                     instance's deadline is clamped to the request time plus limits.max_deadline"
+                );
+                Ok(cap)
+            }
+            None => {
+                tracing::info!(
+                    run = %context.run_id,
+                    session = %context.session_id,
+                    deadline = %format_deadline(cap),
+                    max_deadline_secs = max.as_secs(),
+                    "the launch requested no deadline: its deadline defaults to the request time \
+                     plus limits.max_deadline"
+                );
+                Ok(cap)
+            }
+        }
+    }
+
+    /// The contract's tags (AWC-AREQ4) for what this adapter creates: on an
+    /// adapter that mints sessions, `managed=true`, the `run` and `session`
+    /// its session is narrowed to and named after, the `deadline` and the
+    /// `owner`, the minted session's principal.
+    ///
+    /// The deadline is [`Self::resolve_deadline`]'s, so no create goes out
+    /// without a deadline and nothing outlives the cap. The session is
+    /// minted (or its cached one reused) here first, since its principal is
+    /// known only from STS's answer.
+    ///
+    /// Empty on the legacy chain and with fixed credentials: no session names
+    /// a run there, and such an adapter is not contract-conformant
+    /// (`legacy-ambient`, AWC-AREQ2).
+    fn contract_tags(&self) -> Result<Vec<(String, String)>, VmError> {
+        Ok(self.launch_contract()?.map(|c| c.tags).unwrap_or_default())
+    }
+
+    /// The contract of what this adapter creates next: its tags and the one
+    /// deadline they carry, resolved once ([`Self::resolve_deadline`]) so the
+    /// `ah:deadline` tag and the guest's dead-man
+    /// ([`crate::aws_launch_contract::with_dead_man`]) hold the same value.
+    /// `None` on an adapter that mints no session (the legacy chain and fixed
+    /// credentials), which applies none of the contract.
+    fn launch_contract(&self) -> Result<Option<LaunchContract>, VmError> {
+        let Some(minter) = &self.minter else {
+            return Ok(None);
+        };
+        self.creds
+            .current()
+            .map_err(|e| VmError::OperationFailed(format!("aws creds: {e}")))?;
+        let context = minter.context();
+        let deadline = self.resolve_deadline(context)?;
+        Ok(Some(LaunchContract {
+            tags: contract_tags(
+                &self.config.credential.tag_prefix,
+                &context.run_id,
+                &context.session_id,
+                Some(deadline),
+                minter.principal().as_deref(),
+            ),
+            deadline,
+        }))
+    }
+
+    /// The run id this adapter's session is narrowed to (the `ah:run` tag's
+    /// value); `None` on an adapter that mints no session.
+    pub fn run_id(&self) -> Option<&str> {
+        self.minter.as_ref().map(|m| m.context().run_id.as_str())
+    }
+
+    /// The contract's tag prefix (`ah:` by default).
+    pub(crate) fn tag_prefix(&self) -> &str {
+        &self.config.credential.tag_prefix
+    }
+
+    /// `call_owned` made visible to the crate's other AWS modules
+    /// ([`crate::aws_teardown`]).
+    pub(crate) fn query(
+        &self,
+        action: &str,
+        params: Vec<(String, String)>,
+    ) -> Result<String, VmError> {
+        self.call_owned(action, params)
+    }
+
+    /// Create the per-run security group of a contract launch, tagged at
+    /// creation with `tags` (AWC-AREQ4), in the VPC of the configured subnet
+    /// (else the default VPC), admitting TCP [`INGRESS_PORT`] from
+    /// `[cloud.aws.network] ingress` only; with no ingress it admits nothing.
+    /// A failed ingress rule deletes the group again and fails the launch.
+    ///
+    /// The group's name is the run's (`ah-run-<run id>`), so a retried create
+    /// of the same launch (the same `ClientToken`) finds the group the first
+    /// attempt made instead of making a second one, and its `RunInstances`
+    /// names the same group, as EC2's idempotency requires.
+    ///
+    /// A group this call creates is appended to the run's `ledger` (prepared
+    /// by the caller) before it returns, like the instance; when the append
+    /// fails the group is deleted again and the launch fails.
+    fn create_run_security_group(
+        &self,
+        launch: &AwsLaunchOptions,
+        tags: &[(String, String)],
+        ledger: Option<&(RunLedger, String)>,
+    ) -> Result<String, VmError> {
+        let vpc = match &launch.subnet_id {
+            Some(subnet) => Some(self.subnet_vpc(subnet)?),
+            None => None,
+        };
+        let name = format!("ah-run-{}", self.run_id().unwrap_or("run"));
+        let mut params = vec![
+            ("GroupName".to_string(), name.clone()),
+            (
+                "GroupDescription".to_string(),
+                "Agent Harbor per-run security group (AWC-AREQ5)".to_string(),
+            ),
+        ];
+        if let Some(vpc) = vpc {
+            params.push(("VpcId".to_string(), vpc));
+        }
+        let mut group_tags = vec![("Name".to_string(), name.clone())];
+        group_tags.extend(tags.iter().filter(|(k, _)| k != "Name").cloned());
+        push_tag_specification(&mut params, 1, "security-group", &group_tags);
+        let created = self.call_owned("CreateSecurityGroup", params).and_then(|body| {
+            xml_element_text(&body, "groupId").ok_or_else(|| {
+                VmError::OperationFailed(format!(
+                    "ec2 CreateSecurityGroup returned no groupId: {body}"
+                ))
+            })
+        });
+        let group = match created {
+            Ok(group) => {
+                if let Err(e) = self.record_created(
+                    ledger,
+                    "CreateSecurityGroup",
+                    &[("security-group", group.as_str(), None)],
+                ) {
+                    self.delete_security_group_after_failed_launch(&group);
+                    return Err(e);
+                }
+                group
+            }
+            // A retried launch's group, created (and recorded) by its first
+            // attempt.
+            Err(VmError::OperationFailed(m)) if m.contains("InvalidGroup.Duplicate") => {
+                self.existing_run_security_group(&name)?
+            }
+            Err(e) => return Err(e),
+        };
+        if self.config.network.ingress.is_empty() {
+            return Ok(group);
+        }
+        let mut rule = vec![
+            ("GroupId".to_string(), group.clone()),
+            ("IpPermissions.1.IpProtocol".to_string(), "tcp".to_string()),
+            (
+                "IpPermissions.1.FromPort".to_string(),
+                INGRESS_PORT.to_string(),
+            ),
+            (
+                "IpPermissions.1.ToPort".to_string(),
+                INGRESS_PORT.to_string(),
+            ),
+        ];
+        let (mut v4, mut v6) = (0, 0);
+        for cidr in &self.config.network.ingress {
+            if cidr.contains(':') {
+                v6 += 1;
+                rule.push((
+                    format!("IpPermissions.1.Ipv6Ranges.{v6}.CidrIpv6"),
+                    cidr.clone(),
+                ));
+            } else {
+                v4 += 1;
+                rule.push((
+                    format!("IpPermissions.1.IpRanges.{v4}.CidrIp"),
+                    cidr.clone(),
+                ));
+            }
+        }
+        match self.call_owned("AuthorizeSecurityGroupIngress", rule) {
+            Ok(_) => Ok(group),
+            // A retried launch's group already has the rule.
+            Err(VmError::OperationFailed(m)) if m.contains("InvalidPermission.Duplicate") => {
+                Ok(group)
+            }
+            Err(e) => {
+                self.delete_security_group_after_failed_launch(&group);
+                Err(e)
+            }
+        }
+    }
+
+    /// The run's security group named `name` that an earlier attempt of the
+    /// same launch created (found by its name and run tag).
+    fn existing_run_security_group(&self, name: &str) -> Result<String, VmError> {
+        let run = self.run_id().unwrap_or("run").to_string();
+        let body = self.call_owned(
+            "DescribeSecurityGroups",
+            vec![
+                ("Filter.1.Name".to_string(), "group-name".to_string()),
+                ("Filter.1.Value.1".to_string(), name.to_string()),
+                (
+                    "Filter.2.Name".to_string(),
+                    format!("tag:{}run", self.tag_prefix()),
+                ),
+                ("Filter.2.Value.1".to_string(), run),
+            ],
+        )?;
+        xml_element_text(&body, "groupId").ok_or_else(|| {
+            VmError::OperationFailed(format!(
+                "the security group {name} exists but does not carry this run's tag"
+            ))
+        })
+    }
+
+    /// Delete the per-run security group of a launch that failed before its
+    /// instance existed. A failure is logged loudly and left to the teardown's
+    /// verification and the reaper, which find the group by its run tag.
+    fn delete_security_group_after_failed_launch(&self, group: &str) {
+        if let Err(e) = self.delete_run_security_group(group) {
+            tracing::error!(
+                group,
+                run = self.run_id().unwrap_or(""),
+                error = %e,
+                "the per-run security group of a failed launch could not be deleted"
+            );
+        }
+    }
+
+    /// `DeleteSecurityGroup` of the run's `group`, closed in the run's ledger
+    /// ([`Self::close_in_ledger`]): on success (or when AWS no longer knows
+    /// it) the entry is closed, on failure `teardown-failed` is recorded.
+    pub(crate) fn delete_run_security_group(&self, group: &str) -> Result<(), VmError> {
+        let outcome = match self.call("DeleteSecurityGroup", &[("GroupId", group.to_string())]) {
+            Ok(_) => Ok(()),
+            Err(VmError::OperationFailed(message)) if message.contains("InvalidGroup.NotFound") => {
+                Err(VmError::NotFound(group.to_string()))
+            }
+            Err(err) => Err(err),
+        };
+        self.close_in_ledger("security-group", group, "DeleteSecurityGroup", &outcome);
+        outcome
+    }
+
+    /// The VPC of `subnet` (`DescribeSubnets`).
+    fn subnet_vpc(&self, subnet: &str) -> Result<String, VmError> {
+        let body = self.call("DescribeSubnets", &[("SubnetId.1", subnet.to_string())])?;
+        xml_element_text(&body, "vpcId").ok_or_else(|| {
+            VmError::OperationFailed(format!("ec2 DescribeSubnets found no VPC for {subnet}"))
+        })
+    }
+
+    /// `tags` (the caller's: the lease and labelling tags) followed by
+    /// `contract`, with any caller tag under the contract's prefix dropped
+    /// so the contract's values are the only ones (EC2 refuses a key twice).
+    fn merged_tags(
+        &self,
+        tags: &BTreeMap<String, String>,
+        contract: &[(String, String)],
+    ) -> Vec<(String, String)> {
+        let prefix = &self.config.credential.tag_prefix;
+        tags.iter()
+            .filter(|(k, _)| contract.is_empty() || !k.starts_with(prefix.as_str()))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .chain(contract.iter().cloned())
+            .collect()
     }
 
     /// Resolve an AH base image reference (the CLI's `default` sentinel or an
@@ -968,19 +1601,35 @@ impl VmOrchestrator for AwsEc2Orchestrator {
         Ok(())
     }
 
+    /// `TerminateInstances`. On an adapter with a run ledger, the instance
+    /// and what `RunInstances` created with it (its volumes and network
+    /// interface, which EC2 deletes with it) are closed in the ledger
+    /// ([`Self::close_in_ledger`]); a failure is recorded there.
     fn delete_vm(&self, vm: &VmId, _force: bool) -> Result<(), VmError> {
-        self.call("TerminateInstances", &[("InstanceId.1", vm.clone())])?;
-        Ok(())
+        let outcome = match self.call("TerminateInstances", &[("InstanceId.1", vm.clone())]) {
+            Ok(_) => Ok(()),
+            Err(VmError::OperationFailed(message))
+                if message.contains("InvalidInstanceID.NotFound") =>
+            {
+                Err(VmError::NotFound(vm.clone()))
+            }
+            Err(err) => Err(err),
+        };
+        self.close_in_ledger("instance", vm, "TerminateInstances", &outcome);
+        outcome
     }
 
+    /// `DeregisterImage`; closed in the run ledger like [`Self::delete_vm`].
     fn delete_image(&self, image: &str) -> Result<(), VmError> {
-        match self.call("DeregisterImage", &[("ImageId", image.to_string())]) {
+        let outcome = match self.call("DeregisterImage", &[("ImageId", image.to_string())]) {
             Ok(_) => Ok(()),
             Err(VmError::OperationFailed(message)) if message.contains("InvalidAMIID.NotFound") => {
                 Err(VmError::NotFound(image.to_string()))
             }
             Err(err) => Err(err),
-        }
+        };
+        self.close_in_ledger("image", image, "DeregisterImage", &outcome);
+        outcome
     }
 
     /// Always a `DescribeInstances` call: the public IP appears only once
@@ -1050,25 +1699,40 @@ impl VmOrchestrator for AwsEc2Orchestrator {
         Err(VmError::NotFound(image.to_string()))
     }
 
+    /// `CreateImage` of the instance. The image and the snapshots it
+    /// creates carry the contract's tags in the call (AWC-AREQ4), never in a
+    /// later `CreateTags`.
     fn finalize_as_image(&self, vm: &VmId, image_name: &str) -> Result<String, VmError> {
-        let body = self.call(
-            "CreateImage",
-            &[
-                ("InstanceId", vm.clone()),
-                ("Name", image_name.to_string()),
-                ("TagSpecification.1.ResourceType", "image".to_string()),
-                ("TagSpecification.1.Tag.1.Key", "ah-name".to_string()),
-                ("TagSpecification.1.Tag.1.Value", image_name.to_string()),
-            ],
-        )?;
-        // Extract the new AMI id.
-        if let Some(start) = body.find("<imageId>") {
-            let after = &body[start + "<imageId>".len()..];
-            if let Some(end) = after.find("</imageId>") {
-                return Ok(after[..end].to_string());
-            }
+        let contract = self.contract_tags()?;
+        let mut tags = vec![("ah-name".to_string(), image_name.to_string())];
+        tags.extend(contract.iter().cloned());
+        let mut params = vec![
+            ("InstanceId".to_string(), vm.clone()),
+            ("Name".to_string(), image_name.to_string()),
+        ];
+        push_tag_specification(&mut params, 1, "image", &tags);
+        if !contract.is_empty() {
+            push_tag_specification(&mut params, 2, "snapshot", &tags);
         }
-        Ok(image_name.to_string())
+        // The ledger must be writable before AWS creates anything.
+        let ledger = self.prepared_ledger()?;
+        let body = self.call_owned("CreateImage", params)?;
+        // Extract the new AMI id.
+        let image_id = body
+            .find("<imageId>")
+            .map(|start| &body[start + "<imageId>".len()..])
+            .and_then(|after| after.find("</imageId>").map(|end| after[..end].to_string()));
+        let Some(image_id) = image_id else {
+            return Ok(image_name.to_string());
+        };
+        // `CreateImage` returns the image id only; its snapshots' ids are
+        // not in the response (the contract's "The ledger").
+        self.record_created(
+            ledger.as_ref(),
+            "CreateImage",
+            &[("image", image_id.as_str(), Some(vm.as_str()))],
+        )?;
+        Ok(image_id)
     }
 }
 
@@ -1086,16 +1750,7 @@ impl CloudOrchestrator for AwsEc2Orchestrator {
             return self.delete_image(image);
         };
 
-        // The same credentials (and their re-resolution), another region.
-        let regional = Self {
-            creds: self.creds.clone(),
-            region_override: Some(region.to_string()),
-            config: self.config.clone(),
-            http: self.http.clone(),
-            minter: self.minter.clone(),
-            credential_source: self.credential_source,
-        };
-        regional.delete_image(image)
+        self.in_region(region).delete_image(image)
     }
 
     fn create_vm_with_bootstrap(
@@ -1195,6 +1850,341 @@ impl CloudOrchestrator for AwsEc2Orchestrator {
         }
         let body = self.call_owned("DescribeInstances", params)?;
         Ok(parse_describe_instances(&body))
+    }
+}
+
+/// Close `kind` `id` in `ledger` after a delete by `layer` (the teardown's
+/// [`LAYER_TEARDOWN`], `ah cloud aws reap`'s
+/// [`crate::aws_ledger::LAYER_REAP`]): on success (or when AWS no longer
+/// knows it) the entry, and for an instance the volumes and network
+/// interfaces `RunInstances` created with it (EC2 deletes them with the
+/// instance), are appended to the closed list; on failure a
+/// `teardown-failed` record is. A resource the ledger does not hold as open
+/// is left alone, and no file is created for it. A ledger that cannot be
+/// read or written is logged as an error: the delete itself happened, and
+/// its outcome is the caller's. Returns the event appended, if any.
+pub(crate) fn close_in_run_ledger(
+    ledger: &RunLedger,
+    kind: &str,
+    id: &str,
+    call: &str,
+    outcome: &Result<(), VmError>,
+    layer: &str,
+) -> Option<LedgerEvent> {
+    let contents = match ledger.read() {
+        Ok(contents) => contents,
+        Err(e) => {
+            tracing::error!(
+                kind, id, ledger = %ledger.path().display(), error = %e,
+                "the AWS resource ledger could not be read to close an entry"
+            );
+            return None;
+        }
+    };
+    let open = contents.open();
+    let entry = open.iter().find(|r| r.kind == kind && r.id == id)?;
+    let records: Vec<LedgerRecord> = match outcome {
+        Ok(()) | Err(VmError::NotFound(_)) => open
+            .iter()
+            .filter(|r| {
+                (r.kind == kind && r.id == id)
+                    || (kind == "instance"
+                        && r.parent.as_deref() == Some(id)
+                        && (r.kind == "volume" || r.kind == "network-interface"))
+            })
+            .map(|r| LedgerRecord::closed(r, call, layer))
+            .collect(),
+        Err(e) => vec![LedgerRecord::failed_in_layer(
+            entry,
+            call,
+            layer,
+            &e.to_string(),
+        )],
+    };
+    if let Err(e) = ledger.append(&records) {
+        tracing::error!(
+            kind, id, ledger = %ledger.path().display(), error = %e,
+            "the AWS resource ledger could not record a removal"
+        );
+        return None;
+    }
+    records.first().map(|r| r.event)
+}
+
+/// What [`AwsEc2Orchestrator::teardown_run`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RunTeardown {
+    /// The instances terminated (or already gone).
+    pub terminated: Vec<String>,
+    /// The images deregistered (or already gone).
+    pub deregistered: Vec<String>,
+    /// Each removal that failed, as `<kind> <id>: <error>`; each is recorded
+    /// in the ledger as `teardown-failed`.
+    pub failed: Vec<String>,
+    /// The ledger's entries still open after the teardown.
+    pub still_open: Vec<LedgerRecord>,
+    /// Torn lines the ledger reader skipped.
+    pub skipped_lines: usize,
+}
+
+impl RunTeardown {
+    /// Whether every removal succeeded.
+    pub fn succeeded(&self) -> bool {
+        self.failed.is_empty()
+    }
+}
+
+impl AwsEc2Orchestrator {
+    /// This adapter, calling `region` instead of the credentials' region:
+    /// the same credentials (and their re-resolution), configuration, run
+    /// and ledger.
+    pub(crate) fn in_region(&self, region: &str) -> Self {
+        Self {
+            creds: self.creds.clone(),
+            region_override: Some(region.to_string()),
+            config: self.config.clone(),
+            http: self.http.clone(),
+            minter: self.minter.clone(),
+            credential_source: self.credential_source,
+            deadline: self.deadline,
+            session_deadline: self.session_deadline,
+            requested_at: self.requested_at,
+        }
+    }
+
+    /// The region this adapter's calls go to.
+    fn current_region(&self) -> Result<String, VmError> {
+        if let Some(region) = &self.region_override {
+            return Ok(region.clone());
+        }
+        self.creds
+            .current()
+            .map(|creds| creds.region.clone())
+            .map_err(|e| VmError::OperationFailed(format!("aws creds: {e}")))
+    }
+
+    /// The ledger of this adapter's run ([`crate::aws_ledger`]): in
+    /// [`AwsEc2Config::ledger_dir`], else the documented default under the
+    /// state directory. `None` on an adapter that mints no session (the
+    /// legacy chain, fixed credentials): such an adapter names no run, tags
+    /// nothing of the contract's and is not contract-conformant, so it keeps
+    /// no ledger either. Performs no I/O.
+    pub fn run_ledger(&self) -> Result<Option<RunLedger>, VmError> {
+        let Some(minter) = &self.minter else {
+            return Ok(None);
+        };
+        Ok(Some(RunLedger::new(
+            &self.ledger_dir()?,
+            &minter.context().run_id,
+        )))
+    }
+
+    /// The directory of the run ledgers: [`AwsEc2Config::ledger_dir`], else
+    /// the documented default under the state directory
+    /// ([`default_ledger_dir`]). Performs no I/O.
+    pub fn ledger_dir(&self) -> Result<PathBuf, VmError> {
+        match &self.config.ledger_dir {
+            Some(dir) => Ok(dir.clone()),
+            None => default_ledger_dir().ok_or_else(|| {
+                VmError::OperationFailed(
+                    "the AWS resource ledger has no location: the platform has no state \
+                     directory (set AH_HOME)"
+                        .to_string(),
+                )
+            }),
+        }
+    }
+
+    /// `[cloud.aws.limits]`: the regions the audit and the reaper cover
+    /// and `limits.max_deadline` among them.
+    pub fn limits(&self) -> &AwsLimits {
+        &self.config.limits
+    }
+
+    /// The run's ledger, its directory created, and the region the create
+    /// goes to: called before a create call, so a ledger that cannot be
+    /// written refuses the launch before AWS creates anything.
+    fn prepared_ledger(&self) -> Result<Option<(RunLedger, String)>, VmError> {
+        let Some(ledger) = self.run_ledger()? else {
+            return Ok(None);
+        };
+        ledger.prepare().map_err(|e| {
+            VmError::OperationFailed(format!(
+                "the AWS resource ledger {} cannot be written: {e}; nothing was created",
+                ledger.path().display()
+            ))
+        })?;
+        let region = self.current_region()?;
+        Ok(Some((ledger, region)))
+    }
+
+    /// Append what `call` created (`(kind, id, parent)`) to the run's ledger
+    /// and sync it: called after the create call answered and before it
+    /// returns control (AWC-AREQ5 L1). When the append fails, the resources
+    /// exist and carry the run's tags, but the create fails, naming them, so
+    /// no caller goes on as if the ledger held them.
+    fn record_created(
+        &self,
+        ledger: Option<&(RunLedger, String)>,
+        call: &str,
+        created: &[(&str, &str, Option<&str>)],
+    ) -> Result<(), VmError> {
+        for (kind, id, _) in created {
+            tracing::info!(
+                kind,
+                id,
+                run = self.run_id().unwrap_or(""),
+                "{call}: created a resource"
+            );
+        }
+        let (Some((ledger, region)), Some(minter)) = (ledger, &self.minter) else {
+            return Ok(());
+        };
+        let context = minter.context();
+        let records: Vec<LedgerRecord> = created
+            .iter()
+            .map(|(kind, id, parent)| {
+                LedgerRecord::created(
+                    &context.run_id,
+                    &context.session_id,
+                    kind,
+                    id,
+                    region,
+                    call,
+                    *parent,
+                )
+            })
+            .collect();
+        ledger.append(&records).map_err(|e| {
+            let ids: Vec<&str> = created.iter().map(|(_, id, _)| *id).collect();
+            tracing::error!(
+                run = %context.run_id,
+                ids = ?ids,
+                ledger = %ledger.path().display(),
+                error = %e,
+                "{call} created resources the AWS resource ledger could not record"
+            );
+            VmError::OperationFailed(format!(
+                "{call} created {ids:?} (tagged with run {}) but the ledger {} could not record \
+                 them: {e}",
+                context.run_id,
+                ledger.path().display()
+            ))
+        })
+    }
+
+    /// Close `kind` `id` in the run's ledger after a delete: on success (or
+    /// when AWS no longer knows it) the entry, and for an instance the
+    /// volumes and network interfaces `RunInstances` created with it (EC2
+    /// deletes them with the instance; the teardown's describe by run tag is
+    /// what proves it), are appended to the closed list; on failure a
+    /// `teardown-failed` record is. A resource the ledger does not hold as
+    /// open is left alone, and no file is created for it. A ledger that
+    /// cannot be read or written is logged as an error: the delete itself
+    /// happened, and its outcome is returned as it is.
+    fn close_in_ledger(&self, kind: &str, id: &str, call: &str, outcome: &Result<(), VmError>) {
+        let ledger = match self.run_ledger() {
+            Ok(Some(ledger)) => ledger,
+            Ok(None) => return,
+            Err(e) => {
+                tracing::error!(kind, id, error = %e, "the AWS resource ledger has no location");
+                return;
+            }
+        };
+        close_in_run_ledger(&ledger, kind, id, call, outcome, LAYER_TEARDOWN);
+    }
+
+    /// Tear the run down from its ledger (AWC-AREQ5 L1): terminate every
+    /// instance the ledger holds open, and each of `known_instances` (what
+    /// the caller tracks itself, such as the lease's instance id) it does
+    /// not, then deregister every open image, each in the region it was
+    /// created in. Each removal is closed in the ledger, or recorded there
+    /// as `teardown-failed` and in [`RunTeardown::failed`]; every removal is
+    /// attempted whatever an earlier one did. An instance or image AWS no
+    /// longer knows counts as removed.
+    ///
+    /// On an adapter with no run ledger ([`Self::run_ledger`]) only
+    /// `known_instances` are terminated. Proving that nothing of the run
+    /// remains (a describe by run tag) is the teardown verification's, not
+    /// this call's.
+    pub fn teardown_run(&self, known_instances: &[VmId]) -> Result<RunTeardown, VmError> {
+        let mut report = RunTeardown::default();
+        let ledger = self.run_ledger()?;
+        let contents = match &ledger {
+            Some(ledger) => ledger.read().map_err(|e| {
+                VmError::OperationFailed(format!(
+                    "the AWS resource ledger {} cannot be read: {e}",
+                    ledger.path().display()
+                ))
+            })?,
+            None => Default::default(),
+        };
+        report.skipped_lines = contents.skipped_lines;
+        if contents.skipped_lines > 0 {
+            tracing::warn!(
+                skipped = contents.skipped_lines,
+                "the AWS resource ledger has torn lines; they were never acknowledged and are skipped"
+            );
+        }
+        let open = contents.open();
+        let mut instances: Vec<(String, Option<String>)> = open
+            .iter()
+            .filter(|r| r.kind == "instance")
+            .map(|r| (r.id.clone(), Some(r.region.clone())))
+            .collect();
+        for known in known_instances {
+            if !instances.iter().any(|(id, _)| id == known) {
+                instances.push((known.clone(), None));
+            }
+        }
+        let images: Vec<(String, String)> = open
+            .iter()
+            .filter(|r| r.kind == "image")
+            .map(|r| (r.id.clone(), r.region.clone()))
+            .collect();
+        let here = if instances.iter().any(|(_, r)| r.is_some()) || !images.is_empty() {
+            Some(self.current_region()?)
+        } else {
+            None
+        };
+        let regional = |region: Option<&str>| -> Option<Self> {
+            region.filter(|r| Some(*r) != here.as_deref()).map(|r| self.in_region(r))
+        };
+        for (id, region) in instances {
+            let other = regional(region.as_deref());
+            match other.as_ref().unwrap_or(self).delete_vm(&id, true) {
+                Ok(()) | Err(VmError::NotFound(_)) => report.terminated.push(id),
+                Err(e) => report.failed.push(format!("instance {id}: {e}")),
+            }
+        }
+        for (id, region) in images {
+            let other = regional(Some(region.as_str()));
+            match other.as_ref().unwrap_or(self).delete_image(&id) {
+                Ok(()) | Err(VmError::NotFound(_)) => report.deregistered.push(id),
+                Err(e) => report.failed.push(format!("image {id}: {e}")),
+            }
+        }
+        if let Some(ledger) = &ledger {
+            report.still_open = ledger
+                .read()
+                .map(|c| c.open().into_iter().cloned().collect())
+                .unwrap_or_default();
+        }
+        if report.succeeded() {
+            tracing::info!(
+                terminated = ?report.terminated,
+                deregistered = ?report.deregistered,
+                still_open = report.still_open.len(),
+                "the run's teardown removed what its ledger holds"
+            );
+        } else {
+            tracing::error!(
+                failed = ?report.failed,
+                still_open = report.still_open.len(),
+                "the run's teardown failed to remove resources; they stay open in its ledger"
+            );
+        }
+        Ok(report)
     }
 }
 
@@ -1319,6 +2309,24 @@ impl AwsEc2Orchestrator {
         per_launch: &AwsLaunchOptions,
         terminate_on_guest_shutdown: bool,
     ) -> Result<PlainBaseLaunch, VmError> {
+        // The doctor's launch gate (AWC-AREQ6), before the image lookup.
+        self.check_launch_gate()?;
+        // A contract launch's per-run security group admits only the
+        // configured ingress, and a plain base instance is reached over SSH:
+        // with none configured it would be unreachable, so it is refused
+        // before any call. Configured security groups (`network.mode =
+        // given`) are the operator's to open.
+        if self.mints_sessions()
+            && self.config.network.ingress.is_empty()
+            && self.effective_launch_options(per_launch).security_group_ids.is_empty()
+        {
+            return Err(VmError::OperationFailed(
+                "a plain base instance is reached over SSH, but cloud.aws.network.ingress names no \
+                 network to admit; set [cloud.aws.network] ingress (CIDRs) in the host's \
+                 configuration. The launch is refused before any AWS call"
+                    .into(),
+            ));
+        }
         let user_data = plain_base_user_data(access)?;
         let image = self.resolve_plain_base_image(per_launch)?;
         let instance_id = self.run_instances(
@@ -1357,15 +2365,94 @@ impl AwsEc2Orchestrator {
             tag_volumes,
             image: resolved,
         } = extras;
-        let launch = self.config.launch.overlay(per_launch);
+        // The doctor's launch gate (AWC-AREQ6), first: a launch the last
+        // doctor result does not admit makes no AWS call at all.
+        self.check_launch_gate()?;
+        // The configured and per-launch references, before the session's
+        // mint and any create call: a malformed one is refused here rather
+        // than by EC2 after the per-run security group exists. (The host's
+        // configuration was checked when it was read, before any AWS call.)
+        let mut launch = self.config.launch.overlay(per_launch);
+        launch.validate().map_err(|e| {
+            VmError::OperationFailed(format!("{e}; the launch is refused before any create call"))
+        })?;
+        // The contract's tags (AWC-AREQ4) and deadline, before any EC2
+        // request: the session they name is minted here.
+        let launch_contract = self.launch_contract()?;
+        let contract = launch_contract.as_ref().map(|c| c.tags.clone()).unwrap_or_default();
         // The per-launch disk size (`VmCreateOptions::disk_gb`) is the
         // root volume's size when the launch options name none.
         let root_volume_size_gb = per_launch
             .root_volume_size_gb
             .or(opts.disk_gb.filter(|gb| *gb > 0))
             .or(self.config.launch.root_volume_size_gb);
-        let needs_block_mapping =
-            root_volume_size_gb.is_some() || launch.root_volume_encrypted.is_some();
+        // A contract launch states `DeleteOnTermination` on the root volume
+        // itself (AWC-AREQ5 L2) rather than trusting the AMI's mapping, so it
+        // always sends the mapping, which needs the AMI's root device name.
+        let root_delete_on_termination = launch_contract.is_some();
+        let needs_block_mapping = root_volume_size_gb.is_some()
+            || launch.root_volume_encrypted.is_some()
+            || root_delete_on_termination;
+        // Per-launch choices first (an explicit type, then the CPU-count
+        // heuristic), then the configured type, then the adapter default.
+        let instance_type = if let Some(t) = requested_type
+            .filter(|t| !t.is_empty())
+            .or_else(|| per_launch.instance_type.clone())
+        {
+            t
+        } else if let Some(cpus) = opts.cpus.filter(|c| *c >= 4) {
+            if cpus >= 8 {
+                "m5.2xlarge".to_string()
+            } else {
+                "m5.xlarge".to_string()
+            }
+        } else {
+            self.config
+                .launch
+                .instance_type
+                .clone()
+                .unwrap_or_else(|| self.config.default_instance_type.clone())
+        };
+
+        // The contract's launch parameters (AWC-AREQ5 L2 and L5), before any
+        // other EC2 request: the allowlists; then the guest's dead-man at the
+        // deadline the tags carry, and terminate-on-shutdown, on every
+        // contract launch whatever the caller asked for.
+        let mut user_data_b64 = user_data_b64;
+        let mut terminate_on_guest_shutdown = terminate_on_guest_shutdown;
+        if let Some(contract) = &launch_contract {
+            check_allowlists(&self.config.limits, &self.current_region()?, &instance_type)
+                .map_err(VmError::OperationFailed)?;
+            // `limits.volume_gib`: the root volume this launch would create,
+            // whether the host configures it or the launch requests it.
+            check_volume_size(&self.config.limits, root_volume_size_gb)
+                .map_err(VmError::OperationFailed)?;
+            // AWC-AREQ5 L5 (amended): the instance and vCPU limits, counted
+            // from the account, refuse the launch before any create call (the
+            // per-run security group's included).
+            let usage = crate::aws_limits::admit_launch(
+                &|action: &str, params: Vec<(String, String)>| self.call_owned(action, params),
+                &self.config.limits,
+                &self.config.credential.tag_prefix,
+                &instance_type,
+            )?;
+            tracing::debug!(
+                instances = usage.instance_count(),
+                vcpus = usage.vcpu_count(),
+                instance_type = %instance_type,
+                "the launch is within limits.instances and limits.vcpus"
+            );
+            let plain = ah_cloud_bootstrap::base64_decode(&user_data_b64)
+                .ok()
+                .and_then(|bytes| String::from_utf8(bytes).ok())
+                .ok_or_else(|| {
+                    VmError::OperationFailed("the launch's user data is not UTF-8 text".into())
+                })?;
+            user_data_b64 = ah_cloud_bootstrap::base64_encode(
+                with_dead_man(&plain, contract.deadline)?.as_bytes(),
+            );
+            terminate_on_guest_shutdown = true;
+        }
 
         // 2. Resolve image_ref. An explicit `ami-…` is used verbatim;
         // anything else (the CLI's `default` sentinel or an AH-canonical
@@ -1388,6 +2475,16 @@ impl AwsEc2Orchestrator {
         } else {
             self.resolve_base_image(opts.image, launch.architecture.as_deref())?
         };
+        // An image found without a request (an explicit `ami-…` the launcher
+        // looked up) names no root device; the mapping needs it.
+        let image = if needs_block_mapping && image.root_device_name.is_none() {
+            Ec2Image {
+                root_device_name: self.describe_image(&image.image_id)?.root_device_name,
+                ..image
+            }
+        } else {
+            image
+        };
         let image_id = image.image_id.clone();
 
         // 3. RunInstances.
@@ -1395,26 +2492,6 @@ impl AwsEc2Orchestrator {
             .name
             .map(|s| s.to_string())
             .unwrap_or_else(|| format!("{}{}", self.config.tag_prefix, uuid::Uuid::new_v4()));
-        // Per-launch choices first (an explicit type, then the CPU-count
-        // heuristic), then the configured type, then the adapter default.
-        let instance_type = if let Some(t) = requested_type
-            .filter(|t| !t.is_empty())
-            .or_else(|| per_launch.instance_type.clone())
-        {
-            t
-        } else if let Some(cpus) = opts.cpus.filter(|c| *c >= 4) {
-            if cpus >= 8 {
-                "m5.2xlarge".to_string()
-            } else {
-                "m5.xlarge".to_string()
-            }
-        } else {
-            self.config
-                .launch
-                .instance_type
-                .clone()
-                .unwrap_or_else(|| self.config.default_instance_type.clone())
-        };
 
         let mut params: Vec<(String, String)> = vec![
             ("ImageId".to_string(), image_id.clone()),
@@ -1422,60 +2499,70 @@ impl AwsEc2Orchestrator {
             ("MinCount".to_string(), "1".to_string()),
             ("MaxCount".to_string(), "1".to_string()),
             ("UserData".to_string(), user_data_b64.clone()),
+        ];
+        // I2 (Durable-Execution-State-and-HA §2): the durable-lease tag map
+        // (`ah-lease-id` + `ah-owner`, from `ah_local_db::lease_tags`) goes on
+        // the instance after the two built-in tags, so the reconciler can
+        // match it back to its lease by tag; then the contract's tags
+        // (AWC-AREQ4). BTreeMap iterates in stable key order, so the wire form
+        // is deterministic (testable).
+        let resource_tags = self.merged_tags(tags, &contract);
+        let mut instance_tags = vec![
+            ("Name".to_string(), name.clone()),
             (
-                "TagSpecification.1.ResourceType".to_string(),
-                "instance".to_string(),
-            ),
-            (
-                "TagSpecification.1.Tag.1.Key".to_string(),
-                "Name".to_string(),
-            ),
-            ("TagSpecification.1.Tag.1.Value".to_string(), name.clone()),
-            (
-                "TagSpecification.1.Tag.2.Key".to_string(),
                 "ah-vm-id".to_string(),
-            ),
-            (
-                "TagSpecification.1.Tag.2.Value".to_string(),
                 ah_vm_id.clone().unwrap_or_else(|| name.clone()),
             ),
         ];
-        // I2 (Durable-Execution-State-and-HA §2): stamp the durable-lease
-        // tag map (`ah-lease-id` + `ah-owner`, from `ah_local_db::lease_tags`)
-        // onto the RunInstances TagSpecifications so the reconciler can match
-        // this instance back to its lease by tag. These continue the same
-        // `TagSpecification.1` instance ResourceType, numbered after the two
-        // built-in tags above. BTreeMap iterates in stable key order, so the
-        // wire form is deterministic (testable).
-        for (i, (k, v)) in tags.iter().enumerate() {
-            let n = i + 3;
-            params.push((format!("TagSpecification.1.Tag.{n}.Key"), k.clone()));
-            params.push((format!("TagSpecification.1.Tag.{n}.Value"), v.clone()));
-        }
+        instance_tags.extend(resource_tags.iter().cloned());
+        push_tag_specification(&mut params, 1, "instance", &instance_tags);
         // The volumes carry the same tags (minus the instance-only `Name`), so
         // a volume left behind by a failed termination is attributable too.
-        if tag_volumes {
-            params.push((
-                "TagSpecification.2.ResourceType".to_string(),
-                "volume".to_string(),
-            ));
-            for (i, (k, v)) in tags.iter().enumerate() {
-                let n = i + 1;
-                params.push((format!("TagSpecification.2.Tag.{n}.Key"), k.clone()));
-                params.push((format!("TagSpecification.2.Tag.{n}.Value"), v.clone()));
-            }
+        // Under the contract every resource the call creates is tagged in it:
+        // the volumes and the network interface as well (AWC-AREQ4; the
+        // provisioner's policy requires the tags on each).
+        let mut next = 2;
+        if tag_volumes || !contract.is_empty() {
+            push_tag_specification(&mut params, next, "volume", &resource_tags);
+            next += 1;
         }
+        if !contract.is_empty() {
+            push_tag_specification(&mut params, next, "network-interface", &resource_tags);
+        }
+        // The run's ledger must be writable before AWS creates anything (the
+        // per-run security group included), so a ledger that cannot be
+        // written refuses the launch here.
+        let ledger = self.prepared_ledger()?;
+        // The per-run security group (a contract launch with no configured
+        // groups), created last, right before the instance, so a refusal or a
+        // failed lookup above leaves nothing behind.
+        let run_group = if launch_contract.is_some() && launch.security_group_ids.is_empty() {
+            let group = self.create_run_security_group(&launch, &resource_tags, ledger.as_ref())?;
+            launch.security_group_ids = vec![group.clone()];
+            Some(group)
+        } else {
+            None
+        };
         if terminate_on_guest_shutdown {
             params.push((
                 "InstanceInitiatedShutdownBehavior".to_string(),
                 "terminate".to_string(),
             ));
         }
-        params.extend(launch_parameters(
+        match launch_parameters(
             &launch,
             root_volume_size_gb,
+            root_delete_on_termination,
             image.root_device_name.as_deref(),
-        )?);
+        ) {
+            Ok(extra) => params.extend(extra),
+            Err(e) => {
+                if let Some(group) = &run_group {
+                    self.delete_security_group_after_failed_launch(group);
+                }
+                return Err(e);
+            }
+        }
         // M4 §4/§5: AWS's native idempotency. A non-empty ClientToken makes a
         // retried RunInstances with the SAME token a provider no-op (AWS holds
         // it ~24h) — so a duplicate create from a stale shard owner returns the
@@ -1483,18 +2570,50 @@ impl AwsEc2Orchestrator {
         if let Some(token) = idempotency_token.filter(|t| !t.is_empty()) {
             params.push(("ClientToken".to_string(), token.to_string()));
         }
-        let body = self.call_owned("RunInstances", params)?;
+        let body = match self.call_owned("RunInstances", params) {
+            Ok(body) => body,
+            Err(e) => {
+                // No instance uses the run's group: delete it now.
+                if let Some(group) = &run_group {
+                    self.delete_security_group_after_failed_launch(group);
+                }
+                return Err(e);
+            }
+        };
 
         // 4. Extract instance id from the response.
-        let instance_id = match parse_instances(&body) {
-            Ok(instances) if !instances.is_empty() => instances[0].instance_id.clone(),
+        let (instance_id, volumes, interfaces) = match parse_instances(&body) {
+            Ok(mut instances) if !instances.is_empty() => {
+                let first = instances.swap_remove(0);
+                (
+                    first.instance_id,
+                    first.volume_ids,
+                    first.network_interface_ids,
+                )
+            }
             _ => {
                 // Fall back to vm_id for tests where the mock returns a
                 // canned response without `<instanceId>`.
                 let seed = ah_vm_id.as_deref().unwrap_or(name.as_str());
-                format!("i-{}", &seed[..8.min(seed.len())])
+                (
+                    format!("i-{}", &seed[..8.min(seed.len())]),
+                    Vec::new(),
+                    Vec::new(),
+                )
             }
         };
+        // 5. The ledger, synced before control returns (AWC-AREQ5 L1): the
+        // instance and every volume and network interface the response
+        // names, as one append.
+        let mut created: Vec<(&str, &str, Option<&str>)> =
+            vec![("instance", instance_id.as_str(), None)];
+        created.extend(volumes.iter().map(|v| ("volume", v.as_str(), Some(instance_id.as_str()))));
+        created.extend(
+            interfaces
+                .iter()
+                .map(|n| ("network-interface", n.as_str(), Some(instance_id.as_str()))),
+        );
+        self.record_created(ledger.as_ref(), "RunInstances", &created)?;
         Ok(instance_id)
     }
 }
@@ -1507,9 +2626,13 @@ impl AwsEc2Orchestrator {
 /// request that specifies a network interface must carry its subnet and
 /// security groups there rather than at the top level, so the two shapes are
 /// exclusive.
+///
+/// `root_delete_on_termination` (every contract launch) states
+/// `Ebs.DeleteOnTermination=true` on the root volume's mapping.
 fn launch_parameters(
     launch: &AwsLaunchOptions,
     root_volume_size_gb: Option<u32>,
+    root_delete_on_termination: bool,
     root_device_name: Option<&str>,
 ) -> Result<Vec<(String, String)>, VmError> {
     let mut params: Vec<(String, String)> = Vec::new();
@@ -1554,11 +2677,14 @@ fn launch_parameters(
             }
         }
     }
-    if root_volume_size_gb.is_some() || launch.root_volume_encrypted.is_some() {
+    if root_volume_size_gb.is_some()
+        || launch.root_volume_encrypted.is_some()
+        || root_delete_on_termination
+    {
         let device = root_device_name.ok_or_else(|| {
             VmError::OperationFailed(
-                "the root volume's size or encryption is set, but DescribeImages reported no \
-                 rootDeviceName for the AMI"
+                "the root volume's size, encryption or deletion on termination is set, but \
+                 DescribeImages reported no rootDeviceName for the AMI"
                     .into(),
             )
         })?;
@@ -1572,6 +2698,12 @@ fn launch_parameters(
                 encrypted.to_string(),
             );
         }
+        if root_delete_on_termination {
+            push(
+                "BlockDeviceMapping.1.Ebs.DeleteOnTermination".into(),
+                "true".into(),
+            );
+        }
     }
     if let Some(required) = launch.require_imdsv2 {
         push("MetadataOptions.HttpEndpoint".into(), "enabled".into());
@@ -1581,6 +2713,25 @@ fn launch_parameters(
         );
     }
     Ok(params)
+}
+
+/// The contract of one launch ([`AwsEc2Orchestrator::launch_contract`]).
+struct LaunchContract {
+    /// The contract's tags (AWC-AREQ4).
+    tags: Vec<(String, String)>,
+    /// The deadline the `ah:deadline` tag carries, which the guest's
+    /// dead-man also powers off at.
+    deadline: DateTime<Utc>,
+}
+
+/// The text of the first element named `name` anywhere in an EC2 response.
+pub(crate) fn xml_element_text(body: &str, name: &str) -> Option<String> {
+    let doc = roxmltree::Document::parse(body.trim()).ok()?;
+    doc.descendants()
+        .find(|n| n.is_element() && n.tag_name().name() == name)
+        .and_then(|n| n.text())
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
 }
 
 /// Launch-specific `RunInstances` inputs (see [`AwsEc2Orchestrator::run_instances`]).
@@ -1698,6 +2849,16 @@ pub fn parse_instances(body: &str) -> Result<Vec<Ec2Instance>, String> {
                     tags.insert(key, child_text(tag, "value").unwrap_or_default());
                 }
             }
+            let volume_ids = items(item, "blockDeviceMapping")
+                .into_iter()
+                .filter_map(|mapping| {
+                    child(mapping, "ebs").and_then(|ebs| child_text(ebs, "volumeId"))
+                })
+                .collect();
+            let network_interface_ids = items(item, "networkInterfaceSet")
+                .into_iter()
+                .filter_map(|eni| child_text(eni, "networkInterfaceId"))
+                .collect();
             out.push(Ec2Instance {
                 instance_id,
                 state,
@@ -1707,6 +2868,8 @@ pub fn parse_instances(body: &str) -> Result<Vec<Ec2Instance>, String> {
                 private_ip: child_text(item, "privateIpAddress"),
                 launch_time: child_text(item, "launchTime"),
                 tags,
+                volume_ids,
+                network_interface_ids,
             });
         }
     }
@@ -1890,6 +3053,90 @@ mod tests {
             ..AwsEc2Config::default()
         };
         AwsEc2Orchestrator::new(test_creds("us-east-1"), cfg).unwrap()
+    }
+
+    /// AWP2 (`Cloud-VM-Adapters.md` § "Launch parameters"): the subnet, the
+    /// security groups, the key pair and the instance profile a launch
+    /// references are checked when `[cloud.aws]` is read. Well-formed values
+    /// (EC2's own id shapes, an instance profile by name or by ARN, a key
+    /// name with spaces) are kept as they are; each malformed one is refused
+    /// with an error naming its key. Negative control: unset keys pass.
+    #[test]
+    fn aws_launch_references_are_checked_when_the_configuration_is_read() {
+        let good = AwsLaunchOptions::from_config_table(&serde_json::json!({
+            "subnet-id": "subnet-0123456789abcdef0",
+            "security-group-ids": ["sg-0123456789abcdef0", "sg-1a2b3c4d"],
+            "key-name": "ops key (2026)",
+            "iam-instance-profile": "arn:aws:iam::123456789012:instance-profile/ah/guest-profile",
+            "root-volume-size-gb": 40,
+        }))
+        .expect("well-formed references");
+        assert_eq!(good.subnet_id.as_deref(), Some("subnet-0123456789abcdef0"));
+        assert_eq!(
+            good.security_group_ids,
+            ["sg-0123456789abcdef0", "sg-1a2b3c4d"]
+        );
+        assert_eq!(good.key_name.as_deref(), Some("ops key (2026)"));
+        for profile in [
+            "ah-guest",
+            "Guest+Profile=1,2.3@x_y-z",
+            "arn:aws:iam::123456789012:instance-profile/ah-guest",
+            "arn:aws-us-gov:iam::123456789012:instance-profile/ah-guest",
+        ] {
+            let parsed = AwsLaunchOptions::from_config_table(&serde_json::json!({
+                "iam-instance-profile": profile,
+            }));
+            assert_eq!(
+                parsed.map(|o| o.iam_instance_profile),
+                Ok(Some(profile.to_string()))
+            );
+        }
+        assert_eq!(
+            AwsLaunchOptions::from_config_table(&serde_json::json!({})),
+            Ok(AwsLaunchOptions::default())
+        );
+
+        let long_key = "k".repeat(256);
+        for (key, value) in [
+            ("subnet-id", serde_json::json!("vpc-0123456789abcdef0")),
+            ("subnet-id", serde_json::json!("subnet-")),
+            ("subnet-id", serde_json::json!("subnet-0ABC")),
+            (
+                "security-group-ids",
+                serde_json::json!(["sg-0ok", "default"]),
+            ),
+            ("security-group-ids", serde_json::json!("sg-0ok,sg_0bad")),
+            ("key-name", serde_json::json!(long_key)),
+            ("key-name", serde_json::json!("clé")),
+            ("key-name", serde_json::json!("tab\there")),
+            ("iam-instance-profile", serde_json::json!("has space")),
+            ("iam-instance-profile", serde_json::json!("p".repeat(129))),
+            (
+                "iam-instance-profile",
+                serde_json::json!("arn:aws:iam::123456789012:role/ah-guest"),
+            ),
+            (
+                "iam-instance-profile",
+                serde_json::json!("arn:aws:iam::1234:instance-profile/ah-guest"),
+            ),
+            (
+                "iam-instance-profile",
+                serde_json::json!("arn:aws:iam:us-east-1:123456789012:instance-profile/ah-guest"),
+            ),
+            (
+                "iam-instance-profile",
+                serde_json::json!("arn:aws:iam::123456789012:instance-profile/"),
+            ),
+        ] {
+            let mut table = serde_json::Map::new();
+            table.insert(key.to_string(), value.clone());
+            let err = AwsLaunchOptions::from_config_table(&serde_json::Value::Object(table))
+                .expect_err(&format!("{key} = {value} is refused"));
+            assert!(
+                err.starts_with(&format!("cloud.aws.{key} must be")),
+                "{err}"
+            );
+        }
     }
 
     /// `plain-base-ah-binary` is a known `[cloud.aws]` key holding an

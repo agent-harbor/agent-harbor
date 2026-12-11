@@ -1,0 +1,30 @@
+#+TITLE: The tray belongs to ah-background, so the GUI cannot put the Windows update item in the tray menu
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-27
+  :observed_in: code reading on origin/agents a185c64c64e while implementing BPP-M2u row (g)
+  :area: the tray menu (=crates/ah-background/src/tray.rs=) and the GUI's update UI (=electron-app/src/main/windows-updater.ts=)
+  :owner: BPP, [[file:../milestones/2026-11-02-Background-Process-Packaging.milestones.org][Background Process Packaging]], which owns =ah-background= and BPP-M2u
+  :related: [[file:../specs/Packaging.md][Packaging.md]] § "Windows Updates"; =bpp-windows-updater-question.md= §3.3 ("tray menu and Settings, About")
+  :END:
+
+* Observed
+
+  The approved design's rationale (question file §3.3) puts the "Install
+  Agent Harbor <ver>…" item in the tray menu and in Settings/About. The GUI
+  creates no tray of its own on Windows: the tray icon and its menu belong
+  to the Background Process, =ah-background= (=electron-app/src/main/tray.ts=
+  is imported nowhere). There is no channel from the GUI to =ah-background=
+  that could add a menu item or carry the user's click back.
+
+  BPP-M2u row (g) therefore shows the item in the app's Help menu, with the
+  notification; the tray has none.
+
+* Expected
+
+  Either the spec's notification and app-menu item are enough (Packaging.md
+  § "Windows Updates" requires a notification, not a tray item), or
+  =ah-background= gains an update entry fed by the GUI or by the helper's
+  =check= directly. The choice is a design decision for BPP.

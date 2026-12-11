@@ -53,28 +53,20 @@ export interface ExecutionModeConfig {
  * This centralizes the mapping so all three strategies (ONE_OFF, PLANNING,
  * CURATED_BACKLOG) stay consistent.
  *
- * Sandbox representation: the REST `CreateTaskRequest` contract has no way to
- * *explicitly* say "disabled" — `SandboxConfig` has no `profile` field and
- * `SandboxMode` has no `disabled` variant. Per the executor
- * (`crates/ah-core/src/agent_executor.rs`), launcher/ACP agents are launched
- * with `--no-sandbox` by default and only enable the sandbox when an explicit
- * `sandbox` config is present. Therefore the canonical, contract-accepted way
- * to guarantee "no sandbox" is to **omit** the `sandbox` field. When the
- * operator did not request `--no-sandbox`, we likewise omit it and leave
- * sandbox handling to the daemon defaults.
- *
- * The `noSandbox` intent is still threaded explicitly through the config so the
- * operator's choice is recorded end-to-end and locked by tests, rather than
- * relied upon as an accidental default.
+ * Sandbox representation: a task request with no `sandbox` runs its agents
+ * under the launcher's default profile, `local` (`specs/CLI/sandbox.md`
+ * § Sandbox Profile Selection and Shared Flags, decided 2026-12-01). The
+ * operator's `--no-sandbox` is therefore said explicitly, as
+ * `sandbox: { profile: 'disabled' }` (`specs/REST-Service/API.md`, `sandbox`);
+ * without it the field is omitted and the default applies.
  */
 export function buildExecutionModeFields(config: ExecutionModeConfig): {
   working_copy_mode: string;
+  sandbox?: { profile: 'disabled' };
 } {
   // `working_copy_mode` is always emitted explicitly.
-  // `sandbox` is intentionally omitted (see doc comment) — for both the
-  // no-sandbox case and the default case the contract representation is the
-  // same (field absent), which yields `--no-sandbox` for launcher agents.
   return {
     working_copy_mode: config.workingCopyMode,
+    ...(config.noSandbox ? { sandbox: { profile: 'disabled' as const } } : {}),
   };
 }

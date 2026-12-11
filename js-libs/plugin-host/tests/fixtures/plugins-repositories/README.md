@@ -15,6 +15,13 @@ to ask for. An `action` event named `register` registers interest in its
 `value` (a URL) through `ctx.repositories.registerInterest`, and renders
 `data-registered` with the canonical form, or `data-error`.
 
+Protocol 1.8: a `query` event's `value` may also carry a `branchPrefix`. An
+`action` event named `compare` compares through `ctx.repositories.compare`,
+its `value` a JSON object with the `url`, the `base` and the `heads` or the
+`branchPrefix`, and renders `data-compare` with the answer, or `data-error`.
+Every `repositories/changed` notice `ctx.repositories.onChanged` delivers is
+rendered as a frame with `data-changed` holding the notice as JSON.
+
 - `repositories-probe` declares `"capabilities": { "repositories": ["read"] }`.
 - `repositories-nogrant` declares `sessions.read`, `data.read` and network
   egress, none of which implies the capability, and is refused.

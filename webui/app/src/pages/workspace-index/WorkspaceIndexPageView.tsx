@@ -15,19 +15,7 @@
  * ViewModel only.
  */
 
-import { Title } from '@solidjs/meta';
-import {
-  For,
-  Match,
-  Show,
-  Switch,
-  createEffect,
-  createMemo,
-  createSignal,
-  onCleanup,
-  onMount,
-  type JSX,
-} from 'solid-js';
+import { For, Match, Show, Switch, createMemo, type JSX } from 'solid-js';
 import type {
   WorkspaceAreq,
   WorkspaceAreqDetail,
@@ -36,24 +24,12 @@ import type {
   WorkspaceIssueDetail,
   WorkspaceIssueStatus,
 } from '@agent-harbor/rest-client';
-import {
-  PageTopBar,
-  TopBarSearch,
-} from '@agent-harbor/webui-shared/components/task-details/PageTopBar';
-import { PageStatusBar } from '@agent-harbor/webui-shared/components/task-details/PageStatusBar';
-import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
 import { emptyHistoryFacets } from '@agent-harbor/webui-shared/lib/history-completion';
 
-import { HamburgerMenu } from '../../components/layout/HamburgerMenu';
-import { PageTitleCrumbs } from '../../components/layout/PageWorkspaceSwitcher';
-import { StatusBarInbox } from '../../components/common/InboxNavigation';
+import { BrowsePageFrame } from '../../components/browse-page/BrowsePageFrame';
+import { CardList, CardListSkeleton } from '../../components/browse-page/CardList';
 import { Markdown } from '@agent-harbor/webui-shared/components/markdown/Markdown';
-import { WorkspaceSidebar } from '../../components/sidebar/WorkspaceSidebar';
 import { HistorySearch } from '@agent-harbor/webui-shared/components/task-details/HistorySearch';
-import {
-  TaskDetailsShell,
-  TaskDetailsSidebarToggleButton,
-} from '@agent-harbor/webui-shared/components/task-details/TaskDetailsShell';
 import { orgInlineText, orgToMarkdown, plainProse, prepareProse } from '../../lib/org-to-markdown';
 import {
   AREQ_SORTS,
@@ -94,10 +70,6 @@ function StatusPill(props: { status: WorkspaceIssueStatus | WorkspaceAreqStatus 
   );
 }
 
-const isTyping = (target: EventTarget | null) =>
-  target instanceof HTMLElement &&
-  (target.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName));
-
 /**
  * The spec's raw `[status:…]` heading tags, which the stage chip already
  * shows: dropped from headings (and a line holding only a tag), so the stage
@@ -110,37 +82,20 @@ const TRAILING_TAG = new RegExp(String.raw`\s*${STATUS_TAG}\s*$`);
 const withoutStatusTags = (markdown: string) =>
   markdown.replace(HEADING_TAG, '$1').replace(LONE_TAG, '');
 
-const cardId = (key: string) => `wsix-card-${key.replace(/[^A-Za-z0-9_-]/g, '_')}`;
-
 const SORT_CLASS =
   'h-7 rounded-md border border-bdr-interactive bg-surface-input px-1.5 text-xs text-primary disabled:opacity-50';
 
-/** An item card: the one card surface (the session cards'), in both themes. */
-const CARD_CLASS = (selected: boolean) =>
-  `flex min-w-0 cursor-pointer flex-col gap-1 rounded-md border p-inset-card text-left transition-colors ${
-    selected
-      ? 'border-brand-primary bg-surface-hover'
-      : `${SESSION_CARD_SURFACE} hover:bg-surface-hover`
-  }`;
-
 // -----------------------------------------------------------------------------
-// Cards: what each item carries, nothing more
+// Cards: what each item carries, nothing more (the list draws their frames)
 // -----------------------------------------------------------------------------
 
 /** An issue file: its title and the drawer's status, area and recorded date. */
-function IssueCard(props: { issue: WorkspaceIssue; selected: boolean; onSelect: () => void }) {
+function IssueCard(props: { issue: WorkspaceIssue }) {
   // Org inline markup (`=verbatim=`, `~code~`) as plain text (WSI-16).
   const title = () => orgInlineText(props.issue.title);
   const area = () => (props.issue.area ? orgInlineText(props.issue.area) : '');
   return (
-    <li
-      id={cardId(props.issue.name)}
-      role="option"
-      aria-selected={props.selected}
-      class={CARD_CLASS(props.selected)}
-      onClick={() => props.onSelect()}
-      data-testid="workspace-index-row"
-    >
+    <>
       <div class="flex items-center gap-2">
         <StatusPill status={props.issue.status} />
         <span class="ml-auto flex-none font-mono text-[11px] text-muted">
@@ -155,21 +110,14 @@ function IssueCard(props: { issue: WorkspaceIssue; selected: boolean; onSelect: 
           {area()}
         </div>
       </Show>
-    </li>
+    </>
   );
 }
 
 /** An AREQ card: its id, tag, title, short text, spec file and citing milestones. */
-function AreqCard(props: { areq: WorkspaceAreq; selected: boolean; onSelect: () => void }) {
+function AreqCard(props: { areq: WorkspaceAreq }) {
   return (
-    <li
-      id={cardId(props.areq.id)}
-      role="option"
-      aria-selected={props.selected}
-      class={CARD_CLASS(props.selected)}
-      onClick={() => props.onSelect()}
-      data-testid="workspace-index-row"
-    >
+    <>
       <div class="flex items-center gap-2">
         <StatusPill status={props.areq.status} />
         <span class="font-mono text-[11px] font-semibold text-secondary">{props.areq.id}</span>
@@ -194,7 +142,7 @@ function AreqCard(props: { areq: WorkspaceAreq; selected: boolean; onSelect: () 
           )}
         </For>
       </div>
-    </li>
+    </>
   );
 }
 
@@ -354,83 +302,6 @@ function Contents(props: { vm: WorkspaceIndexPageVM }): JSX.Element {
 export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX.Element {
   const vm = props.vm;
   let filterInput: HTMLInputElement | undefined;
-  let grid: HTMLUListElement | undefined;
-  /** How many cards a row of the grid holds (measured; 1 in a narrow column). */
-  const [columns, setColumns] = createSignal(1);
-  /** How a selection still to be brought into view lands; null once the reader scrolls. */
-  let reveal: ScrollLogicalPosition | null = null;
-  /** Whether a selection was revealed yet: the first one (a link's) is centred. */
-  let revealed = false;
-  const revealSelected = () => {
-    const key = vm.selected();
-    if (!reveal || !key || !grid) return;
-    grid.querySelector(`#${cardId(key)}`)?.scrollIntoView?.({ block: reveal });
-  };
-
-  onMount(() => {
-    const measure = () => {
-      if (!grid) return;
-      const tracks = getComputedStyle(grid).gridTemplateColumns.split(' ').filter(Boolean).length;
-      setColumns(Math.max(1, tracks));
-      // Cards reflow as the columns, fonts and sidebars settle: keep a pending
-      // reveal on its card until the reader scrolls (WSI-28).
-      revealSelected();
-    };
-    measure();
-    if (typeof ResizeObserver !== 'undefined' && grid) {
-      const observer = new ResizeObserver(measure);
-      observer.observe(grid);
-      onCleanup(() => observer.disconnect());
-    }
-    const scroller = grid?.parentElement;
-    if (scroller) {
-      const settle = () => (reveal = null);
-      for (const type of ['wheel', 'touchstart', 'pointerdown'] as const) {
-        scroller.addEventListener(type, settle, { passive: true });
-      }
-      onCleanup(() => {
-        for (const type of ['wheel', 'touchstart', 'pointerdown'] as const) {
-          scroller.removeEventListener(type, settle);
-        }
-      });
-    }
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
-      // Enter opens the selected card only from the list: elsewhere it is the
-      // focused control's own (a button, a menu item).
-      if (
-        event.key === 'Enter' &&
-        !(event.target instanceof Node && grid?.contains(event.target))
-      ) {
-        return;
-      }
-      const outcome = vm.onKey(event.key, isTyping(event.target), columns());
-      if (outcome === 'focus-filter') filterInput?.focus();
-      if (outcome) event.preventDefault();
-    };
-    document.addEventListener('keydown', onKeyDown);
-    onCleanup(() => document.removeEventListener('keydown', onKeyDown));
-  });
-
-  // Keep the selected card in view as the keyboard moves it, and bring a
-  // linked item (`?item=`) into the middle of the view once the listing has
-  // loaded (WSI-28): after the loading skeletons have left and the cards are
-  // laid out (the next frame), and again while the grid reflows (see
-  // `measure`), so the scroll lands on the whole card, not mid-list.
-  createEffect(() => {
-    if (!grid || vm.loading() || vm.keys().length === 0) return;
-    const key = vm.selected();
-    // Only a selection the list loaded with (a link's) is centred; a click
-    // or a key press later keeps the card where it is if it is in view.
-    if (!key) {
-      revealed = true;
-      return;
-    }
-    reveal = revealed ? 'nearest' : 'center';
-    revealed = true;
-    const frame = requestAnimationFrame(revealSelected);
-    onCleanup(() => cancelAnimationFrame(frame));
-  });
 
   const issueByName = createMemo(() => new Map(vm.issues().map(i => [i.name, i])));
   const areqById = createMemo(() => new Map(vm.areqs().map(a => [a.id, a])));
@@ -579,145 +450,55 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
             )}
           </Match>
           <Match when={vm.loading() && total() === 0}>
-            {/* Card-shaped skeletons in the grid's columns (WSI-42). */}
-            <div
-              class="grid grid-cols-[repeat(auto-fill,minmax(20rem,1fr))] gap-gutter-grid"
-              aria-busy="true"
-              aria-label="Loading"
-              data-testid="workspace-index-loading"
-            >
-              <For each={[0, 1, 2, 3, 4, 5]}>
-                {i => (
-                  <div
-                    class={`flex flex-col gap-2 rounded-md border p-inset-card motion-safe:animate-pulse ${SESSION_CARD_SURFACE}`}
-                  >
-                    <div class="flex items-center justify-between">
-                      <span class="h-[1.125rem] w-14 rounded bg-surface-skeleton" />
-                      <span class="h-3 w-16 rounded bg-surface-skeleton" />
-                    </div>
-                    <span class="h-3.5 w-11/12 rounded bg-surface-skeleton" />
-                    <span
-                      class={`h-3.5 rounded bg-surface-skeleton ${i % 2 ? 'w-1/2' : 'w-2/3'}`}
-                    />
-                    <span class="h-3 w-3/4 rounded bg-surface-skeleton" />
-                  </div>
-                )}
-              </For>
-            </div>
+            <CardListSkeleton testId="workspace-index-loading" />
           </Match>
           <Match when={shown() === 0}>
             <p class="py-6 text-center text-xs text-secondary">No {noun()} matches the filter.</p>
           </Match>
         </Switch>
-        <ul
-          ref={grid}
-          role="listbox"
-          aria-label={TAB_TITLES[vm.tab()]}
-          aria-activedescendant={vm.selected() ? cardId(vm.selected()!) : undefined}
-          tabindex="0"
-          class="grid grid-cols-[repeat(auto-fill,minmax(20rem,1fr))] gap-gutter-grid focus:outline-none"
-          data-testid="workspace-index-list"
+        <CardList
+          keys={vm.keys()}
+          selected={vm.selected()}
+          idPrefix="wsix"
+          label={TAB_TITLES[vm.tab()]}
+          testId="workspace-index-list"
+          cardTestId="workspace-index-row"
           hidden={!!vm.error() || shown() === 0}
-        >
-          <For each={vm.keys()}>
-            {key => (
-              <Switch>
-                <Match when={vm.tab() === 'issues' && issueByName().get(key)}>
-                  {issue => (
-                    <IssueCard
-                      issue={issue()}
-                      selected={vm.selected() === key}
-                      onSelect={() => vm.open(key)}
-                    />
-                  )}
-                </Match>
-                <Match when={vm.tab() === 'areqs' && areqById().get(key)}>
-                  {areq => (
-                    <AreqCard
-                      areq={areq()}
-                      selected={vm.selected() === key}
-                      onSelect={() => vm.open(key)}
-                    />
-                  )}
-                </Match>
-              </Switch>
-            )}
-          </For>
-        </ul>
+          loading={vm.loading()}
+          onSelect={key => vm.open(key)}
+          onKey={vm.onKey}
+          onFocusFilter={() => filterInput?.focus()}
+          card={key => (
+            <Switch>
+              <Match when={vm.tab() === 'issues' && issueByName().get(key)}>
+                {issue => <IssueCard issue={issue()} />}
+              </Match>
+              <Match when={vm.tab() === 'areqs' && areqById().get(key)}>
+                {areq => <AreqCard areq={areq()} />}
+              </Match>
+            </Switch>
+          )}
+        />
       </div>
     </section>
   );
 
   return (
-    <div class="flex h-full min-h-0 flex-col bg-surface-page" data-testid="workspace-index-page">
-      <Title>{`${TAB_TITLES[vm.tab()]} — Agent Harbor`}</Title>
-      <PageTopBar
-        testId="workspace-index-top-bar"
-        left={
-          <>
-            <TaskDetailsSidebarToggleButton
-              side="left"
-              label="Toggle the conversations and branches sidebar"
-              active={vm.layout().isTaskListVisible}
-              onClick={() => vm.toggleTree()}
-              maximized={vm.fullWidth() === 'left'}
-              otherMaximized={vm.fullWidth() === 'right'}
-              onMaximizedChange={maximized => vm.setFullWidth(maximized ? 'left' : null)}
-            />
-            <Show when={vm.menuSections}>
-              {sections => <HamburgerMenu sections={sections()()} isActive={() => false} />}
-            </Show>
-          </>
-        }
-        crumbs={<PageTitleCrumbs services={vm.workspaceSwitcher} title={TAB_TITLES[vm.tab()]} />}
-        actions={
-          // The task page's global search, its own control and behaviour.
-          <TopBarSearch
-            complete={vm.searchCompletions}
-            onSelect={vm.openSearchCompletion}
-            bindShortcut
-            testId="workspace-index-global-search"
-          />
-        }
-        right={
-          <TaskDetailsSidebarToggleButton
-            side="right"
-            label="Toggle the contents sidebar"
-            active={vm.layout().isFilesVisible}
-            onClick={() => vm.toggleDetail()}
-            maximized={vm.fullWidth() === 'right'}
-            otherMaximized={vm.fullWidth() === 'left'}
-            onMaximizedChange={maximized => vm.setFullWidth(maximized ? 'right' : null)}
-          />
-        }
-      />
-      <TaskDetailsShell
-        class="min-h-0 flex-1"
-        layout={vm.layout()}
-        testId="workspace-index-shell"
-        resizable
-        expanded={vm.fullWidth()}
-        onExpandedChange={vm.setFullWidth}
-        onSidebarHide={vm.hideSidebar}
-        onSidebarsFit={vm.sidebarsFit}
-        sidebarLabels={{ right: 'Contents' }}
-        taskList={<WorkspaceSidebar vm={vm.sidebar} />}
-        center={listing}
-        files={
-          <section
-            class="h-full min-h-0 overflow-y-auto px-4 py-3"
-            aria-label="Contents"
-            data-testid="workspace-index-detail"
-          >
-            <Contents vm={vm} />
-          </section>
-        }
-      />
-      <PageStatusBar
-        testId="workspace-index-status-bar"
-        label="Status"
-        trailing={<StatusBarInbox />}
-      />
-    </div>
+    <BrowsePageFrame
+      shell={vm}
+      title={TAB_TITLES[vm.tab()]}
+      testId="workspace-index"
+      rightToggleLabel="Toggle the contents sidebar"
+      center={listing}
+      contents={
+        <section
+          class="h-full min-h-0 overflow-y-auto px-4 py-3"
+          aria-label="Contents"
+          data-testid="workspace-index-detail"
+        >
+          <Contents vm={vm} />
+        </section>
+      }
+    />
   );
 }

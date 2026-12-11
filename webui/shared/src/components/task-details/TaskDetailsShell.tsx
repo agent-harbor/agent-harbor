@@ -30,6 +30,7 @@ import {
   sidebarPresentation,
 } from '../../lib/shell-layout.js';
 import { barIconButtonClass } from './bar-icon-button.js';
+import { RightSidebarSlot } from './RightSidebarSlot.js';
 
 export interface TaskDetailsShellProps {
   layout: TaskDetailsLayoutVM;
@@ -761,7 +762,8 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
               onClose={() => closeOverlay('right')}
             />
           </Show>
-          {props.files}
+          {/* The place a call panel takes while it is open (WCALL-AREQ4). */}
+          <RightSidebarSlot>{props.files}</RightSidebarSlot>
         </aside>
       </Show>
     </div>

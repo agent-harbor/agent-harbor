@@ -212,6 +212,9 @@ jobs:
       - name: Verify the Linux release CLI recipes build only the shipped binaries
         run: just test-release-cli-build-bins
 
+      - name: Verify a commit hash is never taken as a package version
+        run: just test-package-version-hash
+
       - name: Verify ah-cli gates its uses of Unix-only ah-server modules
         run: just test-ah-cli-unix-only-server-modules
 
@@ -260,6 +263,12 @@ jobs:
 
       - name: Verify repository packages are the release, never a Nix bundle
         run: just test-release-linux-repo-packages
+
+      - name: Verify the APT and YUM repositories sign only with a trusted key and serve its keyring
+        run: just test-yum-repo-rpm-signing
+
+      - name: Verify the archive keyring built from packaging/keys
+        run: just test-archive-keyring
 
       - name: Verify the release bundles only agent-harbor-fs with the Nix bundler
         run: just test-nix-bundler-release-outputs
@@ -321,6 +330,9 @@ jobs:
 
       - name: Verify Windows binaries are signed inside electron-builder
         run: just test-windows-signing
+
+      - name: Verify the Windows updater's publication and package guard
+        run: just test-windows-updates
 
       - name: Verify the public pages name only install routes that exist
         run: just test-public-pages-stale-routes
@@ -2095,6 +2107,13 @@ jobs:
         shell: bash
         run: dev-exec just check-cli-windows-x64
 
+      # The update feed ah-update-helper.exe is built with: this run's
+      # _staging/<run id>/windows/, never the published windows/, which only
+      # a release tag's build gets (BPP-M2u; tests/windows_update_contract_test.py).
+      - name: Choose the Windows update feed
+        shell: bash
+        run: bash scripts/windows-update-feed.sh --github-env
+
       - name: Install JS dependencies
         shell: bash
         run: dev-exec yarn install --immutable
@@ -2102,6 +2121,18 @@ jobs:
       - name: Build the Windows Electron installer (MSI)
         shell: bash
         run: dev-exec just build-electron-windows-x64
+
+      - name: Check the updater's helper reports the update feed
+        shell: bash
+        run: |
+          VERSION="$(dev-exec python3 -c "import json; print(json.load(open('electron-app/package.json'))['version'])")"
+          helper="electron-app/release/${VERSION}/win-unpacked/resources/cli/ah-update-helper.exe"
+          got="$("${helper}" check --print-feed | tr -d '\r')"
+          if [[ "${got}" != "${AH_WINDOWS_UPDATE_FEED}" ]]; then
+            echo "::error::${helper} check --print-feed printed '${got}', not this run's feed '${AH_WINDOWS_UPDATE_FEED}'"
+            exit 1
+          fi
+          echo "ah-update-helper.exe check --print-feed: ${got}"
 
       # The same collection as the release: the top-level MSIs only, never
       # the unpacked app's executables.
@@ -3092,7 +3123,6 @@ jobs:
           - ubuntu:24.04
           - ubuntu:22.04
           - debian:12
-          - debian:11
 
     steps:
       - uses: actions/checkout@v5
@@ -3295,7 +3325,11 @@ jobs:
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
 
-      - name: Build unsigned test repositories
+      # APT and YUM signed with a throwaway key generated here, whose public
+      # half the bundle under test pins (dist/test-repos/keys); Arch and
+      # Alpine unsigned (specs/Packaging.md § "The release key and its
+      # keyring package").
+      - name: Build the test repositories
         run: ./scripts/build-test-repos.sh -i dist -o dist/test-repos
 
       - name: Start test repository server
@@ -3313,6 +3347,7 @@ jobs:
           # Use localhost since verify-install-script-e2e.sh uses --network=host on Linux
           ./scripts/verify-install-script-e2e.sh \
             --repo-url http://localhost:${{ matrix.port }} \
+            --keys-dir dist/test-repos/keys \
             --skip-webui \
             "${{ matrix.distro }}"
 

@@ -254,6 +254,20 @@ impl ViewCompositor {
         }
     }
 
+    /// Bring a hosted view to the front and focus it: it moves to the end
+    /// of the hosting order, so a full-screen view is the one in front
+    /// ([`Self::has_full_screen_front`]) and a split view is drawn last.
+    /// Returns `false` when no view has that id.
+    pub fn raise_view(&mut self, id: &str) -> bool {
+        let Some(pos) = self.hosted.iter().position(|h| h.id == id) else {
+            return false;
+        };
+        let view = self.hosted.remove(pos);
+        self.hosted.push(view);
+        self.focused_hosted = Some(self.hosted.len() - 1);
+        true
+    }
+
     // ── Interactive (live-PTY) hosted panes ───────────────────────────────
 
     /// Whether the currently-focused hosted view is an interactive editor pane

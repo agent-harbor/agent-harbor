@@ -1,0 +1,156 @@
+#!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# The channel 3 Windows checks of the public-channel probe (BPP-M2u row (i);
+# specs/Packaging.md, Public Release Channels row 3 and "Windows Updates"):
+# windows/latest/SHA256SUMS
+#   - is served with Cache-Control: no-cache;
+#   - names the expected version (from its AgentHarbor-<ver>-<arch>.msi names),
+#     and the x64 MSI;
+#   - has the hashes of windows/v<ver>/SHA256SUMS;
+#   - names only files that answer 200 on HEAD at windows/v<ver>/<name>;
+# and `scripts/check-public-channels.sh --prefix _staging/<run id> <version>`
+# runs exactly these checks against a release dry run's upload, and nothing
+# else. Without --prefix the Windows row is not part of the probe until the
+# first signed release is published (it would report LAGS on every release).
+#
+# Justification for the fixture-backed fetcher: no Windows release is on
+# channel 3 yet (no signing certificate exists), so there is nothing live to
+# record, and a test cannot make R2 serve wrong headers or a missing file on
+# demand. The probe's own fetcher is replaced through its CHANNEL_FIXTURES_DIR
+# hook by response files written here in the recorded format: the bodies are
+# SHA256SUMS files in the GNU format scripts/upload-windows-cloudflare.sh
+# writes, and the headers are the ones that script asks R2 to serve.
+# Everything above the fetcher is production code. The live
+# counterpart is the release dry run's "Probe the staged Windows feed" step.
+
+set -uo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+probe="${root}/scripts/check-public-channels.sh"
+work="$(mktemp -d)"
+trap 'rm -rf "${work:?}"' EXIT
+fails=0
+checks=0
+
+ok() {
+  checks=$((checks + 1))
+  if eval "$2"; then echo "ok: $1"; else
+    echo "FAIL: $1"
+    fails=$((fails + 1))
+  fi
+}
+
+# shellcheck source=../scripts/lib/public-channels.sh
+source "${root}/scripts/lib/public-channels.sh"
+key() { pc_fixture_key "$1"; }
+
+sha() { printf '%s' "$1" | sha256sum | cut -d' ' -f1; }
+
+head200() { # head200 FILE CACHE-CONTROL
+  printf 'HTTP/2 200 \ncontent-type: text/plain; charset=utf-8\ncache-control: %s\nserver: cloudflare\n' "$2" >"$1"
+}
+head_status() { printf 'HTTP/2 %s \nserver: cloudflare\n' "$2" >"$1"; }
+
+# fixtures DIR BASE VERSION: a complete, correct Windows publication at BASE.
+fixtures() {
+  local dir="$1" base="$2" ver="$3" sums
+  mkdir -p "$dir"
+  sums="$(sha "msi ${ver}")  AgentHarbor-${ver}-x64.msi"
+  printf '%s\n' "$sums" >"${dir}/$(key "${base}/latest/SHA256SUMS").body"
+  head200 "${dir}/$(key "${base}/latest/SHA256SUMS").head" "no-cache, max-age=0, must-revalidate"
+  printf '%s\n' "$sums" >"${dir}/$(key "${base}/v${ver}/SHA256SUMS").body"
+  head200 "${dir}/$(key "${base}/v${ver}/SHA256SUMS").head" "public, max-age=31536000, immutable"
+  head200 "${dir}/$(key "${base}/v${ver}/AgentHarbor-${ver}-x64.msi").head" "public, max-age=31536000, immutable"
+}
+
+prod="${PC_DOWNLOADS_URL}/windows"
+staging_base="${PC_DOWNLOADS_URL}/_staging/987654/windows"
+
+run_row() { # run_row DIR BASE VERSION -> the record of the Windows row
+  CHANNEL_FIXTURES_DIR="$1" bash -c 'source "$0"; probe_downloads_windows "$1" "$2" "$3"' \
+    "${root}/scripts/lib/public-channels.sh" "$work" "$3" "$2" 2>/dev/null
+}
+status_of() { cut -f4 <<<"$1"; }
+detail_of() { cut -f5 <<<"$1"; }
+
+# --- a correct publication ---
+fixtures "${work}/good" "$prod" 0.7.1
+rec="$(run_row "${work}/good" "$prod" 0.7.1)"
+ok "correct: OK, version 0.7.1, the latest URL" \
+  '[[ "$(status_of "$rec")" == OK && "$(cut -f2 <<<"$rec")" == 0.7.1 && "$(cut -f3 <<<"$rec")" == "${prod}/latest/SHA256SUMS" ]]'
+
+# --- Cache-Control ---
+cp -r "${work}/good" "${work}/cache"
+head200 "${work}/cache/$(key "${prod}/latest/SHA256SUMS").head" "max-age=14400, must-revalidate"
+rec="$(run_row "${work}/cache" "$prod" 0.7.1)"
+ok "latest without Cache-Control: no-cache: LAGS, says so" \
+  '[[ "$(status_of "$rec")" == LAGS ]] && grep -q "no-cache" <<<"$(detail_of "$rec")"'
+
+# --- another version ---
+rec="$(run_row "${work}/good" "$prod" 0.7.2)"
+ok "latest naming 0.7.1 when 0.7.2 is expected: LAGS" '[[ "$(status_of "$rec")" == LAGS && "$(cut -f2 <<<"$rec")" == 0.7.1 ]]'
+
+# --- hashes differ from the versioned SHA256SUMS ---
+cp -r "${work}/good" "${work}/hash"
+printf '%s  AgentHarbor-0.7.1-x64.msi\n' "$(sha other)" >"${work}/hash/$(key "${prod}/v0.7.1/SHA256SUMS").body"
+rec="$(run_row "${work}/hash" "$prod" 0.7.1)"
+ok "hashes differing from windows/v<ver>/SHA256SUMS: LAGS" \
+  '[[ "$(status_of "$rec")" == LAGS ]] && grep -q "v0.7.1/SHA256SUMS" <<<"$(detail_of "$rec")"'
+
+# --- a named file is missing ---
+cp -r "${work}/good" "${work}/missing"
+printf '%s  AgentHarbor-0.7.1-x64.msi\n%s  AgentHarbor-0.7.1-arm64.msi\n' "$(sha 'msi 0.7.1')" "$(sha arm)" >"${work}/missing/$(key "${prod}/latest/SHA256SUMS").body"
+cp "${work}/missing/$(key "${prod}/latest/SHA256SUMS").body" "${work}/missing/$(key "${prod}/v0.7.1/SHA256SUMS").body"
+head_status "${work}/missing/$(key "${prod}/v0.7.1/AgentHarbor-0.7.1-arm64.msi").head" 404
+rec="$(run_row "${work}/missing" "$prod" 0.7.1)"
+ok "a named file answering 404: LAGS, naming it" \
+  '[[ "$(status_of "$rec")" == LAGS ]] && grep -q "AgentHarbor-0.7.1-arm64.msi" <<<"$(detail_of "$rec")"'
+
+# --- no x64 line ---
+cp -r "${work}/good" "${work}/nox64"
+printf '%s  AgentHarbor-0.7.1-arm64.msi\n' "$(sha arm)" >"${work}/nox64/$(key "${prod}/latest/SHA256SUMS").body"
+cp "${work}/nox64/$(key "${prod}/latest/SHA256SUMS").body" "${work}/nox64/$(key "${prod}/v0.7.1/SHA256SUMS").body"
+head200 "${work}/nox64/$(key "${prod}/v0.7.1/AgentHarbor-0.7.1-arm64.msi").head" immutable
+rec="$(run_row "${work}/nox64" "$prod" 0.7.1)"
+ok "no x64 MSI listed: LAGS" '[[ "$(status_of "$rec")" == LAGS ]] && grep -q "x64" <<<"$(detail_of "$rec")"'
+
+# --- unreadable ---
+mkdir -p "${work}/none"
+rec="$(run_row "${work}/none" "$prod" 0.7.1)"
+ok "no latest file: UNREADABLE" '[[ "$(status_of "$rec")" == UNREADABLE ]]'
+cp -r "${work}/good" "${work}/garbage"
+printf 'not a checksum file\n' >"${work}/garbage/$(key "${prod}/latest/SHA256SUMS").body"
+rec="$(run_row "${work}/garbage" "$prod" 0.7.1)"
+ok "a latest naming no MSI: UNREADABLE" '[[ "$(status_of "$rec")" == UNREADABLE ]]'
+
+# --- the CLI: --prefix runs the Windows checks only, at the staging prefix ---
+fixtures "${work}/staged" "$staging_base" 0.7.1
+out="$(CHANNEL_FIXTURES_DIR="${work}/staged" bash "$probe" --prefix _staging/987654 0.7.1 2>"${work}/err")"
+rc=$?
+ok "--prefix: exits 0 on a correct staged upload" '[[ $rc -eq 0 ]]'
+ok "--prefix: one line, the Windows row at the staging URL" \
+  '[[ "$(grep -c . <<<"$out")" -eq 1 ]] && grep -q "^downloads-windows-msi | 0.7.1 | ${staging_base}/latest/SHA256SUMS | OK$" <<<"$out"'
+head200 "${work}/staged/$(key "${staging_base}/latest/SHA256SUMS").head" "max-age=14400"
+CHANNEL_FIXTURES_DIR="${work}/staged" bash "$probe" --prefix _staging/987654 0.7.1 >/dev/null 2>&1
+rc=$?
+ok "--prefix: a defect fails the run" '[[ $rc -eq 1 ]]'
+for bad in windows ../windows _staging/a/b _staging/ 'x y'; do
+  CHANNEL_FIXTURES_DIR="${work}/staged" bash "$probe" --prefix "$bad" 0.7.1 >/dev/null 2>&1
+  rc=$?
+  ok "--prefix '${bad}' is a usage error" '[[ $rc -eq 2 ]]'
+done
+CHANNEL_FIXTURES_DIR="${work}/staged" bash "$probe" --prefix _staging/987654 >/dev/null 2>&1
+rc=$?
+ok "--prefix needs the version" '[[ $rc -eq 2 ]]'
+
+# --- not part of the production probe until the first signed release ---
+ok "the production probe list leaves the Windows row out (no signed release yet)" \
+  '[[ " ${PC_PROBES} " != *" probe_downloads_windows "* ]]'
+
+if [[ $fails -ne 0 ]]; then
+  echo "FAILED: ${fails} of ${checks} checks failed"
+  exit 1
+fi
+echo "ok: ${checks} checks"

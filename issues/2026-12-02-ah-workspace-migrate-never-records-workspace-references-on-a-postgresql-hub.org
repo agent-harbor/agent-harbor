@@ -1,0 +1,45 @@
+#+TITLE: ah workspace migrate never records workspace references on a PostgreSQL hub
+
+* Issue
+  :PROPERTIES:
+  :status: planned
+  :recorded: 2026-12-02
+  :observed_in: agent-harbor @ 6272f4ecb5 (FHA-M4)
+  :area: crates/ah-cli/src/workspace_migrate.rs, crates/ah-local-db/src/workspace_references.rs
+  :owner: none
+  :found_by: hub-ha-legacy (FHA-M4, GitHub-Channel PostgreSQL stores)
+  :END:
+
+* Observed
+
+  =ah workspace migrate= (Workspace-Repositories WA1) fills the =workspace_uid=
+  column of the tables that store a workspace reference, among them
+  =chat_project_bindings= and =delegated_agents=, through
+  =WorkspaceReferences::collect= and =WorkspaceReferences::record=. It opens
+  only the machine's own SQLite database (=Database::open_sqlite_path= in
+  =crates/ah-cli/src/workspace_migrate.rs=), never the database of a hub that
+  runs on PostgreSQL. The server's own =WorkspaceReferences= calls (the task and
+  session helpers) do not touch these two tables.
+
+  =WorkspaceReferences::record= is already portable: it builds its statements
+  through =dialect::portable_conn=. Only the command's choice of database keeps
+  it on SQLite.
+
+* Effect
+
+  FHA-M4 gives both tables their =workspace_uid= column on PostgreSQL, so a
+  cutover copy carries the values SQLite holds. After the cutover, a project
+  binding or a delegated agent created on the PostgreSQL hub keeps
+  =workspace_uid= NULL, because nothing records its reference there.
+
+* Expected
+
+  =ah workspace migrate= reconciles the references of the database the hub
+  actually uses, on either backend (=specs/Workspace-Repositories.md=
+  "Identity" → Migration), or a hub on PostgreSQL records them by another
+  path.
+
+* Plan
+
+  Not scheduled; no owner. Listed as a follow-up of
+  [[file:../milestones/2026-12-01-Hub-HA-On-PostgreSQL.milestones.org][Hub-HA-On-PostgreSQL]] (FHA-M4).

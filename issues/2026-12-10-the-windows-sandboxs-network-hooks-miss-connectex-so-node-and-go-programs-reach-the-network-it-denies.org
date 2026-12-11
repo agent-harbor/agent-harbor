@@ -1,0 +1,74 @@
+#+TITLE: The Windows sandbox's network hooks miss ConnectEx, so Node and Go programs reach the network it denies
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: crates/ah-sandbox-interpose-shim/src/hooks_net.rs
+  :spec: specs/Sandboxing/Local-Sandboxing-on-Windows.md § 1 "Windows mechanisms" (network isolation, interpose mode), § 7.1, § 7.2, § 18
+  :kind: divergence
+  :severity: high
+  :class: security
+  :source: audit-ah-sandboxing, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  In interpose mode the only network enforcement is the sandbox interpose
+  DLL (WFP is not installed: =WfpRuleSet::install= returns
+  =NotImplemented=). Its network hooks are =connect=, =WSAConnect=, =bind=,
+  =sendto=, =getaddrinfo= and =GetAddrInfoW= (=hooks_net.rs=). Nothing hooks
+  =WSAIoctl= (=SIO_GET_EXTENSION_FUNCTION_POINTER=), so the Winsock extension
+  =ConnectEx= is handed out unwrapped, and nothing hooks =WSASendTo= or
+  =WSASendMsg=.
+
+  =ConnectEx= is not an exotic path: libuv makes every TCP connect with it
+  (=uv__tcp_try_connect=), so every Node.js program does, Claude Code and
+  npm among them; Go's =net= package and .NET's asynchronous sockets use it
+  too. libuv sends UDP with =WSASendTo=. Under =--allow-network no= (the
+  default, =loopback_only=) such a program resolves any name (DNS is
+  allowed) and connects to any host. The e2e tests
+  (crates/ah-sandbox-windows-e2e-tests/tests/network_tests.rs) drive only a
+  helper that calls plain =connect=.
+
+* Expected
+
+  § 7.1: "Default: no egress, no inbound." § 1 lists the interpose-mode
+  mechanism as hooks that "enforce connection policy directly", and § 7.2 /
+  § 18 say the hook library interposes "bind, connect, Winsock equivalents,
+  and relevant extension APIs". § 2's accepted residual is direct =Nt*=
+  syscalls "from hand-crafted code", not a standard Winsock API that common
+  runtimes use for every connection.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  At agents 3ea0520f05:
+  - crates/ah-sandbox-interpose-shim/src/hooks_net.rs:161 (=connect=), 209
+    (=WSAConnect=), 266 (=bind=), 344 (=sendto=), 365 and 385 (DNS); no
+    =WSAIoctl=, =ConnectEx=, =WSASendTo= or =WSASendMsg= hook anywhere in the
+    crate (=git grep= finds none).
+  - crates/ah-sandbox-windows/src/wfp.rs:109 (=install= not implemented).
+  - crates/ah-cli/src/sandbox.rs:3530-3549 and
+    crates/ah-cli/src/agent/start.rs:12945-12969 (the comments that make this
+    DLL the network enforcement of both Windows launch paths).
+  - specs/Sandboxing/Local-Sandboxing-on-Windows.md:362, 1615, 1644, 1948.
+
+* Related
+
+  - The environment-controlled policy of the same DLL (issue filed the same
+    day: a Windows sandboxed process gives its children full network and no
+    process hooks by editing their environment).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  On Windows x64: =ah sandbox --allow-network no -- node -e "require('net').connect(443,'example.com').on('connect',()=>{console.log('CONNECTED');process.exit(0)}).on('error',e=>{console.log(e.code);process.exit(1)})"=.
+  Check: it prints =EACCES= (the policy's =WSAEACCES=). Today, by the code,
+  it prints =CONNECTED=. Negative control: =curl.exe https://example.com= in
+  the same sandbox (plain =connect=) is refused today. A UDP probe
+  (=require('dgram')= =send= to an off-host address) checks =WSASendTo= the
+  same way.

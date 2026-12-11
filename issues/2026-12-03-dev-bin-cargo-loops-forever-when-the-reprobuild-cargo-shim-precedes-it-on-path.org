@@ -1,0 +1,55 @@
+#+TITLE: dev-bin/cargo loops forever when the Reprobuild cargo shim precedes it on PATH
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-03
+  :observed_in: agent-harbor =sds-blind-drop= on =origin/agents= @ =d9132f765f=, Linux (nixos-ci-bare-002), an agent shell whose =PATH= starts with reprobuild 0.2.38's =libexec/repro-cargo-shim= (twice, once before =dev-bin=), =just test-rust-package-focused ah-local-db -E 'binary_id(=ah-local-db::sds30_ranking_from_index)'=
+  :area: =dev-bin/cargo= (=real_cargo=), the Reprobuild cargo shim (=repro-cargo-shim/cargo=)
+  :owner: unassigned (reported to fsa-mgr)
+  :severity: medium (a test run hangs silently, holding its heavy-slot reservation, until its 90-minute timeout; nothing is printed)
+  :END:
+
+* Observed
+
+  The focused test run printed nothing after starting its ephemeral
+  PostgreSQL and compiled nothing for an hour. Its process tree was
+  =dev-bin/cargo nextest …= → =focused_test_targets.py guard= →
+  =dev-bin/cargo metadata --no-deps …=, the last a =bash= in state =R=
+  that never reached its =exec=, replaced by a new one every few minutes.
+
+  Reproduced in isolation (=SHIM= the shim's directory, =REAL= the dev
+  shell's Rust toolchain =bin=):
+
+  #+begin_example
+  $ env PATH="$SHIM:$PWD/dev-bin:$REAL:/run/current-system/sw/bin" timeout 20 dev-bin/cargo --version
+  (nothing; rc 124 after 20 s, 92% CPU)
+  $ env PATH="$PWD/dev-bin:$REAL:/run/current-system/sw/bin" timeout 20 dev-bin/cargo --version
+  cargo 1.94.1 (29ea6fb6a 2026-03-24)   (0.06 s)
+  #+end_example
+
+* Expected
+
+  =dev-bin/cargo= runs the toolchain's cargo whatever else on =PATH= is
+  named =cargo=, or fails at once naming the cycle.
+
+* Cause
+
+  =dev-bin/cargo='s =real_cargo= takes the first =cargo= on =PATH= that is
+  not in its own directory. With the shim's directory first, that is the
+  shim, which in turn looks up =cargo= on =PATH= past itself and finds
+  =dev-bin/cargo= again: each hands over to the other, forever. The run
+  above inherited the shim's directory from the agent's shell environment,
+  ahead of the dev shell's =dev-bin=.
+
+* Workaround
+
+  Drop the shim's directory from =PATH= for the run:
+  =PATH=$(echo "$PATH" | tr ':' '\n' | grep -v repro-cargo-shim | paste -sd:)=.
+
+* Fix
+
+  Not decided. Options: =real_cargo= skips a directory whose =cargo= is
+  the Reprobuild shim (or any =cargo= that resolves back to a wrapper), or
+  the shim and =dev-bin/cargo= mark the hand-over in the environment so the
+  second entry stops with an error naming the cycle.

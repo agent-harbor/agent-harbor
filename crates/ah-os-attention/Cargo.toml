@@ -1,0 +1,41 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-os-attention"
+description = "The OS login session's lock state and idle time, for presence (Notification-Routing A.12)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+async-trait = { workspace = true }
+futures = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+
+# logind on Linux: the session's LockedHint, IdleHint, IdleSinceHint and Type
+# (https://www.freedesktop.org/software/systemd/man/latest/org.freedesktop.login1.html),
+# through zbus on tokio, as ah-background already uses.
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = { version = "5", default-features = false, features = ["tokio"] }
+
+# macOS: the session dictionary and the input idle time from CoreGraphics,
+# read through CoreFoundation types.
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = { workspace = true }
+
+# Windows: the WTS session flags and GetLastInputInfo.
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.60", features = [
+  "Win32_Foundation",
+  "Win32_System_RemoteDesktop",
+  "Win32_System_SystemInformation",
+  "Win32_System_Threading",
+  "Win32_UI_Input_KeyboardAndMouse",
+] }

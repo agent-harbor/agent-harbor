@@ -39,6 +39,31 @@ impl Viewer {
         window_ms: u64,
         launched: bool,
     ) -> Self {
+        let mut command = world.command(env!("CARGO_BIN_EXE_ah"));
+        command
+            .args(["session", "attach"])
+            .args(launched.then_some("--launched"))
+            .arg(session)
+            .env("XDG_RUNTIME_DIR", runtime_dir)
+            .env("AH_ATTACH_RECONNECT_WINDOW_MS", window_ms.to_string())
+            .env("AH_LOG_LEVEL", "error");
+        // Nothing of an enclosing agent session's `AH_*` reaches the viewer,
+        // except what this world sets for it: an inherited runtime root would
+        // make it an installed build that upgrades itself.
+        let set_here: Vec<std::ffi::OsString> =
+            command.get_envs().map(|(name, _)| name.to_os_string()).collect();
+        for (name, _) in std::env::vars_os() {
+            if name.to_string_lossy().starts_with("AH_") && !set_here.contains(&name) {
+                command.env_remove(&name);
+            }
+        }
+        Self::on_pty(command, &world.path().join("viewer.stderr"))
+    }
+
+    /// Run `command` on a new pseudo-terminal (80x24) as the controlling
+    /// process of its own session, as a terminal emulator or a multiplexer
+    /// pane runs it, with its standard error in the file `stderr`.
+    pub fn on_pty(mut command: std::process::Command, stderr: &Path) -> Self {
         let pty = nix::pty::openpty(
             Some(&nix::pty::Winsize {
                 ws_row: 24,
@@ -50,29 +75,10 @@ impl Viewer {
         )
         .expect("openpty");
         let slave = std::fs::File::from(pty.slave);
-        let mut command = world.command(env!("CARGO_BIN_EXE_ah"));
         command
-            .args(["session", "attach"])
-            .args(launched.then_some("--launched"))
-            .arg(session)
-            .env("XDG_RUNTIME_DIR", runtime_dir)
-            .env("AH_ATTACH_RECONNECT_WINDOW_MS", window_ms.to_string())
-            .env("AH_LOG_LEVEL", "error")
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave))
-            .stderr(Stdio::from(
-                std::fs::File::create(world.path().join("viewer.stderr")).unwrap(),
-            ));
-        // Nothing of an enclosing agent session's `AH_*` reaches the viewer,
-        // except what this world sets for it: an inherited runtime root would
-        // make it an installed build that upgrades itself.
-        let set_here: Vec<std::ffi::OsString> =
-            command.get_envs().map(|(name, _)| name.to_os_string()).collect();
-        for (name, _) in std::env::vars_os() {
-            if name.to_string_lossy().starts_with("AH_") && !set_here.contains(&name) {
-                command.env_remove(&name);
-            }
-        }
+            .stderr(Stdio::from(std::fs::File::create(stderr).unwrap()));
         // SAFETY: between fork and exec the closure only makes the PTY,
         // already the child's standard input, its controlling terminal.
         unsafe {
@@ -124,6 +130,21 @@ impl Viewer {
     pub fn type_bytes(&mut self, bytes: &[u8]) {
         self.master.write_all(bytes).expect("type at the viewer");
         self.master.flush().expect("flush the keys");
+    }
+
+    /// The process id of the command on the terminal.
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// Send `SIGHUP`, which the kernel sends the controlling process when its
+    /// terminal closes (a closed pane or terminal window).
+    pub fn hang_up(&self) {
+        let pid = libc::pid_t::try_from(self.child.id()).expect("pid fits pid_t");
+        // SAFETY: `kill` has no memory-safety preconditions; the pid is this
+        // test's own unreaped child, so it names no other process.
+        let sent = unsafe { libc::kill(pid, libc::SIGHUP) };
+        assert_eq!(sent, 0, "send SIGHUP: {}", std::io::Error::last_os_error());
     }
 
     pub fn still_running(&mut self) -> bool {

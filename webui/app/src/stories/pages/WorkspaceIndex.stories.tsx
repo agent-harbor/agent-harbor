@@ -16,6 +16,7 @@ import { expect, userEvent, waitFor, within } from 'storybook/test';
 
 import { createStandInWorkspaceSidebarServices } from '../../stand-ins/sidebar';
 import { createFixtureHomeApi } from '../../stand-ins/home';
+import { createStandInSessionSearch } from '../../stand-ins/session-search';
 import { getAppMenuSections } from '../../lib/nav-registry';
 import { createWorkspaceIndexPageVM } from '../../pages/workspace-index/workspace-index-page-vm';
 import { WorkspaceIndexPageView } from '../../pages/workspace-index/WorkspaceIndexPageView';
@@ -70,6 +71,8 @@ function page(opts: PageOptions) {
         navigate,
         pollMs: 0,
       }),
+      // The top bar search box: the stand-in session index (HSS4).
+      search: createStandInSessionSearch(),
     }),
     {
       workspaceId: () => opts.workspaceId ?? 'ws-agent-harbor',

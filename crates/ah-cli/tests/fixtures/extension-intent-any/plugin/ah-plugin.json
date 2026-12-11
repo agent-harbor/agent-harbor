@@ -3,16 +3,37 @@
   "version": "0.1.0",
   "experimental": true,
   "main": "index.mjs",
-  "surfaces": ["web"],
-  "contributes": { "panels": [{ "id": "panel", "title": "Intent panel" }] },
+  "surfaces": [
+    "web"
+  ],
+  "contributes": {
+    "panels": [
+      {
+        "id": "panel",
+        "title": "Intent panel"
+      }
+    ]
+  },
   "capabilities": {
-    "sessions": ["read"],
+    "sessions": [
+      "read"
+    ],
     "intents": [
       {
         "form": "session.open-popup",
-        "scope": { "sessions": "any" },
+        "scope": {
+          "sessions": "any"
+        },
         "required": false,
         "reason": "Open the cost popup of the session the viewer shows"
+      },
+      {
+        "form": "account.switch",
+        "scope": {
+          "sessions": "any"
+        },
+        "required": false,
+        "reason": "Switch the account of the session the viewer shows"
       }
     ]
   }

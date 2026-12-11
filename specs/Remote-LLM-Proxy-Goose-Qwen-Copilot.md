@@ -287,6 +287,17 @@ account across every agent they serve. For every account selection also uses
 the limits the proxy observes in the provider's answers, as for the other agents; a Copilot
 account's limits are also read by the account-limits dashboard's Copilot collector.
 
+**An alternate fits the running agent.** Goose's provider and Qwen Code's endpoint are fixed
+in the agent's process at launch, from the descriptor of the account the session was first
+bound to, and a replay changes only account-bound headers. So every move of a Goose or Qwen
+Code session to another account (a runtime switch, a `401` detour, an operator-initiated
+switch, a move off a removed account) considers only accounts the running agent can use
+unchanged: for Goose, accounts of the session's provider (`GOOSE_PROVIDER`); for Qwen Code,
+accounts of the session's base URL. An account that does not fit is not a permitted
+alternate, so a session with none waits out its limit as a session with no permitted
+alternate does (Q37). Serving a session from an account of another provider or endpoint
+takes a new launch.
+
 ## Verification
 
 - `crates/llm-api-proxy/tests/remote_goose_qwen_copilot.rs` (the real `serve-remote`, a

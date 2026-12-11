@@ -1,0 +1,12 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# A provider that answers only after a minute, so that a one-shot call's
+# deadline passes first.
+name: oneshot_slow_answer
+initialPrompt: Route this message
+timeline:
+  - llmResponse:
+      - assistant:
+          - content: '{"kind":"manager","reason":"too late"}'
+            relativeTime: 60000

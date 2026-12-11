@@ -1,0 +1,64 @@
+launch arguments:
+  -c
+  context_compaction.soft_threshold=0.75
+  --max-model-steps
+  8
+  -c
+  tui.auto_session_title_enabled=false
+  --disable-request-user-input
+  -c
+  context.foreign_personal_rules=false
+  -c
+  context.foreign_personal_skills=false
+  -c
+  run.subagent_delegation_mode="off"
+  -c
+  tools.web_search.mode="off"
+  -c
+  tui.editor_mode="vim"
+  -c
+  tui.reasoning_summaries=true
+  -c
+  tui.screen_mode="inline"
+  -c
+  tui.verbose_output="edits"
+  --sandbox-network
+  restricted
+environment:
+files:
+managed-home settings merged key by key:
+report:
+  disabled-tools web-fetch | unsupported | weakening: the bare `deny` rule web-fetch the removal falls back to: unverified: not measured: Muse documents named permission profiles, not rules
+  checkpointing | unsupported | Muse's rewind restores the conversation only
+  compaction.threshold | delivered | `-c context_compaction.soft_threshold=0.75`
+  compaction.auto | unsupported | Muse has no automatic-compaction switch
+  context-window | unsupported | Muse has no context-window setting
+  max-turns | partial | `--max-model-steps` is taken by `muse exec` only; `--max-model-steps 8`
+  headless-timeout | unsupported | Muse has no run time limit
+  session-retention-days | unsupported | unverified: `session_retention_days` accepts any value (`"x"`, `true`), so its effect was not established
+  prompt-history | unsupported | Muse has no prompt-history switch
+  session-titles | delivered | `-c tui.auto_session_title_enabled=false`
+  ask-user | delivered | `--disable-request-user-input`
+  output-style | unsupported | `output_style` is an unknown Muse setting
+  context.read-other-agents | delivered | `-c context.foreign_personal_rules=false`, `-c context.foreign_personal_skills=false`
+  subagent-delegation | delivered | `-c run.subagent_delegation_mode="off"`
+  web-search | delivered | `-c tools.web_search.mode="off"`
+  shell | unsupported | Muse has no shell setting
+  shell-timeout-secs | unsupported | `shell.timeout_ms` is an unknown Muse setting
+  tool-environment.inherit | unsupported | Muse has no tool-environment policy
+  tool-environment.exclude | unsupported | Muse has no tool-environment policy
+  additional-directories /opt/shared | unsupported | Muse has no additional-directory setting
+  dangerous-command-guard | unsupported | Muse has no destructive-command confirmation
+  ui.vim-mode | delivered | `-c tui.editor_mode="vim"`
+  ui.show-thinking | delivered | `-c tui.reasoning_summaries=true`
+  ui.show-costs | unsupported | Muse has no cost display setting
+  ui.tips | unsupported | Muse has no tips setting
+  ui.screen | delivered | `-c tui.screen_mode="inline"`
+  ui.transcript-detail | delivered | `-c tui.verbose_output="edits"`
+  agent-sandbox.enabled | delivered | holds with no setting: on (the `network` line's `--sandbox-network` keeps it on)
+  agent-sandbox.filesystem | delivered | holds with no setting: Muse's sandbox writes the workspace
+  agent-sandbox.denied-paths | unsupported | weakening: Muse's sandbox has no denied-path setting
+  agent-sandbox.network | partial | network allow-list → restricted; `--sandbox-network restricted`
+  agent-sandbox.allowed-domains | unsupported | Muse's sandbox takes no domain list (the agent stays stricter than asked)
+  lsp.enabled | unsupported | `lsp.enabled` is an unknown Muse setting
+  lsp.servers.rust-analyzer | unsupported | Muse has no language-server support

@@ -40,10 +40,26 @@
 //! It names no session. Its claims carry the executor id and organization of
 //! the SVID, as for `recording_upload`, plus the SVID's `owner_user_id`, the
 //! user the imported sessions belong to. The tenant middleware accepts it, in
-//! both deployment modes, on `POST /api/v1/sessions/import`
-//! ([`session_import_route`]) and on the recording routes; the recording
+//! both deployment modes, on `POST /api/v1/sessions/import` and the read-only
+//! `POST /api/v1/sessions/import/held` ([`session_import_route`]) and on the
+//! recording routes; the recording
 //! handlers then admit it only for a session that executor imported
 //! ([`authorize_recording_upload`]).
+//!
+//! # The `chat_history_import` scope
+//!
+//! A third scope of the same token, `chat_history_import`
+//! (`specs/Hub-Synced-Session-Search.md` § "The ingestion route", Decision
+//! 2; HSS6), admits the hub's chat-history ingestion route,
+//! `POST /api/v1/chat-history/import` ([`chat_history_import_route`]), and no
+//! other. It names no session; its claims are those of a `session_import`
+//! token ([`RecordingUploadTokens::mint_chat_history_import`]). The tenant
+//! middleware accepts it on a single-user server only, where the route is
+//! served; a multi-tenant server does not serve the route (`501`). An
+//! executor asks for it with `ControlMessage::IssueChatHistoryImportToken`
+//! ([`issue_chat_history_import_token`]), which a multi-tenant server's
+//! gateway refuses (`specs/Hub-Synced-Session-Search.md` § "How a device
+//! obtains the import token").
 //!
 //! The token is an HS256 JWT signed with a key derived (HMAC-SHA256,
 //! domain-separated) from the hub's session signing secret (`AH_JWT_SECRET`,
@@ -74,6 +90,10 @@ const RECORDING_UPLOAD_SCOPE: &str = "recording_upload";
 /// The `scope` claim of a token for importing an executor's native sessions.
 const SESSION_IMPORT_SCOPE: &str = "session_import";
 
+/// The `scope` claim of a token for sending a device's chats to its hub's
+/// chat-history ingestion route (HSS6).
+const CHAT_HISTORY_IMPORT_SCOPE: &str = "chat_history_import";
+
 /// What a recording-upload token may do, from its `scope` claim.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecordingUploadScope {
@@ -83,6 +103,10 @@ pub enum RecordingUploadScope {
     /// `session_import`: register the executor's imported sessions and upload
     /// their recordings (both deployment modes).
     SessionImport,
+    /// `chat_history_import`: send the device's chats to the hub's
+    /// chat-history ingestion route, and nothing else (single-user servers
+    /// only).
+    ChatHistoryImport,
 }
 
 /// Domain-separation tag for the signing-key derivation. Versioned so a future
@@ -119,12 +143,13 @@ impl RecordingUploadClaims {
         match self.scope.as_str() {
             RECORDING_UPLOAD_SCOPE => Some(RecordingUploadScope::RecordingUpload),
             SESSION_IMPORT_SCOPE => Some(RecordingUploadScope::SessionImport),
+            CHAT_HISTORY_IMPORT_SCOPE => Some(RecordingUploadScope::ChatHistoryImport),
             _ => None,
         }
     }
 }
 
-/// What one `session_import` token is issued for.
+/// What one `session_import` or `chat_history_import` token is issued for.
 #[derive(Debug, Clone, Copy)]
 pub struct SessionImportGrant<'a> {
     pub executor_id: &'a str,
@@ -252,13 +277,34 @@ impl RecordingUploadTokens {
         grant: SessionImportGrant<'_>,
         ttl: Duration,
     ) -> Result<String, ServerError> {
+        self.mint_unbound(SESSION_IMPORT_SCOPE, grant, ttl)
+    }
+
+    /// Mint a `chat_history_import` token for `grant`, valid for `ttl`: the
+    /// enrollment's credential for the hub's chat-history ingestion route
+    /// (`specs/Hub-Synced-Session-Search.md` § "The ingestion route").
+    pub fn mint_chat_history_import(
+        &self,
+        grant: SessionImportGrant<'_>,
+        ttl: Duration,
+    ) -> Result<String, ServerError> {
+        self.mint_unbound(CHAT_HISTORY_IMPORT_SCOPE, grant, ttl)
+    }
+
+    /// Mint a token of `scope` that names no session, for `grant`.
+    fn mint_unbound(
+        &self,
+        scope: &str,
+        grant: SessionImportGrant<'_>,
+        ttl: Duration,
+    ) -> Result<String, ServerError> {
         let now = chrono::Utc::now().timestamp();
         let ttl = i64::try_from(ttl.as_secs()).unwrap_or(i64::MAX / 2);
         let claims = RecordingUploadClaims {
             sub: format!("executor:{}", grant.executor_id),
             exp: usize::try_from(now.saturating_add(ttl)).unwrap_or(usize::MAX),
             iat: usize::try_from(now).unwrap_or_default(),
-            scope: SESSION_IMPORT_SCOPE.to_string(),
+            scope: scope.to_string(),
             sid: String::new(),
             executor_id: grant.executor_id.to_string(),
             org_id: grant.org_id.to_string(),
@@ -277,7 +323,8 @@ impl RecordingUploadTokens {
     }
 
     /// Validate a token's signature, expiry and scope. A `recording_upload`
-    /// token must name a session; a `session_import` token must not.
+    /// token must name a session; a `session_import` or
+    /// `chat_history_import` token must not.
     pub fn validate(&self, token: &str) -> Result<RecordingUploadClaims, ServerError> {
         let mut validation = Validation::new(Algorithm::HS256);
         validation.validate_exp = true;
@@ -294,9 +341,9 @@ impl RecordingUploadTokens {
         let well_formed = !claims.executor_id.is_empty()
             && match claims.scope_kind() {
                 Some(RecordingUploadScope::RecordingUpload) => !claims.sid.is_empty(),
-                Some(RecordingUploadScope::SessionImport) => {
-                    claims.sid.is_empty() && !claims.org_id.is_empty()
-                }
+                Some(
+                    RecordingUploadScope::SessionImport | RecordingUploadScope::ChatHistoryImport,
+                ) => claims.sid.is_empty() && !claims.org_id.is_empty(),
                 None => false,
             };
         if !well_formed {
@@ -391,11 +438,20 @@ pub async fn authorize_continuation_source_download(
     Ok(())
 }
 
-/// Whether `method` + `path` is the import registration route
-/// (`POST /api/v1/sessions/import`), the one route besides the recording
-/// routes that a `session_import` token is accepted on.
+/// Whether `method` + `path` is an import route: the registration
+/// (`POST /api/v1/sessions/import`) or the held lookup of the caller's own
+/// keys (`POST /api/v1/sessions/import/held`), the routes besides the
+/// recording routes that a `session_import` token is accepted on.
 pub fn session_import_route(method: &Method, path: &str) -> bool {
-    method == Method::POST && path == "/api/v1/sessions/import"
+    method == Method::POST
+        && (path == "/api/v1/sessions/import" || path == "/api/v1/sessions/import/held")
+}
+
+/// Whether `method` + `path` is the hub's chat-history ingestion route
+/// (`POST /api/v1/chat-history/import`), the one route a
+/// `chat_history_import` token is accepted on.
+pub fn chat_history_import_route(method: &Method, path: &str) -> bool {
+    method == Method::POST && path == crate::handlers::chat_history_import::CHAT_HISTORY_IMPORT_PATH
 }
 
 /// The validated claims a recording-upload request carried, inserted as a
@@ -489,7 +545,10 @@ pub async fn authorize_recording_upload(
         Some(RecordingUploadScope::SessionImport) => {
             return authorize_imported_session_upload(db, tenant, claims, session_id).await;
         }
-        None => {
+        // A `chat_history_import` token reaches no recording route (the
+        // tenant middleware admits it on the chat-history ingestion route
+        // only); refused here too, so the reach never rests on one layer.
+        Some(RecordingUploadScope::ChatHistoryImport) | None => {
             log_token_refused(session_id, "token_scope");
             return Err(ServerError::Forbidden(
                 "the token is not a recording-upload token".to_string(),
@@ -584,6 +643,8 @@ pub enum RecordingUploadRefusal {
          behalf of a user"
     )]
     NoOwner,
+    #[error("a multi-tenant server does not serve the chat-history import")]
+    ChatImportNotServed,
     #[error("{0}")]
     Internal(String),
 }
@@ -686,6 +747,54 @@ pub async fn issue_session_import_token(
                 executor_id,
                 org_id,
                 owner_user_id: owner_user_id.as_deref(),
+            },
+            RECORDING_UPLOAD_TOKEN_TTL,
+        )
+        .map_err(|err| RecordingUploadRefusal::Internal(err.to_string()))?;
+    Ok((token, RECORDING_UPLOAD_TOKEN_TTL.as_secs()))
+}
+
+/// Whether a gateway over `database` serves a multi-tenant server: a
+/// PostgreSQL store that the hub did not open in the single-owner mode
+/// (`Database::open_single_owner_postgres`). This is how the gateway
+/// recognises a hosted server for `session_import` (a PostgreSQL store,
+/// `authoritative_executor_tenant` in the access point), refined by the one
+/// single-user hub that also runs on PostgreSQL: a single-owner hub shares
+/// its own database with its gateway and serves the chat-history import.
+fn gateway_serves_multi_tenant(
+    backend: ah_local_db::connection::DatabaseBackend,
+    single_owner_postgres: bool,
+) -> bool {
+    backend == ah_local_db::connection::DatabaseBackend::Postgres && !single_owner_postgres
+}
+
+/// Issue a `chat_history_import` token to the executor of a fleet connection
+/// (`specs/Hub-Synced-Session-Search.md` § "How a device obtains the import
+/// token"). `executor_id` and `org_id` MUST be the connection's SVID-proven
+/// identity. Returns the token and its lifetime in seconds.
+///
+/// The token names no session and no owner: the chats it sends belong to the
+/// single-user hub's one member, whatever owner the SVID names. A
+/// multi-tenant server ([`gateway_serves_multi_tenant`]) refuses, because it
+/// does not serve the chat-history ingestion route (`501`); so does a
+/// gateway without a durable store, which cannot tell which server it is.
+pub async fn issue_chat_history_import_token(
+    database: Option<&Database>,
+    tokens: Option<&RecordingUploadTokens>,
+    executor_id: &str,
+    org_id: &str,
+) -> Result<(String, u64), RecordingUploadRefusal> {
+    let tokens = tokens.ok_or(RecordingUploadRefusal::NoSigningKey)?;
+    let database = database.ok_or(RecordingUploadRefusal::NoDatabase)?;
+    if gateway_serves_multi_tenant(database.backend(), database.is_single_owner_postgres()) {
+        return Err(RecordingUploadRefusal::ChatImportNotServed);
+    }
+    let token = tokens
+        .mint_chat_history_import(
+            SessionImportGrant {
+                executor_id,
+                org_id,
+                owner_user_id: None,
             },
             RECORDING_UPLOAD_TOKEN_TTL,
         )
@@ -841,6 +950,7 @@ mod tests {
                 history_exposed_repositories: Vec::new(),
                 priority: Default::default(),
                 origin_front_end: Default::default(),
+                workspace_facts: None,
                 governing_data_sources: Vec::new(),
             })
             .await
@@ -996,6 +1106,24 @@ mod tests {
         assert!(claims.sid.is_empty());
         assert_eq!(claims.owner_user_id.as_deref(), Some("alice"));
 
+        // HSS6: a `chat_history_import` token has the same shape.
+        let chat = tokens
+            .mint_chat_history_import(
+                SessionImportGrant {
+                    executor_id: "exec-a",
+                    org_id: "org-1",
+                    owner_user_id: None,
+                },
+                RECORDING_UPLOAD_TOKEN_TTL,
+            )
+            .expect("mint");
+        let chat = tokens.validate(&chat).expect("valid");
+        assert_eq!(
+            chat.scope_kind(),
+            Some(RecordingUploadScope::ChatHistoryImport)
+        );
+        assert!(chat.sid.is_empty());
+
         let upload = tokens.validate(&tokens.mint(grant(), RECORDING_UPLOAD_TOKEN_TTL).unwrap());
         assert_eq!(
             upload.expect("valid").scope_kind(),
@@ -1019,6 +1147,7 @@ mod tests {
         };
         for (scope, sid) in [
             (SESSION_IMPORT_SCOPE, "sess-1"),
+            (CHAT_HISTORY_IMPORT_SCOPE, "sess-1"),
             (RECORDING_UPLOAD_SCOPE, ""),
             ("admin", ""),
         ] {
@@ -1234,5 +1363,56 @@ mod tests {
             );
         }
         assert!(!text.contains(&token), "the token is never logged");
+    }
+
+    /// HSS6: the gateway refuses the chat-history import token on a
+    /// multi-tenant server (a PostgreSQL store not opened single-owner) and
+    /// issues it on a SQLite hub and on a single-owner PostgreSQL hub.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn only_a_multi_tenant_gateway_refuses_the_chat_history_import() {
+        use ah_local_db::connection::DatabaseBackend;
+        assert!(gateway_serves_multi_tenant(
+            DatabaseBackend::Postgres,
+            false
+        ));
+        assert!(!gateway_serves_multi_tenant(
+            DatabaseBackend::Postgres,
+            true
+        ));
+        assert!(!gateway_serves_multi_tenant(DatabaseBackend::Sqlite, false));
+    }
+
+    /// HSS6: on a SQLite hub the gateway issues a `chat_history_import` token
+    /// for the SVID's executor and organization, naming no session and no
+    /// owner; without a signer, or without a store, it refuses.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_sqlite_hub_issues_a_chat_history_import_token() {
+        let database = Database::open_in_memory().await.expect("database");
+        let tokens = RecordingUploadTokens::from_session_secret("hub-secret");
+        let (token, ttl) =
+            issue_chat_history_import_token(Some(&database), Some(&tokens), "exec-a", "org-1")
+                .await
+                .expect("issued");
+        assert_eq!(ttl, RECORDING_UPLOAD_TOKEN_TTL.as_secs());
+        let claims = tokens.validate(&token).expect("valid");
+        assert_eq!(
+            claims.scope_kind(),
+            Some(RecordingUploadScope::ChatHistoryImport)
+        );
+        assert_eq!(claims.executor_id, "exec-a");
+        assert_eq!(claims.org_id, "org-1");
+        assert!(claims.sid.is_empty());
+        assert_eq!(claims.owner_user_id, None);
+
+        assert!(matches!(
+            issue_chat_history_import_token(Some(&database), None, "exec-a", "org-1").await,
+            Err(RecordingUploadRefusal::NoSigningKey)
+        ));
+        assert!(matches!(
+            issue_chat_history_import_token(None, Some(&tokens), "exec-a", "org-1").await,
+            Err(RecordingUploadRefusal::NoDatabase)
+        ));
     }
 }

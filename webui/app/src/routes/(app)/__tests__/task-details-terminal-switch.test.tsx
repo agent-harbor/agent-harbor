@@ -453,7 +453,7 @@ describe('M8 center-panel Activity ⇄ Terminal switch', () => {
       within(main).getByTestId('breadcrumb-progress'),
       within(main).getByTestId('priority-light'),
       within(main).getByTestId('open-ide-desktop-actions'),
-      within(controls).getByTestId('semantic-search-toggle'),
+      within(controls).getByTestId('session-search'),
       within(main).getByTestId('task-details-right-sidebar-toggle'),
     ];
     for (let i = 0; i < order.length - 1; i++) {

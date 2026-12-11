@@ -132,6 +132,19 @@ impl CloudVmImageLauncher {
 
 #[async_trait]
 impl ProviderNativeImageLauncher for CloudVmImageLauncher {
+    /// Always: the cloud backend runs the session's agent in the guest as a
+    /// child VM session ([`ProviderNativeImageLaunchOutcome::delegated_vm_session`]),
+    /// and nothing delivers the task's Extension selection to that guest yet
+    /// (Department SaaS Connectors M7f S3, after SaaS M8 slice B2).
+    fn may_run_in_delegated_vm(
+        &self,
+        _runtime_type: &RuntimeType,
+        _artifact_kind: StartingPointArtifactKind,
+        _provider: &str,
+    ) -> bool {
+        true
+    }
+
     async fn launch_image_starting_point(
         &self,
         request: ProviderNativeImageLaunchRequest,

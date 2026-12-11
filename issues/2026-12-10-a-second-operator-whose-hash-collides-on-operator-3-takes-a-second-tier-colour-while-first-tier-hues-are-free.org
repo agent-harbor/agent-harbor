@@ -1,0 +1,59 @@
+#+TITLE: A second operator whose hash collides on operator-3 takes a second-tier colour while first-tier hues are free
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/shared/src/lib/activity-feed/feed-items.ts= (=operatorAuthor=)
+  :spec: =specs/Design-System/WebUI/activity-feed-gui.md= FST-4, § 1.1 Author roles and colours
+  :severity: medium -- with two or three operators the feed can draw one in operator-4..7 (a hue already used by operator-0..3 at another lightness) while distinct first-tier hues sit unused, against FST-4's stated outcome
+  :END:
+
+* Observed
+
+  =operatorAuthor= (webui/shared/src/lib/activity-feed/feed-items.ts:1045-1057@0abed1535a):
+
+  #+begin_src ts
+  index = fnv1a(id) % 4;
+  for (let step = 0; step < 8 && taken.has(index); step++) index = (index + 1) % 8;
+  #+end_src
+
+  On a collision it steps through all eight indices from the hash. An
+  operator hashing to 3 when 3 is taken gets 4 (rose 350 at another
+  lightness, the hue of operator-0) even when 0, 1 and 2 are free. E.g. A
+  hashes to 0, B to 3, C to 3: C gets operator-4, the same hue as A, while
+  orchid (1) and lilac (2) are unused. The code's own comment (feed-items.ts:1049-1051)
+  and tokens.css:29-31@0abed1535a ("so the first four operators of a session
+  use 0..3; 4..7 only serve a fifth operator and up") say otherwise.
+
+* Expected
+
+  activity-feed-gui.md:78-83@0abed1535a, FST-4: "a stable hash (FNV-1a
+  32-bit) of the operator's identity [...] modulo 4, so the first four
+  operators of a session draw from the four hues of =operator-0..3=; an
+  operator that hashes to a taken index takes the next free one of the
+  eight =operator-0..7=." The two halves disagree for a collision on index
+  3 (or on 2 with 3 taken, etc.): "next free one of the eight" read as
+  index+1 mod 8 reaches 4..7 before the free first-tier indices. The
+  promised outcome (first four in 0..3) needs the step to wrap within 0..3
+  while any of them is free, then use 4..7.
+
+* Evidence
+
+  Inferred from code reading of =operatorAuthor=; commit e2d93040f5 (spec,
+  2026-12-01) states "No code change is needed: operatorAuthor [...]
+  steps to the next free index of eight", but the reworded FST-4 also
+  added the "first four ... draw from operator-0..3" outcome that this
+  stepping does not give.
+
+* Reproduction / test idea
+
+  In feed-authors.test.ts, find three account ids whose =fnv1a(id) % 4= are
+  0, 3, 3 and build a session with a =user_input= from each; assert the
+  three operators' =operatorIndex= are all in 0..3 and distinct. Today the
+  third is 4.
+
+* Related
+
+  FEED-4 (activity-feed.md, owns the promise); FST-3 tier plan; tokens.css header comment.

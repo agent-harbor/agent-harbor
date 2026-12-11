@@ -1,0 +1,76 @@
+#+TITLE: The milestone lint gate counts a spelling dictionary change as code, and builds =ah= for a docs commit
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-07
+  :observed_in: a commit on nixos-ci-bare-003 (agent-harbor =notif-routing-a12-backends-spec= @ 4b769d96716, cut from =agents=); the gate's code as on =agents= @ 5033771d3a3
+  :area: =scripts/hooks/ah_lint_gate.py= (=DOCS_DIRECTORIES=, =DOCS_SUFFIXES=, =NON_DOCS_PATHSPEC=, =is_docs_only=, =binary_is_fresh=), the =milestone-lint= and =milestone-status-gate= hooks in =.pre-commit-config.yaml=
+  :END:
+
+* Observed
+
+  A commit that staged a spec, a milestone file and =.cspell.json= (one word,
+  =SESSIONSTATE=, which the spec edit used) ran the =milestone-lint= hook, and
+  the hook ran =cargo build --locked -p ah-cli --bin ah= before linting the
+  milestone file. The whole commit took 29 minutes (18:42 to 19:11 EET, at
+  =CARGO_BUILD_JOBS=6=). Its only Rust-relevant input was a spelling word.
+  Without the =.cspell.json= change, the same commit would have linted with
+  the =ah= already in the target directory, or deferred the lint, and built
+  nothing.
+
+  The classification, run against the synced script:
+
+  #+begin_example
+  >>> is_docs_only(['specs/UI-Introspection-and-Steering-Broker.md', 'milestones/Notification-Routing.milestones.org'])
+  True
+  >>> is_docs_only(['.cspell.json', 'specs/UI-Introspection-and-Steering-Broker.md', 'milestones/Notification-Routing.milestones.org'])
+  False
+  #+end_example
+
+  =is_docs_only= accepts only paths under =specs/=, =docs/=, =milestones/= and
+  =issues/=, plus =*.md= and =*.org=. Anything else counts as code, including
+  configuration that no Rust build reads. =binary_is_fresh= uses the same
+  boundary (=NON_DOCS_PATHSPEC=), so a dictionary edit also makes every
+  existing =ah= binary stale.
+
+  This is not rare. A spec edit that coins a word must add it to
+  =.cspell.json= or the =cspell= hook fails, and 230 commits on =agents= since
+  2026-11-01 touch =.cspell.json=. Each one that also stages a milestone or
+  plan file pays a cold or warm =ah-cli= build: about 25 minutes, and on a
+  cold target directory the roughly 10 GiB of writes that
+  =issues/2026-11-08-the-milestone-hooks-build-ah-for-a-docs-only-commit-and-no-hook-checks-free-disk-before-cargo.org=
+  was about.
+
+  In this session the build also ran inside the agent's recorded process
+  tree, and the session was SIGTERMed twice during it; see
+  =issues/2026-12-04-the-recorders-memory-guard-ends-the-whole-agent-session-when-its-agent-builds.org=,
+  "Further occurrence, 2026-12-07".
+
+* Expected
+
+  The gate's own docstring gives its purpose: build =ah= when the commit
+  "changes the linter", not for the commonest commit that edits a milestone
+  file. The 2026-11-08 issue's fix settled which commits build nothing, and
+  listed only the documentation directories and suffixes. No spec decides
+  whether configuration outside those (spelling dictionaries, markdownlint,
+  prettier or vale settings) counts as code. Not specified. Proposed:
+
+  - A commit builds =ah= only when it stages a path that can change the
+    =ah= binary: the Cargo manifests and lock, =crates/=, =.cargo/=,
+    =rust-toolchain*=, build scripts and whatever else the =ah-cli= build
+    reads. This is an allowlist of build inputs, not a denylist of docs.
+  - At minimum, spelling and prose-lint configuration (=.cspell.json=,
+    =*.dic=, =.markdownlint*=, =.vale*=, =.prettierrc*=) joins the docs side
+    of =is_docs_only= and =NON_DOCS_PATHSPEC=. =scripts/test_ah_lint_gate.py=
+    gains a case for a spec plus milestone plus =.cspell.json= commit.
+
+* Evidence
+
+  - =scripts/hooks/ah_lint_gate.py=, lines 49 to 73: =DOCS_DIRECTORIES=,
+    =DOCS_SUFFIXES=, =NON_DOCS_PATHSPEC= and =is_docs_only=.
+  - =.pre-commit-config.yaml=, hook =milestone-lint=
+    (=entry: python3 scripts/hooks/ah_lint_gate.py lint=,
+    =files: \.(milestones|plan)\.org$=).
+  - =git log --since=2026-11-01 --oneline origin/agents -- .cspell.json | wc -l=
+    → 230.

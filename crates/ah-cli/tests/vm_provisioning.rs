@@ -88,6 +88,7 @@ fn vm_provisioning_mints_jwt_and_stages_share() {
         feature_set_hint: &features,
         session_id: Some("test-vm-session"),
         lease_id: None,
+        max_instance_deadline: None,
     };
 
     let outcome = vm_provisioning::stage_for_vm(vm_id, &cfg).expect("stage_for_vm");

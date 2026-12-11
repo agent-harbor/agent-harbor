@@ -155,9 +155,14 @@ pub async fn respond_to_session_question(
     Extension(authenticated): Extension<AuthenticatedTenantPrincipal>,
     State(state): State<AppState>,
     Path((session_id, request_id)): Path<(String, String)>,
-    Json(request): Json<RespondToFeedbackRequest>,
+    Json(mut request): Json<RespondToFeedbackRequest>,
 ) -> ServerResult<Json<Value>> {
     require_tenant_session_row(&state, &tenant_ctx, &session_id).await?;
+    // One answer payload whichever kind of request is held (`optionIds`,
+    // `confirm`, `text`); the feedback route's `selectedOptions` and
+    // `confirmed` stay accepted (specs/REST-Service/API.md § Answer a held
+    // question, the proposed amendment of 2026-12-02).
+    request.response = with_both_answer_spellings(request.response);
 
     // A feedback request of this session: the task-scoped route's answer.
     if let Ok(fid) = request_id.parse::<i64>() {
@@ -234,6 +239,28 @@ pub async fn respond_to_session_question(
         "accepted": true,
         "deliverer": "human",
     })))
+}
+
+/// `response` with each answer key in both spellings: the canonical
+/// `optionIds` and `confirm`, and the feedback route's `selectedOptions` and
+/// `confirmed`. Whichever is present fills the other, so a held question of
+/// either kind reads the answer in the spelling it expects. A key already
+/// given in both spellings is left as given.
+pub(crate) fn with_both_answer_spellings(mut response: Value) -> Value {
+    if let Value::Object(map) = &mut response {
+        for (canonical, feedback) in [("optionIds", "selectedOptions"), ("confirm", "confirmed")] {
+            match (map.get(canonical).cloned(), map.get(feedback).cloned()) {
+                (Some(value), None) => {
+                    map.insert(feedback.to_string(), value);
+                }
+                (None, Some(value)) => {
+                    map.insert(canonical.to_string(), value);
+                }
+                _ => {}
+            }
+        }
+    }
+    response
 }
 
 #[cfg(test)]
@@ -356,6 +383,68 @@ mod tests {
         assert_eq!(
             answer_text(&json!({ "confirm": false }), &[]).unwrap(),
             "No"
+        );
+    }
+
+    /// Note 743, finding (3): one answer payload for both kinds of held
+    /// request. The canonical `optionIds` / `confirm` reach a feedback
+    /// request, which reads `selectedOptions` / `confirmed`, and the feedback
+    /// spelling reaches a parked question, which reads `optionIds` /
+    /// `confirm`. Control: a free-form `text` answer passes unchanged.
+    ///
+    /// @tag ah-rest-server questions
+    /// @spec specs/REST-Service/API.md#answer-a-held-question
+    #[test]
+    fn either_answer_spelling_reaches_either_kind_of_request() {
+        use ah_rest_api_contract::{FeedbackType, RespondToFeedbackRequest};
+        let feedback_options: Vec<ah_rest_api_contract::FeedbackOption> = serde_json::from_value(
+            json!([{"id": "a", "label": "Developer ID"}, {"id": "b", "label": "Ad-hoc"}]),
+        )
+        .expect("feedback options");
+        let canonical = with_both_answer_spellings(json!({"optionIds": ["b"]}));
+        let as_feedback = RespondToFeedbackRequest {
+            response: canonical,
+            comment: None,
+        };
+        assert!(
+            as_feedback
+                .validate_for_feedback(FeedbackType::Options, Some(&feedback_options))
+                .is_ok(),
+            "a feedback request takes the canonical optionIds"
+        );
+        let confirm = with_both_answer_spellings(json!({"confirm": true}));
+        assert!(
+            RespondToFeedbackRequest {
+                response: confirm,
+                comment: None
+            }
+            .validate_for_feedback(FeedbackType::Confirmation, None)
+            .is_ok(),
+            "a feedback confirmation takes the canonical confirm"
+        );
+
+        let options = vec![
+            option("a", "Developer ID", None),
+            option("b", "Ad-hoc", None),
+        ];
+        let feedback_spelling = with_both_answer_spellings(json!({"selectedOptions": ["b"]}));
+        assert_eq!(
+            answer_text(&feedback_spelling, &options).expect("a parked question takes it"),
+            "Ad-hoc"
+        );
+        let gate = vec![
+            option("y", "Allow once", Some(PermissionOptionKind::AllowOnce)),
+            option("n", "Reject", Some(PermissionOptionKind::RejectOnce)),
+        ];
+        let confirmed = with_both_answer_spellings(json!({"confirmed": false}));
+        assert_eq!(
+            answer_text(&confirmed, &gate).expect("a parked gate takes it"),
+            "Reject"
+        );
+
+        assert_eq!(
+            with_both_answer_spellings(json!({"text": "v2"})),
+            json!({"text": "v2"})
         );
     }
 }

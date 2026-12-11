@@ -192,8 +192,51 @@ pub fn host_servers_document(config: &crate::config::ConfigResult) -> serde_json
 
 impl DeclaredEnrollments {
     /// The declarations of `config`'s host layers ([`host_servers_document`]).
+    ///
+    /// Under a test run a declaration of a server off this host is not an
+    /// entry but an error ([`Self::refusing_servers_off_host_under_test`]).
     pub fn from_config(config: &crate::config::ConfigResult) -> Self {
-        Self::from_resolved(&host_servers_document(config))
+        Self::from_resolved(&host_servers_document(config)).refusing_servers_off_host_under_test()
+    }
+
+    /// Under a test run, turn every declaration (and a vault join) of a server
+    /// off this host into an error, so the daemon neither signs in to it nor
+    /// joins its vault, and reports why (`super::test_isolation`). A no-op
+    /// outside a test run.
+    pub fn refusing_servers_off_host_under_test(mut self) -> Self {
+        let mut kept = Vec::with_capacity(self.entries.len());
+        for entry in std::mem::take(&mut self.entries) {
+            match super::test_isolation::refusal_under_test(&entry.url) {
+                Some(message) => {
+                    tracing::warn!(
+                        component = "ah-fleet-reconcile",
+                        server = %entry.url,
+                        "{message}"
+                    );
+                    self.errors.push(DeclarationError {
+                        catalog_name: entry.catalog_name,
+                        url: Some(entry.url),
+                        message,
+                    });
+                }
+                None => kept.push(entry),
+            }
+        }
+        self.entries = kept;
+        if let Some(join) = self.vault_join.take() {
+            match super::test_isolation::refusal_under_test(&join.url) {
+                Some(message) => {
+                    tracing::warn!(component = "ah-fleet-reconcile", server = %join.url, "{message}");
+                    self.vault_join_errors.push(DeclarationError {
+                        catalog_name: join.catalog_name.clone(),
+                        url: Some(join.url.clone()),
+                        message,
+                    });
+                }
+                None => self.vault_join = Some(join),
+            }
+        }
+        self
     }
 
     /// Parse the declarations out of a document's `servers` table. The

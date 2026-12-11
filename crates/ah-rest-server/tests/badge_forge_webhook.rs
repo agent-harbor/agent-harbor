@@ -41,8 +41,7 @@ use ah_bot_manager::adapters::gitlab::signature::{
 };
 use ah_bot_manager::{CreateChannelParams, CreateOrgInstallParams};
 use ah_domain_types::telemetry_badge::{
-    BadgeOrgExclusions, BadgePullRequestAction, BadgePullRequestObservation, BadgeWindow,
-    TelemetryBadgeConfig,
+    BadgePullRequestAction, BadgePullRequestObservation, BadgeWindow, TelemetryBadgeConfig,
 };
 use ah_local_db::{
     BadgeLedgerStore, BadgeObserver, CreateTaskParams, DEFAULT_TENANT_ID, TaskId, TaskStore,
@@ -537,6 +536,15 @@ impl Harness {
                 "badge_attributed_commits",
                 "user_id, repo_fingerprint, commit_sha, first_observed_at, lines_added",
             ),
+            (
+                "badge_commit_org_observations",
+                "user_id, repo_fingerprint, commit_sha, org_id, first_observed_at, lines_added",
+            ),
+            (
+                "badge_pr_org_observations",
+                "user_id, repo_fingerprint, forge_kind, pr_number, org_id, first_observed_at",
+            ),
+            ("badge_owner_orgs", "user_id, org_id, first_recorded_at"),
             (
                 "badge_user_rollups",
                 "user_id, bucket_start, config_revision, rollup",
@@ -1293,7 +1301,6 @@ async fn forge_deliveries_resolve_their_install_by_signed_installation_or_hook_u
     .fetch_one(h.state.db.pool())
     .await
     .expect("alice's request fingerprint");
-    let no_exclusions = BadgeOrgExclusions::default();
     for (user, org, number, head) in [
         (BOB, "another-organization", 5, "9".repeat(40)),
         (BOB, "another-organization", 6, github_head.clone()),
@@ -1304,7 +1311,6 @@ async fn forge_deliveries_resolve_their_install_by_signed_installation_or_hook_u
                 &BadgeObserver {
                     user_id: user,
                     org_id: org,
-                    exclusions: &no_exclusions,
                 },
                 &BadgePullRequestObservation {
                     session_id: format!("s-{user}-{number}"),

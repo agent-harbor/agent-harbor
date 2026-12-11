@@ -405,6 +405,7 @@ fn e2e_desktop_session_agent_owned_not_reaped() {
         .args([
             "agent",
             "start",
+            "--no-sandbox",
             "--agent",
             "acp",
             "--non-interactive",
@@ -428,7 +429,14 @@ fn e2e_desktop_session_agent_owned_not_reaped() {
     let output = child.reliable_wait_with_output().expect("wait agent start probe");
     env.log_output(
         "agent-start-probe",
-        &["agent", "start", "--agent", "acp", "--with-desktop"],
+        &[
+            "agent",
+            "start",
+            "--no-sandbox",
+            "--agent",
+            "acp",
+            "--with-desktop",
+        ],
         &output,
     );
     env.assert_success("agent start probe", &output);

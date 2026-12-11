@@ -1,0 +1,33 @@
+#+TITLE: The activation docs-contract test still expects a sentence the nix-darwin hand-over change removed from the spec
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-09
+  :observed_in: agent-harbor at ea0ca6a862 (agents) and later, nixos-ci-bare-003, =cargo nextest run -p ah-cli -E 'binary(=daemon_deployed_version_activation)'=; fails on every run
+  :area: =crates/ah-cli/tests/daemon_installed_version_activation.rs= (=m2_milestone_and_package_docs_track_nix_activation_contract=), =specs/Daemon-Hot-Upgrades.md=
+  :END:
+
+* Observed
+
+  #+begin_example
+  Daemon-Hot-Upgrades.md Nix contract missing `The current nix-darwin
+  module uses the same installed-version activation command`
+  #+end_example
+
+  The test asserts that =specs/Daemon-Hot-Upgrades.md= contains that
+  sentence. 9dd8a4818f ("fix(nix-darwin): hand the user's daemon over from
+  a LaunchAgent, not the root activation", 2026-11-14) removed it from the
+  spec, and the test was not updated, so it fails on every run since.
+
+* Expected
+
+  The contract test pins what the spec says now: the nix-darwin module
+  hands the user's daemon over from a LaunchAgent. The test should assert
+  the spec's current wording of that contract, not the removed sentence.
+
+* Notes
+
+  Found while running the activation suite for the hand-over port fix
+  (=pin13-successor-closes-exec-listeners=); 34 of its 35 tests pass, and
+  this one fails the same way without that change.

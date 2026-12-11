@@ -307,7 +307,7 @@ test.describe('Layout and Navigation Tests', () => {
       // The downloads are the Share popup's (operator, 2026-11-19); the session
       // selector is the status bar's.
       const share = header.getByTestId('share-button');
-      const semanticSearchToggle = page.getByTestId('semantic-search-toggle');
+      const searchBox = page.getByTestId('session-search');
       const rightToggle = page.getByTestId('task-details-right-sidebar-toggle');
 
       await expect(header).toBeVisible();
@@ -315,19 +315,19 @@ test.describe('Layout and Navigation Tests', () => {
       await expect(headerControls).toBeVisible();
       await expect(openIdeControl).toBeVisible();
       await expect(share).toBeVisible();
-      await expect(semanticSearchToggle).toBeVisible();
+      await expect(searchBox).toBeVisible();
       await expect(rightToggle).toBeVisible();
 
       await expectLocatorInside(header, breadcrumbs);
       await expectLocatorInside(header, headerControls);
       await expectLocatorInside(header, openIdeControl);
       await expectLocatorInside(header, share);
-      await expectLocatorInside(header, semanticSearchToggle);
+      await expectLocatorInside(header, searchBox);
       await expectLocatorInside(header, rightToggle);
 
       await expectLocatorsDoNotOverlap(share, openIdeControl);
-      await expectLocatorsDoNotOverlap(openIdeControl, semanticSearchToggle);
-      await expectLocatorsDoNotOverlap(semanticSearchToggle, rightToggle);
+      await expectLocatorsDoNotOverlap(openIdeControl, searchBox);
+      await expectLocatorsDoNotOverlap(searchBox, rightToggle);
     } finally {
       await context.cleanup();
       await defaultContext.cleanup();

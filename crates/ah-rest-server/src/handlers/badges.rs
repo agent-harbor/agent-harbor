@@ -470,6 +470,7 @@ async fn config_response(
             included: inclusion.included(),
             hidden: inclusion.hidden,
             opted_out: inclusion.opted_out,
+            former_member: inclusion.former_member,
             org_id: inclusion.org_id,
         })
         .collect();

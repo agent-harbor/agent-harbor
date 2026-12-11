@@ -12,6 +12,7 @@
 
 pub mod account_limits;
 pub mod account_policy;
+pub mod agent_config;
 pub mod ask;
 pub mod badges;
 pub mod branch;
@@ -28,6 +29,7 @@ pub mod duration;
 pub mod execution_profiles;
 pub mod experimental;
 pub mod extensions;
+pub mod fleet_balance;
 pub mod fleetctl;
 pub mod history;
 pub mod host_section;
@@ -35,6 +37,7 @@ pub mod import;
 pub mod inbound_email;
 pub mod inbox;
 pub mod intents;
+pub mod key_scopes;
 pub mod llm_policy;
 pub mod llm_provider;
 pub mod llm_proxy;

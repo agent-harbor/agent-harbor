@@ -51,7 +51,7 @@ or CLI spec changed in between.
   fixes. Isolated review runs them concurrently, capped by `--jobs`. There is
   no way to describe a mixture of the two, or to make a step conditional.
 - **Concurrent reviewers do not know about each other.** Isolated reviewers
-  share nothing until the coordinator merge. `ah agent monitor` already carries
+  share nothing until the coordinator merge. `ah agent notifications` already carries
   `issue.confirmed`, a substrate-verified pointer to a confirmed defect
   ([Agent-Notification-Channel.md § An issue was confirmed](../Agent-Notification-Channel.md#an-issue-was-confirmed)).
   It is delivered to the confirming session's supervisor, not to its siblings.

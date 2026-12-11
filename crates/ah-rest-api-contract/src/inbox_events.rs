@@ -42,12 +42,17 @@ pub struct InboxChanged {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub claims: Vec<String>,
     /// Why the frame was sent: any of `entered`, `left`, `claim`, `rank`
-    /// (the order or an item's content changed).
+    /// (the order or an item's content changed), `cursor`.
     pub reasons: Vec<InboxChangeReason>,
     /// When the inbox's order changes next with no event, as
     /// `GET /api/v1/inbox`'s `nextChangeAt`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_change_at: Option<DateTime<Utc>>,
+    /// The caller's cursors that moved, with reason `cursor`
+    /// (`specs/REST-Service/API.md` § "Inbox cursors"): a front-end showing a
+    /// cursor's item follows a move made in another.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cursors: Vec<crate::InboxCursorPosition>,
 }
 
 /// One reason of an [`InboxChanged`] frame.
@@ -59,6 +64,8 @@ pub enum InboxChangeReason {
     Left,
     Claim,
     Rank,
+    /// One of the caller's inbox cursors moved (`cursors`).
+    Cursor,
 }
 
 /// The reader must read `GET /api/v1/inbox` again: the stream starts, or it
@@ -103,6 +110,7 @@ mod tests {
             claims: Vec::new(),
             reasons: vec![InboxChangeReason::Left],
             next_change_at: None,
+            cursors: Vec::new(),
         };
         assert_eq!(
             serde_json::to_value(&changed).expect("json"),

@@ -1,0 +1,48 @@
+#+TITLE: The OpenCode launcher ignores --output-format, so json and basic-text launch OpenCode's default output
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (spec-vs-implementation audit ah-3p-b, code reading)
+  :area: =crates/ah-agents/src/opencode.rs= (=OpenCode::prepare_launch=)
+  :spec: =specs/3rd-Party-Agents/OpenCode.md= § Agent Harbor Output Options Mapping
+  :severity: medium -- a caller asking for json gets OpenCode's human text with no warning or failure
+  :classification: DIFFERS
+  :END:
+
+* Observed
+  =prepare_launch= reads only =output_config.non_interactive= (and
+  =config.interactive=) to choose =opencode run=
+  (=opencode.rs:761-768@0abed1535a=); it adds =--dir=, =--title ""= and
+  =--model=, but never looks at =config.output_config.output_format=.
+  =rg 'output_format|"-q"|"--format"|"-f"' crates/ah-agents/src/opencode.rs=
+  finds only a test fixture (=opencode.rs:1161=, =OutputFormat::Text=). So
+  =--output-format=json= and =--output-format=basic-text= produce the same argv
+  as =text=. By contrast the Codex launcher maps =Json=/=StreamJson= to
+  =exec --json= (=codex.rs:2338-2349@0abed1535a=).
+
+* Expected
+  =specs/3rd-Party-Agents/OpenCode.md:362-389@0abed1535a=:
+  | =--output-format=basic-text= | basic-text | =-q= / =--quiet= | Disables spinner, quiet mode |
+  | =--output-format=json= | json | =-f json= | JSON output in non-interactive mode |
+  and the "Supported Combinations" rows =json ... yes ✓ -f json=,
+  =basic-text + json ... ✓ -q -f json=, =stream-json ... ✗ ... Fallback json=.
+  (The table's row "basic | stream-json | native" at :379 is also mis-columned.)
+  Note: the upstream flag names themselves (=-f json= vs =run --format json=,
+  =-q=) were written for OpenCode 0.6.3 and should be rechecked against the
+  pinned 1.14.31-1.19.x before implementing.
+
+* Evidence
+  Inferred from code reading, not executed.
+  - =sed -n 755,830p crates/ah-agents/src/opencode.rs=
+  - =rg -n 'output_format' crates/ah-agents/src/opencode.rs=
+
+* Reproduction / test idea
+  Unit test in =crates/ah-agents/src/opencode.rs= next to
+  =test_opencode_prepare_launch_noninteractive_uses_run_subcommand=: set
+  =output_config.output_format = OutputFormat::Json=, =non_interactive = true=,
+  and assert the argv carries OpenCode's JSON-format flag (today it does not).
+
+* Related
+  - =specs/Output-Modes.md= § Strict mode (=--strict-output-spec= is parsed but never read: claimed separately by ah-3p-b)

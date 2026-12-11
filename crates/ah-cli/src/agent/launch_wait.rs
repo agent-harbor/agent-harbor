@@ -666,7 +666,7 @@ impl<'a> LaunchWait<'a> {
 /// ends here, so no guard of `AgentStartArgs::run` will), and the launch ends
 /// by the signal, as the launch would have under `exec`, which it had not
 /// reached yet.
-async fn stop_before_spawn(
+pub(crate) async fn stop_before_spawn(
     location: Option<&crate::session_priority::AdoptedRowLocation>,
     received: ReceivedSignal,
 ) -> ! {
@@ -996,6 +996,53 @@ pub(crate) struct HandedOver {
     pub(crate) signals: tokio::sync::mpsc::UnboundedReceiver<ReceivedSignal>,
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl HandedOver {
+    /// Stop handling the stop signals, and return one that reached the
+    /// launch before the handling stopped and was not acted on yet (the
+    /// caller acts on it: [`stop_before_spawn`] at a launch's handoff, or
+    /// [`die_by`] once its row is settled).
+    ///
+    /// With `restore_prior`, each signal that had the default action when the
+    /// handling was installed gets it back, **before** the handling's actions
+    /// are removed, so a signal arriving meanwhile takes the default action
+    /// rather than reach `signal-hook-registry`'s handler with no action left
+    /// (which ignores it: the registry does not restore the default by
+    /// itself). Without it, only the actions are removed, and the registry's
+    /// handler stays installed.
+    ///
+    /// # Hazard
+    ///
+    /// The registry installs its handler for a signal only when it first
+    /// registers an action for it, and keeps it registered, as far as it
+    /// knows, after this. So after a release with `restore_prior`, a later
+    /// `signal-hook`, `tokio::signal` or other `signal-hook-registry`
+    /// registration of one of these signals in this process silently never
+    /// runs: the kernel delivers the signal by its default action. Restore
+    /// only where nothing in the process registers these signals through the
+    /// registry afterwards (a forwarder with `sigaction` of its own, or none);
+    /// an arm that does (the ACP arm's
+    /// `ah_agents::agent_process_group::retire_agents_on_termination_signals`,
+    /// the macOS Seatbelt stand-in's `signal_hook::iterator::Signals`
+    /// forwarder) releases without it.
+    pub(crate) fn release(mut self, restore_prior: bool) -> Option<ReceivedSignal> {
+        if restore_prior {
+            for signal in &self._listener.default_before {
+                // SAFETY: restores the default action, which needs no handler.
+                unsafe {
+                    libc::signal(*signal, libc::SIG_DFL);
+                }
+            }
+        }
+        // Read after the restore: a signal the handling took before it, and
+        // has not acted on, is the caller's. (A record still in flight from
+        // the handler to the reader task is not seen.)
+        let pending = self.signals.try_recv().ok();
+        drop(self);
+        pending
+    }
+}
+
 /// The stop signals of a launch about to register its own session row,
 /// handled from **before** the row is written: installed, not yet acted on.
 /// Turned into [`AdoptedStopSignals`] once the row is registered
@@ -1160,6 +1207,9 @@ async fn watch_before_spawn(
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) struct StopSignalListener {
     actions: Vec<signal_hook_registry::SigId>,
+    /// The stop signals whose disposition was the default action when this
+    /// was installed ([`HandedOver::release`]).
+    default_before: Vec<libc::c_int>,
     reader: tokio::task::JoinHandle<()>,
     /// The tree-wide stops the command supervisor wrote down (macOS; read by
     /// the actions, closed once the last of them is gone).
@@ -1235,6 +1285,19 @@ fn record_channel() -> std::io::Result<(RecordWriter, RecordReader)> {
     ))
 }
 
+/// Whether `signal`'s current disposition is the default action.
+#[cfg(unix)]
+fn is_default(signal: libc::c_int) -> std::io::Result<bool> {
+    // SAFETY: a null new action only queries; `current` is written on success.
+    unsafe {
+        let mut current: libc::sigaction = std::mem::zeroed();
+        if libc::sigaction(signal, std::ptr::null(), &mut current) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(current.sa_sigaction == libc::SIG_DFL)
+    }
+}
+
 /// Whether `signal`'s current disposition is "ignore".
 #[cfg(unix)]
 fn is_ignored(signal: libc::c_int) -> std::io::Result<bool> {
@@ -1266,6 +1329,7 @@ impl StopSignalListener {
             let _ = tree_stops.open(None);
         }
         let mut actions = Vec::with_capacity(STOP_SIGNALS.len());
+        let mut default_before = Vec::new();
         let unregister = |actions: Vec<signal_hook_registry::SigId>| {
             for id in actions {
                 signal_hook_registry::unregister(id);
@@ -1280,6 +1344,9 @@ impl StopSignalListener {
                     unregister(actions);
                     return Err(error);
                 }
+            }
+            if is_default(signal).unwrap_or(false) {
+                default_before.push(signal);
             }
             let writer = std::sync::Arc::clone(&writer);
             let stops = std::sync::Arc::clone(&tree_stops);
@@ -1330,6 +1397,7 @@ impl StopSignalListener {
         Ok((
             Self {
                 actions,
+                default_before,
                 reader,
                 _tree_stops: tree_stops,
             },

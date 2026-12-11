@@ -1,0 +1,61 @@
+#+TITLE: =ah task create= refuses the documented =--repo=, =--branch=, =--crate-metadata-commits= and per-provider workspace options, and =ah task --remote= does not parse
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/task.rs= (=TaskCreateArgs=), =crates/ah-cli/src/lib.rs= (=Cli::repo=, =Commands::Task=)
+  :spec: =specs/CLI/task.md= § "4.1 ah task" OPTIONS lines 390-404, Notes line 516, Cloud Agent Support lines 556-560, § "ah task --remote (alias)" lines 202-216, synopsis line 142 @0abed1535a
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =TaskCreateArgs= (=crates/ah-cli/src/task.rs:455-845@0abed1535a=) has:
+
+  - no =--repo=: the only =--repo= is the top-level, non-global
+    =Cli::repo= (=crates/ah-cli/src/lib.rs:355-356=), accepted as
+    =ah --repo X task create= but refused after =create=;
+  - no =--branch=: the branch is the positional =BRANCH= only;
+  - no =--crate-metadata-commits= alias on =--create-metadata-commits=
+    (=task.rs:677-682=);
+  - no =--copilot-workspace=, =--cursor-workspace=, =--jules-workspace=.
+
+  =Commands::Task= has a required subcommand (=lib.rs:469-472=), so the
+  documented forms =ah task [OPTIONS] [BRANCH_NAME]= and
+  =ah task --remote user@host ...= are refused; the working form is
+  =ah task create --remote ...=.
+
+* Expected
+
+  =specs/CLI/task.md:390-404@0abed1535a=: =ah task [OPTIONS] [BRANCH_NAME]=
+  with =--repo <PATH|URL>= and =--branch <NAME>=; line 516: "Alias:
+  =--crate-metadata-commits= is accepted as a synonym"; lines 556-560 list
+  the provider workspace options; lines 142, 204-216: "=ah task --remote
+  <user@host[:port]>= is retained as an alias for =ah ssh=" (also
+  =docs/guides/remote-sessions.md:112=, =specs/SSH-Remote-Sessions.md:414=).
+  Either the binary accepts these or the spec writes =ah task create= and
+  drops the options it does not have.
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Inferred from the clap definitions; =crates/ah-cli/tests/cli_doc_flag_parity.rs=
+  does not cover =ah task create=, so nothing checks this block.
+
+* Related
+
+  Adding the =ah task create= block to =cli_doc_flag_parity.rs= would keep
+  it in step.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  =ah task create t --repo . --prompt x= -> =unexpected argument '--repo'=;
+  =ah task create --branch t --prompt x= -> =unexpected argument '--branch'=;
+  =ah task --remote u@h --prompt x= -> requires a subcommand.

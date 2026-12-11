@@ -1,0 +1,61 @@
+#+TITLE: A daemon-launched runner's reports reach its task executor's socket, which stores none
+
+* Issue
+  :PROPERTIES:
+  :status: resolved 2026-12-06 (Agent Session Supervision M4 deliverable 4)
+  :recorded: 2026-12-05
+  :observed_in: sup-core agents c330b6a704 + the uncommitted M4 deliverable 4 tree, =crates/ah-cli/tests/session_supervision_daemon_loss.rs= on nixos-ci-bare-002
+  :area: crates/ah-rest-server/src/executor.rs (=handle_recorder_connection=, =task_manager_socket_path_under=), crates/ah-server/src/recorder.rs (=store_runner_report=)
+  :END:
+
+* Observed
+
+  The runner of a supervised launch (=ah claude --supervised=, started by
+  the per-user daemon's task executor) is handed the executor's own
+  task-manager socket (=tm-<daemon pid>-<8 hex>.sock=) as
+  =--task-manager-socket=, and its recorder control link registers there.
+  That socket is served by =handle_recorder_connection= in
+  =ah-rest-server=, which drops the report carrier
+  (=SessionEventSeq= numbered 0 that is not a usage-timing carrier). Only
+  the daemon's recording aggregator stores a report
+  (=RecordingAggregator::store_runner_report=), and the runner never
+  connects to it while the daemon that launched it lives. The obligation's
+  =latest_heartbeat_at= is therefore the time =mark_live= wrote when the
+  launch went live, and =latest_heartbeat_json= stays =NULL=, however long
+  the runner runs.
+
+* Expected
+
+  Agent-Session-Supervision.md §3.3 rule 1: the runner sends a heartbeat
+  every 5 s on its control connection and the daemon stores the latest as
+  the obligation's. The milestone's M4 P3b status says the runner of a real
+  session "reports under its epoch and its heartbeat is stored"; for a
+  daemon-launched runner it is not.
+
+* Notes
+
+  After a daemon restart the runner's link reaches the successor on the
+  daemon's stable task-manager socket (the M4 deliverable 4 change,
+  =RecorderControlLink::spawn_supervised=), and from then on its reports are
+  stored, after the successor validated and adopted it. The fix for the
+  first daemon is either to store reports on the executor's socket (the
+  same attested-recorder-control and epoch rules) or to hand a supervised
+  runner the daemon's stable socket; which is a decision for deliverable 6.
+
+* Resolution
+
+  Resolved on 2026-12-06 (M4 deliverable 4). The task executor's socket now
+  stores a runner report carried on an attested recorder control connection
+  through the same path as the aggregator
+  (=ah_session_supervision::runner_reports::store_carried_report=, called by
+  =handle_recorder_connection= in =crates/ah-rest-server/src/executor.rs= and
+  by =RecordingAggregator::store_runner_report=), so the first daemon stores
+  the heartbeat of the runner it launched; after a restart the runner reaches
+  the successor on the daemon's stable socket (=--daemon-socket=, Agent
+  Session Supervision §4, operator decision 2026-12-06, requirement 2).
+  =test_session_supervision_daemon_loss_runner_reconnects=
+  (=crates/ah-cli/tests/session_supervision_daemon_loss.rs=) waits for a
+  non-NULL =latest_heartbeat_json= written by the first daemon before it kills
+  it, and passed on 2026-12-06 on nixos-ci-bare-002
+  (=just test-rust-package-focused ah-cli -E 'binary_id(=ah-cli::session_supervision_runner_manifest) | binary_id(=ah-cli::session_supervision_daemon_loss)'=,
+  2 run: 2 passed).

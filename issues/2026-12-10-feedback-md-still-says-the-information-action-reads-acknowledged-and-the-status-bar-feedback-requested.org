@@ -1,0 +1,66 @@
+#+TITLE: feedback.md still says the information action reads "Acknowledged" and the status bar "Feedback requested"
+# cspell:ignore lightbox
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =specs/Design-System/WebUI/feedback.md= (FB-10, FB-23)
+  :spec: =specs/Design-System/WebUI/feedback.md= FB-10 (Per type), FB-23 (wording)
+  :kind: stale
+  :severity: low
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  The code at =70a2eb2cae=, against each sentence quoted under Expected:
+
+  - [ ] *FB-10*: The button reads "Acknowledge"
+    (=webui/app/src/components/task-details/FeedbackResponse.tsx:615=), and
+    the reply input's submit label is ='Acknowledge'= for an information
+    request (=webui/shared/src/viewmodel/reply-input-vm.ts:230=).
+  - [ ] *FB-23*: The string "Feedback requested" occurs nowhere in =webui/=
+    outside tests (=git grep -n "Feedback requested" origin/agents -- webui/=
+    → no non-test hit), and =Footer.tsx= / =status-bar-shortcuts.tsx= have no
+    question-specific text. Whether the status bar now says anything for an
+    open question was not traced.
+
+  Severity: low. Documentation; a reviewer marks as failing two labels the
+  code has already changed.
+
+* Expected
+
+  Each sentence below is stale at =70a2eb2cae=; the fix is to the brief.
+
+  - *FB-10 (=feedback.md:136-137=)*: "=information=: one primary
+    *Acknowledge* button (current label "Acknowledged" reads as a state, not
+    an action — fails)". The requirement stays; the "current label" clause
+    goes.
+  - *FB-23 (=feedback.md:216-219=)*: "the status bar's contextual text
+    currently reads "Feedback requested" (=twelve-questions-seventh-open=)
+    and must read e.g. "Question from <asker>"". The brief should state what
+    the status bar says today or drop the "currently reads" clause. The
+    anti-pattern list at =feedback.md:396= can keep the phrase as a rule.
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - =git grep -n "Acknowledge" origin/agents -- webui/app/src/components/task-details/FeedbackResponse.tsx webui/shared/src/viewmodel/reply-input-vm.ts=.
+  - =git grep -n "Feedback requested" origin/agents -- webui/=.
+
+* Related
+
+  - The same two claims in =specs/Design-System/WebUI/spec-audit.md:448-454=
+    are listed in the spec-audit.md stale issue of 2026-12-10.
+  - ah-ds-a filed the open feedback.md code gaps (sending state, withdrawn
+    rows, lightbox, strip popup).
+
+* Confirmation
+
+  Not yet confirmed. No program run can demonstrate this: it is documentation
+  text the code has moved past. It is confirmed by an independent reader
+  re-checking the quotes in * Observed against the cited code at the current
+  tip, and closed by the edit to the document.

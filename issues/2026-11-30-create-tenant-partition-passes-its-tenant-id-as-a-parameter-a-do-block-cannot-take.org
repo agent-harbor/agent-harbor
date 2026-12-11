@@ -74,6 +74,21 @@
   and a failure part-way leaves some tenants' partitions created or
   dropped. The fix of this record is the place to address both.
 
+  2026-12-05 (batch u002, cluster cov-agent-harbor-docs-s2, re-checked at
+  =0190b401c8=): unchanged. The expectation is now specified in
+  =specs/Durable-Execution-State-and-HA.md= (production database
+  requirements): the tenant UUID reaches the DDL as a =%L= literal inside one
+  typed function call, and "a missing or unpartitioned parent fails the call
+  and names the parent". The second half is a further divergence of the same
+  function: it skips a parent that is missing (=IF table_exists THEN=) or
+  not partitioned (=IF is_partitioned THEN=) and returns =Ok=, and
+  =partitions_test.rs= asserts =is_ok()= for exactly that case ("This should
+  succeed even if tables aren't partitioned yet"). No migration contains
+  =PARTITION BY= (=git grep -n 'PARTITION BY' origin/agents -- '*.sql'=
+  prints nothing, exit 1). The fix owes both: the literal, and an error on a
+  parent that is missing or unpartitioned, with the test changed to expect
+  that error.
+
 * Related
 
   None.

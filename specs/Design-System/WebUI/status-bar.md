@@ -63,12 +63,10 @@ shown and clickable, "like Lazygit"). Top workflows:
   task details pages: no Prev button, no "Your input needed" label, no
   feedback indicator, no branch name, no recorded-changes, cost, context,
   halts, agent or priority chip, no starting-point chips, no launch-editor
-  picker, no "N docs", **no session handle chip, no upgrade badges, no inbox
-  warmth/explanation strip and no session selector** (TDP-AREQ21 "Not in
-  it"; the Header model). Today the task page portals the handle chip, the
-  upgrade badges, the inline `InboxItemStrip` and a session `<select>` into
-  the left group from 1536 px (`2xl`), so they appear in the 1600 and 1920
-  captures — fail. The compact inbox position beside the bell ("1 of 3",
+  picker, no "N docs", **no session handle chip, no upgrade badges and no
+  session selector** (TDP-AREQ21 "Not in it"; the Header model). The one page
+  chip is the inbox strip of STAT-22, shown only after arriving through Next.
+  The compact inbox position beside the bell ("1 of 3",
   below 1536 px while an inbox item is current; STAT-22) is part of the
   inbox group, not one of these chips. The token-usage readout (`↓ N total out`) appears only on
   pages without a page bar (dashboard).
@@ -217,7 +215,7 @@ open • ⌘Enter Send and stay • Shift+Enter Insert newline` (WHOME-AREQ10);
 - **STAT-25 1280 px:** the full left group and the focused element's hints
   (2–4 hints) right-aligned; ≥ 64 px of free space between the groups.
 - **STAT-26 1600 / 1920 px:** the same as 1280 with more free space; **no
-  chips appear** at these widths (STAT-3).
+  chips appear** at these widths except the inbox strip of STAT-22 (STAT-3).
 - **STAT-27** The bar's left padding equals the top bar's left padding, so
   the bell lines up with the left sidebar toggle above (± 2 px); the bar's
   right end lines up with the right sidebar toggle.
@@ -308,8 +306,7 @@ buttons), `states-status-bar`, `themes`.
 
 The `shell-top-bar--status-bar-row` story passes a stand-in chip
 ("warm · 4 min left") into the bar's `start`; it is shown only from `2xl`
-and documents today's chip slot. Under STAT-3 it must disappear (or the
-story be renamed to show it as an anti-pattern).
+and stands for the slot's one chip, the inbox strip of STAT-22 (STAT-3).
 
 **Popup-open stories.** They exist (2026-11-26), over the stand-in inbox's
 options (`stand-ins/inbox.tsx`: items, `readStatus`, `loaded`,

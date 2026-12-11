@@ -1,0 +1,47 @@
+#+TITLE: Grok-Build.md says the fork writer copies updates.jsonl, summary.json and aligned rewind_points.jsonl; it writes empty files and a synthesized summary
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (spec-vs-implementation audit ah-3p-b, code reading)
+  :area: =crates/ah-core/src/session_forker.rs= (=SessionForker::write_grok_companion_files=)
+  :spec: =specs/3rd-Party-Agents/Grok-Build.md= § Resume, continue, and fork semantics ("Agent Harbor session forking (M10)")
+  :severity: low -- resume works with chat_history + summary (measured, spec:715); the spec's description of what the fork carries is stale
+  :classification: DIFFERS
+  :END:
+
+* Observed
+  =write_grok_companion_files= (crates/ah-core/src/session_forker.rs:1902-1958@0abed1535a) builds a
+  new =summary.json= from the session metadata (=session_summary: "Agent Harbor fork of session …"=,
+  =current_model_id= from the recorded model else the xAI default) and then:
+  #+begin_src rust
+  std::fs::write(session_dir.join("updates.jsonl"), [])?;
+  std::fs::write(session_dir.join("rewind_points.jsonl"), [])?;
+  #+end_src
+  Nothing is copied from the source session, and no rewind point is aligned. The fork test
+  =test_grok_fork_uses_uuid_resume_and_session_directory_layout= (:2886) only checks that the three
+  companion files exist.
+
+* Expected
+  Grok-Build.md:700@0abed1535a: "fork writer copies `chat_history.jsonl`, `updates.jsonl`,
+  `summary.json`, and aligned `rewind_points.jsonl` into a synthetic `GROK_HOME`, then launches with
+  `--resume <fork-id>` or pre-seeded files." The same spec (:820) says trimming "Must trim
+  `chat_history.jsonl` + `updates.jsonl` + `rewind_points.jsonl` together at `prompt_index` boundaries".
+  Either the spec should describe the empty companions (and that =/rewind= has no points in a fork),
+  or the writer should carry them.
+
+* Evidence
+  Inferred from code reading, not executed.
+  - =sed -n 1902,1958p crates/ah-core/src/session_forker.rs=
+  - =rg -n 'rewind_points' crates --type rust= (only the empty write and the existence assertion)
+
+* Reproduction / test idea
+  In crates/ah-core/src/session_forker.rs tests: fork a Grok session whose source has non-empty
+  =updates.jsonl= / =rewind_points.jsonl=, and assert what the spec states (copied and trimmed at the
+  fork's =prompt_index=), or change the spec sentence and assert the empty files deliberately.
+
+* Related
+  Grok-Build.md § Surgical trim feasibility; milestones/Grok-Build-Integration.milestones.org (M10).
+  Also note (unspecified): the fork's =current_model_id= is the recorded model, not the configured
+  =[models] default= that =GrokSessionStore::install= stamps (spec:718-721 explains why that matters).

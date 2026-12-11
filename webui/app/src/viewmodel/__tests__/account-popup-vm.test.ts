@@ -35,6 +35,7 @@ import type {
 import {
   AccountPopupVM,
   accountPopupRows,
+  costPopupAccount,
   findAccount,
   runwaySegment,
   shortDuration,
@@ -739,5 +740,62 @@ describe('the view model: Switch Account', () => {
     void vm.send({ strategy: 'round-robin' });
     await settle();
     expect(calls.switches).toEqual([{ sessionId: 'ses-1', request: { strategy: 'balanced' } }]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The cost popup's account rows (M16, SVSB-AREQ17, WPAR-AREQ1): the TUI's
+// `the_cost_popup_names_the_account_and_its_limits_in_every_state`.
+// ---------------------------------------------------------------------------
+
+describe('the cost popup account rows (SVSB-AREQ17)', () => {
+  const list = (accounts: AccountLimits[]) =>
+    ({ now_ms: NOW, accounts }) as unknown as AccountLimitsList;
+  const rows = (name: string | null, over: Partial<AccountSnapshot>) =>
+    costPopupAccount(name, snapshot(over), NOW);
+
+  it('names the account with its plan, and its 5-hour and weekly windows with their resets', () => {
+    expect(rows('work-api', {})).toEqual({
+      account: 'work-api · max_20x',
+      limits: {
+        parts: [
+          `5h 62%, resets ${shortDuration(160 * MIN)}`,
+          `week 31%, resets ${shortDuration(4560 * MIN)}`,
+        ],
+        limited: false,
+      },
+    });
+  });
+
+  it('no rows before a request names the account; checking…, unknown, and the last answer kept', () => {
+    expect(rows(null, {})).toBeNull();
+    expect(rows('work-api', { list: null })?.limits).toEqual({
+      parts: ['checking…'],
+      limited: false,
+    });
+    expect(rows('work-api', { list: null, listErrorStatus: 0 })?.limits).toEqual({
+      parts: ['unknown'],
+      limited: false,
+    });
+    expect(rows('work-api', { listErrorStatus: 503 })).toEqual(rows('work-api', {}));
+    expect(rows('ghost', {})).toEqual({
+      account: 'ghost',
+      limits: { parts: ['unknown'], limited: false },
+    });
+  });
+
+  it('a limited window reads limited, in the error color; the daily window is left to the account popup', () => {
+    const limited = list([
+      account([window('rolling_5h', 100, 70, 'limited'), window('weekly', 31, 4560)], null),
+    ]);
+    expect(rows('work-api', { list: limited })?.limits).toEqual({
+      parts: [
+        `5h limited, resets ${shortDuration(70 * MIN)}`,
+        `week 31%, resets ${shortDuration(4560 * MIN)}`,
+      ],
+      limited: true,
+    });
+    const daily = list([account([window('daily', 5, null)], null)]);
+    expect(rows('work-api', { list: daily })?.limits).toBeNull();
   });
 });

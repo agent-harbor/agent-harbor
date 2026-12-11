@@ -554,6 +554,37 @@ impl SessionLifecycleJournal {
         self.lock().executors.complete
     }
 
+    /// `session_id` was renamed and now holds `handle`
+    /// (`specs/Session-Handles.md` SH-AREQ8).
+    ///
+    /// Published like an executor change: a `session_status_changed` record
+    /// with the status unchanged and the new handle. Frames carry the handle
+    /// (FES-M2), so a follower's session list (the WebUI sidebar, a federated
+    /// daemon) shows the new name without reading the session again. An
+    /// ended session publishes nothing (it cannot be renamed), and neither
+    /// does a handle the last record already carries.
+    pub fn handle_changed(
+        &self,
+        session_id: &str,
+        handle: ah_rest_api_contract::SessionHandleView,
+    ) {
+        let mut state = self.lock();
+        let Some(last) = state.last_active.get(session_id) else {
+            return;
+        };
+        if last.handle.as_ref() == Some(&handle) {
+            return;
+        }
+        let mut event = last.clone();
+        event.kind = SessionLifecycleKind::SessionStatusChanged;
+        event.previous_status = Some(event.status.clone());
+        event.handle = Some(handle);
+        event.at = Utc::now();
+        state.last_active.insert(session_id.to_string(), event.clone());
+        let (org_id, team) = state.active_scopes.get(session_id).cloned().unwrap_or((None, None));
+        self.append(&mut state, org_id, team, event);
+    }
+
     fn executor_changed(&self, state: &mut JournalState, session_id: &str, before: Option<String>) {
         let now = state.executors.of(session_id);
         if now == before {
@@ -1014,6 +1045,78 @@ mod tests {
             all(&journal).last().expect("records").event.executor.as_deref(),
             Some("exec-a"),
             "the completion names the executor the session ended on"
+        );
+    }
+
+    fn handle_view(name: &str) -> ah_rest_api_contract::SessionHandleView {
+        ah_rest_api_contract::SessionHandleView {
+            scope: ah_domain_types::session_handle::HandleScopeKind::Host,
+            qualifier: "build-07".to_string(),
+            name: name.to_string(),
+            display: format!("build-07:{name}"),
+            superseded: false,
+        }
+    }
+
+    /// SH-AREQ8, WSID-AREQ1: a rename of an active session is published like
+    /// an executor change, with the status unchanged and the new handle, so a
+    /// follower (the WebUI sidebar) shows the new name; the same handle again
+    /// publishes nothing, nor does a rename of an ended session, and the next
+    /// status change carries the new handle on.
+    #[test]
+    fn sh_areq8_a_rename_is_published_with_the_status_unchanged() {
+        let journal = SessionLifecycleJournal::new();
+        let mut running = session("s-1", SessionStatus::Running);
+        journal.session_created(&running, Some(None));
+        journal.handle_changed("s-1", handle_view("fix-lexer@mgr"));
+        journal.handle_changed("s-1", handle_view("fix-lexer@mgr"));
+        journal.handle_changed("s-unknown", handle_view("nobody"));
+        running.status = SessionStatus::Completed;
+        journal.session_updated(&running, Some(&SessionStatus::Running), Some(None));
+        let head = journal.head();
+        journal.handle_changed("s-1", handle_view("too-late"));
+        assert_eq!(journal.head(), head, "an ended session publishes no rename");
+
+        let records = all(&journal);
+        use SessionLifecycleKind::*;
+        let seen = records
+            .iter()
+            .map(|record| {
+                (
+                    record.event.kind,
+                    record.event.previous_status.clone(),
+                    record.event.status.clone(),
+                    record.event.handle.as_ref().map(|handle| handle.display.clone()),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            seen[..2],
+            [
+                (
+                    SessionCreated,
+                    None,
+                    SessionStatus::Running,
+                    running.handle.as_ref().map(|h| h.display.clone())
+                ),
+                (
+                    SessionStatusChanged,
+                    Some(SessionStatus::Running),
+                    SessionStatus::Running,
+                    Some("build-07:fix-lexer@mgr".to_string())
+                ),
+            ],
+            "one rename record, with the status unchanged"
+        );
+        assert_eq!(
+            records.len(),
+            3,
+            "the rename, then the completion: {seen:?}"
+        );
+        assert_eq!(records[2].event.kind, SessionCompleted);
+        assert!(
+            records[1].org_id == running.org_id && records[1].team == Some(None),
+            "the rename record carries the session's scope"
         );
     }
 

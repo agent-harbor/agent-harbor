@@ -26,7 +26,11 @@
 //! **Outages.** A reader keeps one outage state per hub. After a failure it
 //! serves the fallback at once, without waiting for the hub again, and
 //! re-probes the hub in the background (1 s, doubling to 30 s, as AL16's
-//! sync worker backs off); when the hub answers, the outage ends and every
+//! sync worker backs off). The probe asks a cheap route that the same
+//! credential and grant must pass ([`PROBE_PATH`]), never the list: an
+//! outage is often a slow hub, and a full list read per probe added to the
+//! very queue that made it slow (OBS-M16's hub volume review, 2026-12-01).
+//! When the hub answers, the outage ends and every
 //! open stream of the reader reconnects and sends a `view` and a fresh
 //! `snapshot` from the hub. So only the first read after a failure waits for
 //! the timeout.
@@ -88,6 +92,18 @@ pub use transport::{HubAnswer, HubEventStream, HubTransport, RestHubTransport, T
 
 /// The first wait before the hub is probed again after a failure.
 pub const INITIAL_PROBE_BACKOFF: Duration = Duration::from_secs(1);
+
+/// The route the outage probe asks: the AL16 pull of the latest windows
+/// changed after the end of time, which authenticates and authorizes like
+/// the list (the same data credential, the `account-limits` grant) and is
+/// answered by one store query that matches no row. A hub that does not
+/// serve it (`404`, one that predates AL16) is probed with the list
+/// instead.
+pub const PROBE_PATH: &str = "api/v1/account-limits/sync/windows?changed_since=9223372036854775807";
+
+/// The largest probe answer the reader accepts: an empty pull is a few
+/// dozen bytes.
+const PROBE_ANSWER_MAX_BYTES: usize = 64 * 1024;
 
 /// The longest wait between two probes of an unreachable hub.
 pub const MAX_PROBE_BACKOFF: Duration = Duration::from_secs(30);
@@ -1031,8 +1047,7 @@ fn spawn_probe(inner: Weak<Inner>, identity: String) {
                     return;
                 }
             };
-            let query = AccountLimitsQuery::default();
-            match ask_hub(&ListRoute(&query), &target, resolution.settings.hub_timeout).await {
+            match probe_hub(&target, resolution.settings.hub_timeout).await {
                 HubOutcome::Failed(failure) => {
                     if let Some(outage) =
                         inner.outage().as_mut().filter(|outage| outage.identity == identity)
@@ -1049,6 +1064,35 @@ fn spawn_probe(inner: Weak<Inner>, identity: String) {
             wait = (wait * 2).min(MAX_PROBE_BACKOFF);
         }
     });
+}
+
+/// One probe of the hub ([`PROBE_PATH`]): an answer ends the outage. The
+/// answer's body is not read beyond its status; a `2xx` proves the hub
+/// serves this credential's `account-limits` reads. A `404` (a hub without
+/// the route) falls back to one list read.
+async fn probe_hub(target: &HubTarget, timeout: Duration) -> HubOutcome<()> {
+    let deadline = std::time::Instant::now() + timeout;
+    let answer = match tokio::time::timeout(
+        timeout + DEADLINE_GUARD,
+        target.transport.get(PROBE_PATH, PROBE_ANSWER_MAX_BYTES, deadline),
+    )
+    .await
+    {
+        Err(_) => return HubOutcome::Failed(HubFailure::Timeout),
+        Ok(Err(error)) => return HubOutcome::Failed(HubFailure::of_transport(error)),
+        Ok(Ok(answer)) => answer,
+    };
+    match answer.status {
+        200..=299 => HubOutcome::Answer(()),
+        404 => {
+            let query = AccountLimitsQuery::default();
+            match ask_hub(&ListRoute(&query), target, timeout).await {
+                HubOutcome::Failed(failure) => HubOutcome::Failed(failure),
+                _ => HubOutcome::Answer(()),
+            }
+        }
+        status => HubOutcome::Failed(HubFailure::of_status(status)),
+    }
 }
 
 #[cfg(test)]
@@ -1590,5 +1634,182 @@ mod tests {
             AccountRoute("claude:work/../a?b").path(),
             "api/v1/account-limits/claude%3Awork%2F%2E%2E%2Fa%3Fb"
         );
+    }
+
+    /// A hub that is slow on the list (it never answers within the
+    /// timeout, as the 2026-12-01 hub took about 40 s a read) and fast on
+    /// the probe route, which fails or answers as the test says. It counts
+    /// the reads of each.
+    #[derive(Default)]
+    struct SlowListHub {
+        list_reads: std::sync::atomic::AtomicUsize,
+        probe_reads: std::sync::atomic::AtomicUsize,
+        probe_answers: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait]
+    impl HubTransport for SlowListHub {
+        async fn get(
+            &self,
+            path: &str,
+            _max_bytes: usize,
+            _deadline: std::time::Instant,
+        ) -> Result<HubAnswer, TransportError> {
+            use std::sync::atomic::Ordering;
+            if path == PROBE_PATH {
+                self.probe_reads.fetch_add(1, Ordering::SeqCst);
+                return Ok(if self.probe_answers.load(Ordering::SeqCst) {
+                    HubAnswer {
+                        status: 200,
+                        body: br#"{"now_ms":1000,"windows":[]}"#.to_vec(),
+                    }
+                } else {
+                    HubAnswer {
+                        status: 503,
+                        body: Vec::new(),
+                    }
+                });
+            }
+            if path.starts_with(LIST_PATH) {
+                self.list_reads.fetch_add(1, Ordering::SeqCst);
+            }
+            std::future::pending().await
+        }
+
+        async fn stream(
+            &self,
+            _path: &str,
+            _max_event_bytes: usize,
+            _deadline: std::time::Instant,
+        ) -> Result<HubEventStream, TransportError> {
+            Err(TransportError::Unreachable)
+        }
+    }
+
+    /// OBS-M16's hub volume review (h2): during an outage the probe reads
+    /// the cheap route, never the list, so a slow hub gets no full list
+    /// reads from it; the outage ends on the probe's answer.
+    #[tokio::test(start_paused = true)]
+    async fn the_outage_probe_never_reads_the_list_and_its_answer_ends_the_outage() {
+        use std::sync::atomic::Ordering;
+        let hub = Arc::new(SlowListHub::default());
+        let resolution = HubResolution {
+            choice: HubChoice::Hub(HubTarget {
+                name: "hub-a".to_string(),
+                identity: "hub-a".to_string(),
+                transport: hub.clone(),
+            }),
+            settings: ReaderSettings {
+                hub_timeout: Duration::from_secs(3),
+                fallback_max_age: Duration::from_secs(3600),
+            },
+        };
+        let reader = HubViewReader::new(
+            Arc::new(move || resolution.clone()),
+            Arc::new(MemoryCopy {
+                merged_at_ms: Some(9_000),
+            }),
+            Arc::new(|| 10_000),
+        );
+
+        // The slow list read times out: the local copy answers, an outage starts.
+        let answer = reader
+            .list(&AccountLimitsQuery::default(), ReadMode::Hub)
+            .await
+            .expect("the local copy answers");
+        assert_eq!(answer.view().origin, view_origin::LOCAL_FALLBACK);
+        assert!(reader.outage().is_some(), "an outage started");
+        assert_eq!(hub.list_reads.load(Ordering::SeqCst), 1);
+
+        // Two minutes of a failing hub: the probe backs off as before
+        // (1, 2, 4, ... 30 s) and never reads the list.
+        tokio::time::sleep(Duration::from_secs(120)).await;
+        let probes = hub.probe_reads.load(Ordering::SeqCst);
+        assert!((5..=10).contains(&probes), "{probes} probes in two minutes");
+        assert_eq!(
+            hub.list_reads.load(Ordering::SeqCst),
+            1,
+            "the probe read the list"
+        );
+        assert!(
+            reader.outage().is_some(),
+            "a failing probe keeps the outage"
+        );
+
+        // The probe route answers: the outage ends, still with no list read.
+        hub.probe_answers.store(true, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_secs(31)).await;
+        assert!(
+            reader.outage().is_none(),
+            "the probe's answer ended the outage"
+        );
+        assert_eq!(hub.list_reads.load(Ordering::SeqCst), 1);
+    }
+
+    /// A hub that predates the probe route (`404`) is probed with the list,
+    /// so its outage still ends.
+    #[tokio::test(start_paused = true)]
+    async fn a_hub_without_the_probe_route_is_probed_with_the_list() {
+        struct OldHub {
+            list_reads: std::sync::atomic::AtomicUsize,
+        }
+        #[async_trait]
+        impl HubTransport for OldHub {
+            async fn get(
+                &self,
+                path: &str,
+                _max_bytes: usize,
+                _deadline: std::time::Instant,
+            ) -> Result<HubAnswer, TransportError> {
+                if path == PROBE_PATH {
+                    return Ok(HubAnswer {
+                        status: 404,
+                        body: Vec::new(),
+                    });
+                }
+                let n = self.list_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if n == 0 {
+                    // The first read fails, which starts the outage.
+                    return Err(TransportError::Unreachable);
+                }
+                Ok(HubAnswer {
+                    status: 200,
+                    body: serde_json::to_vec(&list_json(HUB_ACCOUNT, 1_000, true)).unwrap(),
+                })
+            }
+            async fn stream(
+                &self,
+                _path: &str,
+                _max_event_bytes: usize,
+                _deadline: std::time::Instant,
+            ) -> Result<HubEventStream, TransportError> {
+                Err(TransportError::Unreachable)
+            }
+        }
+        let hub = Arc::new(OldHub {
+            list_reads: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let resolution = HubResolution {
+            choice: HubChoice::Hub(HubTarget {
+                name: "hub-a".to_string(),
+                identity: "hub-a".to_string(),
+                transport: hub.clone(),
+            }),
+            settings: ReaderSettings {
+                hub_timeout: Duration::from_secs(3),
+                fallback_max_age: Duration::from_secs(3600),
+            },
+        };
+        let reader = HubViewReader::new(
+            Arc::new(move || resolution.clone()),
+            Arc::new(MemoryCopy {
+                merged_at_ms: Some(9_000),
+            }),
+            Arc::new(|| 10_000),
+        );
+        let _ = reader.list(&AccountLimitsQuery::default(), ReadMode::Hub).await;
+        assert!(reader.outage().is_some());
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert!(reader.outage().is_none(), "the list probe ended the outage");
     }
 }

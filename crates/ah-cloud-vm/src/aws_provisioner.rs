@@ -48,7 +48,9 @@ use zeroize::{Zeroize, Zeroizing};
 /// The vault service name every `aws-provisioner` credential is sealed under.
 pub const SERVICE: &str = "aws";
 
-/// The vault credential name used when none is configured.
+/// The name `ah credentials aws add|show|rotate` use when none is given.
+/// The adapter does not look the credential up by this name: it finds it by
+/// its kind ([`find_provisioner_credential`]).
 pub const DEFAULT_CREDENTIAL_NAME: &str = "aws-provisioner";
 
 /// The schema tag of the sealed payload's `aws_provisioner` object.
@@ -164,6 +166,14 @@ pub enum ProvisionerError {
         "no aws-provisioner credential `{0}` in the vault (add one with `ah credentials aws add {0}` or `ah credentials push --kind aws-provisioner --account {0} --from-stdin`)"
     )]
     NotFound(String),
+    /// The vault holds several credentials of kind `aws-provisioner` and the
+    /// configuration does not name one (the names, sorted).
+    #[error(
+        "the vault holds {} aws-provisioner credentials ({}) and none is named: set `vault-name = \"<name>\"` in [cloud.aws.credential] to the one this host launches with",
+        .0.len(),
+        .0.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", ")
+    )]
+    Ambiguous(Vec<String>),
     /// The vault refused (locked, wrong passphrase, I/O).
     #[error("vault: {0}")]
     Vault(String),
@@ -463,6 +473,42 @@ pub trait ProvisionerStore: Send + Sync {
     }
     /// Replace the credential (same name) with `credential`.
     fn replace(&self, credential: &AwsProvisionerCredential) -> Result<(), ProvisionerError>;
+    /// The names of every credential of kind `aws-provisioner` the store
+    /// holds, whatever they are called, sorted. [`find_provisioner_credential`]
+    /// chooses among them.
+    fn names_of_kind(&self) -> Result<Vec<String>, ProvisionerError>;
+}
+
+/// The vault credential a launch uses (the manager's decision of
+/// 2026-11-27, `specs/Cloud-VM-AWS-Account-Contract.md` → "Credential
+/// details" → "Configuration"). The credential is found by its **kind**, not
+/// its name, because the contract's recipe seals it under the operator's
+/// label (`ah credentials push --kind aws-provisioner --account <label>`):
+///
+/// - `pin` (`credential.vault-name`) given: that credential, which the store
+///   must hold ([`ProvisionerError::NotFound`] naming it otherwise);
+/// - no pin, exactly one credential of the kind: that one;
+/// - no pin, several: [`ProvisionerError::Ambiguous`] naming every one, so a
+///   launch never picks one of them silently;
+/// - no pin, none: `Ok(None)`; the caller decides (the legacy chain with no
+///   `[cloud.aws.credential]` table, an error for a vault source).
+pub fn find_provisioner_credential(
+    store: &dyn ProvisionerStore,
+    pin: Option<&str>,
+) -> Result<Option<String>, ProvisionerError> {
+    if let Some(name) = pin {
+        return if store.contains(name)? {
+            Ok(Some(name.to_string()))
+        } else {
+            Err(ProvisionerError::NotFound(name.to_string()))
+        };
+    }
+    let mut names = store.names_of_kind()?;
+    match names.len() {
+        0 => Ok(None),
+        1 => Ok(names.pop()),
+        _ => Err(ProvisionerError::Ambiguous(names)),
+    }
 }
 
 /// The vault-backed store: an **unlocked** [`Vault`] (the caller unlocks it
@@ -501,7 +547,82 @@ pub fn vault_holds_credential(vault: &Vault, name: &str) -> Result<bool, Provisi
         .contains(&ah_vault::svc_object_id(name, SERVICE)))
 }
 
+/// The sanitized object-id suffix of every service credential sealed under
+/// [`SERVICE`] (`svc/{name}/aws` sanitizes to `svc_{name}_aws`).
+fn aws_service_id_suffix() -> String {
+    format!("_{SERVICE}")
+}
+
+/// Whether `vault` may hold a credential of kind `aws-provisioner`: it holds
+/// a service credential whose object id ends like one sealed under
+/// [`SERVICE`]. The kind itself is inside the sealed payload, so this reads
+/// only the sync state's object ids, which are not secret, and works on a
+/// locked vault: a launcher with no `[cloud.aws.credential]` table asks it
+/// before deciding whether it must unlock the vault, and then
+/// [`find_provisioner_credential`] decides by kind. It over-approximates
+/// (a credential of another kind under service `aws` counts), never the
+/// reverse, so a vault that holds the credential is never bypassed.
+pub fn vault_may_hold_provisioner_credential(vault: &Vault) -> Result<bool, ProvisionerError> {
+    let suffix = aws_service_id_suffix();
+    Ok(vault
+        .service_credential_ids()
+        .map_err(|e| ProvisionerError::Vault(e.to_string()))?
+        .iter()
+        .any(|id| id.ends_with(&suffix)))
+}
+
+/// The names of the credentials of kind `aws-provisioner` in an **unlocked**
+/// `vault`, sorted. Each service credential under [`SERVICE`] is opened and
+/// only its `name`, `service` and `kind` are parsed: the secret is skipped by
+/// the parser and the decrypted bytes are wiped. A payload whose head does
+/// not parse, or whose name would not load back under its own id, is an
+/// error naming the object, so a damaged credential fails the launch loudly
+/// instead of being passed over for the legacy chain.
+fn provisioner_names_in(vault: &mut Vault) -> Result<Vec<String>, ProvisionerError> {
+    #[derive(Deserialize)]
+    struct Head {
+        name: String,
+        service: String,
+        kind: String,
+    }
+    let suffix = aws_service_id_suffix();
+    let ids = vault
+        .service_credential_ids()
+        .map_err(|e| ProvisionerError::Vault(e.to_string()))?;
+    let mut names = Vec::new();
+    for id in ids.iter().filter(|id| id.ends_with(&suffix)) {
+        let bytes = Zeroizing::new(
+            vault.open_object(id).map_err(|e| ProvisionerError::Vault(e.to_string()))?,
+        );
+        let head: Head = serde_json::from_slice(&bytes).map_err(|e| {
+            ProvisionerError::Invalid(format!(
+                "the vault's service credential `{id}` is not the documented JSON: {e}"
+            ))
+        })?;
+        if head.service != SERVICE
+            || ServiceCredentialKind::parse(&head.kind)
+                != Some(ServiceCredentialKind::AwsProvisioner)
+        {
+            continue;
+        }
+        if ah_vault::svc_object_id(&head.name, SERVICE) != *id {
+            return Err(ProvisionerError::Invalid(format!(
+                "the vault's aws-provisioner credential `{id}` names itself `{}`, which is \
+                 not its id",
+                head.name
+            )));
+        }
+        names.push(head.name);
+    }
+    names.sort();
+    Ok(names)
+}
+
 impl ProvisionerStore for VaultProvisionerStore {
+    fn names_of_kind(&self) -> Result<Vec<String>, ProvisionerError> {
+        provisioner_names_in(&mut self.lock())
+    }
+
     fn contains(&self, name: &str) -> Result<bool, ProvisionerError> {
         vault_holds_credential(&self.lock(), name)
     }

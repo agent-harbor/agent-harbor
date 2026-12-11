@@ -207,6 +207,14 @@ export interface StandInLifecycle {
   setStatus(id: string, status: SessionStatus): void;
   /** The session is deleted (`session_removed`). */
   remove(id: string): void;
+  /**
+   * The session was renamed to `display` (`<host>:<name>`): a
+   * `session_status_changed` frame with its status unchanged and the new
+   * handle, as the server publishes a rename (SH-AREQ8). The tree's reads
+   * keep the old handle, so a row that shows the new name took it from the
+   * frame.
+   */
+  rename(id: string, display: string): void;
   /** The server asks the followers to rebuild (`resync`). */
   resync(): void;
   /** Whether the server serves the feed (false: 501); `false` also drops an open stream. */
@@ -302,6 +310,24 @@ export function createStandInLifecycle(base: WorkspaceTreeApi): StandInLifecycle
     remove(id) {
       removed.add(id);
       send({ kind: 'session_removed', sessionId: id, status: statuses.get(id) ?? 'completed' });
+    },
+    rename(id, display) {
+      const status =
+        statuses.get(id) ?? (started.find(s => s.id === id)?.status as SessionStatus | undefined);
+      if (!status) return;
+      const colon = display.indexOf(':');
+      send({
+        kind: 'session_status_changed',
+        sessionId: id,
+        status,
+        previousStatus: status,
+        handle: {
+          scope: 'host',
+          qualifier: display.slice(0, colon),
+          name: display.slice(colon + 1),
+          display,
+        },
+      });
     },
     resync() {
       const handlers = current;

@@ -25,6 +25,7 @@ describe('TaskHealthChips', () => {
         sessionId: 'session-1',
         route: '/analytics/sessions/session-1',
       },
+      popupRows: [],
     },
     changesRecorded: {
       icon: 'changes-recorded',

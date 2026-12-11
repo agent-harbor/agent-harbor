@@ -1,0 +1,61 @@
+#+TITLE: ah sandbox --via-daemon exits 1, not 2, for the flags it rejects
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/sandbox_jobs.rs= (=job_request_from_args=), =crates/ah-cli/src/main.rs= (error-to-status mapping)
+  :spec: =specs/CLI/sandbox.md= § Daemon Sandbox Jobs (lines 354-360 @0abed1535a) and § Exit Codes (line 402 @0abed1535a)
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =job_request_from_args= (=crates/ah-cli/src/sandbox_jobs.rs:367@0abed1535a=)
+  collects the flags a sandbox job cannot honour (=--mode dynamic=,
+  =--allow-vms=, =--seccomp=, =--debug=, =--mmap-exec-*=,
+  =--mount-rw/--overlay/--blacklist=, =--agentharborfs-socket/--branch=,
+  =--resolved-sandbox-spec=, a profile other than =local=) and refuses them with
+  =bail!("{} cannot be combined with --via-daemon …")= (line 415). That is a
+  plain =anyhow= error. =main= (=crates/ah-cli/src/main.rs=, the downcast chain
+  ending at line 447 =match result?=) maps only typed errors
+  (=SandboxSelectionRefused= → 2, =SandboxCommandFailed= → the command's status,
+  …) to their statuses; an untyped error leaves =main= as =Err=, so the process
+  exits 1. The same applies to =--label= without === and to an empty command on
+  this path.
+
+* Expected
+
+  =specs/CLI/sandbox.md:354-360@0abed1535a= (§ Daemon Sandbox Jobs): "With
+  =--via-daemon=/=--detach=, the options that only make sense for an interactive
+  in-process sandbox are *rejected with an error rather than ignored*: …".
+  =specs/CLI/sandbox.md:402@0abed1535a= (§ Exit Codes): "=2= | Invalid
+  command-line arguments or incompatible flags; …", while =1= is "Command
+  execution failed, or general sandbox error". A script cannot tell a rejected
+  flag combination from a failed job.
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Inferred from code reading: =grep -n 'cannot be combined with --via-daemon'
+  crates/ah-cli/src/sandbox_jobs.rs= (line 415, inside =bail!=); no type in the
+  =main.rs= downcast chain (lines 380-446) matches it. The unit test at
+  =sandbox_jobs.rs:811= checks only the message, not the status.
+
+* Related
+
+  =specs/REST-Service/Direct-Sandbox-Launch.md= § Exit codes (the job's own
+  statuses, unaffected).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  =ah sandbox --via-daemon --debug yes -- true; echo $?= prints 1 (expected 2).
+  Test idea: an =assert_cmd= test that runs =ah sandbox --via-daemon --mount-rw
+  /tmp -- true= and asserts status 2 without contacting a daemon (the refusal
+  happens before the daemon is reached).

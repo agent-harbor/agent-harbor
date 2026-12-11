@@ -30,13 +30,27 @@
 //!   transaction.
 //!
 //! A badge is one user's across every organization their sessions ran in.
-//! Each ledger row records the organization it is counted under (migration
-//! `20261107000400_telemetry_badge_orgs`), so the organizations that opted
-//! out and those the user hid can be left out of what the ledger already
-//! holds; a row whose organization no longer feeds the badge moves to the
-//! next feeding organization that observes it.
+//! Beside each deduplicated row the ledger keeps one observation per
+//! observing organization (`badge_commit_org_observations`,
+//! `badge_pr_org_observations`, migration
+//! `20261204000200_telemetry_badge_org_observations`): when that organization
+//! first observed the row and, for a commit, the line counts it observed.
+//! The ledger writes never decide which organization a row counts under;
+//! [`BadgeLedgerStore::counted_commits`] and
+//! [`BadgeLedgerStore::counted_pull_requests`] choose it at materialization,
+//! from the organizations that currently feed the badge (§2 "Organization of
+//! a row"). A row's own `org_id` (migration
+//! `20261107000400_telemetry_badge_orgs`) is the organization of its first
+//! recorded observation, kept for the builds that predate the observations.
 //!
-//! **Hosted posture.** On the hosted plane these five relations are class B
+//! [`BadgeOwnerOrgStore`] — `badge_owner_orgs` (migration
+//! `20261204000300_telemetry_badge_owner_orgs`), the owner-scoped projection
+//! of the organizations an owner has had a session in while a member of
+//! them. The hosted badge service reads the owner's sessions in each of them,
+//! so a former member's sessions keep feeding their badge (§ "Badge Scope
+//! Across Organizations"). Its rows are never deleted.
+//!
+//! **Hosted posture.** On the hosted plane these eight relations are class B
 //! of `specs/Hosted-Tenant-Isolation.md`: the request login holds nothing on
 //! them, and only the badge service role ([`hosted_badge_service_role`])
 //! reaches them, through a pool whose connections assume that role
@@ -59,6 +73,7 @@ use ah_domain_types::telemetry_badge::{
 };
 use sha2::{Digest, Sha256};
 use sqlx::{AnyPool, Row};
+use std::collections::HashMap;
 
 use crate::branch_workspaces::is_unique_violation;
 use crate::db_time::{db_now, db_now_conn};
@@ -78,43 +93,6 @@ fn to_i64(value: u64, what: &str) -> Result<i64> {
 /// Decode a non-negative INTEGER / bigint column.
 fn to_u64(value: i64, what: &str) -> Result<u64> {
     u64::try_from(value).map_err(|_| Error::generic(format!("negative {what} {value}")))
-}
-
-/// `column IS NULL OR column IN (?, …)` with one placeholder per excluded
-/// organization: whether a ledger row's organization no longer feeds the
-/// badge, so that an observation of a feeding organization takes the row
-/// over. Bind [`BadgeOrgExclusions::org_ids`] in order after it.
-fn not_feeding_predicate(column: &str, exclusions: &BadgeOrgExclusions) -> String {
-    let count = exclusions.org_ids().count();
-    if count == 0 {
-        format!("{column} IS NULL")
-    } else {
-        let placeholders = vec!["?"; count].join(", ");
-        format!("({column} IS NULL OR {column} IN ({placeholders}))")
-    }
-}
-
-/// When `observer`'s observation takes a ledger row over (moves it to
-/// `observer.org_id`): the row's organization no longer feeds the badge
-/// ([`not_feeding_predicate`]) and the observer's own does. An observation of
-/// an excluded organization takes nothing over (§2 "Organization of a row":
-/// a row moves to the next *feeding* session's organization), so a row
-/// counted under one hidden organization does not move to another that is
-/// hidden too and stay uncounted when the first is shown again. Bind
-/// [`takeover_binds`] in order after it.
-fn takeover_predicate(column: &str, observer: &BadgeObserver<'_>) -> String {
-    if observer.feeds() {
-        not_feeding_predicate(column, observer.exclusions)
-    } else {
-        "1 = 0".to_string()
-    }
-}
-
-/// The placeholders [`takeover_predicate`] binds: the excluded organizations
-/// when the observer's organization feeds the badge, none otherwise.
-fn takeover_binds<'b>(observer: &'b BadgeObserver<'_>) -> impl Iterator<Item = &'b str> {
-    let feeds = observer.feeds();
-    observer.exclusions.org_ids().filter(move |_| feeds)
 }
 
 /// The hosted badge service role (`specs/Hosted-Tenant-Isolation.md`, class
@@ -168,9 +146,12 @@ pub struct HostedBadgeRelation {
     pub service_privileges: &'static str,
 }
 
-/// The badge relations (class B): the four of the badge milestone M2 and
-/// the organization opt-out. The request login holds nothing on any of them.
-pub const HOSTED_BADGE_RELATIONS: [HostedBadgeRelation; 5] = [
+/// The badge relations (class B): the four of the badge milestone M2, the
+/// organization opt-out, the per-organization observations behind each
+/// ledger row (badge milestone M8), and the organizations each owner has had
+/// a session in (badge milestone M9). The request login holds nothing on any
+/// of them.
+pub const HOSTED_BADGE_RELATIONS: [HostedBadgeRelation; 8] = [
     HostedBadgeRelation {
         table: "badge_attributed_commits",
         scope: HostedBadgeScope::Org,
@@ -180,6 +161,23 @@ pub const HOSTED_BADGE_RELATIONS: [HostedBadgeRelation; 5] = [
         table: "badge_attributed_prs",
         scope: HostedBadgeScope::Org,
         service_privileges: "SELECT, INSERT, UPDATE",
+    },
+    HostedBadgeRelation {
+        table: "badge_commit_org_observations",
+        scope: HostedBadgeScope::Org,
+        service_privileges: "SELECT, INSERT, UPDATE",
+    },
+    HostedBadgeRelation {
+        table: "badge_pr_org_observations",
+        scope: HostedBadgeScope::Org,
+        service_privileges: "SELECT, INSERT, UPDATE",
+    },
+    // Insert-only: a row records when the organization was first seen and is
+    // never changed or deleted, so a former member keeps it.
+    HostedBadgeRelation {
+        table: "badge_owner_orgs",
+        scope: HostedBadgeScope::Org,
+        service_privileges: "SELECT, INSERT",
     },
     HostedBadgeRelation {
         table: "badge_user_rollups",
@@ -451,33 +449,19 @@ const PULL_REQUEST_COLUMNS: &str = "org_id, repo_fingerprint, forge_kind, pr_num
 /// Who observed a commit or request: the badge owner, and the organization
 /// of the observing session.
 ///
-/// `exclusions` are the organizations that no longer feed the owner's badge
-/// (§ "Badge Scope Across Organizations"). A row counted under one of them,
-/// or under no recorded organization, moves to `org_id` when this
-/// observation reaches it, so a commit that a feeding organization's session
-/// also observed keeps counting after another organization opts out or is
-/// hidden.
-///
-/// An observer whose own organization is excluded (a session of an
-/// organization that opted out or that the owner hid, recorded at recording
-/// ingest so that opting back in or showing it again counts it) records new
-/// rows under that organization, where the rollup does not count them while
-/// it stays excluded, and takes no row over.
+/// Every observation is recorded as that organization's
+/// (§2 "Organization of a row"), whether or not the organization feeds the
+/// owner's badge now: a session of an organization that opted out or that
+/// the owner hid is recorded at recording ingest so that opting back in or
+/// showing it again counts it. Which organization a row counts under is
+/// decided only when the badge is materialized
+/// ([`BadgeLedgerStore::counted_commits`]).
 #[derive(Debug, Clone, Copy)]
 pub struct BadgeObserver<'a> {
     /// The badge owner's user id.
     pub user_id: &'a str,
     /// The organization of the observing session.
     pub org_id: &'a str,
-    /// The organizations that do not feed the owner's badge.
-    pub exclusions: &'a BadgeOrgExclusions,
-}
-
-impl BadgeObserver<'_> {
-    /// Whether the observing session's organization feeds the owner's badge.
-    pub fn feeds(&self) -> bool {
-        self.exclusions.feeds(Some(self.org_id))
-    }
 }
 
 /// One session of a badge owner, and its organization.
@@ -610,14 +594,33 @@ impl<'a> BadgeLedgerStore<'a> {
     /// step matched it; a row's digest, once known, is never replaced. The
     /// digest decides nothing here: the rollup matches rows without a patch
     /// id by it ([`ah_domain_types::telemetry_badge::fold_message_duplicates`]).
+    ///
+    /// The row keeps the organization of its first recorded observation;
+    /// beside it, the observation is recorded as `observer.org_id`'s
+    /// ([`Self::record_commit_observation`]), from which the materialization
+    /// chooses the organization the row counts under
+    /// ([`Self::counted_commits`]).
     pub async fn record_commit(
+        &self,
+        observer: &BadgeObserver<'_>,
+        commit: &BadgeCommitObservation,
+    ) -> Result<CommitLedgerOutcome> {
+        let outcome = self.record_commit_row(observer, commit).await?;
+        // After the row, so a failure here fails the whole write and the
+        // caller's retry (the client's resend at recording ingest) redoes
+        // both; each is idempotent.
+        self.record_commit_observation(observer, commit).await?;
+        Ok(outcome)
+    }
+
+    /// The deduplicated row of [`Self::record_commit`].
+    async fn record_commit_row(
         &self,
         observer: &BadgeObserver<'_>,
         commit: &BadgeCommitObservation,
     ) -> Result<CommitLedgerOutcome> {
         let observed_at = to_i64(commit.observed_at, "observation time")?;
         let user_id = observer.user_id;
-        let not_feeding = takeover_predicate("org_id", observer);
         for _ in 0..LEDGER_WRITE_ATTEMPTS {
             // 1. The same commit id. A row recorded before its patch id was
             // known gains it here: the patch id arrives in an event of its
@@ -627,8 +630,7 @@ impl<'a> BadgeLedgerStore<'a> {
             // the unique index would refuse; the merge below handles that.
             let sql = portable(
                 self.pool,
-                &format!(
-                    r#"
+                r#"
                 UPDATE badge_attributed_commits SET
                     first_observed_at = CASE WHEN first_observed_at > ? THEN ?
                                              ELSE first_observed_at END,
@@ -641,16 +643,14 @@ impl<'a> BadgeLedgerStore<'a> {
                               AND holder.patch_id_sha256 = ?
                         ) THEN ?
                         ELSE patch_id_sha256 END,
-                    message_digest_sha256 = COALESCE(message_digest_sha256, ?),
-                    org_id = CASE WHEN {not_feeding} THEN ? ELSE org_id END
+                    message_digest_sha256 = COALESCE(message_digest_sha256, ?)
                 WHERE user_id = ? AND repo_fingerprint = ? AND commit_sha = ?
-                "#
-                ),
+                "#,
             )
             .await?;
             let patch_id = commit.patch_id_sha256.as_deref();
             let message_digest = commit.message_digest_sha256.as_deref();
-            let mut query = sqlx::query(&sql)
+            let touched = sqlx::query(&sql)
                 .bind(observed_at)
                 .bind(observed_at)
                 .bind(observed_at)
@@ -660,12 +660,7 @@ impl<'a> BadgeLedgerStore<'a> {
                 .bind(&commit.repo_fingerprint)
                 .bind(patch_id)
                 .bind(patch_id)
-                .bind(message_digest);
-            for excluded in takeover_binds(observer) {
-                query = query.bind(excluded);
-            }
-            let touched = query
-                .bind(observer.org_id)
+                .bind(message_digest)
                 .bind(user_id)
                 .bind(&commit.repo_fingerprint)
                 .bind(&commit.commit_sha)
@@ -696,8 +691,7 @@ impl<'a> BadgeLedgerStore<'a> {
             if let Some(patch_id) = commit.patch_id_sha256.as_deref() {
                 let sql = portable(
                     self.pool,
-                    &format!(
-                        r#"
+                    r#"
                     UPDATE badge_attributed_commits SET
                         commit_sha = CASE WHEN last_observed_at <= ? THEN ?
                                           ELSE commit_sha END,
@@ -705,26 +699,19 @@ impl<'a> BadgeLedgerStore<'a> {
                                                  ELSE first_observed_at END,
                         last_observed_at = CASE WHEN last_observed_at < ? THEN ?
                                                 ELSE last_observed_at END,
-                        message_digest_sha256 = COALESCE(message_digest_sha256, ?),
-                        org_id = CASE WHEN {not_feeding} THEN ? ELSE org_id END
+                        message_digest_sha256 = COALESCE(message_digest_sha256, ?)
                     WHERE user_id = ? AND repo_fingerprint = ? AND patch_id_sha256 = ?
-                    "#
-                    ),
+                    "#,
                 )
                 .await?;
-                let mut query = sqlx::query(&sql)
+                let moved = sqlx::query(&sql)
                     .bind(observed_at)
                     .bind(&commit.commit_sha)
                     .bind(observed_at)
                     .bind(observed_at)
                     .bind(observed_at)
                     .bind(observed_at)
-                    .bind(message_digest);
-                for excluded in takeover_binds(observer) {
-                    query = query.bind(excluded);
-                }
-                let moved = query
-                    .bind(observer.org_id)
+                    .bind(message_digest)
                     .bind(user_id)
                     .bind(&commit.repo_fingerprint)
                     .bind(patch_id)
@@ -790,8 +777,13 @@ impl<'a> BadgeLedgerStore<'a> {
     ///
     /// The merged row follows the ledger rules as if one row had seen every
     /// observation: it keeps the lines, first session and organization of
-    /// whichever form was observed first, the earliest first and latest last
-    /// observation times, and the id observed most recently. One transaction
+    /// whichever form was observed first (the holder's organization when the
+    /// unpatched row recorded none), the earliest first and latest last
+    /// observation times, and the id observed most recently. The
+    /// organizations' observations need no move: they name the commit ids
+    /// they observed, and this observation gives the unpatched id's
+    /// observations its patch id ([`Self::record_commit_observation`]), by
+    /// which they join the holder ([`Self::counted_commits`]). One transaction
     /// deletes the unpatched row and rewrites the holder, so a concurrent
     /// reader sees either two rows or one, never none.
     async fn merge_into_patch_holder(
@@ -837,11 +829,9 @@ impl<'a> BadgeLedgerStore<'a> {
         let removed_org: Option<String> = removed.try_get("org_id")?;
         let removed_digest: Option<String> = removed.try_get("message_digest_sha256")?;
         // Every right-hand side reads the holder's old values.
-        let not_feeding = takeover_predicate("org_id", observer);
         let sql = portable_conn(
             &mut tx,
-            &format!(
-                r#"
+            r#"
             UPDATE badge_attributed_commits SET
                 lines_added = CASE WHEN ? < first_observed_at THEN ? ELSE lines_added END,
                 lines_removed = CASE WHEN ? < first_observed_at THEN ? ELSE lines_removed END,
@@ -851,8 +841,7 @@ impl<'a> BadgeLedgerStore<'a> {
                                         ELSE first_session_id END,
                 org_id = CASE
                     WHEN ? < first_observed_at AND ? IS NOT NULL THEN ?
-                    WHEN {not_feeding} THEN ?
-                    ELSE org_id END,
+                    ELSE COALESCE(org_id, ?) END,
                 commit_sha = CASE WHEN last_observed_at <= ? THEN ? ELSE commit_sha END,
                 first_observed_at = CASE WHEN first_observed_at > ? THEN ?
                                          ELSE first_observed_at END,
@@ -860,10 +849,9 @@ impl<'a> BadgeLedgerStore<'a> {
                                         ELSE last_observed_at END,
                 message_digest_sha256 = COALESCE(message_digest_sha256, ?)
             WHERE user_id = ? AND repo_fingerprint = ? AND patch_id_sha256 = ?
-            "#
-            ),
+            "#,
         );
-        let mut query = sqlx::query(&sql)
+        let merged = sqlx::query(&sql)
             .bind(first)
             .bind(lines_added)
             .bind(first)
@@ -874,12 +862,8 @@ impl<'a> BadgeLedgerStore<'a> {
             .bind(&first_session)
             .bind(first)
             .bind(removed_org.as_deref())
-            .bind(removed_org.as_deref());
-        for excluded in takeover_binds(observer) {
-            query = query.bind(excluded);
-        }
-        let merged = query
-            .bind(observer.org_id)
+            .bind(removed_org.as_deref())
+            .bind(removed_org.as_deref())
             .bind(last)
             .bind(&commit.commit_sha)
             .bind(first)
@@ -910,8 +894,12 @@ impl<'a> BadgeLedgerStore<'a> {
     /// moves to the most recently observed one. `updated` only refreshes the
     /// head of a request the ledger already has (§ "Commit & PR
     /// Deduplication Ledger": the ledger's states are `opened` and
-    /// `merged`). A row whose organization no longer feeds the badge moves to
-    /// the observer's ([`BadgeObserver`]).
+    /// `merged`). The row keeps the organization of its first recorded
+    /// observation; each of these observations is also recorded as
+    /// `observer.org_id`'s ([`Self::record_request_observation`]), from which
+    /// the materialization chooses the organization the row counts under
+    /// ([`Self::counted_pull_requests`]). An `updated` observation of a
+    /// request the ledger does not have records nothing.
     ///
     /// `merge_observed` (§ "Merges observed in Git") is update-only too: it
     /// marks the observer's own row of the request (same user, repository,
@@ -945,11 +933,9 @@ impl<'a> BadgeLedgerStore<'a> {
                 let Some(head) = head else {
                     return Ok(PullRequestLedgerOutcome::Ignored);
                 };
-                let not_feeding = takeover_predicate("org_id", observer);
                 let sql = portable(
                     self.pool,
-                    &format!(
-                        r#"
+                    r#"
                     UPDATE badge_attributed_prs SET
                         latest_head_sha = CASE
                             WHEN latest_head_observed_at IS NULL
@@ -958,35 +944,28 @@ impl<'a> BadgeLedgerStore<'a> {
                         latest_head_observed_at = CASE
                             WHEN latest_head_observed_at IS NULL
                               OR latest_head_observed_at <= ? THEN ?
-                            ELSE latest_head_observed_at END,
-                        org_id = CASE WHEN {not_feeding} THEN ? ELSE org_id END
+                            ELSE latest_head_observed_at END
                     WHERE user_id = ? AND repo_fingerprint = ? AND forge_kind = ?
                       AND pr_number = ?
-                    "#
-                    ),
+                    "#,
                 )
                 .await?;
-                let mut query = sqlx::query(&sql)
+                let updated = sqlx::query(&sql)
                     .bind(observed_at)
                     .bind(head)
                     .bind(observed_at)
-                    .bind(observed_at);
-                for excluded in takeover_binds(observer) {
-                    query = query.bind(excluded);
-                }
-                let updated = query
-                    .bind(observer.org_id)
+                    .bind(observed_at)
                     .bind(user_id)
                     .bind(&request.repo_fingerprint)
                     .bind(&request.forge_kind)
                     .bind(number)
                     .execute(self.pool)
                     .await?;
-                return Ok(if updated.rows_affected() > 0 {
-                    PullRequestLedgerOutcome::HeadUpdated
-                } else {
-                    PullRequestLedgerOutcome::Ignored
-                });
+                if updated.rows_affected() == 0 {
+                    return Ok(PullRequestLedgerOutcome::Ignored);
+                }
+                self.record_request_observation(observer, request, number, observed_at).await?;
+                return Ok(PullRequestLedgerOutcome::HeadUpdated);
             }
         };
         let (opened_at, merged_at) = match status {
@@ -995,12 +974,11 @@ impl<'a> BadgeLedgerStore<'a> {
         };
         // The DO UPDATE right-hand sides name the stored row by its table
         // name and the new values by `excluded`, the spelling SQLite and
-        // PostgreSQL share.
-        let not_feeding = takeover_predicate("badge_attributed_prs.org_id", observer);
+        // PostgreSQL share. The row's organization stays the first recorded
+        // one (`org_id` is not updated).
         let sql = portable(
             self.pool,
-            &format!(
-                r#"
+            r#"
             INSERT INTO badge_attributed_prs (
                 user_id, repo_fingerprint, forge_kind, pr_number, first_session_id,
                 latest_head_sha, latest_head_observed_at, status, forge_verified,
@@ -1035,14 +1013,11 @@ impl<'a> BadgeLedgerStore<'a> {
                       OR badge_attributed_prs.latest_head_observed_at
                          <= excluded.latest_head_observed_at
                         THEN excluded.latest_head_observed_at
-                    ELSE badge_attributed_prs.latest_head_observed_at END,
-                org_id = CASE WHEN {not_feeding} THEN excluded.org_id
-                              ELSE badge_attributed_prs.org_id END
-            "#
-            ),
+                    ELSE badge_attributed_prs.latest_head_observed_at END
+            "#,
         )
         .await?;
-        let mut query = sqlx::query(&sql)
+        sqlx::query(&sql)
             .bind(user_id)
             .bind(&request.repo_fingerprint)
             .bind(&request.forge_kind)
@@ -1053,12 +1028,134 @@ impl<'a> BadgeLedgerStore<'a> {
             .bind(status.as_str())
             .bind(opened_at)
             .bind(merged_at)
-            .bind(observer.org_id);
-        for excluded in takeover_binds(observer) {
-            query = query.bind(excluded);
-        }
-        query.execute(self.pool).await?;
+            .bind(observer.org_id)
+            .execute(self.pool)
+            .await?;
+        self.record_request_observation(observer, request, number, observed_at).await?;
         Ok(PullRequestLedgerOutcome::Recorded)
+    }
+
+    /// Record `observer.org_id`'s observation of `commit` beside the ledger
+    /// row (§2 "Organization of a row"): one row per organization and
+    /// observed commit id, which keeps the organization's earliest
+    /// observation time and the line counts that observation carried, and
+    /// gains the commit's patch id once an observation carries it. A repeat
+    /// changes nothing.
+    ///
+    /// Every organization's observation of the same commit id that lacks a
+    /// patch id then takes the one any observation of that id carries: the
+    /// materialization joins an observation to the row of a rebased form of
+    /// the commit by its patch id ([`Self::counted_commits`]), and a commit
+    /// whose patch id arrived in a later batch than the commit itself
+    /// (`specs/Live-Upgrades.md` LU-AREQ7) is observed without one, before or
+    /// after another organization's observation carried it.
+    async fn record_commit_observation(
+        &self,
+        observer: &BadgeObserver<'_>,
+        commit: &BadgeCommitObservation,
+    ) -> Result<()> {
+        // The DO UPDATE right-hand sides read the stored observation's old
+        // values (`badge_commit_org_observations.*`) and the new one's
+        // (`excluded.*`), so the counts follow the earliest time.
+        let sql = portable(
+            self.pool,
+            r#"
+            INSERT INTO badge_commit_org_observations (
+                user_id, repo_fingerprint, commit_sha, org_id, patch_id_sha256,
+                first_observed_at, lines_added, lines_removed, doc_lines_delta
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT (user_id, repo_fingerprint, commit_sha, org_id) DO UPDATE SET
+                lines_added = CASE
+                    WHEN excluded.first_observed_at < badge_commit_org_observations.first_observed_at
+                        THEN excluded.lines_added
+                    ELSE badge_commit_org_observations.lines_added END,
+                lines_removed = CASE
+                    WHEN excluded.first_observed_at < badge_commit_org_observations.first_observed_at
+                        THEN excluded.lines_removed
+                    ELSE badge_commit_org_observations.lines_removed END,
+                doc_lines_delta = CASE
+                    WHEN excluded.first_observed_at < badge_commit_org_observations.first_observed_at
+                        THEN excluded.doc_lines_delta
+                    ELSE badge_commit_org_observations.doc_lines_delta END,
+                first_observed_at = CASE
+                    WHEN excluded.first_observed_at < badge_commit_org_observations.first_observed_at
+                        THEN excluded.first_observed_at
+                    ELSE badge_commit_org_observations.first_observed_at END,
+                patch_id_sha256 = COALESCE(
+                    badge_commit_org_observations.patch_id_sha256, excluded.patch_id_sha256)
+            "#,
+        )
+        .await?;
+        let patch_id = commit.patch_id_sha256.as_deref();
+        sqlx::query(&sql)
+            .bind(observer.user_id)
+            .bind(&commit.repo_fingerprint)
+            .bind(&commit.commit_sha)
+            .bind(observer.org_id)
+            .bind(patch_id)
+            .bind(to_i64(commit.observed_at, "observation time")?)
+            .bind(to_i64(commit.lines_added, "lines added")?)
+            .bind(to_i64(commit.lines_removed, "lines removed")?)
+            .bind(commit.doc_lines_delta)
+            .execute(self.pool)
+            .await?;
+        // One commit id has one patch id, so any carrier's is the one.
+        let sql = portable(
+            self.pool,
+            "UPDATE badge_commit_org_observations SET patch_id_sha256 = ( \
+                 SELECT MAX(carrier.patch_id_sha256) FROM badge_commit_org_observations AS carrier \
+                 WHERE carrier.user_id = badge_commit_org_observations.user_id \
+                   AND carrier.repo_fingerprint = badge_commit_org_observations.repo_fingerprint \
+                   AND carrier.commit_sha = badge_commit_org_observations.commit_sha) \
+             WHERE user_id = ? AND repo_fingerprint = ? AND commit_sha = ? \
+               AND patch_id_sha256 IS NULL",
+        )
+        .await?;
+        sqlx::query(&sql)
+            .bind(observer.user_id)
+            .bind(&commit.repo_fingerprint)
+            .bind(&commit.commit_sha)
+            .execute(self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Record `observer.org_id`'s observation of a request the ledger has
+    /// (§2 "Organization of a row"): one row per organization and request,
+    /// which keeps the organization's earliest observation time. A repeat
+    /// changes nothing. `number` and `observed_at` are the request's, already
+    /// encoded.
+    async fn record_request_observation(
+        &self,
+        observer: &BadgeObserver<'_>,
+        request: &BadgePullRequestObservation,
+        number: i64,
+        observed_at: i64,
+    ) -> Result<()> {
+        let sql = portable(
+            self.pool,
+            r#"
+            INSERT INTO badge_pr_org_observations (
+                user_id, repo_fingerprint, forge_kind, pr_number, org_id, first_observed_at
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT (user_id, repo_fingerprint, forge_kind, pr_number, org_id) DO UPDATE SET
+                first_observed_at = CASE
+                    WHEN excluded.first_observed_at < badge_pr_org_observations.first_observed_at
+                        THEN excluded.first_observed_at
+                    ELSE badge_pr_org_observations.first_observed_at END
+            "#,
+        )
+        .await?;
+        sqlx::query(&sql)
+            .bind(observer.user_id)
+            .bind(&request.repo_fingerprint)
+            .bind(&request.forge_kind)
+            .bind(number)
+            .bind(observer.org_id)
+            .bind(observed_at)
+            .execute(self.pool)
+            .await?;
+        Ok(())
     }
 
     /// The `merge_observed` branch of [`Self::record_pull_request`]: one
@@ -1290,9 +1387,10 @@ impl<'a> BadgeLedgerStore<'a> {
         Ok(users)
     }
 
-    /// Every commit in `user_id`'s ledger, oldest first, whatever
-    /// organization it is counted under (the caller leaves out those that do
-    /// not feed the badge).
+    /// Every commit in `user_id`'s ledger, oldest first, as stored: each
+    /// row's `org_id` is the organization of its first recorded observation,
+    /// and its time and counts are the row's own. What a badge counts is
+    /// [`Self::counted_commits`].
     pub async fn commits(&self, user_id: &str) -> Result<Vec<BadgeLedgerCommit>> {
         let sql = portable(
             self.pool,
@@ -1323,8 +1421,8 @@ impl<'a> BadgeLedgerStore<'a> {
             .collect()
     }
 
-    /// Every request in `user_id`'s ledger, whatever organization it is
-    /// counted under.
+    /// Every request in `user_id`'s ledger, as stored (see [`Self::commits`]).
+    /// What a badge counts is [`Self::counted_pull_requests`].
     pub async fn pull_requests(&self, user_id: &str) -> Result<Vec<BadgeLedgerPullRequest>> {
         let sql = portable(
             self.pool,
@@ -1352,6 +1450,196 @@ impl<'a> BadgeLedgerStore<'a> {
                     forge_verified: row.try_get::<i64, _>("forge_verified")? != 0,
                     opened_at: time(row.try_get("opened_at")?)?,
                     merged_at: time(row.try_get("merged_at")?)?,
+                })
+            })
+            .collect()
+    }
+
+    /// The commits of `user_id`'s ledger that count toward their badge
+    /// while the organizations of `exclusions` do not feed it, each under the
+    /// organization it counts under (§2 "Organization of a row"), oldest
+    /// first.
+    ///
+    /// A row counts when at least one organization that observed it feeds
+    /// the badge, under the earliest such observation (the smaller
+    /// organization id on a tie): the row's `org_id`, `first_observed_at`
+    /// and line counts become that observation's. A row no feeding
+    /// organization observed is left out. The choice is made here, from the
+    /// exclusions the caller read for this materialization, so an opt-out,
+    /// a hide or their reversal changes it with no further session activity.
+    ///
+    /// An organization's observation belongs to the row whose commit id it
+    /// names, or whose patch id it carries (the row of a rebased form). A
+    /// row's own `org_id` stands for an observation of that organization,
+    /// with the row's time and counts, when no observation of it was
+    /// recorded: a row an older build wrote, or one the migration's seed
+    /// could not read.
+    pub async fn counted_commits(
+        &self,
+        user_id: &str,
+        exclusions: &BadgeOrgExclusions,
+    ) -> Result<Vec<BadgeLedgerCommit>> {
+        let rows = self.commits(user_id).await?;
+        let observations = self.commit_org_observations(user_id).await?;
+        // Index the observations by what joins them to a row.
+        let mut by_commit: HashMap<(&str, &str), Vec<&CommitOrgObservation>> = HashMap::new();
+        let mut by_patch: HashMap<(&str, &str), Vec<&CommitOrgObservation>> = HashMap::new();
+        for observation in &observations {
+            by_commit
+                .entry((
+                    observation.repo_fingerprint.as_str(),
+                    observation.commit_sha.as_str(),
+                ))
+                .or_default()
+                .push(observation);
+            if let Some(patch_id) = observation.patch_id_sha256.as_deref() {
+                by_patch
+                    .entry((observation.repo_fingerprint.as_str(), patch_id))
+                    .or_default()
+                    .push(observation);
+            }
+        }
+        let mut counted = Vec::with_capacity(rows.len());
+        for mut row in rows {
+            let repo = row.repo_fingerprint.as_str();
+            let mut candidates: Vec<OrgCandidate<(u64, u64, i64)>> = by_commit
+                .get(&(repo, row.commit_sha.as_str()))
+                .into_iter()
+                .flatten()
+                .chain(
+                    row.patch_id_sha256
+                        .as_deref()
+                        .and_then(|patch_id| by_patch.get(&(repo, patch_id)))
+                        .into_iter()
+                        .flatten(),
+                )
+                .map(|observation| OrgCandidate {
+                    org_id: observation.org_id.clone(),
+                    observed_at: observation.first_observed_at,
+                    detail: (
+                        observation.lines_added,
+                        observation.lines_removed,
+                        observation.doc_lines_delta,
+                    ),
+                })
+                .collect();
+            // The row's own time is the earliest of every organization's, so
+            // it stands in only for an organization with no recorded
+            // observation of the row.
+            if let Some(org_id) = &row.org_id {
+                if !candidates.iter().any(|candidate| &candidate.org_id == org_id) {
+                    candidates.push(OrgCandidate {
+                        org_id: org_id.clone(),
+                        observed_at: row.first_observed_at,
+                        detail: (row.lines_added, row.lines_removed, row.doc_lines_delta),
+                    });
+                }
+            }
+            let Some(chosen) = earliest_feeding(candidates, exclusions) else {
+                continue;
+            };
+            row.org_id = Some(chosen.org_id);
+            row.first_observed_at = chosen.observed_at;
+            (row.lines_added, row.lines_removed, row.doc_lines_delta) = chosen.detail;
+            counted.push(row);
+        }
+        // The rows were read oldest first by their own time; keep that order
+        // by the chosen time.
+        counted.sort_by(|a, b| {
+            (a.first_observed_at, &a.repo_fingerprint, &a.commit_sha).cmp(&(
+                b.first_observed_at,
+                &b.repo_fingerprint,
+                &b.commit_sha,
+            ))
+        });
+        Ok(counted)
+    }
+
+    /// The requests of `user_id`'s ledger that count toward their badge
+    /// while the organizations of `exclusions` do not feed it, each under the
+    /// organization it counts under, by the rule of [`Self::counted_commits`]:
+    /// the earliest observation of a feeding organization, the row's own
+    /// `org_id` standing for one when none of it was recorded. A request
+    /// carries no line counts, and its opening and merge times are the
+    /// request's own, so the observation chooses only whether and under which
+    /// organization the row counts.
+    pub async fn counted_pull_requests(
+        &self,
+        user_id: &str,
+        exclusions: &BadgeOrgExclusions,
+    ) -> Result<Vec<BadgeLedgerPullRequest>> {
+        let rows = self.pull_requests(user_id).await?;
+        let sql = portable(
+            self.pool,
+            "SELECT repo_fingerprint, forge_kind, pr_number, org_id, first_observed_at \
+             FROM badge_pr_org_observations WHERE user_id = ?",
+        )
+        .await?;
+        let stored = sqlx::query(&sql).bind(user_id).fetch_all(self.pool).await?;
+        let mut by_request: HashMap<(String, String, u64), Vec<OrgCandidate<()>>> = HashMap::new();
+        for row in &stored {
+            by_request
+                .entry((
+                    row.try_get("repo_fingerprint")?,
+                    row.try_get("forge_kind")?,
+                    to_u64(row.try_get("pr_number")?, "request number")?,
+                ))
+                .or_default()
+                .push(OrgCandidate {
+                    org_id: row.try_get("org_id")?,
+                    observed_at: to_u64(row.try_get("first_observed_at")?, "time")?,
+                    detail: (),
+                });
+        }
+        let mut counted = Vec::with_capacity(rows.len());
+        for mut row in rows {
+            let mut candidates = by_request
+                .remove(&(
+                    row.repo_fingerprint.clone(),
+                    row.forge_kind.clone(),
+                    row.pr_number,
+                ))
+                .unwrap_or_default();
+            if let Some(org_id) = &row.org_id {
+                if !candidates.iter().any(|candidate| &candidate.org_id == org_id) {
+                    candidates.push(OrgCandidate {
+                        org_id: org_id.clone(),
+                        observed_at: row.opened_at.or(row.merged_at).unwrap_or(0),
+                        detail: (),
+                    });
+                }
+            }
+            let Some(chosen) = earliest_feeding(candidates, exclusions) else {
+                continue;
+            };
+            row.org_id = Some(chosen.org_id);
+            counted.push(row);
+        }
+        Ok(counted)
+    }
+
+    /// Every organization's observation of `user_id`'s commits
+    /// (`badge_commit_org_observations`).
+    async fn commit_org_observations(&self, user_id: &str) -> Result<Vec<CommitOrgObservation>> {
+        let sql = portable(
+            self.pool,
+            "SELECT repo_fingerprint, commit_sha, org_id, patch_id_sha256, first_observed_at, \
+                    lines_added, lines_removed, doc_lines_delta \
+             FROM badge_commit_org_observations WHERE user_id = ?",
+        )
+        .await?;
+        let rows = sqlx::query(&sql).bind(user_id).fetch_all(self.pool).await?;
+        rows.iter()
+            .map(|row| {
+                Ok(CommitOrgObservation {
+                    repo_fingerprint: row.try_get("repo_fingerprint")?,
+                    commit_sha: row.try_get("commit_sha")?,
+                    org_id: row.try_get("org_id")?,
+                    patch_id_sha256: row.try_get("patch_id_sha256")?,
+                    first_observed_at: to_u64(row.try_get("first_observed_at")?, "time")?,
+                    lines_added: to_u64(row.try_get("lines_added")?, "lines added")?,
+                    lines_removed: to_u64(row.try_get("lines_removed")?, "lines removed")?,
+                    doc_lines_delta: row.try_get("doc_lines_delta")?,
                 })
             })
             .collect()
@@ -1523,17 +1811,26 @@ impl<'a> BadgeLedgerStore<'a> {
         rows.iter().map(|row| Ok(row.try_get("payload")?)).collect()
     }
 
-    /// The organizations `user_id`'s ledger rows are counted under, sorted.
-    /// Unlike [`Self::owner_org_ids`] it reads the badge relations alone, so
-    /// it runs on the hosted badge service pool.
+    /// The organizations `user_id`'s ledger rows can count under, sorted:
+    /// each row's own organization and every organization that observed one
+    /// (§2 "Organization of a row"). Unlike [`Self::owner_org_ids`] it reads
+    /// the badge relations alone, so it runs on the hosted badge service pool.
     pub async fn ledger_org_ids(&self, user_id: &str) -> Result<Vec<String>> {
         let sql = portable(
             self.pool,
             "SELECT org_id FROM badge_attributed_commits WHERE user_id = ? AND org_id IS NOT NULL \
-             UNION SELECT org_id FROM badge_attributed_prs WHERE user_id = ? AND org_id IS NOT NULL",
+             UNION SELECT org_id FROM badge_attributed_prs WHERE user_id = ? AND org_id IS NOT NULL \
+             UNION SELECT org_id FROM badge_commit_org_observations WHERE user_id = ? \
+             UNION SELECT org_id FROM badge_pr_org_observations WHERE user_id = ?",
         )
         .await?;
-        let rows = sqlx::query(&sql).bind(user_id).bind(user_id).fetch_all(self.pool).await?;
+        let rows = sqlx::query(&sql)
+            .bind(user_id)
+            .bind(user_id)
+            .bind(user_id)
+            .bind(user_id)
+            .fetch_all(self.pool)
+            .await?;
         let mut orgs = rows
             .iter()
             .map(|row| Ok(row.try_get("org_id")?))
@@ -1563,6 +1860,47 @@ impl<'a> BadgeLedgerStore<'a> {
     }
 }
 
+/// One organization's observation of a commit
+/// (`badge_commit_org_observations`), as [`BadgeLedgerStore::counted_commits`]
+/// reads it.
+#[derive(Debug, Clone)]
+struct CommitOrgObservation {
+    repo_fingerprint: String,
+    /// The commit id the organization observed.
+    commit_sha: String,
+    org_id: String,
+    patch_id_sha256: Option<String>,
+    first_observed_at: u64,
+    lines_added: u64,
+    lines_removed: u64,
+    doc_lines_delta: i64,
+}
+
+/// An organization's observation of one ledger row, as the choice of
+/// [`earliest_feeding`] weighs it: the organization, its first observation
+/// time, and what the row takes from it when chosen (`detail`: a commit's
+/// line counts; nothing for a request).
+#[derive(Debug, Clone)]
+struct OrgCandidate<D> {
+    org_id: String,
+    observed_at: u64,
+    detail: D,
+}
+
+/// The observation a ledger row counts under (§2 "Organization of a row"):
+/// the earliest of `candidates` whose organization feeds the badge, the
+/// smaller organization id breaking a tie so the choice does not depend on
+/// read order; `None` when no feeding organization observed the row.
+fn earliest_feeding<D>(
+    candidates: Vec<OrgCandidate<D>>,
+    exclusions: &BadgeOrgExclusions,
+) -> Option<OrgCandidate<D>> {
+    candidates
+        .into_iter()
+        .filter(|candidate| exclusions.feeds(Some(&candidate.org_id)))
+        .min_by(|a, b| (a.observed_at, &a.org_id).cmp(&(b.observed_at, &b.org_id)))
+}
+
 /// What [`BadgeLedgerStore::merge_into_patch_holder`] did.
 enum MergeOutcome {
     /// Two rows of one change became one.
@@ -1571,6 +1909,64 @@ enum MergeOutcome {
     NothingToMerge,
     /// The holder vanished meanwhile; the caller starts over.
     Raced,
+}
+
+/// The owner-scoped projection of the organizations a badge owner has had a
+/// session in (`badge_owner_orgs`, § "Badge Scope Across Organizations").
+///
+/// The hosted badge service records an organization here when it reads or
+/// records one of the owner's sessions there while the owner is a member of
+/// it, and reads the owner's sessions in every organization listed here
+/// whether or not the membership is still live. A row is never changed or
+/// deleted: leaving an organization keeps it, and only the organization's
+/// opt-out or the owner's hide stops its sessions from feeding the badge.
+/// A single-database deployment reads the owner's sessions without a
+/// membership gate and does not use this store.
+pub struct BadgeOwnerOrgStore<'a> {
+    pool: &'a AnyPool,
+}
+
+impl<'a> BadgeOwnerOrgStore<'a> {
+    /// A store over `pool` (on the hosted plane, the badge service pool).
+    pub fn new(pool: &'a AnyPool) -> Self {
+        Self { pool }
+    }
+
+    /// Record that `user_id` had a session in `org_id` while a member of it,
+    /// first seen at `seen_at` (Unix seconds). Idempotent: an organization
+    /// already recorded keeps its first time, so concurrent or repeated
+    /// writes leave one unchanged row.
+    pub async fn record(&self, user_id: &str, org_id: &str, seen_at: u64) -> Result<()> {
+        if user_id.trim().is_empty() || org_id.trim().is_empty() {
+            return Err(Error::generic(
+                "a badge owner's organization needs a user and an organization",
+            ));
+        }
+        let sql = portable(
+            self.pool,
+            "INSERT INTO badge_owner_orgs (user_id, org_id, first_recorded_at) VALUES (?, ?, ?) \
+             ON CONFLICT (user_id, org_id) DO NOTHING",
+        )
+        .await?;
+        sqlx::query(&sql)
+            .bind(user_id)
+            .bind(org_id)
+            .bind(to_i64(seen_at, "first_recorded_at")?)
+            .execute(self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// The organizations recorded for `user_id`, sorted.
+    pub async fn org_ids(&self, user_id: &str) -> Result<Vec<String>> {
+        let sql = portable(
+            self.pool,
+            "SELECT org_id FROM badge_owner_orgs WHERE user_id = ? ORDER BY org_id",
+        )
+        .await?;
+        let rows = sqlx::query(&sql).bind(user_id).fetch_all(self.pool).await?;
+        rows.iter().map(|row| Ok(row.try_get("org_id")?)).collect()
+    }
 }
 
 /// Read / save operations over `org_telemetry_badge_settings`, an

@@ -166,7 +166,7 @@ fn remember(entry: &Entry) {
 }
 
 /// Forget this process's answers (tests: a new process).
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn forget_in_process() {
     *IN_PROCESS.lock().unwrap_or_else(|poison| poison.into_inner()) = None;
 }

@@ -70,6 +70,8 @@ struct Hub {
     /// (a team-owned session, a session of the hub's own machine, a failing
     /// store).
     db: std::sync::Arc<ah_local_db::Database>,
+    /// The hub's lifecycle journal, whose records are the feed's frames.
+    journal: Option<ah_rest_server::session_lifecycle::SessionLifecycleJournal>,
     _dir: tempfile::TempDir,
 }
 
@@ -91,6 +93,7 @@ impl Hub {
         let deps = DefaultServerDependencies::new(config).await.expect("server state");
         let (state, executor) = deps.into_state_with_abort_handles();
         let db = state.db.clone();
+        let journal = state.session_store.session_lifecycle();
         let server = Server::with_state(state.config.clone(), state).await.expect("server");
         let bound = server.bind().await.expect("bind");
         let base_url = format!("http://{}", bound.local_addr());
@@ -111,8 +114,34 @@ impl Hub {
             handle: Some(handle),
             executor,
             db,
+            journal,
             _dir: dir,
         }
+    }
+
+    /// The lifecycle frames of `session_id`, in order, as
+    /// `<kind> <same|changed> <handle display>`: `same` when the frame's
+    /// status is its previous status (a rename or an executor change), `-`
+    /// for a frame without a handle.
+    fn frame_handles(&self, session_id: &str) -> Vec<String> {
+        let journal = self.journal.as_ref().expect("the hub keeps a lifecycle journal");
+        journal
+            .replay_after(0)
+            .unwrap_or_default()
+            .iter()
+            .filter(|record| record.event.session_id == session_id)
+            .map(|record| {
+                let event = &record.event;
+                let kind = serde_json::to_value(event.kind).expect("kind");
+                let same = event.previous_status.as_ref() == Some(&event.status);
+                format!(
+                    "{} {} {}",
+                    kind.as_str().unwrap_or("?"),
+                    if same { "same" } else { "changed" },
+                    event.handle.as_ref().map_or("-", |handle| handle.display.as_str()),
+                )
+            })
+            .collect()
     }
 
     /// `PUT /api/v1/sessions/{id}/direct` from the machine `origin`.
@@ -1483,6 +1512,16 @@ async fn sh_areq8_rename_moves_the_handle() {
         "{}",
         hub.hint()
     );
+    // The lifecycle feed announces the rename (WSID-AREQ1): a frame with the
+    // status unchanged and the new handle, so a follower's sidebar renames
+    // the row without reading the session again.
+    let frames = hub.frame_handles("s-a");
+    assert_eq!(
+        frames.last().map(String::as_str),
+        Some("session_status_changed same build-07:fix-lexer@mgr"),
+        "frames: {frames:?}; {}",
+        hub.hint()
+    );
     let (_, resolved) = hub
         .get(
             "/api/v1/sessions/resolve",
@@ -1595,9 +1634,17 @@ async fn sh_areq8_reregistration_carries_a_rename_to_the_hub() {
         "{}",
         hub.hint()
     );
+    // The hub's feed announces the rename it followed (WSID-AREQ1).
+    let frames = hub.frame_handles("s-a");
+    assert_eq!(
+        frames.last().map(String::as_str),
+        Some("session_status_changed same build-07:new-window"),
+        "frames: {frames:?}; {}",
+        hub.hint()
+    );
 
     // Held on the hub: the session keeps the name it has, and the answer
-    // says so.
+    // says so; the feed announces nothing.
     let (status, answer) = hub.register("s-a", "origin-a", running("build-07", Some("busy"))).await;
     assert_eq!(status, 200, "{}", hub.hint());
     assert_eq!(
@@ -1606,6 +1653,7 @@ async fn sh_areq8_reregistration_carries_a_rename_to_the_hub() {
         "{}",
         hub.hint()
     );
+    assert_eq!(hub.frame_handles("s-a"), frames, "{}", hub.hint());
 
     // s-c replaces s-b's handle; s-b re-registering its old name keeps
     // nothing it gave up.

@@ -10,7 +10,9 @@ use std::path::{Path, PathBuf};
 
 use crate::declaration::{DraftSource, LiveUpgradeDeclaration};
 use crate::record::Draft;
-use crate::screen::{PromptFrame, is_rule, last_prompt_row};
+use crate::screen::{
+    PromptFrame, boxed_composer_end, is_rule, last_prompt_row, padded_composer_row,
+};
 
 /// Marks a paste the agent collapsed into a placeholder. The text behind it is
 /// not on the screen, so the draft cannot be restored whole (OD-4).
@@ -50,10 +52,27 @@ fn read_input_row(
     // option. The terminal model drops the blank cells after an empty prompt, so
     // an empty composer is the bare glyph: matching the prompt with its trailing
     // space would skip it and read the stale echo of an earlier message instead.
-    let Some(index) = last_prompt_row(screen, idle_prompt, false) else {
+    // In a boxed composer (Grok) the prompt follows the box's wall, `│ ❯ …│`,
+    // and the history's unboxed echoes of earlier messages are not candidates.
+    // In a padded one (Cursor CLI) it follows the row's indentation, and the
+    // row is the composer's only between the block's blank padding rows, so a
+    // menu's pointer row or a draft of several rows is not readable.
+    let boxed = matches!(frame, PromptFrame::Boxed);
+    let glyph = idle_prompt.trim_end();
+    let found = match frame {
+        PromptFrame::Padded => padded_composer_row(screen, glyph),
+        _ => last_prompt_row(screen, idle_prompt, boxed),
+    };
+    let Some(index) = found else {
         return Draft::Unreadable;
     };
-    let glyph = idle_prompt.trim_end();
+    // A boxed composer is read only when it is one: the box's walls run from
+    // the input row to its closing `╰` row with no menu row inside (a picker's
+    // pointer row is not a draft). A box that holds more rows than the input
+    // row is a draft of several rows, which the screen cannot read whole.
+    if boxed && boxed_composer_end(screen, index, glyph) != Some(index + 2) {
+        return Draft::Unreadable;
+    }
     // An undimmed row that does not start with the glyph (the glyph itself
     // drawn dim, or a row the two texts do not share) cannot tell typed text
     // from a suggestion, so the line is not readable: the safe side, which
@@ -61,12 +80,20 @@ fn read_input_row(
     let row = match undimmed {
         None => screen[index],
         Some(undimmed) => match undimmed.get(index) {
-            Some(row) if row.starts_with(glyph) => *row,
+            Some(row) if input_line(row, glyph, frame).is_some() => *row,
             _ => return Draft::Unreadable,
         },
     };
-    let after_glyph = &row[glyph.len()..];
+    let Some(after_glyph) = input_line(row, glyph, frame) else {
+        return Draft::Unreadable;
+    };
     let text = after_glyph.strip_prefix(' ').unwrap_or(after_glyph).trim_end();
+    // The box's right wall closes the row; it is not typed text.
+    let text = if boxed {
+        text.strip_suffix('│').unwrap_or(text).trim_end()
+    } else {
+        text
+    };
     // The first row can be empty while the draft is not (it starts with a
     // newline): rows below the bare glyph, still inside the composer, are text.
     if text.is_empty() {
@@ -82,18 +109,42 @@ fn read_input_row(
     }
 }
 
+/// The text of an input `row` after the prompt's `glyph`: the row starts with
+/// the glyph; in a boxed composer, with the box's wall `│` and then the glyph
+/// (each after the row's indentation); in a padded one, with the glyph after
+/// the row's indentation. `None` for any other row.
+fn input_line<'a>(row: &'a str, glyph: &str, frame: PromptFrame) -> Option<&'a str> {
+    match frame {
+        PromptFrame::Boxed => row.trim_start().strip_prefix('│')?.trim_start().strip_prefix(glyph),
+        PromptFrame::Padded => row.trim_start().strip_prefix(glyph),
+        PromptFrame::Bare | PromptFrame::Ruled | PromptFrame::BarBlock => row.strip_prefix(glyph),
+    }
+}
+
 /// Reads the draft the way `declaration` says it can be read. An agent whose
 /// screen cannot show a draft whole ([`DraftSource::EmptyOnly`], codex) has an
 /// empty composer (or its placeholder) read as empty and any other text as not
 /// readable, so a draft is reported and never restored truncated; a reading
-/// the screen cannot make at all stays unreadable. This is the reading of a
+/// the screen cannot make at all stays unreadable. An agent that draws a
+/// placeholder in its empty composer ([`DraftSource::ScreenPlaceholder`],
+/// Cursor CLI) has an input line that is exactly the placeholder read as
+/// empty. This is the reading of a
 /// caller that has only the screen's text: a dim suggestion
 /// ([`DraftSource::ScreenDimSuggestion`]) reads as text here, and
 /// [`read_draft_undimmed`] is the reading that tells it apart.
 pub fn read_draft(declaration: &LiveUpgradeDeclaration, screen: &[&str]) -> Draft {
     let read = read_screen_draft(screen, declaration.idle_prompt, declaration.prompt_frame);
-    let DraftSource::EmptyOnly { placeholder } = declaration.draft else {
-        return read;
+    let placeholder = match declaration.draft {
+        DraftSource::EmptyOnly { placeholder } => placeholder,
+        // The placeholder alone on the input line is the empty composer; any
+        // other reading stands.
+        DraftSource::ScreenPlaceholder { placeholder } => {
+            return match read {
+                Draft::Text(text) if text == placeholder => Draft::Empty,
+                read => read,
+            };
+        }
+        DraftSource::Screen | DraftSource::ScreenDimSuggestion => return read,
     };
     match read {
         Draft::Text(text) if text != placeholder => Draft::Unreadable,
@@ -131,7 +182,9 @@ pub fn read_draft_undimmed(
             declaration.idle_prompt,
             declaration.prompt_frame,
         ),
-        DraftSource::Screen | DraftSource::EmptyOnly { .. } => read_draft(declaration, screen),
+        DraftSource::Screen
+        | DraftSource::ScreenPlaceholder { .. }
+        | DraftSource::EmptyOnly { .. } => read_draft(declaration, screen),
     }
 }
 

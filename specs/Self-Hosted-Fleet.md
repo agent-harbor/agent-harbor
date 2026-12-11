@@ -338,6 +338,31 @@ The operator bootstrap-token path is unchanged: a host enrolled by its
 operator with a one-time token uses the enrollment-daemon module's
 `enrollments` option (§3.2), not these options.
 
+##### Under a test run
+
+A test run's daemon reaches only servers on this host. Under a test run
+(`NEXTEST` or `AH_TEST_HARNESS` set and not `0`, or a non-empty
+`AH_TEST_SUITE_RUN_ID`), a declaration (or a vault join) whose `url` is not
+on this host is an error on its row, not an entry: the daemon does not sign in
+to it and logs why. The fleet pass likewise skips a stored session for such a
+server, so it neither mints a self-enroll capability nor enrolls there. "On
+this host" means every address of the URL's host is a loopback address: an
+IP literal is checked as written, and a host name is resolved, so the
+stand-in names a test maps to loopback keep working, while a name that does
+not resolve is refused (`ah_rest_client::test_isolation::off_host_refusal`).
+The same check holds for the CLI's own commands and for every request: the
+CLI's server resolution (`ah login --server`, `--server <NAME|URL>` of every
+REST-backed command, the configured remote server) refuses such a server
+before it reads a credential, and the REST client refuses to send any request,
+or open a session-event stream, to one, with `RestClientError::RefusedUnderTest`
+naming the server. Every server a test uses is a stand-in on loopback; the
+rule holds whatever a test's environment or configuration says. It is the second guarantee beside the
+configuration loader's withholding of the host layers (Configuration.md
+§"Host layers under a test run"): on 2026-12-03 test daemons signed in to the
+production hub with the host's API key and asked it, hour after hour, to
+enroll the host's device
+(`issues/2026-12-03-test-daemons-signed-in-to-the-production-hub-through-the-hosts-managed-config-security.org`).
+
 #### 3.2.2 Declared vault-device enrollment through the per-user daemon
 
 ##### Authoritative Requirements
@@ -699,7 +724,7 @@ and listener binding, and an API key read from a file.
   names the host of `AH_EXECUTOR_GATEWAY_URL`, so executors can enroll by IP.
 - Clients get their own keys (Credential-Threat-Model.md T7): `AH_API_KEYS_DIR`
   holds one key file per client name, next to the shared `AH_API_KEY` (or
-  `AH_API_KEY_FILE`, read only if it is a regular file owned by the server's user or by root (root can rewrite any file, so a root-owned key is no one else's choice), which its group may not write or execute and others may not access, and which its group may read only when it is root's and, once symbolic links are resolved, directly in the unit's systemd credentials directory (`$CREDENTIALS_DIRECTORY`, itself root's, writable by no one else and inaccessible to others): a `LoadCredential=` file is root's, mode 0400, and the service user reads it through an ACL whose mask `stat` reports as group read (operator, 2026-11-19: the pin-23 hub refused its own credential and could not start); no agent launch inherits it, `AH_API_KEY`, `AH_API_KEYS_DIR`, `AH_JWT_SECRET` or `AH_VAULT_PASSPHRASE`). A session exchanged for a named key carries the key's name
+  `AH_API_KEY_FILE`, read only if it is a regular file owned by the server's user or by root (root can rewrite any file, so a root-owned key is no one else's choice), which its group may not write or execute and others may not access, and which its group may read only when it is root's and, once symbolic links are resolved, directly in the unit's systemd credentials directory (`$CREDENTIALS_DIRECTORY`, itself root's, writable by no one else and inaccessible to others): a `LoadCredential=` file is root's, mode 0400, and the service user reads it through an ACL whose mask `stat` reports as group read (operator, 2026-11-19: the pin-23 hub refused its own credential and could not start); no agent launch inherits it, `AH_API_KEY`, `AH_API_KEYS_DIR`, `AH_JWT_SECRET` or `AH_VAULT_PASSPHRASE`). Each key file in `AH_API_KEYS_DIR` is held to the same rule as `AH_API_KEY_FILE`, and the directory itself must be owned by the server's user or by root and inaccessible to its group and others (a symbolic link to either is followed, and what it names is checked). A refusal names the file or directory, never its content, and the server does not start. A session exchanged for a named key carries the key's name
   and a binding to its value; removing the key or replacing its value revokes
   that client's key, sessions and refresh grant only. The server reads its keys
   when it starts, so adding, removing or replacing a key takes effect at the
@@ -839,11 +864,15 @@ feature. Placement applies when the hub has BYO executors enabled and the task
 is native (`ah agent start --api-base-url …`) and names an executor or declares
 `requires`; it reuses the hosted placement path (choice among connected,
 owner-admitted executors, durable assignment, dispatch through the command
-queue). Other tasks still run on the hub, and an orchestrated task that names
-an executor is refused. `--requires <feature>[@<semver-req>]` is repeatable; a
+queue). A task that names neither runs on the hub. A task that names an
+executor or declares `requires` and that the hub will not place (BYO executors
+are off, or the task is orchestrated) is refused before the task row is
+created: the server never accepts a placement request and then runs the task
+on its own machine. `--requires <feature>[@<semver-req>]` is repeatable; a
 launch without a server refuses it. The refusal is a `409` problem document
 whose `errors` list `connectedExecutors` (each with its advertised features)
-and `unmet`.
+and `unmet`; when BYO executors are off, `unmet` names the disabled
+placement.
 
 ### 3.5 Session commands, attach, and multiplexer placement
 
@@ -867,7 +896,11 @@ the entry's session or API key, including the attach WebSocket.
 - **Session renewal.** A stored session whose access token is past its expiry
   (the recorded expiry, else the token's own `exp` claim) is renewed before the
   first request; one the server refuses with `401` is renewed and the request
-  retried once. The endpoint follows how the session was obtained, which the
+  retried once. A client that lives longer than its token (the daemon's
+  connection to a hub) checks again before every request: a bearer token whose
+  `exp` is past, or within 30 s, is renewed before it is presented, so no
+  request (a reply on the daemon channel among them, whose streamed body cannot
+  be sent again after a `401`) goes out with a token that expires on the way. The endpoint follows how the session was obtained, which the
   session store records (`kind`): an OSS API-key session uses the
   `refresh_token` grant at `POST /api/v1/auth/token` (§3.1), a hosted platform
   session `POST /api/v1/auth/refresh`; a session stored before `kind` existed
@@ -1344,6 +1377,17 @@ As implemented (M14): launching on the fleet.
   `server_access::resolve_server_access` exactly as `ah agent start --server`:
   the launch is one REST call to the server, with nothing recorded, detached or
   provisioned locally.
+  The recorded launch of a session is the exception: a launch with
+  `--no-record` that runs under a recorder reporting its session to a task
+  manager (`AH_TASK_MANAGER_SOCKET` and `AH_SESSION_ID` set, as for the
+  launcher a server's executor records, or a launcher's own re-run under its
+  recorder) runs on this machine and does not take an ambient
+  `AH_API_BASE_URL` as its target; `--server` on its command line is one.
+  The agent's own launches carry no `--no-record` and keep the ambient target
+  (the Manager's `ah claude --label ah.conversation=<id>`,
+  `specs/Manager-Agent.md` FM-AREQ52). _Approved 2026-12-05 by ZK (FM25 S5:
+  pin only the executor's recorded launch)._ The rule identifying that launch
+  (`--no-record` with the two variables) is approved too (_Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._).
 - **The executor summary** of any server with BYO executors enabled counts its
   live enrolled executors (gateway leases), by the OS their `os.*` feature
   advertises, as the inventory lists them.
@@ -1893,7 +1937,15 @@ values in memory. They are used in-process and never exported. So the agent has 
 in its environment nor the descriptor open. `ah agent record` runs its child on a PTY whose
 descriptors above stderr are closed, so for that one hop it serves the values once over a socket named by
 `AH_LAUNCH_SECRETS_SOCKET` (on Linux an abstract one, so nothing is left on disk; elsewhere in a fresh
-owner-only directory), refusing another user and closing after one read or two minutes. Environment-based unlock is unchanged for a person running
+owner-only directory), refusing another user and closing after one read or two minutes. A runner
+the daemon starts as a transient systemd user service of its own
+([Live-Upgrades.md § Who starts the runner](Live-Upgrades.md#who-starts-the-runner)) cannot inherit a
+descriptor from the daemon either, so the daemon serves it the values the same way, once, on that
+socket, whose address it hands the runner in the runner's environment file; the values themselves are
+never in the file or the unit's properties. _Amendment (Agent Session Supervision M4, 2026-12-03),
+approved by the operator on 2026-12-03: it extends the one-hop socket to a second hop, whose window lasts until the
+runner unit has started._
+Environment-based unlock is unchanged for a person running
 `ah agent start`. Not available on Windows, where a launch needing these values refuses at the
 unlock or the entitlement check.
 

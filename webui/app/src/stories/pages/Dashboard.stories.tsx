@@ -10,6 +10,7 @@
  */
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
+import { expect, userEvent, waitFor, within } from 'storybook/test';
 
 import { createDashboardPageVM } from '../../pages/dashboard/dashboard-page-vm';
 import { DashboardPageView } from '../../pages/dashboard/DashboardPageView';
@@ -58,3 +59,23 @@ export const Default: Story = { render: () => page(defaultDashboardFixture()) };
 export const Empty: Story = {
   render: () => page({ ...defaultDashboardFixture(), sessions: [], drafts: [] }),
 };
+
+/**
+ * The top bar's search box on the dashboard (HSS4), "flaky" typed in: the
+ * hub's sessions drop down under the box, as on task details.
+ */
+export const SearchResults: Story = {
+  render: () => page(defaultDashboardFixture()),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const input = await within(canvasElement).findByTestId('session-search-input');
+    await userEvent.type(input, 'flaky');
+    await waitFor(() =>
+      expect(
+        within(canvasElement.ownerDocument.body).getByTestId('session-search-results'),
+      ).toBeVisible(),
+    );
+  },
+};
+
+/** The same in the light theme. */
+export const SearchResultsLight: Story = { ...SearchResults, globals: { theme: 'light' } };

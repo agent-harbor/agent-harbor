@@ -53,7 +53,7 @@ ah-hang-diag-fixtures = { workspace = true }
 # The process-timeout delivery tests (Agent Notification Channel M11) publish
 # the monitor's conclusions and reminders through the production class-1
 # consumer into a real session queue, and read it back the way
-# `ah agent monitor` and a late reader do. A dev-dependency only: the channel
+# `ah agent notifications` and a late reader do. A dev-dependency only: the channel
 # depends on this crate's vocabulary (`ah-hang-diag`), never on this crate.
 ah-notification-routing = { workspace = true }
 # `test_auto_background_block_and_containment_without_a_transport` hands a real

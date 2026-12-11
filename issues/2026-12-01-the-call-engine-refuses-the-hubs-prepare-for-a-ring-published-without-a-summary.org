@@ -1,0 +1,59 @@
+#+TITLE: The call engine refuses the hub's prepare for a ring published without a summary
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :resolved: 2026-12-01, call-demo 19dbf2dfb2 (pushed as 38a5b23e7f): =_engine_brief= falls back to the whole brief for a null or empty summary, top-level or per inbox item; the hub's frame is a test in =tests/test_engine_endpoint.py=
+  :recorded: 2026-12-01
+  :observed_in: agent-harbor call-surfaces at fa6e77f6a8 (conductor from agents b52e0f6616, "the call engine endpoint the hub drives")
+  :area: PoC/voice-mode/conductor/call_server.py (=_engine_brief=); crates/ah-rest-server/src/voice_engine.rs (=prepare=)
+  :END:
+
+* Observed
+
+  The hub (=VoiceEngine::prepare=) sends the engine a =prepare= frame for every ring.
+  Its =summary= is the publisher's optional talker summary, so it is =null= for a call
+  request or urgent call published without one. The conductor's =_engine_brief= reads
+  =summary= as a required non-empty string and refuses the frame:
+
+  #+begin_example
+  hub -> engine  {"type": "prepare", "kind": "call_request", "title": "T", "situation": "S.",
+                  "why_now": null, "questions": ["Retry or hold?"], "summary": null,
+                  "identifiers": [], "record": {"keep_audio": false},
+                  "brief": "# Call brief: T\n\nS.\n"}
+  engine -> hub  {"type": "error", "message": "summary must be a non-empty string"}
+  #+end_example
+
+  Reproduced on 2026-12-01 against the conductor's own test harness (=EngineHarness= of
+  =tests/test_engine_endpoint.py=, the fake talker) with that exact frame. No =warming=
+  follows, so the ring stays =engineReady= false and an answer ends at once as
+  =engine_unavailable=.
+
+* Expected
+
+  specs/REST-Service/API.md § Voice Input, TTS, and Calls makes =summary= optional on
+  =POST /api/v1/manager/call-requests= and =POST /api/v1/manager/urgent-calls=
+  ("optionally the talker's =summary= of the brief and its =identifiers="; approved
+  2026-11-30 by ZK, call-surfaces q4). The approved question that added it says: "Without
+  them, the engine briefs the talker with the whole brief, as it does today." So a
+  =prepare= without a summary prepares the call, with the brief as the talker's brief
+  item.
+
+* Suggested fix
+
+  In =_engine_brief=, read =summary= as optional and fall back to the brief's markdown
+  (=text("summary", required=False) or text("brief")=). Add the hub's exact frame above as
+  a test in =tests/test_engine_endpoint.py=: it prepares, and the talker's brief item is
+  the brief. Owner: call-demo@voice-mgr (the endpoint is call-demo's, 2026-11-27).
+
+* Resolution
+
+  Fixed by call-demo@voice-mgr in 19dbf2dfb2 (2026-12-01): a null or empty =summary=, top-level
+  or per inbox item, falls back to the whole =brief=, which the talker gets as its
+  =[call brief]= item. The hub's exact frame is a test in =tests/test_engine_endpoint.py=,
+  with the empty-summary case too.
+
+  Left open, by choice: the fallback sends the brief untruncated, and Voice-Channel.md keeps
+  the talker's summary within its context limit. A long brief published without a summary can
+  exceed it; publishers should send a summary for long briefs. Enforcing the limit in the
+  engine would be a spec change for the operator, and nobody has asked for it.

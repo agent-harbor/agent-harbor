@@ -195,7 +195,7 @@ index as it was; the action stands, and the response says the index is stale
 
 The holder publishes one `operator.edited` event to the session's
 notification queue ([Agent-Notification-Channel.md](Agent-Notification-Channel.md)),
-the queue `ah agent monitor` and the hook and proxy deliveries read. It is a
+the queue `ah agent notifications` and the hook and proxy deliveries read. It is a
 class 3 kind (a message addressed to this agent: the operator acted on a file
 the agent owns, and an agent that does not know acts on a stale model of it).
 Like every class 3 event it carries a pointer, and its summary is composed by
@@ -571,4 +571,4 @@ propose|withdraw` take the `.ah/locks` advisory lock while writing.
    the reverse stream) with a concurrent writer (base mismatch, rebase,
    `file_busy`, an overwrite caught by the watch), an unreachable holder
    (`503`, nothing written anywhere), a `504` then a replay with the same key,
-   and the `operator.edited` event read back through `ah agent monitor`.
+   and the `operator.edited` event read back through `ah agent notifications`.

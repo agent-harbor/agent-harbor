@@ -301,7 +301,12 @@ function seed(now: number) {
       status: 'running',
       inbox: 0,
       agent: 'claude',
-      handle: { text: 'nixos-ci-bare-001:oauth2', superseded: false },
+      handle: {
+        text: 'nixos-ci-bare-001:oauth2',
+        name: 'oauth2',
+        qualifier: 'nixos-ci-bare-001',
+        superseded: false,
+      },
     },
     {
       id: 'session-detail-review',

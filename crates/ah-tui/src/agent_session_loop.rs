@@ -135,6 +135,11 @@ struct ViewerSessionParts {
     keystroke_tx: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
     acp_agent_name: Option<String>,
     shared_view_banner: Option<String>,
+    /// The session whose workspace tools the viewer opens, and its
+    /// workspace ([`AgentSessionDependencies::workspace_tools_session_id`]
+    /// with the viewer's workspace root); `None` leaves every tool
+    /// unconfigured.
+    workspace_tools: Option<(String, std::path::PathBuf)>,
 }
 
 /// Session-Sharing M14: over a follower, back the native viewer's
@@ -219,6 +224,7 @@ fn build_viewer_session(
         keystroke_tx,
         acp_agent_name,
         shared_view_banner,
+        workspace_tools,
     } = parts;
     let (native_config, activity_config) = viewer_terminal_configs(&terminal_config);
     let native_terminal_state = Rc::new(RefCell::new(TerminalState::new_with_scrollback(
@@ -254,6 +260,18 @@ fn build_viewer_session(
     }
     // Follower-pane split mode from config (Session-Viewer-UI-Extensions M3).
     let follower_split_mode = settings.default_split_mode();
+    // The workspace tools port, built before `settings` moves into the
+    // session: the post-record viewer opens the recorded session's tools
+    // (terminal, changes viewer, editor) in its workspace, from the status
+    // row's keyless chips (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ13;
+    // `specs/TUI-PRD.md` § Task Window and Workspace Tools, TWT-AREQ2: the
+    // workspace stays the tools' working directory after the session ended,
+    // until branch cleanup removes it). The same `[workspace-tools]` port the
+    // live recorder is given (`record.rs` `execute`, right after
+    // `build_live_switchable_session`).
+    let workspace_tools = workspace_tools.map(|(session_id, workspace)| {
+        crate::workspace_tools::workspace_tools_for_this_terminal(&settings, &session_id, workspace)
+    });
     let mut session = crate::switchable::SwitchableSession::new(
         initial_active,
         native_model,
@@ -265,6 +283,9 @@ fn build_viewer_session(
         has_native_view,
     );
     session.set_follower_split_mode(follower_split_mode);
+    if let Some(tools) = workspace_tools {
+        session.set_workspace_tools(Box::new(tools));
+    }
     // A contributed status row widget's plugin is told the session this
     // viewer shows (`specs/Plugin-Framework.md` § Per-viewer slot content).
     session.set_viewed_session(session_id.clone());
@@ -283,6 +304,9 @@ fn build_viewer_session(
     // SVSB-AREQ1, SVSB-AREQ5).
     session.set_status_row_agent(status_row_facts.agent_software);
     session.set_fs_snapshot_mode(status_row_facts.fs_snapshot_mode);
+    // A built-in indicator the agent already shows on its own screen is
+    // hidden from the native row (SVSB-AREQ16, ACM-AREQ2).
+    session.set_agent_screen_facts(status_row_facts.agent_screen_facts);
     // For structured-only ACP sessions (no native view), name the bridged ACP
     // agent in the passive footer label (e.g. " Codex (ACP) "). A no-op for
     // record/replay sessions (`None`), which draw the switch affordance instead.
@@ -324,6 +348,7 @@ pub fn build_session_viewer_switchable(
         // `run_session_viewer` never shows the passive ACP label.
         acp_agent_name: None,
         shared_view_banner: deps.shared_view_banner.clone(),
+        workspace_tools: deps.workspace_tools_session_id.clone().zip(deps.workspace_root.clone()),
     })
     .0
 }
@@ -351,6 +376,7 @@ pub async fn run_session_viewer(deps: AgentSessionDependencies) -> anyhow::Resul
         initial_active,
         deps.terminal_link_spans,
         deps.workspace_root,
+        deps.workspace_tools_session_id,
         deps.session_share_api,
         deps.session_id,
         deps.agent_display_name,
@@ -449,6 +475,7 @@ pub fn build_follower_session_view_deps(
         show_task_entry: false,
         terminal_link_spans: Vec::new(),
         workspace_root: None,
+        workspace_tools_session_id: None,
         // The whole point of the launch path: drive the Share popup LIVE.
         session_share_api: Some(share_api),
         session_id: Some(session_id.into()),
@@ -558,6 +585,7 @@ pub fn build_shared_view_session_deps(
         show_task_entry: interactive,
         terminal_link_spans: Vec::new(),
         workspace_root: None,
+        workspace_tools_session_id: None,
         // No live Share-popup seam / bound REST session for a joined grantee.
         session_share_api: None,
         session_id: Some(descriptor.session_id.clone()),
@@ -642,7 +670,7 @@ fn external_editor_command_line(command: &[String]) -> String {
 }
 
 fn dispatch_external_editor_open(open: &crate::switchable::ExternalOpen) {
-    use ah_mux_core::{CommandOptions, Multiplexer, SplitDirection, WindowOptions};
+    use ah_mux_core::{Multiplexer, SplitDirection, WindowOptions};
 
     if open.command.is_empty() {
         return;
@@ -669,16 +697,11 @@ fn dispatch_external_editor_open(open: &crate::switchable::ExternalOpen) {
         })
         .map(|_| ())
     } else {
+        // The viewer's split routine under an outer multiplexer, the one a
+        // workspace tool with `placement = split` goes through too
+        // (`specs/Clickable-Identifiers.md` § Split routine).
         let dir = open.placement.split_direction().unwrap_or(SplitDirection::Auto);
-        mux.split_pane(
-            None,
-            None,
-            dir,
-            None,
-            &CommandOptions { cwd, env: None },
-            Some(&command_line),
-        )
-        .map(|_| ())
+        ah_tui_multiplexer::split_beside_viewer(&*mux, dir, cwd, &command_line).map(|_| ())
     };
     if let Err(e) = result {
         tracing::warn!(backend = %open.backend, error = %e, "click-to-open: editor launch failed");
@@ -796,6 +819,9 @@ pub fn run_agent_activity_on_thread(params: AgentActivityParams) -> anyhow::Resu
         params.initial_active,
         params.terminal_link_spans,
         params.workspace_root,
+        // The Agent Activity on-thread path (ACP and mock sessions) opens no
+        // workspace tools.
+        None,
         params.session_share_api,
         params.session_id,
         params.agent_display_name,
@@ -868,6 +894,9 @@ fn run_agent_activity_loop_sync(
     initial_active: crate::switchable::ActiveUi,
     terminal_link_spans: Vec<ah_rest_api_contract::LinkSpan>,
     workspace_root: Option<std::path::PathBuf>,
+    // The session whose workspace tools the viewer opens, in
+    // `workspace_root` (`AgentSessionDependencies::workspace_tools_session_id`).
+    workspace_tools_session_id: Option<String>,
     // Session-Sharing M12: REST-backed Share popup seam. `Some` only for
     // remote/REST sessions; `None` for local / mock / ACP sessions (the
     // ShareIntent arm then degrades to logging the intent).
@@ -954,6 +983,7 @@ fn run_agent_activity_loop_sync(
             keystroke_tx,
             acp_agent_name,
             shared_view_banner,
+            workspace_tools: workspace_tools_session_id.zip(workspace_root.clone()),
         });
 
     // Session-Sharing M14: a follower's scrubbing is backed by the RPC moment
@@ -1586,6 +1616,11 @@ fn run_agent_activity_loop_sync(
                 if session.pump_and_reap_editors() {
                     needs_redraw = true;
                 }
+                // A link confirmation left unanswered for 60 s is cancelled
+                // (M9i, `specs/Intents.md` § Deciding, "Asking").
+                if session.tick_link_confirmation() {
+                    needs_redraw = true;
+                }
             }
         }
     }
@@ -1765,6 +1800,7 @@ async fn run_agent_activity_loop(
     initial_active: ActiveUi,
     terminal_link_spans: Vec<ah_rest_api_contract::LinkSpan>,
     workspace_root: Option<std::path::PathBuf>,
+    workspace_tools_session_id: Option<String>,
     session_share_api: Option<Arc<dyn crate::view_model::share_modal::SessionShareApi>>,
     session_id: Option<String>,
     agent_display_name: Option<String>,
@@ -1822,6 +1858,7 @@ async fn run_agent_activity_loop(
             initial_active,
             terminal_link_spans,
             workspace_root,
+            workspace_tools_session_id,
             session_share_api,
             session_id,
             agent_display_name,

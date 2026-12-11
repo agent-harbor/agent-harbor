@@ -1,0 +1,54 @@
+launch arguments:
+  --ah-agent-config-native-settings
+  {"context":{"autoCompactThreshold":0.75,"includeDirectories":["/opt/shared"]},"general":{"checkpointing":{"enabled":false},"cleanupPeriodDays":21,"outputStyle":"Explanatory","vimMode":true},"model":{"maxSessionTurns":8},"tools":{"executionSandbox":{"filesystem":"workspace-write","network":"closed"},"lspEnabled":true,"sandbox":true},"ui":{"hideTips":true}}
+environment:
+files:
+  -- <root>/home/.lsp.json (ManagedHome)
+     {
+       "rust-analyzer": {
+         "args": [],
+         "command": "rust-analyzer",
+         "extensionToLanguage": {
+           ".rs": "rust"
+         }
+       }
+     }
+managed-home settings merged key by key:
+  -- <root>/home/.qwen/settings.json (Json)
+     {"context":{"autoCompactThreshold":0.75,"includeDirectories":["/opt/shared"]},"general":{"checkpointing":{"enabled":false},"cleanupPeriodDays":21,"outputStyle":"Explanatory","vimMode":true},"model":{"maxSessionTurns":8},"tools":{"executionSandbox":{"filesystem":"workspace-write","network":"closed"},"lspEnabled":true,"sandbox":true},"ui":{"hideTips":true}}
+report:
+  instructions.agents-md | unsupported | Qwen Code reads AGENTS.md only when its context.fileName setting lists it, and no settings document of the session's own is verified for it (its launcher owns the home's settings.json)
+  disabled-tools web-fetch | unsupported | weakening: the bare `deny` rule web-fetch the removal falls back to: unverified: not measured: the agent is not installed on the measuring host
+  subagent-delegation | unsupported | weakening: the bare `deny` rule subagent the removal falls back to: unverified: not measured: the agent is not installed on the measuring host
+  checkpointing | delivered | `general.checkpointing.enabled` = false in the managed home's ~/.qwen/settings.json (merged into the Qwen launcher's rewrite; removed at teardown)
+  compaction.threshold | delivered | `context.autoCompactThreshold` = 0.75 in the managed home's ~/.qwen/settings.json (merged into the Qwen launcher's rewrite; removed at teardown)
+  compaction.auto | unsupported | Qwen Code has no automatic-compaction switch (documentation)
+  context-window | unsupported | unverified: documentation: `model.generationConfig.contextWindowSize`, unverified
+  max-turns | partial | per session: `model.maxSessionTurns` caps the whole session (documentation); `model.maxSessionTurns` = 8 in the managed home's ~/.qwen/settings.json (merged into the Qwen launcher's rewrite; removed at teardown)
+  headless-timeout | unsupported | Qwen Code has no run time limit (documentation)
+  session-retention-days | delivered | `general.cleanupPeriodDays` = 21 in the managed home's ~/.qwen/settings.json (merged into the Qwen launcher's rewrite; removed at teardown)
+  prompt-history | unsupported | Qwen Code has no prompt-history switch (documentation)
+  session-titles | unsupported | Qwen Code has no session-title switch (documentation)
+  ask-user | unsupported | Qwen Code has no ask-user switch (documentation)
+  output-style | delivered | `general.outputStyle` = "Explanatory" in the managed home's ~/.qwen/settings.json (merged into the Qwen launcher's rewrite; removed at teardown)
+  context.read-other-agents | unsupported | Qwen Code reads `.claude/` unconditionally (documentation)
+  web-search | unsupported | Qwen Code has no web search tool
+  shell | unsupported | Qwen Code has no shell setting (documentation)
+  shell-timeout-secs | unsupported | unverified: documentation: `tools.shell.defaultTimeoutMs`, unverified
+  tool-environment.inherit | unsupported | unverified: documentation names `advanced.excludedEnvVars`, which in Gemini CLI (Qwen Code's upstream) filters only a project `.env` file
+  tool-environment.exclude | unsupported | unverified: documentation names `advanced.excludedEnvVars`, which in Gemini CLI (Qwen Code's upstream) filters only a project `.env` file
+  additional-directories /opt/shared | delivered | `context.includeDirectories` gains ["/opt/shared"] in the managed home's ~/.qwen/settings.json (merged into the Qwen launcher's rewrite; removed at teardown)
+  dangerous-command-guard | unsupported | Qwen Code has no destructive-command confirmation (documentation)
+  ui.vim-mode | delivered | `general.vimMode` = true in the managed home's ~/.qwen/settings.json (merged into the Qwen launcher's rewrite; removed at teardown)
+  ui.show-thinking | unsupported | Qwen Code has no thinking display setting (documentation)
+  ui.show-costs | unsupported | Qwen Code has no cost display setting (documentation)
+  ui.tips | delivered | `ui.hideTips` = true in the managed home's ~/.qwen/settings.json (merged into the Qwen launcher's rewrite; removed at teardown)
+  ui.screen | unsupported | Qwen Code has no screen setting (documentation)
+  ui.transcript-detail | unsupported | Qwen Code has no transcript detail setting (documentation)
+  agent-sandbox.enabled | delivered | `tools.sandbox` = true in the managed home's ~/.qwen/settings.json (merged into the Qwen launcher's rewrite; removed at teardown)
+  agent-sandbox.filesystem | delivered | `tools.executionSandbox.filesystem` = "workspace-write" in the managed home's ~/.qwen/settings.json (merged into the Qwen launcher's rewrite; removed at teardown)
+  agent-sandbox.denied-paths | unsupported | weakening: Qwen Code's sandbox has no denied-path setting (documentation)
+  agent-sandbox.network | partial | network allow-list → off; `tools.executionSandbox.network` = "closed" in the managed home's ~/.qwen/settings.json (merged into the Qwen launcher's rewrite; removed at teardown)
+  agent-sandbox.allowed-domains | unsupported | Qwen Code's sandbox has no domain list (documentation) (the agent stays stricter than asked)
+  lsp.enabled | delivered | `tools.lspEnabled` = true in the managed home's ~/.qwen/settings.json (merged into the Qwen launcher's rewrite; removed at teardown)
+  lsp.servers.rust-analyzer | delivered | the managed home's ~/.lsp.json

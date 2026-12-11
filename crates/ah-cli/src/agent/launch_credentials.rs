@@ -284,6 +284,61 @@ pub async fn select_for_adapter(
     })
 }
 
+/// The one stored account a seeded Manager launch runs S and every fork on
+/// (`specs/Manager-Agent.md` § "The seed script", "One account").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SeededLaunchAccount {
+    /// The account the selection policy chose.
+    Chosen(String),
+    /// Remote mode: the fleet proxy chooses and keeps continuations on one
+    /// account, so nothing is pinned here.
+    RemoteMode,
+    /// Claude Code has no stored account: it keeps its own login.
+    NoStoredAccount,
+}
+
+/// Choose the seeded Manager launch's one account in `cwd`, as a host-home
+/// launch of Claude Code without `--account` chooses (`strategy`, else the
+/// configured one, `balanced` for the prompting default), before anything is
+/// started. The sandbox posture does not narrow the choice: a sandboxed
+/// host-home launch carries any account an unsandboxed one does.
+///
+/// # Errors
+///
+/// An unreadable proxy configuration, or a selection the policy refuses.
+pub async fn choose_seeded_launch_account(
+    cwd: &Path,
+    strategy: Option<ah_credentials::SelectionStrategy>,
+) -> anyhow::Result<SeededLaunchAccount> {
+    // Remote mode: the fleet proxy chooses, and keeps each continuation
+    // on the account that served the conversation (decision Q119).
+    let remote = remote_llm_proxy::resolve_for_launch(
+        Some(cwd),
+        None,
+        AgentSoftware::Claude,
+        None,
+        None,
+        false,
+    )
+    .context("decide remote LLM proxy mode for the Manager")?;
+    if remote.is_some() {
+        return Ok(SeededLaunchAccount::RemoteMode);
+    }
+    let mut launch = adapter_launch_args(AgentSoftware::Claude, Some(cwd), None);
+    launch.accounts_strategy = strategy;
+    let selection = launch
+        .select_launch_account(
+            None,
+            crate::agent::session_affinity::LaunchAccountAffinity::daemon_db_path(),
+        )
+        .await
+        .context("select the Manager's account")?;
+    let ResolvedCredentials::Account(account) = &selection.resolved_credentials else {
+        return Ok(SeededLaunchAccount::NoStoredAccount);
+    };
+    Ok(SeededLaunchAccount::Chosen(account.name.clone()))
+}
+
 /// Release the host-home projections this process made for its adapters: a
 /// refresh an adapter wrote is re-imported and a projection home nobody else
 /// uses is deleted. Never fails; a home left behind is reclaimed by the next
@@ -316,7 +371,7 @@ fn adapter_launch_args(
     let mut args = Launch::parse_from(["ah"]).args;
     args.agent = agent;
     args.home_isolation = HomeIsolationMode::Host;
-    args.sandbox = false;
+    args.sandbox_selection = crate::sandbox_selection::SandboxSelectionArgs::disabled();
     args.non_interactive = true;
     args.cwd = cwd.map(Path::to_path_buf);
     args.launch_affinity.agent_pinned = true;
@@ -562,7 +617,10 @@ mod tests {
         let args = adapter_launch_args(AgentSoftware::Claude, Some(Path::new("/work")), None);
         assert_eq!(args.agent, AgentSoftware::Claude);
         assert_eq!(args.home_isolation, HomeIsolationMode::Host);
-        assert!(!args.sandbox);
+        assert!(
+            args.sandbox_selection.no_sandbox,
+            "the adapter runs unsandboxed"
+        );
         assert!(args.non_interactive);
         assert_eq!(args.cwd.as_deref(), Some(Path::new("/work")));
         assert_eq!(

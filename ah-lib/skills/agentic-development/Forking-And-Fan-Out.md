@@ -3,8 +3,10 @@
 Part of [Agentic Development with Agent Harbor](../Agentic-Development-With-Agent-Harbor.md).
 
 Forking creates a session from a point another one reached; fan-out is the sessions
-a run spawned. Both are copy-on-write and cost tens of kilobytes
-([Sessions § Workspaces](Sessions.md#workspaces)). Fork without hesitation and
+a run spawned. On a copy-on-write provider each costs tens of kilobytes; on the
+`worktree` fallback each is a full checkout
+([Sessions § Workspaces](Sessions.md#workspaces) says how to tell which you
+got). Fork without hesitation where branches are copy-on-write, and
 [clean up](Cleanup-And-Resources.md) on the way out.
 
 ## Fork a session you are driving (from outside)
@@ -84,12 +86,14 @@ are REST observation commands and resolve the local daemon unless you pass
 daemon reachable from inside a session is not always the one holding the session
 you asked about.
 
-**Two statuses are terminal, for different reasons.** `finished` means the work
-ended (the answer is ready, the workspace clone still held); `reclaimed` means the
-resources were released (the disk is back). Neither carries a verdict: a child
-that has one records `completed`, `failed` or `cancelled`, and the verdict itself
-comes from `ah session report <id>`. A terminal check you write must admit both, or
-it waits for ever on a child that will never change again.
+**Seven statuses are terminal:** `completed`, `failed`, `cancelled`, `finished`,
+`reclaimed`, `stopped` and `interrupted`
+([Agent-Session-Supervision.md § 2.1](../../../specs/Agent-Session-Supervision.md#21-the-persisted-status-taxonomy-and-why-the-terminal-end-has-two-axes)
+owns the set). A terminal check you write must admit every one, or it waits for
+ever on a child that will never change again. Two of them carry no verdict:
+`finished` means the work ended and the child's workspace clone is deliberately
+kept, `reclaimed` that its resources were released. `stopped` and `interrupted`
+are resumable. The verdict itself comes from `ah session report <id>`.
 
 **The count is about the ledger, not about what is running.** Every edge is written
 by Agent Harbor's own spawn path. A worker an agent starts through its _own_

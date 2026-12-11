@@ -2,6 +2,28 @@
   "_comment": "Cross-surface parity fixture for the prevented-halts metric (specs/Prevented-Halts-Metric.md PHM-AREQ1). WRITTEN BY crates/ah-tui/tests/prevented_halts_published.rs (test_prevented_halts_tui_and_webui_show_the_same_count_for_one_recorded_session); READ BY that test and by webui/app/src/viewmodel/__tests__/prevented-halts-cross-surface-parity.test.ts. Regenerate with AH_UPDATE_PREVENTED_HALTS_FIXTURE=1 on the Rust test; do not hand-edit.",
   "publication": {
     "count": 5,
+    "leaves": [
+      {
+        "count": 1,
+        "leaf": "proxy.rate_limit"
+      },
+      {
+        "count": 1,
+        "leaf": "proxy.rotation"
+      },
+      {
+        "count": 1,
+        "leaf": "loop.dispatcher_restart"
+      },
+      {
+        "count": 1,
+        "leaf": "manager.continue"
+      },
+      {
+        "count": 1,
+        "leaf": "stall.interactive"
+      }
+    ],
     "timestamp": 20,
     "type": "prevented_halts"
   },

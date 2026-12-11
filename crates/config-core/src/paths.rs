@@ -347,6 +347,52 @@ pub const MANAGED_CONFIG_ENV: &str = "AH_MANAGED_CONFIG";
 /// account (`<system dir>/users/<account>.toml`).
 pub const MANAGED_CONFIG_DIR: &str = "users";
 
+/// Whether a process runs under a test harness or a test-suite run: `NEXTEST`
+/// or `AH_TEST_HARNESS` set (and not `0`), or a non-empty
+/// `AH_TEST_SUITE_RUN_ID`.
+///
+/// The same predicate as `ah_domain_types::test_harness::under_test_run_with`,
+/// which decides whether a daemon refuses the user's own state. It is restated
+/// here because the configuration loader sits below that crate; keep the two in
+/// step.
+pub fn under_test_run_with(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> bool {
+    let set = |name: &str| env(name).is_some_and(|value| !value.is_empty() && value != "0");
+    set("NEXTEST")
+        || set("AH_TEST_HARNESS")
+        || env("AH_TEST_SUITE_RUN_ID").is_some_and(|value| !value.is_empty())
+}
+
+/// Whether the machine's own host layers are withheld from a load whose system
+/// file is `system_path` (`specs/Configuration.md` §"Host layers under a test
+/// run").
+///
+/// True when the process runs under a test run ([`under_test_run_with`]) and
+/// `system_path` is this machine's real system file. The system file and the
+/// per-account managed file beside it are written by the host's deployment
+/// (NixOS, Home Manager): on a fleet host they declare the production server
+/// with the daemon's API key, and neither `AH_HOME` nor `HOME` moves them. A
+/// test daemon that loaded them signed in to the production hub and asked it
+/// to enroll the host's device
+/// (`issues/2026-12-03-test-daemons-signed-in-to-the-production-hub-through-the-hosts-managed-config-security.org`).
+/// The test suite also points `AH_MANAGED_CONFIG` at a file that does not
+/// exist, but a test that scrubs `AH_*` from its child loses that; the
+/// harness markers this checks are what such a scrub keeps (`NEXTEST`).
+///
+/// A test that wants a host layer points the system file into a temporary
+/// tree (the managed default follows it) or names its managed file with
+/// [`MANAGED_CONFIG_ENV`].
+pub fn host_layers_withheld_with(
+    system_path: &Path,
+    env: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> bool {
+    under_test_run_with(env) && system_path == get_system_config_path()
+}
+
+/// [`host_layers_withheld_with`] against the process environment.
+pub fn host_layers_withheld(system_path: &Path) -> bool {
+    host_layers_withheld_with(system_path, |name| std::env::var_os(name))
+}
+
 /// Where the managed layer was resolved from, for `ah config --explain`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ManagedConfigSource {
@@ -401,6 +447,11 @@ pub fn managed_config_path_with_source(
             return Some((path, ManagedConfigSource::EnvVar));
         }
         warn_rejected_managed_path_once(&path);
+        return None;
+    }
+    // Under a test run, the per-account file of this machine's real system
+    // directory is never a layer (`host_layers_withheld`).
+    if host_layers_withheld(system_path) {
         return None;
     }
     let account = whoami::username().ok()?;
@@ -909,5 +960,57 @@ mod user_config_location_tests {
             std::os::unix::fs::symlink(&explicit, &platform).unwrap();
             assert_eq!(stranded_platform_user_config(&resolved, &reason), None);
         }
+    }
+}
+
+/// The host layers are withheld from a test run's loads
+/// (`specs/Configuration.md` §"Host layers under a test run"). Pure: the
+/// environment is injected, so nothing here mutates the process's.
+#[cfg(test)]
+mod host_layer_tests {
+    use super::*;
+    use std::ffi::OsString;
+
+    fn env(pairs: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<OsString> {
+        move |name| {
+            pairs
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| OsString::from(value))
+        }
+    }
+
+    /// Every marker a test run carries counts, and so does a scrub that kept
+    /// only `NEXTEST` (the leak of 2026-12-03); an empty or `0` marker does
+    /// not, and neither does a production environment.
+    #[test]
+    fn a_test_run_is_recognised_by_any_of_its_markers() {
+        assert!(under_test_run_with(env(&[("NEXTEST", "1")])));
+        assert!(under_test_run_with(env(&[("AH_TEST_HARNESS", "1")])));
+        assert!(under_test_run_with(env(&[(
+            "AH_TEST_SUITE_RUN_ID",
+            "run-1"
+        )])));
+        assert!(!under_test_run_with(env(&[
+            ("NEXTEST", "0"),
+            ("AH_TEST_HARNESS", "")
+        ])));
+        assert!(!under_test_run_with(env(&[("AH_TEST_SUITE_RUN_ID", "")])));
+        assert!(!under_test_run_with(env(&[("HOME", "/home/user")])));
+    }
+
+    /// Under a test run the machine's real system file (and so the managed file
+    /// beside it) is withheld; a system file the test placed elsewhere is not,
+    /// and outside a test run nothing is.
+    #[test]
+    fn only_the_machines_real_system_file_is_withheld_and_only_under_test() {
+        let real = get_system_config_path();
+        let elsewhere = std::env::temp_dir().join("ah-host-layer-test/config.toml");
+        assert!(host_layers_withheld_with(&real, env(&[("NEXTEST", "1")])));
+        assert!(!host_layers_withheld_with(
+            &elsewhere,
+            env(&[("NEXTEST", "1")])
+        ));
+        assert!(!host_layers_withheld_with(&real, env(&[])));
     }
 }

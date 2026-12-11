@@ -39,12 +39,11 @@ import type { FeedbackResponseItem } from '@agent-harbor/rest-client';
 import { AutocompleteVM } from '@agent-harbor/webui-shared/viewmodel/autocomplete-vm';
 
 import { createWorkspaceSidebarVM } from '../../components/sidebar/workspace-sidebar-vm';
-import { treeSearchCompletions } from '../../components/sidebar/tree-search';
+import { treeSearchBoxSources } from '../../components/sidebar/tree-search';
 import { DEFAULT_SEND_TO, HOME_PATH, conversationPath } from './config';
 import { TaskDetailsLayoutVM } from '@agent-harbor/webui-shared/viewmodel/task-details-layout-vm';
 import type { HomeServices } from './services';
 import { HomeNotFoundError, HomeProblemError, HomeQuestionsUnavailable } from './types';
-import type { SearchCompletion } from '@agent-harbor/webui-shared/components/task-details/PageTopBar';
 import type { Conversation, SendTo, Turn } from './types';
 import type { ConversationTurnLike } from '../../lib/conversation-events';
 
@@ -592,11 +591,6 @@ export function createHomePageVM(
   };
 
   /**
-   * The top bar search's completions (the task page's box, WHOME-AREQ7): the
-   * Manager conversations and the sessions whose titles hold every word of
-   * the query, read through the page's API, conversations first.
-   */
-  /**
    * The composer's completion (WAC-AREQ2): a new conversation completes as a
    * new task (no repository named: the server's default for the workspace);
    * an open conversation as a running session, against the fork serving it.
@@ -613,15 +607,20 @@ export function createHomePageVM(
     : undefined;
   onCleanup(() => autocomplete?.dispose());
 
-  const searchCompletions = (query: string): Promise<SearchCompletion[]> =>
-    treeSearchCompletions(services.api, query);
+  /**
+   * The top bar's search box (the task page's box, WHOME-AREQ7;
+   * specs/Hub-Synced-Session-Search.md, HSS4): the hub's sessions and the
+   * Manager conversations of the page's tree, each hit opening its page.
+   */
+  const searchSources = treeSearchBoxSources(services.api, services.search);
 
   return {
-    /** The top bar search: its completions, and opening one (its page). */
-    searchCompletions,
+    /** The top bar search box's kinds of item, its values and opening a hit (its page). */
+    searchSources,
+    searchValues: services.search?.values,
+    openSearchHit: (href: string) => services.navigate(href),
     /** The composer's autocomplete (WAC-AREQ1); absent without a service. */
     autocomplete,
-    openSearchCompletion: (completion: SearchCompletion) => services.navigate(completion.id),
     /** The left sidebar, the same as the task page's. */
     sidebar,
     error: () => actionError() ?? conversationError(),

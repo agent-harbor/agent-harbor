@@ -10,7 +10,9 @@
 //! function the server runs ([`ah_org_context::org_chart::project_org_chart`])
 //! over the workspace's merged configuration, so a newly initialized workspace
 //! renders its roles, escalation chains, declared schedule cadences and
-//! circuit-breaker ceilings without a server; the live columns (last/next run,
+//! circuit-breaker ceilings without a server, once its configuration resolves
+//! (a template with a spend ceiling needs a person bound to an account on its
+//! `spend.approve` chain first); the live columns (last/next run,
 //! session status, spend) are present only when the chart came from a server
 //! that read them, and the output says which it was.
 

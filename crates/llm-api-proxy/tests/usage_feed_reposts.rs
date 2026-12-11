@@ -75,8 +75,8 @@ use ah_rest_server::test_harness::test_controller::TestTaskController;
 use futures::StreamExt as _;
 use futures::future::BoxFuture;
 use llm_api_proxy::remote::{
-    FeedClock, RetryPolicy, ServerClient, ServiceToken, UsageFeedConfig, UsageForwarder,
-    UsagePoster, UsageSink as _,
+    FeedClock, PostAnswer, RetryPolicy, ServerClient, ServiceToken, UsageFeedConfig,
+    UsageForwarder, UsagePoster, UsageSink as _,
 };
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -484,11 +484,14 @@ impl Observed {
 }
 
 impl UsagePoster for Observed {
-    fn post<'a>(&'a self, batch: &'a LlmProxyUsageBatch) -> BoxFuture<'a, anyhow::Result<u16>> {
+    fn post<'a>(
+        &'a self,
+        batch: &'a LlmProxyUsageBatch,
+    ) -> BoxFuture<'a, anyhow::Result<PostAnswer>> {
         Box::pin(async move {
             let result = self.inner.post(batch).await;
             let seen = match &result {
-                Ok(status) => Ok(*status),
+                Ok(answer) => Ok(answer.status),
                 Err(error) => Err(format!("{error:#}")),
             };
             self.outcomes.lock().expect("lock").push((self.clock.now(), seen));

@@ -42,6 +42,8 @@ import type {
   PluginSession,
   RepositoriesErrorCode,
   RepositoriesQuery,
+  RepositoryChangeNotice,
+  RepositoryComparison,
   RepositoryRelationQuery,
   RepositoryState,
   SessionsErrorCode,
@@ -275,6 +277,14 @@ export interface LiveServiceHostOptions {
     request: RepositoryInterestRequest,
   ) => Promise<RepositoryInterestAnswer>;
   /**
+   * Where a granted plugin's `ctx.repositories.compare` is answered (protocol
+   * 1.8): the live host asks the core over its `repositories/compare` →
+   * `repositories/compare-result` round-trip. Never called for a shared-tier
+   * worker or a malformed comparison. Without it every comparison is
+   * `unavailable`.
+   */
+  repositoryCompareSource?: (request: RepositoryCompareRequest) => Promise<RepositoryCompareAnswer>;
+  /**
    * The providers the core implements (protocol 1.6), listed to consumers that
    * require the interface at minor 1 or later. Default: the recorded
    * `core:github` when the environment selects one (tests), else the core
@@ -355,7 +365,28 @@ export interface RepositoriesRequest {
   tenant: string;
   url: string;
   relations: RepositoryRelationQuery[];
+  /** Protocol 1.8: list only the branches starting with this. */
+  branchPrefix?: string;
 }
+
+/**
+ * One `repositories.compare` request the host forwards to the core (protocol
+ * 1.8): exactly one of `heads` and `branchPrefix` is set, the host has
+ * checked the limits, and the core checks them again.
+ */
+export interface RepositoryCompareRequest {
+  pluginId: string;
+  tenant: string;
+  url: string;
+  base: string;
+  heads?: string[];
+  branchPrefix?: string;
+}
+
+/** The core's answer to a {@link RepositoryCompareRequest}. */
+export type RepositoryCompareAnswer =
+  | { ok: true; comparison: RepositoryComparison }
+  | { ok: false; code: RepositoriesErrorCode; error: string };
 
 /** The core's answer to a {@link RepositoriesRequest}, or why it refused. */
 export type RepositoriesAnswer =
@@ -378,6 +409,50 @@ export type RepositoryInterestAnswer =
 export const REPOSITORY_URL_MAX_BYTES = 2048;
 /** The most relations one query may ask for (the protocol's limit). */
 export const REPOSITORY_RELATIONS_MAX = 64;
+/** The longest branch prefix, and the longest revision, in bytes (protocol 1.8). */
+export const REPOSITORY_BRANCH_PREFIX_MAX_BYTES = 255;
+/** The longest revision a comparison names, in bytes. */
+export const REPOSITORY_REVISION_MAX_BYTES = 255;
+/** The most heads one comparison may list (protocol 1.8). */
+export const REPOSITORY_COMPARE_HEADS_MAX = 64;
+
+/** Whether `value` is a string of `min` to `max` UTF-8 bytes. */
+function stringOfBytes(value: unknown, min: number, max: number): value is string {
+  if (typeof value !== 'string') return false;
+  const bytes = Buffer.byteLength(value, 'utf8');
+  return bytes >= min && bytes <= max;
+}
+
+/**
+ * A query's or comparison's branch prefix: `undefined` when absent, `null`
+ * when it is not a string of at most {@link REPOSITORY_BRANCH_PREFIX_MAX_BYTES}.
+ */
+export function branchPrefixOf(value: unknown): string | undefined | null {
+  if (value === undefined) return undefined;
+  return stringOfBytes(value, 0, REPOSITORY_BRANCH_PREFIX_MAX_BYTES) ? value : null;
+}
+
+/**
+ * The heads of a `ctx.repositories.compare`, checked as the core checks them:
+ * exactly one of a list of at most {@link REPOSITORY_COMPARE_HEADS_MAX}
+ * revisions (each 1 to 255 bytes) and a branch prefix, with a base of 1 to
+ * 255 bytes. `undefined` when malformed.
+ */
+export function comparisonOf(
+  base: unknown,
+  heads: unknown,
+  branchPrefix: unknown,
+): { base: string; heads: string[] } | { base: string; branchPrefix: string } | undefined {
+  if (!stringOfBytes(base, 1, REPOSITORY_REVISION_MAX_BYTES)) return undefined;
+  const prefix = branchPrefixOf(branchPrefix);
+  if (prefix === null) return undefined;
+  if (heads === undefined) return prefix === undefined ? undefined : { base, branchPrefix: prefix };
+  if (prefix !== undefined) return undefined;
+  if (!Array.isArray(heads) || heads.length > REPOSITORY_COMPARE_HEADS_MAX) return undefined;
+  const list = heads as unknown[];
+  if (!list.every(h => stringOfBytes(h, 1, REPOSITORY_REVISION_MAX_BYTES))) return undefined;
+  return { base, heads: list as string[] };
+}
 
 /**
  * The relations of a `ctx.repositories.query`, reduced to their fields, or
@@ -457,6 +532,9 @@ export class LiveServiceHost {
   private readonly repositoryInterestSource:
     | ((request: RepositoryInterestRequest) => Promise<RepositoryInterestAnswer>)
     | undefined;
+  private readonly repositoryCompareSource:
+    | ((request: RepositoryCompareRequest) => Promise<RepositoryCompareAnswer>)
+    | undefined;
   private readonly coreProviders: CoreProviderDecl[];
   private readonly coreServiceSource: CoreServiceSource | undefined;
   private readonly intentsSource: ((request: IntentRequest) => Promise<IntentAnswer>) | undefined;
@@ -498,6 +576,7 @@ export class LiveServiceHost {
     this.sessionsSource = opts.sessionsSource;
     this.repositoriesSource = opts.repositoriesSource;
     this.repositoryInterestSource = opts.repositoryInterestSource;
+    this.repositoryCompareSource = opts.repositoryCompareSource;
     // A recording the environment selects (tests only) answers `core:github`
     // in-process; otherwise the core providers are the ones the supervisor named.
     const recorded =
@@ -927,6 +1006,10 @@ export class LiveServiceHost {
       case 'repositoriesRegister':
         void this.answerRepositoryInterest(rec, m.reqId, m.url);
         break;
+      // --- Protocol 1.8: repositories.read comparisons ---
+      case 'repositoriesCompare':
+        void this.answerRepositoryCompare(rec, m);
+        break;
       // --- Protocol 1.5: the intents layer ---
       case 'intentRun':
         void this.answerIntent(rec, m.reqId, m.url, m.viewer);
@@ -1062,12 +1145,55 @@ export class LiveServiceHost {
   }
 
   /**
-   * Answer a worker's `ctx.repositories.query` (protocol 1.7): the broker
-   * authorizes `repositories.read` for the worker's context first (a
+   * The checks every `repositories.read` request of a worker shares (protocol
+   * 1.7): the broker authorizes the capability for the worker's context (a
    * shared-tier worker is refused before any grant is read, a plugin without
-   * the declaration is not granted), a URL or relations of the wrong shape are
-   * `invalid`, then the {@link repositoriesSource} is asked for the worker's
-   * own tenant only. Every outcome answers the worker exactly once.
+   * the declaration is not granted), and the URL is a string of 1 to
+   * {@link REPOSITORY_URL_MAX_BYTES} bytes. Answers the worker's tenant, or
+   * the refusal.
+   */
+  private repositoriesPreflight(
+    rec: WorkerRec,
+    url: unknown,
+  ):
+    | { ok: true; tenant: string; url: string }
+    | { ok: false; code: RepositoriesErrorCode; error: string } {
+    const auth = this.caps.authorize(rec.ctx, { kind: 'repositories.read' });
+    if (!auth.ok) {
+      return {
+        ok: false,
+        code: auth.reason === 'shared-denied-tenant-resource' ? 'shared-tier' : 'not-granted',
+        error:
+          auth.reason === 'not-granted'
+            ? `${auth.detail} (its manifest must declare "capabilities": { "repositories": ["read"] })`
+            : auth.detail,
+      };
+    }
+    const tenant = rec.ctx.tenant;
+    if (tenant === undefined) {
+      // `authorize` already refuses a shared context; kept so the tenant is typed.
+      return {
+        ok: false,
+        code: 'shared-tier',
+        error: `shared-tier plugin ${rec.pluginId} has no tenant`,
+      };
+    }
+    if (!stringOfBytes(url, 1, REPOSITORY_URL_MAX_BYTES)) {
+      return {
+        ok: false,
+        code: 'invalid',
+        error: `plugin ${rec.pluginId} named a repository URL that is not a string of 1 to ${REPOSITORY_URL_MAX_BYTES} bytes`,
+      };
+    }
+    return { ok: true, tenant, url };
+  }
+
+  /**
+   * Answer a worker's `ctx.repositories.query` (protocol 1.7; the branch
+   * prefix 1.8): {@link repositoriesPreflight}, then relations or a prefix of
+   * the wrong shape are `invalid`, then the {@link repositoriesSource} is
+   * asked for the worker's own tenant only. Every outcome answers the worker
+   * exactly once.
    */
   private async answerRepositories(
     rec: WorkerRec,
@@ -1077,30 +1203,8 @@ export class LiveServiceHost {
   ): Promise<void> {
     const refuse = (code: RepositoriesErrorCode, error: string) =>
       this.post(rec, { type: 'repositoriesResult', reqId, ok: false, code, error });
-    const auth = this.caps.authorize(rec.ctx, { kind: 'repositories.read' });
-    if (!auth.ok) {
-      return refuse(
-        auth.reason === 'shared-denied-tenant-resource' ? 'shared-tier' : 'not-granted',
-        auth.reason === 'not-granted'
-          ? `${auth.detail} (its manifest must declare "capabilities": { "repositories": ["read"] })`
-          : auth.detail,
-      );
-    }
-    const tenant = rec.ctx.tenant;
-    if (tenant === undefined) {
-      // `authorize` already refuses a shared context; kept so the tenant below is typed.
-      return refuse('shared-tier', `shared-tier plugin ${rec.pluginId} has no tenant`);
-    }
-    if (
-      typeof url !== 'string' ||
-      url.length === 0 ||
-      Buffer.byteLength(url, 'utf8') > REPOSITORY_URL_MAX_BYTES
-    ) {
-      return refuse(
-        'invalid',
-        `plugin ${rec.pluginId} named a repository URL that is not a string of 1 to ${REPOSITORY_URL_MAX_BYTES} bytes`,
-      );
-    }
+    const pre = this.repositoriesPreflight(rec, url);
+    if (!pre.ok) return refuse(pre.code, pre.error);
     const relations = relationsOf(query?.relations);
     if (relations === undefined) {
       return refuse(
@@ -1108,12 +1212,25 @@ export class LiveServiceHost {
         `plugin ${rec.pluginId} asked for relations that are not at most ${REPOSITORY_RELATIONS_MAX} ahead-behind or contains relations of two revisions`,
       );
     }
+    const branchPrefix = branchPrefixOf(query?.branchPrefix);
+    if (branchPrefix === null) {
+      return refuse(
+        'invalid',
+        `plugin ${rec.pluginId} named a branch prefix that is not a string of at most ${REPOSITORY_BRANCH_PREFIX_MAX_BYTES} bytes`,
+      );
+    }
     if (!this.repositoriesSource) {
       return refuse('unavailable', 'this plugin host has no repository state source');
     }
     let answer: RepositoriesAnswer;
     try {
-      answer = await this.repositoriesSource({ pluginId: rec.pluginId, tenant, url, relations });
+      answer = await this.repositoriesSource({
+        pluginId: rec.pluginId,
+        tenant: pre.tenant,
+        url: pre.url,
+        relations,
+        ...(branchPrefix !== undefined ? { branchPrefix } : {}),
+      });
     } catch (err) {
       return refuse('failed', `reading the repository state failed: ${String(err)}`);
     }
@@ -1122,10 +1239,57 @@ export class LiveServiceHost {
   }
 
   /**
+   * Answer a worker's `ctx.repositories.compare` (protocol 1.8):
+   * {@link repositoriesPreflight}, then a comparison with both or neither of
+   * heads and a prefix, more than {@link REPOSITORY_COMPARE_HEADS_MAX} heads,
+   * or an over-long prefix or revision is `invalid`, then the
+   * {@link repositoryCompareSource} is asked for the worker's own tenant only.
+   * Every outcome answers the worker exactly once.
+   */
+  private async answerRepositoryCompare(
+    rec: WorkerRec,
+    m: { reqId: string; url: unknown; base: unknown; heads?: unknown; branchPrefix?: unknown },
+  ): Promise<void> {
+    const reqId = m.reqId;
+    const refuse = (code: RepositoriesErrorCode, error: string) =>
+      this.post(rec, { type: 'repositoriesCompared', reqId, ok: false, code, error });
+    const pre = this.repositoriesPreflight(rec, m.url);
+    if (!pre.ok) return refuse(pre.code, pre.error);
+    const comparison = comparisonOf(m.base, m.heads, m.branchPrefix);
+    if (comparison === undefined) {
+      return refuse(
+        'invalid',
+        `plugin ${rec.pluginId} asked for a comparison that does not name a base and exactly one of at most ${REPOSITORY_COMPARE_HEADS_MAX} heads and a branch prefix of at most ${REPOSITORY_BRANCH_PREFIX_MAX_BYTES} bytes`,
+      );
+    }
+    if (!this.repositoryCompareSource) {
+      return refuse('unavailable', 'this plugin host has no repository state source');
+    }
+    let answer: RepositoryCompareAnswer;
+    try {
+      answer = await this.repositoryCompareSource({
+        pluginId: rec.pluginId,
+        tenant: pre.tenant,
+        url: pre.url,
+        ...comparison,
+      });
+    } catch (err) {
+      return refuse('failed', `comparing in the repository failed: ${String(err)}`);
+    }
+    if (!answer.ok) return refuse(answer.code, answer.error);
+    this.post(rec, {
+      type: 'repositoriesCompared',
+      reqId,
+      ok: true,
+      comparison: answer.comparison,
+    });
+  }
+
+  /**
    * Answer a worker's `ctx.repositories.registerInterest` (protocol 1.7):
-   * the same grant, tier and URL checks as a query, then the
-   * {@link repositoryInterestSource} asks the core, which checks the
-   * plugin's options and the cap. Every outcome answers the worker once.
+   * {@link repositoriesPreflight}, then the {@link repositoryInterestSource}
+   * asks the core, which checks the plugin's options and the cap. Every
+   * outcome answers the worker once.
    */
   private async answerRepositoryInterest(
     rec: WorkerRec,
@@ -1134,35 +1298,18 @@ export class LiveServiceHost {
   ): Promise<void> {
     const refuse = (code: RepositoriesErrorCode, error: string) =>
       this.post(rec, { type: 'repositoriesRegistered', reqId, ok: false, code, error });
-    const auth = this.caps.authorize(rec.ctx, { kind: 'repositories.read' });
-    if (!auth.ok) {
-      return refuse(
-        auth.reason === 'shared-denied-tenant-resource' ? 'shared-tier' : 'not-granted',
-        auth.reason === 'not-granted'
-          ? `${auth.detail} (its manifest must declare "capabilities": { "repositories": ["read"] })`
-          : auth.detail,
-      );
-    }
-    const tenant = rec.ctx.tenant;
-    if (tenant === undefined) {
-      return refuse('shared-tier', `shared-tier plugin ${rec.pluginId} has no tenant`);
-    }
-    if (
-      typeof url !== 'string' ||
-      url.length === 0 ||
-      Buffer.byteLength(url, 'utf8') > REPOSITORY_URL_MAX_BYTES
-    ) {
-      return refuse(
-        'invalid',
-        `plugin ${rec.pluginId} named a repository URL that is not a string of 1 to ${REPOSITORY_URL_MAX_BYTES} bytes`,
-      );
-    }
+    const pre = this.repositoriesPreflight(rec, url);
+    if (!pre.ok) return refuse(pre.code, pre.error);
     if (!this.repositoryInterestSource) {
       return refuse('unavailable', 'this plugin host has no repository state source');
     }
     let answer: RepositoryInterestAnswer;
     try {
-      answer = await this.repositoryInterestSource({ pluginId: rec.pluginId, tenant, url });
+      answer = await this.repositoryInterestSource({
+        pluginId: rec.pluginId,
+        tenant: pre.tenant,
+        url: pre.url,
+      });
     } catch (err) {
       return refuse('failed', `registering the interest failed: ${String(err)}`);
     }
@@ -1173,6 +1320,24 @@ export class LiveServiceHost {
       ok: true,
       canonical: answer.canonical,
     });
+  }
+
+  /**
+   * Deliver a `repositories/changed` notice (protocol 1.8) to the tenant-tier
+   * worker of `pluginId` for `tenant`, only when the broker authorizes
+   * `repositories.read` for it. Returns whether a worker was told; a notice
+   * for no running, granted worker is dropped (notices are not durable).
+   */
+  deliverRepositoriesChanged(
+    tenant: string,
+    pluginId: string,
+    notice: RepositoryChangeNotice,
+  ): boolean {
+    const rec = this.findWorker(pluginId, tenant);
+    if (!rec || rec.scope !== 'tenant' || rec.ctx.tenant !== tenant) return false;
+    if (!this.caps.authorize(rec.ctx, { kind: 'repositories.read' }).ok) return false;
+    this.post(rec, { type: 'repositoriesChanged', notice });
+    return true;
   }
 
   /**

@@ -1,0 +1,76 @@
+#+TITLE: v0.6.18 is published on the Linux package repositories only, a deliberate PKG-AREQ3 exception (now v0.6.19; v0.6.18 has no release)
+
+* Issue
+  :PROPERTIES:
+  :status: open (closes when every channel serves the same release)
+  :recorded: 2026-12-05
+  :observed_in: tag v0.6.18 at agent-harbor e58efb5307d (agents), release run 47553558733
+  :area: public release channels 1 to 10 ([[file:../specs/Packaging.md][Packaging.md]] § Public Release Channels)
+  :kind: exception
+  :severity: medium
+  :END:
+
+* Decision
+
+  The operator, Zahary Karadjov, decided on 2026-12-05 (relayed by
+  voice-mgr) to release v0.6.18 on Linux only, as a deliberate exception to
+  [[file:../specs/Packaging.md][PKG-AREQ3]] ("a release is not complete while
+  a public channel lags"): only the APT, YUM, Arch and Alpine repositories
+  (channels 4 to 7) move to 0.6.18. The other channels (the website's links
+  and the direct downloads, 1 and 3; Homebrew, 8; the install script, 9; the
+  nixpkgs fork, 10) stay on 0.6.17 until the blockers below clear.
+
+* v0.6.18 has no release; v0.6.19 takes its place
+
+  The v0.6.18 tag's release run 47553558733 published nothing: "Build Linux
+  packages" failed its unified-package check, because the job built
+  =ah-portable-release= a second time and got other bytes than the Electron
+  app's (=2026-12-07-ah-portable-release-is-not-byte-reproducible.org=). The
+  operator decided on 2026-12-07 (relayed by voice-mgr) that:
+  - *v0.6.18 stays a tag with no release.* It is not moved and not
+    republished; no channel ever served it.
+  - *v0.6.19 is released from the fixed commit, under the same exception*:
+    Linux repositories only, and the other channels stay on 0.6.17. The fix
+    has =build-linux= package the app's own CLI, so the unified packages
+    and the app cannot carry different binaries.
+
+  Everything below about v0.6.18 applies to v0.6.19.
+
+* Why
+
+  v0.6.18 is the first release whose =agent-harbor= package ships =oq=.
+  Since BPP-M2p the install script verifies =oq= after it installs, so with
+  production at 0.6.17 the install-script distro test fails on every
+  distribution that installs
+  (=2026-11-25-the-install-script-distro-test-cannot-pass-until-a-release-ships-oq.org=).
+  The operator chose (d), a release that ships =oq=. Two legs that =publish=
+  requires cannot pass yet:
+  - =build-macos=: "Check bundled claude-code-acp (app)" fails because the
+    app's =RunAsNode= fuse is off. The fix is =ah-node= from Agent Harbor's
+    own Electron (AHE-M3, BPP-M5; the operator chose it on 2026-12-06 with
+    no interim runtime)
+    (=2026-11-24-the-signed-macos-apps-bundled-claude-code-acp-is-killed-with-sigkill-when-the-release-check-starts-it.org=).
+  - =build-windows-x64=: the Windows dev environment does not materialize on
+    the ephemeral runners, because the binary cache has no Windows records
+    (Reprobuild Dev Environment M8;
+    =2026-10-10-windows-ci-test-shards-never-reach-their-test-step.org=,
+    the 2026-11-28 section).
+
+  =build-and-upload-repos= needs only the Linux legs
+  (=2026-12-05-the-package-repositories-move-to-a-release-whose-macos-or-windows-leg-failed-so-publish-cannot-run.org=),
+  so the tag moves the four repositories and =publish= is skipped. Release
+  dry run 47491209722 at the same commit passed every Linux leg.
+
+* Expected while this is open
+
+  - =public-channels-gate= fails release run 47553558733, naming each lagging
+    channel; so does =public-channels-daily.yml= every day. Both failures are
+    this exception, not new defects.
+  - The install-script distro test passes on the =installed= distributions,
+    because the Linux repositories now ship =oq=.
+
+* Closing
+
+  When the macOS (AHE-M3) and Windows blockers are resolved, a release
+  brings every channel to one version, and the gate passes; then remove this
+  file.

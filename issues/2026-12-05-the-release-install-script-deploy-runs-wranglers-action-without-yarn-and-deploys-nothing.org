@@ -1,0 +1,47 @@
+#+TITLE: The release's install-script deploy runs Cloudflare's Wrangler action in a job without yarn, so it deploys nothing
+
+* Issue
+  :PROPERTIES:
+  :status: resolved (branch bpp-install-deploy-yarn); confirmed by the next real release run
+  :recorded: 2026-12-05
+  :observed_in: agent-harbor @ e58efb5307d, release run 47553558733 (tag v0.6.18)
+  :area: =.github/workflows/release.yml= job =generate-install-script=, step "Deploy install script to Cloudflare Pages"
+  :kind: defect
+  :severity: high
+  :END:
+
+* Observed
+
+  Release run 47553558733 (v0.6.18) failed "Generate install script" in its
+  deploy step:
+
+  #+begin_example
+  Run cloudflare/wrangler-action@9acf94ace14e7dc412b076f2c5c20b8ce93c79cd
+    command: pages deploy dist --project-name=agent-harbor-install --branch=main ...
+  ##[error]Unable to locate executable file: yarn.
+  #+end_example
+
+  The action picks its package manager from the repository's lock files and
+  runs =yarn=. The job has had no dev shell since IS-M2 (172e79376fc,
+  2026-11-19: "this job needs no Nix"), so nothing puts =yarn= on =PATH=.
+  v0.6.17's run (42434308640) passed the same step because the job then still
+  loaded the dev shell. Dry runs skip the step (=if: !inputs.dry_run=), so no
+  dry run could show it. Nothing was deployed: =install.agent-harbor.com=
+  kept serving v0.6.17's script, which the v0.6.18 Linux-only exception allows
+  (=2026-12-05-v0-6-18-is-published-on-the-linux-repositories-only-a-deliberate-pkg-areq3-exception.org=).
+
+* Expected
+
+  [[file:../specs/Packaging.md][Packaging.md]] channel 9: a release deploys
+  the bundled install script to the Cloudflare Pages project
+  =agent-harbor-install= (=--branch=main=).
+
+* Resolution
+
+  The step runs Wrangler from the flake's pinned nixpkgs
+  (=nix shell --inputs-from . nixpkgs#wrangler -c wrangler pages deploy ...=),
+  as the job's bundle step already runs PowerShell, with the Cloudflare token
+  and account in the environment. =tests/install-script-ci-contract-test=
+  refuses the action in that job and requires the command (red on the old
+  workflow, green after). The next release that publishes channel 9 confirms
+  it; until then this stays open in that sense.

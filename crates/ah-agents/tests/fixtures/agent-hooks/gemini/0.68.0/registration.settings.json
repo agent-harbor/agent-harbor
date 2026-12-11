@@ -1,0 +1,110 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "name": "cap-SessionStart",
+            "command": "/HOOKTMP/cap.sh SessionStart"
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "name": "cap-SessionEnd",
+            "command": "/HOOKTMP/cap.sh SessionEnd"
+          }
+        ]
+      }
+    ],
+    "BeforeAgent": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "name": "cap-BeforeAgent",
+            "command": "/HOOKTMP/cap.sh BeforeAgent"
+          }
+        ]
+      }
+    ],
+    "AfterAgent": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "name": "cap-AfterAgent",
+            "command": "/HOOKTMP/cap.sh AfterAgent"
+          }
+        ]
+      }
+    ],
+    "BeforeTool": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "name": "cap-BeforeTool",
+            "command": "/HOOKTMP/cap.sh BeforeTool denymark"
+          }
+        ],
+        "matcher": ".*"
+      }
+    ],
+    "AfterTool": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "name": "cap-AfterTool",
+            "command": "/HOOKTMP/cap.sh AfterTool"
+          }
+        ],
+        "matcher": ".*"
+      }
+    ],
+    "Notification": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "name": "cap-Notification",
+            "command": "/HOOKTMP/cap.sh Notification"
+          }
+        ]
+      }
+    ],
+    "BeforeToolSelection": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "name": "cap-BeforeToolSelection",
+            "command": "/HOOKTMP/cap.sh BeforeToolSelection"
+          }
+        ]
+      }
+    ],
+    "PreCompress": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "name": "cap-PreCompress",
+            "command": "/HOOKTMP/cap.sh PreCompress"
+          }
+        ]
+      }
+    ]
+  },
+  "security": {
+    "auth": {
+      "selectedType": "gemini-api-key"
+    }
+  }
+}

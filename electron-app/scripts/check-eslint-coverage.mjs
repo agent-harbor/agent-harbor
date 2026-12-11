@@ -118,7 +118,7 @@ async function verifyCoverage() {
   for (const relativePath of [
     'electron-app/build-resources/afterPack.cjs',
     'electron-app/build-resources/customSign.cjs',
-    'electron-app/build-resources/msiWinFsp.cjs',
+    'electron-app/build-resources/msiProject.cjs',
   ]) {
     const hook = loadCommonJs(resolve(repoRoot, relativePath));
     assert.deepEqual(

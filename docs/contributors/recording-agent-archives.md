@@ -129,7 +129,7 @@ What the recipe does, per version:
    the exact build.
 2. Runs the pre-built agreement test binary with `AH_<AGENT>_BINARY` pointed at
    it, under `scripts/run-test-suite.sh` (the per-worktree tmux socket and the
-   cgroup cap apply, and the capture marks itself so the agent workspace is
+   RunQuota lease apply, and the capture marks itself so the agent workspace is
    rooted outside `$HOME` — see "Where a capture must run").
    The agreement run's full output is kept at
    `target/agent-archive-capture/<agent>-<version>.log`.
@@ -230,7 +230,7 @@ just test-rust-package-focused acp-client-runs-scenario \
 
 (Through `just`, not bare `cargo nextest`: a nextest setup script hard-fails
 any run that did not come through `scripts/run-test-suite.sh`, which is what
-sets the per-worktree tmux socket and the cgroup memory cap.)
+sets the per-worktree tmux socket and takes the run's RunQuota lease.)
 
 `just agent-matrix-env` realizes every in-window opencode version from the
 `.#agentVersionMatrix` passthru (`opencodeVersions`) — equivalently the

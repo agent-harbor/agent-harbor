@@ -32,6 +32,8 @@ import { ROLE_LABEL, type ActiveAgent } from './agent-roles.js';
 export interface SessionPathEntry {
   id: string;
   name: string;
+  /** The name's tooltip, when it says more than the name (default: the name). */
+  tooltip?: string;
   isActive?: boolean;
   compactionSegment?: string;
 }
@@ -272,7 +274,7 @@ export function SessionBreadcrumbs(props: SessionBreadcrumbsProps): JSX.Element 
                     data-testid={`breadcrumb-dropdown-${session.id}`}
                   >
                     {/* The name's own tooltip is the whole name, when truncated. */}
-                    <span class="min-w-0 flex-1 truncate" title={session.name}>
+                    <span class="min-w-0 flex-1 truncate" title={session.tooltip ?? session.name}>
                       {session.name}
                     </span>
 

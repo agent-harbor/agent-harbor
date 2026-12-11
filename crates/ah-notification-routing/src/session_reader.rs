@@ -61,7 +61,7 @@ pub enum DaemonQueueReader {
     /// The `native-hook` reader: `ah agent notification-hook`'s single-shot
     /// drain.
     Hook,
-    /// The session's own `ah agent monitor`: its reads, presence and
+    /// The session's own `ah agent notifications`: its reads, presence and
     /// delivery records.
     Monitor,
     /// The recorder's injection (`tui-inject`), which only **waits** here for

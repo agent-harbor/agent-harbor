@@ -41,6 +41,12 @@ struct Args {
     #[arg(long, default_value_t = false)]
     harden_process: bool,
 
+    /// Allow the workload to set the modes of the terminal it inherits from
+    /// this launcher (MACSB-AREQ5; `LauncherConfig::allow_inherited_terminal`)
+    /// A `--profile` is applied verbatim, so the two cannot be combined.
+    #[arg(long, default_value_t = false, conflicts_with = "profile")]
+    allow_inherited_terminal: bool,
+
     /// Apply this SBPL profile verbatim, instead of building one from the
     /// allow/deny options. See `LauncherConfig::profile`.
     ///
@@ -73,6 +79,9 @@ fn main() -> Result<()> {
         config = config.workdir(workdir);
     }
     config = config.allow_network(args.allow_network).harden_process(args.harden_process);
+    if args.allow_inherited_terminal {
+        config = config.allow_inherited_terminal();
+    }
 
     if let Some(profile) = args.profile {
         config = config.profile(profile);

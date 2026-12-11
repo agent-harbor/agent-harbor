@@ -45,6 +45,31 @@ const SPEND_TABLES: [&str; 3] = [
 
 /// The real migrator of a backend with the migration `version` removed, which
 /// is how a build that predates that migration sees the embedded files.
+/// The first migration that needs [`TELEMETRY_BADGE_ORGS`]'s `org_id`
+/// column: the renumbered badge observations (`e94e66232a`).
+const FIRST_TELEMETRY_BADGE_ORGS_DEPENDENT: i64 = 20261204000200;
+
+/// A database that has applied everything but [`TELEMETRY_BADGE_ORGS`], cut
+/// by version before its first dependent: a migration that needs its
+/// `org_id` column cannot run without it, so no database holds one. The
+/// spend ledger and the recording summaries, which sort above it, are in.
+fn without_telemetry_badge_orgs(migrator: &Migrator) -> Migrator {
+    let migrations: Vec<_> = without(migrator, TELEMETRY_BADGE_ORGS)
+        .iter()
+        .filter(|migration| migration.version < FIRST_TELEMETRY_BADGE_ORGS_DEPENDENT)
+        .cloned()
+        .collect();
+    assert!(
+        migrations.iter().any(|migration| migration.version == RECORDING_SUMMARIES)
+            && migrations.iter().any(|migration| migration.version == SPEND_LEDGER),
+        "the cut keeps the migrations that make TELEMETRY_BADGE_ORGS back-dated"
+    );
+    Migrator {
+        migrations: Cow::Owned(migrations),
+        ..Migrator::DEFAULT
+    }
+}
+
 fn without(migrator: &Migrator, version: i64) -> Migrator {
     let migrations: Vec<_> = migrator
         .iter()
@@ -286,11 +311,12 @@ async fn sqlite_other_back_dated_migrations_are_still_refused() {
     assert_allowance_is_exactly_the_approved_versions();
     let dir = tempfile::tempdir().expect("tempdir");
     let mut connection = open_sqlite(&dir.path().join("daemon.sqlite")).await;
-    // Everything but the telemetry badge migration: it is pending below the
-    // spend ledger and the recording summaries, which are applied.
+    // Everything below its first dependent but the telemetry badge
+    // migration: it is pending below the spend ledger and the recording
+    // summaries, which are applied.
     run_sqlite_migrations(
         &mut connection,
-        &without(&SQLITE_MIGRATOR, TELEMETRY_BADGE_ORGS),
+        &without_telemetry_badge_orgs(&SQLITE_MIGRATOR),
     )
     .await
     .expect("apply the other migrations");
@@ -459,7 +485,7 @@ async fn postgres_other_back_dated_migrations_are_still_refused() {
     let (admin, database, mut connection) = fresh_postgres_database("refused").await;
     run_postgres_migrations(
         &mut connection,
-        &without(&POSTGRES_MIGRATOR, TELEMETRY_BADGE_ORGS),
+        &without_telemetry_badge_orgs(&POSTGRES_MIGRATOR),
     )
     .await
     .expect("apply the other migrations");

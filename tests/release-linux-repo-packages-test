@@ -326,7 +326,10 @@ def is_skipped(n):
 
 
 running = sorted(n for n in names if not is_skipped(n))
-assert running == ["build-and-upload-repos", "nixpkgs-package-bump", "public-channels-gate", "stage-homebrew-tap-release-assets"], (
+# republish-windows (BPP-M2u) re-uploads the tag's signed Windows MSIs on
+# channel 3 through the same publication rule.
+assert running == ["build-and-upload-repos", "nixpkgs-package-bump", "public-channels-gate", "republish-windows",
+                   "stage-homebrew-tap-release-assets"], (
     f"a republish run would run exactly these jobs: {running}"
 )
 

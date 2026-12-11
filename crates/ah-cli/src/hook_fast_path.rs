@@ -15,7 +15,10 @@
 //! - `ah agent fs snapshot [--recorder-socket S] --activity awaiting-input|resumed`
 //!   and `… --subagent started|stopped` ([`crate::agent::fs`]);
 //! - `ah agent turn-boundary started|ended [--ack json]`
-//!   ([`crate::agent::turn_boundary`]).
+//!   ([`crate::agent::turn_boundary`]);
+//! - `ah agent-hook run --session S --digest D <hook-id>`, the Shared Agent
+//!   Configuration hook shim ([`crate::agent_hook`]), which answers with its
+//!   own exit status and must keep its standard error to its answer.
 //!
 //! A full start costs each of them the command-line grammar, the
 //! configuration (resolved and schema-checked), logging, the crash-recovery
@@ -62,6 +65,12 @@ pub enum FastCommand {
         started: bool,
         recorder_socket: Option<String>,
     },
+    /// `ah agent-hook run --session S --digest D <hook-id>`.
+    AgentHookRun {
+        session: String,
+        digest: String,
+        hook_id: String,
+    },
 }
 
 /// The fast-path command `arguments` (the whole argv, program name first)
@@ -74,8 +83,37 @@ pub fn parse(arguments: &[OsString]) -> Option<FastCommand> {
         ["agent", "status-line"] => Some(FastCommand::StatusLine),
         ["agent", "turn-boundary", rest @ ..] => parse_turn_boundary(rest),
         ["agent", "fs", "snapshot", rest @ ..] => parse_snapshot_hook(rest),
+        ["agent-hook", "run", rest @ ..] => parse_agent_hook_run(rest),
         _ => None,
     }
+}
+
+/// `--session S --digest D <hook-id>`, the options in any order, each once;
+/// a hook id that looks like an option goes to the full path.
+fn parse_agent_hook_run(words: &[&str]) -> Option<FastCommand> {
+    let mut session = None;
+    let mut digest = None;
+    let mut hook_id = None;
+    let mut options = Options::new(words);
+    while let Some(word) = options.next_word() {
+        let slot = if let Some(value) = options.value_of("--session", word)? {
+            (&mut session, value)
+        } else if let Some(value) = options.value_of("--digest", word)? {
+            (&mut digest, value)
+        } else if word.starts_with('-') {
+            return None;
+        } else {
+            (&mut hook_id, word)
+        };
+        if slot.0.replace(slot.1).is_some() {
+            return None;
+        }
+    }
+    Some(FastCommand::AgentHookRun {
+        session: session.filter(|value| !value.is_empty())?.to_string(),
+        digest: digest?.to_string(),
+        hook_id: hook_id?.to_string(),
+    })
 }
 
 /// `<edge> [--ack json]`, in either order, the option at most once, as
@@ -213,6 +251,19 @@ pub fn run_if_requested(arguments: &[OsString]) -> Option<i32> {
         return None;
     }
     let command = parse(arguments)?;
+    // The hook shim is synchronous and answers with its own exit status.
+    if let FastCommand::AgentHookRun {
+        session,
+        digest,
+        hook_id,
+    } = &command
+    {
+        return Some(crate::agent_hook::run_shim(
+            std::path::Path::new(session),
+            digest,
+            hook_id,
+        ));
+    }
     // On the entrypoint thread's stack, like every other `ah` command: the
     // futures are small, but a Windows main thread has only 1 MiB.
     let outcome = ah_core::async_entrypoint::run_on_entrypoint_stack("ah-hook", move || {
@@ -249,6 +300,18 @@ async fn run(command: FastCommand) -> anyhow::Result<()> {
             started,
             recorder_socket,
         } => crate::agent::fs::report_subagent(started, recorder_socket.as_deref()).await,
+        FastCommand::AgentHookRun {
+            session,
+            digest,
+            hook_id,
+        } => {
+            // Answered before the runtime by `run_if_requested`; kept total.
+            std::process::exit(crate::agent_hook::run_shim(
+                std::path::Path::new(&session),
+                &digest,
+                &hook_id,
+            ))
+        }
     }
 }
 
@@ -392,6 +455,52 @@ mod tests {
                 (_, fast) => panic!("{line}: the grammar disagrees with {fast:?}"),
             }
         }
+    }
+
+    /// The shim command line the hook registrations install
+    /// (`ah_agents::agent_config::hooks::registration::shim_argv`) takes the
+    /// fast path, means the same command to the full grammar, and anything
+    /// malformed takes the ordinary path.
+    #[test]
+    fn the_agent_hook_shim_takes_the_fast_path() {
+        let expected = FastCommand::AgentHookRun {
+            session: "/s/hooks/session.json".into(),
+            digest: "sha256:ab".into(),
+            hook_id: "guard".into(),
+        };
+        for line in [
+            "agent-hook run --session /s/hooks/session.json --digest sha256:ab guard",
+            "agent-hook run guard --digest=sha256:ab --session=/s/hooks/session.json",
+        ] {
+            assert_eq!(parse(&argv(line)), Some(expected.clone()), "{line}");
+        }
+        for line in [
+            "agent-hook run --session /s --digest d",
+            "agent-hook run --digest d guard",
+            "agent-hook run --session /s guard",
+            "agent-hook run --session /s --digest d a b",
+            "agent-hook run --session /s --digest d --help guard",
+            "agent-hook run --session= --digest d guard",
+            "agent-hook --session /s --digest d guard",
+        ] {
+            assert_eq!(parse(&argv(line)), None, "{line:?}");
+        }
+        ah_core::async_entrypoint::run_on_entrypoint_stack("grammar", || {
+            use crate::{Cli, Commands};
+            let line = "agent-hook run --session /s/hooks/session.json --digest sha256:ab guard";
+            let cli = Cli::try_parse_from(argv(line)).expect(line);
+            let Some(Commands::AgentHook(args)) = cli.command else {
+                panic!("{line}: not the agent-hook command");
+            };
+            let crate::agent_hook::AgentHookCommand::Run(run) = args.command;
+            assert_eq!(
+                run.session,
+                std::path::PathBuf::from("/s/hooks/session.json")
+            );
+            assert_eq!(run.digest, "sha256:ab");
+            assert_eq!(run.hook_id, "guard");
+        })
+        .expect("spawn the entrypoint thread");
     }
 
     #[test]

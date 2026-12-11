@@ -602,7 +602,24 @@ fn resolve_server_entry_with(
     // system, managed and user layers: a repository layer must not be able to
     // point a name at another server.
     catalog.extend(host_catalog(config));
-    resolve_server_entry_from(candidate, &catalog)
+    refusing_off_host_under_test(resolve_server_entry_from(candidate, &catalog)?)
+}
+
+/// `resolved`, unless this is a test run and it names a server off this host
+/// (its URL or a fallback address): then the loud refusal of
+/// [`ah_rest_client::test_isolation::off_host_refusal`], before any credential
+/// is read or sent (Self-Hosted-Fleet.md §"Under a test run").
+fn refusing_off_host_under_test(resolved: ResolvedServer) -> Result<ResolvedServer> {
+    let fallbacks = match &resolved {
+        ResolvedServer::Url(_) => &[][..],
+        ResolvedServer::Catalog { entry, .. } => entry.fallback_urls.as_slice(),
+    };
+    for url in std::iter::once(resolved.url()).chain(fallbacks.iter().map(String::as_str)) {
+        if let Some(refusal) = ah_rest_client::test_isolation::off_host_refusal(url) {
+            bail!("{refusal}");
+        }
+    }
+    Ok(resolved)
 }
 
 /// The `[servers.<name>]` catalog of the host layers
@@ -636,7 +653,7 @@ fn resolve_server_entry_in(
 ) -> Result<ResolvedServer> {
     let catalog = crate::server_catalog::load_user_catalog_with(user_config_path, read)
         .context("read the [servers] catalog")?;
-    resolve_server_entry_from(candidate, &catalog)
+    refusing_off_host_under_test(resolve_server_entry_from(candidate, &catalog)?)
 }
 
 /// [`resolve_server_entry`] for an already-chosen candidate, against `catalog`.

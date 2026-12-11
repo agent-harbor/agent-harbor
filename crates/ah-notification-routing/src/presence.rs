@@ -60,7 +60,10 @@ pub struct ClientAttention {
     pub device_id: String,
     pub visible: bool,
     pub focused: bool,
-    pub last_input_at: DateTime<Utc>,
+    /// The client's last user input; `None` where it cannot tell (for
+    /// ah-background, a session whose idle time the OS cannot report). An
+    /// unknown input time is never counted as input.
+    pub last_input_at: Option<DateTime<Utc>>,
     /// `None` where the client cannot tell.
     pub locked: Option<bool>,
     /// When the report stops holding.
@@ -138,18 +141,19 @@ impl InMemoryScreens {
             if c.locked == Some(true) {
                 session_locked.insert(session, true);
             }
-            let e = session_input.entry(session).or_insert(c.last_input_at);
-            if c.last_input_at > *e {
-                *e = c.last_input_at;
+            // An unknown idle time (`None`) gives the session no input.
+            if let Some(at) = c.last_input_at {
+                let e = session_input.entry(session).or_insert(at);
+                if at > *e {
+                    *e = at;
+                }
             }
         }
-        let input_of = |c: &ClientAttention| match c
-            .os_session_id
-            .as_deref()
-            .and_then(|s| session_input.get(s))
-        {
-            Some(t) => c.last_input_at.max(*t),
-            None => c.last_input_at,
+        // A client's input: the later of its own and its session's, where
+        // either is known.
+        let input_of = |c: &ClientAttention| {
+            let session = c.os_session_id.as_deref().and_then(|s| session_input.get(s)).copied();
+            c.last_input_at.into_iter().chain(session).max()
         };
         let locked_of = |c: &ClientAttention| {
             c.locked == Some(true)
@@ -161,10 +165,11 @@ impl InMemoryScreens {
         let mut device_input: HashMap<&str, DateTime<Utc>> = HashMap::new();
         let mut device_locked: HashMap<&str, bool> = HashMap::new();
         for c in &live {
-            let input = input_of(c);
-            let e = device_input.entry(c.device_id.as_str()).or_insert(input);
-            if input > *e {
-                *e = input;
+            if let Some(input) = input_of(c) {
+                let e = device_input.entry(c.device_id.as_str()).or_insert(input);
+                if input > *e {
+                    *e = input;
+                }
             }
             if locked_of(c) {
                 device_locked.insert(c.device_id.as_str(), true);
@@ -176,10 +181,16 @@ impl InMemoryScreens {
             .filter(|c| c.visible)
             .filter(|c| !device_locked.contains_key(c.device_id.as_str()))
             .filter(|c| device_input.get(c.device_id.as_str()).is_some_and(|t| now - *t <= idle))
-            .map(|c| ScreenTarget {
-                client_id: c.client_id.clone(),
-                device_id: c.device_id.clone(),
-                last_input_at: input_of(c),
+            .filter_map(|c| {
+                // The device has input (filtered above); a client without its
+                // own takes the device's.
+                let last_input_at =
+                    input_of(c).or_else(|| device_input.get(c.device_id.as_str()).copied())?;
+                Some(ScreenTarget {
+                    client_id: c.client_id.clone(),
+                    device_id: c.device_id.clone(),
+                    last_input_at,
+                })
             })
             .collect();
         out.sort_by(|a, b| {
@@ -270,7 +281,7 @@ mod tests {
             device_id: device.to_string(),
             visible,
             focused: visible,
-            last_input_at: now - chrono::Duration::seconds(input_secs_ago),
+            last_input_at: Some(now - chrono::Duration::seconds(input_secs_ago)),
             locked,
             lease_until: now + chrono::Duration::seconds(60),
             os_session_id: None,
@@ -341,6 +352,32 @@ mod tests {
             ids(s.present_at("o", "u", Duration::from_secs(120), now)).len(),
             3
         );
+    }
+
+    #[test]
+    fn a_background_report_with_unknown_idle_raises_no_input() {
+        let s = InMemoryScreens::new();
+        let now = Utc::now();
+        s.report("o", "u", linked("tab", "browser", "s1", 600, now));
+        s.report(
+            "o",
+            "u",
+            ClientAttention {
+                last_input_at: None,
+                ..background("s1", Some(false), 0, now)
+            },
+        );
+        assert!(s.present_at("o", "u", Duration::from_secs(120), now).is_empty());
+        // A client that reports no input of its own is never at the screen.
+        s.report(
+            "o",
+            "u",
+            ClientAttention {
+                last_input_at: None,
+                ..report("blind", "d9", true, 0, None, now)
+            },
+        );
+        assert!(s.present_at("o", "u", Duration::from_secs(120), now).is_empty());
     }
 
     #[test]

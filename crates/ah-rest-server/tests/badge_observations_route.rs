@@ -34,7 +34,7 @@
 //! `just test-hosted-serving-split-pg`.
 
 use ah_domain_types::telemetry_badge::{
-    BadgeOrgExclusions, BadgePullRequestAction, BadgePullRequestObservation, BadgePullRequestStatus,
+    BadgePullRequestAction, BadgePullRequestObservation, BadgePullRequestStatus,
 };
 use ah_local_db::{
     BadgeLedgerStore, BadgeObserver, BadgeUserRollupStore, CreateTaskParams,
@@ -182,13 +182,11 @@ impl Harness {
     /// `user`'s row of request `number` opened at `head`, as recording
     /// ingest writes it.
     async fn opened(&self, user: &str, number: u64, head: &str) {
-        let exclusions = BadgeOrgExclusions::default();
         BadgeLedgerStore::new(self.state.badge_store_pool())
             .record_pull_request(
                 &BadgeObserver {
                     user_id: user,
                     org_id: &self.org,
-                    exclusions: &exclusions,
                 },
                 &BadgePullRequestObservation {
                     session_id: format!("session-{user}-{number}"),

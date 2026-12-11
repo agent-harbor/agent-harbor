@@ -404,9 +404,10 @@ fn the_item_is_drawn_only_in_leader_mode() {
     press(&mut session, key(KeyCode::Esc));
     let back = status_row(&mut session, 120);
     assert!(!back.contains("Agent Harbor"), "{back:?}");
-    // The ordinary row is back, the caption in the form its width allows.
+    // The ordinary row is back, the caption first (SVSB-AREQ14) in the form
+    // its width allows.
     assert!(
-        back.ends_with("Ctrl+6 then key  ") || back.ends_with("Ctrl+6 \u{2026}  "),
+        back.starts_with("  Ctrl+6 then ") || back.starts_with("  Ctrl+6 \u{2026} "),
         "{back:?}"
     );
 }

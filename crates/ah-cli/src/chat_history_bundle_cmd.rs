@@ -16,12 +16,12 @@
 use std::path::{Path, PathBuf};
 
 use ah_local_db::chat_history::{
-    BundleError, BundleExportFilter, BundleHeader, BundleTrust, ImportAction, ImportReport,
-    MAX_BUNDLE_BYTES, ParsedBundle, export_bundle_from, import_bundle_into, parse_chat_timestamp,
+    BundleError, BundleExportFilter, BundleHeader, BundleTrust, ImportReport, MAX_BUNDLE_BYTES,
+    ParsedBundle, export_bundle_from, format_created_at, import_bundle_into, parse_chat_timestamp,
 };
 use ah_local_db::history::ChatSessionStore;
 use ah_vault::Vault;
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use clap::Args;
 use serde_json::{Value, json};
 
@@ -181,12 +181,6 @@ async fn open_store() -> Result<Box<dyn ChatSessionStore>, Failure> {
     Ok(store)
 }
 
-fn format_ms(ms: i64) -> String {
-    DateTime::<Utc>::from_timestamp_millis(ms)
-        .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
-        .unwrap_or_else(|| ms.to_string())
-}
-
 fn label_or_unnamed(label: &str) -> &str {
     if label.is_empty() { "(unnamed)" } else { label }
 }
@@ -321,7 +315,7 @@ async fn export(
                 "withSourceCount": exported.with_source_count,
                 "sourceDevice": header.source_device,
                 "recipientDevice": header.recipient_device,
-                "createdAt": format_ms(header.created_at_ms),
+                "createdAt": format_created_at(header.created_at_ms),
             })
         );
     } else {
@@ -415,42 +409,11 @@ async fn import(
 fn print_import_report(args: &ChatHistoryImportArgs, header: &BundleHeader, report: &ImportReport) {
     let skipped = report.unchanged + report.older + report.kept_captured + report.account_conflict;
     if args.json {
-        let sessions: Vec<Value> = report
-            .sessions
-            .iter()
-            .map(|s| match s.action {
-                ImportAction::Inserted => {
-                    json!({ "sessionId": s.session_id, "action": "inserted" })
-                }
-                ImportAction::Updated => json!({ "sessionId": s.session_id, "action": "updated" }),
-                ImportAction::Skipped(reason) => json!({
-                    "sessionId": s.session_id,
-                    "action": "skipped",
-                    "reason": reason.as_str(),
-                }),
-            })
-            .collect();
-        println!(
-            "{}",
-            json!({
-                "file": args.file.display().to_string(),
-                "dryRun": report.dry_run,
-                "sourceDevice": header.source_device,
-                "recipientDevice": header.recipient_device,
-                "createdAt": format_ms(header.created_at_ms),
-                "sessionCount": header.session_count,
-                "inserted": report.inserted,
-                "updated": report.updated,
-                "skipped": {
-                    "total": skipped,
-                    "unchanged": report.unchanged,
-                    "older": report.older,
-                    "keptCaptured": report.kept_captured,
-                    "accountConflict": report.account_conflict,
-                },
-                "sessions": sessions,
-            })
-        );
+        // The report's JSON is shared with the hub's ingestion route
+        // (`ImportReport::to_json`); the command adds the file it read.
+        let mut json = report.to_json(header);
+        json["file"] = Value::String(args.file.display().to_string());
+        println!("{json}");
     } else {
         println!(
             "{} {} from device {} (created {}): inserted={} updated={} skipped={} (unchanged={} older={} kept-captured={} account-conflict={})",
@@ -461,7 +424,7 @@ fn print_import_report(args: &ChatHistoryImportArgs, header: &BundleHeader, repo
             },
             args.file.display(),
             label_or_unnamed(&header.source_device),
-            format_ms(header.created_at_ms),
+            format_created_at(header.created_at_ms),
             report.inserted,
             report.updated,
             skipped,

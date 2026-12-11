@@ -1,0 +1,118 @@
+#+TITLE: The observability module's error-rate rule reports 1 for any 5xx, and its queries read a metric nothing exports
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-05
+  :observed_in: agent-harbor @ 41a48179e
+  :area: nix/nixos-modules/ah-observability.nix, nix/nixos-modules/tests/ah-observability-test.nix, nix/nixos-modules/README.md, docs/M12-SEC-Security-Review-Report.md
+  :kind: divergence
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review of cluster cov-agent-harbor-docs-s2, batch k012), checked by an independent reader 2026-12-05
+  :END:
+
+* Observed
+
+  The error-rate panel and the =AgentHarborHighErrorRate= alert of
+  =nix/nixos-modules/ah-observability.nix= divide two unaggregated rates
+  (line 147, and lines 434-435 with => 0.01=):
+
+  #+begin_example
+  rate(ah_http_requests_total{job="access-point",status=~"5.."}[5m])
+  / rate(ah_http_requests_total{job="access-point"}[5m])
+  #+end_example
+
+  =rate()= keeps every label of its series, and a binary operator matches
+  series one to one on all labels. So each =5xx= series of the numerator
+  meets the same series of the denominator, and the result is 1 for every
+  series with an error, whatever share of the traffic it is: any single
+  =5xx= fires the alert, and a real share never shows. The latency panels and
+  the latency alert (lines 115, 119, 123, 369 and 417) pass raw bucket
+  rates to =histogram_quantile= without =sum by (le)=, so they give one
+  quantile per series, not one for the service, and the request-rate panels
+  (lines 91 and 335) are per series too. A legend (=legendFormat=) changes
+  only the series' display name; a =tenant_id= label it omits stays in the
+  result.
+
+  Every one of these queries reads =ah_http_requests_total= or
+  =ah_http_request_duration_seconds=. The hub exports
+  =ah_hub_http_requests_total{method,route,status_class}= and
+  =ah_hub_http_request_duration_seconds= (=crates/ah-rest-server/src/perf.rs=,
+  =crates/ah-hub-metrics/src/hub.rs:120=), with no =status= label. Only the
+  module's VM test fixture serves the old name
+  (=nix/nixos-modules/tests/ah-observability-test.nix=, lines 42-46), so
+  against a real hub the panels are empty and the alerts never fire.
+
+  The dated review =docs/M12-SEC-Security-Review-Report.md= (2026-02-09)
+  quotes these queries and calls them aggregate (§4 "Access Point dashboard
+  aggregates across all tenants", §9 "All queries aggregate across
+  tenants").
+
+* Expected
+
+  =nix/nixos-modules/README.md= § =services.agent-harbor.observability= (the
+  commit that adds this record): dashboards and alert rules read the hub's
+  =ah_hub_http_*= families; a ratio sums numerator and denominator over the
+  same labels and returns no series over no traffic; a quantile sums buckets
+  by =le= first; the VM test evaluates the error-rate rule over one =5xx= in
+  1000 and asserts 0.001.
+
+* Evidence
+
+  Demonstrated with =promtool test rules= (Prometheus 3.11.3,
+  =/nix/store/91pqd97ayc358013cnfhygs8q54rh1lk-prometheus-3.11.3-cli=),
+  2026-12-05, on two series that rise by 999 (=status="200"=) and by 1
+  (=status="500"=) per minute, both with =tenant_id="t1"=. =module_error_ratio=
+  is the module's expression verbatim; =aggregated_error_ratio= wraps each
+  side in =sum()= (the control). Both tests expect 0.001:
+
+  #+begin_example
+  $ promtool test rules test.yml
+    FAILED:
+      expr: "module_error_ratio", time: 10m,
+          exp: {__name__="module_error_ratio", job="access-point", method="GET", status="500", tenant_id="t1"} 1E-03
+          got: {__name__="module_error_ratio", job="access-point", method="GET", status="500", tenant_id="t1"} 1E+00
+  #+end_example
+
+  The control passed (only the module's expression is reported). The result
+  keeps =tenant_id=.
+
+  #+begin_example
+  $ git grep -n -e 'ah_http_requests_total' -e 'ah_hub_http_requests_total' 41a48179e -- crates nix ':!nix/nixos-modules/tests'
+  41a48179e:crates/ah-hub-metrics/src/hub.rs:120:                "ah_hub_http_requests_total",
+  41a48179e:crates/ah-rest-server/src/perf.rs:14://! - `ah_hub_http_requests_total{method,route,status_class}`: counted when
+  41a48179e:crates/llm-api-proxy/src/remote/request_metrics.rs:51:/// The request counter (`ah_hub_http_requests_total`'s counterpart).
+  41a48179e:nix/nixos-modules/ah-observability.nix:91:              expr = "rate(ah_http_requests_total{job=\"access-point\"}[5m])";
+  41a48179e:nix/nixos-modules/ah-observability.nix:147:              expr = "rate(ah_http_requests_total{job=\"access-point\",status=~\"5..\"}[5m]) / rate(ah_http_requests_total{job=\"access-point\"}[5m])";
+  41a48179e:nix/nixos-modules/ah-observability.nix:335:              expr = "rate(ah_http_requests_total{job=\"access-point\"}[5m])";
+  41a48179e:nix/nixos-modules/ah-observability.nix:434:              rate(ah_http_requests_total{job="access-point",status=~"5.."}[5m])
+  41a48179e:nix/nixos-modules/ah-observability.nix:435:              / rate(ah_http_requests_total{job="access-point"}[5m]) > 0.01
+  #+end_example
+
+  The review read the documents at =f75b7d7ab=; the module lines quoted are
+  unchanged at =41a48179e=. Searched =issues/= and the full history of
+  =issues/= (=git log -i -G= for =ah_http_requests_total=,
+  =histogram_quantile=, =error rate=): no record.
+
+  2026-12-06 (spec review r30d002, read at =agents= c396eaabe5a8, nothing
+  run): unchanged. The review met the defect again through
+  =docs/M12-SEC-Security-Review-Report.md=, whose Correction already cites
+  this record. =nix/nixos-modules/ah-observability.nix= line 147 still
+  divides the 5xx rate by the rate with no aggregation, and =git grep
+  ah_http_requests_total -- 'crates/*.rs'= still prints nothing.
+
+* Related
+
+  - =issues/2026-11-30-ah-observability-binds-prometheus-loki-and-tempos-receivers-to-every-interface-so-only-the-firewall-keeps-tenant-telemetry-private.org=
+    (same module, its listeners, not its queries).
+
+* Confirmation
+
+  The promtool run above demonstrates the rule. The test the fix owes is in
+  =nix/nixos-modules/tests/ah-observability-test.nix=: the fixture serves
+  =ah_hub_http_requests_total= with =status_class= labels, 999 =2xx= and 1
+  =5xx=, and the test asserts that the error-rate rule evaluates to 0.001
+  and that =AgentHarborHighErrorRate= does not fire, and that it fires at
+  20 =5xx= in 1000 (the control). Today the module's expression gives 1.
+  No test was committed: it is a NixOS VM test, and the framework has no
+  expected-failure marker.

@@ -50,13 +50,16 @@ pub mod custody;
 pub mod fd_limit;
 pub mod health;
 pub mod injection;
+pub mod limit_outbox;
 pub mod loss_metrics;
 pub mod observability;
+pub mod outbox_common;
 pub mod path_policy;
 pub(crate) mod recheck;
 pub mod relay;
 pub mod relay_dial;
 pub mod relay_log;
+pub mod request_metrics;
 pub mod selection;
 pub mod server;
 pub mod server_verifier;
@@ -99,6 +102,6 @@ pub use state::{
     ProxyCa,
 };
 pub use usage_feed::{
-    BacklogBounds, FeedClock, RetryPolicy, TokioClock, UsageFeedConfig, UsageForwarder,
-    UsagePoster, UsageSink,
+    BacklogBounds, FeedClock, FeedDrops, PostAnswer, ProblemSummary, RetryPolicy, TokioClock,
+    UsageFeedConfig, UsageForwarder, UsagePoster, UsageSink,
 };

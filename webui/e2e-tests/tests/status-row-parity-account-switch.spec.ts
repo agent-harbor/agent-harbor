@@ -770,4 +770,23 @@ test.describe('The runway chip, the account popup and Switch Account (WPAR-AREQ3
     await expect(page.getByTestId('account-popup')).toBeVisible();
     expect(await sentSwitches()).toEqual([]);
   });
+  /**
+   * M9e, the app's fallback, the WebUI half (`specs/Intents.md` § Open a session
+   * popup, "Does"): `?panel=account` opens the account popup with the page. The
+   * desktop app opens this route when no live viewer takes an account popup or
+   * an account switch link.
+   */
+  test('?panel=account opens the account popup with the page', async ({ page }) => {
+    await servePicker();
+    await page.setViewportSize({ width: 1920, height: 1080 });
+    await page.goto(`/tasks/${sessionId}?panel=account`, { waitUntil: 'domcontentloaded' });
+    await expect(page.locator('body')).toHaveAttribute('data-hydrated', 'true', {
+      timeout: 30_000,
+    });
+    await expect(page.getByTestId('task-details-status-bar')).toBeVisible({ timeout: 30_000 });
+    // No click: the page is as the desktop app leaves it, and a click elsewhere
+    // would close the popup (an outside click closes it).
+    await expect(page.getByTestId('account-popup')).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByTestId('cost-popup')).toHaveCount(0);
+  });
 });

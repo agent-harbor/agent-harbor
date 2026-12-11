@@ -1,0 +1,67 @@
+#+TITLE: The loop driver's coordinator writes /tmp/coordinator_output.json with its own schema and turns abandonment into task failure; the specified task_output.json contract and expert help at a branch point do not exist there
+# cspell:ignore LHTE
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =packages/loop-driver/src/prompts/coordinator-prompt.ts= (=OUTPUT_FORMAT_SPECIFICATION=), =packages/loop-driver/src/strategies/planning.ts= (coordinator step)
+  :severity: medium
+  :classification: DIFFERS
+  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :END:
+
+* Observed
+
+  The coordinator prompt (packages/loop-driver/src/prompts/coordinator-prompt.ts:130,
+  :136-160@0abed1535a) tells the agent to write =/tmp/coordinator_output.json= as
+  ={"selectedReviewers": [...], "reasoning": ..., "abandoned": bool,
+  "abandonmentReason": ...}=. It does not mention =ah agent ask-expert=, a research
+  brief, branch points or expert feedback. When =abandoned= is true, the PLANNING
+  strategy (packages/loop-driver/src/strategies/planning.ts:950-957) logs the reason,
+  sets the task error and calls =transitionTo('failed', 'Task abandoned by
+  coordinator')=. =rg 'ask-expert|branch_point|expert_feedback' packages/loop-driver/src=
+  has no hits. ah-lib has no coordinator role (=ah-lib/roles/= holds auditor,
+  implementation, planning, research, reviewer, supervisor).
+
+  Only the Rust POC, crates/loop-driver-poc/src/coordinator.rs:30-33, :255, :349-400,
+  implements the specified =task_output.json= contract with =deliver-expert-help=.
+  That crate is not the engine =ah task= or =ah plan refine= selects.
+
+* Expected
+
+  specs/Long-Horizon-Task-Execution.md@0abed1535a, §Coordinator Prompt (:2061-2115):
+  on abandonment, "produce a STANDALONE RESEARCH BRIEF for an external expert",
+  "Pass the research brief as stdin to the =ah agent ask-expert= command" (:2094),
+  "Pick the best branching point ID ... so the coding agent can resume work from the
+  point in time just before deviating from the plan", and "create a JSON file
+  =/tmp/task_output.json= with one of the following outcomes" (:2102):
+  ={"outcome": "deliver-expert-help", "branch_point_id": ..., "expert_feedback": ...}=
+  or ={"outcome": "request-reviews", "reviewers": [...]}=. §Execution Loop (:1456-1461)
+  and §Coordinator Decision Flow (:2132-2141) route abandonment to
+  =deliver-expert-help=, not to task failure. :65-68 says local deployments still
+  accept this engine and that the section describes it "as built".
+
+* Evidence
+
+  Code reading at 0abed1535a, unchanged at 455b516656 (no diff under packages/loop-driver/;
+  re-checked at 455b516656, code read, not run).
+  loop-driver coordinator tests use the =selectedReviewers= / =abandoned= schema.
+
+* Related
+
+  - The loop-driver PoC describes every ah-lib reviewer to its coordinator as three dashes
+    (another audit's finding, not yet recorded)
+    (crates/loop-driver-poc coordinator, a different defect).
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it:
+  - By reading: compare =OUTPUT_FORMAT_SPECIFICATION= in coordinator-prompt.ts with LHTE
+    :2102-2115; expected: the prompt asks for =/tmp/task_output.json= with the
+    =deliver-expert-help= and =request-reviews= outcomes.
+  - A test in =packages/loop-driver/tests= that runs a PLANNING campaign whose coordinator
+    (a stub agent) reports abandonment, and expects an =ask-expert= call and a resume from a
+    branch point. It fails today: the task ends =failed= with no =ask-expert= call and no fork
+    from a branch point. Control: the same campaign whose coordinator selects reviewers runs
+    the review step today.

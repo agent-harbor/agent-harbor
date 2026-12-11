@@ -45,3 +45,22 @@
   REST calls it makes are stubbed, so this does not bear on SDS3's store.
   Not investigated further: whether the typed term is lost (=typeAtEnd= racing
   the input's own handling) or the panel only updates late.
+
+* Further observations (2026-12-03, HSS4 review, gpu-server-002)
+
+  A second test in the same spec flakes too:
+  =history_search_completion_keyboard=. Both tests lose keystrokes that are
+  typed into the left sidebar's search box. The run was
+  =history-sidebar-filters.spec.ts= repeated 5 times with retries disabled,
+  through =start-servers.sh=, with every REST call stubbed as before:
+
+  - on =agents= at 33a2ca55d2: 50 of 55 passed;
+  - on =hss-search= (HSS4's search box, 33a2ca55d2 not yet merged): 52 of 55
+    passed.
+
+  The two failing tests are the same on both, so the flake predates HSS4.
+  A probable cause, not proven here: on task details the terminal takes
+  focus once the session has loaded. During HSS4's own e2e runs it took
+  focus away from the new search box mid-test. HSS4's spec
+  (=session-search-box.spec.ts=) now waits for that focus before it types.
+  The history spec does not wait for it.

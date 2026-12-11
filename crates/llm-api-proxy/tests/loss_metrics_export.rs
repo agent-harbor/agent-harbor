@@ -259,6 +259,7 @@ fn exposition(loss: LossStatus, accounts: Vec<AccountStatus>, now_ms: i64) -> St
             passed_on: Vec::new(),
         },
         ingest: None,
+        usage_feed: None,
         verifier: None,
         // LSM4's cold-cache counters: not under test here, and empty counters
         // render nothing, so the ULL families are read unchanged.

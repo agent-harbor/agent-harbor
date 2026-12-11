@@ -545,10 +545,19 @@ fn usage_event(completed: u64) -> SessionEvent {
 
 /// A live recorder session reading its account data, sending its switch and
 /// asking its context breakdown as the production wiring does, with a fixed
-/// gutter of 2 at both ends (a Claude Code session's).
+/// gutter of 2 at both ends (a Claude Code session's). Its template names the
+/// runway, which no default template does since SVSB-AREQ17 (M16): the
+/// default row's widgets with `{runway}` after the spending rate.
 fn live_session(addr: SocketAddr, breakdown: &Arc<StubBreakdown>) -> SwitchableSession {
     let settings = Settings {
-        status_bar_layout: StatusBarLayout::default(),
+        status_bar_layout: StatusBarLayout {
+            template: Some(
+                "{leader} {new} {help} {tools} {switch} {acp} {spacer} {model} {cost} \
+                 {cost-rate} {runway} {context} {halts} {changes}"
+                    .to_string(),
+            ),
+            ..StatusBarLayout::default()
+        },
         status_bar_gutter: Some(GutterSetting::Fixed(Gutter::both(2))),
         ..Settings::default()
     };
@@ -1621,4 +1630,49 @@ async fn a_viewer_intent_opens_the_popup_it_names() {
         session.status_popup().expect("the cost popup is open").kind(),
         &StatusPopupKind::Cost
     );
+}
+
+/// M9e, delivery to a viewer: an account switch the daemon delivers to this
+/// viewer opens Switch Account's confirmation with its account preselected
+/// (`specs/Intents.md` § Delivery; `specs/Handling-AH-URL-Scheme.md` § Intent
+/// delivery to session viewers), and nothing is sent before Confirm.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_switch_account_intent_opens_the_confirmation_with_its_account_preselected() {
+    let (hub, _stub, mut session) = case(false, warm_reply(), false).await;
+    let width = MAX_WIDTH;
+    session.apply_viewer_intent(ah_core::dashboard_wire::ViewerIntent::SwitchAccount {
+        to: Some("backup".to_string()),
+    });
+    assert!(session.account_popup_open(), "the account popup opened");
+    let confirmation = dialog_until(&mut session, width, "the confirmation", |text| {
+        text.iter().any(|line| line == "Switch to backup")
+    })
+    .await;
+    assert!(
+        confirmation.text().iter().any(|line| line == "Switch to backup"),
+        "{:?}",
+        confirmation.text()
+    );
+    assert!(hub.switches().is_empty(), "nothing is sent before Confirm");
+}
+
+/// The negative of the case above: an account switch naming an account the
+/// picker does not list opens the list, not a confirmation, and sends nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_switch_account_intent_naming_an_unknown_account_opens_the_list() {
+    let (hub, _stub, mut session) = case(false, warm_reply(), false).await;
+    let width = MAX_WIDTH;
+    session.apply_viewer_intent(ah_core::dashboard_wire::ViewerIntent::SwitchAccount {
+        to: Some("no-such-account".to_string()),
+    });
+    let list = dialog_until(&mut session, width, "the list", |text| {
+        text.iter().any(|line| line.contains("backup"))
+    })
+    .await;
+    assert!(
+        !list.text().iter().any(|line| line.starts_with("Switch to")),
+        "no confirmation for an account the picker does not list: {:?}",
+        list.text()
+    );
+    assert!(hub.switches().is_empty(), "nothing is sent");
 }

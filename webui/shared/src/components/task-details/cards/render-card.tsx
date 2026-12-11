@@ -11,6 +11,9 @@
 import type { JSX } from 'solid-js';
 
 import type {
+  AgentPromptAutoAnswer,
+  AgentPromptDanger,
+  AgentPromptKind,
   AgentQuestionAnswer,
   SessionAgentQuestionKind,
   SessionAgentQuestionOption,
@@ -133,6 +136,16 @@ export function renderCardContent(
         options,
         timestamp,
       };
+      // AQA-AREQ4: the rest of the one prompt shape.
+      if (content['promptKind'])
+        questionProps.promptKind = content['promptKind'] as AgentPromptKind;
+      if (typeof content['title'] === 'string') questionProps.title = content['title'];
+      if (typeof content['detail'] === 'string') questionProps.detail = content['detail'];
+      if (typeof content['command'] === 'string') questionProps.command = content['command'];
+      if (content['danger']) questionProps.danger = content['danger'] as AgentPromptDanger;
+      if (content['autoAnswer'])
+        questionProps.autoAnswer = content['autoAnswer'] as AgentPromptAutoAnswer;
+      if (content['step']) questionProps.step = content['step'] as { index: number; count: number };
       if (content['answer']) questionProps.answer = content['answer'] as AgentQuestionAnswer;
       if (content['submittedAnswer'])
         questionProps.submittedAnswer = content['submittedAnswer'] as AgentQuestionAnswer;

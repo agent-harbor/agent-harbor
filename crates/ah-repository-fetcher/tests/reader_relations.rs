@@ -12,7 +12,9 @@
 //! true for an ancestor and false for a sibling; and both answer *unknown*,
 //! not an error, for a commit the mirror does not hold (a commit only in a
 //! checkout, never pushed), so a consumer can tell "not fetched yet" from
-//! "not contained". A malformed revision is still an error.
+//! "not contained". A malformed revision is still an error. `compare`
+//! (RSF-M4) answers many heads against one base as Git does, unknown for a
+//! head or base the mirror lacks.
 //!
 //! # Stand-ins
 //!
@@ -25,7 +27,7 @@ mod common;
 
 use std::sync::Arc;
 
-use ah_repository_fetcher::RoundReport;
+use ah_repository_fetcher::{HeadComparison, RoundReport};
 use common::{ORG, Remote, TestLog, base_environment, database, fetcher, git};
 
 /// `git rev-list --left-right --count a...b` in `repo`, as two numbers.
@@ -120,6 +122,42 @@ async fn ahead_behind_and_contains_answer_unknown_for_a_missing_commit() {
         reader.contains(&base, &main).expect("contains"),
         Some(false),
         "a descendant is not contained in its ancestor"
+    );
+
+    // RSF-M4: many heads compared with one base in one call, each as Git
+    // answers it in the remote and in the order asked; a head the mirror
+    // lacks is unknown, and every head is unknown when the base is missing.
+    let committed = |commit: &str| git(&remote.bare, &["log", "-1", "--format=%cI", commit]);
+    let expected = |head: &str| {
+        let (ahead, behind) = expected_counts(&remote.bare, head, &main);
+        Some(HeadComparison {
+            ahead,
+            behind,
+            committed_at: committed(head),
+        })
+    };
+    let compared = reader
+        .compare(&main, &[&feature, &base, &unpushed, &main, &feature])
+        .expect("compare");
+    log.record(format_args!("compare with main: {compared:?}"));
+    assert_eq!(
+        compared,
+        vec![
+            expected(&feature),
+            expected(&base),
+            None,
+            expected(&main),
+            expected(&feature)
+        ]
+    );
+    assert_eq!(
+        reader.compare(&unpushed, &[&main, &feature]).expect("compare"),
+        vec![None, None],
+        "a base the mirror lacks"
+    );
+    assert!(
+        reader.compare(&main, &["--all"]).is_err(),
+        "an option is refused"
     );
 
     // A commit the mirror lacks: unknown, not an error, whichever side it is.

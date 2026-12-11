@@ -165,6 +165,24 @@ pub trait VmSessionLauncher: Send + Sync {
         Ok(None)
     }
 
+    /// The longest deadline the substrate this launch runs on admits,
+    /// counted from the launch, or `None` for no such limit.
+    ///
+    /// The handler clamps the session's lifetime deadline (its launch plus
+    /// the maximum session lifetime, Executor-Enrollment §3.1.1 D5) to now
+    /// plus this **before** it reserves the lease and mints the token, so the
+    /// lease's `expires_at`, the token and SVID, the launch response and the
+    /// instance's own deadline all carry the deadline the instance really
+    /// has. The cloud launcher answers the AWS adapter's `limits.max_deadline`
+    /// when the adapter mints contract sessions
+    /// (`specs/Cloud-VM-AWS-Account-Contract.md` § "Tags and the deadline").
+    ///
+    /// Default: `None`.
+    async fn max_instance_deadline(&self, spec: &VmLaunchSpec) -> Option<std::time::Duration> {
+        let _ = spec;
+        None
+    }
+
     /// Durable-Execution-State-and-HA M2 (§5 step 3): the handler invokes
     /// this **after** it observes the in-VM executor enroll in the
     /// presence registry. The cloud launcher advances its durable lease
@@ -254,6 +272,10 @@ impl VmSessionLauncher for DeferredVmSessionLauncher {
         self.resolved().await.reserve_instance_lease(spec).await
     }
 
+    async fn max_instance_deadline(&self, spec: &VmLaunchSpec) -> Option<std::time::Duration> {
+        self.resolved().await.max_instance_deadline(spec).await
+    }
+
     async fn on_enrolled(
         &self,
         spec: &VmLaunchSpec,
@@ -329,6 +351,9 @@ pub struct StubVmSessionLauncher {
     /// `bootstrap_jwt` the spec carried at that moment (empty when the
     /// handler reserved before minting).
     reservation_calls: tokio::sync::Mutex<Vec<(String, String)>>,
+    /// How `max_instance_deadline()` answers; `None` (the default) is no
+    /// limit, as the non-cloud launchers answer.
+    pub max_instance_deadline: tokio::sync::Mutex<Option<std::time::Duration>>,
 }
 
 impl StubVmSessionLauncher {
@@ -343,7 +368,13 @@ impl StubVmSessionLauncher {
             launch_delay: tokio::sync::Mutex::new(std::time::Duration::from_millis(0)),
             instance_lease: tokio::sync::Mutex::new(None),
             reservation_calls: tokio::sync::Mutex::new(Vec::new()),
+            max_instance_deadline: tokio::sync::Mutex::new(None),
         })
+    }
+
+    /// Make `max_instance_deadline()` answer `cap`.
+    pub async fn set_max_instance_deadline(&self, cap: Option<std::time::Duration>) {
+        *self.max_instance_deadline.lock().await = cap;
     }
 
     /// Make `reserve_instance_lease()` reserve `lease-<jti>` (`Ok(())`) or
@@ -393,6 +424,10 @@ impl StubVmSessionLauncher {
 
 #[async_trait]
 impl VmSessionLauncher for StubVmSessionLauncher {
+    async fn max_instance_deadline(&self, _spec: &VmLaunchSpec) -> Option<std::time::Duration> {
+        *self.max_instance_deadline.lock().await
+    }
+
     async fn launch(&self, spec: &VmLaunchSpec) -> Result<(), String> {
         // Lifecycle tests can force `launch()` to block at an `.await` so
         // the handler future can be dropped mid-launch.

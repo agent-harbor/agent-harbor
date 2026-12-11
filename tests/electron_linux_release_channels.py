@@ -567,11 +567,13 @@ def unified_packages_reuse_electron_linux_x64_app(h):
             h.run([sys.executable, APP_SCRIPT, "pack", "--app", str(app), "--derivations", str(derivations),
                    "--output-dir", str(artifact)], env=environment)
             return h.run([sys.executable, APP_SCRIPT, "unpack", "--artifact-dir", str(artifact),
-                          "--destination", str(work / f"unpacked-{label}")], env=environment, expected=None,
-                         timeout=900)
+                          "--destination", str(work / f"unpacked-{label}"), "--cli-dir", str(work / f"cli-{label}")],
+                         env=environment, expected=None, timeout=900)
         accepted = pack_and_unpack("same-source")
         assert accepted.returncode == 0, accepted.stderr[-2000:]
         assert (work / "unpacked-same-source/resources/cli/ah").is_file()
+        # The checked CLI copy build-linux packages instead of building it.
+        assert (work / "cli-same-source/ah").read_text() == "BPP-M2m fixture CLI\n"
 
         # Negative control: a manifest of this very commit whose derivations
         # were evaluated from another source (one changed CLI source file).
@@ -581,6 +583,7 @@ def unified_packages_reuse_electron_linux_x64_app(h):
             assert "the app's CLI derivations differ from this checkout's evaluation" in refused.stderr, \
                 refused.stderr[-2000:]
             assert not (work / "unpacked-changed-source").exists()
+            assert not (work / "cli-changed-source").exists()
     finally:
         shutil.rmtree(work, ignore_errors=True)
     assert not h.git("status", "--porcelain").stdout, "the case left the snapshot dirty"

@@ -1,0 +1,80 @@
+#+TITLE: Skills and MCP servers declared in agent-config are never delivered, and no milestone schedules them
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f
+  :area: crates/ah-agents/src/agent_config/pending.rs (=SKILLS_AND_MCP=), crates/ah-agents/src/agent_config/mod.rs (=EMITTERS=), specs/Shared-Agent-Configuration/README.md
+  :spec: specs/Shared-Agent-Configuration/README.md § Skills and MCP servers, § Concept index, SAC-AREQ3, Status
+  :kind: gap
+  :severity: medium
+  :source: audit-ah-sac, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The resolver reads =agent-config.skills.<name>= and =agent-config.mcp-servers.<name>= (the
+  named-item merge, and consent for an MCP server's =command= or =url=), but the only emitter
+  that reads the result is =pending::SKILLS_AND_MCP=, listed in =EMITTERS=. It reports every
+  such item =unsupported=: "Agent Harbor does not deliver configuration-declared skills and MCP
+  servers to any agent yet (no milestone of the plan schedules it yet)". Nothing else reads
+  =AgentConfigResolution::skills= or =::mcp_servers=: the Extensions translator delivers an
+  Extension's own =[[skills]]= and =[[mcp_servers]]=, never these. A =required = true= skill or
+  MCP server therefore fails every launch, and README's own example
+  (=[agent-config.mcp-servers.issues]=, =type = "http"=) reaches no agent.
+
+  The plan has no milestone for it: in
+  =milestones/2026-12-04-Shared-Agent-Configuration.milestones.org=, SAC-M2's implementation
+  details list "configuration-declared skills and MCP servers" among the concepts =pending.rs=
+  reports, and SAC-M5's rebase note says =pending.rs= "now holds only =SKILLS_AND_MCP=";
+  no milestone (SAC-M0 to SAC-M14) delivers them.
+
+* Expected
+
+  README § Skills and MCP servers: "=agent-config.skills.<name>= takes =path= …
+  =agent-config.mcp-servers.<name>= takes the fields of an Extension's =[[mcp_servers]]= entry …
+  Both are translated exactly as the corresponding Extension pieces are; this section only lets
+  a user declare one without writing an Extension." The concept index sends both keys to that
+  section. SAC-AREQ3: "A value set under =agent-config= changes the behaviour of every launched
+  agent that can host it, in that agent's native form."
+
+  README's status line says the concepts not yet built are "reported =unsupported= until their
+  milestones (SAC-M3 onwards)"; these two have none. Either an emitter hands them to the
+  Extensions translator's skill and MCP delivery (the same facet records,
+  =extension_piece_support=), or the README marks both keys as not delivered and the plan gets a
+  milestone for them.
+
+* Evidence
+
+  Found by reading code at 3ea0520f; nothing was run.
+
+  Inferred from reading at agents 3ea0520f; nothing was run.
+  - =specs/Shared-Agent-Configuration/README.md=: lines 13-18 (status), 68-77 (SAC-AREQ3),
+    116-117 (concept index), 499-517 (§ Skills and MCP servers and its example).
+  - =crates/ah-agents/src/agent_config/pending.rs=: lines 104-132 (=SKILLS_AND_MCP=, milestone
+    text at 108); its test =a_pending_item_is_unsupported_naming_its_milestone= asserts the
+    unsupported line.
+  - =crates/ah-agents/src/agent_config/mod.rs=: line 303 (=&pending::SKILLS_AND_MCP= in
+    =EMITTERS=).
+  - =rg 'resolution\.(skills|mcp_servers)' crates/ah-agents/src crates/ah-cli/src= finds no
+    other reader.
+  - =milestones/2026-12-04-Shared-Agent-Configuration.milestones.org= at 3ea0520f (read with
+    =git show=): line 323 (SAC-M2), line 638 (SAC-M5), and the milestone list (SAC-M0 to
+    SAC-M14).
+
+* Related
+
+  - =issues/2026-12-10-the-sac-specs-give-skills-mcp-servers-and-instructions-an-agents-field-the-schema-refuses.org=:
+    the field these items would need to be restricted to some agents.
+
+* Confirmation
+
+  Not yet confirmed. Write README's example (=[agent-config.mcp-servers.issues]=, =type =
+  "http"=, =url = "https://issues.example.com/mcp"=) into a user layer and run
+  =ah agent-config preview --agent claude --json=: today the item is =unsupported= with "no
+  milestone of the plan schedules it yet". As a test in =crates/ah-agents/tests/= (beside
+  =agent_config_sac_m2.rs=): the configuration-declared server and a skill reach the same
+  native form, at the same location, as an enabled Extension declaring the same =[[mcp_servers]]=
+  and =[[skills]]= entries for Claude Code. Negative control: the Extension-declared server is
+  delivered today.

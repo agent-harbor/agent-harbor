@@ -1,0 +1,56 @@
+#+TITLE: The Agent Activity goldens and snapshots lack the verbosity header and the redesigned file-edits card
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-03
+  :observed_in: agent-harbor origin/agents 61c437ffaa, the full ah-tui package run of the status-row campaign's M16 piece (2) on arch
+  :area: crates/ah-tui tests (the `__goldens__` files and the insta snapshots of the Agent Activity view)
+  :END:
+
+* Observed
+
+  Running =just test-rust-package ah-tui= on =agents=, the Agent Activity view's
+  goldens and insta snapshots fail on lines the status row does not draw:
+
+  - Their header reads =Agent Activity  <title>=, while the view draws
+    =Agent Activity  <title>  · Default=: the verbosity label the header
+    has carried since =81e26d3fa6= (2026-11-20, "tui: the Agent Activity view
+    applies the presentation rules"). Every golden under
+    =crates/ah-tui/tests/__goldens__/= that shows the view's header
+    (=command_failure=, =conversation_flow=, =file_edit=, =long_thought=,
+    =user_input= and the others) and the =agent_activity= insta snapshots
+    differ on that line.
+  - =__goldens__/multiple_file_edits/multiple_file_edits.txt= still has the
+    previous file-edits card (=EDITED=, =src/lib.rs +25 -5=), while the
+    view draws =EDITED 3 FILES= with =● main.rs, lib.rs, +1= and
+    =3 rows · Enter expands=.
+  - In the same run, two more snapshots fail on drift outside the status row:
+    =agent_activity__command_syntax__command_syntax_sequence__default__80x24.snap=
+    still shows a =RUNNING git= card the view no longer draws there, and the
+    dashboard's =footer_bar_settings_modal= and
+    =settings_dialog_general_tab__default__80x24= snapshots still name the
+    settings tab =Extras= where the dialog now says =Extension=.
+
+* Expected
+
+  A change to what the Agent Activity view draws updates the goldens and
+  snapshots that pin it in the same commit, so the package's tests pass on
+  =agents= (Activity-Feed-Presentation.md AFP-AREQ4 for the GUI style label).
+
+* Evidence
+
+  - The M16 piece (2) run (status row layout, SVSB-AREQ14) regenerated the
+    goldens with =UPDATE_GOLDENS=1=; besides its own status-row lines, the
+    regenerated files carried the header line above in every golden of the
+    view and the card in =multiple_file_edits=. Piece (2) kept only its
+    status-row lines and left these as they are on =agents=, so these tests
+    keep failing on the header and the card until they are updated.
+  - =git blame= of =crates/ah-tui/src/view/agent_session_view.rs= on the
+    header's verbosity span: =81e26d3fa60= (2026-11-20).
+
+* Related
+
+  - Activity-Feed-Presentation.md § AFP-AREQ4 (the GUI style shown in the
+    header).
+  - Status-row plan, milestone M16, deliverable 2 (whose run found them).

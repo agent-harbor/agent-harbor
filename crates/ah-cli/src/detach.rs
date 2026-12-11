@@ -656,15 +656,12 @@ pub fn runner_unit_name(session_id: &str) -> String {
 /// runner's parent is the manager, not the viewer or the pane.
 #[must_use]
 pub fn user_service_manager_available() -> bool {
-    if !cfg!(target_os = "linux") {
-        return false;
+    #[cfg(unix)]
+    {
+        ah_proc_contain::runner_env::user_manager_reachable()
     }
-    std::process::Command::new("systemctl")
-        .args(["--user", "show-environment"])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
+    #[cfg(not(unix))]
+    false
 }
 
 /// [`hand_off_to_a_detached_child`] for a run parented by the user's service
@@ -1036,6 +1033,10 @@ pub struct DetachableWork {
     /// checkout
     /// (issue `2026-10-07-session-show-reports-the-live-checkout-for-a-branch-session`, fixed in `842444bfe7`).
     pub branch: Option<String>,
+    /// The launch's opt-in to continuous snapshots, recorded beside the
+    /// `--branch` provider on the session row ([`LaunchSession::continuous_snapshots`]).
+    /// `None` for a command that makes no such decision.
+    pub continuous_snapshots: Option<ah_rest_api_contract::ContinuousSnapshots>,
     /// Where the agent's own final message is in the detached log, for a
     /// direct agent launch whose output has a readable one; `None` for every
     /// other command. See [`FinalMessageFormat`].
@@ -1207,6 +1208,11 @@ pub struct LaunchSession {
     pub agent: Option<AgentSoftware>,
     /// The `--branch` the work runs in, when it names one.
     pub branch: Option<String>,
+    /// The launch's opt-in to continuous snapshots, recorded beside a
+    /// `--branch` launch's provider (`continuousSnapshots`;
+    /// `specs/CLI/README.md` § "Session Workspace Recording"). `None` for a
+    /// command that makes no such decision.
+    pub continuous_snapshots: Option<ah_rest_api_contract::ContinuousSnapshots>,
     /// The resolved priority the session starts at
     /// (`specs/Inbox-Prioritization.md`, Session Priority).
     pub priority: ah_domain_types::SessionPriority,
@@ -1231,6 +1237,7 @@ impl DetachableWork {
             repo_root: self.repo_root.clone(),
             agent: self.agent,
             branch: self.branch.clone(),
+            continuous_snapshots: self.continuous_snapshots,
             priority: self.priority.unwrap_or_default(),
             description: self.description.clone(),
             name: self.name.clone(),
@@ -1380,6 +1387,7 @@ async fn register_launch_session_with(
                 workspace_provider: branch_workspace
                     .as_ref()
                     .map(|branch| branch.provider.as_str()),
+                continuous_snapshots: launch.continuous_snapshots,
                 agent: launch.agent,
                 workers: &[],
                 priority: launch.priority,
@@ -1954,7 +1962,7 @@ fn launch_prompt(unit: &str, summary: &str) -> String {
 /// things (`specs/CLI/session.md` § `ah session report`): a stored report that
 /// answers from the moment the run starts, one `session.finished`, and a
 /// terminal session row. A foreground launch's caller holds the terminal, but
-/// that caller may itself be an agent waiting on `ah agent monitor`, and the
+/// that caller may itself be an agent waiting on `ah agent notifications`, and the
 /// report is the one place the outcome is kept after the terminal is gone.
 pub struct LaunchSettlement {
     session_id: String,
@@ -3821,6 +3829,7 @@ mod tests {
                 prompt: "a launch told to stop".to_string(),
                 workspace_path: directory.path(),
                 workspace_provider: None,
+                continuous_snapshots: None,
                 agent: None,
                 workers: &[],
                 priority: ah_domain_types::SessionPriority::High,
@@ -4559,6 +4568,7 @@ mod tests {
                 agent: None,
                 json: false,
                 branch: None,
+                continuous_snapshots: None,
                 final_message: None,
                 priority: None,
                 description: None,

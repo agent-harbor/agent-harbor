@@ -59,6 +59,17 @@ let
     echo ok > "$www/health"
     exec ${pkgs.python3}/bin/python3 -m http.server "$port" --bind 127.0.0.1 --directory "$www"
   '';
+
+  # Answers the two nvidia-smi queries the node makes (gpu.rs): one GPU with
+  # 100 MiB in use, and no compute processes. The VM has no GPU, and what is
+  # under test is that the units can run the program the module names.
+  fakeNvidiaSmi = pkgs.writeShellScript "fake-nvidia-smi" ''
+    for a in "$@"; do
+      case "$a" in
+        --query-gpu=*) echo "0, GPU-fake-0, Fake GPU, 100, 24576, 0" ;;
+      esac
+    done
+  '';
 in
 pkgs.testers.runNixOSTest {
   name = "ah-inference-node";
@@ -110,8 +121,13 @@ pkgs.testers.runNixOSTest {
             port = 18081;
             cpuWeight = 100;
             nice = 5;
+            # The GPU check runs before this engine starts, through the
+            # nvidia-smi the module passes to the unit.
+            gpus = [ 0 ];
+            gpuMemoryBudgetMiB = 1000;
           };
         };
+        nvidiaSmi = "${fakeNvidiaSmi}";
       };
       # The model file is in place before the node starts.
       systemd.tmpfiles.rules = [
@@ -126,6 +142,12 @@ pkgs.testers.runNixOSTest {
     idle.succeed("systemctl cat ah-inference-node.service ah-inference-engine-fast.service")
     idle.fail("systemctl is-active ah-inference-node.service")
     idle.fail("systemctl is-active ah-inference-engine-fast.service")
+    # Nothing on `idle` places a model, so its models directory exists only
+    # if the module creates it; the control unit fails to start (226/NAMESPACE)
+    # when it is missing.
+    idle.succeed("test \"$(stat -c %U:%G:%a /var/lib/ah-inference/models)\" = ah-inference:ah-inference:750")
+    idle.succeed("systemctl start ah-inference-node.service")
+    idle.wait_for_unit("ah-inference-node.service")
 
     machine.wait_for_unit("ah-inference-node.service")
     for name, port in (("fast", 18080), ("slow", 18081)):

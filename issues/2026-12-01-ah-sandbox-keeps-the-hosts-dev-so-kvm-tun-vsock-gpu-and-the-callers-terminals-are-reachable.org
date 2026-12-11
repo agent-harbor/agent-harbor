@@ -61,3 +61,22 @@
   amendment (§23.2, proposed); that amendment builds on it. Then replace the
   vacuous tester assertion with one that fails when the observed access does
   not match the flag.
+
+* Measured (2026-12-08)
+
+  An in-sandbox probe opened =/dev/kvm= read-write
+  (=( exec 3<>/dev/kvm )=) and recorded its device numbers with =stat -L=.
+  It ran through the real =ah= binary (=CARGO_BIN_EXE_ah=, built by the test
+  harness from the agent-harbor =sbp= branch, working tree on d24a162d0a,
+  Linux):
+
+  #+begin_example
+  host control:                       dev_kvm=a:e8,open
+  ah sandbox --allow-kvm no:          dev_kvm=a:e8,open
+  ah agent start --allow-kvm no:      dev_kvm=a:e8,open
+  #+end_example
+
+  So =--allow-kvm no= leaves the host's =/dev/kvm= openable on both Linux
+  =local= launch paths. The other fields the same probe measured are in the
+  2026-12-09 issues it links, starting with
+  [[file:2026-12-09-no-linux-local-launcher-reads-vms-mmap-exec-or-escape.org]].

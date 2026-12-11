@@ -472,6 +472,14 @@ async fn e2e_switch_os_rest_migrates_session_to_target() {
     let fx = fixture().await;
     let session_id = fx.harness.create_session().await;
     fx.harness.set_session_status(&session_id, SessionStatus::Running).await;
+    // The session's start writes its account handoff (the empty one: the row
+    // has no account) into its recording, which a migration requires (FM2
+    // Spec Changes record 22).
+    fx.harness
+        .session_store
+        .add_session_event(&session_id, SessionEvent::session_started(1))
+        .await
+        .unwrap();
     seed_flushed_history(&fx.harness, &session_id, 5).await;
     let source_executor = "linux-exec-1";
     let source_lease_id = seed_source_lease(&fx.harness, &session_id, source_executor).await;

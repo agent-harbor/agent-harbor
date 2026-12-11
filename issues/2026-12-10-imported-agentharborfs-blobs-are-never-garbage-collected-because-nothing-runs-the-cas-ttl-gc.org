@@ -1,0 +1,65 @@
+#+TITLE: Imported AgentHarborFS blobs are never garbage-collected: nothing runs the CAS's TTL collector, and the 30-day TTL cannot be configured
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: =crates/agentharborfs-cas/src/lib.rs= (=BlobStore::gc_imported=, =IMPORT_TTL=, =DiskBlobStore::new=); =crates/ah-rest-server/src/agentharborfs_snapshots.rs= (=AgentHarborFsSnapshotService::new_with_storage_root_and_rendezvous=, =delete_import=, =Drop=)
+  :spec: =specs/AgentHarborFS/Cross-Machine-Branch-Sharing.md= (§Garbage collection)
+  :kind: gap
+  :severity: medium
+  :source: audit-ah-ahfs, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  - The collector exists: =gc_imported= removes unpinned, non-local roots whose
+    =imported_at= is older than the TTL, and their unreferenced chunks
+    (=crates/agentharborfs-cas/src/lib.rs:331-392@3ea0520f05=). The TTL is the
+    constant =IMPORT_TTL= (30 days, =lib.rs:26=), applied by =DiskBlobStore::new=
+    (=117-119=). =with_imported_ttl= (=122-129=) is the only other constructor.
+  - Nothing calls it. =git grep -n 'gc_imported\|with_imported_ttl\|imported_ttl'= over
+    =crates/= at the tip finds only the CAS crate itself. The REST server builds its
+    store with =DiskBlobStore::new(storage_root.join("cas"))=
+    (=agentharborfs_snapshots.rs:549@3ea0520f05=). No configuration key reaches a TTL.
+  - Imports pin their blobs by import id (=2670-2674=, =4035=) and unpin them on
+    =DELETE /imports/<id>= (=2316-2318=) or on a clean shutdown (=Drop=, =249-276=).
+  - Imports are in memory only: =SnapshotServiceState::load= reloads records and
+    branches but no imports (=1335-1403=). After a restart, an import's blobs
+    therefore have no owner. They stay pinned forever if the process died, or
+    unpinned but never collected if it shut down cleanly.
+
+  Severity: unbounded disk growth on any server that imports. Every lazily
+  fetched or AHR-carried blob stays in =<storage>/cas= forever. On a hosted
+  server that store holds every tenant's imports.
+
+* Expected
+
+  =specs/AgentHarborFS/Cross-Machine-Branch-Sharing.md:233@3ea0520f05=: "Imported blobs
+  and manifests have a TTL (default 30 days, configurable). The daemon periodically
+  GCs CAS entries whose only references are expired imports. Imports referenced by
+  saved bookmarks or open editor windows are pinned."
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  - Milestone M28 marks "GC policy: 30-day TTL on imported blobs; pinning for active
+    branches" done (=Editor-Support.milestones.org:1412-1413=). Only the
+    library-level =test_cas_gc_unpinned= exercises it.
+  - "Saved bookmarks / open editor windows" pinning has no counterpart. Pins are
+    per import, for the import's lifetime.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Import a branch, then =DELETE= the import, and advance the clock past 30 days (or
+  build the service with a short TTL). Run the daemon's periodic task: today nothing
+  removes =<storage>/cas/<xx>/<hash>=. A test can assert that the service schedules
+  =gc_imported= and that its TTL comes from configuration.

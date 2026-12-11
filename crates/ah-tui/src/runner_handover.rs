@@ -1631,7 +1631,7 @@ pub fn settle_cleared_draft(
 /// by side during the hand-over. [`unit_hosted_from_cgroup`] holds for it, so
 /// the next hand-over starts its successor the same way.
 pub fn successor_unit_name(session_id: &str, generation: u64) -> String {
-    format!("ah-runner-{session_id}-{generation}")
+    ah_core::task_manager_wire::runner_unit_name(session_id, generation)
 }
 
 /// Whether a `/proc/self/cgroup` listing puts the process in a transient

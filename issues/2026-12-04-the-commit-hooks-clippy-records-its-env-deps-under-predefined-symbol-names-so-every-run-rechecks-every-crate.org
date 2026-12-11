@@ -1,0 +1,76 @@
+#+TITLE: The commit hook's clippy records its env deps under predefined symbol names, so every run rechecks every crate
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-04
+  :observed_in: agent-harbor call-surfaces at 2584d919f9 and f282325af7, on a high-memory build host, toolchain rust-minimal-1.94.1 (rustc and clippy 0.1.94, e408947bf 2026-03-25), reprobuild 0.2.38's cargo shim (dev-bin/cargo)
+  :area: the =clippy= pre-commit hook (.pre-commit-config.yaml), the dev shell's Rust toolchain
+  :END:
+
+* Observed
+
+  A commit that stages one test file of =ah-rest-server= lints 32 packages (the crate and its
+  reverse dependencies, scripts/hooks/clippy-scope.py). On a warm target directory that should be
+  a few seconds. Instead every attempt rechecked the whole set: 60 to 85 minutes at a host load
+  of 100 to 200, so eight commits in a row were cut off at heavy-slot's 90 minutes inside the
+  hook (2026-12-03 and 2026-12-04).
+
+  Cargo's fingerprint log (=CARGO_LOG=cargo::core::compiler::fingerprint=info=,
+  https://doc.rust-lang.org/cargo/reference/environment-variables.html) names the reason for every
+  stale unit: an environment variable called =linux=, =64=, =32= or =16= changed:
+
+  #+begin_example
+  INFO prepare_target{force=false package_id=acp-client-runs-scenario v0.1.0 (...) target="acp_client_runs_scenario"}:
+       cargo::core::compiler::fingerprint: stale: changed env "linux"
+  #+end_example
+
+  Those names come from the units' dep-info. A unit the commit hook's clippy wrote holds:
+
+  #+begin_example
+  # env-dep:linux=--no-deps__CLIPPY_HACKERY__-D__CLIPPY_HACKERY__warnings__CLIPPY_HACKERY__
+  #+end_example
+
+  That value is clippy's own =CLIPPY_ARGS=, which clippy-driver records as an env dependency so
+  that changed lint flags re-lint the crate. Its name should be =CLIPPY_ARGS=. =linux=, =16=,
+  =32= and =64= are all symbols rustc predefines, so the name was written from a different symbol
+  table than the one that interned it. No variable called =linux= is ever set, so the recorded
+  value never matches, and the unit is stale on every later run. Every crate in the scope pays
+  the full check again.
+
+* What it is not
+
+  - Not the toolchain on its own: a one-file crate outside the workspace, with the same dev
+    shell's rustc and clippy-driver, records =env-dep:CLIPPY_ARGS= and =env-dep:CLIPPY_CONF_DIR=
+    correctly. Its second clippy run takes 0.07 s.
+  - Not the hook's command line: the same =cargo clippy --locked <scope> --tests --all-targets
+    --all-features --no-deps -- -D warnings= with =CARGO_INCREMENTAL=0=, run by hand in the
+    workspace, writes units whose dep-info names =CLIPPY_ARGS= correctly. Those units have other
+    metadata hashes than the hook's, so something in the hook's context also changes the unit
+    hash.
+  - Not file times: unchanged sources keep their old modification times across the hook
+    manager's stash and restore.
+  - Not the rustc workspace wrapper or .cargo/config.toml: the wrapper only =exec "$@"=, and the
+    config adds one =--check-cfg=.
+
+  A clippy-driver child under the hook has =RUSTC_WORKSPACE_WRAPPER= set to clippy-driver,
+  =CARGO_INCREMENTAL=0=, =REPRO_CARGO_SHIM_ACTIVE=1= and no =LD_PRELOAD=. The variable that
+  differs from a hand run has not been isolated yet.
+
+* Expected
+
+  A second commit that stages the same paths finds its clippy units fresh and lints in seconds.
+  The hook's own comment counts on that ("on a warm target directory re-checks only what
+  changed").
+
+* Why it matters
+
+  Every clippy hook run in a workspace affected this way is a cold run. On a loaded host that
+  is more than one heavy-slot step, so a commit touching a widely used crate cannot pass its
+  hooks at all. The cost falls on every session that commits Rust here.
+
+* Next
+
+  Isolate the variable or flag that separates the hook's units from a hand run's (dump both
+  environments and rustc command lines for one unit, then bisect). Then fix it where it lives:
+  the hook, the reprobuild cargo shim, or the toolchain's clippy-driver.

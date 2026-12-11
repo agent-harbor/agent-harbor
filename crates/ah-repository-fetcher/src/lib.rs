@@ -84,7 +84,7 @@ pub use git::{
 };
 pub use keeps::KeepOutcome;
 pub use mirror::{DaemonMirrors, LockOutcome, Mirror, MirrorFilter, MirrorLocation};
-pub use reader::{MirrorReader, RepositoryState};
+pub use reader::{HeadComparison, MirrorReader, RepositoryState};
 pub use remote::RemoteKey;
 pub use reprobuild::{ReprobuildClones, resolve_clones_root, url_slug};
 pub use scheduler::{FetcherService, NudgeOutcome};

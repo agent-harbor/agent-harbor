@@ -1,0 +1,25 @@
+launch arguments:
+  --ah-agent-config-native-settings
+  {"beep":false,"includeCoAuthoredBy":false,"memory":false,"notifications":false,"respectGitignore":false,"statusLine":{"command":"ah agent status-line --format 'short line'","type":"command"}}
+  --reasoning-effort
+  high
+  --disable-client-telemetry
+environment:
+  SAC_M7_PROBE=on
+default model: (none)
+files:
+managed-home settings merged key by key:
+  -- <root>/home/.copilot/config.json (Json, merged by the launcher's rewrite)
+     {"beep":false,"includeCoAuthoredBy":false,"memory":false,"notifications":false,"respectGitignore":false,"statusLine":{"command":"ah agent status-line --format 'short line'","type":"command"}}
+report:
+  effort | delivered | `--reasoning-effort high`; the model's levels are not recorded, so the level is passed as asked and the agent decides
+  env.SAC_M7_PROBE | delivered | SAC_M7_PROBE set in the agent's environment
+  context.ignore /secrets/ | unsupported | unverified: the survey names deny rules, but no path-scoped read rule of Copilot CLI 1.0.105 was observed accepted
+  context.ignore *.pem | unsupported | unverified: the survey names deny rules, but no path-scoped read rule of Copilot CLI 1.0.105 was observed accepted
+  context.respect-gitignore | partial | `respectGitignore` affects only Copilot CLI's `@` file picker; `respectGitignore` = false in the managed home's ~/.copilot/config.json (merged into the Copilot launcher's rewrite; removed at teardown)
+  telemetry | partial | client-side only: `--disable-client-telemetry` does not affect server-side telemetry; `--disable-client-telemetry`
+  auto-memory | delivered | `memory` = false in the managed home's ~/.copilot/config.json (merged into the Copilot launcher's rewrite; removed at teardown)
+  commit-attribution | delivered | `includeCoAuthoredBy` = false in the managed home's ~/.copilot/config.json (merged into the Copilot launcher's rewrite; removed at teardown)
+  ui.theme | unsupported | `dark` has no form: Copilot CLI's `theme` has no dark or light value
+  ui.notifications | delivered | `notifications` = false in the managed home's ~/.copilot/config.json (merged into the Copilot launcher's rewrite; removed at teardown), `beep` = false in the managed home's ~/.copilot/config.json (merged into the Copilot launcher's rewrite; removed at teardown)
+  ui.status-line | delivered | `statusLine` = {"command":"ah agent status-line --format 'short line'","type":"command"} in the managed home's ~/.copilot/config.json (merged into the Copilot launcher's rewrite; removed at teardown)

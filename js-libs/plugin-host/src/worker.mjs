@@ -46,6 +46,10 @@ const pendingIntents = new Map();
 const pendingRepositories = new Map();
 /** Pending interest registrations (protocol 1.7), keyed by reqId. */
 const pendingRegistrations = new Map();
+/** Pending `repositories.compare` round-trips (protocol 1.8), keyed by reqId. */
+const pendingComparisons = new Map();
+/** The `repositories.onChanged` handlers (protocol 1.8), in registration order. */
+const changeHandlers = [];
 /** Live consumer sinks, keyed by host-minted subId (F3). */
 const consumerSinks = new Map();
 /** Live provider unsubscribes, keyed by host-minted subId (F3). */
@@ -155,15 +159,42 @@ async function run() {
       query(url, query) {
         const reqId = `repo${pluginId}-${seq++}`;
         const relations = query && Array.isArray(query.relations) ? query.relations : undefined;
+        // Protocol 1.8: passed as given; the host checks it.
+        const branchPrefix = query ? query.branchPrefix : undefined;
         return new Promise((resolve, reject) => {
           pendingRepositories.set(reqId, { resolve, reject });
           parentPort.postMessage({
             type: 'repositoriesQuery',
             reqId,
             url,
-            query: relations !== undefined ? { relations } : {},
+            query: {
+              ...(relations !== undefined ? { relations } : {}),
+              ...(branchPrefix !== undefined ? { branchPrefix } : {}),
+            },
           });
         });
+      },
+      // Protocol 1.8: compare a base with heads or with a prefix's branches.
+      // The host checks the shape (exactly one of the two) and asks the core.
+      compare(url, base, heads) {
+        const reqId = `cmp${pluginId}-${seq++}`;
+        const h = heads && typeof heads === 'object' ? heads : {};
+        return new Promise((resolve, reject) => {
+          pendingComparisons.set(reqId, { resolve, reject });
+          parentPort.postMessage({
+            type: 'repositoriesCompare',
+            reqId,
+            url,
+            base,
+            ...(h.heads !== undefined ? { heads: h.heads } : {}),
+            ...(h.branchPrefix !== undefined ? { branchPrefix: h.branchPrefix } : {}),
+          });
+        });
+      },
+      // Protocol 1.8: the host delivers a `repositories/changed` notice for a
+      // repository this plugin holds interest in, for this worker's tenant.
+      onChanged(handler) {
+        if (typeof handler === 'function') changeHandlers.push(handler);
       },
       registerInterest(url) {
         const reqId = `reg${pluginId}-${seq++}`;
@@ -385,6 +416,32 @@ async function run() {
             err.code = msg.code ?? 'failed';
             pending.reject(err);
           }
+        }
+        break;
+      }
+      case 'repositoriesCompared': {
+        // Protocol 1.8: the host answered a `repositories.compare`.
+        const pending = pendingComparisons.get(msg.reqId);
+        if (pending) {
+          pendingComparisons.delete(msg.reqId);
+          if (msg.ok && msg.comparison) {
+            pending.resolve(msg.comparison);
+          } else {
+            const err = new Error(msg.error ?? 'repositories comparison refused');
+            err.code = msg.code ?? 'failed';
+            pending.reject(err);
+          }
+        }
+        break;
+      }
+      case 'repositoriesChanged': {
+        // Protocol 1.8: a change notice, to every handler; one that throws
+        // is reported and does not stop the others.
+        const notice = msg.notice;
+        for (const handler of changeHandlers) {
+          Promise.resolve()
+            .then(() => handler(notice))
+            .catch(reportError);
         }
         break;
       }

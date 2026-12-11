@@ -1,3 +1,5 @@
+> **Not a specification.** This is an external code review of the FSKit adapter, kept as a record. Its patches are proposals, not the adopted design: the adapter's contract is [AgentHarborFS-FsKit-Adapter.md](../AgentHarborFS-FsKit-Adapter.md), and the work the review prompted, with the parts of each patch that were adopted or rejected, is planned in [AgentHarborFS.review.status.md](../../../milestones/AgentHarborFS/AgentHarborFS.review.status.md).
+
 Below is a focused FSKit‑API review of the AgentHarborFS adapter. I went API by API and called out anything that looks non‑compliant with FSKit guidance, risky, or likely to break real workloads. I’ve included inline citations to the parts of your repo & the (embedded) FSKit docs.
 
 ---

@@ -191,9 +191,59 @@ describe('organizations', () => {
     const saved = enabledBadgeFixture();
     const rows = organizationRows(saved.organizations, { hidden_org_ids: ['org-hidden'] });
     expect(rows).toEqual([
-      { orgId: 'org-hidden', status: 'hidden', action: 'show', actionEnabled: true },
-      { orgId: 'org-included', status: 'included', action: 'hide', actionEnabled: true },
-      { orgId: 'org-opted-out', status: 'opted_out', action: 'show', actionEnabled: false },
+      {
+        orgId: 'org-hidden',
+        status: 'hidden',
+        action: 'show',
+        actionEnabled: true,
+        formerMember: false,
+      },
+      {
+        orgId: 'org-included',
+        status: 'included',
+        action: 'hide',
+        actionEnabled: true,
+        formerMember: false,
+      },
+      {
+        orgId: 'org-opted-out',
+        status: 'opted_out',
+        action: 'show',
+        actionEnabled: false,
+        formerMember: false,
+      },
+    ]);
+  });
+
+  it('marks an organization the user left, keeping its status and action', () => {
+    const rows = organizationRows(
+      [
+        {
+          org_id: 'org-left',
+          included: true,
+          hidden: false,
+          opted_out: false,
+          former_member: true,
+        },
+        { org_id: 'org-current', included: true, hidden: false, opted_out: false },
+      ],
+      { hidden_org_ids: [] },
+    );
+    expect(rows).toEqual([
+      {
+        orgId: 'org-left',
+        status: 'included',
+        action: 'hide',
+        actionEnabled: true,
+        formerMember: true,
+      },
+      {
+        orgId: 'org-current',
+        status: 'included',
+        action: 'hide',
+        actionEnabled: true,
+        formerMember: false,
+      },
     ]);
   });
 

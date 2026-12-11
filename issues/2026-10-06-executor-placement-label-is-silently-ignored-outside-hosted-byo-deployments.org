@@ -65,6 +65,29 @@
 
   Not recorded as a separate section; the measured request/response pair quoted under * Observed is the evidence.
 
+  2026-12-01 (spec review d122, read at =agents= 89eb266f22a, nothing run):
+  the scope has narrowed. Since 22768800ed6 (2026-10-17, Self-Hosted-Fleet M4)
+  a SingleUser hub with BYO executors enabled places a native task that names
+  an executor and refuses an orchestrated one (=specs/Self-Hosted-Fleet.md=
+  §3.4). The silent drop remains on any server with
+  =platform.byo_executor_enabled= off, which is the default
+  (=crates/ah-rest-server/src/config.rs= =PlatformConfig::byo_executor_enabled=:
+  "Disabled by default"). The guide's § Limits now says so.
+
+  2026-12-06 (spec review r29d001, read at =agents= 4afa6f7b5c2c, nothing
+  run): unchanged. =create_task= in =crates/ah-rest-server/src/handlers/tasks.rs=
+  refuses an executor-naming task only under
+  =DeploymentMode::SingleUser && platform.byo_executor_enabled= (the
+  orchestrated-task refusal, l. 1646-1656); with BYO executors off no placement path
+  reads the label, so the task runs on the server.
+
+  2026-12-06 (spec review r31d002, read at =agents= 401229d95981, nothing
+  run): unchanged. The expectation above is the specified design:
+  =specs/CLI/task.md=, =--executor <NAME>=: "the server refuses a task naming
+  a host it does not have rather than placing the work elsewhere". A caller
+  that names a Windows executor on a default =ah server start= still gets a
+  task run on the server's host.
+
 * Related
 
   None.

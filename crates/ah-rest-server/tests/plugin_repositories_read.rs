@@ -51,10 +51,12 @@ use ah_repository_fetcher::{
     DaemonMirrors, FetcherConfig, FetcherService, FetcherSettings, MirrorFilter, RemoteKey,
     RepositoryFetcher, RoundReport,
 };
-use ah_rest_server::plugin_host_supervisor::{PluginHostConfig, PluginHostSupervisor};
+use ah_rest_server::plugin_host_supervisor::{
+    PluginHostConfig, PluginHostSupervisor, register_host_supervisor,
+};
 use ah_rest_server::plugin_repositories::{
     RegisterDecision, RepositoriesGrants, answer, decide_register, reconcile_plugin_interests,
-    register, register_plugin_repositories_service,
+    register, register_plugin_repositories_service, spawn_change_notices,
 };
 use ah_rest_server::repository_fetcher::ServerRepositorySet;
 use serde_json::{Value, json};
@@ -257,6 +259,143 @@ async fn wait_for(what: &str, mut pred: impl FnMut() -> bool) {
     }
 }
 
+/// A stand-in host: a script that writes `lines` on its stdout and appends
+/// its stdin to the returned capture file, supervised by the real
+/// supervisor.
+fn stand_in_host(root: &Path, name: &str, lines: &[Value]) -> (PluginHostSupervisor, PathBuf) {
+    let capture = root.join(format!("{name}-stdin.ndjson"));
+    let script_out = root.join(format!("{name}-host-out.ndjson"));
+    std::fs::write(
+        &script_out,
+        lines.iter().map(|l| format!("{l}\n")).collect::<String>(),
+    )
+    .expect("write host output");
+    let script = root.join(format!("{name}-stand-in-host.sh"));
+    std::fs::write(
+        &script,
+        format!(
+            "cat '{}'\nexec cat >> '{}'\n",
+            script_out.display(),
+            capture.display()
+        ),
+    )
+    .expect("write stand-in host");
+    let plugins_dir = root.join("plugins");
+    std::fs::create_dir_all(&plugins_dir).expect("plugins dir");
+    let sup = PluginHostSupervisor::spawn(PluginHostConfig {
+        plugins_dir,
+        tsx_bin: PathBuf::from("/bin/sh"),
+        serve_entry: script,
+        commercial: false,
+        backoff_base: Duration::from_millis(50),
+        backoff_max: Duration::from_secs(1),
+    });
+    (sup, capture)
+}
+
+/// The answers (`repositories/result`, `register-result`, `compare-result`)
+/// in a capture, by request id.
+fn answers(capture: &Path) -> BTreeMap<String, Value> {
+    captured(capture)
+        .into_iter()
+        .filter(|l| {
+            matches!(
+                l["method"].as_str(),
+                Some(
+                    "repositories/result"
+                        | "repositories/register-result"
+                        | "repositories/compare-result"
+                )
+            )
+        })
+        .map(|l| (l["params"]["requestId"].as_str().unwrap().to_string(), l))
+        .collect()
+}
+
+/// Run a stand-in host writing `lines` until the supervisor has answered
+/// `expected` requests; answers them by request id, and checks there is one
+/// answer per request.
+async fn serve_until_answered(
+    root: &Path,
+    lines: &[Value],
+    expected: usize,
+) -> BTreeMap<String, Value> {
+    let (sup, capture) = stand_in_host(root, "host", lines);
+    wait_for("an answer to every request", || {
+        answers(&capture).len() >= expected
+    })
+    .await;
+    let results = answers(&capture);
+    sup.shutdown().await;
+    assert_eq!(
+        results.len(),
+        expected,
+        "one answer per request: {results:#?}"
+    );
+    results
+}
+
+/// The real fetcher over a fresh database in `root`, fetching through
+/// `forge`, with `extra` added to its Git environment.
+async fn real_fetcher(
+    root: &Path,
+    forge: &Forge,
+    extra: &[(&str, &Path)],
+) -> (Arc<Database>, Arc<RepositoryFetcher>) {
+    let db = Arc::new(
+        Database::open_sqlite_path(&root.join("daemon.sqlite"), &PoolConfig::default())
+            .await
+            .expect("database"),
+    );
+    let mut settings = FetcherSettings::daemon(root.join("scratch"));
+    let mut vars = (*environment(forge)).clone();
+    vars.extend(extra.iter().map(|(k, v)| (OsString::from(k), v.as_os_str().to_owned())));
+    settings.base_environment = Some(Arc::new(vars));
+    settings.low_priority = false;
+    let fetcher = Arc::new(RepositoryFetcher::new(
+        Arc::clone(&db),
+        Arc::new(DaemonMirrors::new(root.join("mirrors"), MirrorFilter::None)),
+        settings,
+    ));
+    (db, fetcher)
+}
+
+/// The promotion fixture (RSF-M4): a forge repository `widget` with `main`
+/// (two commits), `agents` (at main's first commit), `agents-to-dev-a` (cut
+/// from main's first commit, one commit of its own) and `agents-to-dev-b`
+/// (cut from main's second commit, two of its own). Answers the bare
+/// repository and the tips by branch.
+fn promotion_forge(forge: &Forge) -> (PathBuf, BTreeMap<&'static str, String>) {
+    let work = forge.repository("widget");
+    let mut tips = BTreeMap::new();
+    let first = forge.commit(&work, "one", "main");
+    forge.git(&work, &["push", "-q", "origin", "HEAD:refs/heads/agents"]);
+    tips.insert("agents", first.clone());
+    forge.git(&work, &["checkout", "-q", "-b", "agents-to-dev-a"]);
+    tips.insert(
+        "agents-to-dev-a",
+        forge.commit(&work, "a1", "agents-to-dev-a"),
+    );
+    forge.git(&work, &["checkout", "-q", "main"]);
+    tips.insert("main", forge.commit(&work, "two", "main"));
+    forge.git(&work, &["checkout", "-q", "-b", "agents-to-dev-b"]);
+    forge.commit(&work, "b1", "agents-to-dev-b");
+    tips.insert(
+        "agents-to-dev-b",
+        forge.commit(&work, "b2", "agents-to-dev-b"),
+    );
+    forge.git(&work, &["checkout", "-q", "main"]);
+    tips.insert("first", first);
+    (forge.root.join("forge/widget.git"), tips)
+}
+
+fn reader_hello(tenant: &str) -> Value {
+    hello(
+        tenant,
+        json!([{ "id": "reader", "version": "1", "capabilities": { "repositories": ["read"] } }]),
+    )
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn repositories_read_answers_only_the_callers_tenant() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -415,48 +554,8 @@ async fn repositories_read_answers_only_the_callers_tenant() {
             json!([{ "kind": "merge-base", "a": "main", "b": "feature" }]),
         ),
     ];
-    let capture = root.join("stdin.ndjson");
-    let script_out = root.join("host-out.ndjson");
-    std::fs::write(
-        &script_out,
-        lines.iter().map(|l| format!("{l}\n")).collect::<String>(),
-    )
-    .expect("write host output");
-    let script = root.join("stand-in-host.sh");
-    std::fs::write(
-        &script,
-        format!(
-            "cat '{}'\nexec cat >> '{}'\n",
-            script_out.display(),
-            capture.display()
-        ),
-    )
-    .expect("write stand-in host");
-    let plugins_dir = root.join("plugins");
-    std::fs::create_dir_all(&plugins_dir).expect("plugins dir");
-    let sup = PluginHostSupervisor::spawn(PluginHostConfig {
-        plugins_dir,
-        tsx_bin: PathBuf::from("/bin/sh"),
-        serve_entry: script,
-        commercial: false,
-        backoff_base: Duration::from_millis(50),
-        backoff_max: Duration::from_secs(1),
-    });
-
-    let results = || -> BTreeMap<String, Value> {
-        captured(&capture)
-            .into_iter()
-            .filter(|l| {
-                l["method"] == "repositories/result"
-                    || l["method"] == "repositories/register-result"
-            })
-            .map(|l| (l["params"]["requestId"].as_str().unwrap().to_string(), l))
-            .collect()
-    };
     let expected = lines.len() - 2;
-    wait_for("an answer to every query", || results().len() >= expected).await;
-    let results = results();
-    sup.shutdown().await;
+    let results = serve_until_answered(&root, &lines, expected).await;
     assert_eq!(
         results.len(),
         expected,
@@ -908,4 +1007,368 @@ async fn a_plugin_registers_interest_only_in_repositories_its_options_name_up_to
         .is_ok()
     );
     assert_eq!(live(ORG_A).await.len(), 200);
+}
+
+// ---------------------------------------------------------------------------
+// Protocol 1.8 (RSF-M4): the branch prefix, compare and change notices.
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prefix_query_lists_only_the_matching_branches() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().canonicalize().expect("root");
+    let forge = Forge::new(&root);
+    let (_, tips) = promotion_forge(&forge);
+    let (db, fetcher) = real_fetcher(&root, &forge, &[]).await;
+    let url = "https://forge.test/acme/widget.git";
+    assert_eq!(
+        fetch(&fetcher, ORG_A, CANONICAL, url).await,
+        RemoteState::Ok
+    );
+    let service = service_of(&db, &fetcher);
+    register_plugin_repositories_service(&service);
+
+    let prefixed = |id: &str, prefix: &str| {
+        json!({ "method": "repositories/query", "scope": "tenant", "tenant": ORG_A,
+                "params": { "requestId": id, "plugin": "reader", "url": url, "branchPrefix": prefix } })
+    };
+    let lines = [
+        reader_hello(ORG_A),
+        prefixed("to-dev", "agents-to-dev-"),
+        prefixed("agents", "agents"),
+        prefixed("nothing", "release/"),
+        prefixed("too-long", &"a".repeat(256)),
+        query("all", "tenant", Some(ORG_A), "reader", url, json!([])),
+    ];
+    let results = serve_until_answered(&root, &lines, lines.len() - 1).await;
+    let branches = |id: &str| -> Value {
+        let params = &results[id]["params"];
+        assert_eq!(params["fetched"], true, "{id}: {params}");
+        assert_eq!(
+            params["remotes"].as_array().map(Vec::len),
+            Some(1),
+            "{id}: {params}"
+        );
+        assert!(params["remotes"][0]["branchesTruncated"].is_null(), "{id}");
+        params["remotes"][0]["branches"].clone()
+    };
+    assert_eq!(
+        branches("to-dev"),
+        json!({ "agents-to-dev-a": tips["agents-to-dev-a"], "agents-to-dev-b": tips["agents-to-dev-b"] })
+    );
+    assert_eq!(
+        branches("agents"),
+        json!({ "agents": tips["agents"], "agents-to-dev-a": tips["agents-to-dev-a"],
+                "agents-to-dev-b": tips["agents-to-dev-b"] }),
+        "a prefix is a prefix of the name, not a path component"
+    );
+    // A prefix matching nothing lists none, and the repository is still
+    // fetched: an empty list is not "not fetched yet".
+    assert_eq!(branches("nothing"), json!({}));
+    assert_eq!(
+        results["nothing"]["params"]["remotes"][0]["defaultTip"], tips["main"],
+        "the rest of the remote is answered as without a prefix"
+    );
+    assert_eq!(
+        results["too-long"]["params"]["error"]["code"], "invalid",
+        "a prefix over 255 bytes"
+    );
+    // Without a prefix, the answer is 1.7's: every branch.
+    assert_eq!(
+        branches("all").as_object().map(|b| b.len()),
+        Some(4),
+        "{}",
+        results["all"]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn compare_answers_what_git_answers_and_runs_no_plugin_revision() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().canonicalize().expect("root");
+    let forge = Forge::new(&root);
+    let (bare, tips) = promotion_forge(&forge);
+    // Every Git command the fetcher runs, the mirror reader's among them, is
+    // traced here (https://git-scm.com/docs/git#Documentation/git.txt-GITTRACE).
+    let trace = root.join("git-trace.log");
+    let (db, fetcher) = real_fetcher(&root, &forge, &[("GIT_TRACE", &trace)]).await;
+    let url = "https://forge.test/acme/widget.git";
+    assert_eq!(
+        fetch(&fetcher, ORG_A, CANONICAL, url).await,
+        RemoteState::Ok
+    );
+    let service = service_of(&db, &fetcher);
+    register_plugin_repositories_service(&service);
+    std::fs::write(&trace, "").expect("trace from here on");
+
+    // A full commit id the mirror does not hold, and revisions that are
+    // neither a branch of the model nor a full commit id.
+    let absent = "0123456789abcdef0123456789abcdef01234567";
+    let compare = |id: &str, tenant: Option<&str>, scope: &str, plugin: &str, extra: Value| {
+        let mut params = json!({ "requestId": id, "plugin": plugin, "url": url, "base": "main" });
+        params.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        json!({ "method": "repositories/compare", "scope": scope, "tenant": tenant, "params": params })
+    };
+    let a = Some(ORG_A);
+    let lines = [
+        reader_hello(ORG_A),
+        hello(
+            ORG_B,
+            json!([{ "id": "reader", "version": "1", "capabilities": { "repositories": ["read"] } },
+                   { "id": "sessions-only", "version": "1", "capabilities": { "sessions": ["read"] } }]),
+        ),
+        compare(
+            "by-prefix",
+            a,
+            "tenant",
+            "reader",
+            json!({ "branchPrefix": "agents-to-dev-" }),
+        ),
+        compare(
+            "by-list",
+            a,
+            "tenant",
+            "reader",
+            json!({ "heads": ["agents-to-dev-b", "agents-to-dev-a", "no-such-branch", "main~1",
+                              tips["first"], absent] }),
+        ),
+        compare(
+            "base-expression",
+            a,
+            "tenant",
+            "reader",
+            json!({ "base": "main~1", "heads": ["agents-to-dev-a"] }),
+        ),
+        compare(
+            "both",
+            a,
+            "tenant",
+            "reader",
+            json!({ "heads": ["agents"], "branchPrefix": "agents" }),
+        ),
+        compare("neither", a, "tenant", "reader", json!({})),
+        compare(
+            "too-many",
+            a,
+            "tenant",
+            "reader",
+            json!({ "heads": vec!["agents"; 65] }),
+        ),
+        compare(
+            "other-tenant",
+            Some(ORG_B),
+            "tenant",
+            "reader",
+            json!({ "branchPrefix": "agents-to-dev-" }),
+        ),
+        compare(
+            "ungranted",
+            Some(ORG_B),
+            "tenant",
+            "sessions-only",
+            json!({ "branchPrefix": "agents-to-dev-" }),
+        ),
+        compare(
+            "shared",
+            None,
+            "shared",
+            "reader",
+            json!({ "branchPrefix": "agents-to-dev-" }),
+        ),
+    ];
+    let results = serve_until_answered(&root, &lines, lines.len() - 2).await;
+
+    // What Git itself answers, run on the remote.
+    let counts = |head: &str| -> (u64, u64) {
+        let text = forge.git(
+            &bare,
+            &[
+                "rev-list",
+                "--left-right",
+                "--count",
+                &format!("{head}...main"),
+            ],
+        );
+        let mut n = text.split_whitespace().map(|n| n.parse::<u64>().unwrap());
+        (n.next().unwrap(), n.next().unwrap())
+    };
+    let committed = |head: &str| forge.git(&bare, &["log", "-1", "--format=%cI", head]);
+    let expected = |head: &str, rev: &str| {
+        let (ahead, behind) = counts(rev);
+        json!({ "head": head, "known": true, "ahead": ahead, "behind": behind,
+                "committedAt": committed(rev) })
+    };
+    let unknown = |head: &str| json!({ "head": head, "known": false });
+    let remote = |id: &str| -> Value {
+        let params = &results[id]["params"];
+        assert_eq!(params["canonical"], CANONICAL, "{id}: {params}");
+        assert_eq!(params["fetched"], true, "{id}: {params}");
+        assert_eq!(
+            params["remotes"].as_array().map(Vec::len),
+            Some(1),
+            "{id}: {params}"
+        );
+        params["remotes"][0].clone()
+    };
+    assert_eq!(results["by-prefix"]["tenant"], ORG_A);
+    assert_eq!(
+        remote("by-prefix"),
+        json!({ "baseTip": tips["main"], "heads": [
+            expected("agents-to-dev-a", "agents-to-dev-a"),
+            expected("agents-to-dev-b", "agents-to-dev-b"),
+        ] })
+    );
+    // The fixture is not degenerate: one head is behind and one ahead.
+    assert_eq!(counts("agents-to-dev-a"), (1, 1));
+    assert_eq!(counts("agents-to-dev-b"), (2, 0));
+    assert_eq!(
+        remote("by-list"),
+        json!({ "baseTip": tips["main"], "heads": [
+            expected("agents-to-dev-b", "agents-to-dev-b"),
+            expected("agents-to-dev-a", "agents-to-dev-a"),
+            unknown("no-such-branch"),
+            unknown("main~1"),
+            expected(&tips["first"], &tips["first"]),
+            unknown(absent),
+        ] }),
+        "in the order asked; an unknown branch, an expression and a commit the mirror lacks \
+         answer unknown"
+    );
+    assert_eq!(
+        remote("base-expression"),
+        json!({ "heads": [unknown("agents-to-dev-a")] }),
+        "a base that is not a branch or a commit id resolves to nothing"
+    );
+    let code = |id: &str| {
+        let params = &results[id]["params"];
+        assert!(params["remotes"].is_null(), "{id}: {params}");
+        params["error"]["code"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{id}: {params}"))
+            .to_string()
+    };
+    assert_eq!(code("both"), "invalid");
+    assert_eq!(code("neither"), "invalid");
+    assert_eq!(code("too-many"), "invalid", "65 heads");
+    assert_eq!(code("ungranted"), "not-granted");
+    assert_eq!(code("shared"), "shared-tier");
+    // Tenant B's model does not hold the repository: B's plugin reads B's
+    // model only, never A's.
+    let other = &results["other-tenant"]["params"];
+    assert_eq!(results["other-tenant"]["tenant"], ORG_B);
+    assert_eq!(other["fetched"], false, "{other}");
+    assert_eq!(other["remotes"], json!([]));
+
+    // Git ran the comparisons, and no revision a plugin wrote reached it.
+    let traced = std::fs::read_to_string(&trace).expect("trace");
+    assert!(traced.contains("rev-list --left-right --count"), "{traced}");
+    for never in ["main~1", "no-such-branch", "agents-to-dev-", " main"] {
+        assert!(!traced.contains(never), "{never:?} reached Git: {traced}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_push_reaches_the_interested_plugin_once_as_repositories_changed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().canonicalize().expect("root");
+    let forge = Forge::new(&root);
+    let work = forge.repository("widget");
+    let c1 = forge.commit(&work, "one", "main");
+    let (db, fetcher) = real_fetcher(&root, &forge, &[]).await;
+    let url = "https://forge.test/acme/widget.git";
+    // Both organizations hold the repository, fetched before any interest.
+    for org in [ORG_A, ORG_B] {
+        assert_eq!(fetch(&fetcher, org, CANONICAL, url).await, RemoteState::Ok);
+    }
+    let service = service_of(&db, &fetcher);
+    register_plugin_repositories_service(&service);
+    // `watcher` holds interest in the repository for both tenants (as its
+    // registration through the capability leaves it); `lurker`, granted in
+    // tenant A too, holds none.
+    let remote_id = RemoteKey::Canonical(CANONICAL.to_string()).remote_id();
+    for org in [ORG_A, ORG_B] {
+        service
+            .register_interest(
+                org,
+                &remote_id,
+                "plugin-watcher",
+                CANONICAL,
+                Duration::from_secs(3600),
+            )
+            .await
+            .expect("interest");
+    }
+    let granted = |ids: &[&str]| -> Value {
+        ids.iter()
+            .map(|id| json!({ "id": id, "version": "1", "capabilities": { "repositories": ["read"] } }))
+            .collect()
+    };
+    let lines = [
+        hello(ORG_A, granted(&["watcher", "lurker"])),
+        hello(ORG_B, granted(&["watcher"])),
+        // Answered after the `hello`s are recorded: the test waits for it.
+        query(
+            "handshaken",
+            "tenant",
+            Some(ORG_A),
+            "watcher",
+            url,
+            json!([]),
+        ),
+    ];
+    let (sup, capture) = stand_in_host(&root, "notices", &lines);
+    let sup = Arc::new(sup);
+    register_host_supervisor(&sup);
+    let notices = spawn_change_notices(&fetcher);
+    wait_for("the host's handshake", || {
+        answers(&capture).contains_key("handshaken")
+    })
+    .await;
+
+    // A push, then organization A's next round.
+    let c2 = forge.commit(&work, "two", "main");
+    let report = fetcher.run_round(ORG_A, &remote_id).await.expect("round");
+    assert!(
+        matches!(report, RoundReport::Recorded { fetched: true, .. }),
+        "{report:?}"
+    );
+    let changed = || -> Vec<Value> {
+        captured(&capture)
+            .into_iter()
+            .filter(|l| l["method"] == "repositories/changed")
+            .collect()
+    };
+    wait_for("a repositories/changed line", || !changed().is_empty()).await;
+    // A round that finds nothing new sends nothing; give a stray notice time
+    // to arrive before counting.
+    fetcher.run_round(ORG_A, &remote_id).await.expect("quiet round");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let changed = changed();
+    notices.abort();
+    sup.shutdown().await;
+
+    assert_eq!(changed.len(), 1, "exactly one notice: {changed:#?}");
+    let notice = &changed[0];
+    assert_eq!(
+        notice["tenant"], ORG_A,
+        "only the tenant whose model changed: {notice}"
+    );
+    let params = &notice["params"];
+    assert_eq!(
+        params["plugin"], "watcher",
+        "only the plugin holding interest: {notice}"
+    );
+    assert_eq!(params["canonical"], CANONICAL);
+    assert_eq!(
+        params["branches"],
+        json!([{ "name": "main", "old": c1, "new": c2 }]),
+        "the moved branch with its old and new tips"
+    );
+    assert_eq!(params["defaultChanged"], true, "main is the default branch");
+    let model = fetcher.state(ORG_A).remote(&remote_id).await.expect("model").expect("remote");
+    assert_eq!(params["generation"], model.generation);
+    assert!(
+        params["state"].is_null(),
+        "the model changed, not only the state"
+    );
 }

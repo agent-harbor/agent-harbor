@@ -21,6 +21,7 @@ import * as login from '../auth/LoginPage.stories';
 import * as resetPassword from '../auth/ResetPasswordPage.stories';
 import * as signup from '../auth/SignupPage.stories';
 import * as credentials from '../pages/Credentials.stories';
+import * as inbox from '../pages/Inbox.stories';
 import * as dataSourceAudit from '../pages/DataSourceAudit.stories';
 import * as marketplace from '../pages/Marketplace.stories';
 import * as onboarding from '../pages/Onboarding.stories';
@@ -74,6 +75,12 @@ const files: [string, Record<string, unknown>, string][] = [
   ['login', login, 'h1, h2, [data-testid="platform-feature-unavailable"]'],
   ['signup', signup, 'h1, h2, [data-testid="platform-feature-unavailable"]'],
   ['reset password', resetPassword, 'h1, h2, [data-testid="platform-feature-unavailable"]'],
+  // The inbox page (WINBOX-AREQ1): its list, or its loading, empty or error state.
+  [
+    'inbox',
+    inbox,
+    '[data-testid="inbox-page-list"], [data-testid="inbox-page-loading"], [data-testid="inbox-page-empty"], [data-testid="inbox-page-error"]',
+  ],
   ['marketplace', marketplace, '[role="tablist"]'],
   // The wizard (the platform's, or the contract's notice) or the upgrade card.
   ['onboarding', onboarding, 'h1, h2, [data-testid="platform-feature-unavailable"]'],

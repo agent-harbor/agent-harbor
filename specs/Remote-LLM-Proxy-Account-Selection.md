@@ -136,7 +136,19 @@ In order; the first that applies wins:
    on that account (open and used within the last 30 minutes: a relay that
    reopens it, crash restore, `switch-os`), which continues that session
    rather than starting one (the new capture session still counts as live
-   load while it is used). A hint that starts a new session is honoured only when its
+   load while it is used). Only the opening AH session's own record continues
+   a session: the parent's record that a fork child names in `forked_from`
+   starts a new session on its account, however live the parent is. This is
+   a deliberate tightening the operator sees: a fork of a parent whose
+   account is at its bound, or refused by the 5-hour or weekly gate, does not
+   continue on the parent's account, but spills to the scored selection and
+   starts without the parent's prompt cache, and as step 4's live window
+   lengthens (MAS-AREQ10) such spills grow more frequent. A device or proxy
+   older than `forked_from` degrades to the behaviour before it, with no
+   error: an older device sends no `forked_from` (its fork is answered by the
+   device hint), and an older proxy refuses the field as unknown, so the
+   device opens once more without it, as for `continues_native_session`. A hint
+   that starts a new session is honoured only when its
    account is below its concurrency bound (the bound of
    [Credentials-Management.md § Five-hour admission](Credentials-Management.md#mas-admission),
    "Every binding path": the configured `max-concurrent-per-account` while the
@@ -822,9 +834,10 @@ healthy ----------> suspect -- or the second channel confirms -----> unhealthy
   (Q94): it is left out of the earliest release. A named session is never
   switched.
 - **Removed or inactive** (not a health state, decision Q118): an account
-  the operator removed from the pool, or that is not active, serves nothing
-  at all; an unnamed session bound to it is moved when its next `CONNECT`
-  resolves it, before anything reaches the provider
+  the operator removed from the pool, or that is not active, is given to no
+  new `CONNECT`; an unnamed session bound to it is moved when its next
+  `CONNECT` resolves it, before anything reaches the provider, and a tunnel
+  already open keeps its credential until it closes
   ([§ A session whose account leaves the pool](#a-session-whose-account-leaves-the-pool)).
   An unhealthy account's `CONNECT` is still answered, and its session moves
   at its first request, as above.

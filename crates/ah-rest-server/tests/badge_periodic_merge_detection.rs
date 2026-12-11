@@ -60,8 +60,8 @@ use ah_badge_attribution::{
     pull_request_base_branch_event, pull_request_event,
 };
 use ah_domain_types::telemetry_badge::{
-    BadgeForgeMerge, BadgeLedgerPullRequest, BadgeOrgExclusions, BadgePullRequestAction,
-    BadgePullRequestObservation, BadgePullRequestStatus, BadgeWindow,
+    BadgeForgeMerge, BadgeLedgerPullRequest, BadgePullRequestAction, BadgePullRequestObservation,
+    BadgePullRequestStatus, BadgeWindow,
 };
 use ah_local_db::{
     BadgeLedgerStore, BadgeObserver, CreateTaskParams, DEFAULT_TENANT_ID, TaskId, TaskStore,
@@ -1067,14 +1067,12 @@ async fn periodic_detection_is_update_only_and_idempotent() {
     w.opened(&fingerprint, 32, &h32, None).await;
     // Bob's row of 31, at the same head, written for a session of another
     // machine: no session here is his.
-    let exclusions = BadgeOrgExclusions::default();
     let ledger = BadgeLedgerStore::new(w.state.badge_store_pool());
     ledger
         .record_pull_request(
             &BadgeObserver {
                 user_id: BOB,
                 org_id: ORG,
-                exclusions: &exclusions,
             },
             &BadgePullRequestObservation {
                 session_id: "bobs-session".to_string(),
@@ -1168,7 +1166,6 @@ async fn periodic_detection_is_update_only_and_idempotent() {
     let alice_observer = BadgeObserver {
         user_id: ALICE,
         org_id: ORG,
-        exclusions: &exclusions,
     };
     ledger
         .record_pull_request(
@@ -1531,7 +1528,6 @@ async fn periodic_detection_sends_only_blinded_fields() {
     let fingerprint = RepoFingerprints::of(&checkout, None).expect("fingerprints").repo;
     w.opened(&fingerprint, 41, &head, Some("secret-release-train")).await;
     w.rollup(unix_now()).await;
-    let exclusions = BadgeOrgExclusions::default();
     let owner = ah_local_db::SINGLE_OWNER_PRINCIPAL;
     let upload_ledger = BadgeLedgerStore::new(upload.badge_store_pool());
     upload_ledger
@@ -1539,7 +1535,6 @@ async fn periodic_detection_sends_only_blinded_fields() {
             &BadgeObserver {
                 user_id: owner,
                 org_id: ORG,
-                exclusions: &exclusions,
             },
             &BadgePullRequestObservation {
                 session_id: "uploaded-session".to_string(),

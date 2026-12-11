@@ -215,6 +215,17 @@ struct LazyFetch {
     lock_wait: Duration,
 }
 
+/// One head compared with a base by [`MirrorReader::compare`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeadComparison {
+    /// The commits the head has and the base lacks.
+    pub ahead: u64,
+    /// The commits the base has and the head lacks.
+    pub behind: u64,
+    /// The head's committer date, strict ISO 8601 (`%cI`).
+    pub committed_at: String,
+}
+
 /// Read-only Git in one remote's mirror (module documentation). Its methods
 /// block; call them from a blocking context (`spawn_blocking`).
 #[derive(Debug, Clone)]
@@ -400,18 +411,7 @@ impl MirrorReader {
         if !self.holds_both(a, b)? {
             return Ok(None);
         }
-        let text = self.relation_reader().text(&[
-            "rev-list",
-            "--left-right",
-            "--count",
-            &format!("{a}...{b}"),
-            "--",
-        ])?;
-        let mut numbers = text.split_whitespace().map(str::parse::<u64>);
-        match (numbers.next(), numbers.next(), numbers.next()) {
-            (Some(Ok(left)), Some(Ok(right)), None) => Ok(Some((left, right))),
-            _ => anyhow::bail!("unexpected `rev-list --left-right --count` output {text:?}"),
-        }
+        self.relation_reader().left_right(a, b).map(Some)
     }
 
     /// Whether `commit` is reachable from `tip` (`git merge-base
@@ -436,6 +436,96 @@ impl MirrorReader {
                 }
                 _ => Err(error),
             },
+        }
+    }
+
+    /// Compare each of `heads` with `base`, as a promotion monitor asks
+    /// (`specs/Repository-State-Fetcher.md` § "Promotion monitor, part two"):
+    /// per head, in order, the commits it has that `base` lacks and the
+    /// reverse (the left and right counts of `git rev-list --left-right
+    /// --count head...base`,
+    /// <https://git-scm.com/docs/git-rev-list#Documentation/git-rev-list.txt---left-right>)
+    /// and its committer date in strict ISO 8601 (`%cI`,
+    /// <https://git-scm.com/docs/git-log#Documentation/pretty-formats.txt-cI>).
+    /// **Unknown** (`None`), not an error, for a head the mirror does not
+    /// hold, and for every head when it does not hold `base`. An error for a
+    /// revision that is not one (empty, or an option) and for a read that
+    /// failed. Never fetches: every command runs without lazy fetching.
+    ///
+    /// Each head is a full commit id (a tip read from the model, or one a
+    /// consumer validated), as is usual for `base`; a head named any other
+    /// way answers unknown.
+    ///
+    /// The heads' presence and dates are read with one `git log --no-walk
+    /// --ignore-missing` over all of them, so a comparison of many heads runs
+    /// one command per head present, not three.
+    pub fn compare(
+        &self,
+        base: &str,
+        heads: &[&str],
+    ) -> anyhow::Result<Vec<Option<HeadComparison>>> {
+        for revision in heads.iter().copied().chain([base]) {
+            if revision.is_empty() || revision.starts_with('-') {
+                anyhow::bail!("{revision:?} is not a revision a mirror reader compares");
+            }
+        }
+        let reader = self.relation_reader();
+        if heads.is_empty() || !reader.has_commit(base) {
+            return Ok(vec![None; heads.len()]);
+        }
+        // `--ignore-missing` skips a head the mirror lacks instead of failing
+        // the whole command (https://git-scm.com/docs/git-log#Documentation/git-log.txt---ignore-missing);
+        // `--no-walk=unsorted` prints each named commit once, without its
+        // history.
+        let mut unique: Vec<&str> = heads.to_vec();
+        unique.sort_unstable();
+        unique.dedup();
+        let mut args = vec![
+            "log",
+            "--no-walk=unsorted",
+            "--ignore-missing",
+            "--format=%H %cI",
+        ];
+        args.extend(unique.iter().copied());
+        args.push("--");
+        let dates: std::collections::HashMap<String, String> = reader
+            .text(&args)?
+            .lines()
+            .filter_map(|line| line.split_once(' '))
+            .map(|(commit, date)| (commit.to_string(), date.to_string()))
+            .collect();
+        heads
+            .iter()
+            .map(|head| {
+                // A head is named by its full id (a model tip or a full commit
+                // id), so `log` prints it as asked; anything else is not one
+                // the mirror holds as named.
+                let Some(committed_at) = dates.get(&head.to_ascii_lowercase()) else {
+                    return Ok(None);
+                };
+                let (ahead, behind) = reader.left_right(head, base)?;
+                Ok(Some(HeadComparison {
+                    ahead,
+                    behind,
+                    committed_at: committed_at.clone(),
+                }))
+            })
+            .collect()
+    }
+
+    /// The counts of `git rev-list --left-right --count a...b` (both held).
+    fn left_right(&self, a: &str, b: &str) -> anyhow::Result<(u64, u64)> {
+        let text = self.text(&[
+            "rev-list",
+            "--left-right",
+            "--count",
+            &format!("{a}...{b}"),
+            "--",
+        ])?;
+        let mut numbers = text.split_whitespace().map(str::parse::<u64>);
+        match (numbers.next(), numbers.next(), numbers.next()) {
+            (Some(Ok(left)), Some(Ok(right)), None) => Ok((left, right)),
+            _ => anyhow::bail!("unexpected `rev-list --left-right --count` output {text:?}"),
         }
     }
 

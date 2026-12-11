@@ -1,0 +1,357 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+# cspell:words faststreams junctioned msiexec nimcrypto pcre tesseract vswhere
+
+name: Windows UAC update
+
+# windows_uac_update (BPP-M2u row (k); specs/Packaging.md, "Windows Updates",
+# the UAC paragraph, approved by Zahary Karadjov on 2026-11-29): a
+# per-machine update asks UAC through Windows Installer's prompt for the
+# signed package, on the secure desktop; declining leaves the old version
+# installed and running, accepting upgrades in place.
+#
+# What it proves and does not prove is in tests/windows-uac-update/host/
+# uac_host.nim's header. In short: the prompt is the real one on the real
+# secure desktop (no UAC policy is changed), but it is read by OCR and
+# answered with the VM's virtual keyboard; other UAC policies and the
+# production publisher name (unless the MSIs are a signed release candidate)
+# are not covered.
+#
+#   * `build` -- the two test MSIs and the public part of their throwaway
+#     certificate (tests/windows-uac-update/build-artifacts.ps1), on the
+#     Windows runners, with the same dev environment as windows-update-tests'
+#     msi-update-e2e.
+#   * `uac` -- once per account (uac-admin: Yes/No; uac-user: credentials),
+#     on a Linux host with KVM and libvirt that keeps a warm Windows 11
+#     baseline per account: restore it (gosti), run the steps, read and
+#     answer each prompt, upload the evidence, power the VM off.
+#
+# workflow_dispatch only. Its runner label (`uac-host`, default
+# `libvirt-win11-uac`) has no runners yet; release.yml and ci.yml must not
+# depend on it until infra provides them, or they would wait forever.
+
+on:
+  workflow_dispatch:
+    inputs:
+      uac-host:
+        description: Runner label of the Linux KVM/libvirt host that keeps the Windows baselines
+        type: string
+        default: libvirt-win11-uac
+      accounts:
+        description: Which accounts to run
+        type: choice
+        options: [both, uac-admin, uac-user]
+        default: both
+      state-root:
+        description: Directory on the host holding one warm baseline per account (made on first use)
+        type: string
+        default: /var/lib/ah-uac
+      golden:
+        description: The Windows golden image a missing baseline is made from
+        type: string
+        default: /storage/iso/golden-win11-cloudbase-ci-wulock-20261027.qcow2
+      # The metacraft-github-actions revision the build job runs
+      # setup-reprobuild and setup-dev-env from (its `.mga` checkout). Same
+      # input as ci.yml's; pinned by tests/workflow_action_pins_contract.py.
+      mga-ref:
+        description: >-
+          metacraft-github-actions revision to run its actions from: dev, or
+          the 40-character commit a previous run reported, to replay it.
+        type: string
+        default: dev
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Windows UAC update | build the test MSIs
+    runs-on: [self-hosted, windows, x64]
+    # The same bound as windows-update-tests' msi-update-e2e, whose build
+    # this is.
+    timeout-minutes: 150
+    steps:
+      # The steps up to the dev environment are ci.yml's
+      # build-electron-windows ones, spelled out: YAML anchors do not cross
+      # files.
+      - name: Generate token for internal submodules
+        id: submodule-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: |
+            agent-harbor
+            agent-harbor-public
+            platform
+          permission-contents: read
+
+      # `yarn install --immutable` needs the private `platform` workspace,
+      # and cargo will not load the workspace manifest without it.
+      - name: Checkout code with internal submodules
+        uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          token: ${{ steps.submodule-token.outputs.token }}
+          persist-credentials: false
+
+      - name: Job identity
+        shell: pwsh
+        run: whoami /user /groups
+
+      # MSVC is host-provided: the runner must carry these components; the
+      # step only checks (ci.yml's build-electron-windows installs them on a
+      # GitHub-hosted runner, which this job never uses).
+      - name: Check the required Visual Studio components
+        shell: pwsh
+        run: |
+          $vswhere = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFilesX86)) 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $required = @(
+            'Microsoft.VisualStudio.Workload.VCTools',
+            'Microsoft.VisualStudio.Component.VC.Tools.x86.x64',
+            'Microsoft.VisualStudio.Component.Windows11SDK.26100'
+          )
+          if (-not (Test-Path $vswhere)) {
+            Write-Host "::error::No Visual Studio installation on runner '$env:RUNNER_NAME'. This job needs VS Build Tools with $($required -join ', ') preinstalled."
+            exit 1
+          }
+          $requiresArgs = @('-products', '*') + ($required | ForEach-Object { @('-requires', $_) }) + @('-format', 'json')
+          $satisfied = & $vswhere @requiresArgs | ConvertFrom-Json
+          if (-not $satisfied) {
+            Write-Host "::error::Runner '$env:RUNNER_NAME' lacks VS components $($required -join ', '). Provision them in the runner image."
+            exit 1
+          }
+          Write-Host "Required VS components present at $(@($satisfied)[0].installationPath)."
+
+      # metacraft-github-actions runs from a checkout at `mga-ref`, as in
+      # ci.yml (operator decision (7), 2026-12-01); the two steps are
+      # ci.yml's `build-electron-windows` pair, which
+      # tests/workflow_action_pins_contract.py pins in every workflow.
+      - name: Check out metacraft-github-actions at mga-ref
+        uses: actions/checkout@v5
+        with:
+          repository: metacraft-labs/metacraft-github-actions
+          ref: ${{ inputs.mga-ref || 'dev' }}
+          path: .mga
+          persist-credentials: false
+
+      - name: Report the metacraft-github-actions revision
+        shell: bash
+        env:
+          MGA_REF: ${{ inputs.mga-ref || 'dev' }}
+        run: |
+          set -euo pipefail
+          sha="$(git -C .mga rev-parse HEAD)"
+          if [[ "$MGA_REF" =~ ^[0-9a-f]{40}$ && "$sha" != "$MGA_REF" ]]; then
+            echo "::error::.mga is at $sha, not the requested $MGA_REF"
+            exit 1
+          fi
+          echo "metacraft-github-actions: mga-ref '$MGA_REF' (SHA:$sha)"
+          echo "metacraft-github-actions \`$MGA_REF\` = \`$sha\`; replay with mga-ref=$sha" >>"$GITHUB_STEP_SUMMARY"
+          if exclude="$(git rev-parse --git-path info/exclude 2>/dev/null)"; then
+            mkdir -p "$(dirname "$exclude")"
+            grep -qxF /.mga/ "$exclude" 2>/dev/null || echo /.mga/ >>"$exclude"
+          fi
+
+      # Both installers install the organisation's Reprobuild pin
+      # (`pins/reprobuild.json` in the `.mga` checkout), as in ci.yml.
+      - name: Install the pinned repro CLI
+        uses: ./.mga/setup-reprobuild
+        with:
+          gh-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up the Reprobuild dev environment
+        timeout-minutes: 75
+        uses: ./.mga/setup-dev-env
+        with:
+          env-flavor: reprobuild
+          gh-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Ensure sibling repos are junctioned to parent directory
+        shell: pwsh
+        run: |
+          $ws = $env:GITHUB_WORKSPACE
+          $parentWs = Split-Path -Parent $ws
+          if ($parentWs -and (Test-Path -LiteralPath $parentWs)) {
+            Write-Host "Ensuring sibling junctions between $ws and $parentWs..."
+            # Clean up codetracer if present to prevent older vendored libraries from conflicting
+            $removeDir = {
+              param($dir)
+              if (Test-Path -LiteralPath $dir) {
+                Get-ChildItem -Path $dir -Recurse -Force -ErrorAction SilentlyContinue | ForEach-Object { $_.Attributes = 'Normal' }
+                Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
+              }
+            }
+            &$removeDir (Join-Path $parentWs "codetracer")
+            &$removeDir (Join-Path $ws "codetracer")
+
+            Get-ChildItem -Path $ws -Directory | ForEach-Object {
+              $siblingName = $_.Name
+              if ($siblingName -ne "codetracer") {
+                $target = $_.FullName
+                $junctionPath = Join-Path $parentWs $siblingName
+                if (-not (Test-Path -LiteralPath $junctionPath)) {
+                  Write-Host "Creating junction: $junctionPath -> $target"
+                  New-Item -ItemType Junction -Path $junctionPath -Target $target -ErrorAction SilentlyContinue | Out-Null
+                }
+              }
+            }
+            Get-ChildItem -Path $parentWs -Directory | ForEach-Object {
+              $siblingName = $_.Name
+              if ($siblingName -ne (Split-Path -Leaf $ws) -and $siblingName -ne "codetracer") {
+                $target = $_.FullName
+                $junctionPath = Join-Path $ws $siblingName
+                if (-not (Test-Path -LiteralPath $junctionPath)) {
+                  Write-Host "Creating reverse junction: $junctionPath -> $target"
+                  New-Item -ItemType Junction -Path $junctionPath -Target $target -ErrorAction SilentlyContinue | Out-Null
+                }
+              }
+            }
+
+            # Ensure $ws/libs junctions to reprobuild/libs so relative "libs/..." lookups succeed from $ws
+            $reprobuildDir = if (Test-Path (Join-Path $parentWs "reprobuild\libs")) { Join-Path $parentWs "reprobuild" } elseif (Test-Path (Join-Path $ws "reprobuild\libs")) { Join-Path $ws "reprobuild" } else { $null }
+            if ($reprobuildDir) {
+              $libsTarget = Join-Path $reprobuildDir "libs"
+              $libsJunction = Join-Path $ws "libs"
+              if (-not (Test-Path -LiteralPath $libsJunction)) {
+                Write-Host "Creating libs junction: $libsJunction -> $libsTarget"
+                New-Item -ItemType Junction -Path $libsJunction -Target $libsTarget -ErrorAction SilentlyContinue | Out-Null
+              }
+
+              $reproResolved = (Resolve-Path $reprobuildDir).Path -replace '\\', '/'
+              $libsResolved = "$reproResolved/libs"
+              Write-Host "Configuring canonical Reprobuild environment paths from: $reproResolved"
+              "REPROBUILD_REPO_ROOT=$reproResolved" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "REPROBUILD_SOURCE_ROOT=$reproResolved" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "FASTSTREAMS_SRC=$libsResolved/nim-faststreams/src" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "NIM_STEW_SRC=$libsResolved/nim-stew/src" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "NIM_SERIALIZATION_SRC=$libsResolved/nim-serialization/src" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "NIM_JSON_SERIALIZATION_SRC=$libsResolved/nim-json-serialization/src" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "NIM_TOML_SERIALIZATION_SRC=$libsResolved/nim-toml-serialization/src" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "SSZ_SERIALIZATION_SRC=$libsResolved/nim-ssz-serialization/src" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "NIMCRYPTO_SRC=$libsResolved/nimcrypto" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "RESULTS_SRC=$libsResolved/results/src" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "STINT_SRC=$libsResolved/stint/src" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            }
+          }
+
+      - name: Build the MSIs and the certificate's public part
+        shell: bash
+        run: dev-exec pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File tests/windows-uac-update/build-artifacts.ps1 -OutDir "${RUNNER_TEMP}/uac-artifacts" -SourceRevision "${GITHUB_SHA}"
+
+      - name: Upload the MSIs and signer.cer
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-uac-update-inputs
+          path: |
+            ${{ runner.temp }}/uac-artifacts/AgentHarbor-0.6.900-x64.msi
+            ${{ runner.temp }}/uac-artifacts/AgentHarbor-0.6.901-x64.msi
+            ${{ runner.temp }}/uac-artifacts/signer.cer
+          retention-days: 7
+          if-no-files-found: error
+
+  uac:
+    name: Windows UAC update | ${{ matrix.account }}
+    needs: build
+    runs-on: ${{ inputs.uac-host }}
+    # A cold baseline (first use on a host) takes up to an hour on a loaded
+    # host; a run from the warm baseline about 30 minutes.
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      # One VM at a time on the host: each is 8 GiB and 4 vCPUs.
+      max-parallel: 1
+      matrix:
+        account: ${{ fromJSON(inputs.accounts == 'both' && '["uac-admin","uac-user"]' || format('["{0}"]', inputs.accounts)) }}
+    env:
+      LIBVIRT_DEFAULT_URI: qemu:///session
+      UAC_GUEST_ADMIN_PASSWORD: ${{ secrets.UAC_GUEST_ADMIN_PASSWORD }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      # GuiAssert's OCR module, as a library, at a fixed revision.
+      - name: Checkout GuiAssert
+        uses: actions/checkout@v5
+        with:
+          repository: metacraft-labs/GuiAssert
+          ref: ccf0076e52d63c88791ecef90b0872a11de31951
+          path: .uac/GuiAssert
+          persist-credentials: false
+
+      # Host-provided: the runner image must carry these; the step only
+      # checks.
+      - name: Check the host's tools
+        shell: bash
+        run: |
+          missing=()
+          for t in virsh virt-install qemu-img sshpass tesseract ffmpeg nim nix curl unzip; do
+            command -v "$t" >/dev/null || missing+=("$t")
+          done
+          [ -e /dev/kvm ] || missing+=(/dev/kvm)
+          if [ ${#missing[@]} -gt 0 ]; then
+            echo "::error::runner '$RUNNER_NAME' lacks: ${missing[*]}. Provision them in the host image."
+            exit 1
+          fi
+
+      # gosti at the revision this repository's flake.lock pins as
+      # `vm-harness`, from the Nix store.
+      - name: Locate gosti's sources
+        shell: bash
+        run: |
+          rev=$(nix flake metadata --json . | python3 -c 'import json,sys; print(json.load(sys.stdin)["locks"]["nodes"]["vm-harness"]["locked"]["rev"])')
+          src=$(nix flake prefetch --json "github:metacraft-labs/gosti/$rev" | python3 -c 'import json,sys; print(json.load(sys.stdin)["storePath"])')
+          echo "GOSTI_SRC=$src/src" >> "$GITHUB_ENV"
+          echo "gosti $rev at $src"
+
+      - name: Build the host runner and run its self-test
+        shell: bash
+        run: |
+          GUI_ASSERT_SRC="$PWD/.uac/GuiAssert/src" tests/windows-uac-update/host/build.sh "$RUNNER_TEMP/uac-host"
+
+      - name: Download the MSIs and signer.cer
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-uac-update-inputs
+          path: ${{ runner.temp }}/uac-artifacts
+
+      # node.exe runs the feed server (server.mjs) inside the VM; the golden
+      # has none. A fixed release, checked against nodejs.org's SHASUMS256.
+      - name: Fetch node.exe for the guest
+        shell: bash
+        run: |
+          set -euo pipefail
+          v=v22.11.0
+          cd "$RUNNER_TEMP/uac-artifacts"
+          curl -fsSLO "https://nodejs.org/dist/$v/node-$v-win-x64.zip"
+          echo "905373a059aecaf7f48c1ce10ffbd5334457ca00f678747f19db5ea7d256c236  node-$v-win-x64.zip" | sha256sum -c -
+          unzip -q -o -j "node-$v-win-x64.zip" "node-$v-win-x64/node.exe"
+
+      - name: Make the warm baseline (first use on this host only)
+        shell: bash
+        run: |
+          state="${{ inputs.state-root }}/${{ matrix.account }}"
+          if [ -f "$state/state.json" ]; then echo "baseline: $state"; exit 0; fi
+          mkdir -p "$state"; chmod 700 "$state"
+          "$RUNNER_TEMP/uac-host/uac_host" baseline --account "${{ matrix.account }}" --state-dir "$state" --golden "${{ inputs.golden }}"
+
+      - name: windows_uac_update
+        shell: bash
+        run: |
+          "$RUNNER_TEMP/uac-host/uac_host" run --account "${{ matrix.account }}" \
+            --state-dir "${{ inputs.state-root }}/${{ matrix.account }}" \
+            --artifacts "$RUNNER_TEMP/uac-artifacts" --scripts tests \
+            --evidence "$RUNNER_TEMP/uac-evidence"
+
+      - name: Upload the evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-uac-update-evidence-${{ matrix.account }}
+          path: ${{ runner.temp }}/uac-evidence
+          retention-days: 30
+          if-no-files-found: ignore

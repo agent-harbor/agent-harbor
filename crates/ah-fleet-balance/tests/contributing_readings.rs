@@ -86,8 +86,8 @@ fn test_pool_id_depends_only_on_its_class() {
     let mut expected = vec!["any".to_string(), "macos-arm64".to_string(), arm64.clone()];
     expected[1..].sort();
     assert_eq!(ids(&snapshot(&both)), expected);
-    assert_eq!(pool(&snapshot(&both), "macos-arm64").backlog, 1.0);
-    assert_eq!(pool(&snapshot(&both), &arm64).backlog, 2.0);
+    assert_eq!(pool(&snapshot(&both), "macos-arm64").backlog, Some(1.0));
+    assert_eq!(pool(&snapshot(&both), &arm64).backlog, Some(2.0));
 }
 
 /// 2: a room executor with impossible measures is reported as unknown.

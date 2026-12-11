@@ -50,6 +50,7 @@ ah-context-channel = { workspace = true }
 ah-core = { workspace = true }
 ah-credentials = { workspace = true }
 ah-domain-types = { workspace = true }
+ah-hub-metrics = { workspace = true }
 ah-ipc = { workspace = true }
 # EP14: the shared usage normaliser, cache directives and prefix fingerprints.
 # `tokenizer-data` embeds the vendored legacy Claude BPE vocabulary the
@@ -58,10 +59,10 @@ ah-llm-cost = { workspace = true, features = ["tokenizer-data"] }
 # The live usage records (LRC-AREQ1): built, read and de-duplicated.
 ah-llm-usage = { workspace = true }
 # M9 (Agent Notification Channel): the default tenant the first-response
-# monitor bootstrap reads monitor presence under, as `ah agent monitor` does.
+# monitor bootstrap reads monitor presence under, as `ah agent notifications` does.
 ah-local-db = { workspace = true }
 ah-logging = { workspace = true }
-# M9: whether a session's own `ah agent monitor` is already attached
+# M9: whether a session's own `ah agent notifications` is already attached
 # (`MonitorPresence`). Already in this crate's dependency closure through
 # ah-credentials -> ah-authenticator, so this adds no build.
 ah-notification-routing = { workspace = true }

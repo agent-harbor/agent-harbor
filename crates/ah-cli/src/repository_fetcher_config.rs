@@ -6,12 +6,13 @@
 //! (`specs/Configuration.md` § "`[repository-fetcher]` Section";
 //! `specs/Repository-State-Fetcher.md` § "Configuration"; RSF-M1 stage 4).
 //!
-//! The section is read from the system, managed and user files only
-//! ([`ah_config_types::repository_fetcher::resolve_repository_fetcher`]);
-//! a value any other layer set (a repository's `.agents/config.toml`, a
-//! workspace file, a database layer, the environment) is ignored with a
-//! warning naming its scope, and `ah config --explain-security` reports a
-//! repository's as ignored (every key is `TrustedScopesOnly`). The keys reach
+//! Every key of the section is `host` scope (`ah_config_types::key_scopes`;
+//! `specs/Configuration.md` § "Key scopes"): the loader takes it from the
+//! system, managed and user files only, and a value any other layer set (a
+//! repository's `.agents/config.toml`, a workspace file at any revision, a
+//! database layer, the environment) is refused with a warning naming the key
+//! and the layer, and reported by `ah config --explain-security` as
+//! `refused:`. The keys reach
 //! the fetcher through the same function the REST server's TOML file uses
 //! ([`ah_rest_server::repository_fetcher::apply_repository_fetcher_settings`]),
 //! over the built-in defaults of the process: the daemon's
@@ -48,13 +49,12 @@ pub fn resolve(config: &ConfigResult) -> anyhow::Result<ResolvedRepositoryFetche
 }
 
 /// `base` with the section of `config` laid over it (module documentation).
-/// An ignored value is logged; a refused one turns the fetcher off.
+/// A refused value turns the fetcher off.
 pub fn fetcher_config(config: &ConfigResult, base: FetcherConfig) -> FetcherConfig {
     let resolved = match resolve(config) {
         Ok(resolved) => resolved,
         Err(error) => return refused(base, &error),
     };
-    crate::host_section_config::log_ignored::<RepositoryFetcherConfig>(&resolved.ignored);
     match ah_rest_server::repository_fetcher::apply_repository_fetcher_settings(
         base.clone(),
         &resolved.settings,

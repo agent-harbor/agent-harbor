@@ -264,6 +264,55 @@ pub fn check_zfs_mutation_under_test_with(
     Ok(())
 }
 
+/// Lets one test reach the real OS keyring under a test run (`1`, `true`,
+/// `yes` or `on`). Only a test that exercises the keyring backend itself sets
+/// it, on its own process; no harness exports it.
+pub const AH_TEST_OS_KEYRING_ENV: &str = "AH_TEST_OS_KEYRING";
+/// Set to `1` by a harness that gave the process a private OS store (a macOS
+/// login Keychain in the test's own `HOME`, or a Secret Service on a private
+/// session bus): that store is the test's, not the developer's, so the
+/// keyring is not refused (`ah_local_db::TEST_ISOLATED_OS_STORE_ENV`).
+pub const AH_TEST_ISOLATED_OS_STORE_ENV: &str = "AH_TEST_ISOLATED_OS_STORE";
+
+/// Why this process must not touch the OS keyring (the macOS Keychain, the
+/// Windows Credential Manager, the Linux Secret Service), or `None` when it may.
+///
+/// Under a test run ([`under_test_run_with`]) the keyring is the developer's
+/// own: a test that reads it takes a real credential, and one that writes it
+/// leaves entries behind in the user's login keychain. Code that keeps a
+/// secret then uses its file store under the test's `AH_HOME`; code that has
+/// no such store fails with this message instead of reaching the keyring
+/// (`specs/Credentials-Management.md` §"Under a test run"). A test that
+/// exercises a keyring backend opts in with [`AH_TEST_OS_KEYRING_ENV`]; a
+/// harness that gave the process a private store says so with
+/// [`AH_TEST_ISOLATED_OS_STORE_ENV`].
+///
+/// `ah-vault` keeps a copy of this predicate (`ah_vault::unlock::
+/// os_keyring_refusal_with`) because it cannot depend on this crate; a test in
+/// `ah-local-db` holds the two equal.
+pub fn os_keyring_refusal_with(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<String> {
+    if !under_test_run_with(&env) {
+        return None;
+    }
+    let opted_in = env(AH_TEST_OS_KEYRING_ENV).is_some_and(|value| {
+        matches!(
+            value.to_string_lossy().trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    }) || env(AH_TEST_ISOLATED_OS_STORE_ENV).is_some_and(|value| value == "1");
+    (!opted_in).then(|| {
+        format!(
+            "refused under a test run: the OS keyring is the developer's own; use the file store \
+             under AH_HOME, or set {AH_TEST_OS_KEYRING_ENV}=1 in a test that exercises the keyring"
+        )
+    })
+}
+
+/// [`os_keyring_refusal_with`] read from the process environment.
+pub fn os_keyring_refusal() -> Option<String> {
+    os_keyring_refusal_with(|name| std::env::var_os(name))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -537,5 +586,48 @@ mod tests {
             env(&[]),
         )
         .expect("outside a test harness the guard does not apply");
+    }
+
+    /// Under a test run the keyring is refused, naming the file store and the
+    /// opt-in; the opt-in lifts it; production never refuses.
+    #[test]
+    fn the_os_keyring_is_refused_under_a_test_run_unless_opted_in() {
+        for markers in [
+            &[("NEXTEST", "1")][..],
+            &[("AH_TEST_HARNESS", "1")][..],
+            &[("AH_TEST_SUITE_RUN_ID", "abc")][..],
+            &[("NEXTEST", "1"), ("AH_TEST_OS_KEYRING", "0")][..],
+        ] {
+            let refusal = os_keyring_refusal_with(env(markers)).expect("refused");
+            assert!(
+                refusal.contains("AH_HOME") && refusal.contains(AH_TEST_OS_KEYRING_ENV),
+                "{refusal}"
+            );
+        }
+        for value in ["1", "true", "YES", " on "] {
+            assert_eq!(
+                os_keyring_refusal_with(env(&[("NEXTEST", "1"), ("AH_TEST_OS_KEYRING", value)])),
+                None,
+                "{value}"
+            );
+        }
+        assert_eq!(
+            os_keyring_refusal_with(env(&[("NEXTEST", "1"), ("AH_TEST_ISOLATED_OS_STORE", "1")])),
+            None,
+            "a private store is the test's own"
+        );
+        assert!(
+            os_keyring_refusal_with(env(&[
+                ("NEXTEST", "1"),
+                ("AH_TEST_ISOLATED_OS_STORE", "yes")
+            ]))
+            .is_some(),
+            "the isolated-store marker is exactly `1`, as ah-local-db reads it"
+        );
+        assert_eq!(os_keyring_refusal_with(env(&[])), None);
+        assert_eq!(
+            os_keyring_refusal_with(env(&[("AH_TEST_OS_KEYRING", "1")])),
+            None
+        );
     }
 }

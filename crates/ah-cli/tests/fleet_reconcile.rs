@@ -834,8 +834,12 @@ async fn test_reconcile_and_enroll_install_do_not_tear_registry() -> Result<()> 
                         .arg(&state_dir)
                         .arg("--control-socket")
                         .arg(&control_socket)
+                        // Nothing listens there; the login only has to reach
+                        // the registry lock. A server off this host would be
+                        // refused before it (Self-Hosted-Fleet.md §"Under a
+                        // test run").
                         .arg("--server")
-                        .arg("https://operator.example")
+                        .arg("https://127.0.0.1:9")
                         .arg("--enrollment")
                         .arg("phase1-operator")
                         .args(["--identity-provider", "spiffe"])
@@ -897,8 +901,10 @@ async fn test_reconcile_and_enroll_install_do_not_tear_registry() -> Result<()> 
                 .arg(&state_dir)
                 .arg("--control-socket")
                 .arg(&control_socket)
+                // On loopback, as in phase 1: a server off this host is
+                // refused under a test run; the login never contacts it.
                 .arg("--server")
-                .arg("https://operator.example")
+                .arg("https://127.0.0.1:9")
                 .arg("--enrollment")
                 .arg(&operator_for_child)
                 .args(["--identity-provider", "spiffe"])

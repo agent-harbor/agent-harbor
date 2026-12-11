@@ -1,0 +1,24 @@
+{
+  "method": "repositories/compare-result",
+  "params": {
+    "requestId": "promotion-monitor:t1:8",
+    "plugin": "promotion-monitor",
+    "canonical": "github.com/metacraft-labs/nim-shm-queue",
+    "fetched": true,
+    "remotes": [
+      {
+        "baseTip": "0c1d2e3f4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d",
+        "heads": [
+          {
+            "head": "agents-to-dev-2026-11-30",
+            "known": true,
+            "ahead": 4,
+            "behind": 0,
+            "committedAt": "2026-11-30T17:42:10+02:00"
+          },
+          { "head": "agents-to-dev-2026-12-01", "known": false }
+        ]
+      }
+    ]
+  }
+}

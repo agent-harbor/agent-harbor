@@ -2,15 +2,15 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! The contract between the session launcher and the LLM API proxy for the
-//! **first-response `ah agent monitor` bootstrap**
+//! **first-response `ah agent notifications` bootstrap**
 //! (`specs/Agent-Notification-Channel.md` § "Proxy first-response monitor
 //! bootstrap").
 //!
-//! `ah agent monitor` must run *inside* the coding agent's own
+//! `ah agent notifications` must run *inside* the coding agent's own
 //! background stream-watching tool for its output to reach the model, so
 //! nothing outside the agent can start it. The proxy can: on the session's
 //! first main-loop request it answers, in the provider's wire format, with an
-//! assistant turn that calls that tool on `ah agent monitor`, and the agent
+//! assistant turn that calls that tool on `ah agent notifications`, and the agent
 //! harness runs it.
 //!
 //! Which tool, with which input, for which agent versions, is a
@@ -259,7 +259,7 @@ pub struct MonitorBootstrapSpec {
     /// The daemon database holding the session's queue, consulted for a
     /// monitor that is already attached. `None` skips that check.
     pub database: Option<PathBuf>,
-    /// The exact shell command the synthesized call runs: `ah agent monitor`
+    /// The exact shell command the synthesized call runs: `ah agent notifications`
     /// bound to the session and its database.
     pub command: String,
     /// Where the proxy records the synthesized turn (`specs/Active-Proxy.md`
@@ -442,7 +442,7 @@ mod tests {
             session_id: "ses-1".into(),
             org_id: "00000000-0000-0000-0000-000000000000".into(),
             database: None,
-            command: "ah agent monitor".into(),
+            command: "ah agent notifications".into(),
             ledger: None,
             rearm: MonitorRearmBounds::default(),
         }

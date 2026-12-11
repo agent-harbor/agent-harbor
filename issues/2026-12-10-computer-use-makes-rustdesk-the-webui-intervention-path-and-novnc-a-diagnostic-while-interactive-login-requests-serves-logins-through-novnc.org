@@ -1,0 +1,102 @@
+#+TITLE: Computer-Use.md makes RustDesk's web client the WebUI intervention path and noVNC a Linux diagnostic, while Interactive-Login-Requests.md serves remote logins through wayvnc and noVNC in the WebUI
+
+* Issue
+  :PROPERTIES:
+  :status: provisional (awaiting decision)
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f
+  :area: specs/Computer-Use/Computer-Use.md (§ Agent-Owned Browser Profiles, § Remote Desktop Access), specs/Interactive-Login-Requests.md (§ Surface kinds and engines, § Guarantees That Fix Current Bugs), crates/ah-cli/src/use_cmd/desktop/login_session_cmd.rs, crates/ah-cli/src/use_cmd/desktop/browser_profile.rs (=ProfileLoginArgs=)
+  :spec: specs/Computer-Use/Computer-Use.md § Authentication Acquisition, § Login Continuation Contract, § RustDesk Baseline Policy, § Browser Integration, § Diagnostic Fallback: VNC + noVNC; specs/Interactive-Login-Requests.md
+  :kind: contradiction
+  :severity: medium
+  :source: audit-ah-sac, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  Two specs choose different mechanisms for the same thing, a person completing a login inside
+  an agent-owned browser profile from the WebUI, and the code follows both in different places:
+
+  - The login request flow (=ah desktop login-session=, =LoginRequest=) runs the login window in
+    a nested Sway session and serves it through =wayvnc= and a noVNC client behind the WebUI's
+    request-scoped =/novnc/= proxy (=login_session_cmd.rs= module documentation: "Start a
+    [=WayvncProvider=] attached to the same compositor and serve a noVNC browser client").
+  - =ah desktop profile-login= tells the person "Connect via RustDesk to complete authentication".
+  - The WebUI has no RustDesk client: =git grep -i rustdesk= over =webui/= finds nothing.
+
+* Expected
+
+  Computer-Use.md:
+  - § Authentication Acquisition: "the user authenticates inside that exact agent-owned session
+    through the existing remote-intervention mechanism (RustDesk)"; § Login Continuation
+    Contract step 3: "The user connects via RustDesk to the agent's session and completes the
+    login."
+  - § RustDesk Baseline Policy: "Upstream RustDesk is the primary remote-desktop implementation
+    from the first remote-intervention milestone", with "Browser access through the RustDesk web
+    client" as a normative requirement; § Browser Integration: "RustDesk's Web Client V2 is
+    embedded in Agent Harbor's WebUI for browser-based access."
+  - § Diagnostic Fallback: "VNC/noVNC is downgraded to a *Linux-only diagnostic fallback*. It is
+    no longer the primary first-version user-intervention path."
+
+  Interactive-Login-Requests.md (Draft, 2026-11-16):
+  - "=LoginSurface::RemoteView= — Agent Harbor runs remote/headless: the login window runs
+    inside AH's hidden nested-Sway =DisplaySession= and is surfaced through =wayvnc → noVNC=,
+    reached via the same-origin WebUI =/novnc/= proxy."
+  - "The card body embeds the live login surface — ... the request-scoped =/novnc/= iframe for
+    =RemoteView=", and "Kept transports: =wayvnc_provider=, the nested-Sway =DisplaySession=, and
+    the WebUI =/novnc/= proxy".
+
+  Both cannot hold: under Interactive-Login-Requests.md noVNC is the production WebUI surface
+  for remote logins, which Computer-Use.md says it no longer is. Neither document names the
+  other's choice or limits its own scope against it.
+
+* Evidence
+
+  Found by reading code at 3ea0520f; nothing was run.
+
+  At agents 3ea0520f, inferred from reading; nothing was run:
+  - =specs/Computer-Use/Computer-Use.md=: lines 961-973, 1011-1019, 1049-1059, 1063.
+  - =specs/Interactive-Login-Requests.md=: lines 2-4 (status Draft), 68-71, 246-253, 368-373,
+    440-442, 483-484.
+  - =crates/ah-cli/src/use_cmd/desktop/login_session_cmd.rs=: lines 16-26 (wayvnc + noVNC, the
+    request-scoped =/novnc/{request_id}/= proxy).
+  - =crates/ah-cli/src/use_cmd/desktop/browser_profile.rs=: lines 194-197 (the RustDesk
+    instruction).
+  - =git grep -il rustdesk 3ea0520f -- webui/=: no file.
+  - =milestones/Computer-Use/Computer-Use.milestones.org= (object store): M1.d (line 1241,
+    =done=; its RustDesk web-client roundtrip test is =pending=), M3.d (line 3864, RustDesk on
+    macOS blocked on packaging).
+
+* Suggested direction
+
+  Decide which path a WebUI user takes to reach an agent's desktop for a login, then make one
+  document own it and the other cite it. If noVNC stays the Linux login surface, Computer-Use.md
+  § Diagnostic Fallback and § Browser Integration need narrowing (and =profile-login='s message
+  the same); if RustDesk is to replace it, Interactive-Login-Requests.md's "kept transports"
+  and its surface kinds change, and the WebUI needs the RustDesk client.
+
+* Related
+
+  - =issues/2026-12-10-desktop-md-login-session-still-documents-ah-login-timeout-secs-and-the-retired-remote-view-page.org=
+    (audit area ah-cli-a, filed from another checkout): specs/CLI/desktop.md against
+    Interactive-Login-Requests.md, a different pair of statements.
+  - =issues/2026-12-10-desktop-scripts-get-no-ah-global-so-request-human-attention-and-the-pacing-helper-are-missing-while-m8b-and-m9-are-marked-completed.org=:
+    the handoff URL Computer-Use.md takes "from the active RustDesk session (or VNC fallback)".
+
+* Confirmation
+
+  Not yet confirmed. No program can detect the disagreement between the two specs' prose; it is
+  upheld by reading only (no independent reader was used: this audit does not start
+  sub-agents). Once decided, a check of the chosen behaviour: a Linux =LoginRequest= with a
+  =RemoteView= surface, opened from the WebUI card, embeds the chosen client (today the
+  =/novnc/= iframe); negative control: a =LocalDesktop= surface embeds no remote client.
+
+* Decision needed
+
+  Which remote-intervention mechanism does the WebUI use to let a person act inside an agent's
+  desktop session, for logins and for other handoffs? (a) wayvnc/noVNC on Linux, as
+  Interactive-Login-Requests.md specifies and the code does (Computer-Use.md demotes RustDesk
+  to the cross-platform and native-client path, or to later). (b) RustDesk's web client
+  everywhere, as Computer-Use.md specifies (Interactive-Login-Requests.md's transport changes,
+  and the WebUI gains the client). Neither document declares precedence over the other, and
+  both are design text, so the project's order of authority does not settle it.

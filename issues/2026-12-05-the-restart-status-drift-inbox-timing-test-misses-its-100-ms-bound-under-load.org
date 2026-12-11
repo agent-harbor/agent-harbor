@@ -1,0 +1,80 @@
+#+TITLE: The restart status-drift inbox timing test misses its 100 ms bound under load
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-05
+  :observed_in: agent-harbor agents @ adb816e18d (unchanged) and branches on it, nixos-ci-bare-002 (32 cores), =scripts/run-test-suite.sh cargo nextest run -p ah-rest-server --lib=, 2026-12-04/05
+  :area: crates/ah-rest-server/src/inbox_tests.rs, =test_restart_with_status_drift_answers_in_100ms_for_5k_sessions=
+  :END:
+
+* Observed
+
+  The test asserts that the first inbox read after a restart with status
+  drift, over 5k sessions, answers in under 100 ms. On a loaded host it
+  misses the bound, on unchanged =agents= as well as on branches that do not
+  touch the inbox's read path:
+
+  | tree                               | host load (1 min) | first read | second read |
+  |------------------------------------+-------------------+------------+-------------|
+  | inbox-card-kinds (S1), run 1       | ~37-51            | 112.09 ms  | 120.40 ms   |
+  | inbox-card-kinds (S1), run 2       | ~37-51            | failed again (times not kept) | - |
+  | unchanged agents @ adb816e18d      | ~15               | 105.11 ms  | 124.91 ms   |
+
+  The assertion message reads "first read after a drifting restart took
+  112.092545ms (50 items; the second took 120.40184ms)". The other inbox
+  tests pass in the same runs.
+
+  A second bound of the same kind misses too:
+  =test_restart_reads_rows_with_zero_replay_for_5k_sessions= (the inbox over
+  5000 sessions read from their rows, under 100 ms):
+
+  | tree                                   | host load (1 min) | answered in |
+  |----------------------------------------+-------------------+-------------|
+  | inbox-last-message (S5)                | ~64-93            | 183.0 ms, 179.0 ms |
+  | inbox-security-approval (S2, no S5)    | ~52-57            | 210.1 ms    |
+
+  On =agents= @ 73f4d68fac37 (unchanged, and with the wait-fold-as-read
+  forward port of =recording_summaries.rs= and =wait_state.rs=),
+  nixos-ci-bare-002, the test alone, five runs each
+  (=just test-rust-package-focused ah-rest-server --lib=), 2026-12-07:
+
+  | tree                                 | host load (1 min) | passed | first read (ms)                     |
+  |--------------------------------------+-------------------+--------+-------------------------------------|
+  | 73f4d68fac37 + the port, runs 1-5    | 45-51             | 0 of 5 | 190.6, 249.3, 144.3, 152.8, 296.3   |
+  | 73f4d68fac37 unchanged, runs 1-5     | 39-50             | 0 of 5 | 134.7, 252.6, 130.5, 130.0, 141.7   |
+  | 73f4d68fac37 + the port, runs 6-10   | 34-46             | 0 of 5 | 122.8, 122.1, 123.4, 119.0, 132.6   |
+
+  =test_restart_reads_rows_with_zero_replay_for_5k_sessions= on the same
+  trees: in the port's gate, it passed in one run of the inbox library tests
+  and failed in the next ("the inbox over 5000 sessions answered in
+  146.028864ms", load ~30-36); alone, five runs each:
+
+  | tree                                 | host load (1 min) | passed | failed runs' answer (ms) |
+  |--------------------------------------+-------------------+--------+--------------------------|
+  | 73f4d68fac37 + the port, runs 1-5    | 31-33             | 3 of 5 | 117.6, 128.4             |
+  | 73f4d68fac37 unchanged, runs 1-5     | 29-39             | 4 of 5 | 121.4                    |
+  | 73f4d68fac37 + the port, runs 6-10   | 33-42             | 3 of 5 | 224.6, 108.2             |
+
+  The port's gate excludes both tests by name from its =--lib= run.
+
+  The drift test on =agents= @ d04576368916 unchanged (nixos-ci-bare-002,
+  alone, five runs, 2026-12-07): 0 of 5 passed; first reads 136.9, 267.3,
+  242.9, 119.4, 117.0 ms at host load 30-41.
+
+* Why it matters
+
+  A wall-clock bound measured on a shared build host fails for reasons that
+  have nothing to do with the change under test. Landings that run the
+  inbox's library tests on such a host see it fail; the inbox-page lane
+  (S1-S4) excluded it from its runs rather than be blocked by it (fm-mgr,
+  2026-12-05).
+
+* Next steps
+
+  - Make the bound relative to the host (for example, compare against a
+    measured baseline read in the same test), or run it under the resource
+    guard's reserved CPUs, or mark it as a benchmark kept out of the
+    landing gate.
+  - Until then, a run on a loaded host can exclude it with
+    =-E '... - test(test_restart_with_status_drift_answers_in_100ms_for_5k_sessions) - test(test_restart_reads_rows_with_zero_replay_for_5k_sessions)'=.

@@ -1,0 +1,66 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-windows-updater"
+description = "The Windows MSI updater: ah-update-helper.exe (check, stage, apply) and the decision logic the package guard shares"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+build = "build.rs"
+
+# specs/Packaging.md, "Windows Updates". Every decision (the SHA256SUMS rules,
+# the version comparison, the signature verdict, the msiexec command line and
+# exit codes, the package guard's mode and texts) lives in platform-neutral
+# modules that are unit-tested on Linux; only `src/win/` touches Windows.
+
+[lib]
+name = "ah_windows_updater"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ah-update-helper"
+path = "src/main.rs"
+
+[features]
+# The end-to-end test's helper verifies against the development
+# certificate's O= and identity EKU, read at build time from
+# AH_UPDATE_HELPER_TEST_ORGANIZATION and AH_UPDATE_HELPER_TEST_IDENTITY_EKU
+# (both required). Release recipes never enable it
+# (tests/windows_update_contract_test.py).
+e2e-test-identity = []
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+
+[dev-dependencies]
+# tests/cli.rs reads the helper's output without std's poll-based reads (#681).
+ah-process-output = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.60", features = [
+  "Win32_Foundation",
+  "Win32_Networking_WinHttp",
+  "Win32_Security",
+  "Win32_Security_Authorization",
+  "Win32_Security_Cryptography",
+  "Win32_Security_Cryptography_Catalog",
+  "Win32_Security_Cryptography_Sip",
+  "Win32_Security_WinTrust",
+  "Win32_Storage_FileSystem",
+  "Win32_System_ApplicationInstallationAndServicing",
+  "Win32_System_Com",
+  "Win32_System_Diagnostics_ToolHelp",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Registry",
+  "Win32_System_RestartManager",
+  "Win32_System_SystemInformation",
+  "Win32_System_Threading",
+  "Win32_System_IO",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
+] }

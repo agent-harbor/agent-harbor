@@ -1,0 +1,64 @@
+#+TITLE: ah_bench's agent-mode timings (T_startup, T_first_tool, T_build_gap, per-step gaps) reach none of its output files
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: bench/ah_bench.py, bench/analyze.py, bench/report/index.html, specs/Agent-Harbor-Benchmarks.md
+  :kind: divergence
+  :severity: medium
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Agent-Harbor-Benchmarks.md vs bench/ah_bench.py
+  :END:
+
+* Observed
+  The spec says agent mode is measured by request timings. specs/Agent-Harbor-Benchmarks.md § What We Measure →
+  Timing metrics (agent mode), lines 90-100@0abed1535a, defines T_startup, T_first_tool, T_build_gap ("Largest
+  inter-request gap"), T_total and per-step gaps. § Output Format promises where they go:
+  - `bench-results-detailed.json` (line 258): "Nested structure with per-run details: phases, disk usage, exit codes,
+    timing metrics (T_startup, T_first_tool, per-step gaps), errors, workspace integrity results."
+  - `bench-results.html` (lines 263-270): "Agent benchmarks: Request timeline, inter-request gaps, T_startup /
+    T_first_tool / T_build_gap comparison".
+
+  In the code at 0abed1535a:
+  - `run_agent_vanilla` and `run_agent_ah` (bench/ah_bench.py:1884 and :1983) call `extract_timings(request_log,
+    spawn_ns)` (bench/analyze.py) and store the result in `RunResult.timings`. That result holds `T_startup_ms`,
+    `T_total_ms`, `tool_gaps_ms`, `T_max_gap_ms`, `T_mean_gap_ms` and `requests`. It has no T_first_tool key; the
+    first gap is `tool_gaps_ms[0]`.
+  - `build_detailed_json` (line 2235) writes each run as `wall_clock_ms`, `exit_code`, `error`, `phases`,
+    `disk_usage_bytes`, `phase_disk_bytes`, `phase_snap_usage` and `workspace_dirty`. It writes no `timings`.
+    `build_benchmark_json` writes only `wall_clock` and `phase_*` entries.
+  - The HTML template bench/report/index.html never reads timings: `rg -n
+    'timings|tool_gaps|T_max_gap|T_startup|T_first' bench/report/index.html` finds nothing. Its agent cells
+    (`agent-vanilla`, `agent-ah-*`) show wall clock and phases like sandbox cells.
+  - The only place the timings appear is the console line in `main`'s agent loop (`T_total=… T_startup=…`, lines
+    5177-5180).
+
+  So a `--mode agent` run measures the request timeline, then drops it. What is left in every output file is the
+  wall clock of the agent process.
+
+* Expected
+  § Output Format: the detailed JSON carries each run's timing metrics, and the HTML report shows the request
+  timeline, inter-request gaps and the T_startup / T_first_tool / T_build_gap comparison for agent benchmarks.
+
+* Evidence
+  Inferred from reading bench/ah_bench.py, bench/analyze.py and bench/report/index.html at 0abed1535a; nothing was
+  run. Searched `rg -n 'timings' bench/ah_bench.py`: the hits are the `RunResult` field (line 420), the two
+  `extract_timings` calls and the console prints, none in `build_detailed_json`, `build_benchmark_json` or
+  `generate_html_report`. These files are unchanged at the GitHub tip f358c1fb7f.
+
+* Suggested direction
+  Serialize `RunResult.timings` in `build_detailed_json` (per run, plus medians per cell), emit T_startup / T_max_gap
+  as `customSmallerIsBetter` entries in `build_benchmark_json`, and add an agent-timings view to the template. Name
+  the keys as the spec does, or change the spec to `T_max_gap` and drop T_first_tool.
+
+* Related
+  - 2026-12-10-ah-bench-warms-fully-for-warmup-level-none-or-all-outside-run-script-and-never-runs-the-three-levels.org
+    (same spec; the warmup comparison is missing from the report for that reason).
+  - 2026-12-10-the-benchmarks-workflow-runs-only-sandbox-mode-and-sets-up-no-test-filesystems-or-daemon.org.
+
+* Confirmation
+  Not yet confirmed. Test idea: in bench/test_ah_bench.py, build `all_results` with one `RunResult` whose `timings`
+  holds `T_startup_ms=123.0` and `tool_gaps_ms=[10.0, 50.0]`. Call `build_detailed_json` and assert that
+  `projects[p]["agent-vanilla"]["runs"][0]["timings"]["T_startup_ms"] == 123.0` (today the key is absent). Render
+  `generate_html_report` to a temp file and assert the embedded data and template carry a timings section. Exact
+  comparison; any platform.

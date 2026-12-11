@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
   :recorded: 2026-12-01
   :observed_in: the fleet's remote proxy on macbook-2012 at pin 25.3 and the 25.3 hub (slow since 2026-12-01 01:47:58Z), hour 12:00-13:00Z; source read at agent-harbor 09350453ef20
   :area: crates/llm-api-proxy/src/account_limits.rs (IngestBufferSink: INGEST_BUFFER_CAPACITY, push, flush, record), crates/llm-api-proxy/src/main.rs (serve-remote's sink (c)), crates/llm-api-proxy/src/remote/usage_feed.rs (compared: the usage feed did not drop)
@@ -154,7 +154,31 @@
   separate question for the LRC owner:
   issues/2026-12-01-proxy-usage-records-are-lost-on-a-hub-restart-or-when-no-recorder-reads-them.org.
 
-* Possible direction (not decided)
+* Decided (2026-12-03)
+
+  The selection-and-accounts manager approved LSM8-D14: sink (c) gets its own
+  coalescing outbox with a 15 s cadence (a plain reading reaches the hub up to
+  15 s late; a limited flip, a reset change or a binding within 2 s), a bound
+  that drops plain readings first, drops counted by reason, and the pending set
+  kept across a restart. The rule is in specs/Account-Limits-Dashboard.md AL17
+  sink (c), "Delivery to the hub". The usage feed's drops are exported since
+  LSM8-D16 (=ah_llm_proxy_usage_feed_dropped_total{reason}=). This issue stays
+  open until D14's code lands.
+
+* Resolution (2026-12-03, LSM8-D14)
+
+  =serve-remote='s sink (c) posts through the coalescing outbox
+  (=crates/llm-api-proxy/src/remote/limit_outbox.rs=) as AL17 sink (c),
+  "Delivery to the hub" specifies; drops, if any, are counted by reason and
+  logged at warn level (the first of an episode and at powers of two).
+  =tests/limit_observation_outbox.rs= holds the cases (7k exchanges/h against
+  a 2 s hub: no drop, at most 300 posts; a stalled hub; the real hub after a
+  restart). To confirm on the fleet once the pin carrying it is deployed:
+  =max_over_time(sum(ah_llm_proxy_ingest_buffer_entries)[1h:1m])= well below the
+  bound and =sum(increase(ah_llm_proxy_ingest_dropped_total[1h]))= = 0 against
+  a slow hub.
+
+* Possible direction (superseded by the decision above)
 
   - Give the limit sink the usage feed's behaviour: a back-off timer, a bound
     that covers the same outage, the backlog kept across a restart, and a

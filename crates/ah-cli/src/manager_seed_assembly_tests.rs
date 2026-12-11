@@ -66,7 +66,7 @@ fn config() -> ManagerAgentConfig {
     config.seed.system_prompt_path = Some("~/dotfiles/docs/prompt.md".into());
     config.seed.watches = vec![ManagerSeedWatch {
         name: "fleet-events".into(),
-        command: "ah agent monitor".into(),
+        command: "ah agent notifications".into(),
         description: None,
     }];
     config.seed.inherit_env = vec!["EXTRA".into()];
@@ -114,7 +114,7 @@ fn the_seed_reads_the_workspace_in_the_specs_order() {
     assert!(a.script.watches.is_empty(), "version 1 plays no watches");
     assert!(a.script.handoff.text.contains("fleet-events"));
     assert!(a.system_prompt.starts_with("ROLE PROMPT\n\nFleet prompt."));
-    assert!(a.system_prompt.contains("ah agent monitor"));
+    assert!(a.system_prompt.contains("ah agent notifications"));
     assert!(a.allowed_tools.contains(&format!("Bash({journal})")));
 }
 
@@ -141,6 +141,22 @@ fn operator_variables_reach_the_operator_fork_only() {
     assert_eq!(
         a.operator_env.keys().map(String::as_str).collect::<Vec<_>>(),
         vec!["TMUX"]
+    );
+}
+
+/// The baseline and its forks run in the local sandbox with the network
+/// allowed unless the workspace says `sandbox = "none"` (operator ruling
+/// 2026-12-04).
+#[test]
+fn the_sandbox_is_local_with_the_network_unless_turned_off() {
+    let f = fixture();
+    let a = assemble(&config(), &ctx(&f)).unwrap();
+    assert_eq!(a.sandbox, ManagerSandbox::LocalWithNetwork);
+    let mut off = config();
+    off.seed.sandbox = Some(ah_config_types::manager::ManagerSeedSandbox::None);
+    assert_eq!(
+        assemble(&off, &ctx(&f)).unwrap().sandbox,
+        ManagerSandbox::Disabled
     );
 }
 
@@ -277,4 +293,41 @@ fn the_journal_window_states_its_cut() {
         tiny.starts_with("Manager Journal window: the last 1 of 4"),
         "{tiny}"
     );
+}
+
+/// A dense file near the Read cap is split by a conservative estimate: no
+/// range may exceed 20,000 tokens counted as bytes / 2 plus one per line (the
+/// line-number prefix). Claude Code counted 27,461 tokens for the 59,952
+/// bytes in 574 lines of a fleet document (2.18 bytes a token; step-0 smoke
+/// 7, 2026-12-08), which a bytes / 4 estimate read as 15,000 and asked for in
+/// one Read, past the 25,000-token cap.
+#[test]
+fn a_dense_file_near_the_read_cap_is_split_conservatively() {
+    let text: String = (0..574)
+        .map(|i| {
+            format!(
+                "| `host-{i:03}` | 10.0.{}.{} | ok | {} |\n",
+                i / 256,
+                i % 256,
+                "ab cd ".repeat(14)
+            )
+        })
+        .collect();
+    assert!(text.len() > 55_000 && text.len() < 70_000, "{}", text.len());
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let calls = read_calls(Path::new("/dense.md"), &text);
+    assert!(calls.len() >= 2, "one Read for {} bytes", text.len());
+    let mut next = 1;
+    for call in &calls {
+        let offset = call.input["offset"].as_u64().unwrap() as usize;
+        let limit = call.input["limit"].as_u64().unwrap() as usize;
+        assert_eq!(offset, next);
+        let bytes: usize = lines[offset - 1..offset - 1 + limit].iter().map(|l| l.len()).sum();
+        assert!(
+            bytes.div_ceil(2) + limit <= 20_000,
+            "range {offset}+{limit}: {bytes} bytes"
+        );
+        next += limit;
+    }
+    assert_eq!(next, lines.len() + 1);
 }

@@ -43,8 +43,7 @@ On macOS, we use the dyld interposition mechanism via `__DATA,__interpose` secti
 
 **Key Benefits:**
 
-- Deterministic ordering (by priority, then registration order)
-- Independent of the order in which participating libraries load
+- Deterministic ordering, by the rule of § Priority System
 - Only one actual interpose needed (the dispatcher)
 
 ##### Dispatcher Selection Mechanism
@@ -113,7 +112,7 @@ This design ensures that:
 - No coordination between libraries is needed at compile time
 - Libraries can be loaded in any order
 - All hooks execute regardless of which library won the interpose slot
-- The hook execution order is deterministic (based on priorities, not load order)
+- The hook execution order follows the rule of § Priority System
 
 #### macOS: several copies of one library
 
@@ -375,7 +374,12 @@ Hooks can specify a priority (integer value):
 - Default priority is 0
 - Auto-propagation hooks use priority 1000 (run last)
 
-Priorities ensure predictable hook ordering even when libraries load in different orders.
+Hooks of distinct priorities run in priority order whatever the load order.
+Among equal priorities the later-registered hook runs first, so their order
+follows the load order
+([Stackable-Hooks-Coordination-ABI.md](../../specs/Stackable-Hooks-Coordination-ABI.md)
+§ 1). A library whose hook must run before or after another library's gives it
+a distinct priority.
 
 ### Reentrancy Protection
 
@@ -468,7 +472,10 @@ second time and linked it to itself, and every walk of the registry (each
 memory. Every walk also stops after 64 nodes, which keeps this version's walks
 finite when two older copies (which still export their node) have linked the
 registry into a loop; those older copies' own walks still loop, so two older
-copies must not be loaded together. During library
+copies must not be loaded together. The cap also bounds propagation: a
+registration prepends its node, so a walk sees the 64 most recently registered
+libraries, and in a process that loads more than 64 participating libraries the
+earliest-loaded ones are not propagated to its children. During library
 initialization (`#[ctor::ctor]`):
 
 1. **Capture Library Path**: Use `dladdr()` on a symbol from the library to get

@@ -1,0 +1,84 @@
+#+TITLE: /respond accepts a bare Acknowledge as the answer to a notification that expects a response
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-07
+  :observed_in: agent-harbor @ 9586f7169ee1
+  :area: crates/ah-notification-routing/src/handlers.rs, crates/ah-authenticator/src/human.rs, crates/ah-rest-server/src/handlers/suggestions.rs
+  :kind: divergence
+  :severity: medium
+  :source: operator decision 2026-12-04 on the acknowledge-versus-answer question; spec-review finding d015 F23
+  :owner: notification-routing
+  :END:
+
+* Observed
+
+  =respond_notification= validates the payload only when the notification
+  carries a =response_schema=. Without one, any payload, =Acknowledge=
+  included, goes to =record_response= (or =record_person_answer=, or
+  =record_level_triggered_response=), which marks the delivery =Responded=,
+  completes the parent and resolves a pending =publish_and_await=.
+
+  Two consumers then read the bare acknowledgement as consent:
+  - =ah-authenticator/src/human.rs:118= maps =Acknowledge= to ="approve"=;
+  - =ah-rest-server/src/handlers/suggestions.rs:604= maps it to ="approved"=.
+
+  So a responder that only meant "seen" approves the request.
+
+* Expected
+
+  The spec section above: on an =expect_response=true= notification,
+  =/respond= refuses an =Acknowledge= payload (=400=) and records nothing.
+  The notification stays =awaiting_response=, its deliveries keep their state,
+  its failover goes on, and a =publish_and_await= on it stays blocked. This
+  holds for every kind, with or without a =response_schema=. "Seen" is
+  =/acknowledge=.
+
+* Evidence
+
+  Inferred by reading =respond_notification= at =9586f7169ee1=: the only
+  payload check is =if let Some(schema) = notif.response_schema.as_ref()=.
+  The two consumer arms are quoted above with their lines.
+
+* Suggested direction
+
+  1. In =respond_notification=, before the schema check: if
+     =notif.expect_response= and the body is =ResponsePayload::Acknowledge=,
+     return =HandlerError::BadRequest= naming =/acknowledge=. The same guard
+     belongs in the store-level =record_response= family, so that a sink-side
+     responder cannot complete the notification that way either. One example
+     is a webhook reply body ={"kind": "acknowledge"}=
+     (=tests/notification_webhook_sink.rs=).
+  2. Remove the =Acknowledge= → approve arms in =human.rs= and
+     =suggestions.rs=. They are unreachable once step 1 lands.
+  3. Several REST tests answer =expect_response=true= notifications with
+     ={"kind": "acknowledge"}=: =notification_response_state_machine.rs=,
+     =notification_push_sink.rs=, =notification_call_ladder.rs=,
+     =notification_reach_order.rs= and
+     =ah-notification-routing/tests/agent_session_inbound.rs=. Change them to
+     answer with a payload that carries data (for example =Boolean=). Do not
+     delete them.
+  4. The regression test, Verification Point 25: publish a =DraftApproval=
+     with =expect_response=true= and no =response_schema=, then =/respond=
+     with ={"kind": "acknowledge"}=. Assert =400=, assert that the
+     notification is still =awaiting_response=, and assert that a
+     =publish_and_await= on it has not resolved. As a control, the same
+     fixture answered with ={"kind": "boolean", "value": true}= completes.
+     A second control: =Acknowledge= on an =expect_response=false=
+     notification is still accepted.
+
+* Related
+
+  - specs/Notification-Routing.md § Response payload types (the rule), § Notifications (REST), Verification Points 25.
+  - The commit that added the rule names this record.
+
+* Confirmation
+
+  No test kept yet. The owning crates are Rust. Their test harness has no
+  strict expected-failure marker: =#[should_panic]= inverts the assertion and
+  reports no unexpected pass, and the repository forbids =xfail=. A test here
+  also needs a workspace build. The fix starts with the test in step 4. It has
+  not been run. By reading, =respond_notification= at =9586f7169ee1= has no
+  guard on =Acknowledge=, so it should return =200= and complete the
+  notification.

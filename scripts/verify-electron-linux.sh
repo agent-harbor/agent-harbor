@@ -143,12 +143,12 @@ format="$1"
 shift
 fail() { echo "      FAILED: $*" >&2; exit 1; }
 
-echo "[1/5] Installing agent-harbor, agent-harbor-fs and agent-harbor-ai-tools..."
+echo "[1/5] Installing agent-harbor, agent-harbor-fs, agent-harbor-ai-tools and agent-harbor-archive-keyring..."
 # The host names each package, so nothing here depends on a glob: a /pkg the
 # container user cannot list would leave `/pkg/*.deb` literal, and apt reports
 # that only as "Unsupported file /pkg/*.deb given on commandline" (release dry
 # run 45414257822). Check every named file is readable here, and say why not.
-[ "$#" -eq 3 ] || fail "expected the three staged packages as arguments, got $#: $*"
+[ "$#" -eq 4 ] || fail "expected the four staged packages as arguments, got $#: $*"
 for pkg in "$@"; do
   if [ ! -f "$pkg" ] || [ ! -r "$pkg" ]; then
     ls -la /pkg >&2 || true
@@ -271,12 +271,16 @@ staged_container_packages() {
   fi
 }
 
-# Copy agent-harbor, agent-harbor-fs and agent-harbor-ai-tools of one format
-# from a directory into a new one (the container sees only these three).
+# Copy agent-harbor, agent-harbor-fs, agent-harbor-ai-tools and
+# agent-harbor-archive-keyring of one format from a directory into a new one
+# (the container sees only these four). agent-harbor depends on the keyring
+# package at its own version in the .deb and .rpm (specs/Packaging.md § "The
+# release key and its keyring package"); it is architecture-independent, so
+# its file ends in _all.deb or .noarch.rpm.
 # $1: deb or rpm, $2: the package directory, or the agent-harbor package file
 # with its components beside it; prints the new directory.
 stage_nfpm_packages() {
-  local format="$1" source="$2" dir name match
+  local format="$1" source="$2" dir name match deb_arch rpm_arch
   local -a found
   [[ -f "$source" ]] && source="$(dirname "$source")"
   # Stage under the working directory, not in /tmp. The other container
@@ -293,12 +297,18 @@ stage_nfpm_packages() {
   # mktemp creates the directory 0700 and cp keeps a 0600 source mode (a runner
   # with umask 077 produces those).
   chmod 755 "$dir"
-  for name in agent-harbor agent-harbor-fs agent-harbor-ai-tools; do
+  for name in agent-harbor agent-harbor-fs agent-harbor-ai-tools agent-harbor-archive-keyring; do
     found=()
+    deb_arch=amd64
+    rpm_arch=x86_64
+    if [[ "$name" == agent-harbor-archive-keyring ]]; then
+      deb_arch=all
+      rpm_arch=noarch
+    fi
     if [[ "$format" == deb ]]; then
-      for match in "${source}/${name}_"[0-9]*_amd64.deb; do found+=("$match"); done
+      for match in "${source}/${name}_"[0-9]*_"${deb_arch}".deb; do found+=("$match"); done
     else
-      for match in "${source}/${name}-"[0-9]*.x86_64.rpm; do found+=("$match"); done
+      for match in "${source}/${name}-"[0-9]*."${rpm_arch}".rpm; do found+=("$match"); done
     fi
     if [[ ${#found[@]} -ne 1 ]] || [[ ! -f "${found[0]}" ]]; then
       echo "Error: expected one ${name} .${format} (nFPM name) in ${source}" >&2

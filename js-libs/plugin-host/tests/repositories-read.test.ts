@@ -19,7 +19,12 @@
  *   test (in the core's place) writes back, keeping only the capability's
  *   fields; an answer for another tenant is dropped; no answer within the
  *   timeout (a core of protocol 1.6 or older drops the query) is
- *   `unavailable`.
+ *   `unavailable`;
+ * - protocol 1.8 (RSF-M4): the host passes a query's `branchPrefix`,
+ *   round-trips `repositories/compare` with the worker's tenant stamped and
+ *   the answer reduced to the capability's fields, and hands each
+ *   `repositories/changed` notice only to the worker of the tenant and plugin
+ *   it names, and only when that plugin holds the grant.
  *
  * The repository source is a stand-in in the `LiveServiceHost` tests, and the
  * test plays the core in the `serve.ts` ones: what is under test is the
@@ -109,6 +114,8 @@ type ProbeFrame = {
   scope: string;
   state?: RepositoryState;
   registered?: string;
+  compare?: unknown;
+  changed?: unknown;
   error?: string;
 };
 
@@ -123,11 +130,15 @@ function parseProbe(html: string): ProbeFrame {
   const state = attr('data-state');
   const registered = attr('data-registered');
   const error = attr('data-error');
+  const compare = attr('data-compare');
+  const changed = attr('data-changed');
   return {
     tenant: attr('data-tenant') ?? '',
     scope: attr('data-scope') ?? '',
     ...(state !== undefined ? { state: JSON.parse(state) as RepositoryState } : {}),
     ...(registered !== undefined ? { registered } : {}),
+    ...(compare !== undefined ? { compare: JSON.parse(compare) as unknown } : {}),
+    ...(changed !== undefined ? { changed: JSON.parse(changed) as unknown } : {}),
     ...(error !== undefined ? { error } : {}),
   };
 }
@@ -563,5 +574,201 @@ describe('serve.ts asks the core for a granted plugin', () => {
     expect(host.frames('repositories-probe', 'org-a')).toEqual([
       { tenant: 'org-a', scope: 'tenant', error: 'unavailable' },
     ]);
+  });
+});
+
+// ---- protocol 1.8 ---------------------------------------------------------------
+
+describe('repositories read 1.8 in the host', () => {
+  it('passes branchPrefix, round-trips compare and delivers repositories/changed to the right worker', async () => {
+    const host = serveRepositories({
+      'org-a': ['repositories-probe', 'repositories-nogrant'],
+      'org-b': ['repositories-probe'],
+    });
+    // The two activation queries (one per tenant, the second sent once the
+    // first worker has activated), each answered as the core would.
+    for (const n of [1, 2]) {
+      await until(() => queries(host.lines).length === n, `activation query ${n}`);
+      const q = queries(host.lines)[n - 1]!;
+      host.send({
+        method: 'repositories/result',
+        tenant: q.tenant,
+        params: {
+          requestId: q.params['requestId'],
+          plugin: 'repositories-probe',
+          ...BY_TENANT[q.tenant!],
+        },
+      });
+    }
+    await host.ready;
+    expect(host.frames('repositories-probe').map(f => f.state)).toEqual([
+      BY_TENANT['org-a'],
+      BY_TENANT['org-b'],
+    ]);
+    const event = (tenant: string, name: string, value: unknown) =>
+      host.send({
+        method: 'contribution/event',
+        tenant,
+        params: {
+          contributionId: 'repositories-probe:panel',
+          surface: 'web',
+          event: { type: 'action', name, value: JSON.stringify(value) },
+        },
+      });
+    const probe = (tenant: string) => host.frames('repositories-probe', tenant);
+    const valid = (l: Line) =>
+      expect(validateMessage({ method: l.method, params: l.params })).toEqual({
+        valid: true,
+        errors: [],
+      });
+
+    // A query's branch prefix reaches the core; one over 255 bytes is refused
+    // by the host without asking.
+    event('org-a', 'query', { url: INITIAL_URL, branchPrefix: 'agents-to-dev-' });
+    await until(() => queries(host.lines).length === 3, 'the prefixed query');
+    const prefixed = queries(host.lines)[2]!;
+    valid(prefixed);
+    expect(prefixed).toMatchObject({
+      scope: 'tenant',
+      tenant: 'org-a',
+      params: { plugin: 'repositories-probe', url: INITIAL_URL, branchPrefix: 'agents-to-dev-' },
+    });
+    const framesA = probe('org-a').length;
+    event('org-a', 'query', { url: INITIAL_URL, branchPrefix: 'a'.repeat(256) });
+    await until(() => probe('org-a').length === framesA + 1, 'the refused prefix');
+    expect(probe('org-a').at(-1)!.error).toBe('invalid');
+    expect(queries(host.lines)).toHaveLength(3);
+
+    // A comparison: one tenant-stamped repositories/compare line; an answer
+    // for another tenant is dropped, and the right one reaches the plugin
+    // with only the capability's fields.
+    const compares = () => host.lines.filter(l => l.method === 'repositories/compare');
+    event('org-a', 'compare', { url: INITIAL_URL, base: 'main', branchPrefix: 'agents-to-dev-' });
+    await until(() => compares().length === 1, 'the repositories/compare line');
+    const c = compares()[0]!;
+    valid(c);
+    expect(c).toMatchObject({
+      scope: 'tenant',
+      tenant: 'org-a',
+      params: {
+        plugin: 'repositories-probe',
+        url: INITIAL_URL,
+        base: 'main',
+        branchPrefix: 'agents-to-dev-',
+      },
+    });
+    expect(c.params['heads']).toBeUndefined();
+    const comparison = {
+      canonical: 'github.com/acme/widget',
+      fetched: true,
+      remotes: [
+        {
+          baseTip: 'c'.repeat(40),
+          heads: [
+            {
+              head: 'agents-to-dev-a',
+              known: true,
+              ahead: 1,
+              behind: 2,
+              committedAt: '2026-12-01T10:00:00+02:00',
+            },
+            { head: 'agents-to-dev-b', known: false },
+          ],
+        },
+      ],
+    };
+    const requestId = c.params['requestId'];
+    host.send({
+      method: 'repositories/compare-result',
+      tenant: 'org-b',
+      params: { requestId, plugin: 'repositories-probe', ...comparison },
+    });
+    const before = probe('org-a').length;
+    host.send({
+      method: 'repositories/compare-result',
+      tenant: 'org-a',
+      params: {
+        requestId,
+        plugin: 'repositories-probe',
+        ...comparison,
+        // Fields the capability does not define never reach the plugin.
+        remotes: [
+          {
+            ...comparison.remotes[0],
+            mirrorPath: '/srv/mirror.git',
+            heads: [
+              { ...comparison.remotes[0]!.heads[0], author: 'someone@example.com' },
+              comparison.remotes[0]!.heads[1],
+            ],
+          },
+        ],
+      },
+    });
+    await until(() => probe('org-a').length === before + 1, 'the comparison');
+    expect(probe('org-a').at(-1)).toEqual({
+      tenant: 'org-a',
+      scope: 'tenant',
+      compare: comparison,
+    });
+    expect(probe('org-b').filter(f => f.compare !== undefined)).toEqual([]);
+
+    // Both or neither of heads and branchPrefix, and 65 heads, are refused by
+    // the host without asking the core.
+    for (const bad of [
+      { url: INITIAL_URL, base: 'main', heads: ['a'], branchPrefix: 'a' },
+      { url: INITIAL_URL, base: 'main' },
+      { url: INITIAL_URL, base: 'main', heads: Array.from({ length: 65 }, () => 'a') },
+    ]) {
+      const n = probe('org-a').length;
+      event('org-a', 'compare', bad);
+      await until(() => probe('org-a').length === n + 1, 'a refused comparison');
+      expect(probe('org-a').at(-1)!.error).toBe('invalid');
+    }
+    expect(compares()).toHaveLength(1);
+
+    // A change notice reaches the worker of the tenant and plugin it names,
+    // reduced to the capability's fields; a plugin without the grant gets
+    // none, and neither does another tenant's worker.
+    const notice = {
+      plugin: 'repositories-probe',
+      canonical: 'github.com/acme/widget',
+      generation: 3,
+      branches: [{ name: 'main', old: 'a'.repeat(40), new: 'b'.repeat(40) }],
+      defaultChanged: true,
+    };
+    const changed = (plugin: string, tenant: string) =>
+      host.frames(plugin, tenant).filter(f => f.changed !== undefined);
+    host.send({
+      method: 'repositories/changed',
+      tenant: 'org-a',
+      params: { ...notice, plugin: 'repositories-nogrant' },
+    });
+    host.send({
+      method: 'repositories/changed',
+      tenant: 'org-a',
+      params: { ...notice, mirrorPath: '/srv/mirror.git' },
+    });
+    await until(() => changed('repositories-probe', 'org-a').length === 1, 'the notice');
+    // The worker is told the change, not whom it is for (it knows that).
+    const { plugin: _addressee, ...told } = notice;
+    expect(changed('repositories-probe', 'org-a')[0]!.changed).toEqual(told);
+    const onlyState = {
+      plugin: 'repositories-probe',
+      canonical: 'github.com/acme/widget',
+      generation: 3,
+      state: 'unreachable',
+    };
+    host.send({ method: 'repositories/changed', tenant: 'org-b', params: onlyState });
+    await until(() => changed('repositories-probe', 'org-b').length === 1, "org-b's notice");
+    expect(changed('repositories-probe', 'org-b')[0]!.changed).toEqual({
+      canonical: onlyState.canonical,
+      generation: onlyState.generation,
+      state: onlyState.state,
+    });
+    // Give a stray delivery time to land before counting.
+    await new Promise(r => setTimeout(r, 300));
+    expect(changed('repositories-probe', 'org-a')).toHaveLength(1);
+    expect(changed('repositories-probe', 'org-b')).toHaveLength(1);
+    expect(changed('repositories-nogrant', 'org-a')).toEqual([]);
   });
 });

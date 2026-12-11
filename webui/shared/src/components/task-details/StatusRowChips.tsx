@@ -45,6 +45,7 @@ import {
 import type { AccountPickerVM } from '../../viewmodel/account-picker-vm.js';
 import type {
   AccountPopupRow,
+  CostPopupAccount,
   RunwaySegment,
   SwitchButton,
 } from '../../viewmodel/account-popup-vm.js';
@@ -81,6 +82,11 @@ export interface AccountChipProps {
   onSwitch: () => void;
   /** The open Switch Account picker, drawn over the popup; `null` when none is open. */
   picker: AccountPickerVM | null;
+  /**
+   * The cost popup's `Account` and `Limits` rows (SVSB-AREQ17, WPAR-AREQ1); `null` or absent
+   * draws none (no request has named the account yet).
+   */
+  costRows?: CostPopupAccount | null | undefined;
 }
 
 export interface StatusRowChipsProps {
@@ -218,10 +224,67 @@ function Section(props: { section: PopupSection; testId: string }) {
   );
 }
 
+/**
+ * The cost popup's account rows (SVSB-AREQ17): the account in use with its plan, then its
+ * 5-hour and weekly limits with their resets, the value in the error color while a window is
+ * limited. The windows wrap between them, never inside one. With `onOpenAccount` the account
+ * is a button that opens the account popup in the cost popup's place.
+ */
+function CostPopupAccountRows(props: {
+  account: CostPopupAccount;
+  onOpenAccount?: (() => void) | undefined;
+}) {
+  return (
+    <dl class="mt-1 grid grid-cols-[auto_1fr] gap-x-3 gap-y-0.5" data-testid="cost-popup-account">
+      <dt class="text-secondary">Account</dt>
+      <dd class="min-w-0 text-right text-heading">
+        <Show
+          when={props.onOpenAccount}
+          fallback={<span data-testid="cost-popup-account-name">{props.account.account}</span>}
+        >
+          {open => (
+            <button
+              type="button"
+              class="max-w-full truncate text-right hover:underline focus-visible:underline"
+              data-testid="cost-popup-account-name"
+              aria-label={`Account ${props.account.account}. Open the account popup`}
+              onClick={() => open()()}
+            >
+              {props.account.account}
+            </button>
+          )}
+        </Show>
+      </dd>
+      <Show when={props.account.limits}>
+        {limits => (
+          <>
+            <dt class="text-secondary">Limits</dt>
+            <dd
+              class={`text-right tabular-nums ${limits().limited ? 'text-status-error' : 'text-heading'}`}
+              data-testid="cost-popup-limits"
+              data-limited={limits().limited ? 'true' : 'false'}
+            >
+              <Index each={limits().parts}>
+                {(part, index) => (
+                  <span class="inline-block whitespace-nowrap">
+                    {index > 0 ? '\u00a0· ' : ''}
+                    {part()}
+                  </span>
+                )}
+              </Index>
+            </dd>
+          </>
+        )}
+      </Show>
+    </dl>
+  );
+}
+
 function CostPopupBody(props: {
   popup: CostPopup;
   onShowRealCostChange: (value: boolean) => void;
   preferenceError?: string | null | undefined;
+  account?: JSX.Element | undefined;
 }) {
   return (
     <>
@@ -240,6 +303,8 @@ function CostPopupBody(props: {
           {props.preferenceError}
         </p>
       </Show>
+      {/* The account in use, its limits and their resets, right below the checkbox (SVSB-AREQ17). */}
+      {props.account}
 
       <Index each={props.popup.figures}>
         {figure => (
@@ -664,9 +729,12 @@ export function StatusRowChips(props: StatusRowChipsProps) {
     if (!current) return;
     const content =
       current.kind === 'cost'
-        ? (props.costPopup ?? props.costPopupExtra)
+        ? (props.costPopup ?? props.costPopupExtra ?? props.account?.costRows)
         : current.kind === 'account'
-          ? props.account?.segment
+          ? // Opened from the cost popup's Account row, it needs no runway chip.
+            current.chip === 'runway'
+            ? props.account?.segment
+            : props.account
           : props.contextPopup;
     if (!content || chips().length === 0) setOpen(null);
   });
@@ -758,6 +826,25 @@ export function StatusRowChips(props: StatusRowChipsProps) {
     }
   };
 
+  /**
+   * The cost popup's account rows; a click on `Account` opens the account popup in the cost
+   * popup's place, at the same chip (one popup is open at a time, SVSB-AREQ11).
+   */
+  const costAccountRows = () => {
+    const account = props.account;
+    const rows = account?.costRows;
+    if (!rows) return undefined;
+    return (
+      <CostPopupAccountRows
+        account={rows}
+        onOpenAccount={() => {
+          const current = open();
+          if (current) setOpen({ kind: 'account', chip: current.chip });
+        }}
+      />
+    );
+  };
+
   const toggle = (chip: RowChip) => {
     const current = open();
     if (current?.chip === chip.id) {
@@ -800,9 +887,7 @@ export function StatusRowChips(props: StatusRowChipsProps) {
             title={props.grouped && chip().id === 'context' ? chip().text : chip().title}
             aria-haspopup="dialog"
             aria-expanded={open()?.chip === chip().id}
-            aria-controls={
-              open()?.chip === chip().id ? popupId(POPUP_OF_CHIP[chip().id]) : undefined
-            }
+            aria-controls={open()?.chip === chip().id ? popupId(open()!.kind) : undefined}
             onClick={() => toggle(chip())}
           >
             <Show when={props.grouped && chip().id === 'context'} fallback={chip().text}>
@@ -833,7 +918,11 @@ export function StatusRowChips(props: StatusRowChipsProps) {
                       popup={props.costPopup!}
                       onShowRealCostChange={props.onShowRealCostChange}
                       preferenceError={props.preferenceError}
+                      account={costAccountRows()}
                     />
+                  </Show>
+                  <Show when={current.kind === 'cost' && !props.costPopup}>
+                    {costAccountRows()}
                   </Show>
                   <Show when={current.kind === 'cost' && props.costPopupExtra}>
                     <div class={props.costPopup ? 'mt-2' : ''} data-testid="cost-popup-extra">

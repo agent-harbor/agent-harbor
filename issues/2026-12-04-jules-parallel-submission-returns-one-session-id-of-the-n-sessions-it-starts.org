@@ -1,0 +1,50 @@
+#+TITLE: A Jules parallel submission returns one session id of the N sessions it starts
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-04
+  :observed_in: agent-harbor agents 25865c771ba (read from the code)
+  :area: scripts/cloud-agents/jules-cloud-adapter.ts (submitTask, parseSessionId); scripts/cloud-coding-interfaces.ts (TaskSubmitResult); crates/ah-cli/src/cloud_coding.rs (the --parallel flag and the submit output); scripts/test-jules-cloud-adapter.ts
+  :spec: specs/3rd-Party-Agents/Jules-Cloud.md § Agent Harbor Integration Strategy, item 3 (Parallel attempts)
+  :owner: the cloud-coding adapters
+  :END:
+
+* Observed
+
+  =submitTask= passes =--parallel N= to =jules remote new= and parses one
+  session id from its output (=parseSessionId=). =TaskSubmitResult= has one
+  =sessionId= field, and =ah task cloud submit= prints one "Session ID"
+  line. Jules starts N real sessions (its CLI reference: "Starts multiple
+  parallel sessions to work on the same task", at most five), so N - 1 of
+  them are invisible to Agent Harbor while the user pays for all N.
+
+* Expected
+
+  Jules-Cloud.md item 3: =TaskSubmitResult.sessionIds= lists every session
+  id (one entry when N is 1), =sessionId= stays the first; each session is
+  an ordinary cloud session (status, results and pull per id); the CLI
+  prints one "Session ID" line per session, and its JSON carries the list.
+  When =jules remote new= prints fewer than N ids, the adapter finds the
+  others with =jules remote list --session= (same repository and prompt,
+  created after the submission). =--parallel= above 5 is refused before
+  submission.
+
+* Work
+
+  1. =TaskSubmitResult.sessionIds: string[]=; parse every id in the output.
+  2. The =remote list --session= fallback; an error naming the shortfall
+     when fewer than N sessions can be found.
+  3. =cloud_coding.rs=: print and serialise every id; refuse N > 5.
+  4. Not verified here (no network was used): whether =jules remote new
+     --parallel N= prints all N ids. The first step of the fix measures it.
+
+* Test
+
+  None added: the adapter's checks (=scripts/test-jules-cloud-adapter.ts=)
+  are not registered with any runner and have no expected-failure marker.
+  The test to write with the fix: a fake =jules= on =PATH= whose =remote
+  new --parallel 3= prints three ids (and a second fake that prints one,
+  with =remote list --session= listing the other two); =submitTask= must
+  return all three in =sessionIds=, and =ah task cloud submit --parallel 3=
+  must print three "Session ID" lines. Control: =parallel= 1 returns one.

@@ -1411,6 +1411,7 @@ fn task_request(starting_point: &str, workspace: &Path, key: &str) -> serde_json
         priority: None,
         origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     };
     serde_json::to_value(request).expect("JSON")
 }

@@ -241,7 +241,6 @@ mod unix {
     use std::io::{self, Read, Write};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
     use std::os::unix::fs::FileTypeExt;
-    use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
 
@@ -332,13 +331,7 @@ mod unix {
     }
 
     pub(super) fn read_socket(path: &Path) -> io::Result<LaunchSecrets> {
-        #[cfg(target_os = "linux")]
-        if let Some(name) = path.to_str().and_then(|path| path.strip_prefix(ABSTRACT)) {
-            use std::os::linux::net::SocketAddrExt;
-            let address = std::os::unix::net::SocketAddr::from_abstract_name(name.as_bytes())?;
-            return decode(UnixStream::connect_addr(&address)?);
-        }
-        decode(UnixStream::connect(path)?)
+        decode(crate::private_socket::connect(path)?)
     }
 
     /// How long a recorder waits for its child to ask.
@@ -351,7 +344,7 @@ mod unix {
     /// value has been taken or the wait ends.
     pub fn serve_once(values: LaunchSecrets) -> io::Result<PathBuf> {
         let payload = encode(&values)?;
-        let (listener, address, directory) = bind_private()?;
+        let (listener, address, directory) = crate::private_socket::bind("agent-harbor-launch")?;
         listener.set_nonblocking(true)?;
         std::thread::Builder::new().name("launch-secrets".into()).spawn(move || {
             let _directory = directory;
@@ -359,7 +352,7 @@ mod unix {
             while Instant::now() < deadline {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
-                        if peer_is_this_user(&stream) {
+                        if crate::private_socket::peer_is_this_user(&stream) {
                             let _ = stream.set_nonblocking(false);
                             let _ = stream.write_all(&payload);
                             return;
@@ -373,65 +366,6 @@ mod unix {
             }
         })?;
         Ok(address)
-    }
-
-    /// The prefix that marks an abstract socket's address in [`SOCKET_ENV`].
-    #[cfg(target_os = "linux")]
-    const ABSTRACT: &str = "@";
-
-    #[cfg(target_os = "linux")]
-    fn bind_private() -> io::Result<(UnixListener, PathBuf, Option<tempfile::TempDir>)> {
-        use std::os::linux::net::SocketAddrExt;
-        let mut name = [0u8; 16];
-        File::open("/dev/urandom")?.read_exact(&mut name)?;
-        let name: String = name.iter().map(|byte| format!("{byte:02x}")).collect();
-        let name = format!("agent-harbor-launch-{name}");
-        let address = std::os::unix::net::SocketAddr::from_abstract_name(name.as_bytes())?;
-        let listener = UnixListener::bind_addr(&address)?;
-        Ok((listener, PathBuf::from(format!("{ABSTRACT}{name}")), None))
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    fn bind_private() -> io::Result<(UnixListener, PathBuf, Option<tempfile::TempDir>)> {
-        // A socket's path is short, and a private $TMPDIR can be long.
-        let base = Some(std::env::temp_dir())
-            .filter(|dir| dir.as_os_str().len() < 60)
-            .unwrap_or_else(|| PathBuf::from("/tmp"));
-        let directory = tempfile::Builder::new().prefix("ahls").tempdir_in(base)?;
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))?;
-        let path = directory.path().join("s");
-        let listener = UnixListener::bind(&path)?;
-        Ok((listener, path, Some(directory)))
-    }
-
-    #[cfg(target_os = "linux")]
-    fn peer_uid(stream: &UnixStream) -> Option<libc::uid_t> {
-        let mut peer: libc::ucred = unsafe { std::mem::zeroed() };
-        let mut size = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-        // SAFETY: a connected socket and an out-buffer of the size given.
-        let answer = unsafe {
-            libc::getsockopt(
-                stream.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_PEERCRED,
-                (&raw mut peer).cast(),
-                &mut size,
-            )
-        };
-        (answer == 0).then_some(peer.uid)
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    fn peer_uid(stream: &UnixStream) -> Option<libc::uid_t> {
-        let (mut uid, mut gid) = (0, 0);
-        // SAFETY: a connected socket and two valid out-pointers.
-        (unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) } == 0).then_some(uid)
-    }
-
-    fn peer_is_this_user(stream: &UnixStream) -> bool {
-        // SAFETY: always succeeds.
-        peer_uid(stream) == Some(unsafe { libc::geteuid() })
     }
 }
 

@@ -342,6 +342,7 @@ export const REVIEW_GROUPS: Record<string, ReviewGroup> = {
       { id: 'pages-taskdetails--default-pixel', sizes: ['pixel'] },
       { id: 'pages-notes--new-note-i-phone', sizes: ['mobile'] },
       { id: 'pages-notes--new-note-pixel', sizes: ['pixel'] },
+      { id: 'pages-notes--list-pixel', sizes: ['pixel'] },
       { id: 'pages-settings--notifications-i-phone', sizes: ['mobile'] },
       { id: 'pages-settings--general-pixel', sizes: ['pixel'] },
       // A live call with the on-screen keyboard up (WCALL-AREQ4).
@@ -507,6 +508,14 @@ export const REVIEW_GROUPS: Record<string, ReviewGroup> = {
       { id: 'pages-taskdetails--workspace-switcher-open', sizes: COMPONENT },
       { id: 'shell-top-bar--workspace-switcher-open', sizes: COMPONENT },
     ],
+  },
+
+  // specs/WebUI-PRD.md WNOTES-AREQ1: the Notes page, a browse page.
+  'states-notes-page': {
+    description:
+      'the Notes page: the list, a focused note, empty, failed, a failed transcription, a deleted audio',
+    sizes: PAGE_SIZES,
+    entries: [{ title: 'Pages/Notes' }],
   },
 
   'states-task-details': {

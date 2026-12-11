@@ -611,6 +611,107 @@ fn private_temp_cache_root() -> Result<PathBuf> {
     }
 }
 
+/// The most manifest texts [`parsed_manifest`] keeps. Each ah-lib tier
+/// contributes one text per built-in; when an edited overlay brings this many,
+/// the cache starts over rather than grow.
+const MANIFEST_CACHE_CAPACITY: usize = 256;
+
+/// What parsing one manifest text gave: the validated manifest, or the error's
+/// chain of messages, outermost first.
+type ParsedManifest = std::result::Result<ExtensionManifest, Vec<String>>;
+
+/// The parsed manifests by their text. Every configuration resolution
+/// discovers the built-ins, and parsing and validating their manifests was
+/// most of its cost (a daemon resolves its configuration every few seconds),
+/// while the texts rarely change. The text is the key, so an edited manifest
+/// is parsed again; validation reads nothing but the manifest, so a text gives
+/// the same result every time. Each text is parsed once, however many threads
+/// discover it together: they wait on its one cell.
+static MANIFEST_CACHE: std::sync::LazyLock<ManifestCells> =
+    std::sync::LazyLock::new(Default::default);
+
+/// One cell per manifest text, filled by the first thread to parse it.
+type ManifestCells = std::sync::Mutex<
+    std::collections::HashMap<String, std::sync::Arc<std::sync::OnceLock<ParsedManifest>>>,
+>;
+
+static MANIFEST_CACHE_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MANIFEST_CACHE_MISSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How the built-in manifests were read since the process started: `hits`
+/// reused a parsed text, `misses` parsed one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ManifestCacheCounts {
+    /// Reads served a manifest parsed before.
+    pub hits: u64,
+    /// Reads that parsed their manifest's text.
+    pub misses: u64,
+}
+
+/// The built-in manifest cache's counts so far, for a periodic log line.
+pub fn manifest_cache_counts() -> ManifestCacheCounts {
+    use std::sync::atomic::Ordering;
+    ManifestCacheCounts {
+        hits: MANIFEST_CACHE_HITS.load(Ordering::Relaxed),
+        misses: MANIFEST_CACHE_MISSES.load(Ordering::Relaxed),
+    }
+}
+
+/// The validated manifest `text` holds, parsed at most once per text
+/// ([`MANIFEST_CACHE`]). An error comes back with the same messages a fresh
+/// parse gives.
+fn parsed_manifest(text: String) -> Result<ExtensionManifest> {
+    use std::sync::atomic::Ordering;
+    let cell = {
+        let mut entries = MANIFEST_CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key: &str = &text;
+        match entries.get(key) {
+            Some(cell) => std::sync::Arc::clone(cell),
+            None => {
+                if entries.len() >= MANIFEST_CACHE_CAPACITY {
+                    entries.clear();
+                }
+                let cell = std::sync::Arc::new(std::sync::OnceLock::new());
+                entries.insert(key.to_string(), std::sync::Arc::clone(&cell));
+                cell
+            }
+        }
+    };
+    let mut parsed_here = false;
+    let parsed = cell.get_or_init(|| {
+        parsed_here = true;
+        parse_manifest(&text)
+    });
+    if parsed_here {
+        MANIFEST_CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
+    } else {
+        MANIFEST_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
+    }
+    match parsed {
+        Ok(manifest) => Ok(manifest.clone()),
+        Err(chain) => {
+            let mut messages = chain.iter().rev();
+            let mut error = anyhow::anyhow!(messages.next().cloned().unwrap_or_default());
+            for message in messages {
+                error = error.context(message.clone());
+            }
+            Err(error)
+        }
+    }
+}
+
+/// Parse and validate one manifest text.
+fn parse_manifest(text: &str) -> ParsedManifest {
+    #[cfg(test)]
+    tests::note_parse(text);
+    fn parse(text: &str) -> Result<ExtensionManifest> {
+        let manifest: ExtensionManifest = toml::from_str(text).context("parse the manifest")?;
+        manifest.validate()?;
+        Ok(manifest)
+    }
+    parse(text).map_err(|error| error.chain().map(ToString::to_string).collect())
+}
+
 /// Read and validate one built-in's manifest from wherever it resolved.
 fn read_builtin(name: &str, dir: AssetDir) -> Result<BuiltinExtension> {
     let tier = dir.tier();
@@ -640,9 +741,7 @@ fn read_builtin(name: &str, dir: AssetDir) -> Result<BuiltinExtension> {
             (text, Location::Embedded(files))
         }
     };
-    let manifest: ExtensionManifest =
-        toml::from_str(&manifest_text).context("parse the manifest")?;
-    manifest.validate()?;
+    let manifest = parsed_manifest(manifest_text)?;
     if manifest.name != name {
         bail!(
             "its manifest is named '{}', but a built-in's manifest name must match its directory",
@@ -725,6 +824,155 @@ fn materialize_embedded(
 mod tests {
     use super::*;
     use crate::store::DirExtensionStore;
+
+    /// How many times each manifest text was parsed ([`parse_manifest`]).
+    /// Tests share the process-wide cache, so each counts only the texts it
+    /// wrote, which name it.
+    static PARSES: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, usize>>> =
+        std::sync::LazyLock::new(Default::default);
+
+    pub(super) fn note_parse(text: &str) {
+        *PARSES.lock().unwrap().entry(text.to_string()).or_default() += 1;
+    }
+
+    fn parses_of(text: &str) -> usize {
+        PARSES.lock().unwrap().get(text).copied().unwrap_or_default()
+    }
+
+    /// The manifest texts under `root`'s built-ins.
+    fn manifest_texts(root: &Path) -> Vec<String> {
+        let mut texts: Vec<String> = std::fs::read_dir(root.join(BUILTIN_CATEGORY))
+            .unwrap()
+            .map(|entry| {
+                std::fs::read_to_string(entry.unwrap().path().join(EXTENSION_MANIFEST_FILENAME))
+                    .unwrap()
+            })
+            .collect();
+        texts.sort();
+        texts
+    }
+
+    /// The built-ins of `catalog` named with `prefix`: name, tier, manifest.
+    fn entries_named(
+        catalog: &BuiltinCatalog,
+        prefix: &str,
+    ) -> Vec<(String, AssetTier, ExtensionManifest)> {
+        catalog
+            .entries()
+            .filter(|entry| entry.name.starts_with(prefix))
+            .map(|entry| (entry.name.clone(), entry.tier, entry.manifest.clone()))
+            .collect()
+    }
+
+    /// Hub Hot-Path Performance A1: a configuration resolution discovers the
+    /// built-ins every time, and a second discovery of the same manifests
+    /// parses none of them again, yet lists the same built-ins.
+    #[test]
+    fn a_second_discovery_parses_no_manifest_again() {
+        let overlay = tempfile::tempdir().unwrap();
+        for name in ["a1-once-alpha", "a1-once-beta", "a1-once-gamma"] {
+            write_builtin(overlay.path(), name, Some(true));
+        }
+        let ah_lib = AhLib::new(None, Some(overlay.path().into()));
+        let first = BuiltinCatalog::discover(&ah_lib);
+        let second = BuiltinCatalog::discover(&ah_lib);
+        for text in manifest_texts(overlay.path()) {
+            assert_eq!(
+                parses_of(&text),
+                1,
+                "discover parsed a manifest again: {text}"
+            );
+        }
+        let listed = entries_named(&first, "a1-once-");
+        assert_eq!(listed.len(), 3, "{:?}", first.problems());
+        assert_eq!(entries_named(&second, "a1-once-"), listed);
+    }
+
+    /// Two threads discovering the same manifests at once parse each one once,
+    /// and both list them whole.
+    #[test]
+    fn concurrent_discoveries_parse_each_manifest_once() {
+        let overlay = tempfile::tempdir().unwrap();
+        for name in ["a1-together-alpha", "a1-together-beta"] {
+            write_builtin(overlay.path(), name, None);
+        }
+        let ah_lib = AhLib::new(None, Some(overlay.path().into()));
+        let start = std::sync::Barrier::new(2);
+        let [first, second] = std::thread::scope(|scope| {
+            let discover = || {
+                start.wait();
+                entries_named(&BuiltinCatalog::discover(&ah_lib), "a1-together-")
+            };
+            let a = scope.spawn(discover);
+            let b = scope.spawn(discover);
+            [a.join().unwrap(), b.join().unwrap()]
+        });
+        for text in manifest_texts(overlay.path()) {
+            assert_eq!(
+                parses_of(&text),
+                1,
+                "discover parsed a manifest again: {text}"
+            );
+        }
+        assert_eq!(first.len(), 2);
+        assert_eq!(first, second);
+    }
+
+    /// An edited manifest is parsed again: the catalog shows the new text.
+    #[test]
+    fn an_edited_manifest_is_read_anew() {
+        let overlay = tempfile::tempdir().unwrap();
+        write_builtin(overlay.path(), "a1-edited", Some(true));
+        let ah_lib = AhLib::new(None, Some(overlay.path().into()));
+        let before = BuiltinCatalog::discover(&ah_lib);
+        assert_eq!(
+            before.get("a1-edited").unwrap().default_enabled(),
+            Some(true)
+        );
+
+        write_builtin(overlay.path(), "a1-edited", Some(false));
+        let after = BuiltinCatalog::discover(&ah_lib);
+        assert_eq!(
+            after.get("a1-edited").unwrap().default_enabled(),
+            Some(false),
+            "a changed manifest was served from the cache"
+        );
+        let [text] = manifest_texts(overlay.path()).try_into().unwrap();
+        assert_eq!(parses_of(&text), 1);
+    }
+
+    /// A manifest that does not parse is reported, with its parser's
+    /// message, on every discovery, not only the one that parsed it.
+    #[test]
+    fn an_unparsable_manifest_is_reported_on_every_discovery() {
+        let overlay = tempfile::tempdir().unwrap();
+        let dir = overlay.path().join(BUILTIN_CATEGORY).join("a1-broken");
+        std::fs::create_dir_all(&dir).unwrap();
+        let text = "name = \"a1-broken\"\nversion = \n";
+        std::fs::write(dir.join(EXTENSION_MANIFEST_FILENAME), text).unwrap();
+        let fresh = format!(
+            "{:#}",
+            toml::from_str::<ExtensionManifest>(text).unwrap_err()
+        );
+        let ah_lib = AhLib::new(None, Some(overlay.path().into()));
+        let problems = |catalog: &BuiltinCatalog| -> Vec<String> {
+            catalog
+                .problems()
+                .iter()
+                .filter(|problem| problem.contains("a1-broken"))
+                .cloned()
+                .collect()
+        };
+        let first = problems(&BuiltinCatalog::discover(&ah_lib));
+        let second = problems(&BuiltinCatalog::discover(&ah_lib));
+        assert_eq!(first.len(), 1, "{first:?}");
+        assert!(
+            first[0].contains("parse the manifest") && first[0].contains(fresh.trim()),
+            "the problem lost its cause: {first:?} / {fresh}"
+        );
+        assert_eq!(second, first, "the problem lost its cause");
+        assert_eq!(parses_of(text), 1);
+    }
 
     fn write_builtin(root: &Path, name: &str, default_enabled: Option<bool>) {
         let dir = root.join(BUILTIN_CATEGORY).join(name);
@@ -2747,18 +2995,12 @@ mod legal_connector_tests {
     /// The write tools that waited on operator decision O (the catalog's
     /// conditional or two-category wording) and whose slice of M6's write
     /// tools is not built yet, per connector. The Notion writes left this list
-    /// with M6 S1 and the PandaDoc writes with M6 S2 ([`WRITE_TIERS`]); the
-    /// DocuSign writes wait on S3.
-    const UNCLASSIFIED: [(&str, &[&str]); 2] = [
-        (
-            "google-workspace-docs",
-            &["gdocs.comments.reply", "gdocs.suggestions.create"],
-        ),
-        (
-            "docusign-pandadoc-legal",
-            &["docusign.envelopes.create_draft", "docusign.envelopes.send"],
-        ),
-    ];
+    /// with M6 S1, the PandaDoc writes with M6 S2 and the DocuSign writes with
+    /// M6 S3a ([`WRITE_TIERS`]).
+    const UNCLASSIFIED: [(&str, &[&str]); 1] = [(
+        "google-workspace-docs",
+        &["gdocs.comments.reply", "gdocs.suggestions.create"],
+    )];
 
     /// One write-gated rule of § Legal and knowledge connector handlers,
     /// "Write tools": `(tool, capability, artifact_dir, idempotent)`.
@@ -2777,9 +3019,15 @@ mod legal_connector_tests {
     /// A connector whose write tier is built: its `ah-mcp-connector`
     /// handler, its rules, its session credentials (unchanged by the write
     /// tier) and its executor credentials, each exactly as the subsection's
-    /// tables give them. M6 S1 builds Notion and M6 S2 the PandaDoc tools of
-    /// `docusign-pandadoc-legal`; the Google Workspace and DocuSign slices add
-    /// their rows (or, for DocuSign, its rules and executor credential) here.
+    /// tables give them. M6 S1 builds Notion, M6 S2 the PandaDoc tools of
+    /// `docusign-pandadoc-legal` and M6 S3a its DocuSign tools (their rules
+    /// only); the Google Workspace slice adds its row here. Until M6 S3b
+    /// (operator decision (a): no DocuSign session credential) the session
+    /// credentials keep `docusign-oauth`, and `docusign-write-oauth` is not
+    /// declared: the executor binds every executor credential of a
+    /// connector, so declaring it would fail an approved PandaDoc write for
+    /// an operator who sealed only PandaDoc (§ Legal and knowledge connector
+    /// handlers, "When `docusign-write-oauth` is declared").
     struct WriteTier {
         connector: &'static str,
         handler: &'static str,
@@ -2833,6 +3081,18 @@ mod legal_connector_tests {
                 ),
                 (
                     "pandadoc.documents.send",
+                    "contracts.send",
+                    "departments/legal/outbox/signature-requests",
+                    false,
+                ),
+                (
+                    "docusign.envelopes.create_draft",
+                    "contracts.draft",
+                    "departments/legal/outbox/contract-drafts",
+                    false,
+                ),
+                (
+                    "docusign.envelopes.send",
                     "contracts.send",
                     "departments/legal/outbox/signature-requests",
                     false,
@@ -3053,8 +3313,10 @@ mod legal_connector_tests {
     /// tier names any of them, so the gateway refuses each as unclassified
     /// (fail closed, `Unlisted`, not `CatchAll`); the clause diff, which
     /// sends nothing, is a read tool. The Notion writes have their rules
-    /// since M6 S1 and the PandaDoc writes since M6 S2
-    /// (`legal_connector_tiers_capabilities_and_modes`).
+    /// since M6 S1, the PandaDoc writes since M6 S2 and the DocuSign writes
+    /// since M6 S3a (`legal_connector_tiers_capabilities_and_modes`); changed
+    /// with S3a: the DocuSign row of [`UNCLASSIFIED`] is gone, and the test
+    /// asserts instead that both DocuSign writes are write-gated.
     #[test]
     fn test_legal_decision_o_tools_are_unclassified() {
         let (catalog, _cache) = catalog();
@@ -3084,6 +3346,13 @@ mod legal_connector_tests {
             .tier(),
             Some(crate::connector_capability::ConnectorTier::ReadOnly)
         );
+        for tool in ["docusign.envelopes.create_draft", "docusign.envelopes.send"] {
+            assert_eq!(
+                evaluate_connector_tool(policy(&catalog, "docusign-pandadoc-legal"), tool).tier(),
+                Some(crate::connector_capability::ConnectorTier::WriteGated),
+                "{tool} left the unclassified tools with M6 S3a"
+            );
+        }
     }
 
     /// The egress hosts are the fixed hosts of each handler's compile-time
@@ -3207,7 +3476,8 @@ mod legal_connector_tests {
 
     /// § Legal and knowledge connector handlers, "The write-gated mode" and
     /// "Write tools", for each connector whose write tier is built
-    /// ([`WRITE_TIERS`]; M6 S1 is Notion, M6 S2 the PandaDoc tools):
+    /// ([`WRITE_TIERS`]; M6 S1 is Notion, M6 S2 the PandaDoc tools, M6 S3a
+    /// the DocuSign tools):
     ///
     /// - its `write_gated_tools` are exactly the subsection's rules, in
     ///   order: capability, `artifact_dir`, `idempotent`, no `amount_field`
@@ -3227,7 +3497,11 @@ mod legal_connector_tests {
     ///   broker, it is refused naming the connector and its session
     ///   credential, whatever `access_mode` says (the refusal is about the
     ///   declared write tier), and so is the `legal-suite` stack; a brokered
-    ///   launch (the local and REST task launches) lets both through.
+    ///   launch (the local and REST task launches) lets both through. The
+    ///   credential named is the first session credential, never an
+    ///   executor credential (no launch puts one into the sandbox):
+    ///   `docusign-oauth` for `docusign-pandadoc-legal` until M6 S3b drops
+    ///   it, `pandadoc-oauth` after.
     #[test]
     fn legal_connector_tiers_capabilities_and_modes() {
         use crate::connector_capability::{CapabilityClass, ConnectorTier};
@@ -3355,6 +3629,38 @@ mod legal_connector_tests {
                 expected_credentials(tier.executor_credentials),
                 "{name}: the executor credentials"
             );
+            // What the approved-call executor binds for any call of the
+            // connector: exactly its executor credentials, each into its
+            // declared variable, and never a session credential (for
+            // `docusign-pandadoc-legal` since M6 S3a: only
+            // `pandadoc-write-oauth`, so a DocuSign call carries no
+            // DocuSign credential at all until S3b, and a PandaDoc write
+            // needs only PandaDoc's).
+            let plan = crate::approved_call::plan_approved_call(
+                name,
+                "prop_01JE6D0C5GN000000000000001",
+                manifest,
+                true,
+                crate::approved_call::ApprovedCallSandbox::default(),
+            )
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+            let planned: Vec<(&str, &str, &str)> = plan
+                .credentials
+                .iter()
+                .map(|b| (b.credential.as_str(), b.service.as_str(), b.env.as_str()))
+                .collect();
+            let expected_plan: Vec<(&str, &str, &str)> = tier
+                .executor_credentials
+                .iter()
+                .map(|(name, service, _, _, env)| (*name, *service, *env))
+                .collect();
+            assert_eq!(planned, expected_plan, "{name}: the executor's bindings");
+            for (session, ..) in tier.session_credentials {
+                assert!(
+                    !planned.iter().any(|(bound, ..)| bound == session),
+                    "{name}: the executor never binds the session's {session}"
+                );
+            }
 
             // Operator decision C, as M7d left it.
             let session_credential = tier.session_credentials[0].0;
@@ -3525,9 +3831,9 @@ mod connector_capability_registry_tests {
         ("google-workspace-docs", "gdocs.suggestions.create", "docs.suggest", None),
         ("google-workspace-docs", "gdocs.comments.reply", "docs.suggest", None),
         ("docusign-pandadoc-legal", "pandadoc.documents.create_from_template", "contracts.draft", W),
-        ("docusign-pandadoc-legal", "docusign.envelopes.create_draft", "contracts.draft", None),
+        ("docusign-pandadoc-legal", "docusign.envelopes.create_draft", "contracts.draft", W),
         ("docusign-pandadoc-legal", "pandadoc.documents.send", "contracts.send", W),
-        ("docusign-pandadoc-legal", "docusign.envelopes.send", "contracts.send", None),
+        ("docusign-pandadoc-legal", "docusign.envelopes.send", "contracts.send", W),
         ("notion-knowledge", "notion.pages.update", "knowledge.write", W),
         ("notion-knowledge", "notion.databases.create_row", "knowledge.write", W),
     ];
@@ -3549,9 +3855,9 @@ mod connector_capability_registry_tests {
     /// (M6's write tools: § Legal and knowledge connector handlers, "Write
     /// tools"). They had no category before, so their routing is the
     /// capability's bundle as the section's write table gives it: Notion's
-    /// (M6 S1) and the PandaDoc writes of `docusign-pandadoc-legal` (M6 S2;
-    /// `contracts.draft` and `contracts.send` are both `legal.approve`). The
-    /// Google Workspace slice adds its own.
+    /// (M6 S1) and the writes of `docusign-pandadoc-legal` (PandaDoc's, M6
+    /// S2, and DocuSign's, M6 S3a; `contracts.draft` and `contracts.send` are
+    /// both `legal.approve`). The Google Workspace slice adds its own.
     const CATEGORY_SINCE: &[(&str, &str)] = &[
         ("notion-knowledge", "publication.approve"),
         ("docusign-pandadoc-legal", "legal.approve"),

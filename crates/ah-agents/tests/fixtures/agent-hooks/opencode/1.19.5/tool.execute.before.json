@@ -1,0 +1,12 @@
+{
+  "input": {
+    "tool": "bash",
+    "sessionID": "ses_dc14a5bdfffeIU7WRcXPfXznuy",
+    "callID": "call_e430dd8fc392477b8c3b2721"
+  },
+  "output": {
+    "args": {
+      "command": "echo ah-deny-me"
+    }
+  }
+}

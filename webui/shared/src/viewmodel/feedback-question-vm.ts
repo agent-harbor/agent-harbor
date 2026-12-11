@@ -64,7 +64,7 @@ export function questionStripHeader(
  * when the item is not a question of this page.
  */
 export function questionForInboxItem(
-  item: Pick<InboxItem, 'id' | 'kind' | 'question'> & { session: { id: string } },
+  item: Pick<InboxItem, 'id' | 'kind' | 'question' | 'session'>,
   questions: readonly Pick<FeedbackResponseItem, 'id' | 'question' | 'sessionId'>[],
 ): string | null {
   if (item.kind !== 'async_feedback' && item.kind !== 'blocked_question') return null;
@@ -76,5 +76,7 @@ export function questionForInboxItem(
   }
   // A stopped agent's question that is no request here opens nothing.
   if (item.kind !== 'async_feedback') return null;
-  return questions.find(question => question.sessionId === item.session.id)?.id ?? null;
+  const session = item.session?.id;
+  if (session === undefined) return null;
+  return questions.find(question => question.sessionId === session)?.id ?? null;
 }

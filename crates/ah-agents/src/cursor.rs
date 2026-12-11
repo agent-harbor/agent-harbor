@@ -243,6 +243,12 @@ childProcess.execFileSync = function patchedExecFileSync(file, args, options) {
     #[cfg(target_os = "macos")]
     fn read_macos_keychain_secret(service: &str) -> Option<String> {
         use ah_process_output::ReliableOutput;
+        // This read deliberately runs with the real user's HOME, so a test
+        // run must not reach it unless the test opted in.
+        if let Some(refusal) = ah_domain_types::test_harness::os_keyring_refusal() {
+            tracing::warn!(service, "Cursor Keychain credentials: {refusal}");
+            return None;
+        }
         let mut command = std::process::Command::new("/usr/bin/security");
         command.args([
             "find-generic-password",

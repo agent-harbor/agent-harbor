@@ -550,7 +550,7 @@ fn e2e_windows_installer_upgrade_preserves_locked_cli_and_voice_assets() {
         &log,
     );
 
-    let msi_hook = read_repo("electron-app/build-resources/msiWinFsp.cjs", &log);
+    let msi_hook = read_repo("electron-app/build-resources/msiProject.cjs", &log);
     assert!(
         msi_hook.contains("WinFsp")
             && msi_hook.contains("RegistrySearch")
@@ -561,7 +561,7 @@ fn e2e_windows_installer_upgrade_preserves_locked_cli_and_voice_assets() {
     );
     let yml = read_repo("electron-app/electron-builder.yml", &log);
     assert!(
-        yml.contains("msiProjectCreated: ./build-resources/msiWinFsp.cjs"),
+        yml.contains("msiProjectCreated: ./build-resources/msiProject.cjs"),
         "electron-builder.yml must wire the MSI's WinFsp check; {}",
         log.failure_hint()
     );

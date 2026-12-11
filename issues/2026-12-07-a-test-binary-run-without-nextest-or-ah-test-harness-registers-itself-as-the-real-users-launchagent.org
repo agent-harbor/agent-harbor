@@ -1,0 +1,96 @@
+#+TITLE: A test binary run without NEXTEST or AH_TEST_HARNESS registers itself as the real user's com.agent-harbor.daemon LaunchAgent
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-07
+  :observed_in: m3 (macOS fleet host), a registration written on or before 2026-12-04 17:28 by a test run of the acq-browser session's worktree; code read at agent-harbor agents 99487e2b1f
+  :area: crates/ah-server/src/launchd_start.rs (=LaunchdRoute::for_this_process=, =LaunchdRoute::engine=, =start=), crates/ah-core/src/resident/autostart.rs (=launchd_route_applies_here=), crates/ah-domain-types/src/test_harness.rs (=under_test_harness=, =under_test_process=), crates/ah-cli/src/daemon/launchd_start.rs
+  :related: [[file:2026-12-03-test-daemons-signed-in-to-the-production-hub-through-the-hosts-managed-config-security.org][2026-12-03-test-daemons-signed-in-to-the-production-hub-through-the-hosts-managed-config-security]], [[file:2026-11-05-leaked-test-daemons-poll-host-zfs-and-melt-the-host.org][2026-11-05-leaked-test-daemons-poll-host-zfs-and-melt-the-host]]
+  :END:
+
+* Observed
+
+  On m3 the user's =~/Library/LaunchAgents/com.agent-harbor.daemon.plist=
+  (copy kept at m3 =~/.local/state/ah-pin255/launchagent-before-1728.plist=)
+  was a test's registration, and launchd had it loaded in =gui/508=:
+
+  - =ProgramArguments[0]= was a cargo test binary in another agent session's
+    scratch target:
+    =/private/tmp/claude-508/-Users-zahary-ah-acq-browser-agent-harbor/<session>/scratchpad/rs-target.xiZ3/debug/deps/onboard_modes_m6-eacd2f68a1709681=,
+    followed by =--log-file /Users/Shared/.aht-da3b0de7/run-96695/ah-logs/agent-harbor.log server start --acp-uds /Users/Shared/.aht-da3b0de7/run-96695/agentharbor/acp.sock --no-access-point-loop --at-startup=.
+  - =EnvironmentVariables= put =AH_HOME=, =AH_DAEMON_DB_PATH=,
+    =AH_DAEMON_PID_FILE=, =AH_SOCKET_DIR=, =AH_DAEMON_CONTROL_SOCK=,
+    =XDG_DATA_HOME= and =XDG_STATE_HOME= under the test run's temporary root
+    =/Users/Shared/.aht-da3b0de7/run-96695/=, with =HOME= the real
+    =/Users/zahary= and no =_AH_TEST_HOME=.
+  - =RunAtLoad= and =KeepAlive = { SuccessfulExit = false; }=, so launchd kept
+    respawning it. After the test's binary and temporary root were gone,
+    =launchctl print= showed =last exit code = 78: EX_CONFIG= and
+    =state = spawn scheduled=.
+
+  The registration took the real daemon's label, so it displaced any real
+  LaunchAgent for =com.agent-harbor.daemon=. A later out-of-band edit of the
+  same file left a broken plist on disk. The host's daemon ran outside launchd
+  (client-spawned from =~/.nix-profile/bin/ah=), so nothing served from the
+  agent. The agent was booted out and removed by hand on 2026-12-07.
+
+* Expected
+
+  =specs/Auto-Daemonization.md= says: "Tests never change the real login
+  registration or the real user configuration." The real-host engine
+  (=AutostartEngine::for_current_host=, =ah_core::resident::RealHostGuard=)
+  refuses =enable= and =disable= in a *test process*: =NEXTEST= or
+  =AH_TEST_HARNESS= in the environment, *or an executable cargo built into a
+  =deps= directory* (=ah_domain_types::test_harness::under_test_process=),
+  unless =_AH_TEST_HOME= redirects the home. A cargo test binary from
+  =debug/deps/= is a test process under that definition, whatever runner
+  started it.
+
+* Cause
+
+  The macOS launchd start route (DMI-AREQ1 D6, =e29f2fcc58=) registers,
+  bootstraps and kickstarts the LaunchAgent on a cold start. It writes the
+  registration outside that guard:
+
+  - =LaunchdRoute::for_this_process= is skipped only when
+    =launchd_route_applies_here()= is false. That reads
+    =under_test_harness()=, which checks only the =NEXTEST= and
+    =AH_TEST_HARNESS= markers, not =under_test_process()=. A test binary run
+    any other way (plain =cargo test=, an IDE, a script that clears the
+    markers) takes the route.
+  - The route builds =AutostartEngine::new(...)= with
+    =AutostartPaths::from_env()=, which resolves the *real* user's home. It
+    does not use =AutostartEngine::for_current_host=, so no =RealHostGuard=
+    applies. =start= then calls =macos_start_now(spec)=, with the spec from
+    =daemon_autostart_spec()= naming =current_exe()= (the test binary) and
+    the daemon profile environment (the test's =AH_HOME= and XDG roots).
+
+  Which runner the acq-browser session used is not recorded. The registration
+  carries no =NEXTEST= because the plist holds only the daemon profile
+  variables, so this is inferred from the code, not observed.
+
+* Proposed fix
+
+  Not decided; proposed by agent-upgrades. The launchd start route must
+  refuse, before writing a file or running =launchctl=, when:
+
+  - the process is a test process (=under_test_process()=, not only the
+    harness markers), unless =_AH_TEST_HOME= redirects the home as the guard
+    allows;
+  - =AH_HOME= or an XDG root it would register points into a test or
+    temporary root (=/Users/Shared/.aht-*=, the system temporary directory, a
+    =TempDir=);
+  - the program it would register is not an installed =ah= (an app bundle's
+    =Contents/Resources/cli/ah=, a Nix store or package path), for example a
+    cargo =target/*/deps/= binary.
+
+  It should go through the same =RealHostGuard= as =for_current_host=, so the
+  two registration paths cannot drift again. The refusal names the remedy, as
+  the engine's does. Tests: a =deps=-located executable with no markers is
+  refused; =AH_HOME= under a temporary root is refused; an installed =ah= with
+  the real home still registers.
+
+  This is the same class as the 2026-12-03 issue, where test daemons signed
+  in to the production hub. A test process must not reach a real per-user
+  resource just because its runner's markers are missing.

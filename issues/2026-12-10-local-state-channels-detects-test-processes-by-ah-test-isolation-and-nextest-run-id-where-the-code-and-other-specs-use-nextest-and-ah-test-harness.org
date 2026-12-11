@@ -1,0 +1,58 @@
+#+TITLE: Local-State-Channels detects a test process by AH_TEST_ISOLATION or NEXTEST_RUN_ID, where the code and two other specs use NEXTEST or AH_TEST_HARNESS
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =specs/Local-State-Channels.md= § Test processes, =crates/ah-domain-types/src/test_harness.rs= (=under_test_harness_with=, =under_test_run_with=)
+  :severity: medium
+  :classification: CONTRADICTS
+  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :END:
+
+* Observed
+
+  The implemented test-process predicate is =under_test_harness_with= (crates/ah-domain-types/src/test_harness.rs:44-67@0abed1535a:
+  =NEXTEST= or =AH_TEST_HARNESS= set, non-empty and not ="0"=) and =under_test_run_with= (:82,
+  which adds a non-empty =AH_TEST_SUITE_RUN_ID=). =ah_server::primary_state_guard= and
+  =ah-credentials= (crates/ah-credentials/src/config.rs:551@0abed1535a, CRED-AREQ10) use it, and
+  =scripts/run-test-suite.sh= exports =AH_TEST_HARNESS=. =AH_TEST_ISOLATION= appears nowhere in
+  crates/, scripts/, the Justfile or .config/.
+
+* Expected
+
+  The specs disagree:
+  - specs/Local-State-Channels.md:243-251@0abed1535a (§ Test processes, DBISO-AREQ4): "A process
+    is a **test process** when `AH_TEST_ISOLATION=1` or `NEXTEST_RUN_ID` is set … the `just test-*`
+    recipes, the e2e harnesses and the fixture tests export `AH_TEST_ISOLATION=1`". The last
+    sentence is in the present tense and is false today.
+  - specs/Auto-Daemonization.md:1362, :1385, :2747@0abed1535a: "a **test process** (`NEXTEST` or
+    `AH_TEST_HARNESS` …)", plus a non-empty `AH_TEST_SUITE_RUN_ID` at :1385.
+  - specs/Credential-Automation.md:189-191@0abed1535a: cargo-nextest's `NEXTEST` "or the explicit
+    `AH_TEST_HARNESS` marker".
+
+  Proposed: Local-State-Channels adopts the implemented markers, and the planned DBISO-M2 state
+  resolver reuses =under_test_run_with= instead of adding a second predicate.
+
+* Evidence
+
+  Code reading at 0abed1535a, unchanged when re-checked at 61eecd26de (code read, not run).
+  The DBISO-M2 refusal
+  (=StateRootError::TestWithoutExplicitRoot=, planned test =test_process_without_explicit_root_is_refused=)
+  does not exist yet, so nothing exercises the Local-State-Channels variables. A harness that
+  follows Local-State-Channels and exports only =AH_TEST_ISOLATION=1= is not a test process to
+  =primary_state_guard= and can reach the user's own daemon state.
+
+* Related
+
+  milestones/2026-10-24-Local-State-Isolation.milestones.org (DBISO-M2)
+
+* Confirmation
+
+  Not yet confirmed. By reading: the cited lines at 0abed1535a show Local-State-Channels naming
+  =AH_TEST_ISOLATION= / =NEXTEST_RUN_ID= while the code, Auto-Daemonization and
+  Credential-Automation use =NEXTEST= / =AH_TEST_HARNESS=; expected: one set of markers in all
+  three specs. A unit test in =crates/ah-domain-types= that holds =under_test_harness_with= to
+  Local-State-Channels would set only =AH_TEST_ISOLATION=1= and assert a test process is
+  detected; it fails today. Control: the same test with =NEXTEST=1= passes. Which text governs
+  is still to be chosen (the proposal above keeps the implemented markers).

@@ -27,10 +27,12 @@ Stand-ins, and why each is justified:
   browsers; none of that touches argument forwarding, which ends at the argv
   of the first real tool. Pass-through wrappers exec the command they wrap,
   so a `bash -c` string is parsed by a real bash exactly as in production.
-* The `run-test-suite.sh` stand-in also replays that script's pre-build step
-  (it extracts the `bash -c` string up to the first `;` and `eval`s it with
-  `--no-run`), because that step is why those recipes keep the command a
-  self-contained string: the arguments must survive it too.
+  `runquota-bridge.sh` (the Justfile's `rqj` / `rq-webui`) is one of them:
+  the real one would take a lease on the host's RunQuota daemon, and its own
+  forwarding is covered by tests/runquota_bridge_test.py.
+* `run-test-suite.sh` no longer re-runs the `bash -c` string with `--no-run`
+  to pre-build outside a memory cgroup (it takes a RunQuota lease instead), so
+  the stand-in no longer replays that step either.
 
 `just --no-deps` skips recipe dependencies (`build-rust-test-binaries`, ...),
 which compile the product and do not see `*args`.
@@ -53,24 +55,17 @@ ROOT = Path(__file__).resolve().parent.parent
 
 # One argument per hazard the old splice tripped on: a multi-term nextest
 # filter (spaces, `|`, parentheses), and quotes, `$`, backticks and a glob that
-# a re-parse would expand. No `;`: run-test-suite.sh's pre-build extraction cuts
-# its command at the first `;` whatever the quoting (a pre-existing limitation of
-# that best-effort step, which is `|| true`).
+# a re-parse would expand. (No `;` either: it was left out while
+# run-test-suite.sh's former pre-build cut its command at the first `;`.)
 USER_ARGS = ["-E", "test(a) | test(b)", "--no-capture", "it's \"$HOME\" `id` *"]
 
 RECORDER = r'''#!/usr/bin/env python3
 """Recording stand-in; see scripts/test_just_variadic_args.py."""
-import json, os, shutil, subprocess, sys
+import json, os, sys
 name = os.path.basename(sys.argv[0])
 args = sys.argv[1:]
 with open(os.environ["AH_TEST_ARGV_LOG"], "a", encoding="utf-8") as log:
     log.write(json.dumps([name] + args) + "\n")
-if name == "run-test-suite.sh":
-    # Mirror of run-test-suite.sh's pre-build: `${_arg%%;*} --no-run`, eval'd.
-    for i in range(len(args) - 2):
-        if args[i] == "bash" and args[i + 1] == "-c":
-            subprocess.run(["bash", "-c", args[i + 2].split(";")[0] + " --no-run"], check=False)
-            break
 if name in PASS_THROUGH:
     # Exec the wrapped command: the first argument that is one of the
     # commands these recipes wrap (anything before it is the wrapper's own
@@ -93,6 +88,7 @@ if name == "parse-test-results.py" and "rerun-filter" in args:
     repr({
         "run-test-suite.sh", "with-ephemeral-postgres.sh", "rust-test-binary-env.sh",
         "in-delegated-cgroup.sh", "xvfb-run-test.sh", "wayland-run-test.sh",
+        "runquota-bridge.sh",
     }),
 )
 
@@ -104,6 +100,7 @@ STAND_INS = (
     "scripts/collect-skipped-tests.sh", "scripts/parse-test-results.py",
     "scripts/run-active-proxy-m0-mutations.py", "scripts/provision-voice-local-models.py",
     "scripts/run-test-suite-in-vm.sh", "scripts/webui-test-storybook.sh",
+    "scripts/runquota-bridge.sh",
     "tests/package-activation-gate/run-linux-package-activation-gate.sh",
     "tests/package-release-gate/run-package-activation-release-gate.sh",
     "webui/e2e-tests/start-servers.sh",
@@ -293,9 +290,8 @@ class JustVariadicArgsTests(unittest.TestCase):
         # The overnight runaway: a filter naming two binaries built all of
         # ah-cli's ~470 (issues/2026-11-27-the-focused-test-recipe-builds-every-
         # test-binary-of-the-package-whatever-the-filter-selects.org). The
-        # recipe now passes them as --test options, to the run and to
-        # run-test-suite.sh's --no-run pre-build alike; a filter it cannot
-        # bound adds nothing.
+        # recipe now passes them as --test options; a filter it cannot bound
+        # adds nothing.
         listing = json.dumps({"packages": [{"name": "ah-cli", "targets": [
             {"name": "ah_cli", "kind": ["lib"]},
             {"name": "daemon_live_upgrade_m2", "kind": ["test"]},
@@ -312,7 +308,6 @@ class JustVariadicArgsTests(unittest.TestCase):
             "cargo",
         )
         self.assertTrue(calls, "cargo was never called")
-        self.assertTrue(any(argv[-1:] == ["--no-run"] for argv in calls), f"no pre-build: {calls}")
         for argv in calls:
             tests = sorted(a for a in argv if a.startswith("--test"))
             self.assertEqual(
@@ -329,20 +324,6 @@ class JustVariadicArgsTests(unittest.TestCase):
                 [a for a in argv if a.startswith(("--test", "--lib", "--bin"))],
                 f"an unbounded filter gained target options: {argv}",
             )
-
-    def test_bash_c_prebuild_keeps_arguments(self) -> None:
-        # run-test-suite.sh evals the `bash -c` string with `--no-run` outside
-        # its memory cgroup; the arguments must survive that parse as well.
-        for recipe, params, _, _ in BASH_C:
-            if recipe == "test-platform-impl":
-                # Its string starts `filter_args=(); ...`, so the pre-build's
-                # cut at the first `;` leaves no nextest command to pre-build.
-                continue
-            with self.subTest(recipe=recipe):
-                prebuilds = [argv for argv in self.calls_of(self.run_recipe(recipe, [*params, *USER_ARGS]), "cargo") if argv[-1:] == ["--no-run"]]
-                self.assertTrue(prebuilds, f"{recipe}: no pre-build call recorded")
-                for argv in prebuilds:
-                    self.assertTrue(contains_run(argv, USER_ARGS), f"{recipe}: pre-build lost the arguments: {argv}")
 
     def test_direct_and_forwarding_recipes_pass_arguments(self) -> None:
         self.check_forwarding(DIRECT)

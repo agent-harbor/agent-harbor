@@ -11,6 +11,10 @@
  */
 
 import {
+  SEARCH_BOX_SHORTCUTS,
+  searchShortcutKeysBothPlatforms,
+} from '@agent-harbor/webui-shared/lib/search-shortcuts';
+import {
   createContext,
   createEffect,
   createMemo,
@@ -73,6 +77,7 @@ import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task
 import { ThisDeviceNotifications } from '../../components/settings/ThisDeviceNotifications';
 import { createThisDeviceVM } from '../../lib/push/push-devices';
 import { SETTINGS_TABS as TABS, type SettingsPageVM } from './settings-page-vm';
+import { CallsSettings } from '../../components/settings/CallsSettings';
 import type { SettingsServices } from './services';
 
 /** The page's services, for the panels below the View (one page, one set). */
@@ -262,6 +267,9 @@ export function SettingsPageView(props: { vm: SettingsPageVM }): JSX.Element {
           </Show>
           <Show when={activeTab() === 'voice'}>
             <VoiceSettings />
+          </Show>
+          <Show when={activeTab() === 'calls'}>
+            <CallsSettings />
           </Show>
           <Show when={activeTab() === 'notifications'}>
             <NotificationsSettings />
@@ -1042,6 +1050,12 @@ function KeyboardSettings() {
     { action: 'Previous Field', keys: 'Shift+Tab' },
     { action: 'Open Settings', keys: '⌘+,' },
     { action: 'Search', keys: 'Ctrl+F' },
+    // The top bar search box's global shortcuts, from their one registry
+    // (specs/Hub-Synced-Session-Search.md, HSS-AREQ9).
+    ...SEARCH_BOX_SHORTCUTS.map(shortcut => ({
+      action: shortcut.label,
+      keys: searchShortcutKeysBothPlatforms(shortcut),
+    })),
     { action: 'Close/Cancel', keys: 'Esc' },
   ];
 

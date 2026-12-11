@@ -13,8 +13,15 @@
 //! The schema is unified across networks because deduplication is
 //! orthogonal to the per-network payload shape — every adapter needs
 //! the same `(channel_type, delivery_id PRIMARY KEY)` table.
+//!
+//! The store runs on SQLite and on PostgreSQL (a hub on PostgreSQL builds it
+//! on its main database): every statement passes through
+//! [`ah_local_db::dialect::portable`], which numbers the placeholders for
+//! PostgreSQL, and the claim is `INSERT … ON CONFLICT DO NOTHING`, which both
+//! backends accept.
 
 use ah_local_db::Database;
+use ah_local_db::dialect::portable;
 use chrono::Utc;
 use std::sync::Arc;
 
@@ -50,31 +57,40 @@ impl ChatWebhookDeliveryStore {
         event_type: Option<&str>,
     ) -> Result<bool, ChatWebhookDeliveryError> {
         let now = Utc::now().to_rfc3339();
-        let result = sqlx::query(
+        // The primary key arbitrates the claim: a concurrent retry inserts
+        // nothing and is told so.
+        let sql = portable(
+            self.db.pool(),
             r#"
-            INSERT OR IGNORE INTO chat_webhook_deliveries
+            INSERT INTO chat_webhook_deliveries
                 (delivery_id, channel_type, received_at, install_id, event_type)
             VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT (delivery_id) DO NOTHING
             "#,
         )
-        .bind(delivery_id)
-        .bind(channel_type)
-        .bind(&now)
-        .bind(install_id)
-        .bind(event_type)
-        .execute(self.db.pool())
         .await?;
+        let result = sqlx::query(&sql)
+            .bind(delivery_id)
+            .bind(channel_type)
+            .bind(&now)
+            .bind(install_id)
+            .bind(event_type)
+            .execute(self.db.pool())
+            .await?;
         Ok(result.rows_affected() > 0)
     }
 
     /// Test helper: assert whether a delivery row exists.
     pub async fn exists(&self, delivery_id: &str) -> Result<bool, ChatWebhookDeliveryError> {
-        let row = sqlx::query_scalar::<_, i64>(
+        let sql = portable(
+            self.db.pool(),
             "SELECT COUNT(*) FROM chat_webhook_deliveries WHERE delivery_id = ?",
         )
-        .bind(delivery_id)
-        .fetch_one(self.db.pool())
         .await?;
+        let row = sqlx::query_scalar::<_, i64>(&sql)
+            .bind(delivery_id)
+            .fetch_one(self.db.pool())
+            .await?;
         Ok(row > 0)
     }
 }

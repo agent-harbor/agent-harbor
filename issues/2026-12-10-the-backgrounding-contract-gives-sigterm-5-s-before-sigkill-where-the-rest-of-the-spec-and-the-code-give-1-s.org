@@ -1,0 +1,43 @@
+#+TITLE: The Backgrounding Contract gives SIGTERM 5 s before SIGKILL, where the rest of the spec and the code give 1 s
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/Agent-Anti-Halting.md, crates/ah-background-proc/src/containment.rs
+  :kind: contradiction
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Agent-Anti-Halting.md vs ah-background-proc
+  :END:
+
+* Observed
+  =specs/Agent-Anti-Halting.md= § "Backgrounding Contract" → "Signal Semantics" (line 4437@0abed1535a):
+  "| SIGKILL | If SIGTERM not effective after 5s | Forced termination |", and § "Cleanup Safety Guarantees" item 5,
+  =safe_terminate= (line 4507@0abed1535a): "// 2. Wait up to 5s for graceful exit".
+
+  The same spec, § "Safety Invariants" 2 (line 184@0abed1535a): "| Terminate process tree | 1s SIGTERM, then 1s SIGKILL |",
+  and § "macOS: Process-Tree Snapshot Termination" (line 538@0abed1535a): "SIGTERM every captured identity; poll for up
+  to one second; SIGKILL whatever survived".
+
+  Code: =crates/ah-background-proc/src/containment.rs:47@0abed1535a=
+  =pub const DEFAULT_GRACEFUL_TIMEOUT: Duration = Duration::from_secs(1);=, used by =TakenOver::terminate=
+  (=taken_over.rs:139@0abed1535a=) and the manager (=manager.rs:2537@0abed1535a=) for =ah agent kill= and auto-termination.
+
+* Expected
+  One grace period. The code and two sections say 1 s; the Backgrounding Contract says 5 s.
+
+* Evidence
+  Inferred from reading at 0abed1535a; nothing was run.
+  Re-checked at f358c1fb7f: still present.
+
+* Suggested direction
+  Change the Backgrounding Contract's table and =safe_terminate= sketch to 1 s (and its "SIGTERM to group" to the
+  snapshot escalation the macOS section specifies), or justify 5 s and change the constant.
+
+* Related
+  None.
+
+* Confirmation
+  Not yet confirmed. Spec-only contradiction; a doc-consistency check is enough. Behavioural pin, if wanted:
+  in =ah-background-proc= tests, a taken-over tree that traps SIGTERM is SIGKILLed between 1 s and 5 s after
+  =kill= (expected per the contract table: no earlier than 5 s). Unix.

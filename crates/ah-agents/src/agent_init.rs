@@ -293,7 +293,10 @@ fn agent_launch_command(
 /// --stdio-bridge`, under `ah agent start --acp-stdio`). The agent is
 /// launched as [`spawn_and_initialize`] launches it (environment, working
 /// directory, process group), and its group is retired once it exits, so a
-/// helper it left behind does not outlive it.
+/// helper it left behind does not outlive it. With
+/// [`AgentInitConfig::group_watchdog`] the group is retired even when this
+/// process is killed and runs no code (`specs/ACP.md` § "Adapter Process
+/// Lifetime").
 pub async fn run_agent_with_inherited_stdio(
     command: &AcpLaunchCommand,
     config: &AgentInitConfig,
@@ -314,10 +317,88 @@ pub async fn run_agent_with_inherited_stdio(
     let (mut child, process_group) = spawned;
     #[cfg(not(unix))]
     let mut child = spawned;
+    // With nothing to overlap it with, the watchdog is armed at once: the
+    // agent runs unwatched only for the watchdog's own start-up. Held until
+    // the agent exits, it retires the group if this process is killed first
+    // (the bridge's caller stopping it with `SIGKILL`, say), helpers of the
+    // agent's included.
+    #[cfg(unix)]
+    let mut group_watchdog = start_group_watchdog(command, config, &process_group).await?;
+    #[cfg(unix)]
+    arm_group_watchdog(command, group_watchdog.as_mut(), &process_group).await?;
     let status = child.wait().await.context("Failed to wait for the agent process")?;
     #[cfg(unix)]
     process_group.retire(crate::agent_process_group::TERMINATION_GRACE).await;
+    #[cfg(unix)]
+    drop(group_watchdog);
     Ok(status)
+}
+
+/// Start the agent group's watchdog when `config` asks for one
+/// ([`AgentInitConfig::group_watchdog`]), right after the agent was spawned
+/// into `process_group`. On failure the group is retired, since the agent
+/// must not run unwatched, and the error names the agent.
+#[cfg(unix)]
+async fn start_group_watchdog(
+    command: &AcpLaunchCommand,
+    config: &AgentInitConfig,
+    process_group: &crate::agent_process_group::ProcessGroupRegistration,
+) -> Result<Option<crate::agent_process_group::watchdog::GroupWatchdog>> {
+    let Some(program) = &config.group_watchdog else {
+        return Ok(None);
+    };
+    // SAFETY: a PID query.
+    if !group_watchdog_serves(unsafe { libc::getpid() }) {
+        tracing::debug!(
+            "this process is its PID namespace's init: the kernel ends the agent's group with \
+             it, so no group watchdog is started"
+        );
+        return Ok(None);
+    }
+    match crate::agent_process_group::watchdog::GroupWatchdog::spawn(program, process_group) {
+        Ok(watchdog) => Ok(Some(watchdog)),
+        Err(error) => {
+            process_group.retire(crate::agent_process_group::TERMINATION_GRACE).await;
+            Err(anyhow::Error::new(error).context(format!(
+                "start the group watchdog of agent {}",
+                command.to_command_string()
+            )))
+        }
+    }
+}
+
+/// Whether a group watchdog can and need watch an owner whose PID is `owner`.
+/// Not when the owner is PID 1, the init of its PID namespace (the local
+/// sandbox runs `ah tui acp-client --stdio-bridge` as one): the watchdog
+/// takes reparenting to PID 1 as its owner's death, so it refuses such an
+/// owner, and it is not needed, since the kernel kills every process of a
+/// PID namespace when its init exits (`pid_namespaces(7)`,
+/// <https://man7.org/linux/man-pages/man7/pid_namespaces.7.html>).
+#[cfg(unix)]
+fn group_watchdog_serves(owner: libc::pid_t) -> bool {
+    owner > 1
+}
+
+/// Wait for a started watchdog to report itself armed
+/// ([`crate::agent_process_group::watchdog::ARM_TIMEOUT`]); on failure the
+/// agent's group is retired, as in [`start_group_watchdog`].
+#[cfg(unix)]
+async fn arm_group_watchdog(
+    command: &AcpLaunchCommand,
+    watchdog: Option<&mut crate::agent_process_group::watchdog::GroupWatchdog>,
+    process_group: &crate::agent_process_group::ProcessGroupRegistration,
+) -> Result<()> {
+    let Some(watchdog) = watchdog else {
+        return Ok(());
+    };
+    if let Err(error) = watchdog.armed(crate::agent_process_group::watchdog::ARM_TIMEOUT).await {
+        process_group.retire(crate::agent_process_group::TERMINATION_GRACE).await;
+        return Err(anyhow::Error::new(error).context(format!(
+            "arm the group watchdog of agent {}",
+            command.to_command_string()
+        )));
+    }
+    Ok(())
 }
 
 /// The agent's command as [`spawn_and_initialize`] launches it, not yet
@@ -514,24 +595,7 @@ pub async fn spawn_and_initialize(
     // agent unwatched is one spawn wide. It is armed (awaited) after the
     // handshake, which its own start-up overlaps.
     #[cfg(unix)]
-    let mut group_watchdog = match &config.group_watchdog {
-        Some(program) => {
-            match crate::agent_process_group::watchdog::GroupWatchdog::spawn(
-                program,
-                &process_group,
-            ) {
-                Ok(watchdog) => Some(watchdog),
-                Err(error) => {
-                    process_group.retire(crate::agent_process_group::TERMINATION_GRACE).await;
-                    return Err(anyhow::Error::new(error).context(format!(
-                        "start the group watchdog of agent {}",
-                        command.to_command_string()
-                    )));
-                }
-            }
-        }
-        None => None,
-    };
+    let mut group_watchdog = start_group_watchdog(command, config, &process_group).await?;
 
     // Extract stdin/stdout from the child process
     let stdin = child.stdin.take().context("Failed to get agent stdin")?;
@@ -586,17 +650,7 @@ pub async fn spawn_and_initialize(
     let agent_capabilities = AcpAgentCapabilities::from_initialize_response(&init_response);
 
     #[cfg(unix)]
-    if let Some(watchdog) = group_watchdog.as_mut() {
-        if let Err(error) = watchdog.armed(crate::agent_process_group::watchdog::ARM_TIMEOUT).await
-        {
-            // The agent must not run unwatched: retire it now.
-            process_group.retire(crate::agent_process_group::TERMINATION_GRACE).await;
-            return Err(anyhow::Error::new(error).context(format!(
-                "arm the group watchdog of agent {}",
-                command.to_command_string()
-            )));
-        }
-    }
+    arm_group_watchdog(command, group_watchdog.as_mut(), &process_group).await?;
 
     Ok(AgentInitResult {
         stdin_writer,
@@ -1259,5 +1313,22 @@ mod server_secret_tests {
             "{seen}"
         );
         assert!(!seen.contains("planted"), "{seen}");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod group_watchdog_owner_tests {
+    use super::group_watchdog_serves;
+
+    /// A PID namespace's init (PID 1, the local sandbox's
+    /// `ah tui acp-client --stdio-bridge`) gets no group watchdog: the
+    /// watchdog refuses that owner and the kernel ends the namespace's
+    /// processes with it. Any other owner gets one.
+    #[test]
+    fn no_group_watchdog_watches_a_pid_namespaces_init() {
+        assert!(!group_watchdog_serves(1));
+        assert!(!group_watchdog_serves(0));
+        assert!(group_watchdog_serves(2));
+        assert!(group_watchdog_serves(30_000));
     }
 }

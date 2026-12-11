@@ -34,7 +34,9 @@ use std::sync::Arc;
 use ah_domain_types::AccountChoice;
 use ah_rest_api_contract::{AccountPickerItems, AccountSwitchRequest};
 
-use super::account_picker::{account_picker_items, account_picker_options, choice_of_item_id};
+use super::account_picker::{
+    account_item_id, account_picker_items, account_picker_options, choice_of_item_id,
+};
 use super::account_popup::{AlternatesState, session_agent};
 use super::context_breakdown::SessionUsage;
 use super::context_endpoint::{EndpointView, format_cost};
@@ -237,8 +239,17 @@ impl AccountSwitchFlow {
                 self.picker.set_items(confirm_items);
                 self.shown = Some((Arc::clone(items), cost));
                 if let Some(to) = self.preselect.take() {
-                    // A miss keeps the first item highlighted; the name is not kept.
-                    let _ = self.picker.highlight_id(&to);
+                    // The named account opens at Switch Account's confirmation
+                    // (`specs/Handling-AH-URL-Scheme.md` § Intent delivery to
+                    // session viewers; SVSB-AREQ7: choosing an item opens the
+                    // confirmation), which still needs Confirm before anything
+                    // is sent. A miss, or an account that cannot be chosen,
+                    // keeps the list with the first item highlighted; the name
+                    // is not kept.
+                    // Items are keyed by their item id, not the account name.
+                    if self.picker.highlight_id(&account_item_id(&to)) {
+                        let _ = self.picker.handle(PickerInput::Activate);
+                    }
                 }
             }
             AlternatesState::NotAsked => {

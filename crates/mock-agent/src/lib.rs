@@ -278,6 +278,8 @@ mod tests {
                                 status: None,
                                 tool_execution: None,
                                 meta: None,
+                                verbatim: false,
+                                capture: None,
                             },
                         },
                         ResponseElement::AgentPlan {
@@ -357,6 +359,8 @@ mod tests {
                         status: Some("ok".into()),
                         tool_execution: None,
                         meta: None,
+                        verbatim: false,
+                        capture: None,
                     },
                 }
                 .into(),
@@ -690,6 +694,8 @@ mod tests {
                         status: None,
                         tool_execution: None,
                         meta: None,
+                        verbatim: false,
+                        capture: None,
                     },
                     meta: None,
                 }

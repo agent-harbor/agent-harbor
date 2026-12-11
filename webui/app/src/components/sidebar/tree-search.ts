@@ -10,6 +10,11 @@
  */
 
 import type { SearchCompletion } from '@agent-harbor/webui-shared/components/task-details/PageTopBar';
+import {
+  createSessionsSearchSource,
+  type SearchSource,
+  type SessionSearchServices,
+} from '@agent-harbor/webui-shared/lib/session-search-results';
 
 import { conversationPath } from '../../pages/home/config';
 import type { WorkspaceTreeApi } from './workspace-sidebar-services';
@@ -43,4 +48,51 @@ export async function treeSearchCompletions(
         kind: 'session',
       })),
   ].slice(0, 8);
+}
+
+/**
+ * The search box's source of Manager conversations (its page's own kind,
+ * `lib/session-search-results.ts`): the conversations of the tree whose
+ * titles hold every word of the query, each opening its page. Sessions come
+ * from the hub's session search, so the tree's sessions are not listed again.
+ * A kind the HSS2 catalogue does not name answers free text alone.
+ */
+export function createConversationsSearchSource(
+  tree: Pick<WorkspaceTreeApi, 'listConversations' | 'listSessions'>,
+): SearchSource {
+  return {
+    id: 'conversations',
+    items: 'conversations',
+    label: 'Conversations',
+    search: async request => {
+      const completions = await treeSearchCompletions(tree, request.query);
+      return completions
+        .filter(completion => completion.kind === 'conversation')
+        .map(completion => ({
+          key: `conversation:${completion.id}`,
+          kind: 'conversation',
+          title: completion.title,
+          badges: [],
+          href: completion.id,
+          links: [],
+        }));
+    },
+  };
+}
+
+/**
+ * The search box's kinds of item on every page of the shell's tree (the shell
+ * bar, the home and conversation pages, the workspace index;
+ * specs/Hub-Synced-Session-Search.md, "The search box (HSS4)"): the hub's
+ * sessions through `search` (absent: none), then the tree's Manager
+ * conversations, which answer free text alone.
+ */
+export function treeSearchBoxSources(
+  tree: Pick<WorkspaceTreeApi, 'listConversations' | 'listSessions'>,
+  search: SessionSearchServices | undefined,
+): SearchSource[] {
+  return [
+    ...(search ? [createSessionsSearchSource(search.searchSessions)] : []),
+    createConversationsSearchSource(tree),
+  ];
 }

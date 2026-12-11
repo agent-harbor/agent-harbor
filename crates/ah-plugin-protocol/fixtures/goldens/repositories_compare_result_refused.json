@@ -1,0 +1,11 @@
+{
+  "method": "repositories/compare-result",
+  "params": {
+    "requestId": "promotion-monitor:t1:9",
+    "plugin": "promotion-monitor",
+    "error": {
+      "code": "invalid",
+      "message": "plugin promotion-monitor: a comparison names heads or a branch prefix, not both"
+    }
+  }
+}

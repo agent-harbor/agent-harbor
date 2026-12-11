@@ -129,6 +129,18 @@
     {
       "if": { "properties": { "method": { "const": "repositories/register-result" } }, "required": ["method"] },
       "then": { "properties": { "params": { "$ref": "#/$defs/RepositoriesRegisterResultParams" } } }
+    },
+    {
+      "if": { "properties": { "method": { "const": "repositories/compare" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/RepositoriesCompareParams" } } }
+    },
+    {
+      "if": { "properties": { "method": { "const": "repositories/compare-result" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/RepositoriesCompareResultParams" } } }
+    },
+    {
+      "if": { "properties": { "method": { "const": "repositories/changed" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/RepositoriesChangedParams" } } }
     }
   ],
   "$defs": {
@@ -693,7 +705,12 @@
         "requestId": { "type": "string" },
         "plugin": { "type": "string" },
         "url": { "type": "string", "maxLength": 2048 },
-        "relations": { "type": "array", "items": { "$ref": "#/$defs/RepositoryRelationQuery" } }
+        "relations": { "type": "array", "items": { "$ref": "#/$defs/RepositoryRelationQuery" } },
+        "branchPrefix": {
+          "type": "string",
+          "maxLength": 255,
+          "description": "Protocol 1.8: list only the branches whose names start with this prefix (at most 255 bytes), at most 1000 by name with branchesTruncated when more match. Absent lists every branch, as in 1.7; a core of 1.7 ignores it as an unknown field."
+        }
       },
       "additionalProperties": true
     },
@@ -787,6 +804,87 @@
         "plugin": { "type": "string" },
         "canonical": { "type": "string" },
         "error": { "$ref": "#/$defs/RepositoriesQueryError" }
+      },
+      "additionalProperties": true
+    },
+    "RepositoriesCompareParams": {
+      "type": "object",
+      "description": "Protocol 1.8, Host -> Core: a plugin granted repositories.read compares one revision of a repository of its tenant, base, with each of heads (at most 64) or with each branch whose name starts with branchPrefix (at most 255 bytes; the first 1000 matching by name), exactly one of the two. Revisions resolve as a relation's do: a branch of the remote as the model names it or a full commit id; anything else answers unknown and never reaches Git. Tagged with the tenant like every routed line; a shared-tier envelope is refused. A core of an older minor drops it as an unknown method, and the host then answers the plugin itself with error code unavailable.",
+      "required": ["requestId", "plugin", "url", "base"],
+      "properties": {
+        "requestId": { "type": "string" },
+        "plugin": { "type": "string" },
+        "url": { "type": "string", "maxLength": 2048 },
+        "base": { "type": "string", "minLength": 1, "maxLength": 255 },
+        "heads": {
+          "type": "array",
+          "maxItems": 64,
+          "items": { "type": "string", "minLength": 1, "maxLength": 255 }
+        },
+        "branchPrefix": { "type": "string", "maxLength": 255 }
+      },
+      "additionalProperties": true
+    },
+    "CompareHead": {
+      "type": "object",
+      "description": "Protocol 1.8: one head compared with the base, echoing the head as asked (or the matching branch's name). known is false when the model or the mirror does not hold the head or the base: unknown, neither an error nor equal. When known: ahead (the commits the head has and the base lacks), behind (the reverse) and committedAt (the head tip's committer date, strict ISO 8601). Nothing else of a commit is returned.",
+      "required": ["head", "known"],
+      "properties": {
+        "head": { "type": "string" },
+        "known": { "type": "boolean" },
+        "ahead": { "type": "integer", "minimum": 0 },
+        "behind": { "type": "integer", "minimum": 0 },
+        "committedAt": { "type": "string" }
+      },
+      "additionalProperties": true
+    },
+    "CompareRemote": {
+      "type": "object",
+      "description": "Protocol 1.8: one remote of the compared repository: baseTip (the commit the base resolved to; absent when the model does not name it, and then every head is unknown), the heads in the order asked (or by name for a prefix), and truncated when a prefix matched more than 1000 branches.",
+      "required": ["heads"],
+      "properties": {
+        "baseTip": { "type": "string" },
+        "heads": { "type": "array", "items": { "$ref": "#/$defs/CompareHead" } },
+        "truncated": { "type": "boolean" }
+      },
+      "additionalProperties": true
+    },
+    "RepositoriesCompareResultParams": {
+      "type": "object",
+      "description": "Protocol 1.8, Core -> Host: the answer to one repositories/compare, echoing its requestId and plugin. Exactly one of remotes and error is set. An answer carries canonical, fetched (false: not fetched yet) and the tenant's remotes of that canonical form; error carries a query's codes (not-granted, shared-tier, invalid, unavailable, failed; not enumerated).",
+      "required": ["requestId", "plugin"],
+      "properties": {
+        "requestId": { "type": "string" },
+        "plugin": { "type": "string" },
+        "canonical": { "type": "string" },
+        "fetched": { "type": "boolean" },
+        "remotes": { "type": "array", "items": { "$ref": "#/$defs/CompareRemote" } },
+        "error": { "$ref": "#/$defs/RepositoriesQueryError" }
+      },
+      "additionalProperties": true
+    },
+    "ChangedBranch": {
+      "type": "object",
+      "description": "Protocol 1.8: one branch a round created (no old), moved, or deleted (no new), with its tips.",
+      "required": ["name"],
+      "properties": {
+        "name": { "type": "string" },
+        "old": { "type": "string" },
+        "new": { "type": "string" }
+      },
+      "additionalProperties": true
+    },
+    "RepositoriesChangedParams": {
+      "type": "object",
+      "description": "Protocol 1.8, Core -> Host notification: a remote of the canonical form canonical, which plugin holds a live interest in for the tenant the routing tag names, changed; sent only to that tenant's worker of that plugin. generation is the remote's model generation after the change; branches the ones created, moved or deleted; defaultChanged whether the default branch or its tip changed; state the remote's new state when only its state changed (not enumerated). Not durable: a hint to read again, never the state itself. A host of an older minor drops it as an unknown method.",
+      "required": ["plugin", "canonical", "generation"],
+      "properties": {
+        "plugin": { "type": "string" },
+        "canonical": { "type": "string" },
+        "generation": { "type": "integer", "minimum": 0 },
+        "branches": { "type": "array", "items": { "$ref": "#/$defs/ChangedBranch" } },
+        "defaultChanged": { "type": "boolean" },
+        "state": { "type": "string" }
       },
       "additionalProperties": true
     }

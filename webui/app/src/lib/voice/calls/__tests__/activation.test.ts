@@ -113,4 +113,20 @@ describe('the call activation mode', () => {
     expect(() => control.setMode('hold' as CallActivationMode)).not.toThrow();
     expect(control.mode()).toBe('hold');
   });
+
+  it("toggle (the compact call bar's microphone button) mutes and unmutes in every mode", () => {
+    for (const mode of ['open', 'click', 'hold'] as const) {
+      const { fake, control } = make();
+      control.setMode(mode);
+      const before = control.talking();
+      control.toggle();
+      expect(control.talking()).toBe(!before);
+      expect(fake.muted()).toBe(before);
+      control.toggle();
+      expect(control.talking()).toBe(before);
+      expect(fake.muted()).toBe(!before);
+      // The mode is the user's choice; the toggle doesn't change it.
+      expect(control.mode()).toBe(mode);
+    }
+  });
 });

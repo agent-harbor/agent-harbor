@@ -544,4 +544,35 @@ test.describe('Status row chips on the task details page (WPAR-AREQ1, WPAR-AREQ2
       }
     }
   });
+  /**
+   * M9e, the app's fallback, the WebUI half (`specs/Intents.md` § Open a session
+   * popup, "Does"): the task page's `?panel=` opens the popup it names with the
+   * page, with no click; `version` names no WebUI popup and opens none. The
+   * desktop app opens this route when no live viewer takes a popup link.
+   */
+  async function openAtPanel(page: Page, panel: string) {
+    await page.setViewportSize({ width: 1800, height: 1000 });
+    await page.goto(`/tasks/${sessionId}?panel=${panel}`, { waitUntil: 'domcontentloaded' });
+    await expect(page.locator('body')).toHaveAttribute('data-hydrated', 'true', {
+      timeout: 30_000,
+    });
+    await expect(page.getByTestId('task-details-status-bar')).toBeVisible({ timeout: 30_000 });
+    // No click: the page is as the desktop app leaves it, and a click elsewhere
+    // would close the popup (an outside click closes it).
+  }
+
+  for (const panel of ['cost', 'context'] as const) {
+    test(`?panel=${panel} opens the ${panel} popup with the page`, async ({ page }) => {
+      await openAtPanel(page, panel);
+      await expect(page.getByTestId(`${panel}-popup`)).toBeVisible({ timeout: 20_000 });
+      const other = panel === 'cost' ? 'context' : 'cost';
+      await expect(page.getByTestId(`${other}-popup`)).toHaveCount(0);
+    });
+  }
+
+  test('?panel=version opens the page with no popup', async ({ page }) => {
+    await openAtPanel(page, 'version');
+    await expect(page.getByTestId('cost-popup')).toHaveCount(0);
+    await expect(page.getByTestId('context-popup')).toHaveCount(0);
+  });
 });

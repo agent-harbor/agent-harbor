@@ -1,0 +1,59 @@
+#+TITLE: Cross-agent selectors resolve across the organization and send to the first of several matches
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-05
+  :observed_in: agent-harbor agents 0d0a59c40a14, reading crates/ah-rest-server/src/cross_agent_human.rs and cross_agent_directory.rs
+  :area: crates/ah-rest-server/src/cross_agent_directory.rs (LiveDirectorySources, populate_directory), crates/ah-rest-server/src/cross_agent_human.rs (the send handler), crates/ah-rest-api-contract/src/cross_agent_messaging.rs (Directory::resolve), ah-lib/roles/fragments/session-capabilities*.md
+  :spec: specs/Cross-Agent-Messaging.md § Scope of a selector, § Several matches
+  :owner: cross-agent-messaging
+  :severity: medium
+  :END:
+
+* Observed
+
+  - =LiveDirectorySources= is built per organization (=org_id=, every session
+    =list_sessions_for_tenant= returns, the org's executor inventory), so an
+    =os== or =role:= selector matches sessions and executors of every
+    workspace and campaign of the organization.
+  - The send handler dispatches to =resolved[0]= when a selector matches
+    several recipients ("Dispatch to the primary (first) resolved recipient;
+    the full resolved set is returned for the requesting agent's
+    confirmation"), so the message is sent before the sender has chosen.
+  - Reachability is the session's status only (=session_reachable=): a
+    dormant session on an executor whose enrollment was revoked stays a
+    match.
+
+* Expected
+
+  The spec sections above: a selector (=by_capability=, =by_role=) resolves
+  within the sender's campaign (agents) or workspace, people through the
+  workspace's Organizational Context; only recipients whose standing is
+  current match (an executor's enrollment in force, a person's role binding
+  and grant in force); several matches send nothing and answer with the
+  matches for the sender to choose one by id; an escalation chain is one
+  recipient delivered in order; no match in scope is not widened to the
+  organization. =by_id= and =by_responsibility= are not narrowed.
+
+* Fix
+
+  1. Give =LiveDirectorySources= the sender's scope (its campaign when the
+     session runs in one, else its workspace) and filter sessions, standing
+     agents and executors by it; filter by executor enrollment state.
+  2. In the send handler, answer a selector with more than one match with a
+     decision such as =several_matches= and the candidates, and send nothing.
+  3. Update the capabilities fragment and its lite form (done with the spec:
+     they now say a selector reaches the sender's workspace or campaign and
+     lists several matches).
+  4. Tests over the real directory with two workspaces: a Windows builder in
+     the other workspace is not a match (control: the same builder in the
+     sender's workspace is); two builders in scope send nothing and list both;
+     a builder on a revoked executor is not a match.
+
+* Confirmation
+
+  No test kept yet. The owning code is Rust, whose test harness has no strict
+  expected-failure marker, and a test here needs a workspace build. Not run:
+  by reading, step 4's tests should fail at =0d0a59c40a14= on every assertion
+  except the controls.

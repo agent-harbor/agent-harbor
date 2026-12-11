@@ -211,6 +211,44 @@ impl Scope {
     pub fn policy_scope_ref(self) -> ah_config_types::policy_floor::ScopeRef {
         ah_config_types::policy_floor::ScopeRef::new(self.policy_tag(), self.trust_tier())
     }
+
+    /// What kind of layer this scope is, for key-scope admission
+    /// (`ah_config_types::key_scopes`; `specs/Configuration.md` § "The
+    /// scopes": a `host` key is admitted from the built-in defaults and the
+    /// system, managed and user files, from the reading process's own input
+    /// only where declared, and never from a workspace file, a database layer
+    /// or a repository's files).
+    ///
+    /// Wildcard-free, as [`Scope::trust_tier`] is: a new scope is a compile
+    /// error here until somebody states which layers it belongs with.
+    pub const fn layer_class(self) -> ah_config_types::key_scopes::LayerClass {
+        use ah_config_types::key_scopes::LayerClass;
+        match self {
+            Scope::BuiltIn | Scope::System | Scope::Managed | Scope::User => LayerClass::Host,
+            Scope::Env | Scope::CliConfig | Scope::Flags => LayerClass::ProcessInput,
+            Scope::DbOrg
+            | Scope::DbTeam
+            | Scope::WorkspaceFile
+            | Scope::DbWorkspace
+            | Scope::Repo
+            | Scope::DbRepo
+            | Scope::RepoUser => LayerClass::WorkspaceOrDatabase,
+        }
+    }
+
+    /// The layer at this scope, loaded at `tier`, as a scope refusal names
+    /// it: the workspace file with whether its revision is the enrolled one,
+    /// every other layer with its tier.
+    pub fn layer_label(self, tier: ah_config_types::policy_floor::ConfigScopeTier) -> String {
+        use ah_config_types::policy_floor::ConfigScopeTier;
+        match (self, tier) {
+            (Scope::WorkspaceFile, ConfigScopeTier::Configured) => {
+                "workspace-file (enrolled revision)".to_string()
+            }
+            (Scope::WorkspaceFile, _) => "workspace-file (not the enrolled revision)".to_string(),
+            (scope, tier) => format!("{} ({tier})", scope.policy_tag()),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -394,11 +432,57 @@ pub struct Provenance {
     /// one workspace-file layer, so one entry per scope is one entry per layer.
     /// Read it through [`Provenance::trust_tier`].
     pub layer_tiers: BTreeMap<Scope, ah_config_types::policy_floor::ConfigScopeTier>,
-    /// Pins an **untrusted** layer (`repo`, `repo-user`) declared that the
-    /// engine did not apply, in resolution order. See [`PinRefusal`] for the
+    /// Pins a layer declared that the engine did not apply, in resolution
+    /// order: an **untrusted** layer's (`repo`, `repo-user`) beyond what it
+    /// may pin, and any layer's pin on a daemon-wide key it may not set. See [`PinRefusal`] for the
     /// two reasons and `specs/Configuration.md` §"Non-overridable pins
     /// (generalized)" for the rule.
     pub refused_pins: Vec<RefusedPin>,
+    /// Values the loader removed from a layer because the key's scope does
+    /// not admit that layer (`ah_config_types::key_scopes`): a daemon-wide key
+    /// set in a workspace file, a database layer, a repository's files, or a
+    /// process input it does not declare. In resolution order. See
+    /// `specs/Configuration.md` § "Enforcement at load".
+    pub scope_refusals: Vec<ScopeRefusal>,
+}
+
+/// One value a layer set that the loader did not take, because the key's
+/// scope does not admit the layer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScopeRefusal {
+    /// The dotted key the layer set.
+    pub key: String,
+    /// The layer's scope.
+    pub scope: Scope,
+    /// The tier the layer was loaded at (for the workspace file, whether its
+    /// revision is the enrolled one).
+    pub tier: ah_config_types::policy_floor::ConfigScopeTier,
+    /// The key's declared scope.
+    pub key_scope: ah_config_types::key_scopes::KeyScope,
+    /// The value the layer requested. Reported by `--explain` and
+    /// `--explain-security` as they report other values; the loader's
+    /// warning never prints it.
+    pub value: J,
+    /// The file the layer was read from, when it was one.
+    pub origin: Option<std::path::PathBuf>,
+}
+
+impl ScopeRefusal {
+    /// The layer, as `refused:` names it.
+    pub fn layer_label(&self) -> String {
+        self.scope.layer_label(self.tier)
+    }
+
+    /// Why the layer may not set the key, without the value.
+    pub fn reason(&self) -> &'static str {
+        match self.scope.layer_class() {
+            ah_config_types::key_scopes::LayerClass::ProcessInput => {
+                "a daemon-wide key is not read from the environment, --config or command line \
+                 unless its declaration admits them"
+            }
+            _ => "a daemon-wide key is not read from workspace, database or repository layers",
+        }
+    }
 }
 
 impl Provenance {
@@ -444,16 +528,23 @@ pub enum PinRefusal {
     /// every scope's request; a pin would mask a stricter request from a
     /// higher layer before the floor could see it.
     SecurityCritical,
+    /// The pinned path is, or contains, a daemon-wide key the pinning layer
+    /// may not set (`ah_config_types::key_scopes`). A workspace, database or
+    /// repository layer cannot set such a key, so it cannot pin it either:
+    /// a pin would mask the user's own value out of the merge
+    /// (`specs/Configuration.md` § "Enforcement at load", step 2). Recorded
+    /// for any layer, trusted or not.
+    OutOfScope,
 }
 
-/// One pin an untrusted layer declared that the engine did not apply.
+/// One pin a layer declared that the engine did not apply.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RefusedPin {
     /// The refused dotted path: the declared entry for
     /// [`PinRefusal::SetsNothing`], the set leaf for
     /// [`PinRefusal::SecurityCritical`].
     pub key: String,
-    /// The untrusted scope that declared it.
+    /// The scope that declared it.
     pub scope: Scope,
     /// Why it was not applied.
     pub reason: PinRefusal,
@@ -468,6 +559,9 @@ impl PinRefusal {
             }
             PinRefusal::SecurityCritical => {
                 "it is a security-critical key, which an untrusted layer may narrow but not pin"
+            }
+            PinRefusal::OutOfScope => {
+                "it is a daemon-wide key, which this layer may not set, so it may not pin it"
             }
         }
     }
@@ -487,7 +581,7 @@ impl Provenance {
     pub fn pin_covering(&self, key: &str) -> Option<(&str, Scope)> {
         self.pinned_by
             .iter()
-            .filter(|(pin, _)| path_covers(pin, key))
+            .filter(|(pin, scope)| path_covers(pin, key) && pin_binds(**scope, key))
             .min_by_key(|(pin, scope)| (**scope, pin.len()))
             .map(|(pin, scope)| (pin.as_str(), *scope))
     }
@@ -509,7 +603,9 @@ impl Provenance {
         self.pinned_by
             .iter()
             .filter(|(pin, scope)| {
-                **scope < target && (path_covers(pin, key) || path_covers(key, pin))
+                **scope < target
+                    && (path_covers(pin, key) || path_covers(key, pin))
+                    && pin_binds(**scope, key)
             })
             .min_by_key(|(pin, scope)| (**scope, pin.len()))
             .map(|(pin, scope)| (pin.as_str(), *scope))
@@ -548,6 +644,28 @@ impl Provenance {
     pub fn refused_pins_for<'a>(&'a self, key: &'a str) -> impl Iterator<Item = &'a RefusedPin> {
         self.refused_pins.iter().filter(move |refused| path_covers(&refused.key, key))
     }
+
+    /// The scope refusals that concern `key`: of `key` itself or of a key
+    /// inside it.
+    pub fn scope_refusals_for<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> impl Iterator<Item = &'a ScopeRefusal> {
+        self.scope_refusals.iter().filter(move |refusal| path_covers(key, &refusal.key))
+    }
+
+    /// How many values the loader refused from the layer at `scope` because
+    /// of their keys' scopes (`ah config --explain`).
+    pub fn scope_refusal_count(&self, scope: Scope) -> usize {
+        self.scope_refusals.iter().filter(|refusal| refusal.scope == scope).count()
+    }
+}
+
+/// Whether a pin declared by the layer at `scope` binds `key`: always, unless
+/// `key` is a daemon-wide key that layer may not set (the loader exempts such
+/// a key from the masking of a pin on a table containing it).
+pub fn pin_binds(scope: Scope, key: &str) -> bool {
+    ah_config_types::key_scopes::admits(key, scope.layer_class())
 }
 
 /// A configuration write refused because a pin bound below the target scope

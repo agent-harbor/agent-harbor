@@ -1,0 +1,66 @@
+#+TITLE: AHR-Event-Fusion says fusion computes an indicator_line and stores it in RecSnapshot; the record has no such field and replay computes it
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/AHR-Event-Fusion.md, crates/ah-recorder/src/format.rs, crates/ah-recorder/src/terminal_state.rs, crates/ah-recorder/src/event_fusion.rs
+  :kind: stale
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/AHR-Event-Fusion.md vs ah-recorder AHR format
+  :END:
+
+* Observed
+  The spec says the record carries the line:
+  - specs/AHR-Event-Fusion.md § Snapshot Indicator Positioning, lines 1566-1586@0abed1535a: "The `RecSnapshot` record
+    stores two pieces of positioning information: 1. `anchor_byte` (u64) ... 2. `indicator_line` (u32) — the line
+    number in the terminal output where the snapshot indicator should be drawn. Computed by the fusion layer when
+    writing the record, by examining the terminal state at `anchor_byte`." It adds that this "is more precise than
+    computing it from `anchor_byte` alone because the fusion layer has context about which event triggered the
+    snapshot."
+  - § Event Pipeline, lines 239-240: `FLUSH` "Compute indicator_line from terminal state at snapshot.pty_offset" and
+    "Write RecSnapshot { snapshot_id, anchor_byte, indicator_line }".
+  - § Testing Strategy, line 1848: "Verify snapshot anchor_byte and indicator_line values".
+
+  The code does not store it:
+  - `RecSnapshot` (crates/ah-recorder/src/format.rs:482@0abed1535a) has `header`, `snapshot_id`, `anchor_byte`,
+    `expected_event_idx`, `observed_event_idx` and `label`, and no `indicator_line`. `rg -n indicator_line
+    crates/ah-recorder/src/format.rs crates/ah-recorder/src/event_fusion.rs` finds nothing.
+  - `EventFusionBuffer::flush_correlated` (crates/ah-recorder/src/event_fusion.rs) builds
+    `RecSnapshot::new(ts, snapshot_id, pty_byte_offset, expected_idx, event_idx, label)` and computes no line.
+  - The line is computed at replay, from `anchor_byte` and the agent's tool markers:
+    `TerminalState::compute_indicator_lines` (crates/ah-recorder/src/terminal_state.rs:2518@0abed1535a) "placed on
+    the blank line immediately before that marker. If no marker is found ahead, `indicator_line` stays `None`". It is
+    tested by `test_indicator_line_snaps_before_next_*` in the same file.
+
+* Expected
+  The spec should describe the shipped design: the AHR stores `anchor_byte` (and the event indices and label), and
+  the reader computes the indicator line from the terminal state and tool markers. Alternatively, the format gains
+  the field and the fusion layer fills it in, as the spec says. Today a reader written from the spec expects a field
+  the writer never emits.
+
+* Evidence
+  Inferred from reading the code at 0abed1535a; nothing was run. Read: `RecSnapshot` and its `write_to`
+  (format.rs), `EventFusionBuffer::flush_correlated` and `flush_timed_out` (event_fusion.rs),
+  `TerminalState::compute_indicator_lines` (terminal_state.rs). Searched `rg -n indicator_line crates --type rust`:
+  every hit is in TerminalState and its snapshot model, none in the on-disk record. The spec text is the same at the
+  GitHub tip f358c1fb7f.
+
+* Suggested direction
+  Fix the spec: § Snapshot Indicator Positioning, the § Event Pipeline diagram and § Testing Strategy should say
+  that replay computes the line (`compute_indicator_lines`) and why (markers are per agent and are read in the
+  rendered terminal). Adding the field instead would mean a format change and a writer that has the terminal model,
+  which the fusion buffer does not.
+
+* Related
+  - issues/2026-12-10-three-documents-give-three-rec-snapshot-layouts.org (filed after 0abed1535a, at the tip): the
+    REC_SNAPSHOT byte layout disagrees between specs/ah-agent-record.md, the forking spec and the writer. That is a
+    different defect, but whoever fixes it should check this spec as well.
+  - milestones/AHR-Event-Fusion.milestones.org M1 plans a logical sequence number on RecSnapshot. It does not cover
+    indicator_line.
+
+* Confirmation
+  Not yet confirmed. A doc-conformance check: a unit test in crates/ah-recorder (format tests) writes a
+  `RecSnapshot` with `write_to`, reads it back with `AhrReader`, and asserts the decoded field set. Then either
+  remove `indicator_line` from specs/AHR-Event-Fusion.md, or add the field and assert it round-trips with the value
+  `compute_indicator_lines` gives for a fixture screen. Exact comparison; platform-independent.

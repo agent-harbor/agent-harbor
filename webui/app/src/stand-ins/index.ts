@@ -28,6 +28,7 @@ export { createMockDashboardServices, defaultDashboardFixture } from './dashboar
 export { createFixtureHomeApi } from './home';
 export { createFakeInbox, FakeInboxProvider, storyInboxItems } from './inbox';
 export { createStandInSearch } from './search';
+export { createStandInSessionSearch } from './session-search';
 export { createStandInWorkspaceSidebarServices } from './sidebar';
 export { createStandInUiActions } from './ui-actions';
 export { createMockTaskDetailsServices, defaultTaskDetailsFixture } from './task-details';

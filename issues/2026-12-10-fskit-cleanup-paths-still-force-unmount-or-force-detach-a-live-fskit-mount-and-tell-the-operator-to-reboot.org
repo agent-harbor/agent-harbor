@@ -1,0 +1,101 @@
+#+TITLE: FSKit cleanup paths still force-unmount or force-detach a live FSKit mount, run the SIP-blocked kickstart and tell the operator to reboot, contrary to the clean-umount-only teardown
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: =scripts/cleanup-test-filesystems.sh= (=offer_fskit_recovery=, =print_fskit_manual_recovery=); =scripts/cleanup-leaked-fskit-attachments.sh=; =scripts/detach-cache-image-attachments.sh=; =crates/agentharborfs/src/modes/fskit.rs= (=FSKitState::drop=, =teardown=)
+  :spec: =specs/AgentHarborFS/FsKit-Resource-Management.md= (A2, A3, A4; § 1 teardown order; § 3.1 Prevention; § 3.4 Recovery; Rationale)
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-ahfs, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  1. =scripts/cleanup-test-filesystems.sh:59-109@3ea0520f05=. When the cache
+     directory still has a mount under it, or cannot be removed (=:330-336=,
+     =:360-365=), =offer_fskit_recovery= offers (interactively) and runs:
+     #+begin_example
+     sudo launchctl kickstart -k system/com.apple.filesystems.fskitd || true
+     sudo launchctl kickstart -k system/com.apple.fskit.fskit_helper || true
+     sudo /sbin/umount -f "$FSKIT_MOUNT_POINT" 2>/dev/null || true
+     sudo /sbin/umount -f "$FSKIT_BUMP_MOUNT_POINT" 2>/dev/null || true
+     #+end_example
+     and, non-interactively, prints the same commands plus "If the mountpoint
+     still returns Input/output error after restarting FSKit, rebooting macOS may
+     be required." That is exactly the case the reset script refuses (a live
+     mount), so the escalation the script ran earlier (=reset-fskitd.sh= at =:291=)
+     is followed by a forced unmount of that live mount. The comment at =:246-249=
+     still says =ah system unmount-fskit= "handles unmount (with force fallback)";
+     it does not (=crates/ah-cli/src/system.rs= unmounts cleanly only).
+  2. =scripts/cleanup-leaked-fskit-attachments.sh:97-107= and
+     =scripts/detach-cache-image-attachments.sh:91-104= run a clean =umount= of the
+     device's mount, ignore its failure (=|| true=), and then
+     =hdiutil detach "$dev" || hdiutil detach -force "$dev"=. When the clean
+     umount failed because the FSKit volume is live, the device is force-detached
+     under it. =reset-fskitd.sh:7-9= itself lists "a force-detach of a live backing
+     device" among the unclean teardowns that leave phantom registrations. The
+     first sweep matches any attachment whose image path contains
+     =agentharborfs-fskit-= (=:60-79=), which includes another session's or another
+     worktree's live test mount; its header calls it "safe to run at any time".
+  3. =crates/agentharborfs/src/modes/fskit.rs:209-227=, the =FSKitState= =Drop=
+     guard: a clean =umount= whose result is discarded, then
+     =hdiutil detach -force <device>= unconditionally. =teardown= (=:1117-1127=)
+     refuses to force and, when the clean umount fails, puts the state back
+     (=*guard = Some(state)=) and returns the error, so the =Drop= that follows
+     force-detaches the device of the mount it just declined to force.
+  4. Reboot advice the spec retired: =cleanup-leaked-fskit-attachments.sh:15-20,32-35,153-162=
+     ("fskitd is SIP-protected and cannot be restarted, so a REBOOT is required"),
+     =modes/fskit.rs:200-202= ("recovery then requires a reboot").
+
+  Severity: each path can create the zombie registration / pinned device that
+  the spec says wedges FSKit for every file system on the machine; two of them
+  run without the operator choosing to force anything.
+
+* Expected
+
+  =specs/AgentHarborFS/FsKit-Resource-Management.md@3ea0520f05=:
+  - A2 (=:35-41=): =fskitd= "cannot be restarted with =launchctl kickstart -k ...=
+    (SIP: "Operation not permitted")".
+  - A3/A4 (=:42-52=): a forced unmount of a live FSKit mount leaves a zombie;
+    "Clean =umount= is the only correct teardown."
+  - § 1 (=:77-80=): "teardown is children before parents — clean =umount=
+    (registration) *before* =hdiutil detach= (device)".
+  - § 3.1 (=:113-125=): "Forced unmounts are removed from every AgentHarborFS
+    teardown path", naming these scripts and "The best-effort =Drop= guard uses
+    clean =umount=".
+  - § 3.4 (=:191=): "=cleanup-test-filesystems.sh= escalates to this instead of
+    instructing a reboot"; A5 (=:53-57=): =killall fskitd= is the reboot-free reset.
+
+  Proposed: when the clean umount fails, do not detach (leave the attachment
+  for =reset-fskitd= / =ah system recover-agentharborfs-wedge= and report it);
+  drop =offer_fskit_recovery='s kickstart and =umount -f= in favour of
+  =reset-fskitd.sh= / the daemon reset; replace the reboot texts with the reset;
+  limit the sweep to attachments whose owning process is gone.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run. A run needs macOS.
+
+  - The daemon's =RecoverAgentHarborFsWedge= also force-unmounts, but only after
+    killing the extension (A3 says =fskitd= then removes the registration
+    itself); see the companion issue on § 3.5 for that path.
+  - The code side is wrong; the spec reflects the validated behaviour.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  On macOS: mount an FSKit test volume, keep a file open on it (=sleep 1000 <
+  <mount>/f &=), run =scripts/cleanup-leaked-fskit-attachments.sh=, then
+  =plutil -p "/Library/Application Support/livefsd/settings.plist"= and =mount=:
+  today the device is force-detached and a =mountedOn= registration can outlive
+  it (F1/F3). Expected: the sweep leaves the busy mount alone and says so. A
+  shell test can stub =umount= to fail and assert that =hdiutil detach -force= is
+  never invoked after it.

@@ -1,0 +1,55 @@
+#+TITLE: The runway to rotation (AL-AREQ13) is served on every account but no account-limits dashboard surface shows it
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-cli/src/credentials/dense_table.rs, crates/ah-cli/src/credentials/status.rs, crates/ah-tui/src/account_limits, webui/shared/src/viewmodel/account-limits-vm.ts
+  :kind: divergence
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Account-Limits-Dashboard.md vs ah-cli / ah-tui / WebUI account-limits surfaces
+  :END:
+
+* Observed
+  Spec, AL-AREQ13 (line 399-402@0abed1535a): "For each account and window the dashboard and the session viewer
+  state how long until the account needs rotating, at the rate the whole fleet is using it now."
+  § Pacing and the underutilization score, "Runway (AL-AREQ13)", line 1387-1389@0abed1535a: "REST serves it as
+  `runway: {rolling_5h?, weekly?: {state, at_ms, rate_pct_per_hour}, binding}` beside `limit_eta`; the CLI's account
+  view and the TUI limits page show it next to the ETA."
+
+  Code: the hub computes and serves it (~ah_account_limits::runways_with~, crates/ah-account-limits/src/runway.rs:223@0abed1535a;
+  ~runway: Option<AccountRunways>~ in crates/ah-rest-api-contract/src/account_limits.rs:424@0abed1535a), and the session
+  viewer's status row renders it (Status-Row-And-Cost-Meter M7, ~runway_segment~). No dashboard surface reads it:
+  - CLI: the only occurrences of ~runway~ under crates/ah-cli/src/credentials are fixture constructors setting
+    ~runway: None~ (dense_table.rs:304@0abed1535a, status.rs:4268@0abed1535a); ~rg -n -i runway crates/ah-cli/src/credentials~
+    finds no rendering in ~ah account-limits ACCOUNT~ / ~ah credentials status ACCOUNT~.
+  - TUI limits page: ~rg -n -i runway crates/ah-tui/src/account_limits~ → no match.
+  - WebUI dashboard: ~rg -n -i runway webui/shared/src/viewmodel/account-limits-vm.ts~ and the account-limits page/tests → no match.
+  ~ah_account_limits_hub::dense~ only sets ~runway: None~ (dense.rs:1020@0abed1535a).
+
+* Expected
+  Per line 1388, the CLI's account view and the TUI limits page show each window's runway next to its ETA; per
+  AL-AREQ13, the dashboard (WebUI) states it too.
+
+* Evidence
+  Inferred from reading and searching at 0abed1535a; nothing was run. Searches as listed above; M7 of
+  milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org (status completed) delivers the hub's runway and the
+  status-row segment only, and neither milestones/2026-10-21-Account-Limits-Dashboard.milestones.org nor
+  milestones/2026-11-04-Account-Limits-Dashboard-Hub-and-Later.milestones.org mentions the runway.
+
+  Re-checked at f358c1fb7f: still present.
+
+* Suggested direction
+  Either render ~runway~ in the account detail of ~ah account-limits~ / ~ah credentials status~ and the TUI limits page
+  (and the WebUI row detail), or, if the operator's 2026-12-02 decision that "the runway leaves the default templates"
+  means the dashboard should not show it, amend line 1388 and AL-AREQ13 to name the session viewer only.
+
+* Related
+  specs/Session-Viewer-Status-Bar.md SVSB-AREQ7; milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org M7;
+  specs/CLI/account-limits.md (does not mention the runway).
+
+* Confirmation
+  Not yet confirmed. Test idea: in the ~ah account-limits~ CLI tests (crates/ah-cli/tests), serve an account whose
+  ~runway.rolling_5h = {state: exhausts_at, at_ms: now+40min, rate_pct_per_hour: 30}~ and assert the account view
+  prints a runway line for the 5h window (actual: none). Same for the TUI limits page snapshot test and the WebUI
+  view-model test. Exact string comparison; all platforms.

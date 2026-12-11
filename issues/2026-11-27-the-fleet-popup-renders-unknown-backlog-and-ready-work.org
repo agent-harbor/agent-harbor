@@ -1,0 +1,78 @@
+#+TITLE: The Fleet popup and the WebUI fleet summary show an unknown backlog and unknown ready work only as "not known", pending their owners' rendering
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-27
+  :observed_in: agent-harbor @ b31bd3181a
+  :area: crates/ah-background/src/fleet_popup, webui/shared/src/lib/fleet-summary
+  :END:
+
+* Observed
+
+  FBAL-M2 changes the balance snapshot contract. These are decisions of
+  2026-11-27 (the operator, and agent-upgrades following the operator's
+  scope decision), recorded in specs/Fleet-Balance/Balance-Model.md and
+  specs/Schemas/fleet-balance-snapshot.v1.schema.json:
+
+  1. A server with no source of ready work hosts no checkout of a workspace,
+     so it has no daemon workspace index. It now reports:
+     - =unknown.backlog= = 1 (a new, optional 0/1 field, like
+       =unknown.operator=);
+     - every pool's =backlog=, and the total's, as =null=;
+     - =fleet.work.ready= as =null=;
+     - the state =unknown=.
+     It reported 0 ready work before.
+  2. =rented_compute_idling=: =idle_hours= is the elapsed idle time only,
+     and a new =projected_idle_hours= runs to the auto-stop (=null= without
+     one). Fleet-Popup.md's "idle for more than an hour" reads =idle_hours=.
+  3. In the shared fixtures, every snapshot gains =unknown.backlog: 0=, and
+     a new scenario =backlog-unknown= (=snapshots/backlog-unknown.json=)
+     appears in =fixtures/fleet-balance/scenarios.json=. In
+     =perishable-surplus=, =managed-tee-1='s =idle_hours= goes from 2.5 to
+     0.75, with =projected_idle_hours= 2.5.
+  4. Fleet-Popup.md § Work: running and ready work can overlap, because
+     nothing links a session to its milestone, so running plus ready is an
+     upper bound. When =fleet.work.ready= is =null=, the row shows ready work
+     as not known, not 0.
+
+  Both consumers read =backlog= and =fleet.work.ready= as plain numbers:
+  - =crates/ah-background/src/fleet_popup/reads.rs=: =BalancePool.backlog=
+    and =FleetWork.ready= are =f64=;
+  - =webui/shared/src/lib/fleet-summary/model.ts=: =backlog: number=.
+  A snapshot with =null= there failed to deserialize in the popup. The FBAL-M2
+  landing therefore makes both readers tolerate =null=, narrowly: the type
+  becomes optional or nullable, the value renders as "not known", and one
+  reader test per consumer runs on the =backlog-unknown= fixture. Nothing
+  more, so the landing does not break a consumer (agent-upgrades,
+  2026-11-27).
+
+* Expected
+
+  The refined rendering belongs to the consumers' owners:
+  - *fleet-popup* (STL-M14, =crates/ah-background/src/fleet_popup=);
+  - *the WebUI fleet summary* (=webui/shared/src/lib/fleet-summary=, the
+    Fleet-Summary.md dialog).
+
+  Each should decide how an unknown backlog reads beyond "not known":
+  - the headline;
+  - the Ready work row and bar;
+  - the bottleneck sentence;
+  - the accessibility names;
+  - whether the =backlog-unknown= scenario joins its own scenario list and
+    screenshot cases (the popup's =FLEET_FIXTURE_SCENARIOS= does not include
+    it yet);
+  - showing =projected_idle_hours=, if wanted.
+
+* Evidence
+
+  - FBAL-M2's contract change: the =fbal-feed= branch, the =UnknownInputs=,
+    =PoolBalance= and =FleetWork= types in
+    =crates/ah-rest-api-contract/src/fleet_balance.rs=, and the schema.
+  - The narrow reader changes and their tests are in the same landing.
+
+* Related
+
+  - =milestones/2026-11-18-Fleet-Balance-Feed.milestones.org= FBAL-M2.
+  - =milestones/2026-11-18-Slint-Tray-and-Launcher.milestones.org= STL-M14.
+  - =specs/Fleet-Balance/Fleet-Popup.md= § Work; =specs/Fleet-Balance/Fleet-Summary.md=.

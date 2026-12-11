@@ -934,7 +934,25 @@ unreviewed notes, into proposals the user reviews.
   [Voice-Transcription.md](Voice-Transcription.md#real-use-data-collection)'s directory modes
   and redaction; its audio is deleted after `retention_days`, while the transcript stays until the
   user reviews or deletes the note.
-- **Listing:** the WebUI's Notes page, and one inbox item, "N unreviewed notes".
+- **Ownership:** _Approved 2026-12-10 by ZK (mobile-pwa: serverOrigin, caller-own notes, notes as drafts)._ Notes are drafts, with the same sharing as
+  other drafts. A note draft is a draft of its capturer's personal profile, and
+  [Organizations-and-Teams.md § Resource Ownership](Organizations-and-Teams.md#resource-ownership)
+  says who reaches it: its capturer, and organization operators. Any other member would reach it
+  only through a share, and notes have no share action, so no other member reaches one.
+  - The standard listings (the Notes page and the inbox) show only the caller's own notes.
+  - An organization operator finds another member's notes on that member's profile, which lists
+    them with an explicit owner filter, as that section's lists do. Not built yet: the owner
+    filter and the operator's access to another member's notes.
+  - An operator may read those notes and play their audio. Deleting, distilling and reviewing a
+    note stay its capturer's alone.
+  - On a single-user hub every note is the local owner's, so nothing is hidden.
+  - On a hub with users, a credential that names no user has no notes. A note stored before the
+    hub kept its user waits, `placement_pending`, for an organization owner to place it, and is
+    listed to no one until then ([API.md](REST-Service/API.md#voice-input-tts-and-calls)).
+- **Listing:** the WebUI's Notes page, and one inbox item per unreviewed note
+  ([Inbox-Prioritization.md](Inbox-Prioritization.md#inbox-items);
+  _Approved 2026-12-07 by ZK (mobile-pwa, unreviewed_note inbox item)._),
+  at the priority `inbox_priority` sets.
 - **Distilling:** on the user's request or schedule, the unreviewed notes are distilled into
   proposals ([Voice-Dictation-Intents.md](Voice-Dictation-Intents.md#distilling-notes)).
 - **Review:** each proposal is accepted, edited or dropped in the WebUI or by voice in the inbox
@@ -943,6 +961,7 @@ unreviewed notes, into proposals the user reviews.
 ```toml
 [voice.notes]
 retention_days = 30        # audio; transcripts stay until reviewed or deleted
+inbox_priority = "low"     # a new note's inbox item: low, normal or high
 distil_schedule = ""       # empty: only on request; e.g. "daily 18:00"
 max_duration_secs = 300
 ```

@@ -297,7 +297,25 @@ pub fn parse_version_token(text: &str) -> Option<String> {
 /// proxy) and the native-TUI latest-version matrix (which uses it to PROVE a
 /// pin bound to the requested build) go through this one helper, so the two
 /// can never disagree about what version a given launch reports.
+///
+/// A `zcode` is first inspected without being run and is not probed when it
+/// is the ZCode desktop app, whose launcher opens the desktop window for any
+/// argument, `--version` included (`ah_agents::zcode_probe`,
+/// `specs/3rd-Party-Agents/Zai-ZCode.md` § "Identifying the first-party
+/// agent"); its version is then unknown (`None`).
 pub fn probe_launch_version(launch: &ResolvedAgentLaunch) -> Option<String> {
+    let is_zcode = launch.program.file_stem().is_some_and(|stem| {
+        stem.eq_ignore_ascii_case(ah_agents::zcode_probe::ZCODE_EXECUTABLE_NAME)
+    });
+    if is_zcode {
+        // A bare `zcode` is resolved as the spawn would resolve it.
+        let executable = if launch.program.components().count() > 1 {
+            launch.program.clone()
+        } else {
+            which::which(&launch.program).ok()?
+        };
+        ah_agents::zcode_probe::check_probe_target(&executable).ok()?;
+    }
     let output = launch.command().arg("--version").reliable_output().ok()?;
     let text = format!(
         "{}{}",

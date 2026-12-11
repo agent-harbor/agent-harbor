@@ -80,12 +80,17 @@
       session-side =input_seq=, apply inputs in =input_seq= order, and reject a
       =client_seq= that regresses within its =client_id= as stale/duplicate rather
       than reordering.
-    - [ ] Persist the idempotency ledger with the input in one durable write
-      before delivery, so it survives a process restart, dormant/resume and an
-      executor replacement.
+    - [ ] Persist the idempotency ledger with the input's delivery operation in
+      one durable write before dispatch, so it survives a process restart,
+      dormant/resume and an executor replacement; a duplicate is answered with the
+      operation's current delivery state (=pending=, =uncertain=, =delivered=, ...),
+      and an operation left =uncertain= by a crash after dispatch is reconciled,
+      never dispatched again.
     - [ ] Serialize concurrent =input=/=model=/=permissions= calls into a single
       deterministic order by =input_seq=; make =respond_to_permission= idempotent
-      on =req_id= so a duplicated approval does not double-resolve the prompt.
+      on =req_id= so a duplicated approval does not double-resolve the prompt, and key
+      =req_id= with the session's execution epoch so a response for an earlier
+      execution's prompt is refused.
 
 *** Verification
     - test_name: test_duplicate_idempotency_key_not_reapplied
@@ -100,8 +105,14 @@
     - test_name: test_idempotency_ledger_survives_restart
       description: A retry of an applied key after the serving process restarts returns the original InputAck with duplicate:true and is not re-applied.
       status: pending
+    - test_name: test_crash_after_dispatch_is_not_redispatched
+      description: An input whose dispatch outcome was lost in a crash is reported uncertain to a retry of its key and is not dispatched a second time; the control, a crash before dispatch, dispatches it once.
+      status: pending
     - test_name: test_concurrent_inputs_serialized_by_input_seq
       description: Concurrent input/model/permissions calls are serialized into a single deterministic input_seq order.
+      status: pending
+    - test_name: test_permission_response_of_an_earlier_execution_is_refused
+      description: After a resume whose agent reuses native permission id 1, a response naming the earlier epoch's req_id 1 is refused and does not resolve the new prompt; the control, a response for the current epoch, resolves it.
       status: pending
     - test_name: test_respond_to_permission_idempotent_on_req_id
       description: A duplicated approval for a req_id does not double-resolve the permission prompt.

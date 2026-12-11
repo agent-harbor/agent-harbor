@@ -165,7 +165,11 @@ have been failing, run just that test on `origin/agents` with
 ## Landing on `agents`
 
 Two ways, chosen per branch. The policy is metacraft-dev-guidelines
-`policies/agents-landing-queue.md`.
+`policies/agents-landing-queue.md`. What the local gates may run, and what
+they leave to the queue, is [specs/Agents-Branch-Gates.md](specs/Agents-Branch-Gates.md)
+(the gates on `agents` are light; a push is judged by its own change, so
+the `agents` commits a branch merged after a landing trigger no musl build
+and no workspace lint).
 
 - **Registered branch (the landing queue).** Your launcher or manager ran
   `python3 scripts/land_queue.py register --branch <b> --session <handle> --hub macbook-2012 [--manager <handle>]`.
@@ -177,7 +181,8 @@ Two ways, chosen per branch. The policy is metacraft-dev-guidelines
   host with no hub session behind it, which only the queue's `--remote-notify`
   route reaches (it warns). With no hub named it refuses; `--unverified`
   skips the check. A manager handle gets a copy of any notice the session
-  certainly missed, or that was left in its composer without being submitted.
+  certainly missed, or that stayed in its composer, not submitted, after the queue
+  pressed Enter on its pane (up to three times).
   A notice is one line. It goes first to the handle's window through
   `fleet-campaign send`, which submits it and confirms that. `ah` (the
   host's daemon, or the hub) is tried only when that typed nothing, and the
@@ -220,7 +225,34 @@ Two ways, chosen per branch. The policy is metacraft-dev-guidelines
   anyway, since a manager may register from a checkout other than the
   session's. Each push of a registered branch asks the queue to land
   that tip, so push work in progress to an unregistered `<b>-wip` instead (it
-  is gated like any unregistered push). The queue merges it into `agents` with
+  is gated like any unregistered push).
+
+  **Reviewed sha** (☐ Proposed (2026-12-11; audit-mgr #491/#492/#493);
+  [specs/Agents-Branch-Gates.md](specs/Agents-Branch-Gates.md), "The landing
+  queue's trust boundary"). The queue lands a registered branch only at the
+  commit a reviewer bound, before the review expires (24 h by default, 72 h
+  at most). After reviewing the pushed tip, a reviewer whose handle is none
+  of the session's, its manager's and its registrant's (`register --as`, by
+  default the manager), that is another manager or landing-mgr, runs
+  `python3 scripts/land_queue.py review --branch <b> --sha <full sha> --reviewer <their handle>`. A tip no review names waits: it is
+  neither merged nor bounced, the session is told once (with that command),
+  `just land-status` lists it as "waiting for a review", and each later push
+  needs a new review. When this is deployed, every existing registration
+  has no review and stops landing until one is bound
+  (`land_queue.py registrations --stale` lists them); the operator can run
+  the queue with `--no-require-review` meanwhile, which it logs and
+  `land-status` shows as "REVIEW NOT REQUIRED". Deploy precondition:
+  `core.hooksPath` is unset for the queue's user on the gate host, global
+  configuration (home-manager) included, else every gate push is refused;
+  and its git is 2.40 or newer. Registering a branch another session holds,
+  or replacing its manager, is refused unless `--takeover` is given, which
+  the record keeps; a takeover or a manager change drops the review.
+  `agents`, `dev`, `main`, `master`, `stable`, `live` and `release/*` are
+  never registered. The read-only audit
+  `python3 scripts/land_queue.py registrations [--stale] [--json] [--state-dir <queue state>]`
+  lists the active registrations and
+  their reviews without changing anything; `--expire <b>...` and
+  `--expire-stale --yes` expire them, recording who did. The queue merges it into `agents` with
   other branches (up to 4), gates the merged tree once with the full pre-push
   gate, and pushes `agents`. Rules:
   - Only fast-forward your branch: no rebase, no force push (R1).

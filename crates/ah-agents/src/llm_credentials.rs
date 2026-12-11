@@ -499,11 +499,20 @@ pub fn credential_env_for_roles(
 /// the role's writable names. It cannot affect an independent credential role
 /// because the API accepts exactly one [`CredentialRole`].
 ///
-/// [`AgentCredential::Placeholder`] writes only when the operator supplied no
-/// accepted form. [`AgentCredential::Inherit`] writes nothing. In both cases a
-/// real operator value remains byte-for-byte under the name the operator chose;
-/// this local command already inherits the environment and does not need the
-/// reconstruction performed by [`credential_env_for_roles`].
+/// [`AgentCredential::Placeholder`] writes the placeholder only when the
+/// operator supplied no accepted form. When the operator did supply one
+/// (under a placeholder or [`AgentCredential::Inherit`]), every spelling of
+/// this role the operator exported is written onto the command under the name
+/// the operator chose, with the value `exported` reports. The command does not
+/// always get the parent's environment: the Linux local sandbox rebuilds it
+/// from an allowlist that holds no credential, so an operator's key left to
+/// inheritance never reached a sandboxed agent, which then answered "Not
+/// logged in" (see [`credential_for_var`]: "leave it alone" has to mean "put
+/// their value there"; `specs/Credentials-Management.md` § "Credential
+/// Precedence for Proxied Agent Sessions", item 2). Only this role's
+/// spellings are written, and none the command already sets, blanks or
+/// removes (the launch's own decision, such as keeping a selected account
+/// ahead of an ambient key); another agent's credential stays out.
 pub fn apply_credential_role_to_command(
     command: &mut std::process::Command,
     role: CredentialRole,
@@ -524,7 +533,20 @@ pub fn apply_credential_role_to_command(
                 command.env(name, value);
             }
         }
-        AgentCredential::Placeholder(_) | AgentCredential::Inherit => {}
+        AgentCredential::Placeholder(_) | AgentCredential::Inherit => {
+            for name in role.vars.iter().chain(role.equivalents.iter()) {
+                // A spelling the launch already decided on (set, blanked or
+                // removed on the command, e.g. to keep a selected account
+                // ahead of an ambient key) stays as the launch decided.
+                let decided = command.get_envs().any(|(key, _)| key == std::ffi::OsStr::new(name));
+                if decided {
+                    continue;
+                }
+                if let Some(theirs) = exported(name) {
+                    command.env(name, theirs);
+                }
+            }
+        }
     }
 }
 
@@ -722,6 +744,105 @@ mod tests {
                 "{form} is the same credential in another form"
             );
         }
+    }
+
+    /// The operator's own credential is written onto the agent's command, under
+    /// the spelling the operator chose, not left to inheritance: the Linux local
+    /// sandbox rebuilds the agent's environment from an allowlist that holds no
+    /// credential (`ah-cli`'s `build_sandbox_process_environment`), so an
+    /// inherited key never reached a sandboxed agent, which answered "Not logged
+    /// in" (`specs/Credentials-Management.md` § "Credential Precedence for
+    /// Proxied Agent Sessions", item 2, and its "Transparent request capture
+    /// changes no credential"). Holds for an inherit launch and for a
+    /// placeholder launch the operator supplied a credential for; a spelling the
+    /// operator did not export is not written, and a configured credential
+    /// still displaces every spelling.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_operators_credential_is_written_onto_the_command_not_left_to_inheritance() {
+        fn explicit(command: &std::process::Command) -> HashMap<String, Option<String>> {
+            command
+                .get_envs()
+                .map(|(key, value)| {
+                    (
+                        key.to_string_lossy().into_owned(),
+                        value.map(|value| value.to_string_lossy().into_owned()),
+                    )
+                })
+                .collect()
+        }
+        let exported = lookup(&[
+            ("ANTHROPIC_API_KEY", "sk-ant-the-operators-own"),
+            ("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat-the-operators-own"),
+        ]);
+        for credential in [
+            AgentCredential::Inherit,
+            AgentCredential::Placeholder("ah-proxy-managed".to_string()),
+        ] {
+            let mut command = std::process::Command::new("claude");
+            apply_credential_role_to_command(
+                &mut command,
+                CLAUDE_API_KEY_ROLE,
+                &credential,
+                &exported,
+            );
+            let env = explicit(&command);
+            assert_eq!(
+                env.get("ANTHROPIC_API_KEY"),
+                Some(&Some("sk-ant-the-operators-own".to_string())),
+                "{credential:?}: the operator's key must be on the command: {env:?}"
+            );
+            assert_eq!(
+                env.get("CLAUDE_CODE_OAUTH_TOKEN"),
+                Some(&Some("sk-ant-oat-the-operators-own".to_string())),
+                "{credential:?}: every spelling the operator exported: {env:?}"
+            );
+            assert!(
+                !env.contains_key("ANTHROPIC_AUTH_TOKEN"),
+                "{credential:?}: no spelling the operator did not export, and no \
+                 placeholder beside a real credential: {env:?}"
+            );
+        }
+
+        // A spelling the launch already decided (here blanked, as a launch
+        // does to keep a selected account ahead of an ambient key) stays.
+        let mut command = std::process::Command::new("claude");
+        command.env("ANTHROPIC_API_KEY", "");
+        command.env_remove("CLAUDE_CODE_OAUTH_TOKEN");
+        apply_credential_role_to_command(
+            &mut command,
+            CLAUDE_API_KEY_ROLE,
+            &AgentCredential::Inherit,
+            &exported,
+        );
+        let env = explicit(&command);
+        assert_eq!(env.get("ANTHROPIC_API_KEY"), Some(&Some(String::new())));
+        assert_eq!(env.get("CLAUDE_CODE_OAUTH_TOKEN"), Some(&None));
+
+        // Nothing exported: an inherit launch writes nothing.
+        let mut command = std::process::Command::new("claude");
+        apply_credential_role_to_command(
+            &mut command,
+            CLAUDE_API_KEY_ROLE,
+            &AgentCredential::Inherit,
+            &lookup(&[]),
+        );
+        assert_eq!(command.get_envs().count(), 0);
+
+        // A configured credential still displaces every spelling.
+        let mut command = std::process::Command::new("claude");
+        apply_credential_role_to_command(
+            &mut command,
+            CLAUDE_API_KEY_ROLE,
+            &AgentCredential::Configured("deployment-key".to_string()),
+            &exported,
+        );
+        let env = explicit(&command);
+        assert_eq!(
+            env.get("ANTHROPIC_API_KEY"),
+            Some(&Some("deployment-key".to_string()))
+        );
+        assert_eq!(env.get("CLAUDE_CODE_OAUTH_TOKEN"), Some(&None));
     }
 
     /// Aliases for one credential are decided together, never one at a time,

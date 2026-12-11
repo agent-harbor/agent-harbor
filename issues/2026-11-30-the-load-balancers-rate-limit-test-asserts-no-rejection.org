@@ -47,6 +47,18 @@
       print("✓ Rate limiting configuration verified")
   #+end_example
 
+  2026-12-05 (batch u002, cluster cov-agent-harbor-docs-s1, re-checked at
+  =0190b401c8=): unchanged. Test 4 still prints "✓ Rate limiting
+  configuration verified" unconditionally, and Test 6 prints a "Note" and
+  continues when requests reach more than one backend. The expectation is
+  specified: =ah-lib/guides/Spec-Driven-Development.md= § "High-Assurance
+  Verification" ("Pair critical tests with mutation proofs
+  (=falsifying_mutation=) ...") and =specs/Milestones-Files.md=
+  (=falsifying_mutation=: "confirm the test fails (goes red), proving
+  acceptance criteria genuinely discriminate"). The behaviour under test is
+  in =nix/nixos-modules/README.md= § "Rate Limiting" and § "Sticky Session
+  Options". The M10 review now carries a correction note pointing here.
+
 * Related
 
   =issues/2026-11-30-the-load-balancer-caps-each-client-address-at-ten-concurrent-requests-below-the-hubs-per-credential-stream-budget.org=.

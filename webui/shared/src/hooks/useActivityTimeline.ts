@@ -831,6 +831,14 @@ function convertAgentQuestionEvent(event: SessionAgentQuestionEvent): ActivityCa
       kind: event.kind,
       prompt: event.prompt,
       options: event.options ?? [],
+      // AQA-AREQ4: the rest of the one prompt shape, when the event carries it.
+      ...(event.promptKind ? { promptKind: event.promptKind } : {}),
+      ...(event.title ? { title: event.title } : {}),
+      ...(event.detail ? { detail: event.detail } : {}),
+      ...(event.command ? { command: event.command } : {}),
+      ...(event.danger ? { danger: event.danger } : {}),
+      ...(event.autoAnswer ? { autoAnswer: event.autoAnswer } : {}),
+      ...(event.step ? { step: event.step } : {}),
     },
   };
 }

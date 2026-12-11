@@ -37,6 +37,12 @@ impl KeyringProbe for SystemKeyringProbe {
         if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none() {
             return KeyringProbeResult::Unavailable;
         }
+        // A test run does not read the developer's browser secrets from the
+        // Secret Service or KWallet unless it opted in; it sees no keyring.
+        if let Some(refusal) = ah_domain_types::test_harness::os_keyring_refusal() {
+            tracing::debug!("browser keyring probe: {refusal}");
+            return KeyringProbeResult::Unavailable;
+        }
 
         if libsecret_password(crypt_name).is_some() {
             return KeyringProbeResult::Available(LinuxKeyringBackend::GnomeLibsecret);

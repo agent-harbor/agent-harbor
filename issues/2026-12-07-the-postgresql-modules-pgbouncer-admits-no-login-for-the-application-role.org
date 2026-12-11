@@ -1,0 +1,119 @@
+#+TITLE: The PostgreSQL module's PgBouncer admits no login for the application role
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-07
+  :observed_in: agent-harbor @ 9586f7169ee1
+  :area: nix/nixos-modules/ah-postgresql.nix, nix/nixos-modules/README.md
+  :kind: divergence
+  :severity: high
+  :source: operator decision 2026-12-04 on the PgBouncer verifier source; spec-review finding d018 F19 (cluster cov-agent-harbor-docs-part-2)
+  :owner: nixos-modules (ah-postgresql)
+  :END:
+
+* Observed
+
+  In =ah-postgresql.nix= at =9586f7169ee1=:
+
+  - =pgbouncerConfig= sets =auth_type = hba= and =auth_hba_file=. It has no
+    =auth_file=, =auth_query=, =auth_user= or =auth_ident_file=.
+  - =pgbouncerHbaFile= admits =local all postgres peer= and
+    =local all all scram-sha-256=, and =host … scram-sha-256= on loopback.
+    PgBouncer has no verifier source, so every SCRAM login fails, and the
+    application role has no =peer= rule.
+  - =initScript= creates =agent_harbor= =WITH LOGIN CREATEROLE= and no
+    password.
+  - =systemd.services.pgbouncer= runs as =User = "postgres"=. PostgreSQL's
+    HBA has =local all postgres peer= and =local all all scram-sha-256=, so
+    the server hop for =agent_harbor= needs a password that does not exist.
+
+  Before this record, the README's production example connected as
+  =agent-harbor@/agent_harbor?host=/run/pgbouncer=. That is the
+  operating-system account's spelling, not the role's (=agent_harbor=).
+
+  The PgBouncer and PostgreSQL authentication hunks of
+  =docs/M9-SEC-Security-Review-Report.md= Appendix A produce exactly this
+  configuration.
+
+* Expected
+
+  =nix/nixos-modules/README.md= § "PgBouncer authentication":
+
+  - On the socket, =peer=, with an =auth_ident_file= mapping each account in
+    =pgbouncer.peerClients= (default =agent-harbor=) to =database.user=.
+  - Over TCP, =scram-sha-256= through =auth_query= calling the
+    =SECURITY DEFINER= function =pgbouncer.get_auth($1)= as
+    =auth_user = pgbouncer_auth=. The module provisions both idempotently at
+    every start.
+  - PgBouncer runs as its own account =pgbouncer=. PostgreSQL admits it by
+    =peer= through the ident map =ah-pgbouncer=, as =pgbouncer_auth= and as
+    =database.user=.
+  - =database.user= needs no password for local use. A TCP role's password
+    is set in PostgreSQL (=\password=). =auth_query= reads it at each login,
+    so a rotation needs no PgBouncer reload.
+
+* Evidence
+
+  Inferred by reading the module at =9586f7169ee1= (the lines quoted above).
+  The d018 check verdict says the same: "the PgBouncer patch drops auth_file
+  without adding auth_query, leaving scram-sha-256 with no verifier. The
+  current module adopted the PgBouncer patch and still creates agent_harbor
+  without a password". No VM run has been made.
+
+* Suggested direction
+
+  1. Add =users.users.pgbouncer= and a =pgbouncer= group, and run the unit
+     under that account.
+  2. Add the option =pgbouncer.peerClients= (=listOf str=, default
+     =[ "agent-harbor" ]=).
+  3. Generate =pgbouncer_ident.conf= (=ah-pool <account> <database.user>=)
+     and set =auth_ident_file=. The pool HBA's socket rules become
+     =local <db> <database.user> peer map=ah-pool= and
+     =local pgbouncer postgres peer=. TCP keeps =scram-sha-256=. Set
+     =auth_user = pgbouncer_auth=, =auth_query = SELECT * FROM
+     pgbouncer.get_auth($1)= and =auth_dbname= pointing at the database that
+     holds the function.
+  4. In PostgreSQL, add =services.postgresql.identMap= entries
+     =ah-pgbouncer pgbouncer pgbouncer_auth= and
+     =ah-pgbouncer pgbouncer <database.user>=, and HBA rules
+     =local <db> pgbouncer_auth peer map=ah-pgbouncer= and
+     =local <db> <database.user> peer map=ah-pgbouncer=. These go before the
+     catch-all =scram-sha-256=.
+  5. Move role and function provisioning out of =initialScript=, which runs
+     only on a fresh cluster, into a unit that runs at every start (for
+     example =postgresql.postStart= or a oneshot after it). It creates
+     =pgbouncer_auth= (=LOGIN=, no password), the schema =pgbouncer= and
+     =get_auth= (=SECURITY DEFINER=, =search_path= pinned, returning
+     =rolname, rolpassword= from =pg_authid= only where =rolcanlogin= and not
+     =rolsuper= and =rolname <> 'pgbouncer_auth'=). It revokes =EXECUTE= from
+     =PUBLIC= and grants it to =pgbouncer_auth= only.
+  6. The regression test extends =nix/nixos-modules/tests/ah-postgresql-test.nix=
+     with PgBouncer enabled. Each case runs through both hops:
+     - =agent-harbor= logs in over =/run/pgbouncer= with no password and runs
+       =SELECT 1=.
+     - Another account is refused on the socket.
+     - A role given a password with =\password= logs in over
+       =127.0.0.1:6432= with it, and is refused with a wrong one.
+     - After a rotation, the new password works and the old one is refused,
+       with no PgBouncer reload.
+     - =agent_harbor=, which has no password, is refused over TCP.
+     - =pgbouncer_auth= cannot read =pg_authid= directly.
+
+     As a control, the same VM with PgBouncer disabled admits the access
+     point's direct socket connection, which works today.
+
+* Related
+
+  - nix/nixos-modules/README.md § "PgBouncer authentication" (the design) and § 3, the production example.
+  - docs/M9-SEC-Security-Review-Report.md Appendix A, whose authentication hunks point to that section.
+  - specs/One-Click-Cloud-Launchers.md: the fleet hub's =peerAuthUsers= path, which connects directly and is unaffected.
+
+* Confirmation
+
+  No test kept yet. The demonstration is a NixOS VM test (step 6), which is a
+  heavy build. Nix has no expected-failure marker for a VM test. Until the fix
+  lands, the test is described here and not committed. By reading, the first
+  assertion (a socket login as =agent_harbor= through PgBouncer) fails at
+  =9586f7169ee1=. The pool HBA sends that login to =scram-sha-256= with no
+  verifier source.

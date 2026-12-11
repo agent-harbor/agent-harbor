@@ -1,0 +1,136 @@
+#+TITLE: The remote proxy presents the host's Google login on every Cloud Code method but nine, instead of the observed agy methods
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ f358c1fb7f
+  :area: crates/llm-api-proxy/src/remote/path_policy.rs (CLOUD_CODE, CLOUD_CODE_DENIED, is_allowed), crates/llm-api-proxy/src/remote/injection.rs (google_credential, refuse_upstream_request)
+  :kind: divergence
+  :severity: medium
+  :class: security
+  :source: tm-ah-proxy, threat-model audit, 2026-12-10
+  :spec: specs/LLM-Request-Capture.md § Remote proxy service ("Path allowlist", Cloud Code); specs/Remote-LLM-Proxy-Held-Logins.md (Q42 allowlist rationale)
+  :actor: a device holding a valid device proxy token, or a prompt-injected agent running behind that device's relay
+  :END:
+
+* Observed
+
+  =serve-remote= presents a held credential only on the requests its host's
+  allowlist admits (decision Q42). For agy's Cloud Code hosts
+  (=cloudcode-pa=, =daily-cloudcode-pa=, =businessaicode=) the "allowlist"
+  is the whole API namespace:
+
+  #+begin_src rust
+  const CLOUD_CODE: &[Rule] = &[
+      rule(GET | POST, "/v1internal:*"),
+      rule(GET, "/v1internal/**"),
+  ];
+  #+end_src
+
+  less a nine-entry denylist (=CLOUD_CODE_DENIED=: =getBundleWriteMint=,
+  =listAuthorizedDevices=, =revokeAuthorizedDevice=, =registerWebPush=,
+  =setUserSettings=, =setCodeAssistGlobalUserSetting=, =listInstances=,
+  =connectInstance=, =proxyCommand=). The module documentation says so
+  outright: "its namespace is allowed and the methods that mint, list or
+  revoke device credentials or change settings are denied". No per-version
+  method list exists in the crate.
+
+  The Google login is injected on these hosts by default: an agy =consumer=
+  login or a Gemini CLI =oauth-personal= login in the proxy host's registry is
+  resolved to =Authorization: Bearer <access token>= (scopes include
+  =cloud-platform=) by =google_credential=, and =answer_auth= defaults to on.
+  "Not held" (Q32) means no custody record, not no injection.
+
+  So a request from a device with a valid token, or from a prompt-injected
+  agent on it, reaches any Cloud Code method that is not one of the nine
+  names, including one agy has never been observed to call and one Google
+  adds later, with the proxy host's Google identity. The namespace is
+  already known to hold credential-minting, device-management and
+  remote-command methods (the denylist names them); a renamed or new one of
+  that kind is admitted. The raw token itself is never returned to the
+  device.
+
+  Live on any =serve-remote= whose registry holds a Google login it can serve.
+
+  Severity: medium. It needs a device token (or an agent behind one) and
+  exposes the host's Google identity to methods nobody vetted without disclosing
+  the token.
+
+* Expected
+
+  specs/LLM-Request-Capture.md:1811-1823@f358c1fb7f (Cloud Code):
+  "Allowed: the =GET|POST /v1internal:<method>= methods the supported agy
+  release (1.4.5) is observed to call, listed with that version in
+  =llm_api_proxy::remote::path_policy=, and =GET /v1internal/**= ... Every
+  other method is refused ... A method a new agy release starts calling is
+  added from an observation of that release and its real-binary test, never
+  admitted by its namespace."
+
+  specs/Remote-LLM-Proxy-Held-Logins.md:492-499@f358c1fb7f: the Cloud Code API
+  "needs its =/v1internal:<method>= on a list of the methods agy 1.4.5 calls
+  ... An allowlist was preferred to a denylist of known minting endpoints
+  because a provider's next endpoint is not known to be harmless."
+
+* Evidence
+
+  Found by reading code at f358c1fb7f; nothing was run. A second,
+  independent reader re-read the path and confirmed it. The cited code is
+  unchanged at the current origin/agents (=CLOUD_CODE= and
+  =CLOUD_CODE_DENIED= at =path_policy.rs:314-333=).
+
+  At f358c1fb7f:
+  - crates/llm-api-proxy/src/remote/path_policy.rs:45-50 (module doc: "its
+    namespace is allowed"; the reason given, "no agy 1.4 binary to observe",
+    is stale: specs/Remote-LLM-Proxy-Google-Logins.md records agy 1.4.5 runs).
+  - crates/llm-api-proxy/src/remote/path_policy.rs:314-317 (=CLOUD_CODE=),
+    323-333 (=CLOUD_CODE_DENIED=), 618-632 (applied to the three hosts),
+    869 (=is_allowed=).
+  - crates/llm-api-proxy/src/remote/injection.rs:4756 (=refuse_upstream_request=,
+    the only path check, called from mitm.rs:3715 for HTTP/1.1 and WebSocket
+    and mitm.rs:4203 for HTTP/2); 4785 (=answer_locally=: no Cloud Code
+    narrowing); 533 (=google_login_hosts=), 599-625 (=google_credential=).
+  - crates/llm-api-proxy/src/remote/selection.rs:252-260 (=answer_auth= on by
+    default).
+  - The in-repo agy simulator (crates/llm-api-proxy/src/main.rs:7516-7554,
+    =add_antigravity_routes=) already lists the ten methods agy calls, so the
+    evidence for a per-version list exists.
+  - specs/Remote-LLM-Proxy-Google-Logins.md:558-575 (Q32: the proxy "injects
+    it on agy's Cloud Code hosts"); :340-345 (Gemini CLI's login on
+    =cloudcode-pa=, Q48).
+  - Tests assert only that =loadCodeAssist= and =streamGenerateContent= are
+    allowed; none asserts that an unobserved method is refused.
+  - Searched =issues/= for =v1internal=, "cloud code", "path allowlist": no
+    record.
+
+* Suggested direction
+
+  Replace =CLOUD_CODE='s wildcard with the observed method list for agy 1.4.5
+  (and Gemini CLI's), tagged with the version, keep the denylist as a
+  belt-and-braces check, and add a test that an unlisted
+  =/v1internal:<method>= is refused =remote_proxy_path_refused=. Note that
+  =setUserSettings= is both denied and served by the simulator; observe
+  whether agy calls it before listing.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  A unit test beside the existing ones in
+  =crates/llm-api-proxy/src/remote/path_policy.rs= (=mod tests=) asserts that
+  =is_allowed= on =cloudcode-pa= refuses a =POST /v1internal:<method>= whose
+  method is not on the observed agy list, and admits each listed method.
+
+  An end-to-end test in =crates/llm-api-proxy/tests/remote_path_allowlist.rs=
+  runs =serve-remote= with an agy =consumer= login and an upstream stub for
+  =cloudcode-pa=, and asserts that a device-token request for an unlisted
+  =/v1internal:<method>= is answered =403 remote_proxy_path_refused= and the
+  stub receives nothing. It fails today (the request is forwarded with the
+  injected login) and passes once fixed.
+
+  Control: =POST /v1internal:getBundleWriteMint= is refused today, and
+  =streamGenerateContent= is forwarded.

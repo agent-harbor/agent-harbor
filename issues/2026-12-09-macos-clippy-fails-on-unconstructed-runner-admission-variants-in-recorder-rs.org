@@ -1,0 +1,35 @@
+#+TITLE: macOS clippy fails on agents: RunnerAdmission's Adopted and Refused are never constructed there
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-09
+  :observed_in: agent-harbor agents fa9fa49bad, m3 (aarch64-darwin), =cargo clippy -p ah-cli --lib --tests -- -D warnings=
+  :area: =crates/ah-server/src/recorder.rs= (=enum RunnerAdmission=, about line 3316)
+  :END:
+
+* Observed
+
+  #+begin_example
+  error: variants `Adopted` and `Refused` are never constructed
+      --> crates/ah-server/src/recorder.rs:3322:5
+  3316 | enum RunnerAdmission {
+  3322 |     Adopted(ah_rest_server::dependencies::AdoptedRunner),
+  error: could not compile `ah-server` (lib) due to 1 previous error
+  #+end_example
+
+  The variants are constructed only on the Linux path, so clippy with
+  =-D warnings= (the commit and push gates' setting) fails for
+  =ah-server= on macOS, and no macOS lint run of any crate that depends on
+  it can complete. Found while linting the pre-hand-over auto-stop on m3; it
+  is not caused by that change (the same base fails).
+
+* Expected
+
+  The workspace lints clean on every platform it builds for, or the macOS
+  gate cannot catch macOS-only defects such as 7915bc0590's E0382.
+
+* Fix
+
+  Not done here: gate the variants (or their construction) on the platforms
+  that build them, or allow =dead_code= for them off Linux with a comment.

@@ -1276,6 +1276,36 @@ mod tests {
         }
     }
 
+    /// Task-Completion-Criteria.md TCC-AREQ9: the routes that accept
+    /// completion criteria, `POST /api/v1/tasks` and `POST /api/v1/sessions`,
+    /// are not reachable from inside a sandbox. There the server is reached
+    /// only through the session listener, which admits a session token on
+    /// none of them and an SDK token only on its allow-list, which names
+    /// neither.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_tcc_no_token_from_inside_a_sandbox_reaches_task_or_session_creation() {
+        for rest in ["/tasks", "/sessions", "/tasks/", "/sessions/"] {
+            assert!(
+                authorize_unscoped_sdk_path(&Method::POST, rest).is_none(),
+                "{rest}"
+            );
+            assert!(
+                parse_task_path(rest).is_none_or(|(id, _)| id.is_empty()),
+                "{rest} is not a task's own path"
+            );
+            assert!(
+                parse_session_path(rest).is_none_or(|(id, _)| id.is_empty()),
+                "{rest} is not a session's own path"
+            );
+            let path = format!("/api/v1{rest}");
+            assert!(
+                !crate::data_auth::session_token_route(&Method::POST, &path),
+                "a session token is admitted on POST {path}"
+            );
+        }
+    }
+
     // `/ask` is the third unscoped SDK route. It must be reachable with POST
     // and nothing else, and it must NOT be mistaken for a task or session
     // path — a token scoped to task A may ask a question just as a token

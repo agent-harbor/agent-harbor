@@ -22,6 +22,17 @@
 //! No provider is reached and no agent is mocked: sessions are driven by pushing
 //! the status and `turn_complete` EVENTS a real executor pushes, which is the
 //! same seam M16's graph tests use (campaign test policy, M14).
+//!
+//! One stand-in, justified: the task-ceiling turn-gate tests
+//! ([`test_admitted_session_parks_when_the_task_ceiling_is_spent`]) send a
+//! session's model requests through a real `llm_api_proxy::LlmApiProxy` to a
+//! local provider-shaped SSE server ([`ScriptedUpstream`]) that answers each
+//! request with fixed token usage and counts the requests it receives. The
+//! assertion is about what the proxy sends upstream and what the ledger
+//! records, so the upstream must be one the test can count and script; a real
+//! provider would make the usage, and so the turn on which the ceiling is
+//! reached, unknowable. The proxy, its turn gate, the ledger, the server and
+//! its budget-pause coordinator are all real.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -509,6 +520,13 @@ async fn start_server_with(
         api_key: api_key.map(str::to_string),
         api_keys,
         enable_cors: true,
+        // The budget-pause worker passes once, when the server starts, and
+        // then not again within a test: a test that releases budget pauses
+        // or retires paused processes runs the pass itself at the time it
+        // means (`ah_rest_server::test_harness`), and a pause no cap blocks
+        // (several tests pause sessions with no cap installed) is never
+        // released behind a test's back by a pass at the wall clock.
+        budget_pause_poll_interval: Duration::from_secs(24 * 3_600),
         ..ServerConfig::default()
     };
     let deps = DefaultServerDependencies::new_read_only(config.clone()).await?;
@@ -696,6 +714,7 @@ fn task_request(workspace: &Path, ceiling: Option<f64>) -> CreateTaskRequest {
         priority: None,
         origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     }
 }
 
@@ -2048,9 +2067,8 @@ async fn get_budget_issues_a_bounded_number_of_event_log_reads() -> anyhow::Resu
 /// mutex belonging to loop-state, and `spawnSession` took no lock at all.
 ///
 /// M27 gives admission its own per-task lock, so within one daemon the answer is
-/// exactly one. The bound that remains is stated at `admission_lock`: across
-/// PROCESSES an in-process mutex does not span, and the over-admission is one
-/// reservation per racing process.
+/// exactly one. M9 puts the lock in the database on PostgreSQL, so across
+/// server processes too; `spend_admission_across_servers.rs` races two servers.
 #[tokio::test]
 async fn two_concurrent_spawns_against_room_for_one_admit_exactly_one() -> anyhow::Result<()> {
     let temp = tempfile::tempdir()?;
@@ -6129,7 +6147,10 @@ async fn breaker_scenario() -> anyhow::Result<BreakerScenario> {
     let server = Box::pin(start_server(temp.path())).await?;
     let db_path = temp.path().join("rest.sqlite");
     let capped = create_catalog_workspace(&server, "zero-overspend").await?;
-    let (config, ceiling_usd) = template_workspace_config("solo-full-company")?;
+    let (mut config, ceiling_usd) = template_workspace_config("solo-full-company")?;
+    // A capped workspace resolves only with someone its trip can page.
+    config["org"]["people"] =
+        json!([{ "id": "zahary", "roles": ["founder_owner"], "ah-user-ids": [FOUNDER_ACCOUNT] }]);
     put_workspace_layer(&db_path, &capped, config).await?;
     let uncapped = create_catalog_workspace(&server, "no-template").await?;
     let task_id = Box::pin(create_workspace_task(
@@ -6481,9 +6502,10 @@ async fn trip_scenario() -> anyhow::Result<TripScenario> {
 /// escalation page, addressed to the `spend.approve` chain's people in chain
 /// order and delivered to the first of them with an account. Three more
 /// turns and dispatches after the trip, and a server restart, create none; a
-/// trip in the next window creates one more. A `zero-human` workspace with no
-/// `spend.approve` or `default` chain is refused when its configuration is
-/// resolved, rather than tripping with nobody to page.
+/// trip in the next window creates one more. A workspace with a ceiling and
+/// nobody reachable on its `spend.approve` (or `default`) chain is refused
+/// when its configuration is resolved, rather than tripping with nobody to
+/// page.
 ///
 /// "A further turn" is a settled ledger turn followed by a dispatch: the
 /// breaker is measured at dispatch (M6, Spec Changes D), so a turn alone
@@ -6585,7 +6607,18 @@ async fn the_trip_pages_the_chain_once(s: &TripScenario) -> anyhow::Result<()> {
         "{extras}"
     );
     assert_eq!(extras["trippedAtMs"], tripped.measured_at_ms, "{extras}");
-    assert!(!page.expect_response, "the page carries no approval");
+    // M7 part 2 (spec item 11): the page offers the approval of its window,
+    // which is a route, not an answer to the page.
+    assert!(
+        !page.expect_response,
+        "the approval is a route, not a response"
+    );
+    assert_eq!(
+        extras["approval"]["route"],
+        format!("/api/v1/workspaces/{}/breaker/approve", s.workspace),
+        "{extras}"
+    );
+    assert_eq!(extras["approval"]["window"], "monthly", "{extras}");
     assert!(
         trip_pages_for(&s.db_path, FOUNDER_ACCOUNT).await?.is_empty(),
         "the human of last resort is not paged while an earlier person is reachable"
@@ -6616,45 +6649,63 @@ async fn further_turns_page_nothing(s: &TripScenario) -> anyhow::Result<()> {
     assert_trip_pages_stay(&s.db_path, 1, "three turns after the trip").await
 }
 
-/// Negative control: a `zero-human` workspace with no `spend.approve` or
-/// `default` chain is refused when its configuration is resolved: its
-/// org-chart answers 422 and a dispatch into it 500, so its breaker, which
-/// the organization's spend has passed, records nothing and pages nobody.
+/// Negative control: a workspace with a breaker ceiling and nobody reachable
+/// on its `spend.approve` (else `default`) chain is refused when its
+/// configuration is resolved, whatever its autonomy mode: its org-chart
+/// answers 422 and a dispatch into it 500, so its breaker, which the
+/// organization's spend has passed, records nothing and pages nobody. Two such
+/// workspaces: a `zero-human` one with no chain, and a `department-owner` one
+/// whose chain's people are bound to no account (Spend Circuit-Breakers
+/// M7-2 (a)).
 async fn a_workspace_without_a_chain_is_refused_at_configuration(
     s: &TripScenario,
 ) -> anyhow::Result<()> {
-    let workspace = create_catalog_workspace(&s.server, "nobody-to-page").await?;
-    let (mut config, _) = m7_workspace_config()?;
-    config["workspace_template"]["autonomy_mode"] = json!("zero-human");
-    config["org"]["escalation"] = json!({});
-    assert!(
-        ah_org_context::OrgContext::from_workspace_config(&config).is_err(),
-        "the zero-human rule refuses the configuration"
+    let (mut no_chain, _) = m7_workspace_config()?;
+    no_chain["workspace_template"]["autonomy_mode"] = json!("zero-human");
+    no_chain["org"]["escalation"] = json!({});
+    let (mut unbound, _) = m7_workspace_config()?;
+    assert_eq!(
+        unbound["workspace_template"]["autonomy_mode"],
+        "department-owner"
     );
-    put_workspace_layer(&s.db_path, &workspace, config).await?;
-    let chart = Client::new()
-        .get(s.server.api_url(&format!("/workspaces/{workspace}/org-chart")))
-        .send()
+    for person in unbound["org"]["people"].as_array_mut().expect("people") {
+        person.as_object_mut().expect("person").remove("ah-user-ids");
+    }
+    for (name, config) in [("nobody-to-page", no_chain), ("nobody-bound", unbound)] {
+        assert!(
+            matches!(
+                ah_org_context::OrgContext::from_workspace_config(&config),
+                Err(ah_org_context::OrgContextError::Governance { ref key, .. })
+                    if key == "org.escalation.spend.approve"
+            ),
+            "{name}: the configuration is refused for its spend.approve chain"
+        );
+        let workspace = create_catalog_workspace(&s.server, name).await?;
+        put_workspace_layer(&s.db_path, &workspace, config).await?;
+        let chart = Client::new()
+            .get(s.server.api_url(&format!("/workspaces/{workspace}/org-chart")))
+            .send()
+            .await?;
+        assert_eq!(chart.status(), StatusCode::UNPROCESSABLE_ENTITY, "{name}");
+        let task_id = Box::pin(create_workspace_task(
+            &s.server,
+            &s.temp.path().join(name),
+            &workspace,
+        ))
         .await?;
-    assert_eq!(chart.status(), StatusCode::UNPROCESSABLE_ENTITY);
-    let task_id = Box::pin(create_workspace_task(
-        &s.server,
-        &s.temp.path().join("nobody"),
-        &workspace,
-    ))
-    .await?;
-    let (status, body) = Box::pin(spawn_implementation(
-        &s.server,
-        &s.server.manager_token(&task_id),
-        &task_id,
-        "Implement it.",
-    ))
-    .await?;
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
-    assert!(
-        recorded_breaker(&s.db_path, &workspace).await?.is_empty(),
-        "an unresolved configuration measures no breaker"
-    );
+        let (status, body) = Box::pin(spawn_implementation(
+            &s.server,
+            &s.server.manager_token(&task_id),
+            &task_id,
+            "Implement it.",
+        ))
+        .await?;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{name}: {body}");
+        assert!(
+            recorded_breaker(&s.db_path, &workspace).await?.is_empty(),
+            "{name}: an unresolved configuration measures no breaker"
+        );
+    }
     assert_trip_pages_stay(&s.db_path, 1, "a workspace with nobody to page").await
 }
 
@@ -7099,4 +7150,1866 @@ async fn an_acknowledged_page_does_not_escalate(
         "an acknowledged page does not escalate: {paged:?}"
     );
     assert_trip_pages_stay(&s.db_path, 3, "after an acknowledged page's timeout").await
+}
+
+// ---------------------------------------------------------------------------
+// M7 part 2: the trip's approval (spec § "Workspace-Template Circuit
+// Breaker", item 11).
+//
+// Mocks: none. A real server over SQLite: the workspace is a catalog row and a
+// configuration layer written as their production writers write them, the
+// spend is ledger turns as the proxies' settlement stores them, the breaker is
+// measured as a dispatch measures it
+// (`ah_rest_server::test_harness::measure_workspace_breaker_at`, at the wall
+// clock), and the approvals go through the real route, authenticated by
+// per-user API keys (the server's own account binding).
+// ---------------------------------------------------------------------------
+
+/// The shared key of the approval scenarios' server: an authenticated caller
+/// who is no person of the organization.
+const BREAKER_OPERATOR_KEY: &str = "m7i-operator-key";
+/// Fiona's per-user key: the finance owner, first of the `spend.approve`
+/// chain, with a $2,500 monthly envelope.
+const FIONA_KEY: &str = "m7i-fiona-key";
+/// Zahary's per-user key: the founder, the human of last resort, with a
+/// $2,500 monthly envelope.
+const ZAHARY_KEY: &str = "m7i-zahary-key";
+/// Mark's per-user key: the marketing owner, who does not hold
+/// `spend.approve`.
+const MARK_KEY: &str = "m7i-mark-key";
+/// Mark's account.
+const MARKETING_OWNER_ACCOUNT: &str = "88888888-8888-4888-8888-888888888888";
+
+/// The per-user keys of the approval scenarios, key to account.
+fn breaker_approver_keys() -> HashMap<String, String> {
+    HashMap::from([
+        (FIONA_KEY.to_string(), FINANCE_OWNER_ACCOUNT.to_string()),
+        (ZAHARY_KEY.to_string(), FOUNDER_ACCOUNT.to_string()),
+        (MARK_KEY.to_string(), MARKETING_OWNER_ACCOUNT.to_string()),
+    ])
+}
+
+/// A client presenting `key` on every request.
+fn keyed_client(key: &str) -> anyhow::Result<Client> {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        reqwest::header::AUTHORIZATION,
+        format!("ApiKey {key}").parse()?,
+    );
+    Ok(Client::builder().default_headers(headers).no_proxy().build()?)
+}
+
+/// The M7 configuration (fiona, then zahary, in the `spend.approve` chain)
+/// with mark, who holds no `spend.approve`, and, when `daily` is given, a
+/// daily ceiling beside the template's $2,500 monthly one.
+fn breaker_approval_config(daily: Option<f64>) -> anyhow::Result<Value> {
+    let (mut config, _) = m7_workspace_config()?;
+    config["org"]["people"]
+        .as_array_mut()
+        .ok_or_else(|| anyhow::anyhow!("the M7 configuration lists people"))?
+        .push(json!({
+            "id": "mark",
+            "roles": ["marketing_owner"],
+            "ah-user-ids": [MARKETING_OWNER_ACCOUNT]
+        }));
+    if let Some(daily) = daily {
+        config["extensions"]["solo-full-company"]["options"]["daily_spend_cap_usd"] = json!(daily);
+    }
+    Ok(config)
+}
+
+/// Register catalog workspace `uid` in the default tenant, as
+/// `POST /api/v1/workspaces` does.
+async fn register_catalog_workspace(server: &RunningServer, uid: &str) -> anyhow::Result<()> {
+    let org = ah_local_db::TenantContext::default().org_id().as_str().to_string();
+    let mut tx = server.state.db.begin_tenant_tx(&org).await?;
+    let created = ah_local_db::WorkspaceCatalog::create(tx.as_mut(), &org, None, uid, uid).await?;
+    tx.commit().await?;
+    anyhow::ensure!(
+        matches!(created, ah_local_db::CreateOutcome::Created(_)),
+        "workspace {uid} is created: {created:?}"
+    );
+    Ok(())
+}
+
+/// A server whose per-user keys authenticate fiona, zahary and mark, and a
+/// catalog workspace configured by [`breaker_approval_config`].
+struct ApprovalScenario {
+    _temp: tempfile::TempDir,
+    server: RunningServer,
+    db_path: std::path::PathBuf,
+    db: ah_local_db::Database,
+    workspace: String,
+}
+
+async fn approval_scenario(daily: Option<f64>) -> anyhow::Result<ApprovalScenario> {
+    let temp = tempfile::tempdir()?;
+    let server = Box::pin(start_server_with_keys(
+        temp.path(),
+        Some(BREAKER_OPERATOR_KEY),
+        Some(breaker_approver_keys()),
+    ))
+    .await?;
+    let db_path = temp.path().join("rest.sqlite");
+    let workspace = ah_core::workspace::WorkspaceUid::generate().as_str().to_string();
+    register_catalog_workspace(&server, &workspace).await?;
+    put_workspace_layer(&db_path, &workspace, breaker_approval_config(daily)?).await?;
+    let db = open_server_db(&db_path).await?;
+    Ok(ApprovalScenario {
+        _temp: temp,
+        server,
+        db_path,
+        db,
+        workspace,
+    })
+}
+
+/// `POST /api/v1/workspaces/{workspace}/breaker/approve` with `body`: the
+/// status and the response body.
+async fn approve_breaker(
+    http: &Client,
+    server: &RunningServer,
+    workspace: &str,
+    body: Value,
+) -> anyhow::Result<(StatusCode, Value)> {
+    let response = http
+        .post(server.api_url(&format!("/workspaces/{workspace}/breaker/approve")))
+        .json(&body)
+        .send()
+        .await?;
+    let status = response.status();
+    Ok((status, response.json().await.unwrap_or(Value::Null)))
+}
+
+/// Measure the workspace's breaker now, as a dispatch does: each window's
+/// state, `(daily, monthly)`.
+async fn breaker_states_now(
+    server: &RunningServer,
+    workspace: &str,
+) -> anyhow::Result<(
+    ah_local_db::WorkspaceBreakerState,
+    ah_local_db::WorkspaceBreakerState,
+)> {
+    use ah_domain_types::spend::SpendWindowKind;
+    let org = ah_local_db::TenantContext::default().org_id().as_str().to_string();
+    let readings = ah_rest_server::test_harness::measure_workspace_breaker_at(
+        &server.state,
+        &org,
+        workspace,
+        chrono::Utc::now().timestamp_millis(),
+    )
+    .await
+    .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let state_of = |kind: SpendWindowKind| {
+        readings
+            .iter()
+            .find(|reading| reading.window_kind == kind)
+            .map(|reading| reading.state)
+            .ok_or_else(|| anyhow::anyhow!("the {} window is measured", kind.as_str()))
+    };
+    Ok((
+        state_of(SpendWindowKind::Daily)?,
+        state_of(SpendWindowKind::Monthly)?,
+    ))
+}
+
+/// The `spend_budget_overrides` rows in the order they were written:
+/// `(scope kind, window, delta, approver, approval id)`.
+async fn breaker_overrides(
+    db: &ah_local_db::Database,
+) -> anyhow::Result<Vec<(String, String, Option<i64>, Option<String>, Option<String>)>> {
+    Ok(sqlx::query_as(
+        "SELECT scope_kind, window_kind, delta_microdollars, approved_by_person_id, approval_id \
+         FROM spend_budget_overrides ORDER BY created_at_ms, override_id",
+    )
+    .fetch_all(db.pool())
+    .await?)
+}
+
+/// What `person` approved this month, as the envelope check sums it.
+async fn envelope_used(db: &ah_local_db::Database, person: &str) -> anyhow::Result<u64> {
+    let org = ah_local_db::TenantContext::default().org_id().as_str().to_string();
+    let month_start = ah_domain_types::spend::SpendWindowKind::Monthly
+        .window_start_ms(chrono::Utc::now().timestamp_millis());
+    Ok(ah_local_db::SpendLedgerStore::new(db.pool())
+        .approved_usd_microdollars_since(&org, person, month_start)
+        .await?)
+}
+
+/// The organization's ledger turn of `microdollars` now (no proxy runs here).
+async fn org_turn(s: &ApprovalScenario, microdollars: u64) -> anyhow::Result<()> {
+    record_priced_turn(&s.db_path, "breaker-campaign", "ledger-turns", microdollars).await
+}
+
+/// M7 part 2 Verification `test_a_trip_is_approved_through_the_override_store_and_re_arms_the_breaker`:
+/// the trip page offers the approval of its window; a `spend.approve`
+/// holder's approval of it is an M5 override of the organization's window,
+/// refused for anyone without the authority, for a top-up that would not
+/// clear the window or would not raise it, for a window that is not tripped
+/// and beyond the approver's envelope, each refusal writing nothing; a
+/// recorded approval raises the ceiling in force, re-arms the breaker at
+/// once (the escalation no longer lists the trip), and a later spend that
+/// reaches the raised ceiling trips and pages again. An absolute top-up is
+/// recorded as its difference from the ceiling in force.
+///
+/// Each phase is its own boxed future (the debug build's 2 MiB test-thread
+/// stack, as in M6).
+#[tokio::test]
+async fn test_a_trip_is_approved_through_the_override_store_and_re_arms_the_breaker()
+-> anyhow::Result<()> {
+    let s = Box::pin(approval_scenario(None)).await?;
+    Box::pin(an_armed_breaker_is_not_approved(&s)).await?;
+    Box::pin(the_trip_page_offers_the_approval(&s)).await?;
+    Box::pin(refused_approvals_write_nothing(&s)).await?;
+    Box::pin(an_approval_raises_and_re_arms(&s)).await?;
+    Box::pin(a_re_trip_is_paged_and_set_as_a_difference(&s)).await?;
+    Box::pin(the_envelope_bounds_the_approval(&s)).await?;
+    stop(s.server).await;
+    Ok(())
+}
+
+/// Negative control: at 99% of the ceiling the breaker is armed, and an
+/// approval of it is `409 breaker_not_tripped`, writing nothing.
+async fn an_armed_breaker_is_not_approved(s: &ApprovalScenario) -> anyhow::Result<()> {
+    use ah_local_db::WorkspaceBreakerState::{Armed, Unlimited};
+    org_turn(s, 2_475_000_000).await?;
+    assert_eq!(
+        breaker_states_now(&s.server, &s.workspace).await?,
+        (Unlimited, Armed)
+    );
+    let (status, body) = approve_breaker(
+        &keyed_client(FIONA_KEY)?,
+        &s.server,
+        &s.workspace,
+        json!({ "window": "monthly", "unit": "usd", "mode": "add", "amount": 100_000_000 }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "breaker_not_tripped", "{body}");
+    assert!(breaker_overrides(&s.db).await?.is_empty());
+    Ok(())
+}
+
+/// The turn that reaches the ceiling trips the breaker; its page, to fiona,
+/// names the approval of the monthly window and quotes no dollar amount.
+async fn the_trip_page_offers_the_approval(s: &ApprovalScenario) -> anyhow::Result<()> {
+    use ah_local_db::WorkspaceBreakerState::{Tripped, Unlimited};
+    org_turn(s, 50_000_000).await?;
+    assert_eq!(
+        breaker_states_now(&s.server, &s.workspace).await?,
+        (Unlimited, Tripped)
+    );
+    let pages = trip_pages_eventually(&s.db_path, 1).await?;
+    assert_eq!(pages.len(), 1, "{pages:#?}");
+    let page = &pages[0];
+    let approval = &page.payload.extras["approval"];
+    assert_eq!(approval["method"], "POST", "{approval}");
+    assert_eq!(
+        approval["route"],
+        format!("/api/v1/workspaces/{}/breaker/approve", s.workspace),
+        "{approval}"
+    );
+    assert_eq!(approval["window"], "monthly", "{approval}");
+    let command = format!(
+        "ah workspace approve-breaker {} --window monthly --approve-budget <delta>",
+        s.workspace
+    );
+    assert_eq!(approval["command"], command.as_str(), "{approval}");
+    let body = page.payload.body.as_deref().unwrap_or_default();
+    assert!(
+        body.contains(&command),
+        "the text says how to approve: {body}"
+    );
+    assert!(!body.contains('$'), "no dollar figure (WUI-AREQ1): {body}");
+    Ok(())
+}
+
+/// Every refused approval writes nothing and leaves the breaker tripped:
+/// mark (no `spend.approve`) and the operator's shared key (no person of
+/// the organization) are forbidden; a token top-up, a new ceiling that is
+/// not above the spend, an addition that leaves the window reached, a
+/// top-up of a window the breaker does not have and an unknown window are
+/// refused.
+async fn refused_approvals_write_nothing(s: &ApprovalScenario) -> anyhow::Result<()> {
+    use ah_local_db::WorkspaceBreakerState::{Tripped, Unlimited};
+    let monthly_add = |amount: u64| json!({ "window": "monthly", "unit": "usd", "mode": "add", "amount": amount });
+    let (status, body) = approve_breaker(
+        &keyed_client(MARK_KEY)?,
+        &s.server,
+        &s.workspace,
+        monthly_add(100_000_000),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"], "spend_approval_forbidden", "{body}");
+    assert!(
+        body["detail"].as_str().unwrap_or_default().contains("mark"),
+        "{body}"
+    );
+    let (status, body) = approve_breaker(
+        &keyed_client(BREAKER_OPERATOR_KEY)?,
+        &s.server,
+        &s.workspace,
+        monthly_add(100_000_000),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"], "spend_approval_forbidden", "{body}");
+    assert_eq!(body["nextApprover"]["people"], json!(["fiona"]), "{body}");
+
+    let fiona = keyed_client(FIONA_KEY)?;
+    for (request, status_expected, code, why) in [
+        (
+            json!({ "window": "monthly", "unit": "tokens", "mode": "add", "amount": 1_000 }),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "spend_top_up_invalid",
+            "a token top-up",
+        ),
+        (
+            json!({ "window": "monthly", "unit": "usd", "mode": "set", "amount": 2_525_000_000u64 }),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "spend_top_up_invalid",
+            "a new ceiling equal to the spend",
+        ),
+        (
+            monthly_add(10_000_000),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "spend_top_up_invalid",
+            "an addition that leaves the window reached",
+        ),
+        (
+            json!({ "window": "monthly", "unit": "usd", "mode": "add", "amount": 100_000_000,
+                    "topUps": [{ "level": "org", "unit": "usd", "amount": 5_000_000 }] }),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "spend_top_up_not_required",
+            "a top-up of a daily window the breaker does not have",
+        ),
+    ] {
+        let (status, body) = approve_breaker(&fiona, &s.server, &s.workspace, request).await?;
+        assert_eq!(status, status_expected, "{why}: {body}");
+        assert_eq!(body["error"], code, "{why}: {body}");
+    }
+    let (status, body) = approve_breaker(
+        &fiona,
+        &s.server,
+        &s.workspace,
+        json!({ "window": "weekly", "unit": "usd", "mode": "add", "amount": 100_000_000 }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "an unknown window: {body}");
+    assert!(
+        breaker_overrides(&s.db).await?.is_empty(),
+        "nothing was written"
+    );
+    assert_eq!(
+        breaker_states_now(&s.server, &s.workspace).await?,
+        (Unlimited, Tripped)
+    );
+    Ok(())
+}
+
+/// A top-up of the organization's monthly window that does not clear the
+/// breaker ($5, an M5 approval of that window) leaves it tripped, and does
+/// not stop the breaker's own approval. Fiona's +$100 is then recorded: one
+/// more override of the organization's window, the ceiling in force $2,605
+/// ($2,500 + $5 + $100), the breaker recorded `armed` by the approval
+/// itself (so the trip escalation no longer lists it), and a second
+/// approval finds nothing to approve.
+async fn an_approval_raises_and_re_arms(s: &ApprovalScenario) -> anyhow::Result<()> {
+    use ah_domain_types::spend::SpendWindowKind;
+    use ah_local_db::WorkspaceBreakerState::{Armed, Tripped, Unlimited};
+    let org = ah_local_db::TenantContext::default().org_id().as_str().to_string();
+    let now = chrono::Utc::now().timestamp_millis();
+    sqlx::query(
+        "INSERT INTO spend_budget_overrides (override_id, org_id, scope_kind, scope_id, \
+         window_kind, window_id, window_start_ms, unit, delta_microdollars, \
+         approved_by_person_id, created_at_ms) \
+         VALUES (?, ?, 'org', ?, 'monthly', '', ?, 'usd', 5000000, 'zahary', ?)",
+    )
+    .bind(uuid::Uuid::new_v4().to_string())
+    .bind(&org)
+    .bind(&org)
+    .bind(SpendWindowKind::Monthly.window_start_ms(now))
+    .bind(now)
+    .execute(s.db.pool())
+    .await?;
+    assert_eq!(
+        breaker_states_now(&s.server, &s.workspace).await?,
+        (Unlimited, Tripped),
+        "a $5 top-up leaves the breaker tripped at $2,525 of $2,505"
+    );
+
+    let fiona = keyed_client(FIONA_KEY)?;
+    let (status, body) = approve_breaker(
+        &fiona,
+        &s.server,
+        &s.workspace,
+        json!({ "window": "monthly", "unit": "usd", "mode": "add", "amount": 100_000_000,
+                "reason": "launch week" }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["workspaceId"], s.workspace.as_str(), "{body}");
+    assert_eq!(body["window"], "monthly", "{body}");
+    assert_eq!(body["delta"], 100_000_000u64, "{body}");
+    assert_eq!(body["newLimit"], 2_605_000_000u64, "{body}");
+    assert_eq!(body["spent"], 2_525_000_000u64, "{body}");
+    assert_eq!(body["approvedBy"], "fiona", "{body}");
+    assert_eq!(
+        body["state"], "armed",
+        "the approval re-arms the breaker: {body}"
+    );
+    let rows = breaker_overrides(&s.db).await?;
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(
+        (
+            rows[1].0.as_str(),
+            rows[1].1.as_str(),
+            rows[1].2,
+            rows[1].3.as_deref()
+        ),
+        ("org", "monthly", Some(100_000_000), Some("fiona")),
+        "an override of the organization's monthly window: {rows:?}"
+    );
+    // The recorded state, which the escalation and the Org-Chart read, is
+    // already armed at the raised ceiling, before any dispatch.
+    let records = recorded_breaker(&s.db_path, &s.workspace).await?;
+    let monthly = recorded_monthly(&records).expect("the monthly epoch is recorded");
+    assert_eq!(monthly.state, Armed, "{records:?}");
+    assert_eq!(
+        monthly.ceiling_microdollars,
+        Some(2_605_000_000),
+        "{records:?}"
+    );
+    let current = ah_local_db::WorkspaceBreakerStore::new(s.db.pool())
+        .list_tripped_since(SpendWindowKind::Monthly.window_start_ms(now))
+        .await?;
+    assert!(
+        current.iter().all(|trip| trip.reading.workspace_uid != s.workspace),
+        "the trip escalation no longer lists the approved trip: {current:?}"
+    );
+    assert_eq!(envelope_used(&s.db, "fiona").await?, 100_000_000);
+
+    let (status, body) = approve_breaker(
+        &fiona,
+        &s.server,
+        &s.workspace,
+        json!({ "window": "monthly", "unit": "usd", "mode": "add", "amount": 100_000_000 }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "breaker_not_tripped", "{body}");
+    assert_eq!(breaker_overrides(&s.db).await?.len(), 2);
+    Ok(())
+}
+
+/// Spend that reaches the raised ceiling trips the breaker again, a new
+/// transition paged under a new key; an absolute top-up to $2,700 is
+/// recorded as its $95 difference from the ceiling in force.
+async fn a_re_trip_is_paged_and_set_as_a_difference(s: &ApprovalScenario) -> anyhow::Result<()> {
+    use ah_local_db::WorkspaceBreakerState::{Armed, Tripped, Unlimited};
+    org_turn(s, 80_000_000).await?;
+    assert_eq!(
+        breaker_states_now(&s.server, &s.workspace).await?,
+        (Unlimited, Tripped)
+    );
+    let pages = trip_pages_eventually(&s.db_path, 2).await?;
+    assert_eq!(pages.len(), 2, "the re-trip is paged: {pages:#?}");
+    let ceilings: HashSet<u64> = pages
+        .iter()
+        .filter_map(|page| page.payload.extras["ceilingMicrodollars"].as_u64())
+        .collect();
+    assert_eq!(ceilings, HashSet::from([2_500_000_000, 2_605_000_000]));
+
+    let (status, body) = approve_breaker(
+        &keyed_client(FIONA_KEY)?,
+        &s.server,
+        &s.workspace,
+        json!({ "window": "monthly", "unit": "usd", "mode": "set", "amount": 2_700_000_000u64 }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["delta"], 95_000_000u64,
+        "a new ceiling is its difference: {body}"
+    );
+    assert_eq!(body["newLimit"], 2_700_000_000u64, "{body}");
+    assert_eq!(body["state"], "armed", "{body}");
+    assert_eq!(
+        breaker_states_now(&s.server, &s.workspace).await?,
+        (Unlimited, Armed)
+    );
+    assert_eq!(envelope_used(&s.db, "fiona").await?, 195_000_000);
+    Ok(())
+}
+
+/// Fiona has $2,305 of her $2,500 envelope left: a new ceiling of $5,100
+/// ($2,400 more) is `403 spend_envelope_exceeded` naming the next role
+/// (zahary's), writing nothing; zahary then approves.
+async fn the_envelope_bounds_the_approval(s: &ApprovalScenario) -> anyhow::Result<()> {
+    use ah_local_db::WorkspaceBreakerState::{Armed, Tripped, Unlimited};
+    org_turn(s, 95_000_000).await?;
+    assert_eq!(
+        breaker_states_now(&s.server, &s.workspace).await?,
+        (Unlimited, Tripped)
+    );
+    let before = breaker_overrides(&s.db).await?;
+    let (status, body) = approve_breaker(
+        &keyed_client(FIONA_KEY)?,
+        &s.server,
+        &s.workspace,
+        json!({ "window": "monthly", "unit": "usd", "mode": "set", "amount": 5_100_000_000u64 }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"], "spend_envelope_exceeded", "{body}");
+    assert_eq!(body["nextApprover"]["role"], "founder_owner", "{body}");
+    assert_eq!(body["nextApprover"]["people"], json!(["zahary"]), "{body}");
+    assert_eq!(
+        breaker_overrides(&s.db).await?,
+        before,
+        "nothing was written"
+    );
+
+    let (status, body) = approve_breaker(
+        &keyed_client(ZAHARY_KEY)?,
+        &s.server,
+        &s.workspace,
+        json!({ "window": "monthly", "unit": "usd", "mode": "add", "amount": 10_000_000 }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["approvedBy"], "zahary", "{body}");
+    assert_eq!(
+        breaker_states_now(&s.server, &s.workspace).await?,
+        (Unlimited, Armed)
+    );
+    Ok(())
+}
+
+/// The breaker's other window: with a $100 daily ceiling beside the $2,500
+/// monthly one, $2,500 of spend today trips both. Approving the monthly
+/// window alone would leave the breaker tripped, so it is refused naming the
+/// daily window's minimum (an addition below it too), writing nothing; with
+/// an absolute top-up of the daily window to $2,500.01 the approval raises
+/// both windows, each with its own row of one approval, the envelope charged
+/// the larger, and both windows re-arm.
+#[tokio::test]
+async fn test_a_breaker_approval_needs_its_other_tripped_window_topped_up() -> anyhow::Result<()> {
+    Box::pin(other_window_needs_a_top_up()).await
+}
+
+async fn other_window_needs_a_top_up() -> anyhow::Result<()> {
+    use ah_local_db::WorkspaceBreakerState::{Armed, Tripped};
+    let s = Box::pin(approval_scenario(Some(100.0))).await?;
+    org_turn(&s, 2_500_000_000).await?;
+    assert_eq!(
+        breaker_states_now(&s.server, &s.workspace).await?,
+        (Tripped, Tripped)
+    );
+    let fiona = keyed_client(FIONA_KEY)?;
+    let (status, body) = approve_breaker(
+        &fiona,
+        &s.server,
+        &s.workspace,
+        json!({ "window": "monthly", "unit": "usd", "mode": "add", "amount": 10_000_000 }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "spend_ancestor_top_up_required", "{body}");
+    assert_eq!(
+        body["topUpGaps"],
+        json!([{ "level": "org", "unit": "usd", "minimum": 2_400_000_001u64 }]),
+        "{body}"
+    );
+    assert!(
+        body["detail"].as_str().unwrap_or_default().contains("--top-up org=+$2400.01"),
+        "{body}"
+    );
+    let (status, body) = approve_breaker(
+        &fiona,
+        &s.server,
+        &s.workspace,
+        json!({ "window": "monthly", "unit": "usd", "mode": "add", "amount": 10_000_000,
+                "topUps": [{ "level": "org", "unit": "usd", "amount": 5_000_000 }] }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CONFLICT, "below the minimum: {body}");
+    assert!(
+        breaker_overrides(&s.db).await?.is_empty(),
+        "nothing was written"
+    );
+    assert_eq!(
+        breaker_states_now(&s.server, &s.workspace).await?,
+        (Tripped, Tripped)
+    );
+
+    let (status, body) = approve_breaker(
+        &fiona,
+        &s.server,
+        &s.workspace,
+        json!({ "window": "monthly", "unit": "usd", "mode": "add", "amount": 10_000_000,
+                "topUps": [{ "level": "org", "unit": "usd", "mode": "set",
+                             "amount": 2_500_010_000u64 }] }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["newLimit"], 2_510_000_000u64, "{body}");
+    assert_eq!(body["state"], "armed", "{body}");
+    let ancestors = body["ancestors"].as_array().cloned().unwrap_or_default();
+    assert_eq!(ancestors.len(), 1, "{body}");
+    assert_eq!(ancestors[0]["window"], "daily", "{body}");
+    assert_eq!(ancestors[0]["scope"], "org", "{body}");
+    assert_eq!(ancestors[0]["delta"], 2_400_010_000u64, "{body}");
+    assert_eq!(ancestors[0]["newLimit"], 2_500_010_000u64, "{body}");
+    let rows = breaker_overrides(&s.db).await?;
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(
+        rows.iter().all(|row| row.4.is_some() && row.4 == rows[0].4),
+        "one approval: {rows:?}"
+    );
+    assert_eq!(
+        envelope_used(&s.db, "fiona").await?,
+        2_400_010_000,
+        "charged the larger row"
+    );
+    assert_eq!(
+        breaker_states_now(&s.server, &s.workspace).await?,
+        (Armed, Armed)
+    );
+    stop(s.server).await;
+    Ok(())
+}
+
+/// A session paused by budget on the organization's `[spend]` monthly cap of
+/// the window the breaker's approval raises is resumed with it (its own
+/// approval would now be refused as already approved), told which window
+/// was raised and by whom.
+#[tokio::test]
+async fn test_a_breaker_approval_resumes_sessions_paused_on_its_organization_window()
+-> anyhow::Result<()> {
+    Box::pin(paused_sessions_resume_with_the_breaker()).await
+}
+
+async fn paused_sessions_resume_with_the_breaker() -> anyhow::Result<()> {
+    use ah_local_db::WorkspaceBreakerState::Tripped;
+    let temp = tempfile::tempdir()?;
+    // The session's $10.04 turn reaches the organization's $10 monthly cap.
+    let SoloPausedCampaign {
+        server,
+        db_path,
+        session_id,
+        ..
+    } = paused_on(
+        temp.path(),
+        json!({ "spend": { "monthly_usd": 10.0 } }),
+        Some(breaker_approver_keys()),
+        ("org", "monthly", 10_000_000),
+    )
+    .await?;
+    let workspace = ah_core::workspace::WorkspaceUid::generate().as_str().to_string();
+    register_catalog_workspace(&server, &workspace).await?;
+    let mut config = breaker_approval_config(None)?;
+    config["extensions"]["solo-full-company"]["options"]["monthly_spend_cap_usd"] = json!(10.0);
+    put_workspace_layer(&db_path, &workspace, config).await?;
+    assert_eq!(breaker_states_now(&server, &workspace).await?.1, Tripped);
+    // Vacuity guard: the session is paused on that cap before the approval.
+    assert_eq!(server.session_status(&session_id).await, "paused_by_budget");
+
+    let (status, body) = approve_breaker(
+        &keyed_client(FIONA_KEY)?,
+        &server,
+        &workspace,
+        json!({ "window": "monthly", "unit": "usd", "mode": "add", "amount": 1_000_000 }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["state"], "armed", "{body}");
+    let resumed = body["resumed"].as_array().cloned().unwrap_or_default();
+    assert_eq!(resumed.len(), 1, "{body}");
+    assert_eq!(resumed[0]["sessionId"], session_id.as_str(), "{body}");
+    assert_ne!(server.session_status(&session_id).await, "paused_by_budget");
+    let events = server.session_store.get_session_events(&session_id).await?;
+    let approved = events
+        .iter()
+        .find_map(|event| match event {
+            SessionEvent::BudgetOverrideApproved(approved) => Some(approved.clone()),
+            _ => None,
+        })
+        .ok_or_else(|| anyhow::anyhow!("the session is told of the approval: {events:?}"))?;
+    assert_eq!(String::from_utf8_lossy(&approved.scope), "org");
+    assert_eq!(String::from_utf8_lossy(&approved.window), "monthly");
+    assert_eq!(approved.delta, 1_000_000);
+    assert_eq!(
+        approved.new_limit, 11_000_000,
+        "the [spend] cap plus the top-up"
+    );
+    assert_eq!(String::from_utf8_lossy(&approved.approved_by), "fiona");
+    stop(server).await;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// The task's own ceiling at the proxies' turn gate
+// (`Task-Orchestration-SDK.md` § "Spend budget", "Admitted work stays under the
+// ceiling"; `Spend-Circuit-Breakers.md` § "Boundary 1", item 1)
+// ---------------------------------------------------------------------------
+
+/// The model the scripted turns name: priced by the built-in table, so a turn
+/// settles with a cost as well as its tokens.
+const CEILING_TURN_MODEL: &str = "claude-sonnet-5-5";
+
+/// Tokens one scripted turn reports: 100,000 uncached input and 100,000
+/// output.
+const CEILING_TURN_TOKENS: u64 = 200_000;
+
+/// The ceiling the third scripted turn reaches exactly.
+const SPENT_ON_THE_THIRD_TURN: u64 = 3 * CEILING_TURN_TOKENS;
+
+/// One scripted Anthropic turn, streamed: 100,000 uncached input tokens
+/// (`message_start`) and 100,000 output tokens (`message_delta`).
+const CEILING_TURN_STREAM: &str = "event: message_start\n\
+data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_ceiling\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-5-5\",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":100000,\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":0,\"output_tokens\":1}}}\n\n\
+event: content_block_start\n\
+data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n\
+event: content_block_delta\n\
+data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Step done.\"}}\n\n\
+event: content_block_stop\n\
+data: {\"type\":\"content_block_stop\",\"index\":0}\n\n\
+event: message_delta\n\
+data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":100000}}\n\n\
+event: message_stop\n\
+data: {\"type\":\"message_stop\"}\n\n";
+
+/// A local provider-shaped upstream that streams [`CEILING_TURN_STREAM`] for
+/// every request and counts the requests it receives (the stand-in the file
+/// header justifies).
+struct ScriptedUpstream {
+    addr: std::net::SocketAddr,
+    requests: Arc<AtomicUsize>,
+}
+
+impl ScriptedUpstream {
+    async fn start() -> anyhow::Result<Self> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&requests);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let counter = Arc::clone(&counter);
+                tokio::spawn(async move {
+                    // Read the request head, then its declared body, so a
+                    // request is counted only once it fully arrived.
+                    let mut buffer = Vec::new();
+                    let mut chunk = [0u8; 8192];
+                    let header_end = loop {
+                        let read = match socket.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(read) => read,
+                        };
+                        buffer.extend_from_slice(&chunk[..read]);
+                        if let Some(at) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break at + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buffer[..header_end]).into_owned();
+                    let length: usize = head
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse().ok())?
+                        })
+                        .unwrap_or(0);
+                    while buffer.len() < header_end + length {
+                        match socket.read(&mut chunk).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(read) => buffer.extend_from_slice(&chunk[..read]),
+                        }
+                    }
+                    counter.fetch_add(1, AtomicOrdering::SeqCst);
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
+                         content-length: {}\r\nconnection: close\r\n\r\n{CEILING_TURN_STREAM}",
+                        CEILING_TURN_STREAM.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        Ok(Self { addr, requests })
+    }
+
+    fn received(&self) -> usize {
+        self.requests.load(AtomicOrdering::SeqCst)
+    }
+}
+
+/// A proxy session of `api_key` routed to `upstream`, its turns gated by
+/// `gate` (the gate the server builds for the session).
+async fn gated_proxy(
+    upstream: &ScriptedUpstream,
+    api_key: &str,
+    gate: ah_spend_gate::SpendGate,
+) -> anyhow::Result<llm_api_proxy::LlmApiProxy> {
+    use llm_api_proxy::proxy::{ExtendedProviderDefinition, ProviderDefinition};
+    let proxy = llm_api_proxy::LlmApiProxy::new(llm_api_proxy::ProxyConfig::default()).await?;
+    proxy
+        .prepare_session_extended(
+            api_key.to_string(),
+            vec![ExtendedProviderDefinition {
+                provider: ProviderDefinition {
+                    name: "anthropic".into(),
+                    base_url: format!("http://{}", upstream.addr),
+                    headers: HashMap::from([("x-api-key".into(), "sk-ant-upstream".into())]),
+                    auth_mode: Default::default(),
+                    cloaking: false,
+                    browser_backend: None,
+                },
+                alternate_credentials: vec![],
+                dynamic_credential_source: None,
+            }],
+            vec![],
+            "anthropic".into(),
+            false,
+        )
+        .await?;
+    proxy.install_session_spend_gate(api_key, Some(gate)).await;
+    Ok(proxy)
+}
+
+/// One streamed model request of the session `api_key`.
+fn ceiling_turn(api_key: &str, request_id: &str) -> llm_api_proxy::proxy::ProxyRequest {
+    llm_api_proxy::proxy::ProxyRequest {
+        client_format: llm_api_proxy::ApiFormat::Anthropic,
+        mode: llm_api_proxy::proxy::ProxyMode::Live,
+        streaming: true,
+        payload: json!({
+            "model": CEILING_TURN_MODEL,
+            "stream": true,
+            "max_tokens": 1024,
+            "messages": [{ "role": "user", "content": "run the next step" }],
+        }),
+        headers: HashMap::from([("x-api-key".to_string(), api_key.to_string())]),
+        request_id: request_id.to_string(),
+    }
+}
+
+/// What the session's recorder writes for the breaker signals the proxy
+/// forwards over the notification socket: one `BudgetCircuitBreakerTripped`
+/// per ceiling (scope, window, unit, limit), built with the recorder's own
+/// constructor (`ah_tui::record::session_event_from_spend_signal`, kind 1,
+/// deduplicated as `BudgetTripDedupe` does). Returns the events and how many
+/// breaker signals arrived.
+fn recorded_trips(
+    signals: &[llm_api_proxy::notification_socket::SpendSignalData],
+) -> (Vec<SessionEvent>, usize) {
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    let mut seen = HashSet::new();
+    let mut trips = Vec::new();
+    let mut breakers = 0;
+    for data in signals.iter().filter(|data| data.kind == 1) {
+        breakers += 1;
+        let ceiling = (
+            text(&data.scope),
+            text(&data.window),
+            text(&data.unit),
+            data.limit,
+        );
+        if !seen.insert(ceiling) {
+            continue;
+        }
+        trips.push(SessionEvent::BudgetCircuitBreakerTripped(
+            ah_rest_api_contract::SessionBudgetCircuitBreakerTrippedEvent::new(
+                &text(&data.scope),
+                &text(&data.window),
+                &text(&data.unit),
+                data.limit,
+                data.spent,
+                data.hard_limit_percent,
+                data.recorded_at_ms,
+            ),
+        ));
+    }
+    (trips, breakers)
+}
+
+/// What one run of four model requests of an admitted sub-session did.
+struct CeilingRun {
+    server: RunningServer,
+    _temp: tempfile::TempDir,
+    task_id: String,
+    session_id: String,
+    /// The status the proxy answered each request with, in order.
+    statuses: Vec<u16>,
+    /// The fourth request's answer.
+    last: Value,
+    /// Requests the upstream received.
+    upstream_requests: usize,
+    /// Every spend signal the proxy forwarded to the recorder.
+    signals: Vec<llm_api_proxy::notification_socket::SpendSignalData>,
+    /// The task's `campaign` `per_campaign` ledger row, in tokens.
+    task_tokens: u64,
+}
+
+/// Create a task with a token ceiling of `ceiling`, admit one implementation
+/// sub-session into it (its 120,000-token role estimate far below the
+/// ceiling), and send four of the session's model requests through a real
+/// proxy holding the gate the server builds for the session. The recorder's
+/// events for the forwarded signals are stored as the recorder stores them.
+async fn run_four_turns_under_the_task_ceiling(ceiling: u64) -> anyhow::Result<CeilingRun> {
+    let temp = tempfile::tempdir()?;
+    let server = start_server(temp.path()).await?;
+    let task_id =
+        create_task_with_budget(&server, &temp.path().join("w"), Some(ceiling as f64)).await?;
+    let token = server.manager_token(&task_id);
+    let http = Client::new();
+    let estimate = budget::role_estimate_tokens("implementation") as u64;
+    anyhow::ensure!(
+        estimate * 4 <= ceiling,
+        "the role estimate ({estimate}) is far below the ceiling ({ceiling})"
+    );
+    let (status, body) = spawn_session(
+        &http,
+        &server,
+        &token,
+        &task_id,
+        json!({ "role": "implementation", "prompt": "Implement the change in steps." }),
+    )
+    .await?;
+    anyhow::ensure!(
+        status == StatusCode::CREATED,
+        "the sub-session is admitted: {status} {body}"
+    );
+    let session_id = body["sessionId"]
+        .as_str()
+        .or_else(|| body["id"].as_str())
+        .ok_or_else(|| anyhow::anyhow!("a spawned session carries its id: {body}"))?
+        .to_string();
+    server.end_session(&session_id, SessionStatus::Running).await;
+
+    let gate = Box::pin(ah_rest_server::test_harness::session_turn_gate(
+        &server.state,
+        &session_id,
+    ))
+    .await?;
+    let upstream = ScriptedUpstream::start().await?;
+    let api_key = format!("sk-task-ceiling-{ceiling}");
+    let proxy = Box::pin(gated_proxy(&upstream, &api_key, gate)).await?;
+    let (tx, mut rx) = tokio::sync::broadcast::channel(64);
+
+    let mut statuses = Vec::new();
+    let mut last = Value::Null;
+    for turn in 1..=4 {
+        let response =
+            Box::pin(proxy.proxy_request(ceiling_turn(&api_key, &format!("req-{turn}")))).await?;
+        llm_api_proxy::spend_gate::send_signals(&tx, &response.spend_signals);
+        statuses.push(response.status);
+        last = response.payload.clone();
+    }
+    let mut signals = Vec::new();
+    while let Ok(request) = rx.try_recv() {
+        if let llm_api_proxy::notification_socket::ExpectedEventRequest::SpendSignal(data) = request
+        {
+            signals.push(data);
+        }
+    }
+    let (trips, _) = recorded_trips(&signals);
+    for trip in trips {
+        server.session_store.add_session_event(&session_id, trip).await?;
+    }
+
+    let db = open_server_db(&temp.path().join("rest.sqlite")).await?;
+    let key = ah_local_db::SpendRollupKey {
+        scope_kind: ah_domain_types::spend::SpendScopeKind::Campaign,
+        scope_id: task_id.clone(),
+        window_kind: ah_domain_types::spend::SpendWindowKind::PerCampaign,
+        window_id: task_id.clone(),
+        window_start_ms: 0,
+    };
+    let task_tokens = ah_local_db::SpendLedgerStore::new(db.pool())
+        .rollup(
+            ah_local_db::TenantContext::default().org_id().as_str(),
+            &key,
+        )
+        .await?
+        .map_or(0, |row| row.spent_tokens);
+
+    Ok(CeilingRun {
+        server,
+        _temp: temp,
+        task_id,
+        session_id,
+        statuses,
+        last,
+        upstream_requests: upstream.received(),
+        signals,
+        task_tokens,
+    })
+}
+
+/// Spend Circuit-Breakers M10: a task's own ceiling is a scope of the
+/// proxies' turn gate. An implementation sub-session is admitted against its
+/// 120,000-token role estimate under a 600,000-token ceiling; each of its
+/// turns reports 200,000 tokens, so the third reaches the ceiling. That turn
+/// streams to completion, the fourth request is not sent upstream and is
+/// answered `429 budget_exhausted` naming the task's scope (`campaign`,
+/// `per_campaign`, tokens), and the session parks in `paused_by_budget`, one
+/// budget item naming the same ceiling.
+#[tokio::test]
+async fn test_admitted_session_parks_when_the_task_ceiling_is_spent() -> anyhow::Result<()> {
+    let run = Box::pin(run_four_turns_under_the_task_ceiling(
+        SPENT_ON_THE_THIRD_TURN,
+    ))
+    .await?;
+
+    // Vacuity guard: three turns reached the upstream and were answered, and
+    // the ledger's task row holds exactly the ceiling.
+    assert_eq!(run.statuses, [200, 200, 200, 429], "{}", run.last);
+    assert_eq!(
+        run.upstream_requests, 3,
+        "the fourth request was never forwarded upstream"
+    );
+    assert_eq!(
+        run.task_tokens, SPENT_ON_THE_THIRD_TURN,
+        "the task's committed spend reached the ceiling on the third turn"
+    );
+
+    let error = &run.last["error"];
+    assert_eq!(error["type"], "budget_circuit_breaker_tripped", "{error}");
+    assert_eq!(error["code"], "budget_exhausted", "{error}");
+    assert_eq!(error["scope"], "campaign", "{error}");
+    assert_eq!(error["window"], "per_campaign", "{error}");
+    assert_eq!(error["unit"], "tokens", "{error}");
+    assert_eq!(error["limit"], SPENT_ON_THE_THIRD_TURN, "{error}");
+    assert_eq!(error["spent"], SPENT_ON_THE_THIRD_TURN, "{error}");
+    assert_eq!(error["campaignId"], run.task_id.as_str(), "{error}");
+    assert_eq!(error["sessionId"], run.session_id.as_str(), "{error}");
+
+    // The third turn's settlement armed the breaker and the fourth's refusal
+    // raised it again: two signals of one ceiling, one trip recorded.
+    let (trips, breakers) = recorded_trips(&run.signals);
+    assert_eq!(breakers, 2, "armed on turn 3, refused on turn 4");
+    assert_eq!(trips.len(), 1, "one trip per ceiling");
+
+    wait_paused(&run.server, &run.session_id).await?;
+    let items = budget_items_eventually(&run.server, 1).await?;
+    assert_eq!(items.len(), 1, "one budget item: {items:#?}");
+    let pause = &items[0]["budget"]["pause"];
+    assert_eq!(pause["scope"], "campaign", "{pause}");
+    assert_eq!(pause["window"], "per_campaign", "{pause}");
+    assert_eq!(pause["unit"], "tokens", "{pause}");
+    assert_eq!(pause["limitValue"], SPENT_ON_THE_THIRD_TURN, "{pause}");
+    assert_eq!(pause["spentValue"], SPENT_ON_THE_THIRD_TURN, "{pause}");
+    assert_eq!(
+        items[0]["budget"]["pausedSessions"],
+        json!([run.session_id]),
+        "{}",
+        items[0]
+    );
+
+    stop(run.server).await;
+    Ok(())
+}
+
+/// Negative control: the same session under a ceiling above the scripted
+/// total (four turns, 800,000 tokens) completes all four turns, raises no
+/// breaker and stays running.
+#[tokio::test]
+async fn test_admitted_session_parks_when_the_task_ceiling_is_spent_negative_control()
+-> anyhow::Result<()> {
+    let run = Box::pin(run_four_turns_under_the_task_ceiling(
+        4 * CEILING_TURN_TOKENS + 1,
+    ))
+    .await?;
+    assert_eq!(run.statuses, [200, 200, 200, 200], "{}", run.last);
+    assert_eq!(run.upstream_requests, 4, "every turn reached the upstream");
+    assert_eq!(run.task_tokens, 4 * CEILING_TURN_TOKENS);
+    let (trips, breakers) = recorded_trips(&run.signals);
+    assert_eq!(
+        (trips.len(), breakers),
+        (0, 0),
+        "no breaker under the ceiling"
+    );
+    assert_eq!(rest_status(&run.server, &run.session_id).await?, "running");
+    stop(run.server).await;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Spend Circuit-Breakers M5: a budget pause releases itself once no cap
+// blocks it (`specs/Spend-Circuit-Breakers.md` § "Release when no cap
+// blocks").
+//
+// The server, its session store, its spend ledger and policy layers, its
+// budget-pause coordinator and its Smart Inbox are all real. The one stand-in
+// is the clock of the release: a window rolls over by running the release's
+// pass at a chosen time (`ah_rest_server::test_harness::release_unblocked_budget_pauses_at`,
+// the pass the server's budget-pause worker runs at the wall clock, which the
+// servers of this file run only when they start), never by waiting for
+// midnight. The race test also uses the `ProcessLedger` task controller of
+// the paused-process retirement tests, whose ownership read lands an
+// approval's resume at a chosen point (justified in that section).
+// ---------------------------------------------------------------------------
+
+/// One day, in milliseconds.
+const RELEASE_DAY_MS: i64 = 86_400_000;
+
+/// One pass of the release of budget pauses no cap blocks, at `now_ms`: the
+/// sessions it released.
+async fn release_at(server: &RunningServer, now_ms: i64) -> anyhow::Result<Vec<String>> {
+    let mut released =
+        ah_rest_server::test_harness::release_unblocked_budget_pauses_at(&server.state, now_ms)
+            .await?;
+    released.sort();
+    Ok(released)
+}
+
+/// A task created by the operator, with no cap installed yet (its own
+/// dispatch is not what these tests weigh): its id and its session's.
+async fn release_campaign(
+    server: &RunningServer,
+    workspace: &Path,
+) -> anyhow::Result<(String, String)> {
+    std::fs::create_dir_all(workspace)?;
+    let client = RestClient::from_url(
+        &server.base_url,
+        AuthConfig::with_api_key(SOLO_OPERATOR_KEY),
+    )?;
+    let created: CreateTaskResponse = client.create_task(&task_request(workspace, None)).await?;
+    let session_id = created
+        .session_ids
+        .first()
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("the task has a session: {created:?}"))?;
+    Ok((created.task_id, session_id))
+}
+
+/// One settled turn of `session_id` in `campaign` at `at_ms`, as the proxy
+/// records it: `usd` microdollars and `tokens` uncached input tokens.
+#[allow(clippy::too_many_arguments)]
+async fn record_turn_at(
+    db: &ah_local_db::Database,
+    campaign: &str,
+    session_id: &str,
+    request_id: &str,
+    usd: u64,
+    tokens: u64,
+    at_ms: i64,
+) -> anyhow::Result<()> {
+    ah_local_db::SpendLedgerStore::new(db.pool())
+        .record_turn(&ah_local_db::SpendTurn {
+            scopes: ah_local_db::SpendTurnScopes {
+                org_id: ah_local_db::TenantContext::default().org_id().as_str().to_string(),
+                team_id: None,
+                campaign_id: Some(campaign.to_string()),
+                session_id: session_id.to_string(),
+                role: "implementation".to_string(),
+            },
+            request_id: request_id.to_string(),
+            provider: "anthropic".to_string(),
+            model: "claude-sonnet-4-5".to_string(),
+            credential_account: None,
+            usage: ah_domain_types::spend::SpendTurnUsage {
+                uncached_input: tokens,
+                ..Default::default()
+            },
+            cost_microdollars: Some(usd),
+            recorded_at_ms: at_ms,
+        })
+        .await?;
+    Ok(())
+}
+
+/// The trip `session_id`'s recorder writes for the `(scope, window, unit)`
+/// ceiling of `limit` at `spent`, at `at_ms`; the server pauses the session.
+async fn trip_at(
+    server: &RunningServer,
+    session_id: &str,
+    (scope, window, unit): (&str, &str, &str),
+    (limit, spent): (u64, u64),
+    at_ms: i64,
+) -> anyhow::Result<()> {
+    server
+        .session_store
+        .add_session_event(
+            session_id,
+            SessionEvent::BudgetCircuitBreakerTripped(
+                ah_rest_api_contract::SessionBudgetCircuitBreakerTrippedEvent::new(
+                    scope,
+                    window,
+                    unit,
+                    limit,
+                    spent,
+                    100,
+                    u64::try_from(at_ms)?,
+                ),
+            ),
+        )
+        .await?;
+    wait_timeline_paused(server, session_id).await
+}
+
+/// What a session's timeline records of the releases of its budget pause.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ReleaseRecord {
+    /// Each `BudgetConstraintExpired`: its scope, window and unit.
+    expired: Vec<(String, String, String)>,
+    /// Each `SessionResumed`'s deliverer.
+    resumed_by: Vec<ah_rest_api_contract::SessionDeliverer>,
+    /// How many `BudgetOverrideApproved` it holds.
+    approved: usize,
+}
+
+async fn release_record(server: &RunningServer, session_id: &str) -> anyhow::Result<ReleaseRecord> {
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    let mut record = ReleaseRecord::default();
+    for event in server.session_store.get_session_events(session_id).await? {
+        match event {
+            SessionEvent::BudgetConstraintExpired(expired) => record.expired.push((
+                text(&expired.scope),
+                text(&expired.window),
+                text(&expired.unit),
+            )),
+            SessionEvent::SessionResumed(resumed) => record.resumed_by.push(resumed.deliverer),
+            SessionEvent::BudgetOverrideApproved(_) => record.approved += 1,
+            _ => {}
+        }
+    }
+    Ok(record)
+}
+
+/// The record of a session released once, by the system, from the ceiling
+/// `(scope, window, unit)`.
+fn released_once(scope: &str, window: &str, unit: &str) -> ReleaseRecord {
+    ReleaseRecord {
+        expired: vec![(scope.to_string(), window.to_string(), unit.to_string())],
+        resumed_by: vec![ah_rest_api_contract::SessionDeliverer::System],
+        approved: 0,
+    }
+}
+
+/// The row status of `session_id`, read from the session store.
+async fn row_status_of(server: &RunningServer, session_id: &str) -> anyhow::Result<SessionStatus> {
+    Ok(server
+        .session_store
+        .get_session(session_id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("session {session_id} exists"))?
+        .session
+        .status)
+}
+
+/// How many `spend_budget_overrides` rows exist.
+async fn override_count(db: &ah_local_db::Database) -> anyhow::Result<i64> {
+    Ok(
+        sqlx::query_scalar("SELECT COUNT(*) FROM spend_budget_overrides")
+            .fetch_one(db.pool())
+            .await?,
+    )
+}
+
+/// The ids of the sessions the Smart Inbox's budget items hold.
+async fn budget_item_sessions(
+    server: &RunningServer,
+    http: &Client,
+) -> anyhow::Result<Vec<String>> {
+    server.cache_warmth.settled().await;
+    let inbox: Value = http.get(server.api_url("/inbox")).send().await?.json().await?;
+    let mut sessions: Vec<String> = inbox["items"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .filter(|item| item["kind"] == "budget_approval_required")
+        .flat_map(|item| item["budget"]["pausedSessions"].as_array().cloned().unwrap_or_default())
+        .filter_map(|session| session.as_str().map(str::to_string))
+        .collect();
+    sessions.sort();
+    Ok(sessions)
+}
+
+/// `POST /sessions/{id}/resume` and `POST /sessions/{id}/prompt` of
+/// `session_id` are both refused with `409 session_paused_by_budget`, the
+/// reply naming the `campaign` `per_campaign` cap of `limit` that blocks it
+/// and how to approve.
+async fn assert_refused_naming_the_campaign_cap(
+    server: &RunningServer,
+    http: &Client,
+    session_id: &str,
+    limit: &str,
+) -> anyhow::Result<()> {
+    for (path, body) in [
+        ("resume", Value::Null),
+        ("prompt", json!({ "prompt": "Carry on." })),
+    ] {
+        let mut request = http.post(server.api_url(&format!("/sessions/{session_id}/{path}")));
+        if !body.is_null() {
+            request = request.json(&body);
+        }
+        let response = request.send().await?;
+        let status = response.status();
+        let body: Value = response.json().await.unwrap_or(Value::Null);
+        assert_eq!(status, StatusCode::CONFLICT, "{path}: {body}");
+        assert_eq!(body["error"], "session_paused_by_budget", "{path}: {body}");
+        let detail = body["detail"].as_str().unwrap_or_default();
+        assert!(
+            detail.contains(&format!("campaign per_campaign ceiling of {limit}")),
+            "{path}: the reply names the cap that blocks: {body}"
+        );
+        assert!(
+            detail.contains("--approve-budget"),
+            "{path}: the reply says how to approve: {body}"
+        );
+    }
+    Ok(())
+}
+
+/// M5 Verification `test_a_budget_pause_is_released_when_its_window_rolls_over`:
+/// a session's `daily` USD cap trips at 23:59 UTC and the session is
+/// `paused_by_budget`. At 00:01 UTC the server's re-evaluation finds no
+/// current cap blocking it: it leaves `paused_by_budget` by itself, its
+/// timeline holds `BudgetConstraintExpired` (the daily window that tripped)
+/// and `SessionResumed` (deliverer `system`), its Smart Inbox item is
+/// released, and no `spend_budget_overrides` row exists. A second session,
+/// paused on a `per_campaign` cap at the same time, stays paused, and its
+/// plain `POST /sessions/{id}/resume` (and a prompt) is refused with
+/// `409 session_paused_by_budget` naming that cap. A third session's cap
+/// (the `per_campaign` token cap) is removed from the policy while it is
+/// paused, and it is released the same way.
+///
+/// The organization's daily cap is $10.00 and every campaign's
+/// `per_campaign` caps are $20.00 and 5,000 tokens. Today at 23:59 the first
+/// session spends $10.04 (the day trips) and the third $0.50 and 6,000
+/// tokens (its campaign's tokens trip). The second spent $30.00 yesterday,
+/// so its campaign's $20.00 is the most used cap it stands on now (150%,
+/// above the day's 105%), which the refusal names.
+#[tokio::test]
+async fn test_a_budget_pause_is_released_when_its_window_rolls_over() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let server = Box::pin(start_server_with_keys(
+        temp.path(),
+        Some(SOLO_OPERATOR_KEY),
+        None,
+    ))
+    .await?;
+    let http = operator_client()?;
+    let db_path = temp.path().join("rest.sqlite");
+    let db = open_server_db(&db_path).await?;
+    let (day_task, day) = release_campaign(&server, &temp.path().join("day")).await?;
+    let (campaign_task, campaign) =
+        release_campaign(&server, &temp.path().join("campaign")).await?;
+    let (tokens_task, tokens) = release_campaign(&server, &temp.path().join("tokens")).await?;
+    let caps = |tokens_cap: bool| {
+        let mut spend = json!({ "daily_usd": 10, "per_campaign_usd": 20 });
+        if tokens_cap {
+            spend["per_campaign_tokens"] = json!(5_000);
+        }
+        json!({ "spend": spend })
+    };
+    install_org_caps(&db_path, caps(true)).await?;
+
+    // Today at 23:59 UTC, and tomorrow at 00:01.
+    let midnight = ah_domain_types::spend::SpendWindowKind::Daily
+        .window_start_ms(chrono::Utc::now().timestamp_millis())
+        + RELEASE_DAY_MS;
+    let (late, next_day) = (midnight - 60_000, midnight + 60_000);
+    record_turn_at(&db, &day_task, &day, "day-1", 10_040_000, 1_000, late).await?;
+    record_turn_at(
+        &db,
+        &campaign_task,
+        &campaign,
+        "campaign-1",
+        30_000_000,
+        1_000,
+        late - RELEASE_DAY_MS,
+    )
+    .await?;
+    record_turn_at(&db, &tokens_task, &tokens, "tokens-1", 500_000, 6_000, late).await?;
+    trip_at(
+        &server,
+        &day,
+        ("org", "daily", "usd"),
+        (10_000_000, 10_040_000),
+        late,
+    )
+    .await?;
+    trip_at(
+        &server,
+        &campaign,
+        ("campaign", "per_campaign", "usd"),
+        (20_000_000, 30_000_000),
+        late + 1,
+    )
+    .await?;
+    trip_at(
+        &server,
+        &tokens,
+        ("campaign", "per_campaign", "tokens"),
+        (5_000, 6_000),
+        late + 2,
+    )
+    .await?;
+
+    // Vacuity guard: each session is paused by budget on its row and in its
+    // timeline, each is in a budget item, and the override table is read and
+    // empty.
+    let mut all = vec![day.clone(), campaign.clone(), tokens.clone()];
+    all.sort();
+    for session in &all {
+        assert_eq!(
+            row_status_of(&server, session).await?,
+            SessionStatus::PausedByBudget
+        );
+        assert_eq!(
+            release_record(&server, session).await?,
+            ReleaseRecord::default()
+        );
+    }
+    assert_eq!(budget_item_sessions(&server, &http).await?, all);
+    assert_eq!(override_count(&db).await?, 0);
+
+    // Negative control: a pass in the same day, with every cap in place,
+    // releases nobody.
+    assert_eq!(
+        release_at(&server, late + 20_000).await?,
+        Vec::<String>::new()
+    );
+    for session in &all {
+        assert_eq!(
+            row_status_of(&server, session).await?,
+            SessionStatus::PausedByBudget
+        );
+    }
+
+    // The campaign token cap is removed from the policy while the third
+    // session is paused (the day still blocks it until midnight).
+    install_org_caps(&db_path, caps(false)).await?;
+    assert_refused_naming_the_campaign_cap(&server, &http, &campaign, "$20.00").await?;
+
+    // 00:01 UTC: the day rolled over, so the first session is released; the
+    // third, whose token cap is gone, too; the second stays paused on its
+    // campaign's cap.
+    let mut released = vec![day.clone(), tokens.clone()];
+    released.sort();
+    assert_eq!(release_at(&server, next_day).await?, released);
+    assert_eq!(
+        release_record(&server, &day).await?,
+        released_once("org", "daily", "usd")
+    );
+    assert_eq!(
+        release_record(&server, &tokens).await?,
+        released_once("campaign", "per_campaign", "tokens")
+    );
+    for session in [&day, &tokens] {
+        assert_eq!(
+            row_status_of(&server, session).await?,
+            SessionStatus::Running
+        );
+    }
+    assert_eq!(
+        override_count(&db).await?,
+        0,
+        "a release writes no override row"
+    );
+    assert_eq!(
+        budget_item_sessions(&server, &http).await?,
+        vec![campaign.clone()],
+        "the released sessions' items are released"
+    );
+
+    // The second session stays paused, and a plain resume or a prompt is
+    // still refused naming its campaign's cap.
+    assert_eq!(
+        row_status_of(&server, &campaign).await?,
+        SessionStatus::PausedByBudget
+    );
+    assert_eq!(
+        release_record(&server, &campaign).await?,
+        ReleaseRecord::default()
+    );
+    assert_refused_naming_the_campaign_cap(&server, &http, &campaign, "$20.00").await?;
+
+    // A second pass releases nobody again.
+    assert_eq!(release_at(&server, next_day).await?, Vec::<String>::new());
+    assert_eq!(
+        release_record(&server, &day).await?,
+        released_once("org", "daily", "usd")
+    );
+
+    stop(server).await;
+    Ok(())
+}
+
+/// The policy-change trigger: a session paused on its campaign's $10.00
+/// `per_campaign_usd` cap stays paused through a pass while the cap stands
+/// (negative control), and the first pass after the operator removes the cap
+/// releases it, with no override row.
+#[tokio::test]
+async fn test_a_budget_pause_is_released_when_its_cap_is_lifted() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let SoloPausedCampaign {
+        server,
+        db,
+        db_path,
+        session_id,
+        ..
+    } = Box::pin(solo_paused_campaign(temp.path())).await?;
+    let now = chrono::Utc::now().timestamp_millis();
+    assert_eq!(release_at(&server, now).await?, Vec::<String>::new());
+    assert_eq!(
+        row_status_of(&server, &session_id).await?,
+        SessionStatus::PausedByBudget
+    );
+
+    install_org_caps(&db_path, json!({ "spend": {} })).await?;
+    assert_eq!(release_at(&server, now).await?, vec![session_id.clone()]);
+    assert_eq!(
+        release_record(&server, &session_id).await?,
+        released_once("campaign", "per_campaign", "usd")
+    );
+    assert_eq!(
+        row_status_of(&server, &session_id).await?,
+        SessionStatus::Running
+    );
+    assert_eq!(override_count(&db).await?, 0);
+    stop(server).await;
+    Ok(())
+}
+
+/// The approval's fallback to the trip's recorded ceiling is gone: once the
+/// policy no longer caps the tripped window, an approval has nothing to
+/// approve. It is answered `409 not_paused_by_budget`, writes no override
+/// row, and the session is released instead (`BudgetConstraintExpired`,
+/// `SessionResumed` by the system).
+#[tokio::test]
+async fn test_an_approval_of_a_lifted_cap_releases_the_session() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let SoloPausedCampaign {
+        server,
+        db,
+        db_path,
+        session_id,
+        ..
+    } = Box::pin(solo_paused_campaign(temp.path())).await?;
+    install_org_caps(&db_path, json!({ "spend": {} })).await?;
+    // Vacuity guard: nothing has released it yet.
+    assert_eq!(
+        row_status_of(&server, &session_id).await?,
+        SessionStatus::PausedByBudget
+    );
+
+    let (status, body) = approve_session(
+        &operator_client()?,
+        &server,
+        &session_id,
+        json!({ "unit": "usd", "mode": "add", "amount": 1_000_000 }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "not_paused_by_budget", "{body}");
+    assert!(
+        body["detail"].as_str().unwrap_or_default().contains("nothing to approve"),
+        "{body}"
+    );
+    assert_eq!(override_count(&db).await?, 0, "no top-up is recorded");
+    assert_eq!(
+        release_record(&server, &session_id).await?,
+        released_once("campaign", "per_campaign", "usd")
+    );
+    assert_eq!(
+        row_status_of(&server, &session_id).await?,
+        SessionStatus::Running
+    );
+    stop(server).await;
+    Ok(())
+}
+
+/// The server-start trigger: an approval whose ledger transaction committed
+/// (+$5.00 on the campaign's $10.00 cap, spent $10.04) and whose server
+/// stopped before resuming the session is completed when the server starts
+/// again: the pass at start finds no cap blocking the session and releases
+/// it. The approval's own row is the only override row.
+#[tokio::test]
+async fn test_an_approval_the_server_outlived_is_completed_at_the_next_start() -> anyhow::Result<()>
+{
+    use ah_domain_types::spend::{SpendScopeKind, SpendWindowKind};
+    use ah_local_db::{
+        BudgetApproval, BudgetApprovalOutcome, BudgetCeilingBase, SpendApprovalUnit,
+    };
+    let temp = tempfile::tempdir()?;
+    let SoloPausedCampaign {
+        server,
+        db,
+        org_id,
+        task_id,
+        session_id,
+        ..
+    } = Box::pin(solo_paused_campaign(temp.path())).await?;
+
+    // The approval's transaction, as `POST /approve-budget` runs it.
+    let now = chrono::Utc::now().timestamp_millis();
+    let key = ah_local_db::SpendTurnScopes {
+        org_id: org_id.clone(),
+        team_id: None,
+        campaign_id: Some(task_id.clone()),
+        session_id: session_id.clone(),
+        role: "implementation".to_string(),
+    }
+    .rollup_key(
+        SpendScopeKind::Campaign,
+        &task_id,
+        SpendWindowKind::PerCampaign,
+        now,
+    )
+    .ok_or_else(|| anyhow::anyhow!("the campaign's window"))?;
+    let outcome = ah_local_db::SpendLedgerStore::new(db.pool())
+        .approve_budget(&BudgetApproval {
+            org_id,
+            team_id: None,
+            key,
+            unit: SpendApprovalUnit::Usd,
+            delta: 5_000_000,
+            ceiling: BudgetCeilingBase::Policy(SOLO_CAP),
+            hard_limit_percent: 100,
+            tripped_at_ms: now - 1_000,
+            ancestors: Vec::new(),
+            ancestor_top_ups: Vec::new(),
+            approved_by_user_id: None,
+            approved_by_person_id: None,
+            envelope_microdollars: None,
+            month_start_ms: SpendWindowKind::Monthly.window_start_ms(now),
+            reason: None,
+            created_at_ms: now,
+        })
+        .await?;
+    assert!(
+        matches!(outcome, BudgetApprovalOutcome::Approved { .. }),
+        "{outcome:?}"
+    );
+    // Vacuity guard: the committed approval resumed nobody.
+    assert_eq!(
+        row_status_of(&server, &session_id).await?,
+        SessionStatus::PausedByBudget
+    );
+    stop(server).await;
+
+    let server = Box::pin(start_server_with_key(temp.path(), Some(SOLO_OPERATOR_KEY))).await?;
+    // The pass at start runs beside the test: the status is written first,
+    // then the release's two events.
+    let released = released_once("campaign", "per_campaign", "usd");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while row_status_of(&server, &session_id).await? == SessionStatus::PausedByBudget
+        || release_record(&server, &session_id).await? != released
+    {
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "session {session_id} was not released when the server started: it is {}, its \
+             timeline {:?}",
+            row_status_of(&server, &session_id).await?,
+            release_record(&server, &session_id).await?
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(release_record(&server, &session_id).await?, released);
+    assert_eq!(
+        override_count(&db).await?,
+        1,
+        "the approval's row only; the release writes none"
+    );
+    stop(server).await;
+    Ok(())
+}
+
+/// Sessions paused on the same ceiling (the same `pause_key`) are released
+/// together. Two sub-sessions of one campaign are paused on its $10.00
+/// `per_campaign_usd` cap. The operator removes the cap; a plain resume of
+/// the first session finds no cap blocking it and releases both.
+///
+/// The pause's page is not asserted: a budget page expects no response, so
+/// the in-process router completes it as soon as it is published, and a
+/// completed page has nothing left to retract (as after an approval).
+#[tokio::test]
+async fn test_sessions_paused_on_one_ceiling_are_released_together() -> anyhow::Result<()> {
+    use ah_domain_types::SessionPriority;
+    let temp = tempfile::tempdir()?;
+    let server = start_server(temp.path()).await?;
+    let db_path = temp.path().join("rest.sqlite");
+    install_org_caps(&db_path, m5_org()).await?;
+    let (task_id, sessions) =
+        m5_campaign(&server, &temp.path().join("w"), SessionPriority::Normal).await?;
+    let (first, sibling) = (sessions[0].clone(), sessions[1].clone());
+    // The cap is installed once both sessions run (their spawns are not
+    // weighed here).
+    let mut capped = m5_org();
+    capped["spend"] = json!({ "per_campaign_usd": 10 });
+    install_org_caps(&db_path, capped).await?;
+    let db = open_server_db(&db_path).await?;
+    record_turn_at(
+        &db,
+        &task_id,
+        &first,
+        "turn-1",
+        10_040_000,
+        1_000,
+        chrono::Utc::now().timestamp_millis(),
+    )
+    .await?;
+    for session in [&first, &sibling] {
+        server.session_store.add_session_event(session, campaign_trip()).await?;
+        wait_paused(&server, session).await?;
+    }
+    // Vacuity guard: both are paused, in one item.
+    let mut both = vec![first.clone(), sibling.clone()];
+    both.sort();
+    assert_eq!(budget_item_sessions(&server, &Client::new()).await?, both);
+
+    // The cap is lifted; a plain resume of the first session releases both.
+    install_org_caps(&db_path, m5_org()).await?;
+    let response = Client::new()
+        .post(server.api_url(&format!("/sessions/{first}/resume")))
+        .send()
+        .await?;
+    let status = response.status();
+    assert!(
+        status.is_success(),
+        "{status}: {}",
+        response.text().await.unwrap_or_default()
+    );
+    for session in [&first, &sibling] {
+        assert_eq!(
+            row_status_of(&server, session).await?,
+            SessionStatus::Running,
+            "{session}"
+        );
+        assert_eq!(
+            release_record(&server, session).await?,
+            released_once("campaign", "per_campaign", "usd"),
+            "{session}"
+        );
+    }
+    assert!(budget_item_sessions(&server, &Client::new()).await?.is_empty());
+    assert_eq!(override_count(&db).await?, 0);
+    stop(server).await;
+    Ok(())
+}
+
+/// A release and an approval of the same pause resume the session once.
+///
+/// 1. Interleaved at the worst point: the release's pass weighs a session
+///    whose cap was lifted, and an approval's resume lands after that and
+///    before the release's write (the `ProcessLedger` controller moves the
+///    session to `running` when the release reads who runs its process,
+///    under the per-session lock both take). The release's conditional write
+///    finds it no longer paused and records nothing.
+/// 2. Concurrently: a session paused on the organization's day is approved
+///    (+$5.00) while a pass at 00:01 the next day releases it. Exactly one of
+///    them resumes it: one `SessionResumed`, and one of
+///    `BudgetOverrideApproved` and `BudgetConstraintExpired`.
+#[tokio::test]
+async fn test_a_release_and_an_approval_of_one_pause_resume_it_once() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let processes = Arc::new(ProcessLedger::default());
+    let server = Box::pin(start_server_with_controller(
+        temp.path(),
+        Some(SOLO_OPERATOR_KEY),
+        processes.clone(),
+    ))
+    .await?;
+    let db_path = temp.path().join("rest.sqlite");
+    let db = open_server_db(&db_path).await?;
+    let (lifted_task, lifted) = release_campaign(&server, &temp.path().join("lifted")).await?;
+    let (_, day) = release_campaign(&server, &temp.path().join("day")).await?;
+    let now = chrono::Utc::now().timestamp_millis();
+
+    // 1. The approval lands between the release's weighing and its write.
+    install_org_caps(&db_path, json!({ "spend": { "per_campaign_usd": 10 } })).await?;
+    record_turn_at(
+        &db,
+        &lifted_task,
+        &lifted,
+        "lifted-1",
+        10_040_000,
+        1_000,
+        now,
+    )
+    .await?;
+    trip_at(
+        &server,
+        &lifted,
+        ("campaign", "per_campaign", "usd"),
+        (10_000_000, 10_040_000),
+        now,
+    )
+    .await?;
+    install_org_caps(&db_path, json!({ "spend": {} })).await?;
+    processes.resume_on_next_ownership_read(&lifted, server.session_store.clone());
+    assert_eq!(
+        release_at(&server, now).await?,
+        Vec::<String>::new(),
+        "the release found the session resumed by the approval"
+    );
+    assert_eq!(
+        row_status_of(&server, &lifted).await?,
+        SessionStatus::Running
+    );
+    assert_eq!(
+        release_record(&server, &lifted).await?,
+        ReleaseRecord::default(),
+        "the release recorded nothing"
+    );
+
+    // 2. An approval and a release, concurrently. The day's $10.00 is spent
+    // by the first session's $10.04 today.
+    install_org_caps(&db_path, json!({ "spend": { "daily_usd": 10 } })).await?;
+    trip_at(
+        &server,
+        &day,
+        ("org", "daily", "usd"),
+        (10_000_000, 10_040_000),
+        now + 1,
+    )
+    .await?;
+    let next_day = ah_domain_types::spend::SpendWindowKind::Daily.window_start_ms(now)
+        + RELEASE_DAY_MS
+        + 60_000;
+    let http = operator_client()?;
+    let (approval, released) = tokio::join!(
+        approve_session(
+            &http,
+            &server,
+            &day,
+            json!({ "unit": "usd", "mode": "add", "amount": 5_000_000 }),
+        ),
+        release_at(&server, next_day),
+    );
+    let (status, body) = approval?;
+    let released = released?;
+    assert!(
+        status == StatusCode::OK || status == StatusCode::CONFLICT,
+        "{status}: {body}"
+    );
+    let record = release_record(&server, &day).await?;
+    assert_eq!(
+        record.resumed_by.len(),
+        1,
+        "resumed once: {record:?} (approval {status} {body}, released {released:?})"
+    );
+    assert_eq!(
+        record.approved + record.expired.len(),
+        1,
+        "by one of the two: {record:?}"
+    );
+    assert_ne!(
+        row_status_of(&server, &day).await?,
+        SessionStatus::PausedByBudget
+    );
+    stop(server).await;
+    Ok(())
 }

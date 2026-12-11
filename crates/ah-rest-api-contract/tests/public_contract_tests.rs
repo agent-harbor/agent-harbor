@@ -117,6 +117,104 @@ fn test_generated_openapi_output_validates_current_contract_types() {
     );
 }
 
+/// The routes a client drives a session with, as the published contract
+/// declares them (`specs/REST-Service/API.md` § Health and Version, the
+/// proposed amendment of 2026-11-30).
+const SESSION_DRIVING_ROUTES: &[(&str, &str)] = &[
+    ("/api/v1/tasks", "post"),
+    ("/api/v1/sessions", "get"),
+    ("/api/v1/sessions/{id}", "get"),
+    ("/api/v1/sessions/{id}/events", "get"),
+    ("/api/v1/sessions/{id}/events/history", "get"),
+    ("/api/v1/sessions/{id}/prompt", "post"),
+    ("/api/v1/sessions/{id}/feedback/{request}/respond", "post"),
+    ("/api/v1/sessions/{id}/stop", "post"),
+    ("/api/v1/session-lifecycle/events", "get"),
+    ("/api/v1/inbox", "get"),
+];
+
+/// Every `"$ref"` string anywhere in `value`.
+fn refs(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::Object(map) => {
+            for (key, child) in map {
+                if key == "$ref" {
+                    if let Some(target) = child.as_str() {
+                        out.push(target.to_string());
+                    }
+                } else {
+                    refs(child, out);
+                }
+            }
+        }
+        Value::Array(items) => items.iter().for_each(|item| refs(item, out)),
+        _ => {}
+    }
+}
+
+/// A client's session-driving gap analysis (Note 727, gap (c)): the
+/// published contract had 934 schemas and `"paths": {}`, so a client
+/// generated from it found no route. The contract now declares the routes a
+/// client drives a session with, each with a success response, and every
+/// `$ref` in it names a schema it defines. The published file is the
+/// generated one (`test_generated_openapi_output_validates_current_contract_types`).
+///
+/// Vacuity guard: the document has at least the driving routes' count of
+/// paths, and at least one `$ref` is checked.
+///
+/// @tag ah-rest-api-contract openapi
+/// @spec specs/REST-Service/API.md#health-and-version
+#[test]
+fn test_published_contract_declares_the_session_driving_routes() {
+    let generated = serde_json::to_value(ah_rest_api_contract::openapi_schema())
+        .expect("serialize generated OpenAPI schema");
+    let paths = generated.pointer("/paths").and_then(Value::as_object).expect("paths");
+    assert!(
+        paths.len() >= SESSION_DRIVING_ROUTES.len(),
+        "the contract declares {} paths",
+        paths.len()
+    );
+    let missing: Vec<String> = SESSION_DRIVING_ROUTES
+        .iter()
+        .filter(|(path, method)| {
+            paths
+                .get(*path)
+                .and_then(|item| item.get(*method))
+                .and_then(|operation| operation.pointer("/responses"))
+                .and_then(Value::as_object)
+                .is_none_or(|responses| !responses.keys().any(|code| code.starts_with('2')))
+        })
+        .map(|(path, method)| format!("{} {path}", method.to_uppercase()))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "the contract does not declare these routes with a success response: {missing:#?}"
+    );
+
+    let schemas = generated
+        .pointer("/components/schemas")
+        .and_then(Value::as_object)
+        .expect("components.schemas");
+    let mut all = Vec::new();
+    refs(&generated, &mut all);
+    assert!(
+        !all.is_empty(),
+        "vacuity guard: the document has references"
+    );
+    let dangling: Vec<&String> = all
+        .iter()
+        .filter(|target| {
+            target
+                .strip_prefix("#/components/schemas/")
+                .is_none_or(|name| !schemas.contains_key(name))
+        })
+        .collect();
+    assert!(
+        dangling.is_empty(),
+        "these references name no schema of the document: {dangling:#?}"
+    );
+}
+
 #[test]
 fn test_openapi_agent_software_schema_includes_grok() {
     let generated = serde_json::to_value(ah_rest_api_contract::openapi_schema())
@@ -388,6 +486,78 @@ fn test_workspace_config_public_contract_omits_execution_host_id() {
             !artifact.contains("executionHostId") && !artifact.contains("execution_host_id"),
             "{} must not expose the legacy workspace host pin field",
             path.display()
+        );
+    }
+}
+
+/// `WorkspaceInfo::branch_id` is the optional `branchId` key: an
+/// AgentHarborFS workspace record carries it beside `transport` and it
+/// round-trips; every other workspace, and a record written before the key
+/// existed, has none, and it is never serialized as `null` or an empty
+/// string. Both the generated and the published OpenAPI schemas declare it,
+/// with a description, and leave it out of `required`.
+#[test]
+fn test_workspace_info_branch_id_is_optional_and_published() {
+    let agentharborfs: WorkspaceInfo = serde_json::from_value(json!({
+        "snapshotProvider": "agentharborfs",
+        "mountPath": "/home/op/repo",
+        "transport": "fuse",
+        "branchId": "br-fuse-1"
+    }))
+    .expect("deserialize an AgentHarborFS workspace record with a branch id");
+    assert_eq!(agentharborfs.branch_id.as_deref(), Some("br-fuse-1"));
+    let serialized = serde_json::to_value(&agentharborfs).expect("serialize workspace info");
+    assert_eq!(serialized["branchId"], json!("br-fuse-1"));
+    assert_eq!(serialized["transport"], json!("fuse"));
+
+    for (record, what) in [
+        (
+            json!({ "snapshotProvider": "zfs", "mountPath": "/home/op/repo" }),
+            "a ZFS workspace",
+        ),
+        (
+            json!({
+                "snapshotProvider": "agentharborfs",
+                "mountPath": "/home/op/repo",
+                "transport": "fuse"
+            }),
+            "an AgentHarborFS record that predates the key",
+        ),
+    ] {
+        let info: WorkspaceInfo =
+            serde_json::from_value(record).expect("deserialize workspace info");
+        assert_eq!(info.branch_id, None, "{what} has no branch id");
+        let serialized = serde_json::to_value(&info).expect("serialize workspace info");
+        assert!(
+            serialized.get("branchId").is_none(),
+            "{what} serializes without `branchId`: {serialized}"
+        );
+    }
+
+    let published_path = repo_root().join("public-repo/api/openapi.json");
+    let published: Value = serde_json::from_str(
+        &std::fs::read_to_string(&published_path)
+            .unwrap_or_else(|err| panic!("read {}: {err}", published_path.display())),
+    )
+    .expect("parse the published OpenAPI document");
+    let generated = serde_json::to_value(ah_rest_api_contract::openapi_schema())
+        .expect("serialize OpenAPI schema");
+    for (openapi, source) in [(&generated, "generated"), (&published, "published")] {
+        let schema = openapi
+            .pointer("/components/schemas/WorkspaceInfo")
+            .unwrap_or_else(|| panic!("{source} OpenAPI has a WorkspaceInfo schema"));
+        let description = schema
+            .pointer("/properties/branchId/description")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        assert!(
+            !description.trim().is_empty(),
+            "{source} WorkspaceInfo.branchId is declared with a description: {schema}"
+        );
+        let required = schema["required"].as_array().cloned().unwrap_or_default();
+        assert!(
+            !required.contains(&json!("branchId")),
+            "{source} WorkspaceInfo.branchId is optional: {schema}"
         );
     }
 }

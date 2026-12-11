@@ -1,0 +1,5 @@
+---
+description: Review a file for correctness bugs
+---
+Review $ARGUMENTS for correctness bugs.
+Report each finding with a line number.

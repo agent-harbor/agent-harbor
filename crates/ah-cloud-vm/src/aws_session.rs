@@ -28,12 +28,23 @@
 //! and "Credential details" → "Configuration"): a host with no table gets
 //! [`CredentialSelection::ContractDefault`], which
 //! [`AwsCredentialConfig::resolve_source`] turns into the contract's default,
-//! `vault-static-key`, whenever the vault holds the `aws-provisioner`
-//! credential `credential.vault-name` names (by default `aws-provisioner`),
-//! and only otherwise into the legacy chain, labelled
+//! `vault-static-key`, whenever the vault holds a credential of kind
+//! `aws-provisioner`, and only otherwise into the legacy chain, labelled
 //! [`LEGACY_AMBIENT_LABEL`] so the launch log and `ah cloud aws doctor` can
 //! say that it is not contract-conformant. The vault is checked first, so
 //! ambient environment credentials never shadow the vault credential.
+//!
+//! # Which vault credential
+//!
+//! The vault credential is found by its **kind**, whatever it is called
+//! (the manager's decision of 2026-11-27): the contract's recipe seals it
+//! under the operator's label (`ah credentials push --kind aws-provisioner
+//! --account <label>`). Exactly one such credential is used; with several,
+//! `credential.vault-name` must name one, and otherwise the adapter is not
+//! built and the error lists them; a `credential.vault-name` the vault does
+//! not hold is an error naming it
+//! ([`crate::aws_provisioner::find_provisioner_credential`]). The choice is
+//! made when the adapter is built, before any STS or EC2 call.
 //!
 //! # Why `roles-anywhere` chains
 //!
@@ -72,13 +83,15 @@ use crate::aws_credentials::{
 };
 use crate::aws_provisioner::{
     AwsProvisionerCredential, DEFAULT_CREDENTIAL_NAME, ProvisionerError, ProvisionerMaterial,
-    ProvisionerStore,
+    ProvisionerStore, find_provisioner_credential,
 };
 use crate::aws_query::{
     CallCredentials, QueryCall, QueryError, QueryService, execute, parse_sts_credentials,
 };
 use crate::aws_roles_anywhere::{CreateSessionRequest, X509Identity, create_session};
 use crate::aws_rotation::{RotationOptions, RotationOutcome, rotate_static_key};
+// The tag whose value narrows a session: `<prefix>run`.
+use crate::aws_tags::RUN_TAG;
 use crate::creds::{CredentialSource, CredentialsError};
 
 /// The cloud identifier used in credential errors.
@@ -98,9 +111,6 @@ pub const DEFAULT_ROTATE_AFTER_DAYS: u32 = 30;
 
 /// The tag-key prefix when none is configured (`tags.prefix`).
 pub const DEFAULT_TAG_PREFIX: &str = "ah:";
-
-/// The tag whose value narrows a session: `<prefix>run`.
-const RUN_TAG: &str = "run";
 
 /// STS limits the packed session policy to 2048 characters
 /// (<https://docs.aws.amazon.com/STS/latest/APIReference/API_AssumeRole.html>).
@@ -176,7 +186,8 @@ pub enum CredentialSelection {
     /// A source of AWC-AREQ2: a minted, narrowed, named session.
     Session(AwsCredentialSource),
     /// No `[cloud.aws.credential]` table: `vault-static-key` when the vault
-    /// holds the credential, else the labelled legacy chain
+    /// holds a credential of kind `aws-provisioner`, else the labelled legacy
+    /// chain
     /// ([`AwsCredentialConfig::resolve_source`]).
     ContractDefault,
 }
@@ -271,8 +282,11 @@ pub struct AwsCredentialConfig {
     /// `credential.role-arn`: the provisioner role to assume. Falls back to
     /// the vault credential's `role_arn`.
     pub role_arn: Option<String>,
-    /// `credential.vault-name`: the vault credential's name.
-    pub vault_name: String,
+    /// `credential.vault-name`: an optional pin naming the vault credential
+    /// to use. Without it the credential is found by its kind
+    /// ([`crate::aws_provisioner::find_provisioner_credential`]); with it,
+    /// that credential is used and must exist.
+    pub vault_name: Option<String>,
     /// `credential.session-seconds`: 900 to 3600.
     pub session_seconds: u32,
     /// `credential.profile`: the profile for the `profile` source; defaults
@@ -298,7 +312,7 @@ impl Default for AwsCredentialConfig {
         Self {
             selection: CredentialSelection::ContractDefault,
             role_arn: None,
-            vault_name: DEFAULT_CREDENTIAL_NAME.to_string(),
+            vault_name: None,
             session_seconds: MAX_SESSION_SECONDS,
             profile: None,
             region: None,
@@ -327,8 +341,9 @@ impl AwsCredentialConfig {
     /// Apply the compatibility rule of `credential.source` (the manager's
     /// decision of 2026-11-27): a configured source is used as configured;
     /// with no table, `vault-static-key` when `vault_holds_credential` (the
-    /// vault holds the `aws-provisioner` credential named
-    /// [`Self::vault_name`]), else [`ResolvedCredentialSource::LegacyAmbient`].
+    /// vault holds the credential of kind `aws-provisioner` the launch uses,
+    /// [`crate::aws_provisioner::find_provisioner_credential`]), else
+    /// [`ResolvedCredentialSource::LegacyAmbient`].
     ///
     /// The vault is consulted before anything ambient on purpose: a host that
     /// also exports `AWS_ACCESS_KEY_ID` still launches through the vault
@@ -394,9 +409,7 @@ impl AwsCredentialConfig {
             None => CredentialSelection::Session(AwsCredentialSource::VaultStaticKey),
         };
         config.role_arn = opt_string("role-arn")?;
-        if let Some(name) = opt_string("vault-name")? {
-            config.vault_name = name;
-        }
+        config.vault_name = opt_string("vault-name")?;
         config.profile = opt_string("profile")?;
         config.region = opt_string("region")?;
         if let Some(v) = get("session-seconds") {
@@ -663,12 +676,21 @@ pub fn session_policy(tag_prefix: &str, run_id: &str) -> Result<String, String> 
 pub struct SessionMinter {
     source: AwsCredentialSource,
     config: AwsCredentialConfig,
+    /// The vault credential the `vault-static-key` and `roles-anywhere`
+    /// sources read, chosen at construction by
+    /// [`crate::aws_provisioner::find_provisioner_credential`]; `None` for the
+    /// sources that read no vault.
+    vault_credential: Option<String>,
     context: AwsSessionContext,
     env: AwsEnvironment,
     store: Option<Arc<dyn ProvisionerStore>>,
     policy: String,
     rotation_options: RotationOptions,
     last_rotation: Mutex<Option<AutoRotation>>,
+    /// The principal of the latest session STS minted (`AssumedRoleUser`'s
+    /// ARN); `None` before the first mint and for a source that passes the
+    /// identity's own credentials through unnarrowed.
+    principal: Mutex<Option<String>>,
 }
 
 /// What the automatic rotation of the static key did at the latest mint that
@@ -702,8 +724,12 @@ pub enum AutoRotation {
 impl SessionMinter {
     /// Build a minter for `source`. Fails when the configuration cannot work
     /// at all (a source that needs the vault with no vault, a missing token
-    /// file setting, a run id that cannot go in a policy); nothing is read
-    /// from the network or the vault here.
+    /// file setting, a run id that cannot go in a policy). Nothing is read
+    /// from the network. A vault source chooses its credential here
+    /// ([`crate::aws_provisioner::find_provisioner_credential`]): it reads the
+    /// kind of each AWS service credential in the vault, never keeps a
+    /// secret, and fails when the vault holds none, several without
+    /// `credential.vault-name`, or not the one `credential.vault-name` pins.
     pub fn new(
         source: AwsCredentialSource,
         config: AwsCredentialConfig,
@@ -718,16 +744,31 @@ impl SessionMinter {
         };
         let policy = session_policy(&config.tag_prefix, &context.run_id).map_err(&fail)?;
         validate_session_seconds(u64::from(config.session_seconds)).map_err(&fail)?;
+        let mut vault_credential = None;
         match source {
-            AwsCredentialSource::VaultStaticKey | AwsCredentialSource::RolesAnywhere
-                if store.is_none() =>
-            {
-                return Err(fail(format!(
-                    "the `{}` source reads the `{}` credential from the vault, and no unlocked \
-                     vault was given",
-                    source.as_str(),
-                    config.vault_name
-                )));
+            AwsCredentialSource::VaultStaticKey | AwsCredentialSource::RolesAnywhere => {
+                let Some(store) = store.as_ref() else {
+                    return Err(fail(format!(
+                        "the `{}` source reads the {} credential from the vault, and no \
+                         unlocked vault was given",
+                        source.as_str(),
+                        config
+                            .vault_name
+                            .as_ref()
+                            .map_or_else(|| "aws-provisioner".to_string(), |n| format!("`{n}`"))
+                    )));
+                };
+                let name =
+                    find_provisioner_credential(store.as_ref(), config.vault_name.as_deref())
+                        .map_err(|e| fail(e.to_string()))?
+                        .ok_or_else(|| {
+                            fail(format!(
+                                "the vault holds no aws-provisioner credential (add one with `ah \
+                             credentials aws add {DEFAULT_CREDENTIAL_NAME}` or `ah credentials \
+                             push --kind aws-provisioner --account <label> --from-stdin`)"
+                            ))
+                        })?;
+                vault_credential = Some(name);
             }
             AwsCredentialSource::WebIdentity => {
                 if config.web_identity.token_file.is_none() && env.web_identity_token_file.is_none()
@@ -763,17 +804,18 @@ impl SessionMinter {
                     ));
                 }
             }
-            _ => {}
         }
         Ok(Self {
             source,
             config,
+            vault_credential,
             context,
             env,
             store,
             policy,
             rotation_options: RotationOptions::default(),
             last_rotation: Mutex::new(None),
+            principal: Mutex::new(None),
         })
     }
 
@@ -787,12 +829,14 @@ impl SessionMinter {
         Ok(Self {
             source: self.source,
             config: self.config.clone(),
+            vault_credential: self.vault_credential.clone(),
             context,
             env: self.env.clone(),
             store: self.store.clone(),
             policy,
             rotation_options: self.rotation_options.clone(),
             last_rotation: Mutex::new(None),
+            principal: Mutex::new(None),
         })
     }
 
@@ -825,10 +869,11 @@ impl SessionMinter {
         if days == 0 {
             return;
         }
-        let Some(store) = self.store.as_ref() else {
+        let (Some(store), Some(name)) = (self.store.as_ref(), self.vault_credential.as_deref())
+        else {
             return;
         };
-        let credential = match store.load(&self.config.vault_name) {
+        let credential = match store.load(name) {
             Ok(c) => c,
             // `mint_static_key` loads the credential next and reports it.
             Err(_) => return,
@@ -843,13 +888,8 @@ impl SessionMinter {
         }
         let key_id = credential.metadata.key_id.clone();
         let age_days = age.num_days();
-        let outcome = rotate_static_key(
-            store.as_ref(),
-            &self.config.vault_name,
-            now,
-            &self.env,
-            &self.rotation_options,
-        );
+        let outcome =
+            rotate_static_key(store.as_ref(), name, now, &self.env, &self.rotation_options);
         let result = match outcome {
             Ok(RotationOutcome::Rotated {
                 old_key_id,
@@ -900,6 +940,17 @@ impl SessionMinter {
         }
     }
 
+    /// The principal of the session this minter minted last: the
+    /// `AssumedRoleUser` ARN STS returned
+    /// (`arn:aws:sts::<account>:assumed-role/<role>/ah-<session>`). It is the
+    /// value of the `ah:owner` tag (AWC-AREQ4, "the minting principal").
+    /// `None` before the first mint, and for `profile` and `ambient` without
+    /// `credential.role-arn`, which pass the identity's own credentials
+    /// through without an `AssumeRole`.
+    pub fn principal(&self) -> Option<String> {
+        self.principal.lock().ok().and_then(|g| g.clone())
+    }
+
     /// The source this minter uses.
     pub fn source(&self) -> AwsCredentialSource {
         self.source
@@ -924,9 +975,11 @@ impl SessionMinter {
 
     fn load_credential(&self) -> Result<AwsProvisionerCredential, CredentialsError> {
         let store = self.store.as_ref().ok_or_else(|| self.fail("no vault was given"))?;
-        store
-            .load(&self.config.vault_name)
-            .map_err(|e: ProvisionerError| self.fail(e.to_string()))
+        let name = self
+            .vault_credential
+            .as_deref()
+            .ok_or_else(|| self.fail("no vault credential was chosen for this source"))?;
+        store.load(name).map_err(|e: ProvisionerError| self.fail(e.to_string()))
     }
 
     /// The region sessions are minted and signed in.
@@ -1190,6 +1243,9 @@ impl SessionMinter {
     ) -> Result<AwsCredentials, CredentialsError> {
         let sts = parse_sts_credentials(body)
             .map_err(|e| self.fail(format!("the STS response is unusable: {e}")))?;
+        if let Ok(mut principal) = self.principal.lock() {
+            *principal = sts.assumed_role_arn.clone();
+        }
         Ok(AwsCredentials {
             access_key_id: sts.access_key_id,
             secret_access_key: sts.secret_access_key,

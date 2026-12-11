@@ -125,6 +125,7 @@ mod tests {
             backfill: backfill
                 .map(|(done, total)| ah_rest_api_contract::InboxBackfill { done, total }),
             unknown,
+            cursor: None,
         }
     }
 

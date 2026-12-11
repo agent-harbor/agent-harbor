@@ -215,7 +215,7 @@ describe('M7: Session Card Component Tests', () => {
       expect(screen.getByTestId('session-host').textContent).toContain('nixos-ci-bare-002');
     });
 
-    it('wsid_areq1_the_card_shows_the_handle_as_sent_with_the_description_as_title', () => {
+    it('sh_areq6_the_card_is_titled_by_the_full_handle_with_the_prompt_in_its_tooltip', () => {
       const session = createSession({
         id: 'handled-1',
         prompt: 'Fix the flaky upload test',
@@ -230,10 +230,11 @@ describe('M7: Session Card Component Tests', () => {
 
       render(() => <SessionCard session={session} />);
 
-      const handle = screen.getByTestId('session-handle');
-      expect(handle.textContent).toBe('nixos-ci-bare-001:webui-pageperf.2');
-      expect(handle.getAttribute('title')).toBe('nixos-ci-bare-001:webui-pageperf.2');
-      expect(screen.getByTestId('task-title-link').textContent).toContain('Fix the flaky upload');
+      const title = screen.getByTestId('task-title-link');
+      expect(title.textContent).toBe('nixos-ci-bare-001:webui-pageperf.2');
+      expect(title.getAttribute('title')).toBe('Fix the flaky upload test');
+      // The handle titles the card, so the meta line does not repeat it.
+      expect(screen.queryByTestId('session-handle')).toBeNull();
     });
 
     it('wsid_areq1_a_superseded_handle_is_marked_and_a_session_without_one_shows_none', () => {
@@ -244,6 +245,8 @@ describe('M7: Session Card Component Tests', () => {
       setupMocks({ sessions: [superseded] });
       render(() => <SessionCard session={superseded} />);
       expect(screen.getByTestId('session-handle').getAttribute('data-superseded')).toBe('true');
+      // A handle it no longer holds is not its name: today's title stays.
+      expect(screen.getByTestId('task-title-link').textContent).not.toBe('m1:a');
       cleanup();
 
       const plain = createSession({ id: 'plain-1' });

@@ -286,6 +286,11 @@ export interface OrgBadgeRow {
   action: 'hide' | 'show';
   /** False for an opted-out organization: the user can never show it. */
   actionEnabled: boolean;
+  /**
+   * The user is no longer a member of the organization; its sessions still
+   * feed the badge unless hidden or opted out.
+   */
+  formerMember: boolean;
 }
 
 /**
@@ -299,12 +304,25 @@ export function organizationRows(
 ): OrgBadgeRow[] {
   const hidden = new Set(draft.hidden_org_ids);
   return organizations.map(org => {
+    const formerMember = org.former_member === true;
     if (org.opted_out) {
-      return { orgId: org.org_id, status: 'opted_out', action: 'show', actionEnabled: false };
+      return {
+        orgId: org.org_id,
+        status: 'opted_out',
+        action: 'show',
+        actionEnabled: false,
+        formerMember,
+      };
     }
     return hidden.has(org.org_id)
-      ? { orgId: org.org_id, status: 'hidden', action: 'show', actionEnabled: true }
-      : { orgId: org.org_id, status: 'included', action: 'hide', actionEnabled: true };
+      ? { orgId: org.org_id, status: 'hidden', action: 'show', actionEnabled: true, formerMember }
+      : {
+          orgId: org.org_id,
+          status: 'included',
+          action: 'hide',
+          actionEnabled: true,
+          formerMember,
+        };
   });
 }
 

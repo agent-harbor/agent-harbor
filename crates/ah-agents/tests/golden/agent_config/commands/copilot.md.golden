@@ -1,0 +1,8 @@
+---
+name: review
+description: Review a file for correctness bugs
+argument-hint: <file> [focus]
+disable-model-invocation: true
+---
+Review $ARGUMENTS for correctness bugs.
+Report each finding with a line number.

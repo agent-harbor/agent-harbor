@@ -880,6 +880,15 @@ pub trait ProxySilenceNotifier: Send + Sync {
     /// the same kind and the same correlation id, so the reader's standing
     /// line is updated rather than joined by a second one.
     async fn publish_verdict(&self, verdict: &InvestigationVerdict) -> Result<(), String>;
+    /// Publish the one `overload.resume.exhausted` line of an overload-resume
+    /// episode that took every scheduled attempt without resuming the
+    /// session (HD-AREQ6, `specs/Halt-Discovery.md` → Stop). The same
+    /// recorder-to-channel seam as the silence incident: the recorder owns
+    /// the episode, the launcher knows the queue.
+    async fn publish_overload_resume_exhausted(
+        &self,
+        exhausted: &crate::agent_session_overload_resume::OverloadResumeExhausted,
+    ) -> Result<(), String>;
 }
 
 /// One investigation's verdict, as the recorder hands it to the channel
@@ -1088,6 +1097,33 @@ impl ProxySilenceNotifier for ProductionProxySilenceNotifier {
             }
             Err(error) => Err(error.to_string()),
         }
+    }
+
+    async fn publish_overload_resume_exhausted(
+        &self,
+        exhausted: &crate::agent_session_overload_resume::OverloadResumeExhausted,
+    ) -> Result<(), String> {
+        let event = self
+            .progress
+            .publish_overload_resume_exhausted(
+                &self.org_id,
+                &self.recipient_session,
+                &self.subject_session,
+                exhausted,
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        debug!(
+            component = "ah-notification-routing",
+            operation = "overload_resume",
+            event_id = event.id,
+            recipient_session = %self.recipient_session,
+            subject_session = %self.subject_session,
+            episode = %exhausted.episode_id,
+            attempts = exhausted.attempts,
+            "published an exhausted overload resume"
+        );
+        Ok(())
     }
 
     async fn withdraw_silence(&self, incident_id: &str) -> Result<(), String> {
@@ -1330,6 +1366,59 @@ impl AntiHaltingChannel {
                     recipient_session = %self.recipient_session,
                     subject_session = %self.subject_session,
                     "could not publish a behavioural detector event to the notification \
+                     channel: {error}"
+                ),
+            }
+        }
+    }
+
+    /// Publish one `command.returned` line: a command of `subject_session`
+    /// that was with a person came back (`specs/Agent-Anti-Halting.md` §
+    /// "Handing a command to a person", "The monitor event"; ICH1 D5).
+    ///
+    /// Not suppressed during a rate-limit wait-out, unlike a stall: the
+    /// person is done with the command whether or not the agent is idle on
+    /// purpose, and the line waits on the queue for it. Publishing the same
+    /// return twice refreshes its one entry (its `correlation_id` names the
+    /// hand-over), so a reader is never handed it twice.
+    pub async fn publish_command_returned(
+        &self,
+        returned: &crate::agent_session_handover::CommandReturn,
+    ) -> Result<NotificationEvent, QueueError> {
+        let event = crate::agent_session_handover::command_returned_event(
+            self.progress.source(),
+            &self.subject_session,
+            returned,
+        );
+        self.progress.queue().append(&self.org_id, &self.recipient_session, event).await
+    }
+
+    /// Consume `returns` — the session's commands coming back from a person —
+    /// until every sender is gone, publishing each in order. The recorder's
+    /// hand-over observer sends to it; like [`Self::run`] it never fails the
+    /// recorder, and logs a line it could not publish at `warn`.
+    pub async fn run_command_returns(
+        self,
+        mut returns: UnboundedReceiver<crate::agent_session_handover::CommandReturn>,
+    ) {
+        while let Some(returned) = returns.recv().await {
+            match self.publish_command_returned(&returned).await {
+                Ok(event) => debug!(
+                    component = "ah-notification-routing",
+                    operation = "command_returned",
+                    recipient_session = %self.recipient_session,
+                    subject_session = %self.subject_session,
+                    command_id = %returned.command_id,
+                    event_id = event.id,
+                    "published a command's return from a person"
+                ),
+                Err(error) => warn!(
+                    component = "ah-notification-routing",
+                    operation = "command_returned",
+                    recipient_session = %self.recipient_session,
+                    subject_session = %self.subject_session,
+                    command_id = %returned.command_id,
+                    "could not publish a command's return from a person to the notification \
                      channel: {error}"
                 ),
             }

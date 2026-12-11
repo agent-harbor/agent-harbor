@@ -10,7 +10,9 @@
  * sign-in family's `SignInShell`. Accepting calls
  * `POST /api/v1/auth/invite/:token/accept` through the auth viewmodel with the
  * cookie-session-aware apiClient; a user without an account is offered sign-up,
- * which round-trips back to this page.
+ * which round-trips back to this page. Switching to the invited account signs
+ * out and loads the sign-in page afresh (a full load, so the app holds nothing
+ * of the account it left), which returns here with the token.
  */
 
 import { Title } from '@solidjs/meta';
@@ -27,6 +29,7 @@ export default function AcceptInviteRoute() {
     useAuthPageServices(),
     () => params['token'] ?? '',
     (path, options) => navigate(path, options),
+    path => window.location.replace(path),
   );
   return (
     <>

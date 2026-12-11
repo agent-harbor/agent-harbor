@@ -1,0 +1,64 @@
+#+TITLE: A message routed to a native-hook or proxy-inject channel never reaches an agent idle at its prompt
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-08
+  :observed_in: a design review of step B of ANC-AREQ7 (ra-cli-start's B1 plan), read against =specs/Agent-Notification-Channel.md= at =origin/agents= 354e29fecce; nothing was run
+  :area: =specs/Agent-Notification-Channel.md= ANC-AREQ7 ("A session has an active channel", "The channel is the primary route")
+  :END:
+
+* Observed
+
+  ANC-AREQ7 counts a session as having an active channel when its launch
+  resolved the =native-hook= tier with a verified hook, =inject-mid-turn= or
+  =proxy-inject=. A message to such a session travels as =session.messaged=
+  on the channel, and no keystrokes are typed.
+
+  Two of those tiers deliver only while the agent works:
+  - =native-hook= delivers "at the next tool call or model step"
+    (§ "Tiers", and "A =native-hook= session is never handed one: its hook
+    delivers at the next tool call");
+  - =proxy-inject= folds the note into the next response, so it needs a
+    request from the agent.
+
+  Neither starts a turn. Only two routes start one on their own: the
+  =Monitor= stream (Claude Code starts a turn when idle, § "Survey
+  results") and TUI injection.
+
+  Scenario: a Gemini CLI session (=native-hook=) has ended its turn and sits
+  at its prompt. Nobody types. =ah session prompt= sends it a message. The
+  message is appended as an event and acknowledged, and nothing reads it
+  until something else starts a turn, which may be never. The same message is
+  typed at the boundary today, where it starts a turn.
+
+  A message appended while a turn runs is stranded the same way when the turn
+  ends before the next tool call or request.
+
+* Expected
+
+  The requirement's rationale: a message on a running channel arrives
+  "earlier, and more reliably" than one typed at the boundary. For an idle
+  agent on these two tiers it arrives later, or never.
+
+  Proposed amendment, for the operator's decision; one of:
+  1. The channel stays primary. An event that none of the session's
+     delivering readers has passed by the time the agent is at its prompt is
+     typed by the boundary fallback. That fallback claims the event through
+     the shared reader cursors (=agent_session_reader_cursors=), as the proxy
+     note and the monitor already do, so nothing is delivered twice.
+  2. =native-hook= and =proxy-inject= leave the active-channel predicate, and
+     their sessions get the fallback.
+
+  Option 1 keeps the channel's latency mid-turn and the fallback's wake when
+  the agent is idle.
+
+* Evidence
+
+  - =git show origin/agents:specs/Agent-Notification-Channel.md=: ANC-AREQ7,
+    § "Tiers" (the =native-hook= row), § "Which sessions", and the Survey
+    results row for Claude Code's =Monitor=.
+  - Found while reviewing step B before it is written. Owner of step B:
+    ra-cli-start. Until the operator decides, ra-cli-start was asked not to
+    route =native-hook= or =proxy-inject= sessions to the channel.
+  - The defect is in requirement text this lane wrote (notif-routing, q15).

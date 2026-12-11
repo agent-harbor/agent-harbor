@@ -1,0 +1,330 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+# cspell:words faststreams junctioned LASTEXITCODE msiexec nimcrypto psmodules vswhere
+
+name: Windows updater
+
+# The Windows MSI updater (BPP-M2u; specs/Packaging.md, "Windows Updates") on
+# a real Windows host:
+#
+#   * `verdict-parity` -- windows_update_verdict_parity: install/install.ps1
+#     and ah-update-helper.exe give the same verdicts on one fixture set,
+#     including real signed files verified by WinVerifyTrust
+#     (tests/install-script-windows/UpdateVerdictParity.Tests.ps1);
+#   * `msi-update-e2e` -- windows_msi_update_e2e: N and N+1 MSIs built from
+#     one CLI build, signed with a development certificate, served by a
+#     local static server, installed, upgraded, refused and removed through
+#     the helper, msiexec and the package guard
+#     (tests/windows-msi-update-e2e/run.ps1, whose header lists the cases).
+#
+# This is the only workflow that builds the helper with the
+# `e2e-test-identity` feature (tests/windows-msi-update-e2e/build.ps1 enables
+# it, with the test certificate's O= and identity EKU and the local server's
+# feed); no release or CI build does (tests/windows_update_contract_test.py).
+#
+# Both jobs need an elevated runner: they trust a test certificate in
+# LocalMachine\Root for their duration, and the end-to-end test installs per
+# machine. Like reproos-provider-windows.yml, this runs on a branch push or a
+# pull request into `dev` that touches the updater, never on `agents` or an
+# `agents-to-dev-*` branch (tests/agents_branch_ci_contract.py).
+
+on:
+  push:
+    branches-ignore:
+      - agents
+      - 'agents-to-dev-*'
+    paths:
+      - crates/ah-windows-updater/**
+      - install/install.ps1
+      - electron-app/electron-builder.yml
+      - electron-app/build-resources/msiProject.cjs
+      - tests/install-script-windows/UpdateVerdictParity.Tests.ps1
+      - tests/windows-msi-update-e2e/**
+      - .github/workflows/windows-update-tests.yml
+  pull_request:
+    branches:
+      - dev
+    paths:
+      - crates/ah-windows-updater/**
+      - install/install.ps1
+      - electron-app/electron-builder.yml
+      - electron-app/build-resources/msiProject.cjs
+      - tests/install-script-windows/UpdateVerdictParity.Tests.ps1
+      - tests/windows-msi-update-e2e/**
+      - .github/workflows/windows-update-tests.yml
+  workflow_dispatch:
+    inputs:
+      # The metacraft-github-actions revision the e2e job runs setup-reprobuild
+      # and setup-dev-env from (its `.mga` checkout); push and pull request
+      # runs use `dev`. Same input as ci.yml's; pinned by
+      # tests/workflow_action_pins_contract.py.
+      mga-ref:
+        description: >-
+          metacraft-github-actions revision to run its actions from: dev, or
+          the 40-character commit a previous run reported, to replay it.
+        type: string
+        default: dev
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verdict-parity:
+    name: Windows updater | verdict parity
+    runs-on: [self-hosted, windows, x64]
+    timeout-minutes: 60
+    steps:
+      - name: Generate token for internal submodules
+        id: submodule-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: |
+            agent-harbor
+            agent-harbor-public
+            platform
+          permission-contents: read
+
+      # The `platform` submodule is required: cargo will not load the
+      # workspace manifest without it.
+      - name: Checkout code with internal submodules
+        uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          token: ${{ steps.submodule-token.outputs.token }}
+          persist-credentials: false
+
+      - name: Job identity
+        shell: pwsh
+        run: whoami /user /groups
+
+      - name: Install the Rust toolchain
+        shell: pwsh
+        run: |
+          if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+            $init = Join-Path $env:RUNNER_TEMP 'rustup-init.exe'
+            Invoke-WebRequest -Uri 'https://win.rustup.rs/x86_64' -OutFile $init
+            & $init -y --profile minimal --default-toolchain stable
+            if ($LASTEXITCODE -ne 0) { throw "rustup-init failed ($LASTEXITCODE)" }
+            "$env:USERPROFILE\.cargo\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          }
+
+      # Pester 5 into the job's temporary directory, not the machine's
+      # module path: Windows ships Pester 3.
+      - name: Fetch Pester 5
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'psmodules'
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          Save-Module -Name Pester -RequiredVersion 5.7.1 -Path $dir -Repository PSGallery
+          "AH_PESTER_MODULE=$(Join-Path $dir 'Pester\5.7.1\Pester.psd1')" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Build the helper
+        shell: pwsh
+        run: |
+          cargo build --locked -p ah-windows-updater --bin ah-update-helper
+          if ($LASTEXITCODE -ne 0) { throw "cargo build failed ($LASTEXITCODE)" }
+
+      - name: install.ps1 and the helper agree (Pester)
+        shell: pwsh
+        run: |
+          $env:AH_UPDATE_HELPER = Join-Path $env:GITHUB_WORKSPACE 'target\debug\ah-update-helper.exe'
+          Import-Module -Name $env:AH_PESTER_MODULE -MinimumVersion 5.7.1 -Force
+          $c = New-PesterConfiguration
+          $c.Run.Path = 'tests/install-script-windows/UpdateVerdictParity.Tests.ps1'
+          $c.Run.Exit = $true
+          $c.Output.Verbosity = 'Detailed'
+          Invoke-Pester -Configuration $c
+
+  msi-update-e2e:
+    name: Windows updater | MSI update end to end
+    runs-on: [self-hosted, windows, x64]
+    # Windows capacity is scarce; bound a hung run instead of holding a
+    # runner. The dev environment's set-up alone is capped at 75 minutes
+    # below (see ci.yml's build-electron-windows); the build and the test
+    # take about half an hour.
+    timeout-minutes: 150
+    steps:
+      # The steps up to the dev environment are ci.yml's
+      # build-electron-windows ones, spelled out: YAML anchors do not cross
+      # files.
+      - name: Generate token for internal submodules
+        id: submodule-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: |
+            agent-harbor
+            agent-harbor-public
+            platform
+          permission-contents: read
+
+      # `yarn install --immutable` needs the private `platform` workspace,
+      # and cargo will not load the workspace manifest without it.
+      - name: Checkout code with internal submodules
+        uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          token: ${{ steps.submodule-token.outputs.token }}
+          persist-credentials: false
+
+      - name: Job identity
+        shell: pwsh
+        run: whoami /user /groups
+
+      # MSVC is host-provided: the runner must carry these components; the
+      # step only checks (ci.yml's build-electron-windows installs them on a
+      # GitHub-hosted runner, which this job never uses).
+      - name: Check the required Visual Studio components
+        shell: pwsh
+        run: |
+          $vswhere = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFilesX86)) 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $required = @(
+            'Microsoft.VisualStudio.Workload.VCTools',
+            'Microsoft.VisualStudio.Component.VC.Tools.x86.x64',
+            'Microsoft.VisualStudio.Component.Windows11SDK.26100'
+          )
+          if (-not (Test-Path $vswhere)) {
+            Write-Host "::error::No Visual Studio installation on runner '$env:RUNNER_NAME'. This job needs VS Build Tools with $($required -join ', ') preinstalled."
+            exit 1
+          }
+          $requiresArgs = @('-products', '*') + ($required | ForEach-Object { @('-requires', $_) }) + @('-format', 'json')
+          $satisfied = & $vswhere @requiresArgs | ConvertFrom-Json
+          if (-not $satisfied) {
+            Write-Host "::error::Runner '$env:RUNNER_NAME' lacks VS components $($required -join ', '). Provision them in the runner image."
+            exit 1
+          }
+          Write-Host "Required VS components present at $(@($satisfied)[0].installationPath)."
+
+      # metacraft-github-actions runs from a checkout at `mga-ref`, as in
+      # ci.yml (operator decision (7), 2026-12-01); the two steps are
+      # ci.yml's `build-electron-windows` pair, which
+      # tests/workflow_action_pins_contract.py pins in every workflow.
+      - name: Check out metacraft-github-actions at mga-ref
+        uses: actions/checkout@v5
+        with:
+          repository: metacraft-labs/metacraft-github-actions
+          ref: ${{ inputs.mga-ref || 'dev' }}
+          path: .mga
+          persist-credentials: false
+
+      - name: Report the metacraft-github-actions revision
+        shell: bash
+        env:
+          MGA_REF: ${{ inputs.mga-ref || 'dev' }}
+        run: |
+          set -euo pipefail
+          sha="$(git -C .mga rev-parse HEAD)"
+          if [[ "$MGA_REF" =~ ^[0-9a-f]{40}$ && "$sha" != "$MGA_REF" ]]; then
+            echo "::error::.mga is at $sha, not the requested $MGA_REF"
+            exit 1
+          fi
+          echo "metacraft-github-actions: mga-ref '$MGA_REF' (SHA:$sha)"
+          echo "metacraft-github-actions \`$MGA_REF\` = \`$sha\`; replay with mga-ref=$sha" >>"$GITHUB_STEP_SUMMARY"
+          if exclude="$(git rev-parse --git-path info/exclude 2>/dev/null)"; then
+            mkdir -p "$(dirname "$exclude")"
+            grep -qxF /.mga/ "$exclude" 2>/dev/null || echo /.mga/ >>"$exclude"
+          fi
+
+      # Both installers install the organisation's Reprobuild pin
+      # (`pins/reprobuild.json` in the `.mga` checkout), as in ci.yml.
+      - name: Install the pinned repro CLI
+        uses: ./.mga/setup-reprobuild
+        with:
+          gh-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up the Reprobuild dev environment
+        timeout-minutes: 75
+        uses: ./.mga/setup-dev-env
+        with:
+          env-flavor: reprobuild
+          gh-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Ensure sibling repos are junctioned to parent directory
+        shell: pwsh
+        run: |
+          $ws = $env:GITHUB_WORKSPACE
+          $parentWs = Split-Path -Parent $ws
+          if ($parentWs -and (Test-Path -LiteralPath $parentWs)) {
+            Write-Host "Ensuring sibling junctions between $ws and $parentWs..."
+            # Clean up codetracer if present to prevent older vendored libraries from conflicting
+            $removeDir = {
+              param($dir)
+              if (Test-Path -LiteralPath $dir) {
+                Get-ChildItem -Path $dir -Recurse -Force -ErrorAction SilentlyContinue | ForEach-Object { $_.Attributes = 'Normal' }
+                Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
+              }
+            }
+            &$removeDir (Join-Path $parentWs "codetracer")
+            &$removeDir (Join-Path $ws "codetracer")
+
+            Get-ChildItem -Path $ws -Directory | ForEach-Object {
+              $siblingName = $_.Name
+              if ($siblingName -ne "codetracer") {
+                $target = $_.FullName
+                $junctionPath = Join-Path $parentWs $siblingName
+                if (-not (Test-Path -LiteralPath $junctionPath)) {
+                  Write-Host "Creating junction: $junctionPath -> $target"
+                  New-Item -ItemType Junction -Path $junctionPath -Target $target -ErrorAction SilentlyContinue | Out-Null
+                }
+              }
+            }
+            Get-ChildItem -Path $parentWs -Directory | ForEach-Object {
+              $siblingName = $_.Name
+              if ($siblingName -ne (Split-Path -Leaf $ws) -and $siblingName -ne "codetracer") {
+                $target = $_.FullName
+                $junctionPath = Join-Path $ws $siblingName
+                if (-not (Test-Path -LiteralPath $junctionPath)) {
+                  Write-Host "Creating reverse junction: $junctionPath -> $target"
+                  New-Item -ItemType Junction -Path $junctionPath -Target $target -ErrorAction SilentlyContinue | Out-Null
+                }
+              }
+            }
+
+            # Ensure $ws/libs junctions to reprobuild/libs so relative "libs/..." lookups succeed from $ws
+            $reprobuildDir = if (Test-Path (Join-Path $parentWs "reprobuild\libs")) { Join-Path $parentWs "reprobuild" } elseif (Test-Path (Join-Path $ws "reprobuild\libs")) { Join-Path $ws "reprobuild" } else { $null }
+            if ($reprobuildDir) {
+              $libsTarget = Join-Path $reprobuildDir "libs"
+              $libsJunction = Join-Path $ws "libs"
+              if (-not (Test-Path -LiteralPath $libsJunction)) {
+                Write-Host "Creating libs junction: $libsJunction -> $libsTarget"
+                New-Item -ItemType Junction -Path $libsJunction -Target $libsTarget -ErrorAction SilentlyContinue | Out-Null
+              }
+
+              $reproResolved = (Resolve-Path $reprobuildDir).Path -replace '\\', '/'
+              $libsResolved = "$reproResolved/libs"
+              Write-Host "Configuring canonical Reprobuild environment paths from: $reproResolved"
+              "REPROBUILD_REPO_ROOT=$reproResolved" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "REPROBUILD_SOURCE_ROOT=$reproResolved" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "FASTSTREAMS_SRC=$libsResolved/nim-faststreams/src" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "NIM_STEW_SRC=$libsResolved/nim-stew/src" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "NIM_SERIALIZATION_SRC=$libsResolved/nim-serialization/src" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "NIM_JSON_SERIALIZATION_SRC=$libsResolved/nim-json-serialization/src" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "NIM_TOML_SERIALIZATION_SRC=$libsResolved/nim-toml-serialization/src" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "SSZ_SERIALIZATION_SRC=$libsResolved/nim-ssz-serialization/src" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "NIMCRYPTO_SRC=$libsResolved/nimcrypto" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "RESULTS_SRC=$libsResolved/results/src" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "STINT_SRC=$libsResolved/stint/src" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            }
+          }
+
+      # Builds the two MSIs (build.ps1: the helper with `e2e-test-identity`,
+      # the guard and the connector; the JavaScript; electron-builder twice)
+      # and runs every case. The test certificate exists only for the run.
+      - name: windows_msi_update_e2e
+        shell: bash
+        run: dev-exec pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File tests/windows-msi-update-e2e/run.ps1 -WorkRoot "${RUNNER_TEMP}/m2u-e2e" -LogDir "${RUNNER_TEMP}/m2u-e2e-logs"
+
+      - name: Upload the test's logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-msi-update-e2e-logs
+          path: ${{ runner.temp }}/m2u-e2e-logs
+          retention-days: 7
+          if-no-files-found: ignore

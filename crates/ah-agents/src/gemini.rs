@@ -748,6 +748,35 @@ async fn merge_gemini_hook_settings(
     })
 }
 
+/// Write each skill to `<config_dir>/skills/<name>/SKILL.md`, the Gemini CLI
+/// user skills directory when `config_dir` is a session home's `.gemini`.
+fn install_gemini_skills(
+    config_dir: &Path,
+    skills: &[crate::traits::SkillConfig],
+) -> AgentResult<()> {
+    for skill in skills {
+        let skill_dir = config_dir.join("skills").join(&skill.name);
+        std::fs::create_dir_all(&skill_dir).map_err(|e| {
+            AgentError::ConfigCreationFailed(format!(
+                "Failed to create skill directory {:?}: {}",
+                skill_dir, e
+            ))
+        })?;
+        let skill_path = skill_dir.join("SKILL.md");
+        std::fs::write(&skill_path, &skill.content).map_err(|e| {
+            AgentError::ConfigCreationFailed(format!(
+                "Failed to write skill file {:?}: {}",
+                skill_path, e
+            ))
+        })?;
+        info!(
+            "Gemini CLI: Installed skill '{}' at {:?}",
+            skill.name, skill_path
+        );
+    }
+    Ok(())
+}
+
 /// Write (merging) Gemini's `settings.json` under `config_dir`.
 ///
 /// Shared by `GeminiAgent::setup_onboarding_skip` (a session, whose home the
@@ -941,6 +970,17 @@ impl AgentExecutor for GeminiAgent {
         "gemini"
     }
 
+    /// Gemini CLI loads Agent Skills (`SKILL.md` directories) from
+    /// `~/.gemini/skills` and `~/.agents/skills` (user) and from
+    /// `.gemini/skills` and `.agents/skills` (workspace), with `skills.enabled`
+    /// on by default: <https://geminicli.com/docs/cli/skills>, checked
+    /// 2026-12-04, and `Storage.getUserSkillsDir()` in the installed
+    /// gemini-cli 0.68.0. The launcher writes them into the session home
+    /// ([`install_gemini_skills`]).
+    fn supports_skills(&self) -> bool {
+        true
+    }
+
     async fn detect_version(&self) -> AgentResult<AgentVersion> {
         debug!("Detecting Gemini CLI version");
 
@@ -1114,6 +1154,28 @@ impl AgentExecutor for GeminiAgent {
             None
         };
 
+        // Skills go into the session home's `~/.gemini/skills`. A launch that
+        // runs in the operator's own home has no session-private location for
+        // them: writing the real `~/.gemini/skills` would leave the skill in
+        // every later Gemini session Agent Harbor did not launch, so nothing is
+        // written and the omission is logged (Shared-Agent-Configuration
+        // README, "Delivery", reason `no-session-private-location`).
+        if !config.skill_files.is_empty() {
+            if using_custom_home {
+                install_gemini_skills(&config.home_dir.join(".gemini"), &config.skill_files)?;
+            } else {
+                warn!(
+                    component = "ah-agents",
+                    operation = "skill_install",
+                    agent = "gemini",
+                    skills = ?config.skill_files.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+                    reason = "no-session-private-location",
+                    "not installing skills: Gemini CLI reads user skills only from \
+                     ~/.gemini/skills, and this launch uses the operator's real HOME"
+                );
+            }
+        }
+
         // A resumed launch continues the session its fork seeded: register it
         // for this launch's working directory in the Gemini home the agent runs
         // with, where `gemini --resume <id>` finds it (`crate::resumed_session`).
@@ -1273,7 +1335,12 @@ impl AgentExecutor for GeminiAgent {
             cmd.arg(model);
         }
 
-        if config.unrestricted {
+        // SAC-M6: a configured approval mode (`--approval-mode`, in
+        // `agent_config_args`) takes the place of `yolo`; with none, this is
+        // exactly as before.
+        if config.unrestricted
+            && !crate::agent_config::permissions::mode_replaces_unattended_flag(&config)
+        {
             cmd.arg("--approval-mode");
             cmd.arg("yolo");
         }
@@ -1313,6 +1380,10 @@ impl AgentExecutor for GeminiAgent {
                 server_names.join(", ")
             );
         }
+
+        // Shared Agent Configuration's rule-1 arguments (SAC-M6: the session's
+        // `--policy` directory and an approval mode), before the operator's.
+        cmd.args(&config.agent_config_args);
 
         // The operator's arguments after `--`, verbatim, before the stdin
         // wrapper below turns `cmd` into an `sh -c` invocation.
@@ -3100,6 +3171,57 @@ mod tests {
             settings["security"]["auth"]["selectedType"],
             "gemini-api-key"
         );
+    }
+
+    /// SAC-M0: a skill reaches the session home's `~/.gemini/skills`, the user
+    /// skills directory Gemini CLI reads (`Storage.getUserSkillsDir()`).
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn sac_m0_prepare_launch_installs_skills_into_the_session_gemini_home() {
+        let agent = GeminiAgent::new();
+        assert!(agent.supports_skills());
+        let home = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let config = AgentLaunchConfig::new(home.path())
+            .working_dir(work.path())
+            .api_key("test-key")
+            .copy_credentials(false)
+            .skill(SkillConfig {
+                name: "release-notes".to_string(),
+                content: "---\nname: release-notes\ndescription: d\n---\nbody\n".to_string(),
+            });
+        let _cmd = agent.prepare_launch(config).await.unwrap();
+        let written = home.path().join(".gemini/skills/release-notes/SKILL.md");
+        assert_eq!(
+            std::fs::read_to_string(&written).unwrap(),
+            "---\nname: release-notes\ndescription: d\n---\nbody\n"
+        );
+        assert!(
+            !work.path().join(".gemini").exists(),
+            "nothing is written into the workspace"
+        );
+    }
+
+    /// SAC-M0: a launch in the operator's own home writes no skill into the
+    /// real `~/.gemini/skills` (`no-session-private-location`).
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn sac_m0_prepare_launch_writes_no_skill_into_the_operators_home() {
+        use crate::test_support::EnvVarGuard;
+
+        let agent = GeminiAgent::new();
+        let home = tempfile::tempdir().unwrap();
+        let _home_guard = EnvVarGuard::set("HOME", home.path());
+        let config = AgentLaunchConfig::new(home.path())
+            .working_dir(home.path())
+            .copy_credentials(false)
+            .skill(SkillConfig {
+                name: "release-notes".to_string(),
+                content: "body".to_string(),
+            });
+        assert!(!config.uses_isolated_home());
+        let _cmd = agent.prepare_launch(config).await.unwrap();
+        assert!(!home.path().join(".gemini/skills").exists());
     }
 
     #[tokio::test]

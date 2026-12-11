@@ -1,0 +1,109 @@
+#+TITLE: No production session has a spend gate installed in its proxy, so no turn is gated
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-07
+  :observed_in: agent-harbor @ f1df306ebc2
+  :area: crates/llm-api-proxy/src/proxy.rs (install_session_spend_gate), crates/llm-api-proxy/src/mitm.rs (TlsMitmConfig::spend_gate), crates/llm-api-proxy/src/main.rs (prepare-session route), specs/Spend-Circuit-Breakers.md § Boundary 1
+  :kind: missing-wiring
+  :severity: high
+  :source: Spend Circuit-Breakers round L (M10), while finding how the proxies learn a request's scopes
+  :owner: Spend Circuit-Breakers (fm-mgr): M3 (the gate on both proxy paths) and M10 (the task's ceiling)
+  :spec: specs/Spend-Circuit-Breakers.md § "Boundary 1" item 1 and § "Real-Time Enforcement Architecture"; specs/Task-Orchestration-SDK.md § "Spend budget" ("Admitted work stays under the ceiling")
+  :END:
+
+* Observed
+
+  Both proxy paths gate a turn only when the session has a
+  =ah_spend_gate::SpendGate=:
+
+  - the base-URL path looks the gate up by the session's API key
+    (=LlmApiProxy::session_spend_gate=), and the map is written only by
+    =LlmApiProxy::install_session_spend_gate=;
+  - the TLS MITM path reads =TlsMitmConfig::spend_gate=.
+
+  At =f1df306ebc2= nothing outside tests calls =install_session_spend_gate=
+  (its callers are =proxy.rs= =spend_turn_tests= and the =main.rs= WebSocket
+  tests), and every non-test =TlsMitmConfig= literal sets =spend_gate: None=
+  (=llm-api-proxy/src/main.rs= twice, =llm-api-proxy/src/remote/server.rs=,
+  =ah-cli/src/server/in_vm_local_services.rs=). The prepare-session route
+  (=main.rs=, =prepare_session_extended=) takes no spend scopes, limits or
+  ledger location, so a launcher has no way to hand a gate to the proxy.
+
+  So in a running deployment every model request is forwarded without a
+  pre-turn check and no turn is settled into the spend ledger by a proxy:
+  no cap (organization, department, role, campaign, branch, or the task's
+  own ceiling) refuses a turn, and no breaker is armed or signalled from the
+  proxy.
+
+* Expected
+
+  [[file:../specs/Spend-Circuit-Breakers.md][Spend-Circuit-Breakers.md]]
+  § "Boundary 1": "Before opening or forwarding an upstream LLM request for
+  =(session_id, task_id, role, team_id, org_id)=" the proxy reads the spend
+  of every applicable scope and refuses a request once a scope's spend reaches
+  its hard limit; § "Real-Time Enforcement Architecture" draws the gate in
+  front of every upstream call.
+  [[file:../specs/Task-Orchestration-SDK.md][Task-Orchestration-SDK.md]]
+  § "Spend budget" ("Admitted work stays under the ceiling") relies on it for
+  the task's ceiling.
+
+* Evidence
+
+  Read at =f1df306ebc2=; =grep -rn 'install_session_spend_gate\|spend_gate: Some' crates=
+  finds only test callers. The gate's behaviour is covered when a test
+  installs it (M3's =test_proxy_finishes_in_flight_turn_then_trips_breaker_on_next_turn=,
+  =tests/spend_gate_mitm.rs=, and M10's
+  =test_admitted_session_parks_when_the_task_ceiling_is_spent=, which builds
+  the gate with the server's =spend_dispatch::session_turn_gate= through
+  =ah_rest_server::test_harness::session_turn_gate=). Searched =issues/= for
+  "spend gate", "spend_gate", "turn gate" and "install": no record of the
+  missing installation.
+
+* Notes
+
+  The server side now has a resolver of a session's gate
+  (=spend_dispatch::session_turn_gate=: the session's scopes, its policy caps
+  and its task's ceiling, over the server's ledger). What is missing is the
+  hand-over to the proxy that serves the session: the prepare-session request
+  (or the in-VM local services) carrying the scopes and limits, and the proxy
+  reaching the ledger the server reads (the daemon's database for a local
+  session; a hosted executor's proxy has no direct path to the hub's
+  database). The spec does not say which component builds the gate or how a
+  remote proxy reaches the ledger, so that design needs a spec section before
+  it is built.
+
+  The design also has to cover the Manager's own model requests: the
+  server admits a Manager turn into the campaign of the session it
+  evaluates (=spend_dispatch::ManagerTurnAdmitter=, § "Boundary 2" item 1)
+  and leaves its USD caps to the proxy's turn gate, so which scopes those
+  requests are settled under decides whether the task's =campaign= row,
+  and so its ceiling, counts them.
+
+  2026-12-09 (Spend Circuit-Breakers round N): the design is written in
+  [[file:../specs/Spend-Circuit-Breakers.md][Spend-Circuit-Breakers.md]]
+  § "The session's gate in its proxy" (under § "Boundary 1"; items 1-7:
+  the server builds the gate, the proxy asks it per turn over
+  =POST /api/v1/sessions/{id}/spend/admit= and =.../spend/settle= with a
+  per-session spend credential, the limits in force at each admission,
+  the Manager's evaluation sessions under the evaluated campaign, fail-closed
+  admission, and a launch no proxy can gate refused while a cap applies),
+  with § "Boundary 1" item 3 "The scopes a turn is recorded under". It is
+  pending the operator's review (M12 Spec Changes, round N) and three
+  questions (M12-a: through the server or the ledger directly; M12-b: the
+  Manager's campaign; M12-c: a launch no proxy can gate). The build is
+  milestone M12 (planned). Also found while reading for it: the remote
+  proxy (=llm-api-proxy/src/remote/server.rs=) shares one =TlsMitmConfig=
+  across every capture session, so a single =spend_gate= cannot gate per
+  session as built; and the Manager's model requests run in sessions
+  spawned per evaluation with no link to the evaluated task
+  (=manager_fresh_spawn=), so a gate resolved for them as for any session
+  would record them under the wrong campaign and the role =unknown=.
+
+* Related
+
+  - [[file:2026-12-05-the-turn-gate-admits-on-committed-spend-and-writes-nothing-before-the-send-so-concurrent-turns-all-pass-a-nearly-full-cap.org]]:
+    the gate's own concurrency gap, once it is installed.
+  - [[file:../milestones/2026-10-22-Spend-Circuit-Breakers.milestones.org][Spend Circuit-Breakers milestones]]
+    M3 (the gate on both paths) and M10 (the task's ceiling as a gate scope).

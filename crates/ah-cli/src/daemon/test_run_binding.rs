@@ -47,7 +47,11 @@
 //!   ends normally drops its `TempDir`, and its daemon goes with it, while the
 //!   suite runs on. A directory is watched only once it has been seen to
 //!   exist, so a daemon that creates its home is not mistaken for one whose
-//!   home went away.
+//!   home went away. A directory that is replaced (removed and created again,
+//!   so another inode at the same path) counts as removed: a daemon that
+//!   keeps writing into its home re-creates it within the poll interval, and
+//!   ten test daemons on one host outlived their tests that way for 17 hours
+//!   (`issues/2026-12-03-test-daemons-signed-in-to-the-production-hub-through-the-hosts-managed-config-security.org`).
 //!
 //! The shutdown is the ordinary graceful one: [`TestRunWatch`] notifies the
 //! daemon's shutdown arm, which runs the bounded sequence of
@@ -102,7 +106,7 @@ pub struct TestRunBinding {
 pub enum Release {
     /// The owner process is gone (or its pid now names another process).
     OwnerGone,
-    /// A watched directory was removed.
+    /// A watched directory was removed, or removed and created again.
     HomeRemoved,
 }
 
@@ -366,22 +370,47 @@ fn probe_owner_without_procfs(_owner: &Owner) -> OwnerState {
     OwnerState::Alive
 }
 
-/// Whether `path` is known to be gone. Any error other than "not found"
-/// (a permission problem, a hung mount) leaves the daemon alone.
-fn removed(path: &Path) -> bool {
-    matches!(
-        std::fs::symlink_metadata(path),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound
-    )
+/// What a probe of a watched directory found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HomeProbe {
+    /// The path does not exist.
+    Gone,
+    /// The path exists; with its identity (device and inode) where the
+    /// platform has one.
+    Present(Option<(u64, u64)>),
+    /// It could not be read (a permission problem, a hung mount): no decision.
+    Unknown,
 }
 
-/// The decision of one poll. `seen[i]` records that `binding.homes[i]` has
-/// existed; it is updated here. Pure apart from the injected probes.
+/// Probe `path` ([`HomeProbe`]). Only "not found" is [`HomeProbe::Gone`].
+fn probe_home(path: &Path) -> HomeProbe {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => HomeProbe::Present(identity(&metadata)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => HomeProbe::Gone,
+        Err(_) => HomeProbe::Unknown,
+    }
+}
+
+#[cfg(unix)]
+fn identity(metadata: &std::fs::Metadata) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt as _;
+    Some((metadata.dev(), metadata.ino()))
+}
+
+#[cfg(not(unix))]
+fn identity(_metadata: &std::fs::Metadata) -> Option<(u64, u64)> {
+    None
+}
+
+/// The decision of one poll. `seen[i]` is what the last poll that found
+/// `binding.homes[i]` saw (its identity, when it has one); it is updated here.
+/// A home releases the daemon once it was seen and is then gone, or is found
+/// with another identity (replaced). Pure apart from the injected probes.
 pub fn poll_once(
     binding: &TestRunBinding,
-    seen: &mut [bool],
+    seen: &mut [Option<Option<(u64, u64)>>],
     owner_state: impl Fn(&Owner) -> OwnerState,
-    is_removed: impl Fn(&Path) -> bool,
+    probe: impl Fn(&Path) -> HomeProbe,
 ) -> Option<Release> {
     if let Some(owner) = &binding.owner {
         if owner_state(owner) == OwnerState::Gone {
@@ -389,12 +418,17 @@ pub fn poll_once(
         }
     }
     for (home, seen) in binding.homes.iter().zip(seen.iter_mut()) {
-        if is_removed(home) {
-            if *seen {
-                return Some(Release::HomeRemoved);
+        match probe(home) {
+            HomeProbe::Gone if seen.is_some() => return Some(Release::HomeRemoved),
+            HomeProbe::Gone | HomeProbe::Unknown => {}
+            HomeProbe::Present(now) => {
+                if let Some(Some(before)) = *seen {
+                    if now.is_some_and(|now| now != before) {
+                        return Some(Release::HomeRemoved);
+                    }
+                }
+                *seen = Some(now);
             }
-        } else {
-            *seen = true;
         }
     }
     None
@@ -409,12 +443,12 @@ struct Shared {
 }
 
 fn watch_loop(binding: TestRunBinding, shared: &Shared) {
-    let mut seen = vec![false; binding.homes.len()];
+    let mut seen = vec![None; binding.homes.len()];
     let release = loop {
         if shared.stopped.load(Ordering::Acquire) {
             return;
         }
-        if let Some(release) = poll_once(&binding, &mut seen, probe_owner, removed) {
+        if let Some(release) = poll_once(&binding, &mut seen, probe_owner, probe_home) {
             break release;
         }
         std::thread::sleep(POLL_INTERVAL);
@@ -727,11 +761,21 @@ mod tests {
             homes: Vec::new(),
         };
         assert_eq!(
-            poll_once(&binding, &mut [], |_| OwnerState::Alive, |_| false),
+            poll_once(
+                &binding,
+                &mut [],
+                |_| OwnerState::Alive,
+                |_| HomeProbe::Unknown
+            ),
             None
         );
         assert_eq!(
-            poll_once(&binding, &mut [], |_| OwnerState::Gone, |_| false),
+            poll_once(
+                &binding,
+                &mut [],
+                |_| OwnerState::Gone,
+                |_| HomeProbe::Unknown
+            ),
             Some(Release::OwnerGone)
         );
     }
@@ -744,9 +788,15 @@ mod tests {
             owner: None,
             homes: vec![PathBuf::from("/t/ah-home")],
         };
-        let mut seen = vec![false];
+        let mut seen = vec![None];
         let exists = Cell::new(false);
-        let probe = |_: &Path| !exists.get();
+        let probe = |_: &Path| {
+            if exists.get() {
+                HomeProbe::Present(Some((1, 7)))
+            } else {
+                HomeProbe::Gone
+            }
+        };
         assert_eq!(
             poll_once(&binding, &mut seen, |_| OwnerState::Alive, probe),
             None,
@@ -764,11 +814,80 @@ mod tests {
         );
     }
 
+    /// A home removed and created again between two polls (another inode at
+    /// the same path) releases the daemon; one that only changes, or whose
+    /// identity the platform does not give, does not, and neither does a
+    /// probe that cannot read it.
     #[test]
-    fn removal_is_only_a_not_found() {
+    fn a_home_replaced_between_polls_releases() {
+        let binding = TestRunBinding {
+            owner: None,
+            homes: vec![PathBuf::from("/t/ah-home")],
+        };
+        let alive = |_: &Owner| OwnerState::Alive;
+        let mut seen = vec![None];
+        assert_eq!(
+            poll_once(&binding, &mut seen, alive, |_| HomeProbe::Present(Some((
+                1, 7
+            )))),
+            None
+        );
+        assert_eq!(
+            poll_once(&binding, &mut seen, alive, |_| HomeProbe::Unknown),
+            None
+        );
+        assert_eq!(
+            poll_once(&binding, &mut seen, alive, |_| HomeProbe::Present(Some((
+                1, 7
+            )))),
+            None
+        );
+        assert_eq!(
+            poll_once(&binding, &mut seen, alive, |_| HomeProbe::Present(Some((
+                1, 8
+            )))),
+            Some(Release::HomeRemoved)
+        );
+
+        let mut without_identity = vec![None];
+        assert_eq!(
+            poll_once(&binding, &mut without_identity, alive, |_| {
+                HomeProbe::Present(None)
+            }),
+            None
+        );
+        assert_eq!(
+            poll_once(&binding, &mut without_identity, alive, |_| {
+                HomeProbe::Present(None)
+            }),
+            None
+        );
+        assert_eq!(
+            poll_once(&binding, &mut without_identity, alive, |_| HomeProbe::Gone),
+            Some(Release::HomeRemoved)
+        );
+    }
+
+    /// The real probe: an existing directory is present with an identity
+    /// (on Unix), a missing one is gone, and a directory re-created at the
+    /// same path has another identity.
+    #[test]
+    fn the_probe_reads_presence_and_identity() {
         let dir = tempfile::tempdir().expect("tempdir");
-        assert!(!removed(dir.path()));
-        assert!(removed(&dir.path().join("absent")));
+        let home = dir.path().join("ah-home");
+        assert_eq!(probe_home(&home), HomeProbe::Gone);
+        std::fs::create_dir(&home).expect("create");
+        // The first directory is moved aside, not removed, so its inode stays
+        // in use and cannot be handed to the second.
+        let first = probe_home(&home);
+        assert!(matches!(first, HomeProbe::Present(_)), "{first:?}");
+        let moved = dir.path().join("ah-home-old");
+        std::fs::rename(&home, &moved).expect("move away");
+        std::fs::create_dir(&home).expect("create again");
+        let second = probe_home(&home);
+        if cfg!(unix) {
+            assert_ne!(first, second, "a re-created home has another identity");
+        }
     }
 
     /// The release reaches a shutdown arm that awaits it only later, as a

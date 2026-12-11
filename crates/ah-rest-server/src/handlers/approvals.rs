@@ -2282,19 +2282,39 @@ pub async fn decide_approval_request(
     // Only the person decides, even on the agent's own host (APR-AREQ6): the
     // operating system confirms them, for this request, before anything is
     // written. Asked last, so nobody is prompted for a decision refused anyway.
-    require_person_credential(
-        &state,
-        &tenant,
-        &record,
-        &caller,
-        &document.category,
-        &headers,
-        &Method::POST,
-        Confirmation::Ask {
-            purpose: "deciding",
-        },
-    )
-    .await?;
+    // A front-end the person enrolled decides instead with its platform's
+    // signature over a challenge for this request and decision (APR-AREQ12).
+    let front_end =
+        match crate::handlers::approval_front_ends::FrontEndSignature::from_headers(&headers)? {
+            Some(signed) => Some(
+                crate::handlers::approval_front_ends::verify_decision(
+                    &state,
+                    &tenant,
+                    &record,
+                    &caller,
+                    &document.category,
+                    &body,
+                    &signed,
+                )
+                .await?,
+            ),
+            None => {
+                require_person_credential(
+                    &state,
+                    &tenant,
+                    &record,
+                    &caller,
+                    &document.category,
+                    &headers,
+                    &Method::POST,
+                    Confirmation::Ask {
+                        purpose: "deciding",
+                    },
+                )
+                .await?;
+                None
+            }
+        };
 
     let decision = ApprovalDecisionRecord {
         outcome,
@@ -2307,12 +2327,18 @@ pub async fn decide_approval_request(
         subject: None,
         policy: None,
     };
-    let entry = audit_entry(
-        event,
-        Some(&caller),
-        Some(&document.category),
-        reason.clone(),
-    );
+    // A front-end's decision names the front-end and the person who enrolled
+    // it beside the reason.
+    let detail = match (&front_end, &reason) {
+        (Some((name, person)), Some(reason)) => Some(format!(
+            "{reason} (through front-end {name}, enrolled by {person})"
+        )),
+        (Some((name, person)), None) => {
+            Some(format!("through front-end {name}, enrolled by {person}"))
+        }
+        (None, reason) => reason.clone(),
+    };
+    let entry = audit_entry(event, Some(&caller), Some(&document.category), detail);
     let store = LoginRequestStore::new(state.db.as_ref(), &tenant);
     let updated = store
         .update_approval(record.id, |current, stored| {

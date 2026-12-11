@@ -501,6 +501,7 @@ pub struct LoopModeTest {
     login_surface_registry: PathBuf,
     sandbox_chroot_staging: PathBuf,
     voice_rest_artifact_dir: PathBuf,
+    cache_home: PathBuf,
     private_rest_server_binary: Option<PathBuf>,
     agent: String,
     ah: PathBuf,
@@ -784,6 +785,12 @@ impl LoopModeTest {
         let login_surface_registry = root.path().join("login-surfaces");
         let sandbox_chroot_staging = root.path().join("sandbox-chroot");
         let voice_rest_artifact_dir = root.path().join("voice-rest-artifacts");
+        // The Git snapshot provider materializes a session's worktree under
+        // `<cache>/ah/git-worktrees` (`AH_CACHE_HOME`, else `XDG_CACHE_HOME`).
+        // Inside the temp root, a session that keeps its worktree (a completed
+        // one, or the branch a resume forks) vanishes with the test instead of
+        // being left in the suite's shared cache.
+        let cache_home = root.path().join("cache");
         std::fs::create_dir_all(&workspace)?;
         std::fs::create_dir_all(&ah_home)?;
         std::fs::create_dir_all(&bin_dir)?;
@@ -812,6 +819,7 @@ impl LoopModeTest {
         std::fs::create_dir_all(&login_surface_registry)?;
         std::fs::create_dir_all(&sandbox_chroot_staging)?;
         std::fs::create_dir_all(&voice_rest_artifact_dir)?;
+        std::fs::create_dir_all(&cache_home)?;
         // A per-test identity for the IPC endpoints AH_HOME does NOT cover.
         // Derived from the temp root's own name, which is already unique.
         let ipc_id = root
@@ -867,6 +875,7 @@ impl LoopModeTest {
             login_surface_registry,
             sandbox_chroot_staging,
             voice_rest_artifact_dir,
+            cache_home,
             private_rest_server_binary,
             agent: agent.to_string(),
             ah,
@@ -1232,6 +1241,7 @@ impl LoopModeTest {
             ),
             ("AH_SANDBOX_CHROOT_STAGING", &self.sandbox_chroot_staging),
             ("AH_VOICE_REST_ARTIFACT_DIR", &self.voice_rest_artifact_dir),
+            ("AH_CACHE_HOME", &self.cache_home),
         ] {
             env.insert(key.into(), path.as_os_str().to_os_string());
         }

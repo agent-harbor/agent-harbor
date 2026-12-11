@@ -1828,49 +1828,18 @@ impl EncryptedChatHistoryStore {
         let existing_row = sync::resolve_write_target(conn, &self.scope, &write_identity).await?;
         let syncs = is_chat && sync::is_sync_provider(&req.provider);
 
-        if let (sync::SyncWriteMode::Read(read), Some(existing)) = (mode, &existing_row) {
-            // A page-scraped body never replaces one read through the
-            // endpoint (§6.6 of the domain spec), not even under `--force`.
-            if req.source.is_none() && existing.has_source {
-                if let Some(failure) = &read.page_only {
-                    sync::record_failure_in(
-                        conn,
-                        &self.scope,
-                        &read.provider,
-                        &read.account_key,
-                        &read.conversation_id,
-                        failure,
-                        read.read_at,
-                    )
-                    .await?;
-                }
-                return Ok(SyncReadStored::KeptCaptured {
-                    session_id: existing.session_id.clone(),
-                });
-            }
-            // An unversioned refresh (spec §5.6.1) replaces the body only
-            // when its content changed; otherwise only `fetched_at` moves.
-            // That holds for a captured read too (Gemini's `hNvQHb`); only a
-            // read that would add a capture to a row without one is written.
-            if read.pre_read_remote_updated_at.is_none()
-                && existing.content_hash == prepared.content_hash.as_slice()
-                && (existing.has_source || req.source.is_none())
+        if let Some(existing) = &existing_row {
+            if let Some(stored) = sync::read_without_write_in(
+                conn,
+                &self.scope,
+                mode,
+                existing,
+                req,
+                prepared.content_hash.as_slice(),
+            )
+            .await?
             {
-                sync::update_sync_after_write(
-                    conn,
-                    &self.scope,
-                    mode,
-                    &req.provider,
-                    req.provider_conversation_id.as_deref().unwrap_or_default(),
-                    &existing.session_id,
-                    &read.account_key,
-                    existing.has_source,
-                    req.payload.turns.len(),
-                )
-                .await?;
-                return Ok(SyncReadStored::Unchanged {
-                    session_id: existing.session_id.clone(),
-                });
+                return Ok(stored);
             }
         }
 
@@ -2412,38 +2381,8 @@ impl EncryptedChatHistoryStore {
         provider: &str,
         profile_name: &str,
     ) -> ChatHistoryResult<Option<BackfillCursor>> {
-        let row = sqlx::query(
-            r#"
-            SELECT provider, profile_name, high_watermark_conv_id, oldest_backfilled_conv_id,
-                   backfill_complete, total_synced_conversations, consecutive_failures,
-                   last_error, last_sync_started_at, last_sync_completed_at, next_eligible_sync_at
-            FROM chat_backfill_cursors
-            WHERE provider = ? AND profile_name = ? AND org_id = ? AND owner_user_id = ?
-            "#,
-        )
-        .bind(provider)
-        .bind(profile_name)
-        .bind_scope(&self.scope)
-        .fetch_optional(&self.pool)
-        .await?;
-
-        let Some(row) = row else {
-            return Ok(None);
-        };
-
-        Ok(Some(BackfillCursor {
-            provider: row.try_get("provider")?,
-            profile_name: row.try_get("profile_name")?,
-            high_watermark_conv_id: row.try_get("high_watermark_conv_id")?,
-            oldest_backfilled_conv_id: row.try_get("oldest_backfilled_conv_id")?,
-            backfill_complete: row.try_get::<i64, _>("backfill_complete")? != 0,
-            total_synced_conversations: row.try_get::<i64, _>("total_synced_conversations")? as u64,
-            consecutive_failures: row.try_get::<i64, _>("consecutive_failures")? as u32,
-            last_error: row.try_get("last_error")?,
-            last_sync_started_at: row.try_get("last_sync_started_at")?,
-            last_sync_completed_at: row.try_get("last_sync_completed_at")?,
-            next_eligible_sync_at: row.try_get("next_eligible_sync_at")?,
-        }))
+        let mut conn = self.pool.acquire().await?;
+        get_backfill_cursor_in(&mut conn, &self.scope, provider, profile_name).await
     }
 
     /// Record a successful backfill sweep batch for `(provider, profile_name)`.
@@ -2550,38 +2489,8 @@ impl EncryptedChatHistoryStore {
 
     /// List all durable backfill cursors ordered by `(provider, profile_name)`.
     pub async fn list_backfill_cursors(&self) -> ChatHistoryResult<Vec<BackfillCursor>> {
-        let rows = sqlx::query(
-            r#"
-            SELECT provider, profile_name, high_watermark_conv_id, oldest_backfilled_conv_id,
-                   backfill_complete, total_synced_conversations, consecutive_failures,
-                   last_error, last_sync_started_at, last_sync_completed_at, next_eligible_sync_at
-            FROM chat_backfill_cursors
-            WHERE org_id = ? AND owner_user_id = ?
-            ORDER BY provider ASC, profile_name ASC
-            "#,
-        )
-        .bind_scope(&self.scope)
-        .fetch_all(&self.pool)
-        .await?;
-
-        let mut out = Vec::with_capacity(rows.len());
-        for row in rows {
-            out.push(BackfillCursor {
-                provider: row.try_get("provider")?,
-                profile_name: row.try_get("profile_name")?,
-                high_watermark_conv_id: row.try_get("high_watermark_conv_id")?,
-                oldest_backfilled_conv_id: row.try_get("oldest_backfilled_conv_id")?,
-                backfill_complete: row.try_get::<i64, _>("backfill_complete")? != 0,
-                total_synced_conversations: row.try_get::<i64, _>("total_synced_conversations")?
-                    as u64,
-                consecutive_failures: row.try_get::<i64, _>("consecutive_failures")? as u32,
-                last_error: row.try_get("last_error")?,
-                last_sync_started_at: row.try_get("last_sync_started_at")?,
-                last_sync_completed_at: row.try_get("last_sync_completed_at")?,
-                next_eligible_sync_at: row.try_get("next_eligible_sync_at")?,
-            });
-        }
-        Ok(out)
+        let mut conn = self.pool.acquire().await?;
+        list_backfill_cursors_in(&mut conn, &self.scope).await
     }
 
     /// Provider conversation ids of every stored conversation of `provider`
@@ -2617,23 +2526,8 @@ impl EncryptedChatHistoryStore {
         provider: &str,
         profile_name: &str,
     ) -> ChatHistoryResult<BackfillSweepState> {
-        let row = sqlx::query(
-            "SELECT throttled_until, last_outcome, deferred_count FROM chat_backfill_cursors \
-             WHERE provider = ? AND profile_name = ? AND org_id = ? AND owner_user_id = ?",
-        )
-        .bind(provider)
-        .bind(profile_name)
-        .bind_scope(&self.scope)
-        .fetch_optional(&self.pool)
-        .await?;
-        let Some(row) = row else {
-            return Ok(BackfillSweepState::default());
-        };
-        Ok(BackfillSweepState {
-            throttled_until: row.try_get("throttled_until")?,
-            last_outcome: row.try_get("last_outcome")?,
-            deferred_count: u64::try_from(row.try_get::<i64, _>("deferred_count")?).unwrap_or(0),
-        })
+        let mut conn = self.pool.acquire().await?;
+        get_backfill_sweep_state_in(&mut conn, &self.scope, provider, profile_name).await
     }
 
     /// Record how a sweep of `(provider, profile_name)` ended, replacing the
@@ -2646,28 +2540,135 @@ impl EncryptedChatHistoryStore {
         profile_name: &str,
         state: &BackfillSweepState,
     ) -> ChatHistoryResult<()> {
-        sqlx::query(
-            r#"
-            INSERT INTO chat_backfill_cursors (
-                provider, profile_name, throttled_until, last_outcome, deferred_count,
-                org_id, owner_user_id
-            ) VALUES (?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(provider, profile_name) DO UPDATE SET
-                throttled_until = excluded.throttled_until,
-                last_outcome    = excluded.last_outcome,
-                deferred_count  = excluded.deferred_count
-            "#,
-        )
-        .bind(provider)
-        .bind(profile_name)
-        .bind(&state.throttled_until)
-        .bind(&state.last_outcome)
-        .bind(i64::try_from(state.deferred_count).unwrap_or(i64::MAX))
-        .bind_scope(&self.scope)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        let mut conn = self.pool.acquire().await?;
+        record_backfill_sweep_outcome_in(&mut conn, &self.scope, provider, profile_name, state)
+            .await
     }
+}
+
+// The backfill cursors' statements of the methods above, on a connection of
+// either backend (`sync::state_sql`; a single-owner hub's PostgreSQL content
+// store runs them too, HSS6).
+
+/// The cursor columns [`backfill_cursor_of_row`] reads.
+const BACKFILL_CURSOR_COLUMNS: &str = "provider, profile_name, high_watermark_conv_id, \
+     oldest_backfilled_conv_id, backfill_complete, total_synced_conversations, \
+     consecutive_failures, last_error, last_sync_started_at, last_sync_completed_at, \
+     next_eligible_sync_at";
+
+fn backfill_cursor_of_row(row: &sqlx::any::AnyRow) -> ChatHistoryResult<BackfillCursor> {
+    Ok(BackfillCursor {
+        provider: row.try_get("provider")?,
+        profile_name: row.try_get("profile_name")?,
+        high_watermark_conv_id: row.try_get("high_watermark_conv_id")?,
+        oldest_backfilled_conv_id: row.try_get("oldest_backfilled_conv_id")?,
+        backfill_complete: row.try_get::<i64, _>("backfill_complete")? != 0,
+        total_synced_conversations: row.try_get::<i64, _>("total_synced_conversations")? as u64,
+        consecutive_failures: row.try_get::<i64, _>("consecutive_failures")? as u32,
+        last_error: row.try_get("last_error")?,
+        last_sync_started_at: row.try_get("last_sync_started_at")?,
+        last_sync_completed_at: row.try_get("last_sync_completed_at")?,
+        next_eligible_sync_at: row.try_get("next_eligible_sync_at")?,
+    })
+}
+
+pub(crate) async fn get_backfill_cursor_in(
+    conn: &mut sqlx::AnyConnection,
+    scope: &HistoryScope,
+    provider: &str,
+    profile_name: &str,
+) -> ChatHistoryResult<Option<BackfillCursor>> {
+    let row = sqlx::query(&sync::state_sql(
+        conn,
+        &format!(
+            "SELECT {BACKFILL_CURSOR_COLUMNS} FROM chat_backfill_cursors \
+             WHERE provider = ? AND profile_name = ? AND org_id = ? AND owner_user_id = ?"
+        ),
+    ))
+    .bind(provider)
+    .bind(profile_name)
+    .bind_scope(scope)
+    .fetch_optional(&mut *conn)
+    .await?;
+    row.as_ref().map(backfill_cursor_of_row).transpose()
+}
+
+/// Every cursor of the scope, by provider and profile (in byte order on
+/// both backends).
+pub(crate) async fn list_backfill_cursors_in(
+    conn: &mut sqlx::AnyConnection,
+    scope: &HistoryScope,
+) -> ChatHistoryResult<Vec<BackfillCursor>> {
+    let rows = sqlx::query(&sync::state_sql(
+        conn,
+        &format!(
+            "SELECT {BACKFILL_CURSOR_COLUMNS} FROM chat_backfill_cursors \
+             WHERE org_id = ? AND owner_user_id = ?"
+        ),
+    ))
+    .bind_scope(scope)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut out = rows.iter().map(backfill_cursor_of_row).collect::<ChatHistoryResult<Vec<_>>>()?;
+    out.sort_by(|a, b| (&a.provider, &a.profile_name).cmp(&(&b.provider, &b.profile_name)));
+    Ok(out)
+}
+
+pub(crate) async fn get_backfill_sweep_state_in(
+    conn: &mut sqlx::AnyConnection,
+    scope: &HistoryScope,
+    provider: &str,
+    profile_name: &str,
+) -> ChatHistoryResult<BackfillSweepState> {
+    let row = sqlx::query(&sync::state_sql(
+        conn,
+        "SELECT throttled_until, last_outcome, deferred_count FROM chat_backfill_cursors \
+         WHERE provider = ? AND profile_name = ? AND org_id = ? AND owner_user_id = ?",
+    ))
+    .bind(provider)
+    .bind(profile_name)
+    .bind_scope(scope)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(row) = row else {
+        return Ok(BackfillSweepState::default());
+    };
+    Ok(BackfillSweepState {
+        throttled_until: row.try_get("throttled_until")?,
+        last_outcome: row.try_get("last_outcome")?,
+        deferred_count: u64::try_from(row.try_get::<i64, _>("deferred_count")?).unwrap_or(0),
+    })
+}
+
+pub(crate) async fn record_backfill_sweep_outcome_in(
+    conn: &mut sqlx::AnyConnection,
+    scope: &HistoryScope,
+    provider: &str,
+    profile_name: &str,
+    state: &BackfillSweepState,
+) -> ChatHistoryResult<()> {
+    sqlx::query(&sync::state_sql(
+        conn,
+        r#"
+        INSERT INTO chat_backfill_cursors (
+            provider, profile_name, throttled_until, last_outcome, deferred_count,
+            org_id, owner_user_id
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(provider, profile_name) DO UPDATE SET
+            throttled_until = excluded.throttled_until,
+            last_outcome    = excluded.last_outcome,
+            deferred_count  = excluded.deferred_count
+        "#,
+    ))
+    .bind(provider)
+    .bind(profile_name)
+    .bind(&state.throttled_until)
+    .bind(&state.last_outcome)
+    .bind(i64::try_from(state.deferred_count).unwrap_or(i64::MAX))
+    .bind_scope(scope)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
 }
 
 // ===========================================================================
@@ -2726,27 +2727,9 @@ fn rank_decrypted_candidates(
         // genuinely appears in the decrypted title or turns (eliminating any
         // trigram collision false positives).
         let phrase_in_title = title_lower.contains(query_lower);
-        let mut matched_turn_index = None;
-        let mut matched_turn_text: Option<&str> = None;
+        let mut matched = turn_with_query(session, query_words, query_lower, &title_lower);
 
-        for turn in &session.payload.turns {
-            let turn_lower = turn.content.to_lowercase();
-            let matches_all_words = if !query_words.is_empty() {
-                query_words
-                    .iter()
-                    .all(|w| title_lower.contains(w.as_str()) || turn_lower.contains(w.as_str()))
-            } else {
-                turn_lower.contains(query_lower)
-            };
-
-            if turn_lower.contains(query_lower) || matches_all_words {
-                matched_turn_index = Some(turn.turn_index);
-                matched_turn_text = Some(&turn.content);
-                break;
-            }
-        }
-
-        if !phrase_in_title && matched_turn_index.is_none() {
+        if !phrase_in_title && matched.is_none() {
             // Check whether all query words appear across the union of title + all turns.
             let all_present = !query_words.is_empty()
                 && query_words.iter().all(|qw| {
@@ -2762,14 +2745,7 @@ fn rank_decrypted_candidates(
             if !all_present {
                 continue;
             }
-            for turn in &session.payload.turns {
-                let turn_lower = turn.content.to_lowercase();
-                if query_words.iter().any(|qw| turn_lower.contains(qw.as_str())) {
-                    matched_turn_index = Some(turn.turn_index);
-                    matched_turn_text = Some(&turn.content);
-                    break;
-                }
-            }
+            matched = turn_with_any_word(session, query_words);
         }
 
         // Compute BM25 score across query words + exact substring bonus.
@@ -2798,23 +2774,13 @@ fn rank_decrypted_candidates(
             score += 2.0;
         }
 
-        let needle = query_words.first().map(String::as_str).unwrap_or(query_lower);
-        let snippet = matched_turn_text
-            .map(|text| extract_snippet(text, needle, 140))
-            .unwrap_or_else(|| session.summary.preview_snippet.clone());
-
-        hits.push(ChatSearchHit {
-            session_id: session.session_id.clone(),
-            provider: session.provider.clone(),
-            profile_name: session.profile_name.clone(),
-            provider_conversation_id: session.provider_conversation_id.clone(),
-            origin: session.origin.clone(),
-            title: session.payload.title.clone(),
-            snippet,
-            matched_turn_index,
-            bm25_score: score,
-            updated_at: session.updated_at.clone(),
-        });
+        hits.push(search_hit(
+            session,
+            matched,
+            query_words,
+            query_lower,
+            score,
+        ));
     }
 
     hits.sort_by(|a, b| {
@@ -2827,6 +2793,322 @@ fn rank_decrypted_candidates(
     });
     hits.truncate(limit.max(1));
     hits
+}
+
+/// The first turn of `session` that holds the query: its whole text, or
+/// every query word (each in the title or in the turn).
+fn turn_with_query<'a>(
+    session: &'a DecryptedChatSession,
+    query_words: &[String],
+    query_lower: &str,
+    title_lower: &str,
+) -> Option<&'a ChatTurn> {
+    session.payload.turns.iter().find(|turn| {
+        let turn_lower = turn.content.to_lowercase();
+        let matches_all_words = if query_words.is_empty() {
+            turn_lower.contains(query_lower)
+        } else {
+            query_words
+                .iter()
+                .all(|w| title_lower.contains(w.as_str()) || turn_lower.contains(w.as_str()))
+        };
+        turn_lower.contains(query_lower) || matches_all_words
+    })
+}
+
+/// The first turn of `session` that holds any query word.
+fn turn_with_any_word<'a>(
+    session: &'a DecryptedChatSession,
+    query_words: &[String],
+) -> Option<&'a ChatTurn> {
+    session.payload.turns.iter().find(|turn| {
+        let turn_lower = turn.content.to_lowercase();
+        query_words.iter().any(|qw| turn_lower.contains(qw.as_str()))
+    })
+}
+
+/// The hit of `session` with `score`, its snippet from `matched` (around
+/// the first query word, or the query) or else the session's preview.
+fn search_hit(
+    session: &DecryptedChatSession,
+    matched: Option<&ChatTurn>,
+    query_words: &[String],
+    query_lower: &str,
+    score: f64,
+) -> ChatSearchHit {
+    let needle = query_words.first().map(String::as_str).unwrap_or(query_lower);
+    let snippet = matched
+        .map(|turn| extract_snippet(&turn.content, needle, 140))
+        .unwrap_or_else(|| session.summary.preview_snippet.clone());
+    ChatSearchHit {
+        session_id: session.session_id.clone(),
+        provider: session.provider.clone(),
+        profile_name: session.profile_name.clone(),
+        provider_conversation_id: session.provider_conversation_id.clone(),
+        origin: session.origin.clone(),
+        title: session.payload.title.clone(),
+        snippet,
+        matched_turn_index: matched.map(|turn| turn.turn_index),
+        bm25_score: score,
+        updated_at: session.updated_at.clone(),
+    }
+}
+
+/// The hit of `session`, a record the segment index found and scored
+/// (`Fts5HistoryStore::index_scores`). Its turn is the first turn holding
+/// the whole query, else the first holding every query word, else the first
+/// holding any; with none (the words are in the title only, or the index
+/// matched a stemmed form) the snippet is the session's preview. Unlike the
+/// decrypted ranker's [`turn_with_query`], a word in the title does not make
+/// a turn without it the match, so the snippet shows the word.
+pub(crate) fn index_search_hit(
+    session: &DecryptedChatSession,
+    probes: &SearchProbes,
+    score: f64,
+) -> ChatSearchHit {
+    let turns: Vec<(&ChatTurn, String)> = session
+        .payload
+        .turns
+        .iter()
+        .map(|turn| (turn, turn.content.to_lowercase()))
+        .collect();
+    let words = &probes.query_words;
+    let matched = turns
+        .iter()
+        .find(|(_, lower)| lower.contains(probes.query_lower.as_str()))
+        .or_else(|| {
+            (!words.is_empty()).then_some(()).and_then(|()| {
+                turns.iter().find(|(_, lower)| words.iter().all(|w| lower.contains(w.as_str())))
+            })
+        })
+        .or_else(|| {
+            turns.iter().find(|(_, lower)| words.iter().any(|w| lower.contains(w.as_str())))
+        })
+        .map(|(turn, _)| *turn);
+    search_hit(session, matched, words, &probes.query_lower, score)
+}
+
+/// Add one query word's scores to the running total of a search: a record
+/// keeps its sum only when it holds every word so far (`total`, `None`
+/// before the first word), and gains the word's score.
+pub(crate) fn add_word_scores<K: Ord>(
+    total: Option<BTreeMap<K, f64>>,
+    mut scores: BTreeMap<K, f64>,
+) -> BTreeMap<K, f64> {
+    match total {
+        None => scores,
+        Some(previous) => previous
+            .into_iter()
+            .filter_map(|(key, sum)| scores.remove(&key).map(|score| (key, sum + score)))
+            .collect(),
+    }
+}
+
+/// [`SearchProbes::rank_by_index_rule`] over `sessions`, already filtered:
+/// the index rule (SDS-AREQ17, `specs/Encrypted-Chat-History-Database.md`
+/// § "One ranking for chat-history and coding-session search") computed over
+/// an in-memory FTS5 index of them with the SQLite store's rows: each
+/// session's segments, rendered as the segment tables render them (a word
+/// row per text class of a segment, a trigram row per segment), with the
+/// same tokenizers, title weight and class weights. Each word must be a stemmed word of some row
+/// or, of three or more characters, a substring at half weight; a session's
+/// score is the sum over the words of its best row's `bm25()`. Only the
+/// statistics differ from the SQLite store's (these sessions' rows, not the
+/// whole store's). Ordered and limited as the SQLite store orders them.
+pub(crate) async fn rank_by_index_rule_in_memory(
+    sessions: &[DecryptedChatSession],
+    probes: &SearchProbes,
+    limit: usize,
+) -> ChatHistoryResult<Vec<ChatSearchHit>> {
+    use sqlx::{ConnectOptions as _, Connection as _};
+    use std::str::FromStr as _;
+
+    use crate::history::HistoryIndexFeatures;
+    use crate::history::fts_segments::{SUBSTRING_SCORE_WEIGHT, TITLE_BM25_WEIGHT};
+    use crate::history::query::fts_string;
+    use crate::history::segments::{TextClass, all_ranges, render_segment, render_segment_words};
+
+    if sessions.is_empty() {
+        return Ok(Vec::new());
+    }
+    let features = HistoryIndexFeatures::default();
+    // A private in-memory database, gone when the connection closes.
+    let mut conn = sqlx::sqlite::SqliteConnectOptions::from_str("sqlite::memory:")?
+        .connect()
+        .await?;
+    for statement in [
+        "PRAGMA temp_store = MEMORY",
+        "CREATE VIRTUAL TABLE words USING fts5(title, body, parts, \
+         tokenize = 'porter unicode61 remove_diacritics 2')",
+        "CREATE VIRTUAL TABLE subs USING fts5(title, body, tokenize = 'trigram')",
+    ] {
+        sqlx::query(statement).execute(&mut conn).await?;
+    }
+    // Each table's rowid indexes the session its row belongs to, with the
+    // row's class weight (`TextClass::weight`; the trigram table has no
+    // classes and weighs as authored text).
+    let mut word_rows: Vec<(usize, f64)> = Vec::new();
+    let mut sub_rows: Vec<(usize, f64)> = Vec::new();
+    for (index, session) in sessions.iter().enumerate() {
+        let payload = &session.payload;
+        let kinds = session_index::payload_turn_kinds(payload);
+        for range in all_ranges(&payload.turns) {
+            for (class, text) in
+                render_segment_words(&payload.title, &payload.turns, &kinds, range, features)
+            {
+                sqlx::query("INSERT INTO words (rowid, title, body, parts) VALUES (?, ?, ?, ?)")
+                    .bind(i64::try_from(word_rows.len()).unwrap_or(i64::MAX))
+                    .bind(&text.title)
+                    .bind(&text.body)
+                    .bind(&text.parts)
+                    .execute(&mut conn)
+                    .await?;
+                word_rows.push((index, class.weight()));
+            }
+            let text = render_segment(&payload.title, &payload.turns, range, features);
+            sqlx::query("INSERT INTO subs (rowid, title, body) VALUES (?, ?, ?)")
+                .bind(i64::try_from(sub_rows.len()).unwrap_or(i64::MAX))
+                .bind(&text.title)
+                .bind(&text.body)
+                .execute(&mut conn)
+                .await?;
+            sub_rows.push((index, TextClass::Authored.weight()));
+        }
+    }
+    // A session's best score for `term` over its rows of `table`.
+    let mut scores_of = async |table: &str, term: &str, weight: f64| {
+        let rows_of = if table == "words" {
+            &word_rows
+        } else {
+            &sub_rows
+        };
+        let mut out: BTreeMap<usize, f64> = BTreeMap::new();
+        let rows = sqlx::query(&format!(
+            "SELECT rowid, bm25({table}, {TITLE_BM25_WEIGHT:.1}, 1.0, 1.0) AS rank FROM {table} \
+             WHERE {table} MATCH ?"
+        ))
+        .bind(fts_string(term))
+        .fetch_all(&mut conn)
+        .await?;
+        for row in &rows {
+            let rowid: i64 = row.try_get("rowid")?;
+            let rank: f64 = row.try_get("rank")?;
+            let Some(&(session, class_weight)) =
+                usize::try_from(rowid).ok().and_then(|row| rows_of.get(row))
+            else {
+                continue;
+            };
+            let score = -rank * class_weight * weight;
+            out.entry(session).and_modify(|kept| *kept = kept.max(score)).or_insert(score);
+        }
+        ChatHistoryResult::Ok(out)
+    };
+    let substring_term = |term: &str| term.chars().count() >= 3;
+    let scores = if probes.query_words.is_empty() {
+        let whole = probes.query_lower.trim().to_string();
+        if substring_term(&whole) {
+            scores_of("subs", &whole, SUBSTRING_SCORE_WEIGHT).await?
+        } else {
+            BTreeMap::new()
+        }
+    } else {
+        let mut total = None;
+        for word in &probes.query_words {
+            let mut scores = scores_of("words", word, 1.0).await?;
+            if substring_term(word) {
+                for (index, score) in scores_of("subs", word, SUBSTRING_SCORE_WEIGHT).await? {
+                    scores.entry(index).or_insert(score);
+                }
+            }
+            let summed = add_word_scores(total, scores);
+            let empty = summed.is_empty();
+            total = Some(summed);
+            if empty {
+                break;
+            }
+        }
+        total.unwrap_or_default()
+    };
+    let _ = conn.close().await;
+    let mut ranked: Vec<(usize, IndexRanked)> = scores
+        .into_iter()
+        .filter_map(|(index, score)| {
+            sessions.get(index).map(|session| {
+                (
+                    index,
+                    IndexRanked {
+                        session_id: session.session_id.clone(),
+                        score,
+                        updated_at: session.updated_at.clone(),
+                    },
+                )
+            })
+        })
+        .collect();
+    ranked.sort_by(|a, b| index_ranked_order(&a.1, &b.1));
+    Ok(ranked
+        .into_iter()
+        .take(limit.max(1))
+        .map(|(index, ranked)| index_search_hit(&sessions[index], probes, ranked.score))
+        .collect())
+}
+
+/// A record the segment index scored, as the ranking orders it.
+#[derive(Debug, Clone)]
+pub(crate) struct IndexRanked {
+    pub(crate) session_id: String,
+    pub(crate) score: f64,
+    pub(crate) updated_at: String,
+}
+
+/// Order `ranked` as a search returns its hits: the highest score first,
+/// ties to the most recently updated record, then the id.
+pub(crate) fn order_index_ranked(ranked: &mut [IndexRanked]) {
+    ranked.sort_by(index_ranked_order);
+}
+
+/// The ranking's order of two scored records ([`order_index_ranked`]).
+fn index_ranked_order(a: &IndexRanked, b: &IndexRanked) -> std::cmp::Ordering {
+    b.score
+        .total_cmp(&a.score)
+        .then_with(|| parse_chat_timestamp(&b.updated_at).cmp(&parse_chat_timestamp(&a.updated_at)))
+        .then_with(|| a.session_id.cmp(&b.session_id))
+}
+
+/// Whether a search's filters admit the record with `columns`, read from its
+/// plaintext columns alone, as [`SearchProbes::rank`] admits a decrypted
+/// session: its kind, its origin (a chat only), its provider, and its
+/// profile or account e-mail (an empty filter value matches only itself).
+pub(crate) fn search_admits(
+    columns: &SessionColumns,
+    query: &ChatSearchQuery,
+    kind_filter: SessionKindFilter,
+) -> bool {
+    let kind = match columns.session_kind.as_deref() {
+        Some(kind) => SessionKind::parse(kind),
+        None if columns.provider == "coding"
+            || columns.task_id.as_deref().is_some_and(|id| !id.is_empty()) =>
+        {
+            SessionKind::Coding
+        }
+        None => SessionKind::Chat,
+    };
+    if !kind_filter.matches(kind) {
+        return false;
+    }
+    if kind == SessionKind::Chat {
+        let agent_ask = columns.origin_kind == "agent_ask";
+        match query.origin_filter {
+            ChatOriginFilter::HumanOnly if agent_ask => return false,
+            ChatOriginFilter::AgentAskOnly if !agent_ask => return false,
+            _ => {}
+        }
+    }
+    let email = columns.account_email.as_deref().filter(|email| !email.is_empty());
+    query.provider.as_ref().is_none_or(|provider| &columns.provider == provider)
+        && query.profile_name.as_ref().is_none_or(|profile| {
+            &columns.profile_name == profile || email == Some(profile.as_str())
+        })
 }
 
 /// The plaintext classification columns of one stored session (SDS8: the
@@ -3224,18 +3506,29 @@ impl SearchProbes {
         )
     }
 
-    /// The hits among `candidates`, verified and ranked, with no filter of
-    /// their own: the structured search's ranking, whose filters the caller
-    /// applied (the PostgreSQL content store, `history::pg_store`).
-    pub(crate) fn rank_all(
+    /// The hits among `candidates` that pass the query's filters, ranked by
+    /// the index rule (SDS-AREQ17) computed over them in memory
+    /// ([`rank_by_index_rule_in_memory`]): the PostgreSQL content store's
+    /// ranking, which has no index of its own, so that it orders as the
+    /// SQLite store does.
+    pub(crate) async fn rank_by_index_rule(
         &self,
-        candidates: &[DecryptedChatSession],
-        limit: usize,
-    ) -> Vec<ChatSearchHit> {
-        if candidates.is_empty() {
-            return Vec::new();
-        }
-        rank_decrypted_candidates(candidates, &self.query_words, &self.query_lower, limit)
+        candidates: Vec<DecryptedChatSession>,
+        query: &ChatSearchQuery,
+        kind_filter: SessionKindFilter,
+    ) -> ChatHistoryResult<Vec<ChatSearchHit>> {
+        let admitted: Vec<DecryptedChatSession> = candidates
+            .into_iter()
+            .filter(|session| {
+                passes_filters(session, kind_filter, query.origin_filter, None, None)
+                    && query.provider.as_ref().is_none_or(|prov| &session.provider == prov)
+                    && query.profile_name.as_ref().is_none_or(|prof| {
+                        &session.profile_name == prof
+                            || session.account_email() == Some(prof.as_str())
+                    })
+            })
+            .collect();
+        rank_by_index_rule_in_memory(&admitted, self, query.limit).await
     }
 }
 
@@ -3449,7 +3742,7 @@ pub use bundle::{
     BundleExportFilter, BundleHeader, BundleLayout, BundleTrust, ExportedBundle, ImportAction,
     ImportReport, ImportTarget, ImportedSession, MAX_BUNDLE_BYTES, MAX_DEVICE_LABEL_BYTES,
     ParsedBundle, SkipReason, StoredImportTarget, VerifiedBundle, bundle_entry_from,
-    export_bundle_from, import_bundle_into, import_decision_in,
+    export_bundle_from, format_created_at, import_bundle_into, import_decision_in,
 };
 
 // ===========================================================================

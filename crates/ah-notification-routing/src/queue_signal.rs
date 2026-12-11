@@ -5,7 +5,7 @@
 //! (`specs/Auto-Daemonization.md` § "Work that runs once per host", R9;
 //! RA-M7a of the Single-Instance Work plan).
 //!
-//! A reader of a session's queue (`ah agent monitor`, the recorder's
+//! A reader of a session's queue (`ah agent notifications`, the recorder's
 //! injection) used to look at it on a timer. The daemon writes the queue
 //! rows ([`crate::AgentEventQueue`]'s append, supersede and retract), so it
 //! can say when one was written instead: each of the three calls
@@ -195,6 +195,12 @@ pub fn signal(org_id: &str, session_id: &str) {
     QueueSignals::global().signal(org_id, session_id);
 }
 
+/// The look of [`ForeignQueueWrites::check`]: each session that gained a
+/// queue row past the bound rowid, with its highest one. Public so a test can
+/// hold its query plan to a rowid range (`tests/agent_session_queue.rs`).
+pub const FOREIGN_ROWS_SQL: &str = "SELECT org_id, session_id, MAX(rowid) FROM agent_session_events \
+     NOT INDEXED WHERE rowid > ? GROUP BY org_id, session_id";
+
 /// The queue rows another connection added, found by rowid.
 ///
 /// Every write a reader must be woken for adds a row to
@@ -232,13 +238,8 @@ impl ForeignQueueWrites {
             self.seen = Some(newest);
             return Ok(0);
         };
-        let added: Vec<(String, String, i64)> = sqlx::query_as(
-            "SELECT org_id, session_id, MAX(rowid) FROM agent_session_events \
-             WHERE rowid > ? GROUP BY org_id, session_id",
-        )
-        .bind(seen)
-        .fetch_all(pool)
-        .await?;
+        let added: Vec<(String, String, i64)> =
+            sqlx::query_as(FOREIGN_ROWS_SQL).bind(seen).fetch_all(pool).await?;
         for (org_id, session_id, newest) in &added {
             signals.signal(org_id, session_id);
             self.seen = Some(self.seen.unwrap_or(seen).max(*newest));

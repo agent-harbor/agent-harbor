@@ -295,51 +295,110 @@ pub async fn post_set_model(
     }))
 }
 
-/// Request body for `POST /sessions/{id}/permissions/{req_id}`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RunningAgentPermissionRequest {
-    pub allow: bool,
-}
-
-/// Response body for `POST /sessions/{id}/permissions/{req_id}`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RunningAgentPermissionResponse {
-    pub session_id: String,
-    pub req_id: String,
-    pub allow: bool,
-    pub accepted: bool,
-}
+pub use ah_rest_api_contract::{RunningAgentPermissionRequest, RunningAgentPermissionResponse};
 
 /// Handler: `POST /api/v1/sessions/{id}/permissions/{req_id}`.
 pub async fn post_respond_permission(
     Extension(tenant_ctx): Extension<TenantContext>,
+    Extension(principal): Extension<RequestPrincipal>,
+    Extension(authenticated): Extension<crate::middleware::tenant::AuthenticatedTenantPrincipal>,
     State(state): State<AppState>,
     Path((session_id, req_id)): Path<(String, String)>,
     Json(payload): Json<RunningAgentPermissionRequest>,
 ) -> ServerResult<Json<RunningAgentPermissionResponse>> {
-    require_tenant_session_row(&state, &tenant_ctx, &session_id).await?;
-    state
-        .session_store
-        .add_session_event(
-            &session_id,
-            SessionEvent::log(
-                SessionLogLevel::Info,
-                format!(
-                    "RunningAgent permission response: req_id={req_id} allow={}",
-                    payload.allow
-                ),
-                None,
-                chrono::Utc::now().timestamp_millis() as u64,
-            ),
-        )
-        .await
-        .map_err(|e| ServerError::Internal(format!("failed to record permission event: {e}")))?;
+    // The gate is answered as the session feedback respond route answers it
+    // with `confirm` (specs/REST-Service/API.md § Answer a held question, the
+    // proposed amendment of 2026-11-30): `allow` picks the gate's allow-once
+    // option, `!allow` its reject-once option, and the recorder types it. A
+    // feedback request's confirmation reads `confirmed`, so both are sent.
+    let answer = ah_rest_api_contract::RespondToFeedbackRequest {
+        response: serde_json::json!({"confirm": payload.allow, "confirmed": payload.allow}),
+        comment: None,
+    };
+    let Json(outcome) = crate::handlers::session_question_answer::respond_to_session_question(
+        Extension(tenant_ctx),
+        Extension(principal),
+        Extension(authenticated),
+        State(state),
+        Path((session_id.clone(), req_id.clone())),
+        Json(answer),
+    )
+    .await?;
+    let text = |key: &str| outcome.get(key).and_then(|v| v.as_str()).map(str::to_string);
     Ok(Json(RunningAgentPermissionResponse {
         session_id,
         req_id,
         allow: payload.allow,
-        accepted: true,
+        accepted: outcome.get("accepted").and_then(serde_json::Value::as_bool).unwrap_or(false),
+        reason: text("reason"),
+        message: text("message"),
     }))
+}
+
+/// Response body of `POST /api/v1/sessions/{id}/interrupt`
+/// (`specs/REST-Service/API.md` § Interrupt the Current Turn).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InterruptTurnResponse {
+    pub session_id: String,
+    /// Whether the session's ACP client or recorder took the interrupt. Not
+    /// a promise that the agent stopped: its return to the prompt shows on
+    /// the session's event stream.
+    pub accepted: bool,
+    /// Why nothing took the interrupt: `not_running`, `no_recorder` or
+    /// `not_interruptible`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// A sentence for the person who asked, beside `reason`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+/// Handler: `POST /api/v1/sessions/{id}/interrupt`. Interrupts the agent's
+/// current turn and keeps the session; a session with no turn under way is
+/// refused without asking the controller.
+pub async fn post_interrupt(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+) -> ServerResult<Json<InterruptTurnResponse>> {
+    let internal = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    let refused = |reason: &str, message: &str| {
+        Json(InterruptTurnResponse {
+            session_id: session_id.clone(),
+            accepted: false,
+            reason: Some(reason.to_string()),
+            message: Some(message.to_string()),
+        })
+    };
+    if internal.session.status != ah_rest_api_contract::SessionStatus::Running {
+        return Ok(refused(
+            "not_running",
+            "The session has no turn under way, so there is nothing to interrupt.",
+        ));
+    }
+    let Some(controller) = state.task_controller.as_ref() else {
+        return Ok(refused(
+            "no_recorder",
+            "This server runs no sessions, so nothing can take the interrupt.",
+        ));
+    };
+    Ok(match controller.interrupt_turn(&session_id).await {
+        crate::dependencies::TurnInterrupt::Taken => Json(InterruptTurnResponse {
+            session_id,
+            accepted: true,
+            reason: None,
+            message: None,
+        }),
+        crate::dependencies::TurnInterrupt::NoRecorder => refused(
+            "no_recorder",
+            "No recorder of the session is connected, so nothing can take the interrupt.",
+        ),
+        crate::dependencies::TurnInterrupt::NotInterruptible => refused(
+            "not_interruptible",
+            "The session's agent has no known way to be interrupted.",
+        ),
+    })
 }
 
 #[cfg(test)]

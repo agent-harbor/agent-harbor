@@ -1,0 +1,48 @@
+#+TITLE: ah snapshot create cannot capture a plain directory over AgentHarborFS FSKit
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-27
+  :observed_in: agent-harbor =agents= @ =37d587c00bd= plus the WA3b slice-10 diff, m3 (macOS 26.5.1, FSKit extension enabled), =e2e_wa3b_two_subsets_on_agentharborfs_fskit_macos= (=crates/ah-cli/tests/wa3b_session_subsets_per_provider_e2e.rs=)
+  :area: =crates/ah-fs-snapshots/src/agentharborfs.rs= (=snapshot_now=, =capture_plain_directory=, =release_cleanup_ownership=, =delete_snapshot=, the FSKit session)
+  :owner: =milestones/2026-10-06-Workspace-and-Execution-Profiles.milestones.org= WA3b (=e2e_wa3b_two_subsets_on_agentharborfs_fskit_macos=)
+  :severity: medium (on macOS with FSKit a session subset's baseline cannot be captured, so every instance takes the fallback)
+  :END:
+
+* Observed
+
+  =ah snapshot create --fs-snapshots agentharborfs-fskit --workspace-path <dir>=
+  of a plain directory fails with "Unknown AgentHarborFS workspace cleanup
+  token", and the baseline falls back (probed providers: =agentharborfs
+  (score 70 ... AgentHarborFS Auto selects FSKit)=). WA3b slice 9 taught the
+  capture to start a session over a plain directory for the interpose and
+  FUSE transports (=capture_plain_directory=); FSKit is not covered.
+
+* Why it is not the same fix
+
+  - An FSKit session that creates its own mount (=owns_mount=) holds
+    process-local resources and cannot be handed off
+    (=release_cleanup_ownership=: "this AgentHarborFS session owns
+    process-local resources and cannot be handed off"); only a reused,
+    shared FSKit mount (=AGENTHARBORFS_FSKIT_MOUNT_POINT=,
+    =fskit_mount.current=) can.
+  - An FSKit snapshot records no durable control endpoint, so a later
+    =ah snapshot delete= refuses it ("has no recoverable durable control
+    endpoint"), and the baseline could not be released.
+  - The shared mount takes one overlay root (=set_overlay_root=), so two
+    baselines of different directories cannot share it as they stand.
+
+* Expected
+
+  =specs/Workspace-Repositories.md= § "Preparing a session subset", step 2:
+  on macOS the provider of a session subset is "AgentHarborFS branch (FSKit,
+  FUSE-T fallback)"; a capture the provider cannot make is a fallback reason
+  (that part holds), but FSKit is the platform's named provider.
+
+* Next step
+
+  Decide where an FSKit baseline lives: a durable, shared FSKit mount per
+  baseline root (with its control endpoint recorded on the snapshot, as FUSE
+  records =agentharborfs.mount.root=), or a per-user long-lived FSKit host.
+  That is a design decision for the FSKit transport, not a capture fix.

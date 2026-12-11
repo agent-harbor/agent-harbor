@@ -157,6 +157,13 @@ pub struct TelemetryBadgeOrganization {
     pub hidden: bool,
     /// The organization opted out of badges; the user cannot show it.
     pub opted_out: bool,
+    /// The user had sessions in it and is no longer a member of it. Its
+    /// sessions still feed the badge unless it opted out or the user hid it
+    /// (§ "Badge Scope Across Organizations"). Only the hosted plane knows
+    /// memberships; elsewhere it is `false`. Absent from an older server's
+    /// answer, which reads as `false`.
+    #[serde(default)]
+    pub former_member: bool,
 }
 
 /// An organization's badge setting (`GET` / `PUT

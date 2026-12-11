@@ -13,6 +13,7 @@ import { useSearchParams } from '@solidjs/router';
 import { usePlatform } from '../../contexts/PlatformContext';
 import { apiClient } from '../../lib/api';
 import { createRestComposerAutocomplete } from '../../lib/composer-autocomplete';
+import { createRestSessionSearchServices } from '@agent-harbor/webui-shared/lib/session-search-results';
 import { getAppMenuSections } from '../../lib/nav-registry';
 import { createLiveWorkspaceSwitcherServices } from '../../lib/workspace-switcher-live';
 import {
@@ -172,6 +173,8 @@ export function createLiveHomeServices(
       getAppMenuSections(capabilities(), { signedInToHub: webSession() !== null }),
     // The workspace switcher, wired as the app's navbar wires it.
     workspaceSwitcher: createLiveWorkspaceSwitcherServices(),
+    // The top bar search box's session search and values (HSS4), as the shell bar's.
+    search: createRestSessionSearchServices(apiClient),
     ...(DEPLOYMENT_NOTE ? { notice: DEPLOYMENT_NOTE } : {}),
   };
 }

@@ -1,0 +1,19 @@
+{
+  "input": {
+    "tool": "bash",
+    "sessionID": "ses_dc14a5bdfffeIU7WRcXPfXznuy",
+    "callID": "call_a404ede3d08a48ab94b70822",
+    "args": {
+      "command": "echo hi"
+    }
+  },
+  "output": {
+    "title": "echo hi",
+    "metadata": {
+      "output": "hi\n",
+      "exit": 0,
+      "truncated": false
+    },
+    "output": "hi\n"
+  }
+}

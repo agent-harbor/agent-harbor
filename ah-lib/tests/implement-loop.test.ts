@@ -231,6 +231,23 @@ describe('a milestone iteration', () => {
     expect(ahCalls).not.toContainEqual(['milestone', 'complete', 'M0', planPath]);
   });
 
+  // `specs/CLI/ai-workflow.md` § "ah implement": the boundary command is
+  // `ah review milestone <ID> <FILE> --run-tests`, so a milestone closes on its
+  // verification tests as run at the boundary, not on the statuses an agent
+  // recorded earlier. Expected to fail until the loop passes the flag
+  // (agent-harbor issue
+  // `2026-11-29-milestone-complete-run-tests-runs-no-test-so-closure-trusts-whatever-verification-status-the-file-records`);
+  // the fix turns this into a plain `it`, and updates the exact-argument
+  // expectations above.
+  it.fails('asks the boundary gate to run the verification tests', async () => {
+    const ctx = await implementContextFromArgs(args());
+    await runMilestone(ctx, ctx.selected[0]);
+
+    const closures = ahCalls.filter(call => call[0] === 'review' && call[1] === 'milestone');
+    expect(closures).toHaveLength(1);
+    expect(closures[0]).toContain('--run-tests');
+  });
+
   it('records the transition through the SDK, not by editing org text', async () => {
     const ctx = await implementContextFromArgs(args());
     await runMilestone(ctx, ctx.selected[0]);

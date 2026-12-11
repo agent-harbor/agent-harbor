@@ -35,12 +35,13 @@ shared-pgcrypto-authority = { max-threads = 1 }
 
 # ── Resource guard ────────────────────────────────────────────────────────
 # Same policy as the parent workspace: hard-fail any `cargo nextest` run that
-# did not come through `scripts/run-test-suite.sh`, which sets the cgroup memory
-# cap and the per-worktree tmux socket (and exports AH_TEST_RESOURCE_GUARD=1 to
+# did not come through `scripts/run-test-suite.sh`, which sets the per-worktree
+# tmux socket and the RunQuota lease (and exports AH_TEST_RESOURCE_GUARD=1 to
 # satisfy this check). Before this file existed, the platform workspace had NO
 # nextest config at all, so `just -f platform/Justfile test-platform-pg` set
 # AH_TEST_RESOURCE_GUARD=1 to bypass a guard that was never going to run —
-# meaning platform tests executed with no memory cap and a shared tmux socket.
+# meaning platform tests executed with a shared tmux socket (and, then, outside
+# the wrapper's memory cgroup, which the RunQuota lease has since replaced).
 #
 # nextest runs setup scripts with the current directory set to the workspace
 # root, which is `platform/` here, hence the `../` prefix back into the parent.

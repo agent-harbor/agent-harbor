@@ -26,7 +26,14 @@ afterEach(cleanup);
 describe('SessionHandleChip', () => {
   it('wsid_areq1_chip_shows_the_handle_and_copies_exactly_it', async () => {
     render(() => (
-      <SessionHandleChip handle={{ text: 'nixos-ci-bare-001:webui-pageperf', superseded: false }} />
+      <SessionHandleChip
+        handle={{
+          text: 'nixos-ci-bare-001:webui-pageperf',
+          name: 'webui-pageperf',
+          qualifier: 'nixos-ci-bare-001',
+          superseded: false,
+        }}
+      />
     ));
 
     expect(screen.getByTestId('task-details-handle').textContent).toBe(
@@ -40,14 +47,18 @@ describe('SessionHandleChip', () => {
   });
 
   it('wsid_areq1_a_superseded_handle_says_so', () => {
-    render(() => <SessionHandleChip handle={{ text: 'm1:a', superseded: true }} />);
+    render(() => (
+      <SessionHandleChip handle={{ text: 'm1:a', name: 'a', qualifier: 'm1', superseded: true }} />
+    ));
     const chip = screen.getByTestId('task-details-handle');
     expect(chip.getAttribute('data-superseded')).toBe('true');
     expect(chip.getAttribute('title')).toContain('no longer holds');
   });
 
   it('wsid_areq1_the_copy_button_is_a_button_not_a_submit', () => {
-    render(() => <SessionHandleChip handle={{ text: 'm1:a', superseded: false }} />);
+    render(() => (
+      <SessionHandleChip handle={{ text: 'm1:a', name: 'a', qualifier: 'm1', superseded: false }} />
+    ));
     expect(screen.getByRole('button').getAttribute('type')).toBe('button');
   });
 });

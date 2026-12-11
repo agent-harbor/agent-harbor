@@ -1,0 +1,74 @@
+#+TITLE: The AgentHarborFS stress harness takes snapshots and creates branches only before its workers start
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-06
+  :observed_in: agent-harbor @ 4afa6f7b5c2c
+  :area: crates/agentharborfs-concurrency-stress-tests/src/lib.rs, crates/agentharborfs-concurrency-stress-tests/src/harness.rs, crates/agentharborfs-concurrency-stress-tests/src/isolation.rs
+  :kind: divergence
+  :severity: low
+  :source: spec-review campaign 2026-11 (deep-think review of cluster cov-agent-harbor-misc-part-1, batch r29d001), checked by an independent reader 2026-12-06
+  :END:
+
+* Observed
+
+  The harness's only calls to =snapshot_create= and =branch_create= are in
+  setup (=harness.rs= =setup=, =isolation.rs= setup): one base snapshot,
+  then the branches, then the workers. =FsOperation= in =src/lib.rs= has no
+  snapshot or branch operation, and nothing calls =branch_delete=. So no run
+  takes a snapshot of a branch that is being written, creates a branch while
+  others write, or deletes one, and the "Snapshot Isolation" property and the
+  "Branch Creation Under Load" scenario are never exercised.
+
+  Branch isolation between branches created up front is exercised:
+  =isolation.rs= =verify_branch_isolation=, =verify_no_cross_branch_leaks=,
+  =verify_independent_progress=.
+
+* Expected
+
+  =AgentHarborFS-Concurrency-Stress-Test.md=, § "Operation Mix": the
+  operation set includes =SnapshotCreate=, =BranchCreate= and
+  =BranchDelete=, run on a coordinator worker while the other workers
+  write. The coverage table's row "Snapshot Isolation, Branch Creation Under
+  Load" asserts that the new branch reads the model of its source at one
+  point of the history inside the =SnapshotCreate= call, and that the
+  source's writers see no error and lose no update. A property counts as
+  covered only when its generator produced at least one operation.
+
+* Evidence
+
+  A comparison of the spec's operation set with the harness's, at
+  =4afa6f7b5c2c=:
+
+  #+begin_example
+  $ git grep -n -i -E "SnapshotCreate|BranchCreate|BranchDelete|snapshot_create|branch_create|branch_delete" -- crates/agentharborfs-concurrency-stress-tests/src
+  crates/agentharborfs-concurrency-stress-tests/src/harness.rs:157:            .snapshot_create(Some("stress-test-base".to_string()), None)
+  crates/agentharborfs-concurrency-stress-tests/src/harness.rs:166:                .branch_create(&snapshot.id, Some(branch_name.clone()))
+  crates/agentharborfs-concurrency-stress-tests/src/isolation.rs:207:            .snapshot_create(Some("isolation-test-base".to_string()), None)
+  crates/agentharborfs-concurrency-stress-tests/src/isolation.rs:216:                .branch_create(&snapshot.id, Some(branch_name.clone()))
+  #+end_example
+
+  All four hits are setup, before any worker is spawned. Nothing in use
+  depends on the property today, hence =low=.
+
+* Suggested direction
+
+  Add the three operations to =FsOperation= and a coordinator worker that
+  issues them, through =AgentHarborFsClient= (=snapshot_create=,
+  =branch_create=, =branch_delete=). Record each =SnapshotCreate='s call
+  interval in the operation history so the checker can find the admitted
+  point.
+
+* Related
+
+  - =issues/2026-12-05-the-agentharborfs-stress-harness-generates-no-advisory-lock-operations-so-lock-correctness-is-never-checked.org=
+    (the same harness, a different operation family).
+  - =crates/agentharborfs-concurrency-stress-tests/AgentHarborFS-Concurrency-Stress-Test.md=
+
+* Confirmation
+
+  Demonstrated by the search under * Evidence. The regression test is the
+  generator itself: a run whose coverage report lists "Snapshot Isolation,
+  Branch Creation Under Load" as covered, with at least one snapshot taken
+  while a write to the same branch is in flight.

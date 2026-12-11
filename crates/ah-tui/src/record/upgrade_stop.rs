@@ -693,11 +693,8 @@ pub(super) fn spawn_successor(
     argv: Vec<std::ffi::OsString>,
 ) -> Result<StartedRunner> {
     use anyhow::Context as _;
-    let log = context.manifest_dir().join(format!(
-        "{}.runner.log",
-        ah_core::task_manager_wire::runner_manifest_file_name(&context.session_id)
-            .trim_end_matches(".json")
-    ));
+    let log =
+        ah_core::task_manager_wire::runner_log_path(&context.manifest_dir(), &context.session_id);
     if super::runner_is_unit_hosted() {
         let unit = crate::runner_handover::successor_unit_name(&context.session_id, generation);
         let working_dir = std::env::current_dir()

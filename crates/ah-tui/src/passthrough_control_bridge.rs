@@ -109,6 +109,10 @@ pub struct BridgeReports {
     pub spool: Option<ah_session_supervision::runner_reports::RunnerReportSpool>,
     /// Heartbeats and the end record's report, in order.
     pub reports: mpsc::UnboundedReceiver<ah_domain_types::session_supervision::RunnerReport>,
+    /// The daemon's own task-manager sockets, for the runner of a supervised
+    /// launch to reconnect to once the socket it was handed is gone
+    /// ([`RecorderControlLink::spawn_supervised`]); empty otherwise.
+    pub daemon_sockets: Vec<PathBuf>,
 }
 
 /// The recording's native-TUI question pipe and where its events go.
@@ -163,16 +167,31 @@ pub async fn run(config: BridgeConfig) {
     let (signal_tx, mut signal_rx) = mpsc::unbounded_channel();
     let (resize_tx, mut resize_rx) = mpsc::unbounded_channel();
     let (answer_tx, mut answer_rx) = mpsc::unbounded_channel();
+    // A passthrough bridge does not know its agent's interrupt keys
+    // (`AgentSoftware::interrupt_keys`): an interrupt of the turn is not
+    // typed here yet, and is logged rather than guessed.
+    let (interrupt_tx, mut interrupt_rx) = mpsc::unbounded_channel::<()>();
+    tokio::spawn(async move {
+        while interrupt_rx.recv().await.is_some() {
+            tracing::warn!(
+                "a passthrough session's turn cannot be interrupted yet; the interrupt was not typed"
+            );
+        }
+    });
     // Without a driver, requests go nowhere (the receiver is dropped).
     let (prepare_tx, upgrade_frames) = match config.upgrade {
         Some(BridgeUpgrade { requests, frames }) => (requests, Some(frames)),
         None => (mpsc::unbounded_channel().0, None),
     };
-    let (spool, reports) = match config.reports {
-        Some(BridgeReports { spool, reports }) => (spool, Some(reports)),
-        None => (None, None),
+    let (spool, reports, daemon_sockets) = match config.reports {
+        Some(BridgeReports {
+            spool,
+            reports,
+            daemon_sockets,
+        }) => (spool, Some(reports), daemon_sockets),
+        None => (None, None, Vec::new()),
     };
-    let link = Arc::new(RecorderControlLink::spawn_reporting(
+    let link = Arc::new(RecorderControlLink::spawn_supervised(
         LinkConfig {
             socket: config.task_manager_socket.clone(),
             session_id: config.session_id.clone(),
@@ -187,8 +206,13 @@ pub async fn run(config: BridgeConfig) {
             resize: resize_tx,
             prepare: prepare_tx,
             answer: answer_tx,
+            interrupt: interrupt_tx,
+            // The passthrough backend owns no composition model, so it hosts
+            // no prompt gate and never offers to take delivered prompts.
+            prompt: None,
         },
         spool,
+        daemon_sockets,
     ));
     // The runner's reports go out until it drops their sender; the end is
     // awaited (bounded) before the link closes.

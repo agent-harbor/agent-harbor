@@ -104,7 +104,8 @@ pub use unlock::{
     REENROLL_REMEDY, RealCapabilityProbe, RegisteredCredential, RpId, TpmBackend, UnlockConfig,
     UnlockMethod, VAULT_RP_ID, WEB_APPLICATION_HOSTS, WebOriginDeviceSecretSource,
     WrappedUnlockEntry, deliver_unlocked_key, ensure_keystore_installed, install_native_keystore,
-    os_keychain_available, passkey_prf_disposition, release_local_device_secret, tpm_available,
+    os_keychain_available, os_keyring_refusal, os_keyring_refusal_with, passkey_prf_disposition,
+    release_local_device_secret, tpm_available,
 };
 pub use vault::{LocalObject, Vault};
 

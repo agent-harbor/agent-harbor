@@ -1,0 +1,18 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-search-query"
+description = "The session-search query language: its key catalogue and parser, shared by the hub and the CLI (specs/Hub-Synced-Session-Search.md)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+# Calendar arithmetic of the relative time values (`7d`, `1m`).
+chrono = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+# Reads the key catalogue, which is a JSON file shared with the WebUI.
+serde_json = { workspace = true }

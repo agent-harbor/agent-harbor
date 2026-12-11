@@ -1,0 +1,61 @@
+#+TITLE: The ingest buffer's binding upload has no production caller after LSM8-D14
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :resolved: 2026-12-04
+  :recorded: 2026-12-03
+  :observed_in: agent-harbor selmetrics, the LSM8-D14 code slice (serve-remote's sink (c) moved to the limit-observation outbox)
+  :area: crates/llm-api-proxy/src/account_limits.rs (IngestBufferSink::with_binding_store, the bindings handling in IngestBufferSink::flush and bindings_recorded), crates/llm-api-proxy/tests/remote_binding_upload.rs
+  :spec: specs/Account-Limits-Dashboard.md AL17 sink (c), "Delivery to the hub (LSM8-D14)"; § "Push: every collection point to the hub", "Bindings (EWS10 …)"
+  :owner: selection-and-accounts
+  :END:
+
+* Observed
+
+  Until LSM8-D14, =serve-remote= reported limit windows and the host's
+  account bindings (EWS10) through =IngestBufferSink::with_poster(...)
+  .with_binding_store(...)=. D14 gives sink (c) its own outbox
+  (=remote::limit_outbox::LimitObservationOutbox=), which sends the bindings
+  through the same =BindingOutbox=. Sink (b), the daemon's loopback, never
+  sends bindings (the hub refuses them from any other sender).
+
+  So =IngestBufferSink::with_binding_store= and the binding branches of
+  =IngestBufferSink::flush= now have no production caller. The five tests of
+  =tests/remote_binding_upload.rs= (an older hub resent to, more than a
+  batch of bindings, a restarted host resending, a failed batch resent and a
+  refused one settled) still drive that path; they cover the shared
+  =BindingOutbox=, but not the sender production uses.
+
+* Expected
+
+  One sender of bindings, the one =serve-remote= runs, with those five
+  properties tested against it (AL17 sink (c), "Delivery to the hub": the
+  outbox carries the EWS10 bindings).
+
+* Decision so far
+
+  Manager, 2026-12-03 (D14 Q1): keep the old path in D14 (the outbox has its
+  own tests: =tests/limit_observation_outbox.rs= bindings within 2 s, and a
+  burst of 300 at one early post per 2 s); retire it later.
+
+* Fix
+
+  Point =remote_binding_upload.rs='s sender at the outbox (each test then
+  waits for a flush), then remove =with_binding_store= and the binding
+  branches from =IngestBufferSink=.
+
+* Resolution (2026-12-04, selection-and-accounts)
+
+  =tests/remote_binding_upload.rs= now drives =LimitObservationOutbox= (the
+  sender =serve-remote= starts, with =LimitOutboxConfig::binding_store=) on
+  tokio's paused clock, a round being a stretch of that clock: the
+  unacknowledged bindings sent once each, an older hub sent them again once
+  per flush, more than a batch over several batches, a restarted host
+  resending, a failed post resent (transport, =503=, =500=, =429=, =408=)
+  and a refused one settled. A sixth test covers what only the flush's
+  sent-set guarantees: more than a batch against an older hub still goes
+  once per flush. Six mutations of the outbox's binding handling each turn
+  one of them red. =IngestBufferSink::with_binding_store=, its =bindings=
+  field and the binding branches of its flush and =bindings_recorded= are
+  removed; =BindingOutbox= stays, used by the outbox.

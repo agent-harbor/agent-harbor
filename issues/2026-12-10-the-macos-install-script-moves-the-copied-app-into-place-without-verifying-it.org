@@ -1,0 +1,86 @@
+#+TITLE: The macOS install script moves the copied app into place without verifying it
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 421bab188b
+  :area: =install/install-native.sh= (=install_macos=)
+  :spec: =specs/Packaging.md= § Install Script Specification → Native Installation Flow → macOS (DMG/App Bundle), step 5
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-top-7, spec-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =install_macos= copies the app out of the mounted DMG to a sibling, moves the
+  installed app aside and renames the copy into place
+  (install/install-native.sh:251-266@421bab188):
+
+  #+begin_src bash
+  rm -rf "${staged_dest:?}"
+  cp -R "$app_path" "$staged_dest"
+  if [[ -d "$dest" ]]; then
+    mv "$dest" "$previous_dest"
+  fi
+  mv "$staged_dest" "$dest"
+  #+end_src
+
+  Nothing checks the copy between =cp= and =mv=: no =codesign --verify=, no
+  =spctl --assess=, no comparison with the DMG. =install_macos= runs under
+  =if ! install_native= (install/install-native.sh:364@421bab188), so
+  =set -e= is off there: a =cp -R= that fails part way (disk full) does not
+  stop the function, the old app is still moved aside, and the partial copy
+  becomes =/Applications/Agent Harbor.app=. Nothing moves the old bundle back.
+  The only check afterwards is =ah --version= through the launcher
+  (=verify_commands darwin=, install/lib/common.sh:655-659@421bab188).
+
+* Expected
+
+  specs/Packaging.md:3947-3963@421bab188, step 5:
+
+  #+begin_example
+  - Copy `Agent Harbor.app` from mounted DMG to a temporary sibling in
+    `/Applications/`
+  - Verify the copied bundle, then atomically rename it into place when the
+    filesystem supports it
+  ...
+  - Do not `rm -rf` an existing app bundle as the normal upgrade path while
+    active Agent Harbor processes may still have files open. Move the old
+    bundle aside for deferred cleanup, or leave it in place if the atomic
+    replacement fails.
+  #+end_example
+
+  The spec does not name the check. =codesign --verify --deep --strict= on the
+  copy (with a failed =cp= or check stopping before the old bundle is moved)
+  would meet it.
+
+* Evidence
+
+  Inferred from reading the specifications and the code at =agents=
+  421bab188b; nothing was built or run. Read with
+  =git show 421bab188:install/install-native.sh=.
+
+* Related
+
+  - =issues/2026-11-21-the-install-scripts-macos-route-checks-no-checksum-of-the-dmg-it-downloads.org=
+    (no checksum of the DMG before it is mounted)
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it: the test idea recorded with
+  the finding. In =tests/install-script-intel-macos-test= (faked Apple
+  Silicon), fake =cp= to exit 1 after writing part of the bundle, with an
+  existing app in a fake =/Applications=; expect the existing app untouched
+  and exit 1. Today the old app is moved to =.previous.<timestamp>= and the
+  partial copy is installed. A second case fakes a =cp= that succeeds but
+  leaves a bundle that fails verification (a faked =codesign --verify= that
+  exits non-zero for the copy): the script must stop before moving the old
+  bundle aside and exit non-zero.
+
+  Control: with a fake =cp= that copies the whole bundle and a verification
+  that passes, the copy replaces the old app and the old bundle is moved to
+  =.previous.<timestamp>=, as today. macOS route of the POSIX install script,
+  run in the existing bash test harness on Linux CI; exact file-tree
+  comparison of the fake =/Applications=.

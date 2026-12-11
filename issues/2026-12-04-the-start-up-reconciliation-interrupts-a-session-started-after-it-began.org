@@ -1,0 +1,62 @@
+#+TITLE: The start-up reconciliation interrupts a session started after it began, writing an end before its start, and nothing revives it
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :recorded: 2026-12-04
+  :resolved: 2026-12-05
+  :observed_in: high-mem-server, 0.6.17 daemon restart, session 32025c03, 2026-12-04 09:19Z (the Manager smoke's G7)
+  :area: crates/ah-local-db/src/models.rs (SessionStore interrupt marking and terminal publication), crates/ah-server/src/session_adoption.rs, crates/ah-server/src/recorder.rs, crates/ah-cli/src/daemon/runtime.rs; specs/Auto-Daemonization.md § Adoption, step 1
+  :END:
+
+* Observed
+
+  Session 32025c03's row in high-mem-server's =daemon.sqlite= read
+  =status = interrupted=, =ended_at = 09:19:19Z=, =started_at = 09:19:57Z=,
+  =pid_agent = NULL=. Its agent was running, and the hub mirrored the row. A
+  later restart (21:50Z) spared the session because its runner lived, but
+  left the row =interrupted=.
+
+* Cause
+
+  - The reconciliation takes its time (=ended_at=) when it begins. It then
+    marks every =running= row it does not spare, including one inserted
+    while it ran (on that host the pool was slow, with acquires of 13-21 s).
+  - The session had no runner reference, recording or agent pid yet, so
+    nothing spared it.
+  - Step 1 wrote no =daemon_restart_stopped= mark, so step 3 could not adopt
+    the session when its recorder registered.
+  - A later start that found the runner alive spared the row, but never
+    reopened it.
+
+* Expected
+
+  The reconciliation never ends a session whose agent process lives, or one
+  started after it began. No end precedes its start. A session it ended
+  wrongly comes back when its recorder reports again.
+
+* Resolution
+
+  - =SessionStore::mark_running_sessions_interrupted_except= leaves a row
+    started after the reconciliation began =running=.
+  - =publish_terminal_status= writes the row's start in place of an earlier
+    end.
+  - =reopen_sessions_interrupted_before_they_started= repairs rows like
+    32025c03's at the next start.
+  - The start revives an =interrupted= row whose runner or agent lives, and
+    spares a row whose agent process lives
+    (=session_adoption::agent_process_lives=).
+  - The start marks its row pass's interruptions in the recordings
+    (=RecordingAggregator::mark_sessions_interrupted_by_startup=), so a
+    returning recorder revives them.
+
+  Spec amended: =specs/Auto-Daemonization.md= § Adoption, step 1.
+
+  Tests:
+  - =the_start_up_marking_leaves_running_a_session_started_after_it_began=,
+    =a_terminal_publication_never_writes_an_end_before_the_start= and
+    =rows_interrupted_before_they_started_are_reopened= (ah-local-db);
+  - =an_agent_process_lives_only_when_its_pid_is_the_sessions_live_process=
+    (ah-server);
+  - =a_session_the_start_interrupted_before_its_recording_existed_runs_again_when_its_recorder_registers=
+    (=crates/ah-server/tests/daemon_restart_adoption.rs=).

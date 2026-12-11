@@ -674,3 +674,71 @@ async fn nr_publish_digest_gets_a_default_expiry() {
     assert_eq!(hub.stored().await, 2, "{}", hub.hint());
     hub.stop().await;
 }
+
+/// Notification-Routing.md § Publish from outside the substrate: source
+/// tokens are issued "with the operator's credential only". On a hub whose
+/// REST authentication validates the caller, a member whose role does not
+/// administer the tenant is refused `403 operator_credential_required`, and
+/// an administrator issues the token.
+#[tokio::test(flavor = "multi_thread")]
+async fn nr_source_token_issue_needs_an_admin_on_an_authenticating_hub() {
+    const SIGNING_SECRET: &str = "nr-source-token-admin-test-signing-secret";
+    const ORG: &str = "123e4567-e89b-12d3-a456-426614174000";
+    let mut hub = Hub::start_with("issue-needs-an-admin", |config| {
+        config.deployment_mode = ah_rest_server::DeploymentMode::MultiTenant;
+        config.jwt_secret = Some(SIGNING_SECRET.to_string());
+    })
+    .await;
+    let bearer = |role: &str| {
+        jsonwebtoken::encode(
+            &jsonwebtoken::Header::default(),
+            &json!({
+                "sub": format!("{role}@example.test"),
+                "org_id": ORG,
+                "roles": [role],
+                "exp": (chrono::Utc::now() + chrono::Duration::hours(1)).timestamp(),
+            }),
+            &jsonwebtoken::EncodingKey::from_secret(SIGNING_SECRET.as_bytes()),
+        )
+        .expect("sign the fixture JWT")
+    };
+    let url = format!("{}/api/v1/notification-source-tokens", hub.base_url);
+    let body = json!({
+        "name": "alert-digest",
+        "kinds": ["AlertsDigest"],
+        "recipients": [MANAGER],
+    });
+
+    for role in ["viewer", "member"] {
+        hub.log.line(&format!("POST {url} {body} (role: {role})"));
+        let request = hub.client.post(&url).bearer_auth(bearer(role)).json(&body);
+        let (status, refused) = hub.send(request).await;
+        assert_eq!(
+            status,
+            403,
+            "a {role} issues no token: {refused}; {}",
+            hub.hint()
+        );
+        assert_eq!(
+            refused["error"],
+            "operator_credential_required",
+            "{refused}; {}",
+            hub.hint()
+        );
+    }
+
+    hub.log.line(&format!("POST {url} {body} (role: admin)"));
+    let request = hub.client.post(&url).bearer_auth(bearer("admin")).json(&body);
+    let (status, created) = hub.send(request).await;
+    assert_eq!(
+        status,
+        201,
+        "an administrator issues it: {created}; {}",
+        hub.hint()
+    );
+    assert!(
+        created["secret"].as_str().is_some_and(|secret| !secret.is_empty()),
+        "the secret is shown once: {created}"
+    );
+    hub.stop().await;
+}

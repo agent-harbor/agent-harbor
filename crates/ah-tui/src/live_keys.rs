@@ -382,21 +382,9 @@ pub fn leader_label(keymap: &KeymapConfig, form: LeaderForm) -> Option<String> {
     })
 }
 
-/// The status row's caption naming the resolved leader: `Ctrl+6 then key`
-/// (LRK-AREQ5, `specs/Session-Viewer-Status-Bar.md` SVSB-AREQ14): the
-/// post-leader keys the shortcut widgets show are typed after it. `None`
-/// when the leader has no binding.
-pub fn leader_caption(keymap: &KeymapConfig, form: LeaderForm) -> Option<String> {
-    leader_label(keymap, form).map(|leader| format!("{leader} then key"))
-}
-
-/// The caption's compact form, `Ctrl+6 …`, which the status row shows when
-/// it is too narrow for [`leader_caption`] (SVSB-AREQ14).
-pub fn leader_caption_short(keymap: &KeymapConfig, form: LeaderForm) -> Option<String> {
-    leader_label(keymap, form).map(|leader| format!("{leader} \u{2026}"))
-}
-
-/// The leader alone (`Ctrl+6`).
+/// The leader alone (`Ctrl+6`): the status row's `{leader}` widget, which
+/// the default templates follow with the text `then` (LRK-AREQ5,
+/// `specs/Session-Viewer-Status-Bar.md` SVSB-AREQ20).
 pub fn leader_caption_key(keymap: &KeymapConfig, form: LeaderForm) -> Option<String> {
     leader_label(keymap, form)
 }
@@ -606,6 +594,11 @@ pub struct LiveCommandAvailability {
     /// segment's popup exists: `keys:show-account-popup`
     /// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ7).
     pub account_popup: bool,
+    /// New conversation can act here: the session runs inside Agent Harbor's
+    /// own multiplexer and records filesystem snapshots
+    /// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ18):
+    /// `keys:new-conversation`.
+    pub new_conversation: bool,
 }
 
 impl LiveCommandAvailability {
@@ -615,6 +608,7 @@ impl LiveCommandAvailability {
             KeyboardOperation::ShowAccountPopup => self.account_popup,
             KeyboardOperation::ShowRecordedChanges => self.recorded_changes,
             KeyboardOperation::InboxNext | KeyboardOperation::InboxPrev => self.inbox,
+            KeyboardOperation::NewConversation => self.new_conversation,
             _ => true,
         }
     }
@@ -891,15 +885,10 @@ mod tests {
                 "Esc Cancel",
             ]
         );
-        assert_eq!(
-            leader_caption(&keymap, LeaderForm::Plain).as_deref(),
-            Some("Ctrl+6 then key")
-        );
         let no_leader = KeymapConfig {
             ah_leader: Some(Vec::new()),
             ..KeymapConfig::default()
         };
-        assert_eq!(leader_caption(&no_leader, LeaderForm::Plain), None);
         assert_eq!(leader_caption_key(&no_leader, LeaderForm::Plain), None);
         assert_eq!(
             leader_caption_key(&keymap, LeaderForm::Plain).as_deref(),
@@ -996,16 +985,6 @@ mod tests {
         for (term_program, os, leader) in cases {
             let form = LeaderForm::for_host(term_program, os);
             assert_eq!(
-                leader_caption(&keymap, form),
-                Some(format!("{leader} then key")),
-                "{term_program:?} on {os}"
-            );
-            assert_eq!(
-                leader_caption_short(&keymap, form),
-                Some(format!("{leader} \u{2026}")),
-                "{term_program:?} on {os}"
-            );
-            assert_eq!(
                 leader_caption_key(&keymap, form).as_deref(),
                 Some(leader),
                 "{term_program:?} on {os}"
@@ -1038,13 +1017,40 @@ mod tests {
         inbox: true,
         recorded_changes: true,
         account_popup: true,
+        new_conversation: true,
     };
     /// A session that takes snapshots, without an inbox.
     const NO_INBOX: LiveCommandAvailability = LiveCommandAvailability {
         inbox: false,
         recorded_changes: true,
         account_popup: true,
+        new_conversation: true,
     };
+
+    /// M16 (SVSB-AREQ18): New conversation is listed only where it is
+    /// offered, and its absence changes no other row.
+    #[test]
+    fn the_palette_lists_new_conversation_only_where_it_is_offered() {
+        let keymap = KeymapConfig::default();
+        let with = palette_entries(&keymap, ALL, LeaderForm::Plain);
+        let without = palette_entries(
+            &keymap,
+            LiveCommandAvailability {
+                new_conversation: false,
+                ..ALL
+            },
+            LeaderForm::Plain,
+        );
+        let ops = |entries: &[PaletteEntry]| -> Vec<KeyboardOperation> {
+            entries.iter().map(|e| e.operation).collect()
+        };
+        let (with, without) = (ops(&with), ops(&without));
+        let new = KeyboardOperation::NewConversation;
+        assert!(with.contains(&new), "listed where it is offered");
+        assert!(!without.contains(&new), "not listed where it is not");
+        let others: Vec<_> = with.iter().copied().filter(|op| *op != new).collect();
+        assert_eq!(without, others);
+    }
 
     /// The palette lists every command once, and the inbox commands only while
     /// an inbox is available, with their bare keys.
@@ -1102,6 +1108,7 @@ mod tests {
             inbox: false,
             recorded_changes: false,
             account_popup: true,
+            new_conversation: true,
         };
         assert!(!lists_it(no_snapshots));
         assert_eq!(

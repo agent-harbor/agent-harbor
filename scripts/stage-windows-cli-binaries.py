@@ -6,8 +6,9 @@
 
 Cargo honors CARGO_TARGET_DIR, whereas electron-builder.yml reads target/ under
 the repository. Keep that packaging boundary explicit, including the resident
-Background Process, the sandbox DLL, the bundled oq and the built-in SaaS
-connector server (ah-mcp-connector.exe). A missing fresh output
+Background Process, the sandbox DLL, the bundled oq, the built-in SaaS
+connector server (ah-mcp-connector.exe), the updater's helper and the MSI's
+package guard DLL. A missing fresh output
 must fail even when an earlier build left a file at the destination.
 """
 
@@ -34,6 +35,12 @@ ARTIFACTS = (
     # The bundled oq (scripts/build-oq-from-cargo-lock.py), beside ah.exe,
     # which names it in AH_OQ_BIN for the processes it starts.
     "oq.exe",
+    # The updater's helper, packaged in resources\cli\ (BPP-M2u;
+    # crates/ah-windows-updater), and the MSI's package guard DLL, which the
+    # MSI carries in its Binary table rather than installing it
+    # (electron-app/build-resources/msiProject.cjs, AH_MSI_GUARD_DLL).
+    "ah-update-helper.exe",
+    "ah_msi_guard.dll",
 )
 
 

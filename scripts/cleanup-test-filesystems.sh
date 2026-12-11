@@ -12,6 +12,8 @@ TARGET_ROOT="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
 source "$SCRIPT_DIR/lib/suid-wrappers-path.sh"
 source "$SCRIPT_DIR/test-filesystems-config.sh"
 source "$SCRIPT_DIR/lib/zfs-test-cleanup.sh"
+# ah_remove_cache_dir: the checked root removal of $CACHE_DIR.
+source "$SCRIPT_DIR/lib/remove-cache-dir.sh"
 
 is_interactive_terminal() {
   [ -t 0 ] && [ -t 1 ]
@@ -120,6 +122,9 @@ if command -v zfs >/dev/null 2>&1; then
     SHARED_ZFS_TEST_DATASET="$ZFS_POOL/test_dataset"
   fi
   if ! cleanup_legacy_zfs_workspace_pairs_exact "$SHARED_ZFS_TEST_DATASET"; then
+    ZFS_CLEANUP_FAILED=1
+  fi
+  if ! cleanup_branch_zfs_workspace_chains_exact "$SHARED_ZFS_TEST_DATASET"; then
     ZFS_CLEANUP_FAILED=1
   fi
   if ! cleanup_scoped_zfs_test_residue_exact "$SHARED_ZFS_TEST_DATASET"; then
@@ -338,20 +343,11 @@ fi
 # an entry needs write permission on its parent, so one root-owned directory
 # stops the whole removal and the next worktree's clean-restart never gets to
 # recreate the test filesystems. Escalate instead of failing -- the guard above
-# has already established that nothing is mounted underneath.
+# has already established that nothing is mounted underneath -- but only
+# through ah_remove_cache_dir, which refuses a $HOME/.cache or cache directory
+# that is, or becomes, a symlink (scripts/lib/remove-cache-dir.sh).
 remove_cache_dir() {
-  rm -rf "$CACHE_DIR" 2>/dev/null && return 0
-
-  case "$CACHE_DIR" in
-  "$HOME"/.cache/?*) ;;
-  *)
-    echo "ERROR: refusing to sudo-remove a CACHE_DIR outside \$HOME/.cache: $CACHE_DIR" >&2
-    return 1
-    ;;
-  esac
-
-  echo "  $CACHE_DIR holds root-owned leftovers from another worktree; removing with sudo..."
-  sudo rm -rf "$CACHE_DIR"
+  ah_remove_cache_dir "$CACHE_DIR"
 }
 
 if ! remove_cache_dir; then

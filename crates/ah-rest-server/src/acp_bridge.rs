@@ -1448,7 +1448,17 @@ impl AcpBridge {
     /// Convert a session/update notification to a SessionEvent.
     fn session_update_to_event(session_id: &str, update: &Value) -> Option<SessionEvent> {
         let ts = chrono::Utc::now().timestamp_millis() as u64;
+        Self::session_update_to_event_at(session_id, update, ts)
+    }
 
+    /// [`Self::session_update_to_event`] stamped `ts`: the Manager's ACP host
+    /// records its forks' tool calls with it, on the server's clock
+    /// (`crate::manager_acp_recorder`).
+    pub(crate) fn session_update_to_event_at(
+        session_id: &str,
+        update: &Value,
+        ts: u64,
+    ) -> Option<SessionEvent> {
         // Check for various update types
         if let Some(session_update) = update.get("sessionUpdate").and_then(|u| u.as_str()) {
             match session_update {
@@ -1867,6 +1877,7 @@ mod tests {
             priority: None,
             origin_front_end: None,
             allowed_tools: None,
+            completion_criteria: None,
         };
 
         let session_ids = store.create_session(&request).await.unwrap();

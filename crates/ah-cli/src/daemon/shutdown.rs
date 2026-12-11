@@ -24,10 +24,13 @@
 //! this daemon still owns, and exits the process. Session runners started
 //! outside the daemon (terminal launches) are separate processes in their own
 //! process groups and reconnect to the next daemon. Sessions the daemon itself
-//! launched through its REST executor are bound to its lifetime by design
-//! (`ah agent record` with `--task-manager-socket` stops its tree when its
-//! parent exits) and end with any daemon exit, graceful or forced, exactly as
-//! before this watchdog existed.
+//! launched through its REST executor are bound to its lifetime while their
+//! runner is its child (`ah agent record` with `--task-manager-socket` stops
+//! its tree when its parent exits) and end with any daemon exit, graceful or
+//! forced, exactly as before this watchdog existed. On Linux with a user
+//! manager the daemon starts each runner as a transient unit of its own
+//! (`specs/Live-Upgrades.md` § Who starts the runner), whose parent is the
+//! user manager, so those survive it.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};

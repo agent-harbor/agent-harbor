@@ -752,12 +752,61 @@ impl CaKeyStore for HandedOverCaKey {
     }
 }
 
+/// The OS secret store a test run may not use: every operation is
+/// [`CaKeyStoreError::Unavailable`] with the refusal
+/// ([`ah_vault::os_keyring_refusal`]), so the caller takes the key-file
+/// fallback where its platform allows one and fails loudly where it does not,
+/// instead of reaching the developer's login Keychain or Secret Service.
+#[derive(Debug)]
+struct RefusedCaKeyStore {
+    reason: String,
+}
+
+impl RefusedCaKeyStore {
+    const STORE: &'static str = "the OS secret store";
+
+    fn refused<T>(&self) -> Result<T, CaKeyStoreError> {
+        Err(CaKeyStoreError::Unavailable {
+            store: Self::STORE,
+            reason: self.reason.clone(),
+        })
+    }
+}
+
+impl CaKeyStore for RefusedCaKeyStore {
+    fn store_name(&self) -> &'static str {
+        Self::STORE
+    }
+
+    fn get(&self, _fingerprint: &str) -> Result<Option<Zeroizing<String>>, CaKeyStoreError> {
+        self.refused()
+    }
+
+    fn contains(&self, _fingerprint: &str) -> Result<bool, CaKeyStoreError> {
+        self.refused()
+    }
+
+    fn put(&self, _fingerprint: &str, _key_pem: &str) -> Result<(), CaKeyStoreError> {
+        self.refused()
+    }
+
+    fn remove(&self, _fingerprint: &str) -> Result<bool, CaKeyStoreError> {
+        self.refused()
+    }
+
+    fn access(&self, _fingerprint: &str) -> Result<KeyAccess, CaKeyStoreError> {
+        self.refused()
+    }
+}
+
 /// The OS secret store of this host for proxy CA keys.
 ///
 /// On macOS the login Keychain, with `trusted_apps` as the access list of
 /// the keys this process creates (and as the expected list
 /// [`CaKeyStore::access`] compares with); elsewhere the `keyring_core`
-/// native store.
+/// native store. Under a test run, a store that refuses every operation
+/// ([`ah_vault::os_keyring_refusal`]), unless the test selected the
+/// simulated Keychain.
 pub fn os_store(
     interaction: KeystoreInteraction,
     trusted_apps: Vec<PathBuf>,
@@ -768,6 +817,9 @@ pub fn os_store(
         simulated_keychain::SimulatedKeychainCaKeyStore::from_env(&trusted_apps, interaction)
     {
         return store;
+    }
+    if let Some(reason) = ah_vault::os_keyring_refusal() {
+        return Arc::new(RefusedCaKeyStore { reason });
     }
     #[cfg(target_os = "macos")]
     {

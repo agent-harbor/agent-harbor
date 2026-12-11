@@ -578,18 +578,3 @@ and **Workspace Knowledge Base**.
    question is revisited when measurements of per-session storage and memory
    by project class exist. Nothing records them today, and recording them
    needs its own approved proposal.
-5. **Operator capacity with several people.** [Balance-Model.md → Operator
-   supply](Balance-Model.md#operator-supply-o) sums each answering person's
-   supply. Which items count against which person (the one they are routed
-   to, or whoever answers), whether a person who may not answer an item (it
-   is routed to someone else, or needs a grant they lack) adds supply for it,
-   and whether a team sees one square or one per person are open. The plain
-   sum assumes that anyone can answer anything: two people of ten sessions
-   each give `O = 20` even when every waiting approval can go to only one of
-   them. **Proposed answer (2026-11-24, awaiting the operator):**
-   items count against the person who answers them, the hub shows one square
-   for the workspace, and each person sees their own supply only on their
-   own surfaces. **Proposed addition (2026-12-01, awaiting the operator):**
-   `O` is the decision load the people can serve given who may answer each
-   item (a flow from items to the people eligible for them), which equals the
-   sum when everyone may answer everything.

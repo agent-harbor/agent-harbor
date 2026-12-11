@@ -849,7 +849,7 @@ impl AgentExecutor for MinimaxCodeAgent {
     /// operator's environment sets it. The operator's login store and
     /// `config.yaml` are deliberately not read.
     async fn get_user_api_key(&self) -> AgentResult<Option<String>> {
-        Ok(std::env::var(MCODE_PROVIDER_API_KEY)
+        Ok(ah_proc_contain::server_secrets::var(MCODE_PROVIDER_API_KEY)
             .ok()
             .map(|key| key.trim().to_string())
             .filter(|key| !key.is_empty()))

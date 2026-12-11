@@ -1,0 +1,78 @@
+#+TITLE: top-bar.md still describes fixed defects as current
+# cspell:ignore keycap
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =specs/Design-System/WebUI/top-bar.md= (spec text); checked against =webui/app/src/components/layout/HamburgerMenu.tsx=, =WorkspaceSwitcher.tsx=, =Navbar.tsx=, =webui/shared/src/components/task-details/TaskProgressViewer.tsx=, =SessionBreadcrumbs.tsx=, =ActivityStrip.tsx=, =webui/app/src/app.css=
+  :spec: =specs/Design-System/WebUI/top-bar.md= TOP-8, TOP-11, TOP-14, TOP-18, TOP-21, TOP-29, TOP-44, TOP-59
+  :kind: stale
+  :severity: low
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  Each note below says "today … fails" (or describes the old code), but the code has changed.
+  Each can be corrected and ticked off on its own. All lines @70a2eb2cae.
+
+  - [ ] *TOP-8* (=top-bar.md:195-196=): "Today's items are 14 px *mono* with 10 px labels".
+    The menu rows are =.popup-item= (=webui/app/src/components/layout/HamburgerMenu.tsx:404=),
+    13 px sans (=webui/app/src/app.css:2901=), and the labels =.popup-section-label= (=:390=). The
+    current-page mark still fails (filed separately).
+  - [ ] *TOP-11* (=:268=): "today: mono 14 px". The switcher's entries are =.popup-item=
+    (=webui/app/src/components/layout/WorkspaceSwitcher.tsx:327=); the file has no =font-mono=.
+  - [ ] *TOP-14* (=:356-357=): "today 10 px text in a =border-white/[0.08]= frame". The switch is the
+    shared =.segmented= control (=webui/shared/src/components/task-details/TaskProgressViewer.tsx:83-89=),
+    12 px (=app.css:3023=), and no =border-white/[0.08]= is left in the sources.
+  - [ ] *TOP-18* (=:386-388=): "coloured with the hard-coded =text-cyan-300=". The title uses
+    =text-heading= (=webui/shared/src/components/task-details/SessionBreadcrumbs.tsx:264=). Only the
+    "still a button opening the SessionGraph dropdown" half is still true (filed separately).
+  - [ ] *TOP-21* (=:403=): "=border-purple-400/30= today". The popover is =popup-surface= with no
+    override (=SessionBreadcrumbs.tsx:568=). The 16 px chevron is still true (filed separately).
+  - [ ] *TOP-29* (=:472-473=): "today =animate-ping= — fails TDP-AREQ15 and WUI-HF-12". The strip
+    still uses =animate-ping= (=webui/shared/src/components/task-details/ActivityStrip.tsx:440=),
+    but every =animate-ping= now runs 3 cycles and stops
+    (=app.css:2371-2373=, PLB-AREQ9), and none runs while the terminal is shown (=app.css:2360=).
+    The requirement "does not ping infinitely" is met.
+  - [ ] *TOP-44* (=:572-574=): the "today" list names a 9 px compaction label and a 10 px segmented
+    switch. The compaction label is =text-[11px]= (=SessionBreadcrumbs.tsx:282=) and the switch
+    12 px (above). The 10 px workspace avatar is still true (filed separately).
+  - [ ] *TOP-59* (=:553-555=): "The =Navbar= … centres its 36 px row on the controls (on macOS 14 px
+    top padding)". =Navbar= renders =PageTopBar= (=webui/app/src/components/layout/Navbar.tsx:77=),
+    whose row is =h-11= (44 px, =webui/shared/src/components/task-details/PageTopBar.tsx:103=), as
+    TOP-34 (=:493-495=) and WUI-SH-3 say. TOP-59 contradicts TOP-34.
+
+  Severity: low. Spec text; a reviewer reading it fails the bar for defects it
+  no longer has.
+
+* Expected
+
+  The brief states only what must hold. Where it records the past it says so with a date
+  (the README's format). Each note above should be dropped or reworded to the current state;
+  TOP-59 should give the =Navbar= the 44 px row of TOP-34.
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - =grep -rn -E 'text-cyan-300|border-purple-400|border-white/\[0.08\]' webui/app/src webui/shared/src=
+    (outside tests and stories) finds nothing.
+  - Read the lines above at =70a2eb2cae=. Inferred from source, not measured.
+
+* Related
+
+  - =issues/2026-12-10-the-hamburger-menu-marks-the-current-page-with-the-hover-fill-only.org=
+  - =issues/2026-12-10-the-task-pages-title-is-still-a-dropdown-trigger-at-14px-600-where-top-18-asks-plain-13px-text.org=
+  - =issues/2026-12-10-the-top-bar-differs-from-top-bar-md-in-six-small-details.org=
+  - =issues/2026-12-10-the-top-bar-search-box-has-no-keycap-is-an-icon-below-1024px-and-types-in-12px-mono-unlike-top-bar-md.org=
+    (top-bar.md still names the unused =TopBarSearch=).
+
+* Confirmation
+
+  Not yet confirmed. No program run can demonstrate this: it is documentation
+  text the code has moved past. It is confirmed by an independent reader
+  re-checking the quotes in * Observed against the cited code at the current
+  tip, and closed by the edit to the document.

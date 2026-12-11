@@ -1,0 +1,76 @@
+#+TITLE: =ah review changes <COMMIT|BRANCH>= reviews the diff from that revision to the working tree, not the commit or branch
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/review/subject.rs= (=get_diff=, =get_diff_stat=, =changed_files=)
+  :spec: =specs/CLI/review.md= § "22) Review", COMMANDS =changes [COMMIT|BRANCH|RANGE]=, lines 20-23 @0abed1535a
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  With a target, =get_diff= runs =git diff <target>= verbatim
+  (=crates/ah-cli/src/review/subject.rs:62-64@0abed1535a=), and
+  =get_diff_stat= / =changed_files= do the same (=:80-82=, =:98-103=). For a
+  range (=A..B=) that is the range. For a single commit or a branch name it
+  is git's one-revision form, the difference between that revision and the
+  current working tree:
+
+  - =ah review changes abc1234= reviews everything from =abc1234= to the
+    working tree (every later commit plus uncommitted edits), not the changes
+    =abc1234= made;
+  - =ah review changes HEAD= on a clean tree finds an empty diff, so
+    =resolve= returns =None= and the command prints =No changes to review.=
+    (=dispatch.rs:243=, =:263=), instead of reviewing the last commit;
+  - =ah review changes feature= reviews the working tree against =feature='s
+    tip (in the reverse direction to "what =feature= changes"), not the
+    branch's changes.
+
+  The clap doc (=crates/ah-cli/src/review/mod.rs:213-218=) calls the argument
+  a "Native git diff target", which is what the code does; the spec does not.
+
+* Expected
+
+  =specs/CLI/review.md:20-23@0abed1535a=: "=changes [COMMIT|BRANCH|RANGE]=
+  Review a git diff, commit, branch, or revision range."
+
+  Reviewing a commit means reviewing what that commit changed
+  (=git show <commit>= / =<commit>^!=); reviewing a branch means its changes
+  (for example against its merge base). Either the code resolves a single
+  commit or branch that way, or the spec says the argument is passed to
+  =git diff= as is, with the consequences above.
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Inferred from code reading at 0abed1535a; nothing was built or run.
+
+  #+begin_example
+  $ sed -n 62,65p crates/ah-cli/src/review/subject.rs
+  pub(crate) fn get_diff(target: Option<&str>, pathspecs: &[PathBuf]) -> anyhow::Result<String> {
+      if let Some(range) = target {
+          return run_git(&["diff", range], pathspecs);
+      }
+  #+end_example
+
+  No record in =issues/= mentions how =ah review changes= resolves its target.
+
+* Related
+
+  None found.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  In a repository with a clean working tree whose last commit changes a file:
+  =ah review changes HEAD --dry-run= prints =No changes to review.=, while
+  =ah review changes HEAD~1..HEAD --dry-run= reviews the commit. A unit test:
+  =review_subject(Changes, Some("HEAD"), &[])= on such a repository yields
+  =is_empty_changeset() == true=.

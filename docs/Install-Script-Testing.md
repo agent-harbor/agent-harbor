@@ -123,7 +123,6 @@ The E2E tests support the following distributions:
 - `ubuntu:24.04`
 - `ubuntu:22.04`
 - `debian:12`
-- `debian:11`
 
 ### RHEL/Fedora (YUM/DNF)
 

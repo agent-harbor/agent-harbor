@@ -1,0 +1,95 @@
+#+TITLE: A merge commit derives no feed path events, so an issue, milestone or spec change made in the merge itself never reaches the workspace feed
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ b7b7b366b
+  :area: crates/ah-rest-server/src/workspace_feed.rs (=CommitProducer= record loop, =changed_paths=, =derive_path_events=)
+  :spec: specs/Workspace-Feed.md § What the feed carries ("Merge commits")
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-top-10, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+
+  The commit producer appends a =commit= or =merge= event for each newly
+  reachable commit, and derives the issue, plan and decision events only
+  for commits with at most one parent
+  (=crates/ah-rest-server/src/workspace_feed.rs:509-519@b7b7b366b=):
+
+  #+begin_example
+  for commit in &fresh {
+      events.push(commit_event(&derive_repository, &derive_branch, commit));
+      if commit.parents.len() <= 1 {
+          let changes = changed_paths(&derive_reader, commit)?;
+          ...
+          for derived in derive_path_events(&changes, read, commit)? {
+  #+end_example
+
+  =derive_path_events= says so in its documentation (=:1026-1028=): "Derive
+  the issue, plan and decision events of one non-merge commit". A merge
+  therefore yields no =issue.opened=, =issue.closed=, =milestone.status=,
+  =plan.executive_summary=, =glossary.entry= or =spec.added=, including for
+  a path whose content in the merge differs from every parent: an issue
+  file a conflict resolution adds or deletes, or a milestone =:status:=
+  resolved by hand in the merge. Such a change exists in no merged commit,
+  so no event ever names it.
+
+  =crates/ah-rest-server/tests/workspace_feed_commits.rs= (=:483-561=)
+  checks that a merge is recorded once, as =merge=; no test merges with a
+  conflict resolution that touches =issues/= or =milestones/=.
+
+* Expected
+
+  =specs/Workspace-Feed.md:95-99@b7b7b366b=: "*Merge commits.* A merge
+  commit derives path events only from what the merge itself changed: a
+  path whose content in the merge differs from its content in every parent
+  (a conflict resolution, or an edit made in the merge). A path that one
+  parent already holds as merged is the change of a commit the merge brings
+  in, and that commit's own events carry it."
+
+  The paragraph was added by =b1a253537f5= (2026-11-30, "derive path
+  events from a merge's own changes"), whose message records the defect it
+  fixed in the text: "A milestone =:status:= resolved by hand in a merge,
+  or an issue file a merge adds, then reached no subscriber, and the feed's
+  last event for that path disagreed with the tree." The code was not
+  changed with it.
+
+* Evidence
+
+  Found by reading code at =b7b7b366b=; nothing was run.
+
+  - =git log --since=2026-11-01 -- specs/Workspace-Feed.md= lists
+    =b1a253537f5= as the change that added the rule.
+  - The spec-review campaign's finding record for the same gap is
+    =unchecked=
+    (=milestones/2026-11-25-Spec-Review-Campaign.data/ledgers/finding-states/r3-02.org=,
+    cluster =cov-agent-harbor-specs-s2=, "the producer deliberately derives
+    no path events from merges").
+  - No production code reads the derived events yet (the fleet manager's
+    delivery is an open item of =specs/Manager-Agent.md=), so nothing in use
+    depends on them today. Inferred from code, not measured.
+
+* Suggested direction
+
+  For a merge, take the combined diff (=git diff-tree --cc= or =-c=, which
+  lists exactly the paths that differ from every parent) and derive events
+  from those paths, reading the "before" content from the first parent.
+
+* Related
+
+  - specs/Repository-State-Fetcher.md § Workspace feed commit producer
+  - issues/2026-12-11-workspace-feed-md-says-the-sweep-plans-only-with-plain-git-and-calls-the-shipped-named-materializer-planning-planned.org (the same section)
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it: a case in
+  =crates/ah-rest-server/tests/workspace_feed_commits.rs= that branches
+  =main= and =feature=, edits one milestone file's =:status:= differently
+  on each, merges =feature= into =main= resolving the conflict to a third
+  status and adding a new file under =issues/= in the merge, pushes, and
+  asserts one =milestone.status= and one =issue.opened= naming the merge's
+  SHA. Today neither event exists. Control: a merge without conflicts must
+  add no path event beyond those of the merged commits.

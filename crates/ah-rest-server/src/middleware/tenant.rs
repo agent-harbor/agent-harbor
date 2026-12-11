@@ -249,7 +249,9 @@ pub async fn tenant_middleware(
     // credential of its own, accepted on exactly two routes of exactly one
     // session (`crate::recording_upload_auth`). Its `session_import` scope
     // (Fleet-Session-Archive.md §3, FSA4) is accepted on the import
-    // registration route and the recording routes. It is resolved here,
+    // registration route and the recording routes, and its
+    // `chat_history_import` scope (HSS6) on the chat-history import route
+    // only. It is resolved here,
     // before any other credential handling, so it can never fall through to a
     // route that would treat it as anything more.
     let recording_token = req
@@ -507,8 +509,13 @@ const RECORDING_UPLOAD_PREFIX: &str = "AhRecordingToken ";
 ///   tenant is the token's organization, and a token without an owner is
 ///   refused (the gateway issues none there); on a single-user server it is
 ///   tenant zero, as for every request there.
+/// * `chat_history_import` (`specs/Hub-Synced-Session-Search.md` § "The
+///   ingestion route", HSS6): accepted only by a single-user server, only on
+///   `POST /api/v1/chat-history/import`. The tenant is tenant zero. A
+///   multi-tenant server does not serve the route (`501`, answered before
+///   this middleware by `crate::data_auth`), so it refuses the token.
 ///
-/// Either needs a server with a recording-upload signing key.
+/// Each needs a server with a recording-upload signing key.
 fn resolve_recording_upload_request(
     config: &TenantMiddlewareConfig,
     method: &Method,
@@ -523,8 +530,8 @@ fn resolve_recording_upload_request(
     TenantError,
 > {
     use crate::recording_upload_auth::{
-        RecordingUploadScope, continuation_source_download_route, recording_upload_route,
-        session_import_route,
+        RecordingUploadScope, chat_history_import_route, continuation_source_download_route,
+        recording_upload_route, session_import_route,
     };
     let tokens = config.recording_upload_tokens.as_ref().ok_or_else(|| {
         TenantError::Unauthorized(
@@ -566,7 +573,7 @@ fn resolve_recording_upload_request(
             if recording_upload_route(method, path).is_none() && !session_import_route(method, path)
             {
                 return Err(TenantError::Forbidden(
-                    "a session-import token is accepted only on the import route and the \
+                    "a session-import token is accepted only on the import routes and the \
                      recording routes of the sessions its executor imported"
                         .to_string(),
                 ));
@@ -587,6 +594,21 @@ fn resolve_recording_upload_request(
                 )
             })?;
             Ok((claims, TenantContext::new(org)))
+        }
+        Some(RecordingUploadScope::ChatHistoryImport) => {
+            if !chat_history_import_route(method, path) {
+                return Err(TenantError::Forbidden(
+                    "a chat-history-import token is accepted only on the chat-history import \
+                     route"
+                        .to_string(),
+                ));
+            }
+            if multi_tenant {
+                return Err(TenantError::Forbidden(
+                    "a multi-tenant server does not import chat history".to_string(),
+                ));
+            }
+            Ok((claims, TenantContext::default()))
         }
         None => Err(TenantError::Unauthorized(
             "invalid or expired recording-upload token".to_string(),
@@ -1719,6 +1741,7 @@ mod tests {
 
         let accepted = [
             (Method::POST, "/api/v1/sessions/import"),
+            (Method::POST, "/api/v1/sessions/import/held"),
             (
                 Method::POST,
                 "/api/v1/sessions/any-session/recording/append",
@@ -1778,6 +1801,102 @@ mod tests {
             }
         }
         assert!(single_user.auth_config.validate_jwt(&owned).is_err());
+    }
+
+    /// HSS6 (`specs/Hub-Synced-Session-Search.md` § "The ingestion route"):
+    /// a `chat_history_import` token admits the chat-history ingestion route
+    /// and no other, on a single-user server, as tenant zero; a
+    /// `session_import` token does not admit that route.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn chat_history_import_tokens_reach_only_the_chat_import_route() {
+        use crate::recording_upload_auth::{
+            RECORDING_UPLOAD_TOKEN_TTL, RecordingUploadScope, RecordingUploadTokens,
+            SessionImportGrant,
+        };
+        let secret = "hub-session-secret";
+        let single_user = TenantMiddlewareConfig {
+            deployment_mode: DeploymentMode::SingleUser,
+            auth_config: AuthConfig {
+                api_key: Some("hub-api-key".to_string()),
+                jwt_secret: Some(secret.to_string()),
+                ..AuthConfig::default()
+            },
+            recording_upload_tokens: RecordingUploadTokens::for_server(None, Some(secret)),
+            ..TenantMiddlewareConfig::default()
+        };
+        let multi_tenant = TenantMiddlewareConfig {
+            deployment_mode: DeploymentMode::MultiTenant,
+            ..single_user.clone()
+        };
+        let signer = RecordingUploadTokens::from_session_secret(secret);
+        let grant = SessionImportGrant {
+            executor_id: "exec-a",
+            org_id: "11111111-2222-3333-4444-555555555555",
+            owner_user_id: Some("alice"),
+        };
+        let chat = signer
+            .mint_chat_history_import(grant, RECORDING_UPLOAD_TOKEN_TTL)
+            .expect("mint");
+        let sessions = signer.mint_session_import(grant, RECORDING_UPLOAD_TOKEN_TTL).expect("mint");
+        let route = "/api/v1/chat-history/import";
+
+        let (claims, tenant) =
+            resolve_recording_upload_request(&single_user, &Method::POST, route, None, &chat)
+                .expect("accepted on the chat import route");
+        assert_eq!(
+            claims.scope_kind(),
+            Some(RecordingUploadScope::ChatHistoryImport)
+        );
+        assert_eq!(
+            tenant.org_id().as_str(),
+            TenantContext::default().org_id().as_str(),
+            "a single-user server serves tenant zero"
+        );
+        assert!(
+            matches!(
+                resolve_recording_upload_request(&multi_tenant, &Method::POST, route, None, &chat),
+                Err(TenantError::Forbidden(_))
+            ),
+            "a multi-tenant server does not serve the route"
+        );
+        for (method, path) in [
+            (Method::GET, route),
+            (Method::POST, "/api/v1/chat-history/sessions"),
+            (Method::POST, "/api/v1/sessions/import"),
+            (Method::POST, "/api/v1/sessions/import/held"),
+            (
+                Method::POST,
+                "/api/v1/sessions/any-session/recording/append",
+            ),
+            (
+                Method::POST,
+                "/api/v1/sessions/any-session/recording/finalize",
+            ),
+            (Method::POST, "/api/v1/tasks"),
+        ] {
+            assert!(
+                matches!(
+                    resolve_recording_upload_request(&single_user, &method, path, None, &chat),
+                    Err(TenantError::Forbidden(_))
+                ),
+                "{method} {path} must refuse a chat-history-import token"
+            );
+        }
+        assert!(
+            matches!(
+                resolve_recording_upload_request(
+                    &single_user,
+                    &Method::POST,
+                    route,
+                    None,
+                    &sessions
+                ),
+                Err(TenantError::Forbidden(_))
+            ),
+            "a session-import token does not admit the chat import route"
+        );
+        assert!(single_user.auth_config.validate_jwt(&chat).is_err());
     }
 
     // ==========================================================================

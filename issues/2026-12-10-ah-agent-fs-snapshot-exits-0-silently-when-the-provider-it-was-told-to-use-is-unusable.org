@@ -1,0 +1,69 @@
+#+TITLE: =ah agent fs snapshot --fs-snapshots <provider>= exits 0 silently when that provider is unusable
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =crates/ah-cli/src/agent/fs.rs= (=AgentHarborFsCommands::snapshot=, =should_suppress_snapshot_hook_error=, =is_expected_provider_unavailable_error=)
+  :spec: =specs/CLI/server.md= § ah agent fs snapshot, exit codes line 4107 @0abed1535a; =specs/CLI-FS-Snapshot-Provider-Selection.md= § Error semantics line 193 @0abed1535a
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  When the opt-in decision is =Take(Some(provider))= (the command's own
+  =--fs-snapshots zfs=, or a configured provider), =snapshot= sets
+  =request.provider= and calls =ah_snapshot_service::take_snapshot=, which
+  resolves it with =provider_for_kind=. For a provider that scores 0 that
+  returns =Error::Provider("Requested provider Zfs is not available for <path>: <notes>")=
+  (=crates/ah-fs-snapshots/src/lib.rs:381@0abed1535a=). =snapshot= then checks
+  =should_suppress_snapshot_hook_error= (=fs.rs:31=), whose matcher
+  =is_expected_provider_unavailable_error= (=fs.rs:19-29=) accepts any message
+  containing =" is not available for "=, ="No suitable provider found"=,
+  =" provider is not enabled "= or ="Snapshots are disabled"=, logs it at
+  =debug!= ("Snapshot skipped (provider unavailable)", =fs.rs:648=) and
+  returns =Ok(())=. No snapshot is taken, nothing is printed on stderr (unlike
+  the opt-in skip, which says why), and the exit status is 0.
+
+  An opted-in launch whose hook names an unusable provider therefore loses
+  every snapshot without a trace outside debug logs.
+
+* Expected
+
+  =specs/CLI/server.md:4107@0abed1535a= (§ ah agent fs snapshot, Exit codes):
+  "0 success; non-zero on snapshot creation errors, provider selection
+  failures, or IPC communication errors." Same section, line 4094: "Errors
+  MUST be descriptive and include provider-specific error information".
+  =specs/CLI-FS-Snapshot-Provider-Selection.md:193@0abed1535a= (§ Error
+  semantics): "An explicitly requested provider (=--fs-snapshots <kind>=) that
+  scores 0 MUST fail with that provider's capability notes." The exit-0 rule of
+  § Opt-in (server.md line 4084) covers only the case where no snapshot was
+  asked for.
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run. Line references given
+  @0abed1535a are unchanged at 70a2eb2cae.
+
+  Inferred from code reading of =fs.rs:19-37=, =fs.rs:640-652=,
+  =crates/ah-snapshot-service/src/lib.rs:166-172= (=provider_for_kind= under
+  =.context("select snapshot provider")=, which keeps the
+  =ah_fs_snapshots::Error= in the chain the matcher walks).
+
+* Related
+
+  - =specs/FS-Snapshots/FS-Snapshots-Overview.md= § Continuous snapshots are
+    opt-in ("a hook must not fail the agent's tool call", for the not-opted-in
+    case).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  In a Git checkout on ext4: =ah agent fs snapshot --fs-snapshots zfs; echo $?=
+  prints nothing and =0=. Expected: a non-zero exit and an error naming ZFS's
+  capability notes (or, if hooks must never fail, at least the reason on
+  stderr and a spec change saying so).

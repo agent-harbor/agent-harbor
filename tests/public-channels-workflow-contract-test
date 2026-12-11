@@ -87,7 +87,7 @@ check(not re.search(r"^    (concurrency|timeout-minutes|runs-on):", g, re.M),
 check(re.search(r"^    permissions:\n      contents: read\n", g, re.M), "the gate job is read-only")
 check("write" not in gc, "the gate job has no write permission")
 
-# It waits for every publishing job, found by what they do. There are exactly
+# It waits for every publishing job, found by what they do. There were exactly
 # five since the end-user Docker image was discontinued (specs/Packaging.md,
 # "Discontinued: the Docker image"; approved by Zahary Karadjov, 2026-11-21):
 # its create-docker-manifest job is gone. "docker manifest" stays a publishing
@@ -96,9 +96,17 @@ check("write" not in gc, "the gate job has no write permission")
 # rejects the image itself).
 PUBLISHING_TOKENS = ("rclone", "wrangler", "just upload-repos", "gh release create", "gh release upload", "-cloudflare.sh",
                      "HOMEBREW_TAP", "docker manifest", "nixpkgs-package-bump.yml")
+# republish-windows (BPP-M2u) re-uploads a tag's signed Windows MSIs on
+# channel 3. stage-windows-dry-run uploads only a dry run's MSI under
+# _staging/<run id>/, never a public path, and runs only on dry runs, where the
+# gate is skipped; it is checked below instead of being a publishing job.
 EXPECTED_PUBLISHING = ["build-and-upload-repos", "generate-install-script", "nixpkgs-package-bump", "publish",
-                       "stage-homebrew-tap-release-assets"]
-publishing = sorted(n for n, b in rjobs.items() if n != "public-channels-gate"
+                       "republish-windows", "stage-homebrew-tap-release-assets"]
+STAGING_ONLY = "stage-windows-dry-run"
+staging = code(rjobs[STAGING_ONLY])
+check("inputs.dry_run" in key(header(rjobs[STAGING_ONLY]), "if") and '--staging-run-id "${GITHUB_RUN_ID}"' in staging,
+      f"{STAGING_ONLY} must run only on dry runs and upload only under _staging/<run id>/")
+publishing = sorted(n for n, b in rjobs.items() if n not in ("public-channels-gate", STAGING_ONLY)
                     and any(t in code(b) for t in PUBLISHING_TOKENS))
 check(publishing == EXPECTED_PUBLISHING,
       f"expected exactly the publishing jobs {EXPECTED_PUBLISHING}, found {publishing}; a new publishing job "

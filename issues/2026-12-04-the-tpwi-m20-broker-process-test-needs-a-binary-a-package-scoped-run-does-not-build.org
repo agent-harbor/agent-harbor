@@ -1,0 +1,41 @@
+#+TITLE: The TPWI-M20 broker-process test needs a binary a package-scoped run does not build
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-04
+  :observed_in: agent-harbor agents 8597b4f7d1c, gpu-server-002, `scripts/run-test-suite.sh cargo nextest run -p llm-api-proxy`
+  :area: crates/llm-api-proxy/tests/t_m20_credential_broker_process.rs (t_a_granted_session_runs_the_broker_under_its_own_account, sibling_binary)
+  :spec: the test file's own header (TPWI M18/M20: the isolation probe is the instrument of every OS verdict); the shared instructions' rule against skipping or weakening tests
+  :owner: the TPWI M20 lane (the test came with 747ab06c572, "feat(tpwi-m20): credential broker as a process"; last touched b191507c895)
+  :END:
+
+* Observed
+
+  =t_a_granted_session_runs_the_broker_under_its_own_account= fails in 0.08 s
+  on a clean =agents= tree whenever the run is scoped to the package
+  (=cargo nextest run -p llm-api-proxy=, the way a lane verifies its own
+  crate):
+
+  #+begin_example
+  the M18 isolation probe must be built alongside this test — it is the
+  instrument every OS verdict here is measured with. Expected
+  <target>/debug/ah-credential-broker-isolation-probe
+  #+end_example
+
+  The probe is a =[[bin]]= of =crates/ah-credential-broker=, not of
+  =llm-api-proxy=. Cargo builds a dependency's library for the test, never its
+  binaries, so =CARGO_BIN_EXE_*= cannot name it and =sibling_binary= finds it
+  only when some earlier, wider build left it in the target directory. Seen the
+  same with and without the LSM8-D12 change (selection-and-accounts,
+  2026-12-04, iso-both-d12).
+
+* Expected
+
+  The test either builds what it needs or says why it cannot run. Options:
+  move the probe binary into a package the test can name with
+  =CARGO_BIN_EXE_= (or an artifact dependency once stable), build it from the
+  test (=cargo build -p ah-credential-broker --bin ...= with the same target
+  directory), or record a skip with the reason (=ci-skip-tracker=) when the
+  probe is absent. A failure that depends on what an unrelated earlier build
+  left behind is neither.

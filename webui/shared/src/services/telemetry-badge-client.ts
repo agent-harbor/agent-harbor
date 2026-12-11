@@ -75,6 +75,12 @@ export interface TelemetryBadgeOrganization {
   hidden: boolean;
   /** The organization opted out of badges; the user cannot show it. */
   opted_out: boolean;
+  /**
+   * The user had sessions in it and is no longer a member of it; its sessions
+   * still feed the badge unless hidden or opted out. Absent from an older
+   * server's answer (read as `false`).
+   */
+  former_member?: boolean;
 }
 
 /** `GET` / `PUT /api/v1/user/telemetry-badge-config` response. */

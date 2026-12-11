@@ -46,3 +46,18 @@
   extensions plan for M9f/M9d's grants story) move the route onto a View and ViewModel and
   the story into its page's stories, or add each to the allowlist with its reason. Either
   way, add a regression check that runs =src/architecture= in the change's own gate.
+
+* Further observations (2026-12-03, HSS4 review, gpu-server-002)
+
+  On =agents= at 33a2ca55d2, =wta_areq6_allowlist_only_shrinks= also fails
+  over two more =componentStory= violators that the allowlist does not list:
+
+  - =webui/app/src/components/task-details/AgentAvatar.stories.tsx=, from
+    ae3c6d871e "fix(webui): compact role discs widen into capsules to fit
+    their glyph", 2026-12-01;
+  - =webui/app/src/stories/design-system/FocusRing.stories.tsx=, from
+    369c6e3d76 "feat(webui): make the keyboard focus ring a Design System
+    token", 2026-12-01.
+
+  It fails the same way on =hss-search=, whose change (HSS4) touches none of
+  these files. So the list of violators on =agents= is still growing.

@@ -5,7 +5,8 @@
 //! `llm_proxy_registrations`; `specs/Remote-LLM-Proxy.md`, milestone M3) and
 //! the stored usage bindings (`llm_proxy_usage_bindings`;
 //! `specs/LLM-Request-Capture.md` LRC-AREQ1, "A binding outlasts a hub
-//! restart").
+//! restart") and the stored usage records (`llm_proxy_usage_records`;
+//! LRC-AREQ7).
 //!
 //! # Mocks
 //!
@@ -22,7 +23,7 @@ mod test_log;
 use ah_local_db::{
     Database, DeviceTokenRefusal, LlmProxyStore, NewProxyToken, PoolConfig, PostgresConfig,
     ProxyRegistrationRow, ProxyTokenFilter, ProxyTokenKind, ProxyUsageBinding,
-    ProxyUsageBindingStore, SslMode,
+    ProxyUsageBindingStore, ProxyUsageRecordStore, SslMode, StoredUsageRecord,
 };
 use test_log::TestLog;
 
@@ -358,4 +359,116 @@ async fn llm_proxy_usage_bindings_postgres() {
     let mut log = TestLog::new("llm_proxy_usage_bindings_postgres");
     let db = open_postgres().await;
     exercise_usage_bindings(&mut log, &db).await;
+}
+
+/// The stored usage records on one backend (LRC-AREQ7): one batched
+/// `INSERT … ON CONFLICT DO NOTHING … RETURNING` names only the rows it
+/// added (a re-post adds none), a rolled-back insert leaves no row, a
+/// session's rows come back by capture session then `seq` (an unnumbered
+/// record last, a NULL user round-tripping), the sweep deletes by write time
+/// and a session's delete removes its rows alone. A fresh organization tells
+/// this run's rows apart; the times are far in the past, so the sweep
+/// removes no other test's rows.
+async fn exercise_usage_records(log: &mut TestLog, db: &Database) {
+    let org = fresh("org");
+    let record = |session: &str, request: &str, capture: &str, seq: Option<i64>, at: i64| {
+        StoredUsageRecord {
+            org_id: org.clone(),
+            ah_session_id: session.to_string(),
+            request_id: request.to_string(),
+            seq,
+            capture_session_id: capture.to_string(),
+            user_id: (request != "anon").then(|| "alice".to_string()),
+            device_id: "device-1".to_string(),
+            record_json: format!("{{\"requestId\":\"{request}\"}}"),
+            written_at_ms: at,
+        }
+    };
+    let insert = |rows: Vec<StoredUsageRecord>| async move {
+        let mut tx = db.pool().begin().await.expect("begin");
+        let added = ProxyUsageRecordStore::insert_new(&mut tx, &rows).await.expect("insert");
+        tx.commit().await.expect("commit");
+        added
+    };
+    let first = vec![
+        record("s1", "b1", "csB", Some(1), 30),
+        record("s1", "a2", "csA", Some(2), 30),
+        record("s1", "anon", "csA", None, 30),
+        record("s1", "a1", "csA", Some(1), 30),
+        record("s2", "x", "csA", Some(1), 30),
+    ];
+    assert_eq!(
+        insert(first.clone()).await.len(),
+        5,
+        "every new row is named"
+    );
+    assert!(
+        insert(first.clone()).await.is_empty(),
+        "a re-post adds nothing"
+    );
+    let mixed = vec![first[0].clone(), record("s1", "old", "csA", Some(3), 10)];
+    assert_eq!(
+        insert(mixed).await,
+        vec![("s1".to_string(), "old".to_string())],
+        "only the added row of a mixed batch"
+    );
+    let mut rolled_back = db.pool().begin().await.expect("begin");
+    ProxyUsageRecordStore::insert_new(
+        &mut rolled_back,
+        &[record("s1", "gone", "csA", Some(9), 30)],
+    )
+    .await
+    .expect("insert");
+    rolled_back.rollback().await.expect("rollback");
+
+    let store = ProxyUsageRecordStore::new(db.pool());
+    let rows = store.session_records(&org, "s1").await.expect("read s1");
+    log.record(format!("rows: {rows:?}"));
+    let requests: Vec<&str> = rows.iter().map(|row| row.request_id.as_str()).collect();
+    assert_eq!(requests, ["a1", "a2", "old", "anon", "b1"], "reading order");
+    assert_eq!(rows[3].user_id, None, "a NULL user round-trips");
+    assert_eq!(
+        rows[0],
+        record("s1", "a1", "csA", Some(1), 30),
+        "a row round-trips"
+    );
+
+    assert!(store.delete_written_before(20).await.expect("sweep") >= 1);
+    let after: Vec<String> = store
+        .session_records(&org, "s1")
+        .await
+        .expect("read s1")
+        .into_iter()
+        .map(|row| row.request_id)
+        .collect();
+    assert!(
+        !after.contains(&"old".to_string()),
+        "the sweep took the old row: {after:?}"
+    );
+    assert_eq!(
+        store.delete_session(&org, "s1").await.expect("delete s1"),
+        4
+    );
+    assert!(store.session_records(&org, "s1").await.expect("read s1").is_empty());
+    assert_eq!(
+        store.session_records(&org, "s2").await.expect("read s2").len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn llm_proxy_usage_records_sqlite() {
+    let mut log = TestLog::new("llm_proxy_usage_records_sqlite");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = Database::open_sqlite_path(&dir.path().join("proxy.db"), &PoolConfig::default())
+        .await
+        .expect("open SQLite");
+    exercise_usage_records(&mut log, &db).await;
+}
+
+#[tokio::test]
+async fn llm_proxy_usage_records_postgres() {
+    let mut log = TestLog::new("llm_proxy_usage_records_postgres");
+    let db = open_postgres().await;
+    exercise_usage_records(&mut log, &db).await;
 }

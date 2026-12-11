@@ -1,0 +1,5 @@
+description = "Review a file for correctness bugs"
+prompt = """
+Review {{args}} for correctness bugs.
+Report each finding with a line number.
+"""

@@ -22,6 +22,7 @@ pub mod herd;
 pub mod network_config;
 pub mod sse;
 pub mod team;
+pub mod test_isolation;
 pub mod trust;
 
 pub use auth::*;

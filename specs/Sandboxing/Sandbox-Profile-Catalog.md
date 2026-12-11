@@ -56,6 +56,7 @@ Fields:
 | `host-view`                                                           | `full` \| `system` \| `none`                    | `full`                  |
 | `image`, `vm-orchestrator`, `vm-guest-os`                             | as for `ah agent start`, by `kind`              | backend default         |
 | `description`                                                         | free text, shown in pickers                     | none                    |
+| `agent-harbor-ui`                                                     | `allowed` \| `refused`                          | `refused`               |
 | every key of [`[sandbox]`](../Configuration.md#sandbox-configuration) | as documented there                             | as documented there     |
 
 The `[sandbox]` key set is reused unchanged (`mode`, `debug`, `containers`,
@@ -72,7 +73,9 @@ database layer. The environment is not such a layer: `config-core` reads
 the many `AH_SANDBOX_*` variables that are not sandbox settings
 (`AH_SANDBOX_VIA_DAEMON`, `AH_SANDBOX_CLOUD_VM_*`) are not refused. A launching
 command maps its documented `AH_SANDBOX_*` variables, `AH_SANDBOX_PROFILE`
-included, into the request with its flags (SBP-M3); should an environment
+included, into the request with its flags, and `config-core`'s environment
+layer drops the `sandbox-profile` key `AH_SANDBOX_PROFILE` would otherwise
+become (it would replace the legacy `[[sandbox-profile]]` list); should an environment
 layer ever carry a nested `[sandbox]` table, its unknown keys are ignored. Two `[sandbox]` keys are not accepted inside a profile:
 `profile` (a profile does not select a profile) and `sudo` (the sudo broker is
 a separate launch setting; [Sandbox-Spec § Out of scope](Sandbox-Spec.md#out-of-scope)).
@@ -277,7 +280,7 @@ shows **where each field is defined** and **where the edit will be written**:
 ## Implementation
 
 🚧 Configuration representation, built-ins and resolution are implemented
-(SBP-M2); no launch path calls the resolver yet (SBP-M3), and placement,
+(SBP-M2); every launching CLI command resolves through it (SBP-M3), and placement,
 database storage and editing projections are planned (SBP-M7..M9).
 
 - [`crates/ah-config-types/src/sandbox_profiles.rs`](../../crates/ah-config-types/src/sandbox_profiles.rs):

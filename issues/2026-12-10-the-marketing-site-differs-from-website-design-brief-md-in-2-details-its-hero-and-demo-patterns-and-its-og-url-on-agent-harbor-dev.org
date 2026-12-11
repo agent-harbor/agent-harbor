@@ -1,0 +1,80 @@
+#+TITLE: The marketing site differs from Website-Design-Brief.md in 2 details: the brief's hero and demo patterns are not on the live page, and its OpenGraph URL is still agent-harbor.dev
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =apps/agent-harbor.com/app/page.tsx= (=Home=); =apps/agent-harbor.com/app/components/sections/Hero.tsx=, =Features.tsx=, =components/data/features.tsx=, =components/demos/*=; =apps/agent-harbor.com/app/lib/constants.ts= (=siteUrl=); =apps/agent-harbor.com/app/layout.tsx= (=metadata.openGraph=)
+  :spec: =specs/Design-System/Website-Design-Brief.md= (Product-Specific Patterns; What You're Reviewing; Onboarding subset and the theme)
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  - [ ] *The brief's hero and demo patterns are not on the live page.* =Home=
+    (=apps/agent-harbor.com/app/page.tsx:22-30=) renders =Hero=,
+    =Capabilities=, =CompatibleCarousel=, =Workflow= and =CTASection=.
+    =Hero.tsx= is a static headline (=<h1= at =:83=) with screenshot tabs
+    (=activeTab= over =SHOWCASE_SLIDES=, =:58-60=); it has no rotating model
+    names. The interactive demo cards and every =motion/react= import live in
+    =components/demos/*= (=AgentDashboard.tsx:8=, =MultiOSValidation.tsx:9=,
+    =SandboxDemo.tsx:9=, =TaskManager.tsx:9=), which only
+    =components/data/features.tsx= imports, which only
+    =components/sections/Features.tsx= imports, and nothing imports
+    =Features.tsx=. So that code is dead, or the brief is stale.
+  - [ ] *The OpenGraph URL is the old domain.* =siteUrl = 'https://agent-harbor.dev'=
+    (=app/lib/constants.ts:7=), and =opengraphImageUrl= is built from it
+    (=:8=). =layout.tsx:27-44= uses both for =openGraph.url=, the OpenGraph
+    image (=url= and =secureUrl=) and the Twitter image. The same file sets
+    =appUrl = 'https://agent-harbor.com'= (=:18=), and commit =d02250183=
+    ("Rename =agent-harbor.dev= to =agent-harbor.com=") renamed the site.
+
+  Severity: low. A review brief that no longer matches the page, and link
+  previews that point at the old domain.
+
+* Expected
+
+  =specs/Design-System/Website-Design-Brief.md:13-17= (Product-Specific
+  Patterns): "Hero section with rotating AI model names and animated text",
+  "Feature demo cards with interactive code/terminal previews", "Motion
+  animations via Framer Motion". Either the page shows these, or the brief
+  describes the page as it is (and the unused =Features.tsx= / demos are
+  removed).
+
+  =Website-Design-Brief.md:9= calls this "The agent-harbor.com marketing
+  website", and =:41-46= describes the two sites on the agent-harbor.com
+  names. =specs/Packaging.md:989= gives the marketing site's URL as
+  =https://get.agent-harbor.com=, and the deploy workflow says the Pages
+  branch "moves agent-harbor.com and get.agent-harbor.com"
+  (=.github/workflows/deploy-sites.yml:21-24=). Not specified which of
+  these is canonical. Proposed: =siteUrl= is the marketing site's
+  agent-harbor.com host, so =og:url= and =og:image= resolve on the domain the
+  page is served from.
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - =git grep -n "sections/Features\|data/features\|import.*demos/" origin/agents -- apps/agent-harbor.com=
+    shows the import chain ends at =Features.tsx=, which nothing imports.
+  - =git show origin/agents:apps/agent-harbor.com/app/lib/constants.ts | sed -n 6,19p=.
+  - Inferred from source, not measured.
+
+* Related
+
+  - Other =agent-harbor.dev= references remain outside the site
+    (=docs/Security-Model.md:630=, =specs/VM-Orchestration/VM-Orchestration-Overview.md:375=);
+    they are outside this brief and not part of this issue.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  - Reproduction: build the site and read =<meta property="og:url">= and
+    =og:image= in =out/index.html=; both are on =agent-harbor.dev=.
+
+  - Test idea: a unit test that asserts =new URL(siteUrl).hostname= ends
+    with =agent-harbor.com=.

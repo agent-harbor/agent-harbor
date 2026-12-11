@@ -46,13 +46,16 @@ pub struct LabeledCount {
     pub value: u64,
 }
 
-/// Prevented-halts section: total episodes and a breakdown by source `kind`.
+/// Prevented-halts section: total episodes and a breakdown by leaf
+/// (`specs/Prevented-Halts-Metric.md` § "Leaf counters and their names").
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PreventedHaltsSection {
-    /// Total prevented-halt episodes across every source.
+    /// Total prevented-halt episodes across every leaf.
     pub total: u64,
-    /// Episodes broken down by source kind (sorted by kind).
-    pub by_kind: Vec<LabeledCount>,
+    /// Episodes broken down by leaf key (sorted by key). A row recorded
+    /// before the counter was keyed by leaf carries its old source `kind`
+    /// as the label instead.
+    pub by_leaf: Vec<LabeledCount>,
 }
 
 /// Agent wait-time section: total and per-category (model / proxy / input) ms.
@@ -182,7 +185,7 @@ pub struct AnalyticsView {
     pub scope_tier: String,
     /// The scope identifier (session/project id; empty for global).
     pub scope_id: String,
-    /// Prevented halts, total + by source kind.
+    /// Prevented halts, total + by leaf.
     pub prevented_halts: PreventedHaltsSection,
     /// Agent wait time, total + by category.
     pub wait_time: WaitTimeSection,
@@ -236,18 +239,25 @@ pub fn build_view_with_bucket(
 }
 
 fn prevented_halts(store: &AnalyticsStore, scope: &Scope) -> PreventedHaltsSection {
-    let mut by_kind: BTreeMap<String, u64> = BTreeMap::new();
+    let mut by_leaf: BTreeMap<String, u64> = BTreeMap::new();
     let mut total = 0u64;
     for c in store.counters() {
         if &c.scope == scope && c.metric == Metric::PreventedHalt {
-            let kind = bucket_value(&c.bucket, "kind").unwrap_or(&c.bucket).to_string();
-            *by_kind.entry(kind).or_insert(0) += c.value;
+            // `leaf=<key>` (M7 D1). A persisted row written before the
+            // leaves carries `kind=<source>`; it is still counted in the
+            // total and keeps its old label rather than being guessed into a
+            // leaf it may not belong to.
+            let label = bucket_value(&c.bucket, crate::prevented_halts::leaf::DIMENSION)
+                .or_else(|| bucket_value(&c.bucket, "kind"))
+                .unwrap_or(&c.bucket)
+                .to_string();
+            *by_leaf.entry(label).or_insert(0) += c.value;
             total += c.value;
         }
     }
     PreventedHaltsSection {
         total,
-        by_kind: by_kind
+        by_leaf: by_leaf
             .into_iter()
             .map(|(label, value)| LabeledCount { label, value })
             .collect(),
@@ -440,8 +450,20 @@ mod tests {
     fn session_view_derives_all_sections() {
         let mut store = AnalyticsStore::new();
         let s1 = Scope::Session("s1".into());
-        store.add_counter(s1.clone(), Metric::PreventedHalt, "kind=proxy", 2);
-        store.add_counter(s1.clone(), Metric::PreventedHalt, "kind=manager", 1);
+        store.add_counter(
+            s1.clone(),
+            Metric::PreventedHalt,
+            "leaf=proxy.rate_limit",
+            2,
+        );
+        store.add_counter(
+            s1.clone(),
+            Metric::PreventedHalt,
+            "leaf=manager.continue",
+            1,
+        );
+        // A row persisted before the counter was keyed by leaf.
+        store.add_counter(s1.clone(), Metric::PreventedHalt, "kind=anti_halting", 4);
         store.add_counter(s1.clone(), Metric::Tokens, "input", 500);
         store.add_counter(s1.clone(), Metric::Tokens, "output", 120);
         store.add_counter(s1.clone(), Metric::ModelRequests, "model=claude-opus", 3);
@@ -494,16 +516,20 @@ mod tests {
         );
 
         assert_eq!(view.scope_tier, "session");
-        assert_eq!(view.prevented_halts.total, 3);
+        assert_eq!(view.prevented_halts.total, 7);
         assert_eq!(
-            view.prevented_halts.by_kind,
+            view.prevented_halts.by_leaf,
             vec![
                 LabeledCount {
-                    label: "manager".into(),
+                    label: "anti_halting".into(),
+                    value: 4
+                },
+                LabeledCount {
+                    label: "manager.continue".into(),
                     value: 1
                 },
                 LabeledCount {
-                    label: "proxy".into(),
+                    label: "proxy.rate_limit".into(),
                     value: 2
                 },
             ]

@@ -33,6 +33,11 @@
 //! the user's session and a temporary `HOME` cannot isolate it, so every
 //! keyring read in AH honours the same switch.
 //!
+//! A test run (`NEXTEST`, `AH_TEST_HARNESS` or `AH_TEST_SUITE_RUN_ID`) reads
+//! nothing either, whether or not its harness set the switch, unless the test
+//! opted in with `AH_TEST_OS_KEYRING=1`
+//! ([`ah_domain_types::test_harness::os_keyring_refusal`]).
+//!
 //! Secrets read here are wrapped in [`KeyringSecret`]. Its `Debug` impl
 //! redacts the value, so a stray `{:?}` cannot print a token.
 
@@ -244,13 +249,20 @@ impl KeyringReader for SystemKeyring {
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 const UNSUPPORTED_PLATFORM: &str = "reading the OS keyring is not supported on this platform";
 
+/// Why [`SystemKeyring`] reads nothing: [`DISABLE_OS_KEYRING_ENV`] is set, or
+/// this is a test run that did not opt in to the real keyring
+/// ([`ah_domain_types::test_harness::os_keyring_refusal`]). Either way the
+/// caller falls through to the agent's credential files, as it does on a host
+/// with no keyring; a test run must not import the developer's own login.
 fn disabled_reason() -> Option<KeyringUnavailable> {
-    os_keyring_disabled().then(|| {
-        KeyringUnavailable::new(
+    if os_keyring_disabled() {
+        return Some(KeyringUnavailable::new(
             KeyringUnavailableKind::Disabled,
             format!("keyring access is disabled by {DISABLE_OS_KEYRING_ENV}"),
-        )
-    })
+        ));
+    }
+    ah_domain_types::test_harness::os_keyring_refusal()
+        .map(|refusal| KeyringUnavailable::new(KeyringUnavailableKind::Disabled, refusal))
 }
 
 /// Prefix go-keyring adds on macOS when it stores a value as base64.
@@ -693,6 +705,10 @@ mod tests {
         use crate::test_support::EnvVarGuard;
         let runtime = tempfile::tempdir().expect("tempdir");
         let _disabled = EnvVarGuard::remove(DISABLE_OS_KEYRING_ENV);
+        // The bus below is a stand-in, so this test may pass the test-run
+        // refusal and reach the backend's own bus detection.
+        let _opted_in =
+            EnvVarGuard::set(ah_domain_types::test_harness::AH_TEST_OS_KEYRING_ENV, "1");
         let _address = EnvVarGuard::remove("DBUS_SESSION_BUS_ADDRESS");
         let _runtime = EnvVarGuard::set("XDG_RUNTIME_DIR", runtime.path());
 
@@ -715,6 +731,29 @@ mod tests {
             kind(SystemKeyring.contains(&ENTRY).await),
             KeyringUnavailableKind::Disabled
         );
+    }
+
+    /// A test run that did not opt in reads nothing from the keyring, even
+    /// with the disable switch unset: the caller falls through to the
+    /// agent's credential files instead of importing the developer's login.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn a_test_run_reads_nothing_from_the_keyring_unless_opted_in() {
+        use crate::test_support::EnvVarGuard;
+        let _disabled = EnvVarGuard::remove(DISABLE_OS_KEYRING_ENV);
+        let _marker = EnvVarGuard::set("AH_TEST_HARNESS", "1");
+        let _not_opted_in =
+            EnvVarGuard::remove(ah_domain_types::test_harness::AH_TEST_OS_KEYRING_ENV);
+        match SystemKeyring.read_secret(&ENTRY).await {
+            KeyringLookup::Unavailable(unavailable) => {
+                assert_eq!(unavailable.kind, KeyringUnavailableKind::Disabled);
+                assert!(
+                    unavailable.to_string().contains("test run"),
+                    "{unavailable}"
+                );
+            }
+            other => panic!("expected Unavailable, got {other:?}"),
+        }
     }
 
     #[test]

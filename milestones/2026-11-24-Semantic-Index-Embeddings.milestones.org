@@ -2,8 +2,8 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: SIE3 delivers the providers, the trusted endpoint, per-model vectors, keyword-only notices and the evaluation through each provider; the offline default's result (0.57 natural-language recall@10) is recorded below the target, which moved to SIE4 (Qwen3-Embedding-0.6B measured at 0.81 through the endpoint on gpu-server-002). SIE7 weighs a stronger local default against its reindex time.
-  :last_updated: 2026-11-29
+  :next_steps: SIE3 delivers the providers, the trusted endpoint, per-model vectors, keyword-only notices and the evaluation through each provider; the offline default's result (0.57 natural-language recall@10) is recorded below the target, which moved to SIE4 (Qwen3-Embedding-0.6B measured at 0.81 through the endpoint on gpu-server-002). SIE7 weighs a stronger local default against its reindex time. SIE5 searches every repository of a Reprobuild workspace with one query; SIE6 (the Manager's recall) can build on it.
+  :last_updated: 2026-12-03
   :current_milestone: SIE1
   :executive_summary: `ah search` is keyword-only today: no embedding provider is attached outside tests, no document has a vector, and documents are not chunked. This campaign builds semantic search that can use a self-hosted embeddings endpoint on a fleet GPU host.
   :status: planned
@@ -157,22 +157,36 @@
 
 ** SIE5: Workspace-wide search
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: SIE3
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] One query fans out over the workspace's repositories and names the repository of each result (SI-AREQ4).
-    - [ ] Per-repository indexes stay per repository; the fan-out merges by fused score.
+    - [x] One query fans out over the workspace's repositories and names the repository of each result (SI-AREQ4). The repositories are those =repro ws repos list --enabled --json= lists; outside a workspace, or when the listing fails (said on stderr), =ah search= searches the one repository.
+    - [x] Per-repository indexes stay per repository, in the user cache rather than the checkouts; the fan-out merges by fused score, normalising each leg over the candidates of every repository together. A document one repository links from another is listed once, in the repository it is in.
 
 *** Verification
     - test_name: sie5_query_spans_repositories_and_names_them
       description: A fixture workspace of three repositories; the query returns results from each, labelled with the repository.
-      status: pending
+      status: passing
+    - test_name: sie5_a_document_another_repository_links_is_listed_once
+      description: A file one repository links from another is that repository's document, listed once under it; scanned alone, the linking repository would list it.
+      status: passing
+    - test_name: sie5_a_repository_without_vectors_makes_the_query_keyword_only_and_is_named
+      description: When one repository's index has no vectors, the whole query ranks by keywords and the notice names the repository.
+      status: passing
+    - test_name: sie5_ah_search_spans_the_workspace_and_names_repositories
+      description: The real =ah= in a fixture workspace lists its repositories with the real =repro=, keeps one index per repository in the user cache, writes nothing to the checkouts, and prints =<repository>: path#anchor=.
+      status: passing
+    - test_name: sie5_ah_search_says_when_the_workspace_cannot_be_listed
+      description: With manifests =repro= cannot resolve, =ah search= says it searches only this repository, and does.
+      status: passing
 
 *** Key Source Files
     - crates/ah-cli/src/search.rs
+    - crates/ah-semantic-index/src/workspace.rs
+    - crates/ah-semantic-index/src/scanner.rs
 
 ** SIE6: The Manager's recall uses the index
    :PROPERTIES:

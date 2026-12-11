@@ -8,20 +8,27 @@
  * value against its declaration and filled in the defaults, so this module only
  * turns them into what the monitor uses:
  *
- *   repos             json      the repositories to watch (`owner/name`, or a bare
- *                               name in metacraft-labs)
+ *   repos             json      the repositories to watch (`owner/name`, a bare
+ *                               name in metacraft-labs, or the repository's URL
+ *                               `https://github.com/owner/name`, PMON-M6)
  *   refresh-interval  duration  how often they are read (default 5m, at least 1m,
  *                               at most about 24 days)
  *   campaigns         json      session description -> its repositories (PMON-M3
  *                               reads the owners from it; its repositories are
- *                               watched too)
+ *                               watched too; `owner/name` or the URL)
  *   pr-red-quiet      duration  how long a red promotion pull request may go
  *                               without a push before it needs someone (default 6h)
  *
  * A `duration` reaches the plugin as the string written, in the configuration
  * duration syntax (`45s`, `30m`, `2h`, `1d`; a bare number is seconds).
+ *
+ * A repository named by URL is the same repository as its `owner/name`
+ * spelling: one row, shown as `owner/name`. The URL spelling is the one the
+ * manifest marks `format: repository-url`, so only those repositories can have
+ * the fetcher's interest registered (`urlNamedRepos`, PMON-M6).
  */
 
+import { isRepoUrl } from './forge-reader.mjs';
 import { canonicalRepo } from './panel-state.mjs';
 
 /** The refresh interval when none is configured. */
@@ -61,7 +68,7 @@ export function durationMs(raw) {
  * @typedef {object} MonitorSettings
  * @property {string[]} repos the repositories to watch, in order: `repos`
  *   first, then each campaign's; one spelling per repository (a bare name is
- *   `metacraft-labs/<name>`)
+ *   `metacraft-labs/<name>`; a URL is shown as its `owner/name`)
  * @property {number} refreshMs the poll interval
  * @property {number} redQuietHours the pr-red quiet time
  * @property {Readonly<Record<string, string[]>>} campaigns the campaign map
@@ -93,7 +100,7 @@ export function monitorSettings(options) {
   const byRepo = new Map();
   for (const spec of [...listed, ...Object.values(campaigns).flat()]) {
     const key = canonicalRepo(spec);
-    if (!byRepo.has(key)) byRepo.set(key, spec);
+    if (!byRepo.has(key)) byRepo.set(key, isRepoUrl(spec) ? key : spec);
   }
   const repos = [...byRepo.values()];
   const refresh = durationMs(opts['refresh-interval']) ?? DEFAULT_REFRESH_MS;
@@ -104,6 +111,33 @@ export function monitorSettings(options) {
     redQuietHours: quiet === null ? DEFAULT_RED_QUIET_HOURS : quiet / 3_600_000,
     campaigns,
   };
+}
+
+/**
+ * The repository URLs the options name (in `repos` and in the campaign map),
+ * as written, one per repository: the ones the core accepts interest in
+ * (fields marked `format: repository-url`; an `owner/name` spelling has no
+ * canonical form there).
+ *
+ * @param {Readonly<Record<string, unknown>> | undefined} options `ctx.options`
+ * @returns {string[]}
+ */
+export function urlNamedRepos(options) {
+  const opts = options ?? {};
+  /** @type {unknown[]} */
+  const values = Array.isArray(opts['repos']) ? [...opts['repos']] : [];
+  const rawCampaigns = opts['campaigns'];
+  if (rawCampaigns && typeof rawCampaigns === 'object' && !Array.isArray(rawCampaigns)) {
+    for (const list of Object.values(rawCampaigns)) if (Array.isArray(list)) values.push(...list);
+  }
+  /** @type {Map<string, string>} */
+  const byRepo = new Map();
+  for (const v of values) {
+    if (typeof v !== 'string' || !isRepoUrl(v)) continue;
+    const key = canonicalRepo(v).toLowerCase();
+    if (!byRepo.has(key)) byRepo.set(key, v);
+  }
+  return [...byRepo.values()];
 }
 
 /**

@@ -1,0 +1,26 @@
+launch arguments:
+  -c
+  model_reasoning_effort="high"
+  -c
+  analytics.enabled=false
+  -c
+  features.memories=false
+  -c
+  tui.notifications=false
+environment:
+  SAC_M7_PROBE=on
+default model: (none)
+files:
+managed-home settings merged key by key:
+report:
+  effort | delivered | `-c model_reasoning_effort="high"`; the model's levels are not recorded, so the level is passed as asked and the agent decides
+  env.SAC_M7_PROBE | delivered | SAC_M7_PROBE set in the agent's environment
+  context.ignore /secrets/ | unsupported | Codex has no ignore file and no path-scoped deny rule
+  context.ignore *.pem | unsupported | Codex has no ignore file and no path-scoped deny rule
+  context.respect-gitignore | unsupported | unverified: Session-Settings.md records no native form of respect-gitignore for this agent
+  telemetry | delivered | `-c analytics.enabled=false`
+  auto-memory | delivered | `-c features.memories=false`
+  commit-attribution | unsupported | account-controlled: Codex adds its co-author trailer under the ChatGPT workspace's `commit_attribution_enabled` claim and has no local switch
+  ui.theme | unsupported | unverified: `tui.theme` names a syntax-highlighting theme (`catppuccin-…`) and accepts any string, so which names stand for dark, light or auto was not established
+  ui.notifications | delivered | `-c tui.notifications=false`
+  ui.status-line | unsupported | Codex's `tui.status_line` lists built-in items only

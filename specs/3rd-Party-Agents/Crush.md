@@ -1,3 +1,5 @@
+<!-- cspell:words crushrc crushignore -->
+
 # Crush — Integration Notes
 
 ## Overview
@@ -31,17 +33,66 @@ Crush can be started with various invocations:
 
 **Note**: Detailed command-line options require running `crush --help` to document fully.
 
+### Configuration: `crushrc`
+
+Crush's configuration is a **Bash script named `crushrc`**; the JSON files
+(`crush.json`, `.crush.json`) are deprecated but still read. Source: <https://github.com/charmbracelet/crush/tree/main/docs> (Crush v0.105.0, the latest release),
+checked 2026-12-04.
+
+- **Precedence (first wins):** `./.crushrc` > `./crushrc` >
+  `$XDG_CONFIG_HOME/crush/crushrc` > legacy `.crush.json` / `crush.json` >
+  `/etc/crush/crush.json`.
+- `crushrc` is executed as a trusted Bash script with `$CRUSH_VERSION` set.
+  It calls Crush's configuration verbs: `option …`, `model …`, `provider add
+…`, `mcp add …`, `hook add …`, `permissions …`, `lsp add …`.
+- `CRUSH_GLOBAL_CONFIG`, `CRUSH_GLOBAL_DATA` and `CRUSH_DATA_DIR` relocate the
+  global configuration and data; `crush --clean` resets them.
+
 ### Support for custom hooks
 
-**Status: UNKNOWN**
+**Status: 13 lifecycle hook events, Claude Code-compatible.** Source: <https://github.com/charmbracelet/crush/tree/main/docs> (Crush v0.105.0, the latest release),
+checked 2026-12-04.
 
-Crush does not appear to have documented support for per-step custom hooks in the available materials. However, as an open-source project, it may be possible to:
+- **Registration:** `hook add <Event> --matcher '<regex>' --command … --name
+… --timeout …` in `crushrc`, or `hooks.<Event>[]` in the legacy JSON.
+- **Events:** `PreToolUse`, `PostToolUse`, `PostToolUseFailure`,
+  `PermissionRequest`, `PermissionResult`, `SessionStart`, `SessionEnd`,
+  `TurnStart`, `TurnEnd`, `StopFailure`, `Interrupt`, `PreCompact`,
+  `PostCompact`. Event names are case- and snake-insensitive.
+- **Blocking and payload:** Claude Code's exit codes and JSON envelope.
+  Environment: `CRUSH_EVENT`, `CRUSH_TOOL_NAME`, `CRUSH_TOOL_INPUT_COMMAND`,
+  `CLAUDE_PROJECT_DIR`, among others.
 
-- Contribute hook functionality
-- Use MCP servers for extensibility
-- Monitor log files for step-by-step tracking
+Agent Harbor has no Crush launcher, so it installs no Crush hooks.
 
-Investigation required to determine if hooks can be implemented for Agent Time Travel.
+### Commands, instructions, skills, ignore files and modes
+
+Source: <https://github.com/charmbracelet/crush/tree/main/docs> (Crush v0.105.0, the latest release) and `internal/commands/commands.go` at
+<https://github.com/charmbracelet/crush/blob/main/internal/commands/commands.go>,
+checked 2026-12-04.
+
+- **Commands:** Markdown files in `~/.config/crush/commands/` and
+  `~/.crush/commands/` (shown with the prefix `user:`) and
+  `<data_dir>/commands/` (default `.crush/commands/`, prefix `project:`).
+  Subdirectories join with `:` (`user:git:review`). Named `$UPPER_SNAKE`
+  placeholders (regex `\$([A-Z][A-Z0-9_]*)`) are prompted for, and all are
+  required. MCP prompts also appear as commands.
+- **Instructions:** global `~/.config/crush/CRUSH.md` and
+  `~/.config/AGENTS.md` (`option global-context-path` replaces both); project
+  `AGENTS.md`, `CRUSH.md`, `CLAUDE.md`, `GEMINI.md`, `.cursorrules`,
+  `.github/copilot-instructions.md`, `CLAUDE.local.md`, `CRUSH.local.md`;
+  `option context-path` adds more.
+- **Skills:** `~/.config/agents/skills`, `~/.config/crush/skills`,
+  `~/.agents/skills`, `~/.claude/skills`, `.agents/skills`, `.crush/skills`,
+  `.claude/skills`; `option skill-path`, `global-skill-path`,
+  `disable-skill`. `user-invocable: true` puts a skill in the command
+  palette.
+- **Ignore file:** `.crushignore` (gitignore syntax) in the project root or a
+  subdirectory, applied on top of `.gitignore`.
+- **Modes and permissions:** `option default-mode normal|yolo|sysadmin|plan`;
+  `-y` (yolo), `-yy` (sysadmin), `--normal`; `permissions allow|deny
+<tools>`; `permissions safe|block|unblock <cmd>` against a built-in list of
+  dangerous commands.
 
 ### How to skip the initial onboarding screens on first launch of the agent?
 
@@ -114,27 +165,10 @@ Crush supports Model Context Protocol (MCP) through three transport types:
 - **http**: HTTP-based servers
 - **sse**: Server-Sent Events based servers
 
-**Configuration method:**
-
-MCP servers are configured via JSON configuration files. The exact structure and location need to be documented by:
-
-1. Running `crush --help` to find config file paths
-2. Examining example configuration files from the repository
-3. Testing MCP server integration
-
-**Example configuration pattern** (to be confirmed):
-
-```json
-{
-  "mcp_servers": [
-    {
-      "name": "my-server",
-      "type": "stdio",
-      "command": "/path/to/mcp-server"
-    }
-  ]
-}
-```
+**Configuration method:** `mcp add <name> --type stdio|http|sse …` in
+`crushrc` (see [Configuration: `crushrc`](#configuration-crushrc)), or the
+`mcp` object of the legacy JSON configuration. Source: <https://github.com/charmbracelet/crush/tree/main/docs> (Crush v0.105.0, the latest release), checked
+2026-12-04.
 
 ### Credentials
 
@@ -152,14 +186,11 @@ Crush supports multiple AI provider authentication:
 
 **Configuration storage:**
 
-Credentials and settings are stored in JSON configuration files:
-
-- **Linux/macOS**: `~/.config/crush/config.json` (likely)
-- **Windows**: `%APPDATA%\crush\config.json` (likely)
+Providers and models are configured in `crushrc` (`provider add …`,
+`model large|small <provider>/<id>`), or in the legacy JSON's `providers` and
+`models` objects; see [Configuration: `crushrc`](#configuration-crushrc).
 
 **Privacy**: Crush emphasizes local storage; no data sent to Charm's servers beyond basic functionality.
-
-**Investigation needed** to document exact file paths and configuration structure.
 
 ### Known issues and quirks
 
@@ -201,12 +232,11 @@ scoop install crush
 This document requires hands-on testing to complete. Key next steps:
 
 1. Install Crush and capture `crush --help` output
-2. Locate and document configuration file paths
-3. Test MCP server configuration
-4. Examine session management capabilities
-5. Document API key configuration for various providers
-6. Test with mock LLM API server
-7. Investigate possibility of adding to nixpkgs or creating custom derivation
+2. Test MCP server configuration
+3. Examine session management capabilities
+4. Document API key configuration for various providers
+5. Test with mock LLM API server
+6. Investigate possibility of adding to nixpkgs or creating custom derivation
 
 **Note**: Crush is available in the nix-ai-tools flake and has been added to Agent Harbor's flake.nix.
 

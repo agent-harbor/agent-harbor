@@ -4,7 +4,7 @@
 //! The `docusign-pandadoc` connector (`docusign-pandadoc-legal` Extension):
 //! contract intake on PandaDoc and DocuSign eSignature, and the clause diff
 //! of a contract against a playbook; and, in `write-gated` mode, two
-//! PandaDoc write tools (below).
+//! PandaDoc and two DocuSign write tools (below).
 //!
 //! - **PandaDoc** (<https://developers.pandadoc.com/reference/about>) with an
 //!   OAuth access token in `PANDADOC_ACCESS_TOKEN`, sent as a bearer token
@@ -22,7 +22,8 @@
 //!   no DocuSign client: it lists the DocuSign tools and checks their
 //!   arguments, and a call that would reach DocuSign is a tool error that
 //!   sends nothing ([`DOCUSIGN_TENANT_HOST_PENDING`]), as for Salesforce. The
-//!   DocuSign listing function ([`list_envelopes`]) is complete over a
+//!   DocuSign functions (the listing [`list_envelopes`] and the writes
+//!   [`create_draft_envelope`] and [`send_envelope`]) are complete over a
 //!   [`JsonApi`]; only this crate's tests construct one.
 //! - **Clause diff** (`legal.clauses.diff`): a read tool that sends nothing,
 //!   comparing a contract's Markdown with a playbook clause by clause
@@ -30,24 +31,33 @@
 //!
 //! **Write tools** (`specs/Department-SaaS-Connectors.md` § Legal and
 //! knowledge connector handlers, "The write-gated mode" and "Write tools";
-//! M6 S2, approval pending). In `write-gated` mode the handler also lists
-//! the PandaDoc [`WRITE_TOOLS`], after the read tier: a document created from
-//! a template ([`create_document_from_template`], capability
-//! `contracts.draft`) and a document sent for signature ([`send_document`],
-//! capability `contracts.send`), both decided under `legal.approve`. The
-//! Connector Tool Gateway holds each as a proposal, and the handler runs one
-//! only as the execution of an approved proposal ([`crate::approved`]); any
-//! other call of one is the not-executed tool error and sends nothing. In
-//! `read-only` mode they are not listed, so a call of one is an unknown tool.
-//! The executor runs them with `pandadoc-write-oauth` (scopes `read` and
-//! `write`), injected into the same [`PANDADOC_CREDENTIAL_ENV`] the session's
-//! read-only `pandadoc-oauth` uses. PandaDoc takes no idempotency key, so the
-//! proposal id is only returned with the result.
+//! M6 S2 and S3a, approval pending). In `write-gated` mode the handler also
+//! lists the [`WRITE_TOOLS`], after the read tier: a PandaDoc document
+//! created from a template ([`create_document_from_template`]) and a DocuSign
+//! draft envelope from a template ([`create_draft_envelope`]), capability
+//! `contracts.draft`; a PandaDoc document sent for signature
+//! ([`send_document`]) and a DocuSign draft envelope sent
+//! ([`send_envelope`]), capability `contracts.send`; all decided under
+//! `legal.approve`. The Connector Tool Gateway holds each as a proposal, and
+//! the handler runs one only as the execution of an approved proposal
+//! ([`crate::approved`]); any other call of one is the not-executed tool
+//! error and sends nothing. In `read-only` mode they are not listed, so a
+//! call of one is an unknown tool. The executor runs a PandaDoc write with
+//! `pandadoc-write-oauth` (scopes `read` and `write`), injected into the
+//! [`PANDADOC_CREDENTIAL_ENV`] the session's read-only `pandadoc-oauth` uses.
+//! DocuSign's executor credential (`docusign-write-oauth`, into
+//! [`DOCUSIGN_CREDENTIAL_ENV`]) is not declared until M6 S3b. Each provider's
+//! client holds only its own variable's credential, so a DocuSign request can
+//! never carry PandaDoc's token. Neither provider takes an idempotency key,
+//! so the proposal id is only returned with the result. An approved DocuSign
+//! write checks its arguments and then, in a build with no DocuSign client
+//! (every production build), is [`DOCUSIGN_TENANT_HOST_PENDING`]; over a
+//! client whose variable is unset it is the missing-credential tool error,
+//! with nothing sent.
 //!
-//! The DocuSign write tools ([`BLOCKED_ON_DECISION_O`]: a draft envelope and
-//! its send) belong to a later slice of M6 (S3): until it is built they are
-//! in no manifest tier (the gateway refuses them as unclassified), listed in
-//! no mode, and sent by no function.
+//! Operator decision (a) (no DocuSign session credential, its read run by
+//! the executor) is not built here yet (M6 S3b): the read is still served to
+//! the session, as built.
 
 use std::sync::Arc;
 
@@ -89,19 +99,35 @@ pub const READ_TOOLS: &[&str] = &[
 ];
 
 /// The write tools, listed in `write-gated` mode only and run only as an
-/// approved execution, in the order the manifest's write tier names them.
-/// Neither is idempotent: a second create adds a second document, and what
-/// PandaDoc answers to a second send of a sent document is not documented.
+/// approved execution, in the order the manifest's write tier names them:
+/// the PandaDoc writes (M6 S2), then the DocuSign writes (M6 S3a). None is
+/// idempotent: a second create adds a second document or envelope, what
+/// PandaDoc answers to a second send of a sent document is not documented,
+/// and DocuSign's send is a status read and a `PUT`, two requests.
 pub const WRITE_TOOLS: &[&str] = &[
     "pandadoc.documents.create_from_template",
     "pandadoc.documents.send",
+    "docusign.envelopes.create_draft",
+    "docusign.envelopes.send",
 ];
 
-/// The DocuSign write tools (a draft envelope from a template, and its
-/// send), which waited on operator decision O and whose slice of M6's write
-/// tools (S3) is not built: in no tier, never listed or executed.
-pub const BLOCKED_ON_DECISION_O: &[&str] =
-    &["docusign.envelopes.create_draft", "docusign.envelopes.send"];
+/// The longest DocuSign email subject, in characters (DocuSign's own limit;
+/// a longer one is refused, not truncated).
+pub const MAX_EMAIL_SUBJECT_CHARS: usize = 100;
+
+/// The longest DocuSign email message (`emailBlurb`), in characters.
+pub const MAX_EMAIL_BLURB_CHARS: usize = 10_000;
+
+/// The most template roles one draft envelope fills.
+pub const MAX_TEMPLATE_ROLES: usize = 50;
+
+/// The longest template role name or signer name, in characters.
+pub const MAX_TEMPLATE_ROLE_TEXT_CHARS: usize = 100;
+
+/// The status a draft envelope is created in, and the only one
+/// [`send_envelope`] sends from: `created` saves a draft and sends nothing to
+/// a recipient.
+pub const DOCUSIGN_DRAFT_STATUS: &str = "created";
 
 /// The longest document name a create accepts, in characters.
 pub const MAX_DOCUMENT_NAME_CHARS: usize = 255;
@@ -234,6 +260,24 @@ fn recipients_schema() -> Value {
     })
 }
 
+/// The schema of `template_roles` ([`create_draft_envelope`]).
+fn template_roles_schema() -> Value {
+    json!({
+        "type": "array",
+        "minItems": 1,
+        "maxItems": MAX_TEMPLATE_ROLES,
+        "description": "The template's roles to fill, each role name at most once, with its signer.",
+        "items": object_schema(
+            json!({
+                "role_name": bounded_text_schema(MAX_TEMPLATE_ROLE_TEXT_CHARS, "The template role, as the template names it."),
+                "name": bounded_text_schema(MAX_TEMPLATE_ROLE_TEXT_CHARS, "The signer's name."),
+                "email": {"type": "string", "format": "email", "description": "The signer's plain address (local@domain)."},
+            }),
+            &["role_name", "name", "email"],
+        ),
+    })
+}
+
 /// The schema of `tokens` ([`create_document_from_template`]).
 fn tokens_schema() -> Value {
     json!({
@@ -338,6 +382,31 @@ impl ConnectorHandler for DocusignPandadocConnector {
                         &["document_id"],
                     ),
                 ),
+                tool(
+                    "docusign.envelopes.create_draft",
+                    "Create a DocuSign draft envelope from a template, with a signer in each named template role; a draft is saved and nothing is sent to anyone. Write-gated: held as a contracts.draft proposal for legal.approve.",
+                    object_schema(
+                        json!({
+                            "account_id": id_schema("The DocuSign account (its API account id)."),
+                            "template_id": id_schema("The template."),
+                            "email_subject": bounded_text_schema(MAX_EMAIL_SUBJECT_CHARS, "The envelope's email subject (DocuSign's limit, not truncated)."),
+                            "email_blurb": bounded_text_schema(MAX_EMAIL_BLURB_CHARS, "The envelope's email message."),
+                            "template_roles": template_roles_schema(),
+                        }),
+                        &["account_id", "template_id", "email_subject", "template_roles"],
+                    ),
+                ),
+                tool(
+                    "docusign.envelopes.send",
+                    "Send a DocuSign draft envelope (status created) to its recipients; DocuSign emails them. Write-gated: held as a contracts.send proposal for legal.approve.",
+                    object_schema(
+                        json!({
+                            "account_id": id_schema("The DocuSign account (its API account id)."),
+                            "envelope_id": id_schema("The envelope, which must be a draft (status created)."),
+                        }),
+                        &["account_id", "envelope_id"],
+                    ),
+                ),
             ]);
         }
         tools
@@ -359,7 +428,7 @@ impl ConnectorHandler for DocusignPandadocConnector {
             // Only an approved proposal's execution runs a write; any other
             // call of one sends nothing (`crate::approved`).
             name if WRITE_TOOLS.contains(&name) => match call.approved_execution.as_deref() {
-                Some(key) => write(&self.pandadoc, name, arguments, key).await,
+                Some(key) => self.write(name, arguments, key).await,
                 None => Err(write_tool_not_executed_here(name)),
             },
             other => Err(ToolError::failed(format!(
@@ -715,23 +784,215 @@ pub async fn send_document(
     ))
 }
 
-/// Run write tool `name` as an approved proposal's execution, under its
-/// idempotency key `key` (the proposal id, [`crate::approved`]). Only
-/// [`ConnectorHandler::call_tool`] calls this, and only for a call the server
-/// marked as the approved execution.
-async fn write(
-    api: &JsonApi,
-    name: &str,
-    arguments: &Map<String, Value>,
-    key: &str,
-) -> Result<ToolOutput, ToolError> {
-    match name {
-        "pandadoc.documents.create_from_template" => {
-            create_document_from_template(api, arguments, key).await
+impl DocusignPandadocConnector {
+    /// Run write tool `name` as an approved proposal's execution, under its
+    /// idempotency key `key` (the proposal id, [`crate::approved`]). Only
+    /// [`ConnectorHandler::call_tool`] calls this, and only for a call the
+    /// server marked as the approved execution. A DocuSign write's arguments
+    /// and key are checked first, so a malformed call is `-32602` in every
+    /// build; a valid one is [`DOCUSIGN_TENANT_HOST_PENDING`] in a build with
+    /// no DocuSign client, having sent nothing.
+    async fn write(
+        &self,
+        name: &str,
+        arguments: &Map<String, Value>,
+        key: &str,
+    ) -> Result<ToolOutput, ToolError> {
+        match name {
+            "pandadoc.documents.create_from_template" => {
+                create_document_from_template(&self.pandadoc, arguments, key).await
+            }
+            "pandadoc.documents.send" => send_document(&self.pandadoc, arguments, key).await,
+            "docusign.envelopes.create_draft" => {
+                check_idempotency_key(key)?;
+                draft_envelope_request(arguments)?;
+                match &self.docusign {
+                    Some(api) => create_draft_envelope(api, arguments, key).await,
+                    None => Err(ToolError::failed(DOCUSIGN_TENANT_HOST_PENDING)),
+                }
+            }
+            "docusign.envelopes.send" => {
+                check_idempotency_key(key)?;
+                envelope_path(arguments)?;
+                match &self.docusign {
+                    Some(api) => send_envelope(api, arguments, key).await,
+                    None => Err(ToolError::failed(DOCUSIGN_TENANT_HOST_PENDING)),
+                }
+            }
+            other => Err(write_tool_not_executed_here(other)),
         }
-        "pandadoc.documents.send" => send_document(api, arguments, key).await,
-        other => Err(write_tool_not_executed_here(other)),
     }
+}
+
+/// The path and body of `POST /restapi/v2.1/accounts/{account_id}/envelopes`
+/// for `docusign.envelopes.create_draft`, checked against its rule
+/// (`specs/Department-SaaS-Connectors.md` § Legal and knowledge connector
+/// handlers, "Write tools"): `account_id` and `template_id` ids;
+/// `email_subject` 1 to [`MAX_EMAIL_SUBJECT_CHARS`] characters (DocuSign's
+/// limit, refused rather than truncated); `email_blurb`, optional, 1 to
+/// [`MAX_EMAIL_BLURB_CHARS`]; `template_roles` 1 to [`MAX_TEMPLATE_ROLES`]
+/// objects of exactly `role_name` (unique, 1 to
+/// [`MAX_TEMPLATE_ROLE_TEXT_CHARS`] characters), `name` (as long) and `email`
+/// (a plain address). No text may be blank. The body names exactly those
+/// fields under DocuSign's names, `emailBlurb` only when given, and the
+/// constant `status` [`DOCUSIGN_DRAFT_STATUS`], which saves a draft and sends
+/// nothing to a recipient: never `transactionId`, documents or any other
+/// field. Pure.
+/// <https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/envelopes/create/>
+pub fn draft_envelope_request(
+    arguments: &Map<String, Value>,
+) -> Result<(String, Value), ToolError> {
+    let args = Args::new(
+        arguments,
+        &[
+            "account_id",
+            "template_id",
+            "email_subject",
+            "email_blurb",
+            "template_roles",
+        ],
+    )?;
+    let account = args.req_id("account_id")?;
+    let template = args.req_id("template_id")?;
+    let subject = args.req_text("email_subject", MAX_EMAIL_SUBJECT_CHARS)?;
+    let blurb = opt_nonblank_text(&args, "email_blurb", MAX_EMAIL_BLURB_CHARS)?;
+    let mut role_names = std::collections::BTreeSet::new();
+    let mut roles = Vec::new();
+    for (index, role) in
+        args.req_objects("template_roles", MAX_TEMPLATE_ROLES)?.into_iter().enumerate()
+    {
+        let what = format!("template_roles[{index}]");
+        let fields = Args::new(role, &["role_name", "name", "email"])
+            .map_err(|error| invalid(format!("{what}: {error}")))?;
+        let role_name = nested_text(&fields, &what, "role_name", MAX_TEMPLATE_ROLE_TEXT_CHARS)?;
+        let name = nested_text(&fields, &what, "name", MAX_TEMPLATE_ROLE_TEXT_CHARS)?;
+        let email = fields.opt_str("email").ok().flatten().filter(|email| is_plain_email(email));
+        let Some(email) = email else {
+            return Err(invalid(format!(
+                "{what}: `email` is required and must be a plain address (local@domain)"
+            )));
+        };
+        if !role_names.insert(role_name) {
+            return Err(invalid(format!(
+                "{what}: the template role {role_name:?} is named twice"
+            )));
+        }
+        roles.push(json!({"roleName": role_name, "name": name, "email": email}));
+    }
+    let mut body = Map::new();
+    body.insert("templateId".into(), Value::String(template.to_string()));
+    body.insert("templateRoles".into(), Value::Array(roles));
+    body.insert("emailSubject".into(), Value::String(subject.to_string()));
+    if let Some(blurb) = blurb {
+        body.insert("emailBlurb".into(), Value::String(blurb.to_string()));
+    }
+    body.insert(
+        "status".into(),
+        Value::String(DOCUSIGN_DRAFT_STATUS.to_string()),
+    );
+    Ok((
+        format!("/restapi/{DOCUSIGN_API_VERSION}/accounts/{account}/envelopes"),
+        Value::Object(body),
+    ))
+}
+
+/// The path of one envelope, `/restapi/v2.1/accounts/{account_id}/envelopes/
+/// {envelope_id}`, for `docusign.envelopes.send`, checked against its rule:
+/// exactly `account_id` and `envelope_id`, both ids. Both the status read and
+/// the send use it. Pure.
+pub fn envelope_path(arguments: &Map<String, Value>) -> Result<String, ToolError> {
+    let args = Args::new(arguments, &["account_id", "envelope_id"])?;
+    let account = args.req_id("account_id")?;
+    let envelope = args.req_id("envelope_id")?;
+    Ok(format!(
+        "/restapi/{DOCUSIGN_API_VERSION}/accounts/{account}/envelopes/{envelope}"
+    ))
+}
+
+/// The `envelope` record of a DocuSign write's answer:
+/// `{source, kind, source_id, status, status_changed_at}`, where
+/// `status_changed_at` is the answer's `statusDateTime` (`null` when it has
+/// none, as an update's answer does).
+fn envelope_write_record(answer: &Value) -> Value {
+    json!({
+        "source": "docusign",
+        "kind": "envelope",
+        "source_id": text(answer, "/envelopeId"),
+        "status": text(answer, "/status"),
+        "status_changed_at": text(answer, "/statusDateTime"),
+    })
+}
+
+/// `docusign.envelopes.create_draft`: `POST …/envelopes` with
+/// [`draft_envelope_request`]. The result is the `envelope` record of
+/// DocuSign's answer (an `EnvelopeSummary`: `envelopeId`, `status`
+/// `created`, `statusDateTime`). Not idempotent: a second send creates a
+/// second draft.
+pub async fn create_draft_envelope(
+    api: &JsonApi,
+    arguments: &Map<String, Value>,
+    idempotency_key: &str,
+) -> Result<ToolOutput, ToolError> {
+    check_idempotency_key(idempotency_key)?;
+    let (path, body) = draft_envelope_request(arguments)?;
+    let answer = api.send_json(Method::POST, &path, &body).await?;
+    let record = envelope_write_record(&answer);
+    Ok(write_output(
+        CONNECTOR,
+        "envelope",
+        record,
+        answer,
+        idempotency_key,
+        false,
+    ))
+}
+
+/// `docusign.envelopes.send`: reads the envelope (`GET` of
+/// [`envelope_path`],
+/// <https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/envelopes/get/>)
+/// and, only when its status is [`DOCUSIGN_DRAFT_STATUS`], sends it with
+/// `PUT` of the same path and exactly `{"status": "sent"}` ("To send a draft
+/// envelope",
+/// <https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/envelopes/update/>).
+/// An envelope in any other status (one already sent, as a send repeated
+/// after a lost answer finds it, included) is a tool error naming that
+/// status, after the read alone; a refused read is DocuSign's provider error
+/// and nothing is written. The result is the `envelope` record with
+/// `source_id` from the answer's `envelopeId` and status `sent`. Not
+/// idempotent: the read and the `PUT` are two requests.
+pub async fn send_envelope(
+    api: &JsonApi,
+    arguments: &Map<String, Value>,
+    idempotency_key: &str,
+) -> Result<ToolOutput, ToolError> {
+    check_idempotency_key(idempotency_key)?;
+    let path = envelope_path(arguments)?;
+    let envelope = api.get(&path).await?;
+    let status = envelope.get("status").and_then(Value::as_str);
+    if status != Some(DOCUSIGN_DRAFT_STATUS) {
+        let shown = status.unwrap_or("unknown");
+        return Err(ToolError::Failed {
+            message: format!(
+                "the DocuSign envelope is `{shown}`, not `{DOCUSIGN_DRAFT_STATUS}`: only a draft \
+                 envelope can be sent. Nothing was written."
+            ),
+            details: Some(json!({
+                "envelope_id": text(&envelope, "/envelopeId"),
+                "envelope_status": status,
+            })),
+        });
+    }
+    let answer = api.send_json(Method::PUT, &path, &json!({"status": "sent"})).await?;
+    let mut record = envelope_write_record(&answer);
+    record["status"] = Value::String("sent".to_string());
+    Ok(write_output(
+        CONNECTOR,
+        "envelope",
+        record,
+        answer,
+        idempotency_key,
+        false,
+    ))
 }
 
 /// A checked `docusign.envelopes.list` request.

@@ -1,0 +1,44 @@
+#+TITLE: The recording-tail wake test misses its 20 ms bound on a loaded host
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-04
+  :observed_in: =nixos-ci-bare-002=, 2026-11-27 about 09:27Z, at =93f5ddfffc= (branch =hub-perf-f10=, landed on =agents= as =0ff3814005=), load average 65.00 / 71.22 / 71.74
+  :area: =crates/ah-rest-server/src/handlers/sessions.rs=, test =handlers::sessions::tests::the_recording_tail_reads_an_event_within_20_ms_of_its_recording= (added by =69b896268a=, HHP-M4's wake of the legacy recording tail)
+  :END:
+
+* Observed
+
+  - The test failed once with "took 95.938293ms" against its 20 ms bound
+    (=assert!(elapsed < Duration::from_millis(20))=). It was the only failure
+    in the run: "94 tests run: 93 passed, 1 failed". The host's load average
+    was 65 at the time, from other users' builds.
+  - The same commit passed the test on quiet hosts: 5 runs out of 5 on
+    =nixos-ci-bare-001=, and again on =nixos-ci-bare-002= after the load
+    dropped. Later merges of the branch (=eaf2aea171=, =05800f6f3d=,
+    =ac0e566fa7=) passed it on =nixos-ci-bare-001=.
+  - The timed interval covers =AhrEventWriterRegistry::write_event= (encode
+    and write the record), =ActiveSession::notify_recorded= and the tail's
+    wake, read and decode, with a 10 s poll, so only the wake can deliver in
+    time. On a loaded host the tokio worker and the blocking write both wait
+    for a CPU, and the 20 ms bound measures the scheduler as much as the wake.
+
+* Expected
+
+  - The bound is the HHP-M4 target, HPA-AREQ2's 20 ms fanout p99
+    (=milestones/2026-11-24-Hub-Hot-Path-Performance.milestones.org=, HHP-M4).
+    The test exists to catch a tail that falls back to its poll, which takes
+    seconds here (the 10 s poll), not tens of milliseconds.
+  - The hub-perf lead kept the bound unchanged (2026-11-27): a failure of this
+    test on a busy host is load, not a regression, until it fails on a quiet
+    host. Rerun it alone on a quiet host before treating it as a regression:
+    =just test-rust-package-focused ah-rest-server the_recording_tail_reads_an_event_within_20_ms_of_its_recording=.
+
+* Notes
+
+  - Fixing the flakiness means changing what the test measures or how. For
+    example, the bound could be set between the wake's milliseconds and the
+    poll's 10 s, or the test could report the elapsed time against the fallback
+    poll. That changes the HHP-M4 test the milestone names, so it is the
+    hub-perf lead's decision, and no change is made here.

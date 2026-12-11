@@ -22,6 +22,7 @@ import {
   type Milestone,
   type PlanProgress,
 } from '@agent-harbor/webui-shared/viewmodel/milestone-vm';
+import { sessionHandleDisplay } from '@agent-harbor/webui-shared/lib/session-handle';
 import type { SessionInfo } from '@agent-harbor/webui-shared/viewmodel/session-breadcrumbs-vm';
 import {
   isFinished,
@@ -275,13 +276,24 @@ export function sessionCardRecord(node: {
 
 /**
  * A session row after one lifecycle change (OBS-M16): its status, its last
- * activity and its card's record follow the change; the title, parent,
- * branch and the rest stay as read. A change that moves neither (an executor
- * change replayed) returns the same row, so nothing redraws.
+ * activity and its card's record follow the change; so does its handle when
+ * the frame carries one (a rename is published as a change with the status
+ * unchanged, SH-AREQ8 and WSID-AREQ1), and a frame without one keeps the
+ * handle the row has. The title, parent, branch and the rest stay as read. A
+ * change that moves none of these (an executor change replayed) returns the
+ * same row, so nothing redraws.
  */
 export function applyLifecycleChange(row: TreeSession, event: SessionLifecycleEvent): TreeSession {
   const lastActivityAt = event.updatedAt ?? event.endedAt ?? event.at;
-  if (row.status === event.status && (!lastActivityAt || row.lastActivityAt === lastActivityAt))
+  const handle = sessionHandleDisplay(event);
+  const handleMoved =
+    handle !== undefined &&
+    (row.handle?.text !== handle.text || row.handle.superseded !== handle.superseded);
+  if (
+    !handleMoved &&
+    row.status === event.status &&
+    (!lastActivityAt || row.lastActivityAt === lastActivityAt)
+  )
     return row;
   const record = row.record
     ? {
@@ -289,12 +301,14 @@ export function applyLifecycleChange(row: TreeSession, event: SessionLifecycleEv
         status: event.status,
         ...(event.updatedAt ? { updatedAt: event.updatedAt } : {}),
         ...(event.endedAt ? { ended_at: event.endedAt } : {}),
+        ...(handleMoved ? { handle: event.handle } : {}),
       }
     : undefined;
   return {
     ...row,
     status: event.status,
     ...(lastActivityAt ? { lastActivityAt } : {}),
+    ...(handleMoved ? { handle } : {}),
     ...(record ? { record } : {}),
   };
 }

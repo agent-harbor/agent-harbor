@@ -564,6 +564,44 @@ describe('the sessions on the lifecycle feed (OBS-M16)', () => {
     lifecycle.remove('sess-live-sse');
     await waitFor(() => expect(row('sess-live-sse', 'session')).toBeNull());
   });
+
+  // SH-AREQ8, WSID-AREQ1 (ux-home and agent-upgrades, 2026-12-03): a rename is
+  // a frame with the status unchanged and the new handle; the row takes its
+  // name from the frame, without reading the session again, and a frame
+  // without a handle keeps the one the row has.
+  it('sh_areq8_renames_a_row_from_the_frame_without_a_read', async () => {
+    const lifecycle = createStandInLifecycle(createFixtureHomeApi());
+    const { sidebar, row, loaded } = setup({ kind: 'new' }, { lifecycle });
+    await loaded();
+    const title = () =>
+      sidebar.querySelector<HTMLElement>('[data-id="sess-named"] [data-row-title]')?.textContent;
+
+    lifecycle.start({
+      id: 'sess-named',
+      title: 'Fix the parser',
+      status: 'running',
+      inbox: 0,
+      handle: {
+        text: 'build-07:fix-parser@mgr',
+        name: 'fix-parser@mgr',
+        qualifier: 'build-07',
+        superseded: false,
+      },
+    });
+    await waitFor(() => expect(title()).toBe('fix-parser@mgr'));
+    const named = row('sess-named', 'session')!;
+
+    lifecycle.rename('sess-named', 'build-07:fix-lexer@mgr');
+    await waitFor(() => expect(title()).toBe('fix-lexer@mgr'));
+    expect(named.getAttribute('data-handle')).toBe('build-07:fix-lexer@mgr');
+    // The same row, updated in place.
+    expect(row('sess-named', 'session')).toBe(named);
+
+    // A status frame carries no handle here: the row keeps the new name.
+    lifecycle.setStatus('sess-named', 'paused');
+    await waitFor(() => expect(named.getAttribute('data-status')).toBe('paused'));
+    expect(title()).toBe('fix-lexer@mgr');
+  });
 });
 
 describe('the widened sidebar (the operator, 2026-11-18)', () => {

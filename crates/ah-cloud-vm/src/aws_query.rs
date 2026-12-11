@@ -316,6 +316,12 @@ pub struct StsCredentials {
     pub session_token: String,
     /// `Expiration`.
     pub expiration: DateTime<Utc>,
+    /// `AssumedRoleUser/Arn`: the session's own principal
+    /// (`arn:aws:sts::<account>:assumed-role/<role>/<session name>`), which
+    /// `AssumeRole` and `AssumeRoleWithWebIdentity` report
+    /// (<https://docs.aws.amazon.com/STS/latest/APIReference/API_AssumedRoleUser.html>);
+    /// `None` when the response names none.
+    pub assumed_role_arn: Option<String>,
 }
 
 /// Parse the `<Credentials>` of an `AssumeRole*` response.
@@ -324,7 +330,16 @@ pub fn parse_sts_credentials(xml: &str) -> Result<StsCredentials, String> {
     let field =
         |name: &str| xml_text(&doc, name).ok_or_else(|| format!("the response has no <{name}>"));
     let expiration = field("Expiration")?;
+    // The `Arn` inside `AssumedRoleUser`, not any other `Arn` of the response.
+    let assumed_role_arn = doc
+        .descendants()
+        .find(|n| n.has_tag_name("AssumedRoleUser"))
+        .and_then(|user| user.children().find(|n| n.has_tag_name("Arn")))
+        .and_then(|n| n.text())
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty());
     Ok(StsCredentials {
+        assumed_role_arn,
         access_key_id: field("AccessKeyId")?,
         secret_access_key: field("SecretAccessKey")?,
         session_token: field("SessionToken")?,
