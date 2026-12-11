@@ -1,0 +1,67 @@
+#+TITLE: Windows-Terminal.md swaps =split-pane -H= and =-V=, and the backend follows it, so its horizontal and vertical splits are the reverse of every other backend's
+# cspell:ignore hsplit
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 6f500b6726
+  :area: crates/ah-mux/src/windows_terminal.rs (=split_pane=), specs/Terminal-Multiplexers/Windows-Terminal.md (recipe)
+  :spec: =specs/Terminal-Multiplexers/Windows-Terminal.md= § Capabilities Summary, § Creating a New Tab With Split Layout; =specs/CLI/session.md= § PLACEMENT
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-tmux, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+  - The page's recipe (=specs/Terminal-Multiplexers/Windows-Terminal.md:37-41@6f500b6726=) has
+    "Right split for TUI" run =split-pane -H= and "Focus left and split bottom for logs" run
+    =split-pane -V=. The command-line reference the page cites ([1]) defines =-H=/=--horizontal= as a
+    horizontal split, the new pane below (=[-]=), and =-V=/=--vertical= as a vertical split, the new pane
+    beside (=[|]=).
+  - The backend maps =SplitDirection::Vertical= to =-H= and =Horizontal= (and =Auto=) to =-V=
+    (=crates/ah-mux/src/windows_terminal.rs:165-171@6f500b6726=), as the page labels them, so
+    =Vertical= gives a pane below and =Horizontal= a pane beside.
+  - Every other backend maps =Horizontal= to a pane below and =Vertical= to a pane beside
+    (=crates/ah-mux/src/*.rs@6f500b6726=): tmux =-v=/=-h= (=tmux.rs:1379-1380=), WezTerm
+    =--bottom=/=--right= (=wezterm.rs:668-673=), zellij and GNU screen =down=/=right=
+    (=zellij.rs:1104-1105=, =screen.rs:496-497=), kitty =hsplit=/=vsplit= (=kitty.rs:774-775=), iTerm2
+    =split horizontally=/=vertically= (=iterm2.rs:344-345=), Tilix =session-add-down=/=-right=
+    (=tilix.rs:221-222=), Vim and Neovim =split=/=vsplit= (=vim.rs:206-207=, =neovim.rs:147-148=),
+    Emacs =split-window-below=/=-right= (=emacs.rs:139-140=).
+  - No test covers the mapping (=windows_terminal.rs:270-292= has only a version test).
+
+  Impact: Under Windows Terminal =--split horizontal= opens the pane beside the current one and
+  =--split vertical= (also the arena default) below it.
+
+* Expected
+  - =specs/CLI/session.md:577-578@6f500b6726=: "=horizontal= puts a new pane below the current one,
+    =vertical= and =auto= beside it."
+  - =specs/CLI/tui.md:73@6f500b6726=: an arena launch defaults to =SplitMode::Vertical=, and
+    =specs/ArenaMode.md:12@6f500b6726= shows the two outputs "side-by-side".
+  - The recipe in Windows-Terminal.md:37-41 corrected: =split-pane -V= for the right split, =-H= for
+    the bottom one; the backend then maps =Horizontal= to =-H= and =Vertical= to =-V=.
+
+* Evidence
+  Nothing was run: the finding is inferred from reading the code and the specifications at
+  agent-harbor 6f500b6726.
+  Inferred from code reading and the Windows Terminal command-line reference, not executed (no
+  Windows host).
+  - =sed -n 160,171p crates/ah-mux/src/windows_terminal.rs=
+  - =rg -n -A3 'SplitDirection::Horizontal =>' crates/ah-mux/src/=
+
+* Related
+  - =crates/ah-domain-types/src/task.rs:340-343@6f500b6726= documents =SplitMode::Horizontal= as
+    "side by side" and =Vertical= as "top/bottom", the reverse of =CLI/session.md:577= and of the ten
+    other backends (it describes what Windows Terminal does today); the comments "Always vertical for
+    logs (bottom)" in =crates/ah-tui-multiplexer/src/lib.rs:287,458@6f500b6726= say the same. They need
+    the same correction.
+  - =issues/2026-12-10-windows-terminal-open-window-runs-no-init-command-and-neither-it-nor-split-pane-targets-a-window-with-w.org=
+
+* Confirmation
+  Not yet confirmed.
+
+  A unit test with a fake =wt= on =PATH= that logs its argv: =split_pane(..,
+  SplitDirection::Horizontal, ..)= must pass =-H= and =Vertical= =-V=. A table test over every
+  backend's mapping (pane below for =Horizontal=, beside for =Vertical=) would keep the eleven in
+  step.

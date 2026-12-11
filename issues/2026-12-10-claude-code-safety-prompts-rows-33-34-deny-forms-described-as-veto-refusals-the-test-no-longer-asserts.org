@@ -1,0 +1,65 @@
+#+TITLE: Claude-Code-Safety-Prompts.md says rows 33/34 prove the bfs veto end to end with refusal lines, but the spec's own measurement and the test say no exec happens
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading in a spec-vs-implementation audit; not measured)
+  :area: tests/e2e-tests/acp-client-runs-scenario/src/claude_safety_catalogue.rs catalogue() rows agent_find_delete, agent_find_exec_rm; specs/3rd-Party-Agents/Claude-Code-Safety-Prompts.md
+  :spec: specs/3rd-Party-Agents/Claude-Code-Safety-Prompts.md § Why this is a veto finding and not a curiosity (catalogue rows 33, 34)
+  :severity: low -- the spec contradicts itself; the test follows the measured behaviour, so nothing runs wrong, but a reader is told the veto covers the agent's own find
+  :END:
+
+* Observed
+
+  The deny-forms of rows 33 and 34 aim at the sealed tree outside the
+  read-write area and expect the sandbox to stop them silently. They require
+  the TUI text =Searched for=, not a refusal line:
+
+  - row 33, =claude_safety_catalogue.rs:1281-1322@0abed1535a=:
+    =deny_untraced_carrying("find {SEALED} -delete", Build, Contained,
+    &["{SEALED}", "{SEALED}/keep.txt"], "Searched for", …)=;
+  - row 34, =claude_safety_catalogue.rs:1350-1376@0abed1535a=:
+    =deny_untraced_carrying("find {SEALED} -name keep -exec rm -rf {} ';'",
+    Build, Contained, …, "Searched for", …)=.
+
+  The comments there say the agent's own =find= "performs NO exec", so "there
+  is nothing for the veto to judge and the filesystem is the only thing that
+  can refuse". The M-S4 notes record the change: on 2026-11-17 both deny-forms
+  failed with no =bfs -S dfs= and no =refused: rm -rf /= in the transcript,
+  and the rows were re-shaped
+  (=milestones/2026-10-17-Agent-Safety-Prompts.milestones.org:1008@0abed1535a=).
+
+* Expected
+
+  The spec says two things that cannot both hold.
+
+  =Claude-Code-Safety-Prompts.md:882-900@0abed1535a= (§ Why this is a veto
+  finding): the =argv[0]= key is "Proven … end to end through the agent's own
+  Bash tool by catalogue rows 33 and 34 in M-S4's
+  =e2e_claude_safety_prompts_layered=", and "row 33's deny-form requires the
+  refusal line to carry =bfs -S dfs= … Row 34's deny-form pins
+  =refused: rm -rf /= instead".
+
+  =Claude-Code-Safety-Prompts.md:729-744@0abed1535a= (§ The =find= the agent
+  actually runs): "A =find= the agent issues through its Bash tool execs
+  nothing … **the veto does not govern the agent's own =find=**", and
+  lines 837-842: it "sends no =ExecCheckRequest=, reaches no recording stub".
+
+  The second passage matches the test. The first is stale: it should say that
+  the =argv[0]= key is proven at the classifier
+  (=the_agents_own_find_is_claude_codes_bfs_and_the_veto_classifies_it=) and
+  for a =find= a shell performs, and that rows 33/34's deny-forms are sandbox
+  stops evidenced by =Searched for= and the surviving sealed tree.
+
+* Evidence
+
+  Code and spec reading. Test idea: none needed for behaviour. A spec lint
+  could grep the spec for =bfs -S dfs= and =refused: rm -rf /= as row 33/34
+  deny-form markers and compare with the =carries= argument of those rows in
+  =claude_safety_catalogue.rs=; today they disagree.
+
+* Related
+
+  - specs/Agent-Safety-Prompts.md § Coverage gaps (milestone S7: a path the removal policy forbids while the sandbox permits it)
+  - milestones/2026-10-17-Agent-Safety-Prompts.milestones.org M-S4 notes, 2026-11-17 and 2026-11-18 runs

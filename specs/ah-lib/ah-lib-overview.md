@@ -254,7 +254,10 @@ become a data kind of their own, with their own schema, when they move into
 - **Each catalog states its refresh interval.** A catalog names how often its
   facts must be rechecked (`refresh-interval-days`). The world-data freshness
   check reports a catalog holding a fact whose `as-of` is older than that
-  interval. Stale data stays in use; the check only reports it.
+  interval. Stale data stays in use; the check only reports it. It checks
+  the copy of each catalog in effect (a refused copy is not in use, and the
+  loader reports it), against a day its caller gives
+  (`ah_world_data::check_provider_catalog_freshness`).
 
 ### Provider model catalogs (`world-data/providers/<provider>.toml`)
 

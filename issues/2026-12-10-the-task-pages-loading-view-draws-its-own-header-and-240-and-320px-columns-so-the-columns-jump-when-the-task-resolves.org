@@ -1,0 +1,78 @@
+#+TITLE: The task page's loading view draws its own header and 240/320 px columns, so the columns jump when the task resolves
+# cspell:ignore minmax
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =webui/app/src/pages/task-details/TaskDetailsPageView.tsx=, =webui/app/src/pages/task-details/TaskDetailsWarmPageView.tsx= (=TaskDetailsLoadingPageView=)
+  :spec: =specs/Design-System/WebUI/task-details.md= TDP-4 (§ 2.2 Page-level states)
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  While a task page loads, it shows =TaskDetailsLoadingPageView=
+  (=webui/app/src/pages/task-details/TaskDetailsPageView.tsx:173-221@70a2eb2cae=). It is the
+  fallback of the page's own wait (=:1160=) and of the warm item's =Suspense= and first
+  rebuild (=TaskDetailsWarmPageView.tsx:94,108@70a2eb2cae=).
+
+  - It does not draw the page's top bar (=PageTopBar=, =TaskDetailsPageView.tsx:1195=). It
+    draws its own row instead: a spinner, "Loading task details" and the id
+    (=:179-191=). The task route has no navbar of its own
+    (=webui/app/src/routes/(app).tsx:17-18,29@70a2eb2cae=, =hasOwnTopBar=), so the real top bar
+    appears only when the task resolves.
+  - Its grid is =md:grid-cols-[15rem_minmax(0,1fr)] xl:grid-cols-[15rem_minmax(0,1fr)_20rem]=
+    (=:195=): a 240 px left column from 768 px, and a 320 px right column only from 1280 px.
+  - The real shell is different. =ResizableShell= starts the left sidebar at 288 px
+    (=webui/shared/src/components/task-details/TaskDetailsShell.tsx:475@70a2eb2cae=,
+    =createSignal(288)=) and splits the rest evenly between centre and right sidebar
+    (=:479-491=, =right()=). Both sidebars sit beside the centre from 808 px
+    (=webui/shared/src/lib/shell-layout.ts:26-28,38-42@70a2eb2cae=, =SIDEBARS_SIDE_BY_SIDE_MIN_PX=,
+    =sidebarPresentation=).
+
+  So when the data arrives the left column grows from 240 to 288 px, the right column
+  changes width (320 px to about half the remaining room), and between 808 and 1279 px a
+  right column appears that was not there. The top bar row is also replaced.
+
+  Severity: medium. Every task open shows a layout jump; the spec forbids
+  exactly that.
+
+* Expected
+
+  =specs/Design-System/WebUI/task-details.md:93-99@70a2eb2cae= (TDP-4 Loading, PLB-AREQ2):
+  "the top bar, the column frames and the status bar paint at once; each region shows its
+  own skeleton at its real geometry (rows of the real height), never a full-page spinner
+  and never a layout jump when data arrives (no column changes width; content does not
+  shift by more than the skeleton's own rows)."
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - Read =TaskDetailsPageView.tsx:173-221=, =TaskDetailsShell.tsx:473-491=, =shell-layout.ts:15-55= at =70a2eb2cae=.
+  - Inferred from source, not measured.
+
+* Related
+
+  - =specs/Design-System/WebUI/spec-audit.md:655= notes only that the specs lack a visual
+    form for loading (a spec gap), not this code gap.
+  - The page-not-found state has the same problem of being drawn outside the shell:
+    =issues/2026-12-10-the-task-not-found-state-is-drawn-outside-the-shell-with-no-top-bar-tree-or-way-back.org=.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  - Reproduction: open =/tasks/<id>= at 1000 px with a slow =GET /sessions/{id}=. Compare the
+    left column's x-extent and the top bar before and after the task resolves. A right
+    column appears after it resolves.
+
+  - Test idea: a Playwright test that reads the width of the loading view's left column
+    and of =[data-testid=task-details-task-list-panel]= after load, and asserts they match
+    within 1 px; and that =[data-testid=task-details-header]= is present during loading.
+    A simpler fix path: render =TaskDetailsShell= with skeleton regions as the loading
+    view, so the geometry is the same by construction.

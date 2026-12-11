@@ -40,16 +40,26 @@
       xcodegen-cached = if isDarwin then nixpkgs-cached.xcodegen else pkgs.xcodegen;
       mpv-cached = if isDarwin then nixpkgs-cached.mpv else pkgs.mpv;
 
-      # nFPM <= 2.47.0 leaks Go's directory type bit into APK tar mode fields
-      # for `type: tree` contents. apk-tools rejects the resulting GNU/base-256
-      # headers. Keep the exact reviewed upstream fix pinned until it is part of
-      # the nFPM release provided by nixpkgs.
-      # https://github.com/goreleaser/nfpm/pull/1113
-      nfpmWithApkTreeModeFix = pkgs.nfpm.overrideAttrs (old: {
+      # Two reviewed upstream nFPM fixes, pinned until the nFPM release that
+      # nixpkgs provides carries them:
+      # - nFPM <= 2.47.0 leaks Go's directory type bit into APK tar mode
+      #   fields for `type: tree` contents, and apk-tools rejects the resulting
+      #   GNU/base-256 headers (https://github.com/goreleaser/nfpm/pull/1113);
+      # - nFPM < 2.48.0 writes no Arch `optdepend` for `recommends:` or
+      #   `suggests:` (https://github.com/goreleaser/nfpm/pull/1131).
+      nfpmWithUpstreamFixes = pkgs.nfpm.overrideAttrs (old: {
         patches = (old.patches or [ ]) ++ [
           (pkgs.fetchpatch {
             url = "https://github.com/goreleaser/nfpm/commit/0bd3097c0a3c81921c7cbb49527420ebbe8d2612.patch";
             hash = "sha256-jw0RsvNY5TOKVptv2YxUL7ueA3JDJccw3wu+dmdxqc8=";
+          })
+          # Arch packages carry `recommends:` and `suggests:` as `optdepend`
+          # (upstream #1131, released in v2.48.0; nixpkgs has 2.46.3). Every
+          # soft dependency is then an Arch optional dependency
+          # (specs/Packaging.md § System Dependencies, approved 2026-12-10).
+          (pkgs.fetchpatch {
+            url = "https://github.com/goreleaser/nfpm/commit/c2b09957b40d5f4391d46b05263b199ad0370dca.patch";
+            hash = "sha256-FZSz8yrZFV1QcyDfTBS82CtqZTyJ7vehSl9yo4HHlKE=";
           })
         ];
       });
@@ -522,7 +532,7 @@
           pkgs.zstd # For extracting Arch .pkg.tar.zst packages
           pkgs.squashfsTools # unsquashfs/mksquashfs for the AppImage tests (electron-builder takes mksquashfs from our toolset, nix/appimage-runtime.nix)
           # M17: nfpm for lightweight deb/rpm packaging from portable binaries
-          nfpmWithApkTreeModeFix # Packaging tool for creating .deb/.rpm/.apk files
+          nfpmWithUpstreamFixes # Packaging tool for creating .deb/.rpm/.apk files
           # dpkg for post-processing bundled .deb packages (adding symlinks)
           pkgs.dpkg # Provides dpkg-deb for extracting/repacking .deb files
           # pwsh runs the Windows release scripts' regression tests on Linux
@@ -1305,7 +1315,7 @@
           pkgs.apk-tools
           pkgs.pacman
           pkgs.rclone
-          nfpmWithApkTreeModeFix
+          nfpmWithUpstreamFixes
           pkgs.pkg-config
           pkgs.python3
           pkgs.cacert

@@ -1,0 +1,62 @@
+#+TITLE: The live output guard redirects at 10 MB with 30 head and 20 tail lines, where the spec says 1 MB with 20 and 10
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/Agent-Anti-Halting.md, crates/ah-command-trace-server/src/anti_halting/config.rs, crates/ah-command-trace-server/src/anti_halting/monitor.rs
+  :kind: divergence
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Agent-Anti-Halting.md vs ah-command-trace-server anti_halting
+  :END:
+
+* Observed
+  =specs/Agent-Anti-Halting.md= § "Output Guard (Context Overflow Prevention)", "Trigger Conditions" (line 2843@0abed1535a):
+
+  #+begin_quote
+  | Total output too large | >10,000 lines or 1MB | Save to file, summarize |
+  #+end_quote
+
+  and its "Configuration" table (lines 3063-3071@0abed1535a): =max_bytes = 1048576  # 1MB=, =preview_head_lines = 20=,
+  =preview_tail_lines = 10=. § "Configuration" (line 4158@0abed1535a) lists these keys as honoured by the live monitor.
+
+  The live monitor builds each command's guard from =AntiHaltingConfig= (=MonitoredProcess::new=,
+  =crates/ah-command-trace-server/src/anti_halting/monitor.rs:267@0abed1535a=,
+  =OutputGuard::new(config.to_output_guard_config())=). =AntiHaltingSettings::to_monitor_config=
+  (=config.rs:1249@0abed1535a=) starts from =AntiHaltingConfig::default()= and only overrides the guard fields when
+  =[anti_halting.output_guard]= sets them (=config.rs:1298-1312@0abed1535a=). The defaults are:
+
+  #+begin_src rust
+  // crates/ah-command-trace-server/src/anti_halting/config.rs:37-44@0abed1535a
+  /// Default maximum output bytes before truncation (10 MB).
+  pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 10 * 1024 * 1024;
+  pub const DEFAULT_HEAD_LINES: usize = 30;
+  pub const DEFAULT_TAIL_LINES: usize = 20;
+  #+end_src
+
+  =AntiHaltingConfig::to_output_guard_config= (=config.rs:745@0abed1535a=) then overwrites the guard crate's own
+  defaults (=ah_output_guard::OutputGuardConfig::default=, =crates/ah-output-guard/src/guard.rs:167-174@0abed1535a=:
+  1 MiB, 20 head, 10 tail — which do match the spec) with 10 MiB / 30 / 20. =test_default_config=
+  (=config.rs:2707@0abed1535a=) pins the 10 MiB.
+
+* Expected
+  With =[anti_halting.output_guard]= unset, a command's output is redirected past 10,000 lines or 1 MB, with 20 head
+  and 10 tail preview lines (§ "Output Guard", "Configuration").
+
+* Evidence
+  Inferred from reading at 0abed1535a; nothing was run. Read: the files and symbols above.
+  Re-checked at f358c1fb7f: still present.
+
+* Suggested direction
+  Make =AntiHaltingConfig='s defaults take =ah_output_guard::OutputGuardConfig::default()='s values (one source of truth),
+  or, if 10 MB is the intended live threshold, state it in the spec's tables. The guard writes redirect logs, whose
+  disk use is the subject of =issues/2026-11-20-...=, so the threshold matters for how many logs are written.
+
+* Related
+  =issues/2026-11-20-output-guard-redirect-files-grow-without-limit-in-a-hard-coded-tmp-and-are-never-removed.org=
+  (retention, not the threshold); =milestones/Agent-Anti-Halting.status.md= M23.
+
+* Confirmation
+  Not yet confirmed. Test idea, in =crates/ah-command-trace-server/src/anti_halting/config.rs= tests:
+  =AntiHaltingSettings::default().to_monitor_config().to_output_guard_config()=; assert =max_bytes == 1_048_576=
+  (actual 10_485_760), =head_lines == 20= (actual 30), =tail_lines == 10= (actual 20). Exact comparison; all platforms.

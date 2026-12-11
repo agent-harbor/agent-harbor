@@ -716,6 +716,62 @@ fn tell_warning_listeners(warning: &MemoryWarning) {
     }
 }
 
+/// A shedder registered with [`add_shedder`], shared so that it can be called
+/// outside the registry's lock.
+type SharedShedder = Arc<dyn Fn() + Send + Sync>;
+
+/// The process-wide shedders: each with the id its handle removes it by, the
+/// component whose guard runs it, and its name for the log.
+type ShedderRegistry = Vec<(u64, String, String, SharedShedder)>;
+
+/// The shedders of components that exist only after the guard started.
+/// Process-wide for the reason [`WARNING_LISTENERS`] is: the guard starts
+/// with the process (`ah`'s `main`), and the recorder whose structures can be
+/// shed starts later (`specs/Process-Memory-Bounds.md` § Escalation of the
+/// recorder (PMB-AREQ6), step 2).
+static SHEDDERS: Mutex<ShedderRegistry> = Mutex::new(Vec::new());
+static NEXT_SHEDDER: AtomicU64 = AtomicU64::new(0);
+
+fn shedders() -> MutexGuard<'static, ShedderRegistry> {
+    // A shedder that panicked left a list that is still a valid list.
+    SHEDDERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Run `shedder` whenever the guard of `component` (`agent-recorder`,
+/// `daemon`, …) sheds, until the returned handle is dropped: on crossing the
+/// soft limit and at the cap, before it returns freed heap to the system.
+///
+/// It runs on the guard's thread and must not block: a structure owned by
+/// another thread or task is best shed by setting a flag its owner reads.
+#[must_use = "the shedder is removed when the handle is dropped"]
+pub fn add_shedder(
+    component: &str,
+    name: &str,
+    shedder: Box<dyn Fn() + Send + Sync>,
+) -> ShedderHandle {
+    let id = NEXT_SHEDDER.fetch_add(1, Ordering::Relaxed);
+    shedders().push((
+        id,
+        component.to_string(),
+        name.to_string(),
+        Arc::from(shedder),
+    ));
+    ShedderHandle { id }
+}
+
+/// Keeps a shedder of [`add_shedder`] registered; dropping it removes the
+/// shedder.
+#[derive(Debug)]
+pub struct ShedderHandle {
+    id: u64,
+}
+
+impl Drop for ShedderHandle {
+    fn drop(&mut self) {
+        shedders().retain(|(id, ..)| *id != self.id);
+    }
+}
+
 /// The check interval [`INTERVAL_ENV`] sets, else [`DEFAULT_INTERVAL`].
 fn interval_from_env() -> Duration {
     std::env::var(INTERVAL_ENV)
@@ -1046,6 +1102,18 @@ impl MemoryGuard {
 
     fn shed(&self) {
         for (name, shedder) in &self.shedders {
+            debug!(component = %self.component, shedder = %name, "memory guard: shedding");
+            shedder();
+        }
+        // The process-wide shedders of this component ([`add_shedder`]),
+        // called outside the registry's lock so that one may add or drop
+        // shedders.
+        let registered: Vec<(String, SharedShedder)> = shedders()
+            .iter()
+            .filter(|(_, component, ..)| *component == self.component)
+            .map(|(_, _, name, shedder)| (name.clone(), Arc::clone(shedder)))
+            .collect();
+        for (name, shedder) in registered {
             debug!(component = %self.component, shedder = %name, "memory guard: shedding");
             shedder();
         }

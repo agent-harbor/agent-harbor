@@ -1,0 +1,74 @@
+#+TITLE: server.md's =ah sandbox= section documents flags, defaults and a TUI launch that contradict specs/CLI/sandbox.md and the CLI
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =crates/ah-cli/src/sandbox.rs= (=SandboxRunArgs=), =crates/ah-cli/src/sandbox_selection.rs= (=SandboxSelectionArgs=, =SandboxOverrideArgs=)
+  :spec: =specs/CLI/server.md= § ah sandbox, lines 2312-2400 @0abed1535a; =specs/CLI/sandbox.md= § Options, lines 66-330 @0abed1535a
+  :kind: contradiction
+  :severity: medium
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =ah sandbox= is =SandboxRunArgs= (crates/ah-cli/src/sandbox.rs:1314@0abed1535a).
+  It flattens =SandboxSelectionArgs= and =SandboxOverrideArgs=
+  (crates/ah-cli/src/sandbox_selection.rs:113, 154). Those give it
+  =--sandbox-profile=, =--sandbox=, =--no-sandbox=, a deprecated =--type=, =--mode=,
+  =--allow-network=, =--allow-containers=, =--allow-vms=, =--allow-kvm=, =--debug=,
+  =--no-escape=, =--mmap-exec-*=, =--mount-rw=, =--overlay=, =--blacklist=,
+  =--tmpfs-size=, =--pids-max=, =--memory-max=, =--memory-high=, =--cpu-max=,
+  =--branch=, =--via-daemon=, =--detach= and others. It runs the trailing =<CMD>=.
+  This is what specs/CLI/sandbox.md documents, and specs/CLI/README.md:152
+  names sandbox.md as the reference for =ah sandbox=.
+
+* Expected
+
+  specs/CLI/server.md:2312-2400@0abed1535a (§ ah sandbox) documents a different
+  command:
+  - =--allow-egress <yes|no>= (line 2322). The CLI and sandbox.md:256 have
+    =--allow-network <BOOL>=.
+  - =--allow-ingress=, =--mount-ro=, =--env <KEY=VALUE>=, =--timeout <DURATION>= and
+    =--overlay-materialization= (lines 2323, 2330, 2333, 2334, 2337). None is an
+    =ah sandbox= flag. (=--mount-ro= exists only on =ah agent start= and, hidden,
+    in =common_agent_flags.rs=.)
+  - =--type <local|devcontainer|vm> (default: local)= (line 2321). The CLI and
+    sandbox.md treat =--type= as a deprecated alias of =--sandbox-profile=.
+  - =--allow-kvm … (default: yes on Linux hosts where /dev/kvm exists)= (lines
+    2327-2328). sandbox.md:264 says it is off unless turned on
+    (=sandbox.allow-kvm= defaults to =false=).
+  - Step 5, "TUI Dashboard Launch: Within the sandboxed environment,
+    automatically launches the TUI dashboard" (line 2364). The command runs
+    =<CMD>=, which its own synopsis on line 2315 requires.
+
+  Under the CLI-vs-domain principle stated in sandbox.md, one CLI reference
+  should define these flags. server.md's copy is stale and contradicts it. A
+  user or agent reading server.md gets "unexpected argument" errors.
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run. First seen at
+  0abed1535a; the cited paths are unchanged since.
+
+  Inferred from code reading: =git grep -n '"allow-egress"\|"allow-ingress"\|overlay-materialization' -- crates/ah-cli=
+  finds no =ah sandbox= argument. The only =overlay-materialization= is an
+  argument the snapshots daemon passes to its FUSE host
+  (crates/ah-fs-snapshots-daemon/src/fuse_manager.rs:1286).
+
+* Related
+
+  specs/CLI/sandbox.md (canonical). Suggested fix: replace server.md § ah sandbox
+  with a pointer to sandbox.md, and move what is still current (path-class table)
+  there or into the Sandboxing specs.
+
+  Same drift for =ah agent start=: =2026-12-10-server-md-lists-superseded-sandbox-flags-for-ah-agent-start-that-contradict-sandbox-md-and-its-own-example-fails.org=.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  =ah sandbox --allow-egress yes -- true= and =ah sandbox --timeout 10s -- true=:
+  clap rejects both (exit 2). =ah sandbox --allow-network yes -- true= is accepted.

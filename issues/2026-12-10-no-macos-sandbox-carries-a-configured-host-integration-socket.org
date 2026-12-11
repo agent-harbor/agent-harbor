@@ -1,0 +1,71 @@
+#+TITLE: No macOS sandbox carries a configured host-integration socket
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: crates/ah-cli/src/sandbox.rs (=configure_macos_launcher=, macOS arm of =ah sandbox=); crates/ah-cli/src/agent/start.rs (macOS arm); crates/ah-config-types (no =[sandbox.integrations]=)
+  :spec: specs/Sandboxing/Local-Sandboxing-on-macOS.md § 11 "Host endpoints carried into a sandbox"; specs/Configuration.md § Sandbox host integrations
+  :kind: gap
+  :severity: low
+  :source: audit-ah-sandboxing, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  § 11's host-integration requirement is approved (2026-12-06) and carries
+  no implementation status. Nothing implements it on macOS: no configuration
+  type reads =[sandbox.integrations.<name>]= or
+  =[sandbox-jobs.integrations.<name>]=, no Seatbelt profile admits a connect
+  to an integration socket or allows =file-read-metadata= on its directory,
+  no launcher sets an integration's =env= (={socket}=, ={uid}=, …), nothing
+  refuses and reports =delegate-cgroup= on macOS, and the =runquota= preset
+  (=RUNQUOTA_SOCKET=, =RUNQUOTA_CLASS=) does not exist. The three tests § 11
+  names do not exist (=git grep= finds them only in the specs). No milestone
+  tracks the work.
+
+* Expected
+
+  § 11: "For each host integration of the launch ..., every Seatbelt profile
+  admits a connect to exactly that socket, by its path as given and as
+  resolved. It is carried read-only by its own path, with its ancestors
+  pinned ... The profile also allows =file-read-metadata= on the socket's
+  directory"; "The launcher sets the integration's =env="; "=delegate-cgroup=
+  is refused on macOS and reported"; tests
+  =t_ah_sandbox_integration_socket_is_carried_and_templated_macos=,
+  =t_ah_sandbox_without_integrations_admits_no_host_socket_macos=,
+  =t_ah_sandbox_runquota_preset_ci_step_holds_host_lease=. Until it is built,
+  the spec's status should say so.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  At agents 3ea0520f05:
+  - =git grep -n -i 'sandbox.integrations\|delegate-cgroup\|RUNQUOTA_SOCKET' HEAD -- crates=
+    finds nothing.
+  - =git grep= for the three test names finds only
+    specs/Sandboxing/Local-Sandboxing-on-macOS.md:729-733 and
+    specs/REST-Service/Direct-Sandbox-Launch.md:864.
+  - crates/ah-cli/src/sandbox.rs:5925 (=configure_macos_launcher=: Unix
+    sockets are admitted only from the launch's own =unix_connect_paths=).
+  - specs/Sandboxing/Local-Sandboxing-on-macOS.md:705-734;
+    specs/Configuration.md:5673-5760.
+
+* Related
+
+  - The same mechanism on Linux (Local-Sandboxing-on-Linux.md § 5.4.2) is
+    outside this audit's scope.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  On macOS arm64, a system-layer =[sandbox.integrations.probe]= with =socket=
+  set to a test-owned socket server and =env = { PROBE_SOCKET = "{socket}" }=:
+  =ah sandbox -- sh -c 'echo $PROBE_SOCKET; nc -U "$PROBE_SOCKET" </dev/null'=.
+  Check: the variable names the socket and the connect succeeds. Today, by
+  the code, the key is not read, the variable is empty and the connect is
+  refused. Negative control: with no integration configured, a connect to the
+  same socket path is refused (that already holds).

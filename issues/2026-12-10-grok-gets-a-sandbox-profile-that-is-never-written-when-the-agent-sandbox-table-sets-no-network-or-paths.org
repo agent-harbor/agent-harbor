@@ -1,0 +1,78 @@
+#+TITLE: Grok Build gets a sandbox profile that is never written when the agent-sandbox table sets no network or paths
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f
+  :area: crates/ah-agents/src/agent_config/agent_sandbox.rs (=grok=, =grok_needs_profile=, =grok_profile_file=)
+  :spec: specs/Shared-Agent-Configuration/Agent-Sandbox.md § Native forms (Grok Build row), § Translation
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-sac, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  For Grok Build the =enabled= (or =filesystem=) line sets =[sandbox] profile= in the managed home's
+  =$GROK_HOME/config.toml=. It picks the generated profile =agent-harbor= whenever
+  =grok_needs_profile= holds, and that holds for any table with the sandbox on and a network other
+  than =on=: =network(sandbox)= reads an unset =network= as =off=.
+
+  The profile's file, =$GROK_HOME/sandbox.toml= with =[profiles.agent-harbor]=, is emitted only by
+  the line of the field =profile_owner= names: =writable-paths= when set, else =denied-paths= when
+  set, else =network=. Lines exist only for fields the table sets (=set_fields=). So a table such as
+
+  #+begin_src toml
+  [agent-config.agent-sandbox]
+  enabled = true
+  #+end_src
+
+  (or =enabled = true= with =filesystem = "read-only"=, or with =denied-domains= only) delivers
+  =[sandbox] profile = "agent-harbor"= and no =sandbox.toml=. The =enabled= line is reported
+  =delivered= ("=[sandbox] profile = \"agent-harbor\"="). The SAC-M11 measurements record that Grok
+  Build 1.0.77 refuses to start with a profile it does not know.
+
+* Expected
+
+  Agent-Sandbox.md § Native forms, Grok Build: "=[sandbox] profile= =read-only= | =workspace= |
+  =off=", with "a generated =$GROK_HOME/sandbox.toml= profile extending that one" for paths and
+  =restrict_network=. A delivered line names a configuration the agent can run with. Either the
+  generated profile is written whenever it is selected, or a built-in profile is selected.
+
+* Evidence
+
+  Found by reading code at 3ea0520f; nothing was run.
+
+  At agents 3ea0520f, read only; nothing was run. No independent reader checked this record (the
+  audit brief forbids sub-agents).
+  - =crates/ah-agents/src/agent_config/agent_sandbox.rs=: lines 738-747 (=grok_base=), 751-756
+    (=grok_needs_profile=: =network(sandbox) != SandboxNetwork::On=), 284-286 (=network= defaults to
+    =Off=), 809-836 (=grok=: =profile_owner= defaults to ="network"=; the =enabled= line selects
+    =GROK_PROFILE=), 837-863 (the file is emitted only on the =profile_owner= line), 219-250
+    (=set_fields=).
+  - =crates/ah-agents/tests/agent_config_sac_m11.rs=: lines 292-299 and 368-378 (the only Grok
+    sandbox plan tested sets =network= and =denied-paths=, so the file is written).
+  - =docs/research/Agent-Configuration-Survey-2026-12/Promoted-Keys-Measurements.md= § Agent
+    sandbox, Grok rows ("an unknown profile refuses to start"; read from the object store at
+    3ea0520f).
+
+* Suggested direction
+
+  Emit =grok_profile_file= from the line that selects the profile (or from whichever line is
+  planned first) whenever =grok_needs_profile= holds, independent of which fields are set.
+
+* Related
+
+  - =issues/2026-12-10-an-agent-sandbox-table-that-leaves-network-unset-does-not-deliver-the-spec-default-off.org=
+    (the same unset-field gap, other agents).
+
+* Confirmation
+
+  Not yet confirmed. In =crates/ah-agents/tests/agent_config_sac_m11.rs=, plan
+  =[agent-config.agent-sandbox] enabled = true= for =AgentSoftware::Grok= with a managed home and
+  assert that whenever =.grok/config.toml='s =sandbox.profile= is ="agent-harbor"=, the plan also has
+  =.grok/sandbox.toml= containing =[profiles.agent-harbor]=. Today the profile is selected and the
+  file is absent. Negative control: the =SANDBOX= table of the existing test (with =network= and
+  =denied-paths=) passes. To show the effect, start Grok Build 1.0.77 with the planned managed home
+  and observe that it refuses the unknown profile. Linux.

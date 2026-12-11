@@ -1,0 +1,75 @@
+#+TITLE: The budget-pause worker weighs and retires only the default tenant's paused sessions
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-rest-server/src/budget_release.rs (release_unblocked_pauses, pass); crates/ah-rest-server/src/budget_pause.rs (retire_paused_processes)
+  :spec: =specs/Spend-Circuit-Breakers.md= "Release when no cap blocks"; "=SessionStatus::PausedByBudget=" (paused-process retirement)
+  :severity: low
+  :kind: divergence
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+  - The worker's release pass lists the paused sessions with
+    =PassScope::All=, documented as "Every session paused by budget, of
+    every tenant" (=crates/ah-rest-server/src/budget_release.rs:205-208@56b0a9b1b7=),
+    and lists them with =state.session_store.list_sessions(&filters)=
+    (line 232).
+  - The retirement pass lists them the same way
+    (=crates/ah-rest-server/src/budget_pause.rs:317-328@56b0a9b1b7=,
+    =retire_paused_processes=).
+  - =DatabaseSessionStore::list_sessions= reads only tenant zero:
+    =let tenant = ah_local_db::TenantContext::default();= then
+    =session_store.list()= (=crates/ah-rest-server/src/models.rs:6914-6920@56b0a9b1b7=).
+    =TenantContext::default()= is the single-user tenant
+    (=crates/ah-local-db/src/tenant.rs:176-186@56b0a9b1b7=). The per-org
+    variant, =list_sessions_for_tenant=, is used only for the =Ceiling= pass
+    that follows a release (=budget_release.rs:233-241=).
+  - Both passes run from =start_paused_process_retirer= at start and every
+    poll interval (=budget_pause.rs:273-300=).
+
+* Expected
+  - =specs/Spend-Circuit-Breakers.md:2231-2236@56b0a9b1b7= (§ Release when no
+    cap blocks): "A =paused_by_budget= session resumes by itself once no cap
+    blocks it. The server re-evaluates every current cap of each paused
+    session ... when a window the session was paused by rolls over ... and
+    when the server starts." Lines 2259-2263: "The server weighs every
+    paused session when it starts and then every 30 seconds".
+  - Lines 1402-1404 (paused-process retirement): "The server looks at every
+    =paused_by_budget= session every 30 seconds."
+
+  On a server that is not in single-user mode, whose sessions carry their
+  organization's id rather than tenant zero (the open server, where
+  =ah-migrate= says the ledger is read and written,
+  =crates/ah-migrate/src/lib.rs:819-822=), a session paused on a =daily=
+  window is never released when the day rolls over, is not released when
+  the server starts, and its idle agent process is never retired. Only an
+  approval, or a plain resume or prompt that weighs it on arrival, moves it.
+  The single-user daemon, whose sessions are all tenant zero, is not
+  affected.
+
+* Evidence
+  Read at agents 56b0a9b1b7; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading.
+
+* Related
+  - =issues/2026-12-11-the-dispatch-gate-and-the-workspace-breaker-read-and-write-the-spend-tables-on-real-hosted-servers-whose-roles-hold-no-privilege-on-them.org=
+    (the real-hosted plane, where these passes would also fail).
+  - None found for the listing. Searched =issues/= for =list_sessions= and
+    default-tenant listing; the audit claim ledger for =budget_release= and
+    =budget_pause=.
+
+* Confirmation
+  Not yet confirmed. Test idea in =crates/ah-rest-server/tests/=:
+  on a database-backed store, create a session of org B (not tenant zero),
+  pause it on a =daily= cap, move =now= past the next UTC midnight and run
+  =release_unblocked_pauses=. Expected: the session is released with
+  =BudgetConstraintExpired=. Actual from the code: the pass lists no session
+  and returns an empty list. A session of tenant zero in the same test is
+  released, which is the control. The same pair through
+  =retire_paused_processes= should show org B's paused process is not
+  retired while tenant zero's is.

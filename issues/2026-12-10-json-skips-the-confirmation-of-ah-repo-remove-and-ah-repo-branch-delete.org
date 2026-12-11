@@ -1,0 +1,49 @@
+#+TITLE: =--json= skips the confirmation of =ah repo remove= and =ah repo branch delete=, so they act without =--yes=
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/repo.rs= (=remove_repository=), =crates/ah-cli/src/branch.rs= (=delete_branches=)
+  :spec: =specs/CLI/repo.md= § "ah repo remove" line 116, § "ah repo branch delete" line 226 @0abed1535a
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  Both commands ask only when =!args.yes && !json_output=:
+  =remove_repository= (=crates/ah-cli/src/repo.rs:1154= for =--all=,
+  =:1221= for one repository) and =delete_branches=
+  (=crates/ah-cli/src/branch.rs:622@0abed1535a=). With =--json= and no
+  =--yes=, =ah repo remove --all --json= empties the catalog and
+  =ah repo branch delete X --json= runs =git branch -d/-D= without asking.
+
+* Expected
+
+  =specs/CLI/repo.md:116@0abed1535a=: "Remove one or all repositories from
+  the catalog. Requires confirmation unless --yes is specified."
+  Line 226: "Delete one or more branches. Prompts for confirmation unless
+  --yes is specified." =--json= is an output format, not consent. A JSON
+  caller without =--yes= should be refused (or prompted on stderr), not
+  served the destructive action.
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Inferred from code reading of the two conditions above.
+
+* Related
+
+  None found in =issues/= or =milestones/=.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  In a scratch catalog: =ah repo remove --all --json < /dev/null= removes
+  every entry; expected a refusal naming =--yes=. Same for
+  =ah repo branch delete feature-x --json=.

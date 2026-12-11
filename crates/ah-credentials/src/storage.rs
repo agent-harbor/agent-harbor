@@ -658,6 +658,17 @@ pub async fn lock_account_credentials(
     lock_credential_file(&credential_path).await
 }
 
+/// Take the cross-process lock on the login file at `path` (the sibling
+/// `.<file>.lock`), waiting at most [`CREDENTIAL_LOCK_WAIT`]: the held-login
+/// lock of a login kept outside the registry's credential files, such as a
+/// cloud account's `<config dir>/.credentials.json`, which every process
+/// that refreshes or rewrites that login takes. The claim of a banked reset
+/// is sent under it (`crate::claude_reset_claim`), so it never races a
+/// refresh of the same login.
+pub async fn lock_login_file(path: &Path) -> Result<CredentialFileLock> {
+    lock_credential_file(path).await
+}
+
 pub(crate) async fn lock_credential_file(path: &Path) -> Result<CredentialFileLock> {
     let credential_path = path.to_path_buf();
     let file_name = credential_path

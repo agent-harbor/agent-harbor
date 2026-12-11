@@ -114,6 +114,12 @@ pub struct DaemonPidFile {
     /// reads this instead when that is refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path_env: Option<String>,
+    /// The hub replica this server runs as (`AH_NODE_ID`), in `db-claimed`
+    /// coordination only: its state directory belongs to that node
+    /// (`specs/CLI/server.md` § "ENVIRONMENT (hub replicas)", FHA-M8 G7).
+    /// `None` on a single node and in a file an older server wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
 }
 
 impl DaemonPidFile {

@@ -1,0 +1,75 @@
+#+TITLE: No launch tells an agent to validate across OSes with ah agent followers run, and Prompt-Engineering names two different commands for it
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 421bab188b
+  :area: =crates/ah-prompt-assembly/src/= (=base.rs=, =assembly.rs=), =ah-lib/AH-full-system-prompt.md=, =ah-lib/AH-lite-system-prompt.md=, =crates/ah-cli/src/agent/followers.rs=
+  :spec: =specs/Prompt-Engineering.md= § Injection Sites, 3 (Multi‑OS Testing); § Examples
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-top-7, spec-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The only instructions a launch gives an agent are the assembled prompt:
+  the base prompt (=ah-lib://AH-full-system-prompt.md= or the lite one,
+  crates/ah-prompt-assembly/src/base.rs:30-32@421bab188), the role prompt and
+  enabled Extension fragments. None of them mentions =ah agent followers run=,
+  =run_everywhere=, a sync fence or followers: outside specs, issues and
+  milestones the text =followers run= appears only in the =ah agent followers=
+  command itself (crates/ah-cli/src/agent/followers.rs), its tests and the docs
+  site. No launch path reads a "multi-OS enabled" state to add such text
+  (no reference to =multi_os= in =crates/ah-cli/src/agent/start.rs= or the
+  assembly crate). An agent in a multi-OS session is never told the command
+  exists.
+
+* Expected
+
+  specs/Prompt-Engineering.md:26-31@421bab188:
+
+  #+begin_example
+  3. Multi‑OS Testing (run‑everywhere)
+     - Trigger: When multi‑OS is enabled, after `fs_snapshot_and_sync` the agent is instructed to use `ah agent followers run`.
+     - Content (illustrative excerpt):
+       - "To validate across OSes, run `.agents/run_everywhere <action> [--host <name>|--tag <k=v>|--all]`."
+  #+end_example
+
+  The same section's example preamble (:72-79) uses
+  =ah agent followers run [--host <name>|--tag <k=v>|--all] [--] <command>=,
+  so the spec also names two commands for one instruction; =.agents/run_everywhere=
+  exists nowhere in the tree. The fix needs both: pick the command
+  (=ah agent followers run=, which exists), and either inject the instruction
+  when a session has followers (for example as an Extension fragment enabled
+  with multi-OS) or mark site 3 planned.
+
+* Evidence
+
+  Inferred from reading the specifications and the code at =agents=
+  421bab188; nothing was built or run.
+
+  =rg -l -i 'followers run' --glob '!specs/**' --glob '!issues/**' --glob '!milestones/**' .=
+  lists only the CLI, its tests and the docs site.
+
+* Related
+
+  - specs/Multi-OS-Testing.md
+  - 2026-12-10-prompt-engineering-says-the-preamble-is-prepended-and-updated-on-feature-toggles-but-the-prompt-snapshot-is-written-once.org
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it: a test of the assembly in
+  =crates/ah-prompt-assembly/= (or a launch test in =crates/ah-cli/tests/=
+  that reads the recorded snapshot) for a session with followers
+  configured (multi-OS enabled). Launch it and inspect its prompt snapshot
+  (=session_prompt_snapshots=), asserting that the snapshot contains the
+  instruction to validate with =ah agent followers run=, as
+  specs/Prompt-Engineering.md:26-31 site 3 says. Today the snapshot
+  contains no follower instruction. Second assertion, on the spec: a
+  check that =specs/Prompt-Engineering.md= names one command for the
+  instruction, and that it exists (=.agents/run_everywhere= does not).
+  Control: the same session's snapshot contains the base prompt
+  (=ah-lib://AH-full-system-prompt.md=) text, before and after the fix,
+  and a session with no followers gets no follower instruction.

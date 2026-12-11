@@ -1,10 +1,13 @@
 #+TITLE: The forking spec's Goose and Claude Code agent notes are stale (Goose session format, Claude path encoding)
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: provisional
   :recorded: 2026-12-10
-  :observed_in: agent-harbor agents 0abed1535a29 (read, not run)
+  :observed_in: agent-harbor agents @ 0abed1535a29 (spec-vs-implementation audit, code reading; not run)
   :area: =specs/3rd-Party-Agents/Session-Forking-Implementation-Details.md= (§ Agent-Specific Notes: Claude Code, Goose); =crates/ah-core/src/agent_paths.rs=; =crates/ah-core/src/session_forker.rs=
+  :kind: stale
+  :severity: low
+  :source: audit-ah-3p-c, spec-vs-implementation audit, 2026-12-10
   :END:
 
 * Observed
@@ -27,6 +30,8 @@
 
 * Evidence
 
+  Inferred from reading at 0abed1535a29 (re-checked at 70a2eb2caeb7); nothing was run.
+
   - =grep -n -A6 '^### Goose' specs/3rd-Party-Agents/Session-Forking-Implementation-Details.md=
   - =grep -n 'Path encoding' specs/3rd-Party-Agents/Session-Forking-Implementation-Details.md=
   - =grep -n -A20 'fn claude_project_dir_name' crates/ah-core/src/agent_paths.rs=
@@ -37,4 +42,13 @@
 
   - The 3p-b audit claimed the same stale Goose JSONL description in
     =Goose-Recording-Notes.md=; this is the forking spec's copy.
-  - Audit ledger =Measurements/2026-12-10-spec-impl-audit-ah-3p-c.md= (area 3p-c).
+  - Audit ledger =docs/audits/2026-12-10-spec-impl-audit-ah-3p-c.md= (area 3p-c).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  No program run can demonstrate this: it is documentation text the code has
+  moved past. It is confirmed by an independent reader re-checking the quotes
+  in * Observed against the cited code at the current tip, and closed by the
+  edit to the document.

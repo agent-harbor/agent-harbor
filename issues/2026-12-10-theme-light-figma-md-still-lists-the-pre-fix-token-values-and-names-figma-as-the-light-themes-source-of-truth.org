@@ -1,0 +1,94 @@
+#+TITLE: Theme-Light-Figma.md still lists the pre-fix =--text-muted=, border, =--brand-primary #2881ff= and =--status-active= values, and names Figma as the light theme's source of truth
+# cspell:ignore neoncyan
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =specs/Design-System/Theme-Light-Figma.md=; =webui/app/src/app.css= (=:root.light= tokens, =.modal-backdrop=)
+  :spec: =specs/Design-System/Theme-Light-Figma.md= (Token Values, Light-Specific Notes); =specs/Design-System/Themes.md= THM-6, THM-7; =specs/Design-System/WebUI/modals-and-popups.md= POP-20
+  :kind: stale
+  :severity: medium
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  The code moved four Figma Clean tokens away from the Figma values for
+  contrast. The theme file still lists the Figma values and still says Figma
+  is the source of truth. Each item below can be fixed on its own.
+
+  - [ ] *=--text-muted=.* The file says =#7c7c7c=
+    (=Theme-Light-Figma.md:65=). The code has =--text-muted: #626b79;=
+    (=webui/app/src/app.css:503=).
+  - [ ] *=--border-default=.* The file says =#e2e8f0= (=:73=). The code has
+    =#d9dfe8= (=app.css:509=), with the comment "#e2e8f0 was 1.18:1, so a
+    card on white lost its edge" (=:507-508=).
+  - [ ] *=--brand-primary=.* The file says =#2881ff= (=:81=). The code has
+    =#1a66d9= (=app.css:516=), with the comment "was #2881ff, 3.7:1"
+    (=:514-515=).
+  - [ ] *=--status-active= dot.* The file says =#0284c7= (=:93=). The code has
+    =#0891b2= (=app.css:523=).
+  - [ ] *Source of truth.* The file says "When updating token values, always
+    cross-reference against the live Figma file — it is the source of truth
+    for the light theme" (=:46=). The shipped values above were moved away
+    from Figma on purpose, and =Theme-Dark-NeonCyan.md:49= names
+    =webui/app/src/app.css= as the source of truth for its theme.
+  - [ ] *Modal blur.* The file says "Modals still use =backdrop-blur-md= but
+    over a lighter overlay" (=:117=). =backdrop-blur-md= is 12 px. The code
+    has no modal blur: =.modal-backdrop= is colour only
+    (=app.css:2868-2870=), and =webui/shared/src/components/common/Modal.tsx=
+    has none.
+
+  The other values in the file's tables (surfaces, the other text and border
+  tokens, the status words, =--status-success= and =--status-warning=,
+  scrollbars) match =app.css=.
+
+  Severity: medium. The file's brand colour fails AA as link text and its
+  hairline is under the THM-6 1.2:1 floor; the file tells editors to take
+  values from Figma, which would undo the fixes.
+
+* Expected
+
+  =specs/Design-System/Themes.md:261,264,267,269= (THM-7, Token values) gives
+  =light= =--text-muted= =#626b79=, =--border-default= =#d9dfe8=,
+  =--brand-primary= =#1a66d9= and =--status-active= =#0891b2=, which is what
+  the code ships. THM-6 requires informational text at 4.5:1 or more and the
+  structural hairline at 1.2:1 or more. =Themes.md:9-11= defers to the two
+  original theme files ("keep their own files"), so the file must agree with
+  THM-7 and the code.
+
+  =specs/Design-System/WebUI/modals-and-popups.md:186-191= (POP-20 Backdrop):
+  "with at most a 4 px blur (=backdrop-blur-sm=)".
+
+  The file should list the shipped values, name =app.css= (or THM-7) as the
+  source of truth, keep Figma as the origin of the look only, and drop or
+  correct the =backdrop-blur-md= note.
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - =git show origin/agents:specs/Design-System/Theme-Light-Figma.md | sed -n 60,100p=
+    against =git show origin/agents:webui/app/src/app.css | sed -n 498,535p=.
+  - =git grep -n 'backdrop-blur\|backdrop-filter' origin/agents -- webui/shared/src/components/common/Modal.tsx webui/app/src/app.css=
+    finds no modal blur.
+  - Inferred from source, not measured.
+
+* Related
+
+  - =issues/2026-12-10-theme-dark-neoncyan-md-still-lists-the-pre-fix-token-values-and-glow-and-blur-effects-the-webui-does-not-use.org=
+    (the same drift in the dark theme's file).
+  - =specs/Design-System/WebUI/spec-audit.md:815-826= (SET-20, SET-124,
+    SET-32, WUI-HF-4) flagged =#2881ff= and =#7c7c7c= as failing; the code took
+    the fixes, the theme file did not.
+  - =WebUI/settings.md= SET-20/SET-121/SET-124 still cite the old light
+    values; that file belongs to another audit group.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  - Test idea: the table-parsing test proposed in the Neon Cyan issue, run
+    against =tokensOf(':root.light')=.

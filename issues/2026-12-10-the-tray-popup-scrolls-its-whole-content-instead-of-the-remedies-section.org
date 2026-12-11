@@ -1,0 +1,70 @@
+#+TITLE: The tray popup scrolls its whole content past 560 px instead of the remedies section, so the footer and the waste line fall below the fold
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: crates/ah-background/ui/fleet_popup.slint (=FleetPopupWindow=: =flick=, =column=)
+  :spec: specs/Fleet-Balance/Fleet-Popup.md § Window
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-fb, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =FleetPopupWindow= puts every row in one =VerticalLayout= (=column=)
+  inside one =Flickable= (=flick=). The window is
+  =min(content-height, 560px)= tall. So when the content is taller than
+  560 px, everything below the fold scrolls as one block: the header and
+  indicators scroll away, and the footer starts off-screen.
+
+  Reading the layout (not run), the =busy= case is about 630 px:
+  - header, saving line, three 24 px indicators, the verdict and two
+    remedies;
+  - "Capacity now" with four rows, "Going to waste", the footer;
+  - four dividers, 4 px gaps and 14 px padding.
+  A case with a =release.*= line (=calm=, =away=, =remedies-left=) adds
+  about 50 px. The popup therefore opens with "Going to waste" and
+  "Open Agent Harbor · Account limits · Health" hidden in most fixture
+  cases. The capture tool's =full/= captures, "at the content's whole
+  height for review", suggest the author expected overflow.
+
+* Expected
+
+  Fleet-Popup.md § Window, lines 76-77: "Its height follows the content up
+  to 560 px, after which the remedies section scrolls". Lines 118-121:
+  "the content scrolls past it (the remedies section, as above); the
+  docked edge never leaves the icon to make room".
+
+  So the header, indicators, verdict, capacities, waste line and footer
+  stay put, and only the remedies section scrolls. Fleet-Summary.md's
+  constraint, "The six answers fit without scrolling" (lines 432-433),
+  points the same way.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  At agents 3ea0520f05:
+  - =specs/Fleet-Balance/Fleet-Popup.md=: lines 76-77, 118-121
+  - =specs/Fleet-Balance/Fleet-Summary.md=: lines 45, 431-433
+  - =crates/ah-background/ui/fleet_popup.slint=: lines 520-528 (=popup-height: min(content-height, max-height)=), 560-576 (one =Flickable= around the whole =column=)
+  - =crates/ah-background/src/fleet_popup/mod.rs=: lines 336-372 (captures at the window's height and at the full content height)
+
+* Related
+
+  None found (searched issues/ for "popup scroll", "remedies section";
+  audit-claim check on =fleet_popup.slint=).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Run =--capture-fleet-popup= on =busy= and compare the 560 px capture with
+  the =full/= one. Today the footer's "Health" link is absent from the
+  560 px capture whenever the full capture is taller than 560. After the
+  fix it is present in both, and only the remedies list is clipped.
+  Negative control: a case whose content is under 560 px (=no-remedies=,
+  if it fits) is identical in both captures.

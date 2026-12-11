@@ -1,0 +1,67 @@
+#+TITLE: No surface shows the effective department or role spend caps
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-rest-server/src/budget.rs (SpendPolicyResponse, load_spend_policy); crates/ah-cli/src/config_commands.rs (render_spend_explain)
+  :spec: =specs/Spend-Circuit-Breakers.md= "REST Endpoints (=crates/ah-rest-server=)" (=GET /api/v1/spend/policies=)
+  :severity: low
+  :kind: divergence
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+  - =GET= and =PUT /api/v1/spend/policies= answer =SpendPolicyResponse=
+    ={ effective, layers }= (=crates/ah-rest-server/src/budget.rs:1448-1456@56b0a9b1b7=).
+    =effective= is =resolve_spend_policy= over the layers' =[spend]=
+    sections (=load_spend_policy=, lines 1497-1531), an
+    =EffectiveSpendPolicy= with only =numeric=, =subscription_accounting=,
+    =unpriced_model_policy= and =diagnostics=
+    (=crates/ah-org-context/src/spend_policy.rs:159-171@56b0a9b1b7=). Its
+    numeric keys are the =[spend]= keys (=numeric_fields=, lines 296-322).
+  - =spend_layer_from_document= (=budget.rs:1358-1385=) reads =[spend]=
+    without its =departments= table, and no code path of the route reads
+    =[[org.roles]]= budgets.
+  - =ah config --explain spend= prints the same =effective= policy and
+    nothing else (=crates/ah-cli/src/config_commands.rs:721-760@56b0a9b1b7=).
+  - The department and role caps the gates enforce are resolved only inside
+    =spend_dispatch::scope_caps= (=declared_caps=, =merged_window=, the
+    minimum over the layers that declare each), which no read route exposes.
+
+* Expected
+  =specs/Spend-Circuit-Breakers.md:2432@56b0a9b1b7= (§ REST Endpoints):
+  "=GET /api/v1/spend/policies= | Returns the resolved hierarchical spend
+  policy (org, departments, roles, campaign/branch defaults) and which layer
+  pinned each ceiling." The M1 deliverable
+  (=milestones/2026-10-22-Spend-Circuit-Breakers.milestones.org=, M1, checked
+  done) promises the routes and =ah config --explain spend= "showing
+  effective ceilings and the pinning layer for each scope".
+
+  An operator whose dispatch is refused with =scope: "role:reviewer"= or
+  =department:<slug>= cannot read that cap, or which layers set it, from
+  either surface. The organization's caps and the campaign and branch
+  defaults are shown.
+
+* Evidence
+  Read at agents 56b0a9b1b7; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading.
+
+* Related
+  - =issues/2026-12-11-get-api-v1-spend-status-does-not-exist-though-the-spend-spec-lists-it-and-no-milestone-plans-it.org=
+    (the live utilization route, also absent).
+  - None found for the policy projection. Searched =issues/= for
+    =spend/policies= and the audit claim ledger for =budget.rs=.
+
+* Confirmation
+  Not yet confirmed. Integration test idea in
+  =crates/ah-rest-server/tests/spend_policy_routes.rs=: =PUT= an org policy
+  whose =policy= holds =departments.platform.daily_usd = 5.0=, then =GET=.
+  Expected: the response names the =platform= department's daily cap.
+  Actual: =effective.numeric= has no department key, and the department
+  table appears nowhere in the body. Control: the same policy with an
+  org-level =[spend] daily_usd= shows that cap in =effective.numeric= today.
+  A role case (a =[[org.roles]]= budget for =reviewer=) should be asserted
+  the same way.

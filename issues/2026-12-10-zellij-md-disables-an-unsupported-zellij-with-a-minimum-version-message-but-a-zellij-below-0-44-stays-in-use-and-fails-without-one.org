@@ -1,0 +1,65 @@
+#+TITLE: Zellij.md disables an unsupported zellij with a minimum-version message, but a zellij below 0.44 stays in use and fails without one
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 6f500b6726
+  :area: crates/ah-mux/src/zellij.rs (=ZellijMultiplexer::new=, =is_available=, =open_window=)
+  :spec: =specs/Terminal-Multiplexers/Zellij.md= § Detection and Version Compatibility
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-tmux, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+  - =ZellijMultiplexer::new= and =is_available= accept any zellij whose =zellij --version= exits 0
+    (=crates/ah-mux/src/zellij.rs:486-508,860-871@6f500b6726=). The 0.44 minimum
+    (=ZELLIJ_SPLIT_MIN_VERSION=, :404) is read in one place only, =can_split_a_chosen_pane=
+    (:1509-1520), so below 0.44 the viewer's split routine lays views out inside the viewer
+    (=crates/ah-tui-multiplexer/src/view_placement.rs:133-135@6f500b6726=,
+    =crates/ah-tui/src/workspace_tools.rs:541-549@6f500b6726=) without saying why.
+  - Everything else keeps using that zellij. =open_window= runs
+    =zellij action new-tab --name <title> ... -- sh -c <command>= (:936-962); the zellij 0.43.1
+    binary has no initial-command argument for =new-tab= (its help text has no
+    =INITIAL_COMMAND=, which 0.44.1's describes as "Optional initial command to run in the new
+    tab"), so a =new-window= workspace tool, attachment or task window fails with the error
+    zellij prints for an unexpected argument. Marker lookups need =list-panes= (:750-752), so
+    "press the key again" cannot find an open tool there either.
+  - No code tells the user that 0.44 is required. =ah health= recommends 0.43.1 or older (tracked
+    in Related).
+
+  Impact: Under zellij 0.43 a workspace tool or attachment in a new window fails with zellij's own
+  usage error, a split one silently opens in the viewer, and nothing names 0.44 as the requirement.
+
+* Expected
+  =specs/Terminal-Multiplexers/Zellij.md@6f500b6726= says two things that do not fit together:
+  - :146-150 "Minimum version: Zellij 0.44 ... below 0.44 the split routine treats zellij as a
+    multiplexer that cannot split and opens views inside the viewer" (operator, 2026-12-03): zellij
+    stays in use, degraded;
+  - :155 "If unsupported: Disable Zellij integration and show a message indicating the required
+    minimum version" (from 2025-11-14, before the 0.44 minimum was set).
+  The code follows neither fully: nothing is disabled, nothing is shown, and the =new-window=
+  path breaks below 0.44. The page should say which rule holds; either way a zellij below 0.44
+  should get a message that names 0.44 instead of zellij's usage error.
+
+* Evidence
+  Nothing was run: the finding is inferred from reading the code and the specifications at
+  agent-harbor 6f500b6726.
+  Inferred from code reading and from the help strings in the zellij 0.43.1 and 0.44.1 binaries of
+  the Nix store (=grep -a INITIAL_COMMAND=, =grep -a list-panes=), not executed.
+  - =sed -n 143,155p specs/Terminal-Multiplexers/Zellij.md=;
+    =git blame -L 143,156 6f500b6726 -- specs/Terminal-Multiplexers/Zellij.md=
+  - =sed -n 480,508p crates/ah-mux/src/zellij.rs=; =sed -n 851,962p ...=; =sed -n 1503,1520p ...=
+
+* Related
+  - =issues/2026-12-04-ah-health-recommends-zellij-0-43-1-or-older-though-the-minimum-is-now-0-44.org=
+  - =issues/2026-12-03-zellij-0-44-run-ignores-focus-pane-id-so-the-split-routine-halves-the-newest-side-pane.org=
+
+* Confirmation
+  Not yet confirmed.
+
+  =crates/ah-tui/tests/workspace_tools_zellij_version.rs= already runs a stand-in zellij that
+  reports 0.43.1; add the =new-window= placement to it and assert the error the user sees names the
+  0.44 requirement (today the stand-in's failure of =new-tab= comes back as "zellij could not open
+  it: ...").

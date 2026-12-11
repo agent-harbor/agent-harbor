@@ -1,0 +1,49 @@
+#+TITLE: Claude-Code.md's onboarding-skip =.claude.json= is stale against the launcher's =setup_onboarding_skip=
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading in a spec-vs-implementation audit; not measured)
+  :area: crates/ah-agents/src/claude.rs (=ClaudeAgent::setup_onboarding_skip=, =file_checkpoint_gates=)
+  :spec: specs/3rd-Party-Agents/Claude-Code.md § How to skip the initial onboarding screens on first launch of the agent?
+  :severity: low -- documentation; someone building a home from the spec gets the fullscreen-renderer dialog and a different checkpoint gate
+  :END:
+
+* Observed
+
+  =setup_onboarding_skip= (claude.rs:702-829@0abed1535a) writes a
+  =.claude.json= that differs from the spec's:
+
+  - ="projectOnboardingSeenCount": 1= (claude.rs:775); spec has =0=.
+  - Extra keys the spec lacks: ="fallbackAvailableWarningThreshold": 0.5=,
+    ="bypassPermissionsModeAccepted": true= (claude.rs:805),
+    ="fullscreenUpsellSeenCount": 3= and ="fullscreenDownsellSeenCount": 5=
+    (claude.rs:813-814; the comment says 2.1.272 otherwise shows "Try the new
+    fullscreen renderer?").
+  - =cachedStatsigGates.tengu_use_file_checkpoints= is written only when
+    =agent-config.checkpointing= is set (=file_checkpoint_gates=,
+    claude.rs:2246-2252); the spec always sets it to =false=.
+  - The project key is the canonical working directory (=claude_project_key=),
+    =customApiKeyResponses.approved= holds the key's last 20 characters
+    (=claude_api_key_approval=), and =lastOnboardingVersion= /
+    =lastReleaseNotesSeen= are the detected version, not ="1.0.98"=.
+
+* Expected
+
+  specs/3rd-Party-Agents/Claude-Code.md:51-113@0abed1535a gives the file
+  "with comprehensive configuration to skip onboarding", including
+  ="projectOnboardingSeenCount": 0=, ="tengu_use_file_checkpoints": false=,
+  ="approved": ["sk-your-api-key"]= and no fullscreen or bypass keys.
+
+* Evidence
+
+  Code reading. Test idea: none needed for the spec; the existing
+  =test_onboarding_config_with_api_key_is_owner_only= and
+  =isolated_launch_approves_the_configured_api_key_as_claude_records_it=
+  pin the code. Fix: replace the JSON in the spec with the launcher's
+  (or point at =setup_onboarding_skip=) and explain the version-dependent keys.
+
+* Related
+
+  specs/Credentials-Management.md (the API-key approval rule, :655-657).

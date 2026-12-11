@@ -1649,11 +1649,11 @@ impl AgentEventQueue {
         let attached = presence.as_ref().is_some_and(|(_, heartbeat)| {
             crate::agent_session_presence::heartbeat_is_fresh(heartbeat, now)
         });
-        if attached {
+        if attached && !claim.backstop {
             tx.commit().await?;
             return Ok(ClaimOutcome::MonitorAttached);
         }
-        if delivered.is_some_and(|(last, _)| last > start) {
+        if !claim.backstop && delivered.is_some_and(|(last, _)| last > start) {
             tx.commit().await?;
             return Ok(ClaimOutcome::Lost);
         }
@@ -1794,6 +1794,14 @@ pub struct BatchClaim {
     pub start: EventId,
     /// The last event of the batch the claim takes.
     pub to: EventId,
+    /// The idle backstop's claim (`specs/Agent-Notification-Channel.md`
+    /// ANC-AREQ7, "Every channel has an idle backstop"): the session's own
+    /// monitor neither refuses it while attached nor wins it by having
+    /// written the events, since a monitor whose harness cannot wake the agent
+    /// writes them where the idle agent does not read; the agent tells the two
+    /// copies apart by the event's id. The competing readers still win it.
+    #[serde(default)]
+    pub backstop: bool,
 }
 
 impl BatchClaim {
@@ -1804,6 +1812,7 @@ impl BatchClaim {
             expected: peek.cursor,
             start: peek.start,
             to,
+            backstop: false,
         }
     }
 }

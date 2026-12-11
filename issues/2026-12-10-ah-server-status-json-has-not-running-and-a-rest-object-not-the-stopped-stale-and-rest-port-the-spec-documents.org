@@ -1,0 +1,62 @@
+#+TITLE: =ah server status --json= prints =not-running= and a =rest= object, not the =stopped=/=stale= statuses and =rest_port= the spec documents
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =crates/ah-cli/src/daemon/status.rs= (=render_status_json_with=, =compute_status=)
+  :spec: =specs/CLI/server.md= § ah server status, =--json= (line 780-781 @0abed1535a)
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =render_status_json_with= (=crates/ah-cli/src/daemon/status.rs:312-357@0abed1535a=)
+  emits two shapes only:
+
+  - running: ={"status": "running", "pid", "control_sock", "rest": {"host", "port"}, "fleet", "acp_sock", "task_manager_sock", "task_manager_run_sock", "task_manager_run_sock_problem", "uptime_ms", "version", "commit", "log_file"}= (plus =selection= on a cloud appliance), exit 0;
+  - otherwise: ={"status": "not-running", "reason": "<text>"}=, exit 1.
+
+  =compute_status= (=status.rs:198-249=) folds a missing, unreadable,
+  unparseable or dead-pid PID file all into =StatusOutcome::NotRunning=, so
+  no =stopped= or =stale= value is ever printed and there is no =rest_port=
+  key (the port is =rest.port=). The Electron updater already parses the
+  real shape (=electron-app/src/main/windows-updater.ts:322=, ="not-running"=).
+
+* Expected
+
+  =specs/CLI/server.md:780-781@0abed1535a= (§ ah server status):
+  "=--json=: Output status outcome in machine-readable JSON format:
+  ={"status": "running"|"stopped"|"stale", "pid": <PID>, "rest_port": <PORT>}=."
+
+  A script written to the spec tests =status == "stopped"= or reads
+  =rest_port= and gets neither. Either the spec should document the shape the
+  code and its consumers use (=not-running= + =reason=, =rest.{host,port}=,
+  the other keys), or the code should add what the spec promises.
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run. First seen at
+  0abed1535a; the cited paths are unchanged since.
+
+  Inferred from code reading: =grep -n '"not-running"\|"stale"\|rest_port' crates/ah-cli/src/daemon/status.rs=
+  finds only ="not-running"= (line 348); the spec line 781 is the only
+  place in =specs/CLI/= naming =stopped=/=stale=/=rest_port= for this
+  command.
+
+* Related
+
+  - =specs/Fleet-Observability.md= § 4.2 (=version=, =commit=, =log_file= in =ah daemon status --json=), which the code follows.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  With no daemon running: =ah server status --json; echo $?= prints
+  ={"status": "not-running", "reason": "no PID file at …"}= and 1. With a
+  daemon running, =ah server status --json | jq .rest_port= prints =null=.
+  A unit test on =render_status_json_with= asserting the spec's keys would
+  fail.

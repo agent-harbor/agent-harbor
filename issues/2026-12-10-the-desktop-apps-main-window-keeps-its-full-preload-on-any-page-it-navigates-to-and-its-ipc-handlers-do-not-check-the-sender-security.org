@@ -1,0 +1,136 @@
+#+TITLE: The desktop app's main window keeps its full preload on any page it navigates to, and its IPC handlers do not check the sender
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 03a320114c
+  :area: electron-app/src/main/index.ts, electron-app/src/renderer/preload.ts, electron-app/src/main/onboarding-wizard/wizard-window.ts, electron-app/src/main/browser-automation/automation-shell.ts
+  :kind: design
+  :severity: low
+  :class: security
+  :source: tm-ah-desktop, threat-model audit, 2026-12-10
+  :spec: electron-app/src/main/ah-webui-subprocess.ts:46-50 (the module's own rule); Electron security checklist items 4, 13, 17
+  :END:
+
+* Observed
+
+  - The main window installs no =will-navigate=, =will-redirect= or
+    =will-frame-navigate= handler. The =web-contents-created= hook only denies
+    =window.open=. A top-level navigation to any origin keeps
+    =renderer/preload.mjs=, and with it the bridges.
+  - =preload.ts= exposes three groups to the main window: =electron.*= (17
+    wizard calls), =electronAPI.*= (the wizard calls again, plus
+    =automation-show/hide/create/load/id=, =webui-restart=,
+    =webui-status-request= and =notify-task-completion=), and the window
+    controls.
+  - The WebUI uses none of these. Under =webui/=, only =agentHarborConfig= and
+    =agentHarborAttention= are used, and =electronAPI= appears only in the
+    mock server's feature probe.
+  - The =ipcMain.handle= handlers behind them never look at =event.sender= or
+    =event.senderFrame=. The Health window does it right: =fromHealthWindow=
+    checks =event.sender.id=.
+  - =automation-load= passes its argument to the shell page's
+    =loadAutomationTarget= with no scheme check.
+  - The onboarding window uses the same preload as the main window. So the
+    main window has the wizard's bridge, and the wizard has the automation
+    and restart bridges.
+
+  So script in the main window's top frame, whichever page it came from,
+  holds every privileged bridge (wizard, automation shell, WebUI restart,
+  notifications) and the GUI-token injection, though the WebUI needs none of
+  them.
+
+  Severity: low. Each path needs script in the top frame first; on its own
+  this record grants nothing.
+
+* Expected
+
+  =electron-app/src/main/ah-webui-subprocess.ts:46-50@03a320114c=: "The
+  Electron shell attaches a privileged preload to the WebUI window, so a
+  reused PID file must never point at an arbitrary network origin". The rule
+  is only kept if the window cannot reach a foreign origin some other way,
+  and if the preload does not grant what that origin may not use.
+
+  specs/Agent-Harbor-GUI.md lines 226-240 (IPC Communication): the
+  renderer-to-main requests the WebUI window needs are =webui-restart= and
+  =webui-status-request=. Nothing there gives the WebUI window the wizard or
+  automation calls.
+
+  Electron's security checklist: limit navigation (13), validate the sender of
+  every IPC message (17), and do not expose privileged APIs to content that
+  does not need them (4).
+
+* Evidence
+
+  Found by reading code at 03a320114c; nothing was run. Confirmed by a second
+  independent reader of the same code, who rated it low because each path
+  needs script in the top frame first. The cited desktop files are unchanged
+  at the current origin/agents.
+
+  Main process, =electron-app/src/main/index.ts@03a320114c=:
+  - 540-561: the main window's =webPreferences= and preload.
+  - 577: =routeWindowOpensToBrowser=, which handles =window.open= only.
+  - 1584-1589: the =web-contents-created= hook, which denies =window.open=
+    and nothing else.
+  - 1109-1213 and 1298-1317: handlers with no sender check (=automation-create=
+    at 1201, =automation-load= at 1209, =webui-restart= at 1306).
+
+  Preload and other windows, at 03a320114c:
+  - =electron-app/src/renderer/preload.ts:50-77,79-169=: the =electron= and
+    =electronAPI= bridges.
+  - =electron-app/src/main/onboarding-wizard/wizard-window.ts:56-70=: the
+    wizard window loads the same preload.
+  - =electron-app/src/main/onboarding-wizard/wizard-window.ts:133-433=: the
+    =wizard:*= handlers, none of which checks the sender.
+  - =electron-app/src/main/notifications.ts:272-277=: =notify-task-completion=.
+  - =electron-app/src/main/browser-automation/automation-shell.ts:30-48,58-63,148-156=:
+    the shell window's =webPreferences=, =loadTarget= and
+    =loadAutomationTarget=.
+  - =electron-app/src/main/health/health-window.ts:46-53=: =fromHealthWindow=,
+    the pattern to copy.
+
+  Searches at 03a320114c:
+  - =git grep -n -E "electronAPI|window\.electron\." 03a320114c -- webui=:
+    one hit, in =webui/mock-server/src/index.ts:87=.
+  - =rg -n "will-navigate|will-redirect|will-attach-webview" electron-app/src=:
+    hits only in automation-mode windows (=automation-rpc.ts=,
+    =browser-automation/script-sandbox.ts=).
+
+* Suggested direction
+
+  - Give the main window a preload with only what the WebUI uses
+    (=agentHarborConfig=, =agentHarborAttention=, and the version, status and
+    restart calls). Give the wizard its own preload with only the wizard
+    calls.
+  - In every =ipcMain= handler, check that =event.senderFrame= is the
+    intended window's top frame, and that its URL is that window's expected
+    origin: the daemon origin for the main window, the bundled =file:= page
+    for the wizard.
+  - On the main window, add =will-navigate= and =will-redirect= handlers that
+    allow only the daemon origin and the app's own =data:= pages, and send
+    anything else to =externalLinkTarget= / =openExternal=.
+  - Add =will-attach-webview= to refuse webviews outside automation mode.
+    Allow only =http(s)= in =automation-load=, or remove the IPC if nothing
+    calls it.
+
+* Related
+
+  - =docs/audits/2026-12-10-threat-audit-tm-ah-desktop.md= (finding D4).
+  - issues/2026-12-10-the-desktop-app-loads-whatever-loopback-port-a-stale-webui-pid-names-into-its-privileged-window-security.org.
+  - issues/2026-11-05-the-automation-shell-preload-path-points-outside-the-bundle.org
+    (the same shell window; a broken preload path, not this exposure).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  - An Electron test navigates the main window, from the page itself
+    (=location.href=), to a second stand-in origin. It asserts the navigation
+    is refused, and that =window.electronAPI= and =window.electron= are
+    undefined on any page whose origin is not the daemon's. It fails today.
+  - A test invokes =automation-load= and a =wizard:*= channel from the main
+    window. It asserts both are refused. It fails today.
+  - Control: the WebUI's own calls (=agentHarborConfig.setTitleBarColors=,
+    =attention:current=) still work, and the wizard window can still call
+    =wizard:*=.

@@ -1,0 +1,48 @@
+#+TITLE: =ah agent fs status --detect-only= still runs provider selection and fails when selection fails
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =crates/ah-cli/src/agent/fs.rs= (=AgentHarborFsCommands::status=)
+  :spec: =specs/CLI/server.md= § ah agent fs status, =--detect-only=, line 3507 @0abed1535a
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =status= (=crates/ah-cli/src/agent/fs.rs:309@0abed1535a=) always runs
+  =provider_for= / =provider_for_kind= (=fs.rs:337=) and returns an error when
+  it fails. =opts.detect_only= is consulted only afterwards, to change the
+  heading (=fs.rs:392=) and to stop after printing the AgentHarborFS block
+  (=fs.rs:421=); the "Selected provider" line is still printed. So
+  =--detect-only= on a path where no provider is usable exits non-zero with the
+  selection error instead of reporting detection results, which is the case
+  the flag is most useful for. =--json= ignores the flag entirely.
+
+* Expected
+
+  =specs/CLI/server.md:3507@0abed1535a=: "--detect-only  Only perform
+  detection without provider selection".
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run. Line references given
+  @0abed1535a are unchanged at 70a2eb2cae.
+
+  Inferred from code reading of =fs.rs:309-436=.
+
+* Related
+
+  None found.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  On a path where every provider scores 0 (e.g. a non-Git directory on tmpfs):
+  =ah agent fs status --detect-only --path /dev/shm; echo $?= exits non-zero
+  with "No suitable provider found" rather than listing the probed providers.

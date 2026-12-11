@@ -1,10 +1,13 @@
 #+TITLE: ZCode's goal-mode entry (--target, /goal) is not in the mode table, though capability obligation 6 is marked done
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: provisional
   :recorded: 2026-12-10
-  :observed_in: agent-harbor agents 0abed1535a29 (read, not run)
+  :observed_in: agent-harbor agents @ 0abed1535a29 (spec-vs-implementation audit, code reading; not run)
   :area: =specs/3rd-Party-Agents/Zai-ZCode.md= (§ Agent-Question Automation & Capability-Model Obligations, item 6); ZCode's descriptors in =crates/ah-scenario-format/src/agent_question/modes.rs=
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-3p-c, spec-vs-implementation audit, 2026-12-10
   :END:
 
 * Observed
@@ -27,13 +30,20 @@
 
 * Evidence
 
+  Inferred from reading at 0abed1535a29 (re-checked at 70a2eb2caeb7); nothing was run.
+
   - =grep -n 'goal mode\|done in M12' specs/3rd-Party-Agents/Zai-ZCode.md=
   - =grep -n -i 'zcode' crates/ah-scenario-format/src/agent_question/modes.rs=
-  - Test idea: assert a ZCode mode descriptor with id =goal= and both entry
-    mechanisms exists.
 
   Severity: low.
 
 * Related
 
-  - Audit ledger =Measurements/2026-12-10-spec-impl-audit-ah-3p-c.md= (area 3p-c).
+  - Audit ledger =docs/audits/2026-12-10-spec-impl-audit-ah-3p-c.md= (area 3p-c).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test idea: assert a ZCode mode descriptor with id =goal= and both entry
+  mechanisms exists.

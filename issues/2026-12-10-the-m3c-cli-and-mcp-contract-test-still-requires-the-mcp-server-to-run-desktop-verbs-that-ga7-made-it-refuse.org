@@ -1,0 +1,89 @@
+#+TITLE: The M3.c CLI/MCP contract test still requires the MCP server to run desktop verbs in its own process, which GA7 made it refuse, so the test fails on every platform
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f
+  :area: tests/computer-use/e2e_macos_isolated_session_cli_and_mcp_contract_match.sh, crates/ah-cli/src/use_cmd/desktop/mcp_exec.rs (=execute_tool=, =refuse_if_routed=), .github/workflows/computer-use-macos-executor.yml, milestones/Computer-Use/Computer-Use.milestones.org (M3.c)
+  :spec: specs/Computer-Use/Computer-Use.md § Daemon-mediated desktop input (DMI-AREQ1), § MCP Tools; specs/CLI/desktop.md § Daemon-mediated execution on macOS
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-sac, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  Commit =f8812c6b0b= (2026-11-04, "run desktop verbs in the daemon and refuse them in MCP")
+  implemented the GA7 rule that the MCP server never performs a desktop verb in its own
+  process: with the macOS isolated route selected, =execute_tool= refuses every desktop tool by
+  name with =route-through-daemon-required= (=refuse_if_routed=), and the four
+  =provider::fetch_tree= calls left =mcp_exec.rs=. The M3.c contract test was not changed:
+
+  - Its source half, which runs on every platform, passes only if =mcp_exec.rs= contains
+    =provider::fetch_tree= ("the MCP server executes tools through the same provider the CLI
+    uses"). The file has no such call now, so the check is a FAIL, and the script ends with
+    =exit 1= even when the live half is skipped for want of a guest (=live_skip= calls
+    =results=, which exits 1 when =fail > 0=).
+  - Its live half sends =desktop_get_tree= to =ah desktop mcp-server= with
+    =AH_DESKTOP_SESSION_BACKEND=macos-isolated= and requires a tree. The server now answers a
+    JSON-RPC error beginning =route-through-daemon-required=, so "the MCP server reads the same
+    tree through the same session" fails and the comparison checks are skipped.
+
+  The =definition= job of =computer-use-macos-executor.yml= runs this script
+  (=just computer-use-macos-isolated-session-contract=) on Linux, triggered by pull requests to
+  =dev= that touch =crates/ah-cli/src/use_cmd/desktop/**= or =tests/computer-use/**=. M3.c in the
+  milestone file still lists the test as =status: passing=.
+
+* Expected
+
+  DMI-AREQ1 (Computer-Use.md): on macOS the desktop verbs "are performed by the auto-daemonized
+  Agent Harbor daemon, not by the =ah= process that was typed"; GA7 records the MCP consequence:
+  "=mcp-server= on the managed executor image: REFUSED, not routed ... Routing these verbs through
+  the daemon's client path (with the same capability classes) is OPEN: until it lands, an agent
+  on the managed image cannot run them through the MCP server at all." A contract test should
+  assert the behaviour the approved requirement and the code agree on: today, the refusal; once
+  GA7 routes MCP through the daemon, a tree read through the daemon. Not the in-process provider
+  call that the requirement forbids.
+
+* Evidence
+
+  Found by reading code at 3ea0520f; nothing was run.
+
+  At agents 3ea0520f, inferred from reading; nothing was run:
+  - =tests/computer-use/e2e_macos_isolated_session_cli_and_mcp_contract_match.sh=: lines
+    442-451 (the =provider::fetch_tree= source check), 472-477 (=live_skip= ends in =results=),
+    600-631 (the live MCP checks); =tests/computer-use/support/macos_executor_lib.sh=: lines
+    47-52 (=results= exits 1 on any failure). No commit since 2026-10-01 touches the script.
+  - =crates/ah-cli/src/use_cmd/desktop/mcp_exec.rs=: lines 38-57 (=execute_tool=), 65-71
+    (=refuse_if_routed=), 78-89 (=routed=); =grep -c 'provider::fetch_tree'= gives 0 at
+    3ea0520f and 4 at =f8812c6b0b^=.
+  - =.github/workflows/computer-use-macos-executor.yml= (object store): lines 118-126 (pull
+    request trigger), 175-176 (the source-contract step of the =definition= job).
+  - =milestones/Computer-Use/Computer-Use.milestones.org= (object store): lines 3265-3268 (M3.c
+    lists the test as passing); =milestones/2026-10-20-GuiAssert-Desktop-Substrate.milestones.org=:
+    lines 1080-1093 (GA7: the MCP server refuses; "The in-process M3.c tests that asserted
+    execution on macOS are removed").
+
+* Suggested direction
+
+  Change the source check to assert the refusal path (=refuse_if_routed= reached from
+  =execute_tool=, and no =provider::= call in =mcp_exec.rs=), and change the live MCP step to
+  expect =route-through-daemon-required= until GA7 routes MCP through the daemon, then restore
+  the tree comparison against a daemon-routed MCP call. Set M3.c's verification entry to what
+  the test then shows.
+
+* Related
+
+  - milestones/2026-10-20-GuiAssert-Desktop-Substrate.milestones.org GA7 (MCP routing through
+    the daemon is open).
+
+* Confirmation
+
+  Not yet confirmed. On any Linux host with the dev shell, run
+  =tests/computer-use/e2e_macos_isolated_session_cli_and_mcp_contract_match.sh= with no
+  =AH_MACOS_EXECUTOR_VM=: the expected failing output is
+  =FAIL  the MCP server executes tools through the same provider the CLI uses= and an exit
+  status of 1 with the live checks skipped. Negative control: the same script checked out at
+  =f8812c6b0b^= (where =mcp_exec.rs= still calls =provider::fetch_tree=) passes that check. The
+  live half needs the managed macOS image: it shows the JSON-RPC error text instead of a tree.

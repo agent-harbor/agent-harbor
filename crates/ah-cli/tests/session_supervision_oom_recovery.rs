@@ -99,7 +99,7 @@ fn poll_obligations(world: &World, done: &AtomicBool) -> Vec<RowSnapshot> {
         .build()
         .expect("runtime");
     runtime.block_on(async {
-        let db = world.open_ledger().await;
+        let db = world.open_sqlite_ledger().await;
         let mut seen: Vec<RowSnapshot> = Vec::new();
         while !done.load(Ordering::SeqCst) {
             let rows = sqlx::query(
@@ -285,7 +285,7 @@ fn test_session_supervision_native_launch_records_native_session_id() {
         .build()
         .expect("runtime");
     runtime.block_on(async {
-        let db = world.open_ledger().await;
+        let db = world.open_sqlite_ledger().await;
         let tenant = ah_local_db::TenantContext::new(
             ah_local_db::TenantId::new(org_id.clone()).expect("the obligation's tenant"),
         );

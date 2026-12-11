@@ -1,0 +1,62 @@
+#+TITLE: Claude-Code-Safety-Prompts.md names 2.1.322 and 2.1.300 as the current claude-code-default pin, and omits the 2.1.322 measurements the tests record
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading in a spec-vs-implementation audit; not measured)
+  :area: specs/3rd-Party-Agents/Claude-Code-Safety-Prompts.md (§ How this was measured, § The headless surface, § Not measured on this host); nix/agent-versions.nix claude-code-default
+  :spec: specs/3rd-Party-Agents/Claude-Code-Safety-Prompts.md § How this was measured (Versions row; "Which column CI reproduces follows the pin")
+  :severity: low -- doc-only contradiction; the probe reads the pin from nix and behaves correctly
+  :END:
+
+* Observed
+
+  The pin is 2.1.322: =nix/agent-versions.nix:19@0abed1535a= reads
+  =claude-code-default = "2.1.322";=. The probe reads that pin at run time
+  (=pinned_claude_version=,
+  =tests/e2e-tests/acp-client-runs-scenario/tests/claude_safety_prompt_catalogue.rs:146-166@0abed1535a=)
+  and =CATALOGUED_VERSIONS= has a 2.1.322 column
+  (=tests/e2e-tests/acp-client-runs-scenario/src/claude_safety_catalogue.rs:102@0abed1535a=).
+
+  The headless test also has a measured 2.1.322 column:
+  =claude_headless_permission_prompt_tool.rs:136-140@0abed1535a= says
+  "2.1.322 (one run, 2026-11-16 — the =claude-code-default= pin … so the
+  column an unattended run asserts)".
+
+* Expected
+
+  The spec states one pin. It states two:
+
+  - =Claude-Code-Safety-Prompts.md:30@0abed1535a=: "2.1.322 is the
+    =claude-code-default= pin in =nix/agent-versions.nix= since =cffd3345243=".
+    Line 749 agrees.
+  - =Claude-Code-Safety-Prompts.md:53-54@0abed1535a=: "The dev shell provides
+    the pinned 2.1.300".
+  - =Claude-Code-Safety-Prompts.md:63-67@0abed1535a=: "2.1.300 is
+    =claude-code-default= in =nix/agent-versions.nix= since 2026-11-03 … its
+    column is what an unattended run asserts." Line 72 ("All three are in the
+    rolling window") counts only three versions.
+
+  Two other passages still list only three measured versions:
+
+  - line 1092: the headless surface was "Measured, on 2.1.272, 2.1.300 and
+    2.1.312", while the test records a 2.1.322 run;
+  - lines 1225-1228: "only 2.1.272, 2.1.300 and 2.1.312 were measured",
+    while the catalogue table (line 231) has a 2.1.322 column.
+
+* Evidence
+
+  Code and spec reading. Check: =grep -n 'claude-code-default' nix/agent-versions.nix=
+  shows 2.1.322; =grep -n '2.1.300 is\|dev shell provides' specs/3rd-Party-Agents/Claude-Code-Safety-Prompts.md=
+  shows the stale lines. A corrected spec says 2.1.322 at lines 53-54 and
+  63-75, adds 2.1.322 to the headless measurement sentence, and drops the
+  "only three measured" statement.
+
+  A related stale comment: =crates/ah-agents/src/safety_permission_prompt.rs:28-29@0abed1535a=
+  calls 2.1.272 the =claude-code-default=.
+
+* Related
+
+  - issues/2026-11-29-the-pinned-claude-code-default-is-past-the-verified-monitor-range.org (a different consumer of the same pin)
+  - milestones/2026-10-17-Agent-Safety-Prompts.milestones.org (M-S1, M-S4)

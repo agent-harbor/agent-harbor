@@ -240,6 +240,7 @@ fn trace(pool: &dyn Fn(&Scenario) -> Option<InUse>) -> String {
             session_affinity: None,
             session_affinity_live: false,
             native_session_affinity: None,
+            forked_from_affinity: None,
             associated_account: None,
             exclude: &[],
             alternates_only: false,

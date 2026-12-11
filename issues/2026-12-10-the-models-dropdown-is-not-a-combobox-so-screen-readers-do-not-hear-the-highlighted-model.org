@@ -1,0 +1,59 @@
+#+TITLE: The models dropdown is not a combobox, so screen readers do not hear the highlighted model
+# cspell:ignore activedescendant
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =webui/shared/src/components/common/ModelsDropdown.tsx= (=ModelsDropdown=); =webui/app/src/components/layout/WorkspaceSwitcher.tsx=
+  :spec: =specs/Design-System/WebUI/modals-and-popups.md= POP-16 (Listboxes and comboboxes), POP-36 (Models dropdown)
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  =webui/shared/src/components/common/ModelsDropdown.tsx@70a2eb2cae=:
+
+  - The list is =<ul … role="listbox">= (=:424-428=), and the filter =<input>= sits inside it as its first =<li>=
+    (=:430-442=). An input is not a valid child of a listbox.
+  - There is no =role="combobox"= and no =aria-activedescendant= in the file
+    (=git grep -n -E 'combobox|aria-activedescendant' origin/agents -- …/ModelsDropdown.tsx= finds none).
+  - The highlighted option is marked only by =data-highlighted= (=:454=). Focus stays in the filter input, so
+    the moving highlight is never announced.
+
+  The workspace switcher, also named in POP-16, is a =role="dialog"= (=WorkspaceSwitcher.tsx:297@70a2eb2cae=)
+  with a list of buttons. It handles only Escape (=:164@70a2eb2cae=); ↑/↓ and Enter on a highlight do not exist.
+
+  Severity: low. Keyboard use works, but assistive technology gets no
+  announcement of the highlighted option.
+
+* Expected
+
+  =specs/Design-System/WebUI/modals-and-popups.md:163-166@70a2eb2cae= (POP-16): "Listboxes and comboboxes (search, model
+  picker, workspace switcher, filter =?= menu, message-composer completion): focus stays in the input,
+  =aria-activedescendant= tracks the highlight, ↑/↓ move, Enter chooses, Escape closes the list".
+  =:306-312@70a2eb2cae= (POP-36): "a combobox whose list is the popup surface … the filter input at the top".
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - Reads of the lines above.
+  - Inferred from source, not exercised with a screen reader.
+  - Repro: open the launch model picker with a screen reader and press ↓. The highlight moves visually; nothing is read.
+
+* Related
+
+  - =top-bar.md= TOP-11 (the workspace switcher's keys).
+  - =issues/2026-12-10-most-anchored-popups-are-placed-by-call-site-absolute-offsets-not-the-shared-popup-helper.org=.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  - Test idea: assert the filter input has =role="combobox"=, =aria-controls= naming the listbox, and
+    =aria-activedescendant= equal to the highlighted option's id after ArrowDown; and that the listbox
+    holds only =option= children.

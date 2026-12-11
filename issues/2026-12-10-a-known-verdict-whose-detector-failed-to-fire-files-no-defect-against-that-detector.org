@@ -67,6 +67,8 @@
 
 * Confirmation
 
+  Not yet confirmed.
+
   Setup: an =InvestigationBrief= of class =awaiting_tool= and settings with
   =issue_repository= set. Build the task with =investigation_prompt=.
 

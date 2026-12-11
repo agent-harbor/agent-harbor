@@ -1,0 +1,82 @@
+#+TITLE: WezTerm window ids are pane ids when =open_window= returns them but tab ids when the listings return them, so refocusing a window found by its title activates the wrong tab
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 6f500b6726
+  :area: crates/ah-mux/src/wezterm.rs (=open_tab=, =focus_tab=, =tabs_titled=, =list_panes=, =current_window=)
+  :spec: =specs/Terminal-Multiplexers/WezTerm.md= § Capabilities Summary (Addressability), § Focusing an Existing Task's Pane/Window
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-tmux, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+  The module maps the trait's window to a WezTerm tab (=crates/ah-mux/src/wezterm.rs:13-23@6f500b6726=),
+  but its methods disagree on what a =WindowId= holds:
+  - =open_window= returns the pane id that =wezterm cli spawn= prints (:555-560, "we use the pane
+    ID as the window identifier").
+  - =list_windows= and =list_windows_titled= return tab ids (=tabs_titled=, :492-500, :894-902), and
+    =current_window= returns the tab of =$WEZTERM_PANE= (:972-996).
+  - =focus_window= treats its argument as a pane id: =focus_tab= looks up the tab that holds the pane
+    with that number and activates that tab (:423-436).
+  - =list_panes= treats its argument as a tab id (:905-930).
+  WezTerm numbers panes and tabs separately, so the two diverge as soon as any tab holds a second
+  pane. Example: the user's tab 0 holds panes 0 and 1. A tool window opens as tab 1, pane 2,
+  titled =ah-terminal-<session>= (:564-567). Pressing the key again: =find_marked_placement= finds
+  no markers on WezTerm and falls back to =list_windows_titled=, which answers tab =1=
+  (=crates/ah-tui-multiplexer/src/attach_placement.rs:149-156@6f500b6726=); =focus_existing= calls
+  =focus_window("1")= (:268-271), which activates the tab of /pane/ 1, the user's own tab 0. When
+  no pane has that number, the lookup fails and the error is only logged at debug level. Either
+  way =open_or_focus_workspace_tool= and =open_or_focus_attach= return =Focused=
+  (=crates/ah-tui-multiplexer/src/workspace_tool_placement.rs:139-148@6f500b6726=,
+  =crates/ah-tui-multiplexer/src/attach_placement.rs:199-207@6f500b6726=).
+
+  The opposite mix happens too: =list_panes= of a window that =open_window= returned lists the panes
+  of the tab whose tab id equals that pane id (=crates/ah-tui-multiplexer/src/lib.rs:576-581@6f500b6726=,
+  =crates/ah-tui-multiplexer/src/workspace_tool_placement.rs:161-165@6f500b6726=); it works by
+  accident: pane numbers run ahead of tab numbers, so either no tab has that number yet (the
+  callers then fall back to the window id, which happens to be the pane id) or it is the new tab. =AwMultiplexer::focus_task_layout= passes a listed tab id to
+  =focus_window= (=crates/ah-tui-multiplexer/src/lib.rs:472-482,513-514@6f500b6726=).
+
+  The tests work around it rather than test it: =test_list_panes=, =test_complex_layout_creation=
+  and =test_kill_pane= convert =open_window='s id with =find_tab_for_pane_id= before =list_panes=
+  (=crates/ah-mux/src/wezterm.rs:2259-2266,2318-2325,2480-2487@6f500b6726=), and
+  =test_focus_window_and_pane= focuses only ids from =open_window= (:2138-2149). No test focuses an
+  id from a listing.
+
+  Impact: Under WezTerm, pressing a workspace tool's key again (=new-window= placement) or
+  re-running =ah session attach= for an open session brings up the user's own tab or nothing, and
+  reports it as focused; anyone with a split pane is affected.
+
+* Expected
+  =specs/Terminal-Multiplexers/WezTerm.md:58@6f500b6726= (window, tab and pane ids from
+  =wezterm cli list=) and :204-210 (find the window by its title, then activate it). The trait
+  gives one =WindowId= to =open_window=, =focus_window=, =list_windows=, =list_windows_titled=
+  ("the lookup that finds a placement again by the title it was opened with") and =list_panes=
+  (=crates/ah-mux-core/src/lib.rs:224-225,272-294@6f500b6726=), so an id one of them returns must
+  name the same tab in all the others.
+
+* Evidence
+  Nothing was run: the finding is inferred from reading the code and the specifications at
+  agent-harbor 6f500b6726.
+  - =sed -n 423,436p crates/ah-mux/src/wezterm.rs=; =sed -n 476,520p ...=; =sed -n 522,586p ...=;
+    =sed -n 894,951p ...=; =sed -n 971,996p ...=
+  - =sed -n 143,160p crates/ah-tui-multiplexer/src/attach_placement.rs=; =sed -n 266,277p ...=
+
+* Suggested direction
+  Use the tab id everywhere (=open_tab= returns the tab of the spawned pane, =focus_tab= runs
+  =activate-tab --tab-id= with its argument, =set_tab_title= takes the tab id).
+
+* Related
+  - =issues/2026-12-10-wezterm-open-window-types-its-command-into-the-default-shell-and-drops-the-windows-environment.org=
+    (the same =open_tab=)
+
+* Confirmation
+  Not yet confirmed.
+
+  Against the private mux server of the WezTerm tests: split the first pane once (so pane and tab
+  ids differ), =open_window= with title =t=, then =focus_window(&list_windows_titled("t")[0])= and
+  read =is_active= from =wezterm cli list --format json=: today the first tab is active (or the call
+  fails). Also assert that =list_panes(&open_window(..))= contains the pane the window holds.
