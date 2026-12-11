@@ -21,5 +21,6 @@ mod branch_maintenance;
 mod cloud_image_adapter;
 mod cost;
 mod host_fs;
+mod local_image_adapter;
 mod support;
 mod vm_provider;
