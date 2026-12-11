@@ -79,14 +79,16 @@ A setup script has no secret mechanism of its own: it runs before the environmen
 set, and Anthropic's agent proxy attaches network secrets only to requests made after Claude Code
 starts, and never to GitHub. So:
 
-- A read-only token may be embedded in the setup script itself (operator decision of 2026-12-11).
-  Everyone who uses the environment can read it in the environment's settings, so give each
-  environment its own token, scoped to the artifact repository alone, and rotate it.
-- The token lives only in the environment's **Setup script** field, put there by hand or by Agent
+- A read-only credential may be embedded in the setup script itself (operator decisions of
+  2026-12-11). Everyone who uses the environment can read it in the environment's settings, so give
+  each environment its own: a private key of the artifact-reader GitHub App, from which the script
+  mints a one-hour token for the artifact repository alone. It needs no rotation, and revoking it
+  affects only that environment.
+- The key lives only in the environment's **Setup script** field, put there by hand or by Agent
   Harbor's provisioning: never in a committed file, a repository, a log or a chat.
-- Never print the token or write it to a file: switch tracing off (`set +x`) around every line that
-  sets or uses it, because setup output is logged and the setup snapshot keeps whatever the script
-  wrote.
+- Never print the key or a token, or write either to a file: switch tracing off (`set +x`) around
+  every line that sets or uses them, because setup output is logged and the setup snapshot keeps
+  whatever the script wrote.
 - The `GITLAB_TOKEN` and `BITBUCKET_TOKEN` of step 3 are readable the same way, in the
   environment's variables, so scope them to the repositories sessions need.
 - Attach the artifact repository to the environment as well; the session's GitHub proxy serves the

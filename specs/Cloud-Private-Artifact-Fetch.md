@@ -2,8 +2,8 @@
 
 <!-- cspell:words CPAF devshell Devin Jules octet privite artificats opreations -->
 
-**Status:** ☐ Planned. Specification only; nothing here is implemented. Two authoritative
-requirements (CPAF-AREQ1, CPAF-AREQ2); CPAF-D1 is decided, CPAF-D2 is open. The evidence is the
+**Status:** ☐ Planned. Specification only; nothing here is implemented. Three authoritative
+requirements (CPAF-AREQ1 to CPAF-AREQ3); CPAF-D1 and CPAF-D2 are decided. The evidence is the
 research note
 [2026-12-11-Cloud-Private-Artifact-Fetch.md](../docs/research/2026-12-11-Cloud-Private-Artifact-Fetch.md).
 
@@ -20,7 +20,7 @@ This spec defines four operations around a private artifact: **creating** it, **
 first three are orthogonal: a user's workspace chooses each one's implementation independently, and
 Agent Harbor ships concrete implementations of each that a workspace can use as they are. The
 first shipped route uploads to GitHub release assets and gives each service's setup script a
-read-only token in the way that service handles best.
+read-only GitHub App credential in the way that service handles best.
 
 Which private trees a bundle may contain, and so which sessions may receive them, is a separate
 decision (the campaign's D-X-5).
@@ -45,9 +45,10 @@ shell with 128 `github:` flake nodes), and it went private because it carries pr
 
 _Observed by:_ on each service in [Token delivery per service](#token-delivery-per-service), a
 fresh environment's setup restores the current private bundle and verifies every part against the
-manifest's digests; a search of the setup logs, the session transcript and the repositories finds
-no credential; revoking the service's token makes the next fetch fail with a named error while
-every other service still fetches.
+manifest's digests; a search of every committed file and repository, the setup logs and the
+session transcript finds no credential (the service's setup configuration, where CPAF-AREQ2 lets
+it live, is the only place one appears); revoking the service's token makes the next fetch fail
+with a named error while every other service still fetches.
 
 The constraints are the operator's brief, restated, as CPAF-AREQ2 relaxed them: the brief also
 kept tokens out of files, and the operator then accepted tokens embedded in setup scripts.
@@ -86,6 +87,26 @@ writes each service's setup script and token through its API where one exists, a
 browser automation of [Claude-Code-Web.md](3rd-Party-Agents/Claude-Code-Web.md) CLD-AREQ22 where
 none does.
 
+### CPAF-AREQ3: No manual step on rotation; a GitHub App where tokens can refresh automatically `[status:approved]`
+
+_Source: operator, 2026-12-11, CPAF-D2._ ☐ Not implemented.
+
+No credential rotation needs a manual step. Where a service can take credentials that are
+refreshed automatically, the credential is a GitHub App's short-lived installation token, minted
+and provisioned into the service by Agent Harbor without a person; where a service cannot, the
+credential is long-lived, read-only and scoped to the artifact repository.
+
+The operator's words: "I don't want to go through a manual process on each rotation. If this is not
+possible, we should use long-lived credentials. Github apps are acceptable."
+
+_Why:_ a rotation that needs a person every few weeks across six services does not happen
+reliably.
+
+_Observed by:_ over 30 days, the fleet refreshes every automatically refreshed credential with no
+person involved, and every service still fetches; the credential of every service in the
+long-lived tier reads the artifact repository and nothing else, which a request for another
+repository, refused with 403 or 404, shows.
+
 ## Decisions
 
 ### CPAF-D1: How setup steps authenticate
@@ -100,24 +121,12 @@ none does.
 
 ### CPAF-D2: Who owns the read token
 
-> **Decision Needed:** CPAF-D2. _Proposed, awaiting the owner; recommendation: A._ Whose GitHub
-> identity issues the read-only tokens the setup scripts embed?
->
-> - **A (Proposed):** a dedicated machine account, a member of the organization with read access
->   to the artifact repository alone, issuing one fine-grained token per service and environment
->   (**Contents: read** on that repository, 90-day expiry).
-> - **B:** the operator's own account, with the same per-token scope and expiry.
-> - **C:** a GitHub App installed on the artifact repository alone, whose installation tokens
->   last one hour; a setup script then embeds a credential for a small minting endpoint instead of
->   a GitHub token, which is the gateway of CPAF-D1 A in all but name.
->
-> _Reason for A:_ a leaked token then reads one repository and is tied to no person, and removing
-> the account or its access revokes every token at once; B ties every environment to one person's
-> account, whose broader access a token mis-scoped at creation would expose; C needs a deployed
-> service.
->
-> _Assumed by:_ [Token delivery per service](#token-delivery-per-service),
-> [Provisioning per service](#provisioning-per-service) and [Threats](#threats).
+> **Decided 2026-12-11** (CPAF-AREQ3). The operator ruled out a manual step per rotation, accepted a
+> GitHub App, and accepted long-lived credentials where nothing else works. The options were A (a
+> dedicated machine account's fine-grained tokens with a 90-day expiry, recommended), B (the
+> operator's account) and C (a GitHub App). The answer is C wherever tokens can be refreshed
+> automatically, and a long-lived, repository-scoped credential elsewhere; A's 90-day manual
+> rotation is not taken.
 
 ## Design
 
@@ -142,8 +151,8 @@ Serves: CPAF-AREQ2.
   from an environment variable or standard input, never on a command line, and is never written to
   disk (no `.netrc`, no `git config`, no file in a snapshot).
 - **provision is the only operation that touches a service.** It writes the setup script (the
-  access fragment, plus the token when the service has nowhere else to keep it) and, where the
-  service has a secret store, the token into that store.
+  access fragment, plus the credential when the service has nowhere else to keep it) and, where
+  the service has a secret store, the credential into that store.
 
 ### Declaring the operations in a workspace
 
@@ -184,50 +193,73 @@ URL on GitHub's asset host; access follows it without forwarding the token to th
 are created by the upload operation on a workstation or a CI runner, never from a Claude Code
 session, which may not create releases.
 
+### The read credential
+
+Serves: CPAF-AREQ1, CPAF-AREQ3.
+
+- **One GitHub App,** "artifact reader", with **Contents: read** (and the **Metadata: read** GitHub
+  grants every app), installed on the artifact repository alone. It belongs to the organization,
+  not to a person.
+- **Two tiers,** chosen per service by whether its secret can be rewritten automatically:
+  - **Refreshed:** the fleet's provisioning step holds one of the App's private keys, mints an
+    installation token restricted to the artifact repository and to **Contents: read** (the token
+    request names both), and writes it into the service's secret through the service's API, every
+    30 minutes, before the one-hour token expires. No credential in the service outlives an hour.
+  - **Long-lived:** where a service's secret can be written only through its web interface, or
+    where rewriting it has a cost (on Claude Code and Codex, changing the setup script or a secret
+    rebuilds the cached environment), the service holds a **private key of the App** dedicated to
+    that service and environment, and its setup script mints its own installation token (a JWT
+    signed with the key, exchanged at GitHub's API) before the fetch. The key reads only what the
+    App can read on its one installation, needs no rotation, and is tied to no person; GitHub
+    lets an App hold several private keys, so each service has its own and losing one is
+    revoked alone. A fine-grained token of a machine account without expiry is the fallback where
+    a setup script cannot sign a JWT.
+
 ### Token delivery per service
 
-Serves: CPAF-AREQ1, CPAF-AREQ2. Assumes: CPAF-D2 A.
+Serves: CPAF-AREQ1, CPAF-AREQ2, CPAF-AREQ3.
 
-The most appropriate place for the token on each service, from the research note's survey:
-
-| Service           | Where the token lives                                      | Readable by the agent                                                                | Note                                                                           |
-| ----------------- | ---------------------------------------------------------- | ------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------ |
-| Claude Code cloud | **Embedded in the setup script**                           | Not in the VM after setup; readable by every user of the environment in its settings | The setup script sees no environment variable and no network secret; see below |
-| Codex cloud       | A Codex **Secret**                                         | No: removed before the agent phase                                                   |                                                                                |
-| Cursor            | A dashboard secret read by the `install` command           | Yes                                                                                  |                                                                                |
-| Copilot           | An **Agents** secret read by `copilot-setup-steps.yml`     | Yes; masked in session logs                                                          |                                                                                |
-| Jules             | A repository environment variable (a secret where offered) | When the task enables it                                                             | Jules' secret type is unverified                                               |
-| Devin             | A secret                                                   | Yes                                                                                  | Never written into a file during the build, or it lands in the snapshot        |
+| Service           | Tier                                                      | Where the credential lives                                 | Readable by the agent                                                                |
+| ----------------- | --------------------------------------------------------- | ---------------------------------------------------------- | ------------------------------------------------------------------------------------ |
+| Claude Code cloud | Long-lived                                                | An App private key **embedded in the setup script**        | Not in the VM after setup; readable by every user of the environment in its settings |
+| Codex cloud       | Long-lived                                                | An App private key in a Codex **Secret**                   | No: removed before the agent phase                                                   |
+| Copilot           | Refreshed, where GitHub's API writes Agents secrets       | An installation token in an **Agents** secret              | Yes; masked in session logs                                                          |
+| Cursor            | Refreshed if Cursor's API writes secrets, else long-lived | A dashboard secret                                         | Yes                                                                                  |
+| Devin             | Refreshed if Devin's API writes secrets, else long-lived  | A secret                                                   | Yes                                                                                  |
+| Jules             | Long-lived                                                | A repository environment variable (a secret where offered) | When the task enables it                                                             |
 
 - **Claude Code.** A setup script has no secret mechanism: it runs before the environment's
   variables are set, and network secrets are never attached to setup-script requests or to
-  GitHub. The token is therefore part of the setup text, held in a shell variable for the fetch
-  and unset afterwards. All GitHub traffic from the session passes Anthropic's GitHub proxy, which
+  GitHub. The key is therefore part of the setup text, held in a shell variable for the mint and
+  unset afterwards. All GitHub traffic from the session passes Anthropic's GitHub proxy, which
   serves the API only for repositories attached to the session; whether it also passes a caller's
   own token for an unattached repository during setup is **unverified**. The shipped
   implementation therefore attaches the artifact repository to the environment as well. Before
   the implementation is accepted, a live check in a fresh environment measures which of the two
   the setup phase needs, and whether GitHub's asset host is on the environment's allowlist.
-- **Cursor, Copilot, Jules, Devin** leave the token readable by the agent, so each service and
-  environment has its own token, revocable alone.
+- **The refreshed tier needs an API** that writes the service's secret; each cell that assumes one
+  is confirmed when its implementation lands, and a service whose API turns out not to cover it
+  moves to the long-lived tier.
+- **Every service and environment has its own credential,** revocable alone.
 
-On every service the token lives only in the cloud environment's own setup configuration: the
-service's settings for that environment (Claude Code's **Setup script** field, or the secret store
-the table names), written there by provision through the service's API or by browser automation.
-provision reads it from the operator's credential store and writes it nowhere else, so the token is
-never in a committed file (`.cursor/environment.json` and `copilot-setup-steps.yml` name the
-secret, never its value), a repository, a log or a chat. A setup script never echoes it: tracing is
-switched off (`set +x`) around every line that sets or uses the token, so a script run under
-`set -x` does not print it.
+On every service the credential (an App private key, or an installation token the fleet minted)
+lives only in the cloud environment's own setup configuration: the service's settings for that
+environment (Claude Code's **Setup script** field, or the secret store the table names), written
+there by provision through the service's API or by browser automation. provision reads the App's
+private keys from the operator's credential store and writes each nowhere else, so no key and no
+token is ever in a committed file (`.cursor/environment.json` and `copilot-setup-steps.yml` name
+the secret, never its value), a repository, a log or a chat. A setup script never echoes either:
+tracing is switched off (`set +x`) around every line that sets or uses the key or a token minted
+from it, so a script run under `set -x` does not print them.
 
 ### Provisioning per service
 
-Serves: CPAF-AREQ2. Assumes: CPAF-D2 A.
+Serves: CPAF-AREQ2, CPAF-AREQ3.
 
 provision uses a service's API where one covers the setup script and the secret, and browser
 automation where none does:
 
-| Service           | Setup script                                           | Token                                  | Means                                                                                                    |
+| Service           | Setup script                                           | Credential                             | Means                                                                                                    |
 | ----------------- | ------------------------------------------------------ | -------------------------------------- | -------------------------------------------------------------------------------------------------------- |
 | Claude Code cloud | the environment's **Setup script** field               | embedded in it                         | browser automation through the operator's browser profile (CLD-AREQ22); no environment API is documented |
 | Codex cloud       | the environment's setup script                         | the environment's Secrets              | browser automation ([Browser-Automation/Codex.md](Browser-Automation/Codex.md)) until an API is found    |
@@ -237,30 +269,30 @@ automation where none does:
 | Devin             | the blueprint                                          | the secrets tab                        | Devin's API where it covers them, otherwise browser automation                                           |
 
 Each cell that names an API is to be confirmed when its implementation lands; until then the
-browser route is the one that works. Rotating a token (see [Threats](#threats)) is provision
-run again with the new token, so a 90-day rotation is one command per environment.
+browser route is the one that works. The refreshed tier's 30-minute refresh is provision run on a
+schedule by the fleet, through the API; the long-lived tier is provisioned once per environment,
+and again only when a key is revoked or the environment is recreated (CPAF-AREQ3).
 
 ### Threats
 
-Serves: CPAF-AREQ1. Assumes: CPAF-D2 A.
+Serves: CPAF-AREQ1, CPAF-AREQ3.
 
-Embedding a token in a setup script trades exposure for simplicity. What that exposes, and what
-bounds it:
+| Threat                                                            | Refreshed tier (installation token)                                                                                                     | Long-lived tier (App private key)                                                                                                                                     |
+| ----------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Every user of a Claude Code environment can read its setup script | —                                                                                                                                       | They can read the key and mint read tokens for the artifact repository until it is revoked; each shared environment has its own key; who may read the bundle is D-X-5 |
+| A prompt-injected agent reads the credential and sends it out     | It works for at most one hour, on one repository, read-only                                                                             | It works until revoked, on one repository, read-only                                                                                                                  |
+| The credential appears in setup output, a log or the snapshot     | access never prints it, never writes it to disk, and unsets it after use; a test greps the logs and the snapshot                        | Same                                                                                                                                                                  |
+| Scope                                                             | One repository, Contents: read, named in the token request                                                                              | What the App can read on its one installation: the same                                                                                                               |
+| Rotation                                                          | Every 30 minutes, by the fleet, through the API; no person                                                                              | None needed (CPAF-AREQ3); a key is replaced only when revoked                                                                                                         |
+| Revocation                                                        | Stop provisioning; the last token expires within an hour                                                                                | Delete that service's key in the App's settings; the next mint fails; no other service is affected; nothing is republished                                            |
+| A leak goes unnoticed                                             | Bounded by the hour                                                                                                                     | GitHub's audit of the App's installation-token creation shows each mint; an alert on mints from an unexpected place is a later addition                               |
+| The fleet's provisioning host is compromised                      | It holds a private key that mints tokens for the artifact repository only                                                               | Not involved after provisioning                                                                                                                                       |
+| A substituted or truncated artifact                               | The pinned manifest digest and per-part digests                                                                                         | Same                                                                                                                                                                  |
+| The setup script fetched from the store is replaced               | access fetches no code: the setup text carries the access fragment itself, and anything it runs from the artifact set is verified first | Same                                                                                                                                                                  |
 
-| Threat                                                                                                               | Bound                                                                                                                                                              |
-| -------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Every user of a Claude Code environment can read its setup script, token included                                    | The token reads one repository, read-only; shared environments get their own token; the environment's audience is part of deciding who may read the bundle (D-X-5) |
-| A prompt-injected agent reads the token (Cursor, Copilot, Jules, Devin) and sends it out within the egress allowlist | Same scope; per-service tokens, so one revocation stops one service; the artifact repository holds release assets only, no source history                          |
-| The token appears in setup output, a log or the snapshot                                                             | access never prints it, never writes it to disk, unsets it after the fetch; a test greps the logs and the snapshot for the token                                   |
-| A token leaks and is not noticed                                                                                     | 90-day expiry; rotation through provision; GitHub's audit log for the machine account shows every download                                                         |
-| Revocation                                                                                                           | Revoking one token (or the machine account's access) stops the next fetch everywhere it was used; nothing is republished                                           |
-| A substituted or truncated artifact                                                                                  | The pinned manifest digest and per-part digests                                                                                                                    |
-| The setup script fetched from the store is replaced                                                                  | access fetches no code: the setup text carries the access fragment itself, and anything it runs from the artifact set is verified first                            |
-
-What embedding gives up against the gateway design: on Codex and Claude Code the agent would never
-have seen a gateway key, Cursor and Copilot would have needed no stored secret (though on Cursor
-the agent could have minted a token, which the gateway's policy would have bounded), and a leaked
-URL would have expired in minutes. The operator accepted that trade.
+What the long-lived tier gives up against the gateway design: on Codex and Claude Code the agent
+would never have seen a gateway key, and a leaked URL would have expired in minutes. The operator
+accepted long-lived credentials where automatic refresh is not possible.
 
 ### Later implementations
 
