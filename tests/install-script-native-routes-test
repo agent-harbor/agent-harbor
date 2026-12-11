@@ -80,6 +80,14 @@ osr() { # osr NAME KEY=VALUE...: an os-release fixture
 }
 
 apt_bin="$(bin_for apt apt-get dpkg-query)"
+# The fingerprints the installer pins: the key files of packaging/keys/.
+pinned="$(find "${root}/packaging/keys" -name '*.asc' -exec basename {} .asc \; | sort | tr '\n' ' ' | sed 's/ *$//')"
+[ -n "$pinned" ] || {
+  printf 'FAIL packaging/keys holds no key\n' >&2
+  exit 1
+}
+# A key the installer does not pin (any 40 hex digits not in the list).
+outsider="0123456789ABCDEF0123456789ABCDEF01234567"
 dnf_bin="$(bin_for dnf dnf rpm)"
 yum_bin="$(bin_for yum yum rpm)"
 pacman_bin="$(bin_for pacman pacman)"
@@ -115,11 +123,17 @@ for fixture in "ubuntu ID=ubuntu ID_LIKE=debian" "debian ID=debian" \
   if [ -n "$like" ]; then f="$(osr "$name" "$id" "$like")"; else f="$(osr "$name" "$id")"; fi
   dry_both "apt ${name}" "$apt_bin" "$f"
   expect_rc "apt ${name}" 0
-  expect_contains "apt ${name}" "$out" "sudo mkdir -p /etc/apt/keyrings"
-  expect_contains "apt ${name}" "$out" "curl -fsSL https://apt.agent-harbor.com/gpg-key.asc | sudo gpg --dearmor --yes -o /etc/apt/keyrings/agent-harbor.gpg"
-  expect_contains "apt ${name}" "$out" "deb [signed-by=/etc/apt/keyrings/agent-harbor.gpg] https://apt.agent-harbor.com stable main"
+  # specs/Packaging.md § "The release key and its keyring package": the served
+  # keyring, checked against the pinned fingerprints, written to the keyring
+  # package's path while no package owns it; signed-by= names that file.
+  expect_contains "apt ${name}" "$out" "curl -fsSL https://apt.agent-harbor.com/agent-harbor-archive-keyring.pgp -o <keyring>  # refused unless each key is one of: ${pinned}"
+  expect_contains "apt ${name}" "$out" "sudo install -D -m 0644 '<keyring>' /usr/share/keyrings/agent-harbor-archive-keyring.pgp  # only while no package owns /usr/share/keyrings/agent-harbor-archive-keyring.pgp"
+  expect_contains "apt ${name}" "$out" "deb [signed-by=/usr/share/keyrings/agent-harbor-archive-keyring.pgp] https://apt.agent-harbor.com stable main"
+  expect_lacks "apt ${name}" "$out" "gpg-key.asc"
+  expect_lacks "apt ${name}" "$out" "/etc/apt/keyrings"
+  expect_lacks "apt ${name}" "$out" "trusted=yes"
   expect_contains "apt ${name}" "$out" "sudo apt-get update"
-  expect_contains "apt ${name}" "$out" "sudo apt-get install -y agent-harbor tmux"
+  expect_contains "apt ${name}" "$out" "sudo apt-get install -y agent-harbor-archive-keyring agent-harbor tmux"
   expect_lacks "apt ${name}" "$out" "Unsupported distribution"
 done
 
@@ -141,7 +155,7 @@ done
 # An unknown ID with apt-get on PATH is treated as Debian (the last fallback).
 f="$(osr unknown-apt ID=somethingelse)"
 dry_both "apt by PATH" "$apt_bin" "$f"
-expect_contains "apt by PATH" "$out" "sudo apt-get install -y agent-harbor tmux"
+expect_contains "apt by PATH" "$out" "sudo apt-get install -y agent-harbor-archive-keyring agent-harbor tmux"
 
 # --- prerequisites on a minimal Debian ---------------------------------------
 min_bin="$(bin_for apt-min apt-get dpkg-query)"
@@ -153,11 +167,12 @@ ISH_ENV=()
 expect_contains "apt prerequisites" "$out" "sudo apt-get install -y curl gnupg ca-certificates"
 # The prerequisites come before the key is fetched.
 pre_line="$(printf '%s\n' "$out" | grep -n 'install -y curl gnupg ca-certificates' | head -n 1 | cut -d: -f1)"
-key_line="$(printf '%s\n' "$out" | grep -n 'gpg-key.asc' | head -n 1 | cut -d: -f1)"
+key_line="$(printf '%s\n' "$out" | grep -n 'agent-harbor-archive-keyring.pgp -o' | head -n 1 | cut -d: -f1)"
 if [ -n "$pre_line" ] && [ -n "$key_line" ] && [ "$pre_line" -lt "$key_line" ]; then pass; else fail "[apt prerequisites] not installed before the key fetch (lines ${pre_line:-none} and ${key_line:-none})"; fi
 # A real (faked) run records them in that order: the prerequisites, then the
-# key, then the repository. (curl stays: the fake apt-get installs nothing the
-# key download could then use.)
+# keyring, then the repository. (curl stays: the fake apt-get installs nothing
+# the keyring download could then use; installing gnupg puts the fake gpg on
+# PATH, which the keyring check runs.)
 nogpg_bin="$(bin_for apt-nogpg apt-get dpkg-query)"
 rm -f "${nogpg_bin:?}/gpg"
 ISH_ENV=(FAKE_MISSING=ca-certificates)
@@ -167,9 +182,7 @@ expect_rc "apt prerequisites run" 0
 prereq_changes="$(printf '%s\n' "$calls" | grep -E '^MUT sudo ' | grep -v '^MUT sudo -v$' | sed 's/^MUT //')"
 want_prefix="sudo apt-get update
 sudo apt-get install -y gnupg ca-certificates
-sudo mkdir -p /etc/apt/keyrings
-sudo gpg --dearmor --yes -o /etc/apt/keyrings/agent-harbor.gpg
-sudo tee /etc/apt/sources.list.d/agent-harbor.list"
+sudo install -D -m 0644 "
 case "$prereq_changes" in
 "$want_prefix"*) pass ;;
 *) fail "[apt prerequisites run] the changes were: $(printf '%s' "$prereq_changes" | tr '\n' ';')" ;;
@@ -178,6 +191,14 @@ esac
 f="$(osr debian-full ID=debian)"
 dry_both "apt no prerequisites" "$apt_bin" "$f"
 expect_lacks "apt no prerequisites" "$out" "gnupg"
+# A DNF host without gpg gets gnupg2 (the RPM distributions' name), which the
+# keyring's fingerprint check needs.
+dnf_nogpg_bin="$(bin_for dnf-nogpg dnf rpm)"
+rm -f "${dnf_nogpg_bin:?}/gpg"
+dry_both "dnf prerequisites" "$dnf_nogpg_bin" "$(osr fedora-nogpg ID=fedora)"
+expect_contains "dnf prerequisites" "$out" "sudo dnf install -y gnupg2"
+dry_both "dnf no prerequisites" "$dnf_bin" "$(osr fedora-gpg ID=fedora)"
+expect_lacks "dnf no prerequisites" "$out" "gnupg2"
 
 # --- the RPM family ----------------------------------------------------------
 for fixture in "fedora ID=fedora" "rocky ID=rocky ID_LIKE=rhel centos fedora" \
@@ -197,20 +218,36 @@ for fixture in "fedora ID=fedora" "rocky ID=rocky ID_LIKE=rhel centos fedora" \
   # ("gpgcheck=1" alone also matches inside "repo_gpgcheck=1").
   expect_contains "rpm ${name}" "$out" "$(printf '\ngpgcheck=1')"
   expect_contains "rpm ${name}" "$out" "$(printf '\nrepo_gpgcheck=1')"
-  expect_contains "rpm ${name}" "$out" "sudo rpm --import https://yum.agent-harbor.com/gpg-key.asc"
-  expect_contains "rpm ${name}" "$out" "sudo dnf install -y agent-harbor tmux"
+  # The keyring package's file, never `rpm --import` (specs/Packaging.md § "The
+  # release key and its keyring package").
+  expect_contains "rpm ${name}" "$out" "curl -fsSL https://yum.agent-harbor.com/agent-harbor-archive-keyring.asc -o <keyring>  # refused unless each key is one of: ${pinned}"
+  expect_contains "rpm ${name}" "$out" "sudo install -D -m 0644 '<keyring>' /etc/pki/rpm-gpg/RPM-GPG-KEY-agent-harbor  # only while no package owns /etc/pki/rpm-gpg/RPM-GPG-KEY-agent-harbor"
+  expect_contains "rpm ${name}" "$out" "$(printf '\ngpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-agent-harbor')"
+  expect_lacks "rpm ${name}" "$out" "rpm --import"
+  expect_lacks "rpm ${name}" "$out" "gpg-key.asc"
+  expect_contains "rpm ${name}" "$out" "sudo dnf install -y agent-harbor-archive-keyring agent-harbor tmux"
   # Install, then upgrade: an installed package is brought to the current
   # release (S4 step 5).
   expect_contains "rpm ${name}" "$out" "sudo dnf upgrade -y agent-harbor"
-  # The key is imported before the repository that names it (S4 step 4).
-  imp="$(printf '%s\n' "$out" | grep -n 'rpm --import' | head -n 1 | cut -d: -f1)"
+  # The keyring is written before the repository that names it (S4 step 4).
+  key="$(printf '%s\n' "$out" | grep -n 'install -D -m 0644' | head -n 1 | cut -d: -f1)"
   repo="$(printf '%s\n' "$out" | grep -n 'tee /etc/yum.repos.d/agent-harbor.repo' | head -n 1 | cut -d: -f1)"
-  if [ -n "$imp" ] && [ -n "$repo" ] && [ "$imp" -lt "$repo" ]; then pass; else fail "[rpm ${name}] rpm --import (line ${imp:-none}) must come before the repository file (line ${repo:-none})"; fi
+  if [ -n "$key" ] && [ -n "$repo" ] && [ "$key" -lt "$repo" ]; then pass; else fail "[rpm ${name}] the keyring (line ${key:-none}) must be written before the repository file (line ${repo:-none})"; fi
 done
+# APT and DNF have no unsigned path: SKIP_GPG_CHECK, the Arch and Alpine test
+# hook, changes nothing for them.
+ISH_ENV=(SKIP_GPG_CHECK=true)
+dry_both "apt SKIP_GPG_CHECK" "$apt_bin" "$(osr ubuntu-skip ID=ubuntu)"
+expect_contains "apt SKIP_GPG_CHECK" "$out" "deb [signed-by=/usr/share/keyrings/agent-harbor-archive-keyring.pgp] https://apt.agent-harbor.com stable main"
+expect_lacks "apt SKIP_GPG_CHECK" "$out" "trusted=yes"
+dry_both "dnf SKIP_GPG_CHECK" "$dnf_bin" "$(osr fedora-skip ID=fedora)"
+expect_contains "dnf SKIP_GPG_CHECK" "$out" "$(printf '\nrepo_gpgcheck=1')"
+expect_lacks "dnf SKIP_GPG_CHECK" "$out" "gpgcheck=0"
+ISH_ENV=()
 # Without dnf (an older RHEL), yum.
 f="$(osr centos7 ID=centos ID_LIKE="rhel fedora")"
 dry_both "rpm yum" "$yum_bin" "$f"
-expect_contains "rpm yum" "$out" "sudo yum install -y agent-harbor tmux"
+expect_contains "rpm yum" "$out" "sudo yum install -y agent-harbor-archive-keyring agent-harbor tmux"
 
 # --- Arch ----------------------------------------------------------------------
 for fixture in "arch ID=arch" "manjaro ID=manjaro ID_LIKE=arch" "endeavouros ID=endeavouros ID_LIKE=arch"; do
@@ -357,14 +394,14 @@ expect_contains "opensuse reason" "$out" "Fedora package names"
 # --- one package, verification ---------------------------------------------------
 f="$(osr ubuntu-v ID=ubuntu ID_LIKE=debian)"
 dry_both "default" "$apt_bin" "$f"
-expect_contains "default" "$out" "sudo apt-get install -y agent-harbor tmux"
+expect_contains "default" "$out" "sudo apt-get install -y agent-harbor-archive-keyring agent-harbor tmux"
 expect_contains "default verify" "$out" "ah --version"
 expect_contains "default verify" "$out" "oq --version"
 expect_contains "default verify" "$out" "agentharborfs-fuse --help"
 expect_contains "default verify" "$out" "/opt/agent-harbor/electron/agent-harbor-gui"
 # --variant agent-harbor is accepted and changes nothing.
 dry_both "--variant agent-harbor" "$apt_bin" "$f" --variant agent-harbor
-expect_contains "--variant agent-harbor" "$out" "sudo apt-get install -y agent-harbor tmux"
+expect_contains "--variant agent-harbor" "$out" "sudo apt-get install -y agent-harbor-archive-keyring agent-harbor tmux"
 
 # A real (faked) install: the plan runs in the order --dry-run printed it, and
 # verification runs the variant's own commands.
@@ -372,12 +409,18 @@ full_bin="$(bin_for full apt-get dpkg-query)"
 ish_run "$full_bin" "$f" "stdin:dash" "$bundle" --native --yes
 expect_rc "install default" 0
 changes="$(printf '%s\n' "$calls" | grep -E '^MUT sudo ' | grep -v '^MUT sudo -v$' | sed 's/^MUT //')"
-want="sudo mkdir -p /etc/apt/keyrings
-sudo gpg --dearmor --yes -o /etc/apt/keyrings/agent-harbor.gpg
+# The downloaded keyring's temporary path varies; the rest is exact.
+changes="$(printf '%s\n' "$changes" | sed -E 's|^sudo install -D -m 0644 [^ ]+/keyring |sudo install -D -m 0644 <keyring> |')"
+want="sudo install -D -m 0644 <keyring> /usr/share/keyrings/agent-harbor-archive-keyring.pgp
 sudo tee /etc/apt/sources.list.d/agent-harbor.list
 sudo apt-get update
-sudo apt-get install -y agent-harbor tmux"
+sudo apt-get install -y agent-harbor-archive-keyring agent-harbor tmux"
 if [ "$changes" = "$want" ]; then pass; else fail "[install default] the changes were: $(printf '%s' "$changes" | tr '\n' ';')"; fi
+# The keyring was checked with gpg before anything was written, and step 6
+# asked dpkg which package owns it.
+expect_contains "install default" "$calls" "Q gpg --batch --no-tty --with-colons --show-keys"
+expect_contains "install default" "$calls" "Q dpkg-query -S /usr/share/keyrings/agent-harbor-archive-keyring.pgp"
+expect_contains "install default" "$out" "Verified: /usr/share/keyrings/agent-harbor-archive-keyring.pgp belongs to agent-harbor-archive-keyring"
 expect_contains "install default" "$calls" "RUN ah --version"
 expect_contains "install default" "$calls" "RUN oq --version"
 expect_contains "install default" "$calls" "RUN agentharborfs-fuse --help"
@@ -394,6 +437,65 @@ expect_lacks "completion" "$out" "rc-update"
 expect_lacks "completion" "$out" "rc-service"
 expect_contains "completion" "$out" "ah onboard"
 expect_contains "completion" "$out" "ah tui"
+
+# --- the repository keyring (specs/Packaging.md § "The release key and its
+# keyring package") ------------------------------------------------------------
+# keyring_changes: the run's changes, without sudo -v.
+keyring_changes() { printf '%s\n' "$calls" | grep -E '^MUT sudo ' | grep -v '^MUT sudo -v$' | sed 's/^MUT //'; }
+# A served keyring holding a key outside the pinned list is refused before
+# anything is written: alone, beside the pinned key, or holding no key.
+for spec in "apt|${full_bin}|${f}|apt-get" "dnf|$(bin_for dnf-key dnf rpm)|$(osr fedora-key ID=fedora)|dnf"; do
+  IFS='|' read -r pm_name kbin kosr kpm <<EOF_SPEC
+$spec
+EOF_SPEC
+  for served in "$outsider" "$pinned $outsider" ""; do
+    rm -f "${kbin:?}/ah" "${kbin:?}/oq" "${kbin:?}/agentharborfs-fuse"
+    ISH_ENV=(FAKE_KEYRING_FPRS="$served")
+    ish_run "$kbin" "$kosr" "stdin:dash" "$bundle" --native --yes
+    ISH_ENV=()
+    what="${pm_name} keyring refused (served: ${served:-no key})"
+    expect_rc "$what" 1
+    expect_contains "$what" "$out" "Refusing the repository keyring"
+    if [ -n "$served" ]; then expect_contains "$what" "$out" "$outsider"; fi
+    expect_lacks "$what" "$(keyring_changes)" "install -D"
+    expect_lacks "$what" "$(keyring_changes)" "tee /etc/"
+    expect_lacks "$what" "$(keyring_changes)" "${kpm} install -y agent-harbor"
+  done
+done
+# A re-run on a host whose keyring package owns the file: the file is not
+# written through, and the rest of the plan runs.
+rm -f "${full_bin:?}/ah" "${full_bin:?}/oq" "${full_bin:?}/agentharborfs-fuse"
+ISH_ENV=(FAKE_KEYRING_OWNED=1)
+ish_run "$full_bin" "$f" "stdin:dash" "$bundle" --native --yes
+ISH_ENV=()
+expect_rc "keyring owned" 0
+expect_lacks "keyring owned" "$(keyring_changes)" "install -D"
+expect_contains "keyring owned" "$out" "belongs to the package agent-harbor-archive-keyring; it is not rewritten"
+expect_contains "keyring owned" "$(keyring_changes)" "sudo apt-get install -y agent-harbor-archive-keyring agent-harbor tmux"
+# Step 6 fails when another package owns the keyring file.
+rm -f "${full_bin:?}/ah" "${full_bin:?}/oq" "${full_bin:?}/agentharborfs-fuse"
+ISH_ENV=(FAKE_KEYRING_OWNED=1 FAKE_KEYRING_OWNER=someone-else)
+ish_run "$full_bin" "$f" "stdin:dash" "$bundle" --native --yes
+ISH_ENV=()
+expect_rc "keyring owned by another package" 1
+expect_contains "keyring owned by another package" "$out" "belongs to someone-else, not agent-harbor-archive-keyring"
+# The DNF route: the keyring is written, the .repo names it, dnf installs the
+# keyring package, and step 6 asks rpm which package owns the file.
+dnf_run_bin="$(bin_for dnf-run dnf rpm)"
+ish_run "$dnf_run_bin" "$(osr fedora-keyring ID=fedora)" "stdin:dash" "$bundle" --native --yes
+expect_rc "dnf keyring install" 0
+dnf_changes="$(keyring_changes | sed -E 's|^sudo install -D -m 0644 [^ ]+/keyring |sudo install -D -m 0644 <keyring> |')"
+want="sudo install -D -m 0644 <keyring> /etc/pki/rpm-gpg/RPM-GPG-KEY-agent-harbor
+sudo tee /etc/yum.repos.d/agent-harbor.repo
+sudo dnf install -y agent-harbor-archive-keyring agent-harbor tmux
+sudo dnf upgrade -y agent-harbor"
+if [ "$dnf_changes" = "$want" ]; then pass; else fail "[dnf keyring install] the changes were: $(printf '%s' "$dnf_changes" | tr '\n' ';')"; fi
+expect_lacks "dnf keyring install" "$calls" "rpm --import"
+expect_contains "dnf keyring install" "$calls" "Q rpm -qf --queryformat %{NAME}\n /etc/pki/rpm-gpg/RPM-GPG-KEY-agent-harbor"
+expect_contains "dnf keyring install" "$out" "Verified: /etc/pki/rpm-gpg/RPM-GPG-KEY-agent-harbor belongs to agent-harbor-archive-keyring"
+# --dry-run prints the ownership check of step 6.
+dry_both "dry-run keyring verify" "$apt_bin" "$f"
+expect_contains "dry-run keyring verify" "$out" "dpkg-query -S /usr/share/keyrings/agent-harbor-archive-keyring.pgp  # must name agent-harbor-archive-keyring"
 
 # Without the Electron app's launcher in the activated payload, verification
 # fails on it (an agent-harbor without its app; BPP-M2p).

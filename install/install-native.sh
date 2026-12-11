@@ -19,6 +19,20 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib/common.sh
 source "${SCRIPT_DIR}/lib/common.sh"
+# The repository keys this installer trusts. The bundle carries them as a
+# constant the bundler generates from packaging/keys/ (or from its --keys-dir);
+# run from the source tree, they are the names of the key files there, each
+# <FINGERPRINT>.asc, a name scripts/archive_keyring.py checks against the key
+# the file holds. AH_INSTALL_KEYS_DIR points the source-tree run at another
+# directory; the bundle reads no such variable.
+ARCHIVE_KEYRING_FINGERPRINTS=""
+for _key_file in "${AH_INSTALL_KEYS_DIR:-${SCRIPT_DIR}/../packaging/keys}"/*.asc; do
+  _key_name="$(basename "$_key_file" .asc)"
+  if [[ "$_key_name" =~ ^[0-9A-F]{40}$ ]]; then
+    ARCHIVE_KEYRING_FINGERPRINTS="${ARCHIVE_KEYRING_FINGERPRINTS:+$ARCHIVE_KEYRING_FINGERPRINTS }${_key_name}"
+  fi
+done
+unset _key_file _key_name
 # <<< install-dev-only
 
 # ============================================================================
@@ -36,8 +50,13 @@ MACOS_DMG_BASE_URL="${MACOS_DMG_BASE_URL:-https://downloads.agent-harbor.com/mac
 # (scripts/build-alpine-repo.sh: ${APK_REPO_URL}/<branch>/main/<arch>).
 APK_ALPINE_BRANCH="${APK_ALPINE_BRANCH:-v3.19}"
 
-# Testing options: SKIP_GPG_CHECK=true trusts the unsigned test repositories
-# that CI's end-to-end run builds (scripts/build-test-repos.sh).
+# Testing option for the Arch and Alpine repositories only, which are not
+# signed yet: SKIP_GPG_CHECK=true trusts the unsigned test repositories that
+# CI's end-to-end run builds (scripts/build-test-repos.sh). The APT and
+# DNF/YUM routes have no such switch: they always check the repository's
+# signatures with the keyring package's keys (specs/Packaging.md § "The
+# release key and its keyring package"), and the tests sign their
+# repositories with a throwaway key they pin.
 SKIP_GPG_CHECK="${SKIP_GPG_CHECK:-false}"
 
 # ============================================================================
@@ -62,44 +81,41 @@ plan_prerequisites() {
   esac
 }
 
-# APT (the Debian family).
+# APT (the Debian family). The keyring the repository serves is checked and
+# written to the keyring package's path (bootstrap_keyring), the source names
+# that file in signed-by=, and the keyring package is installed by name, so
+# it takes the file over and is never autoremoved while the source names it
+# (specs/Packaging.md § "The release key and its keyring package").
 plan_apt() {
-  local options
   plan_prerequisites apt
-  if [[ "$SKIP_GPG_CHECK" == "true" ]]; then
-    options="[trusted=yes]"
-  else
-    as_root mkdir -p /etc/apt/keyrings
-    fetch_into_root "${APT_REPO_URL}/gpg-key.asc" gpg --dearmor --yes -o /etc/apt/keyrings/agent-harbor.gpg
-    options="[signed-by=/etc/apt/keyrings/agent-harbor.gpg]"
-  fi
-  write_root_file /etc/apt/sources.list.d/agent-harbor.list "deb ${options} ${APT_REPO_URL} stable main"
+  bootstrap_keyring apt "${APT_REPO_URL}/agent-harbor-archive-keyring.pgp" "$APT_KEYRING_PATH"
+  write_root_file /etc/apt/sources.list.d/agent-harbor.list \
+    "deb [signed-by=${APT_KEYRING_PATH}] ${APT_REPO_URL} stable main"
   as_root apt-get update
-  as_root apt-get install -y "$PACKAGE" tmux
+  as_root apt-get install -y "$KEYRING_PACKAGE" "$PACKAGE" tmux
 }
 
-# DNF, or YUM where there is no DNF (the Fedora and RHEL families).
+# DNF, or YUM where there is no DNF (the Fedora and RHEL families). The same
+# bootstrap writes the armoured keyring to the keyring package's path, which
+# the .repo names in gpgkey=. No `rpm --import`: DNF imports the keys from
+# that file the first time it checks a signature, which -y confirms.
 plan_rpm() {
-  local pm gpg_check="1"
+  local pm
   pm="$(detect_package_manager rhel)"
-  [[ "$SKIP_GPG_CHECK" == "true" ]] && gpg_check="0"
   plan_prerequisites "$pm"
-  # The key first, then the repository that names it.
-  if [[ "$SKIP_GPG_CHECK" != "true" ]]; then
-    as_root rpm --import "${YUM_REPO_URL}/gpg-key.asc"
-  fi
+  bootstrap_keyring "$pm" "${YUM_REPO_URL}/agent-harbor-archive-keyring.asc" "$RPM_KEYRING_PATH"
   write_root_file /etc/yum.repos.d/agent-harbor.repo "[agent-harbor]
 name=Agent Harbor Repository
 baseurl=${YUM_REPO_URL}
 enabled=1
-gpgcheck=${gpg_check}
-repo_gpgcheck=${gpg_check}
-gpgkey=${YUM_REPO_URL}/gpg-key.asc
+gpgcheck=1
+repo_gpgcheck=1
+gpgkey=file://${RPM_KEYRING_PATH}
 metadata_expire=1h
 type=rpm-md"
   # `install` installs what is missing and leaves an installed package as it
   # is; `upgrade` then brings it to the repository's release.
-  as_root "$pm" install -y "$PACKAGE" tmux
+  as_root "$pm" install -y "$KEYRING_PACKAGE" "$PACKAGE" tmux
   as_root "$pm" upgrade -y "$PACKAGE"
 }
 
