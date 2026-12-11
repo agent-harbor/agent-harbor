@@ -448,6 +448,34 @@ mod tests {
         assert_eq!(restored, original_id);
     }
 
+    /// The agent's response to a client request whose id was rewritten gets
+    /// the client's original id back and is reported as modified; a response
+    /// whose id this rewriter never issued is left alone and reported
+    /// unmodified ("Request ID restoration for agent→client responses").
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_rewrite_agent_message_restores_client_request_id() {
+        let mut rewriter = MessageRewriter::new("session-123".to_string(), None);
+
+        let mut request = json!({
+            "jsonrpc": "2.0",
+            "id": 42,
+            "method": "session/prompt",
+            "params": {}
+        });
+        let uuid = rewriter
+            .rewrite_client_request(&mut request)
+            .expect("a client request gets an internal id");
+
+        let mut response = json!({"jsonrpc": "2.0", "id": uuid, "result": {}});
+        assert!(rewriter.rewrite_agent_message(&mut response));
+        assert_eq!(response.get("id"), Some(&json!(42)));
+
+        let mut foreign = json!({"jsonrpc": "2.0", "id": 7, "result": {}});
+        assert!(!rewriter.rewrite_agent_message(&mut foreign));
+        assert_eq!(foreign.get("id"), Some(&json!(7)));
+    }
+
     /// Verifies request ID registration and single-use restoration.
     #[test]
     #[serial_test::parallel(env)]
