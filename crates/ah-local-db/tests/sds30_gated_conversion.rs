@@ -341,6 +341,10 @@ async fn the_gated_conversion_writes_a_verified_backup_then_encrypts() {
     let report = result.expect("the gated conversion");
     assert!(report.tables >= 2, "{report:?}");
     assert!(
+        report.removed_plaintext_backups.is_empty(),
+        "no SDS3 backup was there to remove: {report:?}"
+    );
+    assert!(
         report.rows >= u64::try_from(EXTRA_ROWS + 1).expect("rows"),
         "{report:?}"
     );
@@ -426,6 +430,66 @@ async fn the_gated_conversion_writes_a_verified_backup_then_encrypts() {
         name.push(leftover);
         assert!(!Path::new(&name).exists(), "no {leftover} is left behind");
     }
+}
+
+/// Security: the SDS3 migration's `daemon.sqlite.pre-sds3.bak`, with its
+/// `-wal` and `-shm`, is a plaintext copy of the database, and it outlived the
+/// conversion beside the encrypted file. A conversion that verified the
+/// encrypted database removes it; a refused conversion (the control) leaves
+/// it, and the conversion's own verified backup is the operator's to keep.
+#[tokio::test]
+async fn the_gated_conversion_removes_the_plaintext_pre_sds3_backup() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let data = root.path().join("data");
+    std::fs::create_dir_all(&data).expect("create the data directory");
+    let path = plaintext_fixture(&data).await;
+    let pre_sds3 = ah_local_db::history::migration::backup_path_for(&path);
+    std::fs::copy(&path, &pre_sds3).expect("the SDS3 migration's backup");
+    let mut files = vec![pre_sds3.clone()];
+    for suffix in ["-wal", "-shm"] {
+        let mut name = pre_sds3.as_os_str().to_os_string();
+        name.push(suffix);
+        std::fs::write(&name, SENTINEL).expect("a backup sidecar");
+        files.push(PathBuf::from(name));
+    }
+    assert!(on_disk(&pre_sds3, SENTINEL), "the backup is plaintext");
+    let backup = root.path().join("daemon.sqlite.pre-encrypt");
+
+    // The control: a refused conversion changes nothing, the backup included.
+    let wrong = escrow_in(&root.path().join("other-escrow"), [0x01; 32]);
+    let (refused, _) = convert(&path, &backup, &wrong, &key()).await;
+    assert!(
+        matches!(refused, Err(ConversionError::EscrowKeyMismatch(_))),
+        "{refused:?}"
+    );
+    for file in &files {
+        assert!(
+            file.exists(),
+            "a refused conversion keeps {}",
+            file.display()
+        );
+    }
+
+    let escrow = escrow_in(&root.path().join("escrow"), DAEMON_KEY);
+    let (result, _) = convert(&path, &backup, &escrow, &key()).await;
+    let report = result.expect("the gated conversion");
+    assert!(
+        !sqlite_file_is_plaintext(&path).expect("header"),
+        "encrypted"
+    );
+    let left: Vec<&PathBuf> = files.iter().filter(|file| file.exists()).collect();
+    assert!(
+        left.is_empty(),
+        "a plaintext backup of the database survived its conversion: {left:?}"
+    );
+    assert_eq!(
+        report.removed_plaintext_backups, files,
+        "the report names what was removed"
+    );
+    assert!(
+        backup.exists(),
+        "the conversion's own verified backup is the operator's to keep"
+    );
 }
 
 /// A descriptor that still names the replaced plaintext inode reads only a

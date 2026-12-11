@@ -27,6 +27,11 @@
 //!    (<https://www.zetetic.net/sqlcipher/sqlcipher-api/#sqlcipher_export>,
 //!    the conversion SDS2 proved), checks every table's row count in the copy,
 //!    and only then renames the copy into place;
+//! 5. removes the SDS3 migration's backup of the database
+//!    (`*.pre-sds3.bak` and its sidecars,
+//!    [`crate::history::migration::remove_pre_migration_backup`]): a
+//!    plaintext copy of the database that would otherwise stay beside the
+//!    encrypted file;
 //!
 //! and reports each phase as it starts and ends, and the size of the file it
 //! is writing every [`ConversionRequest::progress_interval`] while a phase
@@ -203,10 +208,15 @@ pub struct ConversionReport {
     pub backup_bytes: u64,
     /// The encrypted database's size.
     pub encrypted_bytes: u64,
+    /// The plaintext backups of the database removed once the encrypted copy
+    /// replaced it: the SDS3 migration's `*.pre-sds3.bak` and its sidecars
+    /// that were there. The conversion's own backup is not among them.
+    pub removed_plaintext_backups: Vec<PathBuf>,
 }
 
 /// Why [`convert_database`] refused or failed. Before the rename the database
-/// is unchanged in every case.
+/// is unchanged in every case; [`ConversionError::PlaintextBackupLeft`] is the
+/// one error after it.
 #[derive(Debug, thiserror::Error)]
 pub enum ConversionError {
     /// There is no file to convert.
@@ -300,6 +310,19 @@ pub enum ConversionError {
         /// The database.
         database: PathBuf,
         /// What did not match.
+        reason: String,
+    },
+    /// The database WAS converted, but a plaintext backup of it beside it (the
+    /// SDS3 migration's `*.pre-sds3.bak` or one of its sidecars) could not be
+    /// removed, and must be deleted by hand.
+    #[error(
+        "{} is encrypted, but a plaintext backup of it could not be removed; delete it: {reason}",
+        database.display()
+    )]
+    PlaintextBackupLeft {
+        /// The converted database.
+        database: PathBuf,
+        /// Which file, and why.
         reason: String,
     },
     /// A step failed.
@@ -870,7 +893,9 @@ async fn export_verified_copy(
 /// # Errors
 ///
 /// [`ConversionError`]; before the rename the database is byte-identical in
-/// every case, and a backup that did not verify is removed.
+/// every case, and a backup that did not verify is removed. After the rename
+/// the one error is [`ConversionError::PlaintextBackupLeft`]: the database is
+/// converted, and a plaintext backup of it named in the error is still there.
 pub async fn convert_database(
     request: &ConversionRequest<'_>,
 ) -> Result<ConversionReport, ConversionError> {
@@ -999,11 +1024,23 @@ pub async fn convert_database(
             bytes: Some(file_size(path)),
         },
     );
+    // The SDS3 migration's backup of this file is a plaintext copy of the
+    // database as it was before the migration, and nothing else removes it:
+    // beside the encrypted file it would undo the conversion. The encrypted
+    // copy has verified and replaced the plaintext file, and this conversion
+    // has written and verified its own backup at `request.backup`, which the
+    // operator keeps until the converted database has served.
+    let removed_plaintext_backups = crate::history::migration::remove_pre_migration_backup(path)
+        .map_err(|error| ConversionError::PlaintextBackupLeft {
+            database: path.to_path_buf(),
+            reason: error.to_string(),
+        })?;
     Ok(ConversionReport {
         tables: source_counts.len(),
         rows,
         backup_bytes,
         encrypted_bytes,
+        removed_plaintext_backups,
     })
 }
 

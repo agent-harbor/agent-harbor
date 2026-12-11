@@ -18,7 +18,8 @@ use ah_local_db::history::conversation::{
     InboundMessage, MESSAGES_SOURCE,
 };
 use ah_local_db::history::migration::{
-    CopyPacing, backup_path_for, copy_conversations, copy_conversations_paced, migrate_history,
+    CopyPacing, backup_files_for, backup_path_for, copy_conversations, copy_conversations_paced,
+    migrate_history, remove_pre_migration_backup, verify_copy,
 };
 use ah_local_db::history::{
     EncryptedHistoryStore, Fts5HistoryStore, HistoryFilter, HistoryStore, SyncAccount, SyncPage,
@@ -188,6 +189,10 @@ async fn test_migration_from_row_encrypted_store_is_idempotent() {
     assert_eq!(first.copied, 4, "the first run copies every conversation");
     assert!(first.dropped, "the legacy tables are dropped after copying");
     assert!(first.backup_path.is_some(), "a backup was taken");
+    assert!(
+        first.backup_removed,
+        "the verified migration removed its backup"
+    );
 
     let second = migrate_history(
         &daemon,
@@ -271,18 +276,36 @@ async fn interrupted_migration_resumes_and_keeps_one_copy() {
     assert_eq!(target.conversation_count().await.expect("count"), 4);
 }
 
-/// The backup is created before mutating and is a valid pre-migration
-/// snapshot: after the migration drops the live tables, the backup still holds
-/// every conversation, readable with the original key hierarchy.
+/// The backup files of `daemon` that exist: its `*.pre-sds3.bak` and the
+/// SQLite sidecars beside it. The backup of a plaintext `daemon.sqlite` is a
+/// complete plaintext copy of the database.
+fn leftover_backup_files(daemon: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let backup = backup_path_for(daemon);
+    ["", "-wal", "-shm", "-journal"]
+        .iter()
+        .map(|suffix| {
+            let mut name = backup.as_os_str().to_os_string();
+            name.push(suffix);
+            std::path::PathBuf::from(name)
+        })
+        .filter(|path| path.exists())
+        .collect()
+}
+
+/// Security: the `*.pre-sds3.bak` backup (and its `-wal`) is a complete copy
+/// of `daemon.sqlite`, plaintext while the database is, and nothing removed
+/// it: it outlived the migration and `ah server encrypt-database`. Once the
+/// migration has verified that `history.sqlite` holds every record it copied,
+/// the backup and its sidecars are removed.
 #[tokio::test]
-async fn migration_keeps_a_valid_pre_migration_backup() {
+async fn a_verified_migration_leaves_no_plaintext_backup() {
     let dir = tempfile::tempdir().expect("tempdir");
     let daemon = dir.path().join("daemon.sqlite");
     let history = dir.path().join("history.sqlite");
     let (legacy, originals) = populate(&daemon).await;
     drop(legacy);
 
-    migrate_history(
+    let report = migrate_history(
         &daemon,
         SymmetricKey::from_bytes(MASTER_KEY),
         &history,
@@ -290,11 +313,114 @@ async fn migration_keeps_a_valid_pre_migration_backup() {
     )
     .await
     .expect("migrate");
+    assert_eq!(report.copied, originals.len() as u64, "{report:?}");
+    assert!(report.dropped, "{report:?}");
+    assert_eq!(
+        report.backup_path.as_deref(),
+        Some(backup_path_for(&daemon).as_path()),
+        "the migration took its backup before mutating"
+    );
+    assert_eq!(
+        leftover_backup_files(&daemon),
+        Vec::<std::path::PathBuf>::new(),
+        "a verified migration leaves no plaintext backup of daemon.sqlite behind"
+    );
+    let target = Fts5HistoryStore::open(&history, SymmetricKey::from_bytes(HISTORY_KEY))
+        .await
+        .expect("open target");
+    assert_eq!(
+        target.conversation_count().await.expect("count"),
+        originals.len() as u64,
+        "the history the backup held is in history.sqlite"
+    );
+}
+
+/// Security, the path a server takes: the first history open copies the
+/// legacy history while the daemon's own connections hold `daemon.sqlite`
+/// open (so its `-wal` exists and is backed up too). Once the copy is
+/// verified, no backup file remains; `daemon.sqlite` itself is untouched.
+#[tokio::test]
+async fn open_removes_the_plaintext_backup_once_its_copy_verifies() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let daemon = dir.path().join("daemon.sqlite");
+    let marker = dir.path().join("history.sqlite.sds3-migrated");
+    let (legacy, originals) = populate(&daemon).await;
+    drop(legacy);
+
+    let db = Database::open_sqlite_path(&daemon, &PoolConfig::default())
+        .await
+        .expect("open daemon.sqlite");
+    let sync = EncryptedChatHistoryStore::open_with_master_key(
+        db.pool().clone(),
+        SymmetricKey::from_bytes(MASTER_KEY),
+    )
+    .await
+    .expect("open chat store");
+    let backend = ah_local_db::history::open_history_backend(sync)
+        .await
+        .expect("first open migrates");
+    drop(backend);
+
+    assert!(marker.exists(), "the completed copy is recorded");
+    let legacy_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM history_conversations")
+        .fetch_one(db.pool())
+        .await
+        .expect("the legacy table is still there");
+    assert_eq!(
+        legacy_rows,
+        originals.len() as i64,
+        "removing the backup leaves daemon.sqlite's rows untouched"
+    );
+    assert_eq!(
+        leftover_backup_files(&daemon),
+        Vec::<std::path::PathBuf>::new(),
+        "a verified copy leaves no plaintext backup of daemon.sqlite behind"
+    );
+}
+
+/// The control of the two tests above: the backup is the recovery copy.
+/// Taken before anything is mutated, it is a valid pre-migration snapshot,
+/// and a migration that fails (here the target refuses the copy, because it
+/// already mints adapter ids with another key) keeps it: it still holds every
+/// conversation, readable with the original key hierarchy.
+#[tokio::test]
+async fn a_failed_migration_keeps_a_valid_pre_migration_backup() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let daemon = dir.path().join("daemon.sqlite");
+    let history = dir.path().join("history.sqlite");
+    let (legacy, originals) = populate(&daemon).await;
+    drop(legacy);
+    let target = Fts5HistoryStore::open(&history, SymmetricKey::from_bytes(HISTORY_KEY))
+        .await
+        .expect("open target");
+    let account = account();
+    target
+        .write_sync_page(SyncPage {
+            source: MESSAGES_SOURCE.to_string(),
+            partition: Some(account.partition()),
+            account: Some(account),
+            conversations: vec![numbered(1)],
+            position: None,
+            complete: false,
+        })
+        .await
+        .expect("a sync before the migration");
+    drop(target);
+
+    let error = migrate_history(
+        &daemon,
+        SymmetricKey::from_bytes(MASTER_KEY),
+        &history,
+        SymmetricKey::from_bytes(HISTORY_KEY),
+    )
+    .await
+    .expect_err("the target refuses the copy");
+    assert!(error.to_string().contains("another key"), "{error}");
 
     let backup = backup_path_for(&daemon);
-    assert!(backup.exists(), "the backup file exists");
+    assert!(backup.exists(), "a failed migration keeps its backup");
 
-    // The live daemon.sqlite has had its history tables dropped...
+    // The live daemon.sqlite was not mutated: the copy failed before the drop.
     let live_db = Database::open_sqlite_path(&daemon, &PoolConfig::default())
         .await
         .expect("open live");
@@ -306,13 +432,14 @@ async fn migration_keeps_a_valid_pre_migration_backup() {
         .await
         .expect("open live store"),
     );
-    assert!(
-        live.conversations(&messages_filter(), 100).await.expect("list").is_empty(),
-        "the live store's conversations were migrated out"
+    assert_eq!(
+        live.conversations(&messages_filter(), 100).await.expect("list").len(),
+        originals.len(),
+        "nothing was dropped"
     );
     drop(live);
 
-    // ...but the backup is the pristine pre-migration snapshot.
+    // The backup is the pristine pre-migration snapshot.
     let backup_db = Database::open_sqlite_path(&backup, &PoolConfig::default())
         .await
         .expect("open backup");
@@ -783,4 +910,131 @@ async fn a_stale_marker_without_its_history_file_migrates_again() {
         originals.len() as u64,
         "the history was copied again, not served empty"
     );
+}
+
+/// The control of [`open_removes_the_plaintext_backup_once_its_copy_verifies`]:
+/// a first open whose copy fails (`history.sqlite` already mints adapter ids
+/// with another key) records no completed copy and keeps the backup, the
+/// recovery copy of the history it did not take over.
+#[tokio::test]
+async fn an_open_whose_copy_fails_keeps_the_backup() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let daemon = dir.path().join("daemon.sqlite");
+    let history = ah_local_db::history::history_database_path_beside(&daemon);
+    let marker = dir.path().join("history.sqlite.sds3-migrated");
+    let (legacy, _) = populate(&daemon).await;
+    drop(legacy);
+    let target = Fts5HistoryStore::open(
+        &history,
+        ah_local_db::history::history_database_key(&SymmetricKey::from_bytes(MASTER_KEY)),
+    )
+    .await
+    .expect("open target");
+    let account = account();
+    target
+        .write_sync_page(SyncPage {
+            source: MESSAGES_SOURCE.to_string(),
+            partition: Some(account.partition()),
+            account: Some(account),
+            conversations: vec![numbered(1)],
+            position: None,
+            complete: false,
+        })
+        .await
+        .expect("a sync before the migration");
+    drop(target);
+
+    let db = Database::open_sqlite_path(&daemon, &PoolConfig::default())
+        .await
+        .expect("open daemon.sqlite");
+    let sync = EncryptedChatHistoryStore::open_with_master_key(
+        db.pool().clone(),
+        SymmetricKey::from_bytes(MASTER_KEY),
+    )
+    .await
+    .expect("open chat store");
+    let error = ah_local_db::history::open_history_backend(sync)
+        .await
+        .expect_err("the copy is refused");
+    assert!(error.to_string().contains("another key"), "{error}");
+    assert!(!marker.exists(), "no completed copy is recorded");
+    assert!(
+        backup_path_for(&daemon).exists(),
+        "a failed copy keeps the backup"
+    );
+}
+
+/// [`remove_pre_migration_backup`] removes the backup and each of its SQLite
+/// sidecars, and returns them; the database and its own sidecars, and any
+/// other file beside them, stay (the control). A second call finds nothing to
+/// remove and is not an error.
+#[test]
+fn removing_the_backup_removes_its_sidecars_and_nothing_else() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let daemon = dir.path().join("daemon.sqlite");
+    let backups = backup_files_for(&daemon);
+    assert_eq!(
+        backups
+            .iter()
+            .map(|path| path.file_name().expect("name").to_string_lossy().into_owned())
+            .collect::<Vec<_>>(),
+        [
+            "daemon.sqlite.pre-sds3.bak",
+            "daemon.sqlite.pre-sds3.bak-wal",
+            "daemon.sqlite.pre-sds3.bak-shm",
+            "daemon.sqlite.pre-sds3.bak-journal",
+        ]
+    );
+    let kept: Vec<std::path::PathBuf> = ["daemon.sqlite", "daemon.sqlite-wal", "notes.txt"]
+        .iter()
+        .map(|name| dir.path().join(name))
+        .collect();
+    for file in backups.iter().chain(&kept) {
+        std::fs::write(file, b"fixture").expect("write a fixture file");
+    }
+
+    let removed = remove_pre_migration_backup(&daemon).expect("remove");
+    assert_eq!(
+        removed, backups,
+        "every backup file is removed and reported"
+    );
+    assert_eq!(
+        leftover_backup_files(&daemon),
+        Vec::<std::path::PathBuf>::new()
+    );
+    for file in &kept {
+        assert!(
+            file.exists(),
+            "{} is not a backup and stays",
+            file.display()
+        );
+    }
+    assert_eq!(
+        remove_pre_migration_backup(&daemon).expect("remove again"),
+        Vec::<std::path::PathBuf>::new(),
+        "nothing left to remove"
+    );
+}
+
+/// [`verify_copy`] counts the legacy records the target lacks, so an
+/// incomplete copy keeps the backup, and finds a completed copy complete.
+#[tokio::test]
+async fn verify_copy_counts_what_the_target_lacks() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let daemon = dir.path().join("daemon.sqlite");
+    let history = dir.path().join("history.sqlite");
+    let (legacy, originals) = populate(&daemon).await;
+    let target = Fts5HistoryStore::open(&history, SymmetricKey::from_bytes(HISTORY_KEY))
+        .await
+        .expect("open target");
+    target.upsert_transcript(&originals[0]).await.expect("pre-copy 0");
+
+    let partial = verify_copy(&legacy, &target).await.expect("verify");
+    assert_eq!(partial.conversations_missing, 3, "{partial:?}");
+    assert!(!partial.is_complete());
+
+    copy_conversations(&legacy, &target).await.expect("copy");
+    let complete = verify_copy(&legacy, &target).await.expect("verify again");
+    assert_eq!(complete, Default::default(), "{complete:?}");
+    assert!(complete.is_complete());
 }

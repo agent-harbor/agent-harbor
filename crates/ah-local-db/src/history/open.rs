@@ -31,7 +31,10 @@ use fs2::FileExt as _;
 use sqlx::Row as _;
 
 use super::fts_store::{Fts5HistoryStore, history_database_key, history_database_path_beside};
-use super::migration::{CopyPacing, backup_before_migration, copy_conversations_paced};
+use super::migration::{
+    CopyPacing, backup_before_migration, backup_path_for, copy_conversations_paced,
+    remove_pre_migration_backup, verify_copy,
+};
 use super::pg_session_index::PgSessionIndex;
 use super::pg_store::PgContentStore;
 use super::sessions::{ChatSessionStore, SessionIndexStore};
@@ -183,8 +186,9 @@ pub fn migration_recorded_beside(daemon: &Path) -> bool {
 ///
 /// The migration takes `<history.sqlite>.migrate.lock`, so two processes
 /// opening at once migrate once; it backs `daemon.sqlite` up first
-/// ([`backup_before_migration`]), copies idempotently and resumably, and
-/// records the completed copy in a marker ([`migrated_marker_path`]). It does
+/// ([`backup_before_migration`]), copies idempotently and resumably, records
+/// the completed copy in a marker ([`migrated_marker_path`]), and removes the
+/// backup once the copy verifies ([`remove_backup_once_verified`]). It does
 /// not drop the legacy tables or `VACUUM` `daemon.sqlite` (that is an
 /// explicit offline step, `drop_legacy_history_tables`): nothing reads the
 /// tables any more.
@@ -393,11 +397,70 @@ async fn migrate_on_first_open(
                 "chat history: could not record the completed migration; the next open copies again"
             );
         }
+        remove_backup_once_verified(sync, target, daemon).await;
         Ok(())
     }
     .await;
     drop(lock);
     result
+}
+
+/// Remove the pre-migration backup of `daemon` once `target` verifiably holds
+/// every record the copy took over ([`verify_copy`]).
+///
+/// The backup is a complete copy of `daemon.sqlite`, plaintext while the
+/// database is, and nothing else removes it: it outlived the migration and the
+/// database's conversion to encryption at rest. Here it guards nothing the
+/// live file does not hold: the online copy only reads `daemon.sqlite` and
+/// drops nothing, so its legacy tables still hold every record. A copy that
+/// is incomplete, or that cannot be checked, keeps the backup, the recovery
+/// copy of what it did not take over. A failure here never fails the open,
+/// which has already served its purpose; it is logged with the backup's path.
+async fn remove_backup_once_verified(
+    sync: &EncryptedChatHistoryStore,
+    target: &Fts5HistoryStore,
+    daemon: &Path,
+) {
+    let backup = backup_path_for(daemon);
+    match verify_copy(&EncryptedHistoryStore::new(sync.clone()), target).await {
+        Ok(verification) if verification.is_complete() => {
+            let daemon_path = daemon.to_path_buf();
+            match tokio::task::spawn_blocking(move || remove_pre_migration_backup(&daemon_path))
+                .await
+            {
+                Ok(Ok(removed)) => tracing::info!(
+                    removed = ?removed,
+                    "chat history: the copy into history.sqlite verified; removed daemon.sqlite's \
+                     pre-migration backup"
+                ),
+                Ok(Err(error)) => tracing::warn!(
+                    error = %error,
+                    backup = %backup.display(),
+                    "chat history: could not remove daemon.sqlite's pre-migration backup, a copy \
+                     of the database; delete it"
+                ),
+                Err(error) => tracing::warn!(
+                    error = %error,
+                    backup = %backup.display(),
+                    "chat history: the removal of daemon.sqlite's pre-migration backup stopped; \
+                     delete it"
+                ),
+            }
+        }
+        Ok(verification) => tracing::warn!(
+            conversations_missing = verification.conversations_missing,
+            sessions_missing = verification.sessions_missing,
+            backup = %backup.display(),
+            "chat history: history.sqlite lacks records daemon.sqlite holds; the pre-migration \
+             backup is kept"
+        ),
+        Err(error) => tracing::warn!(
+            error = %error,
+            backup = %backup.display(),
+            "chat history: could not verify the copy into history.sqlite; the pre-migration \
+             backup is kept"
+        ),
+    }
 }
 
 fn into_store_error(error: super::HistoryError) -> ChatHistoryError {

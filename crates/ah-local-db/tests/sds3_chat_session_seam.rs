@@ -948,13 +948,19 @@ async fn both_stores_refuse_another_tenant() {
 
 /// The migration carries every chat-session record: the migrated
 /// `history.sqlite`, with the sync state left in `daemon.sqlite`, reads
-/// through the seam as the pre-migration backup does; a second run copies
+/// through the seam as the pre-migration database does; a second run copies
 /// nothing.
+///
+/// The pre-migration database is a snapshot this test takes with `VACUUM
+/// INTO` (<https://www.sqlite.org/lang_vacuum.html#vacuuminto>) before
+/// migrating: the migration's own `*.pre-sds3.bak` is removed once its copy
+/// verifies, as a plaintext copy of `daemon.sqlite` must not outlive it.
 #[tokio::test]
 async fn migration_carries_the_chat_session_records() {
     let dir = tempfile::tempdir().expect("tempdir");
     let daemon = dir.path().join("daemon.sqlite");
     let history = dir.path().join("history.sqlite");
+    let reference = dir.path().join("pre-migration-reference.sqlite");
     let ids = {
         let db = Database::open_sqlite_path(&daemon, &PoolConfig::default()).await.expect("open");
         let store = EncryptedChatHistoryStore::open_with_master_key(
@@ -968,6 +974,11 @@ async fn migration_carries_the_chat_session_records() {
             ids.push(store.upsert_session(&req).await.expect("write"));
         }
         ids.push(store.index_coding_session(&coding()).await.expect("coding"));
+        sqlx::query("VACUUM INTO ?")
+            .bind(reference.display().to_string())
+            .execute(db.pool())
+            .await
+            .expect("snapshot the pre-migration database");
         ids
     };
     let key = history_database_key(&SymmetricKey::from_bytes(MASTER_KEY));
@@ -998,12 +1009,15 @@ async fn migration_carries_the_chat_session_records() {
         "a second run copies nothing"
     );
 
-    let backup_db = Database::open_sqlite_path(
-        first.backup_path.as_deref().expect("backup"),
-        &PoolConfig::default(),
-    )
-    .await
-    .expect("open the backup");
+    let removed = first.backup_path.as_deref().expect("a backup was taken");
+    assert!(
+        !removed.exists(),
+        "a verified migration removes its plaintext backup {}",
+        removed.display()
+    );
+    let backup_db = Database::open_sqlite_path(&reference, &PoolConfig::default())
+        .await
+        .expect("open the pre-migration snapshot");
     let backup = EncryptedChatHistoryStore::open_with_master_key(
         backup_db.pool().clone(),
         SymmetricKey::from_bytes(MASTER_KEY),

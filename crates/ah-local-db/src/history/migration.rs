@@ -14,7 +14,14 @@
 //!
 //! 1. **Keep a backup before mutating.** [`backup_before_migration`] copies the
 //!    source file (and its `-wal`) to a `*.pre-sds3.bak` sibling before
-//!    a single row is dropped. The backup is a complete pre-migration snapshot.
+//!    a single row is dropped. The backup is a complete pre-migration snapshot,
+//!    and the recovery copy for as long as the migration has not verified its
+//!    copy: a failed or incomplete migration keeps it. Once the copy verifies
+//!    ([`verify_copy`]), the backup and its sidecars are removed
+//!    ([`remove_pre_migration_backup`]): it is a complete copy of
+//!    `daemon.sqlite`, plaintext while the database is plaintext, and it would
+//!    otherwise outlive the migration and the database's conversion to
+//!    encryption at rest.
 //! 2. **Idempotent.** The copy skips a conversation already present in the
 //!    target ([`Fts5HistoryStore::has_conversation`]) and upserts by id, so no
 //!    conversation is ever duplicated. Running the whole migration twice leaves
@@ -87,6 +94,9 @@ pub struct MigrationReport {
     pub skipped: u64,
     /// The backup file written before mutating, if any.
     pub backup_path: Option<PathBuf>,
+    /// Whether that backup and its sidecars were removed, once the copy was
+    /// verified ([`remove_pre_migration_backup`]).
+    pub backup_removed: bool,
     /// Whether the legacy tables were dropped and the file vacuumed.
     pub dropped: bool,
     /// Sync cursors copied into the target by this run.
@@ -145,6 +155,112 @@ pub fn backup_path_for(source: &Path) -> PathBuf {
     let mut name = source.as_os_str().to_os_string();
     name.push(BACKUP_SUFFIX);
     PathBuf::from(name)
+}
+
+/// The SQLite sidecars a backup can have beside it: the `-wal`
+/// [`backup_before_migration`] copies, and the `-shm` wal-index and the
+/// `-journal` rollback journal that a connection opening the backup creates
+/// (<https://www.sqlite.org/tempfiles.html>). Each can hold pages of the
+/// database.
+pub const BACKUP_SIDECAR_SUFFIXES: [&str; 3] = ["-wal", "-shm", "-journal"];
+
+/// The `*.pre-sds3.bak` backup of `source` followed by its sidecars
+/// ([`BACKUP_SIDECAR_SUFFIXES`]): every file [`remove_pre_migration_backup`]
+/// removes.
+#[must_use]
+pub fn backup_files_for(source: &Path) -> Vec<PathBuf> {
+    let backup = backup_path_for(source);
+    let sidecars: Vec<PathBuf> =
+        BACKUP_SIDECAR_SUFFIXES.iter().map(|suffix| sidecar(&backup, suffix)).collect();
+    std::iter::once(backup).chain(sidecars).collect()
+}
+
+/// Remove the `*.pre-sds3.bak` backup of `source` and its sidecars
+/// ([`backup_files_for`]), returning the files that were there and are now
+/// removed. A file that does not exist is not an error, so removing twice is
+/// harmless.
+///
+/// The backup is a complete copy of `daemon.sqlite` as it was before the
+/// migration (the copy is byte for byte: plaintext pages while the database is
+/// plaintext). Call this once the history it is the recovery copy of is
+/// verifiably elsewhere: after [`verify_copy`] finds the copy complete, or once
+/// the database it copies has been converted to encryption at rest
+/// ([`crate::daemon_db_conversion::convert_database`]). A failed or incomplete
+/// migration keeps it.
+///
+/// # Errors
+///
+/// [`HistoryError::Index`] naming the first file that exists and could not be
+/// removed; every other file is still removed.
+pub fn remove_pre_migration_backup(source: &Path) -> HistoryResult<Vec<PathBuf>> {
+    let mut removed = Vec::new();
+    let mut failure: Option<String> = None;
+    for file in backup_files_for(source) {
+        match std::fs::remove_file(&file) {
+            Ok(()) => removed.push(file),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                failure.get_or_insert_with(|| format!("{}: {error}", file.display()));
+            }
+        }
+    }
+    match failure {
+        Some(reason) => Err(HistoryError::Index(format!(
+            "the pre-migration backup was not removed: {reason}"
+        ))),
+        None => Ok(removed),
+    }
+}
+
+/// What [`verify_copy`] found: the records of the legacy store that the target
+/// does not hold.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CopyVerification {
+    /// Adapter conversations of the legacy store missing from the target.
+    pub conversations_missing: u64,
+    /// Chat-session records of the legacy store missing from the target.
+    pub sessions_missing: u64,
+}
+
+impl CopyVerification {
+    /// Whether the target holds every record the copy takes over.
+    #[must_use]
+    pub const fn is_complete(&self) -> bool {
+        self.conversations_missing == 0 && self.sessions_missing == 0
+    }
+}
+
+/// Check that `target` holds every record [`copy_conversations`] takes over
+/// from `legacy`: each adapter conversation and each chat-session record, by
+/// id, listed afresh (so a record written while the copy ran counts too).
+///
+/// The copy can complete without taking every record over: a conversation the
+/// listing names but whose transcript reads as absent is passed over, as is a
+/// record an older binary writes after the listing. The backup is the recovery
+/// copy of such a record, so it is removed only after this finds nothing
+/// missing. The sync cursors are not checked: a cursor may be dropped
+/// ([`MigrationReport::cursors_dropped`]), and its source then syncs again.
+///
+/// # Errors
+///
+/// A database error of either store.
+pub async fn verify_copy(
+    legacy: &EncryptedHistoryStore,
+    target: &Fts5HistoryStore,
+) -> HistoryResult<CopyVerification> {
+    let filter = HistoryFilter::of_sources(ADAPTER_SOURCES);
+    let mut verification = CopyVerification::default();
+    for id in legacy.conversation_ids(&filter).await? {
+        if !target.has_conversation(&id).await? {
+            verification.conversations_missing += 1;
+        }
+    }
+    for id in legacy.inner().all_session_ids().await? {
+        if !target.has_session_record(&id).await? {
+            verification.sessions_missing += 1;
+        }
+    }
+    Ok(verification)
 }
 
 fn sidecar(path: &Path, suffix: &str) -> PathBuf {
@@ -435,11 +551,19 @@ pub async fn drop_legacy_history_tables(store: &EncryptedChatHistoryStore) -> Hi
 
 /// Migrate the whole history from `daemon_path` (opened with `master_key`, the
 /// SDS8 hierarchy) into `history_path` (opened with `history_key`, SQLCipher),
-/// keeping a backup, idempotently and resumably, then dropping the legacy
-/// tables and vacuuming.
+/// keeping a backup, idempotently and resumably, then, once the copy verifies
+/// ([`verify_copy`]), dropping the legacy tables, vacuuming and removing the
+/// backup ([`remove_pre_migration_backup`]).
 ///
 /// Returns a report of what was copied. Safe to call repeatedly: a second call
 /// finds the legacy tables empty (recreated empty on open) and is a no-op.
+///
+/// # Errors
+///
+/// A failed backup, open or copy, and an incomplete copy, each before anything
+/// is dropped and with the backup kept; a failed drop or `VACUUM`, with the
+/// backup kept; and a backup that could not be removed after a completed
+/// migration (the error names it).
 ///
 /// Not yet called by the daemon. It drops `chat_sessions`, whose records it
 /// carries into `history.sqlite` ([`copy_session_records`]), but the
@@ -469,7 +593,21 @@ pub async fn migrate_history(
     let target = Fts5HistoryStore::open(history_path, history_key).await?;
 
     let mut report = copy_conversations(&legacy, &target).await?;
-    report.backup_path = Some(backup);
+    report.backup_path = Some(backup.clone());
+
+    // Drop only what the target verifiably holds: an incomplete copy keeps the
+    // legacy tables and the backup, its recovery copy.
+    let verification = verify_copy(&legacy, &target).await?;
+    if !verification.is_complete() {
+        return Err(HistoryError::Index(format!(
+            "the copy into {} is incomplete ({} conversations and {} chat sessions are missing); \
+             the legacy tables were not dropped and the backup {} is kept",
+            history_path.display(),
+            verification.conversations_missing,
+            verification.sessions_missing,
+            backup.display()
+        )));
+    }
 
     // Everything the legacy store can still list is now in the target: drop and
     // vacuum. (If a new conversation were written concurrently it would be the
@@ -477,5 +615,10 @@ pub async fn migrate_history(
     // single-writer for its own database.)
     drop_legacy_history_tables(&legacy_store).await?;
     report.dropped = true;
+
+    // The history is in the target, verified: the backup, a complete copy of
+    // `daemon.sqlite` (plaintext while the database is), has served.
+    remove_pre_migration_backup(daemon_path)?;
+    report.backup_removed = true;
     Ok(report)
 }
