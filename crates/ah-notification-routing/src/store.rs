@@ -41,7 +41,7 @@ use crate::model::{
     NotificationSource, NotificationState, OwnerScope, ResponsePayload, RouteId, SinkKind, Trust,
     Urgency,
 };
-use crate::state_machine::is_terminal_delivery;
+use crate::state_machine::{delivery_state_may_change, is_terminal_delivery};
 use chrono::{DateTime, Utc};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::{ConnectOptions as _, Row, Sqlite, SqlitePool, Transaction};
@@ -2030,7 +2030,7 @@ impl NotificationStore {
 
     /// Move a delivery to `new_state`, as a compare-and-set: the move applies
     /// only when the delivery is in a state it is allowed from
-    /// ([`crate::state_machine::delivery_state_may_change`]), checked by the
+    /// (`crate::state_machine::delivery_state_may_change`), checked by the
     /// `UPDATE` itself. A terminal state is never left (except
     /// `acknowledged` → `responded`), so the first writer to record one wins:
     /// the router's `delivered` after a sink answers does not overwrite an
@@ -2502,8 +2502,8 @@ impl NotificationStore {
 
     /// Move one of notification `id`'s deliveries to `to`, recording
     /// `response` on a move into [`DeliveryState::Responded`]: the delivery
-    /// [`pick_delivery`] chooses for `sink_id_hint` among the deliveries as
-    /// they are now. Returns the delivery moved, or `None` when there is none
+    /// [`pick_delivery`] chooses for `to` and `sink_id_hint` among the
+    /// deliveries as they are now. Returns the delivery moved, or `None` when there is none
     /// to choose. Shared by the acknowledgement and the two response paths
     /// (`crate::router::record_response`, `record_level_triggered_response`).
     ///
@@ -2543,7 +2543,7 @@ impl NotificationStore {
         let mut refused: Vec<DeliveryId> = Vec::new();
         loop {
             deliveries.retain(|d| !refused.contains(&d.id));
-            let Some(target) = pick_delivery(&deliveries, sink_id_hint) else {
+            let Some(target) = pick_delivery(&deliveries, to, sink_id_hint) else {
                 return Ok(None);
             };
             match self.update_delivery_state(target.id, to, response).await? {
@@ -2569,7 +2569,7 @@ impl NotificationStore {
     ///   * The delivery matching `sink_id_hint` (or, with no hint, the first
     ///     `delivered` delivery, else the first one still in flight)
     ///     transitions to [`DeliveryState::Acknowledged`]
-    ///     ([`Self::move_picked_delivery`]). A terminal delivery is never
+    ///     (`Self::move_picked_delivery`). A terminal delivery is never
     ///     moved: one that became terminal since it was read is passed over
     ///     for the next, and with no delivery left to take it (none created
     ///     yet, or every one terminal) no delivery records the
@@ -2611,16 +2611,29 @@ impl NotificationStore {
     }
 }
 
-/// The delivery an acknowledgement or a response is recorded on, among
-/// `deliveries` (in the store's order, oldest first): with a sink hint, that
-/// sink's first delivery still open, else its first delivery in any state;
-/// without one, the first `delivered` delivery, else the first one still in
-/// flight. `None` when there is no such delivery.
+/// The delivery an acknowledgement or a response (a move to `to`) is recorded
+/// on, among `deliveries` (in the store's order, oldest first): with a sink
+/// hint, that sink's first delivery still open, else its first delivery in
+/// any state; without one, the first `delivered` delivery, else the first one
+/// still in flight, else the first terminal one the move still leads out of.
+/// `None` when there is no such delivery.
+///
+/// The last choice is an `acknowledged` delivery for a response: `/acknowledge`
+/// moves that delivery only, and a notification that expects a response keeps
+/// waiting for it (`specs/Public/Notification-Routing.md` § "Notifications"),
+/// so its response is recorded on the acknowledged delivery when no other is
+/// left, as when the recipient acknowledged its only delivery while the sink
+/// was delivering it. An acknowledgement never takes this choice: a delivery
+/// already acknowledged is not acknowledged again.
 ///
 /// A terminal delivery the hint falls back to is still chosen, and the
 /// compare-and-set then refuses the move unless the state machine allows it
 /// (`acknowledged` → `responded`, or the state it is already in).
-fn pick_delivery(deliveries: &[Delivery], sink_id_hint: Option<&str>) -> Option<Delivery> {
+fn pick_delivery(
+    deliveries: &[Delivery],
+    to: DeliveryState,
+    sink_id_hint: Option<&str>,
+) -> Option<Delivery> {
     match sink_id_hint {
         Some(hint) => deliveries
             .iter()
@@ -2629,7 +2642,14 @@ fn pick_delivery(deliveries: &[Delivery], sink_id_hint: Option<&str>) -> Option<
         None => deliveries
             .iter()
             .find(|d| d.state == DeliveryState::Delivered)
-            .or_else(|| deliveries.iter().find(|d| !is_terminal_delivery(d.state))),
+            .or_else(|| deliveries.iter().find(|d| !is_terminal_delivery(d.state)))
+            .or_else(|| {
+                deliveries.iter().find(|d| {
+                    is_terminal_delivery(d.state)
+                        && d.state != to
+                        && delivery_state_may_change(d.state, to)
+                })
+            }),
     }
     .cloned()
 }
@@ -3699,7 +3719,8 @@ mod tests {
     async fn a_chosen_delivery_that_went_terminal_is_passed_over_for_the_next() {
         let (store, _tmp) = fresh_store().await;
         let (id, stale) = notification_delivering_to(&store, &["push", "webui_inbox"]).await;
-        let chosen = pick_delivery(&stale, None).expect("an open delivery");
+        let chosen =
+            pick_delivery(&stale, DeliveryState::Acknowledged, None).expect("an open delivery");
         let other = stale.iter().find(|d| d.id != chosen.id).expect("a second delivery").clone();
         assert_eq!(
             store
@@ -3800,5 +3821,63 @@ mod tests {
             DeliveryState::Delivering,
             "the other sink's delivery is not moved"
         );
+    }
+
+    /// A delivery of notification `id` on `sink`, in `state`, as
+    /// `pick_delivery` reads it.
+    fn delivery_in(id: NotificationId, sink: &str, state: DeliveryState) -> Delivery {
+        Delivery {
+            id: Uuid::now_v7(),
+            notification_id: id,
+            sink_id: sink.to_string(),
+            state,
+            attempts: 1,
+            last_attempt_at: None,
+            last_error: None,
+            external_ref: None,
+            delivered_at: None,
+            responded_at: None,
+            response_payload: None,
+        }
+    }
+
+    /// Without a hint, a response is recorded on an acknowledged delivery
+    /// when no delivered or open one is left (a notification that expects a
+    /// response keeps waiting for it once acknowledged), and only then; an
+    /// acknowledgement never takes an acknowledged delivery, and no move takes
+    /// a delivery whose terminal state it is not allowed from.
+    #[test]
+    fn a_response_without_a_hint_falls_back_to_an_acknowledged_delivery() {
+        use DeliveryState::*;
+        let id = Uuid::now_v7();
+        let acknowledged = delivery_in(id, "webui_inbox", Acknowledged);
+        let failed = delivery_in(id, "push", Failed);
+        let left = [failed.clone(), acknowledged.clone()];
+        assert_eq!(
+            pick_delivery(&left, Responded, None).map(|d| d.id),
+            Some(acknowledged.id),
+            "the response is recorded on the acknowledged delivery"
+        );
+        assert_eq!(
+            pick_delivery(&left, Acknowledged, None),
+            None,
+            "an acknowledged delivery is not acknowledged again"
+        );
+
+        for open_state in [Pending, Delivering, Delivered] {
+            let open = delivery_in(id, "push", open_state);
+            let deliveries = [acknowledged.clone(), open.clone()];
+            assert_eq!(
+                pick_delivery(&deliveries, Responded, None).map(|d| d.id),
+                Some(open.id),
+                "a {open_state:?} delivery is still chosen before an acknowledged one"
+            );
+        }
+
+        for state in [Responded, Failed, Superseded, Expired] {
+            let alone = [delivery_in(id, "webui_inbox", state)];
+            assert_eq!(pick_delivery(&alone, Responded, None), None, "{state:?}");
+            assert_eq!(pick_delivery(&alone, Acknowledged, None), None, "{state:?}");
+        }
     }
 }

@@ -1043,8 +1043,11 @@ pub async fn retract_siblings(
 /// Apply a typed response to a Delivery + parent Notification — the
 /// state-machine core of the `/respond` endpoint.  Handles:
 ///   1. Picking the responder delivery (hinted by `sink_id_hint` if
-///      present, else the first non-terminal `Delivered` delivery
-///      keeps with the Acknowledge path's heuristic).
+///      present, else the first `Delivered` delivery, else the first
+///      one still in flight, as the Acknowledge path picks, else an
+///      acknowledged one: a notification that expects a response keeps
+///      waiting for it once acknowledged). The pick and the move are
+///      `NotificationStore::move_picked_delivery`.
 ///   2. Transitioning the responder to [`DeliveryState::Responded`]
 ///      and recording the response payload.
 ///   3. Calling [`retract_siblings`] for fan-out cleanup.
@@ -1138,9 +1141,9 @@ pub(crate) async fn record_response_unchecked(
     }
 
     // Transition the responder delivery to Responded + record payload: the
-    // hinted sink's, else the first delivered (or still open) one, passing
-    // over one that became terminal since it was read
-    // (`NotificationStore::move_picked_delivery`).
+    // hinted sink's, else the first delivered (or still open) one, else an
+    // acknowledged one, passing over one that became terminal since it was
+    // read (`NotificationStore::move_picked_delivery`).
     let target = store
         .move_picked_delivery(
             notification_id,
