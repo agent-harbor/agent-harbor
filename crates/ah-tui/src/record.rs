@@ -2574,69 +2574,10 @@ struct RequestCaptureRecord {
     path: String,
 }
 
-fn llm_request_events_from_capture_artifacts(out_dir: &Path) -> Result<Vec<SessionEvent>> {
-    let captures_path = out_dir.join("captures.ndjson");
-    let captures = fs::read_to_string(&captures_path)
-        .with_context(|| format!("read request-capture log {}", captures_path.display()))?;
-    let plaintext_dir = out_dir.join("plaintext");
-    let mut events = Vec::new();
-    let mut encoder = capture_artifact_encoder(out_dir);
-
-    for (idx, line) in captures.lines().enumerate() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let capture: RequestCaptureRecord = serde_json::from_str(line)
-            .with_context(|| format!("parse request-capture record {}", idx + 1))?;
-        let seq = format!("{:04}", idx + 1);
-        let request_body = fs::read(plaintext_dir.join(format!("{seq}.request.body")))
-            .with_context(|| format!("read request body for capture {seq}"))?;
-        let response_body = fs::read(plaintext_dir.join(format!("{seq}.response.body")))
-            .with_context(|| format!("read response body for capture {seq}"))?;
-        if let Some(event) =
-            session_event_from_capture(&capture, &request_body, &response_body, &mut encoder)
-        {
-            events.push(event);
-        }
-    }
-
-    Ok(events)
-}
-
-fn available_llm_request_events_from_capture_artifacts(
-    out_dir: &Path,
-) -> Result<Vec<SessionEvent>> {
-    let captures_path = out_dir.join("captures.ndjson");
-    let captures = fs::read_to_string(&captures_path)
-        .with_context(|| format!("read request-capture log {}", captures_path.display()))?;
-    let plaintext_dir = out_dir.join("plaintext");
-    let mut events = Vec::new();
-    let mut encoder = capture_artifact_encoder(out_dir);
-
-    for (idx, line) in captures.lines().enumerate() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let capture: RequestCaptureRecord = serde_json::from_str(line)
-            .with_context(|| format!("parse request-capture record {}", idx + 1))?;
-        let seq = format!("{:04}", idx + 1);
-        let Ok(request_body) = fs::read(plaintext_dir.join(format!("{seq}.request.body"))) else {
-            continue;
-        };
-        let Ok(response_body) = fs::read(plaintext_dir.join(format!("{seq}.response.body"))) else {
-            continue;
-        };
-        if let Some(event) =
-            session_event_from_capture(&capture, &request_body, &response_body, &mut encoder)
-        {
-            events.push(event);
-        }
-    }
-
-    Ok(events)
-}
+mod capture_artifacts;
+use capture_artifacts::{
+    available_llm_request_events_from_capture_artifacts, llm_request_events_from_capture_artifacts,
+};
 
 fn session_event_from_capture(
     capture: &RequestCaptureRecord,

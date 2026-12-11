@@ -1614,6 +1614,11 @@ impl Server {
                 "/voice/calls/:call_id/verdicts",
                 get(handlers::voice_engine_calls::list_verdicts),
             )
+            // Show on… (WCALL-AREQ9).
+            .route(
+                "/voice/calls/:call_id/display",
+                post(handlers::voice_engine_calls::show_call_on),
+            )
             .route(
                 "/voice/calls/:call_id/verdicts/:n",
                 post(handlers::voice_engine_calls::answer_verdict),
@@ -2499,6 +2504,12 @@ impl Server {
                 "/manager/conversations/:id/turns",
                 get(handlers::manager_conversations::list_turns)
                     .post(handlers::manager_conversations::post_turn),
+            )
+            // The conversation's fused stream (Manager-Agent.md § Manager
+            // Conversations, "A conversation is a session").
+            .route(
+                "/manager/conversations/:id/events",
+                get(handlers::manager_conversations::stream_conversation_events),
             )
             .route(
                 "/manager/conversations/:id/settle",

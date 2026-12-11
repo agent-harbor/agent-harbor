@@ -1,0 +1,66 @@
+#+TITLE: "Task not found" is drawn outside the shell, with no top bar, no tree and no way back
+# cspell:ignore taskdetails
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =webui/app/src/pages/task-details/TaskDetailsPageView.tsx= (=TaskDetailsNotFoundState=)
+  :spec: =specs/Design-System/WebUI/task-details.md= TDP-8 (§ 2.2 Page-level states)
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  When the task cannot be loaded, the page shows =TaskDetailsNotFoundState=
+  (=webui/app/src/pages/task-details/TaskDetailsPageView.tsx:224-233@70a2eb2cae=, used at =:1163=):
+
+  #+begin_src tsx
+  <div class="flex min-h-screen items-center justify-center bg-surface-page">
+    <div class="text-center">
+      <h2 class="mb-2 text-xl font-semibold text-heading">Task not found</h2>
+      <p class="text-secondary">The requested task could not be loaded.</p>
+  #+end_src
+
+  - There is no top bar. Task routes own their top bar
+    (=webui/app/src/routes/(app).tsx:17-18,29@70a2eb2cae=, =hasOwnTopBar= turns the navbar off),
+    and the page draws =PageTopBar= only once the task resolves (=TaskDetailsPageView.tsx:1195=).
+  - There is no left sidebar tree. The shell (=TaskDetailsShell=) is not rendered.
+  - There is no link or button: nothing leads home, to the tree or to Next in the inbox.
+  - Only the app frame's status bar remains (=webui/app/src/components/layout/AppFrame.tsx:62-70@70a2eb2cae=).
+
+  Severity: medium. A dead end: the operator can only leave with the browser's
+  back button or the URL bar.
+
+* Expected
+
+  =specs/Design-System/WebUI/task-details.md:112-113@70a2eb2cae= (TDP-8 Session not found / no
+  access): "an empty state inside the shell with a way back (the tree, Next in inbox)."
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - Read =TaskDetailsPageView.tsx:224-233,1154-1185= and =routes/(app).tsx:10-30= at =70a2eb2cae=.
+  - Inferred from source, not exercised.
+
+* Related
+
+  - =issues/2026-11-06-the-inbox-lists-sessions-the-daemon-cannot-open-and-next-lands-on-task-not-found.org=:
+    how Next reaches this state; it does not cover what the state looks like.
+  - =issues/2026-12-10-the-task-pages-loading-view-draws-its-own-header-and-240-and-320px-columns-so-the-columns-jump-when-the-task-resolves.org=:
+    the loading state is also drawn outside the shell.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  - Reproduction: open =/tasks/does-not-exist=. The page shows the centred message with no
+    top bar, no left sidebar and no action.
+
+  - Test idea: a component test of the not-found branch asserting that
+    =[data-testid=task-details-task-list-panel]= and a top-bar control (home, the sidebar
+    toggle or Next) are present. A story =pages-taskdetails--not-found= would make it reviewable.

@@ -1,0 +1,60 @@
+#+TITLE: ah branch create inside a branch records that branch as parent even when --cwd lies outside its working copy
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/rest_branch_cmd.rs= (=RestBranchCreateArgs::run_local=); =crates/ah-cli/src/branch_context.rs= (=enclosing_provider_path=)
+  :spec: =specs/CLI/snapshot.md= § ah branch create, "Parent", lines 96-100 @0abed1535a
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =RestBranchCreateArgs::run_local= sets the parent for a create without
+  =--from-snapshot= to =enclosing_branch_id()= unconditionally
+  (=crates/ah-cli/src/rest_branch_cmd.rs:1472-1473=@0abed1535a). The
+  snapshot source is =enclosing_provider_path(&source_dir)= (:1490-1493).
+  That function (=crates/ah-cli/src/branch_context.rs:1105-1131=, via
+  =provider_path_within=) returns =None= when =B= is bound over its source
+  and =--cwd= is not under that source path (it also returns =None= for any
+  unbound or interposed view, whatever =--cwd= is), and the create then
+  falls back to =source_dir=. Nothing refuses a
+  =--cwd= outside the enclosing branch. A branch of an unrelated tree is
+  therefore recorded as a child of =B=:
+  - =list= shows it under =B=;
+  - the "Branches inside branches" rules let a process in =B= =exec= and
+    =delete= it;
+  - but its content is not =B='s.
+
+* Expected
+
+  =specs/CLI/snapshot.md:96-100=@0abed1535a: "Run inside branch =B= ...,
+  =create= without =--from-snapshot= branches =B='s current state at
+  =--cwd=, which must lie inside =B='s working copy, and the new branch's
+  parent is =B=." A =--cwd= outside =B= should be refused, or at least
+  not be recorded as =B='s child.
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Inferred from code reading. =grep -n -i "must lie\|outside the enclosing" crates/ah-cli/src/rest_branch_cmd.rs crates/ah-cli/src/branch_context.rs=
+  finds no such check.
+
+* Related
+
+  - =milestones/2026-10-06-Workspace-and-Execution-Profiles.milestones.org=
+    (WA3b, branch trees with genesis parentage).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  =ah branch enter B -- ah branch create --cwd /some/other/repo --fs-snapshots git --json=,
+  then =ah branch list --json= outside any branch. Predicted: the new
+  entry has =parent_branch_id= = =B= although its working copy is a
+  worktree of =/some/other/repo=.

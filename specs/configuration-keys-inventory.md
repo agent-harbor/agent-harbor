@@ -949,6 +949,10 @@ Configuration keys:
 - `supervision.report-spool-retention` (duration, default `7d`; scope `host`; no flag) - Age
   after which rehydration removes an undelivered spool of a terminal session (manager
   decision 2026-11-26, not yet seen by the operator)
+- `supervision.retain-one-off-keys` (boolean, default `true`; scope `host`; no flag) - The permit
+  to hold a launch's one-off provider key in the vault for recovery; admin-pinnable (operator
+  decision 2026-12-10; Agent-Session-Supervision.md §3.1 rule 3). Not yet read by any crate
+  (M4 deliverable 10)
 - `supervision.recovery-max-attempts` (integer, default `3`; scope `host`; no flag) - Automatic
   recovery attempts in a row before recovery is blocked (Agent-Session-Supervision.md SS-19),
   1 to 20 (bounds proposed by sup-recover; the operator approved the defaults on 2026-12-09)
@@ -1022,6 +1026,26 @@ Configuration keys:
   a stored usage record is kept after it was written
   - **Sources**: Configuration.md §"`[llm-proxy]` Section (server)", LLM-Request-Capture.md
     LRC-AREQ7
+
+- `llm-proxy.capture-dir` (string, absolute path; default the user's cache directory,
+  `~/.cache/agent-harbor/request-capture` on Linux) - The root of the local capture directories,
+  one per session. Exported as `AH_REQUEST_CAPTURE_ROOT`. Read from the operator's layers only
+  - **Sources**: Configuration.md §"`[llm-proxy]` Section", LLM-Request-Capture.md LRC-AREQ8
+- `llm-proxy.capture-max-bytes` (integer ≥ 1, default 2147483648) - The cap on the bodies a
+  session's capture directory keeps for the recorder's fallback; oldest evicted first, each
+  logged. Exported as `AH_REQUEST_CAPTURE_MAX_BYTES`; passed as `raw-tls-mitm-launch
+--capture-dir-max-bytes`. Read from the operator's layers only
+  - **Sources**: Configuration.md §"`[llm-proxy]` Section", LLM-Request-Capture.md LRC-AREQ8
+- `llm-proxy.capture-retention-days` (integer ≥ 1, default 30) - The days a closed session's
+  capture directory is kept after its last write; the next launch removes it. Exported as
+  `AH_REQUEST_CAPTURE_RETENTION_DAYS`. Read from the operator's layers only
+  - **Sources**: Configuration.md §"`[llm-proxy]` Section", LLM-Request-Capture.md LRC-AREQ8
+- `llm-proxy.request-fixtures` (boolean, default `false`) - Keep each request's whole body in
+  the session's `requests.jsonl` (`raw-tls-mitm-launch --request-fixtures`), and write the
+  per-request `plaintext/` files (`--plaintext-artifacts`), which an ordinary session never writes. Exported as
+  `AH_REQUEST_FIXTURES`. Read from the operator's layers only; refused under a third-party grant
+  - **Sources**: Configuration.md §"`[llm-proxy]` Section", LLM-Request-Capture.md LRC-AREQ8,
+    Agent-Request-Fixtures.md
 
 **Subsystem Config Type**: `TomlLlmProxyConfig` → `ServerConfig::llm_proxy_allow_plain_http`,
 `ServerConfig::llm_proxy_persist_usage`, `ServerConfig::llm_proxy_usage_retention_days`

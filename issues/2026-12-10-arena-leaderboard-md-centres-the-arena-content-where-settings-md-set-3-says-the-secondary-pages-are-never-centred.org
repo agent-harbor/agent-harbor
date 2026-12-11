@@ -1,0 +1,65 @@
+#+TITLE: arena-leaderboard.md centres the Arena content where settings.md SET-3 says the secondary pages are never centred
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =specs/Design-System/WebUI/arena-leaderboard.md= (ARENA-5, ARENA-52); =specs/Design-System/WebUI/settings.md= (SET-3); =webui/app/src/pages/arena/ArenaPageView.tsx= (=ArenaPageView=)
+  :spec: =specs/Design-System/WebUI/arena-leaderboard.md= ARENA-5 (§ 2.1), ARENA-52 (§ 3) vs =specs/Design-System/WebUI/settings.md= SET-3 (§ 2.1 The secondary-page frame)
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  Two briefs give opposite rules for the Arena page's horizontal placement.
+
+  - =arena-leaderboard.md:89-90@70a2eb2cae= (ARENA-5): "at 1920 px the panes
+    cap at ~760 px each and centre".
+  - =arena-leaderboard.md:198-199@70a2eb2cae= (ARENA-52): "Arena content capped
+    at ~1560 px and centred so each pane stays ≤ 75 ch".
+  - =settings.md:69-74@70a2eb2cae= (SET-3): "The rule holds for the whole
+    secondary family (Arena, Portal, Admin, Org; PORT-5): content starts at the
+    24 px gutter, never centred."
+  - arena-leaderboard.md itself inherits "the shared controls of settings.md
+    §2.1–§2.3" (=:7-8=).
+
+  The code follows SET-3: =ArenaPageView.tsx:160-161@70a2eb2cae=
+  =<div class="flex-1 overflow-y-auto p-gutter-page"><div class="max-w-6xl space-y-4">=
+  (no =mx-auto=), and the leaderboard table is left-aligned on purpose
+  (=LeaderboardPageView.tsx:133-134=: "Left-aligned at the page's 24 px edge").
+
+  Severity: low. Spec vs spec; whichever way the code goes, one brief fails
+  it, and a fix for one undoes the other.
+
+* Expected
+
+  One rule. Proposed: keep SET-3 (left-aligned at the gutter, as every other
+  secondary page) and change ARENA-5 and ARENA-52 to "capped at ~1560 px,
+  starting at the 24 px gutter", keeping the ≤ 75 ch pane measure. The width
+  cap itself (=max-w-6xl= = 1152 px today, against ~1560 px) is a separate
+  code gap.
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - Reads of the cited lines at =70a2eb2cae=.
+  - Spec text comparison; nothing measured.
+
+* Related
+
+  - Another audit session (ah-ds-a) filed
+    =2026-12-10-the-arena-content-is-capped-at-1152px-and-left-aligned-instead-of-about-1560px-and-centred.org=,
+    which asks the code to centre per ARENA-5/52 and does not mention SET-3.
+    Settle this contradiction before acting on its centring part.
+  - =portal-and-admin.md= PORT-5 (the same never-centred rule for Portal and Admin).
+
+* Confirmation
+
+  Not yet confirmed. No program run can demonstrate this: two documents
+  disagree. It is confirmed by an independent reader re-checking the quotes
+  in * Observed and * Expected against both documents at the current tip, and
+  closed by the edit that makes them agree.

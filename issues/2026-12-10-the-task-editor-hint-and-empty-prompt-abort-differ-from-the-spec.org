@@ -1,0 +1,62 @@
+#+TITLE: The task editor's hint is neither the spec's exact template nor names the delivery method, and an empty prompt exits as an error
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/task.rs= (=build_editor_hint=, =get_editor_content=), =crates/ah-core/src/editor.rs= (=EDITOR_HINT=)
+  :spec: =specs/CLI/task.md= § "Preserved agent-task Behaviors", Editor Hints lines 618-628; § Input Handling lines 789-798 @0abed1535a
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =build_editor_hint= (=crates/ah-cli/src/task.rs:3450-3463@0abed1535a=)
+  writes four comment lines: the spec's three plus "Saving and exiting will
+  deliver work according to the configured delivery method." The fourth
+  line is fixed text; it does not say which method (=branch=, =pr=,
+  =patch=) the run will use. =ah_core::editor::EDITOR_HINT=
+  (=crates/ah-core/src/editor.rs:29-32=) has the same four lines.
+
+  An empty or comment-only result makes =get_editor_content= return
+  =anyhow::bail!("Aborted: empty task prompt.")= (=task.rs:3306=, and
+  =:1873-1875= after processing), which =main= prints as an error and
+  exits 1. The new branch is cleaned up.
+
+* Expected
+
+  The spec states the hint two ways:
+  =specs/CLI/task.md:789-795@0abed1535a=: the file MUST contain "a single
+  leading blank line followed by the exact template below" (three lines);
+  line 624: the block should "End with an explanation that saving ... will
+  result in the agent work being delivered according the configured
+  delivery method (... pointing out the concrete method by inserting a
+  different string depending on the active configuration options)". The
+  code follows neither exactly. (CONTRADICTS: lines 624 and 789-795 cannot
+  both hold; the spec should keep one.)
+
+  Line 798: "If, after processing, the task content is empty ..., the CLI
+  MUST abort gracefully with a clear message (no error), making no
+  changes"; line 628 gives the message "Task prompt aborted (no content
+  after removing comments)."
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Inferred from code reading.
+
+* Related
+
+  =2026-12-10-the-task-template-setting-is-read-relative-to-the-repository-root.org=.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  =EDITOR=true ah task create t --agent mock; echo $?=: prints
+  "Error: Aborted: empty task prompt." and 1. With =EDITOR=cat= the hint
+  shows four lines.

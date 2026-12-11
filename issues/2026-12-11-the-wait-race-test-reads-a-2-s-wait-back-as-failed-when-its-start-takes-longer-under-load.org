@@ -1,0 +1,39 @@
+#+TITLE: The wait race test reads a 2 s wait back as failed when its own start takes longer than 2 s under load
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 1335f80e10 (mq3-feedback-requires-session, with origin/agents 6f500b6726 merged), Linux x86_64, debug build, a loaded host
+  :area: =crates/ah-rest-server/tests/gw_script_action_wait.rs= (=e2e_gw_progress_driver_races_reads_during_recovery=)
+  :END:
+
+* Observed
+
+  #+begin_example
+  thread 'e2e_gw_progress_driver_races_reads_during_recovery' panicked at crates/ah-rest-server/tests/gw_script_action_wait.rs:3900:9:
+  assertion `left == right` failed: {... "key":"race/ask-4", "kind":"wait", "status":"failed",
+    "error":{"error":"wait_timed_out","detail":"the wait's condition was not met within 2 s"} ...}
+    left: String("failed")
+   right: "running"
+  #+end_example
+
+  The test starts five waits in a row, four of them with =timeoutSeconds: 2=,
+  and asserts that each one reads back =running= right after its start. On
+  a loaded host, starting the fifth took longer than its own 2 s, so the wait
+  had already expired when it was read. The same test passed in the run
+  before and on plain origin/agents, on the same host.
+
+* Expected
+
+  The test's own comment says the first asks "may land either side" under
+  load, but the start assertion requires every ask to still be running.
+  Either the asks' timeouts count from a point the test controls, or the
+  start check accepts a wait that already expired as a legitimate outcome
+  of the race the test is about. That's for the test's owner to choose.
+
+* Related
+
+  Found while landing MQ3; MQ3 does not change wait timing. The same test is
+  also named in issues/2026-11-17-… and issues/2026-11-18-… for stack
+  overflows, which is a different failure.
