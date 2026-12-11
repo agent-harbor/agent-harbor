@@ -57,14 +57,6 @@ use crate::namespaces::NamespaceConfig;
 /// DNS-informed dynamic egress allowlist (EX8b): the in-netns filtering
 /// resolver and the deny-by-default dynamic-set nftables ruleset.
 pub mod dns_filter;
-/// Regression tests for the resolver's confinement and the helper lookup.
-#[cfg(test)]
-mod dns_hardening_tests;
-/// `ip`, `nft` and `slirp4netns`, found only through root-controlled entries
-/// and executed by absolute path with a fixed environment.
-mod network_helpers;
-/// The filtering resolver keeps `CAP_NET_ADMIN` alone, under `NO_NEW_PRIVS`.
-mod resolver_confinement;
 /// Termination signals sent to a launcher reach the command it waits for.
 use ah_proc_contain::forward_signals;
 mod fs_policy;
@@ -229,12 +221,6 @@ struct PreparedLaunch {
     /// so that the launcher can create the missing ones before it forks.
     /// Empty for a launch without the full sandbox mount tree.
     state_roots: Vec<std::path::PathBuf>,
-    /// The absolute paths of the network helpers (`ip`, `nft`,
-    /// `slirp4netns`) the launch runs, resolved in the parent through
-    /// root-controlled entries only, where file ownership reads as on the
-    /// host (see [`network_helpers`]). The setup and the filtering resolver
-    /// execute these paths and never look a helper up by name.
-    network_helpers: network_helpers::NetworkHelpers,
 }
 
 /// (De)serialize cBPF instructions as `(code, jt, jf, k)` tuples, for the
@@ -486,6 +472,41 @@ pub fn describe_child_exit(status: std::process::ExitStatus) -> String {
     }
 }
 
+/// Whether `candidate` is a regular file with an execute bit set.
+fn is_executable_file(candidate: &std::path::Path) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::metadata(candidate)
+        .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
+}
+
+/// Look `name` up on a `PATH`-style search list, like `execvp` would.
+fn find_on_search_path(name: &str, path: Option<&std::ffi::OsStr>) -> Option<std::path::PathBuf> {
+    std::env::split_paths(path?)
+        .map(|dir| dir.join(name))
+        .find(|candidate| is_executable_file(candidate))
+}
+
+/// Look `name` up on a `PATH`-style search list like [`find_on_search_path`],
+/// but only in its absolute directories, and return the canonical path of
+/// what it finds.
+///
+/// A relative entry (`bin`, `.`, or the empty entry, which `execvp` reads as
+/// the working directory) resolves against the launcher's working directory,
+/// which can be a workspace the sandboxed workload writes: a helper found
+/// there would run on the host. The result is canonical (symlinks resolved),
+/// so the file a launch probes is the file it executes, by that path.
+fn resolve_absolute_on_search_path(
+    name: &str,
+    path: Option<&std::ffi::OsStr>,
+) -> Option<std::path::PathBuf> {
+    std::env::split_paths(path?)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(name))
+        .find(|candidate| is_executable_file(candidate))
+        .and_then(|found| std::fs::canonicalize(found).ok())
+}
+
 /// The slirp4netns options its own confinement depends on, as the installed
 /// binary's `--help` lists them. Both exist since slirp4netns v0.4.0
 /// (<https://github.com/rootless-containers/slirp4netns/blob/master/slirp4netns.1.md>);
@@ -536,30 +557,22 @@ fn help_lists_option(help: &str, option: &str) -> bool {
     })
 }
 
-/// slirp4netns as a launch runs it: the helper a launch resolved through
-/// root-controlled entries (see [`network_helpers`]), whose `--help` lists
-/// both hardening options. Only [`prepare_slirp4netns`] makes one.
+/// slirp4netns as a launch runs it: a canonical absolute path whose `--help`
+/// lists both hardening options. Only [`prepare_slirp4netns`] makes one.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Slirp4netns {
-    helper: network_helpers::TrustedHelper,
+pub struct Slirp4netns {
+    program: std::path::PathBuf,
 }
 
 impl Slirp4netns {
-    /// The absolute, symbolic-link free path that was probed, and that the
-    /// launch runs.
-    pub(crate) fn program(&self) -> &std::path::Path {
-        self.helper.path()
-    }
-
-    /// A command that runs it by that path, with the fixed helper
-    /// environment (see [`network_helpers::helper_command`]).
-    fn command(&self) -> Result<StdCommand> {
-        self.helper.command()
+    /// The canonical absolute path that was probed, and that the launch runs.
+    pub fn program(&self) -> &std::path::Path {
+        &self.program
     }
 }
 
-/// Probe the slirp4netns a launch resolved, before the sandbox forks,
-/// refusing one that cannot confine itself.
+/// Find and probe slirp4netns before the sandbox forks, refusing one that
+/// cannot confine itself.
 ///
 /// slirp4netns runs on the HOST and parses every packet the sandboxed
 /// workload sends, so a memory-safety bug in libslirp is host code execution
@@ -570,30 +583,34 @@ impl Slirp4netns {
 /// sandbox-core lacks its seccomp layer "fails to launch rather than running
 /// unfiltered" (`specs/Sandboxing/Local-Sandboxing-on-Linux.md` §10).
 ///
-/// `helper` is the slirp4netns [`network_helpers::resolve_for_launch`] found
-/// in a root-controlled location; the probe and the launch run it by its
-/// absolute path, with the fixed helper environment.
-pub(crate) fn prepare_slirp4netns(helper: &network_helpers::TrustedHelper) -> Result<Slirp4netns> {
-    let missing = probe_slirp4netns(helper)?.missing();
+/// The binary is looked up in the absolute directories of `path` only (see
+/// [`resolve_absolute_on_search_path`]); the launch runs it by the resolved
+/// path.
+pub fn prepare_slirp4netns(path: Option<&std::ffi::OsStr>) -> Result<Slirp4netns> {
+    let program = resolve_absolute_on_search_path("slirp4netns", path).ok_or_else(|| {
+        Error::Execution(
+            "sandbox network setup cannot be honoured: slirp4netns, needed for the requested \
+             internet access, was not found in an absolute PATH directory; refusing to run the \
+             command without the requested network setup"
+                .to_string(),
+        )
+    })?;
+    let missing = probe_slirp4netns(&program)?.missing();
     if !missing.is_empty() {
         return Err(Error::Execution(format!(
             "sandbox network setup cannot be honoured: {} does not support {} (slirp4netns \
              v0.4.0 or newer has both), and without them it would parse the sandbox's packets \
              on the host unconfined; refusing to run the command with internet access",
-            helper.path().display(),
+            program.display(),
             missing.join(" or ")
         )));
     }
-    Ok(Slirp4netns {
-        helper: helper.clone(),
-    })
+    Ok(Slirp4netns { program })
 }
 
-/// Run the helper's `--help` and read the hardening options it lists.
-fn probe_slirp4netns(helper: &network_helpers::TrustedHelper) -> Result<Slirp4netnsFeatures> {
-    let program = helper.path();
-    let output = helper
-        .command()?
+/// Run `program --help` and read the hardening options it lists.
+fn probe_slirp4netns(program: &std::path::Path) -> Result<Slirp4netnsFeatures> {
+    let output = StdCommand::new(program)
         .arg("--help")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -623,22 +640,28 @@ fn probe_slirp4netns(helper: &network_helpers::TrustedHelper) -> Result<Slirp4ne
 /// sandbox forks (agent-harbor#647: a missing helper used to be a warning,
 /// and the command ran with isolation half set up or without the network it
 /// asked for). `net_ns` needs `ip` (loopback); `internet` additionally needs
-/// `slirp4netns`. Each must be found in a root-controlled location: the
-/// absolute entries of `path` (the launcher's `PATH`), then the system
-/// directories, skipping any candidate the sandboxed agent could have planted
-/// (see `network_helpers`). A launch resolves them this way itself; this
-/// answers whether it would.
+/// `slirp4netns`.
 pub fn preflight_network_helpers(
     net_ns: bool,
     internet: bool,
     path: Option<&std::ffi::OsStr>,
 ) -> Result<()> {
-    network_helpers::resolve_for_launch(
-        net_ns,
-        internet,
-        &network_helpers::HelperSearch::for_launcher(path),
-    )
-    .map(|_| ())
+    let mut missing = Vec::new();
+    if net_ns && find_on_search_path("ip", path).is_none() {
+        missing.push("ip (iproute2), needed to bring up the sandbox's loopback interface");
+    }
+    // In an absolute directory only, as `prepare_slirp4netns` runs it.
+    if internet && resolve_absolute_on_search_path("slirp4netns", path).is_none() {
+        missing.push("slirp4netns, needed for the requested internet access");
+    }
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(Error::Execution(format!(
+        "sandbox network setup cannot be honoured: {} not found on PATH; \
+         refusing to run the command without the requested network setup",
+        missing.join(" and ")
+    )))
 }
 
 /// How long a launch waits for slirp4netns to report its network ready on
@@ -650,8 +673,7 @@ const SLIRP4NETNS_READY_TIMEOUT: std::time::Duration = std::time::Duration::from
 /// The slirp4netns command a launch runs (see
 /// [`ProcessManager::spawn_slirp4netns_with_fd`] for why it has this shape):
 ///
-/// - the absolute path [`prepare_slirp4netns`] probed, with the fixed helper
-///   environment (see [`network_helpers::helper_command`]);
+/// - the canonical absolute path [`prepare_slirp4netns`] probed;
 /// - `--configure --mtu 1500`: slirp4netns gives `tap0` its address and the
 ///   default route;
 /// - `--enable-sandbox --enable-seccomp`: it confines itself before it
@@ -675,8 +697,8 @@ fn build_slirp4netns_command(
     userns_fd: std::os::unix::io::RawFd,
     ready_fd: std::os::unix::io::RawFd,
     keep_host_loopback: bool,
-) -> Result<StdCommand> {
-    let mut command = slirp4netns.command()?;
+) -> StdCommand {
+    let mut command = StdCommand::new(slirp4netns.program());
     command.args([
         "--configure",
         "--mtu",
@@ -694,7 +716,7 @@ fn build_slirp4netns_command(
         .arg(ready_fd.to_string())
         .arg(anchor.to_string())
         .arg("tap0");
-    Ok(command)
+    command
 }
 
 /// Read into `buf` from `fd`, waiting at most `timeout` for data. `Ok(0)` is
@@ -975,10 +997,8 @@ unsafe fn set_up_slirp4netns_anchor(
             return Err((AnchorStep::ParentDeath, libc::ESRCH));
         }
         // The sandbox's user namespace first: it owns the network namespace,
-        // and the launcher's ids own it. A process cannot enter the user
-        // namespace it is in (`EINVAL`), which is the case of a launcher
-        // that runs in the namespaces it attaches slirp4netns to.
-        if !in_user_namespace_of(userns_fd) && libc::setns(userns_fd, libc::CLONE_NEWUSER) != 0 {
+        // and the launcher's ids own it.
+        if libc::setns(userns_fd, libc::CLONE_NEWUSER) != 0 {
             return failed(AnchorStep::EnterUserNs);
         }
         if libc::setns(netns_fd, libc::CLONE_NEWNET) != 0 {
@@ -1011,23 +1031,6 @@ unsafe fn set_up_slirp4netns_anchor(
         }
     }
     Ok(())
-}
-
-/// Whether this process is in the user namespace `userns_fd` refers to: the
-/// same device and inode as `/proc/self/ns/user` (namespaces(7)). No
-/// allocation: the anchor calls it in the child of a fork. An invalid
-/// descriptor answers `false`, and the `setns` that follows reports it.
-fn in_user_namespace_of(userns_fd: std::os::unix::io::RawFd) -> bool {
-    use nix::libc;
-    // SAFETY: `fstat` and `stat` write `stat` buffers on this stack; the
-    // path is a C string literal.
-    unsafe {
-        let mut target: libc::stat = std::mem::zeroed();
-        let mut own: libc::stat = std::mem::zeroed();
-        libc::fstat(userns_fd, &mut target) == 0
-            && libc::stat(c"/proc/self/ns/user".as_ptr(), &mut own) == 0
-            && (target.st_dev, target.st_ino) == (own.st_dev, own.st_ino)
-    }
 }
 
 /// Write `contents` to the `/proc` file `path` (NUL-terminated) in one
@@ -1388,7 +1391,7 @@ struct CapHeader {
 
 /// One 32-bit word of each capability set, as `capget(2)` reports them.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Default)]
 struct CapData {
     effective: u32,
     permitted: u32,
@@ -2506,7 +2509,7 @@ impl ProcessManager {
             )));
         }
 
-        let mut prepared = self.prepare_launch()?;
+        let prepared = self.prepare_launch()?;
         // This crate's unit tests only: a test launch must not create the
         // paths below in the real user's home (see the guard's doc).
         #[cfg(test)]
@@ -2577,23 +2580,18 @@ impl ProcessManager {
         // to bring up loopback, and requested internet access needs
         // slirp4netns. Without them the sandbox used to warn and run the
         // command anyway, with isolation half set up or no network at all
-        // (agent-harbor#647). Each is resolved here, once, to an absolute path
-        // reached through root-controlled entries only, never to a program
-        // the sandboxed agent could have planted on `PATH`
-        // (see [`network_helpers`]).
+        // (agent-harbor#647).
         let has_net_ns = self.namespace_config.as_ref().map(|c| c.net_ns).unwrap_or(false);
         let internet = has_net_ns && self.config.allow_internet;
-        prepared.network_helpers = network_helpers::resolve_for_launch(
-            has_net_ns,
-            internet,
-            &network_helpers::HelperSearch::for_launcher(std::env::var_os("PATH").as_deref()),
-        )?;
-        // The parent runs slirp4netns itself (`prepared` goes to the helper),
-        // probed now, so one that cannot confine itself refuses the launch
-        // before anything runs (`prepare_slirp4netns`).
-        let slirp4netns = match prepared.network_helpers.slirp4netns.as_ref() {
-            Some(helper) if internet => Some(prepare_slirp4netns(helper)?),
-            _ => None,
+        let search_path = std::env::var_os("PATH");
+        preflight_network_helpers(has_net_ns, internet, search_path.as_deref())?;
+        // The slirp4netns that serves the sandbox: resolved to an absolute
+        // path and probed now, so one that cannot confine itself refuses the
+        // launch before anything runs (`prepare_slirp4netns`).
+        let slirp4netns = if internet {
+            Some(prepare_slirp4netns(search_path.as_deref())?)
+        } else {
+            None
         };
 
         // Create pipes for parent-child synchronization
@@ -4580,15 +4578,13 @@ impl ProcessManager {
     ///
     /// This provides complete network isolation - the process cannot communicate
     /// with the host network or the internet.
-    fn setup_network_isolation(&self, helpers: &network_helpers::NetworkHelpers) -> Result<()> {
+    fn setup_network_isolation(&self) -> Result<()> {
         info!("Setting up network isolation (loopback only)");
 
-        // Bring up the loopback interface using the `ip` command, by the
-        // absolute path the launcher resolved and with a fixed environment
-        // (never a bare name: see `network_helpers`).
+        // Bring up the loopback interface using the `ip` command.
         // This is required for localhost connectivity (127.0.0.1).
         // Without this, even connections to localhost would fail.
-        let mut ip_cmd = helpers.require(network_helpers::NetworkHelper::Ip)?.command()?;
+        let mut ip_cmd = StdCommand::new("ip");
         ip_cmd
             .args(["link", "set", "lo", "up"])
             .stdout(Stdio::null())
@@ -4631,7 +4627,7 @@ impl ProcessManager {
     /// **Fail-closed:** the caller treats any error here as fatal and aborts the
     /// session rather than running with unrestricted network. Returning `Ok`
     /// means the deny-by-default ruleset is active.
-    fn setup_egress_firewall(&self, helpers: &network_helpers::NetworkHelpers) -> Result<()> {
+    fn setup_egress_firewall(&self) -> Result<()> {
         let admitted = self.egress_admitted();
         let ruleset = build_egress_nft_ruleset(&admitted);
         info!(
@@ -4639,7 +4635,47 @@ impl ProcessManager {
             admitted.len()
         );
         debug!("nftables egress ruleset:\n{}", ruleset);
-        self.load_nft_ruleset(helpers, &ruleset)?;
+
+        let mut nft_cmd = StdCommand::new("nft");
+        nft_cmd
+            .args(["-f", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        // EG4: raise CAP_NET_ADMIN into the ambient set of the forked `nft` child
+        // so the ruleset installs under the production non-root `uid_map` (see
+        // `raise_net_admin_ambient`). Without it, `nft` fails closed with
+        // "cache initialization failed: Operation not permitted".
+        unsafe {
+            nft_cmd.pre_exec(raise_net_admin_ambient);
+        }
+        let mut child = nft_cmd.spawn().map_err(|e| {
+            Error::Execution(format!(
+                "Failed to spawn 'nft' to install egress allowlist \
+                 (is nftables installed?): {e}"
+            ))
+        })?;
+
+        child
+            .stdin
+            .take()
+            .ok_or_else(|| Error::Execution("nft stdin unavailable".to_string()))?
+            .write_all(ruleset.as_bytes())
+            .map_err(|e| Error::Execution(format!("Failed to write nft ruleset: {e}")))?;
+
+        let output = child
+            .reliable_wait_with_output()
+            .map_err(|e| Error::Execution(format!("Failed to wait for nft: {e}")))?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(Error::Execution(format!(
+                "nft rejected egress allowlist ruleset (status {:?}): {}",
+                output.status.code(),
+                stderr.trim()
+            )));
+        }
+
         debug!("Per-host egress allowlist firewall active");
         Ok(())
     }
@@ -4658,10 +4694,7 @@ impl ProcessManager {
     /// Order matters: the nftables table/sets must exist before the resolver
     /// tries to add elements, and the resolver must be *listening* before the
     /// guest execs (so its first lookup is served, not refused).
-    fn setup_dynamic_egress_firewall(
-        &self,
-        helpers: &network_helpers::NetworkHelpers,
-    ) -> Result<()> {
+    fn setup_dynamic_egress_firewall(&self) -> Result<()> {
         let upstream = self.config.dns_upstream.unwrap_or_else(default_dns_upstream);
         let min_ttl = self.config.dns_min_ttl_secs.unwrap_or(DEFAULT_DNS_MIN_TTL_SECS);
 
@@ -4679,7 +4712,7 @@ impl ProcessManager {
             &self.egress_admitted(),
         );
         debug!("nftables dynamic egress ruleset:\n{}", ruleset);
-        self.load_nft_ruleset(helpers, &ruleset)?;
+        self.load_nft_ruleset(&ruleset)?;
 
         // 2. Point the guest's resolver at our in-netns filtering resolver.
         self.wire_guest_resolv_conf()?;
@@ -4694,10 +4727,6 @@ impl ProcessManager {
             // EG0: hand the resolver the egress-broker grant control channel (if
             // the trusted launcher wired one) so approved domains open live.
             control_fd: self.config.resolver_control_fd,
-            // The resolver runs `nft add element` on every allowed lookup,
-            // while the workload runs: only ever the `nft` the launcher
-            // resolved through root-controlled entries.
-            nft: helpers.require(network_helpers::NetworkHelper::Nft)?.path().to_path_buf(),
         };
         self.spawn_filtering_resolver(resolver_cfg)?;
 
@@ -4743,24 +4772,18 @@ impl ProcessManager {
     /// Narrow the host loopback slirp4netns kept to
     /// [`ProcessManager::with_host_loopback_ports`]. Nothing to do when none
     /// are named: slirp4netns then runs with `--disable-host-loopback`.
-    fn setup_host_loopback_firewall(
-        &self,
-        helpers: &network_helpers::NetworkHelpers,
-    ) -> Result<()> {
+    fn setup_host_loopback_firewall(&self) -> Result<()> {
         let ports = &self.launch_options.host_loopback_ports;
         if ports.is_empty() {
             return Ok(());
         }
         info!(?ports, "Narrowing the host loopback to its allowed ports");
-        self.load_nft_ruleset(helpers, &build_host_loopback_nft_ruleset(ports))
+        self.load_nft_ruleset(&build_host_loopback_nft_ruleset(ports))
     }
 
     /// Narrow each address of [`ProcessManager::with_egress_port_restrictions`]
     /// to its ports. Nothing to do when none are named.
-    fn setup_egress_port_restriction_firewall(
-        &self,
-        helpers: &network_helpers::NetworkHelpers,
-    ) -> Result<()> {
+    fn setup_egress_port_restriction_firewall(&self) -> Result<()> {
         let allowed = &self.launch_options.egress_port_restrictions;
         if allowed.is_empty() {
             return Ok(());
@@ -4769,19 +4792,13 @@ impl ProcessManager {
             ?allowed,
             "Narrowing admitted egress addresses to their allowed ports"
         );
-        self.load_nft_ruleset(helpers, &build_egress_port_restriction_nft_ruleset(allowed))
+        self.load_nft_ruleset(&build_egress_port_restriction_nft_ruleset(allowed))
     }
 
     /// Load an nftables ruleset via `nft -f -`, mapping a non-zero exit to a
     /// fail-closed error. Shared by the static (EX8) and dynamic (EX8b) paths.
-    /// `nft` runs by the absolute path the launcher resolved, with a fixed
-    /// environment (see `network_helpers`).
-    fn load_nft_ruleset(
-        &self,
-        helpers: &network_helpers::NetworkHelpers,
-        ruleset: &str,
-    ) -> Result<()> {
-        let mut nft_cmd = helpers.require(network_helpers::NetworkHelper::Nft)?.command()?;
+    fn load_nft_ruleset(&self, ruleset: &str) -> Result<()> {
+        let mut nft_cmd = StdCommand::new("nft");
         nft_cmd
             .args(["-f", "-"])
             .stdin(Stdio::piped())
@@ -4937,12 +4954,8 @@ impl ProcessManager {
     /// The resolver child inherits the netns and `CAP_NET_ADMIN` (it forks from
     /// the still-privileged namespace root, before the guest's capability drop),
     /// so it can stamp the firewall mark on its upstream sockets and run `nft add
-    /// element`. Once its port is bound it confines itself to that one
-    /// capability under `NO_NEW_PRIVS` (see [`resolver_confinement`] and
-    /// [`dns_filter::run_filtering_resolver`]); it no longer keeps everything
-    /// the namespace root holds for the whole session. It runs as a child of
-    /// PID 1, so the PID-namespace teardown that follows the guest's exit
-    /// `SIGKILL`s it — no explicit teardown needed.
+    /// element`. It runs as a child of PID 1, so the PID-namespace teardown that
+    /// follows the guest's exit `SIGKILL`s it — no explicit teardown needed.
     ///
     /// A readiness pipe makes this **fail-closed and race-free**: the parent
     /// (grandchild) only returns `Ok` after the resolver signals it has bound its
@@ -4998,9 +5011,8 @@ impl ProcessManager {
     /// slirp4netns creates a user-mode TCP/IP stack that bridges the sandbox's
     /// network namespace to the host's network, without root. It runs on the
     /// host and parses every packet the workload sends, so it runs confined
-    /// (`--enable-sandbox --enable-seccomp`; see [`prepare_slirp4netns`]), by
-    /// the absolute path it was resolved to through root-controlled entries
-    /// (see [`network_helpers`]) and with the fixed helper environment (see
+    /// (`--enable-sandbox --enable-seccomp`; see [`prepare_slirp4netns`]) and by
+    /// the absolute path `slirp4netns` was resolved to (see
     /// [`build_slirp4netns_command`] for every option).
     ///
     /// This must be called from the parent process (outside the sandbox) with
@@ -5065,21 +5077,13 @@ impl ProcessManager {
         let (ready_read, ready_write) = pipe2(OFlag::O_CLOEXEC).map_err(|e| {
             Error::Execution(format!("Failed to create slirp4netns's ready pipe: {e}"))
         })?;
-        let built = build_slirp4netns_command(
+        let mut command = build_slirp4netns_command(
             slirp4netns,
             anchor.pid,
             userns_fd,
             ready_write,
             !self.launch_options.host_loopback_ports.is_empty(),
         );
-        let mut command = match built {
-            Ok(command) => command,
-            Err(e) => {
-                let _ = close(ready_read);
-                let _ = close(ready_write);
-                return Err(e);
-            }
-        };
         debug!("Starting slirp4netns: {:?}", command);
         command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         // SAFETY: `fcntl` is async-signal-safe.
@@ -5817,29 +5821,13 @@ mod setup_failure_line_tests {
 }
 
 /// agent-harbor#647: a requested network setup whose helpers are missing must
-/// refuse the launch instead of warning. These drive the launch's helper
-/// resolution with synthetic PATHs made of real temp directories and real
-/// executable files (no mocks): one with the helpers present, one without.
-/// Which locations count as root-controlled is `network_helpers`'s to test;
-/// here the temporary directories (the test user's, under a world-writable
-/// `/tmp`) are taken as controlled, and the system directories are not
-/// searched, so the host's own `ip` cannot answer for a missing one.
+/// refuse the launch instead of warning. These drive the preflight with
+/// synthetic PATHs made of real temp directories and real executable files
+/// (no mocks): one with the helpers present, one without.
 #[cfg(test)]
 mod network_preflight_tests {
-    use super::network_helpers::{HelperSearch, RootControl, resolve_for_launch};
     use super::preflight_network_helpers;
     use std::os::unix::fs::PermissionsExt as _;
-
-    /// The launch's resolution over `path` alone.
-    fn preflight(
-        net_ns: bool,
-        internet: bool,
-        path: Option<&std::ffi::OsStr>,
-    ) -> crate::Result<()> {
-        let control =
-            RootControl::for_tests(vec![nix::unistd::geteuid().as_raw()], &std::env::temp_dir());
-        resolve_for_launch(net_ns, internet, &HelperSearch::only(path, control)).map(|_| ())
-    }
 
     fn dir_with(tools: &[&str]) -> tempfile::TempDir {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -5854,14 +5842,14 @@ mod network_preflight_tests {
     #[test]
     fn no_network_namespace_needs_nothing() {
         let empty = dir_with(&[]);
-        preflight(false, false, Some(empty.path().as_os_str())).unwrap();
+        preflight_network_helpers(false, false, Some(empty.path().as_os_str())).unwrap();
         preflight_network_helpers(false, false, None).unwrap();
     }
 
     #[test]
     fn network_namespace_requires_ip() {
         let empty = dir_with(&[]);
-        let err = preflight(true, false, Some(empty.path().as_os_str()))
+        let err = preflight_network_helpers(true, false, Some(empty.path().as_os_str()))
             .expect_err("a missing `ip` must refuse the launch");
         let msg = err.to_string();
         assert!(
@@ -5871,18 +5859,20 @@ mod network_preflight_tests {
         assert!(!msg.contains("slirp4netns"), "{msg}");
 
         let with_ip = dir_with(&["ip"]);
-        preflight(true, false, Some(with_ip.path().as_os_str())).unwrap();
+        preflight_network_helpers(true, false, Some(with_ip.path().as_os_str())).unwrap();
     }
 
     #[test]
     fn internet_requires_slirp4netns_and_ip() {
         let only_ip = dir_with(&["ip"]);
-        let err = preflight(true, true, Some(only_ip.path().as_os_str()))
+        let err = preflight_network_helpers(true, true, Some(only_ip.path().as_os_str()))
             .expect_err("a missing slirp4netns must refuse a launch that asked for internet");
         assert!(err.to_string().contains("slirp4netns"), "{err}");
 
         let neither = dir_with(&[]);
-        let msg = preflight(true, true, Some(neither.path().as_os_str())).unwrap_err().to_string();
+        let msg = preflight_network_helpers(true, true, Some(neither.path().as_os_str()))
+            .unwrap_err()
+            .to_string();
         assert!(
             msg.contains("ip (iproute2)") && msg.contains("slirp4netns"),
             "{msg}"
@@ -5891,32 +5881,30 @@ mod network_preflight_tests {
         // Both present, found on the second PATH entry.
         let both = dir_with(&["ip", "slirp4netns"]);
         let path = std::env::join_paths([neither.path(), both.path()]).unwrap();
-        preflight(true, true, Some(path.as_os_str())).unwrap();
+        preflight_network_helpers(true, true, Some(path.as_os_str())).unwrap();
     }
 
     #[test]
     fn a_non_executable_file_does_not_count() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("ip"), "not executable").unwrap();
-        assert!(preflight(true, false, Some(dir.path().as_os_str())).is_err());
+        assert!(preflight_network_helpers(true, false, Some(dir.path().as_os_str())).is_err());
     }
 }
 
 #[cfg(test)]
 mod slirp4netns_tests {
-    //! How a launch probes and runs the slirp4netns it resolved (see
+    //! How a launch finds, probes and runs slirp4netns (see
     //! `prepare_slirp4netns` and `build_slirp4netns_command`), with fake
-    //! `slirp4netns` scripts; `network_helpers` covers how it is found.
-    //! `tests/slirp4netns_hardening_e2e.rs` drives the same code through real
-    //! launches.
-    use super::network_helpers::{HELPER_PATH, NetworkHelper, TrustedHelper};
+    //! `slirp4netns` scripts. `tests/slirp4netns_hardening_e2e.rs` drives the
+    //! same code through real launches.
     use super::{
         AnchorStep, ROOT_ID_MAP_LINE_MAX, Slirp4netnsFeatures, build_slirp4netns_command,
-        prepare_slirp4netns, root_id_map_line,
+        find_on_search_path, prepare_slirp4netns, resolve_absolute_on_search_path,
+        root_id_map_line,
     };
     use nix::unistd::Pid;
-    use std::ffi::OsStr;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     /// slirp4netns v1.3.8's `--help`, cut to a few options, with or without
     /// the two hardening options.
@@ -5940,26 +5928,30 @@ mod slirp4netns_tests {
         help
     }
 
-    /// A fake `slirp4netns` whose `--help` prints `help` and exits with
-    /// `status`, as a resolved helper. Written with `write_executable`, so it
-    /// can run at once (no `ETXTBSY` from a concurrent test's fork).
-    fn fake_helper(help: &str, status: u8) -> (tempfile::TempDir, TrustedHelper) {
+    /// A directory holding a fake `slirp4netns` whose `--help` prints `help`
+    /// and exits with `status`. Written with `write_executable`, so it can
+    /// run at once (no `ETXTBSY` from a concurrent test's fork).
+    fn fake_dir(help: &str, status: u8) -> tempfile::TempDir {
         let dir = tempfile::tempdir().expect("tempdir");
         let help_file = dir.path().join("help.txt");
         std::fs::write(&help_file, help).expect("help text");
-        let program = dir.path().join("slirp4netns");
         ah_test_process_tree::write_executable(
-            &program,
+            dir.path().join("slirp4netns"),
             format!(
                 "#!/bin/sh\n[ \"$1\" = --help ] || exit 64\ncat '{}'\nexit {status}\n",
                 help_file.display()
             ),
         )
         .expect("fake slirp4netns");
-        (
-            dir,
-            TrustedHelper::unchecked(NetworkHelper::Slirp4netns, program),
-        )
+        dir
+    }
+
+    /// `dir` as a relative path from this process's working directory.
+    fn relative_to_cwd(dir: &Path) -> PathBuf {
+        let cwd = std::env::current_dir().expect("cwd");
+        let mut relative: PathBuf = cwd.components().skip(1).map(|_| "..").collect();
+        relative.push(dir.strip_prefix("/").expect("absolute dir"));
+        relative
     }
 
     #[test]
@@ -5989,6 +5981,57 @@ mod slirp4netns_tests {
         assert!(at_end.missing().is_empty(), "{at_end:?}");
     }
 
+    /// Serial with the tests that change the working directory (all
+    /// `file_serial`), which the relative entry resolves against.
+    #[test]
+    #[serial_test::file_serial]
+    fn slirp4netns_is_resolved_in_absolute_path_directories_only() {
+        let trusted = fake_dir(&help(true, true), 0);
+        let planted = fake_dir(&help(true, true), 0);
+        let relative = relative_to_cwd(planted.path());
+        assert!(relative.is_relative(), "{}", relative.display());
+        let path = std::env::join_paths([relative.as_path(), trusted.path()]).unwrap();
+        // The relative entry comes first, and a plain search takes it.
+        assert_eq!(
+            find_on_search_path("slirp4netns", Some(path.as_os_str())),
+            Some(relative.join("slirp4netns"))
+        );
+        let expected = std::fs::canonicalize(trusted.path().join("slirp4netns")).unwrap();
+        assert_eq!(
+            resolve_absolute_on_search_path("slirp4netns", Some(path.as_os_str())),
+            Some(expected.clone())
+        );
+        let prepared = prepare_slirp4netns(Some(path.as_os_str())).expect("prepared");
+        assert_eq!(prepared.program(), expected);
+
+        // Only relative entries (and the empty one, the working directory):
+        // nothing is found.
+        let only_relative = std::env::join_paths([relative.as_path(), Path::new("")]).unwrap();
+        assert_eq!(
+            resolve_absolute_on_search_path("slirp4netns", Some(only_relative.as_os_str())),
+            None
+        );
+        let err = prepare_slirp4netns(Some(only_relative.as_os_str()))
+            .expect_err("a slirp4netns only a relative entry finds is refused")
+            .to_string();
+        assert!(
+            err.contains("absolute PATH directory") && err.contains("refusing"),
+            "{err}"
+        );
+
+        // A symlink resolves to the file it names: that file is probed and run.
+        let links = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(
+            trusted.path().join("slirp4netns"),
+            links.path().join("slirp4netns"),
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_absolute_on_search_path("slirp4netns", Some(links.path().as_os_str())),
+            Some(expected)
+        );
+    }
+
     #[test]
     fn slirp4netns_without_both_hardening_options_is_refused() {
         for (sandbox, seccomp, missing, present) in [
@@ -5996,8 +6039,8 @@ mod slirp4netns_tests {
             (true, false, "--enable-seccomp", Some("--enable-sandbox")),
             (false, true, "--enable-sandbox", Some("--enable-seccomp")),
         ] {
-            let (_dir, helper) = fake_helper(&help(sandbox, seccomp), 0);
-            let err = prepare_slirp4netns(&helper)
+            let dir = fake_dir(&help(sandbox, seccomp), 0);
+            let err = prepare_slirp4netns(Some(dir.path().as_os_str()))
                 .expect_err("a slirp4netns that cannot confine itself is refused")
                 .to_string();
             assert!(
@@ -6010,8 +6053,8 @@ mod slirp4netns_tests {
         }
 
         // A `--help` that fails says nothing about support: refused too.
-        let (_dir, failing) = fake_helper(&help(true, true), 1);
-        let err = prepare_slirp4netns(&failing)
+        let failing = fake_dir(&help(true, true), 1);
+        let err = prepare_slirp4netns(Some(failing.path().as_os_str()))
             .expect_err("a slirp4netns whose --help fails is refused")
             .to_string();
         assert!(err.contains("--help") && err.contains("refusing"), "{err}");
@@ -6019,23 +6062,25 @@ mod slirp4netns_tests {
 
     #[test]
     fn slirp4netns_supporting_both_hardening_options_is_prepared() {
-        let (_dir, helper) = fake_helper(&help(true, true), 0);
-        let prepared = prepare_slirp4netns(&helper).expect("prepared");
-        assert_eq!(prepared.program(), helper.path());
+        let dir = fake_dir(&help(true, true), 0);
+        let prepared = prepare_slirp4netns(Some(dir.path().as_os_str())).expect("prepared");
         assert!(prepared.program().is_absolute());
+        assert_eq!(
+            prepared.program(),
+            std::fs::canonicalize(dir.path().join("slirp4netns")).unwrap()
+        );
     }
 
     #[test]
     fn slirp4netns_command_is_hardened_and_absolute() {
-        let (_dir, helper) = fake_helper(&help(true, true), 0);
-        let prepared = prepare_slirp4netns(&helper).expect("prepared");
+        let dir = fake_dir(&help(true, true), 0);
+        let prepared = prepare_slirp4netns(Some(dir.path().as_os_str())).expect("prepared");
         let args = |command: &std::process::Command| -> Vec<String> {
             command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect()
         };
 
-        let command = build_slirp4netns_command(&prepared, Pid::from_raw(4242), 7, 9, false)
-            .expect("command");
-        assert_eq!(Path::new(command.get_program()), helper.path());
+        let command = build_slirp4netns_command(&prepared, Pid::from_raw(4242), 7, 9, false);
+        assert_eq!(Path::new(command.get_program()), prepared.program());
         assert!(Path::new(command.get_program()).is_absolute());
         assert_eq!(
             args(&command),
@@ -6054,21 +6099,10 @@ mod slirp4netns_tests {
                 "tap0",
             ]
         );
-        // The fixed helper environment, nothing of the launcher's.
-        let mut envs: Vec<(&OsStr, Option<&OsStr>)> = command.get_envs().collect();
-        envs.sort();
-        assert_eq!(
-            envs,
-            [
-                (OsStr::new("LC_ALL"), Some(OsStr::new("C"))),
-                (OsStr::new("PATH"), Some(OsStr::new(HELPER_PATH))),
-            ]
-        );
 
         // A launch that names host loopback ports keeps the host loopback,
         // and nothing else changes.
-        let command =
-            build_slirp4netns_command(&prepared, Pid::from_raw(4242), 7, 9, true).expect("command");
+        let command = build_slirp4netns_command(&prepared, Pid::from_raw(4242), 7, 9, true);
         let kept = args(&command);
         assert!(
             !kept.iter().any(|arg| arg == "--disable-host-loopback"),

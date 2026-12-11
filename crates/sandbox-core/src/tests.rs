@@ -32,13 +32,13 @@ use crate::scratch_user_env::ScratchUserEnv;
 
 /// A test's own log under `target/test-logs/sandbox-core/`, as `AGENTS.md`
 /// "Test writing guidelines" requires. Its path is printed only on failure.
-pub(crate) struct TestLog {
+struct TestLog {
     file: std::fs::File,
     path: std::path::PathBuf,
 }
 
 impl TestLog {
-    pub(crate) fn new(name: &str) -> Self {
+    fn new(name: &str) -> Self {
         let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../target/test-logs/sandbox-core");
         std::fs::create_dir_all(&directory).expect("create the test-log directory");
@@ -54,7 +54,7 @@ impl TestLog {
         log
     }
 
-    pub(crate) fn record(&mut self, message: impl std::fmt::Display) {
+    fn record(&mut self, message: impl std::fmt::Display) {
         use std::io::Write as _;
         writeln!(self.file, "{message}").expect("write the test log");
     }

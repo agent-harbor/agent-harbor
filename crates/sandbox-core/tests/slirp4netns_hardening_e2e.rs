@@ -26,11 +26,10 @@
 //!   namespace and a seccomp filter while the sandbox has its `tap0` uplink.
 //!
 //! The first five use a fake `slirp4netns`, a shell script that records how
-//! it was run and reports ready on `--ready-fd` when given one. A launch runs
-//! only helpers it reaches through root-controlled entries, so these skip
-//! unless the fixtures are root's (run as root). The last needs the real
-//! slirp4netns (with both options) and `/dev/net/tun`, and skips without
-//! them. All need `ip` (the sandbox's loopback) and user namespaces.
+//! it was run and reports ready on `--ready-fd` when given one. The last needs
+//! the real slirp4netns (with both options) and `/dev/net/tun`, and skips
+//! without them. All need `ip` on `PATH` (the sandbox's loopback) and user
+//! namespaces.
 //!
 //! `PATH` and the working directory are process-wide, so every test holds
 //! [`ENV_LOCK`] while it changes them and launches.
@@ -94,16 +93,12 @@ impl FakeSlirp4netns {
     fn new(dir: &Path, help: &str) -> Self {
         std::fs::create_dir_all(dir).expect("fake slirp4netns dir");
         std::fs::write(dir.join("help.txt"), help).expect("fake help text");
-        // Its directory is written into it: a launch runs a helper with
-        // `argv[0]` set to its bare name, so `$0` does not lead back here.
         // Written by `write_executable`, so it can run at once (no `ETXTBSY`
         // from a fork on another thread while it is open for writing).
-        let here = dir.to_str().expect("UTF-8 fixture path");
-        assert!(!here.contains('\''), "{here}");
         ah_test_process_tree::write_executable(
             dir.join("slirp4netns"),
             r#"#!/bin/sh
-here='@HERE@'
+here=$(dirname "$0")
 if [ "$1" = "--help" ]; then
     echo probe >> "$here/invocations.log"
     cat "$here/help.txt"
@@ -116,8 +111,7 @@ for arg in "$@"; do
     prev=$arg
 done
 exec sleep 60
-"#
-            .replace("@HERE@", here),
+"#,
         )
         .expect("fake slirp4netns");
         Self {
@@ -195,24 +189,6 @@ fn on_path(name: &str) -> Option<PathBuf> {
         })
 }
 
-/// Whether a launch would run a helper from `dir`: root owns `dir` and every
-/// directory above it, and nobody else may write them (a group-writable one
-/// only with the sticky bit). A launch looks helpers up through such entries
-/// only (`network_helpers` in sandbox-core), so a fake works only in a
-/// fixture root made, in a tree root controls.
-fn root_controlled(dir: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt as _;
-    dir.ancestors().all(|entry| {
-        std::fs::symlink_metadata(entry).is_ok_and(|meta| {
-            let mode = meta.mode();
-            meta.uid() == 0
-                && !meta.file_type().is_symlink()
-                && mode & 0o002 == 0
-                && (mode & 0o020 == 0 || mode & 0o1000 != 0)
-        })
-    })
-}
-
 /// A fresh fixture directory for one test, under the sandbox-core fixture
 /// base (not `/tmp`, which the sandbox replaces with its own).
 fn fixture(label: &str) -> tempfile::TempDir {
@@ -280,11 +256,6 @@ fn launch_with_hardened_fake(
     (fixture, fake, outcome)
 }
 
-/// Whether a launch would trust a fake in a fresh fixture of this run.
-fn fixtures_root_controlled() -> bool {
-    root_controlled(fixture("probe-root").path())
-}
-
 /// The launch reads the installed slirp4netns's `--help` before it runs it.
 #[test]
 fn slirp4netns_is_probed_with_help_before_the_launch_runs_it() {
@@ -292,12 +263,6 @@ fn slirp4netns_is_probed_with_help_before_the_launch_runs_it() {
     let _user_env = scratch_user_env::ScratchUserEnv::new();
     if !ip_available() {
         skip_void!("ip (iproute2) not on PATH: a network namespace launch needs it");
-    }
-    if !fixtures_root_controlled() {
-        skip_void!(
-            "the fixtures are not root-controlled, so a launch would not run a fake \
-             slirp4netns from them (run as root, in a tree root controls)"
-        );
     }
     let (_fixture, fake, outcome) = launch_with_hardened_fake("probe");
     outcome.expect("a launch with a slirp4netns that supports both options runs");
@@ -321,12 +286,6 @@ fn slirp4netns_runs_with_enable_sandbox() {
     if !ip_available() {
         skip_void!("ip (iproute2) not on PATH: a network namespace launch needs it");
     }
-    if !fixtures_root_controlled() {
-        skip_void!(
-            "the fixtures are not root-controlled, so a launch would not run a fake \
-             slirp4netns from them (run as root, in a tree root controls)"
-        );
-    }
     let (_fixture, fake, outcome) = launch_with_hardened_fake("sandbox");
     outcome.expect("a launch with a slirp4netns that supports both options runs");
     let run = fake.served_run().expect("slirp4netns served the launch");
@@ -343,12 +302,6 @@ fn slirp4netns_runs_with_enable_seccomp() {
     let _user_env = scratch_user_env::ScratchUserEnv::new();
     if !ip_available() {
         skip_void!("ip (iproute2) not on PATH: a network namespace launch needs it");
-    }
-    if !fixtures_root_controlled() {
-        skip_void!(
-            "the fixtures are not root-controlled, so a launch would not run a fake \
-             slirp4netns from them (run as root, in a tree root controls)"
-        );
     }
     let (_fixture, fake, outcome) = launch_with_hardened_fake("seccomp");
     outcome.expect("a launch with a slirp4netns that supports both options runs");
@@ -368,12 +321,6 @@ fn slirp4netns_without_the_hardening_options_refuses_the_launch() {
     let _user_env = scratch_user_env::ScratchUserEnv::new();
     if !ip_available() {
         skip_void!("ip (iproute2) not on PATH: a network namespace launch needs it");
-    }
-    if !fixtures_root_controlled() {
-        skip_void!(
-            "the fixtures are not root-controlled, so a launch would not run a fake \
-             slirp4netns from them (run as root, in a tree root controls)"
-        );
     }
     for (label, sandbox, seccomp, missing) in [
         (
@@ -425,12 +372,6 @@ fn slirp4netns_is_never_taken_from_a_relative_path_entry() {
     if !ip_available() {
         skip_void!("ip (iproute2) not on PATH: a network namespace launch needs it");
     }
-    if !fixtures_root_controlled() {
-        skip_void!(
-            "the fixtures are not root-controlled, so a launch would not run a fake \
-             slirp4netns from them (run as root, in a tree root controls)"
-        );
-    }
     let fixture = fixture("relative");
     let workspace = fixture.path().join("workspace");
     let planted = FakeSlirp4netns::new(&workspace.join("rel"), &help_text(true, true));
@@ -463,12 +404,6 @@ fn slirp4netns_supporting_both_options_lets_the_command_run() {
     let _user_env = scratch_user_env::ScratchUserEnv::new();
     if !ip_available() {
         skip_void!("ip (iproute2) not on PATH: a network namespace launch needs it");
-    }
-    if !fixtures_root_controlled() {
-        skip_void!(
-            "the fixtures are not root-controlled, so a launch would not run a fake \
-             slirp4netns from them (run as root, in a tree root controls)"
-        );
     }
     let fixture = fixture("control");
     let fake = FakeSlirp4netns::new(&fixture.path().join("bin"), &help_text(true, true));
