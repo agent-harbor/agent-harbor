@@ -173,9 +173,10 @@
       /// Refuse, before anything is written, a write of `artifact` the
       /// caller may not make, or one that does not continue what is
       /// installed. The Extension is shared when an organization other than
-      /// the caller's has it installed, and the caller's own otherwise.
-      /// Every installed record is a release the write replaces, so the
-      /// incoming release must continue each one.
+      /// the caller's has it installed, or when its tree is in the store and
+      /// no organization's record names it; it is the caller's own
+      /// otherwise. Every installed record is a release the write replaces,
+      /// so the incoming release must continue each one.
       async fn check_write(
           request: &ServerInstall<'_>,
           artifact: &VerifiedArtifact,
@@ -183,8 +184,28 @@
           let incoming = artifact
               .revision_snapshot()
               .map_err(|error| ExtensionInstallError::Invalid(format!("{error:#}")))?;
-          let installed = installed_everywhere(&request.db, &artifact.identity().name).await?;
-          let scope = if installed.iter().any(|(org, _)| org != request.org) {
+          let name = &artifact.identity().name;
+          let installed = installed_everywhere(&request.db, name).await?;
+          // The CLI and the server share one store (`extensions_store_root`).
+          // A tree no organization's record names was written outside these
+          // routes (the host's `ah extensions install`, or
+          // `POST /api/v1/extensions`), so it is the host's.
+          let host_tree = if installed.is_empty() {
+              match std::fs::symlink_metadata(request.store_root.join(name)) {
+                  Ok(_) => true,
+                  Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                  // An unreadable store is refused, never read as "not installed".
+                  Err(error) => {
+                      return Err(ExtensionInstallError::Invalid(format!(
+                          "cannot tell whether '{name}' is installed in {}: {error}",
+                          request.store_root.display()
+                      )));
+                  }
+              }
+          } else {
+              false
+          };
+          let scope = if host_tree || installed.iter().any(|(org, _)| org != request.org) {
               InstallScope::Shared
           } else {
               InstallScope::Tenant { tenant: request.org }
@@ -214,6 +235,15 @@
       the legacy-publisher refusal (=:489-491=) and before
       =envelopes(&artifact)= (=:492=). Everything before it is a read; the
       first write is the scratch directory at =:540=.
+      - A reinstall of the installed version with other bytes answered =400=
+        (=HardCheck::ImmutableVersion= from =activation_checks=, =:366=). It
+        now answers =409= from =check_write=. The hard check stays as a second
+        line. No REST test asserts the =400=.
+      - The check and the write are not under one lock. Two organizations'
+        concurrent first installs of one name can both pass, and the later
+        write replaces the earlier one's tree. Closing that needs the
+        check inside the store's install lock. That is a follow-up, not part
+        of this change.
    6. =update=: call =check_write(&request, &artifact).await?;= right after
       =let name = …= (=:675=) and before =owner_document= (=:676=) and the
       scratch directory (=:694=).
@@ -399,8 +429,10 @@
           assert_eq!(status, StatusCode::CONFLICT, "{body}");
           assert!(body.to_string().contains("the publisher changed from 'acme'"), "{body}");
 
-          // Nothing moved: both organizations still run acme's 2.0.0.
-          for (owner, org) in [(&owner_a, &org_a), (&platform_b, &org_b)] {
+          // Nothing moved: both organizations still run acme's 2.0.0. Each
+          // record is read by its organization's owner, since the grants
+          // route keeps `require_org_admin`.
+          for (owner, org) in [(&owner_a, &org_a), (&owner_b, &org_b)] {
               let (status, grants) = fx
                   .send(&mut log, reqwest::Method::GET, &format!("/extensions/{EXTENSION}/grants"), owner, None)
                   .await;
