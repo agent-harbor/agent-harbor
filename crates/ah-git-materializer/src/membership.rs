@@ -35,6 +35,7 @@
 //! There are no build hooks: an unknown key anywhere is an error, so a file
 //! that tries to declare one is refused rather than half-honoured.
 
+use crate::git::redact_userinfo;
 use ah_project_materializer::track::check_tracked_branches;
 use ah_project_materializer::validate::classify_path;
 use serde::{Deserialize, Serialize};
@@ -124,7 +125,10 @@ pub struct ProjectEntry {
 impl Membership {
     /// Parse and check a membership file.
     pub fn parse(text: &str) -> Result<Self, String> {
-        let membership: Membership = toml::from_str(text).map_err(|e| e.to_string())?;
+        // A TOML error quotes the offending line, which may be a `url` with
+        // user information (#664).
+        let membership: Membership =
+            toml::from_str(text).map_err(|e| redact_userinfo(&e.to_string()))?;
         membership.check()?;
         Ok(membership)
     }
@@ -144,7 +148,10 @@ impl Membership {
                 ));
             }
             if repo.url.trim().is_empty() || repo.url.starts_with('-') {
-                return Err(format!("repository {id} has an invalid url {:?}", repo.url));
+                return Err(format!(
+                    "repository {id} has an invalid url {:?}",
+                    redact_userinfo(&repo.url)
+                ));
             }
             if repo.git_ref.trim().is_empty() || repo.git_ref.starts_with('-') {
                 return Err(format!(

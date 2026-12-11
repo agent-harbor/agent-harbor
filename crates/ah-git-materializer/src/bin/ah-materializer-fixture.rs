@@ -54,6 +54,7 @@
 #![allow(clippy::disallowed_methods)] // a fixture reports to stderr
 
 use ah_git_materializer::GitMaterializer;
+use ah_git_materializer::git::redact_userinfo;
 use ah_process_output::ReliableWaitWithOutput;
 use ah_project_materializer::adapter::{ProjectMaterializerAdapter, serve};
 use ah_project_materializer::protocol::{
@@ -98,7 +99,8 @@ impl Fixture {
 
     /// Ask Git for the credential of `--credential-url`
     /// (`git credential fill`, <https://git-scm.com/docs/git-credential>).
-    /// Only whether one came back is reported, never the secret.
+    /// Only whether one came back is reported, never the secret, and neither
+    /// the URL nor Git's answer carries its user information (#664).
     fn read_credential(&self, code: ErrorCode) -> Result<(), ProtocolError> {
         let url = self.credential_url.clone().unwrap_or_default();
         let mut child = std::process::Command::new("git")
@@ -121,10 +123,10 @@ impl Fixture {
         } else {
             Err(ProtocolError::new(
                 code,
-                format!(
+                redact_userinfo(&format!(
                     "probe: no credential for {url}: {}",
                     String::from_utf8_lossy(&output.stderr).trim()
-                ),
+                )),
             ))
         }
     }
