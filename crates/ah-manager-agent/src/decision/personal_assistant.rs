@@ -455,4 +455,26 @@ mod tests {
         assert_eq!(calls[0].0.workspace_id, "acme/web");
         assert_eq!(calls[0].1, "run the test suite");
     }
+
+    /// Tenant isolation holds per workspace, not per org: a workspace the
+    /// user cannot reach is refused, and nothing is pinned, even when the
+    /// user reaches another workspace of the same org.
+    #[tokio::test]
+    async fn an_unreachable_workspace_of_a_reachable_org_is_rejected() {
+        let dir = InMemoryWorkspaceDirectory::new().with_user("u-1", vec![ws("t-1", "acme/web")]);
+        let (role, _d, pins) = role(dir);
+        let err = role
+            .select_workspace("dm-1", "u-1", "t-1", "acme/payroll")
+            .await
+            .expect_err("must reject a workspace the user cannot reach");
+        assert!(
+            matches!(
+                &err,
+                PersonalAssistantError::WorkspaceNotReachable { org_id, workspace_id }
+                    if org_id == "t-1" && workspace_id == "acme/payroll"
+            ),
+            "{err:?}"
+        );
+        assert_eq!(pins.get_pin("dm-1").await.unwrap(), None);
+    }
 }
