@@ -1,0 +1,40 @@
+#+TITLE: prewarm_claims is a tenant-column table without forced row-level security
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor agents 03a320114c30 with platform agents 867cecb, platform's =ah-migrate-hosted= =migration_pg= suite on an ephemeral PostgreSQL
+  :area: =crates/ah-local-db/migrations= (=prewarm_claims=, from a0f33903a7, FHA-M8) and =crates/ah-migrate= (the hosted tenant floor)
+  :END:
+
+* Expected
+
+  =specs/State-Persistence.md= ("Hosted forced-RLS / security-scoped-tables
+  coverage") and =specs/Hosted-Tenant-Isolation.md= (Classes): every table
+  with tenant-scoped rows is registered and enforced under forced row-level
+  security, or is a reviewed known gap. A table absent from the registry
+  fails the hosted boot assertion.
+
+* Observed
+
+  Platform's guardrail test
+  =every_tenant_column_table_is_forced_rls_or_a_reviewed_known_gap= fails on
+  a =full-current= migration:
+
+  #+begin_example
+  UNCOVERED `prewarm_claims (relkind=r columns=org_id rls=false forced=false
+  ah_tenant_isolation=false request_privileges=["SELECT", "INSERT", "UPDATE",
+  "DELETE"] request_column_access=true)`
+  #+end_example
+
+  On a hosted server, the request login can read and write every
+  organization's =prewarm_claims= rows. The other 34 tests of =migration_pg=
+  pass, including the new =voice_call_records= test.
+
+* Next
+
+  The owner of FHA-M8 (the hub-HA work that added the table) should classify
+  =prewarm_claims=: request-signed, worker-owned or another class of
+  Hosted-Tenant-Isolation.md. They should then converge it in ah-migrate and
+  add it to the boot check, as the other tenant tables are.
