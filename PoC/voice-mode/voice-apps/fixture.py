@@ -8,6 +8,7 @@ verifier bench (VA-P2) score against.
     python3 fixture.py --freeze     # fetch the pinned text, render every WAV, write the manifest (once)
     python3 fixture.py --check      # the corpus on disk against the manifest
     python3 fixture.py --restore    # re-render missing WAVs, then --check
+    python3 fixture.py --revise     # re-render the items whose text changed in code, record why (rare)
 
 The design is preregistration.md in this directory; the plan is VA-P1 of
 milestones/2026-11-27-Voice-Apps.milestones.org, and the spec is
@@ -50,6 +51,7 @@ import random
 import re
 import sys
 import urllib.request
+from datetime import date
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -73,6 +75,15 @@ NEUTRAL_EST_SECS_PER_CHAR = 0.07  # a planning estimate only; the manifest recor
 # Stems that sound like the trigger; neutral sentences containing one are
 # dropped so that U measures false alarms on unrelated speech only.
 SOUND_ALIKE = re.compile(r"(панс|пенс|пасиа|пасио|павил)", re.IGNORECASE)
+
+# A first name in the neutral text that is also a real person's here (in two
+# forms) is replaced, the same way every time, by a neutral one, so that no
+# real person's name is in the corpus. The pinned source and its hash are
+# unchanged, and the replacement is made after sampling, so the sample and its
+# order are too. The first freeze (2026-11-27) spoke the original name; the
+# manifest's `revisions` records the re-render of 2026-12-12.
+RENAME = re.compile(r"\bЗахари[я]?\b")
+RENAME_TO = "Стоян"
 
 RATES = [160, 190, 220]  # words per minute, through [[rate N]]
 
@@ -159,6 +170,11 @@ def fetch_neutral_text() -> tuple[str, str]:
     return data.decode("utf-8"), hashlib.sha256(data).hexdigest()
 
 
+def renamed(sentence: str) -> str:
+    """The sentence with RENAME's name replaced by RENAME_TO."""
+    return RENAME.sub(RENAME_TO, sentence)
+
+
 def neutral_items(text: str) -> list[dict]:
     sentences = []
     seen = set()
@@ -175,8 +191,9 @@ def neutral_items(text: str) -> list[dict]:
         if est >= NEUTRAL_TARGET_SECS:
             break
         rate = RATES[k % 3]
-        items.append({"id": f"U{k + 1:04d}", "set": "U", "voice": VOICE, "text": s,
-                      "spoken": f"[[rate {rate}]] {s}", "rate_wpm": rate,
+        said = renamed(s)
+        items.append({"id": f"U{k + 1:04d}", "set": "U", "voice": VOICE, "text": said,
+                      "spoken": f"[[rate {rate}]] {said}", "rate_wpm": rate,
                       "word_present": False, "start_intent": False})
         est += len(s) * NEUTRAL_EST_SECS_PER_CHAR * 190 / rate
     return items
@@ -188,12 +205,34 @@ def corpus(neutral_text: str) -> list[dict]:
             + neutral_items(neutral_text))
 
 
+def revise(manifest: dict, items: list[dict], wav_dir: Path, why: str) -> dict:
+    """The manifest with every item whose fields the code changed re-rendered
+    and replaced, and a `revisions` entry saying which, why, on what macOS and
+    which corpus hash it replaces. The ids and their order must not change: a
+    revision edits items, it never resamples. Runs `say` (macOS only)."""
+    entries = manifest["items"]
+    if [e["id"] for e in entries] != [i["id"] for i in items]:
+        raise ValueError("a revision cannot change the item ids or their order")
+    changed = [k for k, it in enumerate(items) if any(entries[k].get(f) != v for f, v in it.items())]
+    if not changed:
+        raise ValueError("no item changed: nothing to revise")
+    new = list(entries)
+    for k, e in zip(changed, cm.generate([items[k] for k in changed], wav_dir, regenerate=True)):
+        new[k] = e
+    rev = {"date": date.today().isoformat(), "macos": cm.macos_version(), "why": why,
+           "ids": [items[k]["id"] for k in changed], "replaces_corpus_sha256": manifest["corpus_sha256"]}
+    return {**manifest, "revisions": [*manifest.get("revisions", []), rev],
+            "count": len(new), "corpus_sha256": cm.corpus_sha256(new), "items": new}
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     g = ap.add_mutually_exclusive_group(required=True)
     g.add_argument("--freeze", action="store_true")
     g.add_argument("--check", action="store_true")
     g.add_argument("--restore", action="store_true")
+    g.add_argument("--revise", metavar="WHY",
+                   help="re-render the items whose text the code changed, and record WHY in the manifest")
     ap.add_argument("--wav-dir", type=Path, default=WAV_DIR)
     a = ap.parse_args(argv)
 
@@ -208,6 +247,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"froze {m['count']} items, neutral {secs / 60:.1f} min, corpus_sha256 {m['corpus_sha256']}")
         return 0
     m = cm.load_manifest(MANIFEST)
+    if a.revise:
+        m = revise(m, items, a.wav_dir, a.revise)
+        cm.write_manifest(m, MANIFEST, force=True)
+        print(f"revised {', '.join(m['revisions'][-1]['ids'])}; corpus_sha256 {m['corpus_sha256']}")
     problems = []
     if m.get("neutral_sha256") != sha:
         problems.append("the pinned neutral text's sha256 differs from the manifest's")

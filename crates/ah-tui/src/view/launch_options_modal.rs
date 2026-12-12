@@ -12,12 +12,13 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph};
 use unicode_width::UnicodeWidthStr;
 
 use super::Theme;
+use crate::l10n::msg::tui;
 use crate::l10n::tr;
 use crate::view::HitTestRegistry;
 use crate::view_model::agents_selector_model::{
-    AdvancedLaunchOptions, FilteredOption, LaunchOptionsColumn, LaunchOptionsViewModel, MouseAction,
+    AdvancedLaunchOptions, LaunchOptionsColumn, LaunchOptionsViewModel, MouseAction,
 };
-use ah_l10n::{t, tn};
+use ah_l10n::t;
 
 pub fn render_advanced_launch_options_modal(
     frame: &mut Frame,
@@ -48,7 +49,7 @@ pub fn render_advanced_launch_options_modal(
     // Main Block
     let title_line = Line::from(vec![
         Span::raw("┤").fg(theme.primary),
-        Span::raw(tr(&t!(" Advanced Launch Options ")))
+        Span::raw(format!(" {} ", tr(&t!("Advanced Launch Options"))))
             .style(Style::default().fg(theme.text).add_modifier(Modifier::BOLD)),
         Span::raw("├").fg(theme.primary),
     ]);
@@ -123,7 +124,7 @@ pub fn render_advanced_launch_options_modal(
 
     // ENTER Apply button (with emoji icon)
     let apply_key = "ENTER";
-    let apply_label = tr(&t!(" Apply"));
+    let apply_label = format!(" {}", tr(&t!("Apply", ctx = "launch options footer")));
     let apply_text_width = apply_key.width() + apply_label.width();
 
     spans.push(Span::styled(
@@ -137,7 +138,7 @@ pub fn render_advanced_launch_options_modal(
 
     // Esc Cancel button
     let cancel_key = "Esc";
-    let cancel_label = tr(&t!(" Cancel"));
+    let cancel_label = format!(" {}", tr(&t!("Cancel", ctx = "launch options footer")));
     let cancel_text_width = cancel_key.width() + cancel_label.width();
 
     spans.push(Span::styled(
@@ -151,7 +152,7 @@ pub fn render_advanced_launch_options_modal(
 
     // SPACE Edit Value button
     let space_key = "SPACE";
-    let space_label = tr(&t!(" Edit Value"));
+    let space_label = format!(" {}", tr(&t!("Edit Value", ctx = "launch options footer")));
     let _space_text_width = space_key.width() + space_label.width();
 
     spans.push(Span::styled(
@@ -234,7 +235,7 @@ fn get_renderable_options(config: &AdvancedLaunchOptions) -> Vec<RenderableOptio
         indent: 0,
     });
     options.push(RenderableOption {
-        label: Cow::Owned(tr(&t!("Sandbox Profile"))),
+        label: Cow::Owned(tr(&tui::label_sandbox_profile())),
         // An empty profile defers to the configured profile (audit #486).
         value: if config.sandbox_profile.is_empty() {
             "default".to_string()
@@ -245,7 +246,7 @@ fn get_renderable_options(config: &AdvancedLaunchOptions) -> Vec<RenderableOptio
         indent: 1,
     });
     options.push(RenderableOption {
-        label: Cow::Owned(tr(&t!("Working Copy Mode"))),
+        label: Cow::Owned(tr(&tui::label_working_copy_mode())),
         value: config.working_copy_mode.clone(),
         is_header: false,
         indent: 1,
@@ -307,17 +308,17 @@ fn get_renderable_options(config: &AdvancedLaunchOptions) -> Vec<RenderableOptio
         indent: 1,
     });
     options.push(RenderableOption {
-        label: Cow::Owned(tr(&t!("Output Format"))),
+        label: Cow::Owned(tr(&tui::label_output_format())),
         value: config.output_format.clone(),
         is_header: false,
         indent: 1,
     });
     options.push(RenderableOption {
-        label: Cow::Owned(tr(&t!("Agent UI Style"))),
+        label: Cow::Owned(tr(&tui::label_agent_ui_style())),
         // Display "Agent Harbor" for "ah" value, "Native" for "native"
         value: match config.agent_ui_style.as_str() {
             "ah" => "Agent Harbor".to_string(),
-            "native" => tr(&t!("Native")),
+            "native" => tr(&tui::label_agent_ui_style_native()),
             other => other.to_string(),
         },
         is_header: false,
@@ -344,11 +345,11 @@ fn get_renderable_options(config: &AdvancedLaunchOptions) -> Vec<RenderableOptio
         indent: 1,
     });
     options.push(RenderableOption {
-        label: Cow::Owned(tr(&t!("Arena Mode"))),
+        label: Cow::Owned(tr(&tui::label_arena_mode())),
         value: if config.arena_non_interactive {
-            tr(&t!("Non-Interactive"))
+            tr(&tui::label_arena_mode_non_interactive())
         } else {
-            tr(&t!("Interactive"))
+            tr(&tui::label_arena_mode_interactive())
         },
         is_header: false,
         indent: 1,
@@ -376,7 +377,10 @@ fn get_renderable_options(config: &AdvancedLaunchOptions) -> Vec<RenderableOptio
     // Show additional fields when "new" preset is selected
     if config.llm_provider == "new" {
         options.push(RenderableOption {
-            label: Cow::Owned(tr(&t!("  URL"))),
+            label: Cow::Owned(format!(
+                "  {}",
+                tr(&t!("URL", ctx = "custom LLM provider field"))
+            )),
             value: if config.llm_provider_custom_url.is_empty() {
                 tr(&t!("(required)"))
             } else {
@@ -386,7 +390,10 @@ fn get_renderable_options(config: &AdvancedLaunchOptions) -> Vec<RenderableOptio
             indent: 2,
         });
         options.push(RenderableOption {
-            label: Cow::Owned(tr(&t!("  API Key File"))),
+            label: Cow::Owned(format!(
+                "  {}",
+                tr(&t!("API Key File", ctx = "custom LLM provider field"))
+            )),
             value: if config.llm_provider_custom_api_key_file.is_empty() {
                 tr(&t!("(optional)"))
             } else {
@@ -396,7 +403,10 @@ fn get_renderable_options(config: &AdvancedLaunchOptions) -> Vec<RenderableOptio
             indent: 2,
         });
         options.push(RenderableOption {
-            label: Cow::Owned(tr(&t!("  Save As"))),
+            label: Cow::Owned(format!(
+                "  {}",
+                tr(&t!("Save As", ctx = "custom LLM provider field"))
+            )),
             value: if config.llm_provider_save_as.is_empty() {
                 tr(&t!("(optional - preset name)"))
             } else {
@@ -410,7 +420,7 @@ fn get_renderable_options(config: &AdvancedLaunchOptions) -> Vec<RenderableOptio
     let env_count = config.environment_variables.len();
     options.push(RenderableOption {
         label: Cow::Owned(tr(&t!("Environment Variables"))),
-        value: tr(&tn!("{$count} item", "{$count} items", count = env_count)),
+        value: tr(&tui::label_item_count(env_count)),
         is_header: false,
         indent: 1,
     });
@@ -461,7 +471,7 @@ fn get_renderable_options(config: &AdvancedLaunchOptions) -> Vec<RenderableOptio
     let label_count = config.labels.len();
     options.push(RenderableOption {
         label: Cow::Owned(tr(&t!("Labels"))),
-        value: tr(&tn!("{$count} item", "{$count} items", count = label_count)),
+        value: tr(&tui::label_item_count(label_count)),
         is_header: false,
         indent: 1,
     });
@@ -681,55 +691,47 @@ fn render_actions_column(
         height: 1,
     };
     frame.render_widget(
-        Paragraph::new(tr(&t!("Keyboard Shortcuts"))).style(title_style),
+        Paragraph::new(tr(&tui::label_keyboard_shortcuts())).style(title_style),
         title_area,
     );
 
-    // Actions as FilteredOptions like the old implementation
-    let actions = vec![
-        FilteredOption::Option {
-            text: tr(&t!("Launch in new tab (t)")),
-            selected: false,
-            original_index: None,
-        },
-        FilteredOption::Option {
-            text: tr(&t!("Launch in split view (s)")),
-            selected: false,
-            original_index: None,
-        },
-        FilteredOption::Option {
-            text: tr(&t!("Launch in horizontal split (h)")),
-            selected: false,
-            original_index: None,
-        },
-        FilteredOption::Option {
-            text: tr(&t!("Launch in vertical split (v)")),
-            selected: false,
-            original_index: None,
-        },
-        FilteredOption::Separator {
-            label: Some(tr(&t!("Focus variants"))),
-        },
-        FilteredOption::Option {
-            text: tr(&t!("Launch in new tab and focus (T)")),
-            selected: false,
-            original_index: None,
-        },
-        FilteredOption::Option {
-            text: tr(&t!("Launch in split view and focus (S)")),
-            selected: false,
-            original_index: None,
-        },
-        FilteredOption::Option {
-            text: tr(&t!("Launch in horizontal split and focus (H)")),
-            selected: false,
-            original_index: None,
-        },
-        FilteredOption::Option {
-            text: tr(&t!("Launch in vertical split and focus (V)")),
-            selected: false,
-            original_index: None,
-        },
+    // The launch actions: the key that runs each one (the binding
+    // `agents_selector_model` dispatches by `char`, so it is never translated)
+    // and its description. `None` is the "Focus variants" separator.
+    let actions: Vec<Option<(&str, String)>> = vec![
+        Some(("t", tr(&t!("Launch in new tab", ctx = "launch action")))),
+        Some(("s", tr(&t!("Launch in split view", ctx = "launch action")))),
+        Some((
+            "h",
+            tr(&t!("Launch in horizontal split", ctx = "launch action")),
+        )),
+        Some((
+            "v",
+            tr(&t!("Launch in vertical split", ctx = "launch action")),
+        )),
+        None,
+        Some((
+            "T",
+            tr(&t!("Launch in new tab and focus", ctx = "launch action")),
+        )),
+        Some((
+            "S",
+            tr(&t!("Launch in split view and focus", ctx = "launch action")),
+        )),
+        Some((
+            "H",
+            tr(&t!(
+                "Launch in horizontal split and focus",
+                ctx = "launch action"
+            )),
+        )),
+        Some((
+            "V",
+            tr(&t!(
+                "Launch in vertical split and focus",
+                ctx = "launch action"
+            )),
+        )),
     ];
 
     // Content starts after title
@@ -771,40 +773,21 @@ fn render_actions_column(
         };
 
         match option {
-            FilteredOption::Option { text, .. } => {
-                // Parse the text to separate description from shortcut
-                let (description, shortcut) = if let Some(paren_idx) = text.rfind(" (") {
-                    if text.ends_with(')') {
-                        let desc = &text[..paren_idx];
-                        let short = &text[paren_idx + 2..text.len() - 1];
-                        (desc, short)
-                    } else {
-                        (text.as_str(), "")
-                    }
-                } else {
-                    (text.as_str(), "")
-                };
-
-                let line = if shortcut.is_empty() {
-                    Line::from(description).style(style)
-                } else {
-                    // Put shortcut on the left with distinct styling
-                    let shortcut_span = Span::styled(
-                        format!("{} ", shortcut),
-                        style.fg(theme.primary).add_modifier(Modifier::BOLD),
-                    );
-                    let desc_span = Span::styled(description, style);
-                    Line::from(vec![shortcut_span, desc_span])
-                };
-
+            Some((shortcut, description)) => {
+                // The key on the left with distinct styling, then the description.
+                let shortcut_span = Span::styled(
+                    format!("{} ", shortcut),
+                    style.fg(theme.primary).add_modifier(Modifier::BOLD),
+                );
+                let desc_span = Span::styled(description.as_str(), style);
+                let line = Line::from(vec![shortcut_span, desc_span]);
                 frame.render_widget(Paragraph::new(line), row_area);
             }
-            FilteredOption::Separator { label } => {
-                if let Some(label) = label {
-                    let separator_style = Style::default().fg(theme.muted);
-                    let line = Line::from(format!("─ {} ", label)).style(separator_style);
-                    frame.render_widget(Paragraph::new(line), row_area);
-                }
+            None => {
+                let separator_style = Style::default().fg(theme.muted);
+                let label = tr(&t!("Focus variants"));
+                let line = Line::from(format!("─ {} ", label)).style(separator_style);
+                frame.render_widget(Paragraph::new(line), row_area);
             }
         }
     }
