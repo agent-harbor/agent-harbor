@@ -82,6 +82,17 @@ describe('l10n localizer', () => {
     expect(ar.format(greeting('Ana'))).toMatch(/⁨Ana⁩|⁧Ana⁩|⁦Ana⁩/u);
   });
 
+  it('passes numbers as plain text; a message that annotates :number gets locale formatting', () => {
+    const en = new Localizer(['en'], catalogs);
+    expect(en.format(__msg('fixture', 't-n', 'id {$n}', { n: 5234 }))).toBe('id 5234');
+    expect(en.format(__msg('fixture', 't-big', 'id {$n}', { n: 12345678901234567890n }))).toBe(
+      'id 12345678901234567890',
+    );
+    expect(en.format(__msg('fixture', 't-g', '{$n :number} files', { n: 5234 }))).toBe(
+      '5,234 files',
+    );
+  });
+
   it('shows English source that does not format instead of throwing (fleet-review-2)', () => {
     const broken = __msg('fixture', 't-broken', 'Hello, {$user');
     expect(new Localizer(['de'], catalogs).format(broken)).toBe('Hello, {$user');

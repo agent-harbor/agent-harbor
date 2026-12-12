@@ -137,7 +137,7 @@ export function ahL10nPlugin(options: AhL10nOptions): Plugin {
         return `export const catalogs = {};\nexport const loaders = {\n  ${loaders}\n};\n`;
       }
       if (virtualId.startsWith(CATALOG_PREFIX)) {
-        const [locale, namespace] = virtualId.slice(CATALOG_PREFIX.length).split('/');
+        const [locale = '', namespace = ''] = virtualId.slice(CATALOG_PREFIX.length).split('/');
         return `export default ${JSON.stringify(compiled(locale, namespace))};\n`;
       }
       if (virtualId === MSG_ID) {
@@ -167,7 +167,7 @@ export function ahL10nPlugin(options: AhL10nOptions): Plugin {
       return undefined;
     },
     transform(code, id) {
-      const file = id.split('?')[0];
+      const file = id.split('?')[0] ?? id;
       if (!/\.[cm]?[jt]sx?$/.test(file) || file.includes('/node_modules/')) return undefined;
       if (!/\bt`|\bt\(|\btn\(/.test(code)) return undefined;
       const namespace = namespaceOf(map, relative(resolve(options.root), file));

@@ -12,6 +12,7 @@ import solidSvg from 'vite-plugin-solid-svg';
 
 import { ahRecordingPlugin } from '../vite/ah-recording-plugin';
 import { ahTuiCapturePlugin } from '../vite/ah-tui-capture-plugin';
+import { ahL10nPlugin } from '../../shared/src/l10n/tooling/plugin';
 import {
   FEEDBACK_KIT_STATIC_ROOT,
   feedbackKitStaticPath,
@@ -180,6 +181,8 @@ const config: StorybookConfig = {
 
     // Add vite-plugin-solid-svg to handle SVG imports as SolidJS components
     config.plugins = config.plugins || [];
+    // The l10n plugin, as in app.config.ts: stories render t`…`, tn and msg.
+    config.plugins.push(ahL10nPlugin({ root: resolve(__dirname, '../../..') }));
     config.plugins.push(solidSvg({ defaultAsComponent: false }));
     // `ah-recording:<scenario>`: the recorded sessions the stand-ins replay,
     // recorded once and cached under target/webui-recordings/ (WTA-AREQ13),

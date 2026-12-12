@@ -34,10 +34,11 @@ export type PoEntry = {
 function unquote(line: string, where: string): string {
   const match = /^"((?:[^"\\]|\\.)*)"$/.exec(line.trim());
   if (!match) throw new Error(`${where}: expected a quoted string, got ${line.trim()}`);
-  return match[1].replace(/\\(.)/g, (_, c: string) => {
+  return (match[1] ?? '').replace(/\\(.)/g, (_: string, c: string) => {
     const escapes: Record<string, string> = { n: '\n', t: '\t', r: '\r', '"': '"', '\\': '\\' };
-    if (!(c in escapes)) throw new Error(`${where}: unknown escape \\${c}`);
-    return escapes[c];
+    const escaped = escapes[c];
+    if (escaped === undefined) throw new Error(`${where}: unknown escape \\${c}`);
+    return escaped;
   });
 }
 
@@ -99,7 +100,7 @@ export function parsePo(text: string, name = 'catalog'): PoEntry[] {
     }
     const keyword = /^(msgctxt|msgid_plural|msgid|msgstr(?:\[\d+\])?)\s+(.*)$/.exec(line);
     if (keyword) {
-      const [, name2, rest] = keyword;
+      const [, name2 = '', rest = ''] = keyword;
       if (name2 === 'msgid_plural' || name2.startsWith('msgstr[')) {
         throw new Error(
           `${where}: ${name2}: plurals live inside the MessageFormat 2 pattern (.match), not in PO plural forms`,

@@ -24,12 +24,12 @@ export type Literal = {
   /** Catalog ID: `t-` and the key's spelling. */
   id: string;
   key: bigint;
-  ctx?: string;
-  comment?: string;
-  explicitId?: string;
+  ctx?: string | undefined;
+  comment?: string | undefined;
+  explicitId?: string | undefined;
   /** The text a translator reads: `${name}` written as `{$name}`. */
   text: string;
-  plural?: string;
+  plural?: string | undefined;
   /** The English MessageFormat 2 source. */
   source: string;
   location: string;
@@ -293,9 +293,14 @@ export function transformSource(
       });
       const options = parseOptions(optionsNode, sf);
       const count = names[0];
+      // Unreachable: the check above requires at least one argument.
+      if (count === undefined) throw new L10nSourceError(`${where(node, sf)}: tn(…) needs a count`);
       // tn's texts are written with MessageFormat 2 placeholders already
-      // ({$count} file, as in Rust's tn!), so they are used as they are.
-      const source = `.input {$${count} :number}\n.match $${count}\none {{${singular}}}\n* {{${plural}}}`;
+      // ({$count} file, as in Rust's tn!), so they are used as they are. The
+      // plural is selected on a local :number copy of the count, and the
+      // variants show the count as the plain string the runtime passes, so an
+      // English "1234 files" stays ungrouped (spec § Message API).
+      const source = `.local $__n = {$${count} :number}\n.match $__n\none {{${singular}}}\n* {{${plural}}}`;
       const key = pluralKey(options.ctx, count, singular, plural);
       emit(
         node,
