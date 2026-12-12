@@ -193,3 +193,64 @@ fn ah_l10n_extractor_fails_on_a_call_it_cannot_reach() {
     let ok = temp_crate("fn b() { let _ = t!(\"Seen\"); }\n");
     assert!(ah_l10n::extract::scan_crate(ok.path()).is_ok());
 }
+
+/// The scanner's edges (fleet-review-2, review-l10n-ah-extract-nested Lows):
+/// a `::` path inside a macro, a raw-string message, a call inside another
+/// call's arguments; and no call counted in a raw string, a doc or block
+/// comment, or in `t != x`.
+#[test]
+fn ah_l10n_extractor_edges() {
+    let dir = temp_crate(
+        r##"/// t!("In a doc comment") is not a call.
+fn a(t: u32, tn: u32, x: u32) {
+    /* t!("In a block comment") */
+    let qualified = format!("{}", tr(&ah_l10n::t!("Qualified")));
+    let raw = vec![tr(&t!(r"Raw text"))];
+    // Nested inside a call that is itself inside format!: only the token walk sees it.
+    let nested = format!("{}", tr(&t!("Hello, {$name}!", name = tr(&t!("World")))));
+    let not_a_call = r#"t!("In a raw string")"#;
+    if t != x && tn != 3 {}
+}
+"##,
+    );
+    let scanned = ah_l10n::extract::scan_crate(dir.path()).unwrap();
+    let mut texts: Vec<String> =
+        scanned.literals.values().map(|l| l.described.entry.clone()).collect();
+    texts.sort();
+    let joined = texts.join("\n");
+    for expected in ["Qualified", "Raw text", "Hello, ", "World"] {
+        assert!(
+            joined.contains(expected),
+            "{expected} was not extracted:\n{joined}"
+        );
+    }
+    for absent in ["doc comment", "block comment", "raw string"] {
+        assert!(!joined.contains(absent), "{absent} was counted:\n{joined}");
+    }
+    assert_eq!(scanned.literals.len(), 4, "{joined}");
+}
+
+/// A literal call in a `macro_rules!` body is an error (its expansions are not
+/// extracted); a templated call there is not a message and is skipped.
+#[test]
+fn ah_l10n_extractor_rejects_literal_calls_in_macro_rules() {
+    let dir = temp_crate(
+        "macro_rules! label {\n    () => { t!(\"In a template\") };\n    ($e:literal) => { t!($e) };\n}\nfn b() { let _ = t!(\"Seen\"); }\n",
+    );
+    let error = ah_l10n::extract::scan_crate(dir.path())
+        .err()
+        .expect("a literal call in a template is an error");
+    assert!(
+        error.contains("src/lib.rs:2") && error.contains("macro_rules!"),
+        "{error}"
+    );
+    assert!(
+        !error.contains("src/lib.rs:3"),
+        "the templated call is not reported: {error}"
+    );
+    // Negative control: the templated arm alone extracts.
+    let ok = temp_crate(
+        "macro_rules! label {\n    ($e:literal) => { t!($e) };\n}\nfn b() { let _ = t!(\"Seen\"); }\n",
+    );
+    assert!(ah_l10n::extract::scan_crate(ok.path()).is_ok());
+}
