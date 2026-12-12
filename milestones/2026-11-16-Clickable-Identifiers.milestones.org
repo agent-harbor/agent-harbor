@@ -275,6 +275,61 @@ WebUI's =node_modules= (the first e0ac16f789 worktree had none, so its =status_r
   index this branch gives =IdentifierSpans=; the next merge must put =IdentifierSpans= after it
   and regenerate =openapi.json= and the wire golden.
 
+Verification runs, 2026-12-11 to 2026-12-12, on clk2 after merging =origin/agents= 427c47d67d
+(f6b4bddfea), on nixos-ci-bare-002, one heavy step at a time under =heavy-slot=, through the same
+test-suite wrappers. A failure counts as pre-existing only where a clean worktree of 427c47d67d
+failed the same test.
+- The merge puts =SessionEvent::IdentifierSpans= after every variant =agents= added
+  (=BudgetConstraintExpired=, =ProxyOverloadHold=, =OverloadResume=), with the golden samples in
+  the same order, and regenerates =openapi.json=.
+- =agents= 81687de132 hands a recorded launch's piped stdin to the agent, so the click matrix's
+  harness recorders, started with a piped stdin, gave the agent one that was not a terminal.
+  Proved on a clean 427c47d67d: a piped harness stdin gives "agent_stdin=not-a-terminal", and
+  =/dev/null= gives "terminal". Fixed in =fix(e2e): start harness recorders with /dev/null as
+  stdin= (d0b4fb787b, test =test_recorded_agent_stdin_is_its_terminal=).
+- Click matrix (=clickable_identifiers_matrix=), its in-test builds prebuilt in separate steps:
+  1 passed in 3017 s, all four surfaces.
+- Playwright =session-viewer-m6-click-to-open.spec.ts=: 2 passed.
+- =ah-rest-api-contract=: 534 passed. =ah-recorder=: 591 run, 588 passed, the same three failures
+  as on =agents=. =ah-tui=: lib 1175 run, 1 failed (=forced_recorded_stop_signals_only_supervisor=,
+  failing on 427c47d67d too); =agent_activity= fails the same 74 tests as on 427c47d67d;
+  =agent_session_view_render= 34, =click_to_open= 10, =event_processing_tests= 21 and
+  =m0_verification_tests= 12 passed.
+- =ah-cli= integration binaries h–z, failures here against the clean 427c47d67d tree: h–m 31
+  failed and 5 timed out (34 and 5 there), n–r 54 and 8 (62 and 5), s 44 and 5 (44 and 2), t–z 13
+  and 1 (13 and 2). =daemon_hot_upgrade_m3=: 5 failed here, all among the 8 that fail there. Each
+  test that failed only here was rerun on both trees:
+  =launch_starts_the_agent_when_its_first_version_probe_is_slow= and
+  =real_codex_first_esc_closes_the_hooks_review= passed on rerun. =memory_cap_wrapper_exit=,
+  =tmux_areq3_view_matches_pane_private_tmux=, the =runner_prepare_upgrade_lu_m6= NI-M4 test and
+  =test_attach_split_modes_each_backend= fail or time out on 427c47d67d as well.
+  =the_native_runner_stops_its_agent_and_a_new_runner_resumes_the_conversation= and the two
+  =session_supervision_runner_reports_daemon_loss= tests timed out here twice at nextest's 60 s
+  limit. Run alone they pass on both trees, close to that limit: 48 s, 57 s and 40 s on
+  427c47d67d, and 45 s, 53 s and 51 s on clk2 (1e1ee6a4cd). They are timing-sensitive on a
+  loaded host and were not slowed down by this branch.
+- Tracing failures (=specs/Clickable-Identifiers.md=, "When tracing fails"): the spec now
+  states the 5-second deadline on the upstream relay's connect and write, and that the shim
+  reports failed sends once per process in its own log, never on the command's output (0c66f96e91).
+  The code is in =fix(command-trace): keep tracing failures off the command and bound the relay=
+  (6806546b4f), and the tests are in 1e1ee6a4cd. All of them pass:
+  =test_relay_to_an_unreachable_upstream_never_holds_the_shim=,
+  =test_relay_delivers_every_notification_in_order=,
+  =test_relay_to_a_stalled_upstream_never_holds_the_shim_and_drops_past_its_bound= (a relay
+  that waits for room in its queue makes it fail),
+  =test_relay_drops_a_stalled_connection_at_its_deadline_and_reconnects=,
+  =a_write_to_a_closed_trace_connection_never_raises_sigpipe= (its raw-write control does raise
+  =SIGPIPE=), =a_signal_path_write_to_a_closed_trace_connection_never_raises_sigpipe=,
+  =a_traced_command_keeps_its_output_when_its_bridge_goes_away=,
+  =test_relayed_command_output_annotation_skips_what_falls_past_its_bound= and the
+  accepted-limit tests =a_batch_naming_a_timestamp_two_texts_share_places_nothing=,
+  =a_mark_reaching_into_a_changed_start_is_not_drawn= and
+  =a_mark_reaching_past_the_cut_off_end_is_not_drawn=.
+- The shim crate's own tests cannot be listed under the session's preloaded command-trace shim.
+  They ran in a transient user unit without it, and all 69 passed. The reproduction is added to
+  =issues/2026-11-15-the-shim-crates-own-unit-test-binary-spins-forever-in-its-constructor-under-the-session-shim.org=.
+- Whole-workspace clippy (pre-push gate of 1e1ee6a4cd): passed.
+
 *** Key Source Files
 - crates/ah-identifiers/ - new crate: registry and kind registration
 - crates/ah-recorder/src/link_resolver.rs, passthrough_recorder.rs, format.rs - stage, spans, AHR records
