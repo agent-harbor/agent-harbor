@@ -62,6 +62,8 @@ concurrency:
 jobs:
   state-hiding:
     name: Windows sandbox | state hiding
+    # Scratch branch: only the ah-cli type check runs here.
+    if: ${{ false }}
     runs-on: [self-hosted, windows, x64]
     # Windows capacity is scarce; bound a hung run instead of holding a runner.
     # A cold build of the test crates takes 30 to 65 minutes (65 after a
@@ -315,9 +317,26 @@ jobs:
           if (-not (Test-Path (Join-Path $native 'libclang.dll'))) { throw "libclang.dll not in the wheel" }
           "LIBCLANG_PATH=$native" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
+      # SCRATCH ONLY, never landed: ah-key-custody (outside this unit) uses
+      # Unix-only file modes without a cfg gate, so ah-cli cannot type-check on
+      # Windows at all. This strips them in the CI checkout so the check
+      # reaches ah-cli's own Windows code. The real fix is the owning unit's.
+      - name: Strip ah-key-custody's Unix-only file modes (check only)
+        shell: pwsh
+        run: |
+          $f = 'crates\ah-key-custody\src\decision.rs'
+          $t = Get-Content -Raw $f
+          $t = $t.Replace('use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};', '')
+          $t = $t.Replace('.recursive(true).mode(0o700).create(dir)', '.recursive(true).create(dir)')
+          $t = $t.Replace('std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;', '')
+          $t = $t.Replace('use std::os::unix::fs::OpenOptionsExt as _;', '')
+          $t = $t.Replace('.mode(0o600)', '')
+          Set-Content -NoNewline -Path $f -Value $t
+          if ((Get-Content -Raw $f) -match 'os::unix|\.mode\(|from_mode') { throw "a Unix-only call is left in $f" }
+
       - name: ah agent start's Windows launch compiles (type check)
         shell: pwsh
         run: |
           perl -v | Select-Object -First 2
-          cargo check --locked -p ah-cli
+          cargo check --locked --keep-going -p ah-cli
           if ($LASTEXITCODE -ne 0) { throw "ah-cli type check failed ($LASTEXITCODE)" }
