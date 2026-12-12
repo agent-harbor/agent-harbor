@@ -35,20 +35,28 @@
 //!   break resolving the name;
 //! - the **operator** listed the queried name (or the address's network) in
 //!   the internal-answer allowlist
-//!   ([`super::ProcessManager::with_internal_answer_allowlist`]), with the
-//!   syntax of the server's `fetch-allow` ([`OutboundAllowList`]): exact host
-//!   names, addresses and CIDR networks, never a wildcard. Each such pass is
-//!   logged.
+//!   ([`ProcessManager::with_internal_answer_allowlist`]), with the syntax of
+//!   the server's `fetch-allow` ([`OutboundAllowList`]): exact host names,
+//!   addresses and CIDR networks, never a wildcard. Each such pass is logged.
 //!
 //! Nothing an Extension, the agent or a runtime egress grant (EG0
 //! `AddHost`) controls reaches this filter: they widen the resolver's *name*
-//! allowlist ([`super::dns_filter::AllowlistMatcher`]), which only decides
-//! whether a name is resolved at all.
+//! allowlist ([`AllowlistMatcher`]), which only decides whether a name is
+//! resolved at all.
 //!
-//! The resolver applies the verdicts in
-//! [`super::dns_filter::filter_reply`]: refused records are dropped from the
-//! answer the guest receives and are never added to the nftables sets, and a
-//! lookup left with no address is answered `REFUSED`.
+//! The resolver applies the verdicts in [`filter_reply`]: refused records
+//! are dropped from the answer the guest receives and are never added to
+//! the nftables sets, and a lookup left with no address is answered
+//! `REFUSED`.
+//!
+// The link targets are absolute: this module also has outer docs in
+// `process/mod.rs`, and rustdoc then resolves these lines from `process`.
+//! [`host_interface_networks`]: crate::process::dns_rebinding::host_interface_networks
+//! [`SLIRP_NETWORK`]: crate::process::dns_rebinding::SLIRP_NETWORK
+//! [`ProcessManager::with_internal_answer_allowlist`]: crate::process::ProcessManager::with_internal_answer_allowlist
+//! [`OutboundAllowList`]: ah_outbound_address::OutboundAllowList
+//! [`AllowlistMatcher`]: crate::process::dns_filter::AllowlistMatcher
+//! [`filter_reply`]: crate::process::dns_filter::filter_reply
 
 use std::net::{IpAddr, Ipv4Addr};
 

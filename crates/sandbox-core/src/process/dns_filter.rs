@@ -15,12 +15,13 @@
 //!    Extra's declared MCP-host allowlist (exact + `*.suffix` wildcard);
 //! 3. **allowed** → forwards the query upstream (to slirp's `10.0.2.3` in
 //!    production, or a test-controlled stub), drops every **internal** A/AAAA
-//!    answer from the reply (DNS rebinding: see [`super::dns_rebinding`] and
-//!    [`filter_reply`]), and adds each remaining address to the nftables
-//!    **dynamic timeout set** the deny-by-default `output` chain admits
-//!    (`@allowed_egress` / `@allowed_egress6`), with a timeout of
-//!    `max(DNS TTL, min-TTL floor)`; then returns the filtered answer
-//!    (`REFUSED` when no address is left);
+//!    answer from the reply (DNS rebinding: see
+//!    [`dns_rebinding`](crate::process::dns_rebinding) and
+//!    [`filter_reply`](crate::process::dns_filter::filter_reply)), and adds
+//!    each remaining address to the nftables **dynamic timeout set** the
+//!    deny-by-default `output` chain admits (`@allowed_egress` /
+//!    `@allowed_egress6`), with a timeout of `max(DNS TTL, min-TTL floor)`;
+//!    then returns the filtered answer (`REFUSED` when no address is left);
 //! 4. **denied** → returns `NXDOMAIN` so the guest cannot resolve (and, even if
 //!    it hard-codes an IP, the deny-by-default `output` chain drops it).
 //!
