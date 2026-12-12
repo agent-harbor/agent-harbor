@@ -105,3 +105,91 @@ fn ah_l10n_extractor_rejects_collisions_and_carries_rewordings() {
         format!("# fuzzy: was {old_key}\n{new_key} = Entwurf speichern\n")
     );
 }
+
+/// A temporary crate `x` whose `src/lib.rs` is `source`.
+fn temp_crate(source: &str) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    std::fs::write(
+        dir.path().join("Cargo.toml"),
+        "[package]\nname = \"x\"\n[package.metadata.ah-l10n]\nnamespace = \"x\"\n",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("src/lib.rs"), source).unwrap();
+    dir
+}
+
+/// t!/tn! written inside other macros' arguments reach the catalog: the TUI's
+/// shapes `format!(" {} ", tr(&t!("…")))` and `vec![Span::raw(tr(&t!("…")))]`,
+/// a plural inside format!, and two macros deep (fleet-review-2,
+/// review-l10n-tui-bc finding 1: 74 TUI call sites were left out).
+#[test]
+fn ah_l10n_extractor_finds_calls_inside_other_macros() {
+    let dir = temp_crate(
+        r#"fn a(count: u64) {
+    let title = format!(" {} ", tr(&t!("Agent activity")));
+    let spans = vec![Span::raw(tr(&t!("Press enter")))];
+    let files = format!("[{}]", tr(&tn!("{$count} file", "{$count} files", count = count)));
+    let deep = vec![format!("{}", tr(&t!("Two macros deep", ctx = "test")))];
+    let direct = t!("Direct");
+    // t!("In a comment") and "t!(\"In a string\")" are not calls.
+    let not_a_call = "t!(\"In a string\")";
+}
+"#,
+    );
+    let scanned = ah_l10n::extract::scan_crate(dir.path()).unwrap();
+    let mut texts: Vec<String> =
+        scanned.literals.values().map(|l| l.described.entry.clone()).collect();
+    texts.sort();
+    let joined = texts.join("\n");
+    for expected in [
+        "Agent activity",
+        "Press enter",
+        "file",
+        "Two macros deep",
+        "Direct",
+    ] {
+        assert!(
+            joined.contains(expected),
+            "{expected} was not extracted:\n{joined}"
+        );
+    }
+    assert!(
+        !joined.contains("In a comment") && !joined.contains("In a string"),
+        "{joined}"
+    );
+    // Vacuity guard: exactly the five calls, the plural among them.
+    assert_eq!(scanned.literals.len(), 5, "{joined}");
+    let deep = scanned
+        .literals
+        .values()
+        .find(|l| l.described.entry.contains("Two macros deep"))
+        .unwrap();
+    assert_eq!(deep.described.ctx.as_deref(), Some("test"));
+    assert_eq!(
+        deep.locations.iter().next().map(String::as_str),
+        Some("src/lib.rs:5")
+    );
+}
+
+/// A call the extractor cannot reach is an error, so `just l10n-extract
+/// --check` fails instead of passing with a message missing from the catalog.
+#[test]
+fn ah_l10n_extractor_fails_on_a_call_it_cannot_reach() {
+    // cfg_attr's arguments are tokens no visitor or macro walk descends into.
+    let dir = temp_crate(
+        "#[cfg_attr(any(), doc = t!(\"Hidden\"))]\nfn a() {}\nfn b() { let _ = t!(\"Seen\"); }\n",
+    );
+    let error = ah_l10n::extract::scan_crate(dir.path())
+        .err()
+        .expect("a missed call is an error");
+    assert!(
+        error.contains("src/lib.rs:1") && error.contains("cannot reach"),
+        "{error}"
+    );
+    let error = ah_l10n::extract::extract_crate(dir.path(), true).err().expect("--check fails");
+    assert!(error.contains("cannot reach"), "{error}");
+    // Negative control: without the unreachable call the crate extracts.
+    let ok = temp_crate("fn b() { let _ = t!(\"Seen\"); }\n");
+    assert!(ah_l10n::extract::scan_crate(ok.path()).is_ok());
+}
