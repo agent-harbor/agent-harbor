@@ -87,7 +87,7 @@ export function PageTopBar(props: PageTopBarProps): JSX.Element {
       // The activity strip is a control (its marks open popups), not part of
       // the window's drag area (TOP-58). The Windows/Linux controls span the
       // bar's full height, so the strip stops short of them too (TOP-57).
-      class={`relative Nonewindow-inset:ltr:ms-[var(--window-controls-inset-start)] Nonewindow-inset:rtl:me-[var(--window-controls-inset-start)] Nonewindow-inset:ltr:me-[var(--window-controls-inset-end)] Nonewindow-inset:rtl:ms-[var(--window-controls-inset-end)] ${edgeAt() === 'top' ? 'sm:min-h-2.5' : ''} ${edgeContent() ? 'window-no-drag' : ''}`}
+      class={`relative window-inset:ltr:ms-[var(--window-controls-inset-start)] window-inset:rtl:me-[var(--window-controls-inset-start)] window-inset:ltr:me-[var(--window-controls-inset-end)] window-inset:rtl:ms-[var(--window-controls-inset-end)] ${edgeAt() === 'top' ? 'sm:min-h-2.5' : ''} ${edgeContent() ? 'window-no-drag' : ''}`}
       data-testid={`${testId()}-edge`}
       data-placement={edgeAt()}
     >
@@ -114,7 +114,7 @@ export function PageTopBar(props: PageTopBarProps): JSX.Element {
       <Show when={edgeAt() === 'top'}>{edge()}</Show>
       {/* The window-controls insets: the physical left and right edges, as above. */}
       <div
-        class="flex h-11 min-w-0 items-center gap-1 px-2 sm:gap-1.5 sm:px-3 Nonewindow-inset:ltr:ps-[max(var(--window-controls-inset-start),0.5rem)] Nonewindow-inset:rtl:pe-[max(var(--window-controls-inset-start),0.5rem)] Nonewindow-inset:ltr:pe-[max(var(--window-controls-inset-end),0.5rem)] Nonewindow-inset:rtl:ps-[max(var(--window-controls-inset-end),0.5rem)] sm:window-inset:ltr:ps-[max(var(--window-controls-inset-start),0.75rem)] sm:window-inset:rtl:pe-[max(var(--window-controls-inset-start),0.75rem)] sm:window-inset:ltr:pe-[max(var(--window-controls-inset-end),0.75rem)] sm:window-inset:rtl:ps-[max(var(--window-controls-inset-end),0.75rem)]"
+        class="flex h-11 min-w-0 items-center gap-1 px-2 sm:gap-1.5 sm:px-3 window-inset:ltr:ps-[max(var(--window-controls-inset-start),0.5rem)] window-inset:rtl:pe-[max(var(--window-controls-inset-start),0.5rem)] window-inset:ltr:pe-[max(var(--window-controls-inset-end),0.5rem)] window-inset:rtl:ps-[max(var(--window-controls-inset-end),0.5rem)] sm:window-inset:ltr:ps-[max(var(--window-controls-inset-start),0.75rem)] sm:window-inset:rtl:pe-[max(var(--window-controls-inset-start),0.75rem)] sm:window-inset:ltr:pe-[max(var(--window-controls-inset-end),0.75rem)] sm:window-inset:rtl:ps-[max(var(--window-controls-inset-end),0.75rem)]"
         data-testid={`${testId()}-main`}
       >
         {/* The leading controls (`topbar-toggle` between them) and the crumbs
