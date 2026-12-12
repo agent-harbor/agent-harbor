@@ -3361,7 +3361,7 @@ the deliverables.
 
 ** AQ12: Captcha caps per organization and per user on the server's ledger
 :PROPERTIES:
-:status: planned
+:status: completed
 :depends_on: AQ6 AQ11
 :complexity: medium
 :END:
