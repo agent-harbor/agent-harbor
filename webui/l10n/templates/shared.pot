@@ -3277,7 +3277,7 @@ msgstr ""
 msgid "The role ceiling"
 msgstr ""
 
-#: webui/shared/src/viewmodel/credentials-vm.ts:625
+#: webui/shared/src/viewmodel/credentials-vm.ts:634
 msgid "Migratable"
 msgstr ""
 
@@ -4193,7 +4193,7 @@ msgstr ""
 msgid "Description is required"
 msgstr ""
 
-#: webui/shared/src/viewmodel/credentials-vm.ts:595
+#: webui/shared/src/viewmodel/credentials-vm.ts:604
 msgid "Authenticator (TOTP)"
 msgstr ""
 
@@ -7222,7 +7222,7 @@ msgctxt "activity card kind"
 msgid "Sub-agent"
 msgstr ""
 
-#: webui/shared/src/viewmodel/credentials-vm.ts:627
+#: webui/shared/src/viewmodel/credentials-vm.ts:636
 msgid "Device-bound"
 msgstr ""
 
@@ -9799,7 +9799,7 @@ msgstr ""
 msgid "The daemon refused the answer: sign in to the WebUI as the person and try again."
 msgstr ""
 
-#: webui/shared/src/viewmodel/credentials-vm.ts:599
+#: webui/shared/src/viewmodel/credentials-vm.ts:608
 msgid "Email code"
 msgstr ""
 
@@ -10600,7 +10600,7 @@ msgctxt "browser handoff outcome"
 msgid "Withdrawn"
 msgstr ""
 
-#: webui/shared/src/viewmodel/credentials-vm.ts:597
+#: webui/shared/src/viewmodel/credentials-vm.ts:606
 msgid "Passkey"
 msgstr ""
 
