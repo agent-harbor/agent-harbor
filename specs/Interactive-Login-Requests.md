@@ -1246,8 +1246,8 @@ directory of the broker's state. It holds the TPM's public and private areas
 and the key's random auth value. A name that is not a plain front-end name
 reaches no file.
 
-_Proposed 2026-12-12 by the FES-M2 driver (Note 1433, SEC-761): owner-only
-key files on every platform._
+_Proposed 2026-12-12 by the FES-M2 driver (Notes 1433 and 1434, SEC-761):
+owner-only key files on every platform._
 A decision key store keeps its key files and their directory owner-only. It
 checks this every time it opens one, not only when it creates it.
 
@@ -1257,14 +1257,33 @@ checks this every time it opens one, not only when it creates it.
 - **Unix.** A key file is `0600` or tighter, and its directory `0700` or
   tighter, with no group or other bits. Both are owned by the store's own
   uid.
-- **Windows.** The DACL is protected, so it inherits nothing. Its only allow
-  entries are for the store's own user and, where present, LocalSystem, and
-  its owner is that user. A missing (NULL) DACL is refused. Deny entries do
-  not widen access, so they are accepted.
-  - The directory is created with one allow entry for the user, inheritable
-    by what is created inside it. So a new key file is owner-only from its
-    first byte.
-  - Each key file is then given its own protected DACL.
+- **Windows.** The DACL is protected, so it inherits nothing, and its owner
+  is the store's own user. A missing (NULL) DACL is refused. Its entries,
+  in this order:
+  1. A deny of all access for the Windows sandbox SID, on the object itself.
+     This is the SID every Windows sandbox token restricts to, from the
+     sandbox launch's own source (`windows_state_hiding::hidden_sid`). A
+     protected DACL does not inherit the deny that hides Agent Harbor's
+     state from the sandbox, and the launch re-hides only a hidden root's
+     direct children, so a key file carries this deny itself.
+  2. An allow of all access for the user.
+  3. An allow of `READ_CONTROL` and `WRITE_DAC`, and no more, for
+     `OWNER RIGHTS`. A sandboxed workload runs as the files' owner, and this
+     entry takes away the owner's implicit right to rewrite the DACL, which
+     would otherwise lift the deny.
+
+  The check refuses a DACL without the sandbox deny, with an allow entry
+  before it, or without the `OWNER RIGHTS` entry. It refuses any allow entry
+  for anyone else, except LocalSystem, and any inherited entry. Further deny
+  entries do not widen access, so they are accepted.
+  - The directory is created with these entries, inheritable by what is
+    created inside it, so a new key file is owner-only from its first byte.
+    Each key file is then given its own protected DACL.
+  - **Observed:** a sandboxed workload cannot read, write or rewrite the
+    permissions of a key file two levels below a hidden root, while the
+    store still opens it.
+
+  _Note 1434, from the SEC-699 review (fleet-review-1)._
 
 ### APR-AREQ15: Agent Harbor's NixOS module installs the polkit action and the helper, enabled per host `[status:approved]`
 

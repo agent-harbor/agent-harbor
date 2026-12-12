@@ -384,6 +384,46 @@ mod windows_tests {
         assert_eq!(f.probe(&hiding, "set-dacl", &f.roaming_root()), DENIED);
     }
 
+    /// An owner-only decision key store (`ah_key_custody::owner_only`,
+    /// SEC-761) two levels below a hidden root. Its protected DACL inherits
+    /// nothing, and the launch re-hides only a hidden root's direct
+    /// children, so the key file must carry the sandbox deny itself: the
+    /// workload can neither read nor write it, nor rewrite its or its
+    /// directory's permissions, while the store still opens it. Mutation:
+    /// with the store's own deny entry dropped, the read is `ALLOWED`.
+    #[test]
+    #[serial]
+    fn an_owner_only_key_file_deep_in_a_hidden_root_is_hidden() {
+        use std::io::Write as _;
+        let f = Fixture::new();
+        let keys = f.roaming_root().join(r"key-custody\decision-keys");
+        std::fs::create_dir_all(keys.parent().expect("parent")).expect("mkdir");
+        ah_key_custody::owner_only::create_dir(&keys).expect("the key directory");
+        let key = keys.join("front-end.key");
+        ah_key_custody::owner_only::create_new(&key)
+            .expect("the key file")
+            .write_all(b"ah-decision-key-v1")
+            .expect("write");
+
+        let hiding = f.prepare(&[f.work()]);
+        f.assert_hidden(&hiding, &key);
+        assert_eq!(f.probe(&hiding, "set-dacl", &key), DENIED);
+        assert_eq!(f.probe(&hiding, "set-dacl", &keys), DENIED);
+        assert_eq!(f.probe(&hiding, "list", &keys), DENIED);
+
+        // A key created while the session runs is hidden too.
+        let later = keys.join("later.key");
+        ah_key_custody::owner_only::create_new(&later)
+            .expect("a later key file")
+            .write_all(b"ah-decision-key-v1")
+            .expect("write");
+        f.assert_hidden(&hiding, &later);
+
+        // The hiding left the store's own check satisfied.
+        ah_key_custody::owner_only::open(&key).expect("the store still opens its key");
+        ah_key_custody::owner_only::check_dir(&keys).expect("and its directory");
+    }
+
     /// The hiding binds every process the workload starts: a child reads no
     /// more than its parent.
     #[test]

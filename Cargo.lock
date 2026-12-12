@@ -3174,6 +3174,7 @@ dependencies = [
 name = "ah-key-custody"
 version = "0.6.19"
 dependencies = [
+ "ah-domain-types",
  "ah-process-output",
  "core-foundation 0.10.1",
  "core-foundation-sys",
@@ -4836,6 +4837,7 @@ dependencies = [
 name = "ah-sandbox-windows-e2e-tests"
 version = "0.6.19"
 dependencies = [
+ "ah-key-custody",
  "ah-process-output",
  "ah-sandbox-supervisor-proto",
  "ah-sandbox-windows",

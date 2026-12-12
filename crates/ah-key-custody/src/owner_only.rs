@@ -100,6 +100,12 @@ pub mod unix_mode {
 
 /// The Windows rule, as a pure verdict over what a DACL says.
 pub mod dacl {
+    /// `FILE_ALL_ACCESS`: everything a file or directory grants.
+    pub const FILE_ALL_ACCESS: u32 = 0x001F_01FF;
+    /// `READ_CONTROL | WRITE_DAC`: the rights an owner holds implicitly, and
+    /// all an `OWNER RIGHTS` entry may grant.
+    pub const OWNER_RIGHTS_MASK: u32 = 0x0002_0000 | 0x0004_0000;
+
     /// Whom an entry or the owner names.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub enum Trustee {
@@ -107,6 +113,12 @@ pub mod dacl {
         User,
         /// LocalSystem (`S-1-5-18`).
         System,
+        /// `OWNER RIGHTS` (`S-1-3-4`), whose entry replaces the owner's
+        /// implicit rights.
+        OwnerRights,
+        /// The sandbox SID every Windows sandbox token restricts to
+        /// (`ah_domain_types::windows_state_hiding::hidden_sid`).
+        Sandbox,
         /// Anyone else, by SID string.
         Other(String),
     }
@@ -130,6 +142,11 @@ pub mod dacl {
         pub kind: AceKind,
         /// Whether it was inherited from a parent.
         pub inherited: bool,
+        /// Whether it applies only to what is created inside, not to the
+        /// object itself (`INHERIT_ONLY_ACE`).
+        pub inherit_only: bool,
+        /// The access it allows or denies.
+        pub mask: u32,
         /// Whom it names.
         pub trustee: Trustee,
     }
@@ -151,11 +168,19 @@ pub mod dacl {
         match trustee {
             Trustee::User => "this user",
             Trustee::System => "LocalSystem",
+            Trustee::OwnerRights => "OWNER RIGHTS",
+            Trustee::Sandbox => "the sandbox SID",
             Trustee::Other(sid) => sid,
         }
     }
 
-    /// `Ok` when `dacl` is owner-only; otherwise why not.
+    /// `Ok` when `dacl` is owner-only; otherwise why not. Owner-only means:
+    /// a protected DACL owned by the user, nothing inherited, a deny of all
+    /// access for the sandbox SID on the object itself before any allow
+    /// entry, an `OWNER RIGHTS` allow of at most `READ_CONTROL | WRITE_DAC`
+    /// (so the owner, as which a sandboxed workload runs, has no implicit
+    /// right to rewrite the DACL), and no other allow entry than the
+    /// user's and LocalSystem's.
     pub fn verdict(dacl: &Dacl) -> Result<(), String> {
         if !dacl.present {
             return Err("no DACL: everyone has access".to_string());
@@ -166,7 +191,20 @@ pub mod dacl {
         if dacl.owner != Trustee::User {
             return Err(format!("owned by {}, not by this user", name(&dacl.owner)));
         }
-        for ace in &dacl.aces {
+        let sandbox_deny = dacl.aces.iter().position(|ace| {
+            ace.kind == AceKind::Deny
+                && ace.trustee == Trustee::Sandbox
+                && !ace.inherit_only
+                && ace.mask & FILE_ALL_ACCESS == FILE_ALL_ACCESS
+        });
+        let Some(sandbox_deny) = sandbox_deny else {
+            return Err(
+                "no entry denying the sandbox SID all access: a sandboxed workload could open it"
+                    .to_string(),
+            );
+        };
+        let mut owner_rights = false;
+        for (index, ace) in dacl.aces.iter().enumerate() {
             if ace.inherited {
                 return Err(format!(
                     "an entry for {} is inherited from the parent",
@@ -174,18 +212,42 @@ pub mod dacl {
                 ));
             }
             match (ace.kind, &ace.trustee) {
-                (AceKind::Deny, _) => {}
-                (AceKind::Allow, Trustee::User | Trustee::System) => {}
-                (AceKind::Allow, other) => {
-                    return Err(format!("an allow entry for {}", name(other)));
-                }
+                (AceKind::Deny, _) => continue,
                 (AceKind::Other(kind), trustee) => {
                     return Err(format!(
                         "an entry of type {kind} for {}, which this store does not create",
                         name(trustee)
                     ));
                 }
+                (AceKind::Allow, _) if index < sandbox_deny => {
+                    return Err(format!(
+                        "an allow entry for {} comes before the sandbox deny, so it would be \
+                         granted to a sandboxed workload first",
+                        name(&ace.trustee)
+                    ));
+                }
+                (AceKind::Allow, Trustee::User | Trustee::System) => {}
+                (AceKind::Allow, Trustee::OwnerRights) => {
+                    if ace.mask & !OWNER_RIGHTS_MASK != 0 {
+                        return Err(format!(
+                            "the OWNER RIGHTS entry grants {:#x}, more than READ_CONTROL and \
+                             WRITE_DAC",
+                            ace.mask
+                        ));
+                    }
+                    owner_rights |= !ace.inherit_only;
+                }
+                (AceKind::Allow, other) => {
+                    return Err(format!("an allow entry for {}", name(other)));
+                }
             }
+        }
+        if !owner_rights {
+            return Err(
+                "no OWNER RIGHTS entry: the owner, as which a sandboxed workload runs, keeps its \
+                 implicit right to rewrite the DACL"
+                    .to_string(),
+            );
         }
         Ok(())
     }
@@ -299,21 +361,21 @@ mod platform {
     };
     use windows_sys::Win32::Security::{
         ACCESS_ALLOWED_ACE, ACE_FLAGS, ACE_HEADER, ACL, ACL_REVISION, ACL_SIZE_INFORMATION,
-        AclSizeInformation, AddAccessAllowedAceEx, CONTAINER_INHERIT_ACE,
-        DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetAclInformation, GetLengthSid,
-        GetSecurityDescriptorControl, GetTokenInformation, INHERITED_ACE, InitializeAcl,
-        IsWellKnownSid, OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION,
-        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED,
-        TOKEN_QUERY, TOKEN_USER, TokenUser, WinLocalSystemSid,
+        AclSizeInformation, AddAccessAllowedAceEx, AddAccessDeniedAceEx, CONTAINER_INHERIT_ACE,
+        CreateWellKnownSid, DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetAclInformation,
+        GetLengthSid, GetSecurityDescriptorControl, GetTokenInformation, INHERIT_ONLY_ACE,
+        INHERITED_ACE, InitializeAcl, IsWellKnownSid, OBJECT_INHERIT_ACE,
+        OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+        PSID, SE_DACL_PROTECTED, SECURITY_MAX_SID_SIZE, TOKEN_QUERY, TOKEN_USER, TokenUser,
+        WinCreatorOwnerRightsSid, WinLocalSystemSid,
     };
-    use windows_sys::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
     use windows_sys::Win32::System::SystemServices::{
         ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE, ACCESS_DENIED_CALLBACK_ACE_TYPE,
         ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE, ACCESS_DENIED_OBJECT_ACE_TYPE,
     };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
-    use super::dacl::{self, Ace, AceKind, Dacl, Trustee};
+    use super::dacl::{self, Ace, AceKind, Dacl, OWNER_RIGHTS_MASK, Trustee};
     use super::looser;
 
     fn win32(code: WIN32_ERROR) -> io::Result<()> {
@@ -378,33 +440,99 @@ mod platform {
         }
     }
 
-    /// A DACL with one allow entry, full access, for `user`.
-    fn owner_only_acl(user: &UserSid, flags: ACE_FLAGS) -> io::Result<Vec<u64>> {
-        // SAFETY: a valid SID.
-        let sid_len = unsafe { GetLengthSid(user.psid()) };
-        let size = std::mem::size_of::<ACL>() as u32
-            + std::mem::size_of::<ACCESS_ALLOWED_ACE>() as u32
-            - std::mem::size_of::<u32>() as u32
-            + sid_len;
-        let size = (size + 3) & !3;
+    /// The SIDs an owner-only DACL names: the process's user, the sandbox
+    /// SID every Windows sandbox token restricts to (the sandbox launch's
+    /// own source, `ah_domain_types::windows_state_hiding::hidden_sid`),
+    /// and `OWNER RIGHTS`.
+    struct Sids {
+        user: UserSid,
+        sandbox: Vec<u8>,
+        owner_rights: Vec<u8>,
+    }
+
+    impl Sids {
+        fn current() -> io::Result<Self> {
+            let mut owner_rights = vec![0u8; SECURITY_MAX_SID_SIZE as usize];
+            let mut len = SECURITY_MAX_SID_SIZE;
+            // SAFETY: `owner_rights` holds SECURITY_MAX_SID_SIZE bytes.
+            if unsafe {
+                CreateWellKnownSid(
+                    WinCreatorOwnerRightsSid,
+                    std::ptr::null_mut(),
+                    owner_rights.as_mut_ptr().cast(),
+                    &mut len,
+                )
+            } == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            owner_rights.truncate(len as usize);
+            Ok(Self {
+                user: UserSid::current()?,
+                sandbox: ah_domain_types::windows_state_hiding::hidden_sid(),
+                owner_rights,
+            })
+        }
+    }
+
+    fn psid(sid: &[u8]) -> PSID {
+        sid.as_ptr() as PSID
+    }
+
+    /// The owner-only DACL, in this order: the sandbox SID denied all
+    /// access, the user allowed all access, and `OWNER RIGHTS` allowed
+    /// `READ_CONTROL | WRITE_DAC` (which takes away the owner's implicit
+    /// rights, the owner being as whom a sandboxed workload runs). Each entry
+    /// carries `flags`.
+    fn owner_only_acl(sids: &Sids, flags: ACE_FLAGS) -> io::Result<Vec<u64>> {
+        let entry = std::mem::size_of::<ACCESS_ALLOWED_ACE>() - std::mem::size_of::<u32>();
+        let size = std::mem::size_of::<ACL>()
+            + 3 * entry
+            + sids.sandbox.len()
+            + sids.user.0.len()
+            + sids.owner_rights.len();
+        let size = ((size + 3) & !3) as u32;
         let mut buffer = vec![0u64; (size as usize).div_ceil(8)];
         let acl = buffer.as_mut_ptr().cast::<ACL>();
         // SAFETY: `buffer` holds `size` bytes, DWORD-aligned.
         if unsafe { InitializeAcl(acl, size, ACL_REVISION) } == 0 {
             return Err(io::Error::last_os_error());
         }
-        // SAFETY: the ACL was sized for exactly this entry.
-        if unsafe { AddAccessAllowedAceEx(acl, ACL_REVISION, flags, FILE_ALL_ACCESS, user.psid()) }
-            == 0
-        {
+        // SAFETY: the ACL was sized for exactly these three entries; the
+        // SIDs are valid.
+        let added = unsafe {
+            AddAccessDeniedAceEx(
+                acl,
+                ACL_REVISION,
+                flags,
+                dacl::FILE_ALL_ACCESS,
+                psid(&sids.sandbox),
+            ) != 0
+                && AddAccessAllowedAceEx(
+                    acl,
+                    ACL_REVISION,
+                    flags,
+                    dacl::FILE_ALL_ACCESS,
+                    sids.user.psid(),
+                ) != 0
+                && AddAccessAllowedAceEx(
+                    acl,
+                    ACL_REVISION,
+                    flags,
+                    OWNER_RIGHTS_MASK,
+                    psid(&sids.owner_rights),
+                ) != 0
+        };
+        if !added {
             return Err(io::Error::last_os_error());
         }
         Ok(buffer)
     }
 
-    /// Set `path`'s owner to `user` and its DACL to a protected one-entry ACL.
-    fn protect(path: &Path, user: &UserSid, flags: ACE_FLAGS) -> io::Result<()> {
-        let acl = owner_only_acl(user, flags)?;
+    /// Set `path`'s owner to the user and its DACL to the protected
+    /// owner-only one.
+    fn protect(path: &Path, sids: &Sids, flags: ACE_FLAGS) -> io::Result<()> {
+        let acl = owner_only_acl(sids, flags)?;
         let name = wide(path);
         // SAFETY: a NUL-terminated path, a valid SID and ACL; nothing is kept.
         win32(unsafe {
@@ -414,7 +542,7 @@ mod platform {
                 OWNER_SECURITY_INFORMATION
                     | DACL_SECURITY_INFORMATION
                     | PROTECTED_DACL_SECURITY_INFORMATION,
-                user.psid(),
+                sids.user.psid(),
                 std::ptr::null_mut(),
                 acl.as_ptr().cast(),
                 std::ptr::null(),
@@ -447,27 +575,26 @@ mod platform {
         string
     }
 
-    fn trustee(sid: PSID, user: &UserSid) -> Trustee {
+    fn trustee(sid: PSID, sids: &Sids) -> Trustee {
         if sid.is_null() {
             return Trustee::Other("no SID".to_string());
         }
-        // SAFETY: both are valid SIDs.
-        if unsafe { EqualSid(sid, user.psid()) } != 0 {
+        // SAFETY: all are valid SIDs.
+        if unsafe { EqualSid(sid, sids.user.psid()) } != 0 {
             Trustee::User
+        } else if unsafe { EqualSid(sid, psid(&sids.sandbox)) } != 0 {
+            Trustee::Sandbox
         } else if unsafe { IsWellKnownSid(sid, WinLocalSystemSid) } != 0 {
             Trustee::System
+        } else if unsafe { IsWellKnownSid(sid, WinCreatorOwnerRightsSid) } != 0 {
+            Trustee::OwnerRights
         } else {
             Trustee::Other(sid_string(sid))
         }
     }
 
     /// What `descriptor`'s owner and DACL say, for [`dacl::verdict`].
-    fn facts(
-        descriptor: &Descriptor,
-        owner: PSID,
-        acl: *mut ACL,
-        user: &UserSid,
-    ) -> io::Result<Dacl> {
+    fn facts(descriptor: &Descriptor, owner: PSID, acl: *mut ACL, sids: &Sids) -> io::Result<Dacl> {
         let mut control = 0u16;
         let mut revision = 0u32;
         // SAFETY: a valid descriptor from Get*SecurityInfo.
@@ -509,18 +636,28 @@ mod platform {
                     | ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE => AceKind::Deny,
                     other => AceKind::Other(other as u8),
                 };
-                let who = if kind == AceKind::Allow {
-                    // SAFETY: an ACCESS_ALLOWED_ACE's SID starts at SidStart.
-                    let sid = unsafe {
-                        std::ptr::addr_of_mut!((*entry.cast::<ACCESS_ALLOWED_ACE>()).SidStart)
-                    };
-                    trustee(sid.cast(), user)
+                let simple = matches!(
+                    u32::from(header.AceType),
+                    ACCESS_ALLOWED_ACE_TYPE | ACCESS_DENIED_ACE_TYPE
+                );
+                let (who, mask) = if simple {
+                    // SAFETY: ACCESS_ALLOWED_ACE and ACCESS_DENIED_ACE share
+                    // one layout: the header, the mask, then the SID.
+                    let ace = entry.cast::<ACCESS_ALLOWED_ACE>();
+                    let sid = unsafe { std::ptr::addr_of_mut!((*ace).SidStart) };
+                    (trustee(sid.cast(), sids), unsafe { (*ace).Mask })
                 } else {
-                    Trustee::Other(format!("an entry of type {}", header.AceType))
+                    (
+                        Trustee::Other(format!("an entry of type {}", header.AceType)),
+                        0,
+                    )
                 };
+                let flags = u32::from(header.AceFlags);
                 aces.push(Ace {
                     kind,
-                    inherited: u32::from(header.AceFlags) & INHERITED_ACE != 0,
+                    inherited: flags & INHERITED_ACE != 0,
+                    inherit_only: flags & INHERIT_ONLY_ACE != 0,
+                    mask,
                     trustee: who,
                 });
             }
@@ -528,7 +665,7 @@ mod platform {
         Ok(Dacl {
             present: !acl.is_null(),
             protected: control & SE_DACL_PROTECTED != 0,
-            owner: trustee(owner, user),
+            owner: trustee(owner, sids),
             aces,
         })
     }
@@ -542,15 +679,15 @@ mod platform {
     ) -> io::Result<()> {
         win32(result)?;
         let descriptor = Descriptor(descriptor);
-        let user = UserSid::current()?;
-        let facts = facts(&descriptor, owner, acl, &user)?;
+        let sids = Sids::current()?;
+        let facts = facts(&descriptor, owner, acl, &sids)?;
         dacl::verdict(&facts).map_err(|why| looser(path, why))
     }
 
     pub(super) fn create_dir(dir: &Path) -> io::Result<()> {
         std::fs::create_dir(dir)?;
-        let user = UserSid::current()?;
-        protect(dir, &user, OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE)
+        let sids = Sids::current()?;
+        protect(dir, &sids, OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE)
     }
 
     pub(super) fn check_dir(dir: &Path) -> io::Result<()> {
@@ -584,11 +721,11 @@ mod platform {
     }
 
     pub(super) fn create_new(path: &Path) -> io::Result<File> {
-        // Created inside an owner-only directory, the file inherits its one
-        // entry from its first byte; it then gets its own protected DACL.
+        // Created inside an owner-only directory, the file inherits its
+        // entries from its first byte; it then gets its own protected DACL.
         let file = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
-        let user = UserSid::current()?;
-        if let Err(error) = protect(path, &user, 0) {
+        let sids = Sids::current()?;
+        if let Err(error) = protect(path, &sids, 0) {
             drop(file);
             let _ = std::fs::remove_file(path);
             return Err(error);
