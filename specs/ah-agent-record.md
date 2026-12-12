@@ -365,6 +365,36 @@ struct AhrTailHint {      // 56 bytes, little-endian
   stays a valid checkpoint.
 - **Removal.** Creating (truncating) a recording removes its hint.
 
+#### 5.1.4 Reading from the end
+
+_Approval: pending._ A reader that wants only the newest records walks the
+blocks back from the end of the file without reading what precedes them:
+
+- It reads a window at the end of the file, of a size it chooses, and finds the
+  block that ends exactly at the end of the file: a position in the window that
+  holds `magic`, a `version` it reads, `header_len` = 48, `flags` with no bit
+  set but bit 0, zero `reserved` bytes, and a `compressed_len` that makes the
+  block end exactly there. The header's fields are encoded in 44 bytes (the
+  `header_len` of 48 is the aligned structure's size), and the payload starts
+  right after them, as every reader and the writer's tail recovery read it. The block before it is the one that ends exactly where
+  this one starts, found the same way, and so on back.
+- A file that ends in a block cut short (§ 5.1, crash safety) has no block
+  ending at its end. The walk then starts at the latest position holding the
+  magic at which a complete block ends.
+- Each block found is decoded and its records checked against its
+  `record_count`, as a forward read checks them. A block that fails to decode,
+  or a window in which no block ends where the walk needs one, ends the walk
+  without an answer: the reader reads the file forward instead, or leaves the
+  question to a reader that does.
+- The walk is complete when it reaches offset 0. It stops without an answer
+  when the next block back starts before its window, or its decoded size would
+  exceed what the reader allows.
+
+The header fields checked make a false block boundary inside a compressed
+payload as unlikely as a random match of well over 100 bits, and decoding rules out one
+that passes them. The daemon's start reads each `events.ahr` this way
+(`specs/Auto-Daemonization.md` § Foreground reconnection, "Adoption", step 1).
+
 #### 5.1.2 Records Segment (uncompressed, then Brotli-compressed)
 
 Each segment is a concatenation of simple fixed/length-prefixed records. **Absolute timestamps** are used for simplicity; deltas may be added later.
