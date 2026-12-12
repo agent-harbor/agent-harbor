@@ -149,7 +149,18 @@ fn run_in_child(case: &str) {
 }
 
 /// The peak resident memory of this process so far, in bytes.
+///
+/// On Linux it is the `VmHWM` of `/proc/self/status`: the high-water mark of
+/// the address space this process's `execve` created, so a case child
+/// measures only itself. `getrusage`'s `ru_maxrss` would not do there: the
+/// kernel folds the old address space's peak into it at `execve`, and the
+/// child's old address space was a copy of its parent's. A case spawned by
+/// a `cargo test` process whose other tests had grown it past the limit
+/// would then fail before it ran. Elsewhere it is `ru_maxrss`.
 fn peak_resident_bytes() -> u64 {
+    if cfg!(target_os = "linux") {
+        return linux_peak_resident_bytes();
+    }
     let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
     // SAFETY: `getrusage` fills the `rusage` it is handed a pointer to, and
     // `RUSAGE_SELF` is a valid `who`.
@@ -164,6 +175,19 @@ fn peak_resident_bytes() -> u64 {
     } else {
         max_rss * 1024
     }
+}
+
+/// `VmHWM` of `/proc/self/status`, in bytes (proc_pid_status(5)): the peak
+/// resident memory of the current address space.
+fn linux_peak_resident_bytes() -> u64 {
+    let status = std::fs::read_to_string("/proc/self/status").expect("read /proc/self/status");
+    let kib = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmHWM:"))
+        .and_then(|value| value.trim().strip_suffix("kB"))
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .expect("VmHWM in /proc/self/status");
+    kib * 1024
 }
 
 /// Fail the case as soon as the process has taken more memory than a case
