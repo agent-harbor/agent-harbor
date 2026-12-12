@@ -18,7 +18,8 @@
 //! (`AlreadyExists`), and a lookup of `%FF`, by id or by path, found the
 //! `\xff` file. A listing reported the name a `user.agentharborfs.rawname`
 //! extended attribute held, which a rename did not change and any process
-//! could set.
+//! could set. And path resolution dropped a component that is not UTF-8:
+//! `/d/\xff/f` was `/d/f`.
 
 use super::*;
 use crate::error::FsResult;
@@ -203,4 +204,53 @@ fn a_listing_names_each_entry_by_its_own_name() {
         )
         .expect("setxattr");
     assert_eq!(d.listed(), [b"new".to_vec(), b"old".to_vec()]);
+}
+
+/// A path names an entry by each of its components' bytes: one that is not
+/// UTF-8 names the entry with that name, as the by-id entry points key it,
+/// and no other.
+///
+/// Until 2026-12-12 path resolution dropped such a component: `/d/<0xff>`
+/// named `/d`, and `/d/<0xff>/f` named `/d/f`, which an unlink of it
+/// removed. The FUSE adapter builds the path of a lookup from the name's
+/// bytes as the kernel gives them.
+#[cfg(unix)]
+#[test]
+fn a_path_names_an_entry_by_the_bytes_of_each_component() {
+    use std::os::unix::ffi::OsStrExt;
+    let raw = |bytes: &[u8]| std::path::PathBuf::from(std::ffi::OsStr::from_bytes(bytes));
+    let d = Dir::new();
+    let opts = OpenOptions {
+        read: true,
+        write: true,
+        create: true,
+        ..Default::default()
+    };
+    let handle = d.core.create(&d.pid, Path::new("/d/f"), &opts).expect("create /d/f");
+    d.core.close(&d.pid, handle).expect("close");
+
+    let found = d.core.getattr(&d.pid, &raw(b"/d/\xff"));
+    assert!(
+        matches!(found, Err(FsError::NotFound)),
+        "/d/\\xff: {found:?}"
+    );
+    let found = d.core.getattr(&d.pid, &raw(b"/d/\xff/f"));
+    assert!(
+        matches!(found, Err(FsError::NotFound)),
+        "/d/\\xff/f: {found:?}"
+    );
+    let removed = d.core.unlink(&d.pid, &raw(b"/d/\xff/f"));
+    assert!(
+        matches!(removed, Err(FsError::NotFound)),
+        "unlink /d/\\xff/f: {removed:?}"
+    );
+    assert!(
+        d.core.getattr(&d.pid, Path::new("/d/f")).is_ok(),
+        "/d/f is gone"
+    );
+
+    // The entry of that name, made by id, is the one the path names.
+    let id = d.create(b"\xff").expect("create \\xff by id");
+    let (by_path, _) = d.core.resolve_path_public(&d.pid, &raw(b"/d/\xff")).expect("resolve");
+    assert_eq!(by_path, id);
 }

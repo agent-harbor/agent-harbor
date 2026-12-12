@@ -4249,20 +4249,28 @@ impl FsCore {
 
         // Build a list of resolved components, handling ".." by walking up
         enum PathComponent<'a> {
-            Normal(&'a str),
+            Normal(std::borrow::Cow<'a, str>),
             ParentDir,
         }
         let mut components: Vec<PathComponent<'_>> = Vec::new();
         for c in effective_path.components() {
             match c {
                 std::path::Component::Normal(s) => {
-                    if let Some(s_str) = s.to_str() {
-                        // Fix 1: NAME_MAX validation - reject component names > 255 bytes
-                        if s_str.len() > 255 {
-                            return Err(FsError::NameTooLong);
-                        }
-                        components.push(PathComponent::Normal(s_str));
+                    // Fix 1: NAME_MAX validation - reject component names > 255 bytes
+                    if s.len() > 255 {
+                        return Err(FsError::NameTooLong);
                     }
+                    // A name that is not UTF-8 is looked up by the key an
+                    // entry of that name has (`Self::raw_name_key`), which
+                    // no UTF-8 name has. Until 2026-12-12 such a component
+                    // was dropped: `/d/<0xff>` named `/d`, and `/d/<0xff>/f`
+                    // named `/d/f`, so an unlink of the one removed the
+                    // other.
+                    let name = match s.to_str() {
+                        Some(name) => std::borrow::Cow::Borrowed(name),
+                        None => std::borrow::Cow::Owned(Self::raw_name_key(s.as_encoded_bytes())?),
+                    };
+                    components.push(PathComponent::Normal(name));
                 }
                 std::path::Component::ParentDir => {
                     // Fix 7: handle ".." by popping the last Normal component if possible
