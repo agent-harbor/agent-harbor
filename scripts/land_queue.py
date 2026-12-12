@@ -349,6 +349,13 @@ def dump_toml(table: dict[str, object]) -> str:
     return "".join(f"{key} = {_toml_value(value)}\n" for key, value in table.items() if value is not None)
 
 
+#: A record's ``state``. Only "active" is ever landed. "pending" holds a
+#: binding a reviewer made before the branch was registered (``review`` of an
+#: unregistered branch), for ``register`` to keep when the remote tip is that
+#: sha; "closed" and "expired" are ended registrations.
+REGISTRATION_STATES = ("active", "pending", "closed", "expired")
+
+
 @dataclass
 class Registration:
     """One registered branch (§1). ``last_landed*`` are written by the queue only."""
@@ -394,6 +401,13 @@ class Registration:
     #: not come from (#492). ``registered_by`` is ``$USER@host``, which every
     #: session on a host shares, so it identifies no one.
     registered_as: str | None = None
+    #: A registration made with ``register --allow-unbound`` although the
+    #: branch's remote tip was not bound (the 2026-12-12 cdef landing): who
+    #: (``$USER@host``), when, and the remote tip then (None: the branch was
+    #: not on the remote). Cleared by a registration of a bound tip.
+    registered_unbound_by: str | None = None
+    registered_unbound_at: str | None = None
+    registered_unbound_tip: str | None = None
 
     def registrant(self) -> str:
         return self.registered_as or self.manager or self.session
@@ -464,12 +478,14 @@ class Registration:
             if (value is None and not required) or isinstance(value, str):
                 continue
             return f"{f.name} = {value!r} is not a string"
-        for name in ("reviewed_sha", "kept_binding_sha"):
+        if self.state not in REGISTRATION_STATES:
+            return f"state = {self.state!r} is not one of {', '.join(REGISTRATION_STATES)}"
+        for name in ("reviewed_sha", "kept_binding_sha", "registered_unbound_tip"):
             value = getattr(self, name)
             if value is not None and not _FULL_SHA.fullmatch(value):
                 return f"{name} = {value!r} is not a full commit id"
         for name in ("reviewed_at", "review_expires", "registered_at", "last_landed_at", "expired_at", "taken_over_at",
-                     "kept_binding_at"):
+                     "kept_binding_at", "registered_unbound_at"):
             value = getattr(self, name)
             if value and _parse_iso(value) is None:
                 return f"{name} = {value!r} is not a UTC time"
@@ -949,26 +965,82 @@ def _clear_review(reg: Registration, stamp: float) -> None:
     reg.reviewed_sha = reg.reviewed_by = reg.reviewed_at = reg.review_expires = reg.review_recorded_by = None
 
 
+def remote_tip(checkout: Path, remote: str, branch: str, timeout: float = 120) -> str | None:
+    """``branch``'s current tip on ``remote`` as ``checkout`` reaches it; None when the remote has no such branch."""
+
+    return remote_heads(checkout, remote, [branch], timeout).get(branch)
+
+
+def review_command(branch: str, sha: str) -> str:
+    """The command that binds ``sha`` to ``branch``, as refusals print it."""
+
+    return f"python3 scripts/land_queue.py review --branch {branch} --sha {sha} --reviewer <handle>"
+
+
+def unbound_tip_problem(branch: str, tip: str | None, existing: Registration | None, remote: str = "origin") -> str | None:
+    """Why ``register`` refuses ``branch`` whose remote tip is ``tip`` (None: not on the remote), or None.
+
+    The tip must be the sha the branch's record binds: its review, else the
+    binding a re-registration kept. Registering anything else let the queue
+    land it unreviewed while review was not required (the 2026-12-12 cdef
+    landing), and makes it wait for a review when it is.
+    """
+
+    binding = None
+    if existing is not None:
+        binding = existing.reviewed_sha or existing.kept_binding_sha
+    if tip is not None and tip == binding:
+        return None
+    advice = (f"Push work in progress to an unregistered `{branch}-wip` branch first; register {branch} once its "
+              f"pushed tip is reviewed. `--allow-unbound` registers it anyway, which is recorded.")
+    if tip is None:
+        return (f"{branch} is not on {remote}: there is no tip to bind, so nothing a reviewer saw would be what lands. "
+                f"Push it, have it reviewed ({review_command(branch, '<its tip>')}), then register. " + advice)
+    if binding is None:
+        return (f"{branch}'s tip on {remote}, {tip}, is bound by no review: registered, it would land unreviewed "
+                f"while review is not required. Bind it first: {review_command(branch, tip)} (the reviewer is not "
+                f"its session, manager or registrant). " + advice)
+    who = existing.reviewed_by if existing.reviewed_sha else existing.kept_binding_by
+    return (f"{branch}'s tip on {remote}, {tip}, is not the bound {binding} (by {who or '?'}): the commits after it "
+            f"are reviewed by no one. Bind the tip: {review_command(branch, tip)}. " + advice)
+
+
 def register(store: Store, branch: str, session: str, by: str, now: float | None = None,
-             manager: str = "", takeover: bool = False, registered_as: str = "") -> Registration:
+             manager: str = "", takeover: bool = False, registered_as: str = "",
+             tip: str | None = None, allow_unbound: bool = False, remote: str = "origin") -> Registration:
     """Registers ``branch`` (or re-activates it), keeping the queue's ``last_landed`` fields.
+
+    ``tip`` is the branch's current tip on ``remote`` (``remote_tip``; None:
+    not there). Unless ``allow_unbound``, it must be the sha the record binds
+    (``unbound_tip_problem``), whatever the queue's review mode: bind first
+    (``review`` of an unregistered branch makes a "pending" record), then
+    register. ``allow_unbound`` registers anyway and records it
+    (``registered_unbound_*``).
 
     An active registration of another session, or one whose manager would be
     replaced, is refused unless ``takeover`` (#492), which is recorded. A
-    takeover, a re-activation, and any change of manager drop the review: a
-    review binds the registration as it was reviewed (``review``).
-    ``registered_as`` is the registrant's handle (default: the manager, else
-    the session), who may not review it.
+    takeover, a re-activation of a closed or expired record, and any change
+    of manager drop the review: a review binds the registration as it was
+    reviewed (``review``). A pending record's binding is kept when ``tip`` is
+    its sha; its reviewer must then be none of the new registration's session,
+    manager and registrant. ``registered_as`` is the registrant's handle
+    (default: the manager, else the session), who may not review it.
     """
 
     stamp = now if now is not None else _now()
     problem = branch_name_problem(branch) or handle_problem(session=session, manager=manager, registered_as=registered_as)
     if problem:
         raise LandQueueError(problem)
+    if tip is not None and not _FULL_SHA.fullmatch(tip):
+        raise LandQueueError(f"the remote tip of {branch} is a full 40-character commit id, not {tip!r}")
     new_registrant = registered_as or manager or session
 
     def change(existing: Registration | None) -> Registration:
+        unbound = unbound_tip_problem(branch, tip, existing, remote)
+        if unbound and not allow_unbound:
+            raise LandQueueError(f"{branch} is not registered: {unbound}")
         active = existing is not None and existing.state == "active"
+        pending = existing is not None and existing.state == "pending"
         other = active and (existing.session != session or (existing.manager and existing.manager != manager))
         if other and not takeover:
             raise LandQueueError(
@@ -982,16 +1054,38 @@ def register(store: Store, branch: str, session: str, by: str, now: float | None
         if other:
             reg.taken_over_from = existing.session + (f" (manager {existing.manager})" if existing.manager else "")
             reg.taken_over_by, reg.taken_over_at = by, _iso(stamp)
-        if other or not active or existing.manager != manager or existing.registrant() != new_registrant:
+        if pending:
+            # A pending record has no registration the review bound: the
+            # binding is the reviewer's word on the sha, kept when it is the
+            # tip; who may not have reviewed it is checked below, against the
+            # registration made now.
+            if not (reg.reviewed_sha and reg.reviewed_sha == tip):
+                _clear_review(reg, stamp)
+        elif other or not active or existing.manager != manager or existing.registrant() != new_registrant:
             _clear_review(reg, stamp)
         reg.session, reg.state, reg.manager = session, "active", manager
         reg.registered_at = _iso(stamp)
         reg.registered_by = by
         reg.registered_as = new_registrant
         reg.expired_by = reg.expired_at = None
+        # The binding the tip matched counts only if its reviewer is none of
+        # the registration's principals, which for a pending record are known
+        # only now: a self-review binds nothing.
+        bound_by = reg.reviewed_by if reg.reviewed_sha else reg.kept_binding_by if reg.kept_binding_sha else None
+        if not unbound and bound_by is not None and _principal(bound_by) in reg.not_reviewers():
+            unbound = (f"its binding is by {bound_by}, who would be its session ({session}), its manager "
+                       f"({manager or 'none'}) or its registrant ({new_registrant}). Another manager, or landing-mgr, "
+                       f"reviews it: {review_command(branch, tip or '<its tip>')}.")
+            if not allow_unbound:
+                raise LandQueueError(f"{branch} is not registered: {unbound}")
+        if unbound:
+            reg.registered_unbound_by, reg.registered_unbound_at, reg.registered_unbound_tip = by, _iso(stamp), tip
+        else:
+            reg.registered_unbound_by = reg.registered_unbound_at = reg.registered_unbound_tip = None
         return reg
 
-    reg = update_registration(store, branch, change, f"landing: register {store.repo} {branch}")
+    message = f"landing: register {store.repo} {branch}" + (" --allow-unbound" if allow_unbound else "")
+    reg = update_registration(store, branch, change, message)
     assert reg is not None
     return reg
 
@@ -999,6 +1093,10 @@ def register(store: Store, branch: str, session: str, by: str, now: float | None
 def review(store: Store, branch: str, sha: str, reviewer: str, by: str, now: float | None = None,
            ttl: float = REVIEW_TTL_SECONDS) -> Registration:
     """Binds ``branch``'s active registration to the reviewed ``sha`` (#492): only that commit lands.
+
+    A branch with no active registration gets a "pending" record holding only
+    the binding (none, closed and expired alike): ``register`` refuses a tip
+    no review binds, so a review comes first.
 
     A separate step from ``register``, by another principal: the reviewer
     (a handle) is neither the registered session nor its registrant
@@ -1014,7 +1112,7 @@ def review(store: Store, branch: str, sha: str, reviewer: str, by: str, now: flo
     stamp = now if now is not None else _now()
     if stamp > _now() + CLOCK_SKEW_SECONDS:
         raise LandQueueError(f"a review is dated now, not {_iso(stamp)}")
-    problem = handle_problem(reviewer=reviewer.strip())
+    problem = branch_name_problem(branch) or handle_problem(reviewer=reviewer.strip())
     if problem:
         raise LandQueueError(problem)
     if not _FULL_SHA.fullmatch(sha or ""):
@@ -1026,8 +1124,15 @@ def review(store: Store, branch: str, sha: str, reviewer: str, by: str, now: flo
 
     def change(existing: Registration | None) -> Registration:
         if existing is None or existing.state != "active":
-            raise LandQueueError(f"{branch} has no active registration; register it first")
-        if _principal(reviewer) in existing.not_reviewers():
+            # Bind first, then register (``register`` refuses an unbound
+            # tip): the binding waits in a "pending" record, which the queue
+            # never lands; ``register`` keeps it when the remote tip is its
+            # sha and checks then that the reviewer is none of the
+            # registration's principals.
+            if existing is None:
+                existing = Registration(repo=store.repo, branch=branch, session="")
+            existing.state, existing.expired_by, existing.expired_at = "pending", None, None
+        elif _principal(reviewer) in existing.not_reviewers():
             raise LandQueueError(
                 f"{branch} is reviewed by someone other than its session ({existing.session}), its manager "
                 f"({existing.manager or 'none'}) and its registrant ({existing.registrant()}); this review is by "
@@ -1084,17 +1189,20 @@ def stale_reasons(reg: Registration, tip: str | None, now: float) -> list[str]:
 
 
 def audit_registrations(store: Store, now: float, tips: dict[str, str], tip_source: str) -> list[dict]:
-    """Every active registration with its review, last known tip and staleness. Reads only."""
+    """Every active registration, and every pending binding, with its review, last known tip and staleness. Reads only."""
 
     rows = []
     invalid: list[str] = []
     for reg in store.registrations(invalid):
-        if reg.state != "active":
+        if reg.state not in ("active", "pending"):
             continue
         tip = tips.get(reg.branch)
         registered = _parse_iso(reg.registered_at)
         rows.append({
             "branch": reg.branch,
+            "state": reg.state,
+            "registered_unbound_by": reg.registered_unbound_by,
+            "registered_unbound_at": reg.registered_unbound_at,
             "session": reg.session,
             "manager": reg.manager,
             "registered_by": reg.registered_by,
@@ -1119,7 +1227,7 @@ def audit_registrations(store: Store, now: float, tips: dict[str, str], tip_sour
 
 def expire_registrations(store: Store, branches: Sequence[str], by: str, now: float,
                          only: Callable[[Registration], bool] | None = None) -> list[str]:
-    """Sets ``state = "expired"`` on each named active registration, recording who and when (#492).
+    """Sets ``state = "expired"`` on each named active or pending record, recording who and when (#492).
 
     Read and written inside the store's compare-and-swap; with ``only``, a
     registration is expired only if it still qualifies there. Returns the
@@ -1133,7 +1241,7 @@ def expire_registrations(store: Store, branches: Sequence[str], by: str, now: fl
         paths = []
         for branch in branches:
             reg = store.registration(branch)
-            if reg is None or reg.state != "active" or (only is not None and not only(reg)):
+            if reg is None or reg.state not in ("active", "pending") or (only is not None and not only(reg)):
                 continue
             reg.state, reg.expired_by, reg.expired_at = "expired", by, _iso(now)
             path = store.checked(store.root / "branches" / _branch_file(branch))
@@ -1158,6 +1266,10 @@ def _describe(row: dict) -> str:
         reviewed += (f"; kept binding {row['kept_binding_sha'][:12]} by {row['kept_binding_by']} (dropped at "
                      f"{row['kept_binding_at']}): only it lands until a new review while review is not required")
     stale = f"; STALE: {', '.join(row['stale'])}" if row["stale"] else ""
+    if row.get("state") == "pending":
+        return f"{row['branch']}: pending: bound, not registered; {tip}; {reviewed}{stale}"
+    if row.get("registered_unbound_by"):
+        reviewed += f"; registered unbound (--allow-unbound) by {row['registered_unbound_by']} at {row['registered_unbound_at']}"
     manager = f" manager {row['manager']}" if row["manager"] else ""
     return (f"{row['branch']}: session {row['session']}{manager}; registered by {row['registered_by']} at "
             f"{row['registered_at']} ({age}); {tip}; {reviewed}{stale}")
@@ -4267,6 +4379,14 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument("--takeover", action="store_true",
                            help="replace another session's active registration of the branch, or its manager; "
                                 "recorded as taken_over_from/by/at (#492)")
+            p.add_argument("--checkout", type=Path, default=Path("."),
+                           help="a checkout of the repository, to read the branch's tip on --remote (default: the "
+                                "current directory)")
+            p.add_argument("--remote", default="origin", help="the remote the branch is pushed to (default: origin)")
+            p.add_argument("--allow-unbound", action="store_true",
+                           help="register although the branch's remote tip is bound by no review (or by another "
+                                "sha, or the branch is not on the remote); logged and recorded as "
+                                "registered_unbound_by/at/tip")
     digest = sub.add_parser("hook-digest", help="print the digest of a checkout's managed pre-push hook files, "
                                                 "for run --managed-hook-sha256 (#493)")
     digest.add_argument("--checkout", type=Path, required=True)
@@ -4392,8 +4512,22 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"land-queue: not registered: {refusal}", file=sys.stderr)
                     return 1
             by = os.environ.get("USER", "") + "@" + socket.gethostname()
+            try:
+                tip = remote_tip(args.checkout, args.remote, args.branch)
+            except LandQueueError as error:
+                if not args.allow_unbound:
+                    raise LandQueueError(f"{args.branch} is not registered: its tip on {args.remote} could not be "
+                                         f"read through {args.checkout} ({error})") from error
+                print(f"land-queue: warning: the tip of {args.branch} on {args.remote} could not be read: {error}",
+                      file=sys.stderr)
+                tip = None
             reg = register(store, args.branch, args.session, by, manager=args.manager, takeover=args.takeover,
-                           registered_as=args.registered_as)
+                           registered_as=args.registered_as, tip=tip, allow_unbound=args.allow_unbound,
+                           remote=args.remote)
+            if reg.registered_unbound_by:
+                print(f"land-queue: WARNING: {reg.branch} registered with --allow-unbound: its tip on {args.remote} "
+                      f"({reg.registered_unbound_tip or 'none: not on the remote'}) is bound by no review; recorded "
+                      f"as registered_unbound_by {reg.registered_unbound_by}", file=sys.stderr)
             print(f"registered {reg.repo} {reg.branch} -> {reg.session}" + (f" (manager {reg.manager})" if reg.manager else "")
                   + (f", taken over from {reg.taken_over_from}" if args.takeover and reg.taken_over_from else "")
                   + (f"; reviewed {reg.reviewed_sha[:12]} by {reg.reviewed_by}" if reg.reviewed_sha else
@@ -4409,14 +4543,16 @@ def main(argv: list[str] | None = None) -> int:
             by = os.environ.get("USER", "") + "@" + socket.gethostname()
             reg = review(store, args.branch, args.sha.strip(), args.reviewer, by, ttl=args.expires_in_hours * 3600)
             print(f"{reg.repo} {reg.branch}: only {reg.reviewed_sha} lands, reviewed by {reg.reviewed_by}, "
-                  f"until {reg.review_expires}")
+                  f"until {reg.review_expires}"
+                  + ("; pending: bound, not registered (register it once its remote tip is this sha)"
+                     if reg.state == "pending" else ""))
         elif args.command == "registrations":
             # Read-only unless --expire or --expire-stale --yes: no fetch, no write (#492).
             now = time.time()
             if args.ls_remote:
                 if args.checkout is None:
                     raise LandQueueError("--ls-remote reads the tips through a checkout: pass --checkout")
-                branches = [r.branch for r in store.registrations([]) if r.state == "active"]
+                branches = [r.branch for r in store.registrations([]) if r.state in ("active", "pending")]
                 tips, source = remote_heads(args.checkout, args.remote, branches), "ls-remote"
             else:
                 tips, source = known_tips(args.state_dir), "queue state"
@@ -4438,7 +4574,8 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"land-queue: expired {args.repo} {branch} (by {by})", file=sys.stderr)
                 missing = sorted(set(targets) - set(expired))
                 if missing:
-                    print(f"land-queue: not expired (not active, or no longer stale): {', '.join(missing)}", file=sys.stderr)
+                    print(f"land-queue: not expired (not active or pending, or no longer stale): {', '.join(missing)}",
+                          file=sys.stderr)
         elif args.command == "status":
             store.refresh()
             modes: list[str | None] = []
@@ -4456,7 +4593,15 @@ def main(argv: list[str] | None = None) -> int:
                 if args.branch and reg.branch != args.branch:
                     continue
                 landed = f"landed {reg.last_landed_snapshot[:12]} as {reg.last_landed_merge[:12]} at {reg.last_landed_at}" if reg.last_landed_snapshot else "nothing landed yet"
-                print(f"{reg.branch} [{reg.state}] {reg.session}: {landed}")
+                if reg.state == "pending":
+                    print(f"{reg.branch} [pending: bound, not registered]: {landed}")
+                    print(f"  binding: {reg.reviewed_sha[:12] if reg.reviewed_sha else 'none'} by "
+                          f"{reg.reviewed_by or '?'} until {reg.review_expires or '?'}; never landed while pending")
+                else:
+                    print(f"{reg.branch} [{reg.state}] {reg.session}: {landed}")
+                if reg.state == "active" and reg.registered_unbound_by:
+                    print(f"  registered unbound (--allow-unbound) by {reg.registered_unbound_by} at "
+                          f"{reg.registered_unbound_at}, tip {(reg.registered_unbound_tip or 'none')[:12]}")
                 if reg.state == "active":
                     expires = _parse_iso(reg.review_expires)
                     expired = "expired, still guarding" if mode() == "off" else "EXPIRED"

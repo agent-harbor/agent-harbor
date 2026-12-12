@@ -201,6 +201,40 @@ the flag); with a lease that requires reviews, "nothing lands until a
 reviewer binds a sha"; with no readable lease, "no review bound: lands only
 once a reviewer binds a sha while the queue requires reviews (land-status
 shows the mode)".
+
+**Bind before register.** In the transition, registering a branch whose
+pushed tip no review bound made the queue land that tip at its next round,
+unreviewed (the unbound landing of 2026-12-12). So `register` reads the branch's
+tip on the remote (`--checkout <dir>`, default the current directory;
+`--remote <name>`, default `origin`) and refuses, whatever the queue's
+review mode, when that tip is not the sha the branch's record binds (its
+`reviewed_sha`, else its `kept_binding_sha`), when the branch is not on the
+remote (nothing to bind), or when the binding's reviewer would be the new
+registration's session, manager or registrant. The refusal names the tip
+(and the binding, when there is one), prints
+`land_queue.py review --branch <b> --sha <tip> --reviewer <handle>`, and
+recommends pushing work in progress to an unregistered `<b>-wip` first.
+`register --allow-unbound` registers anyway: it warns, and the record keeps
+`registered_unbound_by`, `registered_unbound_at` and `registered_unbound_tip`
+(none when the branch was not on the remote), which `land-status` and
+`registrations` show; a later registration of a bound tip clears them. Such
+a registration lands as the mode allows, like any unbound one.
+
+To bind first, `review` of a branch with no active registration (none,
+closed or expired) writes a record in state `pending` that holds only the
+binding; the reviewer's separation is checked when the branch is
+registered, against that registration. The queue never lands a pending
+record: its collection, its re-check before each push and the pre-push
+check act on `active` records only. `land-status` shows it as "pending:
+bound, not registered", `registrations` lists it (stale once its review
+expired), and `close` and `registrations --expire`/`--expire-stale` end it
+like an active one. `register` of a pending record whose sha is the remote
+tip keeps the binding (review, expiry and all: it never outlives its 72 h
+when review is required); for an active record the takeover and the
+manager or registrant change rules above still apply. A record's `state` is
+one of `active`, `pending`, `closed` and `expired`; any other makes the
+record invalid.
+
 Deploying it: every existing registration has no review, so nothing lands
 until a reviewer binds one per branch (`registrations --stale` lists them).
 A registration of another session's active branch, or one that replaces its

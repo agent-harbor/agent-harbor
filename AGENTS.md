@@ -227,6 +227,20 @@ and no workspace lint).
   that tip, so push work in progress to an unregistered `<b>-wip` instead (it
   is gated like any unregistered push).
 
+  **Bind before register** (the unbound landing of 2026-12-12: a pushed, unbound
+  tip registered in the transition landed unreviewed at once). `register`
+  reads the branch's tip on the remote (`--checkout <dir>`, default the
+  current directory; `--remote <name>`, default `origin`) and refuses it,
+  whatever the queue's review mode, unless a review binds exactly that tip
+  (and its reviewer is none of the new session, manager and registrant); a
+  branch not on the remote is refused too. So: push work in progress to an
+  unregistered `<b>-wip`; push `<b>` when it is ready; have it reviewed with
+  `python3 scripts/land_queue.py review --branch <b> --sha <tip> --reviewer <handle>`,
+  which for an unregistered branch writes a "pending" record (bound, not
+  registered; never landed); then `register`, which keeps that binding.
+  `register --allow-unbound` registers anyway: it is logged and recorded
+  (`registered_unbound_by`/`_at`/`_tip`), and `land-status` shows it.
+
   **Reviewed sha** (☐ Proposed (2026-12-11; audit-mgr #491/#492/#493);
   [specs/Agents-Branch-Gates.md](specs/Agents-Branch-Gates.md), "The landing
   queue's trust boundary"). The queue lands a registered branch only at the
