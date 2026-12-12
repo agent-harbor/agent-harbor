@@ -1508,11 +1508,14 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // A sandboxed workload runs as the same user: on Windows, deny the
     // sandbox SID access to this process and its threads before the daemon
     // loads any key (`specs/Sandboxing/Local-Sandboxing-on-Windows.md`
-    // § 5.3.1). Not fatal: without it the daemon runs as before.
+    // § 5.3.1). Fatal: a daemon a workload could open would hand it the keys.
     #[cfg(windows)]
-    if let Err(e) = ah_sandbox_windows::state_hiding::protect_current_process() {
-        tracing::warn!(error = %e, "could not keep sandboxed workloads out of the daemon process");
-    }
+    ah_sandbox_windows::state_hiding::protect_current_process().map_err(|e| {
+        anyhow::anyhow!(
+            "could not keep sandboxed workloads out of the daemon process ({e}); \
+             refusing to start"
+        )
+    })?;
     // SDS3 step 4: key `daemon.sqlite` before anything in this process opens
     // it, so the conversion's exclusivity check sees only other processes.
     key_daemon_database().await?;
