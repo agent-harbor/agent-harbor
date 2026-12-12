@@ -1,0 +1,59 @@
+#+TITLE: Registering an already-pushed branch makes the landing queue land its unbound tip at once
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-12
+  :observed_in: agent-harbor @ origin/agents aaff467d44 (the landing of l10n-web/cdef @ 300ed2d401 at 2026-12-12 15:15:44 +0200)
+  :area: =scripts/land_queue.py= (=register=; the landing loop's scan of registered branches, around lines 2240-2290 at origin/agents 4a202c6088)
+  :spec: =specs/Agents-Branch-Gates.md= ("A registration binds a reviewed sha")
+  :kind: bug
+  :severity: medium
+  :source: l10n-web-cdef, reported to landing-mgr and cloud-mgr
+  :END:
+
+* Observed
+
+  l10n-web/cdef had been pushed (unregistered) at 300ed2d401, and fleet-review-2
+  had started reading it. landing-mgr then asked for the branch to be
+  registered, with the plan agreed in writing: push the next tip to an
+  unregistered =l10n-web/cdef-wip=, have fleet-review-2 bind that sha, and only
+  then push the registered branch.
+
+  =python3 scripts/land_queue.py register --branch l10n-web/cdef --session
+  home-pc:l10n-web-cdef@cloud-mgr --hub macbook-2012= (run from origin/agents,
+  binding guard 7b026250b5 included) printed "registered agent-harbor
+  l10n-web/cdef -> home-pc:l10n-web-cdef@cloud-mgr; review not required until
+  2027-01-08; a binding, if made, restricts landing to its sha". With no push,
+  the queue landed the branch's existing remote tip within minutes, as
+  aaff467d44, unbound. The landing carried every commit of the branch not yet
+  on agents: its five extraction commits, and l10n-ah's part 4d (8e50504408)
+  and 4d' (6a3cd40c97), which had been merged into it as its base. 4d' was
+  bound and approved at that same sha, so its content is what was reviewed;
+  the extraction commits were not.
+
+  The landing loop polls the remote tip of every registered branch and lands
+  any tip that is not on agents and passes eligibility. While the unit runs
+  with =--no-require-review= (until 2027-01-08,
+  issues/2027-01-08-switch-the-land-queue-to-review-required.org), a branch
+  with no binding is eligible, so registration over an existing tip is
+  equivalent to a push of it. Nothing in =register='s output or in AGENTS.md
+  ("Each push of a registered branch asks the queue to land that tip") says a
+  registration alone lands.
+
+* Expected
+
+  landing-mgr (2026-12-12): =register= refuses, or requires an explicit
+  =--land-existing=, when the branch already has a remote tip that is not on
+  agents and is not bound, at least while review is not required. Its message
+  names the tip it would land. AGENTS.md § "Landing on =agents=" says that a
+  registration of a pushed branch lands its tip.
+
+  aaff467d44 stays on agents; fleet-review-2 finishes its read of 300ed2d401
+  after the fact and its findings are fixed forward.
+
+* Workaround
+
+  Register a branch before its first push, or only once its current remote tip
+  is bound. Check with =git ls-remote origin <branch>= before registering; if a
+  tip exists and is not reviewed, register only after the binding.
