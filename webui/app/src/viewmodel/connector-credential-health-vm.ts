@@ -36,9 +36,24 @@ import type {
   DeclaredCredentialStatus,
   ExtensionCredentialStatusResponse,
 } from '@agent-harbor/rest-client';
+import { format, t, type Msg } from '@agent-harbor/webui-shared/l10n';
 
-/** The three badges of the spec. */
+/**
+ * The three badges of the spec. The values are identities (the spec's names,
+ * also used as keys); show one with {@link credentialHealthBadgeLabel}.
+ */
 export type CredentialHealthBadge = 'Connected' | 'Token Expired' | 'Needs Setup';
+
+const BADGE_LABELS: Record<CredentialHealthBadge, Msg> = {
+  Connected: t({ ctx: 'credential health badge' })`Connected`,
+  'Token Expired': t({ ctx: 'credential health badge' })`Token Expired`,
+  'Needs Setup': t({ ctx: 'credential health badge' })`Needs Setup`,
+};
+
+/** The text of a credential health badge, in the current locale. */
+export function credentialHealthBadgeLabel(badge: CredentialHealthBadge): string {
+  return format(BADGE_LABELS[badge]);
+}
 
 /** The role of a status entry: `session` when an older server sent none. */
 export function credentialRole(credential: DeclaredCredentialStatus): DeclaredCredentialRole {
@@ -77,19 +92,19 @@ export type CredentialHealth =
 function credentialProblem(credential: DeclaredCredentialStatus): string | undefined {
   switch (credential.state) {
     case 'missing':
-      return 'not sealed in the vault';
+      return format(t`not sealed in the vault`);
     case 'ambiguous':
-      return 'several vault entries share this name; a launch refuses it';
+      return format(t`several vault entries share this name; a launch refuses it`);
     case 'unknown':
-      return 'its vault state is unknown';
+      return format(t`its vault state is unknown`);
     case 'sealed':
       if (credential.intersectedHosts !== undefined && credential.intersectedHosts.length === 0) {
-        return "released to no host: its sealed hosts and the connector's share none";
+        return format(t`released to no host: its sealed hosts and the connector's share none`);
       }
-      if (credential.oauth?.expired) return 'the access token has expired';
+      if (credential.oauth?.expired) return format(t`the access token has expired`);
       return undefined;
     default:
-      return 'its vault state is not one this client knows';
+      return format(t`its vault state is not one this client knows`);
   }
 }
 
@@ -120,14 +135,21 @@ export function credentialHealth(status: ExtensionCredentialStatusResponse): Cre
   if (status.credentials.length === 0) return { kind: 'none-declared' };
   const credentials = status.credentials.map(credentialRow);
   if (status.vault === 'locked' || status.vault === 'unreadable') {
-    return {
-      kind: 'unavailable',
-      reason:
-        status.vault === 'locked'
-          ? `The server cannot unlock its vault${status.vaultProblem ? `: ${status.vaultProblem}` : ''}`
-          : `The server cannot read its vault${status.vaultProblem ? `: ${status.vaultProblem}` : ''}`,
-      credentials,
-    };
+    // The problem is the server's own text, shown as it sent it.
+    const problem = status.vaultProblem;
+    const reason =
+      status.vault === 'locked'
+        ? problem
+          ? t({
+              comment: "problem is the server's explanation, in its own words.",
+            })`The server cannot unlock its vault: ${problem}`
+          : t`The server cannot unlock its vault`
+        : problem
+          ? t({
+              comment: "problem is the server's explanation, in its own words.",
+            })`The server cannot read its vault: ${problem}`
+          : t`The server cannot read its vault`;
+    return { kind: 'unavailable', reason: format(reason), credentials };
   }
   if (status.credentials.some(needsSetup)) {
     return { kind: 'badge', badge: 'Needs Setup', credentials };
@@ -163,14 +185,16 @@ export async function loadCredentialHealth(
     if (errorStatus(error) === 404) {
       return {
         kind: 'unavailable',
-        reason:
-          'This server does not report credential status (a multi-tenant server, or one with no device vault)',
+        reason: format(
+          t`This server does not report credential status (a multi-tenant server, or one with no device vault)`,
+        ),
         credentials: [],
       };
     }
     return {
       kind: 'unavailable',
-      reason: error instanceof Error ? error.message : 'Failed to load the credential status',
+      reason:
+        error instanceof Error ? error.message : format(t`Failed to load the credential status`),
       credentials: [],
     };
   }

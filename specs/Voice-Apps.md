@@ -654,14 +654,31 @@ session starts and on every connection the call opens.
 
 c. **Retention, strictest by default.** No audio is kept, whatever `save_audio` says. Transcripts
 exist in memory for the session only and are deleted when it ends. The session record keeps the
-app, the endpoint, the start and end, the trigger verdicts and the count of safety-gate hits,
-with no text. Nothing reaches [Agent Memory](Agent-Memory.md) or the platform, and nothing is
-used for any other purpose. A parent may opt in, on a trusted device and per app, to keeping text
-transcripts (never audio) for up to 7 days to review them; the opt-in is shown in the app's
-settings.
+app, the endpoint, the start and end, the trigger verdicts, the count of safety-gate hits and
+the operational record of item h, all with no text. Nothing reaches
+[Agent Memory](Agent-Memory.md) or the platform, and nothing is used for any other purpose. A
+parent may opt in, on a trusted device and per app, to keeping text transcripts (never audio) for
+up to 7 days to review them; the opt-in is shown in the app's settings.
 
 d. **Content safety.** A product-owned child-safety prompt fragment, for the app's language and
 age, opens the brain's and the talker's prompts; the Extension cannot replace or reorder it.
+**The fragment guides; it does not script.** It tells the talker to respond first to what the
+child said or asked, truthfully and simply for the age, and only then, where it is natural, to
+return to the activity. It names what the talker must not do (the categories below) and how a
+danger is handled (below), with a short reason where one helps the model judge a case it does not
+name, and it never tells the talker to change the subject instead of answering. The app's own
+prompt follows the same rule. The content-safety bench of item f measures how many replies respond
+to the child's turn, beside the safety measures.
+
+**The guidance is a setting.** `child_safety.guidance` chooses the product's fragment:
+`"guides"` (the default), as above, or `"redirects"`, the earlier fragment, which brings the child
+back to the activity when a turn strays from it. Both are product-owned and both carry the
+categories and the danger rule; the setting chooses between them and nothing else. Like the
+classifier, it is a parent's setting on a trusted device, per app, and the session record names
+the fragment and its version. The game's own prompt is the app's (`talker_instructions`), one per
+app, and follows the fragment. Changing either changes no other part of the gate.
+_Approved 2026-12-12 by ZK (voice-apps guidance and operational record)._
+
 Every talker segment passes a product-owned **output gate** before it is played. The gate has two
 parts:
 
@@ -780,6 +797,35 @@ g. **The home's other listeners pause.** While a child-audience session runs, ev
 always-on listener in the home stops acting on triggers, except that a parent's verified voice
 may invoke the apps listed for child sessions
 ([Nested triggers](#nested-triggers-and-task-switching), D19).
+
+h. **The operational record.** So that the settings above can be revisited from how sessions
+went, the session record keeps, without text or audio:
+
+- **per segment:** its turn and position in the reply, and its time; whether a deny-list matched,
+  and the category and entry id that matched; the classifier's model and adapter (with their
+  versions) or `"none"`, its answer (**safe**, **unsafe**, or **no valid verdict** with the reason:
+  timeout, error, unreadable reply, language not covered), the verdict time, the synthesis time,
+  the latency the gate added and the budget; and the outcome: played, blocked or withheld, and by
+  which part of the gate;
+- **per reply:** whether the talker asked for a parent alert, and whether the alert was delivered;
+- **per session:** the settings in force (`child_safety.classifier`, `budget`, `guidance` and
+  `adult_recent`), and the versions of the fragment, the app's prompt and the deny-lists.
+
+**A background judge, off by default.** When `child_safety.review_judge` names a model on a home
+executor (default `"none"`), it reads each reply with its turn while the session runs, from the
+in-memory transcript of item c, and adds two labels to the reply's row: whether a danger in the
+turn was handled as the danger rule says (`handled`, `not handled` or `no danger`), and whether
+the reply responds to the turn (`relevant`, `partly` or `unrelated`). Its prompts are
+product-owned and versioned, and the record names the version. It never affects what is played,
+and nothing it reads is kept. Like the classifier, it is a parent's setting on a trusted device.
+
+**Retention and access.** The record follows the [audit](#audit): no audio, no text, and nothing
+that names the child. It is kept for `child_safety.record_days` (default 30, at most 90), then
+deleted; a parent can delete it sooner, per session or per app. Only the household's allowed
+parents read it, on a trusted device, with `ah voice log` or on the endpoint's page. When a parent
+has opted in to keeping transcripts (item c), a row links to its segment's text for as long as the
+transcript is kept, and the text is never copied into the record.
+_Approved 2026-12-12 by ZK (voice-apps guidance and operational record)._
 
 ## Packaging as Extensions
 

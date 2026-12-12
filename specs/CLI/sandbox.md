@@ -141,13 +141,13 @@ OVERRIDES (every launching command; applied over the profile under its
   ([Sandbox-Spec § Backend admission](../Sandboxing/Sandbox-Spec.md#backend-admission)).
   On a Linux host the `local` backend enforces the path classes, a
   restricted `host-view`, `mode`, an egress allowlist, brokered egress and the
-  `pids`/`memory`/`cpu` limits, and `ah sandbox` enforces `tmpfs-size`. It
+  `pids`/`memory`/`cpu` limits, and both `ah sandbox` and `ah agent start`
+  enforce `tmpfs-size` (default: half the resolved `memory-max`). It
   refuses, with `sandbox_field_not_enforced`, each value it does not
   enforce, naming the field and the value: `allow-containers no`,
   `allow-vms no`, `debug no`, a `mmap-exec` policy other than `allow` and a
-  `mmap-exec` allowlist on both `ah sandbox` and `ah agent start`, and on
-  `ah agent start` any `tmpfs-size` other than the default (half the
-  resolved `memory-max`). The defaults are always admitted, and so is
+  `mmap-exec` allowlist on both `ah sandbox` and `ah agent start`. The
+  defaults are always admitted, and so is
   `allow-kvm yes`. Both values of `allow-escape` are admitted, though no
   launcher reads it. It refuses an `io-max` throttle and a `confinement`
   profile (which runs only through the grant router). The refusal applies
@@ -256,7 +256,7 @@ as `ah sandbox` documents them.
 - `--allow-network <BOOL>`:
   Allow network egress (default: `no` / `false`). On Linux, unprivileged NAT egress is provided via `slirp4netns` or network namespaces.
 - `--allow-containers <BOOL>`:
-  Enable rootless container runtime device access inside the sandbox (`/dev/fuse`, container storage directories). Host Docker sockets are never exposed. Defaults to the profile's `containers` (`true` for the built-in `local`). On Linux `local`, `no` is refused with exit code `2` (`sandbox_field_not_enforced`): it does not stop the workload from creating user namespaces.
+  Enable rootless container runtime device access inside the sandbox (`/dev/fuse`, container storage directories). Host Docker sockets are never exposed. Defaults to the profile's `containers` (`true` for the built-in `local`). On Linux `local`, `yes` exposes the host's `/dev/fuse` under both `ah sandbox` and `ah agent start` (with the launchers built on it), and `no` is refused with exit code `2` (`sandbox_field_not_enforced`): it does not stop the workload from creating user namespaces.
 - `--allow-vms <BOOL>`:
   Permit nested virtual machine workloads inside the sandbox using user-mode networking. Defaults to the profile's `vm` (`true` for the built-in `local`). On Linux `local`, `no` is refused with exit code `2` (`sandbox_field_not_enforced`): no launcher reads it.
 - `--docker-api <BOOL>` `[status:approved]`:
@@ -293,7 +293,7 @@ as `ah sandbox` documents them.
 - `--blacklist <PATH>`:
   Explicitly block/hide paths inside the sandbox view. Added to the platform-default blacklists (`~/.ssh`, `~/.aws`, `~/.gnupg`, Keychains, etc.).
 - `--tmpfs-size <SIZE>`:
-  Size ceiling for isolated `/tmp` tmpfs mount (e.g., `256m`, `1G`, `2G`). `ah sandbox` applies it. `ah agent start` (and the launchers built on it) refuses a value other than the default with exit code `2` (`sandbox_field_not_enforced`), since its `/tmp` keeps a fixed size.
+  Size ceiling for isolated `/tmp` tmpfs mount (e.g., `256m`, `1G`, `2G`; `0` mounts no private `/tmp`). Defaults to half the resolved `memory-max`. `ah sandbox` and `ah agent start` (with the launchers built on it) both apply it.
 - `--branch <BRANCH_ID>`:
   Attach to an existing AgentHarborFS branch instead of provisioning a fresh one, allowing persistent branch state across sandbox invocations.
 - `--agentharborfs-socket <PATH>`:

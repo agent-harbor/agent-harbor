@@ -11,6 +11,7 @@
  */
 
 import { Show, type JSX } from 'solid-js';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 import { EnhancedUsagePage } from '@agent-harbor/platform-contract/usage';
 
 import { HostedOnlyRoute } from '../../components/platform/HostedOnlyRoute';
@@ -22,9 +23,9 @@ function CoreUsageView(): JSX.Element {
   return (
     <div class="space-y-6" data-testid="core-usage-view">
       <div>
-        <h2 class="text-xl font-semibold text-heading">Usage Statistics</h2>
+        <h2 class="text-xl font-semibold text-heading">{format(t`Usage Statistics`)}</h2>
         <p class="mt-1 text-sm text-secondary">
-          Monitor your resource usage and quota consumption.
+          {format(t`Monitor your resource usage and quota consumption.`)}
         </p>
       </div>
       <PortalUsageChart />
@@ -34,11 +35,11 @@ function CoreUsageView(): JSX.Element {
 
 export function UsagePageView(props: { vm: UsagePageVM }): JSX.Element {
   return (
-    <HostedOnlyRoute areaLabel="Usage statistics">
+    <HostedOnlyRoute areaLabel={format(t`Usage statistics`)}>
       <Show when={props.vm.billing()} fallback={<CoreUsageView />}>
         <Show
           when={props.vm.orgId()}
-          fallback={<NoOrganization title="Usage Statistics" testId="usage-no-org" />}
+          fallback={<NoOrganization title={t`Usage Statistics`} testId="usage-no-org" />}
         >
           {orgId => <EnhancedUsagePage api={props.vm.api} orgId={orgId()} />}
         </Show>

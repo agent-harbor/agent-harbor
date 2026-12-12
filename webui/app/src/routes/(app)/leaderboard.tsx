@@ -10,6 +10,7 @@
  */
 
 import { Title, Meta } from '@solidjs/meta';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 import { LeaderboardPageView } from '../../pages/leaderboard/LeaderboardPageView';
 import { createLeaderboardPageVM } from '../../pages/leaderboard/leaderboard-page-vm';
 import { useLeaderboardServices } from '../../pages/leaderboard/services-context';
@@ -18,8 +19,11 @@ export default function LeaderboardPage() {
   const vm = createLeaderboardPageVM(useLeaderboardServices());
   return (
     <>
-      <Title>Agent Harbor — Leaderboard</Title>
-      <Meta name="description" content="LLM model rankings based on arena battle results" />
+      <Title>{format(t`Agent Harbor — Leaderboard`)}</Title>
+      <Meta
+        name="description"
+        content={format(t`LLM model rankings based on arena battle results`)}
+      />
       <LeaderboardPageView {...vm} />
     </>
   );
