@@ -335,11 +335,17 @@ printf 'done\tyes\n' >> "$report"
     pub fn run(&self, mut command: Command, timeout: Duration) -> io::Result<SandboxProbeOutcome> {
         let stdout = self.scratch.join(format!("sandbox-probe-{}.out", self.nonce));
         let stderr = self.scratch.join(format!("sandbox-probe-{}.err", self.nonce));
-        let spawned = command
+        let command = command
             .stdin(Stdio::null())
             .stdout(std::fs::File::create(&stdout)?)
-            .stderr(std::fs::File::create(&stderr)?)
-            .spawn();
+            .stderr(std::fs::File::create(&stderr)?);
+        // Only its streams: no descriptor of the recorder's (#666). A probe
+        // that cannot be prepared is judged as one that cannot be launched.
+        #[cfg(unix)]
+        let spawned =
+            crate::child_fds::only_standard_streams(command).and_then(|command| command.spawn());
+        #[cfg(not(unix))]
+        let spawned = command.spawn();
         let mut timed_out = false;
         let launch_error = match spawned {
             Ok(mut child) => {

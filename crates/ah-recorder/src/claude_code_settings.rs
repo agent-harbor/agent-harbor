@@ -374,12 +374,18 @@ fn search_preference_domain(
     if !plist.is_file() {
         return None;
     }
-    let converted = std::process::Command::new("plutil")
+    let mut command = std::process::Command::new("plutil");
+    command
         .args(["-convert", "json", "-o", "-"])
         .arg(plist)
         .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .reliable_output();
+        .stderr(std::process::Stdio::null());
+    // Only its streams: no descriptor of the recorder's (#666).
+    #[cfg(unix)]
+    let converted = crate::child_fds::only_standard_streams(&mut command)
+        .and_then(|command| command.reliable_output());
+    #[cfg(not(unix))]
+    let converted = command.reliable_output();
     let reason = match converted {
         Ok(output) if output.status.success() => {
             document_env_keys(&String::from_utf8_lossy(&output.stdout), wanted)

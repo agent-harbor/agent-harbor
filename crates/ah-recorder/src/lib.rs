@@ -14,6 +14,10 @@
 /// protected shell).
 /// @spec specs/Agent-Safety-Prompts.md § "Coverage gaps"
 pub mod agent_shell;
+/// Exactly the descriptors a child of the recorder receives, and the macOS
+/// spawn that closes every other one in the child (#666).
+#[cfg(unix)]
+pub mod child_fds;
 /// The settings documents Claude Code merges, enumerated once and read
 /// fail-closed, shared by the two parts of Agent Harbor that ask different
 /// questions of the same files.

@@ -425,11 +425,14 @@ impl PropagationSelfTest {
         let stderr_path = self.scratch.join(format!("propagation-stderr-{}", hex(&route.nonce)));
         let stdout_path = self.scratch.join(format!("propagation-stdout-{}", hex(&route.nonce)));
         let mut command = make_command(&argv);
-        let mut child = command
+        let command = command
             .stdin(Stdio::null())
             .stdout(std::fs::File::create(&stdout_path)?)
-            .stderr(std::fs::File::create(&stderr_path)?)
-            .spawn()?;
+            .stderr(std::fs::File::create(&stderr_path)?);
+        // Only its streams: no descriptor of the recorder's (#666).
+        #[cfg(unix)]
+        let command = crate::child_fds::only_standard_streams(command)?;
+        let mut child = command.spawn()?;
         let deadline = Instant::now() + timeout;
         let mut timed_out = false;
         loop {

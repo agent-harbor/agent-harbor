@@ -949,6 +949,18 @@ jobs:
         # above continues to compile the complete workspace.
         run: just test-rust-unit-shard ${{ matrix.shard }} ${{ matrix.total }}
 
+      # #666: on macOS the recorder spawns every child with `posix_spawn` and
+      # POSIX_SPAWN_CLOEXEC_DEFAULT, so it holds exactly its allowlist even
+      # while other threads accept connections and receive descriptors that
+      # macOS cannot create close-on-exec. The tests that prove it under that
+      # concurrency (`child_fds::macos_tests`) compile only on macOS; this step
+      # names them, so a change to the shard's filter cannot drop them
+      # silently, and `--no-tests=fail` keeps a rename from turning it into a
+      # run of nothing.
+      - name: Run the recorder's macOS child-descriptor tests (#666)
+        if: ${{ !cancelled() && matrix.shard == 1 && matrix.name == 'aarch64-darwin' }}
+        run: just test-rust-package-focused ah-recorder -E 'binary_id(=ah-recorder) & test(/^child_fds::/)' --no-tests=fail
+
       - name: Run session inspection HTTP regressions
         if: matrix.shard == 1 && matrix.name == 'x86_64-linux'
         run: |

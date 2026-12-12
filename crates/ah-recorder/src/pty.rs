@@ -949,7 +949,18 @@ impl PtyRecorder {
         let pair = pty_system.openpty(pty_size).context("Failed to create PTY")?;
 
         let cmd_builder = Self::build_pty_command(cmd, args, &config);
-        // Spawn child process
+        // Spawn the child with exactly the slave as its descriptors (#666).
+        // On macOS another thread's relay connection or received descriptor
+        // can still be inheritable at this instant (no `accept4`,
+        // `SOCK_CLOEXEC` or `MSG_CMSG_CLOEXEC` there), so the child is exec'd
+        // with `posix_spawn` and `POSIX_SPAWN_CLOEXEC_DEFAULT` and an explicit
+        // allowlist (`crate::child_fds`). Elsewhere portable-pty's spawn
+        // closes every descriptor above stderr in the forked child before it
+        // execs.
+        #[cfg(target_os = "macos")]
+        let child = crate::child_fds::macos::spawn_pty_child(pair.master.as_ref(), &cmd_builder)
+            .context("Failed to spawn command in PTY")?;
+        #[cfg(not(target_os = "macos"))]
         let child = pair
             .slave
             .spawn_command(cmd_builder)
