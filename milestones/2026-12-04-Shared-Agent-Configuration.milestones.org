@@ -1969,7 +1969,9 @@ lets =ah muse= start, logged in, on every fleet host.
   =ah credentials add muse= (API key from stdin), sealing into the vault and
   =push=/=pull=/=sync=; =ah muse= on any host uses the synced credential
   through its session-private file backend.
-  (Delivered 2026-12-11, uncommitted, for review. The macOS Keychain read is
+  (Delivered 2026-12-11; landed on agents 2026-12-12 as a2d06f1cdcb4 (specs),
+  86bf0b5a536f (code and tests), 93e5aae6738d and 0e807f35f7a3 (plan) and
+  712c16e43bb2 (issue). The macOS Keychain read is
   not built: its item name is unknown (Muse.md Q5), so the import refuses a
   Keychain login with the command that signs in once more into a file and
   imports that; see Implementation Details. The Meta-account login is synced
@@ -2039,6 +2041,7 @@ lets =ah muse= start, logged in, on every fleet host.
 - =ah-domain-types model_defaults::tests::default_model_ids_have_one_source_of_truth= is pre-existing: on a clean worktree detached at origin/agents 21762cb88c9 (platform submodule initialised), =just test-rust-package-focused ah-domain-types default_model_ids_have_one_source_of_truth= 1 run, 1 failed, exit 100, with 201 scattered literals (none in a file SAC-M15 changes). It is =issues/2026-11-17-the-account-limits-plan-worth-code-trips-the-model-defaults-single-source-guard.org= (open), so no new issue.
 - The implementer's last run (2026-12-11) failed =sac_m15_refresh_does_not_strand_other_holders= with credential_kind null for the login without a refresh token. The sources were byte-identical to the pre-mutation backup; after touching them, a fresh build passed 4 of 4, and re-applying that mutation (the Meta-account-login arm of =CredentialKind::classify= disabled) reproduced the exact failure: the failing run had reused a build of the mutation.
 - Defect fixed in review: =start.rs= at 1052071 bytes failed =check-added-large-files= (1 MiB) and refused the code commit. The Muse launch-home helpers and =credential_shapes_compatible= moved to =start_home_credential_files.rs= (=start.rs= now 1047683 bytes); the hook is the regression guard. The code commit's hook run (cargo fmt, clippy on the touched packages and their dependents) passed.
+- Landing (2026-12-12): rebased onto origin/agents 0b01509d861b, whose incoming =ah-cli= changes were browser-only: =sac_m15_muse_credentials= 4 passed, 0 skipped, exit 0 (real Muse ran); rebased again onto 3450100e859b (no change to the credential, agent-launch or onboarding code); the pre-push gate, whole-workspace clippy included, passed; pushed as a2d06f1cdcb4..0e807f35f7a3.
 - Other review corrections: =specs/Credential-Automation.md= intro range now reads =CRED-AREQ1=–=CRED-AREQ14=; the operator step above now names Muse.md Q3 (whether the macOS file backend avoids every Keychain access).
 
 *** Implementation Details
