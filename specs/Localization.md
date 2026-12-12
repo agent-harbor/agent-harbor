@@ -827,9 +827,12 @@ keyboard-operation descriptions become `tui` messages. The spinner's `Alt` text 
 correctly. Under a right-to-left locale the TUI mirrors its panel order and alignment;
 shaping text inside a cell is left to the terminal.
 
-- **One localizer per process.** `ah_tui::l10n` resolves the interface language once,
-  when `ah tui` starts (`init`, from `locale` and `l10n.dir`; refusals are logged), and
-  falls back to the environment when nothing called it (an attach). Views format a
+- **One localizer per process.** `ah_tui::l10n` resolves the interface language once
+  per `ah` process: `main.rs` calls `init` for every command after loading the
+  configuration (`locale` and `l10n.dir`; refusals are logged), so the dashboard, the
+  recorder's palette and an attach all follow the configured locale. It falls back to the
+  environment when nothing called `init` (a test, or a binary that loads no
+  configuration). Views format a
   `Msg` with `l10n::tr` where ratatui needs text. A test renders another locale with
   `with_localizer`, which overrides the localizer on its own thread only.
 - **Keyboard operations.** Each `KeyboardOperation` has a `tui-keyboard-<operation>`
@@ -1058,6 +1061,18 @@ this spec.
 ◐ `crates/ah-l10n`, `crates/ah-l10n-macros` and the fixture consumer `crates/ah-l10n-tests`
 implement [ah-l10n](#ah-l10n-rust) (L10N.T5); `l10n/tools/l10n_vectors.py` writes
 `l10n/key-vectors.toml` and `l10n/pseudo-vectors.toml`; the `locale` and `l10n.dir` keys
-are declared ([Configuration.md](Configuration.md)). The TUI (L10N.F1) is in progress: `ah_tui::l10n`
-and the keyboard-operation descriptions are `tui` messages; its other text is not. Not yet implemented:
-`webui/shared/src/l10n/` and every surface's catalogs ([Catalog layout](#catalog-layout)).
+are declared ([Configuration.md](Configuration.md)).
+
+The TUI (L10N.F1) is in progress: `ah_tui::l10n` and the keyboard-operation descriptions
+are `tui` messages; its other text is not yet, and it neither mirrors under a
+right-to-left locale nor lays out double-width text.
+
+The Slint launcher (L10N.F2) is in progress: its `.slint` text is `@tr()` with a German
+catalog and the generated pseudo-locale catalogs, and the tray menu's fixed items are
+`launcher` messages. Not yet: no `.slint` layout reads `Locale.right-to-left`, so `ar-XB`
+is not mirrored; the tray's changing rows (the shortcut failures, "Needs your input",
+"Fleet"), its tooltips and the notifications are English; the launcher reads no
+configuration file, so the `locale` key reaches it only as `AH_LOCALE`.
+
+Not yet implemented: `webui/shared/src/l10n/` and every surface's catalogs other than the
+launcher's German ([Catalog layout](#catalog-layout)).

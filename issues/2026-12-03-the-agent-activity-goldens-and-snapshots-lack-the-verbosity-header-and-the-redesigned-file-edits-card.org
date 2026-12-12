@@ -54,13 +54,77 @@
   The L10N.F1 baseline run on nixos-ci-bare-001 (agent-harbor @ 1b6366b311, no ah-tui
   change; =just test-rust-package-focused ah-tui= over twelve binaries, =AH_LOCALE=en=):
   1828 tests, 121 failed. 74 are this issue's Agent Activity snapshots, whose header ends
-  in "· Default". The rest: 19 =scenario_tests= (see
-  [[file:2026-11-01-runcmd-fixtures-name-command-which-mock-agent-never-reads-so-119-scenario-commands-run-as-sh-c-empty.org]]),
-  the model and arena default tests (see
-  [[file:2026-11-01-ah-tui-model-and-arena-tests-expect-claude-opus-and-gpt-5-2-codex-but-the-model-defaults-name-claude-fable-and-gpt-6-astra.org]]),
-  10 =snapshot_indicator_integration=, 4 =native_question_answer_followups= and 4
-  =dashboard_integration_tests=, not investigated. The same tests fail with the L10N.F1
-  change, which therefore changed no rendering.
+  in "· Default". The same tests fail with the L10N.F1 change, which changed no
+  rendering. The failures by binary:
+
+  #+begin_example
+   74 ah-tui::agent_activity
+   19 ah-tui::scenario_tests
+   10 ah-tui::snapshot_indicator_integration
+    4 ah-tui::dashboard_integration_tests
+    4 ah-tui::native_question_answer_followups
+    2 ah-tui::arena_opponent_defaults_tests
+    2 ah-tui::dashboard_view_render
+    2 ah-tui::model_viewmodel_tests
+    1 ah-tui
+    1 ah-tui::dashboard_defaults_tests
+    1 ah-tui::event_loop_harness_tests
+    1 ah-tui::prd_input_tests
+  #+end_example
+
+  The 47 failures outside =agent_activity= were not investigated; whether any of them
+  is one of the open 2026-11-01 issues (the model and arena defaults, the scenario
+  fixtures) is not established. They are:
+
+  #+begin_example
+  ah-tui::arena_opponent_defaults_tests arena_opponent_prefers_claude_opus_when_available
+  ah-tui::arena_opponent_defaults_tests arena_opponent_prefers_gpt_5_2_codex_for_claude_primary
+  ah-tui::dashboard_defaults_tests test_default_fallback_labels_include_claude_opus
+  ah-tui::dashboard_integration_tests ds011_draft_card_text_entry
+  ah-tui::dashboard_integration_tests e2e_tui_analytics_screen_from_dashboard
+  ah-tui::dashboard_integration_tests settings_dialog_via_options_click
+  ah-tui::dashboard_integration_tests shift_enter_multiline_pty
+  ah-tui::dashboard_view_render renders_footer_bar_settings_modal
+  ah-tui::dashboard_view_render renders_settings_dialog_general_tab
+  ah-tui::event_loop_harness_tests ds030_claude_opus_in_model_list
+  ah-tui::model_viewmodel_tests viewmodel_tests::test_model_selection_groups_codex_models_under_provider_in_descending_order
+  ah-tui::model_viewmodel_tests viewmodel_tests::test_model_selection_modal_creation
+  ah-tui::native_question_answer_followups duplicate_answer_during_confirmation_preserves_the_park
+  ah-tui::native_question_answer_followups human_answer_rejects_an_option_scrolled_out_of_view
+  ah-tui::native_question_answer_followups human_answer_timeout_keeps_the_same_question_retryable
+  ah-tui::native_question_answer_followups human_answer_uses_latest_terminal_focus
+  ah-tui::prd_input_tests mouse::deselect_agent_enter_preserves_remaining_selection
+  ah-tui record::foreground_resource_sampler_tests::foreground_recorder_samples_its_agents_cpu_and_io_to_the_otlp_collector
+  ah-tui::scenario_tests scenarios::command_execution::test_command_failure
+  ah-tui::scenario_tests scenarios::command_execution::test_command_start_chunk_end_flow
+  ah-tui::scenario_tests scenarios::command_execution::test_command_with_thoughts
+  ah-tui::scenario_tests scenarios::file_operations::test_file_edit
+  ah-tui::scenario_tests scenarios::file_operations::test_file_edit_with_thoughts
+  ah-tui::scenario_tests scenarios::file_operations::test_large_file_edit
+  ah-tui::scenario_tests scenarios::file_operations::test_multiple_file_edits
+  ah-tui::scenario_tests scenarios::thought_card::test_interleaved_thoughts_and_commands
+  ah-tui::scenario_tests scenarios::thought_card::test_long_thought
+  ah-tui::scenario_tests scenarios::thought_card::test_multiple_thoughts
+  ah-tui::scenario_tests scenarios::thought_card::test_single_thought
+  ah-tui::scenario_tests scenarios::thought_card::test_thought_with_reasoning
+  ah-tui::scenario_tests scenarios::user_input::test_conversation_flow
+  ah-tui::scenario_tests scenarios::user_input::test_long_user_input
+  ah-tui::scenario_tests scenarios::user_input::test_mixed_authors
+  ah-tui::scenario_tests scenarios::user_input::test_multiline_user_input
+  ah-tui::scenario_tests scenarios::user_input::test_multiple_user_inputs
+  ah-tui::scenario_tests scenarios::user_input::test_user_input
+  ah-tui::scenario_tests scenarios::user_input::test_user_input_custom_author
+  ah-tui::snapshot_indicator_integration snapshot_indicator_claude_code
+  ah-tui::snapshot_indicator_integration snapshot_indicator_codex_transparent_request_capture
+  ah-tui::snapshot_indicator_integration snapshot_indicator_codex_tui
+  ah-tui::snapshot_indicator_integration snapshot_indicator_cursor_agent_start_transparent_request_capture
+  ah-tui::snapshot_indicator_integration snapshot_indicator_cursor_transparent_request_capture
+  ah-tui::snapshot_indicator_integration snapshot_indicator_opencode
+  ah-tui::snapshot_indicator_integration snapshot_indicator_opencode_agent_start_transparent_request_capture
+  ah-tui::snapshot_indicator_integration snapshot_indicator_opencode_transparent_request_capture
+  ah-tui::snapshot_indicator_integration snapshot_indicator_opencode_tui
+  ah-tui::snapshot_indicator_integration snapshot_indicator_qwen_tui
+  #+end_example
 
 * Related
 
