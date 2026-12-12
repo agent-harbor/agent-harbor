@@ -40,6 +40,8 @@ export default defineConfig({
   timeout: 90_000,
   reporter: [['list']],
   use: {
+    // A developer's own locale never changes a test's result (specs/Localization.md § Tests).
+    locale: 'en-US',
     ...devices['Desktop Chrome'],
     browserName: 'chromium',
     headless: true,

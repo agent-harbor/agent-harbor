@@ -27,14 +27,18 @@ export type PoEntry = {
   comments: string[];
   references: string[];
   previous?: string;
+  /** An obsolete entry's `#~` lines, kept as they are so a rewrite keeps them. */
+  obsolete?: string[];
 };
 
 function unquote(line: string, where: string): string {
   const match = /^"((?:[^"\\]|\\.)*)"$/.exec(line.trim());
   if (!match) throw new Error(`${where}: expected a quoted string, got ${line.trim()}`);
-  return match[1].replace(/\\(.)/g, (_, c: string) =>
-    c === 'n' ? '\n' : c === 't' ? '\t' : c === 'r' ? '\r' : c,
-  );
+  return match[1].replace(/\\(.)/g, (_, c: string) => {
+    const escapes: Record<string, string> = { n: '\n', t: '\t', r: '\r', '"': '"', '\\': '\\' };
+    if (!(c in escapes)) throw new Error(`${where}: unknown escape \\${c}`);
+    return escapes[c];
+  });
 }
 
 /** Parses a PO file; the header entry (empty msgid) is returned with the rest. */
@@ -43,17 +47,27 @@ export function parsePo(text: string, name = 'catalog'): PoEntry[] {
   let entry: PoEntry = { id: '', str: '', flags: [], comments: [], references: [] };
   let field: 'ctx' | 'id' | 'str' | 'previous' | undefined;
   let started = false;
+  let seen = new Set<string>();
   const flush = () => {
     if (started) entries.push(entry);
     entry = { id: '', str: '', flags: [], comments: [], references: [] };
     field = undefined;
     started = false;
+    seen = new Set<string>();
   };
   text.split(/\r?\n/).forEach((raw, index) => {
     const where = `${name}:${index + 1}`;
     const line = raw.trimEnd();
     if (line.trim() === '') {
       flush();
+      return;
+    }
+    // A comment, flag or obsolete line after a msgstr starts the next entry,
+    // blank line or not, so a `#, fuzzy` never attaches to the entry above.
+    if (line.startsWith('#') && field === 'str') flush();
+    if (line.startsWith('#~')) {
+      (entry.obsolete ??= []).push(line);
+      started = true;
       return;
     }
     if (line.startsWith('#,')) {
@@ -75,6 +89,10 @@ export function parsePo(text: string, name = 'catalog'): PoEntry[] {
       field = 'previous';
       return;
     }
+    if (line.startsWith('#| "') && field === 'previous') {
+      entry.previous = (entry.previous ?? '') + unquote(line.slice(3), where);
+      return;
+    }
     if (line.startsWith('#')) {
       entry.comments.push(line.replace(/^#\.?\s?/, ''));
       return;
@@ -91,6 +109,8 @@ export function parsePo(text: string, name = 'catalog'): PoEntry[] {
       if ((name2 === 'msgctxt' || name2 === 'msgid') && field === 'str') flush();
       started = true;
       field = name2 === 'msgctxt' ? 'ctx' : name2 === 'msgid' ? 'id' : 'str';
+      if (seen.has(field)) throw new Error(`${where}: ${name2} given twice in one entry`);
+      seen.add(field);
       const value = unquote(rest, where);
       if (field === 'ctx') entry.ctx = value;
       else entry[field] = value;
@@ -159,12 +179,21 @@ export function poHeader(language: string): string {
 export function writePo(language: string, entries: readonly PoEntry[]): string {
   const blocks = [poHeader(language)];
   for (const entry of entries) {
+    if (entry.obsolete) {
+      blocks.push(entry.obsolete.join('\n'));
+      continue;
+    }
     if (entry.id === '' && entry.ctx === undefined) continue;
     const lines: string[] = [];
     for (const comment of entry.comments) lines.push(`#. ${comment}`);
     for (const reference of entry.references) lines.push(`#: ${reference}`);
     if (entry.flags.length) lines.push(`#, ${entry.flags.join(', ')}`);
-    if (entry.previous !== undefined) lines.push(`#| msgid ${quote(entry.previous)}`);
+    // Every line of a multi-line previous msgid carries the `#| ` marker.
+    if (entry.previous !== undefined) {
+      quote(entry.previous)
+        .split('\n')
+        .forEach((line, i) => lines.push(i === 0 ? `#| msgid ${line}` : `#| ${line}`));
+    }
     if (entry.ctx !== undefined) lines.push(`msgctxt ${quote(entry.ctx)}`);
     lines.push(`msgid ${quote(entry.id)}`);
     lines.push(`msgstr ${quote(entry.str)}`);
