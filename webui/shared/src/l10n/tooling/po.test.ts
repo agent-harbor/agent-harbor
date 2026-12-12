@@ -64,4 +64,37 @@ describe('l10n PO catalogs', () => {
       /\.match/,
     );
   });
+
+  it('attaches a flag after a msgstr to the next entry, never the one above', () => {
+    const entries = parsePo('msgid "A"\nmsgstr "a"\n#, fuzzy\nmsgid "B"\nmsgstr "b"\n');
+    expect(entries.map(e => [e.id, e.flags])).toEqual([
+      ['A', []],
+      ['B', ['fuzzy']],
+    ]);
+    // So the unconfirmed B is left out and the confirmed A is kept.
+    expect(Object.values(compilePo(entries))).toEqual(['a']);
+  });
+
+  it('refuses a repeated keyword and an unknown escape', () => {
+    expect(() => parsePo('msgid "A"\nmsgid "B"\nmsgstr ""\n')).toThrow(/given twice/);
+    expect(() => parsePo('msgid "A\\q"\nmsgstr ""\n')).toThrow(/unknown escape/);
+  });
+
+  it('keeps obsolete entries and writes a multi-line previous msgid with #| on each line', () => {
+    const text = `${'msgid ""\nmsgstr ""\n"Language: de\\n"\n"Content-Type: text/plain; charset=UTF-8\\n"\n"X-L10N-Format: messageformat-2\\n"'}
+
+#, fuzzy
+#| msgid ""
+#| "line one\\n"
+#| "line two"
+msgid "Line one"
+msgstr "Zeile eins"
+
+#~ msgid "Gone"
+#~ msgstr "Weg"
+`;
+    const entries = parsePo(text);
+    expect(entries.find(e => e.id === 'Line one')?.previous).toBe('line one\nline two');
+    expect(writePo('de', entries)).toBe(text);
+  });
 });

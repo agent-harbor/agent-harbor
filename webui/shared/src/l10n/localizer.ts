@@ -120,7 +120,13 @@ export class Localizer {
         }
       }
     }
-    return this.formatter(SOURCE_LOCALE, msg.source).format(msg.args as Record<string, unknown>);
+    try {
+      return this.formatter(SOURCE_LOCALE, msg.source).format(msg.args as Record<string, unknown>);
+    } catch {
+      // English source that does not format (a build that skipped the plugin's
+      // checks): show it as written rather than throw inside a render.
+      return msg.source;
+    }
   }
 
   private formatPseudo(msg: Msg): string {
@@ -129,7 +135,11 @@ export class Localizer {
       msg.args as Record<string, unknown>,
     )) {
       if (part.type === 'text') parts.push({ text: String(part.value) });
-      else if (part.type === 'bidiIsolation') continue;
+      // Markup has no text of its own, and isolation is the transform's job.
+      else if (part.type === 'bidiIsolation' || part.type === 'markup') continue;
+      // An expression that failed to format shows its source, as format() does.
+      else if (part.type === 'fallback')
+        parts.push({ placeholder: `{${String((part as { source?: unknown }).source ?? '')}}` });
       else if ('parts' in part && Array.isArray(part.parts))
         parts.push({
           placeholder: part.parts.map((p: { value?: unknown }) => String(p.value ?? '')).join(''),
