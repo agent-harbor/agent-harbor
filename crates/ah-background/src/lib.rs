@@ -47,6 +47,7 @@ mod animation;
 mod audio;
 pub mod autostart;
 pub mod fleet_popup;
+pub mod l10n;
 mod mentions;
 mod notifications;
 pub mod quit_request;
@@ -935,6 +936,12 @@ impl LauncherController {
         configure_native_window: bool,
     ) -> anyhow::Result<Self> {
         let ui = LauncherWindow::new().context("failed to create Slint launcher window")?;
+        // The `.slint` text follows the process's interface language, and the
+        // layouts its direction (specs/Localization.md § Slint launcher).
+        crate::l10n::select_slint_translation();
+        ui.global::<Locale>().set_right_to_left(
+            crate::l10n::localizer().direction() == ah_l10n::Direction::RightToLeft,
+        );
         let view_model = Arc::new(Mutex::new(view_model));
         configure_launcher_visuals(&ui);
         sync_view_model_to_ui(&ui, &lock_view_model(&view_model));
@@ -1240,6 +1247,12 @@ impl LauncherController {
     /// integrations that need platform-window metadata.
     pub fn window(&self) -> &slint::Window {
         self.ui.window()
+    }
+
+    /// The launcher's Slint component, for tests that read its element tree.
+    #[doc(hidden)]
+    pub fn ui_for_test(&self) -> &LauncherWindow {
+        &self.ui
     }
 
     /// Show the launcher window.

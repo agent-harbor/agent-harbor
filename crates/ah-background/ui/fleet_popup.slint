@@ -520,7 +520,7 @@ export component FleetPopupWindow inherits Window {
     out property <length> content-height: column.preferred-height;
     out property <length> popup-height: min(self.content-height, FleetPopupStyle.max-height);
 
-    title: "Fleet overview";
+    title: @tr("Fleet overview");
     no-frame: true;
     width: FleetPopupStyle.width;
     preferred-height: self.popup-height;

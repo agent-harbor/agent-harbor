@@ -6,7 +6,7 @@ import { Theme, Pressable } from "common.slint";
 
 // Rust reaches every window and the shared tokens through this one compiled
 // root (build.rs compiles only this file).
-export { Theme } from "common.slint";
+export { Theme, Locale } from "common.slint";
 export { FleetPopupWindow, FleetPopupStyle, FleetPopupRow, FleetPlotLine, FleetPopupLink } from "fleet_popup.slint";
 
 export struct AutocompleteRow {
@@ -210,7 +210,7 @@ component MentionChipItem inherits Rectangle {
                 height: 18px;
                 border-radius: 5px;
                 takes-focus: false;
-                label: "Remove " + root.text;
+                label: @tr("Remove {}", root.text);
                 background: self.has-hover ? Theme.hover : transparent;
                 clicked => {
                     root.remove();
@@ -341,7 +341,7 @@ component PanelRowItem inherits Rectangle {
                 height: 20px;
                 border-radius: 5px;
                 takes-focus: false;
-                label: "Decrease " + root.item.label;
+                label: @tr("Decrease {}", root.item.label);
                 background: self.has-hover ? Theme.hover : transparent;
                 clicked => {
                     root.adjust(-1);
@@ -374,7 +374,7 @@ component PanelRowItem inherits Rectangle {
                 height: 20px;
                 border-radius: 5px;
                 takes-focus: false;
-                label: "Increase " + root.item.label;
+                label: @tr("Increase {}", root.item.label);
                 background: self.has-hover ? Theme.hover : transparent;
                 clicked => {
                     root.adjust(1);
@@ -611,7 +611,7 @@ export component LauncherWindow inherits Window {
                             single-line: false;
                             wrap: word-wrap;
                             read-only: root.submitting;
-                            accessible-label: root.is-chat ? "Message to web chat services" : "Message to the workspace manager";
+                            accessible-label: root.is-chat ? @tr("Message to web chat services") : @tr("Message to the workspace manager");
 
                             // Keep the caret visible once the prompt outgrows the
                             // composer and starts to scroll.
@@ -665,7 +665,7 @@ export component LauncherWindow inherits Window {
                         x: flick.x;
                         y: flick.y;
                         width: flick.width;
-                        text: root.is-chat ? "Ask one or more services…  @ to pick services, / for research" : "Tell the workspace manager what to do…  @ for agents and files, / for workflows";
+                        text: root.is-chat ? @tr("Ask one or more services…  @ to pick services, / for research") : @tr("Tell the workspace manager what to do…  @ for agents and files, / for workflows");
                         color: Theme.faint;
                         font-size: 15px;
                         overflow: elide;
@@ -683,7 +683,7 @@ export component LauncherWindow inherits Window {
                         border-radius: 8px;
                         background: row.highlighted ? Theme.fill : row-touch.has-hover ? Theme.hover : transparent;
                         accessible-role: list-item;
-                        accessible-label: row.label + ", " + row.kind-label;
+                        accessible-label: @tr("{0}, {1}", row.label, row.kind-label);
 
                         row-touch := TouchArea {
                             clicked => {
@@ -809,14 +809,14 @@ export component LauncherWindow inherits Window {
                                     width: 52px;
                                     height: 26px;
                                     border-radius: 6px;
-                                    label: "Stop audio";
+                                    label: @tr("Stop audio");
                                     background: self.has-hover ? Theme.hover : transparent;
                                     clicked => {
                                         root.desktop-stop-audio();
                                     }
 
                                     Text {
-                                        text: "Stop";
+                                        text: @tr("Stop");
                                         color: Theme.muted;
                                         font-size: 12.5px;
                                     }
@@ -869,14 +869,14 @@ export component LauncherWindow inherits Window {
                                     width: 52px;
                                     height: 26px;
                                     border-radius: 6px;
-                                    label: "Stop screen context";
+                                    label: @tr("Stop screen context");
                                     background: self.has-hover ? Theme.hover : transparent;
                                     clicked => {
                                         root.desktop-stop-screen-context();
                                     }
 
                                     Text {
-                                        text: "Stop";
+                                        text: @tr("Stop");
                                         color: Theme.muted;
                                         font-size: 12.5px;
                                     }
@@ -914,7 +914,7 @@ export component LauncherWindow inherits Window {
                                         height: 18px;
                                         border-radius: 5px;
                                         takes-focus: false;
-                                        label: "Delete " + artifact.label;
+                                        label: @tr("Delete {}", artifact.label);
                                         background: self.has-hover ? Theme.hover : transparent;
                                         clicked => {
                                             root.desktop-delete-artifact(artifact.id);
@@ -968,7 +968,7 @@ export component LauncherWindow inherits Window {
                             }
 
                             status-text := Text {
-                                text: root.submission-error != "" ? root.submission-error : root.submitting ? (root.is-chat ? "Sending…" : "Handing the task to Agent Harbor…") : root.submission-notice;
+                                text: root.submission-error != "" ? root.submission-error : root.submitting ? (root.is-chat ? @tr("Sending…") : @tr("Handing the task to Agent Harbor…")) : root.submission-notice;
                                 color: Theme.text;
                                 font-size: 12.5px;
                                 vertical-alignment: center;
@@ -983,14 +983,14 @@ export component LauncherWindow inherits Window {
                                     width: 60px;
                                     height: 26px;
                                     border-radius: 6px;
-                                    label: "Error details";
+                                    label: @tr("Error details");
                                     background: self.has-hover ? Theme.hover : transparent;
                                     clicked => {
                                         root.show-error-details();
                                     }
 
                                     Text {
-                                        text: "Details";
+                                        text: @tr("Details");
                                         color: Theme.muted;
                                         font-size: 12.5px;
                                     }
@@ -1004,7 +1004,7 @@ export component LauncherWindow inherits Window {
                                     width: 56px;
                                     height: 26px;
                                     border-radius: 6px;
-                                    label: "Retry";
+                                    label: @tr("Retry");
                                     background: Theme.surface;
                                     border-width: 1px;
                                     border-color: Theme.line;
@@ -1013,7 +1013,7 @@ export component LauncherWindow inherits Window {
                                     }
 
                                     Text {
-                                        text: "Retry";
+                                        text: @tr("Retry");
                                         color: Theme.text;
                                         font-size: 12.5px;
                                         font-weight: 600;
@@ -1051,8 +1051,8 @@ export component LauncherWindow inherits Window {
                                 padding: 2px;
 
                                 Segment {
-                                    text: "Task";
-                                    label: "Task mode";
+                                    text: @tr("Task");
+                                    label: @tr("Task mode");
                                     selected: !root.is-chat;
                                     clicked => {
                                         root.mode-selected("coding");
@@ -1060,8 +1060,8 @@ export component LauncherWindow inherits Window {
                                 }
 
                                 Segment {
-                                    text: "Chat";
-                                    label: "Web chat mode";
+                                    text: @tr("Chat");
+                                    label: @tr("Web chat mode");
                                     selected: root.is-chat;
                                     clicked => {
                                         root.mode-selected("chat");
@@ -1076,7 +1076,7 @@ export component LauncherWindow inherits Window {
 
                         if !root.is-chat: ToolbarChip {
                             text: root.workspace-label;
-                            label: "Workspace: " + root.workspace-label;
+                            label: @tr("Workspace: {}", root.workspace-label);
                             open: root.panel-kind == "workspace";
                             clicked => {
                                 root.open-panel("workspace");
@@ -1084,8 +1084,8 @@ export component LauncherWindow inherits Window {
                         }
 
                         if !root.is-chat: ToolbarChip {
-                            text: "Manager · " + root.manager-label;
-                            label: "Manager model: " + root.manager-label;
+                            text: @tr("Manager · {}", root.manager-label);
+                            label: @tr("Manager model: {}", root.manager-label);
                             open: root.panel-kind == "manager";
                             clicked => {
                                 root.open-panel("manager");
@@ -1094,7 +1094,7 @@ export component LauncherWindow inherits Window {
 
                         if root.is-chat: ToolbarChip {
                             text: root.service-summary;
-                            label: "Services: " + root.service-summary;
+                            label: @tr("Services: {}", root.service-summary);
                             emphasized: root.service-summary-from-prompt;
                             open: root.panel-kind == "services";
                             clicked => {
@@ -1104,7 +1104,7 @@ export component LauncherWindow inherits Window {
 
                         if root.is-chat: ToolbarChip {
                             text: root.profile-label;
-                            label: "Browser profile: " + root.profile-label;
+                            label: @tr("Browser profile: {}", root.profile-label);
                             open: root.panel-kind == "profile";
                             clicked => {
                                 root.open-panel("profile");
@@ -1117,7 +1117,7 @@ export component LauncherWindow inherits Window {
 
                         IconButton {
                             icon: Icons.sliders;
-                            label: "Options";
+                            label: @tr("Options");
                             active: root.panel-kind == "task-options" || root.panel-kind == "chat-options" || root.panel-kind == "repository" || root.panel-kind == "branch" || root.panel-kind == "agents";
                             clicked => {
                                 root.open-panel(root.is-chat ? "chat-options" : "task-options");
@@ -1132,7 +1132,7 @@ export component LauncherWindow inherits Window {
                             border-radius: 8px;
                             background: root.desktop-audio-stop-enabled ? Theme.accent-fill : mic-touch.has-hover ? Theme.hover : transparent;
                             accessible-role: button;
-                            accessible-label: "Hold to talk";
+                            accessible-label: @tr("Hold to talk");
 
                             mic-touch := TouchArea {
                                 pointer-event(event) => {
@@ -1162,7 +1162,7 @@ export component LauncherWindow inherits Window {
                             width: 32px;
                             height: 32px;
                             border-radius: 16px;
-                            label: root.is-chat ? "Send to services" : "Send to the workspace manager";
+                            label: root.is-chat ? @tr("Send to services") : @tr("Send to the workspace manager");
                             enabled: root.can-send;
                             background: root.can-send ? Theme.send : Theme.fill;
                             clicked => {
@@ -1241,7 +1241,7 @@ export component LauncherWindow inherits Window {
                                         height: 24px;
                                         border-radius: 6px;
                                         takes-focus: false;
-                                        label: "Back";
+                                        label: @tr("Back");
                                         background: self.has-hover ? Theme.hover : transparent;
                                         clicked => {
                                             root.panel-back();
