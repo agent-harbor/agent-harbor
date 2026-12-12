@@ -6093,24 +6093,23 @@ fn websocket_overload_handoff(
 }
 
 async fn write_websocket_plaintext_payload(
-    file: &mut Option<tokio::fs::File>,
+    body: &mut Option<PlaintextBody>,
     message: &WsMessage,
 ) -> Result<()> {
-    let Some(file) = file.as_mut() else {
+    let Some(body) = body.as_mut() else {
         return Ok(());
     };
     match message {
         WsMessage::Text(text) => {
-            file.write_all(text.as_bytes()).await?;
-            file.write_all(b"\n").await?;
+            body.write(text.as_bytes()).await?;
+            body.write(b"\n").await?;
         }
         WsMessage::Binary(bytes) => {
-            file.write_all(bytes).await?;
-            file.write_all(b"\n").await?;
+            body.write(bytes).await?;
+            body.write(b"\n").await?;
         }
         _ => {}
     }
-    file.flush().await?;
     Ok(())
 }
 
@@ -7102,7 +7101,7 @@ async fn write_http11_upstream_response_stream<W>(
     status: reqwest::StatusCode,
     headers: &reqwest::header::HeaderMap,
     response: reqwest::Response,
-    mut plaintext_body: Option<&mut tokio::fs::File>,
+    mut plaintext_body: Option<&mut PlaintextBody>,
     mut traffic: Option<&mut crate::traffic_capture::ObservedExchange>,
     note_stage: Option<ResponseNoteStage>,
     terminate_on_sse_terminal: bool,
@@ -7163,9 +7162,8 @@ where
         if let Some(populator) = allowlist_scan.as_mut() {
             populator.observe_and_insert(&chunk);
         }
-        if let Some(file) = plaintext_body.as_deref_mut() {
-            file.write_all(&chunk).await?;
-            file.flush().await?;
+        if let Some(body) = plaintext_body.as_deref_mut() {
+            body.write(&chunk).await?;
         }
         if let Some(traffic) = traffic.as_deref_mut() {
             traffic.push_response_bytes(&chunk);
@@ -7259,7 +7257,7 @@ where
 async fn send_h2_upstream_response_stream(
     send_stream: &mut h2::SendStream<Bytes>,
     response: reqwest::Response,
-    mut plaintext_body: Option<&mut tokio::fs::File>,
+    mut plaintext_body: Option<&mut PlaintextBody>,
     mut traffic: Option<&mut crate::traffic_capture::ObservedExchange>,
     note_stage: Option<ResponseNoteStage>,
     terminate_on_sse_terminal: bool,
@@ -7321,9 +7319,8 @@ async fn send_h2_upstream_response_stream(
         if let Some(populator) = allowlist_scan.as_mut() {
             populator.observe_and_insert(&chunk);
         }
-        if let Some(file) = plaintext_body.as_deref_mut() {
-            file.write_all(&chunk).await?;
-            file.flush().await?;
+        if let Some(body) = plaintext_body.as_deref_mut() {
+            body.write(&chunk).await?;
         }
         if let Some(traffic) = traffic.as_deref_mut() {
             traffic.push_response_bytes(&chunk);
@@ -7777,6 +7774,93 @@ struct PlaintextExchange {
     request_body_path: PathBuf,
     response_head_path: PathBuf,
     response_body_path: PathBuf,
+    /// `Some` for a credential exchange ([`is_credential_exchange`]): its
+    /// bodies are written through
+    /// [`ah_credentials::traffic_redaction::TrafficRedactor::redact_credential_exchange_body`],
+    /// with the credential values of its request headers known to the
+    /// redactor.
+    credential_exchange: Option<ah_credentials::traffic_redaction::TrafficRedactor>,
+}
+
+/// Whether an exchange is a credential exchange, whose `plaintext/` bodies
+/// are redacted field by field (`specs/LLM-Request-Capture.md` § "Captured
+/// Data Model"): one to a token endpoint host of the logins the proxy knows
+/// (`ah_domain_types::REMOTE_PROXY_AUTH_HOSTS`, e.g. `oauth2.googleapis.com`),
+/// one whose path ends in a `token` or `tokeninfo` segment (`/oauth/token`,
+/// `/v1/oauth/token`, Copilot's `/copilot_internal/v2/token`), or one whose
+/// request body is an OAuth token request
+/// ([`ah_credentials::traffic_redaction::carries_oauth_grant`]), which covers
+/// a token endpoint on any other host.
+fn is_credential_exchange(authority: Option<&str>, target: &str, body: &[u8]) -> bool {
+    if authority.is_some_and(crate::remote::auth_host::is_auth_host) {
+        return true;
+    }
+    let path = request_path(target);
+    let last_segment = path.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+    if last_segment.eq_ignore_ascii_case("token") || last_segment.eq_ignore_ascii_case("tokeninfo")
+    {
+        return true;
+    }
+    ah_credentials::traffic_redaction::carries_oauth_grant(body)
+}
+
+/// One `plaintext/` body file being written ([`PlaintextExchange`]).
+///
+/// An ordinary exchange's bytes go to the file as they arrive, unchanged:
+/// the recorder's fallback reads the files while they are still being
+/// written. A credential exchange's bytes are collected instead, and after
+/// each write the file holds the redaction of everything collected so far
+/// ([`ah_credentials::traffic_redaction::TrafficRedactor::redact_credential_exchange_body`]),
+/// so a body cut off mid-way leaves the withheld marker, never a prefix of a
+/// token. Collection stops past
+/// [`ah_credentials::traffic_redaction::MAX_CREDENTIAL_EXCHANGE_BODY`], where
+/// the body is withheld whole anyway.
+struct PlaintextBody {
+    file: tokio::fs::File,
+    credential_exchange: Option<CredentialExchangeBody>,
+}
+
+struct CredentialExchangeBody {
+    redactor: ah_credentials::traffic_redaction::TrafficRedactor,
+    collected: Vec<u8>,
+}
+
+impl PlaintextBody {
+    fn new(
+        file: tokio::fs::File,
+        credential_exchange: Option<&ah_credentials::traffic_redaction::TrafficRedactor>,
+    ) -> Self {
+        Self {
+            file,
+            credential_exchange: credential_exchange.map(|redactor| CredentialExchangeBody {
+                redactor: redactor.clone(),
+                collected: Vec::new(),
+            }),
+        }
+    }
+
+    /// Append `bytes` to the body and flush it to the file.
+    async fn write(&mut self, bytes: &[u8]) -> Result<()> {
+        use tokio::io::AsyncSeekExt;
+        match self.credential_exchange.as_mut() {
+            None => self.file.write_all(bytes).await?,
+            Some(credential) => {
+                let limit = ah_credentials::traffic_redaction::MAX_CREDENTIAL_EXCHANGE_BODY;
+                if credential.collected.len() > limit {
+                    return Ok(());
+                }
+                let room = (limit + 1).saturating_sub(credential.collected.len());
+                credential.collected.extend_from_slice(&bytes[..bytes.len().min(room)]);
+                let redacted =
+                    credential.redactor.redact_credential_exchange_body(&credential.collected);
+                self.file.set_len(0).await?;
+                self.file.seek(std::io::SeekFrom::Start(0)).await?;
+                self.file.write_all(redacted.text.as_bytes()).await?;
+            }
+        }
+        self.file.flush().await?;
+        Ok(())
+    }
 }
 
 impl PlaintextRecorder {
@@ -7815,18 +7899,42 @@ impl PlaintextRecorder {
         let response_head_path = prefix.with_extension("response.txt");
         let response_body_path = prefix.with_extension("response.body");
 
+        // `specs/LLM-Request-Capture.md` § "Captured Data Model": the
+        // plaintext files never hold a credential. A credential header keeps
+        // its name with a marker for a value, a credential-named query
+        // parameter likewise; every other header is written as received.
+        let headers: Vec<(&str, &str)> = headers.into_iter().collect();
         let mut request_head = String::new();
-        request_head.push_str(&format!("{method} {target} {protocol}\r\n"));
+        request_head.push_str(&format!(
+            "{method} {} {protocol}\r\n",
+            ah_credentials::traffic_redaction::redact_credential_query(target)
+        ));
         if let Some(authority) = authority {
             request_head.push_str(&format!(":authority: {authority}\r\n"));
         }
-        for (name, value) in headers {
+        for (name, value) in &headers {
             request_head.push_str(name);
             request_head.push_str(": ");
-            request_head.push_str(value);
+            request_head.push_str(&ah_credentials::traffic_redaction::credential_header_value(
+                name, value,
+            ));
             request_head.push_str("\r\n");
         }
         request_head.push_str("\r\n");
+        // A token exchange's bodies are redacted field by field; the
+        // exchange's own header credentials are known to the redactor, so an
+        // answer that echoes one (a token-info lookup) loses it too.
+        let credential_exchange = is_credential_exchange(authority, target, body).then(|| {
+            let mut redactor = ah_credentials::traffic_redaction::TrafficRedactor::new();
+            redactor.learn_from_headers(headers.iter().copied());
+            redactor
+        });
+        let body: std::borrow::Cow<'_, [u8]> = match credential_exchange.as_ref() {
+            Some(redactor) => std::borrow::Cow::Owned(
+                redactor.redact_credential_exchange_body(body).text.into_bytes(),
+            ),
+            None => std::borrow::Cow::Borrowed(body),
+        };
         let written = (request_head.len() + body.len()) as u64;
 
         tokio::fs::write(&request_head_path, request_head).await.with_context(|| {
@@ -7835,7 +7943,7 @@ impl PlaintextRecorder {
                 request_head_path.display()
             )
         })?;
-        tokio::fs::write(&request_body_path, body).await.with_context(|| {
+        tokio::fs::write(&request_body_path, &body).await.with_context(|| {
             format!(
                 "write plaintext request body {}",
                 request_body_path.display()
@@ -7849,6 +7957,7 @@ impl PlaintextRecorder {
             request_body_path,
             response_head_path,
             response_body_path,
+            credential_exchange,
         })
     }
 
@@ -8013,8 +8122,8 @@ impl PlaintextExchange {
         }
     }
 
-    async fn begin_request_body_append(&self) -> Result<tokio::fs::File> {
-        tokio::fs::OpenOptions::new()
+    async fn begin_request_body_append(&self) -> Result<PlaintextBody> {
+        let file = tokio::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(&self.request_body_path)
@@ -8024,7 +8133,8 @@ impl PlaintextExchange {
                     "open plaintext request body {}",
                     self.request_body_path.display()
                 )
-            })
+            })?;
+        Ok(PlaintextBody::new(file, self.credential_exchange.as_ref()))
     }
 
     async fn begin_response(
@@ -8032,14 +8142,18 @@ impl PlaintextExchange {
         protocol: &str,
         status: reqwest::StatusCode,
         headers: &reqwest::header::HeaderMap,
-    ) -> Result<tokio::fs::File> {
+    ) -> Result<PlaintextBody> {
         let reason = status.canonical_reason().unwrap_or("");
         let mut response_head = String::new();
         response_head.push_str(&format!("{protocol} {} {reason}\r\n", status.as_u16()));
         for (name, value) in headers {
             response_head.push_str(name.as_str());
             response_head.push_str(": ");
-            response_head.push_str(&String::from_utf8_lossy(value.as_bytes()));
+            // `Set-Cookie` and any other credential header: see `start`.
+            response_head.push_str(&ah_credentials::traffic_redaction::credential_header_value(
+                name.as_str(),
+                &String::from_utf8_lossy(value.as_bytes()),
+            ));
             response_head.push_str("\r\n");
         }
         response_head.push_str("\r\n");
@@ -8052,7 +8166,7 @@ impl PlaintextExchange {
                     self.response_head_path.display()
                 )
             })?;
-        tokio::fs::OpenOptions::new()
+        let file = tokio::fs::OpenOptions::new()
             .create(true)
             .write(true)
             .truncate(true)
@@ -8063,7 +8177,8 @@ impl PlaintextExchange {
                     "open plaintext response body {}",
                     self.response_body_path.display()
                 )
-            })
+            })?;
+        Ok(PlaintextBody::new(file, self.credential_exchange.as_ref()))
     }
 }
 

@@ -837,6 +837,36 @@ is such a record: its bodies are redacted by `ah_credentials::traffic_redaction`
 (which reuses the shielding detectors) in the proxy and again in the recorder,
 bounded per session, and refused for third-party grants.
 
+The per-request `plaintext/` files of the transparent capture
+(`--plaintext-artifacts`, [LRC-AREQ8](#lrc-areq8)) never hold a credential,
+over HTTP/1.1, HTTP/2 and a WebSocket upgrade alike. Everything else they
+record is kept byte for byte, because the recorder's fallback rebuilds
+`LlmRequest` events from them:
+
+- **Credential headers.** In `<seq>.request.txt` and `<seq>.response.txt`,
+  the value of every header whose name carries credential material
+  (`ah_credentials::traffic_redaction::is_sensitive_header_name`:
+  `Authorization`, `Proxy-Authorization`, `x-api-key`, `x-goog-api-key`,
+  `Cookie`, `Set-Cookie`, and any name containing `auth`, `key`, `token`,
+  `secret`, `cookie`, `session`, `account`, …) is written as
+  `[REDACTED:credential-header]`; the name stays. A credential-named query
+  parameter of the request line is treated the same way (`?key=…` becomes
+  `?key=[REDACTED:credential-field]`). Every other header is written as
+  received.
+- **Credential exchanges.** An exchange to a token endpoint host
+  (`ah_domain_types::REMOTE_PROXY_AUTH_HOSTS`, e.g. `oauth2.googleapis.com`),
+  to a path whose last segment is `token` or `tokeninfo`, or whose request
+  body carries an OAuth `grant_type` (a JSON object or a form) has both
+  bodies redacted field by field: in a JSON or form body the value of every
+  credential field (the header-name rule, plus `code`, `code_verifier`,
+  `device_code`, `assertion` and `client_assertion`; `token_type` is kept)
+  becomes `[REDACTED:credential-field]`, a JSON body is re-serialized
+  compactly, and the exchange's own header credentials and the shielding
+  detectors are then applied to the rest. A body that is neither JSON nor a
+  form, a JSON body that has not fully arrived, or one over 64 KiB is
+  written as the single marker `[REDACTED:credential-exchange]`.
+- Ordinary model request and response bodies are not scanned or changed.
+
 ### Preflight token-budget gate and exactly-once egress accounting
 
 Before an inference request is forwarded upstream, the proxy runs a **preflight
