@@ -25,7 +25,9 @@
 import { For, Show, createSignal, type Accessor, type JSX } from 'solid-js';
 
 import type { Suggestion } from '@agent-harbor/rest-client';
+import { format, t, tn } from '../../../l10n';
 import { SuggestionVM, suggesterAttribution } from '../../../viewmodel/suggestion-vm.js';
+import { approvalActionLabel, approvingLabel, cancelLabel } from './card-labels.js';
 
 // =============================================================================
 // Props
@@ -56,7 +58,7 @@ export function SuggestionCard(props: SuggestionCardProps): JSX.Element {
   // Render tick: bump after each VM mutation so the View re-reads VM getters.
   const [tick, setTick] = createSignal(0);
   const bump = (): void => {
-    setTick(t => t + 1);
+    setTick(n => n + 1);
   };
   const gate = (): void => {
     void tick();
@@ -123,13 +125,15 @@ export function SuggestionCard(props: SuggestionCardProps): JSX.Element {
         when={suggestions().length > 0}
         fallback={
           <div class="text-muted py-2 text-xs" data-testid="suggestion-empty">
-            No pending suggestions.
+            {format(t`No pending suggestions.`)}
           </div>
         }
       >
         {/* Pending-count header (the approver-surface pending-proposal count). */}
         <div class="mb-2 flex items-center gap-2" data-testid="suggestion-pending-header">
-          <span class="text-xs font-bold tracking-wider text-brand uppercase">Suggestions</span>
+          <span class="text-xs font-bold tracking-wider text-brand uppercase">
+            {format(t`Suggestions`)}
+          </span>
           <SuggestionPendingBadge count={suggestions().length} />
         </div>
 
@@ -174,10 +178,10 @@ export function SuggestionCard(props: SuggestionCardProps): JSX.Element {
                     class="text-xs font-bold tracking-wider text-brand uppercase"
                     data-testid="suggestion-label"
                   >
-                    SUGGESTION
+                    {format(t`SUGGESTION`)}
                   </span>
                   <span
-                    class="ml-1 rounded-full border border-bdr bg-surface-hover px-2 py-0.5 text-xs text-secondary"
+                    class="ms-1 rounded-full border border-bdr bg-surface-hover px-2 py-0.5 text-xs text-secondary"
                     data-testid="suggestion-suggester"
                   >
                     {suggesterAttribution(suggestion)}
@@ -190,6 +194,7 @@ export function SuggestionCard(props: SuggestionCardProps): JSX.Element {
                   fallback={
                     <p
                       class="mb-3 text-sm break-words whitespace-pre-wrap text-primary"
+                      dir="auto"
                       data-testid="suggestion-body"
                     >
                       {suggestion.body}
@@ -202,7 +207,8 @@ export function SuggestionCard(props: SuggestionCardProps): JSX.Element {
                     rows={3}
                     class="mb-3 w-full resize-none rounded border border-brand-primary/40 bg-transparent p-2 text-sm text-primary outline-none placeholder-muted focus:border-brand-primary"
                     data-testid="suggestion-edit-input"
-                    aria-label="Edit suggestion before approving"
+                    aria-label={format(t`Edit suggestion before approving`)}
+                    dir="auto"
                   />
                 </Show>
 
@@ -220,7 +226,7 @@ export function SuggestionCard(props: SuggestionCardProps): JSX.Element {
                       class="mb-1 block text-xs font-medium tracking-wider text-muted uppercase"
                       for={`suggestion-dismiss-reason-${suggestion.id}`}
                     >
-                      Reason (optional)
+                      {format(t`Reason (optional)`)}
                     </label>
                     <textarea
                       id={`suggestion-dismiss-reason-${suggestion.id}`}
@@ -228,10 +234,11 @@ export function SuggestionCard(props: SuggestionCardProps): JSX.Element {
                       disabled={submitting()}
                       onInput={e => setDismissReason(e.currentTarget.value)}
                       rows={2}
-                      placeholder="Why is this being dismissed?"
+                      placeholder={format(t`Why is this being dismissed?`)}
+                      dir="auto"
                       class="w-full resize-none rounded border border-status-error/40 bg-transparent p-2 text-sm text-primary outline-none placeholder-muted focus:border-status-error"
                       data-testid="suggestion-dismiss-reason"
-                      aria-label="Dismiss reason (optional)"
+                      aria-label={format(t`Dismiss reason (optional)`)}
                     />
                   </div>
                 </Show>
@@ -247,7 +254,7 @@ export function SuggestionCard(props: SuggestionCardProps): JSX.Element {
                       class="cursor-pointer rounded-lg border border-status-error/40 bg-status-error/20 px-3 py-1.5 text-sm font-medium text-status-error-text transition-colors hover:bg-status-error/30 disabled:cursor-not-allowed disabled:opacity-50"
                       data-testid="suggestion-dismiss-confirm"
                     >
-                      {submitting() ? 'Dismissing…' : 'Confirm dismiss'}
+                      {submitting() ? format(t`Dismissing…`) : format(t`Confirm dismiss`)}
                     </button>
                     <button
                       type="button"
@@ -256,7 +263,7 @@ export function SuggestionCard(props: SuggestionCardProps): JSX.Element {
                       class="cursor-pointer rounded-lg border border-bdr bg-surface-hover px-3 py-1.5 text-sm font-medium text-secondary transition-colors hover:text-primary disabled:cursor-not-allowed disabled:opacity-50"
                       data-testid="suggestion-dismiss-cancel"
                     >
-                      Cancel
+                      {cancelLabel()}
                     </button>
                   </Show>
 
@@ -269,7 +276,7 @@ export function SuggestionCard(props: SuggestionCardProps): JSX.Element {
                       class="cursor-pointer rounded-lg border border-status-success/40 bg-status-success/20 px-3 py-1.5 text-sm font-medium text-status-success-text transition-colors hover:bg-status-success/30 disabled:cursor-not-allowed disabled:opacity-50"
                       data-testid="suggestion-approve-edit"
                     >
-                      {submitting() ? 'Approving…' : 'Approve edit'}
+                      {submitting() ? approvingLabel() : format(t`Approve edit`)}
                     </button>
                     <button
                       type="button"
@@ -277,7 +284,7 @@ export function SuggestionCard(props: SuggestionCardProps): JSX.Element {
                       class="cursor-pointer rounded-lg border border-bdr bg-surface-hover px-3 py-1.5 text-sm font-medium text-secondary transition-colors hover:text-primary"
                       data-testid="suggestion-edit-cancel"
                     >
-                      Cancel
+                      {cancelLabel()}
                     </button>
                   </Show>
 
@@ -290,7 +297,7 @@ export function SuggestionCard(props: SuggestionCardProps): JSX.Element {
                       class="cursor-pointer rounded-lg border border-status-success/40 bg-status-success/20 px-3 py-1.5 text-sm font-medium text-status-success-text transition-colors hover:bg-status-success/30 disabled:cursor-not-allowed disabled:opacity-50"
                       data-testid="suggestion-approve"
                     >
-                      {submitting() ? 'Approving…' : 'Approve'}
+                      {submitting() ? approvingLabel() : approvalActionLabel('approve')}
                     </button>
                     <button
                       type="button"
@@ -299,7 +306,7 @@ export function SuggestionCard(props: SuggestionCardProps): JSX.Element {
                       class="cursor-pointer rounded-lg border border-bdr bg-surface-hover px-3 py-1.5 text-sm font-medium text-secondary transition-colors hover:text-primary disabled:cursor-not-allowed disabled:opacity-50"
                       data-testid="suggestion-edit"
                     >
-                      Edit
+                      {format(t({ ctx: 'verb' })`Edit`)}
                     </button>
                     <button
                       type="button"
@@ -308,7 +315,7 @@ export function SuggestionCard(props: SuggestionCardProps): JSX.Element {
                       class="cursor-pointer rounded-lg border border-status-error/40 bg-status-error/20 px-3 py-1.5 text-sm font-medium text-status-error-text transition-colors hover:bg-status-error/30 disabled:cursor-not-allowed disabled:opacity-50"
                       data-testid="suggestion-dismiss"
                     >
-                      Dismiss
+                      {format(t({ ctx: 'verb' })`Dismiss`)}
                     </button>
                   </Show>
                 </div>
@@ -331,12 +338,25 @@ export function SuggestionCard(props: SuggestionCardProps): JSX.Element {
  * strip). Renders nothing when the count is zero.
  */
 export function SuggestionPendingBadge(props: { count: number }): JSX.Element {
+  const pendingLabel = () => {
+    const count = props.count;
+    return format(
+      tn(
+        '{$count} pending suggestion',
+        '{$count} pending suggestions',
+        { count },
+        {
+          comment: 'count: the number of suggestions waiting for a decision',
+        },
+      ),
+    );
+  };
   return (
     <Show when={props.count > 0}>
       <span
         class="inline-flex min-w-[1.25rem] items-center justify-center rounded-full border border-brand-primary/40 bg-brand-primary/20 px-1.5 py-0.5 text-[11px] font-bold text-brand"
         data-testid="suggestion-pending-badge"
-        aria-label={`${props.count} pending suggestion${props.count === 1 ? '' : 's'}`}
+        aria-label={pendingLabel()}
       >
         {props.count}
       </span>

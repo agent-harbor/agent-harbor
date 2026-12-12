@@ -34,12 +34,15 @@ import { Present } from '../../common/Present';
 import { For, Show, createSignal, type Accessor, type JSX } from 'solid-js';
 
 import type { LoginRequest, RemoteViewStatusResponse } from '@agent-harbor/rest-client';
+
+import { format, t } from '../../../l10n';
 import {
   LoginRequestVM,
   isLocalDesktopSurface,
   loginSurfaceEmbedUrl,
 } from '../../../viewmodel/login-request-vm.js';
 import { RemoteViewPanel } from '../../remote-view/RemoteViewPanel.js';
+import { cancelLabel } from './card-labels.js';
 
 // =============================================================================
 // View-layer presentation helpers (user-facing copy lives in the View)
@@ -47,12 +50,22 @@ import { RemoteViewPanel } from '../../remote-view/RemoteViewPanel.js';
 
 /** The short sign-in prompt for a request (View-layer, i18n-translatable). */
 export function loginPrompt(request: LoginRequest): string {
-  return `Sign in to ${request.provider} to continue.`;
+  const provider = request.provider;
+  return format(
+    t({
+      comment: 'provider: the service to sign in to, e.g. GitHub',
+    })`Sign in to ${provider} to continue.`,
+  );
 }
 
 /** The explicit success confirmation shown in place on completion. */
 export function loginSuccessMessage(request: LoginRequest): string {
-  return `✓ Signed in to ${request.provider} — login complete`;
+  const provider = request.provider;
+  return format(
+    t({
+      comment: 'provider: the service the person signed in to, e.g. GitHub',
+    })`✓ Signed in to ${provider} — login complete`,
+  );
 }
 
 // =============================================================================
@@ -91,7 +104,7 @@ export function LoginRequiredCard(props: LoginRequiredCardProps): JSX.Element {
   // Render tick: bump after each VM mutation so the View re-reads VM getters.
   const [tick, setTick] = createSignal(0);
   const bump = (): void => {
-    setTick(t => t + 1);
+    setTick(n => n + 1);
   };
 
   // A single reactive gate: any tick bump OR a host revision change re-reads the
@@ -125,7 +138,7 @@ export function LoginRequiredCard(props: LoginRequiredCardProps): JSX.Element {
         when={requests().length > 0}
         fallback={
           <div class="text-muted py-2 text-xs" data-testid="login-required-empty">
-            No pending login requests.
+            {format(t`No pending login requests.`)}
           </div>
         }
       >
@@ -166,10 +179,10 @@ export function LoginRequiredCard(props: LoginRequiredCardProps): JSX.Element {
                     class="text-xs font-bold tracking-wider text-question-fg uppercase"
                     data-testid="login-required-label"
                   >
-                    LOGIN REQUIRED
+                    {format(t`LOGIN REQUIRED`)}
                   </span>
                   <span
-                    class="ml-1 rounded-full border border-bdr bg-surface-hover px-2 py-0.5 text-xs text-secondary"
+                    class="ms-1 rounded-full border border-bdr bg-surface-hover px-2 py-0.5 text-xs text-secondary"
                     data-testid="login-required-provider"
                   >
                     {request.provider}
@@ -192,7 +205,7 @@ export function LoginRequiredCard(props: LoginRequiredCardProps): JSX.Element {
                           aria-hidden="true"
                         />
                         <span class="text-xs font-medium text-status-waiting-text">
-                          Agent has stopped and is waiting for you to sign in
+                          {format(t`Agent has stopped and is waiting for you to sign in`)}
                         </span>
                       </div>
 
@@ -239,7 +252,7 @@ export function LoginRequiredCard(props: LoginRequiredCardProps): JSX.Element {
                           }`}
                           data-testid="login-required-cancel"
                         >
-                          {cancelling() ? 'Cancelling…' : 'Cancel'}
+                          {cancelling() ? format(t`Cancelling…`) : cancelLabel()}
                         </button>
                       </div>
                     </>
@@ -258,7 +271,7 @@ export function LoginRequiredCard(props: LoginRequiredCardProps): JSX.Element {
                       class="mt-3 cursor-pointer rounded-lg border border-status-success/40 bg-status-success/20 px-4 py-1.5 text-sm font-medium text-status-success-text transition-colors hover:bg-status-success/30"
                       data-testid="login-required-success-continue"
                     >
-                      Continue
+                      {format(t({ ctx: 'verb' })`Continue`)}
                     </button>
                   </div>
                 </Show>
@@ -301,7 +314,9 @@ function LocalDesktopHandoff(props: { request: LoginRequest }): JSX.Element {
       class="flex flex-col items-center justify-center gap-2 rounded-lg border border-bdr bg-surface-hover p-6 text-center"
       data-testid="login-required-local-desktop"
     >
-      <span class="text-sm text-secondary">A sign-in window has opened on this desktop.</span>
+      <span class="text-sm text-secondary">
+        {format(t`A sign-in window has opened on this desktop.`)}
+      </span>
       <Present when={href()}>
         {url => (
           <a
@@ -311,7 +326,8 @@ function LocalDesktopHandoff(props: { request: LoginRequest }): JSX.Element {
             class="text-xs text-brand hover:text-brand-hover"
             data-testid="login-required-local-desktop-link"
           >
-            Bring the login window to the front →
+            {format(t`Bring the login window to the front`)}{' '}
+            <span class="inline-block rtl:-scale-x-100">→</span>
           </a>
         )}
       </Present>

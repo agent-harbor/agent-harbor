@@ -32,6 +32,25 @@ import {
   isRemoteViewActive,
   type RemoteViewStatusColor,
 } from '../../viewmodel/remote-view-vm.js';
+import { format, t } from '../../l10n';
+
+/** The command that starts a remote-view session (code: never translated). */
+const START_COMMAND = 'ah desktop login-session';
+
+/**
+ * "Start one with <command>", split around the command so the view can set it
+ * in code font: the text before it and the text after it.
+ */
+function startHint(): [string, string] {
+  const command = START_COMMAND;
+  const text = format(
+    t({
+      comment: 'command: the CLI command that starts a session, shown in code font',
+    })`Start one with ${command}`,
+  );
+  const at = text.indexOf(command);
+  return at < 0 ? [`${text} `, ''] : [text.slice(0, at), text.slice(at + command.length)];
+}
 
 // =============================================================================
 // Types
@@ -93,7 +112,7 @@ function statusDotClass(color: RemoteViewStatusColor): string {
 export function RemoteViewPanel(props: RemoteViewPanelProps): JSX.Element {
   const statusColor = (): RemoteViewStatusColor => getRemoteViewStatusColor(props.status);
   const statusLabel = (): string =>
-    props.loading && !props.status ? 'Loading…' : getRemoteViewStatusLabel(props.status);
+    props.loading && !props.status ? format(t`Loading…`) : getRemoteViewStatusLabel(props.status);
   const active = (): boolean => isRemoteViewActive(props.status);
 
   // Stable embed URL. The page re-polls status every few seconds, producing a
@@ -114,7 +133,7 @@ export function RemoteViewPanel(props: RemoteViewPanelProps): JSX.Element {
       {/* Header */}
       <div class="mb-3 flex items-center justify-between px-1">
         <div class="flex items-center gap-2">
-          <span class="text-sm font-medium text-primary">Remote Desktop</span>
+          <span class="text-sm font-medium text-primary">{format(t`Remote Desktop`)}</span>
           <div class="flex items-center gap-1.5">
             <span
               class={`h-2 w-2 rounded-full ${statusDotClass(statusColor())} ${active() ? 'animate-pulse' : ''}`}
@@ -158,15 +177,19 @@ export function RemoteViewPanel(props: RemoteViewPanelProps): JSX.Element {
             >
               <span class="text-sm text-secondary">
                 {props.loading && !props.status
-                  ? 'Checking for an active remote-view session…'
-                  : 'No active remote-view session'}
+                  ? format(t`Checking for an active remote-view session…`)
+                  : format(t`No active remote-view session`)}
               </span>
               <Show when={!(props.loading && !props.status)}>
                 <span class="text-xs text-muted">
-                  Start one with{' '}
-                  <code class="rounded border border-bdr bg-surface-page px-1.5 py-0.5 font-mono text-[11px] text-primary">
-                    ah desktop login-session
+                  {startHint()[0]}
+                  <code
+                    class="rounded border border-bdr bg-surface-page px-1.5 py-0.5 font-mono text-[11px] text-primary"
+                    dir="ltr"
+                  >
+                    {START_COMMAND}
                   </code>
+                  {startHint()[1]}
                 </span>
               </Show>
             </div>
@@ -185,7 +208,7 @@ export function RemoteViewPanel(props: RemoteViewPanelProps): JSX.Element {
               src={webClientUrl}
               class="h-full w-full border-0"
               allow="clipboard-read; clipboard-write"
-              title="Remote desktop"
+              title={format(t`Remote desktop`)}
               data-testid="remote-view-iframe"
             />
           )}

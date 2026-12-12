@@ -27,6 +27,8 @@ import type {
   FeedbackAttachment,
 } from '@agent-harbor/rest-client';
 
+import { format, t, tn } from '../l10n';
+
 /** Reserved response-payload key carrying annotations. */
 export const FEEDBACK_ANNOTATIONS_KEY = 'annotations';
 
@@ -368,17 +370,33 @@ export function appendAnnotationsToResponse(
     return { ok: true, response };
   }
   if (!isRecord(response)) {
-    return { ok: false, error: 'Annotations require a JSON object response payload' };
+    return { ok: false, error: format(t`Annotations require a JSON object response payload`) };
   }
   const existing = annotationsFromResponse(response);
   if (existing === null) {
-    return { ok: false, error: 'response.annotations is malformed' };
+    return {
+      ok: false,
+      error: format(
+        t({
+          comment:
+            'response.annotations is a field name of the response payload; keep it unchanged.',
+        })`response.annotations is malformed`,
+      ),
+    };
   }
   const merged = [...existing, ...extra];
   if (merged.length > MAX_FEEDBACK_ANNOTATIONS) {
+    const max = MAX_FEEDBACK_ANNOTATIONS;
     return {
       ok: false,
-      error: `A response may carry at most ${MAX_FEEDBACK_ANNOTATIONS} annotations`,
+      error: format(
+        tn(
+          'A response may carry at most {$max} annotation',
+          'A response may carry at most {$max} annotations',
+          { max },
+          { comment: 'max: the largest number of annotations one response may carry.' },
+        ),
+      ),
     };
   }
   return { ok: true, response: { ...response, [FEEDBACK_ANNOTATIONS_KEY]: merged } };
@@ -391,11 +409,32 @@ export function appendAnnotationsToResponse(
 /** The drawing tools a renderer offers. */
 export type AnnotationTool = 'freehand' | 'rectangle' | 'strikethrough' | 'pin';
 
+/** The tools with their labels; each label is a getter, formatted when read. */
 export const ANNOTATION_TOOLS: readonly { tool: AnnotationTool; label: string }[] = [
-  { tool: 'freehand', label: 'Draw' },
-  { tool: 'rectangle', label: 'Box' },
-  { tool: 'strikethrough', label: 'Strike' },
-  { tool: 'pin', label: 'Comment' },
+  {
+    tool: 'freehand',
+    get label() {
+      return format(t({ ctx: 'annotation tool' })`Draw`);
+    },
+  },
+  {
+    tool: 'rectangle',
+    get label() {
+      return format(t({ ctx: 'annotation tool' })`Box`);
+    },
+  },
+  {
+    tool: 'strikethrough',
+    get label() {
+      return format(t({ ctx: 'annotation tool' })`Strike`);
+    },
+  },
+  {
+    tool: 'pin',
+    get label() {
+      return format(t({ ctx: 'annotation tool' })`Comment`);
+    },
+  },
 ];
 
 interface DraftStroke {

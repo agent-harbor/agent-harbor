@@ -5,6 +5,7 @@
  * Per-role visual identity for agent sessions.
  */
 
+import { format, t } from '../../l10n';
 import type { SessionRole } from '../../viewmodel/session-breadcrumbs-vm.js';
 
 /** Background tint and border colour for a role's avatar. */
@@ -36,17 +37,38 @@ export const ROLE_GLYPH: Record<SessionRole, string> = {
   planning: 'PL',
 };
 
-/** Long-form label for tooltips, status strips, and aria text. */
+/**
+ * Long-form label for tooltips, status strips, and aria text. Each entry is a
+ * getter, so the label is formatted in the current locale when it is read.
+ */
 export const ROLE_LABEL: Record<SessionRole, string> = {
-  manager: 'Manager',
-  startup: 'Start-Up',
-  implementation: 'Implementation',
-  coordinator: 'Coordinator',
-  reviewer: 'Reviewer',
-  supervisor: 'Supervisor',
-  synthesizer: 'Synthesizer',
-  research: 'Research',
-  planning: 'Planning',
+  get manager() {
+    return format(t({ ctx: 'agent role' })`Manager`);
+  },
+  get startup() {
+    return format(t({ ctx: 'agent role' })`Start-Up`);
+  },
+  get implementation() {
+    return format(t({ ctx: 'agent role' })`Implementation`);
+  },
+  get coordinator() {
+    return format(t({ ctx: 'agent role' })`Coordinator`);
+  },
+  get reviewer() {
+    return format(t({ ctx: 'agent role' })`Reviewer`);
+  },
+  get supervisor() {
+    return format(t({ ctx: 'agent role' })`Supervisor`);
+  },
+  get synthesizer() {
+    return format(t({ ctx: 'agent role' })`Synthesizer`);
+  },
+  get research() {
+    return format(t({ ctx: 'agent role' })`Research`);
+  },
+  get planning() {
+    return format(t({ ctx: 'agent role' })`Planning`);
+  },
 };
 
 export interface ActiveAgent {
