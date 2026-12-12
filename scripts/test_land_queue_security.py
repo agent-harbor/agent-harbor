@@ -1,0 +1,1060 @@
+#!/usr/bin/env python3
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+"""The landing queue's inputs and its push (specs/Agents-Branch-Gates.md, "The
+landing queue's trust boundary"), item by item.
+
+Every test runs against real git repositories in a temporary directory, with
+the harness of scripts/test_land_queue.py (its recording gate stands in for
+reprobuild's managed pre-push hook and carries its marker). No network, no
+real queue, no credentials.
+
+Each class is one audit item. Each test names the mutation of
+scripts/land_queue.py (or of a hook) that makes it fail.
+
+#492 (Review492Tests): only the reviewed sha lands; a review is a separate
+step by someone else; registrations are not silently taken over.
+  test_an_unreviewed_fast_forward_is_not_landed_until_it_is_reviewed
+    - the ``require_review`` block removed from ``collect``.
+  test_an_expired_review_lands_nothing
+    - ``review_problem`` ignores ``review_expires``.
+  test_a_review_by_the_session_or_its_registrant_or_too_long_is_refused
+    - the separate-principal check or the ``REVIEW_TTL_MAX_SECONDS`` bound removed from ``review``.
+  test_a_tip_waiting_for_review_is_told_once_and_shown_in_land_status
+    - the waiting notice in ``collect``, or the ``waiting=`` lease line, removed.
+  test_running_without_review_is_logged_and_shown
+    - the ``review=off`` lease line removed.
+  test_a_review_written_into_the_store_by_hand_is_checked_too
+    - the 72 h or the reviewer checks removed from ``review_problem``.
+  test_the_manager_never_reviews_its_session_s_branch_whoever_registered_it
+    - ``manager`` left out of ``not_reviewers``; handles compared with case;
+      the future-date or handle checks removed from ``review``.
+  test_a_changed_registrant_drops_the_review
+    - the registrant comparison removed from ``register``'s review drop.
+  test_a_waiting_notice_not_delivered_is_sent_again
+    - the waiting notice marked sent before ``_send`` delivered it.
+  test_a_new_or_changed_manager_drops_the_review
+    - ``existing.manager != manager`` removed from ``register``'s review drop.
+  test_registering_another_session_s_branch_needs_a_recorded_takeover
+    - the ``other and not takeover`` refusal removed from ``register``.
+  test_register_keeps_a_landing_recorded_after_its_checkout_was_read
+    - ``register`` reads the record before ``Store.write`` (outside the CAS).
+  test_the_registrations_audit_changes_nothing_by_default
+    - ``registrations`` calls ``store.refresh()`` (or writes anything) by default.
+  test_expire_stale_expires_only_the_stale_and_records_who
+    - ``--expire-stale`` takes every listed row, not only the stale ones.
+  test_expire_rechecks_staleness_inside_the_store_write
+    - ``expire_registrations`` ignores ``only``.
+
+#492 (Revoke492Tests): a review revoked after the merge or during a retry.
+  test_a_review_revoked_after_the_merge_is_not_pushed
+  test_a_review_revoked_during_a_lost_race_leaves_the_retry
+    - the ``revoked`` check removed from ``land``.
+
+#492 (MergeTree492Tests): a merge-tree without a verdict.
+  test_a_merge_tree_failure_pauses_and_alerts_and_bounces_no_one
+    - any non-zero merge-tree exit read as an unverified merge.
+  test_run_refuses_a_git_without_attr_source
+    - the ``git_version_problem`` check removed from ``run``.
+
+#492 (Records492Tests): records of the wrong type.
+  test_each_wrongly_typed_record_is_skipped_alerted_once_and_listed
+    - ``Registration.problem`` not called by ``from_toml``.
+
+#492 (Batch492Tests): the pushed tip is exactly the base plus the reviewed shas.
+  test_a_merge_whose_tree_is_not_the_reviewed_merge_is_not_pushed
+  test_a_merge_of_another_commit_than_the_reviewed_one_is_not_pushed
+    - ``batch_problem`` returns None.
+  test_an_unverified_merge_bounces_its_candidate_and_the_rest_land
+    - an unverified batch pauses the queue (``on_queue_error``) instead of
+      bouncing the one candidate.
+
+#493 (Hook493Tests): the gate push runs only through the managed hook.
+  test_a_hook_without_the_pinned_hash_refuses_the_push_and_alerts
+    - ``managed_hook_problem`` ignores ``pinned_sha256``.
+  test_a_replaced_or_redirected_hook_refuses_the_push (unmarked; core.hooksPath elsewhere)
+    - the marker or the ``core.hooksPath`` check removed.
+  test_a_hook_changed_without_a_pin_is_logged_and_counted
+    - the ``landing_hook_changed_total`` count removed from ``gate_hook_problem``.
+  test_the_pin_covers_every_file_the_dispatcher_runs
+    - ``managed_hook_digest`` hashes pre-push alone.
+  test_core_hooks_path_is_read_as_the_push_reads_it
+    - ``managed_hook_problem`` reads core.hooksPath without the queue's environment.
+  test_the_managed_hook_check_names_each_way_a_hook_can_be_wrong
+    - any one check removed from ``managed_hook_problem``.
+
+#502 (Store502Tests): nothing is reached through a symlink a store commit left.
+  test_a_symlinked_store_directory_is_not_followed_by_the_refresh
+    - the leading-symlink check removed from ``_clear_drafts_in_the_way``.
+  test_a_bounce_is_never_written_through_a_symlinked_directory
+    - the ``through_symlink`` check removed from ``publish_bounces``.
+  test_a_record_is_not_read_through_a_symlink
+    - the ``through_symlink`` check removed from ``Store.registration``.
+  test_registrations_do_not_follow_a_symlinked_directory
+    - ``registrations`` walks with ``followlinks=True`` (or ``rglob`` on Python < 3.13).
+  test_a_malformed_record_is_skipped_and_alerted_and_the_rest_lands
+    - ``collect`` calls ``registrations()`` without ``problems``.
+
+#503 (Lease503Tests): a forged heartbeat neither keeps the lease nor crashes the queue.
+  test_a_forged_heartbeat_is_stale_and_never_an_exception
+    - ``float(heartbeat)`` back in ``acquire_lease``.
+  test_an_unexpected_error_alerts_once_and_ends_the_process_for_its_unit
+    - ``on_unexpected`` not called, or the alert sent on every restart.
+
+#505 (Notice505Tests): what the queue types into a pane.
+  test_a_branch_name_the_queue_would_type_is_plain
+    - the ``_BRANCH_NAME`` check removed from ``branch_name_problem``.
+  test_the_line_typed_into_a_pane_has_no_control_or_bidi_characters
+    - ``_typed`` returns its argument.
+
+#506 (Protected506Tests): protected branches keep the hooks' whole-workspace lint.
+  test_a_protected_branch_cannot_be_registered
+    - the PROTECTED_BRANCHES refusal removed from ``branch_name_problem``.
+  test_protected_names_are_compared_without_case
+    - ``branch_name_problem`` or the hooks' ``gated`` compare with case.
+  test_a_forged_registration_of_a_protected_branch_lifts_no_lint_and_lands_nothing
+    - push_scope.``gated`` back to ``agents`` only (or no ``release/`` prefix);
+      the name re-check removed from ``collect``.
+
+#507 (Mode507Tests): a store once in queue mode fails closed.
+  test_a_deleted_or_broken_setting_stays_queue
+    - ``Store.mode`` returns ``direct`` without ``_was_ever_queue``.
+  test_a_literal_string_setting_counts_as_queue_mode
+    - ``_was_ever_queue`` matches only ``"queue"``.
+  test_a_shallow_store_without_a_setting_is_queue (Shallow507Tests)
+    - ``_was_ever_queue`` trusts a shallow history.
+
+#508 (Submodule508Tests): a new submodule is fetched only from an allowed URL.
+  test_a_new_submodule_from_an_unlisted_url_bounces_and_is_not_fetched
+    - the ``_submodule_url_problem`` call removed from ``merge_batch``.
+  test_a_submodule_name_with_a_space_does_not_skip_the_check
+  test_a_gitlink_no_gitmodules_entry_names_bounces
+    - a path no single ``.gitmodules`` entry names is let through.
+  test_a_submodule_name_with_a_space_and_an_allowed_url_lands
+    - ``--get-regexp`` read without ``-z`` (split at the name's space).
+  test_a_new_submodule_from_an_allowed_url_lands (control)
+"""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import io
+import json
+import os
+import subprocess
+import sys
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.append(str(ROOT))
+
+from scripts import land_queue as lq  # noqa: E402
+from scripts import test_land_queue as base  # noqa: E402
+
+ALERT = "ops-host:ops@mgr"
+
+
+class SecurityHarness(base.QueueTests):
+    """The queue harness of test_land_queue.py; only this module's own tests run (``load_tests``)."""
+
+    def store_bytes(self, path: Path) -> dict[str, str]:
+        """Every file under ``path`` (its .git included) and its hash: byte-identity of a store checkout."""
+
+        return {
+            str(p.relative_to(path)): hashlib.sha256(p.read_bytes()).hexdigest() if p.is_file() else "dir"
+            for p in sorted(path.rglob("*")) if not p.is_symlink()
+        }
+
+    def store_commit(self, writer: Path, files: dict[str, str | None], message: str) -> None:
+        self.write_commit(writer, files, message)
+        self.run_git(writer, "push", "-q", "origin", "HEAD:latest")
+
+    def assertNothingPushed(self, q: lq.Queue, code: str) -> None:
+        self.assertEqual(self.agents(), self.base, "nothing landed")
+        self.assertEqual(self.gate_log(), [], "no gate ran")
+        self.assertEqual(q.state["queue_error"]["codes"], [code])
+        self.assertTrue(q.state["queue_error"]["alerted"], "the operator is alerted")
+
+
+# The harness's own tests belong to test_land_queue.py; a runner that does not
+# read ``load_tests`` (pytest) must not collect them again in every class here.
+for _name in [n for n in vars(base.QueueTests) if n.startswith("test_")]:
+    setattr(SecurityHarness, _name, None)
+
+
+class Review492Tests(SecurityHarness):
+    """#492: only the reviewed sha lands; a review is another principal's; no silent takeover."""
+
+    def test_an_unreviewed_fast_forward_is_not_landed_until_it_is_reviewed(self) -> None:
+        s = self.session("feat")
+        self.push(s, ("a.rs", "fn a\n"))
+        unreviewed = self.push(s, ("b.rs", "fn b\n"), reviewed=False)
+        q = self.make_queue()
+        self.assertFalse(q.step())
+        self.assertEqual(self.agents(), self.base, "neither the unreviewed tip nor its reviewed ancestor lands")
+        self.assertIsNone(self.bounce("feat", unreviewed), "it waits; it is not bounced")
+        self.assertEqual(self.gate_log(), [], "no gate runs an unreviewed tip")
+        self.assertEqual(q.metrics["landing_unreviewed_total"], 1)
+        self.review("feat", unreviewed)
+        self.assertTrue(q.step())
+        self.assertEqual(self.landed_snapshots(self.base), [unreviewed])
+
+    def test_an_expired_review_lands_nothing(self) -> None:
+        s = self.session("feat")
+        sha = self.push(s, ("a.rs", "fn a\n"), reviewed=False)
+        lq.review(self.manager_store, "feat", sha, "host-boss:reviewer", "reviewer@test", now=time.time() - 7200, ttl=3600)
+        q = self.make_queue()
+        q.step()
+        self.assertEqual(self.agents(), self.base)
+        self.review("feat", sha)
+        q.step()
+        self.assertEqual(self.landed_snapshots(self.base), [sha], "a fresh review of the same sha lands it (control)")
+
+    def test_a_review_by_the_session_or_its_registrant_or_too_long_is_refused(self) -> None:
+        store = self.manager_store
+        lq.register(store, "feat", "host-a:a@mgr", "zahary@host-a", manager="host-boss:boss")
+        with self.assertRaisesRegex(lq.LandQueueError, "someone other than"):
+            lq.review(store, "feat", "a" * 40, "host-a:a@mgr", "zahary@host-a")  # its own session
+        with self.assertRaisesRegex(lq.LandQueueError, "Another manager, or landing-mgr"):
+            lq.review(store, "feat", "a" * 40, "host-boss:boss", "zahary@host-a")  # its registrant, the manager
+        with self.assertRaisesRegex(lq.LandQueueError, "at most 72 h"):
+            lq.review(store, "feat", "a" * 40, "host-boss:reviewer", "boss@host-b", ttl=73 * 3600)
+        with self.assertRaisesRegex(lq.LandQueueError, "full 40-character"):
+            lq.review(store, "feat", "abc", "host-boss:reviewer", "boss@host-b")
+        # The honest path: every session on a host is the same $USER@host, so
+        # the recorder may be; the reviewer's handle is what differs (#492, M3).
+        reg = lq.review(store, "feat", "a" * 40, "host-boss:reviewer", "zahary@host-a")
+        self.assertEqual((reg.reviewed_sha, reg.reviewed_by, reg.review_recorded_by),
+                         ("a" * 40, "host-boss:reviewer", "zahary@host-a"))
+        parsed = lq.build_parser().parse_args(["register", "--branch", "b", "--session", "s"])
+        self.assertFalse(hasattr(parsed, "reviewed_sha"), "register cannot bind a review in the same command")
+
+    def test_a_tip_waiting_for_review_is_told_once_and_shown_in_land_status(self) -> None:
+        s = self.session("feat")
+        sha = self.push(s, ("a.rs", "fn a\n"), reviewed=False)
+        q = self.make_queue(use_lease=True, remote_notify=None)
+        q.step()
+        q.step()
+        told = [m for m in self.sent("host-feat:feat@mgr") if "waits for a review" in m]
+        self.assertEqual(len(told), 1, "once per tip")
+        self.assertIn(f"review --branch feat --sha {sha}", told[0])
+        health = "\n".join(lq.queue_health(self.manager_store, time.time()))
+        self.assertIn(f"waiting for a review: feat @ {sha[:12]}", health)
+        self.review("feat", sha)
+        q.step()
+        self.assertEqual(self.landed_snapshots(self.base), [sha])
+
+    def test_running_without_review_is_logged_and_shown(self) -> None:
+        q = self.make_queue(use_lease=True, require_review=False)
+        logged: list[str] = []
+        q.log = logged.append
+        q.run(once=True)
+        self.assertTrue(any("--no-require-review" in line for line in logged), logged)
+        q.lease_sha, q.lease_renewed_at = None, float("-inf")
+        q.acquire_lease()
+        self.assertIn("REVIEW NOT REQUIRED", "\n".join(lq.queue_health(self.manager_store, time.time())))
+
+    def test_a_review_written_into_the_store_by_hand_is_checked_too(self) -> None:
+        """What ``review`` refuses, a hand-written record cannot slip past (#492, M2)."""
+
+        future = lq._parse_iso("2099-01-01T00:00:00Z")
+        for name, fields in (("long", {"review_expires": lq._iso(time.time() + 100 * 3600)}),
+                             ("self", {"reviewed_by": "host-long:long@mgr"}),
+                             ("registrant", {"reviewed_by": "host-boss:boss"}),
+                             ("registrant, other case", {"reviewed_by": " HOST-BOSS:Boss "}),
+                             ("future", {"reviewed_at": "2099-01-01T00:00:00Z", "review_expires": lq._iso(future + 3600)})):
+            with self.subTest(name):
+                self.setUp()
+                s = self.session("long")
+                sha = self.push(s, ("a.rs", "fn a\n"), reviewed=False)
+                lq.register(self.manager_store, "long", "host-long:long@mgr", "t", manager="host-boss:boss")
+                record = self.manager_store.registration("long")
+                record.reviewed_sha, record.reviewed_by = sha, "host-other:reviewer"
+                record.reviewed_at, record.review_expires = lq._iso(time.time()), lq._iso(time.time() + 3600)
+                for key, value in fields.items():
+                    setattr(record, key, value)
+                self.manager_store.put_registration(record, "a review written by hand")
+                q = self.make_queue()
+                q.step()
+                self.assertEqual(self.agents(), self.base, name)
+
+    def test_the_manager_never_reviews_its_session_s_branch_whoever_registered_it(self) -> None:
+        store = self.manager_store
+        lq.register(store, "feat", "host-a:a@mgr", "t", manager="host-boss:boss", registered_as="host-launch:launcher")
+        for reviewer in ("host-boss:boss", "HOST-BOSS:BOSS", "host-launch:launcher", "Host-A:A@mgr"):
+            with self.subTest(reviewer):
+                with self.assertRaisesRegex(lq.LandQueueError, "someone other than"):
+                    lq.review(store, "feat", "a" * 40, reviewer, "t")
+        lq.review(store, "feat", "a" * 40, "host-other:landing-mgr", "t")  # control
+        with self.assertRaisesRegex(lq.LandQueueError, "dated now"):
+            lq.review(store, "feat", "a" * 40, "host-other:landing-mgr", "t", now=lq._parse_iso("2099-01-01T00:00:00Z"))
+        for bad in ("a b", "x" * 129, "h;rm"):
+            with self.subTest(bad):
+                with self.assertRaisesRegex(lq.LandQueueError, "not a handle"):
+                    lq.review(store, "feat", "a" * 40, bad, "t")
+                with self.assertRaisesRegex(lq.LandQueueError, "not a handle"):
+                    lq.register(store, "other", bad, "t")
+
+    def test_a_changed_registrant_drops_the_review(self) -> None:
+        store = self.manager_store
+        lq.register(store, "feat", "host-a:a@mgr", "t", registered_as="host-launch:launcher")
+        lq.review(store, "feat", "a" * 40, "host-other:landing-mgr", "t")
+        kept = lq.register(store, "feat", "host-a:a@mgr", "t", registered_as="host-launch:launcher")
+        self.assertEqual(kept.reviewed_sha, "a" * 40, "the same registrant again keeps it (control)")
+        moved = lq.register(store, "feat", "host-a:a@mgr", "t", registered_as="host-other:landing-mgr")
+        self.assertIsNone(moved.reviewed_sha, "the reviewer cannot become the registrant and keep the review")
+
+    def test_a_waiting_notice_not_delivered_is_sent_again(self) -> None:
+        s = self.session("feat")
+        self.push(s, ("a.rs", "fn a\n"), reviewed=False)
+        (self.control / "refuse").write_text("host-feat:feat@mgr")
+        q = self.make_queue(remote_notify=None)
+        q.step()
+        (self.control / "refuse").unlink()
+        q.step()
+        q.step()
+        told = [m for m in self.sent("host-feat:feat@mgr") if "waits for a review" in m]
+        self.assertEqual(len(told), 2, "the refused one, then the delivered one, then no more")
+
+    def test_a_new_or_changed_manager_drops_the_review(self) -> None:
+        store = self.manager_store
+        lq.register(store, "feat", "host-a:a@mgr", "alice@host-a")
+        lq.review(store, "feat", "a" * 40, "host-boss:reviewer", "boss@host-b")
+        kept = lq.register(store, "feat", "host-a:a@mgr", "alice@host-a")
+        self.assertEqual(kept.reviewed_sha, "a" * 40, "the same session and manager again keep the review (control)")
+        added = lq.register(store, "feat", "host-a:a@mgr", "alice@host-a", manager="host-c:c")
+        self.assertIsNone(added.reviewed_sha, "adding a manager drops the review")
+        # With the registrant named, a manager change alone still drops it.
+        lq.register(store, "pinned", "host-p:p@mgr", "t", registered_as="host-launch:launcher")
+        lq.review(store, "pinned", "b" * 40, "host-other:landing-mgr", "t")
+        changed = lq.register(store, "pinned", "host-p:p@mgr", "t", manager="host-c:c", registered_as="host-launch:launcher")
+        self.assertIsNone(changed.reviewed_sha, "a manager added under the same registrant drops the review")
+
+    def test_registering_another_session_s_branch_needs_a_recorded_takeover(self) -> None:
+        store = self.manager_store
+        lq.register(store, "feat", "host-a:a@mgr", "alice@host-a", manager="host-boss:boss")
+        lq.review(store, "feat", "a" * 40, "host-boss:reviewer", "boss@host-b")
+        with self.assertRaisesRegex(lq.LandQueueError, "would take it over"):
+            lq.register(store, "feat", "host-b:b@mgr", "mallory@host-b")
+        with self.assertRaisesRegex(lq.LandQueueError, "would take it over"):
+            lq.register(store, "feat", "host-a:a@mgr", "mallory@host-b", manager="host-b:mallory")
+        store.refresh()
+        kept = store.registration("feat")
+        self.assertEqual((kept.session, kept.manager, kept.registered_by), ("host-a:a@mgr", "host-boss:boss", "alice@host-a"))
+        self.assertEqual(kept.reviewed_sha, "a" * 40)
+        taken = lq.register(store, "feat", "host-b:b@mgr", "mallory@host-b", takeover=True)
+        self.assertEqual(taken.session, "host-b:b@mgr")
+        self.assertEqual((taken.taken_over_from, taken.taken_over_by), ("host-a:a@mgr (manager host-boss:boss)", "mallory@host-b"))
+        self.assertTrue(taken.taken_over_at)
+        self.assertIsNone(taken.reviewed_sha, "a takeover does not inherit the previous session's review")
+
+    def test_register_keeps_a_landing_recorded_after_its_checkout_was_read(self) -> None:
+        lq.register(self.manager_store, "feat", "host-a:a@mgr", "alice")
+        other = lq.Store(self.clone(self.records, "other-store", "latest"))
+        reg = other.registration("feat")
+        reg.last_landed_snapshot, reg.last_landed_merge, reg.last_landed_at = "b" * 40, "c" * 40, "2026-12-11T00:00:00Z"
+        other.put_registration(reg, "landing: landed")
+        # The manager's checkout predates that landing; a re-registration must not revert it.
+        lq.register(self.manager_store, "feat", "host-a:a@mgr", "alice")
+        lq.close(self.manager_store, "feat")
+        other.refresh()
+        self.assertEqual(other.registration("feat").last_landed_snapshot, "b" * 40)
+        self.assertEqual(other.registration("feat").state, "closed")
+
+    def audit(self, *args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, "-I", str(ROOT / "scripts" / "land_queue.py"), "registrations",
+             "--store", str(self.manager_store.path), *args],
+            capture_output=True, text=True, timeout=120, env={**os.environ, "USER": "auditor"},
+        )
+
+    def registrations_of_each_kind(self, state_dir: Path) -> None:
+        now = time.time()
+        store = self.manager_store
+        for name in ("fresh", "moved", "unreviewed", "lapsed", "closed"):
+            lq.register(store, name, f"h:{name}", "t", now=now)
+        lq.review(store, "fresh", "1" * 40, "r", "reviewer", now=now)
+        lq.review(store, "moved", "2" * 40, "r", "reviewer", now=now)
+        lq.review(store, "lapsed", "4" * 40, "r", "reviewer", now=now - 2 * 86400)
+        lq.close(store, "closed")
+        state_dir.mkdir()
+        (state_dir / "state.json").write_text(json.dumps(
+            {"tips": {"fresh": {"sha": "1" * 40}, "moved": {"sha": "9" * 40}}, "seen": {}}))
+
+    def test_the_registrations_audit_changes_nothing_by_default(self) -> None:
+        state = self.tmp / "queue-state"
+        self.registrations_of_each_kind(state)
+        before = self.store_bytes(self.manager_store.path)
+        remote_before = self.out(self.records, "rev-parse", "latest")
+        listed = self.audit("--state-dir", str(state), "--json")
+        self.assertEqual(listed.returncode, 0, listed.stderr)
+        rows = {row["branch"]: row for row in json.loads(listed.stdout)}
+        self.assertEqual(set(rows), {"fresh", "moved", "unreviewed", "lapsed"}, "active registrations only")
+        self.assertEqual(rows["fresh"]["stale"], [])
+        self.assertEqual(rows["moved"]["stale"], ["tip-moved"])
+        self.assertEqual(rows["unreviewed"]["stale"], ["no-reviewed-sha"])
+        self.assertEqual(rows["lapsed"]["stale"], ["expired"])
+        self.assertEqual((rows["moved"]["tip"], rows["moved"]["tip_source"]), ("9" * 40, "queue state"))
+        human = self.audit("--state-dir", str(state), "--stale")
+        self.assertEqual(human.returncode, 0, human.stderr)
+        self.assertNotIn("fresh:", human.stdout)
+        self.assertIn("STALE: tip-moved", human.stdout)
+        refused = self.audit("--state-dir", str(state), "--expire-stale")
+        self.assertEqual(refused.returncode, 2, "--expire-stale without --yes expires nothing")
+        self.assertEqual(self.store_bytes(self.manager_store.path), before, "the store checkout is byte-identical")
+        self.assertEqual(self.out(self.records, "rev-parse", "latest"), remote_before, "nothing was published")
+
+    def test_expire_stale_expires_only_the_stale_and_records_who(self) -> None:
+        state = self.tmp / "queue-state"
+        self.registrations_of_each_kind(state)
+        expired = self.audit("--state-dir", str(state), "--expire-stale", "--yes")
+        self.assertEqual(expired.returncode, 0, expired.stderr)
+        self.manager_store.refresh()
+        states = {r.branch: r for r in self.manager_store.registrations()}
+        self.assertEqual({b: r.state for b, r in states.items()},
+                         {"fresh": "active", "moved": "expired", "unreviewed": "expired", "lapsed": "expired",
+                          "closed": "closed"})
+        self.assertTrue(states["moved"].expired_by.startswith("auditor@"))
+        self.assertTrue(states["moved"].expired_at)
+        self.assertIn("expired agent-harbor moved (by auditor@", expired.stderr)
+        named = self.audit("--expire", "fresh")
+        self.assertEqual(named.returncode, 0, named.stderr)
+        self.manager_store.refresh()
+        self.assertEqual(self.manager_store.registration("fresh").state, "expired")
+
+
+    def test_expire_rechecks_staleness_inside_the_store_write(self) -> None:
+        """A review recorded between the listing and the expiry keeps its registration."""
+
+        store = self.manager_store
+        for name in ("reviewed", "unreviewed"):
+            lq.register(store, name, f"h:{name}", "t")
+        lq.review(store, "reviewed", "1" * 40, "r", "reviewer")
+        expired = lq.expire_registrations(store, ["reviewed", "unreviewed"], "auditor@x", time.time(),
+                                          only=lambda reg: not reg.reviewed_sha)
+        self.assertEqual(expired, ["unreviewed"])
+        store.refresh()
+        self.assertEqual(store.registration("reviewed").state, "active")
+
+
+class Batch492Tests(SecurityHarness):
+    """#492: what is pushed is exactly the base plus the reviewed shas, whatever the checkout did."""
+
+    def tampered(self, rewrite) -> lq.Queue:
+        q = self.make_queue(alert=ALERT)
+        original = lq.Queue.merge_batch
+
+        def merge_batch(queue: lq.Queue, base_: str, candidates):
+            merged, bounces = original(queue, base_, candidates)
+            if merged:
+                merged[-1] = lq.Merged(merged[-1].candidate, rewrite(queue, base_, merged[-1]))
+            return merged, bounces
+
+        patcher = mock.patch.object(lq.Queue, "merge_batch", merge_batch)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return q
+
+    def test_a_merge_whose_tree_is_not_the_reviewed_merge_is_not_pushed(self) -> None:
+        self.push(self.session("one"), ("one.rs", "fn one\n"))
+
+        def extra_file(queue: lq.Queue, base_: str, m: lq.Merged) -> str:
+            (queue.c.checkout / "smuggled.rs").write_text("unreviewed\n")
+            queue._git("add", "smuggled.rs")
+            queue._git("commit", "-q", "--amend", "--no-edit", "--no-verify")
+            return queue._out("rev-parse", "HEAD")
+
+        q = self.tampered(extra_file)
+        q.step()
+        self.assertUnverified(q, "one", "is not the merge of")
+
+    def test_a_merge_of_another_commit_than_the_reviewed_one_is_not_pushed(self) -> None:
+        s = self.session("one")
+        self.push(s, ("one.rs", "fn one\n"))
+        other = self.write_commit(s, {"two.rs": "fn two\n"}, "unreviewed")
+        self.run_git(s, "push", "-q", "--no-verify", "origin", "HEAD:refs/heads/one-wip")
+
+        def other_parent(queue: lq.Queue, base_: str, m: lq.Merged) -> str:
+            queue._git("fetch", "-q", "origin", "one-wip")
+            tree = queue._out("rev-parse", f"{m.merge}^{{tree}}")
+            return queue._git("commit-tree", tree, "-p", base_, "-p", other, "-m", "merge").stdout.strip()
+
+        q = self.tampered(other_parent)
+        q.step()
+        self.assertUnverified(q, "one", "has parents")
+
+    def assertUnverified(self, q: lq.Queue, branch: str, why: str) -> None:
+        self.assertEqual(self.agents(), self.base, "nothing is pushed")
+        self.manager_store.refresh()
+        record = self.bounce(branch, self.out(self.origin, "rev-parse", f"refs/heads/{branch}"))
+        self.assertEqual(record["reason"], lq.UNVERIFIED_MERGE, record)
+        self.assertIn(why, record["detail"])
+        self.assertNotIn("queue_error", q.state, "the queue does not pause for one candidate's merge")
+
+    def test_an_unverified_merge_bounces_its_candidate_and_the_rest_land(self) -> None:
+        first = self.push(self.session("first"), ("first.rs", "fn first\n"))
+        self.push(self.session("second"), ("second.rs", "fn second\n"))
+        calls = []
+
+        def extra_file(queue: lq.Queue, base_: str, m: lq.Merged) -> str:
+            if m.candidate.branch != "second" or calls:
+                return m.merge
+            calls.append(m)
+            (queue.c.checkout / "smuggled.rs").write_text("unreviewed\n")
+            queue._git("add", "smuggled.rs")
+            queue._git("commit", "-q", "--amend", "--no-edit", "--no-verify")
+            return queue._out("rev-parse", "HEAD")
+
+        q = self.tampered(extra_file)
+        q.step()
+        self.assertEqual(self.landed_snapshots(self.base), [first], "the other candidate lands without it")
+        self.assertUnverifiedOnly(q, "second")
+
+    def assertUnverifiedOnly(self, q: lq.Queue, branch: str) -> None:
+        self.manager_store.refresh()
+        record = self.bounce(branch, self.out(self.origin, "rev-parse", f"refs/heads/{branch}"))
+        self.assertEqual(record["reason"], lq.UNVERIFIED_MERGE, record)
+        self.assertNotIn("queue_error", q.state)
+
+
+class Revoke492Tests(SecurityHarness):
+    """#492: a review revoked after the merge, or during a retry, is honoured before the push."""
+
+    def revoke(self, branch: str) -> None:
+        lq.register(self.manager_store, branch, f"host-{branch}:{branch}@mgr", "t", manager="host-new:mgr")  # drops the review
+
+    def test_a_review_revoked_after_the_merge_is_not_pushed(self) -> None:
+        keep = self.push(self.session("keep"), ("keep.rs", "fn keep\n"))
+        self.push(self.session("gone"), ("gone.rs", "fn gone\n"))
+        original = lq.Queue.merge_batch
+
+        def merge_batch(queue: lq.Queue, base_: str, candidates):
+            result = original(queue, base_, candidates)
+            if any(c.branch == "gone" for c in candidates):
+                self.revoke("gone")
+            return result
+
+        q = self.make_queue()
+        with mock.patch.object(lq.Queue, "merge_batch", merge_batch):
+            q.step()
+        self.assertEqual(self.landed_snapshots(self.base), [keep], "the other candidate lands, merged again without it")
+        self.assertNotIn("queue_error", q.state)
+
+    def test_a_review_revoked_during_a_lost_race_leaves_the_retry(self) -> None:
+        gone = self.push(self.session("gone"), ("gone.rs", "fn gone\n"))
+        other = self.clone(self.origin, "interloper")
+        interloper = self.write_commit(other, {"x.rs": "fn x\n"}, "interloper")
+        self.run_git(other, "push", "-q", "--no-verify", "origin", "HEAD:refs/heads/interloper")
+        self.interlopers.add(interloper)
+        (self.origin / "move-to").write_text(interloper)
+        original = lq.Queue._retry_candidates
+
+        def retry(queue: lq.Queue, batch):
+            self.revoke("gone")
+            return original(queue, batch)
+
+        q = self.make_queue()
+        with mock.patch.object(lq.Queue, "_retry_candidates", retry):
+            q.step()
+        self.assertNotIn(gone, self.landed_snapshots(self.base))
+        self.assertIsNone(self.bounce("gone", gone), "it waits for a new review")
+
+
+class Hook493Tests(SecurityHarness):
+    """#493: the gate push runs only through the managed hook."""
+
+    def test_a_hook_without_the_pinned_hash_refuses_the_push_and_alerts(self) -> None:
+        self.push(self.session("one"), ("one.rs", "fn one\n"))
+        q = self.make_queue(alert=ALERT, managed_hook_sha256="0" * 64)
+        q.step()
+        self.assertNothingPushed(q, "managed_hook_unverified")
+        self.assertIn("not the pinned", q.state["queue_error"]["detail"])
+
+    def test_a_replaced_or_redirected_hook_refuses_the_push(self) -> None:
+        def unmarked(checkout: Path) -> None:
+            hook = checkout / ".git" / "hooks" / "pre-push"
+            hook.write_text("#!/bin/sh\nexit 0\n")
+
+        def redirected(checkout: Path) -> None:
+            elsewhere = self.tmp / "elsewhere"
+            elsewhere.mkdir()
+            (elsewhere / "pre-push").write_text("#!/bin/sh\n# reprobuild hook dispatcher\nexit 0\n")
+            (elsewhere / "pre-push").chmod(0o755)
+            self.run_git(checkout, "config", "core.hooksPath", str(elsewhere))
+
+        for name, spoil in (("unmarked", unmarked), ("redirected", redirected)):
+            with self.subTest(name):
+                self.setUp()
+                self.push(self.session("one"), ("one.rs", "fn one\n"))
+                q = self.make_queue(alert=ALERT)
+                spoil(q.c.checkout)
+                q.step()
+                self.assertNothingPushed(q, "managed_hook_unverified")
+
+    def test_a_hook_changed_without_a_pin_is_logged_and_counted(self) -> None:
+        self.push(self.session("one"), ("one.rs", "fn one\n"))
+        q = self.make_queue()
+        q.step()
+        hook = q.c.checkout / ".git" / "hooks" / "pre-push"
+        hook.write_text(hook.read_text() + "\n# a reinstalled dispatcher\n")
+        self.push(self.session("two"), ("two.rs", "fn two\n"))
+        q.step()
+        self.assertEqual(len(self.landed_snapshots(self.base)), 2, "without a pin a change lands (today's unit)")
+        self.assertEqual(q.metrics["landing_hook_changed_total"], 1)
+
+    def test_the_pin_covers_every_file_the_dispatcher_runs(self) -> None:
+        self.push(self.session("one"), ("one.rs", "fn one\n"))
+        probe = self.make_queue("probe")
+        printed = subprocess.run([sys.executable, "-I", str(ROOT / "scripts" / "land_queue.py"), "hook-digest",
+                                  "--checkout", str(probe.c.checkout)], capture_output=True, text=True, timeout=60)
+        self.assertEqual(printed.returncode, 0, printed.stderr)
+        q = self.make_queue(alert=ALERT, managed_hook_sha256=printed.stdout.strip())
+        local = q.c.checkout / ".git" / "hooks" / "pre-push.repro-local"
+        local.write_text("#!/bin/sh\nexit 0\n")
+        local.chmod(0o755)
+        q.step()
+        self.assertNothingPushed(q, "managed_hook_unverified")
+        self.assertIn("pre-push.repro-local", q.state["queue_error"]["detail"])
+
+    def test_core_hooks_path_is_read_as_the_push_reads_it(self) -> None:
+        self.push(self.session("one"), ("one.rs", "fn one\n"))
+        q = self.make_queue(alert=ALERT)
+        # The queue's own environment (Config.env), which its push is built on,
+        # sends the push's hooks elsewhere; this process's does not.
+        index = int(os.environ.get("GIT_CONFIG_COUNT", "0"))
+        q.c.env = {**os.environ, "GIT_CONFIG_COUNT": str(index + 1), f"GIT_CONFIG_KEY_{index}": "core.hooksPath",
+                   f"GIT_CONFIG_VALUE_{index}": str(self.tmp)}
+        q.step()
+        self.assertNothingPushed(q, "managed_hook_unverified")
+        self.assertIn("core.hooksPath", q.state["queue_error"]["detail"])
+
+    def test_the_managed_hook_check_names_each_way_a_hook_can_be_wrong(self) -> None:
+        q = self.make_queue()
+        hook = q.c.checkout / ".git" / "hooks" / "pre-push"
+        original = hook.read_text()
+        problem, digest = lq.managed_hook_problem(q.c.checkout)
+        self.assertIsNone(problem, "the recording gate passes (control)")
+        cases = {
+            "missing": lambda: hook.unlink(),
+            "not executable": lambda: hook.chmod(0o644),
+            "unmarked": lambda: hook.write_text(original.replace(lq._MANAGED_HOOK_MARKER, "# some hook")),
+            "symlink": lambda: (hook.unlink(), hook.symlink_to(self.tmp / "control")),
+            "hooksPath": lambda: self.run_git(q.c.checkout, "config", "core.hooksPath", str(self.tmp)),
+        }
+        for name, spoil in cases.items():
+            with self.subTest(name):
+                self.run_git(q.c.checkout, "config", "--unset-all", "core.hooksPath", check=False)
+                if hook.is_symlink():
+                    hook.unlink()
+                hook.write_text(original)
+                hook.chmod(0o755)
+                self.assertIsNone(lq.managed_hook_problem(q.c.checkout)[0])
+                spoil()
+                self.assertIsNotNone(lq.managed_hook_problem(q.c.checkout)[0], name)
+        hook.unlink()
+        hook.write_text(original)
+        hook.chmod(0o755)
+        self.run_git(q.c.checkout, "config", "--unset-all", "core.hooksPath", check=False)
+        self.assertIsNone(lq.managed_hook_problem(q.c.checkout, pinned_sha256=digest)[0])
+        self.assertIsNotNone(lq.managed_hook_problem(q.c.checkout, pinned_sha256="1" * 64)[0])
+
+
+class Store502Tests(SecurityHarness):
+    """#502: nothing is read or written through a symlink a store commit left."""
+
+    def victim(self) -> Path:
+        victim = self.tmp / "victim"
+        victim.mkdir(exist_ok=True)
+        (victim / "precious.toml").write_text("kept = true\n")
+        return victim
+
+    def test_a_symlinked_store_directory_is_not_followed_by_the_refresh(self) -> None:
+        victim = self.victim()
+        writer = self.clone(self.records, "store-writer", "latest")
+        (writer / "locks").mkdir()
+        (writer / "locks" / "link").symlink_to(victim)
+        self.store_commit(writer, {}, "a link")
+        self.manager_store.refresh()
+        self.assertTrue((self.manager_store.path / "locks" / "link").is_symlink())
+        (writer / "locks" / "link").unlink()
+        self.store_commit(writer, {"locks/link/precious.toml": "kept = true\n"}, "a file under it")
+        try:
+            self.manager_store.refresh()
+        except lq.LandQueueError:
+            pass  # git may refuse the rebase; what matters is what it did not touch
+        self.assertEqual((victim / "precious.toml").read_text(), "kept = true\n", "the file behind the link is untouched")
+
+    def test_a_bounce_is_never_written_through_a_symlinked_directory(self) -> None:
+        victim = self.victim()
+        sha = self.push(self.session("feat"), ("lint.rs", "LINT\n"))
+        writer = self.clone(self.records, "store-writer", "latest")
+        bounces = writer / "landing" / lq.REPO / "bounces"
+        bounces.mkdir(parents=True)
+        (bounces / "feat").symlink_to(victim)
+        self.store_commit(writer, {}, "a link where feat's bounces go")
+        q = self.make_queue()
+        q.step()
+        self.assertEqual(sorted(p.name for p in victim.iterdir()), ["precious.toml"], "nothing written behind the link")
+        self.assertFalse((victim / f"{sha}.toml").exists())
+
+    def test_a_record_is_not_read_through_a_symlink(self) -> None:
+        victim = self.victim()
+        (victim / "feat.toml").write_text(lq.Registration(repo=lq.REPO, branch="feat", session="h:s").to_toml())
+        branches = self.manager_store.root / "branches"
+        branches.parent.mkdir(parents=True, exist_ok=True)
+        branches.symlink_to(victim)
+        self.assertIsNone(self.manager_store.registration("feat"))
+        self.assertFalse(self.manager_store.through_symlink(self.manager_store.root))
+
+    def test_registrations_do_not_follow_a_symlinked_directory(self) -> None:
+        victim = self.victim()
+        (victim / "evil.toml").write_text(lq.Registration(repo=lq.REPO, branch="evil", session="h:s").to_toml())
+        lq.register(self.manager_store, "feat", "h:feat", "t")
+        branches = self.manager_store.root / "branches"
+        (branches / "linked").symlink_to(victim)
+        (branches / "file.toml").symlink_to(victim / "evil.toml")
+        problems: list[str] = []
+        names = [r.branch for r in self.manager_store.registrations(problems)]
+        self.assertEqual(names, ["feat"])
+        self.assertEqual(len(problems), 1, problems)  # the symlinked file, named
+
+    def test_a_malformed_record_is_skipped_and_alerted_and_the_rest_lands(self) -> None:
+        sha = self.push(self.session("good"), ("good.rs", "fn good\n"))
+        writer = self.clone(self.records, "store-writer", "latest")
+        self.store_commit(writer, {f"landing/{lq.REPO}/branches/broken.toml": "this is = = not toml\n"}, "garbage")
+        q = self.make_queue(alert=ALERT, remote_notify=None)
+        self.assertTrue(q.step())
+        self.assertEqual(self.landed_snapshots(self.base), [sha])
+        alerts = self.sent(ALERT)
+        self.assertEqual(len(alerts), 1, alerts)
+        self.assertIn("broken.toml", self.full_notice(alerts[0]))
+        self.push(self.session("more"), ("more.rs", "fn more\n"))
+        q.step()
+        self.assertEqual(len(self.sent(ALERT)), 1, "told once, not every round")
+
+
+class MergeTree492Tests(SecurityHarness):
+    """#492: a merge-tree that gives no verdict is the queue's error, never a candidate's bounce."""
+
+    def test_a_merge_tree_failure_pauses_and_alerts_and_bounces_no_one(self) -> None:
+        sha = self.push(self.session("one"), ("one.rs", "fn one\n"))
+        q = self.make_queue(alert=ALERT)
+        original = lq.Queue._git
+
+        def fails(queue: lq.Queue, *args: str, **kwargs):
+            if args and args[0].startswith("--attr-source="):
+                return subprocess.CompletedProcess(["git", *args], 129, "", "error: unknown option `attr-source'")
+            return original(queue, *args, **kwargs)
+
+        with mock.patch.object(lq.Queue, "_git", fails):
+            q.step()
+        self.assertEqual(self.agents(), self.base)
+        self.assertIsNone(self.bounce("one", sha), "not the candidate's fault")
+        self.assertEqual(q.state["queue_error"]["codes"], ["merge_tree_failed"])
+        self.assertTrue(q.state["queue_error"]["alerted"])
+
+    def test_run_refuses_a_git_without_attr_source(self) -> None:
+        self.assertIsNone(lq.git_version_problem("git version 2.54.0\n"))
+        self.assertIn("older than 2.40", lq.git_version_problem("git version 2.39.5\n"))
+        checkout, store = self.gated_checkout("cli")
+        old = subprocess.CompletedProcess(["git", "version"], 0, "git version 2.39.5\n", "")
+        real = subprocess.run
+
+        def run(argv, *a, **kw):
+            return old if list(argv) == ["git", "version"] else real(argv, *a, **kw)
+
+        err = io.StringIO()
+        with mock.patch.object(lq.subprocess, "run", run), contextlib.redirect_stderr(err):
+            self.assertEqual(lq.main(["run", "--checkout", str(checkout), "--store", str(store), "--once"]), 1)
+        self.assertIn("--attr-source", err.getvalue())
+
+
+class Records492Tests(SecurityHarness):
+    """#492/#502: a record with a field of the wrong type is skipped and told, never a stopped round."""
+
+    BAD = {
+        "branch-int": 'repo = "agent-harbor"\nbranch = 5\nsession = "h:s"\n',
+        "expires-int": 'repo = "agent-harbor"\nbranch = "e"\nsession = "h:e"\nreview_expires = 1\n',
+        "sha-int": 'repo = "agent-harbor"\nbranch = "i"\nsession = "h:i"\nreviewed_sha = 12\n',
+        "sha-short": 'repo = "agent-harbor"\nbranch = "s"\nsession = "h:s"\nreviewed_sha = "abc"\n',
+        "session-list": 'repo = "agent-harbor"\nbranch = "l"\nsession = ["h:l"]\n',
+    }
+
+    def test_each_wrongly_typed_record_is_skipped_alerted_once_and_listed(self) -> None:
+        sha = self.push(self.session("good"), ("good.rs", "fn good\n"))
+        writer = self.clone(self.records, "store-writer", "latest")
+        self.store_commit(writer, {f"landing/{lq.REPO}/branches/{name}.toml": text for name, text in self.BAD.items()},
+                          "wrongly typed records")
+        q = self.make_queue(alert=ALERT, remote_notify=None)
+        self.assertTrue(q.step())
+        self.assertEqual(self.landed_snapshots(self.base), [sha])
+        self.assertEqual(len(q.state["record_problems"]), len(self.BAD), q.state["record_problems"])
+        q.step()
+        alerts = self.sent(ALERT)
+        self.assertEqual(len(alerts), 1, "told once")
+        notice = self.full_notice(alerts[0])
+        for name in self.BAD:
+            self.assertIn(f"{name}.toml", notice)
+        self.manager_store.refresh()
+        listed = subprocess.run([sys.executable, "-I", str(ROOT / "scripts" / "land_queue.py"), "registrations",
+                                 "--store", str(self.manager_store.path), "--json"],
+                                capture_output=True, text=True, timeout=120)
+        self.assertEqual(listed.returncode, 0, listed.stderr)
+        invalid = [row for row in json.loads(listed.stdout) if row.get("invalid")]
+        self.assertEqual(len(invalid), len(self.BAD), invalid)
+        health = "\n".join(lq.queue_health(self.manager_store, time.time()))
+        self.assertIn("INVALID record", health)
+
+
+class Lease503Tests(SecurityHarness):
+    """#503: a forged heartbeat is stale, never alive forever, never an exception."""
+
+    def forge(self, q: lq.Queue, heartbeat: str) -> None:
+        store = q.c.store
+        tree = lq.git(store, "mktree", input_text="").stdout.strip()
+        commit = lq.git(store, "commit-tree", tree, "-m",
+                        f"landing queue lease\n\nholder=forger:1\nheartbeat={heartbeat}\n").stdout.strip()
+        lq.git(store, "push", "-q", "--force", "--no-verify", "origin", f"{commit}:refs/landing/{lq.REPO}/lease")
+
+    def test_a_forged_heartbeat_is_stale_and_never_an_exception(self) -> None:
+        q = self.make_queue(use_lease=True)
+        for heartbeat in ("inf", "1e300", str(int(time.time()) + 10 * 365 * 86400), "nan", "soon"):
+            with self.subTest(heartbeat):
+                q.lease_sha, q.lease_renewed_at = None, float("-inf")
+                self.forge(q, heartbeat)
+                self.assertTrue(q.acquire_lease(), f"heartbeat={heartbeat} kept the lease from the queue")
+        q.lease_sha, q.lease_renewed_at = None, float("-inf")
+        self.forge(q, str(int(time.time())))
+        self.assertFalse(q.acquire_lease(), "a live holder still keeps it (control)")
+
+    def test_an_unexpected_error_alerts_once_and_ends_the_process_for_its_unit(self) -> None:
+        q = self.make_queue(alert=ALERT, remote_notify=None)
+        with mock.patch.object(lq.Queue, "step", side_effect=ValueError("could not convert string to float")):
+            with self.assertRaises(ValueError):
+                q.run(once=True)
+            again = self.make_queue("q2", alert=ALERT, remote_notify=None)
+            again.state["unexpected_alerted"] = q.state["unexpected_alerted"]
+            with self.assertRaises(ValueError):
+                again.run(once=True)
+        alerts = self.sent(ALERT)
+        self.assertEqual(len(alerts), 1, "told once, not on every restart")
+        self.assertIn("could not convert", alerts[0])
+
+
+class Notice505Tests(SecurityHarness):
+    """#505: what the queue types into a pane carries no control characters, and names only plain branches."""
+
+    def test_a_branch_name_the_queue_would_type_is_plain(self) -> None:
+        for name in ("feat;rm", "feat\x1b[2J", "ok branch", "-flag", "a..b", "x.lock"):
+            with self.subTest(name):
+                with self.assertRaisesRegex(lq.LandQueueError, "not a branch name the queue registers"):
+                    lq.register(self.manager_store, name, "h:s", "t")
+        lq.register(self.manager_store, "team/feat-1.2_x", "h:s", "t")  # control
+
+    def test_the_line_typed_into_a_pane_has_no_control_or_bidi_characters(self) -> None:
+        q = self.make_queue()
+        line = q._one_line("landing queue: x\x1b]0;owned\x07 ‮evil\r", None, "op")
+        self.assertNotRegex(line, "[\x00-\x1f\x7f‮]")
+        self.assertIn("landing queue: x", line)
+        longer = q._one_line("head\x1b[31m red\nsecond line", "head\x1b[31m red", "op2")
+        self.assertNotIn("\x1b", longer)
+        self.assertIn("Full notice:", longer)
+
+
+class Protected506Tests(SecurityHarness):
+    """#506: a protected branch is never registered, gated whatever a record says, and never landed."""
+
+    def test_a_protected_branch_cannot_be_registered(self) -> None:
+        for name in ("agents", "dev", "main", "master", "stable", "live", "release/1.0"):
+            with self.subTest(name):
+                with self.assertRaisesRegex(lq.LandQueueError, "protected branch"):
+                    lq.register(self.manager_store, name, "h:s", "t")
+
+    def test_protected_names_are_compared_without_case(self) -> None:
+        from scripts.hooks import push_scope
+
+        for name in ("Dev", "MAIN", "Release/1.0"):
+            with self.subTest(name):
+                with self.assertRaisesRegex(lq.LandQueueError, "protected branch"):
+                    lq.register(self.manager_store, name, "h:s", "t")
+                self.assertTrue(push_scope.gated(f"refs/heads/{name}"))
+
+    def test_a_forged_registration_of_a_protected_branch_lifts_no_lint_and_lands_nothing(self) -> None:
+        from scripts.hooks import push_scope
+
+        branches = self.manager_store.root / "branches"
+        branches.mkdir(parents=True, exist_ok=True)
+        for name in ("dev", "release/2.0", "feat"):
+            path = branches / f"{name}.toml"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(lq.Registration(repo=lq.REPO, branch=name, session="h:s").to_toml())
+        with mock.patch.dict(os.environ, {lq.STORE_ENV: str(self.manager_store.path)}):
+            self.assertTrue(push_scope.registered_with_the_queue("refs/heads/feat"), "control")
+            for name in ("dev", "main", "master", "stable", "live", "agents", "release/2.0"):
+                self.assertFalse(push_scope.registered_with_the_queue(f"refs/heads/{name}"), name)
+                self.assertTrue(push_scope.gated(f"refs/heads/{name}"), f"{name}: gated, whatever a record says")
+        gate = (ROOT / "scripts" / "hooks" / "clippy-push-gate.py").read_text()
+        self.assertIn('GATED_PREFIXES = ("refs/heads/release/",)', gate)
+        # A forged, reviewed registration of dev, published, is skipped by the queue.
+        writer = self.clone(self.records, "store-writer", "latest")
+        dev = self.clone(self.origin, "dev-pusher")
+        sha = self.write_commit(dev, {"dev.rs": "fn dev\n"}, "dev work")
+        self.run_git(dev, "push", "-q", "--no-verify", "origin", "HEAD:refs/heads/dev")
+        record = lq.Registration(repo=lq.REPO, branch="dev", session="h:s", reviewed_sha=sha, reviewed_by="r",
+                                 review_expires=lq._iso(time.time() + 3600))
+        self.store_commit(writer, {f"landing/{lq.REPO}/branches/dev.toml": record.to_toml()}, "forged")
+        q = self.make_queue()
+        q.step()
+        self.assertEqual(self.agents(), self.base, "a protected branch is never landed")
+        self.assertIn("protected branch", " ".join(q.state["record_problems"]))
+
+
+class Mode507Tests(SecurityHarness):
+    """#507: a store once in queue mode does not fail open when its setting disappears."""
+
+    def test_a_literal_string_setting_counts_as_queue_mode(self) -> None:
+        writer = self.clone(self.records, "store-writer", "latest")
+        path = f"landing/{lq.REPO}/config.toml"
+        self.store_commit(writer, {path: "mode = 'queue'\n"}, "a literal string")
+        self.store_commit(writer, {path: None}, "deleted")
+        self.manager_store.refresh()
+        self.assertEqual(self.manager_store.mode(), "queue")
+
+    def test_a_deleted_or_broken_setting_stays_queue(self) -> None:
+        store = self.manager_store
+        writer = self.clone(self.records, "store-writer", "latest")
+        path = f"landing/{lq.REPO}/config.toml"
+        self.assertEqual(store.mode(), "direct", "a store never in queue mode fails open (control)")
+        for text, expected, why in (
+            ('mode = "queue"\n', "queue", "set"),
+            ('mode = "queue\n', "queue", "an unparseable setting"),
+            (None, "queue", "a deleted setting"),
+            ('mode = "direct"\n', "direct", "an explicit direct is honoured"),
+        ):
+            self.store_commit(writer, {path: text}, why)
+            store.refresh()
+            self.assertEqual(store.mode(), expected, why)
+
+
+class Shallow507Tests(SecurityHarness):
+    """#507: a shallow store, whose history may not show queue mode, fails closed."""
+
+    def test_a_shallow_store_without_a_setting_is_queue(self) -> None:
+        writer = self.clone(self.records, "store-writer", "latest")
+        self.store_commit(writer, {"other.txt": "x\n"}, "unrelated")
+        shallow = self.tmp / "shallow-store"
+        self.run_git(self.tmp, "clone", "-q", "--depth", "1", "-b", "latest", f"file://{self.records}", str(shallow))
+        self.assertEqual(lq.Store(shallow).mode(), "queue")
+        self.assertEqual(self.manager_store.mode(), "direct", "a full history that never had it is direct (control)")
+
+
+class Submodule508Tests(SecurityHarness):
+    """#508: a new submodule is fetched only from a URL the queue allows."""
+
+    def add_submodule(self, name: str) -> tuple[str, str]:
+        sub = self.tmp / f"{name}.git"
+        self.run_git(self.tmp, "init", "-q", "--bare", "-b", "main", str(sub))
+        seed = self.tmp / f"{name}-seed"
+        seed.mkdir()
+        self.run_git(seed, "init", "-q", "-b", "main")
+        self.write_commit(seed, {"lib.rs": "sub\n"}, "sub")
+        self.run_git(seed, "push", "-q", str(sub), "main")
+        s = self.session("adds")
+        self.run_git(s, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(sub), name)
+        self.run_git(s, "commit", "-q", "-m", f"add {name}")
+        sha = self.out(s, "rev-parse", "HEAD")
+        self.run_git(s, "push", "-q", "--no-verify", "origin", "HEAD:refs/heads/adds")
+        self.review("adds", sha)
+        return sha, str(sub)
+
+    def test_a_new_submodule_from_an_unlisted_url_bounces_and_is_not_fetched(self) -> None:
+        q = self.make_queue()
+        sha, url = self.add_submodule("vendored")
+        q.step()
+        record = self.bounce("adds", sha)
+        self.assertEqual(record["reason"], lq.SUBMODULE_URL, record)
+        self.assertIn(url, record["detail"])
+        self.assertEqual(self.agents(), self.base)
+        self.assertFalse((q.c.checkout / ".git" / "modules" / "vendored").exists(), "nothing was fetched from it")
+
+    def test_a_submodule_name_with_a_space_does_not_skip_the_check(self) -> None:
+        sub = self.tmp / "attacker.git"
+        self.run_git(self.tmp, "init", "-q", "--bare", "-b", "main", str(sub))
+        seed = self.tmp / "attacker-seed"
+        seed.mkdir()
+        self.run_git(seed, "init", "-q", "-b", "main")
+        self.write_commit(seed, {"lib.rs": "x\n"}, "x")
+        self.run_git(seed, "push", "-q", str(sub), "main")
+        q = self.make_queue()
+        s = self.session("spaced")
+        self.run_git(s, "-c", "protocol.file.allow=always", "submodule", "add", "-q", "--name", "a b", str(sub), "evil")
+        self.run_git(s, "commit", "-q", "-m", "a submodule named with a space")
+        sha = self.out(s, "rev-parse", "HEAD")
+        self.assertIn('[submodule "a b"]', (s / ".gitmodules").read_text())
+        self.run_git(s, "push", "-q", "--no-verify", "origin", "HEAD:refs/heads/spaced")
+        self.review("spaced", sha)
+        q.step()
+        record = self.bounce("spaced", sha)
+        self.assertEqual(record["reason"], lq.SUBMODULE_URL, record)
+        self.assertFalse((q.c.checkout / ".git" / "modules" / "a b").exists())
+
+    def test_a_submodule_name_with_a_space_and_an_allowed_url_lands(self) -> None:
+        """The control of the case above: the name is read whole, so the operator's allowance applies to it."""
+
+        sub = self.tmp / "allowed.git"
+        self.run_git(self.tmp, "init", "-q", "--bare", "-b", "main", str(sub))
+        seed = self.tmp / "allowed-seed"
+        seed.mkdir()
+        self.run_git(seed, "init", "-q", "-b", "main")
+        self.write_commit(seed, {"lib.rs": "x\n"}, "x")
+        self.run_git(seed, "push", "-q", str(sub), "main")
+        q = self.make_queue(submodule_urls=(str(sub),))
+        s = self.session("spaced")
+        self.run_git(s, "-c", "protocol.file.allow=always", "submodule", "add", "-q", "--name", "a b", str(sub), "vendored")
+        self.run_git(s, "commit", "-q", "-m", "an allowed submodule named with a space")
+        sha = self.out(s, "rev-parse", "HEAD")
+        self.run_git(s, "push", "-q", "--no-verify", "origin", "HEAD:refs/heads/spaced")
+        self.review("spaced", sha)
+        q.step()
+        self.assertEqual(self.landed_snapshots(self.base), [sha])
+
+    def test_a_gitlink_no_gitmodules_entry_names_bounces(self) -> None:
+        q = self.make_queue()
+        s = self.session("bare")
+        self.run_git(s, "update-index", "--add", "--cacheinfo", f"160000,{self.base},orphan")
+        self.run_git(s, "commit", "-q", "-m", "a gitlink without a .gitmodules entry")
+        sha = self.out(s, "rev-parse", "HEAD")
+        self.run_git(s, "push", "-q", "--no-verify", "origin", "HEAD:refs/heads/bare")
+        self.review("bare", sha)
+        q.step()
+        self.assertEqual(self.bounce("bare", sha)["reason"], lq.SUBMODULE_URL)
+
+    def test_a_new_submodule_from_an_allowed_url_lands(self) -> None:
+        q = self.make_queue(submodule_urls=(str(self.tmp / "vendored.git"),))
+        sha, _ = self.add_submodule("vendored")
+        q.step()
+        self.assertEqual(self.landed_snapshots(self.base), [sha])
+
+
+CLASSES = (Review492Tests, Revoke492Tests, MergeTree492Tests, Records492Tests, Batch492Tests, Hook493Tests, Store502Tests,
+           Lease503Tests, Notice505Tests, Protected506Tests, Mode507Tests, Shallow507Tests, Submodule508Tests)
+
+
+def load_tests(loader: unittest.TestLoader, tests: unittest.TestSuite, pattern: str | None) -> unittest.TestSuite:
+    """Only this module's own tests: the harness's base class carries test_land_queue.py's."""
+
+    suite = unittest.TestSuite()
+    for cls in CLASSES:
+        for name in sorted(n for n in vars(cls) if n.startswith("test_")):
+            suite.addTest(cls(name))
+    return suite
+
+
+if __name__ == "__main__":
+    unittest.main()

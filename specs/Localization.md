@@ -1,8 +1,9 @@
 # Localization
 
-<!-- cspell:words L10N AREQ Hans langneg langid Nextra xcstrings ftl placeables placeable Weblate Crowdin unprefixed alsa subtags CLDR msgctxt msgid msgmerge Crockford procuces dystinct plugable -->
+<!-- cspell:words L10N AREQ Hans langneg langid Nextra xcstrings ftl placeables placeable Weblate Crowdin unprefixed alsa subtags CLDR msgctxt msgid msgstr msgmerge Crockford procuces dystinct plugable hashlib unicodedata messageformat abcdefghjkmnpqrstvwxyz zbbz npsetxwa dmxx likelysubtags unmangled -->
 
-**Status:** ☐ Planned. Nothing in this spec is implemented. The plan is
+**Status:** ◐ In progress. The Rust runtime `ah-l10n` (L10N.T5) is implemented; the
+other surfaces are not. The plan is
 [Localization milestones](../milestones/2026-12-10-Localization.milestones.org)
 (namespace `L10N`).
 
@@ -15,12 +16,13 @@ extension PRD, the TUI colour theme) and the TUI has an unused `KeyboardLocaliza
 stub. This spec is the one design for localization; each of those documents agrees with
 it or links to it ([Related documents](#related-documents)).
 
-The operator chose the target languages on 2026-12-10 (D-L10N-1 A, L10N-AREQ1) and added
-L10N-AREQ2 and L10N-AREQ3 on 2026-12-11. Five more decisions are open: scope, quality
-bar, message format, where the shared rules live, and translation management. Each is
-recorded below as a proposal for the operator to approve. The design is written on the
-proposed options, and every design element that depends on one says so (`Assumes:
-D-L10N-4 A`). When the operator answers, only the elements that name that decision change.
+The operator chose the target languages on 2026-12-10 (D-L10N-1 A, L10N-AREQ1), and on
+2026-12-11 the message API (L10N-AREQ2, L10N-AREQ3) and the message format (D-L10N-4 C,
+L10N-AREQ4). Four decisions are open: scope, quality bar, where the shared rules live,
+and translation management. Each is recorded below as a proposal for the operator to
+approve. The design is written on the proposed options, and every design element that
+depends on one says so (`Assumes: D-L10N-2 A`). When the operator answers, only the
+elements that name that decision change.
 
 The decision IDs `D-L10N-2` to `D-L10N-6` are shared with the localization specs of
 the other products written from the same decision record, so one answer from the
@@ -60,13 +62,14 @@ Which surfaces count as "the user interface" in this wave is
 _Source: operator, 2026-12-11._ ☐ Not implemented.
 
 Code Agent Harbor owns names a translatable message in either of two forms: a
-source-text form in the gettext manner, a `t!("…")` macro in Rust and a tagged
-template `` t`…` `` in TypeScript, and a typed message ID. Both take named
-parameters, plural selection by CLDR category, selection on other arguments
-(gender) and an optional disambiguating context. The source-text form produces
-an ID derived from its text and context. Both forms produce one message type
-per language, distinct from a plain string, so the compiler refuses a plain
-string where a message is required and checks every message's arguments.
+source-text form in the gettext manner (a `t!("…")` macro in Rust, a tagged template
+`` t`…` `` in TypeScript), or a typed message ID. Both take named parameters, plural
+selection by CLDR category and selection on other arguments (gender); the source-text
+form also takes an optional disambiguating context (a typed ID is its own
+disambiguation). The source-text form produces an ID derived from its text and context.
+In each programming language both forms produce one message type, distinct from a plain
+string, so the compiler refuses a plain string where a message is required and checks
+every message's arguments.
 
 The operator's words: "I imagine something like GetText with simple macros in all
 languages (e.g. T"Some Text" in nim, with additional parameters where this makes
@@ -77,15 +80,16 @@ procuces an ID derived from the system. Type standard type checking and overload
 can handle this easily by giving the IDs a dystinct type".
 
 _Why:_ gettext's simplicity in every language with the safety of typed IDs, and an API
-that covers what the established systems cover
-(the message API survey of 2026-12-11, isonim-pm `research/2026-12-11-message-api-survey.md`).
+that covers what the established systems cover (the message API survey of 2026-12-11,
+isonim-pm `research/2026-12-11-message-api-survey.md`).
 
-_Observed by:_ in `ah-l10n` and in the WebUI module, one test program uses both forms
-and renders both in `en` and in a translated locale; a compile-fail test per language
-rejects a plain string where a message is required, a misspelt argument in each form,
-and a source-text form applied to a non-literal; the [catalog checker](#catalog-checker)
-fails on two literals whose keys collide; and the extractor lists every literal with its
-text, context and location ([Message API](#message-api-source-text-and-typed-ids)).
+_Observed by:_ in `ah-l10n` and in the WebUI module, one test program uses both forms,
+including a plural and a gender selection in the source-text form, and renders both in
+`en` and in a translated locale; a compile-fail test per language rejects a plain string
+where a message is required, a misspelt argument in each form, and a source-text form
+applied to a non-literal; the [catalog checker](#catalog-checker) fails on two literals
+whose keys collide; and the extractor lists every literal with its text, context and
+location ([Message API](#message-api-source-text-and-typed-ids)).
 
 "An ID derived from the system" is read as derived from the source text plus its optional
 context, as in isonim-pm `spec/isonim-i18n.md` §1.2.
@@ -97,34 +101,95 @@ serve.
 
 ### L10N-AREQ3: One message API, with catalog backends selected at build time `[status:approved]`
 
-_Source: operator, 2026-12-11 (the second quote relayed by the campaign manager)._ ☐
+_Source: operator, 2026-12-11; the second quote relayed by the campaign manager._ ☐
 Not implemented.
 
-The localization runtimes define the message API application code conforms to; which
+The localization runtimes define the message API application code conforms to. Which
 catalog backends resolve it (catalogs compiled into the binary or bundle, data files
-loaded at run time, run-time overrides, lazily fetched per-locale assets) is chosen by
-build configuration, never at a call site, and backends are layered in a declared order.
+loaded at run time, run-time overrides, lazily fetched per-locale assets) is chosen at
+build time (Cargo features in Rust, the Vite plugin's configuration in TypeScript), never
+at a call site, and backends are layered in a declared order. Build time here means what
+compile time means in the Nim and GRIP specifications: chosen by build configuration,
+never in application code.
 
 The operator's words: "The backends can be plugable/configurable to some extend,
-allowing compile-time generated tables, loading from run-time data files, etc" and
-"Otherwise, the localization framework should be a bit like chronicles and the GRIP's
-logging framework in the sense that it defines the API the application code must
-conform to. This API can be handled by different backends selected at compile-time."
+allowing compile-time generated tables, loading from run-time data files, etc" and, relayed
+by the campaign manager, "Otherwise, the localization framework should be a bit like
+chronicles and the GRIP's logging framework in the sense that it defines the API the
+application code must conform to. This API can be handled by different backends selected
+at compile-time."
 
 _Why:_ storage and loading are a build's concern, not application code's, as in
 nim-chronicles' sinks and GRIP's logging providers.
 
-_Observed by:_ the TUI builds with the `embedded` provider alone and with
-`files,embedded`, rendering the same text for every embedded message; the WebUI builds
-with all locales bundled and with per-locale lazy assets, rendering the same text; and a
-layering test shows a run-time override beating a data file beating an embedded catalog
+_Observed by:_ the TUI builds with the `static` provider alone and with `files` and
+`static`, rendering the same text for every compiled message; the WebUI builds with every
+locale compiled in (`static`) and with per-locale `assets`, rendering the same text; a
+build without `static` (`source`) renders English; and a layering test shows a run-time
+override beating a data file beating a compiled catalog
 ([Catalog providers](#catalog-providers-selected-at-build-time)).
+
+### L10N-AREQ4: MessageFormat 2 in PO files, with Rust on Fluent until an MF2 crate exists `[status:approved]`
+
+_Source: operator, 2026-12-11, D-L10N-4 C._ ☐ Not
+implemented.
+
+Code Agent Harbor owns writes its messages in Unicode MessageFormat 2, stored in gettext
+PO files: a source-text message's PO context and `msgid` are its context and source text,
+and a typed ID's PO context is the ID. Catalogs export to XLIFF 2. The Rust crates keep
+Fluent for now, a split format, until a MessageFormat 2 crate exists. Platform-mandated
+formats (VS Code NLS, Slint `.po`, Apple `.xcstrings`, Android `strings.xml`) stay.
+
+The operator's decision, as option text: "C: B, but Rust keeps Fluent for now (split
+format) until an MF2 crate exists", where B is "MessageFormat 2 messages in PO files
+(msgctxt/msgid = context + source text, or the typed ID), XLIFF 2 export".
+
+_Why:_ MessageFormat 2 is the Unicode standard (Stable since CLDR 47) that IsoNim and GRIP
+use, PO is read by every translation tool, and gettext-style literals map onto PO
+directly; Rust has no mature MessageFormat 2 crate yet.
+
+_Observed by:_ the WebUI and Electron catalogs are `.po` files whose messages parse as
+MessageFormat 2 and pass the [catalog checker](#catalog-checker); `just l10n-xliff-export`
+writes XLIFF 2 that round-trips; the TUI's and the launcher's Rust catalogs are Fluent and
+pass the same checker's Fluent rules; and no Fluent dependency is reachable from the
+WebUI's bundle.
+
+### L10N-AREQ5: Pseudo-locales behave the same in every product `[status:approved]`
+
+_Source: the campaign manager's ruling D-L10N-PSEUDO, 2026-12-11, approved under the
+operator's delegation of this spec's approval to the campaign manager ("You can consider
+the spec approved after your own review")._ ◐ Implemented in `ah-l10n` and the Slint
+launcher.
+
+The `en-XA` and `ar-XB` pseudo-locales produce the same text in every product that
+implements them, so one set of vectors checks all of them byte for byte. `en-XA` replaces
+each ASCII letter by the look-alike of the shared character map and pads the whole
+message (not each text run) with the shared filler, inside `[` and `]`. `ar-XB` wraps
+each run of message text in U+202E … U+202C and isolates each placeholder in U+2068 …
+U+2069, except in a message that is a lone placeholder, which stays bare, as Fluent
+leaves it. The character map, the filler, the expansion rule and the vectors are those
+`l10n/tools/l10n_vectors.py` writes to `l10n/pseudo-vectors.toml`; every product keeps a
+byte-identical copy of that file.
+
+The ruling's words: "pseudo-locales behave the same in every repo so the shared vectors
+match byte for byte. en-XA pads the whole message, ar-XB wraps placeholders in FSI/PDI
+isolates, and l10n_vectors.py's character map applies", and, on a lone placeholder:
+"Keep the exemption: a message that is a lone placeholder stays bare in ar-XB, as Fluent
+does, and the shared vector pins it ({$name} -> World)."
+
+_Why:_ Agent Harbor, IsoNim and GRIP test their pseudo-locales against shared vectors,
+which only works when the transforms are one rule.
+
+_Observed by:_ `ah_l10n_pseudo_vectors` reproduces every vector of
+`l10n/pseudo-vectors.toml` and its character map; `ah_l10n_vector_files_are_current`
+fails when the committed file is not what the script writes.
 
 ## Decisions Needed
 
-The five blocks below are open. Each names its proposal, marked **Proposed**. Nothing
-in this section is a requirement until the operator decides it; the decided option then
-becomes an areq of this spec, and the block records the answer and its date.
+D-L10N-4 is decided and records its answer. The four other blocks are open, and each
+marks its proposal **Proposed**. Nothing in this section is a requirement until the
+operator decides it; the decided option then becomes an areq of this spec, and the block
+records the answer and its date.
 
 ### D-L10N-2: Scope
 
@@ -177,39 +242,19 @@ becomes an areq of this spec, and the block records the answer and its date.
 
 ### D-L10N-4: Message format
 
-> **Decision Needed:** D-L10N-4. _Proposed, awaiting the owner (D-L10N-4); recommendation: A._ Which message format does code we own use?
->
-> - **A (Proposed):** Fluent; platform formats where a platform mandates them (Qt `.ts`,
->   VS Code NLS, Chrome `_locales`, Slint `.po`, Apple `.xcstrings`, Android
->   `strings.xml`).
-> - **B:** ICU MessageFormat.
->
-> _Reason for A:_ Rust already locks Fluent through `age` (`Cargo.lock` at `9f250772a`:
-> `age` 0.11.5 → `i18n-embed` 0.15.4 → `fluent` 0.16.1, and `fluent` 0.17.0 for a test
-> tool), Agent Harbor's TUI stub names it (`crates/ah-tui/src/settings.rs`,
-> `KeyboardLocalization::new`), `@fluent/bundle` covers TypeScript, and ICU
-> MessageFormat has no Nim implementation either. Of the platform formats, Agent
-> Harbor uses VS Code NLS, Slint `.po`, Apple `.xcstrings` and Android `strings.xml`;
-> it has no Qt or Chrome-extension surface.
->
-> _Assumed by:_ [Message format and message IDs](#message-format-and-message-ids),
-> [Message API](#message-api-source-text-and-typed-ids),
-> [Catalog providers](#catalog-providers-selected-at-build-time),
-> [Catalog layout](#catalog-layout), [Pseudo-locales](#pseudo-locales),
-> every [runtime](#runtimes-by-surface) except VS Code's, the macOS app's and the
-> Android app's, and [Catalog checker](#catalog-checker).
->
-> _Under the other option:_ B replaces the Fluent catalogs, runtimes, checker rules and
-> pseudo-locale transforms with ICU MessageFormat equivalents; the platform-format
-> surfaces (VS Code, Slint, Apple, Android) do not change.
->
-> _Since 2026-12-11:_ the message API of L10N-AREQ2 and L10N-AREQ3 is the same under both
-> options. The message API survey of that date (isonim-pm
-> `research/2026-12-11-message-api-survey.md` §4) proposes, for the operator only,
-> MessageFormat 2 messages stored in gettext PO files; for Agent Harbor its cost is the
-> Rust side, which has no mature MessageFormat 2 crate and would lose `fl!`-style checking
-> from the Fluent crates already locked. The recommendation above is unchanged until the
-> operator answers.
+> **Decided 2026-12-11: option C.** The operator chose "B, but Rust keeps Fluent for now
+> (split format) until an MF2 crate exists", B being MessageFormat 2 messages in PO files
+> with XLIFF 2 export. The answer is L10N-AREQ4 ([Authoritative Requirements](#authoritative-requirements));
+> the options it chose among were A (Fluent everywhere), B (MessageFormat 2 in PO, XLIFF 2
+> export) and C, as the campaign manager's decision record of 2026-12-11 posed them, not
+> this block's earlier A and B (B was ICU MessageFormat). Design elements that assumed A
+> now serve L10N-AREQ4:
+> [Message format and message IDs](#message-format-and-message-ids),
+> [Catalog layout](#catalog-layout), [Pseudo-locales](#pseudo-locales), the
+> [runtimes](#runtimes-by-surface), the [Message API](#message-api-source-text-and-typed-ids),
+> the [providers](#catalog-providers-selected-at-build-time) and the
+> [Catalog checker](#catalog-checker). The platform-format surfaces (VS Code, Slint, Apple,
+> Android) did not depend on it.
 
 ### D-L10N-5: Where the shared rules live
 
@@ -241,39 +286,15 @@ becomes an areq of this spec, and the block records the answer and its date.
 > _Reason for A:_ there are no reviewers yet (beyond `bg`'s in-house reviewer), and the
 > layout stays compatible with either system.
 >
-> _Assumed by:_ [Catalog layout](#catalog-layout) (two files per locale and namespace,
-> in path patterns a system's file masks can read) and
+> _Assumed by:_ [Catalog layout](#catalog-layout) (per-namespace files in path patterns a
+> system's file masks can read: one PO file per locale against a template in TypeScript,
+> `.ftl` and `.literals.ftl` per locale in Rust) and
 > [Translation status and review](#translation-status-and-review) (review happens in
 > pull requests).
 >
 > _Under the other options:_ B or C adds the chosen system's configuration, which reads
 > the same file masks; review moves into that system, which commits catalogs back to
 > the repository.
-
-## Open Questions
-
-Gaps the design below does not yet close. An implementation raises them with the
-operator rather than choosing an answer.
-
-- **Literal keys across languages.** [Message API](#message-api-source-text-and-typed-ids)
-  does not fix the byte order of the key's eight bytes, how the 64-bit value becomes 13
-  Crockford characters, the hash domain of a literal with `id =`, how `tn` is hashed, or
-  how TypeScript's `${name}` is normalised before hashing; all five are needed for Nim,
-  Rust and TypeScript to derive the same key.
-- **Non-plural selection in the source-text form.** L10N-AREQ2 requires selection on
-  other arguments (gender) in both forms; the source-text form has no way to express it.
-- **Provider names.** [Catalog providers](#catalog-providers-selected-at-build-time) uses
-  `embedded` (`bundled` in TypeScript), `files`, `overrides` and `lazy`; IsoNim uses
-  `static`, `files`, `overrides`, `assets` and `source`, and GRIP `static`, `files`,
-  `overrides`, `lazy-asset` and `source`. One set across Agent Harbor, IsoNim, GRIP and
-  CodeTracer is not chosen, nor whether Agent Harbor needs a `source` provider.
-- **`l10n.dir`.** Its scope declaration under
-  [Configuration.md CKS-AREQ2](Configuration.md#cks-areq2-every-configuration-key-declares-its-scope),
-  including whether a workspace may set it, and what triggers the `files` provider's
-  reload.
-- **Fuzzy entries.** The marker of a fuzzy translation, whether a fuzzy entry counts as
-  present for rule 3 of [Catalog checker](#catalog-checker), and how the checker
-  observes rule 6's "a translation marked fuzzy is not excluded from the build".
 
 ## Design
 
@@ -317,15 +338,15 @@ per-language catalog tasks never touch the same file.
 
 Platforms that mandate a format also mandate how a locale is spelled:
 
-| Locale    | Fluent trees, Slint, Apple | VS Code | Android resource qualifier |
-| --------- | -------------------------- | ------- | -------------------------- |
-| `zh-Hans` | `zh-Hans`                  | `zh-cn` | `b+zh+Hans`                |
-| `ja`      | `ja`                       | `ja`    | `ja`                       |
-| `de`      | `de`                       | `de`    | `de`                       |
-| `es`      | `es`                       | `es`    | `es`                       |
-| `fr`      | `fr`                       | `fr`    | `fr`                       |
-| `pt-BR`   | `pt-BR`                    | `pt-br` | `b+pt+BR`                  |
-| `bg`      | `bg`                       | `bg`    | `bg`                       |
+| Locale    | PO and Fluent trees, Slint, Apple | VS Code | Android resource qualifier |
+| --------- | --------------------------------- | ------- | -------------------------- |
+| `zh-Hans` | `zh-Hans`                         | `zh-cn` | `b+zh+Hans`                |
+| `ja`      | `ja`                              | `ja`    | `ja`                       |
+| `de`      | `de`                              | `de`    | `de`                       |
+| `es`      | `es`                              | `es`    | `es`                       |
+| `fr`      | `fr`                              | `fr`    | `fr`                       |
+| `pt-BR`   | `pt-BR`                           | `pt-br` | `b+pt+BR`                  |
+| `bg`      | `bg`                              | `bg`    | `bg`                       |
 
 VS Code ships no Bulgarian display language of its own; the extension's `bg` files take
 effect when a language pack sets VS Code's display language to `bg`.
@@ -355,16 +376,20 @@ Each surface resolves one locale at start, and again when the user changes it:
    filtering strategy of `fluent-langneg` (Rust) and `@fluent/langneg` (TypeScript),
    which apply likely subtags: `zh`, `zh-CN` and `zh-SG` resolve to `zh-Hans`; `zh-TW`
    and `zh-HK` (Traditional) match nothing; `pt` and `pt-PT` resolve to `pt-BR`; `de-AT`
-   resolves to `de`. No match means `en`.
+   resolves to `de`. No match means `en`. Both libraries apply likely subtags only with
+   likely-subtags data: in Rust `unic-langid` must be built with `likelysubtags`, which
+   `ah-l10n` enables, and `@fluent/langneg` uses its own table. Without the data the
+   filtering strategy's last step, a language-only range, matches `zh-TW` to `zh-Hans`,
+   so each runtime's negotiation table test includes `zh-TW` and `zh-HK`.
 
 A message missing in the resolved locale falls back to its `en` text, never to its ID.
 Numbers, dates, relative times and lists are formatted for the resolved locale (Fluent's
-`NUMBER` and `DATETIME`, `Intl.*` in TypeScript), never for an ambient default the user
-did not choose.
+`NUMBER` and `DATETIME` in Rust, MessageFormat 2's `:number` and `:datetime` in
+TypeScript), never for an ambient default the user did not choose.
 
 ### Pseudo-locales
 
-Serves: L10N-AREQ1. Assumes: D-L10N-4 A (Fluent's text transform).
+Serves: L10N-AREQ1, L10N-AREQ4, L10N-AREQ5.
 
 Two pseudo-locales, named after Android's, find layout faults before any translation
 exists:
@@ -376,55 +401,84 @@ exists:
   wrapped in U+202E RIGHT-TO-LEFT OVERRIDE and U+202C POP DIRECTIONAL FORMATTING, so
   English reads mirrored and any physical-direction layout shows.
 
-Neither has catalog files. Each is the `en` catalog with a text transform applied by the
-runtime (`FluentBundle`'s `transform` option in `@fluent/bundle`, `set_transform` in
-`fluent-bundle`), which leaves placeables untouched. The two implementations agree
-through shared test vectors in `l10n/pseudo-vectors.toml`. Pseudo-locales are offered
-only in development builds and tests, never in a release's language picker.
+Neither has catalog files. Each is the source catalog with a text transform applied by
+the runtime to literal text only: in TypeScript to the text parts of each MessageFormat 2
+pattern, never to placeholders, markup, declarations or variant keys; in Rust to Fluent's
+text elements (`set_transform` in `fluent-bundle`), which leaves placeables untouched. The
+two implementations agree through shared test vectors in `l10n/pseudo-vectors.toml`,
+written as plain text with placeholders so that one vector checks both formats.
+Pseudo-locales are offered only in development builds and tests, never in a release's
+language picker.
 
 ### Message format and message IDs
 
-Serves: L10N-AREQ1. Assumes: D-L10N-4 A.
+Serves: L10N-AREQ1, L10N-AREQ4.
 
-Code Agent Harbor owns uses [Fluent](https://projectfluent.org/fluent/guide/) (`.ftl`).
-Platform formats are used where the platform mandates one: VS Code NLS for the
-extension, `.po` for Slint's `@tr()`, `.xcstrings` for the macOS app, `strings.xml` for
-Android.
-
+- **TypeScript (WebUI, Electron): MessageFormat 2 in PO.** Messages are
+  [Unicode MessageFormat 2](https://www.unicode.org/reports/tr35/tr35-messageFormat.html)
+  patterns, formatted by the `messageformat` package (version 4, the MessageFormat 2
+  implementation for JavaScript). They are stored in gettext PO files with this mapping,
+  which IsoNim uses too (isonim-pm `spec/isonim-i18n.md` §5):
+  - a source-text message: `msgctxt` is its context (absent when it has none), `msgid`
+    its source text; a context may not start with `id:`;
+  - a typed ID: `msgctxt` is `id:` followed by the ID, `msgid` its English source
+    message;
+  - `msgstr` is the translation, itself a MessageFormat 2 pattern;
+  - plurals and selects are written inside the pattern with `.match`, never with PO's
+    `msgid_plural` and `Plural-Forms`, which carry gettext's C plural expressions instead
+    of CLDR's rules; the header names `Language`, `Content-Type: text/plain;
+charset=UTF-8` and `X-L10N-Format: messageformat-2`, and has no `Plural-Forms`;
+  - translator comments are `#.`, source locations `#:`, and an unconfirmed translation
+    carries PO's own `#, fuzzy` flag, with the previous source as `#| msgid`.
+- **Rust (TUI, the launcher's Rust side): Fluent, for now.** The Rust crates keep
+  [Fluent](https://projectfluent.org/fluent/guide/) `.ftl` until a MessageFormat 2 crate
+  exists (L10N-AREQ4). A message there is written in Fluent's syntax, and an unconfirmed
+  translation carries the comment `# fuzzy: was <key>` above it. When Rust moves to
+  MessageFormat 2, its catalogs convert to PO; plain literals keep their keys, since
+  `{$name}` reads the same in both, and `tn!` keys do not depend on the syntax
+  (§ Message API, Keys). A literal with `vars` changes its key, since its MessageFormat 2
+  form hashes the declarations that the Rust form leaves out of its text.
+- **Platform formats** where the platform mandates one: VS Code NLS for the extension,
+  `.po` for Slint's `@tr()` (Slint's own gettext use, not MessageFormat 2), `.xcstrings`
+  for the macOS app, `strings.xml` for Android.
 - **Typed IDs** are kebab-case and begin with their namespace
   (`task-details-save-status-saved` in namespace `task-details`), so parallel extraction
   tasks cannot collide. An ID never changes meaning: changing what an English message
-  says, beyond fixing its wording, gives it a new ID, so stale translations are not shown
-  for it. **Literal messages** are keyed by their text and context instead
-  ([Message API](#message-api-source-text-and-typed-ids)), so a rewording gives them a
-  new key by construction.
-- **Placeables** are named variables (`{ $count }`), never positional. Plurals and
-  grammatical variants use Fluent selectors over CLDR plural categories. Sentences are
-  never concatenated from fragments.
-- **Attributes** carry accessible names and tooltips of the same element
-  (`.aria-label`, `.title`, `.placeholder`).
-- **Comments** for translators precede every message that has a placeable, a selector or
-  a word with more than one reading.
-- **Bidi isolation** (`useIsolating`) is on for right-to-left locales only, so English
-  output stays byte-identical to today's and existing golden tests hold.
+  says, beyond fixing its wording, gives it a new ID. A wording fix keeps the ID, and PO's
+  merge marks each translation fuzzy until a translator confirms it. **Literal messages**
+  are keyed by their text and context instead
+  ([Message API](#message-api-source-text-and-typed-ids)), so a rewording gives them a new
+  key by construction.
+- **Placeholders** are named variables (`{$count}`), never positional. Plurals and
+  grammatical variants use selectors over CLDR plural categories (`.match` in
+  MessageFormat 2, select expressions in Fluent). Sentences are never concatenated from
+  fragments.
+- **Accessible names and tooltips** of an element are separate messages with dotted IDs
+  (`task-details-save.aria-label`, `task-details-save.title`), since MessageFormat 2 has
+  no attributes; the generated `msg` groups them under the element
+  (`msg.taskDetails.save.ariaLabel()`). The Rust side keeps Fluent attributes.
+- **Comments** for translators precede every message that has a placeholder, a selector
+  or a word with more than one reading.
+- **Bidi isolation** is on for right-to-left locales only, so English output stays
+  byte-identical to today's and existing golden tests hold.
 
 ### Message API: source text and typed IDs
 
-Serves: L10N-AREQ2. Assumes: D-L10N-4 A for the catalog syntax a literal's plurals use
-and for the generated `.ftl` files.
+Serves: L10N-AREQ2, L10N-AREQ4.
 
 Both runtimes offer the two forms of L10N-AREQ2 over one message value. The model is
 the IsoNim message API (isonim-pm `spec/isonim-i18n.md` §7), so a developer who writes
 Nim, Rust and TypeScript in this workspace meets one design three times.
 
-|               | Rust (`ah-l10n`)                                                                     | TypeScript (WebUI module)                                                     |
-| ------------- | ------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------- |
-| Source text   | `t!("Save draft")`, `t!("{$user} replied", user = name)`, `t!("Open", ctx = "verb")` | `` t`Save draft` ``, `` t`${user} replied` ``, `` t({ ctx: "verb" })`Open` `` |
-| Plural helper | `tn!("{$count} file", "{$count} files", count = n)`                                  | `tn("{$count} file", "{$count} files", { count })`                            |
-| Typed ID      | `msg::task_details::save_status_saved()`, `msg::tui::hunks_selected(count)`          | `msg.taskDetails.saveStatusSaved()`, `msg.tui.hunksSelected({ count })`       |
-| Message value | `Msg` (a key plus bound arguments), not `String`, not `&str`                         | `Msg` (a branded object), not `string`                                        |
-| Rendered by   | `localizer.format(&msg)`; widgets take `Msg`                                         | `format(msg)`, `<T msg={…} />`; components take `Msg`                         |
-| Verbatim text | `Msg::verbatim(s)`                                                                   | `verbatim(s)`                                                                 |
+|                            | Rust (`ah-l10n`)                                                                     | TypeScript (WebUI module)                                                             |
+| -------------------------- | ------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------- |
+| Source text                | `t!("Save draft")`, `t!("{$user} replied", user = name)`, `t!("Open", ctx = "verb")` | `` t`Save draft` ``, `` t`${user} replied` ``, `` t({ ctx: "verb" })`Open` ``         |
+| Plural helper              | `tn!("{$count} file", "{$count} files", count = n)`                                  | `tn("{$count} file", "{$count} files", { count })`                                    |
+| Gender and other selection | `t!("{$user} is online", user = name, vars(gender = g))`                             | `t({ vars: { gender } })` with `.input {$gender :string}` and `.match` in the pattern |
+| Typed ID                   | `msg::task_details::save_status_saved()`, `msg::tui::hunks_selected(count)`          | `msg.taskDetails.saveStatusSaved()`, `msg.tui.hunksSelected({ count })`               |
+| Message value              | `Msg` (a key plus bound arguments), not `String`, not `&str`                         | `Msg` (a branded object), not `string`                                                |
+| Rendered by                | `localizer.format(&msg)`; widgets take `Msg`                                         | `format(msg)`, `<T msg={…} />`; components take `Msg`                                 |
+| Verbatim text              | `Msg::verbatim(s)`                                                                   | `verbatim(s)`                                                                         |
 
 - **One message value.** Both forms produce `Msg`; nothing downstream knows which form
   named a message. Component and widget parameters that show text take `Msg`, so passing
@@ -433,96 +487,162 @@ Nim, Rust and TypeScript in this workspace meets one design three times.
   no string literal satisfies.
 - **The source-text form takes only a literal.** `t!` is a procedural macro and accepts a
   string literal only; the TypeScript `t` tag is rewritten at build time by a Vite (and
-  Vitest) plugin and the build fails on a tag whose strings are not static. Placeholders
-  are `{$name}`, bound by named arguments; in TypeScript, `${name}` in the template binds
-  the argument `name`, and any interpolation other than a bare identifier is a build
-  error, because translators would see it. Options: `ctx` (gettext's `msgctxt`),
-  `comment` (a translator note), `id` (an explicit key for a message whose wording will
-  change).
-- **Keys.** A literal's key is the 64-bit key of isonim-pm `spec/isonim-i18n.md` §7.4:
-  SHA-256 over `"l10n-msg-1" 0x00 "lit" 0x00 ctx 0x00 text` (NFC, CR LF as LF), first
-  eight bytes; a typed ID's over `"l10n-msg-1" 0x00 "id" 0x00 id`. The same text and
-  context hash to the same key in Nim, Rust and TypeScript. In catalogs the key is
-  spelled `t-` plus 13 lower-case Crockford base32 characters.
-- **Typed IDs** are generated from the `en` catalogs at build time: `ah-l10n`'s
-  `build.rs` helper generates a `msg` module per namespace (one function per message,
-  one typed parameter per variable, with §7.2's kind rules from the IsoNim spec), as
-  `i18n-embed-fl`'s `fl!` checks IDs and arguments against the fallback catalog; the Vite
-  plugin generates `msg` with TypeScript signatures. A missing ID or argument is a
-  compile error.
+  Vitest) plugin and the build fails on a tag whose strings are not static. Options:
+  `ctx` (gettext's `msgctxt`), `comment` (a translator note), `id` (an explicit key for a
+  message whose wording will change), `vars` (arguments the source does not render but a
+  translation may select on).
+- **Arguments.** Placeholders are `{$name}`, bound by named arguments. A placeholder with
+  no named argument binds a local variable of the same name, in Rust (the macro expands
+  to that identifier, so an unbound name is an ordinary compile error) and in TypeScript,
+  where `${name}` in the template binds `name`. Any interpolation other than a bare
+  identifier is a build error, because translators would see it.
+- **Gender and other selection** in the source-text form. A translation can only select
+  on an argument the source declares, so the source declares it:
+  - in TypeScript the pattern is MessageFormat 2 and may declare it itself
+    (`.input {$gender :string}`, the text then quoted as a `{{…}}` pattern, since a
+    MessageFormat 2 message with declarations needs a quoted body), and `vars` is
+    shorthand that prefixes those declarations, sorted by name, and quotes the text as a
+    `{{…}}` pattern;
+  - in Rust, `vars(gender = g)` passes `gender` as a declared argument the English text
+    does not render, and a Fluent translation selects on it (`{ $gender -> … }`), as
+    IsoNim's declared variables do.
+- **Plurals.** `tn` and `tn!` are for a source-text message whose only variation is
+  plural; a message with more than one selector, a select shared by several call sites,
+  or one used from several call sites is a typed ID instead (§ Which form where).
+- **Keys.** A message's key is 64 bits, the same derivation in Nim, Rust and TypeScript
+  (isonim-pm `spec/isonim-i18n.md` §7.4):
+  - the first eight bytes of SHA-256, read as a big-endian unsigned integer, over the
+    UTF-8 bytes of `"l10n-msg-1" 0x00 domain 0x00 …`;
+  - a literal: domain `lit`, then `ctx 0x00 text` (an absent context is the empty
+    string); a typed ID, or a literal with `id`: domain `id`, then the ID; a plural
+    helper: domain `tn`, then `ctx 0x00 count-argument-name 0x00 singular 0x00 plural`,
+    so its key does not depend on the message syntax it generates;
+  - `text` is NFC with each CR LF turned into LF, and nothing else is normalized;
+    TypeScript writes each `${name}` of a template as `{$name}` before hashing, so
+    `` t`${user} replied` `` and `t!("{$user} replied", …)` share a key; in TypeScript a
+    literal with declarations, its own or from `vars`, is hashed in its complete form, the
+    declarations followed by the quoted `{{…}}` pattern, while in Rust `vars` is not part
+    of the text, so a literal with `vars` has different keys in the two;
+  - spelled in catalogs as `t-` followed by the key as an unsigned integer in base 32,
+    most significant digit first, left-padded with `0` to 13 digits, in the lower-case
+    Crockford alphabet `0123456789abcdefghjkmnpqrstvwxyz`.
+
+  The shared reference vectors (D-L10N-TN-KEY) include:
+
+  | Message                                                                        | Key (hex)          | Catalog spelling  |
+  | ------------------------------------------------------------------------------ | ------------------ | ----------------- |
+  | literal: context `verb`, text `Open`                                           | `337d6bfa47f81665` | `t-36zbbz93zg5k5` |
+  | typed ID `topic-replies`                                                       | `200b22adb2ed778a` | `t-202s2npsetxwa` |
+  | `tn`: no context, count argument `count`, `{$count} reply`, `{$count} replies` | `46d3bd24bec03733` | `t-4dmxx4jzc0dsk` |
+
+  The vectors are `l10n/key-vectors.toml`, written by the reference script
+  `l10n/tools/l10n_vectors.py`, which uses only Python's `hashlib` and `unicodedata`.
+  Every product that derives keys keeps a byte-identical copy written by the same script
+  (IsoNim's is `tests/i18n/fixtures/key-vectors.toml`), and each runtime tests against it,
+  so no implementation writes the vectors it is checked against.
+
+- **Typed IDs** are generated from the English catalogs at build time: `ah-l10n`'s
+  `build.rs` helper generates a `msg` module per namespace from the Fluent catalog (one
+  function per message, one typed parameter per variable), as `i18n-embed-fl`'s `fl!`
+  checks IDs and arguments against the fallback catalog; the Vite plugin generates `msg`
+  with TypeScript signatures from the English PO entries whose context starts with `id:`.
+  A missing ID or argument is a compile error.
 - **What each compiler checks.** In both languages: the literal parses, every
   placeholder is bound, no unknown argument is passed, typed IDs exist and take their
   declared arguments. **Collisions are checked by the extractor and the catalog
   checker**, not by `t!`: a Rust procedural macro runs once per call site without a
   program-wide view, so it cannot see a colliding literal in another crate. The Vite
-  plugin sees the whole bundle and fails the build on a collision as well.
+  plugin sees the whole bundle and fails the build on a collision as well. IsoNim and
+  GRIP make a collision a compile error, which Rust cannot.
+- **Namespaces of literals.** A TypeScript literal belongs to its file's namespace
+  (§ Namespaces). A Rust literal belongs to its crate's namespace: `ah-tui` is `tui`,
+  `ah-background` is `launcher`, and any other crate that adopts `ah-l10n` declares its
+  namespace in its `Cargo.toml` (`[package.metadata.ah-l10n] namespace = "…"`), which the
+  extractor reads.
 - **Extraction.** `just l10n-extract` runs the Vite plugin's extraction over the WebUI
-  and Electron sources and a `syn`-based scanner over the Rust crates, and writes each
-  namespace's literals to `<tree>/en/<namespace>.literals.ftl` (generated, committed),
-  with each literal's context, comment and source locations as translator comments.
-  Translations of literals live in `<tree>/<locale>/<namespace>.literals.ftl`, keyed by
-  the `t-` spelling. A reworded literal's translation is carried to its new key marked
-  fuzzy and is not shown until a translator confirms it, as gettext's `msgmerge` does.
-  `just l10n-po-export` and `l10n-po-import` exchange catalogs as gettext PO (`msgctxt`
-  and `msgid` for a literal, `msgctxt` for a typed ID) for translation tools.
+  and Electron sources and a `syn`-based scanner over the Rust crates. For TypeScript it
+  writes each namespace's template `<tree>/templates/<namespace>.pot` (literals and the
+  English typed IDs) and merges every locale's `<tree>/<locale>/<namespace>.po` against
+  it with PO's merge: a reworded literal's translation moves to its new key marked
+  `#, fuzzy` with its previous source, as gettext's `msgmerge` does. For Rust it writes
+  `<crate>/l10n/en/<namespace>.literals.ftl` and carries reworded translations with the
+  `# fuzzy: was <key>` comment. A fuzzy entry is never shown (§ Catalog checker).
+  `just l10n-xliff-export` and `l10n-xliff-import` exchange every catalog, PO and Fluent,
+  as XLIFF 2 for translation tools.
 - **Which form where.** Extraction tasks wrap an existing English literal in `t!` or
-  `` t`…` `` when it is a whole sentence or label; a message with a plural, a select, or
-  more than one use across the namespace becomes a typed ID in the namespace's `.ftl`.
-  Both are reviewed the same way.
+  `` t`…` `` when it is a whole sentence or label, including one whose only variation is
+  a plural (`tn`) or a declared gender (`vars`). A message with more than one selector,
+  or used from more than one call site, becomes a typed ID in the namespace's English
+  catalog. Both are reviewed the same way.
 
 ### Catalog providers selected at build time
 
-Serves: L10N-AREQ3. Assumes: D-L10N-4 A (data files and overrides are Fluent text).
+Serves: L10N-AREQ3, L10N-AREQ4.
 
 The application calls the message API; which providers resolve it is build
-configuration, in the manner of nim-chronicles' `-d:chronicles_sinks`:
+configuration, in the manner of nim-chronicles' `-d:chronicles_sinks`. The provider names
+are the ones IsoNim and GRIP use:
 
-| Provider    | Holds                                                                                                                                                   | Rust selection                                               | TypeScript selection                                                   |
-| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------ | ---------------------------------------------------------------------- |
-| `embedded`  | Catalogs compiled into the binary or bundle, checked at build time                                                                                      | Cargo feature `ah-l10n/embedded` (default)                   | Vite plugin option `providers: ['bundled']` (the `en` catalogs always) |
-| `files`     | Catalog files read from a directory at start and on reload, checked at load against the `en` signatures; an entry that fails is refused with its reason | feature `ah-l10n/files` and the `l10n.dir` configuration key | —                                                                      |
-| `overrides` | Entries set at run time (an administrator's wording), checked at load                                                                                   | feature `ah-l10n/overrides`                                  | `providers: ['overrides', …]`                                          |
-| `lazy`      | One asset per locale and namespace, fetched on a locale switch                                                                                          | —                                                            | `providers: ['lazy']` (the `import.meta.glob` loading of § WebUI)      |
+| Provider    | Holds                                                                             | Rust                                     | TypeScript                                                          |
+| ----------- | --------------------------------------------------------------------------------- | ---------------------------------------- | ------------------------------------------------------------------- |
+| `static`    | Catalogs compiled into the binary or bundle, checked at build time                | Cargo feature `ah-l10n/static` (default) | Vite plugin option `providers: ['static']` (default)                |
+| `files`     | Catalog files read from the directory `l10n.dir` names, at start, checked at load | feature `ah-l10n/files`                  | —                                                                   |
+| `overrides` | Entries set at run time, checked at load                                          | feature `ah-l10n/overrides`              | `providers: ['overrides', …]`                                       |
+| `assets`    | One asset per locale and namespace, fetched on a locale switch                    | —                                        | `providers: ['assets']` (the `import.meta.glob` loading of § WebUI) |
+| `source`    | Nothing but the English text every build carries                                  | build without `static`                   | `providers: ['source']`                                             |
 
-- **Order.** The selection's order is the lookup order, per locale along the fallback
-  chain; the first provider that has the message wins, then the `en` text, which every
-  build carries. In Rust the order is fixed: `overrides`, `files`, `embedded`; Cargo
-  features are an unordered set, so they only enable layers.
+- **Order.** For a message, the runtime walks the locale's fallback chain and, for each
+  locale, asks the providers in their order; the first that has the message wins, then
+  the English text, which every build carries. In TypeScript the order is the plugin
+  option's. In Rust it is fixed, `overrides`, `files`, `static`, because Cargo features
+  are an unordered set: a feature only enables its layer.
+- **Checked at load.** `files` and `overrides` check each entry against the compiled
+  English message of its key. An entry for an unknown key, one that uses a variable the
+  message does not declare, uses a text argument as a number, or does not parse, is
+  refused with its reason, which the runtime reports; the previous text stays.
+- **`l10n.dir`** is a configuration key of scope `invocation`
+  ([Configuration.md § Key scopes](Configuration.md#key-scopes-daemon-wide-and-task-scoped-keys))
+  that admits only the built-in default (unset), system, managed and user files: never
+  the workspace file, a repository file or the repo-user file, so a repository cannot
+  supply the text Agent Harbor's interface shows. It is read when the TUI or the launcher
+  starts; a changed value takes effect at the next start. Its declaration is part of
+  L10N.T5.
 - **Application code never names a provider.** A surface changes provider by changing
   its Cargo features or Vite configuration; no call site changes.
 - **Unselected providers are not linked.** A Rust build without `files` contains no file
-  loader; a WebUI build without `lazy` bundles every locale.
-- The defaults: the TUI and the Slint launcher's Rust side select `embedded`; the WebUI
-  and Electron select `lazy` for locales other than `en` (today's design in § WebUI).
+  loader; a WebUI build without `assets` compiles every locale in.
+- The defaults: the TUI and the Slint launcher's Rust side select `static`; the WebUI
+  and Electron select `assets` for locales other than English (today's design in
+  § WebUI).
 
 ### Catalog layout
 
-Serves: L10N-AREQ1. Assumes: D-L10N-4 A, D-L10N-6 A.
+Serves: L10N-AREQ1, L10N-AREQ4. Assumes: D-L10N-6 A.
 
-Two files per locale and namespace, under a tree per build, in the path patterns
-`<tree>/<locale>/<namespace>.ftl` (typed IDs) and
-`<tree>/<locale>/<namespace>.literals.ftl` (literals,
-[Message API](#message-api-source-text-and-typed-ids)). A translation management system
-reads them with two file masks per namespace (`webui/l10n/*/task-details.ftl`,
-`webui/l10n/*/task-details.literals.ftl`) whenever one is adopted.
+Each TypeScript namespace has a template and one PO file per locale; each Rust namespace
+has Fluent files per locale. A translation management system reads each with one file
+mask per namespace (`webui/l10n/*/task-details.po` against
+`webui/l10n/templates/task-details.pot`) whenever one is adopted.
 
-| Tree or files                                                              | Format            | Owner surface                                    |
-| -------------------------------------------------------------------------- | ----------------- | ------------------------------------------------ |
-| `webui/l10n/<locale>/<namespace>.ftl`, `<namespace>.literals.ftl`          | Fluent            | WebUI (all three workspaces)                     |
-| `electron-app/l10n/<locale>/electron.ftl`, `electron.literals.ftl`         | Fluent            | Electron shell                                   |
-| `crates/ah-tui/l10n/<locale>/tui.ftl`, `tui.literals.ftl`                  | Fluent            | TUI                                              |
-| `crates/ah-background/l10n/<locale>/launcher.ftl`, `launcher.literals.ftl` | Fluent            | Slint launcher's Rust side (tray, notifications) |
-| `crates/ah-background/ui/translations/<locale>/LC_MESSAGES/ah-launcher.po` | gettext `.po`     | Slint launcher's `.slint` files                  |
-| `ide-plugins/vscode/package.nls.<vscode-locale>.json`                      | VS Code NLS       | extension manifest contributions                 |
-| `ide-plugins/vscode/l10n/bundle.l10n.<vscode-locale>.json`                 | VS Code `l10n`    | extension code and webviews                      |
-| `apps/macos/AgentHarbor/.../Localizable.xcstrings`                         | String Catalog    | macOS app                                        |
-| `apps/android-terminal/app/src/main/res/values-<qualifier>/strings.xml`    | Android resources | Android terminal                                 |
+| Tree or files                                                                        | Format                | Owner surface                                    |
+| ------------------------------------------------------------------------------------ | --------------------- | ------------------------------------------------ |
+| `webui/l10n/templates/<namespace>.pot`, `webui/l10n/<locale>/<namespace>.po`         | PO, MessageFormat 2   | WebUI (all three workspaces)                     |
+| `electron-app/l10n/templates/electron.pot`, `electron-app/l10n/<locale>/electron.po` | PO, MessageFormat 2   | Electron shell                                   |
+| `crates/ah-tui/l10n/<locale>/tui.ftl`, `tui.literals.ftl`                            | Fluent                | TUI                                              |
+| `crates/ah-background/l10n/<locale>/launcher.ftl`, `launcher.literals.ftl`           | Fluent                | Slint launcher's Rust side (tray, notifications) |
+| `crates/ah-background/ui/translations/<locale>/LC_MESSAGES/ah-background.po`         | gettext `.po` (Slint) | Slint launcher's `.slint` files                  |
+| `ide-plugins/vscode/package.nls.<vscode-locale>.json`                                | VS Code NLS           | extension manifest contributions                 |
+| `ide-plugins/vscode/l10n/bundle.l10n.<vscode-locale>.json`                           | VS Code `l10n`        | extension code and webviews                      |
+| `apps/macos/AgentHarbor/.../Localizable.xcstrings`                                   | String Catalog        | macOS app                                        |
+| `apps/android-terminal/app/src/main/res/values-<qualifier>/strings.xml`              | Android resources     | Android terminal                                 |
 
-Each Fluent tree also holds `<tree>/<locale>/_locale.toml`, the locale's
-[review status](#translation-status-and-review). The `en` files are the source and are
-written by the extraction tasks; every other locale's files are written by that
-locale's catalog task. Repository-wide data lives in `l10n/`: `locales.toml`,
-`glossary.toml`, `terms/<locale>.toml` and `pseudo-vectors.toml`.
+Each PO and Fluent tree also holds `<tree>/<locale>/_locale.toml`, the locale's
+[review status](#translation-status-and-review). The English typed IDs are written by
+the extraction tasks (`<tree>/en/<namespace>.po` entries with an `id:` context, or the
+Rust `en/<namespace>.ftl`); the templates and the Rust `*.literals.ftl` files are written
+only by `just l10n-extract`; every other locale's files are written by that locale's
+catalog task. Repository-wide data lives in `l10n/`: `locales.toml`, `glossary.toml`,
+`terms/<locale>.toml`, `pseudo-vectors.toml` and `key-vectors.toml`.
 
 ### Namespaces
 
@@ -559,19 +679,22 @@ show.
 
 #### WebUI
 
-Serves: L10N-AREQ1. Assumes: D-L10N-4 A; D-L10N-3 A for the picker's label.
+Serves: L10N-AREQ1, L10N-AREQ4. Assumes: D-L10N-3 A for the picker's label.
 
 - **Module.** `webui/shared/src/l10n/`, exported as `@agent-harbor/webui-shared/l10n`, so
   `webui/app`, `webui/admin` and the Electron renderer share one runtime. It wraps
-  `@fluent/bundle` and `@fluent/langneg`. A reactive locale signal drives the message
+  the `messageformat` package (MessageFormat 2) and `@fluent/langneg`, which negotiates
+  locales and does not depend on the Fluent format. A reactive locale signal drives the message
   API of [Message API](#message-api-source-text-and-typed-ids) (the `` t`…` `` tag, `tn`,
-  the generated `msg` typed IDs, `format` and the `<T>` component, with attributes through
-  `tAttr`); changing the locale re-renders without a reload. A Vite plugin, shared with
-  Vitest and the Electron renderer's build, rewrites tags into keys, generates `msg` and
-  selects the [providers](#catalog-providers-selected-at-build-time).
-- **Loading.** English catalogs are bundled. Other locales are loaded per namespace on
-  demand, discovered at build time from `webui/l10n/*/*.ftl` with Vite's
-  `import.meta.glob`, so a new locale directory needs no code change.
+  the generated `msg` typed IDs, `format` and the `<T>` component); changing the locale
+  re-renders without a reload. A Vite plugin, shared with Vitest and the Electron
+  renderer's build, rewrites tags into keys, generates `msg` and selects the
+  [providers](#catalog-providers-selected-at-build-time).
+- **Loading.** English messages are compiled in. Other locales are loaded per namespace
+  on demand (the `assets` provider), discovered at build time from `webui/l10n/*/*.po`
+  with Vite's `import.meta.glob`, so a new locale directory needs no code change. The
+  plugin compiles each PO file to a module of pre-parsed MessageFormat 2 messages, with
+  fuzzy entries left out, so the browser parses no PO.
 - **Server rendering.** SolidStart renders with the locale from the locale cookie, else
   from `Accept-Language`, sets `<html lang dir>`, and passes the locale to the client so
   hydration matches.
@@ -584,7 +707,7 @@ Serves: L10N-AREQ1. Assumes: D-L10N-4 A; D-L10N-3 A for the picker's label.
 
 #### Electron shell
 
-Serves: L10N-AREQ1. Assumes: D-L10N-4 A.
+Serves: L10N-AREQ1, L10N-AREQ4.
 
 The main process (menus, tray, dialogs, notifications, the loading page) and the
 renderer's onboarding wizard and health page use the WebUI module above with
@@ -608,14 +731,19 @@ higher engine floor than the extension already declares.
 
 #### ah-l10n (Rust)
 
-Serves: L10N-AREQ1. Assumes: D-L10N-4 A; D-L10N-2 A for its consumers.
+Serves: L10N-AREQ1, L10N-AREQ4. Assumes: D-L10N-2 A for its consumers.
 
 `crates/ah-l10n` depends on no workspace crate other than its companion procedural-macro
 crate `crates/ah-l10n-macros`, which depends on none. `ah-l10n` uses `fluent-bundle`,
-`fluent-langneg`, `unic-langid` and `sys-locale`; `ah-l10n-macros` and `ah-l10n`'s
-`build.rs` helper add `syn`, `quote`, `sha2` and `unicode-normalization` (the keys' NFC).
-`Cargo.lock` already holds every one, so both crates build in a cloud container.
-`ah-l10n` provides:
+`fluent-syntax` (to split and check catalogs), `fluent-langneg`, `unic-langid` (with
+`likelysubtags`) and `sys-locale`, and `sha2` and `unicode-normalization` (0.1.25, for
+the NFC of § Message API, Keys) for the key derivation; its `build` feature (the
+`build.rs` helper and the extractor) adds `syn`, `proc-macro2` and `toml`.
+`ah-l10n-macros` uses `syn`, `quote`, `proc-macro2`, `sha2`, `unicode-normalization`,
+`fluent-syntax` and `toml`. All are at versions `Cargo.lock` already held, so both crates
+build in a cloud container. Rust stays on Fluent until a MessageFormat 2 crate
+exists (L10N-AREQ4); the switch replaces the Fluent dependencies and converts the
+catalogs to PO, and changes no call site. It provides:
 
 - negotiation as in [Locale negotiation and fallback](#locale-negotiation-and-fallback),
   from an explicit value and an injected view of the environment, so tests never read
@@ -624,35 +752,122 @@ crate `crates/ah-l10n-macros`, which depends on none. `ah-l10n` uses `fluent-bun
   over catalogs a consumer embeds at compile time from its own `l10n/` tree, through the
   [providers](#catalog-providers-selected-at-build-time) its Cargo features select;
 - the message API of [Message API](#message-api-source-text-and-typed-ids): `Msg`, the
-  `t!` and `tn!` macros from `ah-l10n-macros`, and the `build.rs` helper that generates
-  a consumer's `msg` module from its `en` catalogs;
+  `t!` and `tn!` macros from `ah-l10n-macros`, and the `build.rs` helper that generates a
+  consumer's `msg` module from its `en` catalogs;
 - the pseudo-locale transforms and the locale's direction (`unic-langid`'s character
   direction).
 
 Consumers: the TUI and the Slint launcher. The CLI is not one under D-L10N-2 A.
 
+##### Design of ah-l10n
+
+Serves: L10N-AREQ2, L10N-AREQ3, L10N-AREQ4.
+
+- **Crates.** `crates/ah-l10n` (runtime, `build.rs` helper and extractor behind the
+  `build` feature, binary `ah-l10n-extract`) and `crates/ah-l10n-macros` (`t!`, `tn!`).
+  The key derivation, the literal grammar, the macro-argument parser and the namespace
+  rule live once, in `ah-l10n/src/shared/`, and the macro crate compiles them through
+  `#[path]`, so a macro and the extractor cannot derive different keys or read a call
+  differently. `crates/ah-l10n-tests` is a fixture consumer (namespace `fixture`) with
+  its own tree and `build.rs`.
+- **Literal grammar.** A literal is text with two placeables: `{$name}` (a name is an
+  ASCII letter, then letters, digits and `_`, so an unbound one captures the local of
+  the same name) and the Fluent string literal `{"…"}`, which writes a brace. Any other
+  `{` or `}` is a compile error. `ctx`, `comment`, `id` and `vars` are option names and
+  cannot be placeholder names. The English Fluent entry a literal compiles to escapes
+  what Fluent would otherwise trim or read as syntax (edge blanks, `[`, `*` and `.` at
+  a line start, empty lines), so it renders exactly the literal.
+- **`Msg`.** A message carries its namespace, catalog ID, key, bound arguments and its
+  English Fluent source (a literal's entry, or the namespace's English file for a typed
+  ID), so a build without `static` renders English from the message itself. Arguments
+  convert through `ToArg` (text and numbers) and `ToNumArg` (numbers only): a `tn!`
+  count and a typed-ID variable used as a number take `ToNumArg`, so text there is a
+  compile error. A typed ID's attribute is its own function, `<message>_<attribute>`,
+  keyed as `<id>.<attribute>`.
+- **Load-time and build-time checks.** A Fluent file is split into entries by its line
+  structure (Fluent's parser reports no spans) and each entry is checked on its own;
+  accepted entries are joined back. The `static` provider runs the same checks in
+  `build.rs`: a refused entry fails the build, a fuzzy one is left out silently.
+  `files` and `overrides` report refusals (`Localizer::refusals`) and keep the previous
+  layer's text. A literal's declared `vars` reach the checks through its English
+  entry's `# vars:` comment.
+- **Extraction output.** Each `<crate>/l10n/en/<namespace>.literals.ftl` entry carries
+  `# ctx:`, `# id:`, `# comment:`, `# count:` (a `tn!`'s count argument), `# vars:` and
+  one `# at: <path>:<line>` per use, above the entry. A reworded literal is recognized by
+  a new key at one of the old key's `# at:` locations; each locale's translation moves to
+  the new key under `# fuzzy: was <old key>`. A translation whose key is gone with no
+  successor is kept as `# obsolete:` comment lines. Two literals with one key and
+  different texts fail extraction.
+- **Pseudo-locales.** `en-XA` replaces each ASCII letter with its look-alike and grows
+  a message with n characters of text (placeholder values not counted) by
+  `ceil(2n/5) + 2` characters (none when n = 0), taken from the repeating filler
+  `one two three … ten` (each word followed by a space) and right-trimmed, after one
+  space, inside `[` and `]`.
+  `ar-XB` wraps each non-empty text run in U+202E … U+202C and isolates placeholders
+  (U+2068 … U+2069) except in a message that is one placeholder alone, as Fluent does.
+  Both use English plural rules. `l10n/pseudo-vectors.toml` holds the table, the filler
+  and the vectors; `l10n/tools/l10n_vectors.py` writes it and `l10n/key-vectors.toml`,
+  and `--check` reports a stale file.
+- **The build matrix.** `crates/ah-l10n-tests/tests/build_matrix.rs` builds a fixture
+  crate outside the workspace, offline against the workspace's `Cargo.lock`: the
+  compile-fail cases, each with a passing twin; a build without `static` (English); and
+  a build with and without `files`, searching the binary for the loader's unmangled
+  symbol `ah_l10n_files_provider_load`.
+
 #### TUI
 
-Serves: L10N-AREQ1. Assumes: D-L10N-4 A.
+Serves: L10N-AREQ1, L10N-AREQ4.
 
-The TUI's text moves to `crates/ah-tui/l10n/<locale>/tui.ftl` (namespace `tui`) through
-`ah-l10n`. The unused stub `KeyboardLocalization` in `crates/ah-tui/src/settings.rs`
-(a `unic_langid::LanguageIdentifier` holder whose methods return English and whose
-comments name Fluent) is replaced by it, and keyboard-operation descriptions become
-`tui` messages. The spinner's `Alt` text ([TUI-Color-Theme.md](TUI-Color-Theme.md)) is a
+The TUI's text moves to `crates/ah-tui/l10n/<locale>/tui.ftl` and `tui.literals.ftl`
+(namespace `tui`) through `ah-l10n`. The unused stub `KeyboardLocalization` in
+`crates/ah-tui/src/settings.rs` (a `unic_langid::LanguageIdentifier` holder whose
+methods return English and whose comments name Fluent) is replaced by it, and
+keyboard-operation descriptions become `tui` messages. The spinner's `Alt` text ([TUI-Color-Theme.md](TUI-Color-Theme.md)) is a
 `tui` message. Widths are measured in terminal cells, so double-width CJK text lays out
 correctly. Under a right-to-left locale the TUI mirrors its panel order and alignment;
 shaping text inside a cell is left to the terminal.
 
+- **One localizer per process.** `ah_tui::l10n` resolves the interface language once
+  per `ah` process: `main.rs` calls `init` for every command after loading the
+  configuration (`locale` and `l10n.dir`; refusals are logged), so the dashboard, the
+  recorder's palette and an attach all follow the configured locale. It falls back to the
+  environment when nothing called `init` (a test, or a binary that loads no
+  configuration). Views format a
+  `Msg` with `l10n::tr` where ratatui needs text. A test renders another locale with
+  `with_localizer`, which overrides the localizer on its own thread only.
+- **Keyboard operations.** Each `KeyboardOperation` has a `tui-keyboard-<operation>`
+  typed ID; `description()` returns it. `english_description()` formats it with an
+  English localizer for the surfaces that stay English (the CLIs under D-L10N-2 A), so
+  the English catalog is the only copy of the text.
+
 #### Slint launcher
 
-Serves: L10N-AREQ1. Assumes: D-L10N-4 A (Slint `.po`).
+Serves: L10N-AREQ1, L10N-AREQ4 (Slint's own `.po` is platform-mandated).
 
 Strings in `crates/ah-background/ui/*.slint` use `@tr()`, with gettext catalogs bundled
 at build time; the launcher selects the bundled translation for the locale `ah-l10n`
 resolved. Text the launcher's Rust side produces (tray menu, notifications) uses
 `crates/ah-background/l10n/` (namespace `launcher`). Where a Slint layout does not
 mirror by itself, the `.slint` files read a direction property the Rust side sets.
+
+- **Catalogs.** Slint bundles `<dir>/<locale>/LC_MESSAGES/<crate>.po`
+  (`slint_build::CompilerConfiguration::with_bundled_translations`), so the launcher's
+  catalogs are named after its crate, `ah-background.po`. A `@tr()` call's context is
+  its `"ctx" =>`, else the name of its enclosing component or global, as the Slint
+  compiler assigns it; each catalog entry's `msgctxt` is that context. Text is never
+  built by concatenation: `@tr("Remove {}", name)`, so a translation can move the value.
+- **Pseudo-locales.** Slint has no transform hook, so `build.rs` writes `en-XA` and
+  `ar-XB` catalogs beside the real ones from the `.slint` files' `@tr()` calls
+  (`ah_l10n::slint_tr::bundle`), with the transforms of L10N-AREQ5 applied to the text
+  and Slint's `{}`, `{0}` and `{n}` placeholders left as they are.
+- **Selection.** When the launcher window is created, `ah_background::l10n` (the
+  process localizer of `ah_l10n::process_localizer!`) resolves the locale, the window
+  selects the bundled catalog of that name (`slint::select_bundled_translation`), and a
+  locale with no catalog shows the source text. The exported global `Locale` carries
+  `right-to-left`, set from the resolved locale's direction.
+- **Configuration.** The launcher reads no configuration files today, so its locale
+  comes from `AH_LOCALE` (the `locale` key's environment form) and the OS locale;
+  reading the `locale` key itself waits until the launcher loads configuration.
 
 #### macOS app and Android terminal
 
@@ -744,30 +959,41 @@ reviewers. Catalogs are written by AI translation, ship with `review = "machine"
 the WebUI and Electron pickers label such a locale "beta". A native reviewer reviews a
 locale in a pull request against its catalog files and term base, then sets
 `review = "native"`; `bg` has a reviewer now. A change that adds or changes an `en`
-message adds its translation to every locale file of that namespace in the same change.
+message adds its translation to every locale file of that namespace in the same change;
+a translation marked fuzzy does not count as present, and its translator confirms or
+rewrites it in that change.
 Legal and privacy texts are never machine-translated: they stay English until a human
 translation exists.
 
 ### Catalog checker
 
-Serves: L10N-AREQ1. Assumes: D-L10N-4 A; D-L10N-3 A for rule 3.
+Serves: L10N-AREQ1, L10N-AREQ4. Assumes: D-L10N-3 A for rule 3.
 
 One checker (`just l10n-check`, also a pre-commit hook on catalog files) reads every
-Fluent tree, the VS Code NLS and `l10n` files, and `l10n/locales.toml`. The fleet
-milestones extend it to `.po`, `.xcstrings` and `strings.xml`. It fails when:
+PO tree (as PO, and each message as MessageFormat 2), every Fluent tree, the VS Code NLS
+and `l10n` files, and `l10n/locales.toml`. The fleet milestones extend it to Slint's
+`.po`, `.xcstrings` and `strings.xml`. It fails when:
 
-1. a file does not parse, or a typed message ID does not start with its namespace
-   (`t-` keys in `*.literals.ftl` files are exempt);
-2. a locale has a message, attribute or variant key that `en` does not, or a message's
-   placeables differ from `en`'s;
-3. a locale's file lacks a message `en` has, or a message's text equals `en`'s although
-   it is not made only of glossary terms and placeables (a message marked
-   `# l10n: same-as-source` is exempt);
-4. a first-wave locale whose directory exists lacks a namespace file `en` has;
-5. a glossary term of an `en` message is missing from its translation;
-6. two literals anywhere in a tree have the same key but different text or context,
-   an `en/*.literals.ftl` file differs from what `just l10n-extract` writes from the
-   current sources, or a translation marked fuzzy is not excluded from the build.
+1. a file does not parse, a message does not parse in its format, or a typed ID (a PO
+   `id:` context, a Fluent message ID) does not start with its namespace; literal keys are
+   exempt;
+2. a locale has a message, variant key or attribute that English does not, a translation
+   uses a variable the source message neither uses nor declares, or uses a text argument
+   as a number;
+3. a locale's file lacks a message English has (a fuzzy entry counts as missing), or a
+   message's text equals the English although it is not made only of glossary terms and
+   placeholders (a message marked `l10n: same-as-source`, as a PO `#.` comment or a Fluent
+   comment, is exempt);
+4. a first-wave locale whose directory exists lacks a namespace file English has;
+5. a glossary term of an English message is missing from its translation;
+6. two literals anywhere in a tree have the same key but different text or context, or a
+   template (`templates/*.pot`) or a Rust `en/*.literals.ftl` differs from what
+   `just l10n-extract` writes from the current sources.
+
+Fuzzy entries are never shown: the Vite plugin and `ah-l10n`'s build helper leave them
+out of the compiled catalogs, and the `files` and `overrides` providers refuse them. That
+is a build and run-time rule, not a checker rule, and the tests of L10N.T5 and L10N.T6
+prove it.
 
 ### Source-code checks
 
@@ -832,6 +1058,21 @@ this spec.
 
 ## Implementation
 
-☐ Nothing is implemented. The entry points will be `crates/ah-l10n`,
-`webui/shared/src/l10n/`, `l10n/` and the catalog trees listed in
-[Catalog layout](#catalog-layout).
+◐ `crates/ah-l10n`, `crates/ah-l10n-macros` and the fixture consumer `crates/ah-l10n-tests`
+implement [ah-l10n](#ah-l10n-rust) (L10N.T5); `l10n/tools/l10n_vectors.py` writes
+`l10n/key-vectors.toml` and `l10n/pseudo-vectors.toml`; the `locale` and `l10n.dir` keys
+are declared ([Configuration.md](Configuration.md)).
+
+The TUI (L10N.F1) is in progress: `ah_tui::l10n` and the keyboard-operation descriptions
+are `tui` messages; its other text is not yet, and it neither mirrors under a
+right-to-left locale nor lays out double-width text.
+
+The Slint launcher (L10N.F2) is in progress: its `.slint` text is `@tr()` with a German
+catalog and the generated pseudo-locale catalogs, and the tray menu's fixed items are
+`launcher` messages. Not yet: no `.slint` layout reads `Locale.right-to-left`, so `ar-XB`
+is not mirrored; the tray's changing rows (the shortcut failures, "Needs your input",
+"Fleet"), its tooltips and the notifications are English; the launcher reads no
+configuration file, so the `locale` key reaches it only as `AH_LOCALE`.
+
+Not yet implemented: `webui/shared/src/l10n/` and every surface's catalogs other than the
+launcher's German ([Catalog layout](#catalog-layout)).

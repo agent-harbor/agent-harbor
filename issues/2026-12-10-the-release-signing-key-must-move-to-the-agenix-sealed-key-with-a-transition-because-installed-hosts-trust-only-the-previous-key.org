@@ -79,3 +79,14 @@
   key and its keyring package"). The next release signs with the sealed key
   alone and ships =agent-harbor-archive-keyring= with it. This issue closes
   when that release is published.
+
+  2026-12-11, implementation: this repository implements the approved
+  section (branch =bpp-keyring-impl=). =packaging/keys/= holds the sealed
+  key alone (=A5369D358049F91F16004FC3C50BA8F784E3AC24.asc=);
+  =agent-harbor-archive-keyring= is built from it; the APT and YUM builds
+  serve its keyring instead of =gpg-key.asc=, verify against it and refuse
+  to sign with any other key; the install script bootstraps the keyring
+  and installs the package by name. Two things remain before this issue
+  closes: infra's change that points the =GPG_*= placements at the sealed
+  key (until then =build-and-upload-repos= refuses to sign, because the
+  secrets still hold 49A05F0A), and the release that publishes it.

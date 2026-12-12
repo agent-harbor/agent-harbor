@@ -2,23 +2,25 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: 2026-12-11: L10N-AREQ2 (t!/t`…` source-text messages next to typed IDs over one Msg type) and L10N-AREQ3 (providers selected at build time) added to the spec; L10N.T6 and L10N.T5 now build them, so their executors read spec § Message API and § Catalog providers first. Queue the cloud tasks l10n-T6 and l10n-T7 (they can start now), then l10n-T5 after T6; the owner answers D-L10N-2 to D-L10N-6 in specs/Localization.md; L10N.T8 and L10N.F5 stay blocked until D-L10N-2 is answered (B or C), and L10N.T9 until a later marketing-copy decision.
+  :next_steps: 2026-12-11 (second round): D-L10N-4 decided as C (L10N-AREQ4: MessageFormat 2 in PO for TypeScript, Rust on Fluent until an MF2 crate exists); the cloud-land-4 review of the first round is folded in. L10N.T6 and L10N.T5 build the message API and providers, their executors reading spec § Message API, § Catalog providers and § Message format first. Queue l10n-T6 and l10n-T7 (they can start now), then l10n-T5 after T6; the owner answers D-L10N-2, D-L10N-3, D-L10N-5 and D-L10N-6; L10N.T8 and L10N.F5 stay blocked until D-L10N-2 is answered (B or C), and L10N.T9 until a later marketing-copy decision.
   :last_updated: 2026-12-11
   :current_milestone: L10N.T6
-  :executive_summary: Plan for L10N-AREQ1 (English plus zh-Hans, ja, de, es, fr, pt-BR and bg; RTL-ready layouts), L10N-AREQ2 (source-text and typed-ID messages over one Msg type) and L10N-AREQ3 (catalog providers selected at build time). Nothing built yet; five decisions open, design written on their proposals.
+  :executive_summary: Plan for L10N-AREQ1 to L10N-AREQ4: eight languages and RTL-ready layouts, source-text and typed-ID messages, build-time providers, MessageFormat 2 in PO (Rust on Fluent).
   :END:
 
 * Introduction
   :PROPERTIES:
   :initiative_goals: Make Agent Harbor's user interface available in English and the seven first-wave languages, with layouts that work right to left, as specs/Localization.md designs it: runtimes per surface, per-namespace catalogs, a catalog checker, source-code checks, string extraction by WebUI area, one catalog task per language, and pseudo-locale screenshot runs.
-  :related_specs: [[file:../specs/Localization.md][Localization]] (L10N-AREQ1 to L10N-AREQ3; D-L10N-2 to D-L10N-6), [[file:../specs/WebUI-PRD.md][WebUI PRD § Accessibility and i18n]], [[file:../specs/WebUI-Testing-Architecture.md][WebUI Testing Architecture]], [[file:../specs/Editor-Support/VS-Code-Extension-PRD.md][VS Code Extension PRD]], [[file:../specs/TUI-Color-Theme.md][TUI Color Theme]], [[file:../specs/Slint-Tier1-Launcher-PRD.md][Slint Tier 1 Launcher PRD]], [[file:../specs/Agent-Harbor-Electron.md][Agent Harbor Electron]], [[file:../specs/Configuration.md][Configuration]], [[file:Docs-Site.status.md][Docs Site status]]
+  :related_specs: [[file:../specs/Localization.md][Localization]] (L10N-AREQ1 to L10N-AREQ4; D-L10N-2 to D-L10N-6), [[file:../specs/WebUI-PRD.md][WebUI PRD § Accessibility and i18n]], [[file:../specs/WebUI-Testing-Architecture.md][WebUI Testing Architecture]], [[file:../specs/Editor-Support/VS-Code-Extension-PRD.md][VS Code Extension PRD]], [[file:../specs/TUI-Color-Theme.md][TUI Color Theme]], [[file:../specs/Slint-Tier1-Launcher-PRD.md][Slint Tier 1 Launcher PRD]], [[file:../specs/Agent-Harbor-Electron.md][Agent Harbor Electron]], [[file:../specs/Configuration.md][Configuration]], [[file:Docs-Site.status.md][Docs Site status]]
   :END:
 
   The product is defined in [[file:../specs/Localization.md][Localization.md]]; each
   milestone names its work and how it is verified, and links there for the behaviour.
 
-  *Open decisions.* D-L10N-2 to D-L10N-6 are proposals the operator has not answered.
-  Deliverables that depend on one say so (=assumes D-L10N-4 A=). Before starting a
+  *Open decisions.* D-L10N-2, D-L10N-3, D-L10N-5 and D-L10N-6 are proposals the
+  operator has not answered. Deliverables that depend on one say so
+  (=assumes D-L10N-3 A=); D-L10N-4 is decided
+  (option C, spec L10N-AREQ4), so nothing assumes it any more. Before starting a
   milestone, its executor reads the decision blocks in the spec: if the operator chose
   another option and the spec has not been updated for it, the executor stops and
   reports instead of building on the proposal. L10N.T8 and L10N.F5 are =blocked=
@@ -87,14 +89,15 @@
 
 *** Deliverables
     - [ ] =l10n/locales.toml= declaring =en=, the seven first-wave locales of L10N-AREQ1, =en-XA=, =ar-XB=, the right-to-left languages and the platform spellings (spec § Locales); =l10n/glossary.toml= (§ Glossary and term base, assumes D-L10N-5 A); =l10n/pseudo-vectors.toml= (§ Pseudo-locales).
-    - [ ] =webui/l10n/namespaces.json=, the whole namespace map of spec § Namespaces, and =webui/l10n/en/= with an empty catalog per namespace.
-    - [ ] The runtime =webui/shared/src/l10n/= exported as =@agent-harbor/webui-shared/l10n=: negotiation, per-namespace lazy loading from =webui/l10n/*/*.ftl=, =en= fallback, pseudo-locale transforms, =<html lang dir>=, server rendering from the locale cookie or =Accept-Language= (spec § WebUI; assumes D-L10N-4 A).
+    - [ ] =webui/l10n/namespaces.json=, the whole namespace map of spec § Namespaces, and =webui/l10n/en/= and =webui/l10n/templates/= with an empty PO catalog and template per namespace.
+    - [ ] The runtime =webui/shared/src/l10n/= exported as =@agent-harbor/webui-shared/l10n=: on the =messageformat= package (MessageFormat 2): negotiation, per-namespace loading (the =assets= provider) of PO catalogs compiled to modules by the Vite plugin with fuzzy entries left out, =en= fallback, pseudo-locale transforms on MessageFormat 2 text parts, =<html lang dir>=, server rendering from the locale cookie or =Accept-Language= (spec § WebUI, § Message format and message IDs).
     - [ ] The locale as an account preference, synced like the theme, and the language picker in the settings page with the "beta" label and the feedback link (assumes D-L10N-3 A).
-    - [ ] The catalog checker, =just l10n-check= and its pre-commit hook on catalog files, with rules 1 to 5 of spec § Catalog checker over Fluent trees and VS Code NLS and =l10n= files (rule 3 assumes D-L10N-3 A).
+    - [ ] The catalog checker, =just l10n-check= and its pre-commit hook on catalog files, with rules 1 to 5 of spec § Catalog checker over PO trees (PO and MessageFormat 2) and VS Code NLS and =l10n= files (rule 3 assumes D-L10N-3 A).
     - [ ] The ESLint literal-string rule and the physical-direction architecture test of spec § Source-code checks, applied to files that import the runtime.
     - [ ] The Playwright configurations pin =locale: 'en-US'= (spec § Tests).
-    - [ ] The TypeScript message API of spec § Message API: the branded =Msg= type, =verbatim=, the =t= tag and =tn=, the Vite/Vitest plugin that rewrites tags into keys (§ Message API, Keys), generates =msg= typed IDs from the =en= catalogs, fails the build on a non-static tag, a non-identifier interpolation, an unknown argument or a key collision, and selects the providers of spec § Catalog providers (=bundled=, =lazy=, =overrides=).
-    - [ ] =just l10n-extract= for TypeScript sources (=<tree>/en/<namespace>.literals.ftl=, fuzzy carry-forward) and =just l10n-po-export= / =l10n-po-import=; checker rule 6.
+    - [ ] The TypeScript message API of spec § Message API: the branded =Msg= type, =verbatim=, the =t= tag and =tn=, the Vite/Vitest plugin that rewrites tags into keys (§ Message API, Keys), generates =msg= typed IDs from the =en= catalogs, fails the build on a non-static tag, a non-identifier interpolation, an unknown argument or a key collision, and selects the providers of spec § Catalog providers (=static=, =assets=, =overrides=, =source=); =vars= and =.input= declarations for gender selection in the source-text form.
+    - [ ] =just l10n-extract= for TypeScript sources (=<tree>/templates/<namespace>.pot=, PO merge with =#, fuzzy= carry-forward) and =just l10n-xliff-export= / =l10n-xliff-import= (XLIFF 2); checker rules 1 to 6 over PO and MessageFormat 2.
+    - [ ] =l10n/key-vectors.toml=, copied from isonim's =tests/i18n/fixtures/key-vectors.toml= (computed there by a reference script on Python's =hashlib= and =unicodedata=) with an =UPSTREAM= line naming the isonim commit; no Agent Harbor code writes it.
 
 *** Verification
     - test_name: l10n_negotiation_table_webui
@@ -108,7 +111,7 @@
       description: The TypeScript transforms reproduce every vector of l10n/pseudo-vectors.toml, placeables untouched.
       status: pending
     - test_name: l10n_checker_rules
-      description: One failing fixture per checker rule (syntax, ID prefix, extra or missing message, placeable mismatch, untranslated text, missing namespace file, dropped glossary term) and one passing fixture; same-as-source marker honoured.
+      description: One failing fixture per checker rule over PO and over Fluent (syntax, MessageFormat 2 syntax, ID prefix, extra or missing message, unknown variable, text argument used as a number, a fuzzy entry counted as missing, untranslated text, missing namespace file, dropped glossary term, colliding literals, a stale template) and one passing fixture; same-as-source marker honoured.
       falsifying_mutation: Disabling any one rule turns its fixture green.
       status: pending
     - test_name: l10n_lint_literal_strings
@@ -126,11 +129,19 @@
       falsifying_mutation: Comparing only keys and not the stored text in the plugin's registry must let the forced collision build.
       status: pending
     - test_name: l10n_keys_cross_language
-      description: The plugin's keys for the shared golden vectors (text, context, explicit id, CR LF, decomposed é) equal the vectors in l10n/key-vectors.toml, which ah-l10n's test reads too.
+      description: The plugin's keys and t- spellings for every vector in l10n/key-vectors.toml (text, context, explicit id, tn, ${name} written as {$name}, CR LF, decomposed é) equal the file's, which ah-l10n's test reads too; the file is isonim's, not generated here.
       vacuity_guard: The test asserts it compared every vector in the file and that the file holds at least ten.
       status: pending
     - test_name: l10n_ts_provider_selection
-      description: The WebUI test build with providers ['bundled'] and with ['lazy'] renders the same de text for every fixture message; with lazy, switching to de fetches only de assets.
+      description: The WebUI test build with providers ['static'] and with ['assets'] renders the same de text for every fixture message; with assets, switching to de fetches only de assets; with ['source'] it renders English.
+      status: pending
+    - test_name: l10n_ts_extract_roundtrip
+      description: just l10n-extract over a fixture namespace writes the golden template; rewording a literal moves its de translation to the new key with #, fuzzy and its previous msgid; the compiled de module omits the fuzzy entry, so the English text renders; XLIFF export then import leaves the catalogs byte-identical.
+      vacuity_guard: The fuzzy case first asserts the de catalog holds the carried translation, so a merge that drops it cannot pass as "omitted".
+      falsifying_mutation: Compiling fuzzy entries into the module must fail the fuzzy case.
+      status: pending
+    - test_name: l10n_ts_gender_literal
+      description: t({ vars: { gender } })`${user} is online` renders English for every gender and, from a fixture es catalog selecting on $gender with .match, the feminine and the default variants.
       status: pending
 
 ** L10N.T5: The ah-l10n crate
@@ -141,13 +152,14 @@
    :END:
 
 *** Deliverables
-    - [ ] =crates/ah-l10n= on =fluent-bundle=, =fluent-langneg=, =unic-langid= and =sys-locale=, with =crates/ah-l10n-macros= and the =build.rs= helper on =syn=, =quote=, =sha2= and =unicode-normalization=, all at versions =Cargo.lock= already holds and no other workspace crate (spec § ah-l10n; assumes D-L10N-4 A).
+    - [ ] =crates/ah-l10n= on =fluent-bundle=, =fluent-langneg=, =unic-langid= and =sys-locale=, with =crates/ah-l10n-macros= and the =build.rs= helper on =syn=, =quote=, =sha2= and =unicode-normalization=, all at versions =Cargo.lock= already holds and no other workspace crate (spec § ah-l10n; Rust stays on Fluent under L10N-AREQ4).
     - [ ] Negotiation from an explicit value and an injected environment (=LC_ALL=, =LC_MESSAGES=, =LANG=, the system's preferred languages); =C= and =POSIX= mean English (spec § Locale negotiation and fallback).
     - [ ] A localizer over compile-time-embedded catalogs per namespace with =en= fallback; bidi isolation only for right-to-left locales; the pseudo-locale transforms; the locale's direction.
     - [ ] The =locale= configuration key and =AH_LOCALE=, with the scope declaration Configuration.md § Key scopes requires, recorded in Configuration.md.
     - [ ] The Rust and shell test entry points pin =AH_LOCALE=en= (spec § Tests).
-    - [ ] The Rust message API of spec § Message API: =Msg= (no =From<&str>=, no =Display=), =Msg::verbatim=, the =t!= and =tn!= macros in =crates/ah-l10n-macros=, the =build.rs= helper generating a consumer's =msg= module from its =en= catalogs, keys per § Message API, Keys, shared vectors in =l10n/key-vectors.toml=.
-    - [ ] The providers of spec § Catalog providers as Cargo features (=embedded= default, =files= with the =l10n.dir= key, =overrides=), layered in their declared order.
+    - [ ] The Rust message API of spec § Message API: =Msg= (no =From<&str>=, no =Display=), =Msg::verbatim=, the =t!= and =tn!= macros in =crates/ah-l10n-macros=, the =build.rs= helper generating a consumer's =msg= module from its =en= catalogs, keys per § Message API, Keys, tested against =l10n/key-vectors.toml=; =vars(…)= declared arguments; capture of a bound local for an unnamed placeholder; the crate-to-namespace map (=[package.metadata.ah-l10n]=).
+    - [ ] The providers of spec § Catalog providers as Cargo features (=static= default, =files=, =overrides=; a build without =static= is =source=), layered in the fixed order =overrides=, =files=, =static=; load-time refusal with reasons; fuzzy entries left out of compiled catalogs and refused at load.
+    - [ ] The =l10n.dir= key declared with scope =invocation=, admitting only built-in, system, managed and user files (spec § Catalog providers; Configuration.md § Key scopes), read at start.
     - [ ] The =syn= scanner behind =just l10n-extract= for Rust sources.
 
 *** Verification
@@ -164,7 +176,7 @@
       description: Formatting an en message with a placeable yields no U+2068/U+2069; ar-XB does.
       status: pending
     - test_name: ah_l10n_both_forms
-      description: A test binary uses t!("Save draft"), tn! and a generated msg typed ID; each renders in en and in a fixture de catalog, the literal's de translation keyed by its t- spelling; keys match l10n/key-vectors.toml.
+      description: A test binary uses t!("Save draft"), tn!, t! with vars(gender = g) and a generated msg typed ID; each renders in en and in a fixture de or es catalog (the es translation selecting on $gender), the literal's translation keyed by its t- spelling; keys match l10n/key-vectors.toml.
       vacuity_guard: The de fixture texts differ from en, and the key test asserts it compared every vector.
       status: pending
     - test_name: ah_l10n_compile_fail
@@ -172,7 +184,7 @@
       falsifying_mutation: Adding impl From<&str> for Msg must make the first case compile and fail the test.
       status: pending
     - test_name: ah_l10n_provider_layering
-      description: With features embedded, files and overrides, a de override beats a de data file, which beats the embedded de catalog, which beats the en text; a data-file entry with an unknown variable is refused with its reason; a build without the files feature contains no file loader symbol.
+      description: With features static, files and overrides, a de override beats a de data file, which beats the compiled de catalog, which beats the en text; a data-file entry with an unknown variable, and a fuzzy one, are refused with their reasons; a build without the files feature contains no file loader symbol; a build without static renders English.
       vacuity_guard: The three de fixture texts differ from each other and from en, and the symbol check finds the loader in the build with the feature, so it can see one.
       status: pending
 
@@ -238,7 +250,7 @@
    :END:
 
 *** Deliverables
-    - [ ] Every user-facing string of =webui/app/src/components/task-details= and =pages/task-details= extracted as spec § Message API, Which form where says: typed IDs in =webui/l10n/en/task-details.ftl=, literals in =webui/l10n/en/task-details.literals.ftl= written by =just l10n-extract= (spec § Namespaces, § Message format and message IDs).
+    - [ ] Every user-facing string of =webui/app/src/components/task-details= and =pages/task-details= moved to =t= literals or to typed IDs in =webui/l10n/en/task-details.po= by spec § Message API, Which form where, with =just l10n-extract= writing =webui/l10n/templates/task-details.pot= (spec § Namespaces, § Message format and message IDs).
     - [ ] Physical-direction utilities replaced by logical ones in each file touched; code, terminal panes, diffs and paths wrapped =dir="ltr"=, user and agent text =dir="auto"= (spec § Right-to-left layouts).
 
 *** Verification
@@ -260,7 +272,7 @@
    :END:
 
 *** Deliverables
-    - [ ] Area (b) of spec § Namespaces (=components/task-feed=, =components/changes-sidebar=) extracted as spec § Message API, Which form where says (typed IDs in =webui/l10n/en/task-feed.ftl=, literals in =webui/l10n/en/task-feed.literals.ftl= written by =just l10n-extract=), with the right-to-left work of L10N.T15a.
+    - [ ] Area (b) of spec § Namespaces (=components/task-feed=, =components/changes-sidebar=) extracted to the =t= tag or typed IDs in =webui/l10n/en/task-feed.po= by spec § Message API, Which form where, with =just l10n-extract= writing =webui/l10n/templates/task-feed.pot=, with the right-to-left work of L10N.T15a.
 
 *** Verification
     - test_name: l10n_area_b_lint_clean
@@ -281,7 +293,7 @@
    :END:
 
 *** Deliverables
-    - [ ] Area (c) of spec § Namespaces (=components/layout=, =components/common=, =pages/home=, =routes/(app)=, =routes/(app).tsx=) extracted as spec § Message API, Which form where says (typed IDs in =webui/l10n/en/app-shell.ftl=, literals in =webui/l10n/en/app-shell.literals.ftl= written by =just l10n-extract=), with the right-to-left work of L10N.T15a.
+    - [ ] Area (c) of spec § Namespaces (=components/layout=, =components/common=, =pages/home=, =routes/(app)=, =routes/(app).tsx=) extracted to the =t= tag or typed IDs in =webui/l10n/en/app-shell.po= by spec § Message API, Which form where, with =just l10n-extract= writing =webui/l10n/templates/app-shell.pot=, with the right-to-left work of L10N.T15a.
 
 *** Verification
     - test_name: l10n_area_c_lint_clean
@@ -302,7 +314,7 @@
    :END:
 
 *** Deliverables
-    - [ ] Area (d) of spec § Namespaces (=components/portal=, =pages/portal=, =routes/portal=, =routes/portal.tsx=) extracted as spec § Message API, Which form where says (typed IDs in =webui/l10n/en/portal.ftl=, literals in =webui/l10n/en/portal.literals.ftl= written by =just l10n-extract=), with the right-to-left work of L10N.T15a. Legal and privacy texts are marked for no machine translation (assumes D-L10N-3 A).
+    - [ ] Area (d) of spec § Namespaces (=components/portal=, =pages/portal=, =routes/portal=, =routes/portal.tsx=) extracted to the =t= tag or typed IDs in =webui/l10n/en/portal.po= by spec § Message API, Which form where, with =just l10n-extract= writing =webui/l10n/templates/portal.pot=, with the right-to-left work of L10N.T15a. Legal and privacy texts are marked for no machine translation (assumes D-L10N-3 A).
 
 *** Verification
     - test_name: l10n_area_d_lint_clean
@@ -323,7 +335,7 @@
    :END:
 
 *** Deliverables
-    - [ ] Area (e) of spec § Namespaces (=components/admin=, =pages/admin=, =routes/admin=, =routes/admin.tsx=, =pages/auth=, =routes/auth=, =pages/sign-in=, =pages/sign-out= and the =webui/admin= workspace) extracted as spec § Message API, Which form where says (typed IDs in =webui/l10n/en/admin.ftl=, literals in =webui/l10n/en/admin.literals.ftl= written by =just l10n-extract=), with the right-to-left work of L10N.T15a.
+    - [ ] Area (e) of spec § Namespaces (=components/admin=, =pages/admin=, =routes/admin=, =routes/admin.tsx=, =pages/auth=, =routes/auth=, =pages/sign-in=, =pages/sign-out= and the =webui/admin= workspace) extracted to the =t= tag or typed IDs in =webui/l10n/en/admin.po= by spec § Message API, Which form where, with =just l10n-extract= writing =webui/l10n/templates/admin.pot=, with the right-to-left work of L10N.T15a.
 
 *** Verification
     - test_name: l10n_area_e_lint_clean
@@ -344,7 +356,7 @@
    :END:
 
 *** Deliverables
-    - [ ] Area (f) of spec § Namespaces (=components/calls=, =components/call=, =pages/call-demo=, =components/llm-traffic=, =pages/llm-traffic=, =components/platform=, =lib/voice=) extracted as spec § Message API, Which form where says (typed IDs in =webui/l10n/en/calls.ftl=, literals in =webui/l10n/en/calls.literals.ftl= written by =just l10n-extract=), with the right-to-left work of L10N.T15a. Traffic payloads and transcripts stay untranslated (spec § Never-localized outputs).
+    - [ ] Area (f) of spec § Namespaces (=components/calls=, =components/call=, =pages/call-demo=, =components/llm-traffic=, =pages/llm-traffic=, =components/platform=, =lib/voice=) extracted to the =t= tag or typed IDs in =webui/l10n/en/calls.po= by spec § Message API, Which form where, with =just l10n-extract= writing =webui/l10n/templates/calls.pot=, with the right-to-left work of L10N.T15a. Traffic payloads and transcripts stay untranslated (spec § Never-localized outputs).
 
 *** Verification
     - test_name: l10n_area_f_lint_clean
@@ -365,7 +377,7 @@
    :END:
 
 *** Deliverables
-    - [ ] Area (g) of spec § Namespaces (=webui/shared/src=, the runtime itself excepted) extracted as spec § Message API, Which form where says (typed IDs in =webui/l10n/en/shared.ftl=, literals in =webui/l10n/en/shared.literals.ftl= written by =just l10n-extract=), with the right-to-left work of L10N.T15a.
+    - [ ] Area (g) of spec § Namespaces (=webui/shared/src=, the runtime itself excepted) extracted to the =t= tag or typed IDs in =webui/l10n/en/shared.po= by spec § Message API, Which form where, with =just l10n-extract= writing =webui/l10n/templates/shared.pot=, with the right-to-left work of L10N.T15a.
 
 *** Verification
     - test_name: l10n_area_g_lint_clean
@@ -386,7 +398,7 @@
    :END:
 
 *** Deliverables
-    - [ ] Area (h) of spec § Namespaces extracted as spec § Message API, Which form where says (typed IDs in =webui/l10n/en/app.ftl=, literals in =webui/l10n/en/app.literals.ftl= written by =just l10n-extract=), with the right-to-left work of L10N.T15a. The list in the spec was checked against the tree at =9f250772a=; it adds =components/markdown=, =hooks/=, =state/= and =lib/= other than =lib/voice=, which the task's first list left out.
+    - [ ] Area (h) of spec § Namespaces extracted to the =t= tag or typed IDs in =webui/l10n/en/app.po= by spec § Message API, Which form where, with =just l10n-extract= writing =webui/l10n/templates/app.pot=, with the right-to-left work of L10N.T15a. The list in the spec was checked against the tree at =9f250772a=; it adds =components/markdown=, =hooks/=, =state/= and =lib/= other than =lib/voice=, which the task's first list left out.
 
 *** Verification
     - test_name: l10n_area_h_lint_clean
@@ -407,7 +419,7 @@
    :END:
 
 *** Deliverables
-    - [ ] Main-process menus, tray, dialogs, notifications and the loading page, and the renderer's onboarding wizard and health page, through the WebUI runtime with =electron-app/l10n/= (namespace =electron=), extracted as spec § Message API, Which form where says (typed IDs in =electron.ftl=, literals in =electron.literals.ftl= written by =just l10n-extract=), with the right-to-left work of L10N.T15a (spec § Electron shell; assumes D-L10N-4 A).
+    - [ ] Main-process menus, tray, dialogs, notifications and the loading page, and the renderer's onboarding wizard and health page, through the WebUI runtime with =electron-app/l10n/= (namespace =electron=, PO and MessageFormat 2 under =electron-app/l10n/=), with the right-to-left work of L10N.T15a (spec § Electron shell).
     - [ ] Locale from the =locale= key, then =app.getPreferredSystemLanguages()=; menus rebuilt on change; Chromium started with =--lang=.
 
 *** Verification
@@ -576,13 +588,18 @@
    :END:
 
 *** Deliverables
-    - [ ] The TUI's text in =crates/ah-tui/l10n/en/tui.ftl= through =ah-l10n=; the =KeyboardLocalization= stub in =crates/ah-tui/src/settings.rs= replaced; the spinner's =Alt= text a =tui= message (spec § TUI; assumes D-L10N-4 A).
+    - [ ] The TUI's text through =ah-l10n=: =t!= literals extracted to =crates/ah-tui/l10n/en/tui.literals.ftl=, typed IDs in =crates/ah-tui/l10n/en/tui.ftl= (Fluent, L10N-AREQ4); the =KeyboardLocalization= stub in =crates/ah-tui/src/settings.rs= replaced; the spinner's =Alt= text a =tui= message (spec § TUI, § Message API).
+      Progress (2026-12-12): the runtime (=ah_tui::l10n=, initialised by =main.rs= for every command), the stub replaced and the 131 keyboard-operation descriptions landed (775840c356); the rest of the TUI's text is extracted by the fleet lanes tui-a to tui-f; the spinner's =Alt= text is open (no spinner has an =Alt= yet).
     - [ ] Cell-width layout for double-width text; mirrored panel order and alignment under a right-to-left locale.
     - [ ] The =tui= namespace in the seven first-wave locales (assumes D-L10N-3 A).
 
 *** Verification
     - test_name: tui_l10n_english_goldens_unchanged
       description: The TUI's existing golden snapshots pass unchanged with AH_LOCALE=en.
+      status: pending
+    - test_name: tui_l10n_provider_selections
+      description: L10N-AREQ3's TUI check. The TUI built with the static feature alone and with files and static renders identical text for every compiled message in de and en-XA; built without static it renders English.
+      vacuity_guard: The de text differs from the English, so a build that ignores the locale cannot pass the comparison.
       status: pending
     - test_name: tui_l10n_pseudo_snapshots
       description: TestBackend snapshots under en-XA and ar-XB show no truncated labels and a mirrored layout; one under ja shows aligned double-width text.
@@ -597,8 +614,9 @@
    :END:
 
 *** Deliverables
-    - [ ] =@tr()= in =crates/ah-background/ui/*.slint= with bundled =.po= catalogs; the Rust side's text in =crates/ah-background/l10n/= (namespace =launcher=); translation selected from =ah-l10n='s locale; a direction property where Slint does not mirror (spec § Slint launcher; assumes D-L10N-4 A).
-    - [ ] The checker extended to =.po= files; the seven first-wave locales (assumes D-L10N-3 A).
+    - [ ] =@tr()= in =crates/ah-background/ui/*.slint= with bundled =.po= catalogs; the Rust side's text in =crates/ah-background/l10n/= (namespace =launcher=); translation selected from =ah-l10n='s locale; a direction property where Slint does not mirror (spec § Slint launcher; Slint's =.po= is platform-mandated, the Rust side Fluent under L10N-AREQ4).
+      Progress (2026-12-12, l10n-ah/launcher): the 32 =@tr()= strings with German and generated pseudo-locale catalogs, the tray menu's fixed items, selection when the window is created, and the =Locale.right-to-left= global are done. Open: no =.slint= layout reads the global yet (=ar-XB= is not mirrored); the tray's changing rows, tooltips and notifications are English; the launcher reads =AH_LOCALE= but no configuration file.
+    - [ ] The checker extended to Slint's =.po= files; the seven first-wave locales (assumes D-L10N-3 A).
 
 *** Verification
     - test_name: launcher_l10n_locale_selection

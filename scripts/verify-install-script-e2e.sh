@@ -14,6 +14,15 @@
 #   2. The repository is properly configured
 #   3. Packages are installed successfully
 #   4. Installed binaries work (ah --version, ah webui smoke test)
+#   5. On APT and DNF/YUM hosts, the repository is trusted through the keyring
+#      package (specs/Packaging.md § "The release key and its keyring
+#      package"): the bundle pins the throwaway key the test repositories are
+#      signed with (--keys-dir, from scripts/build-test-repos.sh), it runs
+#      without SKIP_GPG_CHECK, the source or .repo names the keyring
+#      package's file, agent-harbor-archive-keyring owns that file, and
+#      `apt-get update` or `dnf makecache` then verifies the repository
+#      through it. Arch and Alpine repositories are unsigned and run with
+#      SKIP_GPG_CHECK=true.
 #
 # Usage:
 #   ./scripts/verify-install-script-e2e.sh [OPTIONS] <distro>
@@ -21,6 +30,8 @@
 # Options:
 #   --repo-url URL          Base URL for test repositories (default: http://host.docker.internal:8080)
 #   --install-script PATH   Script to test (default: the bundle of install/, built here)
+#   --keys-dir DIR          The trusted keys the bundle pins (build-test-repos.sh's
+#                           <output-dir>/keys); required to bundle for APT and DNF/YUM
 #   --skip-webui            Skip the webui smoke test
 #   -h, --help              Show this help message
 #
@@ -49,6 +60,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # Default values
 REPO_BASE_URL="http://host.docker.internal:8080"
 INSTALL_SCRIPT="" # empty: bundle install/ into a scratch directory
+KEYS_DIR=""       # the keys the bundle pins (build-test-repos.sh's keys/)
 SKIP_WEBUI=false
 TEST_ALL=false
 
@@ -91,6 +103,7 @@ End-to-end verification of install.sh using test repositories.
 Options:
   --repo-url URL          Base URL for test repositories (default: http://host.docker.internal:8080)
   --install-script PATH   Script to test (default: the bundle of install/, built here)
+  --keys-dir DIR          The trusted keys to bundle (build-test-repos.sh's <output-dir>/keys)
   --skip-webui            Skip the webui smoke test
   --test-all              Test all supported distros
   -h, --help              Show this help message
@@ -185,11 +198,19 @@ test_distro() {
   log_step "Testing install.sh on ${distro}"
   log_info "Distro type: ${distro_type}"
 
-  # The script under test: the bundle of install/ unless one was given.
+  # The script under test: the bundle of install/ unless one was given. For
+  # the signed APT and YUM test repositories it pins their throwaway key.
   if [[ -z "${INSTALL_SCRIPT}" ]]; then
+    local keys_args=()
+    if [[ -n "${KEYS_DIR}" ]]; then
+      keys_args=(--keys-dir "${KEYS_DIR}")
+    elif [[ "${distro_type}" == apt || "${distro_type}" == yum ]]; then
+      log_error "--keys-dir is required for ${distro}: the APT and YUM test repositories are signed"
+      return 1
+    fi
     BUNDLE_DIR="$(mktemp -d)"
     trap 'rm -rf "${BUNDLE_DIR:?}"' EXIT
-    if ! "${SCRIPT_DIR}/bundle-install-script.sh" "${BUNDLE_DIR}" >&2; then
+    if ! "${SCRIPT_DIR}/bundle-install-script.sh" "${keys_args[@]}" "${BUNDLE_DIR}" >&2; then
       log_error "bundle-install-script.sh failed"
       return 1
     fi
@@ -220,25 +241,70 @@ test_distro() {
     effective_repo_url="${REPO_BASE_URL//host.docker.internal/localhost}"
   fi
 
-  # Prepare environment variables for the container
+  # Prepare environment variables for the container. SKIP_GPG_CHECK only for
+  # the unsigned Arch and Alpine repositories: APT and DNF/YUM have no such
+  # path, and their test repositories are signed.
   local env_vars=()
-  env_vars+=("-e" "SKIP_GPG_CHECK=true")
   env_vars+=("-e" "NO_COLOR=true")
 
+  # The keyring checks after the install (specs/Packaging.md § "The release
+  # key and its keyring package", Checks): the configuration names the
+  # package's file, the package owns it, and the package manager verifies the
+  # repository through it.
+  local keyring_test='
+echo "[keyring] SKIPPED: the ${DISTRO_TYPE} repository is not signed"
+'
   case "${distro_type}" in
   apt)
     env_vars+=("-e" "APT_REPO_URL=${effective_repo_url}/apt")
+    keyring_test='
+echo "[keyring] Verifying the repository through the keyring package..."
+keyring=/usr/share/keyrings/agent-harbor-archive-keyring.pgp
+grep -qxF "deb [signed-by=${keyring}] ${APT_REPO_URL} stable main" /etc/apt/sources.list.d/agent-harbor.list
+owner="$(dpkg-query -S "${keyring}" | cut -d: -f1)"
+[ "${owner}" = agent-harbor-archive-keyring ] || { echo "ERROR: ${keyring} belongs to ${owner:-no package}" >&2; exit 1; }
+dpkg-query -W -f="\${Status}" agent-harbor-archive-keyring | grep -q "install ok installed"
+# Only the Agent Harbor source, read afresh: what is checked is its signature.
+update_ours() {
+  rm -rf /var/lib/apt/lists/*
+  apt-get update -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/agent-harbor.list \
+    -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0 >/tmp/apt-update.log 2>&1 &&
+    ! grep -E "^(W|E|Err):" /tmp/apt-update.log
+}
+update_ours || { cat /tmp/apt-update.log >&2; echo "ERROR: apt-get update did not verify the repository" >&2; exit 1; }
+# Negative control: without the package'"'"'s file, the same update fails, so
+# it was that file that verified the repository.
+mv "${keyring}" /tmp/keyring.moved
+if update_ours; then echo "ERROR: apt-get update passed without ${keyring}" >&2; exit 1; fi
+mv /tmp/keyring.moved "${keyring}"
+echo "      PASSED: apt-get update verifies the repository through ${keyring}, owned by agent-harbor-archive-keyring, and fails without it."
+'
     ;;
   yum)
     env_vars+=("-e" "YUM_REPO_URL=${effective_repo_url}/yum")
+    keyring_test='
+echo "[keyring] Verifying the repository through the keyring package..."
+keyring=/etc/pki/rpm-gpg/RPM-GPG-KEY-agent-harbor
+grep -qxF "gpgkey=file://${keyring}" /etc/yum.repos.d/agent-harbor.repo
+grep -qx "gpgcheck=1" /etc/yum.repos.d/agent-harbor.repo
+grep -qx "repo_gpgcheck=1" /etc/yum.repos.d/agent-harbor.repo
+owner="$(rpm -qf --queryformat "%{NAME}" "${keyring}")"
+[ "${owner}" = agent-harbor-archive-keyring ] || { echo "ERROR: ${keyring} belongs to ${owner:-no package}" >&2; exit 1; }
+dnf clean all >/dev/null 2>&1 || true
+dnf makecache --repo=agent-harbor >/tmp/makecache.log 2>&1 || { cat /tmp/makecache.log >&2; exit 1; }
+echo "      PASSED: dnf makecache verifies the repository through ${keyring}, owned by agent-harbor-archive-keyring."
+'
     ;;
   arch)
+    env_vars+=("-e" "SKIP_GPG_CHECK=true")
     env_vars+=("-e" "ARCH_REPO_URL=${effective_repo_url}/arch")
     ;;
   apk)
+    env_vars+=("-e" "SKIP_GPG_CHECK=true")
     env_vars+=("-e" "APK_REPO_URL=${effective_repo_url}/apk")
     ;;
   esac
+  env_vars+=("-e" "DISTRO_TYPE=${distro_type}")
 
   # Build the test script to run inside the container
   local webui_test=""
@@ -334,6 +400,8 @@ echo ""
 
 '"${webui_test}"'
 
+'"${keyring_test}"'
+
 echo "[5/5] Summary"
 echo "      Distribution: '"${distro}"'"
 echo "      Package manager: '"${distro_type}"'"
@@ -398,6 +466,10 @@ while [[ $# -gt 0 ]]; do
     ;;
   --install-script)
     INSTALL_SCRIPT="$2"
+    shift 2
+    ;;
+  --keys-dir)
+    KEYS_DIR="$2"
     shift 2
     ;;
   --skip-webui)

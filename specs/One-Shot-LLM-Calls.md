@@ -123,8 +123,7 @@ How each agent is launched for a one-shot call lives in a shipped table,
 `ah-lib://agent-config/one-shot.toml` (name proposed). Like the agents' built-in model catalogs in
 the [Agent Capability Model](Agent-Capability-Model.md#configuration-facet), every row is grounded
 in the agent's documentation or installed source and keyed by the agent's version, and the table has
-to be kept current as agents release new versions, as those records do
-([the issue](../issues/2026-12-07-the-shipped-model-tiers-leave-out-codex-whose-own-model-catalog-names-gpt-6-luna-its-fast-model.org)).
+to be kept current as agents release new versions, as those records do.
 Each row gives:
 
 - the non-interactive mode;
