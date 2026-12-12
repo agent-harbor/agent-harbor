@@ -175,9 +175,12 @@ export function ahL10nPlugin(options: AhL10nOptions): Plugin {
       const result = transformSource(code, file, namespace, registry);
       if (result.literals.length === 0) return undefined;
       literals.set(namespace, [...(literals.get(namespace) ?? []), ...result.literals]);
+      // A real source map of the rewritten file, so stack traces and breakpoints
+      // still point at the source (fleet-review-2, M3).
+      result.magic.prepend(`import { __msg as __ahL10nMsg } from ${JSON.stringify(runtime)};\n`);
       return {
-        code: `import { __msg as __ahL10nMsg } from ${JSON.stringify(runtime)};\n${result.code}`,
-        map: null,
+        code: result.magic.toString(),
+        map: result.magic.generateMap({ hires: true, source: file, includeContent: true }),
       };
     },
     api: { literals },

@@ -241,6 +241,7 @@ __metadata:
     eslint-config-prettier: "npm:^10.1.8"
     eslint-plugin-prettier: "npm:^5.5.4"
     knip: "npm:^5.64.1"
+    magic-string: "npm:^0.30.21"
     messageformat: "npm:^4"
     prettier: "npm:3.6.2"
     prettier-plugin-tailwindcss: "npm:^0.6.14"

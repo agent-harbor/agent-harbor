@@ -57,4 +57,28 @@ describe('l10n source transform', () => {
     );
     expect(() => run('const a = t`One`; const b = t`One`;', new KeyRegistry(0n))).not.toThrow();
   });
+
+  it('stores a literal with an explicit id under that id (fleet-review-2, M1)', () => {
+    const { code, literals } = run('const m = t({ id: "fixture-save-label" })`Save`;');
+    // The catalog holds it as msgctxt "id:fixture-save-label", which compiles to this ID.
+    expect(literals[0].id).toBe('fixture-save-label');
+    expect(code).toContain('__ahL10nMsg("fixture", "fixture-save-label", "Save", {})');
+  });
+
+  it('keeps the value expression of a vars entry (fleet-review-2, M2)', () => {
+    const { code } = run('const m = t({ vars: { gender: profile.gender } })`${user} is online`;');
+    expect(code).toContain('"gender": profile.gender');
+    expect(code).not.toContain('"gender": gender');
+  });
+
+  it('refuses what a source-text message cannot carry, each with a twin', () => {
+    expect(() => run('const m = t`Use {braces}`;')).toThrow(/cannot contain/);
+    expect(() => run('const m = t`Use braces`;')).not.toThrow();
+    expect(() => run('const m = t`a back\\\\slash`;')).toThrow(/cannot contain/);
+    expect(() => run('const m = t`.hidden files`;')).toThrow(/cannot start with/);
+    expect(() => run('const m = t`Hidden files`;')).not.toThrow();
+    expect(() => run('const m = t({ ctx: "id:x" })`Open`;')).toThrow(/cannot start with "id:"/);
+    expect(() => run('const m = t("Save draft");')).toThrow(/template tag/);
+    expect(() => run('const m = t`Save draft`;')).not.toThrow();
+  });
 });

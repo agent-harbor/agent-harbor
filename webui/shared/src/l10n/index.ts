@@ -15,6 +15,9 @@
 import { createSignal } from 'solid-js';
 
 import { type Catalogs, Localizer, type Msg } from './localizer';
+import { useProvidedLocalizer } from './provider';
+
+export { L10nContext, L10nProvider, useProvidedLocalizer } from './provider';
 
 export { type Catalogs, directionOf, Localizer, type Msg, verbatim, __msg } from './localizer';
 export { negotiate, requestedLocales, SOURCE_LOCALE } from './negotiate';
@@ -49,7 +52,9 @@ export const currentLocalizer = localizer;
 
 /** Formats a message in the current locale. */
 export function format(msg: Msg): string {
-  return localizer().format(msg);
+  // The nearest L10nProvider's localizer during a render (per request on the
+  // server), else the process default (event handlers, tests).
+  return (useProvidedLocalizer() ?? localizer()).format(msg);
 }
 
 /**
