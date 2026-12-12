@@ -255,7 +255,7 @@
 
 *** Verification
     - test_name: l10n_area_a_lint_clean
-      description: The literal-string rule and the direction check pass on every file of the area, and every file of the area that renders text imports the runtime.
+      description: The literal-string rule and the direction check pass on every file of the area, and every file of the area that renders text imports the runtime. =just l10n-literal-count --max 0 --namespace task-details= exits 0 (the area is the namespace map's, spec § Source-code checks).
       status: pending
     - test_name: just l10n-check
       description: just l10n-check passes with the area's en catalog.
@@ -276,7 +276,7 @@
 
 *** Verification
     - test_name: l10n_area_b_lint_clean
-      description: The literal-string rule and the direction check pass on every file of the area.
+      description: The literal-string rule and the direction check pass on every file of the area. =just l10n-literal-count --max 0 --namespace task-feed= exits 0 (the area is the namespace map's, spec § Source-code checks).
       status: pending
     - test_name: just l10n-check
       description: just l10n-check passes with the area's en catalog.
@@ -297,7 +297,7 @@
 
 *** Verification
     - test_name: l10n_area_c_lint_clean
-      description: The literal-string rule and the direction check pass on every file of the area.
+      description: The literal-string rule and the direction check pass on every file of the area. =just l10n-literal-count --max 0 --namespace app-shell= exits 0 (the area is the namespace map's, spec § Source-code checks).
       status: pending
     - test_name: just l10n-check
       description: just l10n-check passes with the area's en catalog.
@@ -318,7 +318,7 @@
 
 *** Verification
     - test_name: l10n_area_d_lint_clean
-      description: The literal-string rule and the direction check pass on every file of the area.
+      description: The literal-string rule and the direction check pass on every file of the area. =just l10n-literal-count --max 0 --namespace portal= exits 0 (the area is the namespace map's, spec § Source-code checks).
       status: pending
     - test_name: just l10n-check
       description: just l10n-check passes with the area's en catalog.
@@ -339,7 +339,7 @@
 
 *** Verification
     - test_name: l10n_area_e_lint_clean
-      description: The literal-string rule and the direction check pass on every file of the area, webui/admin included.
+      description: The literal-string rule and the direction check pass on every file of the area, webui/admin included. =just l10n-literal-count --max 0 --namespace admin= exits 0 (the area is the namespace map's, spec § Source-code checks).
       status: pending
     - test_name: just l10n-check
       description: just l10n-check passes with the area's en catalog.
@@ -360,7 +360,7 @@
 
 *** Verification
     - test_name: l10n_area_f_lint_clean
-      description: The literal-string rule and the direction check pass on every file of the area.
+      description: The literal-string rule and the direction check pass on every file of the area. =just l10n-literal-count --max 0 --namespace calls= exits 0 (the area is the namespace map's, spec § Source-code checks).
       status: pending
     - test_name: just l10n-check
       description: just l10n-check passes with the area's en catalog.
@@ -381,7 +381,7 @@
 
 *** Verification
     - test_name: l10n_area_g_lint_clean
-      description: The literal-string rule and the direction check pass on every file of the area.
+      description: The literal-string rule and the direction check pass on every file of the area. =just l10n-literal-count --max 0 --namespace shared= exits 0 (the area is the namespace map's, spec § Source-code checks).
       status: pending
     - test_name: just l10n-check
       description: just l10n-check passes with the area's en catalog.
@@ -402,7 +402,7 @@
 
 *** Verification
     - test_name: l10n_area_h_lint_clean
-      description: The literal-string rule and the direction check pass on every file of the area.
+      description: The literal-string rule and the direction check pass on every file of the area. =just l10n-literal-count --max 0 --namespace app= exits 0 (the area is the namespace map's, spec § Source-code checks).
       status: pending
     - test_name: just l10n-check
       description: just l10n-check passes with the area's en catalog.

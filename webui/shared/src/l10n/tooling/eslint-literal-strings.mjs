@@ -6,9 +6,13 @@
  * (L10N-AREQ1, L10N.T6): in a file that imports the localization runtime it
  * reports
  *
- * - JSX text and string-literal JSX children with a letter in them;
- * - string literals in the user-facing attributes `title`, `aria-label`,
- *   `placeholder`, `alt` and `label`;
+ * - JSX text, and the string literals a JSX child expression can produce
+ *   (conditionals, `||`/`??`/`&&`, templates by their fixed text), with a
+ *   letter in them;
+ * - the same in user-facing attributes: `title`, `alt`, `label`,
+ *   `placeholder` and the ARIA text attributes on any element, and a
+ *   component's text props (`text`, `message`, `fallback`, `emptyMessage`,
+ *   …);
  * - a `msg.<namespace>` typed ID of another namespace than the file's own
  *   (`webui/l10n/namespaces.json`).
  *
@@ -34,7 +38,37 @@ export const repoRoot = fileURLToPath(new URL('../../../../../', import.meta.url
 const RUNTIME_SOURCES = ['@agent-harbor/webui-shared/l10n', 'virtual:ah-l10n/msg'];
 
 /** The attributes whose string value a user reads or hears. */
-const USER_FACING_ATTRIBUTES = new Set(['title', 'aria-label', 'placeholder', 'alt', 'label']);
+/** The attributes whose string value a user reads or hears, on any element. */
+const USER_FACING_ATTRIBUTES = new Set([
+  'title',
+  'alt',
+  'label',
+  'placeholder',
+  'aria-label',
+  'aria-description',
+  'aria-placeholder',
+  'aria-roledescription',
+  'aria-valuetext',
+]);
+
+/**
+ * A component's text props: `text`, `message`, `fallback` (Solid's `<Show>`
+ * and `<Suspense>` render it), … and names ending in one of those words
+ * (`emptyMessage`, `confirmLabel`). Components only: on a DOM
+ * element the attributes above are the whole list.
+ */
+const COMPONENT_TEXT_PROP =
+  /^(text|label|title|message|caption|tooltip|heading|description|placeholder|subtitle|hint|fallback|.+(Label|Text|Message|Title|Caption|Tooltip|Heading|Description|Placeholder|Subtitle|Hint|Fallback))$/;
+
+/** Whether `name` on `element` (a JSXOpeningElement) carries user-facing text. */
+function isUserFacing(name, element) {
+  if (USER_FACING_ATTRIBUTES.has(name)) return true;
+  const tag = element?.name;
+  const isComponent =
+    tag?.type === 'JSXMemberExpression' ||
+    (tag?.type === 'JSXIdentifier' && /^[A-Z]/.test(tag.name));
+  return isComponent && COMPONENT_TEXT_PROP.test(name);
+}
 
 /** Text a translator would see: it has a letter in it. */
 const HAS_LETTER = /\p{L}/u;
@@ -79,12 +113,43 @@ function namespaceMap(root) {
 }
 
 /** The text of a string-valued expression, or undefined. */
-function staticText(node) {
-  if (node?.type === 'Literal' && typeof node.value === 'string') return node.value;
-  if (node?.type === 'TemplateLiteral' && node.expressions.length === 0)
-    return node.quasis.map(q => q.value.cooked ?? '').join('');
-  return undefined;
+/**
+ * The string literals an expression can evaluate to: the expression itself,
+ * both branches of a conditional, both sides of `||` and `??`, the right side
+ * of `&&`, through type assertions and parentheses. A template literal counts
+ * by its fixed text, its expressions shown as {…}. Strings held in variables,
+ * objects or written to the DOM are out of reach (specs/Localization.md §
+ * Source-code checks).
+ *
+ * @returns {{ node: object, text: string }[]}
+ */
+function literalTexts(node) {
+  if (!node) return [];
+  switch (node.type) {
+    case 'Literal':
+      return typeof node.value === 'string' ? [{ node, text: node.value }] : [];
+    case 'TemplateLiteral':
+      return [{ node, text: node.quasis.map(q => q.value.cooked ?? '').join('{…}') }];
+    case 'ConditionalExpression':
+      return [...literalTexts(node.consequent), ...literalTexts(node.alternate)];
+    case 'LogicalExpression':
+      return node.operator === '&&'
+        ? literalTexts(node.right)
+        : [...literalTexts(node.left), ...literalTexts(node.right)];
+    case 'TSAsExpression':
+    case 'TSSatisfiesExpression':
+    case 'TSNonNullExpression':
+    case 'TSTypeAssertion':
+    case 'ChainExpression':
+      return literalTexts(node.expression);
+    default:
+      return [];
+  }
 }
+
+/** The literal texts of `node` with a letter in them, for reporting. */
+const reportable = node =>
+  literalTexts(node).filter(t => HAS_LETTER.test(t.text.replaceAll('{…}', '')));
 
 /** @type {import('eslint').Rule.RuleModule} */
 export const literalStringsRule = {
@@ -136,18 +201,20 @@ export const literalStringsRule = {
       JSXExpressionContainer(node) {
         // A string child: <p>{'Save'}</p>. Attribute values are handled below.
         if (node.parent?.type === 'JSXAttribute') return;
-        const text = staticText(node.expression);
-        if (text !== undefined && HAS_LETTER.test(text))
-          report({ node, messageId: 'jsxText', data: { text: show(text) } });
+        for (const found of reportable(node.expression))
+          report({ node: found.node, messageId: 'jsxText', data: { text: show(found.text) } });
       },
       JSXAttribute(node) {
         const name = node.name.type === 'JSXIdentifier' ? node.name.name : undefined;
-        if (name === undefined || !USER_FACING_ATTRIBUTES.has(name)) return;
+        if (name === undefined || !isUserFacing(name, node.parent)) return;
         const value =
           node.value?.type === 'JSXExpressionContainer' ? node.value.expression : node.value;
-        const text = staticText(value);
-        if (text !== undefined && HAS_LETTER.test(text))
-          report({ node, messageId: 'attribute', data: { name, text: show(text) } });
+        for (const found of reportable(value))
+          report({
+            node: found.node,
+            messageId: 'attribute',
+            data: { name, text: show(found.text) },
+          });
       },
       MemberExpression(node) {
         if (node.object.type !== 'Identifier' || !msgNames.has(node.object.name)) return;
