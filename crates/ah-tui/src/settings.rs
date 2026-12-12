@@ -359,151 +359,13 @@ pub enum KeyboardOperation {
 }
 
 impl KeyboardOperation {
-    /// Get the localization key for this operation
+    /// The operation's message ID in the `tui` catalog
+    /// (`tui-keyboard-<operation>`), derived from [`Self::description`] so it
+    /// cannot drift from the catalog (specs/Localization.md § TUI).
     pub fn localization_key(&self) -> &'static str {
-        match self {
-            KeyboardOperation::MoveToBeginningOfLine => "shortcut-move-to-beginning-of-line",
-            KeyboardOperation::MoveToEndOfLine => "shortcut-move-to-end-of-line",
-            KeyboardOperation::MoveForwardOneCharacter => "shortcut-move-forward-one-character",
-            KeyboardOperation::MoveBackwardOneCharacter => "shortcut-move-backward-one-character",
-            KeyboardOperation::MoveToNextLine => "shortcut-move-to-next-line",
-            KeyboardOperation::MoveToPreviousLine => "shortcut-move-to-previous-line",
-            KeyboardOperation::MoveForwardOneWord => "shortcut-move-forward-one-word",
-            KeyboardOperation::MoveBackwardOneWord => "shortcut-move-backward-one-word",
-            KeyboardOperation::MoveToBeginningOfSentence => {
-                "shortcut-move-to-beginning-of-sentence"
-            }
-            KeyboardOperation::MoveToEndOfSentence => "shortcut-move-to-end-of-sentence",
-            KeyboardOperation::ScrollDownOneScreen => "shortcut-scroll-down-one-screen",
-            KeyboardOperation::ScrollUpOneScreen => "shortcut-scroll-up-one-screen",
-            KeyboardOperation::RecenterScreenOnCursor => "shortcut-recenter-screen-on-cursor",
-            KeyboardOperation::MoveToBeginningOfDocument => {
-                "shortcut-move-to-beginning-of-document"
-            }
-            KeyboardOperation::MoveToEndOfDocument => "shortcut-move-to-end-of-document",
-            KeyboardOperation::MoveToBeginningOfParagraph => {
-                "shortcut-move-to-beginning-of-paragraph"
-            }
-            KeyboardOperation::MoveToEndOfParagraph => "shortcut-move-to-end-of-paragraph",
-            KeyboardOperation::GoToLineNumber => "shortcut-go-to-line-number",
-            KeyboardOperation::MoveToMatchingParenthesis => "shortcut-move-to-matching-parenthesis",
-            KeyboardOperation::DeleteCharacterForward => "shortcut-delete-character-forward",
-            KeyboardOperation::DeleteCharacterBackward => "shortcut-delete-character-backward",
-            KeyboardOperation::DeleteWordForward => "shortcut-delete-word-forward",
-            KeyboardOperation::DeleteWordBackward => "shortcut-delete-word-backward",
-            KeyboardOperation::DeleteToEndOfLine => "shortcut-delete-to-end-of-line",
-            KeyboardOperation::Cut => "shortcut-cut",
-            KeyboardOperation::Copy => "shortcut-copy",
-            KeyboardOperation::Paste => "shortcut-paste",
-            KeyboardOperation::CycleThroughClipboard => "shortcut-cycle-through-clipboard",
-            KeyboardOperation::TransposeCharacters => "shortcut-transpose-characters",
-            KeyboardOperation::TransposeWords => "shortcut-transpose-words",
-            KeyboardOperation::Undo => "shortcut-undo",
-            KeyboardOperation::Redo => "shortcut-redo",
-            KeyboardOperation::OpenNewLine => "shortcut-open-new-line",
-            KeyboardOperation::IndentOrComplete => "shortcut-indent-or-complete",
-            KeyboardOperation::MoveToNextField => "shortcut-move-to-next-field",
-            KeyboardOperation::MoveToPreviousField => "shortcut-move-to-previous-field",
-            KeyboardOperation::DeleteToBeginningOfLine => "shortcut-delete-to-beginning-of-line",
-            KeyboardOperation::DismissOverlay => "shortcut-dismiss-overlay",
-            KeyboardOperation::ToggleInsertMode => "shortcut-toggle-insert-mode",
-            KeyboardOperation::IncrementValue => "shortcut-increment-value",
-            KeyboardOperation::DecrementValue => "shortcut-decrement-value",
-            KeyboardOperation::UppercaseWord => "shortcut-uppercase-word",
-            KeyboardOperation::LowercaseWord => "shortcut-lowercase-word",
-            KeyboardOperation::CapitalizeWord => "shortcut-capitalize-word",
-            KeyboardOperation::JustifyParagraph => "shortcut-justify-paragraph",
-            KeyboardOperation::JoinLines => "shortcut-join-lines",
-            KeyboardOperation::MoveToNextSnapshot => "shortcut-move-to-next-snapshot",
-            KeyboardOperation::MoveToPreviousSnapshot => "shortcut-move-to-previous-snapshot",
-            KeyboardOperation::Bold => "shortcut-bold",
-            KeyboardOperation::Italic => "shortcut-italic",
-            KeyboardOperation::Underline => "shortcut-underline",
-            KeyboardOperation::ToggleComment => "shortcut-toggle-comment",
-            KeyboardOperation::DuplicateLineSelection => "shortcut-duplicate-line-selection",
-            KeyboardOperation::MoveLineUp => "shortcut-move-line-up",
-            KeyboardOperation::MoveLineDown => "shortcut-move-line-down",
-            KeyboardOperation::IndentRegion => "shortcut-indent-region",
-            KeyboardOperation::DedentRegion => "shortcut-dedent-region",
-            KeyboardOperation::IncrementalSearchForward => "shortcut-incremental-search-forward",
-            KeyboardOperation::IncrementalSearchBackward => "shortcut-incremental-search-backward",
-            KeyboardOperation::FindAndReplace => "shortcut-find-and-replace",
-            KeyboardOperation::FindAndReplaceWithRegex => "shortcut-find-and-replace-with-regex",
-            KeyboardOperation::FindNext => "shortcut-find-next",
-            KeyboardOperation::FindPrevious => "shortcut-find-previous",
-            KeyboardOperation::SetMark => "shortcut-set-mark",
-            KeyboardOperation::SelectAll => "shortcut-select-all",
-            KeyboardOperation::SelectWordUnderCursor => "shortcut-select-word-under-cursor",
-            KeyboardOperation::NavigateUp => "shortcut-navigate-up",
-            KeyboardOperation::NavigateDown => "shortcut-navigate-down",
-            KeyboardOperation::NavigateLeft => "shortcut-navigate-left",
-            KeyboardOperation::NavigateRight => "shortcut-navigate-right",
-            KeyboardOperation::DraftNewTask => "shortcut-draft-new-task",
-            KeyboardOperation::NewConversation => "shortcut-new-conversation",
-            KeyboardOperation::ShowLaunchOptions => "shortcut-show-launch-options",
-            KeyboardOperation::LaunchAndFocus => "shortcut-launch-and-focus",
-            KeyboardOperation::LaunchInSplitView => "shortcut-launch-in-split-view",
-            KeyboardOperation::LaunchInSplitViewAndFocus => {
-                "shortcut-launch-in-split-view-and-focus"
-            }
-            KeyboardOperation::LaunchInHorizontalSplit => "shortcut-launch-in-horizontal-split",
-            KeyboardOperation::LaunchInVerticalSplit => "shortcut-launch-in-vertical-split",
-            KeyboardOperation::ActivateCurrentItem => "shortcut-activate-current-item",
-            KeyboardOperation::DeleteCurrentTask => "shortcut-delete-current-task",
-            KeyboardOperation::ShareSession => "shortcut-share-session",
-            KeyboardOperation::OpenAccountLimits => "shortcut-open-account-limits",
-            KeyboardOperation::FocusDashboard => "shortcut-focus-dashboard",
-            KeyboardOperation::CloseSessionToDashboard => "shortcut-close-session-to-dashboard",
-            KeyboardOperation::OpenRepositorySwitcher => "shortcut-open-repository-switcher",
-            KeyboardOperation::OpenBranchSwitcher => "shortcut-open-branch-switcher",
-            KeyboardOperation::ToggleContextSidebar => "shortcut-toggle-context-sidebar",
-            KeyboardOperation::CycleVerbosity => "shortcut-cycle-verbosity",
-            KeyboardOperation::ShowContextBreakdown => "shortcut-show-context-breakdown",
-            KeyboardOperation::ShowCostBreakdown => "shortcut-show-cost-breakdown",
-            KeyboardOperation::ShowVersionPopup => "shortcut-show-version-popup",
-            KeyboardOperation::ShowAccountPopup => "shortcut-show-account-popup",
-            KeyboardOperation::ToggleRealCost => "shortcut-toggle-real-cost",
-            KeyboardOperation::ToggleAgentActivityUi => "shortcut-toggle-agent-activity-ui",
-            KeyboardOperation::OpenViewSwitcher => "shortcut-open-view-switcher",
-            KeyboardOperation::ShowExecutionFollower => "shortcut-show-execution-follower",
-            KeyboardOperation::AhLeader => "shortcut-ah-leader",
-            KeyboardOperation::OpenCommandPalette => "shortcut-open-command-palette",
-            KeyboardOperation::SwitchToAhTui => "shortcut-switch-to-ah-tui",
-            KeyboardOperation::OpenWorkspaceTerminal => "shortcut-open-workspace-terminal",
-            KeyboardOperation::OpenWorkspaceChanges => "shortcut-open-workspace-changes",
-            KeyboardOperation::OpenWorkspaceEditor => "shortcut-open-workspace-editor",
-            KeyboardOperation::OpenNewWorkspaceTerminal => "shortcut-open-new-workspace-terminal",
-            KeyboardOperation::OpenNewWorkspaceChanges => "shortcut-open-new-workspace-changes",
-            KeyboardOperation::OpenNewWorkspaceEditor => "shortcut-open-new-workspace-editor",
-            KeyboardOperation::InboxNext => "shortcut-inbox-next",
-            KeyboardOperation::InboxPrev => "shortcut-inbox-prev",
-            KeyboardOperation::ShowRecordedChanges => "shortcut-show-recorded-changes",
-            KeyboardOperation::ScrollUpThreeLines => "shortcut-scroll-up-three-lines",
-            KeyboardOperation::ScrollDownThreeLines => "shortcut-scroll-down-three-lines",
-            // AH Multiplexer - Pane Operations
-            KeyboardOperation::MuxSplitHorizontal => "shortcut-mux-split-horizontal",
-            KeyboardOperation::MuxSplitVertical => "shortcut-mux-split-vertical",
-            KeyboardOperation::MuxFocusLeft => "shortcut-mux-focus-left",
-            KeyboardOperation::MuxFocusRight => "shortcut-mux-focus-right",
-            KeyboardOperation::MuxFocusUp => "shortcut-mux-focus-up",
-            KeyboardOperation::MuxFocusDown => "shortcut-mux-focus-down",
-            KeyboardOperation::MuxCloseFocusedPane => "shortcut-mux-close-focused-pane",
-            KeyboardOperation::MuxToggleZoom => "shortcut-mux-toggle-zoom",
-            // AH Multiplexer - Tab Operations
-            KeyboardOperation::MuxNewTab => "shortcut-mux-new-tab",
-            KeyboardOperation::MuxCloseTab => "shortcut-mux-close-tab",
-            KeyboardOperation::MuxNextTab => "shortcut-mux-next-tab",
-            KeyboardOperation::MuxPreviousTab => "shortcut-mux-previous-tab",
-            KeyboardOperation::MuxSwitchToTab1 => "shortcut-mux-switch-to-tab-1",
-            KeyboardOperation::MuxSwitchToTab2 => "shortcut-mux-switch-to-tab-2",
-            KeyboardOperation::MuxSwitchToTab3 => "shortcut-mux-switch-to-tab-3",
-            KeyboardOperation::MuxSwitchToTab4 => "shortcut-mux-switch-to-tab-4",
-            KeyboardOperation::MuxSwitchToTab5 => "shortcut-mux-switch-to-tab-5",
-            KeyboardOperation::MuxSwitchToTab6 => "shortcut-mux-switch-to-tab-6",
-            KeyboardOperation::MuxSwitchToTab7 => "shortcut-mux-switch-to-tab-7",
-            KeyboardOperation::MuxSwitchToTab8 => "shortcut-mux-switch-to-tab-8",
-            KeyboardOperation::MuxSwitchToTab9 => "shortcut-mux-switch-to-tab-9",
-        }
+        self.description()
+            .catalog_id()
+            .expect("a keyboard operation's description is a catalog message")
     }
 
     /// Get the default English description for this operation
@@ -3574,7 +3436,7 @@ mod tests {
         // Check localization key
         assert_eq!(
             op.localization_key(),
-            "shortcut-open-repository-switcher",
+            "tui-keyboard-open-repository-switcher",
             "OpenRepositorySwitcher should have correct localization key"
         );
 

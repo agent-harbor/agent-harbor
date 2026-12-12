@@ -9,7 +9,7 @@ expression: snapshot
 ║│ │                                                                                              │ │║
 ║│ │ Sandbox & Environment                                 │ Keyboard Shortcuts                   │ │║
 ║│ │                                                       │                                      │ │║
-║│ │   Sandbox Profile           : disabled                │ t Launch in new tab                  │ │║
+║│ │   Sandbox Profile           : default                 │ t Launch in new tab                  │ │║
 ║│ │   Working Copy Mode         : in-place                │ s Launch in split view               │ │║
 ║│ │   FS Snapshots              : disable                 │ h Launch in horizontal split         │ │║
 ║╰─│   Starting Point            : auto                    │ v Launch in vertical split           │ ╯║

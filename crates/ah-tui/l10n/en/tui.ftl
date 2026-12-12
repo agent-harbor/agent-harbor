@@ -1,5 +1,12 @@
 ## Keyboard operations: the descriptions the TUI shows in its shortcut help
 ## and hints (specs/Localization.md § TUI). One message per KeyboardOperation.
+##
+## For translators: each message names what a keyboard shortcut does, shown
+## next to its keys in the `?` help, the command palette and the footer. Write
+## it as a short command in the imperative ("Open …", "Move cursor …"), as the
+## English does. "Task", "session", "workspace", "branch", "snapshot" and
+## "pane" are Agent Harbor terms (l10n/terms/<locale>.toml); "Agent Harbor",
+## "AH", "TUI" and "VCS" stay as written.
 
 tui-keyboard-move-to-beginning-of-line = Move cursor to beginning of line
 tui-keyboard-move-to-end-of-line = Move cursor to end of line

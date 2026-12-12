@@ -1001,7 +1001,10 @@ async fn account_picker_launch_carries_the_account_or_the_strategy_chosen_per_ag
     );
     // The literal command lines of the two agents (the recorder wrapping each
     // agent's launcher; the working copy and the sandbox flags are the launch
-    // options' defaults).
+    // options' defaults). The default launch makes no sandbox selection, so no
+    // `--no-sandbox`: the launched command's resolver applies the configured
+    // profile (audit #486: the default was `disabled`, and every dashboard
+    // launch carried `--no-sandbox` over the configuration).
     assert_eq!(
         normalized(&claude.command),
         strings(&[
@@ -1026,7 +1029,6 @@ async fn account_picker_launch_carries_the_account_or_the_strategy_chosen_per_ag
             "/work/tree",
             "--account",
             "work",
-            "--no-sandbox",
             "--allow-containers",
             "false",
             "--allow-vms",
@@ -1059,7 +1061,6 @@ async fn account_picker_launch_carries_the_account_or_the_strategy_chosen_per_ag
             "/work/tree",
             "--accounts-strategy",
             "round-robin",
-            "--no-sandbox",
             "--allow-containers",
             "false",
             "--allow-vms",
@@ -1135,7 +1136,6 @@ async fn account_picker_default_choice_adds_no_account_and_no_strategy() {
             "sonnet",
             "--cwd",
             "/work/tree",
-            "--no-sandbox",
             "--allow-containers",
             "false",
             "--allow-vms",
@@ -1166,7 +1166,6 @@ async fn account_picker_default_choice_adds_no_account_and_no_strategy() {
             "gpt-5",
             "--cwd",
             "/work/tree",
-            "--no-sandbox",
             "--allow-containers",
             "false",
             "--allow-vms",

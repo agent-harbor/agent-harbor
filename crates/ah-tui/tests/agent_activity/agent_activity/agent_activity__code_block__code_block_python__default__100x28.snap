@@ -3,32 +3,32 @@ source: crates/ah-tui/tests/agent_activity/code_block.rs
 expression: snapshot
 ---
 ╔════════════════════════════════════════════════════════════════════════════════════════════════════╗
-║ Agent Activity  code-python-snap                                                                   ║
+║ Agent Activity  code-python-snap  · Everything                                                     ║
 ║                                                                                                    ║
 ║                                                                                                    ║
 ║                                                                                                    ║
 ║                                                                                                    ║
 ║                                                                                                    ║
+║   THOUGHT Here's the Python version:                                                               ║
 ║                                                                                                    ║
-║     ╭─────────╮                                                              ╭───┬───┬───────╮     ║
-║   ╭─┤ THOUGHT ├──────────────────────────────────────────────────────────────┤ ❐ │ ▼ │ --:-- ├─╮   ║
-║   │ ╰─────────╯                                                              ╰───┴───┴───────╯ │   ║
-║   │ Here's the Python version:                                                                 │   ║
-║   │                                                                                            │   ║
-║   │   python                                               ❐                                   │   ║
-║   │   def greet(name):                                                                         │   ║
-║   │       return f"Hello, {name}!"                                                             │   ║
-║   │                                                                                            │   ║
-║   │   print(greet("World"))                                                                    │   ║
-║   │                                                                                            │   ║
-║   │ Simple and elegant.                                                                        │   ║
-║   ╰────────────────────────────────────────────────────────────────────────────────────────────╯   ║
+║       python                                               ❐                                       ║
+║       def greet(name):                                                                             ║
+║           return f"Hello, {name}!"                                                                 ║
 ║                                                                                                    ║
+║       print(greet("World"))                                                                        ║
 ║                                                                                                    ║
-║                                                                                                    ║
-║                                                                                                    ║
-║                                                                                                    ║
-║                                                                                                    ║
-║                                                                                                    ║
-║ ? All shortcuts                   0 halts prevented • 0 changes recorded · 0 MB                    ║
+║     Simple and elegant.                                                                            ║
+║    ╭──────────╮                                                                                    ║
+║  ╭─┤ New Task ├─────────────────────────────────────────────────────────────────────────────────╮  ║
+║  │ ╰──────────╯                                                                                 │  ║
+║  │                                                                                              │  ║
+║  │                                                                                              │  ║
+║  │                                                                                              │  ║
+║  │                                                                                              │  ║
+║  │                                                                                              │  ║
+║  │                                                                                              │  ║
+║  │ ╭─────────┬───────────╮                                                 ╭──────┬───────────╮ │  ║
+║  ╰─┤ ⚔ ARENA │ 🤖  AGENTS ├─────────────────────────────────────────────────┤ ⏎ GO │ ≡ OPTIONS ├─╯  ║
+║    ╰─────────┴───────────╯                                                 ╰──────┴───────────╯    ║
+║ ? All shortcuts                                      0 halts prevented • 0 changes recorded · 0 MB ║
 ╚════════════════════════════════════════════════════════════════════════════════════════════════════╝

@@ -326,6 +326,10 @@ recipes), the nextest resource-guard setup script (any `cargo nextest run`),
 scripts. A new way of running tests must do the same;
 `scripts/check_test_daemon_selection.py` enforces it
 (`specs/FS-Snapshots/FS-Snapshots-Overview.md` § "Development Mode").
+`ah` itself never runs a checkout's daemon start script: a daemon it cannot
+reach is reported, and the only start it performs (dev mode, opted in with
+`AH_FS_SNAPSHOTS_DAEMON_DEV_AUTOSTART=1`) runs the root-owned starter
+`just enable-agent-iteration-on-daemon` installs (same section).
 
 After test failures, use `just test-results-output <test_name>` to retrieve captured failure output from the JUnit XML report. Run `just test-results` for a summary, or `just test-results-failures` for all failure logs at once.
 

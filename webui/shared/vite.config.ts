@@ -27,6 +27,12 @@ function collectSourceEntries(directory: string): Record<string, string> {
       if (item === '__tests__' || item === '__fixtures__') {
         continue;
       }
+      // The l10n build step (the Vite plugin, PO tooling, key derivation) runs
+      // in Node at build time and is imported by Vite configs by path; it is
+      // not part of the browser library (specs/Localization.md § WebUI).
+      if (item === 'tooling' && relative(sourceRoot, directory) === 'l10n') {
+        continue;
+      }
 
       Object.assign(entries, collectSourceEntries(absolutePath));
       continue;
