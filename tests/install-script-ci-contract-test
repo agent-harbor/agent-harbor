@@ -220,10 +220,8 @@ expect_contains "ci rust step" "$(cat "$ci")" \
 # assert it has no effect (this file, install-script-native-routes-test),
 # recorded fixtures, issues and milestones may name it.
 skip_users="$(cd "$root" && git grep -l "SKIP_GPG_CHECK" -- install scripts packaging .github Justfile tests/sc15-incus 2>/dev/null || true)"
-expect_lacks "nothing sets or reads SKIP_GPG_CHECK" "$skip_users" "/"
-expect_lacks "nothing sets or reads SKIP_GPG_CHECK" "$skip_users" "Dockerfile"
-expect_lacks "nothing sets or reads SKIP_GPG_CHECK" "$skip_users" "Makefile"
-expect_lacks "nothing sets or reads SKIP_GPG_CHECK" "$skip_users" ".sh"
+# Any file at all is a failure, the top-level Justfile included.
+if [ -z "$skip_users" ]; then pass; else fail "[nothing sets or reads SKIP_GPG_CHECK] named in: $(printf '%s' "$skip_users" | tr '\n' ' ')"; fi
 # Vacuity guard: the same search finds the name where it still is.
 expect_contains "the SKIP_GPG_CHECK search works" \
   "$(cd "$root" && git grep -l "SKIP_GPG_CHECK" -- tests/install-script-native-routes-test)" "native-routes-test"
