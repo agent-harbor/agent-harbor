@@ -745,9 +745,12 @@ async fn ensure_daemon_running_after_lock<S: Spawner>(
             // Nix-store or activation-store build), whose identity the
             // desktop grants do not follow.
             let substitute = substitute.or_else(|| {
-                (cfg!(target_os = "macos") && mismatched && running)
-                    .then(|| bundle_daemon_keep_reason(&opts, &pf.version))
-                    .flatten()
+                bundle_daemon_kept(
+                    cfg!(target_os = "macos"),
+                    mismatched && running,
+                    &opts,
+                    &pf.version,
+                )
             });
             // A live daemon of another build is replaced only when that moves
             // the host to its current build (`crate::current_build`).
@@ -1172,6 +1175,22 @@ pub fn describe_build_identity_mismatch(
             "daemon reports no build channel (it predates build channels); this client is {client}"
         )),
     }
+}
+
+/// Why a live daemon of another build (`live_mismatch`) is kept rather than
+/// replaced under "never displace the bundle", when it is: only where the
+/// rule applies (`bundle_rule_applies`, macOS), and then as
+/// [`bundle_daemon_keep_reason`] says. A separate function so the decision is
+/// tested on every Unix host, not only on a Mac.
+fn bundle_daemon_kept(
+    bundle_rule_applies: bool,
+    live_mismatch: bool,
+    opts: &EnsureDaemonOptions,
+    daemon_version: &str,
+) -> Option<String> {
+    (bundle_rule_applies && live_mismatch)
+        .then(|| bundle_daemon_keep_reason(opts, daemon_version))
+        .flatten()
 }
 
 /// [`crate::exec_handover::app_bundle_keep_reason`] for the build the client
@@ -2568,6 +2587,50 @@ mod tests {
         let _ = child.wait();
         accept_task.abort();
         let _ = accept_task.await;
+    }
+
+    /// Never displace the bundle, decided on any Unix host: a client that
+    /// runs through another launcher (here the identities of the m4 incident
+    /// of 2026-12-11: a client identifying by a Homebrew wrapper script, which
+    /// is not an app bundle's daemon binary) keeps a live daemon whose
+    /// identity names the app bundle's daemon binary, whatever its host tools.
+    /// Only where the rule applies (macOS), and only for a live daemon of
+    /// another build. The paths are generic and need not exist.
+    #[cfg(unix)]
+    #[test]
+    fn a_client_through_another_launcher_keeps_the_bundle_daemon() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle_daemon = "0.6.26-dev|bin:/Applications/Agent Harbor.app/Contents/Resources/cli/ah:16777232:5:9000:1765400000:0|runtime-tools:docker=<missing>,limactl=<missing>";
+        let wrapper_client = "0.6.26-dev|bin:/opt/homebrew/bin/ah:16777232:7:403:1765300000:0|runtime-tools:docker=/opt/homebrew/bin/docker,limactl=/opt/homebrew/bin/limactl";
+        let mut opts = EnsureDaemonOptions::new(
+            dir.path().join("server.pid"),
+            dir.path().join("daemon.sock"),
+        );
+        opts.spawn_args = vec!["/opt/homebrew/bin/ah".into()];
+        opts.expected_version = Some(wrapper_client.to_string());
+
+        let kept = bundle_daemon_kept(true, true, &opts, bundle_daemon);
+        assert!(
+            kept.as_deref()
+                .is_some_and(|note| note
+                    .contains("/Applications/Agent Harbor.app/Contents/Resources/cli/ah")),
+            "the bundle's daemon must be kept, got {kept:?}"
+        );
+        assert_eq!(
+            bundle_daemon_kept(false, true, &opts, bundle_daemon),
+            None,
+            "the rule is macOS's only"
+        );
+        assert_eq!(
+            bundle_daemon_kept(true, false, &opts, bundle_daemon),
+            None,
+            "a matching or dead daemon needs no keep decision"
+        );
+        // A client of the bundle build itself is not a non-bundle client, so
+        // this rule does not keep the daemon for it.
+        opts.expected_version = Some(bundle_daemon.replace("<missing>", "/x"));
+        opts.spawn_args = vec!["/Applications/Agent Harbor.app/Contents/Resources/cli/ah".into()];
+        assert_eq!(bundle_daemon_kept(true, true, &opts, bundle_daemon), None);
     }
 
     /// AQ7 review, defect 2: after an in-place hand-over fell back, the daemon

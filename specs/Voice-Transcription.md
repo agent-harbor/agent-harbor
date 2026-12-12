@@ -192,8 +192,9 @@ use and keep the record. _Approved 2026-12-07 by ZK (VUC correction: all live, l
   version of the agent offers
   ([ah-lib-overview.md → AHLIB-AREQ1](ah-lib/ah-lib-overview.md#ahlib-areq1)). The model names live
   in that world data, per provider, and in the agent's own catalog, per version; not in this spec.
-  Every LLM provider has a fast model, so a tier that resolves to no model is a gap in that data
-  ([the issue](../issues/2026-12-07-the-shipped-model-tiers-leave-out-codex-whose-own-model-catalog-names-gpt-6-luna-its-fast-model.org)),
+  Every LLM provider has a fast model, so a tier that resolves to no model is a gap in that data,
+  which the upkeep check reports
+  ([Agent-Capability-Model.md → Configuration Facet](Agent-Capability-Model.md#configuration-facet)),
   not a missing model. Strategy 4 is then skipped and logged as `no_model`; it never runs on a
   larger model in its place
   ([Model-Selection.md](Model-Selection.md)).

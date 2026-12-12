@@ -589,6 +589,7 @@
 
 *** Deliverables
     - [ ] The TUI's text through =ah-l10n=: =t!= literals extracted to =crates/ah-tui/l10n/en/tui.literals.ftl=, typed IDs in =crates/ah-tui/l10n/en/tui.ftl= (Fluent, L10N-AREQ4); the =KeyboardLocalization= stub in =crates/ah-tui/src/settings.rs= replaced; the spinner's =Alt= text a =tui= message (spec § TUI, § Message API).
+      Progress (2026-12-12): the runtime (=ah_tui::l10n=, initialised by =main.rs= for every command), the stub replaced and the 131 keyboard-operation descriptions landed (775840c356); the rest of the TUI's text is extracted by the fleet lanes tui-a to tui-f; the spinner's =Alt= text is open (no spinner has an =Alt= yet).
     - [ ] Cell-width layout for double-width text; mirrored panel order and alignment under a right-to-left locale.
     - [ ] The =tui= namespace in the seven first-wave locales (assumes D-L10N-3 A).
 
@@ -614,6 +615,7 @@
 
 *** Deliverables
     - [ ] =@tr()= in =crates/ah-background/ui/*.slint= with bundled =.po= catalogs; the Rust side's text in =crates/ah-background/l10n/= (namespace =launcher=); translation selected from =ah-l10n='s locale; a direction property where Slint does not mirror (spec § Slint launcher; Slint's =.po= is platform-mandated, the Rust side Fluent under L10N-AREQ4).
+      Progress (2026-12-12, l10n-ah/launcher): the 32 =@tr()= strings with German and generated pseudo-locale catalogs, the tray menu's fixed items, selection when the window is created, and the =Locale.right-to-left= global are done. Open: no =.slint= layout reads the global yet (=ar-XB= is not mirrored); the tray's changing rows, tooltips and notifications are English; the launcher reads =AH_LOCALE= but no configuration file.
     - [ ] The checker extended to Slint's =.po= files; the seven first-wave locales (assumes D-L10N-3 A).
 
 *** Verification

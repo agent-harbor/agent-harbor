@@ -100,3 +100,54 @@ pub(crate) fn finish_en_xa(formatted: &str) -> String {
     let filler: String = FILLER.chars().cycle().take(pad).collect();
     format!("[{formatted} {}]", filler.trim_end_matches(' '))
 }
+
+/// One part of a message for [`transform_parts`]: text the transform
+/// changes, or a placeholder (or its value) it leaves as it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Part<'a> {
+    Text(&'a str),
+    Placeholder(&'a str),
+}
+
+/// Applies a pseudo-locale to a message given as parts, by the one rule of
+/// L10N-AREQ5 that `l10n/pseudo-vectors.toml` pins: `en-XA` accents the text
+/// and pads the whole message inside `[` `]`; `ar-XB` wraps each text run in
+/// U+202E … U+202C and isolates each placeholder in U+2068 … U+2069, except a
+/// message that is a lone placeholder. For formats with no transform hook of
+/// their own (Slint's gettext catalogs); Fluent messages use the bundle's.
+pub fn transform_parts(pseudo: Pseudo, parts: &[Part<'_>]) -> String {
+    match pseudo {
+        Pseudo::EnXA => {
+            let mut body = String::new();
+            let mut n = 0;
+            for part in parts {
+                match part {
+                    Part::Text(text) => {
+                        n += text.chars().count();
+                        body.extend(text.chars().map(accent));
+                    }
+                    Part::Placeholder(value) => body.push_str(value),
+                }
+            }
+            let pad = expansion(n);
+            if pad == 0 {
+                return format!("[{body}]");
+            }
+            let filler: String = FILLER.chars().cycle().take(pad).collect();
+            format!("[{body} {}]", filler.trim_end_matches(' '))
+        }
+        Pseudo::ArXB => {
+            if let [Part::Placeholder(value)] = parts {
+                return (*value).to_string();
+            }
+            parts
+                .iter()
+                .map(|part| match part {
+                    Part::Text("") => String::new(),
+                    Part::Text(text) => format!("\u{202E}{text}\u{202C}"),
+                    Part::Placeholder(value) => format!("\u{2068}{value}\u{2069}"),
+                })
+                .collect()
+        }
+    }
+}

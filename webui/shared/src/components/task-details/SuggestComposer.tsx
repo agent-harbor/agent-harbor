@@ -20,6 +20,7 @@
 import { Show, createSignal, type JSX } from 'solid-js';
 
 import { SuggestionVM } from '../../viewmodel/suggestion-vm.js';
+import { ComposerTextarea } from '../common/ComposerTextarea.js';
 
 export interface SuggestComposerProps {
   /** The view model backing the composer (posts the proposal). */
@@ -70,7 +71,7 @@ export function SuggestComposer(props: SuggestComposerProps): JSX.Element {
         </span>
       </div>
 
-      <textarea
+      <ComposerTextarea
         value={draft()}
         onInput={e => {
           setDraft(e.currentTarget.value);
@@ -83,8 +84,7 @@ export function SuggestComposer(props: SuggestComposerProps): JSX.Element {
           }
         }}
         placeholder="Suggest an instruction for the agent…"
-        rows={2}
-        class="w-full resize-none rounded border border-bdr bg-transparent p-2 text-[12px] text-primary outline-none placeholder-muted focus:border-brand-primary/40"
+        class="block w-full rounded border border-bdr bg-transparent p-2 text-[12px] text-primary outline-none placeholder-muted focus:border-brand-primary/40"
         data-testid="suggest-composer-input"
         aria-label="Suggestion message"
       />

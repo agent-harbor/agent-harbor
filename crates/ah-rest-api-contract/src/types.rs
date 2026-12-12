@@ -4178,6 +4178,15 @@ pub struct InboxItem {
     /// § Inbox).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<InboxSessionSummary>,
+    /// The task of an [`InboxItemKind::AsyncFeedback`] item whose request
+    /// names no session (`feedback:<requestId>`): the item carries its task
+    /// in place of a session. Absent on every item that has a session
+    /// (`specs/REST-Service/API.md` § Inbox).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    /// That task's title, its prompt's first line, beside [`Self::task_id`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_title: Option<String>,
     /// The session's user-set level; an item without a session has its own
     /// (an unreviewed note's is `[voice.notes] inbox_priority` when the note
     /// was stored).

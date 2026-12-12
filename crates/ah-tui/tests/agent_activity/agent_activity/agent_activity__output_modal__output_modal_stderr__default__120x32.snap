@@ -3,7 +3,7 @@ source: crates/ah-tui/tests/agent_activity/output_modal.rs
 expression: snapshot
 ---
 ╔════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════╗
-║ Agent Activity  modal-stderr-snapshot                                                                                  ║
+║ Agent Activity  modal-stderr-snapshot  · Default                                                                       ║
 ║                                                                                                                        ║
 ║                                                                                                                        ║
 ║                                                                                                                        ║
@@ -14,11 +14,11 @@ expression: snapshot
 ║                       --> src/main.rs:10:5                                                        │                    ║
 ║                        |                                                                          │                    ║
 ║                    10  |     println!("{}", x);                                                   │                    ║
-║     ╭─────────╮        |                    ^ value used here after move                          │──┬───┬───────╮     ║
-║   ╭─┤ THOUGHT ├────│                                                                              │❐ │ ▼ │ --:-- ├─╮   ║
-║   │ ╰─────────╯    │                                                                              │──┴───┴───────╯ │   ║
-║   │ test row       │                                                                              │                │   ║
-║   ╰────────────────│                                                                              │────────────────╯   ║
+║                        |                    ^ value used here after move                          │                    ║
+║                    │                                                                              │                    ║
+║                    │                                                                              │                    ║
+║                    │                                                                              │                    ║
+║   THOUGHT test row │                                                                              │                    ║
 ║    ╭──────────╮    │                                                                              │                    ║
 ║  ╭─┤ New Task ├────│                                                                              │─────────────────╮  ║
 ║  │ ╰──────────╯    │                                                                              │                 │  ║
@@ -34,5 +34,5 @@ expression: snapshot
 ║  │ ╭─────────┬───────────╮                                                                     ╭──────┬───────────╮ │  ║
 ║  ╰─┤ ⚔ ARENA │ 🤖  AGENTS ├─────────────────────────────────────────────────────────────────────┤ ⏎ GO │ ≡ OPTIONS ├─╯  ║
 ║    ╰─────────┴───────────╯                                                                     ╰──────┴───────────╯    ║
-║ ? All shortcuts                             0 halts prevented • 0 changes recorded · 0 MB                              ║
+║ ? All shortcuts                                                          0 halts prevented • 0 changes recorded · 0 MB ║
 ╚════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════╝
