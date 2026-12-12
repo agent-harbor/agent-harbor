@@ -38,6 +38,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::protocol::Plan;
+#[cfg(unix)]
+use crate::redact::redact_userinfo;
 
 /// A repository credential: an HTTP(S) user name and its secret (password or
 /// token). `Debug` never prints the secret.
@@ -278,8 +280,11 @@ impl CredentialBroker {
                 Some(key) => {
                     table.insert(key, grant.reference.clone());
                 }
+                // The grant's URL is the repository's as its membership
+                // writes it, which may embed a credential: the log line names
+                // it without its user information (#664).
                 None => tracing::debug!(
-                    url = %grant.url,
+                    url = %redact_userinfo(&grant.url, &[]),
                     "no HTTP credential for a non-HTTP repository URL"
                 ),
             }

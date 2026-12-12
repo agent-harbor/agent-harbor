@@ -31,6 +31,7 @@ pub mod error;
 pub mod invocation;
 pub mod preparer;
 pub mod protocol;
+pub mod redact;
 pub mod registry;
 pub mod schema;
 pub mod snapshots;

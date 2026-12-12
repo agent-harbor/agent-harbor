@@ -36,6 +36,12 @@
 //! dependencies (`reprobuild-pm/spec/Workspace-Manifests.md` §"`repos/<repo>.toml`"),
 //! so the closure of a selection is its projects' members and no repository
 //! depends on another.
+//!
+//! **URLs with credentials.** A fragment's fetch URL, the workspace source and
+//! a pin's record store may embed a credential (`https://user:token@host/…`),
+//! and the errors quote them, as do `repro`'s and Git's diagnostics. No error
+//! the adapter returns carries it: every one passes through
+//! [`ah_project_materializer::redact::redact_userinfo`] (#664).
 
 pub mod repro;
 
@@ -48,6 +54,7 @@ use ah_project_materializer::protocol::{
     MaterializeResult, Plan, PlanParams, PlannedRepository, ProtocolError, ResolutionSnapshot,
     ResolveParams, ResolveResult, ResolvedSource, SUPPORTED_PROTOCOL_VERSIONS,
 };
+use ah_project_materializer::redact::redact_userinfo;
 use ah_project_materializer::track::check_tracked_branch;
 use repro::{PinSource, ReportedRepository, Repro};
 use serde::{Deserialize, Serialize};
@@ -282,8 +289,50 @@ fn same_declaration(a: &ReportedRepository, b: &ReportedRepository) -> bool {
         && a.branch == b.branch
 }
 
+/// Every protocol error of the adapter leaves through here. What an error
+/// quotes may be a repository URL (a fragment's fetch URL, as the refusal of
+/// two projects that declare one repository differently names both), the
+/// workspace source, or a URL that `repro` or Git repeats: none reaches the
+/// preparer with its user information (#664).
 impl ProjectMaterializerAdapter for ReprobuildMaterializer {
     fn describe(
+        &self,
+        config: &Value,
+        params: DescribeParams,
+    ) -> Result<DescribeResult, ProtocolError> {
+        self.describe_unredacted(config, params).map_err(redacted)
+    }
+
+    fn resolve(
+        &self,
+        config: &Value,
+        params: ResolveParams,
+    ) -> Result<ResolveResult, ProtocolError> {
+        self.resolve_unredacted(config, params).map_err(redacted)
+    }
+
+    fn plan(&self, config: &Value, params: PlanParams) -> Result<Plan, ProtocolError> {
+        self.plan_unredacted(config, params).map_err(redacted)
+    }
+
+    fn materialize(
+        &self,
+        config: &Value,
+        params: MaterializeParams,
+    ) -> Result<MaterializeResult, ProtocolError> {
+        self.materialize_unredacted(config, params).map_err(redacted)
+    }
+}
+
+/// `error` with the user information of every URL its message quotes
+/// removed ([`redact_userinfo`]).
+fn redacted(mut error: ProtocolError) -> ProtocolError {
+    error.message = redact_userinfo(&error.message, &[]);
+    error
+}
+
+impl ReprobuildMaterializer {
+    fn describe_unredacted(
         &self,
         config: &Value,
         _params: DescribeParams,
@@ -308,7 +357,7 @@ impl ProjectMaterializerAdapter for ReprobuildMaterializer {
         })
     }
 
-    fn resolve(
+    fn resolve_unredacted(
         &self,
         config: &Value,
         params: ResolveParams,
@@ -436,7 +485,7 @@ impl ProjectMaterializerAdapter for ReprobuildMaterializer {
         })
     }
 
-    fn plan(&self, config: &Value, params: PlanParams) -> Result<Plan, ProtocolError> {
+    fn plan_unredacted(&self, config: &Value, params: PlanParams) -> Result<Plan, ProtocolError> {
         config_of(config)?;
         if params.paths.is_some() {
             // A schema-version-1 materializer: a path selection is refused,
@@ -456,7 +505,7 @@ impl ProjectMaterializerAdapter for ReprobuildMaterializer {
         )
     }
 
-    fn materialize(
+    fn materialize_unredacted(
         &self,
         _config: &Value,
         params: MaterializeParams,

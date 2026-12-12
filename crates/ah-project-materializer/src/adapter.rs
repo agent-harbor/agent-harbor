@@ -9,11 +9,18 @@
 //! answered with `unsupported-protocol-version` and the versions spoken),
 //! then the operation, then the request against the published schema; only a
 //! valid request reaches the adapter.
+//!
+//! No error leaves with the user information of a URL it quotes (#664): what
+//! a refusal quotes from the request (a value the schema or the parameter
+//! types refused) or an adapter's error quotes (a repository URL) may embed a
+//! credential, and every error response passes through
+//! [`crate::redact::redact_userinfo`].
 
 use crate::protocol::{
     DescribeParams, DescribeResult, ErrorCode, MaterializeParams, MaterializeResult, Operation,
     PROTOCOL_VERSION, Plan, PlanParams, ProtocolError, ResolveParams, ResolveResult, Response,
 };
+use crate::redact::redact_userinfo;
 use crate::schema::{self, Definition, Direction};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -122,7 +129,13 @@ fn dispatch<P: DeserializeOwned, R: Serialize>(
     }
 }
 
-fn failure(operation: Option<Operation>, error: ProtocolError) -> (Value, bool) {
+/// The error response for `error`. Every error response leaves through here,
+/// so here its message loses the user information of every URL it quotes:
+/// `invalid params: invalid type: string "https://user:token@host/repo", …`
+/// becomes `… "https://host/repo", …`, and so do a schema violation that
+/// quotes the refused value and an adapter's own error (#664).
+fn failure(operation: Option<Operation>, mut error: ProtocolError) -> (Value, bool) {
+    error.message = redact_userinfo(&error.message, &[]);
     (
         serde_json::to_value(Response::<Value>::error(operation, error))
             .expect("responses serialize"),
@@ -153,4 +166,38 @@ pub fn serve(
         return 2;
     }
     if ok { 0 } else { 1 }
+}
+
+#[cfg(test)]
+mod tests {
+    //! # Mocks
+    //!
+    //! None: [`dispatch`] is given parameters its types refuse, so no adapter
+    //! runs. The serve path as a whole is tested end to end in
+    //! `tests/url_userinfo_redaction.rs`.
+
+    use super::*;
+    use serde_json::json;
+
+    /// #664: the `invalid params` refusal quotes the value the parameter
+    /// types refused, here a repository URL with user information where the
+    /// source belongs. The response names the URL without it.
+    #[test]
+    fn invalid_params_never_echo_url_userinfo() {
+        let (response, ok) = dispatch(
+            Operation::Resolve,
+            json!({ "source": "https://user:secret@host/repo", "cache_dir": "/cache" }),
+            |_: ResolveParams| -> Result<ResolveResult, ProtocolError> {
+                unreachable!("refused parameters never reach the adapter")
+            },
+        );
+        assert!(!ok);
+        let message = response["error"]["message"].as_str().unwrap_or_default();
+        assert!(message.starts_with("invalid params: "), "{response}");
+        assert!(
+            message.contains("\"https://host/repo\""),
+            "the refusal names the URL: {response}"
+        );
+        assert!(!response.to_string().contains("secret"), "{response}");
+    }
 }

@@ -34,6 +34,8 @@ url = { workspace = true }
 
 [dev-dependencies]
 proptest = "1.6"
+# Captures the credential broker's log lines (`tests/url_userinfo_redaction.rs`).
+tracing-subscriber = { workspace = true }
 
 # `describe` and `plan` run in the Linux session sandbox (no network,
 # read-only filesystem); other platforms run them unconfined.
