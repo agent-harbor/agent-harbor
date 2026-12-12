@@ -897,7 +897,7 @@ terminal. See [Agent-Session-Supervision.md § 2.1](../Agent-Session-Supervision
 - **Base URL**: `/api/v1`
 - **Content type**: `application/json; charset=utf-8`
 - **Idempotency**: Supported via `Idempotency-Key` header on POSTs.
-- **Pagination**: `page`, `perPage` query params; responses include `nextPage` and `total`. `GET /api/v1/sessions` pages by keyset: its `nextPage` names `after=<cursor>` ([List Sessions](#list-sessions)). It also takes `offset`, where the page starts in the list (from 0, in place of `page`), and then echoes it as the response's `offset`; a reader that starts each page one session inside the one before can tell whether sessions were deleted from the pages it has read (the daemon's lifecycle resync does).
+- **Pagination**: `page`, `perPage` query params; responses include `nextPage` and `total`. `GET /api/v1/sessions` pages by keyset: its `nextPage` names `after=<cursor>` ([List Sessions](#list-sessions)). It also takes `offset`, where the page starts in the list (from 0, in place of `page`), and then echoes it as the response's `offset`; its `nextPage` still names `after=<cursor>` (`[status:approved]`, [List Sessions](#list-sessions)), so a reader that follows `nextPage` reads the sessions before its first page once, never again on each later page.
 - **Filtering**: Standard filters via query params (e.g., `status`, `agent`, `projectId`).
 - **Errors**: Problem+JSON style:
 
@@ -1756,14 +1756,31 @@ by `startedAt` and then `id`, both descending. `after=<cursor>` returns the
 `perPage` sessions after the one the cursor names, in place of `page` and
 `offset`. A request that combines it with either, or with `perPage=0`, is
 refused with `400`, and so is a value that is not a cursor. Every
-`nextPage` names the next page this way, except for a reader paging by
-`offset`, which keeps getting offsets. The cursor is opaque. It narrows the
+`nextPage` names the next page this way, that of a page asked for by
+`page` or `offset` too (`[status:approved]`, below). The cursor is opaque. It narrows the
 list within the caller's organization and team, and never widens it. A
 page costs the same wherever it is in the list: the server reads the
 organization's index from the cursor on, never the sessions before it.
 `total` still counts the whole list. A session created or deleted while a
 reader walks the pages moves no later page: it is either before the cursor
 or listed in order.
+
+Reads and their snapshots `[status:approved]`. Approved by the operator on
+2026-12-11 (relayed by agent-upgrades); built by Hub Hot-Path Performance
+HHP-M11. Each page is read in a read transaction of its own, whose database
+snapshot lasts only as long as that page's read: the count and the rows it
+reads. No snapshot is held from one page to the next. A keyset page, and a
+page asked for by `offset` or `page` that reads only its own rows, reads for
+the same short time wherever it is in the list. A page that reads the
+sessions before it too reads longer the further down the list it starts, and
+holds its snapshot, and with it the write-ahead log's checkpoint, for that
+long. That is why a page asked for by `offset` or `page` names the next page
+by keyset: a reader that follows `nextPage` pays for such a read once, not
+on every page. Each answer is logged at info as `session list answered` with
+its `path`: `keyset` (a page after a cursor), `window` (a page asked for by
+`offset` or `page` that read only its own rows), `prefix` (a page that read
+the sessions before it too) or `roster` (answered from the roster of active
+sessions).
 
 `status` `[status:proposed]` (FES-AREQ9,
 [issue](../../issues/2026-11-27-the-session-list-cannot-serve-a-large-fleet-status-running-times-out-a-status-list-answers-nothing-and-page-1-takes-ten-seconds.org);
