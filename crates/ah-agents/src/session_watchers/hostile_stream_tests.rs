@@ -1019,9 +1019,9 @@ fn gemini_legacy_document_of_a_gibibyte_is_not_read() {
 }
 
 /// A Cursor conversation state of 8,388,608 empty field-16 map entries
-/// (`subagent_states`, 3 bytes each: 24 MiB) is refused before it is
-/// decoded (SEC-681). Decoded, its fields, their `map_entries` pairs and
-/// the owned copies would hold about 1 GB at once.
+/// (`subagent_states`, 3 bytes each: 24 MiB) is refused by the field count
+/// before any field is held (SEC-681). It checks the count only: a state at
+/// the cap is not yet bounded (the protobuf issue).
 fn cursor_state_map_entries_case() {
     let blob = [0x82_u8, 0x01, 0x00].repeat(8_388_608);
     assert_memory_bounded("after building the state");

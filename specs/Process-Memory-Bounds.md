@@ -249,23 +249,28 @@ SEC-680/SEC-681). The bounds are those of
 `JsonlFramingLimits::SESSION_WATCHERS` and
 `store_value_bounds::MAX_RECORD_VALUE_BYTES` (`crates/ah-agents`):
 
-| Bound                                                   | Cap                             |
-| ------------------------------------------------------- | ------------------------------- |
-| one JSONL line, one file or document read whole         | 32 MiB                          |
-| one read of a session file                              | 1 MiB                           |
-| a file's history read at once (start from the end)      | 256 MiB                         |
-| one record's parse, by estimate, nested documents too   | 256 MiB                         |
-| one SQLite value read, and any value a connection loads | 32 MiB                          |
-| a Zed thread decompressed                               | 32 MiB                          |
-| a Copilot Chat log's replayed state                     | 256 MiB, by the parse estimate  |
-| a Cursor `workspace.json`                               | 64 KiB                          |
-| a Cursor protobuf message's decode                      | 256 MiB, about 2 million fields |
+| Bound                                                                            | Cap                            |
+| -------------------------------------------------------------------------------- | ------------------------------ |
+| one JSONL line, one file or document read whole                                  | 32 MiB                         |
+| one read of a session file                                                       | 1 MiB                          |
+| a file's history read at once (start from the end)                               | 256 MiB                        |
+| one record's parse, by estimate, nested documents too                            | 256 MiB                        |
+| one SQLite value read, and any value a watcher's or discovery's connection loads | 32 MiB                         |
+| a Zed thread decompressed                                                        | 32 MiB                         |
+| a Copilot Chat log's replayed state                                              | 256 MiB, by the parse estimate |
+| a Cursor `workspace.json`                                                        | 64 KiB                         |
+| the fields of one Cursor protobuf message                                        | about 2 million                |
 
 What they hold beyond one record is not yet bounded:
 
 - ☐ an AntiGravity protobuf record's decode, which can take many times its
-  length
+  length, and a Cursor conversation state's: the field cap does not count
+  its maps' tables and allocations, and a sub-agent's state is decoded while
+  its parent's is held
   (`issues/2026-12-12-an-antigravity-protobuf-record-decodes-into-far-more-memory-than-its-length.org`);
+- ☐ the rows a session discovery or session list holds, each up to the value
+  cap
+  (`issues/2026-12-12-session-discovery-holds-every-rows-fields-up-to-the-value-cap.org`);
 - ☐ a whole pass of records at once (OpenCode, Cursor IDE, Goose)
   (`issues/2026-12-12-the-opencode-watcher-holds-a-whole-pass-of-records-at-once.org`);
 - ☐ per-session state that grows with the session

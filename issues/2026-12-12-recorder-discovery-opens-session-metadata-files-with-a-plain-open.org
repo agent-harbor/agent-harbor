@@ -1,0 +1,49 @@
+#+TITLE: Recorder discovery opens session metadata files with a plain open, which follows a symlink and blocks on a FIFO
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-12
+  :observed_in: agent-harbor @ 4840faf272
+  :area: crates/ah-agents/src/session_watchers/recorder_ingest.rs
+  :kind: security
+  :severity: low
+  :source: SEC-681 remainder (session watchers: SQLite blob length cap), review of 4840faf272, 2026-12-12
+  :END:
+
+* Observed
+
+  The recorder's session discovery reads a little of each session file it
+  finds, for its metadata. Six of these reads open the file with a plain
+  =std::fs::File::open= (=recorder_ingest.rs=, at 4840faf272): line 3941
+  (=declared_jsonl_metadata=), 4306, 4422 (=antigravity_transcript_prompt=),
+  4464, 4633 and 4872.
+
+  Each read is bounded at 1 MiB, and several compare an =lstat= identity
+  after opening. But the open itself follows a symlink at the final
+  component, and a FIFO swapped in after the walk's =lstat= blocks
+  discovery's blocking task until a writer appears.
+
+* Expected
+
+  Discovery opens a session file the way the watchers do: not through a
+  symlink, never blocking, and only a regular file of one link.
+
+* Evidence
+
+  The six call sites above. The watchers' opens moved to
+  =open_session_file= and =read_bounded_blocking= under SEC-681, and
+  =opencode_index::read_bounded_json= did in the same change; these did
+  not.
+
+* Suggested direction
+
+  Open each through =open_native_regular_file_checked=, or read it with
+  =read_bounded_blocking(path, limit)=, keeping the identity checks. Test
+  each with a FIFO and a symlink at the path, as
+  =session_json_is_not_read_through_a_symlink= and
+  =a_fifo_at_the_lock_path_does_not_block_the_probe= do.
+
+* Related
+
+  - SEC-681: the session watchers' safe opens.

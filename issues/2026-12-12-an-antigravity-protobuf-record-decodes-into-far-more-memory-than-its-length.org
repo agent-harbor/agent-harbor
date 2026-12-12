@@ -43,15 +43,27 @@
   about 30 times the blob's length in all (review of 3dffa1247b).
 
   =wire::fields= now counts a message's fields in a pass that holds none of
-  them, and refuses one of more than =MAX_FIELDS= before it holds any.
-  =MAX_FIELDS= is the parse budget over the most a field costs the whole
-  decode (136 bytes: its entry, a =bytes_of= slice, a =map_entries= pair and
-  the owned pair), about 2 million fields. The hostile case
-  =cursor_state_of_many_map_entries_is_not_decoded= checks it in a child
-  process under the 512 MiB limit, with 8,388,608 empty map entries. A
-  nested message is decoded with its own count, so its decode is bounded
-  the same way. The AntiGravity half below stays open: =prost= decodes a
-  repeated field itself, so it needs a counting pass of its own.
+  them, and refuses one of more than =MAX_FIELDS= (the parse budget over 136
+  bytes, about 2 million) before it holds any. That bounds the field list,
+  not the decode (review of 4840faf272, figures estimated, not measured):
+
+  - field 30 (=subagent_parent_calls=) builds a =HashMap= whose tables the
+    136 bytes do not count, nor the allocation (at least 32 bytes) of each
+    non-empty key and value, so a state at the cap can still peak at about
+    0.5 GB;
+  - =render_subagent= (=conversation.rs=) decodes a sub-agent's state while
+    its parent's is held, up to =MAX_SUBAGENT_DEPTH= levels, and a blob id
+    is not checked against its content (=cli_store.rs:83-90=), so one
+    self-referencing blob is decoded five times over, about 1.5 GB.
+
+  The hostile case =cursor_state_of_many_map_entries_is_not_decoded= checks
+  only a state above the cap. The Cursor half stays open until one budget
+  covers the whole decode, nested states included (or each map field keeps
+  a small number of entries), with child-process cases under the 512 MiB
+  limit: =MAX_FIELDS= field-30 entries of distinct ids, the same for field
+  16 with 1-byte keys and values, and a self-referencing field-31 chain. The
+  AntiGravity half stays open too: =prost= decodes a repeated field itself,
+  so it needs a counting pass of its own.
 
   Severity is high (fleet review): a store value or file of the agent's own
   is enough, and the decode's memory is many times what the length cap

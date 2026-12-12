@@ -79,8 +79,9 @@ on the longest line, not on the size of the file.
 - **A Cursor `workspace.json` larger than 64 KiB is not read.** The
   composer's working directory is then unknown.
 - **A Cursor protobuf message of more than about 2 million fields is not
-  decoded.** Its decode would take more than 256 MiB. It reads as a message
-  that does not decode.
+  decoded.** It reads as a message that does not decode. This bounds the
+  field list only: the whole decode, a sub-agent's nested state included, is
+  not yet bounded.
 - **A JSON document inside a string that would cost more than 256 MiB to
   parse is kept as text.** The tool call shows its arguments as the string
   they were written as, unparsed, as it shows arguments that are not JSON.
