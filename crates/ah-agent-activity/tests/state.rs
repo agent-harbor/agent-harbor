@@ -78,8 +78,11 @@ fn a_session_with_no_turn_is_idle_and_an_exited_one_ended() {
     assert!(tracker.record().sub_agents.items().is_empty());
 }
 
+/// T3 and T7 end watchers and schedules at their deadlines. Unobserved
+/// background work has no deadline (T8; NI-OD3, decided 2026-12-11: no
+/// bound): it stays until it is seen to end or the agent exits.
 #[test]
-fn deadlines_end_watchers_schedules_and_unobserved_background_work() {
+fn deadlines_end_watchers_and_schedules_but_not_unobserved_background_work() {
     let mut tracker = ActivityTracker::new(Observability::all());
     tracker.apply(Signal::TurnStarted);
     tracker.apply(Signal::WatcherStarted {
@@ -107,21 +110,22 @@ fn deadlines_end_watchers_schedules_and_unobserved_background_work() {
     assert_eq!(tracker.record().schedules.items().len(), 1);
     tracker.apply(Signal::Tick { now_ms: 2_000 });
     assert!(tracker.record().schedules.items().is_empty());
+    // Vacuity guard: the command is in the ledger, and no deadline is left.
     assert_eq!(tracker.record().background.items().len(), 1);
-    tracker.apply(Signal::Tick {
-        now_ms: ah_agent_activity::BACKGROUND_PRESUMED_ENDED_AFTER_MS,
-    });
-    assert!(tracker.record().background.items().is_empty());
+    assert_eq!(tracker.next_deadline(), None);
+    tracker.apply(Signal::Tick { now_ms: u64::MAX });
+    assert_eq!(tracker.record().background.items().len(), 1);
 
-    // Without the NI-OD3 bound, unobserved background work is kept.
-    let mut unbounded = ActivityTracker::new(Observability::all()).with_background_bound(None);
-    unbounded.apply(Signal::BackgroundTaskStarted {
+    // The replay's measurement of the rejected proposal still sets a bound.
+    let mut bounded =
+        ActivityTracker::new(Observability::all()).with_background_bound(Some(7_200_000));
+    bounded.apply(Signal::BackgroundTaskStarted {
         id: "b1".into(),
         command: "serve".into(),
         now_ms: 0,
     });
-    unbounded.apply(Signal::Tick { now_ms: u64::MAX });
-    assert_eq!(unbounded.record().background.items().len(), 1);
+    bounded.apply(Signal::Tick { now_ms: 7_200_000 });
+    assert!(bounded.record().background.items().is_empty());
 }
 
 #[test]

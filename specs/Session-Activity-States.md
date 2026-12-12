@@ -5,7 +5,7 @@
 > and the safe checkpoint of
 > [LU-AREQ8](Live-Upgrades.md#lu-areq8-a-safe-checkpoint-is-the-end-of-a-turn).
 > Open decisions: [NI-OD1 to NI-OD6](#open-decisions) (NI-OD5 and NI-OD6 decided by
-> the operator, 2026-11-10). Plan:
+> the operator, 2026-11-10; NI-OD3 and NI-OD4, 2026-12-11). Plan:
 > [`milestones/2026-11-05-Needs-Input-Classifier.milestones.org`](../milestones/2026-11-05-Needs-Input-Classifier.milestones.org).
 
 ## Overview
@@ -959,9 +959,10 @@ the main one) and keeps one ledger of tasks, keyed by task id:
 - **T8. Unobservable ends.** A background command whose end no rule above
   observes can stay in the ledger after it has ended (on this corpus,
   mostly commands started by sub-agents that never sent a notification).
-  The ledger presumes it ended after the bound of
-  [NI-OD3](#ni-od3-a-bound-on-unobservable-background-work), counted from
-  the launch line's own timestamp. The relay keepers (Live-Upgrades.md
+  The ledger keeps it as running, with no presumed end
+  ([NI-OD3](#ni-od3-a-bound-on-unobservable-background-work)): the session
+  stays `waiting_on_background` until the command is seen to end or the
+  agent process exits (T6). The relay keepers (Live-Upgrades.md
   § Generic signals) see the same commands under a process id, not the
   task id, so a keeper's exit cannot end a task until NI-M3 links the two
   (by the command line and its output file); until then the recorder
@@ -1167,7 +1168,7 @@ gains a sub-agent report moves that agent onto the full rule.
   }
   ```
 
-  `next_deadline` is the earliest T3, T7 or T8 deadline, so a reader can
+  `next_deadline` is the earliest T3 or T7 deadline, so a reader can
   say when the state can next change by itself. `source` is
   `native-question` while an open question decides the state, and the
   feed's own source otherwise. A class the agent cannot observe is absent
@@ -1627,7 +1628,7 @@ The required scenarios:
 | `turn_end_with_nothing_running.yaml`           | a plain turn end needs input and is a checkpoint                                                                                |
 | `scheduled_wakeup.yaml`                        | a pending wakeup keeps the session out of the inbox until it fires                                                              |
 | `agent_exit_ends_its_tasks.yaml`               | the agent process exits with tasks in the ledger: they end and the session is `ended` (T6)                                      |
-| `unobservable_background_end.yaml`             | a background command that never notifies stops hiding the session after the NI-OD3 bound (T8)                                   |
+| `unobservable_background_end.yaml`             | a background command that never notifies keeps the session `waiting_on_background` however long it runs (T8, NI-OD3)            |
 | `stop_hook_feedback_continues_the_turn.yaml`   | a `Stop` hook's feedback, and peer and auto-continuation messages, continue the turn: not a wait                                |
 | `stop_hook_block_cap_ends_the_turn.yaml`       | a turn whose `Stop` hook blocked it until Claude Code's cap overrode the hook ("Goal paused") ends at `turn_duration`           |
 | `late_transcript_line_after_stop.yaml`         | a line written before the `Stop` and read after it does not restart the turn                                                    |
@@ -1651,14 +1652,17 @@ operator prompt (`origin.kind: human`, or a plain prompt with no origin) or
 the session's end means it waited on the operator (385 `Stop`s); anything
 else (a task notification, a peer message, a further `Stop` with no prompt
 between) means it resumed by itself. The host's sessions were live, so the
-two runs below differ by one `Stop` of ground truth.
+two runs below differ by one `Stop` of ground truth. The detector runs
+without the bound (the operator's decision on
+[NI-OD3](#ni-od3-a-bound-on-unobservable-background-work)); the breakdowns
+after the table were measured with it.
 
 | Classifier                                                 | Flagged | Precision | Recall |
 | ---------------------------------------------------------- | ------: | --------: | -----: |
 | Today: every `Stop` needs input                            |   4,366 |     0.088 |  1.000 |
 | The quiet period alone, without the ledger                 |   4,293 |     0.090 |  1.000 |
-| `waiting_on_operator`, with the NI-OD3 bound of 2 h        |     194 |     0.851 |  0.429 |
-| Same, without the bound                                    |     140 |     0.886 |  0.321 |
+| `waiting_on_operator`, with the 2 h bound NI-OD3 proposed  |     194 |     0.851 |  0.429 |
+| `waiting_on_operator`, no bound (the detector)             |     140 |     0.886 |  0.321 |
 | With the bound, Monitors not blocking (NI-OD1 alternative) |     724 |     0.278 |  0.522 |
 
 Today about nine in ten turn ends put in front of the operator are
@@ -1683,7 +1687,7 @@ because the ground truth is coarse:
 
 NI-M6 measures the same on the live hub, against the sessions' screens.
 The replay is `cargo run -p ah-agent-activity --example replay_transcripts
--- [PROJECTS_DIR] [--no-bound]`; it prints counts only.
+-- [PROJECTS_DIR] [--bound]` (`--bound` measures the rejected 2 h bound); it prints counts only.
 
 ## Open decisions
 
@@ -1707,8 +1711,14 @@ the card says when. Alternative: a wakeup does not hide the session.
 
 ### NI-OD3: A bound on unobservable background work
 
+**Decided by the operator, 2026-12-11 (relayed by fm-mgr):** no bound.
+Background work whose end Agent Harbor cannot observe keeps its session
+`waiting_on_background`; nothing presumes it ended (T8). On the corpus the
+detector then flags 140 turn ends at precision 0.886 and recall 0.321
+(§ Evidence).
+
 A background command whose end Agent Harbor cannot observe would hide its
-session forever. **Proposed:** the ledger presumes such a command ended 2 hours after it started
+session forever. **Proposed before the decision:** the ledger presumes such a command ended 2 hours after it started
 (`inbox.background-presumed-ended-after`, default `"2h"`), and the session's
 card shows "background work presumed ended". Sub-agents are not bounded:
 their end is always observed. On the corpus the bound raises recall from
@@ -1718,10 +1728,10 @@ Alternative: no bound, relying on T6 and the keeper link alone.
 
 ### NI-OD4: A question while sub-agents run
 
-The operator's request names sub-agents but not questions. NI-AREQ1's last
-clause is this design's reading, to be confirmed: a question, permission or
-login prompt needs input at once, even while sub-agents run, because
-nothing but the operator answers it.
+**Decided by the operator, 2026-12-11 (relayed by fm-mgr):** confirmed as
+proposed. A question, permission or login prompt needs input at once, even
+while sub-agents run, because nothing but the operator answers it
+(NI-AREQ1's last clause).
 
 ### NI-OD5: A turn end whose session is `stopped`
 
