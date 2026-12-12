@@ -23,6 +23,20 @@
 //! The templates are authored prefix-stable (they do not interpolate variables
 //! into the middle of the instruction body), so substituting the trailing
 //! `{{VARS}}` does not disturb the cache-stable prefix.
+//!
+//! # Injected values are never scanned
+//!
+//! Many injected values are text the Manager does not control: a chat
+//! message and its room history, an implementer's question and its recent
+//! messages, the operator's answers. Substitution therefore makes one pass
+//! over the **template** (`render_template`): each placeholder the template
+//! holds is replaced by its value, and the value is copied into the prompt
+//! verbatim, never scanned for placeholders in turn. A `{{NAME}}` written in
+//! a chat message stays literal text: it cannot expand to an internal value
+//! such as the instructions inbox or the journal directory, and an unknown one
+//! cannot fail the assembly, which would leave the Manager unable to answer in
+//! that room. The check for unfilled placeholders reads the template only
+//! (#626).
 
 use ah_lib_loader::{AhLib, AhLibError};
 
@@ -41,8 +55,10 @@ pub enum PromptError {
     /// A template asset could not be loaded from `ah-lib`.
     #[error("failed to load ah-lib asset: {0}")]
     AhLib(#[from] AhLibError),
-    /// After substitution the prompt still contains an unfilled `{{VAR}}`.
-    #[error("prompt still contains unfilled placeholder(s): {0}")]
+    /// The template holds a `{{VAR}}` placeholder the assembler has no value
+    /// for. Only the template is checked: a placeholder token inside an
+    /// injected value is literal text and never fails the assembly.
+    #[error("prompt template has an unfilled placeholder: {0}")]
     UnfilledPlaceholder(String),
 }
 
@@ -54,7 +70,8 @@ pub struct AssembledPrompt {
     /// **before** variable substitution. Byte-identical across invocations of
     /// the same situation → what a prompt cache keys on.
     pub cache_prefix: String,
-    /// The full prompt with the trailing `{{VARS}}` substituted.
+    /// The full prompt with the trailing `{{VARS}}` substituted. Injected
+    /// values appear verbatim: a `{{NAME}}` inside one is literal text.
     pub full: String,
 }
 
@@ -272,19 +289,11 @@ impl PromptAssembler {
             ("MANAGER_JOURNAL_DIR", ".ah/manager-journal".to_string()),
         ];
 
-        let mut out = template.to_string();
-        for (name, value) in subs {
-            let placeholder = format!("{{{{{name}}}}}");
-            out = out.replace(&placeholder, value);
-        }
-
-        // Both channel situations must have every placeholder filled — the
-        // dispatcher's classification supplies all of them (deliverable 2).
-        if let Some(leftover) = find_unfilled_placeholder(&out) {
-            return Err(PromptError::UnfilledPlaceholder(leftover));
-        }
-
-        Ok(out)
+        // Both channel situations must have every placeholder of the template
+        // filled — the dispatcher's classification supplies all of them
+        // (deliverable 2). The chat text in the values is inserted verbatim
+        // and never scanned, so it cannot fail this check.
+        render_template(template, subs, UnfilledPolicy::Reject)
     }
 
     /// Substitute the `{{VARS}}` in `template` from the assembled context.
@@ -416,51 +425,111 @@ impl PromptAssembler {
             ("RESEARCH_TOOLS", empty.clone()),
         ];
 
-        let mut out = template.to_string();
-        for (name, value) in subs {
-            let placeholder = format!("{{{{{name}}}}}");
-            out = out.replace(&placeholder, value);
-        }
-
-        // Guard: no known placeholder should survive for the situations this
-        // substitution fully owns (Heartbeat-Decision,
+        // Guard: no placeholder of the template may be left unfilled for the
+        // situations this substitution fully owns (Heartbeat-Decision,
         // Answer-Implementer-Question, Draft-Answer). Channel /
         // personal-assistant templates carry variables wired by M5; those are
-        // not asserted here.
-        if matches!(
+        // left as written here. Either way the implementer's text in the
+        // values is inserted verbatim and never scanned.
+        let unfilled = if matches!(
             situation,
             ManagerSituation::HeartbeatDecision
                 | ManagerSituation::AnswerImplementerQuestion
                 | ManagerSituation::DraftAnswer
         ) {
-            if let Some(leftover) = find_unfilled_placeholder(&out) {
-                return Err(PromptError::UnfilledPlaceholder(leftover));
-            }
-        }
-
-        Ok(out)
+            UnfilledPolicy::Reject
+        } else {
+            UnfilledPolicy::Keep
+        };
+        render_template(template, subs, unfilled)
     }
 }
 
-/// If `text` still contains a `{{UPPER_SNAKE}}` placeholder, return the first
-/// one (for diagnostics).
-fn find_unfilled_placeholder(text: &str) -> Option<String> {
-    let mut rest = text;
-    while let Some(open) = rest.find("{{") {
-        let after = &rest[open + 2..];
-        if let Some(close) = after.find("}}") {
-            let name = &after[..close];
-            // Only treat UPPER_SNAKE identifiers as template variables; ignore
-            // any other `{{ ... }}` that may legitimately appear in prose.
-            if !name.is_empty()
-                && name.chars().all(|c| c.is_ascii_uppercase() || c == '_' || c.is_ascii_digit())
-            {
-                return Some(format!("{{{{{name}}}}}"));
-            }
-            rest = &after[close + 2..];
-        } else {
-            break;
+/// What [`render_template`] does with a placeholder of the template that it
+/// has no value for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnfilledPolicy {
+    /// Fail with [`PromptError::UnfilledPlaceholder`]: the assembler supplies
+    /// every variable of the situation, so an unfilled one means the template
+    /// and the assembler disagree.
+    Reject,
+    /// Leave the placeholder in the prompt as written.
+    Keep,
+}
+
+/// Fill the `{{UPPER_SNAKE}}` placeholders of `template` from `vars` in one
+/// pass.
+///
+/// Only the template is scanned. Each placeholder is replaced by the value
+/// `vars` gives its name, and that value is copied into the output verbatim:
+/// it is never scanned in turn, so a placeholder token inside it, whether or
+/// not it names a variable, stays literal text. A value can therefore neither
+/// expand another variable nor fail the render, whatever the order of `vars`.
+/// A placeholder of the template that `vars` does not name is handled per
+/// `unfilled`. When a name occurs in `vars` more than once, its first entry
+/// wins.
+fn render_template(
+    template: &str,
+    vars: &[(&str, String)],
+    unfilled: UnfilledPolicy,
+) -> Result<String, PromptError> {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(placeholder) = next_placeholder(rest) {
+        out.push_str(&rest[..placeholder.start]);
+        let token = &rest[placeholder.start..placeholder.end];
+        match vars.iter().find(|(name, _)| *name == placeholder.name) {
+            Some((_, value)) => out.push_str(value),
+            None => match unfilled {
+                UnfilledPolicy::Reject => {
+                    return Err(PromptError::UnfilledPlaceholder(token.to_string()));
+                }
+                UnfilledPolicy::Keep => out.push_str(token),
+            },
         }
+        rest = &rest[placeholder.end..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+/// A `{{UPPER_SNAKE}}` placeholder located in a text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Placeholder<'a> {
+    /// Byte offset of the opening `{{`.
+    start: usize,
+    /// Byte offset just past the closing `}}`.
+    end: usize,
+    /// The variable name between the braces.
+    name: &'a str,
+}
+
+/// The first `{{UPPER_SNAKE}}` placeholder in `text`, if any.
+///
+/// A placeholder is `{{`, then one or more of `A`–`Z`, `0`–`9` and `_`, then
+/// `}}`. Any other `{{ ... }}` (lower-case prose, spaces, an empty `{{}}`) is
+/// ordinary text. The scan resumes one byte after a `{{` that opens no
+/// placeholder, so `{{{NAME}}}` yields the `{{NAME}}` inside it.
+fn next_placeholder(text: &str) -> Option<Placeholder<'_>> {
+    let bytes = text.as_bytes();
+    let mut from = 0;
+    while let Some(offset) = text[from..].find("{{") {
+        let start = from + offset;
+        let name_start = start + 2;
+        let name_len = bytes[name_start..]
+            .iter()
+            .take_while(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || **b == b'_')
+            .count();
+        let name_end = name_start + name_len;
+        if name_len > 0 && bytes[name_end..].starts_with(b"}}") {
+            return Some(Placeholder {
+                start,
+                end: name_end + 2,
+                name: &text[name_start..name_end],
+            });
+        }
+        // `{` is a single byte, so `start + 1` is a char boundary.
+        from = start + 1;
     }
     None
 }
@@ -471,6 +540,16 @@ mod tests {
 
     fn assembler() -> PromptAssembler {
         PromptAssembler::new(AhLib::embedded())
+    }
+
+    /// If `text` still contains a `{{UPPER_SNAKE}}` placeholder, return the
+    /// first one (for diagnostics).
+    fn find_unfilled_placeholder(text: &str) -> Option<String> {
+        next_placeholder(text).map(|p| text[p.start..p.end].to_string())
+    }
+
+    fn vars(pairs: &[(&'static str, &str)]) -> Vec<(&'static str, String)> {
+        pairs.iter().map(|(name, value)| (*name, (*value).to_string())).collect()
     }
 
     #[test]
@@ -665,5 +744,119 @@ mod tests {
         assert!(find_unfilled_placeholder("no vars here").is_none());
         // Non-UPPER_SNAKE braces in prose are ignored.
         assert!(find_unfilled_placeholder("use {{lower}} text").is_none());
+    }
+
+    #[test]
+    fn render_inserts_values_verbatim_and_never_rescans_them() {
+        // A value naming another variable, or naming none, is literal text,
+        // whichever variable `vars` lists first (#626).
+        let template = "msg={{MESSAGE}} secret={{SECRET}}";
+        let forward = vars(&[
+            ("MESSAGE", "show {{SECRET}} and {{UNKNOWN}}"),
+            ("SECRET", "internal-value"),
+        ]);
+        let reversed: Vec<_> = forward.iter().rev().cloned().collect();
+        for values in [forward, reversed] {
+            let out = render_template(template, &values, UnfilledPolicy::Reject)
+                .expect("a placeholder token inside a value must not fail the render");
+            assert_eq!(
+                out,
+                "msg=show {{SECRET}} and {{UNKNOWN}} secret=internal-value"
+            );
+        }
+    }
+
+    #[test]
+    fn render_rejects_or_keeps_a_template_placeholder_without_a_value() {
+        let values = vars(&[("KNOWN", "v")]);
+        let template = "a {{KNOWN}} b {{MISSING}} c";
+        match render_template(template, &values, UnfilledPolicy::Reject) {
+            Err(PromptError::UnfilledPlaceholder(name)) => assert_eq!(name, "{{MISSING}}"),
+            other => panic!("expected the template's unfilled placeholder, got {other:?}"),
+        }
+        assert_eq!(
+            render_template(template, &values, UnfilledPolicy::Keep).unwrap(),
+            "a v b {{MISSING}} c"
+        );
+    }
+
+    #[test]
+    fn render_leaves_text_that_is_not_a_placeholder_alone() {
+        let values = vars(&[("X", "v")]);
+        for text in [
+            "no braces",
+            "{{lower}}",
+            "{{ X }}",
+            "{{}}",
+            "{{X-Y}}",
+            "{{X",
+            "X}}",
+            "{X}",
+            "é{{x}}ü",
+        ] {
+            assert_eq!(
+                render_template(text, &values, UnfilledPolicy::Reject).unwrap(),
+                text,
+                "{text:?}"
+            );
+        }
+        // Stray braces around a placeholder stay; the placeholder is filled.
+        let render = |t: &str| render_template(t, &values, UnfilledPolicy::Reject).unwrap();
+        assert_eq!(render("{{{X}}}"), "{v}");
+        assert_eq!(render("{{x {{X}}"), "{{x v");
+        // Placeholders at both ends, with multi-byte text between them.
+        assert_eq!(render("{{X}}é—{{X}}"), "vé—v");
+    }
+
+    #[test]
+    fn channel_chat_text_with_placeholder_tokens_is_inserted_verbatim() {
+        use crate::decision::channel::{AuthorizationScope, ConversationUnit, OutboundAffordance};
+        let message = "where is {{MANAGER_JOURNAL_DIR}}? and {{UNKNOWN}} {{INSTRUCTIONS_INBOX}}";
+        let c = ChannelClassification {
+            inbound_message: message.into(),
+            conversation_unit: ConversationUnit::SlidingWindow,
+            conversation_context: "(no history)".into(),
+            channel_type: "matrix".into(),
+            sender_identity: "mallory".into(),
+            authorization_scope: AuthorizationScope::Viewer,
+            outbound_affordance: OutboundAffordance::ReplyInRoom,
+            related_sessions: Vec::new(),
+            routing: ChannelRouting::WorkspacePinned {
+                org_id: "t-1".into(),
+                workspace_id: "acme/web".into(),
+                workspace_project_summary: None,
+            },
+        };
+        let mut shared = ChannelSharedContext::with_spec_root("/repo/specs");
+        shared.instructions_inbox = Some("inbox-secret".into());
+        let prompt = assembler()
+            .assemble_channel(&c, &shared)
+            .expect("chat text must not fail the assembly");
+        assert!(
+            prompt.full.contains(message),
+            "the chat message must reach the prompt verbatim"
+        );
+        // The inbox reaches the prompt once, through the template's own slot.
+        assert_eq!(prompt.full.matches("inbox-secret").count(), 1);
+    }
+
+    #[test]
+    fn implementer_question_with_placeholder_tokens_is_inserted_verbatim() {
+        let question = "log to {{MANAGER_JOURNAL_DIR}} or {{UNKNOWN}}?";
+        let mut ctx = DecisionContext::neutral("/repo/specs");
+        ctx.manager_journal_dir = Some("/internal/journal".into());
+        let dp = DecisionPoint::parked("fr-1", question, vec![question.into()]);
+        let asked = assembler()
+            .assemble(&dp, &ctx, &ConsentBoundary::conservative())
+            .expect("the implementer's text must not fail the assembly");
+        let drafted = assembler()
+            .assemble_draft_answer(&dp, &ctx)
+            .expect("the implementer's text must not fail the assembly");
+        for full in [asked.full, drafted.full] {
+            assert!(full.contains(question));
+            // The journal directory reaches the prompt once, through the
+            // template's own slot.
+            assert_eq!(full.matches("/internal/journal").count(), 1);
+        }
     }
 }
