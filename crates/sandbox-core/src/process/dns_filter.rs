@@ -14,10 +14,13 @@
 //! 2. on every query, parses the QNAME and checks it against the third-party
 //!    Extra's declared MCP-host allowlist (exact + `*.suffix` wildcard);
 //! 3. **allowed** → forwards the query upstream (to slirp's `10.0.2.3` in
-//!    production, or a test-controlled stub), and for every A/AAAA answer adds
-//!    the resolved IP to the nftables **dynamic timeout set** the deny-by-default
-//!    `output` chain admits (`@allowed_egress` / `@allowed_egress6`), with a
-//!    timeout of `max(DNS TTL, min-TTL floor)`; then returns the answer;
+//!    production, or a test-controlled stub), drops every **internal** A/AAAA
+//!    answer from the reply (DNS rebinding: see [`super::dns_rebinding`] and
+//!    [`filter_reply`]), and adds each remaining address to the nftables
+//!    **dynamic timeout set** the deny-by-default `output` chain admits
+//!    (`@allowed_egress` / `@allowed_egress6`), with a timeout of
+//!    `max(DNS TTL, min-TTL floor)`; then returns the filtered answer
+//!    (`REFUSED` when no address is left);
 //! 4. **denied** → returns `NXDOMAIN` so the guest cannot resolve (and, even if
 //!    it hard-codes an IP, the deny-by-default `output` chain drops it).
 //!
@@ -1159,7 +1162,9 @@ fn log_filtered_reply(qname: &str, filtered: &FilteredReply) {
 
 /// Build the deny-by-default nftables ruleset for the DNS-informed dynamic
 /// allowlist (EX8b). The `output` chain drops by default and accepts only:
-/// loopback (guest↔resolver), the resolver's **marked** upstream DNS, and
+/// loopback (guest↔resolver), the resolver's **marked** upstream DNS (any
+/// other packet to the upstream's DNS port is dropped, even when an admitted
+/// range covers the upstream), the launch's static ranges (`allow`), and
 /// destinations present in the dynamic timeout sets the resolver populates.
 ///
 /// Pure/string-only so it can be unit-tested without a namespace.
