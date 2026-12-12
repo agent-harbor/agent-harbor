@@ -42,3 +42,47 @@
   =a_saturated_main_pool_and_a_dropped_reader_stall_no_view_read=, whose
   revert check fails on "the view took the write while MAIN was saturated"
   or "the readers hang (the reader-driven rebuild waits on MAIN)".
+
+* Also: the saturated-main-pool test's first form
+
+  =a_saturated_main_pool_and_a_dropped_reader_stall_no_view_read= first asserted
+  that each of its first readers saw the write within =VIEW_WAIT_BOUND= (2 s
+  from the read's start). On a loaded host the detached rebuild could not
+  install within 2 s (it first opens the probe's and the read pool's keyed
+  connections), so a read was served the previous view and the test failed
+  with the defect's own message, "the view took the write while MAIN was
+  saturated", with the fix in. A pinned A/B on the merged tree, 10 alternating
+  rounds at load 27 to 61: with the fix, 1 of 10 failed; with view.rs reverted
+  to HF-al-view's, 10 of 10 failed. The test now asserts bounded staleness:
+  every read still returns within =VIEW_WAIT_BOUND= + 1 s, and, with MAIN still
+  held, repeated reads must see the write within 30 s. Each of those reads is
+  bounded too, so the reverted code, whose reads block behind the held main
+  pool, fails on "the readers hang" within the bound; reverted code that
+  served stale reads instead would fail the 30 s deadline.
+
+* Also: the livelock test's duration under load
+
+  With the fix in, =a_stream_of_writes_livelocks_no_view_read= passed in
+  14.6 to 16.0 s on the C2 gates at one and four test threads. Under heavier
+  load it ran far longer: 48.4 s (a pass) in a gate run of 117 tests at four
+  threads, and, in five runs of it beside the saturated-main-pool test at four
+  threads, 25.0, 21.1, 30.5, 19.5 s and one TIMEOUT at 60.0 s (nextest's kill)
+  in the run that started at load 92.5 (nixos-ci-bare-002, 2026-12-11). In
+  those same five runs the saturated-main-pool test passed in 10.5 to 51.0 s.
+  A fixed window (40 s) and a fixed premise (50 reads) make the test's verdict
+  depend on host load in both directions: too few reads fail the premise on
+  the reverted code, and the window plus setup can reach the kill with the
+  fix in.
+
+* Also: the SSE test's 3 s window under load
+
+  =e2e_account_limits_responses_contain_no_secret_bytes= (=account_limits_api=)
+  writes readings one at a time and waits at most 3 s of wall clock for each
+  SSE frame. In a C2 gate run of 117 tests at one test thread, at load 39 to
+  95, it failed: "no SSE frame within 3 s after write 17"
+  (=tests/account_limits_api.rs:2057=). It is not a secret leak; the frame
+  was late. A pinned A/B of the test alone (10 runs each, the merge-back and
+  agents =daf6460d2bc7='s code, one and four test threads, load 29 to 201)
+  passed 20 of 20: medians 6.8 and 10.2 s with the merge-back, 8.8 and 11.7 s
+  without. It is the same class as the windows above: a fixed wall-clock
+  bound that a loaded host can miss with nothing wrong.

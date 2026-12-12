@@ -3312,19 +3312,36 @@ mod tests {
     /// Production 0.6.18 HF-al-view2: with the MAIN pool saturated (every
     /// connection held, as on production at 13:04), an in-process write's
     /// readers neither hang nor depend on MAIN. The view's rebuild runs
-    /// detached from every read and reads through the read pool, so it takes
-    /// the write; a first reader dropped mid-wait (its client gone) stalls
-    /// nobody; every other reader completes within the bound
-    /// ([`crate::account_limits::view::VIEW_WAIT_BOUND`]) and sees the write.
+    /// detached from every read and reads through the read pool; a first
+    /// reader dropped mid-wait (its client gone) stalls nobody. Every read
+    /// completes within the bound
+    /// ([`crate::account_limits::view::VIEW_WAIT_BOUND`] + 1 s), and, with MAIN
+    /// still held, the view takes the write within [`TAKES_THE_WRITE_WITHIN`].
     ///
-    /// Revert check (the reader-driven rebuild on the main pool): the readers
-    /// wait on MAIN, and the test's own timeout fails it.
+    /// Bounded staleness, not a 2 s window: a read may be served the previous
+    /// view when the detached rebuild has not installed within the bound (on a
+    /// loaded host it first opens the probe's and the read pool's keyed
+    /// connections), so the write is asserted within a generous deadline of
+    /// repeated reads rather than on the first ones (the HF-al-view2 merge-back's
+    /// A/B: the fixed 2 s window failed 1 run in 10 at load ~40, with the fix in).
+    ///
+    /// Revert check (the reader-driven rebuild on the main pool): the rebuild
+    /// waits on the held MAIN, so a read blocks past its bound and fails it
+    /// ("the readers hang"); were the reads served stale instead, the view
+    /// would never take the write and the deadline would fail it ("the view
+    /// took the write while MAIN was saturated").
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[serial_test::parallel(env)]
     async fn a_saturated_main_pool_and_a_dropped_reader_stall_no_view_read() {
+        /// How long the view may take to include the write while MAIN is held.
+        const TAKES_THE_WRITE_WITHIN: Duration = Duration::from_secs(30);
         let temp = tempfile::tempdir().expect("tempdir");
         let (state, _aborts) = seeded_view_state(temp.path(), 10, 50).await;
-        let outcome = tokio::time::timeout(Duration::from_secs(20), async {
+        let bound = crate::account_limits::view::VIEW_WAIT_BOUND + Duration::from_secs(1);
+        let has_write = |list: &AccountLimitsList| {
+            list.accounts.iter().any(|account| account.account_id == "claude:al-view2-new")
+        };
+        let (outcome, took_the_write) = tokio::time::timeout(Duration::from_secs(45), async {
             // The write, before MAIN is taken (a write needs MAIN).
             let at = now_ms();
             let mut observation = wal_reading(at, 77.0);
@@ -3355,19 +3372,30 @@ mod tests {
             for reader in readers {
                 outcomes.push(reader.await.expect("a reader"));
             }
+            // MAIN still held: read again until the view has the write, or the
+            // deadline passes.
+            let deadline = std::time::Instant::now() + TAKES_THE_WRITE_WITHIN;
+            let mut took_the_write = outcomes.iter().any(|(_, list)| has_write(list));
+            while !took_the_write && std::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let again = tokio::time::timeout(bound, timed_list(&state))
+                    .await
+                    .expect("the readers hang (the reader-driven rebuild waits on MAIN)");
+                took_the_write = has_write(&again.1);
+                outcomes.push(again);
+            }
             drop(held);
-            outcomes
+            (outcomes, took_the_write)
         })
         .await
         .expect("the readers hang (the reader-driven rebuild waits on MAIN)");
-        let bound = crate::account_limits::view::VIEW_WAIT_BOUND + Duration::from_secs(1);
-        for (took, list) in &outcome {
+        for (took, _) in &outcome {
             assert!(*took <= bound, "a read took {took:?}");
-            assert!(
-                list.accounts.iter().any(|account| account.account_id == "claude:al-view2-new"),
-                "the view took the write while MAIN was saturated"
-            );
         }
+        assert!(
+            took_the_write,
+            "the view took the write while MAIN was saturated"
+        );
     }
 
     /// Production 0.6.18 HF-al-view2: writes arriving faster than the view
