@@ -330,7 +330,7 @@
 ** VA-I1: Endpoint pairing and registry
    :PROPERTIES:
    :status: planned
-   :depends_on: VA-S1 VA-P7
+   :depends_on: VA-S1
    :complexity: high
    :END:
 
