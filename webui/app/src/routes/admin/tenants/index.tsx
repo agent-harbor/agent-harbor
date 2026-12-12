@@ -11,6 +11,7 @@
  */
 
 import { Title } from '@solidjs/meta';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 import { useNavigate } from '@solidjs/router';
 
 import { TenantsPageView } from '../../../pages/admin/TenantsPageView';
@@ -19,7 +20,7 @@ export default function TenantsListPage() {
   const navigate = useNavigate();
   return (
     <>
-      <Title>Tenants - Agent Harbor Admin</Title>
+      <Title>{format(t`Tenants - Agent Harbor Admin`)}</Title>
       <TenantsPageView onTenantSelect={tenant => navigate(`/admin/tenants/${tenant.id}`)} />
     </>
   );

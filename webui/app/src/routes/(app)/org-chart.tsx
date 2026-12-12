@@ -13,6 +13,7 @@
  */
 
 import { Title } from '@solidjs/meta';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 import { useSearchParams } from '@solidjs/router';
 import { Show, createMemo } from 'solid-js';
 
@@ -36,7 +37,7 @@ export default function OrgChartPage() {
 
   return (
     <>
-      <Title>Org &amp; Heartbeat - Agent Harbor</Title>
+      <Title>{format(t`Org & Heartbeat - Agent Harbor`)}</Title>
       {/* Keyed: a new `?workspace=` builds a new view-model and remounts the view. */}
       <Show when={vm()} keyed>
         {current => <OrgChartPageView vm={current} />}

@@ -13,6 +13,7 @@
  */
 
 import { Title } from '@solidjs/meta';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 import { useParams } from '@solidjs/router';
 
 import { SessionAnalyticsPageView } from '~/pages/session-analytics/SessionAnalyticsPageView';
@@ -26,7 +27,7 @@ export default function AnalyticsSessionPage() {
   });
   return (
     <>
-      <Title>Session Analytics</Title>
+      <Title>{format(t`Session Analytics`)}</Title>
       <SessionAnalyticsPageView vm={vm} />
     </>
   );

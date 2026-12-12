@@ -72,7 +72,9 @@ export interface SiteModeRule {
    * Who wrote the rule and why, when it was not the operator by hand:
    * `site-pack:<extension>/<pack>` for a rule enabling a bundled site pack
    * wrote (SITE-AREQ4's stated reason). It never changes what the rule
-   * matches or allows. Port of `SiteRule::source` in Rust.
+   * matches or which requests its mode allows; it does keep the rule from
+   * reaching this machine's or its network's local addresses
+   * ({@link siteModesAdmitLocalHost}). Port of `SiteRule::source` in Rust.
    */
   source?: string;
 }
@@ -309,10 +311,8 @@ export function siteModeForUrl(policy: SitePolicy, url: string): SiteModeMatch |
 /**
  * The explicit `sites` entry that covers the host of `url` (the most
  * specific one), or `null` when none does: the policy's `default` is not an
- * entry, and a URL without a matchable network host has none. A browser the
- * daemon hosts for an agent session lets such an entry, when its mode is
- * not `operator-only`, reach this machine's or its network's local
- * addresses (`egress-proxy.ts`).
+ * entry, and a URL without a matchable network host has none. Covering is
+ * not enough to reach local addresses ({@link siteModesAdmitLocalHost}).
  */
 export function explicitSiteRuleFor(policy: SitePolicy, url: string): SiteModeRule | null {
   const host = normalizedUrlHost(url);
@@ -324,6 +324,43 @@ export function explicitSiteRuleFor(policy: SitePolicy, url: string): SiteModeRu
     }
   }
   return best;
+}
+
+/**
+ * Whether a browser the daemon hosts for an agent session may reach this
+ * machine's or its network's local addresses (loopback, private, link-local,
+ * this host's own interfaces) for `host`, by the profile's site modes
+ * (specs/Browser-Automation/Browser-Command.md § "From inside a sandbox";
+ * `egress-proxy.ts`). `host` is the destination as the egress proxy has it:
+ * a hostname, an IPv4 literal or an IPv6 literal with or without brackets.
+ *
+ * A mode is a permission to act on a site, not to reach this host's
+ * networks, so only an entry that is the operator's own statement that the
+ * profile is meant for exactly this host admits it:
+ *
+ * - its `site` is the host itself, normalized as the matcher normalizes a
+ *   request's host ({@link normalizedUrlHost}). A domain entry still gives
+ *   its subdomains its mode ({@link siteModeForUrl}), never this exception:
+ *   otherwise allowing a public site would let any of its subdomains whose
+ *   first DNS answer is an internal address reach that address;
+ * - it carries no `source`: an entry a site pack wrote when its Extension
+ *   was enabled names the pack's public domains, not the operator's
+ *   intranet;
+ * - its mode is `agent` or `read-only`; the policy's `default` is no entry.
+ *
+ * `undefined` (no site modes) and a host that cannot be matched admit
+ * nothing.
+ */
+export function siteModesAdmitLocalHost(policy: SitePolicy | undefined, host: string): boolean {
+  if (policy === undefined) return false;
+  // The proxy hands over a parsed host; anything that could make the URL
+  // below name another host than `host` is refused rather than reparsed.
+  if (host === '' || /[\s/\\@?#]/.test(host)) return false;
+  const authority = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
+  const normalized = normalizedUrlHost(`http://${authority}/`);
+  if (normalized === null) return false;
+  const rule = policy.sites.find(entry => entry.site === normalized);
+  return rule !== undefined && rule.source === undefined && rule.mode !== 'operator-only';
 }
 
 /** Whether `mode` lets an agent send a request with `method`. */

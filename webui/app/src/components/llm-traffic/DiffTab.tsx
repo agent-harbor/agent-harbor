@@ -9,6 +9,7 @@
  */
 
 import { createMemo, createSignal, For, Show, type JSX } from 'solid-js';
+import { format, t, tn } from '@agent-harbor/webui-shared/l10n';
 import { modelLabel } from '@agent-harbor/webui-shared/lib/model-display-name';
 
 import type { LlmTrafficExchangeDetail, LlmTrafficMessage } from '@agent-harbor/rest-client';
@@ -60,23 +61,30 @@ function DiffBlock(props: { entry: DiffEntry }): JSX.Element {
     <div data-diff={e().kind}>
       <button
         type="button"
-        class={`flex w-full items-center gap-2 py-0.5 text-left font-mono text-[11px] ${tone()}`}
+        class={`flex w-full items-center gap-2 py-0.5 text-start font-mono text-[11px] ${tone()}`}
         onClick={() => setOpen(v => !v)}
       >
         <span>{open() ? '▾' : '▸'}</span>
-        <span class="flex-none">{label()}</span>
-        <span class="truncate text-muted">{firstLine()}</span>
+        <span class="flex-none" dir="ltr">
+          {label()}
+        </span>
+        <span class="truncate text-muted" dir="auto">
+          {firstLine()}
+        </span>
       </button>
       <Show when={open()}>
         <Show
           when={e().kind === 'changed'}
           fallback={
-            <pre class="ml-4 max-h-60 overflow-auto whitespace-pre-wrap break-words font-mono text-[11px]">
+            <pre
+              class="ms-4 max-h-60 overflow-auto whitespace-pre-wrap break-words font-mono text-[11px]"
+              dir="auto"
+            >
               {messageText(entryMessage(e()))}
             </pre>
           }
         >
-          <pre class="ml-4 max-h-80 overflow-auto font-mono text-[11px]">
+          <pre class="ms-4 max-h-80 overflow-auto font-mono text-[11px]" dir="ltr">
             <For
               each={lineDiff(messageText(changedPair(e())[0]), messageText(changedPair(e())[1]))}
             >
@@ -100,6 +108,33 @@ function DiffBlock(props: { entry: DiffEntry }): JSX.Element {
   );
 }
 
+/** What the diff compares with: the other exchange's number, or nothing. */
+function comparedWithText(seq: number | undefined, picked: boolean): string {
+  if (seq === undefined)
+    return picked
+      ? format(t`Compared with nothing`)
+      : format(t`Compared with nothing (the previous request of the thread)`);
+  const number = `#${seq}`;
+  return picked
+    ? format(t({ comment: 'number is an exchange number such as #4' })`Compared with ${number}`)
+    : format(
+        t({
+          comment: 'number is an exchange number such as #4',
+        })`Compared with ${number} (the previous request of the thread)`,
+      );
+}
+
+function loadingText(seq: number | undefined): string {
+  const number = seq ?? '';
+  return format(t({ comment: 'number is an exchange sequence number' })`Loading #${number}…`);
+}
+
+function unchangedToggleText(showing: boolean, count: number): string {
+  return showing
+    ? format(tn('hide {$count} unchanged message', 'hide {$count} unchanged messages', { count }))
+    : format(tn('show {$count} unchanged message', 'show {$count} unchanged messages', { count }));
+}
+
 export function DiffTab(props: {
   detail: LlmTrafficExchangeDetail;
   /** The exchange compared with: the previous of the thread, or the one picked. */
@@ -121,11 +156,7 @@ export function DiffTab(props: {
     <div class="flex flex-col gap-2 p-2 text-xs" data-testid="diff-tab">
       <div class="flex flex-wrap items-center gap-2">
         <span class="text-secondary">
-          Compared with{' '}
-          <span class="font-semibold">
-            {props.other ? `#${props.other.summary.seq}` : 'nothing'}
-          </span>
-          {props.picked ? '' : ' (the previous request of the thread)'}
+          {comparedWithText(props.other?.summary.seq, props.picked)}
         </span>
         <button
           ref={compareButton}
@@ -134,7 +165,7 @@ export function DiffTab(props: {
           class="rounded-md px-2 py-0.5 text-[11px] text-secondary hover:bg-surface-hover hover:text-primary"
           onClick={() => setPickOpen(v => !v)}
         >
-          Compare with…
+          {format(t`Compare with…`)}
         </button>
         <Show when={props.picked}>
           <button
@@ -142,7 +173,7 @@ export function DiffTab(props: {
             class="text-[11px] text-brand hover:underline"
             onClick={() => props.onCompare(undefined)}
           >
-            previous of the thread
+            {format(t`previous of the thread`)}
           </button>
         </Show>
       </div>
@@ -150,7 +181,7 @@ export function DiffTab(props: {
         <PopupMenu
           anchor={compareButton!}
           onClose={() => setPickOpen(false)}
-          label="Compare with"
+          label={format(t`Compare with`)}
           align="left"
         >
           <div class="max-h-72 overflow-y-auto">
@@ -162,8 +193,10 @@ export function DiffTab(props: {
                     setPickOpen(false);
                   }}
                 >
-                  #{row.summary.seq} · {row.thread?.label} · {modelLabel(row.summary.model)} ·{' '}
-                  {compactNumber(row.prompt?.total)}
+                  <span dir="ltr">
+                    #{row.summary.seq} · {row.thread?.label} · {modelLabel(row.summary.model)} ·{' '}
+                    {compactNumber(row.prompt?.total)}
+                  </span>
                 </MenuItem>
               )}
             </For>
@@ -172,19 +205,21 @@ export function DiffTab(props: {
       </Show>
       <Show
         when={props.detail.conversation}
-        fallback={<p class="text-muted">The request has no parsed body to compare.</p>}
+        fallback={<p class="text-muted">{format(t`The request has no parsed body to compare.`)}</p>}
       >
         <Show
           when={props.other || props.otherLoading}
           fallback={
-            <p class="text-muted">The thread's first request: nothing before it to compare with.</p>
+            <p class="text-muted">
+              {format(t`The thread's first request: nothing before it to compare with.`)}
+            </p>
           }
         >
           <Show
             when={!props.otherLoading}
-            fallback={<p class="text-muted">Loading #{props.other?.summary.seq ?? ''}…</p>}
+            fallback={<p class="text-muted">{loadingText(props.other?.summary.seq)}</p>}
           >
-            <p class="font-mono text-[11px] text-secondary" data-testid="diff-summary">
+            <p class="font-mono text-[11px] text-secondary" data-testid="diff-summary" dir="ltr">
               {diffSummary(diff())}
             </p>
             <For each={entries()}>{entry => <DiffBlock entry={entry} />}</For>
@@ -194,8 +229,7 @@ export function DiffTab(props: {
                 class="self-start text-[11px] text-brand hover:underline"
                 onClick={() => setShowSame(v => !v)}
               >
-                {showSame() ? 'hide' : 'show'} {unchanged()} unchanged message
-                {unchanged() === 1 ? '' : 's'}
+                {unchangedToggleText(showSame(), unchanged())}
               </button>
             </Show>
           </Show>
