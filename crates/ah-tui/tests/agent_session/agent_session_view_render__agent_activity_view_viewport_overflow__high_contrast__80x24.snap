@@ -5,19 +5,19 @@ expression: snapshot
 ╔════════════════════════════════════════════════════════════════════════════════╗
 ║ Agent Activity  overflow-session  · Default                                    ║
 ║                                                                                ║
-║     ╭─────────╮                                          ╭───┬───┬───────╮     ║
-║   ╭─┤ THOUGHT ├──────────────────────────────────────────┤ ❐ │ ▼ │ --:-- ├─╮   ║
-║   │ ╰─────────╯                                          ╰───┴───┴───────╯ │   ║
-║   │ This is card number 13 with some content to make it longer             │   ║
-║   ╰────────────────────────────────────────────────────────────────────────╯   ║
-║     ╭─────────╮                                          ╭───┬───┬───────╮     ║
-║   ╭─┤ THOUGHT ├──────────────────────────────────────────┤ ❐ │ ▼ │ --:-- ├─╮   ║
-║   │ ╰─────────╯                                          ╰───┴───┴───────╯ │   ║
-║   │ This is card number 14 with some content to make it longer             │   ║
-║   ╰────────────────────────────────────────────────────────────────────────╯   ║
+║                                                                                ║
+║   THOUGHT This is card number 12 with some content to make it longer           ║
+║                                                                                ║
+║   THOUGHT This is card number 13 with some content to make it longer           ║
+║                                                                                ║
+║   THOUGHT This is card number 14 with some content to make it longer           ║
 ║    ╭──────────╮                                                                ║
 ║  ╭─┤ New Task ├─────────────────────────────────────────────────────────────╮  ║
 ║  │ ╰──────────╯                                                             │  ║
+║  │                                                                          │  ║
+║  │                                                                          │  ║
+║  │                                                                          │  ║
+║  │                                                                          │  ║
 ║  │                                                                          │  ║
 ║  │                                                                          │  ║
 ║  │                                                                          │  ║

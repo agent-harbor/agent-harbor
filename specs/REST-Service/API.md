@@ -3158,7 +3158,9 @@ the WebUI, the TUI and the CLI render one order instead of computing their own.
 The sessions are scoped as on `GET /api/v1/sessions`, including its `org_id`
 and `project_id` query filters. ☐ An `async_feedback` item whose request names
 no session (q6, operator 2026-12-04) has no `session`; it carries `taskId` and
-the task's title instead, its id is `feedback:<requestId>`, and its task is
+the task's title instead (✓ (ah-manager-questions q8, built with the item; _Approved 2026-12-11 by ZK (q8: async feedback inbox listing)._): the fields are
+`taskId` and `taskTitle`, and an item with a session carries neither), its id is
+`feedback:<requestId>`, and its task is
 scoped as on `GET /api/v1/tasks`
 ([Inbox-Prioritization.md → How the server serves it](../Inbox-Prioritization.md#how-the-server-serves-it)).
 _Approved 2026-12-10 by ZK (ah-manager-questions q6: sessionless inbox requests)._

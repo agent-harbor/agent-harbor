@@ -18,6 +18,7 @@ pub mod catalog;
 mod localizer;
 mod msg;
 pub mod negotiate;
+pub mod process;
 pub mod pseudo;
 #[doc(hidden)]
 pub mod shared;
@@ -29,6 +30,8 @@ mod files;
 pub mod build;
 #[cfg(feature = "build")]
 pub mod extract;
+#[cfg(feature = "build")]
+pub mod slint_tr;
 
 pub use ah_l10n_macros::{t, tn};
 pub use localizer::{
