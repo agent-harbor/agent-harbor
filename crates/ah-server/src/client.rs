@@ -744,14 +744,25 @@ async fn ensure_daemon_running_after_lock<S: Spawner>(
             // binary is never replaced by a client of another build (a
             // Nix-store or activation-store build), whose identity the
             // desktop grants do not follow.
-            let substitute = substitute.or_else(|| {
-                bundle_daemon_kept(
-                    cfg!(target_os = "macos"),
-                    mismatched && running,
-                    &opts,
-                    &pf.version,
-                )
-            });
+            let substitute = substitute
+                .or_else(|| {
+                    bundle_daemon_kept(
+                        cfg!(target_os = "macos"),
+                        mismatched && running,
+                        &opts,
+                        &pf.version,
+                    )
+                })
+                // Host tools alone never replace a macOS daemon
+                // (specs/Live-Upgrades.md § Daemon replacement (LU-M2)).
+                .or_else(|| {
+                    host_tools_drift_kept(
+                        cfg!(target_os = "macos"),
+                        mismatched && running,
+                        opts.expected_version.as_deref(),
+                        &pf.version,
+                    )
+                });
             // A live daemon of another build is replaced only when that moves
             // the host to its current build (`crate::current_build`).
             let replacement = if mismatched && running && substitute.is_none() {
@@ -1191,6 +1202,73 @@ fn bundle_daemon_kept(
     (bundle_rule_applies && live_mismatch)
         .then(|| bundle_daemon_keep_reason(opts, daemon_version))
         .flatten()
+}
+
+/// Why a strict client keeps a live daemon whose payload identity differs
+/// from its own (`live_mismatch`) only in the host tools (the
+/// `runtime-tools` part), when it does: only where the rule applies
+/// (`macos_rule_applies`), and then with the difference to log.
+/// specs/Live-Upgrades.md § Daemon replacement (LU-M2), "Host tools alone
+/// never replace a macOS daemon" (approved 2026-12-12): launchd starts the
+/// replacement with the LaunchAgent's environment, not the client's, so the
+/// replacement would resolve the same tools as the daemon it replaced, and
+/// every launch from a shell with other tools on its `PATH` would restart the
+/// daemon again. Elsewhere the "same package" rule (OD-18) decides. A
+/// separate function so the macOS decision is tested on every host.
+fn host_tools_drift_kept(
+    macos_rule_applies: bool,
+    live_mismatch: bool,
+    expected_version: Option<&str>,
+    daemon_version: &str,
+) -> Option<String> {
+    if !(macos_rule_applies && live_mismatch) {
+        return None;
+    }
+    let expected_version = expected_version?;
+    if !payload_version_matches(
+        daemon_version,
+        expected_version,
+        PayloadVersionMatch::AllowRuntimeToolDrift,
+    ) {
+        return None;
+    }
+    Some(format!(
+        "live daemon differs from this client's build only in the host tools on PATH ({}); \
+         keeping it: on macOS launchd would start a replacement with the LaunchAgent's \
+         environment, which resolves the same tools as this daemon",
+        runtime_tool_differences(daemon_version, expected_version)
+    ))
+}
+
+/// The host tools the `runtime-tools` parts of two payload identities resolve
+/// differently, as `tool: daemon <path>, client <path>` (`<missing>` where a
+/// side resolves none), for the log line of [`host_tools_drift_kept`].
+fn runtime_tool_differences(daemon_version: &str, client_version: &str) -> String {
+    fn tools(version: &str) -> std::collections::BTreeMap<&str, &str> {
+        version
+            .split_once("|runtime-tools:")
+            .map(|(_, tools)| tools)
+            .unwrap_or_default()
+            .split(',')
+            .filter_map(|entry| entry.split_once('='))
+            .collect()
+    }
+    let daemon = tools(daemon_version);
+    let client = tools(client_version);
+    let names: std::collections::BTreeSet<&str> =
+        daemon.keys().chain(client.keys()).copied().collect();
+    let differences: Vec<String> = names
+        .into_iter()
+        .filter(|name| daemon.get(name) != client.get(name))
+        .map(|name| {
+            format!(
+                "{name}: daemon {}, client {}",
+                daemon.get(name).copied().unwrap_or("<missing>"),
+                client.get(name).copied().unwrap_or("<missing>")
+            )
+        })
+        .collect();
+    differences.join("; ")
 }
 
 /// [`crate::exec_handover::app_bundle_keep_reason`] for the build the client
@@ -2631,6 +2709,56 @@ mod tests {
         opts.expected_version = Some(bundle_daemon.replace("<missing>", "/x"));
         opts.spawn_args = vec!["/Applications/Agent Harbor.app/Contents/Resources/cli/ah".into()];
         assert_eq!(bundle_daemon_kept(true, true, &opts, bundle_daemon), None);
+    }
+
+    /// "Host tools alone never replace a macOS daemon" (specs/Live-Upgrades.md
+    /// § Daemon replacement (LU-M2), approved 2026-12-12), decided on any
+    /// host: the identities of the m4 incident of 2026-12-11 once the daemon
+    /// names the bundle, a client of the same bundle build whose `PATH`
+    /// resolves Docker and Lima while launchd's does not. A strict client on
+    /// macOS keeps that daemon and logs which tools differ; off macOS the
+    /// decision is left to the rules there (OD-18), and a daemon that differs
+    /// in more than the host tools is not kept by this rule.
+    #[test]
+    fn host_tools_alone_never_replace_a_macos_daemon() {
+        let daemon = "0.6.26-dev|bin:/Applications/Agent Harbor.app/Contents/Resources/cli/ah:16777232:5:9000:1765400000:0|runtime-tools:docker=<missing>,limactl=<missing>,ssh=/usr/bin/ssh";
+        let client = "0.6.26-dev|bin:/Applications/Agent Harbor.app/Contents/Resources/cli/ah:16777232:5:9000:1765400000:0|runtime-tools:docker=/opt/homebrew/bin/docker,limactl=/opt/homebrew/bin/limactl,ssh=/usr/bin/ssh";
+
+        let kept = host_tools_drift_kept(true, true, Some(client), daemon);
+        let note =
+            kept.expect("a strict macOS client must keep a daemon differing only in host tools");
+        assert!(
+            note.contains("docker") && note.contains("/opt/homebrew/bin/docker"),
+            "the note names each differing tool and both resolutions: {note}"
+        );
+        assert!(note.contains("limactl"), "{note}");
+        assert!(
+            !note.contains("ssh"),
+            "a tool both resolve alike is not a difference: {note}"
+        );
+
+        assert_eq!(
+            host_tools_drift_kept(false, true, Some(client), daemon),
+            None,
+            "off macOS the OD-18 rules decide, unchanged"
+        );
+        assert_eq!(
+            host_tools_drift_kept(true, false, Some(client), daemon),
+            None,
+            "a matching or dead daemon needs no keep decision"
+        );
+        assert_eq!(host_tools_drift_kept(true, true, None, daemon), None);
+        // Another binary (another build) is not a host-tool difference.
+        let other_build = client.replace(":9000:", ":9001:");
+        assert_eq!(
+            host_tools_drift_kept(true, true, Some(&other_build), daemon),
+            None
+        );
+        let other_version = client.replace("0.6.26-dev", "0.6.27");
+        assert_eq!(
+            host_tools_drift_kept(true, true, Some(&other_version), daemon),
+            None
+        );
     }
 
     /// AQ7 review, defect 2: after an in-place hand-over fell back, the daemon
