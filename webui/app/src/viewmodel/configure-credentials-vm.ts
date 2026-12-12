@@ -43,6 +43,7 @@ import type {
   ConnectorDeclaredCredentialNode,
   DeclaredCredentialRole,
 } from '@agent-harbor/rest-client';
+import { format, t, tn } from '@agent-harbor/webui-shared/l10n';
 import type { ConnectorCard } from './department-connectors-vm';
 import type { CredentialHealth, CredentialRow } from './connector-credential-health-vm';
 
@@ -116,41 +117,44 @@ export function sealingRoute(kind: string): SealingRoute {
   return kind === 'oauth_subscription' ? 'oauth-sign-in' : 'prompted-secret';
 }
 
-/** What a kind's secret is called in prose. */
-function secretNoun(kind: string): string {
-  switch (kind) {
-    case 'api_key':
-      return 'API key';
-    case 'bearer_token':
-      return 'token';
-    default:
-      return 'secret';
-  }
-}
-
 /** How the command obtains the secret; never asks for it on this page. */
 export function routeText(kind: string): string {
   if (sealingRoute(kind) === 'oauth-sign-in') {
-    return (
-      'OAuth: replace <ID> with the client id of the application you registered with the ' +
-      'provider; where `ah credentials add` has a sign-in for the service it opens the ' +
-      "provider's sign-in and seals the token bundle, otherwise it prompts for a token " +
-      'obtained elsewhere. The vault passphrase is asked in the terminal.'
+    // The command's name is code, kept out of the translated text.
+    const command = '`ah credentials add`';
+    return format(
+      t({
+        comment:
+          '<ID> is the placeholder in the command shown above it, kept as written; command is the CLI command `ah credentials add`',
+      })`OAuth: replace <ID> with the client id of the application you registered with the provider; where ${command} has a sign-in for the service it opens the provider's sign-in and seals the token bundle, otherwise it prompts for a token obtained elsewhere. The vault passphrase is asked in the terminal.`,
     );
   }
-  return (
-    `The command prompts in the terminal for the ${secretNoun(kind)} and the vault passphrase, ` +
-    'then seals it. Never paste the secret into this page.'
-  );
+  // One whole sentence per kind of secret, so each can be worded in full.
+  switch (kind) {
+    case 'api_key':
+      return format(
+        t`The command prompts in the terminal for the API key and the vault passphrase, then seals it. Never paste the secret into this page.`,
+      );
+    case 'bearer_token':
+      return format(
+        t`The command prompts in the terminal for the token and the vault passphrase, then seals it. Never paste the secret into this page.`,
+      );
+    default:
+      return format(
+        t`The command prompts in the terminal for the secret and the vault passphrase, then seals it. Never paste the secret into this page.`,
+      );
+  }
 }
 
 /** Who uses a credential of this role. */
 export function roleText(role: CredentialRole): string {
   return role === 'session'
-    ? "Session credential: a launch with this connector gives the agent's session only a " +
-        'placeholder; the broker releases the secret to the allowed hosts.'
-    : 'Executor-only, write-scoped: only the server’s executor of an approved call uses it, ' +
-        'never an agent session. Approved calls fail while it is not sealed.';
+    ? format(
+        t`Session credential: a launch with this connector gives the agent's session only a placeholder; the broker releases the secret to the allowed hosts.`,
+      )
+    : format(
+        t`Executor-only, write-scoped: only the server’s executor of an approved call uses it, never an agent session. Approved calls fail while it is not sealed.`,
+      );
 }
 
 /**
@@ -210,20 +214,112 @@ function step(
   };
 }
 
-function plural(count: number, noun: string): string {
-  return `${count} ${noun}${count === 1 ? '' : 's'}`;
+/** Where the steps of one role stand, as far as the server reports it. */
+type RoleState =
+  | { kind: 'checking' }
+  | { kind: 'not-reported' }
+  | { kind: 'unavailable' }
+  | { kind: 'reported'; ready: number };
+
+function roleState(steps: WizardStep[]): RoleState {
+  if (steps.some(s => s.status.kind === 'checking')) return { kind: 'checking' };
+  if (steps.some(s => s.status.kind === 'not-reported')) return { kind: 'not-reported' };
+  if (steps.some(s => s.status.kind === 'unavailable')) return { kind: 'unavailable' };
+  const ready = steps.filter(s => s.status.kind === 'reported' && s.status.ready).length;
+  return { kind: 'reported', ready };
 }
 
-/** The summary of the steps of one role, e.g. "1 of 2 session credentials ready". */
-function summarizeRole(steps: WizardStep[], noun: string): string {
-  const what = plural(steps.length, noun);
-  if (steps.some(s => s.status.kind === 'checking')) return `${what}: checking`;
-  if (steps.some(s => s.status.kind === 'not-reported')) {
-    return `${what} (status not reported by this server)`;
+/**
+ * The summary of the session steps, e.g. "1 of 2 session credentials ready".
+ * Each state and role is one whole message, pluralised on the step count.
+ */
+function summarizeSession(steps: WizardStep[]): string {
+  const count = steps.length;
+  const state = roleState(steps);
+  switch (state.kind) {
+    case 'checking':
+      return format(
+        tn('{$count} session credential: checking', '{$count} session credentials: checking', {
+          count,
+        }),
+      );
+    case 'not-reported':
+      return format(
+        tn(
+          '{$count} session credential (status not reported by this server)',
+          '{$count} session credentials (status not reported by this server)',
+          { count },
+        ),
+      );
+    case 'unavailable':
+      return format(
+        tn(
+          '{$count} session credential: status unavailable',
+          '{$count} session credentials: status unavailable',
+          {
+            count,
+          },
+        ),
+      );
+    case 'reported': {
+      const ready = state.ready;
+      return format(
+        tn(
+          '{$ready} of {$count} session credential ready',
+          '{$ready} of {$count} session credentials ready',
+          {
+            count,
+            ready,
+          },
+        ),
+      );
+    }
   }
-  if (steps.some(s => s.status.kind === 'unavailable')) return `${what}: status unavailable`;
-  const ready = steps.filter(s => s.status.kind === 'reported' && s.status.ready).length;
-  return `${ready} of ${what} ready`;
+}
+
+/** The summary of the executor steps, e.g. "0 of 1 executor credential ready". */
+function summarizeExecutor(steps: WizardStep[]): string {
+  const count = steps.length;
+  const state = roleState(steps);
+  switch (state.kind) {
+    case 'checking':
+      return format(
+        tn('{$count} executor credential: checking', '{$count} executor credentials: checking', {
+          count,
+        }),
+      );
+    case 'not-reported':
+      return format(
+        tn(
+          '{$count} executor credential (status not reported by this server)',
+          '{$count} executor credentials (status not reported by this server)',
+          { count },
+        ),
+      );
+    case 'unavailable':
+      return format(
+        tn(
+          '{$count} executor credential: status unavailable',
+          '{$count} executor credentials: status unavailable',
+          {
+            count,
+          },
+        ),
+      );
+    case 'reported': {
+      const ready = state.ready;
+      return format(
+        tn(
+          '{$ready} of {$count} executor credential ready',
+          '{$ready} of {$count} executor credentials ready',
+          {
+            count,
+            ready,
+          },
+        ),
+      );
+    }
+  }
 }
 
 /** The summary line of a model. */
@@ -231,13 +327,24 @@ function summarize(steps: WizardStep[]): string {
   const session = steps.filter(s => s.role === 'session');
   const executor = steps.filter(s => s.role === 'executor');
   if (session.length === 0 && executor.length === 0) {
-    return 'This connector declares no credentials: there is nothing to set up.';
+    return format(t`This connector declares no credentials: there is nothing to set up.`);
   }
-  const parts = [
-    session.length > 0 ? summarizeRole(session, 'session credential') : 'no session credentials',
-  ];
-  if (executor.length > 0) parts.push(summarizeRole(executor, 'executor credential'));
-  return `${parts.join('; ')}.`;
+  const sessionPart =
+    session.length > 0 ? summarizeSession(session) : format(t`no session credentials`);
+  if (executor.length === 0) {
+    return format(
+      t({
+        comment: 'The connector summary line: where its session credentials stand',
+      })`${sessionPart}.`,
+    );
+  }
+  const executorPart = summarizeExecutor(executor);
+  return format(
+    t({
+      comment:
+        'The connector summary line: where its session credentials stand; where its executor credentials stand',
+    })`${sessionPart}; ${executorPart}.`,
+  );
 }
 
 /**
@@ -276,14 +383,17 @@ export function configureCredentialsModel(
 export function statusLabel(status: WizardCredentialStatus): string {
   switch (status.kind) {
     case 'checking':
-      return 'checking…';
+      return format(t`checking…`);
     case 'reported':
-      return status.ready ? 'ready' : (status.problem ?? status.state);
+      // The problem and the state are the server's words, shown as sent.
+      return status.ready
+        ? format(t({ comment: 'A credential is ready to use' })`ready`)
+        : (status.problem ?? status.state);
     case 'unavailable':
-      return 'status unavailable';
+      return format(t`status unavailable`);
     case 'not-reported':
-      return 'status not reported by this server';
+      return format(t`status not reported by this server`);
     case 'not-in-status':
-      return 'not in the server’s credential status';
+      return format(t`not in the server’s credential status`);
   }
 }

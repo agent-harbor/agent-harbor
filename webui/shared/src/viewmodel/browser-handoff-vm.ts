@@ -28,6 +28,8 @@
  * all I/O through injected callbacks, so it is tested deterministically.
  */
 
+import { format, t } from '../l10n';
+
 // =============================================================================
 // Wire types (the subset of `ah_notification_routing::Notification` used here)
 // =============================================================================
@@ -144,13 +146,13 @@ export function handoffResponseBody(choice: HandoffChoice): HandoffResponseBody 
 export function handoffKindLabel(kind: string): string {
   switch (kind) {
     case 'AutomationCaptcha':
-      return 'Captcha';
+      return format(t({ ctx: 'browser handoff kind' })`Captcha`);
     case 'AutomationTwoFactor':
-      return 'Second factor';
+      return format(t({ ctx: 'browser handoff kind' })`Second factor`);
     case 'AutomationLoginExpired':
-      return 'Sign-in needed';
+      return format(t({ ctx: 'browser handoff kind' })`Sign-in needed`);
     default:
-      return 'Needs a look';
+      return format(t({ ctx: 'browser handoff kind' })`Needs a look`);
   }
 }
 
@@ -175,15 +177,37 @@ export function isFinishedBrowserHandoff(notification: RoutedNotification): bool
 /** `secs` as a short duration: `45 s`, `3 min 5 s`, `2 h 10 min`. */
 export function formatHandoffDuration(secs: number): string {
   const total = Math.max(0, Math.round(secs));
-  if (total < 60) return `${total} s`;
-  if (total < 3600) {
-    const rest = total % 60;
-    return rest === 0 ? `${Math.floor(total / 60)} min` : `${Math.floor(total / 60)} min ${rest} s`;
+  if (total < 60) {
+    const seconds = total;
+    return format(
+      t({ comment: 'seconds: a whole number of seconds ("s" abbreviates seconds)' })`${seconds} s`,
+    );
   }
+  if (total < 3600) {
+    const minutes = Math.floor(total / 60);
+    const seconds = total % 60;
+    return seconds === 0
+      ? format(
+          t({
+            comment: 'minutes: a whole number of minutes ("min" abbreviates minutes)',
+          })`${minutes} min`,
+        )
+      : format(
+          t({
+            comment: 'minutes, seconds: whole minutes and seconds ("min" and "s" abbreviate them)',
+          })`${minutes} min ${seconds} s`,
+        );
+  }
+  // Hours are unbounded: pre-formatted so English keeps its ungrouped digits.
+  const hours = String(Math.floor(total / 3600));
   const minutes = Math.floor((total % 3600) / 60);
   return minutes === 0
-    ? `${Math.floor(total / 3600)} h`
-    : `${Math.floor(total / 3600)} h ${minutes} min`;
+    ? format(t({ comment: 'hours: a whole number of hours ("h" abbreviates hours)' })`${hours} h`)
+    : format(
+        t({
+          comment: 'hours, minutes: whole hours and minutes ("h" and "min" abbreviate them)',
+        })`${hours} h ${minutes} min`,
+      );
 }
 
 /** Seconds from `from` to `to` (RFC 3339 strings), or `undefined`. */
@@ -209,17 +233,17 @@ export interface HandoffTiming {
 export function handoffOutcomeLabel(outcome: string | undefined): string {
   switch (outcome) {
     case 'done':
-      return 'Done';
+      return format(t({ ctx: 'browser handoff outcome' })`Done`);
     case 'declined':
-      return 'Declined';
+      return format(t({ ctx: 'browser handoff outcome' })`Declined`);
     case 'timeout':
-      return 'Expired';
+      return format(t({ ctx: 'browser handoff outcome' })`Expired`);
     case 'cancelled':
-      return 'Withdrawn';
+      return format(t({ ctx: 'browser handoff outcome' })`Withdrawn`);
     case 'failed':
-      return 'Failed';
+      return format(t({ ctx: 'browser handoff outcome' })`Failed`);
     default:
-      return 'Pending';
+      return format(t({ ctx: 'browser handoff outcome' })`Pending`);
   }
 }
 
@@ -243,41 +267,88 @@ export function handoffTimings(m: HandoffMeasurements | undefined, now: Date): H
     : m.challenge_raised_at;
   // While nobody has taken over, the request says how long it has waited.
   const stillWaiting = !m.taken_over_at && !m.finished_at && waited !== undefined;
+  let requestedValue = at;
+  if (stillWaiting) {
+    const duration = formatHandoffDuration(waited);
+    requestedValue = format(
+      t({
+        comment:
+          'at: the time the handoff was requested; duration: how long it has waited (e.g. "3 min 5 s")',
+      })`${at} · waiting ${duration}`,
+    );
+  }
   timings.push({
     key: 'requested',
-    label: 'Requested',
-    value: stillWaiting ? `${at} · waiting ${formatHandoffDuration(waited)}` : at,
+    label: format(t({ ctx: 'browser handoff timing' })`Requested`),
+    value: requestedValue,
   });
   if (m.taken_over_at) {
-    const via = m.takeover_via === 'response' ? 'answered without the view' : 'in the live view';
+    const via =
+      m.takeover_via === 'response'
+        ? format(t`answered without the view`)
+        : format(t`in the live view`);
+    let takenOverValue = via;
+    if (waited !== undefined) {
+      const duration = formatHandoffDuration(waited);
+      takenOverValue = format(
+        t({
+          comment:
+            'duration: how long the request waited (e.g. "3 min 5 s"); via: "in the live view" or "answered without the view"',
+        })`after ${duration} (${via})`,
+      );
+    }
     timings.push({
       key: 'taken_over',
-      label: 'Taken over',
-      value: waited === undefined ? via : `after ${formatHandoffDuration(waited)} (${via})`,
+      label: format(t({ ctx: 'browser handoff timing' })`Taken over`),
+      value: takenOverValue,
     });
     const person = m.person_secs ?? secondsBetween(m.taken_over_at, m.finished_at ?? nowIso);
     if (person !== undefined) {
+      const duration = formatHandoffDuration(person);
       timings.push({
         key: 'person',
-        label: "Person's time",
+        label: format(t`Person's time`),
         value: m.finished_at
-          ? formatHandoffDuration(person)
-          : `${formatHandoffDuration(person)} so far`,
+          ? duration
+          : format(
+              t({
+                comment: 'duration: the person\'s time on the handoff so far (e.g. "3 min 5 s")',
+              })`${duration} so far`,
+            ),
       });
     }
   }
   if (m.finished_at) {
     const total = secondsBetween(m.challenge_raised_at, m.finished_at);
-    const completed =
+    const outcome = handoffOutcomeLabel(m.outcome);
+    let ended = outcome;
+    if (total !== undefined) {
+      const duration = formatHandoffDuration(total);
+      ended = format(
+        t({
+          comment:
+            'outcome: how the handoff ended (Done, Declined, …); duration: its total time (e.g. "3 min 5 s")',
+        })`${outcome} after ${duration}`,
+      );
+    }
+    const finishedValue =
       m.completed === true
-        ? ' · flow completed'
+        ? format(
+            t({
+              comment: 'ended: how and when the handoff ended (e.g. "Done after 3 min")',
+            })`${ended} · flow completed`,
+          )
         : m.completed === false
-          ? ' · flow not completed'
-          : '';
+          ? format(
+              t({
+                comment: 'ended: how and when the handoff ended (e.g. "Done after 3 min")',
+              })`${ended} · flow not completed`,
+            )
+          : ended;
     timings.push({
       key: 'finished',
-      label: 'Finished',
-      value: `${handoffOutcomeLabel(m.outcome)}${total === undefined ? '' : ` after ${formatHandoffDuration(total)}`}${completed}`,
+      label: format(t({ ctx: 'browser handoff timing' })`Finished`),
+      value: finishedValue,
     });
   }
   return timings;
@@ -295,11 +366,19 @@ function statusOf(error: unknown): number | undefined {
 /** The message shown for a refused or failed answer. */
 export function answerErrorMessage(error: unknown): string {
   if (statusOf(error) === 403) {
-    return 'The daemon refused the answer: sign in to the WebUI as the person and try again.';
+    return format(
+      t`The daemon refused the answer: sign in to the WebUI as the person and try again.`,
+    );
   }
-  return error instanceof Error && error.message
-    ? `Could not send the answer: ${error.message}`
-    : 'Could not send the answer.';
+  if (error instanceof Error && error.message) {
+    const detail = error.message;
+    return format(
+      t({
+        comment: 'detail: the error message from the server or network, in English',
+      })`Could not send the answer: ${detail}`,
+    );
+  }
+  return format(t`Could not send the answer.`);
 }
 
 // =============================================================================

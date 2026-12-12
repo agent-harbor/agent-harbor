@@ -357,6 +357,24 @@ fn require_automation_host(world: &World) {
     }
 }
 
+/// Add to the test profile an `agent` site rule for `site` as enabling a
+/// site pack writes it (SITE-AREQ4): carrying the pack as its `source`.
+fn add_pack_written_site_rule(world: &World, site: &str) {
+    let path = world.profiles_dir.join(PROFILE).join("metadata.json");
+    let mut metadata: Value =
+        serde_json::from_str(&fs::read_to_string(&path).expect("read metadata.json"))
+            .expect("metadata.json is JSON");
+    metadata["siteModes"]["sites"]
+        .as_array_mut()
+        .expect("the profile's site rules")
+        .push(json!({
+            "site": site,
+            "mode": "agent",
+            "source": "site-pack:example-extension/supplier",
+        }));
+    fs::write(&path, serde_json::to_string_pretty(&metadata).unwrap()).expect("metadata.json");
+}
+
 // ---------------------------------------------------------------------------
 // Fixture sites
 // ---------------------------------------------------------------------------
@@ -3095,10 +3113,18 @@ fn browser_handoff_inside_the_real_macos_agent_sandbox() {
 /// `*.localhost` name, by `goto` and by `fetch`, and so is the named site's
 /// own port under a name the profile does not name; every refusal is a
 /// `network_refused` event. The site the profile names stays reachable.
+///
+/// A site mode is not network authority (milestone AQ6; Browser-Command.md
+/// § "From inside a sandbox"): a subdomain of the operator's
+/// `shop.localhost` entry keeps that entry's mode but is refused on
+/// loopback, and so are an entry a site pack wrote (`source`) and its
+/// subdomain, although all of them are of mode `agent`; only
+/// `shop.localhost` itself reaches the loopback site.
 #[test]
 fn a_session_browser_reaches_no_local_service_its_profile_does_not_name() {
     let world = World::new("a_session_browser_reaches_no_local_service_its_profile_does_not_name");
     require_automation_host(&world);
+    add_pack_written_site_rule(&world, "supplier.localhost");
     let site = challenge_site();
     let other = challenge_site();
     let daemon = Daemon::start(&world, &world.tmp.path().join("daemon/daemon.sqlite"));
@@ -3109,6 +3135,13 @@ fn a_session_browser_reaches_no_local_service_its_profile_does_not_name() {
         format!("http://dev.localhost:{}/item", other.port),
         format!("http://127.0.0.1:{}/item", site.port),
         format!("http://[::1]:{}/item", other.port),
+        // A subdomain of the operator's entry, on another loopback service
+        // and on the named site's own port.
+        format!("http://a.shop.localhost:{}/item", other.port),
+        format!("http://a.shop.localhost:{}/item?via=subdomain", site.port),
+        // The pack-written entry itself and its subdomain.
+        format!("http://supplier.localhost:{}/item", other.port),
+        format!("http://a.supplier.localhost:{}/item", other.port),
     ];
     let script = format!(
         r#"
@@ -3163,6 +3196,9 @@ return {{ reached, lot, codes }};
     }
     if other.saw("GET", "/item") {
         world.fail("a refused request reached the other loopback service");
+    }
+    if site.saw("GET", "/item?via=subdomain") {
+        world.fail("a subdomain of the profile's entry reached the named site on loopback");
     }
     let codes = payload["codes"].as_array().cloned().unwrap_or_default();
     if codes.len() != 2 * targets.len() || codes.iter().any(|code| code != "NETWORK_REFUSED") {

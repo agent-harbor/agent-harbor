@@ -10,11 +10,27 @@
  * supplies a stand-in.
  */
 
+import type { SignInNotice } from '@agent-harbor/webui-shared/components/sign-in/index';
+import { format, t, type Msg } from '@agent-harbor/webui-shared/l10n';
+
 import type { EnrolOutcome, PasskeyOutcome, SignInMethods } from '../../lib/passkey-sign-in';
 import type { PasswordSignInOutcome } from '../../lib/password-sign-in';
 
 /** What the page says when the hub does not answer. */
-export const UNREACHABLE_MESSAGE = 'The hub could not be reached. Try again.';
+export const UNREACHABLE_MESSAGE: Msg = t`The hub could not be reached. Try again.`;
+
+/**
+ * A sign-in notice as the viewmodels hold it: the text is a message, formatted
+ * only when the page reads it (`formatNotice`), so a locale change re-renders
+ * it. Text that arrives already formatted (a lib helper, a server reason) is
+ * carried with `verbatim`.
+ */
+export type SignInNoticeMsg = Omit<SignInNotice, 'text'> & { text: Msg };
+
+/** The view's notice for a viewmodel's message notice. */
+export function formatNotice(notice: SignInNoticeMsg | null): SignInNotice | null {
+  return notice === null ? null : { ...notice, text: format(notice.text) };
+}
 
 export interface SignInPageServices {
   /** The sign-in methods the hub offers (`GET /api/v1/auth/webui/sign-in`). */

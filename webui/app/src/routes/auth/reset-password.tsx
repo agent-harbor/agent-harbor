@@ -13,6 +13,7 @@
  */
 
 import { Title } from '@solidjs/meta';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 import { useNavigate, useSearchParams } from '@solidjs/router';
 
 import { AuthFormPageView } from '~/pages/auth/AuthFormPageView';
@@ -33,7 +34,7 @@ export default function ResetPasswordRoute() {
   });
   return (
     <>
-      <Title>Password Reset - Agent Harbor</Title>
+      <Title>{format(t`Password Reset - Agent Harbor`)}</Title>
       <AuthFormPageView vm={vm} />
     </>
   );

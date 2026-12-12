@@ -12,6 +12,7 @@
  */
 
 import type { SessionEvent } from '@agent-harbor/rest-client';
+import { format, t } from '../l10n';
 import { modelLabel } from '../lib/model-display-name.js';
 
 // =============================================================================
@@ -38,24 +39,44 @@ export function deriveSubAgentStatus(events: SessionEvent[]): SubAgentStatus {
 
 /** Summarize the latest activity from inner events */
 export function summarizeLatestActivity(events: SessionEvent[]): string {
-  if (events.length === 0) return 'Starting...';
+  if (events.length === 0) return format(t`Starting...`);
   const last = events[events.length - 1]!;
   switch (last.type) {
-    case 'thinking':
-      return `Thinking: ${truncate((last as any).thought, 60)}`;
-    case 'tool_execution':
-      return `Using: ${(last as any).tool_name ?? (last as any).toolName}`;
-    case 'file_edit':
-      return `Editing: ${(last as any).filePath ?? (last as any).file_path}`;
-    case 'file_read':
-      return `Reading: ${(last as any).filePath ?? (last as any).file_path}`;
+    case 'thinking': {
+      const thought = truncate((last as any).thought, 60);
+      return format(
+        t({ comment: 'thought: the start of the agent reasoning text' })`Thinking: ${thought}`,
+      );
+    }
+    case 'tool_execution': {
+      const tool = (last as any).tool_name ?? (last as any).toolName;
+      return format(
+        t({ comment: 'tool: the name of the tool the sub-agent runs' })`Using: ${tool}`,
+      );
+    }
+    case 'file_edit': {
+      const path = (last as any).filePath ?? (last as any).file_path;
+      return format(t({ comment: 'path: the file path being edited' })`Editing: ${path}`);
+    }
+    case 'file_read': {
+      const path = (last as any).filePath ?? (last as any).file_path;
+      return format(t({ comment: 'path: the file path being read' })`Reading: ${path}`);
+    }
     case 'user_input':
-      return 'Received user input';
-    case 'status':
-      return `Status: ${(last as any).status}`;
-    case 'llm_request':
-      return `LLM: ${modelLabel((last as any).model) || 'model unknown'}`;
+      return format(t`Received user input`);
+    case 'status': {
+      // The status word is the server's machine value, shown as it is.
+      const status = (last as any).status;
+      return format(
+        t({ comment: 'status: the raw status key reported by the agent' })`Status: ${status}`,
+      );
+    }
+    case 'llm_request': {
+      const model = modelLabel((last as any).model) || format(t`model unknown`);
+      return format(t({ comment: 'model: the display name of the language model' })`LLM: ${model}`);
+    }
     default:
+      // Unknown event types show their machine name, which is not translated.
       return last.type.replace(/_/g, ' ');
   }
 }

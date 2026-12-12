@@ -185,6 +185,9 @@ export function ComposerField(props: ComposerFieldProps): JSX.Element {
         onClick={() => report()}
         onScroll={event => setScrollTop(event.currentTarget.scrollTop)}
         placeholder={props.placeholder}
+        // The prompt's own script decides its direction; the ghost text
+        // (GhostText) mirrors the same text with the same rule.
+        dir="auto"
         disabled={props.disabled}
         keepBottom={props.keepBottom}
         class={props.class}

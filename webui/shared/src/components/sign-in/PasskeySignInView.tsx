@@ -22,11 +22,18 @@ import {
   type SignInNotice,
 } from './SignInParts.js';
 import { SignInShell } from './SignInShell.js';
-import { SIGN_IN_CONTEXT } from './PasswordSignInView.js';
+import {
+  signInContext,
+  signInWithPasskeyLabel,
+  waitingForPasskeyLabel,
+} from './PasswordSignInView.js';
+import { format, t } from '../../l10n';
 
 /** The secure-context warning, word for word as the page has always said it. */
-export const PASSKEY_INSECURE_WARNING =
-  'A passkey needs this page to be opened over HTTPS, or on this computer at localhost. Open the hub over HTTPS to use a passkey.';
+export const passkeyInsecureWarning = (): string =>
+  format(
+    t`A passkey needs this page to be opened over HTTPS, or on this computer at localhost. Open the hub over HTTPS to use a passkey.`,
+  );
 
 /** The insecure-origin warning's id: the disabled button names it as its reason. */
 const INSECURE_ID = 'sign-in-insecure-origin';
@@ -62,10 +69,10 @@ export interface PasskeySignInViewProps {
 export function PasskeySignInView(props: PasskeySignInViewProps): JSX.Element {
   const waiting = () => (props.waitSeconds ?? 0) > 0;
   return (
-    <SignInShell heading="Sign in with a passkey" context={props.context ?? SIGN_IN_CONTEXT}>
+    <SignInShell heading={signInWithPasskeyLabel()} context={props.context ?? signInContext()}>
       <Show when={!props.secure}>
         <SignInMessage id={INSECURE_ID} tone="warning" testId="sign-in-insecure-origin">
-          {PASSKEY_INSECURE_WARNING}
+          {passkeyInsecureWarning()}
         </SignInMessage>
       </Show>
       <Show
@@ -74,19 +81,19 @@ export function PasskeySignInView(props: PasskeySignInViewProps): JSX.Element {
         }
       >
         <SignInMessage tone="info" role="status">
-          Passkey sign-in is not set up on this hub.
+          {format(t`Passkey sign-in is not set up on this hub.`)}
         </SignInMessage>
       </Show>
       <Show when={props.bothFactors}>
         <SignInMessage
           tone="info"
           role="status"
-          title="This hub requires your password and a passkey."
+          title={format(t`This hub requires your password and a passkey.`)}
         >
-          Sign in with your password first, then confirm with your passkey.
+          {format(t`Sign in with your password first, then confirm with your passkey.`)}
         </SignInMessage>
         <a href={props.passwordHref ?? '/auth/password'} class="btn btn-primary h-10 w-full">
-          Sign in with your password
+          {format(t`Sign in with your password`)}
         </a>
       </Show>
       {/* On an insecure origin the button stays, disabled, and names the
@@ -100,8 +107,8 @@ export function PasskeySignInView(props: PasskeySignInViewProps): JSX.Element {
           />
           <SignInButton
             type="button"
-            label="Sign in with a passkey"
-            busyLabel="Waiting for your passkey…"
+            label={signInWithPasskeyLabel()}
+            busyLabel={waitingForPasskeyLabel()}
             busy={props.busy}
             disabled={waiting() || !props.secure}
             {...(props.secure ? {} : { describedBy: INSECURE_ID })}
@@ -129,13 +136,15 @@ export function PasskeySignInView(props: PasskeySignInViewProps): JSX.Element {
             }
           }}
         >
-          <h2 class="text-base font-semibold text-text-heading">Add a passkey to this hub</h2>
+          <h2 class="text-base font-semibold text-text-heading">
+            {format(t`Add a passkey to this hub`)}
+          </h2>
           <p class="text-sm text-text-secondary">
-            Sign in with your password first. Then add the passkey for this device.
+            {format(t`Sign in with your password first. Then add the passkey for this device.`)}
           </p>
           <div class="flex flex-col gap-1.5">
             <label class="text-sm font-medium text-text-heading" for="passkey-nickname">
-              Name for this passkey
+              {format(t`Name for this passkey`)}
             </label>
             <input
               id="passkey-nickname"
@@ -153,14 +162,14 @@ export function PasskeySignInView(props: PasskeySignInViewProps): JSX.Element {
             disabled={props.busy}
             class="btn btn-secondary h-10 w-full rounded-lg"
           >
-            Add a passkey
+            {format(t`Add a passkey`)}
           </button>
         </form>
       </Show>
       <Show when={!props.bothFactors && props.passwordOffered}>
         <p class="text-center text-sm text-text-secondary">
           <a href={props.passwordHref ?? '/auth/password'} class={SIGN_IN_LINK_CLASS}>
-            Use a password instead
+            {format(t`Use a password instead`)}
           </a>
         </p>
       </Show>

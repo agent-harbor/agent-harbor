@@ -14,6 +14,7 @@ import { createSignal, Show, For, onMount, createMemo } from 'solid-js';
 import type { AuditLogEntry, AuditLogQuery, AuditLogResponse } from '~/services/admin/types';
 import { AdminApiError } from '~/services/admin/api';
 import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
+import { format, t, verbatim, type Msg } from '@agent-harbor/webui-shared/l10n';
 import { useAdminApi } from '~/services/admin/context';
 
 export interface AuditLogViewerProps {
@@ -41,7 +42,8 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
   const [entries, setEntries] = createSignal<AuditLogEntry[]>(props.initialData?.entries ?? []);
   const [total, setTotal] = createSignal(props.initialData?.total ?? 0);
   const [loading, setLoading] = createSignal(!props.initialData);
-  const [error, setError] = createSignal<string | null>(null);
+  // A message, formatted when shown; the API's own error text is carried verbatim.
+  const [error, setError] = createSignal<Msg | null>(null);
   const [exporting, setExporting] = createSignal(false);
 
   // Filter state
@@ -99,9 +101,9 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
     } catch (err) {
       console.error('Failed to fetch audit logs:', err);
       if (err instanceof AdminApiError) {
-        setError(err.message);
+        setError(verbatim(err.message));
       } else {
-        setError(err instanceof Error ? err.message : 'Failed to load audit logs');
+        setError(err instanceof Error ? verbatim(err.message) : t`Failed to load audit logs`);
       }
     } finally {
       setLoading(false);
@@ -202,7 +204,9 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
 
       const response = await api.queryAuditLogs(query);
 
-      // Build CSV content
+      // Build CSV content. The export is a machine-readable file, so its headers
+      // and values stay English whatever the locale (specs/Localization.md
+      // § Never-localized outputs).
       const headers = [
         'ID',
         'Timestamp',
@@ -248,7 +252,7 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
       URL.revokeObjectURL(url);
     } catch (err) {
       console.error('Failed to export audit logs:', err);
-      setError(err instanceof Error ? err.message : 'Failed to export audit logs');
+      setError(err instanceof Error ? verbatim(err.message) : t`Failed to export audit logs`);
     } finally {
       setExporting(false);
     }
@@ -267,14 +271,35 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
   const showingFrom = createMemo(() => offset() + 1);
   const showingTo = createMemo(() => Math.min(offset() + limit(), total()));
 
+  /** "Showing 1 - 50 of 1,234 entries" above the table. */
+  const showingSummary = () => {
+    const from = showingFrom();
+    const to = showingTo();
+    const all = formatNumber(total());
+    return format(
+      t({
+        comment: 'from and to are the first and last row shown; all is the total entry count.',
+      })`Showing ${from} - ${to} of ${all} entries`,
+    );
+  };
+
+  /** "Page 2 of 7" in the pager. */
+  const pageSummary = () => {
+    const page = currentPage();
+    const pages = totalPages();
+    return format(t`Page ${page} of ${pages}`);
+  };
+
   return (
     <div class="space-y-6">
       {/* Header */}
       <div class="flex items-center justify-between">
         <div>
-          <h2 class="text-xl font-semibold text-heading">Security and admin events</h2>
+          <h2 class="text-xl font-semibold text-heading">{format(t`Security and admin events`)}</h2>
           <p class="mt-1 text-sm text-secondary">
-            Review security events, access decisions, and administrative actions across all tenants.
+            {format(
+              t`Review security events, access decisions, and administrative actions across all tenants.`,
+            )}
           </p>
         </div>
         <button
@@ -285,10 +310,10 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
           <Show
             when={!exporting()}
             fallback={
-              <div class="mr-2 h-4 w-4 animate-spin rounded-full border-2 border-bdr border-t-transparent" />
+              <div class="me-2 h-4 w-4 animate-spin rounded-full border-2 border-bdr border-t-transparent" />
             }
           >
-            <svg class="mr-2 h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+            <svg class="me-2 h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
               <path
                 stroke-linecap="round"
                 stroke-linejoin="round"
@@ -297,7 +322,7 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
               />
             </svg>
           </Show>
-          {exporting() ? 'Exporting...' : 'Export CSV'}
+          {exporting() ? format(t`Exporting...`) : format(t`Export CSV`)}
         </button>
       </div>
 
@@ -307,12 +332,12 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
           {/* Tenant Filter */}
           <Show when={!props.tenantId}>
             <div>
-              <label class="block text-xs font-medium text-primary">Tenant ID</label>
+              <label class="block text-xs font-medium text-primary">{format(t`Tenant ID`)}</label>
               <input
                 type="text"
                 value={tenantFilter()}
                 onInput={e => setTenantFilter(e.currentTarget.value)}
-                placeholder="Filter by tenant..."
+                placeholder={format(t`Filter by tenant...`)}
                 class="input mt-1 block w-full px-3 text-sm"
               />
             </div>
@@ -320,34 +345,34 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
 
           {/* Session Filter */}
           <div>
-            <label class="block text-xs font-medium text-primary">Session ID</label>
+            <label class="block text-xs font-medium text-primary">{format(t`Session ID`)}</label>
             <input
               type="text"
               value={sessionFilter()}
               onInput={e => setSessionFilter(e.currentTarget.value)}
-              placeholder="Filter by session..."
+              placeholder={format(t`Filter by session...`)}
               class="input mt-1 block w-full px-3 text-sm"
             />
           </div>
 
           {/* Event Type Filter */}
           <div>
-            <label class="block text-xs font-medium text-primary">Event Type</label>
+            <label class="block text-xs font-medium text-primary">{format(t`Event Type`)}</label>
             <div class="relative">
               <select
                 value={eventTypeFilter()}
                 onChange={e => setEventTypeFilter(e.currentTarget.value)}
-                class="appearance-none cursor-pointer mt-1 block w-full rounded-lg border border-bdr bg-surface-hover text-primary placeholder-muted px-3 py-2 pr-8 text-sm focus:border-brand/50 focus-ring focus:outline-none"
+                class="appearance-none cursor-pointer mt-1 block w-full rounded-lg border border-bdr bg-surface-hover text-primary placeholder-muted px-3 py-2 pe-8 text-sm focus:border-brand/50 focus-ring focus:outline-none"
               >
-                <option value="">All Types</option>
-                <option value="fs_access_decision">FS Access Decision</option>
-                <option value="api_call">API Call</option>
-                <option value="login">Login</option>
-                <option value="logout">Logout</option>
-                <option value="permission_change">Permission Change</option>
+                <option value="">{format(t`All Types`)}</option>
+                <option value="fs_access_decision">{format(t`FS Access Decision`)}</option>
+                <option value="api_call">{format(t`API Call`)}</option>
+                <option value="login">{format(t`Login`)}</option>
+                <option value="logout">{format(t`Logout`)}</option>
+                <option value="permission_change">{format(t`Permission Change`)}</option>
               </select>
               <svg
-                class="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted"
+                class="pointer-events-none absolute end-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted"
                 fill="none"
                 stroke="currentColor"
                 viewBox="0 0 24 24"
@@ -365,19 +390,21 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
 
           {/* Path Filter */}
           <div>
-            <label class="block text-xs font-medium text-primary">Path (contains)</label>
+            <label class="block text-xs font-medium text-primary">
+              {format(t`Path (contains)`)}
+            </label>
             <input
               type="text"
               value={pathFilter()}
               onInput={e => setPathFilter(e.currentTarget.value)}
-              placeholder="Filter by path..."
+              placeholder={format(t`Filter by path...`)}
               class="input mt-1 block w-full px-3 text-sm"
             />
           </div>
 
           {/* Start Date */}
           <div>
-            <label class="block text-xs font-medium text-primary">Start Date</label>
+            <label class="block text-xs font-medium text-primary">{format(t`Start Date`)}</label>
             <input
               type="datetime-local"
               value={startDate()}
@@ -388,7 +415,7 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
 
           {/* End Date */}
           <div>
-            <label class="block text-xs font-medium text-primary">End Date</label>
+            <label class="block text-xs font-medium text-primary">{format(t`End Date`)}</label>
             <input
               type="datetime-local"
               value={endDate()}
@@ -406,20 +433,20 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
                 onChange={e => setDeniedOnly(e.currentTarget.checked)}
                 class="rounded border-bdr text-brand"
               />
-              <span class="text-sm text-primary">Denied only</span>
+              <span class="text-sm text-primary">{format(t`Denied only`)}</span>
             </label>
           </div>
 
           {/* Filter Actions */}
           <div class="flex items-end space-x-2">
             <button onClick={applyFilters} class="btn btn-primary">
-              Apply
+              {format(t`Apply`)}
             </button>
             <button
               onClick={clearFilters}
               class="rounded-lg border border-bdr bg-surface-hover px-4 py-2 text-sm font-medium text-primary hover:bg-surface-hover"
             >
-              Clear
+              {format(t({ ctx: 'verb' })`Clear`)}
             </button>
           </div>
         </div>
@@ -427,27 +454,27 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
 
       {/* Error Message */}
       <Show when={error()}>
-        <div
-          class="rounded-lg border border-status-error/30 bg-status-error-bg p-4 text-sm text-status-error-text"
-          role="alert"
-        >
-          {error()}
-        </div>
+        {message => (
+          <div
+            class="rounded-lg border border-status-error/30 bg-status-error-bg p-4 text-sm text-status-error-text"
+            role="alert"
+          >
+            {format(message())}
+          </div>
+        )}
       </Show>
 
       {/* Loading State */}
       <Show when={loading()}>
         <div class="flex items-center justify-center py-12">
           <div class="h-8 w-8 animate-spin rounded-full border-4 border-brand border-t-transparent" />
-          <span class="ml-2 text-secondary">Loading audit logs...</span>
+          <span class="ms-2 text-secondary">{format(t`Loading audit logs...`)}</span>
         </div>
       </Show>
 
       {/* Results Count */}
       <Show when={!loading()}>
-        <div class="text-sm text-secondary">
-          Showing {showingFrom()} - {showingTo()} of {formatNumber(total())} entries
-        </div>
+        <div class="text-sm text-secondary">{showingSummary()}</div>
       </Show>
 
       {/* Audit Log Table */}
@@ -458,36 +485,36 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
               <tr>
                 <th
                   scope="col"
-                  class="px-4 py-3 text-left text-xs font-medium uppercase tracking-wider text-secondary"
+                  class="px-4 py-3 text-start text-xs font-medium uppercase tracking-wider text-secondary"
                 >
-                  Time
+                  {format(t`Time`)}
                 </th>
                 <th
                   scope="col"
-                  class="px-4 py-3 text-left text-xs font-medium uppercase tracking-wider text-secondary"
+                  class="px-4 py-3 text-start text-xs font-medium uppercase tracking-wider text-secondary"
                 >
-                  Event
+                  {format(t`Event`)}
                 </th>
                 <th
                   scope="col"
-                  class="px-4 py-3 text-left text-xs font-medium uppercase tracking-wider text-secondary"
+                  class="px-4 py-3 text-start text-xs font-medium uppercase tracking-wider text-secondary"
                 >
-                  Path
+                  {format(t`Path`)}
                 </th>
                 <th
                   scope="col"
-                  class="px-4 py-3 text-left text-xs font-medium uppercase tracking-wider text-secondary"
+                  class="px-4 py-3 text-start text-xs font-medium uppercase tracking-wider text-secondary"
                 >
-                  Operation
+                  {format(t`Operation`)}
                 </th>
                 <th
                   scope="col"
-                  class="px-4 py-3 text-left text-xs font-medium uppercase tracking-wider text-secondary"
+                  class="px-4 py-3 text-start text-xs font-medium uppercase tracking-wider text-secondary"
                 >
-                  Result
+                  {format(t`Result`)}
                 </th>
                 <th scope="col" class="relative px-4 py-3">
-                  <span class="sr-only">Details</span>
+                  <span class="sr-only">{format(t`Details`)}</span>
                 </th>
               </tr>
             </thead>
@@ -503,7 +530,7 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
                         {formatTimestamp(entry.timestamp)}
                       </td>
                       <td class="whitespace-nowrap px-4 py-3">
-                        <span class={`chip ${getEventTypeColor(entry.event_type)}`}>
+                        <span class={`chip ${getEventTypeColor(entry.event_type)}`} dir="ltr">
                           {entry.event_type}
                         </span>
                       </td>
@@ -511,7 +538,10 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
                         class="max-w-xs truncate px-4 py-3 text-sm text-heading"
                         title={entry.path}
                       >
-                        <code class="rounded bg-surface-hover px-1 py-0.5 text-xs text-primary">
+                        <code
+                          class="rounded bg-surface-hover px-1 py-0.5 text-xs text-primary"
+                          dir="ltr"
+                        >
                           {entry.path.length > 50 ? `...${entry.path.slice(-47)}` : entry.path}
                         </code>
                       </td>
@@ -520,12 +550,12 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
                       </td>
                       <td class="whitespace-nowrap px-4 py-3">
                         <span class={`chip ${entry.allowed ? 'chip-success' : 'chip-error'}`}>
-                          {entry.allowed ? 'Allowed' : 'Denied'}
+                          {entry.allowed ? format(t`Allowed`) : format(t`Denied`)}
                         </span>
                       </td>
-                      <td class="whitespace-nowrap px-4 py-3 text-right text-sm">
+                      <td class="whitespace-nowrap px-4 py-3 text-end text-sm">
                         <button class="text-brand hover:text-brand">
-                          {expandedEntry() === entry.id ? 'Hide' : 'Details'}
+                          {expandedEntry() === entry.id ? format(t`Hide`) : format(t`Details`)}
                         </button>
                       </td>
                     </tr>
@@ -534,38 +564,49 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
                         <td colspan="6" class="px-4 py-4">
                           <dl class="grid grid-cols-2 gap-4 text-sm md:grid-cols-4">
                             <div>
-                              <dt class="font-medium text-secondary">Event ID</dt>
+                              <dt class="font-medium text-secondary">{format(t`Event ID`)}</dt>
                               <dd class="mt-1 font-mono text-heading">{entry.id}</dd>
                             </div>
                             <div>
-                              <dt class="font-medium text-secondary">Tenant ID</dt>
-                              <dd class="mt-1 font-mono text-heading">{entry.tenant_id}</dd>
+                              <dt class="font-medium text-secondary">{format(t`Tenant ID`)}</dt>
+                              <dd class="mt-1 font-mono text-heading" dir="ltr">
+                                {entry.tenant_id}
+                              </dd>
                             </div>
                             <Show when={entry.session_id}>
                               <div>
-                                <dt class="font-medium text-secondary">Session ID</dt>
-                                <dd class="mt-1 font-mono text-heading">{entry.session_id}</dd>
+                                <dt class="font-medium text-secondary">{format(t`Session ID`)}</dt>
+                                <dd class="mt-1 font-mono text-heading" dir="ltr">
+                                  {entry.session_id}
+                                </dd>
                               </div>
                             </Show>
                             <div>
-                              <dt class="font-medium text-secondary">Process ID</dt>
+                              <dt class="font-medium text-secondary">{format(t`Process ID`)}</dt>
                               <dd class="mt-1 font-mono text-heading">{entry.pid}</dd>
                             </div>
                             <div class="col-span-2">
-                              <dt class="font-medium text-secondary">Full Path</dt>
-                              <dd class="mt-1 break-all font-mono text-heading">{entry.path}</dd>
+                              <dt class="font-medium text-secondary">{format(t`Full Path`)}</dt>
+                              <dd class="mt-1 break-all font-mono text-heading" dir="ltr">
+                                {entry.path}
+                              </dd>
                             </div>
                             <Show when={entry.reason}>
                               <div class="col-span-2">
-                                <dt class="font-medium text-secondary">Reason</dt>
-                                <dd class="mt-1 text-heading">{entry.reason}</dd>
+                                <dt class="font-medium text-secondary">{format(t`Reason`)}</dt>
+                                <dd class="mt-1 text-heading" dir="auto">
+                                  {entry.reason}
+                                </dd>
                               </div>
                             </Show>
                             <Show when={entry.details}>
                               <div class="col-span-4">
-                                <dt class="font-medium text-secondary">Details</dt>
+                                <dt class="font-medium text-secondary">{format(t`Details`)}</dt>
                                 <dd class="mt-1">
-                                  <pre class="overflow-auto rounded bg-surface-hover p-2 text-xs text-primary">
+                                  <pre
+                                    class="overflow-auto rounded bg-surface-hover p-2 text-xs text-primary"
+                                    dir="ltr"
+                                  >
                                     {JSON.stringify(entry.details, null, 2)}
                                   </pre>
                                 </dd>
@@ -599,9 +640,9 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
               d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"
             />
           </svg>
-          <h3 class="mt-2 text-sm font-medium text-heading">No audit logs found</h3>
+          <h3 class="mt-2 text-sm font-medium text-heading">{format(t`No audit logs found`)}</h3>
           <p class="mt-1 text-sm text-secondary">
-            Try adjusting your filters or check back later for new events.
+            {format(t`Try adjusting your filters or check back later for new events.`)}
           </p>
         </div>
       </Show>
@@ -615,41 +656,38 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
               disabled={offset() === 0}
               class="relative inline-flex items-center rounded-lg border border-bdr bg-surface-overlay px-4 py-2 text-sm font-medium text-primary hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-50"
             >
-              Previous
+              {format(t`Previous`)}
             </button>
             <button
               onClick={nextPage}
               disabled={offset() + limit() >= total()}
-              class="relative ml-3 inline-flex items-center rounded-md border border-bdr bg-surface-overlay px-4 py-2 text-sm font-medium text-primary hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-50"
+              class="relative ms-3 inline-flex items-center rounded-md border border-bdr bg-surface-overlay px-4 py-2 text-sm font-medium text-primary hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-50"
             >
-              Next
+              {format(t`Next`)}
             </button>
           </div>
           <div class="hidden sm:flex sm:flex-1 sm:items-center sm:justify-between">
             <div>
-              <p class="text-sm text-primary">
-                Page <span class="font-medium">{currentPage()}</span> of{' '}
-                <span class="font-medium">{totalPages()}</span>
-              </p>
+              <p class="text-sm text-primary">{pageSummary()}</p>
             </div>
             <div>
               <nav
                 class="isolate inline-flex -space-x-px rounded-md shadow-sm"
-                aria-label="Pagination"
+                aria-label={format(t`Pagination`)}
               >
                 <button
                   onClick={prevPage}
                   disabled={offset() === 0}
-                  class="relative inline-flex items-center rounded-l-md px-3 py-2 text-sm font-semibold text-primary ring-1 ring-inset ring-bdr hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-50"
+                  class="relative inline-flex items-center rounded-s-md px-3 py-2 text-sm font-semibold text-primary ring-1 ring-inset ring-bdr hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-50"
                 >
-                  Previous
+                  {format(t`Previous`)}
                 </button>
                 <button
                   onClick={nextPage}
                   disabled={offset() + limit() >= total()}
-                  class="relative inline-flex items-center rounded-r-md px-3 py-2 text-sm font-semibold text-primary ring-1 ring-inset ring-bdr hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-50"
+                  class="relative inline-flex items-center rounded-e-md px-3 py-2 text-sm font-semibold text-primary ring-1 ring-inset ring-bdr hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-50"
                 >
-                  Next
+                  {format(t`Next`)}
                 </button>
               </nav>
             </div>

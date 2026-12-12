@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open (fix planned: Live-Upgrades LU-M2, deliverable "OD-18 ... strict clients accept runtime-tool drift from the current daemon")
+  :status: resolved (2026-12-12: Linux by OD-18 and the "same package" keep; macOS by "Host tools alone never replace a macOS daemon", see Resolution)
   :recorded: 2026-11-03
   :observed_in: the =ah= of m4's Home Manager profile, /nix/store/rz07dyfq3rgxdkrvllyxywscmzkzwib5-agent-harbor-cli-0.6.16 (=ah 0.6.16-dev (channel release)=, dotfiles pin agent-harbor 7611e7b66); the code path is unchanged on agents @ 920d89043
   :area: crates/ah-cli/src/daemon/mod.rs (payload_version_for_executable, daemon_runtime_tool_fingerprint), crates/ah-cli/src/rest_cli.rs (local_daemon_ensure_options, LocalDaemonEnsureMode::Strict), crates/ah-server/src/client.rs (ensure_daemon_running_after_lock, payload_version_matches)
@@ -120,9 +120,27 @@
   build and a bundle Mac has none. On macOS the replacement cannot help:
   launchd starts it with the LaunchAgent's environment, not the client's,
   so it resolves the same tools, and every such launch restarts the daemon
-  (17–20 min each on m4). A rule for macOS is proposed (branch =daemon-identity-spec=) in
+  (17–20 min each on m4). A rule for macOS was proposed in
   specs/Live-Upgrades.md § Daemon replacement (LU-M2), "Host tools alone
-  never replace a macOS daemon" (approval: pending).
+  never replace a macOS daemon", and approved on 2026-12-12 by the
+  operator (ZK, relayed by fm-mgr).
+
+* Resolution (2026-12-12)
+
+  - Linux: OD-18 and the "same package" keep (=Replacement::KeepSamePackage=
+    in =crates/ah-server/src/current_build.rs=, decided in
+    =ensure_daemon_running_after_lock=), unchanged by this resolution.
+  - macOS: =host_tools_drift_kept= (=crates/ah-server/src/client.rs=), called
+    from =ensure_daemon_running_after_lock= with
+    =cfg!(target_os = "macos")=: a strict client keeps a live daemon whose
+    payload identity differs from its own only in the =runtime-tools= part,
+    and logs which tools resolve differently on each side. Test (=ah-server=
+    lib, decided on any host): =host_tools_alone_never_replace_a_macos_daemon=.
+  - The bundle daemon's identity itself (its =bin:= part) is fixed under
+    [[file:2026-12-11-a-bundle-daemon-registered-from-a-wrapped-ah-publishes-the-wrapper-as-its-identity-so-clients-replace-it.org][2026-12-11-a-bundle-daemon-registered-from-a-wrapped-ah-publishes-the-wrapper-as-its-identity-so-clients-replace-it]].
+  - Trade-off kept from "Suggested direction": a macOS daemon whose =PATH=
+    lacks a tool a launch needs is kept; that launch must fail naming the
+    missing tool.
 
 * Suggested direction
 

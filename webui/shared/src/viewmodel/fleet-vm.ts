@@ -29,6 +29,8 @@
  * ```
  */
 
+import { format, t, tn } from '../l10n';
+
 // =============================================================================
 // Types and Interfaces
 // =============================================================================
@@ -149,11 +151,11 @@ export function getOsIcon(os: FleetOs): string {
 export function getRoleLabel(role: FleetRole): string {
   switch (role) {
     case 'leader':
-      return 'Leader';
+      return format(t({ ctx: 'fleet host role' })`Leader`);
     case 'follower':
-      return 'Follower';
+      return format(t({ ctx: 'fleet host role' })`Follower`);
     default:
-      return 'Unknown';
+      return format(t({ ctx: 'fleet host role' })`Unknown`);
   }
 }
 
@@ -203,18 +205,45 @@ export function formatLastSeen(date: string | Date, now: number = Date.now()): s
   const totalDays = Math.floor(totalHours / 24);
 
   if (totalMinutes < 1) {
-    return 'Just now';
+    return format(t`Just now`);
   }
 
   if (totalHours < 1) {
-    return `${totalMinutes}m ago`;
+    return format(
+      tn(
+        '{$totalMinutes}m ago',
+        '{$totalMinutes}m ago',
+        { totalMinutes },
+        {
+          comment: 'totalMinutes: minutes since the host was last seen; m abbreviates minutes.',
+        },
+      ),
+    );
   }
 
   if (totalDays < 1) {
-    return `${totalHours}h ago`;
+    return format(
+      tn(
+        '{$totalHours}h ago',
+        '{$totalHours}h ago',
+        { totalHours },
+        {
+          comment: 'totalHours: hours since the host was last seen; h abbreviates hours.',
+        },
+      ),
+    );
   }
 
-  return `${totalDays}d ago`;
+  return format(
+    tn(
+      '{$totalDays}d ago',
+      '{$totalDays}d ago',
+      { totalDays },
+      {
+        comment: 'totalDays: days since the host was last seen; d abbreviates days.',
+      },
+    ),
+  );
 }
 
 /**
