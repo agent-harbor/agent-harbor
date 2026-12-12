@@ -1,0 +1,138 @@
+#+TITLE: A bundle daemon registered from a wrapped ah publishes the wrapper as its identity, so clients do not recognise the bundle's daemon and replace it
+
+* Issue
+  :PROPERTIES:
+  :status: in-progress (registration half fixed; the identity rule for bundle processes and the host-tool half await approval, see Fix)
+  :recorded: 2026-12-11
+  :observed_in: m4 (macOS), app bundle =ah 0.6.26-dev= at =/Applications/Agent Harbor.app/Contents/Resources/cli/ah=; code path read on agents @ 5e4913019b
+  :area: crates/ah-core/src/resident/autostart.rs (AutostartEngine::keep_app_bundle, DAEMON_IDENTITY_ENV), crates/ah-cli/src/daemon/mod.rs (identity_executable, own_payload_version), crates/ah-cli/src/daemon/modes.rs (daemon_autostart_spec), crates/ah-server/src/client.rs (ensure_daemon_running_after_lock, bundle_daemon_keep_reason), crates/ah-server/src/exec_handover.rs (daemon_bundle_program, app_bundle_keep_reason)
+  :related: [[file:2026-11-03-a-launch-whose-path-resolves-other-host-tools-replaces-the-running-daemon-of-the-same-build.org][2026-11-03-a-launch-whose-path-resolves-other-host-tools-replaces-the-running-daemon-of-the-same-build]] (the host-tool half), [[file:2026-11-03-first-launch-after-a-hot-upgrade-replaces-the-upgraded-daemon.org][2026-11-03-first-launch-after-a-hot-upgrade-replaces-the-upgraded-daemon]] (LU-M1)
+  :END:
+
+* Observed
+
+  On m4 the daemon is the app bundle's: the LaunchAgent
+  =com.agent-harbor.daemon= runs
+  =/Applications/Agent Harbor.app/Contents/Resources/cli/ah … server start … --at-startup=
+  (KeepAlive after failure). Minutes after that daemon published its PID
+  file, an =ah manager tui= started from an interactive shell logged, from
+  =ah_server::client= (=ensure_daemon_running_after_lock=):
+
+  #+begin_example
+  WARN ah_server::client: live daemon PID file belongs to a different payload version; terminating and respawning daemon
+    pid_version=0.6.26-dev|bin:/opt/homebrew/bin/ah:…|runtime-tools:…
+    expected_version=0.6.26-dev|bin:/Applications/Agent Harbor.app/…/cli/ah:…|runtime-tools:…
+  #+end_example
+
+  The two =runtime-tools= sets differed too: the client's =PATH= finds
+  =devcontainer=, =docker=, =limactl= and =qemu-img=; the daemon's does not.
+  =/opt/homebrew/bin/ah= is a 403-byte shell script (a dogfood launcher that
+  execs other =ah= builds), yet the PID file names it as the daemon's
+  binary. Each replacement costs the 17–20 minutes the daemon takes to start
+  there. (Reported by the operator from m4's logs; this record was written
+  from the code, without access to m4.)
+
+* Cause
+
+  Two defects meet; either one alone replaces the daemon.
+
+  1. *The registration keeps a foreign =AH_BIN= beside the bundle program.*
+     Every =ah= that starts the daemon on macOS passes the CLI's
+     registration to the launchd start
+     (=crates/ah-cli/src/daemon/launchd_start.rs:53=,
+     =ensure_daemon_running=), and the daemon's own self-heal writes it too
+     (=crates/ah-cli/src/daemon/runtime.rs:5376=). That registration is
+     =daemon_autostart_spec= (=crates/ah-cli/src/daemon/modes.rs:209=): its
+     program is the process's identity executable (=AH_BIN= when set) and
+     its environment is =daemon_identity_environment()=
+     (=crates/ah-core/src/resident/autostart.rs:541=), which captures the
+     process's own =AH_BIN= (=DAEMON_IDENTITY_ENV=, line 437). For a
+     process with =AH_BIN=/opt/homebrew/bin/ah=, both name the wrapper.
+     With the bundle installed, =AutostartEngine::keep_app_bundle=
+     (=autostart.rs:2242=, called from =enable= at 2173 and
+     =macos_start_now= at 2523) replaces the *program* with the bundle's
+     daemon binary but keeps the environment as it was, so the plist reads
+     program = bundle, =AH_BIN= = =/opt/homebrew/bin/ah=. The daemon launchd
+     starts from it identifies itself by =AH_BIN=
+     (=identity_executable=, =crates/ah-cli/src/daemon/mod.rs:163=;
+     =own_payload_version=, line 206; written to the PID file at
+     =crates/ah-cli/src/daemon/runtime.rs:4564=) and publishes
+     =bin:/opt/homebrew/bin/ah=. Its self-heal then rewrites the same
+     foreign =AH_BIN= at every start, and the sessions it launches inherit
+     it, so the state perpetuates itself.
+
+  2. *The guard that keeps the bundle's daemon reads the identity only.*
+     =bundle_daemon_keep_reason= (=crates/ah-server/src/client.rs=) asks
+     =exec_handover::app_bundle_keep_reason=, which recognises a bundle
+     daemon by the executable its payload identity names
+     (=daemon_bundle_program=, =crates/ah-server/src/exec_handover.rs:1301=).
+     A bundle daemon that names the wrapper is not recognised, and the
+     client (whose identity names the bundle) is not a "non-bundle build"
+     either, so the rule does not apply. With no activation store the
+     replacement decision is =Replacement::Replace=
+     (=crates/ah-server/src/current_build.rs:581=), and the client
+     terminates the daemon.
+
+  The host-tool difference would replace the daemon on its own, even once
+  the daemon names the bundle: a client of the bundle build is not a
+  non-bundle client, =PayloadVersionMatch::Exact= compares the
+  =runtime-tools= part (=payload_version_matches=), and the "same package"
+  keep is Linux-only. On macOS the replacement is started by launchd with
+  the LaunchAgent's environment, not the client's, so it resolves the same
+  tools as the daemon it replaced, and the next launch from a shell with
+  other tools replaces it again. That half is the open issue
+  =2026-11-03-a-launch-whose-path-resolves-other-host-tools-replaces-the-running-daemon-of-the-same-build=,
+  now observed with the bundle daemon.
+
+  How =AH_BIN=/opt/homebrew/bin/ah= first reached a registering process on
+  m4 is not known from here (the wrapper may export it, or an earlier
+  session's environment carried it). The defect does not depend on it: any
+  =ah= whose environment names another launcher writes such a plist.
+
+* Expected
+
+  - specs/Computer-Use/Computer-Use.md, "Never displace the bundle"
+    (operator decision of 2026-11-21): with the bundle installed "the
+    LaunchAgent registration is never written or rewritten to name another
+    program", and "a client never replaces a live daemon that runs the
+    bundle's daemon binary … with a non-bundle build". The registration's
+    =AH_BIN= names the program the daemon identifies itself by and starts
+    its sessions with (specs/Live-Upgrades.md § Daemon identity (LU-M1); a
+    spawned successor "is given =AH_BIN=<its daemon binary>= instead of
+    inheriting the coordinator's"; an exec in place sets "=AH_BIN=, when set,
+    names the program exec'd", specs/Daemon-Hot-Upgrades.md § In-place
+    hand-over (macOS)). So a registration naming the bundle carries no
+    =AH_BIN= naming another program. Both specs say so explicitly.
+  - Not specified. Proposed (approval: pending, on branch
+    =daemon-identity-spec=, in specs/Live-Upgrades.md § Daemon identity (LU-M1)): a process that runs
+    an app bundle's daemon binary identifies by that binary whatever
+    =AH_BIN= says, so a bundle daemon is recognised even when a foreign
+    =AH_BIN= reaches it some other way.
+  - Not specified. Proposed (approval: pending, on branch
+    =daemon-identity-spec=, in specs/Live-Upgrades.md § Daemon replacement (LU-M2), "Host tools alone
+    never replace a macOS daemon"): a strict client on macOS keeps a daemon
+    whose identity differs from its own only in the host tools. OD-18
+    decided this only for a daemon of the current activation build.
+
+* Fix
+
+  - Done: =AutostartEngine::keep_app_bundle=
+    makes an =AH_BIN= the registration carries name the program it
+    registers, so a registration naming the bundle never names another
+    program through its environment. The CLI's launchd start and the
+    daemon's self-heal both write through it, so m4's plist is rewritten at
+    the next launchd start or daemon start. Test:
+    =a_bundle_registration_never_carries_an_ah_bin_naming_another_program=
+    (=crates/ah-core/tests/resident_autostart.rs=). The client's bundle
+    guard is now decided by =bundle_daemon_kept= and tested on Linux too
+    (=a_client_through_another_launcher_keeps_the_bundle_daemon=,
+    =crates/ah-server/src/client.rs=).
+  - Awaiting approval: the two proposals above. Until they are approved, a
+    bundle daemon is still replaced on m4 by a strict client of the bundle
+    whose =PATH= resolves other host tools than launchd's environment does.
+
+* Evidence
+
+  - The operator's report from m4's =~/Library/Logs/agent-harbor.log=
+    (quoted above).
+  - Code references above, read on agents @ 5e4913019b.
