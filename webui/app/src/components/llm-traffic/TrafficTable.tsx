@@ -11,6 +11,7 @@
 
 import { createEffect, createMemo, For, on, Show, type JSX } from 'solid-js';
 
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 import { createRowVirtualizer } from '@agent-harbor/webui-shared/hooks/createRowVirtualizer';
 import { modelLabel, modelTooltip } from '@agent-harbor/webui-shared/lib/model-display-name';
 
@@ -113,11 +114,11 @@ export function LaneGutter(props: {
       <Show when={props.related}>
         {related => (
           <span
-            class="absolute -left-0.5 text-[11px] text-brand"
+            class="absolute -start-0.5 text-[11px] text-brand"
             title={
               related() === 'results'
-                ? 'Carries the tool results of the selected exchange'
-                : 'Made the tool calls the selected exchange answers'
+                ? format(t`Carries the tool results of the selected exchange`)
+                : format(t`Made the tool calls the selected exchange answers`)
             }
             data-related={related()}
           >
@@ -149,11 +150,11 @@ export function DurationBar(props: {
     <span class="flex items-center gap-1" data-testid="duration-bar">
       <span class="relative h-2 w-8 flex-none" aria-hidden="true">
         <span
-          class="absolute left-0 top-0 h-2 rounded-sm bg-brand/35"
+          class="absolute start-0 top-0 h-2 rounded-sm bg-brand/35"
           style={{ width: `${width()}px` }}
         />
         <span
-          class="absolute left-0 top-0 h-2 rounded-l-sm bg-brand/80"
+          class="absolute start-0 top-0 h-2 rounded-s-sm bg-brand/80"
           style={{ width: `${waitWidth()}px` }}
         />
       </span>
@@ -204,9 +205,9 @@ function statusText(row: TrafficRowModel): string {
   const s = row.summary;
   if (s.status !== undefined) return String(s.status);
   if (s.state === 'incomplete' && s.endedAtMs === undefined) return '⋯';
-  if (s.state === 'error') return 'ERR';
-  if (s.state === 'partial') return 'part';
-  return s.state === 'complete' ? 'ok' : '⋯';
+  if (s.state === 'error') return format(t({ ctx: 'traffic status cell, short' })`ERR`);
+  if (s.state === 'partial') return format(t({ ctx: 'traffic status cell, short' })`part`);
+  return s.state === 'complete' ? format(t({ ctx: 'traffic status cell, short' })`ok`) : '⋯';
 }
 
 /** Whether to show the thread: when it is not main, or changes from the row above. */
@@ -251,7 +252,7 @@ function TrafficBadgeChip(props: {
 
 const cellClass = (id: TrafficColumn) => {
   const spec = TRAFFIC_COLUMNS.find(column => column.id === id)!;
-  return `${spec.align === 'right' ? 'justify-end text-right' : ''} flex flex-none items-center overflow-hidden whitespace-nowrap`;
+  return `${spec.align === 'right' ? 'justify-end text-end' : ''} flex flex-none items-center overflow-hidden whitespace-nowrap`;
 };
 const cellStyle = (id: TrafficColumn) => {
   const spec = TRAFFIC_COLUMNS.find(column => column.id === id)!;
@@ -330,7 +331,9 @@ export function TrafficRow(props: TrafficRowProps): JSX.Element {
           title={modelTooltip(s().model)}
           data-testid="llm-traffic-row-model"
         >
-          <span class="truncate">{modelLabel(s().model) || '–'}</span>
+          <span class="truncate" dir="ltr">
+            {modelLabel(s().model) || '–'}
+          </span>
         </span>
       </Show>
       <Show when={has('status')}>
@@ -342,7 +345,7 @@ export function TrafficRow(props: TrafficRowProps): JSX.Element {
         >
           <Show when={statusGlyph(props.row)}>
             {glyph => (
-              <span class="mr-0.5" aria-hidden="true">
+              <span class="me-0.5" aria-hidden="true">
                 {glyph()}
               </span>
             )}
@@ -365,11 +368,11 @@ export function TrafficRow(props: TrafficRowProps): JSX.Element {
           role="cell"
           class={`${cellClass('delta')} font-mono tabular-nums text-muted`}
           style={cellStyle('delta')}
-          title="Prompt growth since the previous exchange of the thread (computed)"
+          title={format(t`Prompt growth since the previous exchange of the thread (computed)`)}
         >
           {props.row.growth === undefined
             ? props.row.previousId === undefined && props.row.prompt
-              ? 'new'
+              ? format(t({ ctx: 'prompt growth of a first exchange' })`new`)
               : ''
             : `${props.row.growth >= 0 ? '+' : '−'}${compactNumber(Math.abs(props.row.growth))}`}
         </span>
@@ -388,7 +391,7 @@ export function TrafficRow(props: TrafficRowProps): JSX.Element {
           role="cell"
           class={`${cellClass('cost')} font-mono tabular-nums text-muted`}
           style={cellStyle('cost')}
-          title="API-equivalent cost (computed)"
+          title={format(t`API-equivalent cost (computed)`)}
         >
           {formatCost(s().costUsd)}
         </span>
@@ -418,7 +421,10 @@ export function TrafficRow(props: TrafficRowProps): JSX.Element {
           <For each={props.row.badges}>{badge => <TrafficBadgeChip badge={badge} />}</For>
           <For each={tools().slice(0, 3)}>
             {tool => (
-              <span class="flex-none rounded bg-surface-hover px-1 font-mono text-[11px] text-secondary">
+              <span
+                class="flex-none rounded bg-surface-hover px-1 font-mono text-[11px] text-secondary"
+                dir="ltr"
+              >
                 {tool}
               </span>
             )}
@@ -426,7 +432,9 @@ export function TrafficRow(props: TrafficRowProps): JSX.Element {
           <Show when={tools().length > 3}>
             <span class="flex-none text-[11px] text-muted">+{tools().length - 3}</span>
           </Show>
-          <span class="truncate text-muted">{s().preview}</span>
+          <span class="truncate text-muted" dir="auto">
+            {s().preview}
+          </span>
         </span>
       </Show>
     </div>
@@ -501,7 +509,7 @@ export function TrafficTable(props: TrafficTableProps): JSX.Element {
     <div
       class="flex min-h-0 flex-1 flex-col"
       role="grid"
-      aria-label="Exchanges"
+      aria-label={format(t`Exchanges`)}
       aria-rowcount={props.rows.length}
     >
       <div
@@ -520,7 +528,7 @@ export function TrafficTable(props: TrafficTableProps): JSX.Element {
                 aria-sort={
                   sorted() ? (props.sort.direction === 'asc' ? 'ascending' : 'descending') : 'none'
                 }
-                class={`${id === 'summary' ? 'min-w-0 flex-1 text-left' : `flex-none ${spec.align === 'right' ? 'text-right' : 'text-left'}`} truncate hover:text-primary`}
+                class={`${id === 'summary' ? 'min-w-0 flex-1 text-start' : `flex-none ${spec.align === 'right' ? 'text-end' : 'text-start'}`} truncate hover:text-primary`}
                 classList={{ 'text-primary': sorted() }}
                 style={id === 'summary' ? {} : { width: `${spec.width}px` }}
                 title={id === 'time' ? `${spec.title}` : spec.title}
