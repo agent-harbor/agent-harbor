@@ -10,6 +10,7 @@
  */
 
 import type { SearchCompletion } from '@agent-harbor/webui-shared/components/task-details/PageTopBar';
+import { sessionStatusLabel } from '~/lib/session-status-label';
 import { format, t } from '@agent-harbor/webui-shared/l10n';
 import {
   createSessionsSearchSource,
@@ -45,7 +46,7 @@ export async function treeSearchCompletions(
       .map(session => ({
         id: `/tasks/${encodeURIComponent(session.id)}`,
         title: session.title,
-        detail: `${session.id} · ${session.status}`,
+        detail: `${session.id} · ${sessionStatusLabel(session.status)}`,
         kind: 'session',
       })),
   ].slice(0, 8);

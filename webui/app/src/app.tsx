@@ -75,7 +75,12 @@ export default function App() {
     <MetaProvider>
       {/* The product name is never translated (l10n/glossary.toml). */}
       <Title>{format(verbatim('Agent Harbor'))}</Title>
-      <Meta name="description" content={format(t`Create and manage AI agent coding sessions`)} />
+      {/* Rendered outside the L10nProvider below, so it reads the request's
+          localizer directly: the server renders it in the request's locale. */}
+      <Meta
+        name="description"
+        content={l10n().format(t`Create and manage AI agent coding sessions`)}
+      />
       <Meta
         name="viewport"
         content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content"

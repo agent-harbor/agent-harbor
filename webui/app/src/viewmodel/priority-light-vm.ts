@@ -61,18 +61,16 @@ export function priorityLight(level: SessionPriority | undefined): PriorityLight
 
 export interface PriorityLightLevel {
   level: SessionPriority;
-  /** The menu entry's English text; the UI shows `priorityLevelName(level)`. */
-  name: string;
   /** The inbox's keyboard shortcut for this level. */
   key: string;
 }
 
-/** The menu's entries, most urgent first. */
+/** The menu's entries, most urgent first; `priorityLevelName` names each. */
 export const PRIORITY_LIGHT_LEVELS: readonly PriorityLightLevel[] = [
-  { level: 'urgent', name: 'Urgent', key: '1' },
-  { level: 'high', name: 'High', key: '2' },
-  { level: 'normal', name: 'Normal', key: '3' },
-  { level: 'low', name: 'Low', key: '4' },
+  { level: 'urgent', key: '1' },
+  { level: 'high', key: '2' },
+  { level: 'normal', key: '3' },
+  { level: 'low', key: '4' },
 ];
 
 /** The menu entry's text for `level`, in the current locale. */

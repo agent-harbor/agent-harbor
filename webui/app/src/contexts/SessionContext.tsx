@@ -22,6 +22,7 @@ import { type Session } from '../lib/api.js';
 import { type SessionsResponse } from '../lib/server-data';
 import { getLiveClock } from '@agent-harbor/webui-shared/services/clock';
 import { getLiveStore } from '~/state/live-store';
+import { SESSION_STATUS_LABEL } from '~/lib/session-status-label';
 
 /**
  * One status filter option. The label is a getter so it is formatted when it
@@ -36,18 +37,18 @@ const statusOption = <V extends string>(value: V, label: Msg) => ({
 
 const STATUS_OPTIONS = [
   statusOption('', t`All Sessions`),
-  statusOption('running', t({ ctx: 'session status' })`Running`),
-  statusOption('queued', t({ ctx: 'session status' })`Queued`),
-  statusOption('provisioning', t({ ctx: 'session status' })`Provisioning`),
-  statusOption('paused', t({ ctx: 'session status' })`Paused`),
-  statusOption('pausing', t({ ctx: 'session status' })`Pausing`),
-  statusOption('resuming', t({ ctx: 'session status' })`Resuming`),
-  statusOption('stopping', t({ ctx: 'session status' })`Stopping`),
-  statusOption('stopped', t({ ctx: 'session status' })`Stopped`),
-  statusOption('interrupted', t({ ctx: 'session status' })`Interrupted`),
-  statusOption('completed', t({ ctx: 'session status' })`Completed`),
-  statusOption('failed', t({ ctx: 'session status' })`Failed`),
-  statusOption('cancelled', t({ ctx: 'session status' })`Cancelled`),
+  statusOption('running', SESSION_STATUS_LABEL.running),
+  statusOption('queued', SESSION_STATUS_LABEL.queued),
+  statusOption('provisioning', SESSION_STATUS_LABEL.provisioning),
+  statusOption('paused', SESSION_STATUS_LABEL.paused),
+  statusOption('pausing', SESSION_STATUS_LABEL.pausing),
+  statusOption('resuming', SESSION_STATUS_LABEL.resuming),
+  statusOption('stopping', SESSION_STATUS_LABEL.stopping),
+  statusOption('stopped', SESSION_STATUS_LABEL.stopped),
+  statusOption('interrupted', SESSION_STATUS_LABEL.interrupted),
+  statusOption('completed', SESSION_STATUS_LABEL.completed),
+  statusOption('failed', SESSION_STATUS_LABEL.failed),
+  statusOption('cancelled', SESSION_STATUS_LABEL.cancelled),
 ] as const;
 
 interface SessionContextValue {

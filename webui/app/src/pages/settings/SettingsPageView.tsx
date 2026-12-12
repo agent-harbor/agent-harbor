@@ -28,7 +28,7 @@ import {
   useContext,
 } from 'solid-js';
 import { buildDisabledCard } from '@agent-harbor/rest-client';
-import { format, t, verbatim } from '@agent-harbor/webui-shared/l10n';
+import { format, t, verbatim, type Msg } from '@agent-harbor/webui-shared/l10n';
 import { ThemeList } from '~/components/common/ThemeList';
 import {
   motionEnabled,
@@ -37,7 +37,12 @@ import {
   setMotionSetting,
   setMotionSpeed,
 } from '@agent-harbor/webui-shared/lib/motion';
-import { MOTION_SETTINGS, MOTION_SPEEDS } from '@agent-harbor/webui-shared/lib/motion-setting';
+import {
+  MOTION_SETTINGS,
+  MOTION_SPEEDS,
+  type MotionSetting,
+  type MotionSpeed,
+} from '@agent-harbor/webui-shared/lib/motion-setting';
 import { Markdown } from '@agent-harbor/webui-shared/components/markdown/Markdown';
 import {
   VoicePanel,
@@ -82,6 +87,33 @@ import { CallsSettings } from '../../components/settings/CallsSettings';
 import type { SettingsServices } from './services';
 
 /** The page's services, for the panels below the View (one page, one set). */
+/**
+ * The motion choices' labels. The shared tables carry English labels for
+ * other readers; the page names each choice by its id in the interface
+ * language.
+ */
+const MOTION_SETTING_LABEL: Record<MotionSetting, Msg> = {
+  system: t({ ctx: 'motion setting', comment: 'Motion follows the operating system' })`System`,
+  on: t({ ctx: 'motion setting' })`On`,
+  off: t({ ctx: 'motion setting' })`Off`,
+};
+const MOTION_SPEED_LABEL: Record<MotionSpeed, Msg> = {
+  slow: t({ ctx: 'motion speed' })`Slow`,
+  normal: t({ ctx: 'motion speed' })`Normal`,
+  fast: t({ ctx: 'motion speed' })`Fast`,
+};
+
+/** A speed button's tooltip: its label and the factor it multiplies durations by. */
+function motionSpeedTitle(speed: (typeof MOTION_SPEEDS)[number]): string {
+  const label = format(MOTION_SPEED_LABEL[speed.id]);
+  const factor = speed.factor;
+  return format(
+    t({
+      comment: 'label: a motion speed such as Slow; factor: a duration multiplier such as 1.5',
+    })`${label}: ×${factor}`,
+  );
+}
+
 const SettingsServicesContext = createContext<SettingsServices>();
 
 function services(): SettingsServices {
@@ -1006,7 +1038,7 @@ function GeneralSettings() {
                   data-testid={`settings-motion-${choice.id}`}
                   onClick={() => setMotionSetting(choice.id)}
                 >
-                  {choice.label}
+                  {format(MOTION_SETTING_LABEL[choice.id])}
                 </button>
               )}
             </For>
@@ -1025,11 +1057,11 @@ function GeneralSettings() {
                   role="radio"
                   aria-checked={motionSpeed() === speed.id}
                   aria-disabled={!motionEnabled()}
-                  title={`${speed.label}: ×${speed.factor}`}
+                  title={motionSpeedTitle(speed)}
                   data-testid={`settings-motion-speed-${speed.id}`}
                   onClick={() => motionEnabled() && setMotionSpeed(speed.id)}
                 >
-                  {speed.label}
+                  {format(MOTION_SPEED_LABEL[speed.id])}
                 </button>
               )}
             </For>

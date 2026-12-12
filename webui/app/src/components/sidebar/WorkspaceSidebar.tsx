@@ -25,6 +25,7 @@
 
 import { For, Match, Show, Switch, createSignal, onCleanup, onMount, type JSX } from 'solid-js';
 
+import { sessionStatusLabel } from '~/lib/session-status-label';
 import { format, t, tn } from '@agent-harbor/webui-shared/l10n';
 
 import { SessionCardServicesProvider } from '../../contexts/SessionCardServicesContext';
@@ -399,7 +400,9 @@ function SessionRow(props: {
   const vm = props.vm;
   const count = () => countSessions(props.node.children);
   const label = () =>
-    props.node.kind === 'observed' ? format(t`Observed sub-agent`) : props.node.status;
+    props.node.kind === 'observed'
+      ? format(t`Observed sub-agent`)
+      : sessionStatusLabel(props.node.status);
   const named = () => {
     const handle = props.node.handle;
     return handle && !handle.superseded ? handle : undefined;
