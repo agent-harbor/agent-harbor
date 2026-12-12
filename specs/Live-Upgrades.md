@@ -3481,7 +3481,9 @@ cannot be ordered. "Current" is a separate fact, implemented in LU-M2
       a daemon running the bundle's binary, naming the operator action;
     - a client never replaces a bundle daemon with a non-bundle build;
     - the LaunchAgent registration is never pointed at another program
-      while the bundle is installed;
+      while the bundle is installed, neither by its program nor by the
+      `AH_BIN` its environment carries, which names the bundle's daemon
+      binary when it is set;
     - a daemon that is not the bundle's binary, on a Mac where the bundle is
       installed, execs the bundle's binary in place as the first step of a
       fresh start (for example one started by nix-darwin's

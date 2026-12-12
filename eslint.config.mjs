@@ -86,6 +86,8 @@ export default defineConfig(
             'webui/shared/vitest.config.ts',
             'webui/shared/src/__tests__/*.ts',
             'webui/shared/src/lib/*.test.ts',
+            'webui/shared/src/l10n/*.test.ts',
+            'webui/shared/src/l10n/tooling/*.test.ts',
             'webui/shared/src/viewmodel/*.test.ts',
             'apps/*/.storybook/*.{js,jsx,ts,tsx}',
             // PostCSS configs sit outside every tsconfig `include`, so without

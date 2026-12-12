@@ -221,8 +221,14 @@ pub fn extract_crate(crate_dir: &Path, check: bool) -> Result<Report, String> {
     let tree = crate_dir.join("l10n");
     let literals_file = tree.join("en").join(format!("{}.literals.ftl", literals.namespace));
     let rendered = render_literals(&literals);
-    let old = std::fs::read_to_string(&literals_file).unwrap_or_default();
-    let changed = old != rendered;
+    let existing = std::fs::read_to_string(&literals_file).ok();
+    // A crate with no literals needs no literals file: only a file that exists
+    // must match what extraction writes.
+    let changed = match &existing {
+        Some(old) => *old != rendered,
+        None => !literals.literals.is_empty(),
+    };
+    let old = existing.unwrap_or_default();
     let mut report = Report {
         namespace: literals.namespace.clone(),
         literals_file: literals_file.clone(),
