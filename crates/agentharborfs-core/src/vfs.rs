@@ -18143,9 +18143,10 @@ impl FsCore {
     /// when the branch has one, else the owner, group and mode the lower
     /// layer gives it, the ones `stat` reports for it — as
     /// [`Self::check_path_access`] judges an object only the lower layer
-    /// has, and as `AgentHarborFS.md` § "Copy-up" has it: "Access checks
-    /// on unmodified paths use lower metadata". The sticky rule takes the
-    /// object's owner from `attrs` ([`EntryOwner::of_lower`]).
+    /// has, and as `AgentHarborFS.md` § "Metadata Initialization in Overlay
+    /// Mode" has it: "Access checks on unmodified paths use lower
+    /// metadata". The sticky rule takes the object's owner from `attrs`
+    /// ([`EntryOwner::of_lower`]).
     ///
     /// Nothing is copied up, whatever the answer: the removal leaves a
     /// whiteout, which needs no node for the directory. Outside an
@@ -18189,10 +18190,10 @@ impl FsCore {
         let Some(user) = user_opt else {
             return Err(FsError::AccessDenied);
         };
-        // Only the lower layer has the directory, nor the ones between it
-        // and that deepest one. The branch root always has a node, so the
-        // walk up ends there at the latest: the workspace root, for the
-        // path of an interposed process.
+        // The branch has no node for the directory, nor for those between
+        // it and that deepest one: only the lower layer has them. The
+        // branch root always has a node, so the walk up ends there at the
+        // latest: the workspace root, for the path of an interposed process.
         let search = RequestedAccess {
             read: false,
             write: false,
