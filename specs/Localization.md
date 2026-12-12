@@ -567,6 +567,10 @@ Nim, Rust and TypeScript in this workspace meets one design three times.
   `#, fuzzy` with its previous source, as gettext's `msgmerge` does. For Rust it writes
   `<crate>/l10n/en/<namespace>.literals.ftl` and carries reworded translations with the
   `# fuzzy: was <key>` comment. A fuzzy entry is never shown (§ Catalog checker).
+  The Rust scanner finds `t!`/`tn!` calls inside other macros' arguments too
+  (`format!`, `vec!`, at any depth), whose tokens `syn` does not parse. A call it cannot
+  reach (one inside an attribute such as `cfg_attr`) is an extraction error, so
+  `--check` never passes with a call missing from the catalog.
   `just l10n-xliff-export` and `l10n-xliff-import` exchange every catalog, PO and Fluent,
   as XLIFF 2 for translation tools.
 - **Which form where.** Extraction tasks wrap an existing English literal in `t!` or
