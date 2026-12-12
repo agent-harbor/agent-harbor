@@ -1,0 +1,24 @@
+diff --git a/crates/ah-sandbox-windows/src/state_hiding.rs b/crates/ah-sandbox-windows/src/state_hiding.rs
+index 9f23e6c70f..9702d1ffd1 100644
+--- a/crates/ah-sandbox-windows/src/state_hiding.rs
++++ b/crates/ah-sandbox-windows/src/state_hiding.rs
+@@ -503,7 +503,7 @@ mod windows_impl {
+             changed_paths,
+             unenforced_third_party,
+         };
+-        verify(&prepared, &hidden)?;
++        let _ = verify; // MUTANT: the pre-launch check removed
+         tracing::info!(
+             target: "ah::sandbox::windows",
+             hidden = plan.hidden.len(),
+@@ -1278,8 +1278,8 @@ mod windows_impl {
+         };
+         let default_dacl = TOKEN_DEFAULT_DACL { DefaultDacl: acl };
+         // SAFETY: `default_dacl` points at the ACL built above.
+-        let set = built
+-            && unsafe {
++        let set = { let _ = built; true } // MUTANT
++            || unsafe {
+                 SetTokenInformation(
+                     restricted.raw(),
+                     TokenDefaultDacl,

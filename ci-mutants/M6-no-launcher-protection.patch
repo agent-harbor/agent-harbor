@@ -1,0 +1,13 @@
+diff --git a/crates/ah-sandbox-windows/src/state_hiding.rs b/crates/ah-sandbox-windows/src/state_hiding.rs
+index 9f23e6c70f..fd86bdfdb5 100644
+--- a/crates/ah-sandbox-windows/src/state_hiding.rs
++++ b/crates/ah-sandbox-windows/src/state_hiding.rs
+@@ -377,7 +377,7 @@ mod windows_impl {
+         let mut changed_paths = 0usize;
+         let mut unenforced_third_party: Vec<(PathBuf, String)> = Vec::new();
+ 
+-        if let Err(e) = protect_current_process() {
++        if let Err(e) = Ok::<(), HidingError>(()) { // MUTANT
+             tracing::warn!(
+                 target: "ah::sandbox::windows",
+                 error = %e,

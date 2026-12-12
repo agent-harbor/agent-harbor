@@ -1,0 +1,13 @@
+diff --git a/crates/ah-sandbox-windows/src/state_hiding.rs b/crates/ah-sandbox-windows/src/state_hiding.rs
+index 9f23e6c70f..29f2a75a59 100644
+--- a/crates/ah-sandbox-windows/src/state_hiding.rs
++++ b/crates/ah-sandbox-windows/src/state_hiding.rs
+@@ -716,7 +716,7 @@ mod windows_impl {
+                 continue;
+             }
+             if check_denied(token, &child).is_err() {
+-                hide_path(&child, hidden)?;
++                let _ = (&child, hidden); // MUTANT
+                 check_denied(token, &child)?;
+             }
+         }

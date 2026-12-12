@@ -1,0 +1,31 @@
+diff --git a/crates/ah-sandbox-windows/src/state_hiding.rs b/crates/ah-sandbox-windows/src/state_hiding.rs
+index 9f23e6c70f..b75bec9341 100644
+--- a/crates/ah-sandbox-windows/src/state_hiding.rs
++++ b/crates/ah-sandbox-windows/src/state_hiding.rs
+@@ -503,7 +503,7 @@ mod windows_impl {
+             changed_paths,
+             unenforced_third_party,
+         };
+-        verify(&prepared, &hidden)?;
++        let _ = verify; // MUTANT: the pre-launch check removed
+         tracing::info!(
+             target: "ah::sandbox::windows",
+             hidden = plan.hidden.len(),
+@@ -555,7 +555,7 @@ mod windows_impl {
+                 },
+                 Ace {
+                     allow: true,
+-                    sid: &OWNER_RIGHTS_SID,
++                    sid: &[1, 1, 0, 0, 0, 0, 0, 9, 9, 9, 9, 9], // MUTANT
+                     mask: OWNER_RIGHTS_ALLOW,
+                     inheritance: OBJECT_INHERIT | CONTAINER_INHERIT,
+                 },
+@@ -571,7 +571,7 @@ mod windows_impl {
+                 },
+                 Ace {
+                     allow: true,
+-                    sid: &OWNER_RIGHTS_SID,
++                    sid: &[1, 1, 0, 0, 0, 0, 0, 9, 9, 9, 9, 9], // MUTANT
+                     mask: OWNER_RIGHTS_ALLOW,
+                     inheritance: NO_INHERITANCE,
+                 },

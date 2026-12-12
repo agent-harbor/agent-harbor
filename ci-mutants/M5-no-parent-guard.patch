@@ -1,0 +1,22 @@
+diff --git a/crates/ah-sandbox-windows/src/state_hiding.rs b/crates/ah-sandbox-windows/src/state_hiding.rs
+index 9f23e6c70f..fd7a4b80f4 100644
+--- a/crates/ah-sandbox-windows/src/state_hiding.rs
++++ b/crates/ah-sandbox-windows/src/state_hiding.rs
+@@ -451,7 +451,7 @@ mod windows_impl {
+                 .hidden
+                 .iter()
+                 .any(|h| !plan.is_third_party(h) && h.parent().is_some_and(|p| same_path(p, dir)));
+-            match ensure_aces_here(dir, &aces) {
++            match Ok::<bool, HidingError>({ let _ = (&aces, immediate_parent); false }) { // MUTANT
+                 Ok(changed) => changed_paths += usize::from(changed),
+                 // The parent of one of Agent Harbor's paths must be guarded;
+                 // a directory further up is guarded where the user may.
+@@ -503,7 +503,7 @@ mod windows_impl {
+             changed_paths,
+             unenforced_third_party,
+         };
+-        verify(&prepared, &hidden)?;
++        let _ = verify; // MUTANT: the pre-launch check removed
+         tracing::info!(
+             target: "ah::sandbox::windows",
+             hidden = plan.hidden.len(),
