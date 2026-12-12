@@ -37,6 +37,7 @@ import {
   type ProposalQueueFilter,
 } from '~/viewmodel/connector-proposal-card-vm';
 import {
+  credentialHealthBadgeLabel,
   loadCredentialHealth,
   type CredentialHealth,
   type CredentialHealthBadge,
@@ -106,13 +107,6 @@ const BADGE_CLASS: Record<CredentialHealthBadge, string> = {
   'Needs Setup': 'bg-status-error-bg text-status-error-text',
 };
 
-/** The badge's words. */
-const BADGE_LABEL: Record<CredentialHealthBadge, Msg> = {
-  Connected: t({ comment: "A connector's credential health badge." })`Connected`,
-  'Token Expired': t({ comment: "A connector's credential health badge." })`Token Expired`,
-  'Needs Setup': t({ comment: "A connector's credential health badge." })`Needs Setup`,
-};
-
 /** A credential row's detail: its vault service. */
 function serviceDetail(service: string): string {
   return format(
@@ -178,7 +172,7 @@ function CredentialHealthView(props: {
             class={`rounded-full px-2 py-0.5 ${BADGE_CLASS[current()]}`}
             data-testid={`credential-badge-${props.name}`}
           >
-            {format(BADGE_LABEL[current()])}
+            {credentialHealthBadgeLabel(current())}
           </span>
         )}
       </Show>

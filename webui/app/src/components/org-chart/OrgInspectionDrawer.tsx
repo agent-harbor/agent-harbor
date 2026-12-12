@@ -29,7 +29,7 @@ import {
   envelopeLabel,
   peopleHoldingRole,
   roleUtilisation,
-  UTILISATION_NOT_PER_PERSON,
+  UTILISATION_NOT_PER_PERSON_MSG,
   type Selection,
 } from '~/viewmodel/org-chart-vm';
 
@@ -188,7 +188,7 @@ const PersonDetails = (props: { person: OrgPersonNode; chart: WorkspaceOrgChartR
       <Row label={format(t`Spend envelope`)} testId="drawer-envelope">
         <span>{envelopeLabel(props.person.spendEnvelope)}</span>
         <span class="mt-1 block text-xs text-muted" data-testid="drawer-utilisation">
-          {UTILISATION_NOT_PER_PERSON}
+          {format(UTILISATION_NOT_PER_PERSON_MSG)}
         </span>
       </Row>
       <Row label={format(t`Held approval proposals`)} testId="drawer-proposals">
