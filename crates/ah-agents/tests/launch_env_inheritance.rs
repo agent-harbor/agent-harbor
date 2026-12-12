@@ -869,7 +869,9 @@ async fn every_launcher_removes_the_parents_leaks() {
     ];
 
     let log = TestLog::new("every-launcher-removes-the-parents-leaks");
-    let root = TempDir::new().expect("create temporary root");
+    // In the build's own temporary directory, not under the shared `/tmp`:
+    // the ZCode TUI refuses a `.env` search path another user can write.
+    let root = TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).expect("create temporary root");
     let bin = root.path().join("bin");
     std::fs::create_dir_all(&bin).expect("create stub directory");
     let mut binaries = Vec::new();

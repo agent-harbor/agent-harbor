@@ -58,6 +58,31 @@ const PINNED: &[(&str, Option<&str>)] = &[
     ("ZCODE_API_KEY", None),
     ("ZCODE_MODEL", None),
     ("ZCODE_BASE_URL", None),
+    // fleet-review-1, finding 2: the aliases ZCode 0.18.0 also reads. The
+    // session store's (`parseEnvConfig` takes the last of the two names in
+    // key order, empty included), the product endpoint's and the variable
+    // that picks between its test and production values
+    // (`resolveRuntimeZCodeEndpointOrigin`), and the login endpoints `/login`
+    // talks to (`packages/shared/src/zcodeEndpoint.ts`; all trimmed, so
+    // empty means ZCode's default).
+    ("ZCODE_SESSION_DB", Some(".zcode/cli/db/db.sqlite")),
+    ("ZCODE_ENDPOINT_ORIGIN", None),
+    ("ZCODE_PRODUCTION_BASE_URL", None),
+    ("ZCODE_TEST_BASE_URL", None),
+    ("ZCODE_ENV", None),
+    ("BIGMODEL_API_BASE_URL", None),
+    ("BIGMODEL_PRODUCTION_API_BASE_URL", None),
+    ("BIGMODEL_TEST_API_BASE_URL", None),
+    ("ZAI_OAUTH_ORIGIN", None),
+    ("ZAI_PRODUCTION_OAUTH_ORIGIN", None),
+    ("ZAI_TEST_OAUTH_ORIGIN", None),
+    ("ZAI_BUSINESS_BASE_URL", None),
+    ("ZAI_PRODUCTION_BUSINESS_BASE_URL", None),
+    ("ZAI_TEST_BUSINESS_BASE_URL", None),
+    ("ZAI_OAUTH_CLIENT_ID", None),
+    ("ZAI_PRODUCTION_OAUTH_CLIENT_ID", None),
+    ("ZAI_TEST_OAUTH_CLIENT_ID", None),
+    ("ZAI_OAUTH_APP_ID", None),
 ];
 
 /// What a planned launch looks like to these tests: the variables its command
@@ -121,7 +146,10 @@ impl Drop for TestLog {
 }
 
 /// A launch home and a repository inside a parent directory, all under one
-/// temporary root: `<root>/home` and `<root>/parent/repo`.
+/// temporary root: `<root>/home` and `<root>/parent/repo`. The root is in
+/// the build's own temporary directory (`CARGO_TARGET_TMPDIR`), not under the
+/// shared `/tmp`: a TUI launch refuses a `.env` search path another user can
+/// write (`zcode_tui_refuses_a_dotenv_search_path_another_user_can_write`).
 struct Fixture {
     root: TempDir,
     home: PathBuf,
@@ -131,7 +159,8 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let root = TempDir::new().expect("create the temporary root");
+        let root = TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))
+            .expect("create the temporary root");
         let home = root.path().join("home");
         let parent = root.path().join("parent");
         let repo = parent.join("repo");
@@ -660,6 +689,52 @@ async fn zcode_dotenv_defining_a_key_outside_the_launch_allowlist_refuses_the_la
             let case = format!("{} ({mode})", layout.case);
             check_refused(&log, &fx, &planned, &dotenv, layout.key, &case);
         }
+    }
+}
+
+/// fleet-review-1, finding 2: the TUI loads the `.env` again after the
+/// launch's one-time check — at its first prompt, on `/new`, `/resume`, a
+/// fork, `/login` and `/logout` (`prepareTuiAppRuntime`, `loginForTui`,
+/// `logoutForTui` at `v4.0.0`) — adding each key its environment lacks. A user
+/// who can write a directory on the `.env` search path could plant one there
+/// after the check. So a TUI launch is refused while such a directory is on
+/// the path — every user's, sticky or not (as `/tmp` is) — naming it and
+/// writing nothing into the home. A headless turn, which loads the file once,
+/// right after the check, still launches. At the base the TUI was planned.
+#[cfg(unix)]
+#[tokio::test]
+async fn zcode_tui_refuses_a_dotenv_search_path_another_user_can_write() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let log = TestLog::new("zcode_tui_refuses_a_dotenv_search_path_another_user_can_write");
+    for (case, mode) in [
+        ("a parent every user can write", 0o777),
+        ("a sticky parent every user can write, as /tmp", 0o1777),
+    ] {
+        let fx = Fixture::new();
+        std::fs::set_permissions(&fx.parent, std::fs::Permissions::from_mode(mode))
+            .expect("open the parent to every user");
+        let tui = plan(fx.tui(), tui_mode()).await;
+        log.record(case, &format!("{tui:?}"));
+        match &tui {
+            Ok(_) => log.fail(&format!(
+                "{case}: the TUI was planned although any user can plant {}",
+                fx.parent.join(".env").display()
+            )),
+            Err(message) => {
+                log.check(
+                    message.contains(&fx.parent.display().to_string()),
+                    &format!("{case}: the refusal names the directory: {message}"),
+                );
+                log.check(
+                    !fx.home.join(".zcode").exists(),
+                    &format!("{case}: a refused launch writes nothing into the home"),
+                );
+            }
+        }
+        let headless = plan(fx.headless(), headless_mode()).await;
+        check_launches_into_home(&log, &fx, &headless, &format!("{case}, headless"));
+        std::fs::set_permissions(&fx.parent, std::fs::Permissions::from_mode(0o700))
+            .expect("close the parent again");
     }
 }
 

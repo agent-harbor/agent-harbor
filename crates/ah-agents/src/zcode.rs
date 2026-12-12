@@ -41,7 +41,19 @@
 //! `ZCODE_CREDENTIAL_SECRET[_FILE]` (the operator's secret must never unlock a
 //! credential file inside a launch home), the legacy `ZCODE_API_KEY` /
 //! `ZCODE_MODEL` (the new config format ignores them) and `ZCODE_BASE_URL`
-//! (ZCode's *product* endpoint, not the model API).
+//! (ZCode's *product* endpoint, not the model API) with its aliases
+//! (`ZCODE_ENDPOINT_ORIGIN`, `ZCODE_PRODUCTION_BASE_URL`,
+//! `ZCODE_TEST_BASE_URL`, the `ZCODE_ENV` that picks between them) and the
+//! login endpoints (`BIGMODEL_*`, `ZAI_*`); the session store's alias
+//! `ZCODE_SESSION_DB` gets the same in-home path as `ZCODE_SESSION_DB_PATH`.
+//!
+//! The TUI loads the `.env` again after the launch's check: when it creates
+//! its first app, on `/new`, `/resume`, a fork, `/login` and `/logout`
+//! (`prepareTuiAppRuntime`, `loginForTui`, `logoutForTui`), adding each key
+//! its environment lacks. A pinned variable is one no reload can set. A TUI
+//! launch is refused while a directory on the `.env` search path is one
+//! another user can write (`/tmp` above a working directory under it, for
+//! one): they could plant a `.env` there for the next reload.
 //!
 //! ZCode loads *every* key of that `.env` into its own environment, which its
 //! Bash, MCP and WebFetch children inherit: `BASH_ENV`, `NODE_OPTIONS`,
@@ -169,11 +181,44 @@ const STRIPPED_ENV: &[(&str, Pinned)] = &[
         "ZCODE_SESSION_DB_PATH",
         Pinned::InHome(crate::zcode_session::STORE_RELATIVE),
     ),
+    // The session store's alias: `parseEnvConfig` takes the last of
+    // `ZCODE_SESSION_DB_PATH` and `ZCODE_SESSION_DB` in key order, empty
+    // included, so both carry the same in-home path.
+    (
+        "ZCODE_SESSION_DB",
+        Pinned::InHome(crate::zcode_session::STORE_RELATIVE),
+    ),
     // Legacy variables the new config format ignores.
     ("ZCODE_API_KEY", Pinned::Empty),
     ("ZCODE_MODEL", Pinned::Empty),
-    // ZCode's product endpoint (login, plan gateway), not the model API.
+    // ZCode's product endpoint (login, plan gateway), not the model API, and
+    // its aliases: `resolveRuntimeZCodeEndpointOrigin`
+    // (`packages/shared/src/zcodeEndpoint.ts`) takes `ZCODE_BASE_URL`, then
+    // `ZCODE_ENDPOINT_ORIGIN`, then `ZCODE_PRODUCTION_BASE_URL` or
+    // `ZCODE_TEST_BASE_URL` as `ZCODE_ENV` selects (empty: production).
     ("ZCODE_BASE_URL", Pinned::Empty),
+    ("ZCODE_ENDPOINT_ORIGIN", Pinned::Empty),
+    ("ZCODE_PRODUCTION_BASE_URL", Pinned::Empty),
+    ("ZCODE_TEST_BASE_URL", Pinned::Empty),
+    ("ZCODE_ENV", Pinned::Empty),
+    // The endpoints `/login` talks to, from the same file and read the same
+    // way (`readRuntimeEnvValue` trims, so empty means ZCode's default):
+    // BigModel's API, and Z.ai's OAuth origin, business API and client. The
+    // TUI reloads the `.env` on `/login` and `/logout`; a pinned variable is
+    // one that reload cannot set.
+    ("BIGMODEL_API_BASE_URL", Pinned::Empty),
+    ("BIGMODEL_PRODUCTION_API_BASE_URL", Pinned::Empty),
+    ("BIGMODEL_TEST_API_BASE_URL", Pinned::Empty),
+    ("ZAI_OAUTH_ORIGIN", Pinned::Empty),
+    ("ZAI_PRODUCTION_OAUTH_ORIGIN", Pinned::Empty),
+    ("ZAI_TEST_OAUTH_ORIGIN", Pinned::Empty),
+    ("ZAI_BUSINESS_BASE_URL", Pinned::Empty),
+    ("ZAI_PRODUCTION_BUSINESS_BASE_URL", Pinned::Empty),
+    ("ZAI_TEST_BUSINESS_BASE_URL", Pinned::Empty),
+    ("ZAI_OAUTH_CLIENT_ID", Pinned::Empty),
+    ("ZAI_PRODUCTION_OAUTH_CLIENT_ID", Pinned::Empty),
+    ("ZAI_TEST_OAUTH_CLIENT_ID", Pinned::Empty),
+    ("ZAI_OAUTH_APP_ID", Pinned::Empty),
 ];
 
 /// The file ZCode loads variables from, looked for in its working directory
@@ -816,6 +861,77 @@ impl ZcodeAgent {
         )))
     }
 
+    /// The first directory on the `.env` search path from `working_dir`
+    /// ([`Self::dotenv_search_dirs`]) in which a user other than this one can
+    /// create or replace a `.env`, with why; `None` when there is none.
+    ///
+    /// The TUI loads the `.env` again after the launch's one-time check
+    /// ([`Self::refuse_stray_dotenv`]): when it creates its first app (at the
+    /// first prompt), on `/new`, `/resume` and a fork
+    /// (`prepareTuiAppRuntime` in
+    /// `apps/zcode-cli/packages/cli/src/tui-prompt-handler-runtime.ts`), and
+    /// on `/login` and `/logout` (`loginForTui`, `logoutForTui` in
+    /// `tui-auth.ts`); each reload adds every key its environment lacks. A
+    /// directory another user can write lets them plant a `.env` for the next
+    /// reload: one owned by another user (root excepted), one writable by
+    /// everyone (the sticky bit of `/tmp` only stops them removing someone
+    /// else's entry, not adding their own), or one writable by a group other
+    /// than this user's own. A directory on the path that does not exist is
+    /// skipped: creating it takes write access to its parent, which is
+    /// checked too. A symbolic link is followed, as the lookup follows it.
+    #[cfg(unix)]
+    fn foreign_writable_dotenv_dir(working_dir: &Path) -> Option<(PathBuf, String)> {
+        use std::os::unix::fs::MetadataExt as _;
+        // SAFETY: `geteuid` and `getegid` have no preconditions and cannot
+        // fail (POSIX).
+        let (euid, egid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        for dir in Self::dotenv_search_dirs(working_dir) {
+            let Ok(metadata) = std::fs::metadata(&dir) else {
+                continue;
+            };
+            let mode = metadata.mode() & 0o7777;
+            let why = if metadata.uid() != euid && metadata.uid() != 0 {
+                format!("is owned by user {}", metadata.uid())
+            } else if mode & 0o002 != 0 {
+                format!("is writable by every user (mode {mode:o})")
+            } else if mode & 0o020 != 0 && metadata.gid() != egid {
+                format!("is writable by group {} (mode {mode:o})", metadata.gid())
+            } else {
+                continue;
+            };
+            return Some((dir, why));
+        }
+        None
+    }
+
+    /// Refuse a TUI launch whose `.env` search path another user can write
+    /// ([`Self::foreign_writable_dotenv_dir`]): the TUI reloads the `.env`
+    /// after the launch's check, so such a user could add any key to it. A
+    /// headless turn loads the file once, at its start, right after the
+    /// check. Not checked on Windows, whose access lists this does not read.
+    fn refuse_reloadable_dotenv(working_dir: &Path) -> AgentResult<()> {
+        #[cfg(unix)]
+        if let Some((dir, why)) = Self::foreign_writable_dotenv_dir(working_dir) {
+            warn!(
+                directory = %dir.display(),
+                reason = %why,
+                "Refusing a ZCode TUI launch: another user can plant a .env it reloads"
+            );
+            return Err(AgentError::ConfigurationError(format!(
+                "refusing to launch the ZCode TUI in {}: {} {why}. The TUI loads `.env` files \
+                 from its working directory upward again on /login, /logout, /new, /resume and \
+                 a fork, after the launch's check, so another user could plant one there. \
+                 Launch it from a directory only you can write to (not under /tmp), or run a \
+                 headless turn",
+                working_dir.display(),
+                dir.display()
+            )));
+        }
+        #[cfg(not(unix))]
+        let _ = working_dir;
+        Ok(())
+    }
+
     /// The environment every ZCode launch gets (see the module docs), then
     /// the launch's own `env_vars` minus the stripped variables.
     fn apply_env(cmd: &mut Command, config: &AgentLaunchConfig) {
@@ -864,9 +980,16 @@ impl ZcodeAgent {
         }
         // Before anything is written into the home.
         let working_dir = config.working_dir.clone();
-        tokio::task::spawn_blocking(move || Self::refuse_stray_dotenv(&working_dir))
-            .await
-            .map_err(|e| AgentError::ConfigurationError(format!("The .env check failed: {e}")))??;
+        let reloads = matches!(mode, ZcodeLaunchMode::Tui { .. });
+        tokio::task::spawn_blocking(move || {
+            Self::refuse_stray_dotenv(&working_dir)?;
+            if reloads {
+                Self::refuse_reloadable_dotenv(&working_dir)?;
+            }
+            Ok::<(), AgentError>(())
+        })
+        .await
+        .map_err(|e| AgentError::ConfigurationError(format!("The .env check failed: {e}")))??;
         Self::prepare_home(&config).await?;
 
         let mut cmd = binary_resolver::agent_command(&self.binary_path);
@@ -1324,6 +1447,19 @@ mod tests {
     use std::time::Duration;
     use tempfile::TempDir;
 
+    /// A temporary directory no other user can plant a `.env` above: beside
+    /// this test executable, in the build's own target directory, instead of
+    /// under the shared temporary directory a TUI launch refuses
+    /// (`ZcodeAgent::refuse_reloadable_dotenv`).
+    fn private_tempdir() -> TempDir {
+        let exe = std::env::current_exe().expect("the test executable's path");
+        let dir = exe.parent().expect("the test executable's directory");
+        tempfile::Builder::new()
+            .prefix("ah-zcode-test-")
+            .tempdir_in(dir)
+            .expect("create a private temporary directory")
+    }
+
     fn tui_config(home: &Path, work: &Path) -> AgentLaunchConfig {
         base_config(home, work).interactive(true).output_config(AgentOutputConfig {
             output_format: OutputFormat::Text,
@@ -1591,7 +1727,9 @@ mod tests {
     async fn zcode_tui_launch_refuses_a_prompt_and_resumes_by_id() {
         let log = TestLog::new("zcode_tui_launch_refuses_a_prompt_and_resumes_by_id");
         let home = TempDir::new().unwrap();
-        let work = TempDir::new().unwrap();
+        // Not under the shared temporary directory: a TUI refuses a `.env`
+        // search path another user can write.
+        let work = private_tempdir();
         let agent = ZcodeAgent::with_binary("zcode");
 
         let refused = agent

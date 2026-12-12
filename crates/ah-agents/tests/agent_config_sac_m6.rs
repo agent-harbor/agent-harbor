@@ -343,7 +343,9 @@ fn scrub_uuids(text: &str) -> String {
 #[tokio::test(flavor = "multi_thread")]
 async fn sac_m6_unattended_launch_unchanged_without_config() {
     let mut log = TestLog::new("sac_m6_unattended_launch_unchanged_without_config");
-    let root = tempfile::tempdir().expect("tempdir");
+    // In the build's own temporary directory, not under the shared `/tmp`:
+    // the ZCode TUI refuses a `.env` search path another user can write.
+    let root = tempfile::TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
     let bin = root.path().join("bin");
     fs::create_dir_all(&bin).unwrap();
     // SAFETY (process environment): this test binary runs this test alone in
