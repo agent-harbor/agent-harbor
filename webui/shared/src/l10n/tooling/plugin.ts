@@ -76,7 +76,15 @@ function camel(kebab: string): string {
 export function ahL10nPlugin(options: AhL10nOptions): Plugin {
   const providers = options.providers ?? ['static'];
   const tree = join(options.root, 'webui', 'l10n');
-  const map = JSON.parse(readFileSync(join(tree, 'namespaces.json'), 'utf8')) as NamespaceMap;
+  const mapPath = join(tree, 'namespaces.json');
+  if (!existsSync(mapPath)) {
+    // A build source without webui/l10n (a hermetic copy that left it out)
+    // would otherwise fail with a bare ENOENT from deep inside config loading.
+    throw new Error(
+      `ah-l10n: ${mapPath} is missing; the WebUI build needs the webui/l10n tree (specs/Localization.md § Namespaces)`,
+    );
+  }
+  const map = JSON.parse(readFileSync(mapPath, 'utf8')) as NamespaceMap;
   const runtime = options.runtimeModule ?? '@agent-harbor/webui-shared/l10n';
   let registry = new KeyRegistry(options.keyMask);
   /** Every literal the build rewrote, by namespace, for extraction. */
@@ -137,7 +145,7 @@ export function ahL10nPlugin(options: AhL10nOptions): Plugin {
         return `export const catalogs = {};\nexport const loaders = {\n  ${loaders}\n};\n`;
       }
       if (virtualId.startsWith(CATALOG_PREFIX)) {
-        const [locale, namespace] = virtualId.slice(CATALOG_PREFIX.length).split('/');
+        const [locale = '', namespace = ''] = virtualId.slice(CATALOG_PREFIX.length).split('/');
         return `export default ${JSON.stringify(compiled(locale, namespace))};\n`;
       }
       if (virtualId === MSG_ID) {
@@ -167,7 +175,7 @@ export function ahL10nPlugin(options: AhL10nOptions): Plugin {
       return undefined;
     },
     transform(code, id) {
-      const file = id.split('?')[0];
+      const file = id.split('?')[0] ?? id;
       if (!/\.[cm]?[jt]sx?$/.test(file) || file.includes('/node_modules/')) return undefined;
       if (!/\bt`|\bt\(|\btn\(/.test(code)) return undefined;
       const namespace = namespaceOf(map, relative(resolve(options.root), file));

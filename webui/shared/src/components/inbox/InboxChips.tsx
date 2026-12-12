@@ -23,6 +23,14 @@ import {
   type PriorityTone,
   type WarmthTone,
 } from '../../viewmodel/inbox-vm.js';
+import { format, t } from '../../l10n';
+
+/** The priority chip's tooltip: "Urgent priority" for the chip's own label. */
+function priorityTitle(level: string): string {
+  return format(
+    t({ comment: 'level: the priority chip label (Urgent, High, Low)' })`${level} priority`,
+  );
+}
 
 /** Each level's tone of the one `.chip` (app.css). */
 const priorityClass: Record<PriorityTone, string> = {
@@ -52,7 +60,7 @@ export function PriorityChip(props: PriorityChipProps): JSX.Element {
           class={`${chipBase} ${priorityClass[chip().tone]}`}
           data-testid="priority-chip"
           data-priority={chip().level}
-          title={`${chip().label} priority`}
+          title={priorityTitle(chip().label)}
         >
           {chip().label}
         </span>
@@ -80,10 +88,12 @@ export function WarmthChip(props: WarmthChipProps): JSX.Element {
           data-warmth={chip().tone}
           title={
             chip().tone === 'warm'
-              ? 'Prompt cache still warm: answering before it expires resumes from the cache'
+              ? format(
+                  t`Prompt cache still warm: answering before it expires resumes from the cache`,
+                )
               : chip().tone === 'expiring'
-                ? 'Cache likely to expire before you finish'
-                : 'Prompt cache expired'
+                ? format(t`Cache likely to expire before you finish`)
+                : format(t`Prompt cache expired`)
           }
         >
           {chip().label}

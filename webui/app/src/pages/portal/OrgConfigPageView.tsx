@@ -11,6 +11,7 @@
  */
 
 import { Show, type JSX } from 'solid-js';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 import { OrgConfigEditorPage, type OrgConfigApi } from '@agent-harbor/platform-contract/settings';
 
 import { PlatformOnly } from '../../components/platform/PlatformOnly';
@@ -19,8 +20,8 @@ import type { OrgPlatformPageVM } from './org-platform-page-vm';
 
 export function OrgConfigPageView(props: { vm: OrgPlatformPageVM<OrgConfigApi> }): JSX.Element {
   return (
-    <PlatformOnly feature="orgAccess" featureLabel="Organization & People">
-      <Show when={props.vm.orgId()} fallback={<NoOrganization title="Organization & People" />}>
+    <PlatformOnly feature="orgAccess" featureLabel={format(t`Organization & People`)}>
+      <Show when={props.vm.orgId()} fallback={<NoOrganization title={t`Organization & People`} />}>
         {orgId => <OrgConfigEditorPage api={props.vm.api} orgId={orgId()} />}
       </Show>
     </PlatformOnly>

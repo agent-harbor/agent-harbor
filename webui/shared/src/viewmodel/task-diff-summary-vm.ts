@@ -12,6 +12,8 @@
  * browser or DOM.
  */
 
+import { format, t, tn } from '../l10n';
+
 export type DiffSummaryStats = {
   filesChanged: number;
   linesAdded: number;
@@ -39,14 +41,22 @@ export function formatDiffSummary(
   linesRemoved: number,
 ): string {
   if (filesChanged === 0 && linesAdded === 0 && linesRemoved === 0) {
-    return 'No changes';
+    return format(t`No changes`);
   }
 
-  const filePart = filesChanged === 1 ? '1 file changed' : `${filesChanged} files changed`;
-  const addPart = `+${linesAdded}`;
-  const removePart = `-${linesRemoved}`;
-
-  return `${filePart}, ${addPart} ${removePart}`;
+  // The line counts are passed as text so they render without digit grouping
+  // (+5000, as before); the file count is the plural selector.
+  const count = filesChanged;
+  const added = String(linesAdded);
+  const removed = String(linesRemoved);
+  return format(
+    tn(
+      '{$count} file changed, +{$added} -{$removed}',
+      '{$count} files changed, +{$added} -{$removed}',
+      { count, added, removed },
+      { comment: 'count: files changed; added: lines added; removed: lines removed' },
+    ),
+  );
 }
 
 /**
@@ -114,7 +124,7 @@ export class TaskDiffSummaryVM {
    * Returns "No changes" when there are none, or "No diff data" when data is null.
    */
   get summaryText(): string {
-    if (!this.data) return 'No diff data';
+    if (!this.data) return format(t`No diff data`);
     return formatDiffSummary(this.filesChanged, this.linesAdded, this.linesRemoved);
   }
 

@@ -495,7 +495,11 @@ Nim, Rust and TypeScript in this workspace meets one design three times.
   no named argument binds a local variable of the same name, in Rust (the macro expands
   to that identifier, so an unbound name is an ordinary compile error) and in TypeScript,
   where `${name}` in the template binds `name`. Any interpolation other than a bare
-  identifier is a build error, because translators would see it.
+  identifier is a build error, because translators would see it. In TypeScript a number
+  argument reaches a bare placeholder as its plain `String()` form, so English output
+  stays what the template literal printed ("5234 ms", not "5,234 ms"); a message that
+  wants the locale's number formatting says so (`{$x :number}`). `tn` selects its plural
+  on a local `:number` copy of the count and shows the count plain.
 - **Gender and other selection** in the source-text form. A translation can only select
   on an argument the source declares, so the source declares it:
   - in TypeScript the pattern is MessageFormat 2 and may declare it itself
@@ -568,9 +572,12 @@ Nim, Rust and TypeScript in this workspace meets one design three times.
   `<crate>/l10n/en/<namespace>.literals.ftl` and carries reworded translations with the
   `# fuzzy: was <key>` comment. A fuzzy entry is never shown (§ Catalog checker).
   The Rust scanner finds `t!`/`tn!` calls inside other macros' arguments too
-  (`format!`, `vec!`, at any depth), whose tokens `syn` does not parse. A call it cannot
-  reach (one inside an attribute such as `cfg_attr`) is an extraction error, so
-  `--check` never passes with a call missing from the catalog.
+  (`format!`, `vec!`, at any depth, and inside another call's arguments), whose tokens
+  `syn` does not parse. A call it cannot reach (one inside an attribute such as
+  `cfg_attr`) is an extraction error, and so is a literal call written inside a
+  `macro_rules!` body, whose expansions extraction does not see; a templated call there
+  (with `$` fragments) is not a message and is skipped. A message built at run time
+  rather than written as a `t!`/`tn!` literal is outside extraction altogether.
   `just l10n-xliff-export` and `l10n-xliff-import` exchange every catalog, PO and Fluent,
   as XLIFF 2 for translation tools.
 - **Which form where.** Extraction tasks wrap an existing English literal in `t!` or
@@ -674,10 +681,17 @@ to exist at `9f250772a`.
 | `app`          | h    | everything else under `webui/app/src` that holds UI text: `components/` activity-feed, browse-page, dashboard, data-access, fleet-pulse, inbox, markdown, marketplace, onboarding, org-chart, plugins, settings, sidebar, telemetry, ui; `pages/` account-limits, analytics, arena, changes, credentials, dashboard, data-source-audit, inbox, leaderboard, marketplace, notes, onboarding, org-chart, plan, scheduled-tasks, session-analytics, settings, shared-session, welcome, workspace-index; `routes/labs`, `routes/settings`, `routes/welcome.tsx`, `routes/onboarding.tsx`, `routes/[...404].tsx`; `contexts/`, `services/`, `stand-ins/`, `hooks/`, `state/`, `lib/` other than `lib/voice`, and the root `.tsx` files |
 
 Not in any namespace, because they hold no product text: `__tests__/`, `test/`,
-`stories/`, `architecture/`, `assets/`, `styles/`. `viewmodel/` holds state, not text
-([WebUI-Testing-Architecture.md](WebUI-Testing-Architecture.md)), and is in no
-namespace either. Story files render messages from the namespace of the component they
-show.
+`stories/`, `architecture/`, `assets/`, `styles/`, and the runtime itself,
+`webui/shared/src/l10n/`. Story files render messages from the namespace of the
+component they show.
+
+A view-model in `viewmodel/` belongs to the namespace of the area that renders it, mapped
+file by file in `webui/l10n/namespaces.json`; one rendered by several areas belongs to
+the one area other than `app` that renders it, else to `app`. View-models build their
+text outside JSX, where the literal count cannot see it, so an extraction task's review
+reads them. _Source: the campaign manager's ruling D-L10N-VIEWMODEL, 2026-12-12, under
+the operator's delegation; `configure-credentials-vm` is rendered only by
+`components/portal`, so it is `portal`'s by the same rule._
 
 ### Runtimes by surface
 
@@ -1004,9 +1018,16 @@ prove it.
 Serves: L10N-AREQ1.
 
 - **Literal strings.** An ESLint rule reports text in JSX and string literals in
-  user-facing attributes (`title`, `aria-label`, `placeholder`, `alt`, `label`) of
-  WebUI and Electron source, and a `msg.<namespace>` typed ID outside the file's
-  namespace.
+  user-facing attributes of WebUI and Electron source, and a `msg.<namespace>` typed
+  ID outside the file's namespace. The attributes are `title`, `alt`, `label`,
+  `placeholder` and the ARIA text attributes (`aria-label`, `aria-description`,
+  `aria-placeholder`, `aria-roledescription`, `aria-valuetext`) on any element, plus a
+  component's text props (`text`, `message`, `emptyMessage`, …: a name ending in
+  `Label`, `Text`, `Message`, `Title` and the like). A literal counts wherever the
+  expression can produce it: both branches of a conditional, both sides of `||` and
+  `??`, the right side of `&&`, and a template literal by its fixed text. Strings held
+  in variables or objects and text written to the DOM directly are out of the rule's
+  reach; an extraction task's reviewer reads for them.
 - **Physical direction.** An architecture test beside
   `webui/app/src/architecture/tailwind-colour-classes.test.ts` reports physical-direction
   utilities.
@@ -1014,11 +1035,13 @@ Serves: L10N-AREQ1.
   the localization module, so each extraction task turns them on for its own files by
   extracting them, and no task edits a shared list. L10N.T29 extends both to every file
   in the namespace map once all areas are extracted.
-- **Counting what is left.** `just l10n-literal-count [--max N] <path>...` runs the
-  literal-string rule on every file under the paths, whether or not it imports the
-  runtime, and prints the literals per file and in total, marking a file that renders
-  text without importing the runtime. An extraction task's acceptance is `--max 0` over
-  its area, which the lint rule alone cannot show.
+- **Counting what is left.** `just l10n-literal-count [--max N] (--namespace <ns> |
+<path>)...` runs the literal-string rule on every file of a namespace of the
+  namespace map (or under the paths), whether or not it imports the runtime, with
+  inline `eslint-disable` comments ignored, and prints the literals per file and in
+  total, marking a file that renders text without importing the runtime. An extraction
+  task's acceptance is `--max 0 --namespace <its namespace>`, which the lint rule alone
+  cannot show.
 
 ### Tests
 

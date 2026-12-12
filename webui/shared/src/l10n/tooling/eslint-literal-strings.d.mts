@@ -15,6 +15,7 @@ export declare function namespaceOfPath(
   },
   path: string,
 ): string | undefined;
+export declare function importsTheRuntime(source: string, filename: string, root?: string): boolean;
 export declare const literalStringsRule: Rule.RuleModule;
 export declare const l10nEslintPlugin: ESLint.Plugin;
 export default l10nEslintPlugin;
