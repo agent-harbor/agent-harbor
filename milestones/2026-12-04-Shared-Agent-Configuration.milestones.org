@@ -1938,7 +1938,7 @@ Source issue: issues/2026-12-07-the-shipped-model-tiers-leave-out-codex-whose-ow
 
 ** SAC-M15: Muse Code credentials in the vault, so Muse starts on every host
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on: SAC-M12
 :END:
 
@@ -1955,7 +1955,7 @@ operator's words, with its observation: a Muse login imported once on one host
 lets =ah muse= start, logged in, on every fleet host.
 
 *** Deliverables
-- [ ] Spec: Muse Code as a credential provider: what a Muse login is (the
+- [X] Spec: Muse Code as a credential provider: what a Muse login is (the
   Meta-account device-code login with its refresh token, or a Meta API key),
   where Muse keeps it on each OS (macOS Keychain by default; the file backend
   =~/.config/muse/auth.json= under =TBH_CREDENTIAL_BACKEND=file=; Linux Secret
@@ -1964,29 +1964,162 @@ lets =ah muse= start, logged in, on every fleet host.
   launch home (the file backend). Measure Muse's behaviour from its binary and
   help text and from a session-private test login only; never read the
   operator's keychain or credential file.
-- [ ] Code: =ah credentials import muse= (from the file backend, and on macOS
+- [X] Code: =ah credentials import muse= (from the file backend, and on macOS
   from the Keychain item, read only by the import the operator runs),
   =ah credentials add muse= (API key from stdin), sealing into the vault and
   =push=/=pull=/=sync=; =ah muse= on any host uses the synced credential
   through its session-private file backend.
+  (Delivered 2026-12-11, uncommitted, for review. The macOS Keychain read is
+  not built: its item name is unknown (Muse.md Q5), so the import refuses a
+  Keychain login with the command that signs in once more into a file and
+  imports that; see Implementation Details. The Meta-account login is synced
+  to every device only after the measurement of CRED-AREQ14; until then a
+  Meta API key is what starts =ah muse= on every host.)
 - [ ] The operator's step: when the code has landed, print
   =SAC-M15 BLOCKED: decision needed: operator import= naming the exact command
   to run on m4 (where the operator's Muse login is) and what it reads; the
   manager brings it to the operator. Then verify on a second host (e.g. arch)
   that =ah muse= starts logged in, without printing or storing the credential
   outside the vault and the launch home.
+  Prepared 2026-12-11 (not run): on m4, where the login is most likely in the
+  Keychain, which the import does not read (Muse.md Q5), the command signs in
+  once more into a temporary file and imports only that file, leaving the
+  Keychain login untouched:
+  #+begin_example
+  D=$(mktemp -d) && \
+    XDG_CONFIG_HOME="$D/config" XDG_DATA_HOME="$D/data" XDG_CACHE_HOME="$D/cache" TBH_CREDENTIAL_BACKEND=file muse login && \
+    ah credentials import muse meta --secret-file "$D/config/muse/auth.json"; \
+    rm -r "$D"
+  #+end_example
+  It reads =$D/config/muse/auth.json= only. The variables apply to =muse login=
+  alone, so =ah= keeps its own store; nothing reads or writes the Keychain login
+  on the =ah= side. Whether Muse's file backend on macOS also avoids every
+  Keychain access is Muse.md Q3 (NEEDS-LIVE): if macOS asks for Keychain
+  access during the login, deny it (reviewed 2026-12-12). Then, on m4, =ah muse= once (it
+  mints m4's key), and the CRED-AREQ14 measurement: =muse usage --json= with
+  the operator's own Keychain login, and after a second login on arch, the same
+  in m4's launch home. Until that measurement flips the login to reusable, arch
+  starts =ah muse= logged in only with a Meta API key
+  (=ah credentials add muse meta-key < key-file= on any host, then =push=, and
+  =pull= on arch).
 - [ ] Close the 2026-10-17 issue with the landing commits.
 
 *** Verification
 - test_name: sac_m15_import_muse_file_backend
   description: a synthetic Muse auth.json in a temp HOME is imported, sealed, and listed under Muse Accounts; the secret never appears in output or logs
-  status: pending
+  file: crates/ah-cli/tests/sac_m15_muse_credentials.rs
+  status: passing 2026-12-12 (review), nixos-ci-bare-002, dev shell, SAC-M15 tree on 3d5b19e4e7: just test-rust-package-focused ah-cli --test sac_m15_muse_credentials: 4 run, 4 passed, 0 skipped, exit 0, twice (03:28, and 07:48 after the mutations were restored and touched); a 2026-12-11 run that failed this file's refresh test had reused a build of a mutation (Supplementary verification)
+  vacuity_guard: asserts the sealed vault object opens to the API-key entry, the source's bytes, mode 0600 and mtime are unchanged, every ah command's stdout and stderr are free of each dummy value, and no file under the host's home but the registry's key files holds one
+  falsifying_mutation: accepting any numeric schema_version in muse_login::meta_entry_from_auth_file fails it ("`ah credentials import muse future-schema …` must be refused"); with Meta moved to the Reusable arm of RefreshTokenSemantics::of it fails on the login's recorded kind (null, not rotating-token); files restored, cmp identical. Review 2026-12-12: making the import's refusal quote the file (={file}= added to the =bail!= of =credentials::muse::import_payload_from=) fails it ("`ah credentials import muse future-schema …` printed a credential value"); restored, cmp identical
 - test_name: sac_m15_add_muse_api_key
   description: an API key read from stdin is stored as a Muse account and projected as META_API_KEY or the file backend into the launch home
-  status: pending
+  file: crates/ah-cli/tests/sac_m15_muse_credentials.rs
+  status: passing 2026-12-12 (review), nixos-ci-bare-002, dev shell, SAC-M15 tree on 3d5b19e4e7: just test-rust-package-focused ah-cli --test sac_m15_muse_credentials: 4 run, 4 passed, 0 skipped, exit 0, twice (03:28, and 07:48 after the mutations were restored and touched); a 2026-12-11 run that failed this file's refresh test had reused a build of a mutation (Supplementary verification); projected as the file backend (Implementation Details)
+  vacuity_guard: the recording stand-in agent must have run (its env file is read), the launch home's auth.json is compared whole and its mode read; an empty stdin stores nothing
+  falsifying_mutation: removing the META_API_KEY blanking in apply_projected_account_env fails it ("an inherited META_API_KEY would replace the account"); writing the bare entry instead of Muse's document (agent_home_file_from_stored returning None) fails it on the projected file; files restored, cmp identical
+  allowed_mocks: the agent is a recording shell script pinned through AH_MUSE_BINARY (Agent Harbor's projection is under test, not Muse)
 - test_name: sac_m15_muse_launch_uses_synced_credential
   description: on a device that pulled the vault entry, ah muse's launch home holds the credential in Muse's file backend and Muse reads it (a stand-in endpoint or a recorded auth check, dummy credential)
-  status: pending
+  file: crates/ah-cli/tests/sac_m15_muse_credentials.rs
+  status: passing 2026-12-12 (review), nixos-ci-bare-002, dev shell, SAC-M15 tree on 3d5b19e4e7: just test-rust-package-focused ah-cli --test sac_m15_muse_credentials: 4 run, 4 passed, 0 skipped, exit 0, twice (03:28, and 07:48 after the mutations were restored and touched); a 2026-12-11 run that failed this file's refresh test had reused a build of a mutation (Supplementary verification); the installed Muse Code 1.4.15 ran (=/home/zahary/.nix-profile/bin/muse=, not skipped): on device B, which pulled the key, =muse usage --json= answered reason api_key, exit 0, offline; on device A the imported login answered reason no_allowance, exit 0, against the mint stand-in, which logged one POST /muse-code/key with the login's access token (by SHA-256), and the second launch re-imported the minted key into the account
+  vacuity_guard: reads the exit status and JSON Muse itself wrote; checks the stand-in's request log; skips only with "SKIP … (not a pass)" when muse, unshare -rn, ip or python3 is missing
+  falsifying_mutation: writing the bare entry instead of Muse's document fails it (muse usage exit 1, not logged in); file restored, cmp identical
+  allowed_mocks: a stand-in for Meta's key mint (POST /muse-code/key) inside an unshare -rn network namespace, reached through TBH_MINT_BASE_URL; a real login needs Meta's servers and an operator's account
 - test_name: sac_m15_refresh_does_not_strand_other_holders
   description: the reusability measured in the spec is enforced (non-reusable logins get one holder, as for Grok/agy)
-  status: pending
+  file: crates/ah-cli/tests/sac_m15_muse_credentials.rs
+  status: passing 2026-12-12 (review), nixos-ci-bare-002, dev shell, SAC-M15 tree on 3d5b19e4e7: just test-rust-package-focused ah-cli --test sac_m15_muse_credentials: 4 run, 4 passed, 0 skipped, exit 0, twice (03:28, and 07:48 after the mutations were restored and touched); a 2026-12-11 run that failed this file's refresh test had reused a build of a mutation (Supplementary verification)
+  vacuity_guard: the key's push outcome is synced or unchanged and B holds it; the relay stored blobs (non-empty) and none holds a dummy value; both logins (with and without a refresh token) are checked
+  falsifying_mutation: Meta moved to Reusable fails it (the login's kind is null); dropping the Muse clauses of held::is_single_holder_login and CredentialKind::classify fails it on the login without a refresh token, which import then sealed for every device (vault_object set); files restored, cmp identical. Review 2026-12-12: disabling the Meta-account-login arm of =CredentialKind::classify= (=if false=) fails it at meta-login-nort (credential_kind null, vault_object set), the failure the 2026-12-11 final run showed; restored, cmp identical, touched, then 4 passed
+
+*** Supplementary verification
+- Review of 2026-12-12 on nixos-ci-bare-002 (the SAC-M15 tree on 3d5b19e4e7, inside the dev shell, each step its own =heavy-slot= unit, =CARGO_BUILD_JOBS=8=, shared target pool =~/.cache/ah/cargo-target=): =cargo fmt --check -p ah-credentials -p ah-domain-types -p ah-agents -p ah-cli= exit 0 (after =cargo fmt= on the four files the implementer left unformatted); =just test-rust-package ah-credentials= 935 passed, exit 0; =just test-rust-package ah-domain-types= 454 run, 453 passed, 1 failed, exit 100 (below); =just test-rust-package-focused ah-agents --lib muse= 25 passed, exit 0; =just test-rust-package-focused ah-cli --lib -E 'test(/credentials|muse|agent_home_credential|mint/)'= 286 passed, exit 0; =just test-rust-package-focused ah-cli --test sac_m15_muse_credentials= 4 passed, 0 skipped, exit 0; =cargo clippy -p ah-credentials -p ah-domain-types -p ah-agents -p ah-cli --all-targets -- -D warnings= exit 0; =prek run --files= on the four specs and both plan files: cspell, markdownlint, Lint Markdown specs and prettier passed.
+- The existing credential suites, =just test-rust-package-focused ah-cli --test credentials_commands --test credentials_secret_prompts --test credentials_sync_policy_m21 --test credentials_status --test credentials_acquisition=: 85 run, 81 passed, 4 failed, exit 100: =test_credentials_import_agy_reads_keyring_only_login= (no keyring lookup), and three =credentials_status= tests (a =runway= field the test does not expect, and two time-outs). None touches Muse; their verdict on the rebased tree is in the follow-up entry below.
+- =ah-domain-types model_defaults::tests::default_model_ids_have_one_source_of_truth= is pre-existing: on a clean worktree detached at origin/agents 21762cb88c9 (platform submodule initialised), =just test-rust-package-focused ah-domain-types default_model_ids_have_one_source_of_truth= 1 run, 1 failed, exit 100, with 201 scattered literals (none in a file SAC-M15 changes). It is =issues/2026-11-17-the-account-limits-plan-worth-code-trips-the-model-defaults-single-source-guard.org= (open), so no new issue.
+- The implementer's last run (2026-12-11) failed =sac_m15_refresh_does_not_strand_other_holders= with credential_kind null for the login without a refresh token. The sources were byte-identical to the pre-mutation backup; after touching them, a fresh build passed 4 of 4, and re-applying that mutation (the Meta-account-login arm of =CredentialKind::classify= disabled) reproduced the exact failure: the failing run had reused a build of the mutation.
+- Defect fixed in review: =start.rs= at 1052071 bytes failed =check-added-large-files= (1 MiB) and refused the code commit. The Muse launch-home helpers and =credential_shapes_compatible= moved to =start_home_credential_files.rs= (=start.rs= now 1047683 bytes); the hook is the regression guard. The code commit's hook run (cargo fmt, clippy on the touched packages and their dependents) passed.
+- Other review corrections: =specs/Credential-Automation.md= intro range now reads =CRED-AREQ1=–=CRED-AREQ14=; the operator step above now names Muse.md Q3 (whether the macOS file backend avoids every Keychain access).
+
+*** Implementation Details
+- Classification (=crates/ah-credentials/src/muse_login.rs=, =kind.rs=, =held.rs=). A
+  stored =muse= account is Muse's =providers.meta= entry, verbatim. =shape_of= tells a Meta
+  API key (={"api_key"}=, no =mechanism=) from a Meta-account login (=mechanism: "oauth"=
+  with =obtained_via= and =access_token=, the fields Muse itself needs). =CredentialKind::classify=
+  makes the key a =StaticKey= and the login whatever =RefreshTokenSemantics::of(Muse)= says
+  (=Rotating= today, so =RotatingToken=), with or without a refresh token;
+  =held::is_single_holder_login= adds the same rule for payloads with no recorded kind. The
+  flip to reusable is moving =Muse= into the =Reusable= arm of =RefreshTokenSemantics::of=
+  plus the spec's row. No =HeldLoginShape= was added: that type is the LLM proxy's custody
+  shape (it refreshes and injects the login), the proxy does not serve Muse, and a shape would
+  let =push --include-rotating= hand the login to a host that cannot use it. So
+  =--include-rotating= refuses a Muse login with =rotating_login_has_no_custodian=.
+- "Every host" for the login (brief, and CRED-AREQ14): the existing handover cannot move a
+  Muse login to the host that launches =ah muse=. =custody::plan_handovers= hands a login over
+  only to the remote LLM proxy host (=holdable_agent=: Codex, grok, Amp, Claude), and no code
+  path moves a single-holder login between ordinary devices. Until the CRED-AREQ14 measurement
+  flips it, the login works on the device that imported it, and every other host starts
+  =ah muse= with a Meta API key or its own login. No new mechanism was invented.
+- CLI (=crates/ah-cli/src/credentials/muse.rs=, =commands.rs=). =add muse= reads the key
+  with =ah_secret_prompt::read_secret= (no echo on a terminal, one line from a pipe;
+  CRED-AREQ11) and stores it through =store_supplied=, which seals it. =import muse= reads
+  =${XDG_CONFIG_HOME:-$HOME/.config}/muse/auth.json= (an absolute =XDG_CONFIG_HOME= only, as
+  Muse resolves it) or the file =--secret-file= names, with =std::fs::read= (never written);
+  a parse error is dropped so no message quotes the file. A missing or logged-out file is
+  refused with the file-login command (macOS text names the Keychain; Linux text the Secret
+  Service). =--secret-file= with any other agent is now refused (it was ignored silently).
+  A Muse login import prints its own note instead of the generic rotating/proxy note.
+  =mint --provider muse= is refused with pointers to =add= and =import=. =AgentKind::Muse=,
+  =credential_capable_variants= and onboarding's =agent_kind_for_import= gained Muse.
+- Launch (=crates/ah-cli/src/agent/start.rs=, and =start_home_credential_files.rs= beside it,
+  which holds the Muse helpers below and, moved there in review, =credential_shapes_compatible=,
+  so =start.rs= stays under the 1 MiB =check-added-large-files= limit: the change had taken it
+  to 1052071 bytes and the code commit was refused). =agent_home_credential_relative_path(Muse)= is
+  =.config/muse/auth.json= (it fell to =.credentials/muse.json=).
+  =agent_home_file_from_stored= / =stored_from_agent_home_file= wrap and unwrap the entry in
+  Muse's document, so projection writes ={"schema_version":1,"providers":{"meta":…}}= (0600,
+  =write_owner_only_file=) and the freshness re-import reads the entry back (a logged-out or
+  other-version file is ignored). =credential_shapes_compatible= keeps an API-key account from
+  taking a login from its home and the reverse. =apply_projected_account_env= blanks
+  =META_API_KEY= (Muse treats an empty one as unset, measured) unless the launch configures a
+  key. =external_host_credential_candidate_paths(Muse)= is empty, so a launch never reads the
+  operator's own Muse file. The adapter's =copy_credentials= refusal stays: the projection does
+  not call it.
+- API key by file, not =META_API_KEY= (driver's preference, justified): one projection path for
+  both shapes, the key stays out of the environment Muse's tools and hooks inherit (Muse.md Q12
+  is open), and Muse reads the file in every mode (TUI, =exec=, =serve=).
+- Measurements re-checked on this host before building on the research notes (Muse 1.4.15,
+  dummy values, =unshare -rn=): an empty =META_API_KEY= is unset; a login needs both
+  =mechanism= and =obtained_via=; =schema_version= 2 reads as logged out; with the mint
+  stand-in answering 200, =muse usage --json= answers =no_allowance= and Muse rewrites the file
+  (0600) with the minted =api_key=.
+- Spec amendments:
+  - =specs/Credential-Automation.md= § Authoritative Requirements: new CRED-AREQ14 quoting the
+    operator's 2026-12-11 words verbatim, with its observation; it says the login half of
+    "every host" waits on the mint-revocation measurement and that no handover reaches a
+    launching host. Its intro now names CRED-AREQ14's date. New § "Muse Code: an API key and a
+    Meta-account login" (measured facts, the classification table, the measurement that flips
+    the login, projection, import). The provider list and the kinds table gained Muse; the
+    Implementation Status table gained a row.
+  - =specs/Credentials-Management.md= § =add= and § =import=: Muse Code text and examples,
+    including the file-login command and =--secret-file=.
+  - =specs/CLI/credentials.md= § Secret prompts and § =ah credentials add / import=: =muse= in
+    the synopses, =import muse --secret-file=, and the Muse paragraph.
+  - =specs/3rd-Party-Agents/Muse.md= § Credentials: the inferred claims replaced by the measured
+    ones (file shapes, 0600, the two-stage login, no refresh-token use, =META_API_KEY= priority
+    and the empty value, =muse usage --json=, the stand-in hooks), the supply plan rewritten,
+    and the =# ah:credentials= block updated; Q4 marked partly closed, Q5 and Q12 left open.
+- Tests run besides the milestone's four: see Supplementary verification.
+
+*** Key Source Files
+- crates/ah-credentials/src/muse_login.rs - Muse's auth.json and its two credential shapes
+- crates/ah-credentials/src/kind.rs - Muse in the provider table and in classify
+- crates/ah-credentials/src/held.rs - a Muse login is single-holder
+- crates/ah-domain-types/src/agent.rs - Muse is credential-capable
+- crates/ah-cli/src/credentials/muse.rs - add muse (stdin key) and import muse (file backend)
+- crates/ah-cli/src/credentials/commands.rs - AgentKind::Muse, the add/import arms, --secret-file
+- crates/ah-cli/src/credentials/mint.rs - mint --provider muse refused
+- crates/ah-cli/src/onboard/backend.rs - onboarding imports Muse
+- crates/ah-cli/src/agent/start.rs - projection into the launch home, re-import, META_API_KEY
+- crates/ah-cli/src/agent/start_home_credential_files.rs - Muse's document in the launch home, credential_shapes_compatible, the META_API_KEY mask
+- crates/ah-agents/src/muse.rs - adapter docs and the copy_credentials message
+- crates/ah-cli/tests/sac_m15_muse_credentials.rs - the four milestone tests
