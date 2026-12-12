@@ -801,7 +801,7 @@ a simple, task-focused design with two main areas:
   Next skip it. It needs input once that work has ended and the agent has
   ended its turn with nothing left running.
 
-  Proposed reading, not stated by the operator and pending their decision
+  Decided by the operator, 2026-12-11
   ([NI-OD4](Session-Activity-States.md#ni-od4-a-question-while-sub-agents-run)):
   a session needs input as soon as it asks the operator a question, a
   permission or a login, whatever runs at that time.
