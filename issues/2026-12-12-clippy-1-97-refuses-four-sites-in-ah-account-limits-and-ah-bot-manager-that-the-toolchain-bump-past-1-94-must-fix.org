@@ -1,0 +1,108 @@
+#+TITLE: Clippy 1.97 refuses four sites in ah-account-limits and ah-bot-manager, which the toolchain bump past 1.94 must fix
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-12
+  :observed_in: agent-harbor @ 917fd3e70 (rustc 1.97.0 2d8144b78 2026-07-07, clippy 0.1.97; the cloud container's rustup toolchain, not the pin)
+  :area: crates/ah-account-limits/src/screens/text.rs, crates/ah-bot-manager/src/adapters/github/client.rs, crates/ah-bot-manager/src/forge_write/fake/mod.rs
+  :severity: low
+  :source: the clippy gate of the audit-mgr #641 fix (917fd3e70), 2026-12-11
+  :END:
+
+* Observed
+
+  The repository pins Rust 1.94.0, clippy included (=repro.nim=, the note on
+  the Rust row: "the stdlib catalog now pins exactly one Rust release,
+  **1.94.0**"). The cloud session that fixed #641 had no dev shell and ran
+  clippy 0.1.97 from rustup. Under =-D warnings= it refused four sites, none of
+  them touched by that fix:
+
+  | Site                                                      | Lint                          |
+  |-----------------------------------------------------------+-------------------------------|
+  | =crates/ah-account-limits/src/screens/text.rs:48=         | =clippy::question_mark=       |
+  | =crates/ah-account-limits/src/screens/text.rs:95=         | =clippy::question_mark=       |
+  | =crates/ah-bot-manager/src/adapters/github/client.rs:621= | =clippy::useless_conversion=  |
+  | =crates/ah-bot-manager/src/forge_write/fake/mod.rs:690=   | =clippy::unnecessary_sort_by= |
+
+  Runs at =917fd3e70=, with =CARGO_BUILD_JOBS=2=, each under =timeout 1800=:
+
+  - =cargo clippy -p ah-bot-manager -- -D warnings=: exit 101, 57 s.
+  - =cargo clippy -p ah-bot-manager --all-targets -- -D warnings=: exit 101,
+    10 s.
+  - =cargo clippy -p ah-bot-manager --no-deps -- -D warnings=: exit 101, 55 s.
+  - =cargo clippy -p ah-bot-manager --no-deps --all-targets -- -D warnings=:
+    exit 101, 45 s.
+  - =cargo clippy -p ah-bot-manager --no-deps --all-targets -- -D warnings -A
+    clippy::useless_conversion -A clippy::unnecessary_sort_by=: exit 0, 56 s.
+    The two =-A= flags were given on the command line only, to find out
+    whether anything else in the crate is refused; no =#[allow]= was added.
+
+  The first two stopped at =ah-account-limits=:
+
+  #+begin_example
+  error: this block may be rewritten with the `?` operator
+    --> crates/ah-account-limits/src/screens/text.rs:48:12
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.97.0/index.html#question_mark
+     = note: `-D clippy::question-mark` implied by `-D warnings`
+  error: this block may be rewritten with the `?` operator
+    --> crates/ah-account-limits/src/screens/text.rs:95:16
+  error: could not compile `ah-account-limits` (lib) due to 2 previous errors
+  #+end_example
+
+  The =--no-deps= runs refused =ah-bot-manager='s library and its unit tests:
+
+  #+begin_example
+  error: explicit call to `.into_iter()` in function argument accepting `IntoIterator`
+     --> crates/ah-bot-manager/src/adapters/github/client.rs:621:32
+      = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.97.0/index.html#useless_conversion
+  error: consider using `sort_by_key`
+     --> crates/ah-bot-manager/src/forge_write/fake/mod.rs:690:13
+      = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.97.0/index.html#unnecessary_sort_by
+  error: could not compile `ah-bot-manager` (lib) due to 2 previous errors
+  error: could not compile `ah-bot-manager` (lib test) due to 2 previous errors
+  #+end_example
+
+  The last run shows these are all the 1.97 findings in =ah-bot-manager='s own
+  targets. The list is a lower bound for the workspace: the first run stopped
+  at the first crate it refused, so of =ah-bot-manager='s workspace
+  dependencies it linted only =ah-account-limits=, =ah-activation-store=,
+  =ah-automation-pacing=, =ah-breakage-report=, =ah-foreign-sqlite=,
+  =ah-proc-contain=, =ah-process-output=, =ah-recovery-capability=, =ah-repo=
+  and =ah-vault-crypto=. No other workspace crate was linted under 1.97. The four
+  sites are unchanged at =033f783bd=.
+
+* Expected
+
+  The pre-push =clippy-workspace= hook and CI lint the whole workspace with
+  the pinned clippy, and a lint is fixed in the code, not allowed:
+  =AGENTS.md= § "Testing your changes" ("Don't disable lints just to make the
+  linter happy. ALWAYS try to fix the code first."). Under the 1.94 pin these
+  sites pass the gates, so nothing fails today (inferred from the gates
+  passing on =agents=; clippy 1.94 was not run here). The change that moves the
+  pin past 1.94 must leave the workspace clean under its clippy, these four
+  sites included, without =#[allow]=.
+
+* Evidence
+
+  The runs above, logged by the session that made =917fd3e70=, on Linux
+  x86_64, outside the dev shell. The flagged lines were read again at
+  =033f783bd=. The versions come from =rustc --version= (=rustc 1.97.0
+  (2d8144b78 2026-07-07)=) and =cargo clippy --version= (=clippy 0.1.97
+  (2d8144b788 2026-07-07)=).
+
+* Suggested direction
+
+  Apply clippy's own suggestions in the change that bumps the pin, and lint
+  the whole workspace with the new clippy there:
+
+  - =text.rs:48=: =let clock = lower.strip_suffix("am")?;= in the =else= arm.
+  - =text.rs:95=: =let minutes = part.strip_suffix('m')?;= in the =else= arm.
+  - =client.rs:621=: =accumulated.extend(page_comments);=
+  - =fake/mod.rs:690=: =prs.sort_by_key(|b| std::cmp::Reverse(b.number));=
+
+* Related
+
+  - =issues/2026-12-01-repro-exec-cannot-find-real-cargo-exe-so-an-ambient-rustup-toolchain-shadows-the-pin-on-eli-pc.org=
+    (an ambient rustup toolchain standing in for the pin).
+  - audit-mgr #641; its fix =917fd3e70= changed none of these files.

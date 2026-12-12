@@ -1,0 +1,155 @@
+#+TITLE: An email install made before the inbound mail domain is set can claim an agent mailbox and receive its mail (security)
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-12
+  :observed_in: agent-harbor @ 033f783bd
+  :area: crates/ah-rest-server/src/handlers/email_oauth.rs, crates/ah-rest-server/src/inbound_email/handlers.rs
+  :kind: divergence
+  :severity: medium
+  :source: the reachability check of audit-mgr #641 (email parser char-boundary fix), 2026-12-11; modules read: handlers/email_oauth.rs, inbound_email/
+  :END:
+
+* Observed
+
+  Found by reading the code at =033f783bd=. These files are the same at
+  =ca3400bf8=, where the #641 reachability check first read them. Nothing was
+  built or run.
+
+  - =POST /api/v1/chat/email/install= (=handlers::email_oauth::install=)
+    refuses a =bot_email_address= that routes as an agent mailbox of the
+    deployment's inbound mail domain (=RecipientRoute::Mailbox=), at
+    =crates/ah-rest-server/src/handlers/email_oauth.rs:133-146=. The comment
+    above it (=:124-132=) says why: a tenant admin who claimed such an address
+    "would ... receive another user's agent mail, or block it by making the
+    mailbox ambiguous".
+  - The refusal routes the address under the template the server was started
+    with, =state.inbound_email.settings().address_template=. The server builds
+    it once, at construction (=InboundEmailApi::from_config=,
+    =crates/ah-rest-server/src/dependencies.rs:6209=), from
+    =inbound-email.mail-domain= or =inbound-email.address-template=
+    (=InboundEmailSettings::from_config=, =inbound_email/mod.rs:119-126=;
+    =AddressTemplate::from_config=,
+    =crates/ah-credentials/src/inbound_address.rs:495-502=). With neither key
+    set, =EnvelopeRecipient::route= answers =Unconfigured= for every address
+    (=inbound_email/envelope.rs:185-187=); under another domain it answers
+    =ForeignDomain=. Either way the address passes the refusal.
+  - Nothing checks the stored installs again when the template is later set
+    or changed. A search of =crates/ah-rest-server/src= for
+    =RecipientRoute::Mailbox= finds two uses: the refusal above
+    (=email_oauth.rs:139=) and the purpose dispatch
+    (=inbound_email/dispatch.rs:270=). Neither reads the stored installs.
+  - Once the server runs with a template that makes the address an agent
+    mailbox, the inbound message API (=/api/v1/inbound-email/messages=,
+    tenant-exempt, =middleware/tenant.rs:692-695=) feeds the purpose dispatch
+    (=inbound_email::handlers::production_dispatcher=, =server.rs:828-840=). It
+    hands a message for a mailbox without a login token to the named-purpose
+    handler (=inbound_email/dispatch.rs:305-308=), =EmailChannelHandler=
+    (=inbound_email/handlers.rs:179-227=). That handler lists the active email
+    installs of every tenant (=:185=) and delivers to the one whose
+    =bot_email_address= equals the recipient (=:193=). So the install made
+    before the domain was set receives that agent mailbox's mail, in its own
+    tenant, through its own dispatcher. If a second install claims the same
+    address, the message is dropped as =ambiguous_mailbox= (=:201=), which
+    blocks it.
+  - The install does not tie =bot_email_address= to the mailbox it checks. The
+    IMAP LOGIN and SMTP probes (=email_oauth.rs:153-175=) use the hosts and
+    credentials of the same request, so an admin of any tenant can name any
+    address with a mail server of their own behind it.
+  - The handler's own documentation states the invariant this breaks
+    (=inbound_email/handlers.rs:159-164=):
+
+    #+begin_quote
+    The lookup spans every tenant: the recipient address is the only routing
+    key, and the install found decides which tenant receives the mail. That is
+    safe only because tenants cannot claim agent mailboxes of the deployment's
+    mail domain — the IMAP install endpoint refuses them
+    (`handlers::email_oauth::install`) — and two installs claiming one mailbox
+    are refused as ambiguous rather than delivered to either.
+    #+end_quote
+
+  Reach at =033f783bd=: the Email Channel dispatcher is wired only where the
+  unported global supervisors start, which excludes a real-hosted server
+  (=server.rs:563-574=). The purpose dispatch delivers only for a configured
+  template and an aligned DKIM pass, from a request signed with an adapter
+  key. The exposed deployment is one that accepted email installs before it
+  set, or changed, its inbound mail domain or address template.
+
+* Expected
+
+  The code's own contract, quoted under * Observed: a tenant cannot hold an
+  email install whose =bot_email_address= is an agent mailbox of the
+  deployment's mail domain (=handlers/email_oauth.rs:124-132=,
+  =inbound_email/handlers.rs:159-164=). That holds for the template the server
+  runs with, whenever the install was made.
+
+  When and where the check runs is not specified. Proposed: one of the
+  shapes under * Suggested direction.
+
+* Evidence
+
+  Inferred from reading; nothing was run. Read at =033f783bd=:
+  =crates/ah-rest-server/src/handlers/email_oauth.rs:100-175=,
+  =crates/ah-rest-server/src/inbound_email/{envelope.rs:150-210, dispatch.rs:255-330, handlers.rs:37-52, handlers.rs:150-230, mod.rs:95-160, mod.rs:315-345}=,
+  =crates/ah-rest-server/src/server.rs:563-574, 826-840=,
+  =crates/ah-rest-server/src/middleware/tenant.rs:686-700=,
+  =crates/ah-credentials/src/inbound_address.rs:490-502=. Searched
+  =crates/ah-rest-server/src= for =RecipientRoute::Mailbox= and for
+  =bot_email_address=. The existing test
+  =test_inbound_agent_mailbox_not_claimable_by_imap_install=
+  (=crates/ah-rest-server/tests/inbound_email_dispatch.rs:631=) covers the
+  refusal under a configured template only.
+
+* Suggested direction
+
+  The choice is the owner's. Three shapes, not exclusive:
+
+  - At startup, check every active email install against the template the
+    server runs with, and refuse to serve, or flag, one whose address routes
+    as an agent mailbox.
+  - Make =EmailChannelHandler= deliver only to installs the deployment
+    provisioned for its agent mailboxes, never to a tenant's IMAP install,
+    whatever its address.
+  - Store the template an install was checked under, and check it again
+    whenever the server's template differs.
+
+* Related
+
+  - =issues/2026-12-11-a-panic-while-one-inbound-email-is-dispatched-ends-the-worker-that-polled-it.org=
+    (the fleet half of #641). Its * Evidence names this caveat as the way a
+    message could still reach the email command parser through the inbound
+    message API.
+  - audit-mgr #641 and its parser fix =917fd3e70=.
+
+* Confirmation
+
+  Not yet confirmed. The test belongs in =ah-rest-server=, next to
+  =test_inbound_agent_mailbox_not_claimable_by_imap_install= in
+  =crates/ah-rest-server/tests/inbound_email_dispatch.rs=. The server reads
+  the template only at startup, so the test needs two servers over one
+  database; the fixture's =start= builds a fresh state each time and needs an
+  option to start over an existing database.
+
+  1. Start a server with =template: None=. As the fixture's tenant
+     (=DEFAULT_TENANT_ID=), =POST /api/v1/chat/email/install= with
+     =bot_email_address= set to =MANAGER_RCPT=, an agent mailbox of
+     =MAIL_DOMAIN=, and =channel_mailboxes= empty. Point the IMAP and SMTP
+     probes at the =FakeImapServer= and SMTP fixture of =tests/email_m2.rs= so
+     they pass. Assert =200= and one active email install: without a template
+     the refusal does not apply.
+  2. Start a second server over the same database with the default template
+     (=MAIL_DOMAIN=). Deliver a signed, DKIM-aligned message to
+     =MANAGER_RCPT=. Assert that the dispatch record's outcome is =delivered=
+     and that the =RecordingAgent= was called with the install from step 1
+     (record the install's =id= and =org_id= as well as its address): a
+     tenant's install received an agent mailbox's mail.
+  3. Seed a second install for =MANAGER_RCPT=, as =channel_mailboxes= does,
+     and deliver again. Assert that the outcome is =dropped= with
+     =ambiguous_mailbox= and that the agent was not called again: the
+     tenant's install blocks the mailbox.
+
+  The outcome labels are compared exactly. The flow does not depend on the
+  platform, so Linux is enough. Each assertion inverts once a fix lands,
+  whichever shape it takes. Until a fix lands the test fails, so it is
+  carried here as a patch or lands together with the fix.
