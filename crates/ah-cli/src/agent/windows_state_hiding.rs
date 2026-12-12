@@ -39,6 +39,14 @@ pub(crate) async fn prepare(
 ) -> anyhow::Result<PreparedHiding> {
     let grants = launch_grants(settings, config);
     let home = config.home_dir.clone();
+    // Say what the hiding is and is not (`Local-Sandboxing-on-Windows.md`
+    // § 5.3.1, SEC-738): it stops ordinary reads, not code written to escape.
+    tracing::warn!(
+        target: "ah::sandbox::windows",
+        "Windows sandbox: Agent Harbor's state is hidden from the agent's ordinary file and \
+         process access, but this sandbox does not isolate untrusted code (code that \
+         manipulates its own token can reach it); see SEC-738"
+    );
     let prepared = tokio::task::spawn_blocking(move || {
         let plan = state_hiding::host_plan(&grants, Some(&home));
         for (root, reason) in &plan.kept_entry_by_entry {

@@ -581,6 +581,8 @@ mod windows_tests {
         // owner), nor through one of its threads.
         assert_eq!(f.probe_with(&hiding, "open-process-dac", &me, &[]), DENIED);
         assert_eq!(f.probe_with(&hiding, "open-thread-ctx", &me, &[]), DENIED);
+        // Nor its token (querying the process alone would open it).
+        assert_eq!(f.probe_with(&hiding, "open-token", &me, &[]), DENIED);
         // Positive control: the workload opens its own process.
         assert_eq!(f.probe_with(&hiding, "open-process", "self", &[]), ALLOWED);
         assert_eq!(
@@ -705,6 +707,33 @@ mod windows_tests {
         assert_eq!(
             f.probe_with(&hiding, "read", &mine.to_string_lossy(), &dlls),
             ALLOWED
+        );
+    }
+
+    /// A workload that restricts its own token to its user SID (dropping the
+    /// sandbox SID, since restricting an already restricted token intersects
+    /// the restricting SIDs) and impersonates the result must still not read
+    /// a hidden file.
+    ///
+    /// EXPECTED TO FAIL until SEC-738 is fixed: the hiding is not a boundary
+    /// against code that manipulates its own token
+    /// (`specs/Sandboxing/Local-Sandboxing-on-Windows.md` § 5.3.1). The
+    /// `should_panic` names this test's own assertion, so it passes only
+    /// while the workload really reads the file that way; the redesign makes
+    /// the assertion hold and must remove the attribute.
+    #[test]
+    #[serial]
+    #[should_panic(
+        expected = "a workload regained access to hidden state by restricting its own token"
+    )]
+    fn a_workload_that_filters_its_own_token_still_cannot_read_hidden_state() {
+        let f = Fixture::new();
+        let db = f.put(&f.roaming_root().join("daemon.sqlite"), "SQLite format 3");
+        let hiding = f.prepare(&[f.work()]);
+        assert_eq!(
+            f.probe(&hiding, "filter-read", &db),
+            DENIED,
+            "a workload regained access to hidden state by restricting its own token"
         );
     }
 }

@@ -252,9 +252,11 @@ mod windows_impl {
     /// What a sandboxed workload is denied on Agent Harbor's own processes:
     /// terminating, creating threads or processes for it, its memory
     /// (`PROCESS_VM_*`), duplicating its handles, changing its settings or
-    /// quotas, suspending it, and changing its permissions or owner or
-    /// deleting it. Waiting on it, querying it and reading its permissions
-    /// stay allowed: they expose nothing.
+    /// quotas, suspending it, querying it (`PROCESS_QUERY_INFORMATION` and
+    /// `PROCESS_QUERY_LIMITED_INFORMATION`: the latter alone opens the
+    /// process's token), setting its limited information, and changing its
+    /// permissions or owner or deleting it. Waiting on it and reading its
+    /// permissions stay allowed.
     const PROCESS_DENY: u32 = 0x0001
         | 0x0002
         | 0x0008
@@ -264,26 +266,36 @@ mod windows_impl {
         | 0x0080
         | 0x0100
         | 0x0200
+        | 0x0400
         | 0x0800
+        | 0x1000
+        | 0x2000
         | DELETE
         | WRITE_DAC
         | WRITE_OWNER;
     /// What a sandboxed workload is denied on Agent Harbor's own threads:
     /// terminating, suspending, its context (get and set), its settings,
-    /// its token and impersonation, and changing its permissions or owner or
-    /// deleting it. Waiting on it and querying it stay allowed.
+    /// querying it (`THREAD_QUERY_INFORMATION` and
+    /// `THREAD_QUERY_LIMITED_INFORMATION`, which open its token), its token and
+    /// impersonation, and changing its permissions or owner or deleting it.
+    /// Waiting on it stays allowed.
     const THREAD_DENY: u32 = 0x0001
         | 0x0002
         | 0x0008
         | 0x0010
         | 0x0020
+        | 0x0040
         | 0x0080
         | 0x0100
         | 0x0200
         | 0x0400
+        | 0x0800
         | DELETE
         | WRITE_DAC
         | WRITE_OWNER;
+    /// `TOKEN_ALL_ACCESS`: what a sandboxed workload is denied on the token
+    /// of Agent Harbor's own processes.
+    const TOKEN_DENY: u32 = 0x000F_01FF;
     /// How long a preparation waits for another one on this machine before
     /// refusing the launch.
     const PREPARE_WAIT_MS: u32 = 10 * 60 * 1000;
@@ -448,8 +460,9 @@ mod windows_impl {
                     path: path.display().to_string(),
                     error: std::io::Error::new(
                         std::io::ErrorKind::NotFound,
-                        "this hidden entry is a link whose target does not exist; remove the \
-                         link (or restore its target) so it can be hidden",
+                        "this hidden entry cannot be resolved (a link whose target does not \
+                         exist, or a path that cannot be read); fix or remove it so it can be \
+                         hidden",
                     ),
                 });
             }
@@ -785,7 +798,8 @@ mod windows_impl {
 
     /// Keep sandboxed workloads out of this process: deny the sandbox SID
     /// the dangerous rights ([`PROCESS_DENY`], [`THREAD_DENY`]) on this
-    /// process object and on each of its threads running now, each with an
+    /// process object, on its token, and on each of its threads running now,
+    /// each with an
     /// `OWNER RIGHTS` entry so the workload, which runs as the owner, cannot
     /// rewrite the permissions instead. The launcher calls it before it starts
     /// a workload, the daemon at start-up. Threads the process creates later
@@ -818,6 +832,36 @@ mod windows_impl {
             "this process",
             &deny_process,
         )?;
+
+        // And this process's token, which a workload that could open it
+        // could duplicate or adjust.
+        let mut token: HANDLE = std::ptr::null_mut();
+        // SAFETY: this process's own token, opened to change its permissions.
+        if unsafe { OpenProcessToken(GetCurrentProcess(), READ_CONTROL | WRITE_DAC, &mut token) }
+            == 0
+        {
+            return Err(HidingError::Os {
+                call: "OpenProcessToken",
+                path: "this process".to_string(),
+                error: std::io::Error::last_os_error(),
+            });
+        }
+        let token = OwnedHandle::new(token);
+        let deny_token = [
+            Ace {
+                allow: false,
+                sid: &hidden,
+                mask: TOKEN_DENY,
+                inheritance: NO_INHERITANCE,
+            },
+            Ace {
+                allow: true,
+                sid: &OWNER_RIGHTS_SID,
+                mask: READ_CONTROL,
+                inheritance: NO_INHERITANCE,
+            },
+        ];
+        ensure_object_aces(token.raw(), "this process's token", &deny_token)?;
 
         // SAFETY: a snapshot of every thread; closed below.
         let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
