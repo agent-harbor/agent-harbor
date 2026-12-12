@@ -49,3 +49,25 @@ fn tui_l10n_thread_override_renders_pseudo_locales() {
         "Move cursor to beginning of line"
     );
 }
+
+/// The English text of all 131 keyboard-operation descriptions stays byte for
+/// byte what the TUI showed before L10N.F1 (tests/goldens/
+/// keyboard-descriptions-en.txt), so moving them into the catalog changed no
+/// English (fleet-review-2's follow-up on l10n-ah/launcher).
+#[test]
+fn tui_l10n_keyboard_descriptions_unchanged() {
+    let read = |path: &str| {
+        let text =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/").to_owned() + path)
+                .unwrap_or_else(|error| panic!("{path}: {error}"));
+        text.lines()
+            .filter(|line| line.starts_with("tui-keyboard-"))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let golden = read("tests/goldens/keyboard-descriptions-en.txt");
+    let catalog = read("l10n/en/tui.ftl");
+    // Vacuity guard: the golden list holds every operation.
+    assert_eq!(golden.len(), 131);
+    assert_eq!(catalog, golden, "the English keyboard descriptions changed");
+}

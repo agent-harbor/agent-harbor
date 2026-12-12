@@ -75,6 +75,11 @@ describe('l10n Vite plugin', () => {
       code: string;
     };
     expect(out.code).toContain('__ahL10nMsg("fixture", "t-5hhb7sf69eyhk", "Save draft", {})');
+    // A real source map of the rewrite (fleet-review-2, M3), naming the file.
+    const map = (out as unknown as { map: { sources: string[]; mappings: string } | null }).map;
+    expect(map).not.toBeNull();
+    expect(map!.sources[0]).toContain('editor.tsx');
+    expect(map!.mappings.length).toBeGreaterThan(0);
     expect(out.code).toContain(
       'import { __msg as __ahL10nMsg } from "@agent-harbor/webui-shared/l10n";',
     );

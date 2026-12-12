@@ -65,12 +65,10 @@ const failing: Record<Rule, Tree> = {
   3: { ...base, 'de/fixture.po': GERMAN.replace('"In VS Code öffnen"', '"Open in VS Code"') },
   4: { 'en/fixture.po': ENGLISH, 'en/other.po': `${HEADER}`, 'de/fixture.po': GERMAN },
   5: { ...base, 'de/fixture.po': GERMAN.replace('"In VS Code öffnen"', '"Im Code-Editor öffnen"') },
+  // Two English entries with one typed ID and different texts share a catalog ID.
   6: {
     ...base,
-    'en/fixture.po': ENGLISH.replace(
-      'msgid "Agent Harbor"',
-      'msgctxt "id:other-name"\nmsgid "Agent Harbor"',
-    ),
+    'en/fixture.po': `${ENGLISH}\nmsgctxt "id:fixture-greeting"\nmsgid "Hi, {$user}!"\nmsgstr ""\n`,
   },
 };
 
@@ -89,7 +87,7 @@ describe('l10n catalog checker', () => {
   });
 
   it('l10n_checker_rules', () => {
-    for (const rule of [1, 2, 3, 4, 5] as Rule[]) {
+    for (const rule of [1, 2, 3, 4, 5, 6] as Rule[]) {
       const root = write(failing[rule]);
       const findings = checkPoTree(options(root));
       expect(
@@ -103,8 +101,14 @@ describe('l10n catalog checker', () => {
     }
   });
 
-  it('rule 1 also holds a typed ID outside its namespace, and rule 6 is reachable', () => {
-    const root = write(failing[6]);
+  it('rule 1 holds a typed ID outside its namespace', () => {
+    const root = write({
+      ...base,
+      'en/fixture.po': ENGLISH.replace(
+        'msgid "Agent Harbor"',
+        'msgctxt "id:other-name"\nmsgid "Agent Harbor"',
+      ),
+    });
     const findings = checkPoTree(options(root));
     expect(findings.some(f => f.rule === 1 && f.message.includes('other-name'))).toBe(true);
     rmSync(root, { recursive: true, force: true });
