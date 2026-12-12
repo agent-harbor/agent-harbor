@@ -23,6 +23,11 @@ msgctxt "call heading"
 msgid "Verdict"
 msgstr ""
 
+#. time since the first exchange, abbreviated: +3m05s
+#: webui/app/src/viewmodel/llm-traffic-table.ts:127
+msgid "+{$minutes}m{$seconds}s"
+msgstr ""
+
 #: webui/app/src/components/call/CallPanel.tsx:65
 msgid "Cascaded: Whisper → Qwen → Kokoro"
 msgstr ""
@@ -30,6 +35,11 @@ msgstr ""
 #. name is an exchange such as #4
 #: webui/app/src/components/llm-traffic/ExchangeDetail.tsx:93
 msgid "Previous exchange of the thread: {$name} (K)"
+msgstr ""
+
+#. thousands, abbreviated: 92.1k
+#: webui/app/src/viewmodel/llm-traffic-table.ts:81
+msgid "{$thousands}k"
 msgstr ""
 
 #: webui/app/src/components/llm-traffic/ChatBlocks.tsx:518
@@ -54,7 +64,7 @@ msgid ""
 msgstr ""
 
 #. Badge: the response was slow to start
-#: webui/app/src/viewmodel/llm-traffic-table.ts:144
+#: webui/app/src/viewmodel/llm-traffic-table.ts:169
 msgid "slow"
 msgstr ""
 
@@ -68,7 +78,7 @@ msgstr ""
 msgid "Item {$n} of {$total}: {$title}"
 msgstr ""
 
-#: webui/app/src/viewmodel/llm-traffic-table.ts:688
+#: webui/app/src/viewmodel/llm-traffic-table.ts:713
 msgid "HTTP status or class: 529, 5xx"
 msgstr ""
 
@@ -96,7 +106,7 @@ msgstr ""
 msgid "No call requests yet."
 msgstr ""
 
-#: webui/app/src/viewmodel/llm-traffic-table.ts:147
+#: webui/app/src/viewmodel/llm-traffic-table.ts:172
 msgid "Slow first byte (over 5 s waiting)"
 msgstr ""
 
@@ -105,7 +115,7 @@ msgid "Learn More"
 msgstr ""
 
 #. Column header of the LLM traffic list
-#: webui/app/src/viewmodel/llm-traffic-table.ts:339
+#: webui/app/src/viewmodel/llm-traffic-table.ts:364
 msgid "model"
 msgstr ""
 
@@ -117,7 +127,7 @@ msgstr ""
 msgid "Columns"
 msgstr ""
 
-#: webui/app/src/components/llm-traffic/TimingTab.tsx:98
+#: webui/app/src/components/llm-traffic/TimingTab.tsx:107
 msgctxt "timing fact"
 msgid "reasoning"
 msgstr ""
@@ -140,7 +150,7 @@ msgstr ""
 msgid "Could not read {$id}: {$message}"
 msgstr ""
 
-#: webui/app/src/viewmodel/llm-traffic-table.ts:154
+#: webui/app/src/viewmodel/llm-traffic-table.ts:179
 msgid "Stopped at the max_tokens limit"
 msgstr ""
 
@@ -225,7 +235,7 @@ msgid "{$confidence} · turns {$turns}"
 msgstr ""
 
 #. Footer: time spent in LLM calls, e.g. "3m12s in calls"
-#: webui/app/src/viewmodel/llm-traffic-table.ts:635
+#: webui/app/src/viewmodel/llm-traffic-table.ts:660
 msgid "{$calls} in calls"
 msgstr ""
 
@@ -262,6 +272,11 @@ msgstr ""
 msgid "No verdict was written."
 msgstr ""
 
+#. clock is the time of the first byte; ms the wait before it
+#: webui/app/src/components/llm-traffic/TimingTab.tsx:86
+msgid "{$clock} (+{$ms} ms)"
+msgstr ""
+
 #. title is the call title the agent wrote
 #: webui/app/src/components/calls/large-screen/LargeRingBanner.tsx:33
 msgid "Urgent call: {$title}"
@@ -286,7 +301,7 @@ msgid "Only failed calls (e)"
 msgstr ""
 
 #. Column header of the LLM traffic list
-#: webui/app/src/viewmodel/llm-traffic-table.ts:313
+#: webui/app/src/viewmodel/llm-traffic-table.ts:338
 msgid "time"
 msgstr ""
 
@@ -295,7 +310,7 @@ msgstr ""
 msgid "{$id} · epoch {$epoch} · {$status}"
 msgstr ""
 
-#: webui/app/src/components/llm-traffic/TimingTab.tsx:89
+#: webui/app/src/components/llm-traffic/TimingTab.tsx:98
 msgid "seconds (a legacy recording)"
 msgstr ""
 
@@ -326,11 +341,11 @@ msgctxt "verdict state"
 msgid "Discarded"
 msgstr ""
 
-#: webui/app/src/viewmodel/llm-traffic-table.ts:329
+#: webui/app/src/viewmodel/llm-traffic-table.ts:354
 msgid "Thread, when it changes or is not main"
 msgstr ""
 
-#: webui/app/src/components/llm-traffic/TimingTab.tsx:101
+#: webui/app/src/components/llm-traffic/TimingTab.tsx:110
 msgctxt "timing fact"
 msgid "model"
 msgstr ""
@@ -339,7 +354,7 @@ msgstr ""
 msgid "· some redacted"
 msgstr ""
 
-#: webui/app/src/viewmodel/llm-traffic-table.ts:696
+#: webui/app/src/viewmodel/llm-traffic-table.ts:721
 msgid "inference (default) or other"
 msgstr ""
 
@@ -352,7 +367,7 @@ msgstr ""
 msgid "show {$count} more of {$remaining}"
 msgstr ""
 
-#: webui/app/src/components/llm-traffic/TimingTab.tsx:136
+#: webui/app/src/components/llm-traffic/TimingTab.tsx:145
 msgctxt "timing"
 msgid "waiting"
 msgstr ""
@@ -367,16 +382,16 @@ msgid "session's own capture"
 msgstr ""
 
 #. Divider below the messages read from the prompt cache; tokens is e.g. 12.3k
-#: webui/app/src/viewmodel/llm-traffic-cache.ts:267
+#: webui/app/src/viewmodel/llm-traffic-cache.ts:269
 msgid "cached above ({$tokens} tokens)"
 msgstr ""
 
 #. Output tokens, in the cost breakdown
-#: webui/app/src/viewmodel/llm-traffic-cache.ts:129
+#: webui/app/src/viewmodel/llm-traffic-cache.ts:130
 msgid "output"
 msgstr ""
 
-#: webui/app/src/viewmodel/llm-traffic-cache.ts:126
+#: webui/app/src/viewmodel/llm-traffic-cache.ts:127
 msgid "uncached input"
 msgstr ""
 
@@ -515,7 +530,7 @@ msgctxt "live traffic"
 msgid "live"
 msgstr ""
 
-#: webui/app/src/viewmodel/llm-traffic-table.ts:163
+#: webui/app/src/viewmodel/llm-traffic-table.ts:188
 msgid "Cache miss: most of the prompt was not cached"
 msgstr ""
 
@@ -538,7 +553,7 @@ msgctxt "cost table column"
 msgid "tokens"
 msgstr ""
 
-#: webui/app/src/components/llm-traffic/TimingTab.tsx:77
+#: webui/app/src/components/llm-traffic/TimingTab.tsx:78
 msgctxt "timing fact"
 msgid "started"
 msgstr ""
@@ -560,7 +575,7 @@ msgstr ""
 msgid "No transcript: the call was not answered."
 msgstr ""
 
-#: webui/app/src/viewmodel/llm-traffic-table.ts:371
+#: webui/app/src/viewmodel/llm-traffic-table.ts:396
 msgid "Prompt tokens; the bar: cache read, cache write, uncached"
 msgstr ""
 
@@ -594,7 +609,7 @@ msgstr ""
 msgid "Export, columns, time"
 msgstr ""
 
-#: webui/app/src/components/llm-traffic/TimingTab.tsx:79
+#: webui/app/src/components/llm-traffic/TimingTab.tsx:80
 msgctxt "timing fact"
 msgid "first byte"
 msgstr ""
@@ -620,11 +635,11 @@ msgid "Back to the list"
 msgstr ""
 
 #. wait is milliseconds or a dash
-#: webui/app/src/components/llm-traffic/TimingTab.tsx:39
+#: webui/app/src/components/llm-traffic/TimingTab.tsx:40
 msgid "waiting {$wait} ms"
 msgstr ""
 
-#: webui/app/src/viewmodel/llm-traffic-table.ts:699
+#: webui/app/src/viewmodel/llm-traffic-table.ts:724
 msgid "Search the request and response bodies (server)"
 msgstr ""
 
@@ -650,7 +665,7 @@ msgctxt "verb"
 msgid "Filter"
 msgstr ""
 
-#: webui/app/src/viewmodel/llm-traffic-table.ts:436
+#: webui/app/src/viewmodel/llm-traffic-table.ts:461
 msgid "Tools called, then the preview"
 msgstr ""
 
@@ -658,7 +673,7 @@ msgstr ""
 msgid "the server did not answer"
 msgstr ""
 
-#: webui/app/src/components/llm-traffic/TimingTab.tsx:108
+#: webui/app/src/components/llm-traffic/TimingTab.tsx:117
 msgctxt "timing fact"
 msgid "account"
 msgstr ""
@@ -667,7 +682,7 @@ msgstr ""
 msgid "Writing the verdict…"
 msgstr ""
 
-#: webui/app/src/viewmodel/llm-traffic-table.ts:685
+#: webui/app/src/viewmodel/llm-traffic-table.ts:710
 msgid "A tool called or answered"
 msgstr ""
 
@@ -676,7 +691,7 @@ msgctxt "verdict"
 msgid "Change"
 msgstr ""
 
-#: webui/app/src/components/llm-traffic/TimingTab.tsx:94
+#: webui/app/src/components/llm-traffic/TimingTab.tsx:103
 msgctxt "timing fact"
 msgid "transport"
 msgstr ""
@@ -691,7 +706,7 @@ msgstr ""
 msgid "Back to Agent Harbor"
 msgstr ""
 
-#: webui/app/src/components/llm-traffic/TimingTab.tsx:107
+#: webui/app/src/components/llm-traffic/TimingTab.tsx:116
 msgctxt "timing fact"
 msgid "redactions"
 msgstr ""
@@ -703,6 +718,11 @@ msgstr ""
 
 #: webui/app/src/components/llm-traffic/TrafficToolbar.tsx:33
 msgid "errors"
+msgstr ""
+
+#. a duration in milliseconds
+#: webui/app/src/components/llm-traffic/TimingTab.tsx:23
+msgid "{$ms} ms"
 msgstr ""
 
 #: webui/app/src/components/call/IncomingCall.tsx:57
@@ -743,7 +763,7 @@ msgid "Undo"
 msgstr ""
 
 #. Column header of the LLM traffic list: abbreviation of status
-#: webui/app/src/viewmodel/llm-traffic-table.ts:353
+#: webui/app/src/viewmodel/llm-traffic-table.ts:378
 msgid "st"
 msgstr ""
 
@@ -781,7 +801,7 @@ msgid ""
 "* {{{$count} new ↓}}"
 msgstr ""
 
-#: webui/app/src/viewmodel/llm-traffic-table.ts:691
+#: webui/app/src/viewmodel/llm-traffic-table.ts:716
 msgid "Stop reason: max_tokens, tool_use"
 msgstr ""
 
@@ -799,7 +819,7 @@ msgid "Was this urgent?"
 msgstr ""
 
 #. Footer: prompt tokens (e.g. 1.21M) and the percentage read from the cache
-#: webui/app/src/viewmodel/llm-traffic-table.ts:618
+#: webui/app/src/viewmodel/llm-traffic-table.ts:643
 msgid "{$prompt} prompt ({$share}% cached)"
 msgstr ""
 
@@ -809,12 +829,12 @@ msgid "Turn {$turn}, {$what}: {$secs} s (not prepared)"
 msgstr ""
 
 #. Badge: the prompt cache was not hit
-#: webui/app/src/viewmodel/llm-traffic-table.ts:160
+#: webui/app/src/viewmodel/llm-traffic-table.ts:185
 msgid "cache miss"
 msgstr ""
 
 #. Prompt bar tooltip: the prompt size, e.g. 12.3k
-#: webui/app/src/viewmodel/llm-traffic-cache.ts:68
+#: webui/app/src/viewmodel/llm-traffic-cache.ts:69
 msgid "Prompt {$total} tokens"
 msgstr ""
 
@@ -876,6 +896,11 @@ msgctxt "cost table column"
 msgid "cost"
 msgstr ""
 
+#. time since the first exchange, abbreviated: +41.2s
+#: webui/app/src/viewmodel/llm-traffic-table.ts:121
+msgid "+{$secs}s"
+msgstr ""
+
 #: webui/app/src/components/calls/CallHistory.tsx:122
 msgid "You marked it urgent"
 msgstr ""
@@ -889,11 +914,11 @@ msgctxt "call timing kind"
 msgid "reply"
 msgstr ""
 
-#: webui/app/src/viewmodel/llm-traffic-table.ts:172
+#: webui/app/src/viewmodel/llm-traffic-table.ts:197
 msgid "A retry of the previous call, which failed"
 msgstr ""
 
-#: webui/app/src/components/llm-traffic/TimingTab.tsx:120
+#: webui/app/src/components/llm-traffic/TimingTab.tsx:129
 msgid "Timing bar"
 msgstr ""
 
@@ -917,7 +942,7 @@ msgid "Cost"
 msgstr ""
 
 #. Badge: this call retries a failed one
-#: webui/app/src/viewmodel/llm-traffic-table.ts:169
+#: webui/app/src/viewmodel/llm-traffic-table.ts:194
 msgid "retried"
 msgstr ""
 
@@ -939,7 +964,7 @@ msgctxt "noun"
 msgid "Finding"
 msgstr ""
 
-#: webui/app/src/viewmodel/llm-traffic-table.ts:303
+#: webui/app/src/viewmodel/llm-traffic-table.ts:328
 msgid "Exchange number"
 msgstr ""
 
@@ -949,12 +974,12 @@ msgid "Call"
 msgstr ""
 
 #: webui/app/src/components/llm-traffic/TrafficTable.tsx:394
-#: webui/app/src/viewmodel/llm-traffic-table.ts:408
+#: webui/app/src/viewmodel/llm-traffic-table.ts:433
 msgid "API-equivalent cost (computed)"
 msgstr ""
 
 #: webui/app/src/components/llm-traffic/CacheBar.tsx:45
-#: webui/app/src/viewmodel/llm-traffic-cache.ts:125
+#: webui/app/src/viewmodel/llm-traffic-cache.ts:126
 msgid "cache write"
 msgstr ""
 
@@ -969,7 +994,7 @@ msgid "Compared with {$number} (the previous request of the thread)"
 msgstr ""
 
 #. Column header of the LLM traffic list
-#: webui/app/src/viewmodel/llm-traffic-table.ts:433
+#: webui/app/src/viewmodel/llm-traffic-table.ts:458
 msgid "summary"
 msgstr ""
 
@@ -981,7 +1006,7 @@ msgstr ""
 msgid "Exchanges"
 msgstr ""
 
-#: webui/app/src/viewmodel/llm-traffic-table.ts:316
+#: webui/app/src/viewmodel/llm-traffic-table.ts:341
 msgid "Since the first exchange (click: absolute)"
 msgstr ""
 
@@ -1047,7 +1072,7 @@ msgstr ""
 msgid "{$total} prompt ({$share}% cached) {$growth}"
 msgstr ""
 
-#: webui/app/src/components/llm-traffic/TimingTab.tsx:103
+#: webui/app/src/components/llm-traffic/TimingTab.tsx:112
 msgctxt "timing fact"
 msgid "bytes"
 msgstr ""
@@ -1057,7 +1082,7 @@ msgid "Δ prompt growth"
 msgstr ""
 
 #. Column header of the LLM traffic list: output tokens
-#: webui/app/src/viewmodel/llm-traffic-table.ts:392
+#: webui/app/src/viewmodel/llm-traffic-table.ts:417
 msgid "out"
 msgstr ""
 
@@ -1103,7 +1128,7 @@ msgid "Brief"
 msgstr ""
 
 #. count is a token count
-#: webui/app/src/components/llm-traffic/TimingTab.tsx:26
+#: webui/app/src/components/llm-traffic/TimingTab.tsx:27
 msgid "{$count} tokens (in the output)"
 msgstr ""
 
@@ -1120,7 +1145,7 @@ msgstr ""
 msgid "Stop talking"
 msgstr ""
 
-#: webui/app/src/components/llm-traffic/TimingTab.tsx:93
+#: webui/app/src/components/llm-traffic/TimingTab.tsx:102
 msgctxt "timing fact"
 msgid "route"
 msgstr ""
@@ -1139,11 +1164,11 @@ msgid "Urgent calls"
 msgstr ""
 
 #: webui/app/src/components/llm-traffic/TrafficTable.tsx:371
-#: webui/app/src/viewmodel/llm-traffic-table.ts:382
+#: webui/app/src/viewmodel/llm-traffic-table.ts:407
 msgid "Prompt growth since the previous exchange of the thread (computed)"
 msgstr ""
 
-#: webui/app/src/viewmodel/llm-traffic-table.ts:423
+#: webui/app/src/viewmodel/llm-traffic-table.ts:448
 msgid "Duration; the dark part is the wait for the first byte"
 msgstr ""
 
@@ -1195,7 +1220,7 @@ msgstr ""
 msgid "LLM Traffic"
 msgstr ""
 
-#: webui/app/src/components/llm-traffic/TimingTab.tsx:115
+#: webui/app/src/components/llm-traffic/TimingTab.tsx:124
 msgctxt "timing"
 msgid "sent"
 msgstr ""
@@ -1289,7 +1314,7 @@ msgctxt "traffic status cell, short"
 msgid "part"
 msgstr ""
 
-#: webui/app/src/viewmodel/llm-traffic-table.ts:714
+#: webui/app/src/viewmodel/llm-traffic-table.ts:739
 msgid "Duration: dur:>10s"
 msgstr ""
 
@@ -1302,7 +1327,7 @@ msgstr ""
 msgid "Made the tool calls the selected exchange answers"
 msgstr ""
 
-#: webui/app/src/components/llm-traffic/TimingTab.tsx:85
+#: webui/app/src/components/llm-traffic/TimingTab.tsx:94
 msgctxt "timing fact"
 msgid "ended"
 msgstr ""
@@ -1311,7 +1336,7 @@ msgstr ""
 msgid "Muted"
 msgstr ""
 
-#: webui/app/src/components/llm-traffic/TimingTab.tsx:109
+#: webui/app/src/components/llm-traffic/TimingTab.tsx:118
 msgctxt "timing fact"
 msgid "exchange"
 msgstr ""
@@ -1357,7 +1382,7 @@ msgctxt "call transcript heading"
 msgid "Spoken"
 msgstr ""
 
-#: webui/app/src/components/llm-traffic/TimingTab.tsx:90
+#: webui/app/src/components/llm-traffic/TimingTab.tsx:99
 msgid "milliseconds"
 msgstr ""
 
@@ -1500,7 +1525,7 @@ msgid "error · {$error}"
 msgstr ""
 
 #. Column header of the LLM traffic list: prompt tokens
-#: webui/app/src/viewmodel/llm-traffic-table.ts:368
+#: webui/app/src/viewmodel/llm-traffic-table.ts:393
 msgid "prompt"
 msgstr ""
 
@@ -1514,7 +1539,7 @@ msgid "Answered on {$by}."
 msgstr ""
 
 #: webui/app/src/components/llm-traffic/CacheBar.tsx:44
-#: webui/app/src/viewmodel/llm-traffic-cache.ts:124
+#: webui/app/src/viewmodel/llm-traffic-cache.ts:125
 msgid "cache read"
 msgstr ""
 
@@ -1547,7 +1572,7 @@ msgid "Prototype talker: it may state details the brief does not back. Check its
 msgstr ""
 
 #. Column header of the LLM traffic list
-#: webui/app/src/viewmodel/llm-traffic-table.ts:405
+#: webui/app/src/viewmodel/llm-traffic-table.ts:430
 msgid "cost"
 msgstr ""
 
@@ -1565,7 +1590,7 @@ msgid "Select an exchange."
 msgstr ""
 
 #. Prompt bar tooltip: tokens billed uncached (e.g. 12.3k) and their share (e.g. 45%)
-#: webui/app/src/viewmodel/llm-traffic-cache.ts:83
+#: webui/app/src/viewmodel/llm-traffic-cache.ts:84
 msgid "Uncached {$uncachedTokens} ({$uncachedShare})"
 msgstr ""
 
@@ -1598,8 +1623,13 @@ msgid ""
 "* {{{$count} events}}"
 msgstr ""
 
-#: webui/app/src/viewmodel/llm-traffic-table.ts:705
+#: webui/app/src/viewmodel/llm-traffic-table.ts:730
 msgid "Prompt tokens: prompt:>100k"
+msgstr ""
+
+#. US dollars per million tokens: $3.00/M
+#: webui/app/src/viewmodel/llm-traffic-cache.ts:141
+msgid "${$rate}/M"
 msgstr ""
 
 #. path is a JSON path such as $.messages[0]
@@ -1625,7 +1655,7 @@ msgstr ""
 msgid "Item {$item}"
 msgstr ""
 
-#: webui/app/src/viewmodel/llm-traffic-table.ts:395
+#: webui/app/src/viewmodel/llm-traffic-table.ts:420
 msgid "Output tokens"
 msgstr ""
 
@@ -1634,8 +1664,8 @@ msgstr ""
 msgid "Retry"
 msgstr ""
 
-#: webui/app/src/components/llm-traffic/TimingTab.tsx:130
-#: webui/app/src/components/llm-traffic/TimingTab.tsx:140
+#: webui/app/src/components/llm-traffic/TimingTab.tsx:139
+#: webui/app/src/components/llm-traffic/TimingTab.tsx:149
 msgctxt "timing"
 msgid "streaming"
 msgstr ""
@@ -1654,7 +1684,7 @@ msgstr ""
 msgid "Preparing the call: warming the voice…"
 msgstr ""
 
-#: webui/app/src/viewmodel/llm-traffic-table.ts:702
+#: webui/app/src/viewmodel/llm-traffic-table.ts:727
 msgid "Prompt and output tokens: tokens:>50k"
 msgstr ""
 
@@ -1743,7 +1773,7 @@ msgid "The verdict could not be written: {$error}"
 msgstr ""
 
 #. Prompt bar tooltip: tokens read from the cache (e.g. 12.3k) and their share (e.g. 45%)
-#: webui/app/src/viewmodel/llm-traffic-cache.ts:71
+#: webui/app/src/viewmodel/llm-traffic-cache.ts:72
 msgid "Cache read {$readTokens} ({$readShare})"
 msgstr ""
 
@@ -1761,7 +1791,7 @@ msgid "Traffic options"
 msgstr ""
 
 #. Prompt bar tooltip: tokens written to the cache (e.g. 12.3k) and their share (e.g. 45%)
-#: webui/app/src/viewmodel/llm-traffic-cache.ts:77
+#: webui/app/src/viewmodel/llm-traffic-cache.ts:78
 msgid "Cache write {$writeTokens} ({$writeShare})"
 msgstr ""
 
@@ -1779,7 +1809,7 @@ msgctxt "response stream view"
 msgid "Events"
 msgstr ""
 
-#: webui/app/src/viewmodel/llm-traffic-table.ts:717
+#: webui/app/src/viewmodel/llm-traffic-table.ts:742
 msgid "Request and response bytes: size:>1mb"
 msgstr ""
 
@@ -1790,7 +1820,7 @@ msgid "Could not answer the verdict: {$message}"
 msgstr ""
 
 #. Column header of the LLM traffic list
-#: webui/app/src/viewmodel/llm-traffic-table.ts:326
+#: webui/app/src/viewmodel/llm-traffic-table.ts:351
 msgid "thread"
 msgstr ""
 
@@ -1888,6 +1918,11 @@ msgid ""
 "* {{Agent Harbor could not load {$count} of the six things this grant covers ({$missing}), so they are not shown. Revoking is still safe; deciding to keep this grant is not, because you would be judging it from a partial list.}}"
 msgstr ""
 
+#. a duration in seconds, abbreviated: 2.1s
+#: webui/app/src/viewmodel/llm-traffic-table.ts:106
+msgid "{$secs}s"
+msgstr ""
+
 #: webui/app/src/lib/voice/calls/call.ts:470
 msgid "Reconnecting"
 msgstr ""
@@ -1929,7 +1964,7 @@ msgid "Not asked yet."
 msgstr ""
 
 #. Footer: prompt tokens (e.g. 1.21M), the percentage read from the cache, and what the cache saved (e.g. $0.12)
-#: webui/app/src/viewmodel/llm-traffic-table.ts:609
+#: webui/app/src/viewmodel/llm-traffic-table.ts:634
 msgid "{$prompt} prompt ({$share}% cached, saved {$saved})"
 msgstr ""
 
@@ -1938,7 +1973,7 @@ msgctxt "call outcome"
 msgid "Unanswered"
 msgstr ""
 
-#: webui/app/src/viewmodel/llm-traffic-table.ts:678
+#: webui/app/src/viewmodel/llm-traffic-table.ts:703
 msgid "Thread: main, sub-agent-1, aux (#)"
 msgstr ""
 
@@ -1971,7 +2006,7 @@ msgstr ""
 msgid "The connection was lost."
 msgstr ""
 
-#: webui/app/src/components/llm-traffic/TimingTab.tsx:195
+#: webui/app/src/components/llm-traffic/TimingTab.tsx:204
 msgctxt "traffic heading"
 msgid "Facts"
 msgstr ""
@@ -1981,11 +2016,11 @@ msgstr ""
 msgid "Call request: {$title}"
 msgstr ""
 
-#: webui/app/src/viewmodel/llm-traffic-table.ts:342
+#: webui/app/src/viewmodel/llm-traffic-table.ts:367
 msgid "Model"
 msgstr ""
 
-#: webui/app/src/viewmodel/llm-traffic-table.ts:292
+#: webui/app/src/viewmodel/llm-traffic-table.ts:317
 msgid "Thread lanes"
 msgstr ""
 
@@ -2023,9 +2058,14 @@ msgstr ""
 msgid "Text me instead"
 msgstr ""
 
-#: webui/app/src/components/llm-traffic/TimingTab.tsx:87
+#: webui/app/src/components/llm-traffic/TimingTab.tsx:96
 msgctxt "timing fact"
 msgid "precision"
+msgstr ""
+
+#. millions, abbreviated: 1.21M
+#: webui/app/src/viewmodel/llm-traffic-table.ts:77
+msgid "{$millions}M"
 msgstr ""
 
 #: webui/app/src/components/llm-traffic/BodyViewer.tsx:271
@@ -2066,7 +2106,7 @@ msgid "In 15 minutes"
 msgstr ""
 
 #. Divider below the messages estimated to be read from the prompt cache; tokens is e.g. 12.3k
-#: webui/app/src/viewmodel/llm-traffic-cache.ts:272
+#: webui/app/src/viewmodel/llm-traffic-cache.ts:274
 msgid "cached above (≈ {$tokens} tokens)"
 msgstr ""
 
@@ -2109,7 +2149,7 @@ msgstr ""
 msgid "Call requests"
 msgstr ""
 
-#: webui/app/src/viewmodel/llm-traffic-table.ts:357
+#: webui/app/src/viewmodel/llm-traffic-table.ts:382
 msgid "HTTP status or state"
 msgstr ""
 
@@ -2124,7 +2164,7 @@ msgid "Tools · {$count}"
 msgstr ""
 
 #. Column header of the LLM traffic list: abbreviation of duration
-#: webui/app/src/viewmodel/llm-traffic-table.ts:419
+#: webui/app/src/viewmodel/llm-traffic-table.ts:444
 msgid "dur"
 msgstr ""
 
@@ -2183,7 +2223,7 @@ msgid "data"
 msgstr ""
 
 #. request and response are byte sizes such as 4.2 KB
-#: webui/app/src/components/llm-traffic/TimingTab.tsx:31
+#: webui/app/src/components/llm-traffic/TimingTab.tsx:32
 msgid "request {$request} · response {$response}"
 msgstr ""
 
@@ -2209,7 +2249,7 @@ msgid "Money is being spent while work is blocked."
 msgstr ""
 
 #. Footer: rows shown of all rows, e.g. "23 of 41"
-#: webui/app/src/viewmodel/llm-traffic-table.ts:600
+#: webui/app/src/viewmodel/llm-traffic-table.ts:625
 msgid "{$shown} of {$of}"
 msgstr ""
 
@@ -2225,6 +2265,11 @@ msgstr ""
 
 #: webui/app/src/components/llm-traffic/BodyViewer.tsx:621
 msgid "Open raw"
+msgstr ""
+
+#. an amount in US dollars below the least shown
+#: webui/app/src/viewmodel/llm-traffic-table.ts:92
+msgid "<${$least}"
 msgstr ""
 
 #: webui/app/src/lib/voice/calls/call.ts:488
@@ -2254,7 +2299,7 @@ msgstr ""
 msgid "{$tokens} prompt tokens, {$percent}% from the cache"
 msgstr ""
 
-#: webui/app/src/components/llm-traffic/TimingTab.tsx:95
+#: webui/app/src/components/llm-traffic/TimingTab.tsx:104
 msgctxt "timing fact"
 msgid "api"
 msgstr ""
@@ -2266,6 +2311,11 @@ msgstr ""
 #: webui/app/src/components/llm-traffic/ExchangeDetail.tsx:44
 msgctxt "traffic detail tab"
 msgid "Response"
+msgstr ""
+
+#. a duration in minutes and seconds, abbreviated: 1m12s
+#: webui/app/src/viewmodel/llm-traffic-table.ts:111
+msgid "{$minutes}m{$seconds}s"
 msgstr ""
 
 #: webui/app/src/components/llm-traffic/DiffTab.tsx:116
@@ -2318,7 +2368,7 @@ msgstr ""
 msgid "Checking access..."
 msgstr ""
 
-#: webui/app/src/viewmodel/llm-traffic-table.ts:681
+#: webui/app/src/viewmodel/llm-traffic-table.ts:706
 msgid "Model name (@)"
 msgstr ""
 
@@ -2348,16 +2398,26 @@ msgstr ""
 msgid "Mic on"
 msgstr ""
 
+#. time since the first exchange, abbreviated: +1h05m
+#: webui/app/src/viewmodel/llm-traffic-table.ts:133
+msgid "+{$hours}h{$minutes}m"
+msgstr ""
+
 #: webui/app/src/components/llm-traffic/ChatBlocks.tsx:552
 msgid "Nothing new: the same messages were sent again."
 msgstr ""
 
-#: webui/app/src/viewmodel/llm-traffic-table.ts:708
+#: webui/app/src/viewmodel/llm-traffic-table.ts:733
 msgid "Output tokens: out:>2k"
 msgstr ""
 
 #: webui/app/src/components/calls/CallPanel.tsx:370
 msgid "Looked up during the call"
+msgstr ""
+
+#. an amount in US dollars: $1.20
+#: webui/app/src/viewmodel/llm-traffic-table.ts:95
+msgid "${$amount}"
 msgstr ""
 
 #. turn is the conversation turn number
@@ -2374,7 +2434,7 @@ msgstr ""
 msgid "#{$seq} of {$count}"
 msgstr ""
 
-#: webui/app/src/viewmodel/llm-traffic-table.ts:711
+#: webui/app/src/viewmodel/llm-traffic-table.ts:736
 msgid "API-equivalent cost: cost:>0.05"
 msgstr ""
 
@@ -2454,7 +2514,7 @@ msgid "Signed-in users"
 msgstr ""
 
 #. Footer: output tokens, e.g. "18.4k out"
-#: webui/app/src/viewmodel/llm-traffic-table.ts:627
+#: webui/app/src/viewmodel/llm-traffic-table.ts:652
 msgid "{$out} out"
 msgstr ""
 
@@ -2467,7 +2527,7 @@ msgstr ""
 msgid "Next exchange of the thread"
 msgstr ""
 
-#: webui/app/src/components/llm-traffic/TimingTab.tsx:147
+#: webui/app/src/components/llm-traffic/TimingTab.tsx:156
 msgid "Around it"
 msgstr ""
 
