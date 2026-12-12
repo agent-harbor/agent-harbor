@@ -2142,6 +2142,11 @@ impl Server {
             // registers so its handoffs' views can be served the same way
             // (`crate::handoff_hosts`, "A person's terminal command").
             .merge(terminal_handoff_host_routes())
+            // The captcha ledger (Browser-Command.md § "Solving a captcha",
+            // step 5): the daemon's browser helpers reserve and settle here,
+            // attested by their registration's key; an administrator
+            // re-enables a suspended solver.
+            .merge(captcha_ledger_routes())
             // Approval requests (APR-AREQ1, APR-AREQ2): an irreversible outward
             // step an agent prepared waits on a person holding the grant.
             .route(
@@ -5614,6 +5619,26 @@ fn named_starting_point_routes() -> Router<AppState> {
         .route(
             "/workspaces/:id/starting-points/:name/resolution",
             get(handlers::named_starting_points::resolve_named_starting_point),
+        )
+}
+
+/// The captcha ledger's routes, relative to `/api/v1`
+/// (`crate::captcha_ledger`). Built here, not in `build_app`'s route chain
+/// (see [`ServerFuture`]).
+#[inline(never)]
+fn captcha_ledger_routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/browser-helpers/captcha-reservations",
+            post(crate::captcha_ledger::post_reservation),
+        )
+        .route(
+            "/browser-helpers/captcha-settlements",
+            post(crate::captcha_ledger::post_settlement),
+        )
+        .route(
+            "/captcha-solvers/:provider/reenable",
+            post(crate::captcha_ledger::post_reenable),
         )
 }
 

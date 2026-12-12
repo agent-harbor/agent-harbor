@@ -4791,7 +4791,8 @@ behaviour is specified in
 organization's, the system's, the environment's and the command line's layers
 may set it; a repository or workspace layer's section is ignored and
 reported. A later layer's section replaces an earlier one as a whole, except
-the caps, which are read from their own layers whichever section is in effect:
+the caps, which are read from their own layers whichever section is in effect
+(a section that sets only caps names no provider and replaces none):
 `monthly-cap-minor` in the organization's layer is the organization's cap and
 in the user's layer the user's own cap, and `monthly-cap-per-user-minor`,
 which only the organization's layer sets, caps each member of the
