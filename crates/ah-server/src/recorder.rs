@@ -3340,9 +3340,12 @@ enum RunnerAdmission {
     Admitted,
     /// The runner survived a previous daemon and was validated and adopted;
     /// the controller is to own it again.
+    // Only the Linux validation in `admit_runner` adopts or refuses a runner.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     Adopted(ah_rest_server::dependencies::AdoptedRunner),
     /// The runner is not the obligation's execution; its reports are not
     /// stored.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     Refused,
 }
 
