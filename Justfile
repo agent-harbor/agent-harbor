@@ -1389,7 +1389,7 @@ test-incremental-migration-embedding *args:
 test-rust-package-focused pkg *args: clean-ci-skipped-tests
     "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p {{pkg}} --profile single'"$(python3 "{{root-dir}}/scripts/focused_test_targets.py" "$@")$(shift; {{quote-args}})"
 
-[doc("Count the user-facing literals left under the given paths by the literal-string rule, in every file whether or not it imports the l10n runtime (specs/Localization.md § Source-code checks); --max N fails above N, --json prints the findings")]
+[doc("Count the user-facing literals left in a namespace (--namespace <ns>) or under paths by the literal-string rule, in every file whether or not it imports the l10n runtime and ignoring eslint-disable comments (specs/Localization.md § Source-code checks); --max N fails above N, --json prints the findings")]
 [positional-arguments]
 l10n-literal-count *args:
     yarn tsx scripts/l10n-literal-count.ts "$@"
