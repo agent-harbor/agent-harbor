@@ -34,6 +34,8 @@
  * ```
  */
 
+import { format, t, tn } from '../l10n';
+
 // =============================================================================
 // Types and Interfaces
 // =============================================================================
@@ -168,15 +170,26 @@ export function validateMaxIterations(
   }
 
   if (!Number.isInteger(value)) {
-    return 'Max iterations must be a whole number';
+    return format(t`Max iterations must be a whole number`);
   }
 
+  // Bounds are pre-formatted so English keeps its ungrouped digits.
   if (value < min) {
-    return `Max iterations must be at least ${min}`;
+    const minimum = String(min);
+    return format(
+      t({
+        comment: 'minimum: the smallest allowed iteration count',
+      })`Max iterations must be at least ${minimum}`,
+    );
   }
 
   if (value > max) {
-    return `Max iterations must be at most ${max}`;
+    const maximum = String(max);
+    return format(
+      t({
+        comment: 'maximum: the largest allowed iteration count',
+      })`Max iterations must be at most ${maximum}`,
+    );
   }
 
   return null;
@@ -200,15 +213,29 @@ export function validateSessionTimeout(
   }
 
   if (!Number.isInteger(value)) {
-    return 'Session timeout must be a whole number';
+    return format(t`Session timeout must be a whole number`);
   }
 
   if (value < min) {
-    return `Session timeout must be at least ${min} minute${min === 1 ? '' : 's'}`;
+    const count = min;
+    return format(
+      tn(
+        'Session timeout must be at least {$count} minute',
+        'Session timeout must be at least {$count} minutes',
+        { count },
+        { comment: 'count: the smallest allowed session timeout, in minutes' },
+      ),
+    );
   }
 
   if (value > max) {
-    return `Session timeout must be at most ${max} minutes`;
+    // Pre-formatted so English keeps its ungrouped digits (e.g. 1440).
+    const maximum = String(max);
+    return format(
+      t({
+        comment: 'maximum: the largest allowed session timeout, in minutes',
+      })`Session timeout must be at most ${maximum} minutes`,
+    );
   }
 
   return null;
@@ -228,7 +255,7 @@ export function validateTargetBranch(branch: string | null): string | null {
   const trimmed = branch.trim();
 
   if (trimmed.length === 0) {
-    return 'Target branch cannot be empty';
+    return format(t`Target branch cannot be empty`);
   }
 
   // Git branch name validation:
@@ -238,27 +265,27 @@ export function validateTargetBranch(branch: string | null): string | null {
   // - Cannot end with '.lock'
 
   if (trimmed.startsWith('/') || trimmed.endsWith('/')) {
-    return 'Branch name cannot start or end with /';
+    return format(t`Branch name cannot start or end with /`);
   }
 
   if (trimmed.includes('..')) {
-    return 'Branch name cannot contain ..';
+    return format(t`Branch name cannot contain ..`);
   }
 
   if (/[~^:?*[]/.test(trimmed)) {
-    return 'Branch name contains invalid characters';
+    return format(t`Branch name contains invalid characters`);
   }
 
   if (trimmed.includes('//')) {
-    return 'Branch name cannot contain consecutive slashes';
+    return format(t`Branch name cannot contain consecutive slashes`);
   }
 
   if (trimmed.endsWith('.lock')) {
-    return 'Branch name cannot end with .lock';
+    return format(t`Branch name cannot end with .lock`);
   }
 
   if (trimmed.startsWith('-')) {
-    return 'Branch name cannot start with -';
+    return format(t`Branch name cannot start with -`);
   }
 
   return null;
@@ -274,12 +301,12 @@ export function validateAttachmentPath(path: string): string | null {
   const trimmed = path.trim();
 
   if (trimmed.length === 0) {
-    return 'File path cannot be empty';
+    return format(t`File path cannot be empty`);
   }
 
   // Basic path validation - paths should not contain certain characters
   if (/[\0]/.test(trimmed)) {
-    return 'File path contains invalid characters';
+    return format(t`File path contains invalid characters`);
   }
 
   return null;
@@ -829,13 +856,23 @@ export class AdvancedOptionsVM {
 
     // Check for duplicates
     if (this._contextAttachments.includes(trimmedPath)) {
-      this._attachmentsError = 'File is already attached';
+      this._attachmentsError = format(t`File is already attached`);
       return false;
     }
 
     // Check limit
     if (this._contextAttachments.length >= this._maxAttachments) {
-      this._attachmentsError = `Maximum ${this._maxAttachments} attachments allowed`;
+      const count = this._maxAttachments;
+      this._attachmentsError = format(
+        tn(
+          'Maximum {$count} attachments allowed',
+          'Maximum {$count} attachments allowed',
+          { count },
+          {
+            comment: 'count: the largest number of files that can be attached',
+          },
+        ),
+      );
       return false;
     }
 
@@ -1090,17 +1127,44 @@ export class AdvancedOptionsVM {
 
     // Max iterations for iterative strategies
     if (this.isIterative && this._maxIterations !== null) {
-      parts.push(`${this._maxIterations} iterations`);
+      const count = this._maxIterations;
+      // English always says "iterations"; translations may inflect.
+      parts.push(
+        format(
+          tn(
+            '{$count} iterations',
+            '{$count} iterations',
+            { count },
+            {
+              comment: 'count: the maximum number of iterations of the task',
+            },
+          ),
+        ),
+      );
     }
 
     // Review
     if (this._reviewEnabled) {
-      parts.push(`review (${this._reviewMode})`);
+      // The mode is a machine value (sequential, parallel), shown as is.
+      const mode = this._reviewMode;
+      parts.push(
+        format(
+          t({ comment: 'mode: the review mode key, "sequential" or "parallel"' })`review (${mode})`,
+        ),
+      );
     }
 
     // Timeout
     if (this._sessionTimeout !== null) {
-      parts.push(`${this._sessionTimeout}min timeout`);
+      // Pre-formatted so English keeps its ungrouped digits.
+      const minutes = String(this._sessionTimeout);
+      parts.push(
+        format(
+          t({
+            comment: 'minutes: the session timeout in minutes ("min" abbreviates minutes)',
+          })`${minutes}min timeout`,
+        ),
+      );
     }
 
     // Target branch
@@ -1110,13 +1174,22 @@ export class AdvancedOptionsVM {
 
     // PR
     if (this._createPR) {
-      parts.push('+ PR');
+      parts.push(format(t({ comment: 'PR: pull request' })`+ PR`));
     }
 
     // Attachments
     if (this._contextAttachments.length > 0) {
       const count = this._contextAttachments.length;
-      parts.push(`${count} file${count === 1 ? '' : 's'}`);
+      parts.push(
+        format(
+          tn(
+            '{$count} file',
+            '{$count} files',
+            { count },
+            { comment: 'count: the number of attached files' },
+          ),
+        ),
+      );
     }
 
     return parts.join(' / ');

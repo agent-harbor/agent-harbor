@@ -30,6 +30,8 @@
  * ```
  */
 
+import { format, t } from '../l10n';
+
 // =============================================================================
 // Types and Interfaces
 // =============================================================================
@@ -479,7 +481,8 @@ export class RepositorySelectorVM {
    */
   setValidationState(state: RepositoryValidationState, error?: string): void {
     this._validationState = state;
-    this._validationError = state === 'invalid' ? (error ?? 'Repository is not reachable') : null;
+    this._validationError =
+      state === 'invalid' ? (error ?? format(t`Repository is not reachable`)) : null;
   }
 
   /**
@@ -575,14 +578,19 @@ export class RepositorySelectorVM {
    */
   get emptyStateMessage(): string {
     if (this.isFilterResultEmpty) {
-      return `No repositories matching "${this._filterQuery}"`;
+      const query = this._filterQuery;
+      return format(
+        t({
+          comment: 'query: the filter text the user typed',
+        })`No repositories matching "${query}"`,
+      );
     }
 
     if (this.isRepositoryListEmpty) {
       if (this.config.mode === 'enterprise') {
-        return 'No repositories configured. Contact your administrator.';
+        return format(t`No repositories configured. Contact your administrator.`);
       }
-      return 'No recent repositories. Enter a repository URL to get started.';
+      return format(t`No recent repositories. Enter a repository URL to get started.`);
     }
 
     return '';

@@ -16,6 +16,7 @@
 
 import { For, Show, type JSX } from 'solid-js';
 
+import { format, t } from '../../../l10n';
 import type { SessionCardViewProps } from '../../../viewmodel/session-card-vm.js';
 import type { CompactCostChip } from '../../../viewmodel/watch-stream-vm.js';
 import { sessionAccountBadges } from '../../../viewmodel/session-account-affinity-vm.js';
@@ -25,6 +26,7 @@ import { PriorityChip, WarmthChip } from '../../inbox/InboxChips.js';
 import { MilestoneProgressVM } from '../../../viewmodel/milestone-progress-vm.js';
 import { ProgressDot, progressDotTone } from '../../task-details/ProgressDot.js';
 import { SessionUpgradeBadges } from '../../common/SessionUpgradeBadges.js';
+import { cancelLabel, stopLabel } from '../../task-details/cards/card-labels.js';
 
 /**
  * The status pill's colours, the shared status tone's (common/status-tone);
@@ -34,8 +36,52 @@ export function statusPillClass(status: string): string {
   return STATUS_PILL_CLASS[statusTone(status)];
 }
 
-/** "running" becomes "Running". */
-const statusLabel = (status: string): string => status.charAt(0).toUpperCase() + status.slice(1);
+/**
+ * A session or task status in words, in the current locale: "running" becomes
+ * "Running". A status this list does not know is shown capitalized, as it is;
+ * shared with the `TaskCard`.
+ */
+export function sessionStatusLabel(status: string): string {
+  switch (status) {
+    case 'queued':
+      return format(t({ ctx: 'session state' })`Queued`);
+    case 'provisioning':
+      return format(t({ ctx: 'session state' })`Provisioning`);
+    case 'starting':
+      return format(t({ ctx: 'session state' })`Starting`);
+    case 'running':
+      return format(t({ ctx: 'session state' })`Running`);
+    case 'resuming':
+      return format(t({ ctx: 'session state' })`Resuming`);
+    case 'pausing':
+      return format(t({ ctx: 'session state' })`Pausing`);
+    case 'paused':
+      return format(t({ ctx: 'session state' })`Paused`);
+    case 'stopping':
+      return format(t({ ctx: 'session state' })`Stopping`);
+    case 'stopped':
+      return format(t({ ctx: 'session state' })`Stopped`);
+    case 'interrupted':
+      return format(t({ ctx: 'session state' })`Interrupted`);
+    case 'completed':
+      return format(t({ ctx: 'session state' })`Completed`);
+    case 'failed':
+      return format(t({ ctx: 'session state' })`Failed`);
+    case 'cancelled':
+      return format(t({ ctx: 'session state' })`Cancelled`);
+    case 'merged':
+      return format(t({ ctx: 'session state' })`Merged`);
+    default:
+      return status.charAt(0).toUpperCase() + status.slice(1);
+  }
+}
+
+/** "Status: <status>", a status pill's or glyph's accessible name. */
+export function statusAccessibleName(status: string): string {
+  return format(
+    t({ comment: 'status: a session or task status, e.g. running' })`Status: ${status}`,
+  );
+}
 
 /**
  * A card's action button (Share, Stop, Cancel; DASH-19): the shared small
@@ -73,8 +119,8 @@ export const SESSION_CARD_SURFACE = 'border-bdr bg-surface-elevated';
 
 /**
  * The selected card's cue, the selected sidebar row's (LSB-20): a brand tint
- * with the brand edge (DASH-24), no left-edge bar (Design-System.md, "No
- * left-edge accent bars"). No ring: a ring is keyboard focus (`CARD_FOCUS`),
+ * with the brand edge (DASH-24), no left edge bar (Design-System.md, "No
+ * left edge accent bars"). No ring: a ring is keyboard focus (`CARD_FOCUS`),
  * so the two never look alike.
  */
 export const SESSION_CARD_SELECTED = 'border-brand bg-brand/[0.06]';
@@ -88,8 +134,8 @@ export const CARD_FOCUS =
  * with the `TaskCard`, the draft card and the left sidebar's cards: selected
  * (`SESSION_CARD_SELECTED`), else `SESSION_CARD_SURFACE`. A waiting, failed,
  * paused or done card keeps the neutral surface: its status pill (and the
- * "Needs input" banner of a waiting card) say so, never a left-edge bar
- * (Design-System.md, "No left-edge accent bars"); a page-coloured card read
+ * "Needs input" banner of a waiting card) say so, never a left edge bar
+ * (Design-System.md, "No left edge accent bars"); a page-coloured card read
  * as a hole, an amber-filled one as an alert.
  */
 export function sessionCardSurface(state: {
@@ -114,13 +160,13 @@ export function CardNeedsInput(props: {
   const text = () => props.textClass ?? 'text-xs';
   return (
     <div
-      class="mb-1.5 ml-6 flex items-center gap-1.5 rounded border border-status-waiting/25 bg-status-waiting-bg px-2 py-1"
+      class="mb-1.5 ms-6 flex items-center gap-1.5 rounded border border-status-waiting/25 bg-status-waiting-bg px-2 py-1"
       data-testid="card-needs-input"
     >
       <span class="h-1.5 w-1.5 flex-shrink-0 animate-pulse rounded-full bg-status-waiting motion-reduce:animate-none" />
-      <span class={`${text()} font-medium text-status-waiting-text`}>Needs input</span>
+      <span class={`${text()} font-medium text-status-waiting-text`}>{format(t`Needs input`)}</span>
       <Show when={props.preview}>
-        <span class={`${text()} min-w-0 flex-1 truncate text-status-waiting-text`}>
+        <span class={`${text()} min-w-0 flex-1 truncate text-status-waiting-text`} dir="auto">
           — {props.preview}
         </span>
       </Show>
@@ -129,7 +175,7 @@ export function CardNeedsInput(props: {
 }
 
 /**
- * A card's actions, right-aligned under it, shared by the session card and the
+ * A card's actions, right aligned under it, shared by the session card and the
  * `TaskCard`: Share, Stop, Cancel in that order, each where the card offers it
  * (WebUI-PRD "Quick actions: Stop, Cancel (contextual)"; DASH-19).
  */
@@ -152,10 +198,10 @@ export function CardActions(props: {
             type="button"
             onClick={e => run(e, props.onShare)}
             class={SESSION_CARD_ACTION}
-            aria-label="Share task"
+            aria-label={format(t`Share task`)}
             data-testid="task-share-button"
           >
-            Share
+            {format(t({ ctx: 'verb' })`Share`)}
           </button>
         </Show>
         <Show when={props.onStop}>
@@ -163,9 +209,9 @@ export function CardActions(props: {
             type="button"
             onClick={e => run(e, props.onStop)}
             class={`${SESSION_CARD_ACTION} ${SESSION_CARD_STOP}`}
-            aria-label="Stop session"
+            aria-label={format(t`Stop session`)}
           >
-            Stop
+            {stopLabel()}
           </button>
         </Show>
         <Show when={props.onCancel}>
@@ -173,9 +219,9 @@ export function CardActions(props: {
             type="button"
             onClick={e => run(e, props.onCancel)}
             class={SESSION_CARD_ACTION}
-            aria-label="Cancel session"
+            aria-label={format(t`Cancel session`)}
           >
-            Cancel
+            {cancelLabel()}
           </button>
         </Show>
       </div>
@@ -195,7 +241,7 @@ export function CardStatusGlyph(props: { status: string; running?: boolean }): J
         tone={progressDotTone(props.status)}
         size={12}
         pulse={Boolean(props.running)}
-        title={`Status: ${props.status}`}
+        title={statusAccessibleName(props.status)}
         testId="session-status-dot"
       />
     </span>
@@ -265,7 +311,9 @@ export function CardActivityRow(props: {
             )}
           </Show>
         </span>
-        <span class="min-w-0 flex-1 truncate">{props.text}</span>
+        <span class="min-w-0 flex-1 truncate" dir="auto">
+          {props.text}
+        </span>
         <Show when={props.elapsed}>
           <span class="flex-shrink-0 font-mono tabular-nums text-muted">{props.elapsed}</span>
         </Show>
@@ -326,8 +374,16 @@ export function CardProgressRow(props: {
           class="group flex cursor-pointer items-center gap-1.5"
           title={
             props.summary
-              ? `${props.summary} — view milestones & sessions`
-              : 'View milestones & sessions'
+              ? (() => {
+                  const summary = props.summary;
+                  return format(
+                    t({
+                      comment:
+                        'summary: the progress ratios, e.g. 9 of 19 deliverables · 0 of 3 milestones',
+                    })`${summary} — view milestones & sessions`,
+                  );
+                })()
+              : format(t`View milestones & sessions`)
           }
           onClick={event => {
             event.stopPropagation();
@@ -363,7 +419,13 @@ export const SessionCardView = (props: SessionCardViewProps & SessionCardWatchVi
   const accountBadges = () => sessionAccountBadges(props.accountAffinity, Date.now());
   const permittedTitle = () => {
     const permitted = accountBadges().permitted;
-    return permitted?.length ? `permitted: ${permitted.join(', ')}` : undefined;
+    if (!permitted?.length) return undefined;
+    const accounts = permitted.join(', ');
+    return format(
+      t({
+        comment: 'accounts: the comma-separated accounts the session may use',
+      })`permitted: ${accounts}`,
+    );
   };
 
   // The milestone progress, in the progress row the TaskCard shares.
@@ -422,6 +484,7 @@ export const SessionCardView = (props: SessionCardViewProps & SessionCardWatchVi
           <a
             href={props.detailHref}
             data-testid="task-title-link"
+            dir="auto"
             class={`
               cursor-pointer hover:text-brand hover:underline
                focus-ring
@@ -440,17 +503,26 @@ export const SessionCardView = (props: SessionCardViewProps & SessionCardWatchVi
 
       {/* The status pill, the agent and what the person should notice */}
       <div
-        class="mb-1.5 flex min-w-0 flex-wrap items-center gap-1.5 pl-6 text-xs"
+        class="mb-1.5 flex min-w-0 flex-wrap items-center gap-1.5 ps-6 text-xs"
         data-testid="session-card-status-line"
       >
-        <span class={statusPillClass(props.sessionStatus)}>{statusLabel(props.sessionStatus)}</span>
-        <span class="min-w-0 truncate text-secondary">{props.agentType} (x1)</span>
+        <span class={statusPillClass(props.sessionStatus)}>
+          {sessionStatusLabel(props.sessionStatus)}
+        </span>
+        <span class="min-w-0 truncate text-secondary">
+          {(() => {
+            const agent = props.agentType;
+            return format(
+              t({ comment: 'agent: the agent type, e.g. claude; x1: one instance' })`${agent} (x1)`,
+            );
+          })()}
+        </span>
 
         <Show when={props.awaitingInput}>
           <span class="text-status-waiting-text" title={props.awaitingInputSource}>
             {props.awaitingInputSource?.startsWith('settle-heuristic:')
-              ? 'Awaiting input (estimated)'
-              : 'Awaiting input'}
+              ? format(t`Awaiting input (estimated)`)
+              : format(t`Awaiting input`)}
           </span>
         </Show>
 
@@ -472,14 +544,23 @@ export const SessionCardView = (props: SessionCardViewProps & SessionCardWatchVi
                 ? 'text-status-success-text'
                 : 'text-status-waiting-text'
             }
-            title="The agent's own outcome line; `ah session report` has Agent Harbor's checks"
+            title={format(
+              t`The agent's own outcome line; \`ah session report\` has Agent Harbor's checks`,
+            )}
             data-testid="session-reported-outcome"
           >
-            outcome: {props.reportedOutcome}
+            {(() => {
+              const outcome = props.reportedOutcome;
+              return format(
+                t({
+                  comment: 'outcome: the agent’s reported outcome keyword, e.g. done, blocked',
+                })`outcome: ${outcome}`,
+              );
+            })()}
           </span>
         </Show>
         <Show when={props.failureReason}>
-          <span class="truncate text-status-error-text" title={props.failureReason}>
+          <span class="truncate text-status-error-text" dir="auto" title={props.failureReason}>
             {props.failureReason}
           </span>
         </Show>
@@ -491,9 +572,22 @@ export const SessionCardView = (props: SessionCardViewProps & SessionCardWatchVi
               data-server={origin().server}
               data-executor={origin().executorId ?? ''}
               class="truncate rounded border border-brand/40 px-1 text-brand"
-              title={`Runs on the connected server ${origin().server}${
-                origin().executorId ? `, executor ${origin().executorId}` : ''
-              }`}
+              dir="ltr"
+              title={(() => {
+                const server = origin().server;
+                const executor = origin().executorId;
+                return executor
+                  ? format(
+                      t({
+                        comment: 'server: the fleet server host; executor: the executor id on it',
+                      })`Runs on the connected server ${server}, executor ${executor}`,
+                    )
+                  : format(
+                      t({
+                        comment: 'server: the fleet server host',
+                      })`Runs on the connected server ${server}`,
+                    );
+              })()}
             >
               {origin().server}
               <Show when={origin().executorId}>
@@ -509,7 +603,13 @@ export const SessionCardView = (props: SessionCardViewProps & SessionCardWatchVi
             <span
               data-testid="session-host"
               class="truncate rounded border border-default px-1 text-secondary"
-              title={`Runs on ${host()}`}
+              dir="ltr"
+              title={(() => {
+                const machine = host();
+                return format(
+                  t({ comment: 'machine: the host name the session runs on' })`Runs on ${machine}`,
+                );
+              })()}
             >
               {host()}
             </span>
@@ -520,7 +620,7 @@ export const SessionCardView = (props: SessionCardViewProps & SessionCardWatchVi
       {/* Where and when: the repository, the branch and the time, then what
           came of it */}
       <div
-        class="mb-1.5 flex min-w-0 flex-wrap items-center gap-1 pl-6 text-xs text-muted"
+        class="mb-1.5 flex min-w-0 flex-wrap items-center gap-1 ps-6 text-xs text-muted"
         data-testid="session-card-meta"
       >
         {/* The handle in the meta line only when it no longer titles the
@@ -534,9 +634,17 @@ export const SessionCardView = (props: SessionCardViewProps & SessionCardWatchVi
                 }`}
                 title={
                   handle().superseded
-                    ? `${handle().text} (this session no longer holds this handle)`
+                    ? (() => {
+                        const name = handle().text;
+                        return format(
+                          t({
+                            comment: 'name: a session handle the session no longer holds',
+                          })`${name} (this session no longer holds this handle)`,
+                        );
+                      })()
                     : handle().text
                 }
+                dir="ltr"
                 data-testid="session-handle"
                 data-superseded={handle().superseded ? 'true' : 'false'}
               >
@@ -546,10 +654,14 @@ export const SessionCardView = (props: SessionCardViewProps & SessionCardWatchVi
             </>
           )}
         </Show>
-        <span class="truncate text-secondary">{props.repoName}</span>
+        <span class="truncate text-secondary" dir="ltr">
+          {props.repoName}
+        </span>
         <Show when={props.branch}>
           <span class="mx-0.5">·</span>
-          <span class="truncate text-secondary">{props.branch}</span>
+          <span class="truncate text-secondary" dir="ltr">
+            {props.branch}
+          </span>
         </Show>
         <span class="mx-0.5">·</span>
         <time datetime={props.createdAtIso}>{props.createdAtFormatted}</time>
@@ -557,7 +669,7 @@ export const SessionCardView = (props: SessionCardViewProps & SessionCardWatchVi
         {/* Delivery indicator for completed sessions */}
         <Show when={props.sessionStatus === 'completed'}>
           <span class="mx-0.5">·</span>
-          <span class="text-status-success-text">✓ merged</span>
+          <span class="text-status-success-text">{format(t`✓ merged`)}</span>
         </Show>
 
         {/* Change summary for completed/terminal sessions */}
@@ -578,7 +690,17 @@ export const SessionCardView = (props: SessionCardViewProps & SessionCardWatchVi
           <span title={permittedTitle()}>{accountBadges().account}</span>
         </Show>
         <Show when={accountBadges().switchedFrom}>
-          <span> (from {accountBadges().switchedFrom})</span>
+          <span>
+            {' '}
+            {(() => {
+              const account = accountBadges().switchedFrom;
+              return format(
+                t({
+                  comment: 'account: the account the session switched away from',
+                })`(from ${account})`,
+              );
+            })()}
+          </span>
         </Show>
         <Show when={accountBadges().waiting}>
           <span class="mx-0.5">·</span>
@@ -596,7 +718,7 @@ export const SessionCardView = (props: SessionCardViewProps & SessionCardWatchVi
         <Show when={props.costChip}>
           <span
             data-testid="session-cost-chip"
-            class="ml-auto whitespace-nowrap text-muted"
+            class="ms-auto whitespace-nowrap text-muted"
             aria-label={props.costChip!.ariaLabel}
             title={props.costChip!.title}
           >
@@ -618,7 +740,7 @@ export const SessionCardView = (props: SessionCardViewProps & SessionCardWatchVi
         }
       >
         <Show when={progress().hasData}>
-          <div class="mb-1.5 pl-6">
+          <div class="mb-1.5 ps-6">
             <CardProgressRow
               percent={progress().progressPercent}
               count={progress().progressText}
@@ -645,7 +767,7 @@ export const SessionCardView = (props: SessionCardViewProps & SessionCardWatchVi
         (12 px text, a 12 px icon) are both exactly 20 px.
       */}
       <Show when={props.showActivity}>
-        <div class="mt-1.5 space-y-0.5 pl-6" data-testid="session-activity-rows">
+        <div class="mt-1.5 space-y-0.5 ps-6" data-testid="session-activity-rows">
           <For each={props.activityLines}>
             {(activity, index) => (
               <CardActivityRow
@@ -659,7 +781,7 @@ export const SessionCardView = (props: SessionCardViewProps & SessionCardWatchVi
         </div>
       </Show>
 
-      {/* Actions, right-aligned under the card */}
+      {/* Actions, right aligned under the card */}
       <CardActions
         onShare={props.canShare && props.onShare ? () => props.onShare?.() : undefined}
         onStop={props.canStop ? () => props.onStop() : undefined}

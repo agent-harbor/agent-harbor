@@ -14,6 +14,7 @@
 
 import { Show, For, createSignal } from 'solid-js';
 
+import { format, t } from '../../../l10n';
 import type { DraftCardViewProps } from '../../../viewmodel/draft-card-vm.js';
 import type { AutocompleteVM } from '../../../viewmodel/autocomplete-vm.js';
 import { COMPOSER_PROSE, ComposerField } from '../../task-details/ComposerField.js';
@@ -21,7 +22,7 @@ import { SaveStatus } from './SaveStatus.js';
 import { ModelsDropdown } from '../../common/ModelsDropdown.js';
 import { TomSelectComponent } from '../../common/TomSelect.js';
 import { Icon } from '../../common/Icon/index.js';
-import type { DraftRepository } from './draftCardUtils.js';
+import { branchLabel, repositoryLabel, type DraftRepository } from './draftCardUtils.js';
 import { sessionCardSurface } from '../session/SessionCardView.js';
 import { LaunchOptionsModal } from './LaunchOptionsModal.js';
 import { SpecSuggestionsPanel } from './SpecSuggestionsPanel.js';
@@ -57,7 +58,7 @@ export const DraftTaskCardView = (
       id={`draft-task-${props.draftId}`}
       data-testid="draft-task-card"
       aria-selected={props.isSelected}
-      aria-label="New task"
+      aria-label={format(t`New task`)}
       // The launcher is the page's main input, as the task composer: the input
       // fill and the >= 3:1 control edge, a brand edge when selected or being
       // typed in, no glow. The selects and buttons inside it are ghosts, so it
@@ -83,13 +84,13 @@ export const DraftTaskCardView = (
           props.onRemove();
         }}
         class={`
-          absolute top-1 right-1 flex h-7 w-7 cursor-pointer items-center
+          absolute top-1 end-1 flex h-7 w-7 cursor-pointer items-center
           justify-center rounded text-muted text-[11px] transition-colors
           hover:bg-status-error/15 hover:text-status-error-text
           focus-ring
         `}
-        aria-label="Remove draft"
-        title="Remove draft task"
+        aria-label={format(t`Remove draft`)}
+        title={format(t`Remove draft task`)}
       >
         <Icon variant="close" size="xs" />
       </button>
@@ -112,17 +113,17 @@ export const DraftTaskCardView = (
           onFocus={props.onPromptFocus}
           placeholder={props.promptPlaceholder}
           class={`
-            w-full rounded-md border-0 bg-transparent p-0 pr-16
+            w-full rounded-md border-0 bg-transparent p-0 pe-16
             ${COMPOSER_PROSE} text-primary
             placeholder:text-muted
             focus:ring-0 focus:outline-none
           `}
-          ghostClass={`${COMPOSER_PROSE} pr-16`}
+          ghostClass={`${COMPOSER_PROSE} pe-16`}
           keepBottom={false}
-          ariaLabel="Task description"
+          ariaLabel={format(t`Task description`)}
         />
 
-        <div class="absolute right-3 bottom-2">
+        <div class="absolute end-3 bottom-2">
           <SaveStatus status={props.saveStatus} />
         </div>
       </div>
@@ -162,17 +163,17 @@ export const DraftTaskCardView = (
             'text-brand border-brand bg-brand/10': arenaMode(),
             [DRAFT_GHOST_BUTTON]: !arenaMode(),
           }}
-          aria-label="Toggle arena mode"
-          title="Arena mode: run two agents side-by-side"
+          aria-label={format(t`Toggle arena mode`)}
+          title={format(t`Arena mode: run two agents side-by-side`)}
           onClick={() => setArenaMode(!arenaMode())}
         >
-          ⚔ ARENA
+          ⚔ {format(t`ARENA`)}
         </button>
 
         {/* Repository badge-style selector */}
         <div class="flex items-center">
           <div class={DRAFT_SELECT}>
-            <span class="flex items-center gap-1 py-1 pr-0.5 pl-1.5 text-secondary">
+            <span class="flex items-center gap-1 py-1 pe-0.5 ps-1.5 text-secondary">
               <Icon variant="folder" size="xs" />
             </span>
             <TomSelectComponent<DraftRepository>
@@ -186,7 +187,7 @@ export const DraftTaskCardView = (
                 const base = repository.name.replace(/[^a-z0-9]/gi, '');
                 return [base, ...(repository.keywords ?? [])];
               }}
-              placeholder="Repository"
+              placeholder={repositoryLabel()}
               class="draft-compact-select max-w-36 border-0 bg-transparent text-xs truncate"
               testId="repo-selector"
             />
@@ -197,7 +198,7 @@ export const DraftTaskCardView = (
         <Show when={props.selectedRepository?.mode !== 'none'}>
           <div class="flex items-center">
             <div class={DRAFT_SELECT}>
-              <span class="flex items-center gap-1 py-1 pr-0.5 pl-1.5 text-brand">
+              <span class="flex items-center gap-1 py-1 pe-0.5 ps-1.5 text-brand">
                 <Icon variant="book" size="xs" />
               </span>
               <TomSelectComponent
@@ -208,7 +209,7 @@ export const DraftTaskCardView = (
                 getDisplayText={(branch: string) => branch}
                 getKey={(branch: string) => branch}
                 getSearchTokens={(branch: string) => [branch.replace(/[^a-z0-9]/gi, '')]}
-                placeholder="Branch"
+                placeholder={branchLabel()}
                 class="draft-compact-select max-w-36 border-0 bg-transparent text-xs"
                 testId="branch-selector"
               />
@@ -231,24 +232,26 @@ export const DraftTaskCardView = (
               entries.map(entry => ({ model: entry.model, instances: entry.count })),
             )
           }
-          placeholder="Models"
+          placeholder={format(t`Models`)}
         />
 
         {/* Arena mode: VS separator and opponent placeholder */}
         <Show when={arenaMode()}>
-          <span class="self-center text-xs font-bold text-secondary">VS</span>
+          <span class="self-center text-xs font-bold text-secondary">
+            {format(t({ comment: 'versus, between the two agents of an arena run' })`VS`)}
+          </span>
           <div class="flex items-center">
             <div class="flex h-7 items-center rounded-md border border-status-error/50 bg-surface-input">
-              <span class="flex items-center gap-1 py-1 pr-0.5 pl-1.5 text-xs font-bold text-status-error-text">
+              <span class="flex items-center gap-1 py-1 pe-0.5 ps-1.5 text-xs font-bold text-status-error-text">
                 🆚
               </span>
-              <span class="px-2 py-1 text-xs text-secondary">Select opponent...</span>
+              <span class="px-2 py-1 text-xs text-secondary">{format(t`Select opponent...`)}</span>
             </div>
           </div>
         </Show>
 
         {/* Right side: Options + Go */}
-        <div class="ml-auto flex items-center gap-1.5 self-center">
+        <div class="ms-auto flex items-center gap-1.5 self-center">
           {/* Options button */}
           <button
             class={`
@@ -258,8 +261,8 @@ export const DraftTaskCardView = (
               transition-colors duration-fast cursor-pointer
               focus-ring
             `}
-            aria-label="Launch options"
-            title="Advanced launch options"
+            aria-label={format(t`Launch options`)}
+            title={format(t`Advanced launch options`)}
             onClick={() => setShowOptions(true)}
           >
             ≡
@@ -276,9 +279,9 @@ export const DraftTaskCardView = (
             disabled={Boolean(!props.canSubmit || props.isSubmitting)}
             aria-busy={props.isSubmitting ? 'true' : undefined}
             class="btn btn-primary btn-sm h-7 px-3"
-            aria-label="Create task"
+            aria-label={format(t`Create task`)}
           >
-            <Show when={props.isSubmitting} fallback="Go">
+            <Show when={props.isSubmitting} fallback={format(t({ ctx: 'launch a task' })`Go`)}>
               <span class="animate-pulse motion-reduce:animate-none">...</span>
             </Show>
           </button>
