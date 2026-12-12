@@ -20,7 +20,7 @@ use std::ffi::{CStr, OsString, c_void};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::Path;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::SystemTime;
 
 /// Concrete `SocketIO` implementation the shim uses on this platform.
@@ -293,7 +293,7 @@ fn current_shim_state() -> Option<ShimState> {
 /// connection cannot be established.
 fn with_client<F>(f: F)
 where
-    F: FnOnce(&mut CommandTraceClient<ShimIO>),
+    F: FnOnce(&mut CommandTraceClient<ShimIO>) -> bool,
 {
     // Recursion guard. Inner writes go through libc::write which is
     // hooked; without this every trace event would recurse infinitely.
@@ -384,11 +384,18 @@ where
             ) {
                 Ok(c) => c,
                 Err(e) => {
-                    if let Some(state) = current_shim_state() {
-                        core::log_message(
-                            &state,
-                            &format!("Connection attempt failed (will retry): {}", e),
-                        );
+                    // Once per process: after the recorder is gone every
+                    // event tries again, and fails the same way.
+                    if !CONNECT_FAILURE_REPORTED.swap(true, Ordering::Relaxed) {
+                        if let Some(state) = current_shim_state() {
+                            core::log_message(
+                                &state,
+                                &format!(
+                                    "Connection attempt failed (will retry; reported once): {}",
+                                    e
+                                ),
+                            );
+                        }
                     }
                     return;
                 }
@@ -425,10 +432,42 @@ where
             return;
         }
 
+        // `f` says whether its send went out. One that failed (the recorder
+        // is gone, so its socket is closed) drops the connection: the next
+        // event connects again, and fails fast while nothing listens. The
+        // failure is reported once, in the shim's own opt-in log, never on
+        // the traced program's output (`specs/Clickable-Identifiers.md`
+        // § "When tracing fails").
         if let Some(client) = tc.client.as_mut() {
-            f(client);
+            if !f(client) {
+                tc.client = None;
+                report_send_failure_once();
+            }
         }
     });
+}
+
+/// Whether this process has already reported a failed connection attempt.
+static CONNECT_FAILURE_REPORTED: AtomicBool = AtomicBool::new(false);
+
+/// Whether this process has already reported a failed send.
+static SEND_FAILURE_REPORTED: AtomicBool = AtomicBool::new(false);
+
+/// Report the first failed send of this process in the shim's own log (on
+/// only when `AH_CMDTRACE_LOG` asks for it), never on the traced program's
+/// standard error: a tracing outage must not change what the program
+/// prints.
+fn report_send_failure_once() {
+    if SEND_FAILURE_REPORTED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    if let Some(state) = current_shim_state() {
+        core::log_message(
+            &state,
+            "a send to the command-trace bridge failed; the connection is dropped and the \
+             next event connects again (reported once per process)",
+        );
+    }
 }
 
 /// Send every `CommandEnd` this process has queued in [`PENDING_ENDS`] over
@@ -553,7 +592,7 @@ fn register_spawned_child(pid: libc::pid_t) {
 /// socket. Per-thread design means other threads will still lazily
 /// connect on their first hook call.
 pub fn initialize_client() -> Result<(), Box<dyn std::error::Error>> {
-    with_client(|_| ());
+    with_client(|_| true);
     Ok(())
 }
 
@@ -584,7 +623,7 @@ pub fn send_command_start(
             start_time_ns,
         };
 
-        let _ = client.send_command_start(command_start);
+        client.send_command_start(command_start).is_ok()
     });
 }
 
@@ -610,17 +649,7 @@ pub fn send_command_chunk(fd: i32, data: &[u8]) {
             timestamp_ns,
         };
 
-        if let Err(e) = client.send_command_chunk(chunk) {
-            let msg = format!(
-                "[ah-command-trace-shim] Failed to send CommandChunk: {}\n",
-                e
-            );
-            // SAFETY: write to stderr fd. The recursion guard around
-            // with_client suppresses our own write hook on this call.
-            unsafe {
-                libc::write(2, msg.as_ptr() as *const libc::c_void, msg.len());
-            }
-        }
+        client.send_command_chunk(chunk).is_ok()
     });
 }
 
@@ -647,15 +676,7 @@ pub fn send_command_end(pid: libc::pid_t, status: libc::c_int) {
             end_time_ns: signal_safe::now_ns(),
         };
 
-        if let Err(e) = client.send_command_end(command_end) {
-            let msg = format!(
-                "[ah-command-trace-shim] Failed to send CommandEnd for pid {}: {}\n",
-                pid, e
-            );
-            unsafe {
-                libc::write(2, msg.as_ptr() as *const libc::c_void, msg.len());
-            }
-        }
+        client.send_command_end(command_end).is_ok()
     });
 }
 

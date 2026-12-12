@@ -195,7 +195,9 @@ impl CommandTraceBridgeConfig {
     /// REST executor's own bridge, with `enable_command_tracing`); relaying
     /// keeps that bridge fed instead of shadowing it. The relay never blocks
     /// the shim: notifications it cannot keep up with are dropped (logged
-    /// once), and an unreachable upstream is retried at the next one.
+    /// once), an unreachable upstream is retried at the next one, and a
+    /// connection that takes longer than [`UPSTREAM_IO_DEADLINE`] to connect
+    /// or to take a notification is dropped and replaced at the next one.
     #[must_use]
     pub fn with_upstream(mut self, upstream: impl Into<PathBuf>) -> Self {
         self.upstream = Some(upstream.into());
@@ -592,6 +594,14 @@ struct UpstreamRelay {
 /// The most notifications queued for the upstream bridge.
 const UPSTREAM_RELAY_QUEUE: usize = 1024;
 
+/// How long one connection attempt or one notification's write to the
+/// upstream bridge may take. One that takes longer counts as failed: its
+/// notification and the connection are dropped and the next notification
+/// connects again, so a bridge that stalls for a while loses what came
+/// during the stall, not the rest of the session
+/// (`specs/Clickable-Identifiers.md` § "When tracing fails").
+const UPSTREAM_IO_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+
 impl UpstreamRelay {
     fn start(upstream: PathBuf) -> Self {
         let (frames, mut queued) = tokio::sync::mpsc::channel::<Vec<u8>>(UPSTREAM_RELAY_QUEUE);
@@ -599,9 +609,19 @@ impl UpstreamRelay {
             use tokio::io::AsyncWriteExt as _;
             let mut stream: Option<ah_ipc::BoxedIpcStream> = None;
             let mut unreachable_logged = false;
+            let mut stalled_logged = false;
             while let Some(frame) = queued.recv().await {
                 if stream.is_none() {
-                    match ah_ipc::connect(&upstream).await {
+                    let connected =
+                        tokio::time::timeout(UPSTREAM_IO_DEADLINE, ah_ipc::connect(&upstream))
+                            .await
+                            .unwrap_or_else(|_| {
+                                Err(std::io::Error::new(
+                                    std::io::ErrorKind::TimedOut,
+                                    "connecting took longer than the deadline",
+                                ))
+                            });
+                    match connected {
                         Ok(connected) => stream = Some(connected),
                         Err(error) => {
                             if !unreachable_logged {
@@ -620,14 +640,30 @@ impl UpstreamRelay {
                     continue;
                 };
                 let length = u32::try_from(frame.len()).unwrap_or(u32::MAX).to_le_bytes();
-                let written = async {
+                let written = tokio::time::timeout(UPSTREAM_IO_DEADLINE, async {
                     connection.write_all(&length).await?;
                     connection.write_all(&frame).await?;
                     connection.flush().await
-                }
+                })
                 .await;
-                if written.is_err() {
-                    stream = None;
+                match written {
+                    Ok(Ok(())) => {}
+                    Ok(Err(_)) => stream = None,
+                    Err(_) => {
+                        // The bridge stopped reading. Drop the connection (and
+                        // the frame it may have taken in part); the next
+                        // notification starts a new one.
+                        stream = None;
+                        if !stalled_logged {
+                            stalled_logged = true;
+                            tracing::warn!(
+                                upstream = %upstream.display(),
+                                deadline = ?UPSTREAM_IO_DEADLINE,
+                                "the upstream command-trace bridge stopped reading; \
+                                 dropping its connection and reconnecting"
+                            );
+                        }
+                    }
                 }
             }
         });

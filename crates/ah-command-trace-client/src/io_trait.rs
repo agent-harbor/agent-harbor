@@ -82,25 +82,81 @@ pub fn request_send_buffer(fd: SocketHandle, bytes: usize) -> io::Result<()> {
 /// Standard I/O implementation using platform-native syscalls.
 pub struct StandardIO;
 
+/// Keep writes on the trace connection `fd` from raising `SIGPIPE` on macOS,
+/// where a socket option does what Linux's `MSG_NOSIGNAL` send flag does.
+///
+/// The client runs inside the traced program (the shim), whose `SIGPIPE`
+/// disposition is the program's own: a recorder that exits must not end the
+/// program through the client's connection to it
+/// (`specs/Clickable-Identifiers.md` § "When tracing fails"). Linux has no
+/// socket option for this, so its writes pass `MSG_NOSIGNAL` instead.
+#[cfg(unix)]
+pub fn suppress_sigpipe(fd: SocketHandle) -> io::Result<()> {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        let on: libc::c_int = 1;
+        // SAFETY: setsockopt on a descriptor the caller owns, with a local
+        // option value.
+        let result = unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_NOSIGPIPE,
+                &on as *const libc::c_int as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if result < 0 {
+            return Err(Error::last_os_error());
+        }
+    }
+    let _ = fd;
+    Ok(())
+}
+
+/// Write part of `buf` to the trace connection `fd` without raising
+/// `SIGPIPE` when its peer is gone: the write then fails with `EPIPE`
+/// instead (see [`suppress_sigpipe`]).
+#[cfg(unix)]
+fn write_without_sigpipe(fd: SocketHandle, buf: &[u8]) -> isize {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        // SAFETY: a live buffer the kernel only reads.
+        unsafe {
+            libc::send(
+                fd,
+                buf.as_ptr() as *const libc::c_void,
+                buf.len(),
+                libc::MSG_NOSIGNAL,
+            )
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        // SAFETY: as above; the connection carries `SO_NOSIGPIPE`.
+        unsafe { libc::write(fd, buf.as_ptr() as *const libc::c_void, buf.len()) }
+    }
+}
+
 #[cfg(unix)]
 impl SocketIO for StandardIO {
     fn connect(&self, path: &Path) -> io::Result<SocketHandle> {
         use std::os::unix::net::UnixStream;
         let stream = UnixStream::connect(path)?;
         use std::os::unix::io::IntoRawFd;
-        Ok(stream.into_raw_fd())
+        let fd = stream.into_raw_fd();
+        if let Err(error) = suppress_sigpipe(fd) {
+            // SAFETY: closes the descriptor this call opened.
+            unsafe { libc::close(fd) };
+            return Err(error);
+        }
+        Ok(fd)
     }
 
     fn write_all(&self, fd: SocketHandle, buf: &[u8]) -> io::Result<()> {
         let mut written = 0;
         while written < buf.len() {
-            let result = unsafe {
-                libc::write(
-                    fd,
-                    buf[written..].as_ptr() as *const libc::c_void,
-                    buf.len() - written,
-                )
-            };
+            let result = write_without_sigpipe(fd, &buf[written..]);
             if result < 0 {
                 return Err(Error::last_os_error());
             }

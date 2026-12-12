@@ -67,6 +67,13 @@ impl SocketIO for HookSafeIO {
                 return Err(err);
             }
 
+            // A write to this connection after the recorder exits must not
+            // raise SIGPIPE in the traced program.
+            if let Err(err) = ah_command_trace_client::io_trait::suppress_sigpipe(fd) {
+                libc::close(fd);
+                return Err(err);
+            }
+
             Ok(fd)
         }
     }

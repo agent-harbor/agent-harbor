@@ -408,11 +408,16 @@ mod trap {
     }
 }
 
-/// `write(2)` that no hook sees, neither the shim's nor any other library's:
-/// the byte count, or the errno value it failed with. On macOS the trap
-/// ([`trap`]); on Linux `syscall(SYS_write, …)`, since `LD_PRELOAD`
-/// interposes symbols and nobody interposes `syscall`. The Linux call sets
-/// `errno`, which is read here and put back as it was.
+/// A write to the trace connection `fd` that no hook sees, neither the
+/// shim's nor any other library's: the byte count, or the errno value it
+/// failed with. On macOS the trap ([`trap`]) writes, and the connection
+/// carries `SO_NOSIGPIPE`; on Linux `syscall(SYS_sendto, …)` with
+/// `MSG_NOSIGNAL`, since `LD_PRELOAD` interposes symbols and nobody
+/// interposes `syscall`. Either way a peer that is gone (the recorder
+/// exited) fails the write with `EPIPE` and raises no `SIGPIPE` in the
+/// traced program (`specs/Clickable-Identifiers.md` § "When tracing
+/// fails"). The Linux call sets `errno`, which is read here and put back as
+/// it was.
 unsafe fn raw_write(fd: i32, buf: &[u8]) -> Result<usize, i32> {
     #[cfg(target_os = "macos")]
     {
@@ -430,7 +435,17 @@ unsafe fn raw_write(fd: i32, buf: &[u8]) -> Result<usize, i32> {
     {
         let _errno = ErrnoGuard::save();
         // SAFETY: a live buffer the kernel only reads.
-        let n = unsafe { libc::syscall(libc::SYS_write, fd, buf.as_ptr(), buf.len()) };
+        let n = unsafe {
+            libc::syscall(
+                libc::SYS_sendto,
+                fd,
+                buf.as_ptr(),
+                buf.len(),
+                libc::MSG_NOSIGNAL,
+                std::ptr::null::<libc::sockaddr>(),
+                0 as libc::socklen_t,
+            )
+        };
         if n < 0 {
             // SAFETY: this thread's errno slot.
             Err(unsafe { *errno_location() })
