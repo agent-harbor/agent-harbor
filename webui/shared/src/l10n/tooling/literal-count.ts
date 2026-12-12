@@ -14,7 +14,12 @@ import { basename, dirname, join, relative, resolve } from 'node:path';
 import * as tsParser from '@typescript-eslint/parser';
 import { Linter } from 'eslint';
 
-import { l10nEslintPlugin, namespaceOfPath, repoRoot } from './eslint-literal-strings.mjs';
+import {
+  importsTheRuntime,
+  l10nEslintPlugin,
+  namespaceOfPath,
+  repoRoot,
+} from './eslint-literal-strings.mjs';
 
 const NOT_COUNTED =
   /(\.test|\.spec|\.stories|\.type-test|\.d)\.[cm]?tsx?$|\/(__tests__|test|node_modules|dist)\//;
@@ -64,8 +69,8 @@ export function countFile(path: string): FileCount {
   return {
     file: relative(repoRoot, path),
     count: found.length,
-    importsRuntime: /from ['"](@agent-harbor\/webui-shared\/l10n|virtual:ah-l10n\/msg)['"]/.test(
-      code,
+    importsRuntime: [...code.matchAll(/from\s+['"]([^'"]+)['"]/g)].some(([, source]) =>
+      importsTheRuntime(source ?? '', path),
     ),
     findings: found.map(m => `${m.line}:${m.column} ${m.message}`),
   };
