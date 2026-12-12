@@ -420,7 +420,10 @@ Serves: L10N-AREQ1, L10N-AREQ4.
   implementation for JavaScript). They are stored in gettext PO files with this mapping,
   which IsoNim uses too (isonim-pm `spec/isonim-i18n.md` §5):
   - a source-text message: `msgctxt` is its context (absent when it has none), `msgid`
-    its source text; a context may not start with `id:`;
+    its source text; a context may not start with `id:`. A `tn` literal's `msgid` is the
+    whole MessageFormat 2 message it compiles to (`.local $__n = {$count :number}`,
+    `.match $__n`, its `one` and `*` variants), from which the tooling reads back the
+    count name, singular and plural that its key hashes;
   - a typed ID: `msgctxt` is `id:` followed by the ID, `msgid` its English source
     message;
   - `msgstr` is the translation, itself a MessageFormat 2 pattern;
