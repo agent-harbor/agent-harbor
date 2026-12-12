@@ -1684,7 +1684,7 @@ mod tests {
             })
             .filter(|entry| plain(entry))
             .collect();
-        assert!(computed.contains(&b"AH_CHILD_FDS_PROBE=launch"[..].to_vec()));
+        assert!(computed.contains(&b"AH_CHILD_FDS_PROBE=launch"[..]));
         assert_eq!(printed, computed);
 
         let printed_dir = run_through_portable_pty(build("pwd", &["-P"]));
