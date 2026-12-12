@@ -197,6 +197,7 @@ print("accepted")
 
 #: The recording gate (see the module docstring). Paths are filled in per test.
 GATE = r'''#!/usr/bin/env python3
+# reprobuild hook dispatcher (the recording gate stands in for it: the queue verifies this marker, #493)
 import subprocess, sys, time
 from pathlib import Path
 
@@ -207,7 +208,8 @@ def git(*a):
 refs = sys.stdin.read().split()
 sha = refs[1]
 tree = git("rev-parse", sha + "^{{tree}}").strip()
-files = git("ls-tree", "-r", "--name-only", sha).split()
+# Blobs only: a submodule's gitlink has no content to read here.
+files = [line.split("\t", 1)[1] for line in git("ls-tree", "-r", sha).splitlines() if line.split()[1] == "blob"]
 errors = []
 for f in files:
     if "LINT" in git("show", f"{{sha}}:{{f}}"):
@@ -424,11 +426,28 @@ class Harness:
             lq.register(self.manager_store, name, f"host-{name}:{name}@mgr", "test")
         return repo
 
-    def push(self, repo: Path, *files: tuple[str, str | None], message: str = "work") -> str:
+    def push(self, repo: Path, *files: tuple[str, str | None], message: str = "work", reviewed: bool = True) -> str:
+        """Commits ``files`` and pushes the branch; a registered branch's new tip is reviewed (#492) unless not ``reviewed``."""
+
         sha = self.write_commit(repo, dict(files), message)
         branch = self.out(repo, "symbolic-ref", "--short", "HEAD")
         self.run_git(repo, "push", "-q", "--no-verify", "origin", f"HEAD:refs/heads/{branch}")
+        if reviewed:
+            self.review(branch, sha)
         return sha
+
+    def review(self, branch: str, sha: str | None = None) -> None:
+        """Binds ``branch``'s registration to ``sha`` (default: its tip on origin), as its manager would (#492).
+
+        The longest review there is: some tests run the queue's clock a day ahead.
+        """
+
+        self.manager_store.refresh()
+        reg = self.manager_store.registration(branch)
+        if reg is None or reg.state != "active":
+            return
+        sha = sha or self.out(self.origin, "rev-parse", f"refs/heads/{branch}")
+        lq.review(self.manager_store, branch, sha, "host-boss:reviewer", "reviewer@test", ttl=lq.REVIEW_TTL_MAX_SECONDS)
 
     def agents(self) -> str:
         return self.out(self.origin, "rev-parse", "refs/heads/agents")
@@ -1463,6 +1482,7 @@ class QueueTests(Harness, unittest.TestCase):
         self.run_git(s, "pull", "-q", "--no-rebase", "--no-edit", "origin", "agents")
         self.run_git(s, "push", "-q", "--no-verify", "origin", "HEAD:refs/heads/feat")
         fixed = self.out(s, "rev-parse", "HEAD")
+        self.review("feat", fixed)
         clock[0] += 60
         self.assertFalse(q.step())
         self.assertIsNone(self.bounce("feat", fixed))
@@ -2031,6 +2051,7 @@ class QueueTests(Harness, unittest.TestCase):
         self.run_git(s, "reset", "-q", "--hard", self.base)
         rewritten = self.write_commit(s, {"f.rs": "two\n"}, "rewritten")
         self.run_git(s, "push", "-q", "--force", "--no-verify", "origin", "HEAD:refs/heads/feat")
+        self.review("feat", rewritten)
         q.step()
         self.assertEqual(self.bounce("feat", rewritten)["reason"], lq.R1)
         self.assertEqual(self.landed_snapshots(self.base), [first])
@@ -2046,6 +2067,7 @@ class QueueTests(Harness, unittest.TestCase):
         self.run_git(s, "pull", "-q", "--no-rebase", "--no-edit", "origin", "agents")
         fixed = self.out(s, "rev-parse", "HEAD")
         self.run_git(s, "push", "-q", "--no-verify", "origin", "HEAD:refs/heads/feat")
+        self.review("feat", fixed)
         q.step()
         self.assertIn(fixed, self.landed_snapshots(self.base))
         self.assertEveryTipGated()
@@ -2172,6 +2194,7 @@ class QueueTests(Harness, unittest.TestCase):
         self.run_git(s, "commit", "-q", "-m", "bump platform to an unpublished commit")
         sha = self.out(s, "rev-parse", "HEAD")
         self.run_git(s, "push", "-q", "--no-verify", "origin", "HEAD:refs/heads/pin")
+        self.review("pin", sha)
         q = self.make_queue()
         q.step()
         record = self.bounce("pin", sha)
@@ -3435,7 +3458,7 @@ class UnitFileTests(unittest.TestCase):
                 self.assertIn(f"{missing} is not set in /home/user/.config/land-queue/codetracer.env", ran.stderr)
 
     def test_land_queue_service_still_starts_today_s_queue(self) -> None:
-        """agent-harbor's own unit is untouched: its ExecStart parses to the same arguments as before."""
+        """agent-harbor's own unit is the one the gate host runs: its ExecStart parses to these arguments."""
 
         unit = read_unit(self.SERVICE)
         env = dict(value.partition("=")[::2] for value in unit_setting(unit, "Service", "Environment"))
@@ -3460,7 +3483,7 @@ class UnitFileTests(unittest.TestCase):
             "hub": "macbook-2012",
             "host": socket.gethostname(),
             "notify": "fleet-campaign send {host} {window} {message}",
-            "remote_notify": "",
+            "remote_notify": "/home/user/.local/bin/fleet-campaign send {host} {window} {message}",
             "notify_check": "fleet-campaign status {host} {window}",
             "notify_check_delay": 10.0,
             "notify_submit": "fleet-campaign send {host} {window} --keys --force Enter",
@@ -3472,9 +3495,12 @@ class UnitFileTests(unittest.TestCase):
             "no_lease": False,
             "no_hold": False,
             "no_gate_lease": False,
-            "gate_lease_memory": "14GiB",
-            "gate_lease_width": "4:8",
+            "gate_lease_memory": "22GiB",
+            "gate_lease_width": "4:4",
             "app_key": None,
+            "no_require_review": True,
+            "managed_hook_sha256": None,
+            "submodule_url": [],
         })
 
     def test_land_queue_service_caps_the_gate_s_memory(self) -> None:
@@ -3484,11 +3510,13 @@ class UnitFileTests(unittest.TestCase):
         git calls timed out (memory.pressure full ~88%, 2026-11-27 to -29), so
         the service has a hard limit only. At eight jobs the gate's compiles
         still starved the host (2026-12-04), and its clippy peaked at 17.7 GB,
-        so a 14 GB limit killed it even at four jobs: four jobs, 20 GB."""
+        so a 14 GB limit killed it even at four jobs. A cold whole-workspace
+        gate at four jobs then peaked at 19.2 GiB and was OOM-killed at 20 GB
+        nine times (2026-12-01 to -06): four jobs, 26 GB, a 22 GiB lease."""
 
         unit = read_unit(self.SERVICE)
         self.assertEqual(unit_setting(unit, "Service", "MemoryHigh"), [])
-        self.assertEqual(unit_setting(unit, "Service", "MemoryMax"), ["20G"])
+        self.assertEqual(unit_setting(unit, "Service", "MemoryMax"), ["26G"])
         self.assertEqual(unit_setting(unit, "Service", "MemorySwapMax"), ["0"])
         self.assertIn("CARGO_BUILD_JOBS=4", unit_setting(unit, "Service", "Environment"))
         self.assertNotIn("CARGO_BUILD_JOBS=8", unit_setting(unit, "Service", "Environment"))
@@ -3535,6 +3563,14 @@ class RealGateTests(Harness, unittest.TestCase):
     def make_queue(self) -> lq.Queue:
         checkout = self.clone(self.origin, "queue-checkout")
         self.fixture.sh(checkout, self.fixture.prek, "install", "--hook-type", "pre-push")
+        # The queue pushes only through reprobuild's managed dispatcher (#493);
+        # here a stand-in with its marker chains to prek's hook, as the
+        # dispatcher chains to pre-push.repro-local.
+        hooks = checkout / ".git" / "hooks"
+        (hooks / "pre-push").rename(hooks / "pre-push.repro-local")
+        (hooks / "pre-push").write_text('#!/bin/sh\n# reprobuild hook dispatcher (test stand-in)\n'
+                                        'exec "$(dirname "$0")/pre-push.repro-local" "$@"\n')
+        (hooks / "pre-push").chmod(0o755)
         store = self.clone(self.records, "queue-store", "latest")
         env = {**self.fixture.env, "CARGO_TARGET_DIR": str(self.target)}
         config = lq.Config(
@@ -3622,6 +3658,7 @@ class RealGateTests(Harness, unittest.TestCase):
         self.assertEqual(set(self.gate.CHECKING.findall(output)), set(), output)
         self.assertEqual(passes(), before, "rule 0 recorded no pass")
 
+        self.review("driver", tip)
         q.step()
         self.assertEqual(self.landed_snapshots(landed), [tip])
         gated = self.last_log(q)

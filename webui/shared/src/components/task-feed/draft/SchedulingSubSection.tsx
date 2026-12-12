@@ -14,7 +14,14 @@ import { Switch } from '../../common/Switch.js';
 import { FieldRow, SECTION_LABEL, SELECT, TEXT_INPUT } from './FieldRow.js';
 import { For, Show, createEffect, createSignal, onCleanup } from 'solid-js';
 
+import { format, t } from '../../../l10n';
+
 import type { SchedulingVM, SchedulingState } from '../../../viewmodel/scheduling-vm.js';
+
+/** The cron field's placeholder: an example expression (every hour), cron syntax, never translated. */
+const CRON_EXAMPLE = '0 * * * *';
+/** The timezone field's placeholder: an IANA zone name, never translated. */
+const TIMEZONE_EXAMPLE = 'UTC';
 
 export interface SchedulingSubSectionProps {
   vm: SchedulingVM;
@@ -33,38 +40,38 @@ export function SchedulingSubSection(props: SchedulingSubSectionProps) {
 
   return (
     <div data-testid="scheduling-section">
-      <h3 class={`${SECTION_LABEL} mb-3`}>Scheduling</h3>
-      <FieldRow label="Schedule">
+      <h3 class={`${SECTION_LABEL} mb-3`}>{format(t`Scheduling`)}</h3>
+      <FieldRow label={format(t({ ctx: 'noun' })`Schedule`)}>
         <Switch
           checked={state().enabled}
-          label="Enable scheduling"
+          label={format(t`Enable scheduling`)}
           onChange={v => props.vm.setEnabled(v)}
           testId="scheduling-enable-toggle"
         />
       </FieldRow>
       <Show when={state().enabled}>
         <div class="mt-3 space-y-3">
-          <FieldRow label="Cron Expression">
+          <FieldRow label={format(t`Cron Expression`)}>
             <input
               type="text"
               data-testid="scheduling-cron-input"
               value={state().cronExpression}
-              placeholder="0 * * * *"
+              placeholder={CRON_EXAMPLE}
               onInput={e => props.vm.setCronExpression(e.currentTarget.value)}
               class={`${TEXT_INPUT} font-mono`}
             />
           </FieldRow>
-          <FieldRow label="Timezone">
+          <FieldRow label={format(t`Timezone`)}>
             <input
               type="text"
               data-testid="scheduling-timezone-input"
               value={state().timezone}
-              placeholder="UTC"
+              placeholder={TIMEZONE_EXAMPLE}
               onInput={e => props.vm.setTimezone(e.currentTarget.value)}
               class={TEXT_INPUT}
             />
           </FieldRow>
-          <FieldRow label="Jitter (seconds)">
+          <FieldRow label={format(t`Jitter (seconds)`)}>
             <input
               type="number"
               min={0}
@@ -74,10 +81,10 @@ export function SchedulingSubSection(props: SchedulingSubSectionProps) {
                 const parsed = parseInt(e.currentTarget.value, 10);
                 props.vm.setJitterSecs(Number.isNaN(parsed) ? 0 : parsed);
               }}
-              class={`${TEXT_INPUT} text-right`}
+              class={`${TEXT_INPUT} text-end`}
             />
           </FieldRow>
-          <FieldRow label="Concurrency">
+          <FieldRow label={format(t`Concurrency`)}>
             <select
               data-testid="scheduling-concurrency-select"
               value={state().concurrencyPolicy}
@@ -88,12 +95,12 @@ export function SchedulingSubSection(props: SchedulingSubSectionProps) {
               }
               class={SELECT}
             >
-              <option value="Allow">Allow overlap</option>
-              <option value="Forbid">Forbid overlap</option>
-              <option value="Replace">Replace previous</option>
+              <option value="Allow">{format(t`Allow overlap`)}</option>
+              <option value="Forbid">{format(t`Forbid overlap`)}</option>
+              <option value="Replace">{format(t`Replace previous`)}</option>
             </select>
           </FieldRow>
-          <FieldRow label="Misfire">
+          <FieldRow label={format(t({ comment: 'a scheduled run that was missed' })`Misfire`)}>
             <select
               data-testid="scheduling-misfire-select"
               value={state().misfirePolicy.kind}
@@ -110,8 +117,8 @@ export function SchedulingSubSection(props: SchedulingSubSectionProps) {
               }}
               class={SELECT}
             >
-              <option value="RunOnce">Run once (drop catch-up)</option>
-              <option value="RunAll">Run all (catch up)</option>
+              <option value="RunOnce">{format(t`Run once (drop catch-up)`)}</option>
+              <option value="RunAll">{format(t`Run all (catch up)`)}</option>
             </select>
           </FieldRow>
 
@@ -122,11 +129,12 @@ export function SchedulingSubSection(props: SchedulingSubSectionProps) {
               class="text-xs font-bold text-secondary uppercase tracking-wide"
               onClick={() => setExpanded(!expanded())}
             >
-              Next fires {expanded() ? '▾' : '▸'}
+              {format(t`Next fires`)}{' '}
+              <span class="inline-block rtl:-scale-x-100">{expanded() ? '▾' : '▸'}</span>
             </button>
             <Show when={state().previewStatus === 'loading'}>
               <p class="mt-2 text-xs text-muted" data-testid="scheduling-preview-loading">
-                Computing next fires…
+                {format(t`Computing next fires…`)}
               </p>
             </Show>
             <Show when={state().previewStatus === 'error'}>
@@ -134,7 +142,7 @@ export function SchedulingSubSection(props: SchedulingSubSectionProps) {
                 class="mt-2 rounded-lg border border-status-error/40 bg-status-error-bg px-3 py-2 text-xs text-status-error-text"
                 data-testid="scheduling-preview-error"
               >
-                {state().previewError ?? 'Invalid schedule expression'}
+                {state().previewError ?? format(t`Invalid schedule expression`)}
               </p>
             </Show>
             <Show when={state().previewStatus === 'ok' && state().previewNextFires.length > 0}>

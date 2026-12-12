@@ -490,13 +490,13 @@ fails with `EROFS`, and passes after.
 
 ## 9) Nested virtualization (optional capability)
 
-- **Containers inside** the sandbox (rootless runtimes): allowed by default and can be disabled per session; must **not** reach the host Docker socket or any other root‑run container or VM daemon (§5.4.1, "Root‑run daemons are hidden"). Provide `/dev/fuse`, delegate a cgroup v2 subtree, and pre‑allow storage directories.
+- **Containers inside** the sandbox (rootless runtimes): allowed by default and can be disabled per session; must **not** reach the host Docker socket or any other root‑run container or VM daemon (§5.4.1, "Root‑run daemons are hidden"). Provide `/dev/fuse`, delegate a cgroup v2 subtree, and pre‑allow storage directories. With containers allowed, both `ah sandbox` and `ah agent start` leave the host's `/dev/fuse` reachable (sandbox-core hides it only when `ProcessConfig::allow_containers` is false).
 
 - **VMs inside** the sandbox: allowed by default and can be disabled per session; prefer QEMU user‑mode networking. If exposing `/dev/kvm`, call out the increased kernel attack surface; keep other devices blocked.
 
 - **Disabling them is refused.** `containers = false`
-  (`--allow-containers no`) hides `/dev/fuse` under `ah sandbox` but does not
-  stop the workload from creating user namespaces, and `vms = false`
+  (`--allow-containers no`) hides `/dev/fuse` but does not stop the workload
+  from creating user namespaces, and `vms = false`
   (`--allow-vms no`) is read by no launcher, so on both `ah sandbox` and
   `ah agent start` each is refused before launch with exit code `2`
   (`sandbox_field_not_enforced`), naming `nesting.containers` or
@@ -594,9 +594,8 @@ fails with `EROFS`, and passes after.
   before launch with exit code `2` (`sandbox_field_not_enforced`), naming the
   field and the value, never ignored: `--debug no`, `--allow-containers no`,
   `--allow-vms no`, a `--mmap-exec-policy` other than `allow` and
-  `--mmap-exec-allow` on every launch path, and `--tmpfs-size` (other than
-  its default) on `ah agent start`, whose `/tmp` keeps a fixed size;
-  `ah sandbox` applies `--tmpfs-size`. The same values are refused from
+  `--mmap-exec-allow` on every launch path. Both `ah sandbox` and
+  `ah agent start` apply `--tmpfs-size`. The same values are refused from
   `AH_SANDBOX_*` variables, configuration keys and profiles
   ([CLI/sandbox.md](../CLI/sandbox.md),
   [Sandbox-Spec § Backend admission](Sandbox-Spec.md#backend-admission)).

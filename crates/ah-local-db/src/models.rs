@@ -6138,11 +6138,32 @@ impl<'a> FeedbackRequestStore<'a> {
     /// List feedback requests with optional filtering.
     ///
     /// Only returns feedback requests that belong to the current tenant.
+    /// Expired delivery leases are recovered first, so each record's delivery
+    /// state is current; see [`Self::list_as_read`] for a reader that needs
+    /// no delivery state.
     pub async fn list(
         &self,
         filter: &FeedbackRequestFilter,
     ) -> crate::Result<Vec<FeedbackRequestRecord>> {
         self.recover_expired_delivery_leases().await?;
+        self.list_as_read(filter).await
+    }
+
+    /// [`Self::list`] without recovering expired delivery leases first: a
+    /// read that writes nothing.
+    ///
+    /// For a reader on a hot path that needs a request's status, session,
+    /// task, question and times, but not the delivery state of its answer:
+    /// the inbox, which lists the pending requests on every read
+    /// (`specs/Inbox-Prioritization.md` § How the server serves it).
+    /// Recovering a lease changes only the delivery operation behind an
+    /// answer, never whether the request is pending, so such a reader sees
+    /// what [`Self::list`] would show it, and no inbox read opens a write
+    /// transaction.
+    pub async fn list_as_read(
+        &self,
+        filter: &FeedbackRequestFilter,
+    ) -> crate::Result<Vec<FeedbackRequestRecord>> {
         let mut tx = self.begin_operation().await?;
         // Build the query dynamically based on filter options
         // Always include org_id filter for security

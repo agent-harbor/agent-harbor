@@ -19,6 +19,7 @@
 
 import { For, Show, type JSX } from 'solid-js';
 
+import { format, t } from '../../../l10n';
 import { ActivityCard } from '../ActivityCard.js';
 
 // =============================================================================
@@ -203,15 +204,19 @@ function PlanEntryItem(props: { entry: PlanEntry; index: number }): JSX.Element 
 
       {/* Content */}
       <div class="flex-1 min-w-0">
-        <span class={`text-sm ${textColor()}`} data-testid={`plan-entry-content-${props.index}`}>
+        <span
+          class={`text-sm ${textColor()}`}
+          dir="auto"
+          data-testid={`plan-entry-content-${props.index}`}
+        >
           {props.entry.content}
         </span>
 
         {/* Priority indicator for high priority */}
         <Show when={priorityIndicator() && props.entry.status !== 'completed'}>
           <span
-            class="ml-2 text-status-waiting-text font-bold"
-            title="High priority"
+            class="ms-2 text-status-waiting-text font-bold"
+            title={format(t`High priority`)}
             data-testid={`plan-entry-priority-${props.index}`}
           >
             {priorityIndicator()}
@@ -230,7 +235,7 @@ function PlanEntryItem(props: { entry: PlanEntry; index: number }): JSX.Element 
           `}
           data-testid={`plan-entry-active-badge-${props.index}`}
         >
-          Active
+          {format(t({ ctx: 'plan item state' })`Active`)}
         </span>
       </Show>
     </div>
@@ -243,14 +248,23 @@ function PlanEntryItem(props: { entry: PlanEntry; index: number }): JSX.Element 
 function ProgressBar(props: { completed: number; total: number }): JSX.Element {
   const percentage = () =>
     props.total > 0 ? Math.round((props.completed / props.total) * 100) : 0;
+  const progressText = () => {
+    const completed = props.completed;
+    const total = props.total;
+    const percent = percentage();
+    return format(
+      t({
+        comment:
+          'completed: plan items done; total: all plan items; percent: completed share, 0-100',
+      })`${completed}/${total} (${percent}%)`,
+    );
+  };
 
   return (
     <div class="mb-3" data-testid="plan-progress">
       <div class="flex items-center justify-between mb-1">
-        <span class="text-xs text-muted">Progress</span>
-        <span class="text-xs text-secondary">
-          {props.completed}/{props.total} ({percentage()}%)
-        </span>
+        <span class="text-xs text-muted">{format(t`Progress`)}</span>
+        <span class="text-xs text-secondary">{progressText()}</span>
       </div>
       <div class="h-1.5 bg-surface-hover rounded-full overflow-hidden">
         <div
@@ -289,9 +303,9 @@ export function PlanCard(props: PlanCardProps): JSX.Element {
   // Generate title
   const title = () => {
     if (props.isUpdate) {
-      return 'Plan Updated';
+      return format(t`Plan Updated`);
     }
-    return 'Agent Plan';
+    return format(t`Agent Plan`);
   };
 
   // Calculate progress
@@ -335,7 +349,7 @@ export function PlanCard(props: PlanCardProps): JSX.Element {
                 d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"
               />
             </svg>
-            <span>Plan updated</span>
+            <span>{format(t`Plan updated`)}</span>
           </div>
         </Show>
 
@@ -354,7 +368,7 @@ export function PlanCard(props: PlanCardProps): JSX.Element {
         {/* Empty state */}
         <Show when={props.entries.length === 0}>
           <p class="text-sm text-muted italic py-2" data-testid="plan-empty-state">
-            No plan items
+            {format(t`No plan items`)}
           </p>
         </Show>
       </div>

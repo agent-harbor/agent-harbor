@@ -1,0 +1,56 @@
+#+TITLE: A request inside a proxy tunnel reserves its declared body size before any check, and nothing bounds the time or the number of tunnels
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor agents @ ca3400bf89
+  :area: =crates/llm-api-proxy/src/mitm.rs= (=read_http11_body=, =handle_http11_connection=, =handle_raw_tls_connection=, =MAX_BODY_BYTES=); =crates/llm-api-proxy/src/remote/server.rs= (CONNECT handling, =serve_connect_tunnel=)
+  :kind: gap
+  :severity: medium
+  :class: security
+  :tracker: #655
+  :source: tm-llm-proxy threat audit, 2026-12-11 (code reading)
+  :spec: specs/Remote-LLM-Proxy-Trust.md § Device authentication
+  :END:
+
+* Observed
+
+  - =read_http11_body= extends the body buffer to the declared
+    =Content-Length= (up to =MAX_BODY_BYTES=, 16 MiB) with
+    =body.resize(content_length, 0)= before reading any of it
+    (=mitm.rs= line 6271@ca3400bf89).
+  - =handle_http11_connection= reads the whole request before
+    =handle_http11_request= runs the route, origin and refusal checks.
+  - The tunnel's inner TLS accept (=handle_raw_tls_connection=) and that
+    request read have no deadline; =serve-remote= serves the tunnel
+    (=serve_connect_tunnel=) with none, and there is no cap on tunnels per
+    capture session, per device or overall.
+
+  So the memory the shared proxy holds for a client of a capture session (an
+  agent through its relay, or any device token holder) is bounded only by
+  16 MiB per tunnel, with no bound on time or on the number of tunnels; it
+  can grow until memory runs out for every device.
+
+* Expected
+
+  Not specified. Proposed: grow the body as bytes arrive; decide the route
+  and refusals from the head before the body is read; handshake, head, body
+  and idle deadlines inside the tunnel; tunnel caps per capture session,
+  per device and global; an HTTP/2 =max_concurrent_streams=.
+
+* Evidence
+
+  Inferred from reading at ca3400bf89; nothing was run. A second reader
+  re-read each citation.
+
+* Related
+
+  - [[file:2026-12-11-serve-remote-bounds-neither-unauthenticated-connections-nor-token-introspections.org]]
+
+* Confirmation
+
+  Not yet confirmed. Unit test on =read_http11_body= with a reader that
+  yields a head declaring 16 MiB and then blocks: assert the allocated
+  capacity stays near the bytes received. Integration test in
+  =crates/llm-api-proxy/tests/=: open a tunnel through =serve-remote=, send
+  such a head and stall; assert the tunnel is closed after a deadline.

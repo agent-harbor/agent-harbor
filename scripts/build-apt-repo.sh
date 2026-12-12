@@ -48,8 +48,17 @@
 #   -o, --output-dir DIR      Output directory for repository (default: dist/apt-repo)
 #   -c, --codename NAME       Distribution codename (default: stable)
 #   -k, --gpg-key-id ID       GPG key ID for signing (default: $GPG_KEY_ID env var)
+#   --keys-dir DIR            The trusted keys (default: packaging/keys)
 #   --skip-signing            Skip GPG signing (for local testing)
 #   -h, --help                Show this help message
+#
+# Signing keys (specs/Packaging.md § "The release key and its keyring
+# package"): the script refuses to sign unless the key GPG_KEY_ID names is one
+# of the trusted keys in --keys-dir. The repository root serves the keyring
+# built from that directory, agent-harbor-archive-keyring.pgp (binary, the
+# file `signed-by=` names on a host) and agent-harbor-archive-keyring.asc
+# (armoured), and InRelease and Release.gpg are verified against it with gpgv
+# before the script succeeds. scripts/lib/repo-signing-keys.sh has the rules.
 #
 # Environment Variables:
 #   GPG_KEY_ID                GPG key fingerprint or ID for signing packages
@@ -86,7 +95,8 @@
 #           *.deb
 #         a/agent-harbor-ai-tools/ The bundled AI coding agents
 #           *.deb
-#     gpg-key.asc               public GPG key for users to import
+#     agent-harbor-archive-keyring.pgp  the trusted keys, a binary keyring
+#     agent-harbor-archive-keyring.asc  the same keys, armoured
 #
 # Example:
 #   # Build repository with GPG signing
@@ -102,11 +112,16 @@
 
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib/repo-signing-keys.sh
+source "${SCRIPT_DIR}/lib/repo-signing-keys.sh"
+
 # Default values
 INPUT_DIR="dist/packages"
 OUTPUT_DIR="dist/apt-repo"
 CODENAME="stable"
 GPG_KEY_ID="${GPG_KEY_ID:-}"
+KEYS_DIR="${REPO_DEFAULT_KEYS_DIR}"
 SKIP_SIGNING=false
 
 # Color output helpers (disabled in CI or when not a tty)
@@ -137,6 +152,8 @@ Options:
   -o, --output-dir DIR      Output directory for repository (default: dist/apt-repo)
   -c, --codename NAME       Distribution codename (default: stable)
   -k, --gpg-key-id ID       GPG key ID for signing
+  --keys-dir DIR            The trusted keys; signing with any other key is refused
+                            (default: packaging/keys)
   --skip-signing            Skip GPG signing (for local testing)
   -h, --help                Show this help message
 
@@ -166,6 +183,10 @@ while [[ $# -gt 0 ]]; do
     ;;
   -k | --gpg-key-id)
     GPG_KEY_ID="$2"
+    shift 2
+    ;;
+  --keys-dir)
+    KEYS_DIR="$2"
     shift 2
     ;;
   --skip-signing)
@@ -217,7 +238,12 @@ if [[ "${SKIP_SIGNING}" == "false" ]]; then
     gpg --list-keys --keyid-format long 2>/dev/null | grep -E "^pub|^uid" || true
     exit 1
   fi
-  log_info "Using GPG key: ${GPG_KEY_ID}"
+  # Only a trusted key signs: hosts verify with the keyring of KEYS_DIR.
+  if ! repo_require_trusted_signing_key "${KEYS_DIR}" "${GPG_KEY_ID}"; then
+    log_error "Refusing to sign with ${GPG_KEY_ID}: it is not a trusted key in ${KEYS_DIR}"
+    exit 1
+  fi
+  log_info "Using GPG key: ${GPG_KEY_ID} (trusted in ${KEYS_DIR})"
 fi
 
 # Check for reprepro
@@ -298,15 +324,20 @@ for deb_file in "${DEB_FILES[@]}"; do
   reprepro -b "${OUTPUT_DIR}" includedeb "${CODENAME}" "${deb_file}"
 done
 
-# Export the public GPG key for users to import
+# Serve the trusted keys at the repository root, and check that what reprepro
+# signed verifies against them alone: the keyring a host gets from the
+# agent-harbor-archive-keyring package, not an export of the signing key.
 if [[ "${SKIP_SIGNING}" == "false" ]]; then
-  log_info "Exporting public GPG key to ${OUTPUT_DIR}/gpg-key.asc"
-  gpg --armor --export "${GPG_KEY_ID}" >"${OUTPUT_DIR}/gpg-key.asc"
-
-  # Also create a copy at the repo root for easy discovery
-  # Users can add the key with:
-  # curl -fsSL https://apt.agent-harbor.com/gpg-key.asc | sudo gpg --dearmor -o /etc/apt/keyrings/agent-harbor.gpg
-  log_info "Public key exported successfully"
+  log_info "Writing the archive keyring of ${KEYS_DIR} to ${OUTPUT_DIR}"
+  repo_write_served_keyring "${KEYS_DIR}" "${OUTPUT_DIR}"
+  served_keyring="${OUTPUT_DIR}/${REPO_KEYRING_NAME}.pgp"
+  dists="${OUTPUT_DIR}/dists/${CODENAME}"
+  log_info "Verifying InRelease and Release.gpg against ${served_keyring}..."
+  if ! repo_verify_signature "${served_keyring}" "${dists}/InRelease" ||
+    ! repo_verify_signature "${served_keyring}" "${dists}/Release.gpg" "${dists}/Release"; then
+    log_error "The repository's signatures do not verify against the archive keyring of ${KEYS_DIR}"
+    exit 1
+  fi
 fi
 
 # Create a README for the repository
@@ -402,7 +433,7 @@ if [[ "${SKIP_SIGNING}" == "true" ]]; then
   log_warn "This is suitable for local testing only."
 else
   echo "GPG signing: Enabled (${GPG_KEY_ID})"
-  echo "Public key: ${OUTPUT_DIR}/gpg-key.asc"
+  echo "Archive keyring: ${OUTPUT_DIR}/${REPO_KEYRING_NAME}.pgp (and .asc)"
 fi
 
 echo ""

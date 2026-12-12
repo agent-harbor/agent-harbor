@@ -584,7 +584,13 @@ activation-store build:
   rewritten to name another program: a registration that already names an
   existing bundle daemon binary keeps it, and one written while the bundle is
   installed (in `/Applications` or `~/Applications`) names the bundle's daemon
-  binary. An installer's registration is the installer's and is left as it
+  binary. Its environment names no other program either: an `AH_BIN` the
+  registration carries names the bundle's daemon binary, because the daemon
+  identifies itself by `AH_BIN` and starts its sessions with it
+  ([Live-Upgrades.md § Daemon identity (LU-M1)](../Live-Upgrades.md#daemon-identity-lu-m1)),
+  and a registration that kept the `AH_BIN` of the process that wrote it (a
+  wrapper on that process's `PATH`) would start a bundle daemon that names
+  the wrapper as its build. An installer's registration is the installer's and is left as it
   is, but it cannot displace the bundle either: nix-darwin's LaunchAgent
   `com.agent-harbor.daemon` starts `ah server start --no-access-point-loop
 --at-startup` from the Nix profile. So the daemon checks this itself, as the

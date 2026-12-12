@@ -3,22 +3,34 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+import { format, t } from '@agent-harbor/webui-shared/l10n';
+
 export type FileInspectionEmptyState = {
   message: string;
   tone: 'muted' | 'warning';
 };
 
-const DEFAULT_EMPTY_MESSAGE = 'No files match the current filters';
+const DEFAULT_EMPTY_MESSAGE = t`No files match the current filters`;
 /** Nothing changed at all (no filter hides anything): not a filter's result. */
-const NO_FILES_MESSAGE = 'No files changed yet';
-const LOADING_MESSAGE = 'Inspecting session files...';
-const REMOTE_WORKSPACE_PENDING_MESSAGE =
-  'Workspace inspection will be available when the session workspace is ready.';
+const NO_FILES_MESSAGE = t`No files changed yet`;
+const LOADING_MESSAGE = t`Inspecting session files...`;
+const REMOTE_WORKSPACE_PENDING_MESSAGE = t`Workspace inspection will be available when the session workspace is ready.`;
 
 /**
  * What the Modified Files panel says for a session that runs on another machine of the
  * fleet (task label `agentHarbor.server`) when this daemon does not relay its files: a
- * fact about where the files are, not a failure.
+ * fact about where the files are, not a failure. Formatted in the current locale.
+ */
+export function fleetFilesUnavailableMessage(): string {
+  return format(
+    t`The files of a session on another machine are not available through this daemon.`,
+  );
+}
+
+/**
+ * The English source of {@link fleetFilesUnavailableMessage}: what it formats
+ * to in `en`. Kept for callers that pin the English wording; the UI shows the
+ * formatted message.
  */
 export const FLEET_FILES_UNAVAILABLE_MESSAGE =
   'The files of a session on another machine are not available through this daemon.';
@@ -37,7 +49,7 @@ export function sessionFilesErrorText(
   labels: Record<string, string> | undefined,
   otherwise: () => string,
 ): string {
-  return status === 404 && isFleetSession(labels) ? FLEET_FILES_UNAVAILABLE_MESSAGE : otherwise();
+  return status === 404 && isFleetSession(labels) ? fleetFilesUnavailableMessage() : otherwise();
 }
 
 function isRemoteWorkspacePending(error: string): boolean {
@@ -54,19 +66,22 @@ export function fileInspectionEmptyState(
   filtered = true,
 ): FileInspectionEmptyState {
   if (!error && loading) {
-    return { message: LOADING_MESSAGE, tone: 'muted' };
+    return { message: format(LOADING_MESSAGE), tone: 'muted' };
   }
 
   if (!error) {
-    return { message: filtered ? DEFAULT_EMPTY_MESSAGE : NO_FILES_MESSAGE, tone: 'muted' };
+    return {
+      message: format(filtered ? DEFAULT_EMPTY_MESSAGE : NO_FILES_MESSAGE),
+      tone: 'muted',
+    };
   }
 
-  if (error === FLEET_FILES_UNAVAILABLE_MESSAGE) {
+  if (error === fleetFilesUnavailableMessage()) {
     return { message: error, tone: 'muted' };
   }
 
   if (isRemoteWorkspacePending(error)) {
-    return { message: REMOTE_WORKSPACE_PENDING_MESSAGE, tone: 'muted' };
+    return { message: format(REMOTE_WORKSPACE_PENDING_MESSAGE), tone: 'muted' };
   }
 
   return { message: error, tone: 'warning' };

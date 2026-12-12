@@ -26,6 +26,7 @@ import type {
   RecordingMomentIndex,
   RecordingSeekResponse,
 } from '../lib/recording-api.js';
+import { format, t } from '../l10n';
 
 const NS_PER_MS = 1_000_000;
 
@@ -63,10 +64,22 @@ export function momentIndexToStrip(index: RecordingMomentIndex): RecordingStrip 
       id: `moment-${m.id}`,
       kind: 'moment',
       tMs: tsNsToMs(m.tsNs),
-      label: m.label && m.label.length > 0 ? m.label : `Moment ${m.index + 1}`,
+      label: m.label && m.label.length > 0 ? m.label : unnamedMomentLabel(m.index),
       momentId: m.id,
     })),
   };
+}
+
+/** The label of a moment the recording did not name: "Moment 3" (1-based). */
+function unnamedMomentLabel(index: number): string {
+  // A string, so a long recording reads "Moment 1234" as before, without
+  // number grouping.
+  const momentNumber = String(index + 1);
+  return format(
+    t({
+      comment: 'momentNumber: the 1-based position of a recorded moment',
+    })`Moment ${momentNumber}`,
+  );
 }
 
 /**

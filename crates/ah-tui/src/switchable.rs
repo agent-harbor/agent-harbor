@@ -933,6 +933,10 @@ impl SwitchableSession {
         &mut self,
         event: ah_rest_api_contract::SessionEvent,
     ) -> bool {
+        // Agent Harbor's lifecycle records are no card (AAT-AREQ5).
+        if !crate::view_model::hydration::shown_in_timeline(&event) {
+            return false;
+        }
         // A usage record (LRC-AREQ1) takes the same conversion and the same
         // path as every other event: the Activity model's usage ledger.
         let event = ah_core::rest_task_manager::session_event_from_contract(event);
@@ -2374,6 +2378,8 @@ impl SwitchableSession {
                         cursor = FrameCursor::resolve(Some(palette_cursor), None);
                         apply_frame_cursor(f, cursor);
                     }
+                    // A `terminal` theme's dim roles (TCT-AREQ2).
+                    theme.finish_frame(f.buffer_mut());
                     *frame_cursor = cursor;
                 })?;
             }
@@ -2424,6 +2430,8 @@ impl SwitchableSession {
                         cursor = FrameCursor::resolve(Some(palette_cursor), None);
                     }
                     apply_frame_cursor(f, cursor);
+                    // A `terminal` theme's dim roles (TCT-AREQ2).
+                    theme.finish_frame(f.buffer_mut());
                     *frame_cursor = cursor;
                 })?;
             }

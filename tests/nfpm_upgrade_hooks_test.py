@@ -57,7 +57,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "lib"))
-from nfpm_packages import (CONFIGS, ROOT, Container, apk_hooks, arch_hooks, build, config_text,  # noqa: E402
+from nfpm_packages import (CONFIGS, FORMATS, ROOT, Container, apk_hooks, arch_hooks, build, config_text,  # noqa: E402
                            keep_only_own_depends, require_tools, stage)
 
 POSTINSTALL = ROOT / "packaging/nfpm/scripts/postinstall.sh"
@@ -76,7 +76,7 @@ class UpgradeHookTest(unittest.TestCase):
         shutil.rmtree(cls.work, ignore_errors=True)
 
     def test_arch_upgrade_runs_the_install_hook(self) -> None:
-        for name in CONFIGS:
+        for name in (config for config in CONFIGS if "archlinux" in FORMATS[config]):
             with self.subTest(config=name):
                 hooks = arch_hooks(build(config_text(name, self.variables), "archlinux", self.work / name / "arch"))
                 if name in ACTIVATING_CONFIGS:
@@ -87,7 +87,7 @@ class UpgradeHookTest(unittest.TestCase):
                     self.assertEqual(hooks["post_upgrade"], hooks["post_install"])
 
     def test_apk_upgrade_runs_the_install_hook(self) -> None:
-        for name in CONFIGS:
+        for name in (config for config in CONFIGS if "apk" in FORMATS[config]):
             with self.subTest(config=name):
                 hooks = apk_hooks(build(config_text(name, self.variables), "apk", self.work / name / "apk"))
                 if name in ACTIVATING_CONFIGS:

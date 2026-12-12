@@ -90,3 +90,10 @@ export component Pressable inherits Rectangle {
         border-color: root.ring-color;
     }
 }
+
+// The interface language's writing direction (specs/Localization.md § Slint
+// launcher): the Rust side sets it from the locale ah-l10n resolved, and a
+// layout that does not mirror by itself reads it.
+export global Locale {
+    in property <bool> right-to-left: false;
+}

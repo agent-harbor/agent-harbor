@@ -20,7 +20,8 @@
 import { createEffect, createMemo, createUniqueId, onCleanup, type JSX } from 'solid-js';
 import createDOMPurify from 'dompurify';
 
-import { renderMarkdownToSafeHtml } from './render-markdown.js';
+import { copyLabel, renderMarkdownToSafeHtml } from './render-markdown.js';
+import { format, t } from '../../l10n';
 import { scrollIntoView } from '../../lib/motion.js';
 
 export interface MarkdownProps {
@@ -84,13 +85,13 @@ function copyCode(button: HTMLElement): void {
   if (typeof navigator === 'undefined' || !navigator.clipboard) return;
   void navigator.clipboard.writeText(text).then(
     () => {
-      button.textContent = 'Copied';
+      button.textContent = format(t`Copied`);
       setTimeout(() => {
-        button.textContent = 'Copy';
+        button.textContent = copyLabel();
       }, 1500);
     },
     () => {
-      button.textContent = 'Copy failed';
+      button.textContent = format(t`Copy failed`);
     },
   );
 }

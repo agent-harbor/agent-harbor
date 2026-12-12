@@ -13,6 +13,7 @@
  */
 
 import { assertDeliveryAccepted, type FeedbackResponseItem } from '@agent-harbor/rest-client';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 
 import type { HomeApi } from './services';
 import { HomeNotFoundError, HomeProblemError, HomeQuestionsUnavailable } from './types';
@@ -47,6 +48,22 @@ async function problemOf(res: Response): Promise<Record<string, unknown> | undef
   }
 }
 
+/** A list route this server does not serve: "GET /api/v1/initiatives: 404 (…)". */
+function notServed(request: string, code: number): string {
+  // The status code stays plain digits, as HTTP names it.
+  const status = String(code);
+  return format(
+    t({
+      comment: 'request: an HTTP method and path; status: an HTTP status code',
+    })`${request}: ${status} (this server does not serve it)`,
+  );
+}
+
+/** A record the server does not have: "/api/v1/manager/conversations/c1: 404 not found". */
+function notFound(route: string): string {
+  return format(t({ comment: 'route: an API path' })`${route}: 404 not found`);
+}
+
 export function createRestHomeApi(opts: RestHomeApiOptions): RestHomeApi {
   const base = opts.baseUrl ?? '/api/v1';
 
@@ -58,11 +75,11 @@ export function createRestHomeApi(opts: RestHomeApiOptions): RestHomeApi {
     });
     if (listRoute && MISSING_ROUTE.has(res.status))
       throw new HomeProblemError(
-        `${method} ${base}${path}: ${res.status} (this server does not serve it)`,
+        notServed(`${method} ${base}${path}`, res.status),
         res.status,
         await problemOf(res),
       );
-    if (res.status === 404) throw new HomeNotFoundError(`${base}${path}: 404 not found`);
+    if (res.status === 404) throw new HomeNotFoundError(notFound(`${base}${path}`));
     if (!res.ok) {
       const problem = await problemOf(res);
       const detail = (problem?.['detail'] ?? problem?.['title']) as string | undefined;
@@ -110,7 +127,7 @@ export function createRestHomeApi(opts: RestHomeApiOptions): RestHomeApi {
       } catch (error) {
         if (error instanceof HomeProblemError && MISSING_ROUTE.has(error.status)) {
           throw new HomeQuestionsUnavailable(
-            "This server cannot list a conversation's questions yet.",
+            format(t`This server cannot list a conversation's questions yet.`),
           );
         }
         throw error;

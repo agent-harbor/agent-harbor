@@ -178,8 +178,18 @@ _FUTURE_SLACK_SECONDS = 3600
 #: How many passes with the current key are tried as the base of a merge.
 MAX_CANDIDATES = 16
 CACHE_DIR_NAME = "ah-clippy-push-gate"
-#: Always gated, registered or not: the queue's own push lands here (rule 0).
-GATED_DESTINATIONS = frozenset({"refs/heads/agents"})
+#: Always gated, registered or not: the queue's own push lands here (rule 0),
+#: and the other protected branches no registration may name
+#: (land_queue.PROTECTED_BRANCHES and PROTECTED_PREFIXES, #506).
+GATED_DESTINATIONS = frozenset(f"refs/heads/{b}" for b in ("agents", "dev", "main", "master", "stable", "live"))
+GATED_PREFIXES = ("refs/heads/release/",)
+
+
+def gated(destination: str) -> bool:
+    """Whether a push to ``destination`` is gated whatever the record store says (#506)."""
+
+    folded = "refs/heads/" + destination.removeprefix("refs/heads/").lower()  # Dev is dev on a case-folding remote
+    return folded in GATED_DESTINATIONS or folded.startswith(GATED_PREFIXES)
 
 
 def _land_queue():
@@ -207,7 +217,7 @@ def store_missing() -> str | None:
     if (
         os.environ.get("GITHUB_ACTIONS")
         or not destination.startswith("refs/heads/")
-        or destination in GATED_DESTINATIONS
+        or gated(destination)
         or not pushed
         or _ZERO_OID.match(pushed)
     ):
@@ -1159,7 +1169,7 @@ def plan(mode_args: list[str], features: str, excludes: list[str]) -> str:
         _log("CI (GITHUB_ACTIONS): whole workspace, no cache")
         return f"- {whole}"
     destination = os.environ.get("PRE_COMMIT_REMOTE_BRANCH")
-    if destination and destination not in GATED_DESTINATIONS and registered_with_the_queue(destination):
+    if destination and not gated(destination) and registered_with_the_queue(destination):
         _log(
             f"{destination} is registered with the landing queue, which lints the merged batch "
             "in its own push to agents -> nothing to lint, not recorded"

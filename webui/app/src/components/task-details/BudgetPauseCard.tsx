@@ -42,6 +42,7 @@ import type {
   InboxItem,
 } from '@agent-harbor/rest-client';
 import { readSpendApprovalRefusal } from '@agent-harbor/rest-client';
+import { format, t, tn } from '@agent-harbor/webui-shared/l10n';
 import {
   ancestorFieldKey,
   approvedMessage,
@@ -81,6 +82,25 @@ const approveClass = `${actionClass} border-status-success/50 bg-status-success-
 const secondaryClass = `${actionClass} border-bdr bg-surface-card text-secondary hover:bg-surface-hover/50 hover:text-heading`;
 const cancelClass = `${actionClass} border-status-error/40 bg-transparent text-status-error-text hover:bg-status-error-bg`;
 
+/** The banner: the pause, with its headline once the pause is known. */
+const bannerText = (headline: string | undefined): string =>
+  headline === undefined
+    ? format(t`Paused by budget`)
+    : format(
+        t({
+          comment:
+            'The budget pause banner; headline says which budget tripped and how much is used',
+        })`Paused by budget: ${headline}`,
+      );
+
+/** A top spender's token figure, already formatted (e.g. 1.2M). */
+const tokensText = (tokens: string): string =>
+  format(
+    t({
+      comment: "A top spender's token use; tokens is a formatted figure such as 1.2M",
+    })`(${tokens} tokens)`,
+  );
+
 export function BudgetPauseCard(props: BudgetPauseCardProps): JSX.Element {
   const [pending, setPending] = createSignal(false);
   const [approved, setApproved] = createSignal<string | null>(null);
@@ -100,6 +120,10 @@ export function BudgetPauseCard(props: BudgetPauseCardProps): JSX.Element {
   const pause = () => props.item?.budget?.pause;
   const spend = () => props.item?.budget?.spend;
   const cache = () => (props.item ? cacheLine(props.item, props.serverNowMs) : null);
+  const headline = () => {
+    const current = pause();
+    return current ? budgetHeadline(current) : undefined;
+  };
   // The window's spend in money, in the full card's details only.
   const moneyRows = () => {
     const current = pause();
@@ -169,20 +193,27 @@ export function BudgetPauseCard(props: BudgetPauseCardProps): JSX.Element {
     <section
       class="border-b border-status-waiting/30 bg-status-waiting-bg px-4 py-2 text-xs"
       role="region"
-      aria-label="Paused by budget"
+      aria-label={format(t`Paused by budget`)}
       data-testid="budget-pause-card"
       data-session-id={props.sessionId}
       data-compact={props.compact ? 'true' : 'false'}
     >
       <p class="font-semibold text-status-waiting-text" data-testid="budget-pause-banner">
         <span aria-hidden="true">⏸ </span>
-        Paused by budget
-        <Show when={pause()}>{current => <>: {budgetHeadline(current())}</>}</Show>
+        {bannerText(headline())}
       </p>
       <Show when={(props.item?.budget?.pausedSessions.length ?? 0) > 1}>
         <p class="text-secondary" data-testid="budget-pause-siblings">
-          {props.item?.budget?.pausedSessions.length} sessions are paused on this budget; one
-          approval resumes them all.
+          {(() => {
+            const count = props.item?.budget?.pausedSessions.length ?? 0;
+            return format(
+              tn(
+                '{$count} session is paused on this budget; one approval resumes it.',
+                '{$count} sessions are paused on this budget; one approval resumes them all.',
+                { count },
+              ),
+            );
+          })()}
         </p>
       </Show>
       <Show when={cache()}>
@@ -218,7 +249,7 @@ export function BudgetPauseCard(props: BudgetPauseCardProps): JSX.Element {
         {current => (
           <div class="mt-2 grid gap-3 sm:grid-cols-3" data-testid="budget-cost-breakdown">
             <div>
-              <p class="font-medium text-heading">Tokens by category</p>
+              <p class="font-medium text-heading">{format(t`Tokens by category`)}</p>
               <ul>
                 <For each={breakdownRows(current())}>
                   {row => (
@@ -231,26 +262,30 @@ export function BudgetPauseCard(props: BudgetPauseCardProps): JSX.Element {
               </ul>
             </div>
             <div>
-              <p class="font-medium text-heading">Top sessions</p>
+              <p class="font-medium text-heading">{format(t`Top sessions`)}</p>
               <ul>
                 <For each={spenderRows(current().topSessions, current(), pause()?.unit ?? '')}>
                   {row => (
                     <li data-testid="budget-top-session" data-id={row.id}>
-                      <span class="font-mono">{row.id}</span> {row.share}{' '}
-                      <span class="text-muted">({row.tokens} tokens)</span>
+                      <span class="font-mono" dir="ltr">
+                        {row.id}
+                      </span>{' '}
+                      {row.share} <span class="text-muted">{tokensText(row.tokens)}</span>
                     </li>
                   )}
                 </For>
               </ul>
             </div>
             <div>
-              <p class="font-medium text-heading">Top models</p>
+              <p class="font-medium text-heading">{format(t`Top models`)}</p>
               <ul>
                 <For each={spenderRows(current().topModels, current(), pause()?.unit ?? '')}>
                   {row => (
                     <li data-testid="budget-top-model" data-id={row.id}>
-                      <span class="font-mono">{row.id}</span> {row.share}{' '}
-                      <span class="text-muted">({row.tokens} tokens)</span>
+                      <span class="font-mono" dir="ltr">
+                        {row.id}
+                      </span>{' '}
+                      {row.share} <span class="text-muted">{tokensText(row.tokens)}</span>
                     </li>
                   )}
                 </For>
@@ -296,7 +331,7 @@ export function BudgetPauseCard(props: BudgetPauseCardProps): JSX.Element {
               }}
               data-testid="budget-custom-toggle"
             >
-              Custom Top-Up…
+              {format(t`Custom Top-Up…`)}
             </button>
           )}
         </Show>
@@ -309,7 +344,7 @@ export function BudgetPauseCard(props: BudgetPauseCardProps): JSX.Element {
               onClick={() => cancel()()}
               data-testid="budget-cancel-session"
             >
-              Cancel Session
+              {format(t`Cancel Session`)}
             </button>
           )}
         </Show>
@@ -323,9 +358,10 @@ export function BudgetPauseCard(props: BudgetPauseCardProps): JSX.Element {
           data-money="top-up"
         >
           <label class="flex flex-col gap-0.5 text-secondary">
-            Top-up
+            {format(t({ ctx: 'noun' })`Top-up`)}
             <input
               class="w-36 rounded border border-bdr bg-surface-page px-2 py-1 font-mono text-primary"
+              dir="ltr"
               value={customText()}
               onInput={event => setCustomText(event.currentTarget.value)}
               aria-describedby={helpId}
@@ -333,11 +369,12 @@ export function BudgetPauseCard(props: BudgetPauseCardProps): JSX.Element {
             />
           </label>
           <label class="flex min-w-48 flex-1 flex-col gap-0.5 text-secondary">
-            Reason (kept in the audit log)
+            {format(t`Reason (kept in the audit log)`)}
             <input
               class="rounded border border-bdr bg-surface-page px-2 py-1 text-primary"
               value={reason()}
               onInput={event => setReason(event.currentTarget.value)}
+              dir="auto"
               data-testid="budget-custom-reason"
             />
           </label>
@@ -347,10 +384,15 @@ export function BudgetPauseCard(props: BudgetPauseCardProps): JSX.Element {
             disabled={pending()}
             data-testid="budget-custom-submit"
           >
-            Approve & Resume
+            {format(t`Approve & Resume`)}
           </button>
           <p id={helpId} class="w-full text-muted">
-            +$25 adds to the ceiling, $150 sets it, +2M-tokens adds tokens.
+            {format(
+              t({
+                comment:
+                  'Help for the top-up field; +$25, $150 and +2M-tokens are input syntax and stay as they are',
+              })`+$25 adds to the ceiling, $150 sets it, +2M-tokens adds tokens.`,
+            )}
           </p>
           <Show when={customError()}>
             {error => (
@@ -386,6 +428,7 @@ export function BudgetPauseCard(props: BudgetPauseCardProps): JSX.Element {
               {command => (
                 <code
                   class="mt-1 block select-all rounded bg-surface-page px-2 py-1 font-mono text-primary"
+                  dir="ltr"
                   data-testid="budget-refusal-command"
                   data-money="top-up"
                 >
@@ -394,7 +437,19 @@ export function BudgetPauseCard(props: BudgetPauseCardProps): JSX.Element {
               )}
             </Show>
             <Show when={message().askNext}>
-              {next => <p data-testid="budget-refusal-next">Ask {next()} to approve it.</p>}
+              {next => (
+                <p data-testid="budget-refusal-next">
+                  {(() => {
+                    const approver = next();
+                    return format(
+                      t({
+                        comment:
+                          'Who can approve the top-up instead; approver is a role and user, e.g. product-owner (maria)',
+                      })`Ask ${approver} to approve it.`,
+                    );
+                  })()}
+                </p>
+              )}
             </Show>
             <Show when={message().ancestors}>
               {fields => (
@@ -407,9 +462,19 @@ export function BudgetPauseCard(props: BudgetPauseCardProps): JSX.Element {
                   <For each={fields()}>
                     {field => (
                       <label class="flex flex-col gap-0.5">
-                        {field.label} (at least {field.minimumText})
+                        {(() => {
+                          const level = field.label;
+                          const minimum = field.minimumText;
+                          return format(
+                            t({
+                              comment:
+                                "A budget level's top-up field; level is the level name (e.g. Role), minimum an amount such as +$1.50",
+                            })`${level} (at least ${minimum})`,
+                          );
+                        })()}
                         <input
                           class="w-32 rounded border border-bdr bg-surface-page px-2 py-1 font-mono text-primary"
+                          dir="ltr"
                           value={ancestorTexts()[ancestorFieldKey(field)] ?? ''}
                           onInput={event => {
                             const value = event.currentTarget.value;
@@ -431,7 +496,7 @@ export function BudgetPauseCard(props: BudgetPauseCardProps): JSX.Element {
                     disabled={pending()}
                     data-testid="budget-ancestor-submit"
                   >
-                    Approve with these top-ups & Resume
+                    {format(t`Approve with these top-ups & Resume`)}
                   </button>
                   <Show when={ancestorError()}>
                     {error => (

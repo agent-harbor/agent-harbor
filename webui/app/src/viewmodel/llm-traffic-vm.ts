@@ -22,6 +22,7 @@ import type {
   LlmTrafficThread,
   LlmTrafficTunnel,
 } from '@agent-harbor/rest-client';
+import { format, t, verbatim, type Msg } from '@agent-harbor/webui-shared/l10n';
 
 /** The page's data: every exchange, the threads, and the search result. */
 export interface TrafficPageData {
@@ -131,10 +132,18 @@ export function formatClock(ms: number | undefined, utc = false): string {
   return `${pad(h)}:${pad(m)}:${pad(s)}.${pad(milli, 3)}`;
 }
 
-/** The status cell: the HTTP status, and the state when it is not complete. */
+/**
+ * The status cell: the HTTP status, and the state when it is not complete.
+ * The state (`error`, `incomplete`, …) is the wire's, shown as the filter
+ * box spells it.
+ */
 export function stateLabel(summary: LlmTrafficExchangeSummary): string {
   if (summary.state === 'complete')
-    return summary.status !== undefined ? String(summary.status) : 'ok';
+    return summary.status !== undefined
+      ? String(summary.status)
+      : format(
+          t({ comment: 'Status cell of an LLM call that completed without an HTTP status' })`ok`,
+        );
   return summary.status !== undefined ? `${summary.status} ${summary.state}` : summary.state;
 }
 
@@ -246,10 +255,10 @@ export interface TrafficEmptyState {
   sources: string[];
 }
 
-const SOURCE_LABELS: Record<LlmTrafficSourceKind, string> = {
-  'session-events': "session's own capture",
-  'proxy-capture': "remote LLM proxy's capture log",
-  'relay-tunnels': "device relay's tunnel log",
+const SOURCE_LABELS: Record<LlmTrafficSourceKind, Msg> = {
+  'session-events': t`session's own capture`,
+  'proxy-capture': t`remote LLM proxy's capture log`,
+  'relay-tunnels': t`device relay's tunnel log`,
 };
 
 /**
@@ -263,18 +272,33 @@ export function trafficEmptyState(
   if (!availability) {
     return {
       noTraffic: false,
-      message:
-        'Nothing in the records this server holds. It does not report where else this ' +
-        "session's traffic could be, so that cannot be ruled out.",
+      message: format(
+        t`Nothing in the records this server holds. It does not report where else this session's traffic could be, so that cannot be ruled out.`,
+      ),
       sources: [],
     };
   }
   const sources = availability.sources
     .filter(source => source.state === 'unreachable' || source.state === 'pending')
-    .map(
-      source =>
-        `${SOURCE_LABELS[source.kind]}: ${source.state}${source.reason ? ` (${source.reason})` : ''}`,
-    );
+    .map(source => {
+      // The state and the reason are the server's codes, shown as sent.
+      const label = format(SOURCE_LABELS[source.kind] ?? verbatim(source.kind));
+      const state = source.state;
+      const reason = source.reason;
+      return reason
+        ? format(
+            t({
+              comment:
+                'A traffic source that was not read: its name, its state code (unreachable, pending) and the reason code',
+            })`${label}: ${state} (${reason})`,
+          )
+        : format(
+            t({
+              comment:
+                'A traffic source that was not read: its name and its state code (unreachable, pending)',
+            })`${label}: ${state}`,
+          );
+    });
   return { noTraffic: availability.state === 'none', message: availability.detail, sources };
 }
 

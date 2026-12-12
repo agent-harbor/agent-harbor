@@ -560,6 +560,28 @@ pub fn daemon_identity_environment_from(
         .collect()
 }
 
+/// `spec` with `program` as its program and, when `spec` carries an `AH_BIN`,
+/// that `AH_BIN` naming `program` too.
+///
+/// A bundle daemon identifies itself by `AH_BIN` when it is set
+/// (`specs/Live-Upgrades.md` § Daemon identity (LU-M1)) and starts its
+/// sessions with it. The `AH_BIN` a spec captures is the one of the process
+/// that wrote it (a wrapper on that process's `PATH`, say), so kept beside the
+/// bundle's program it would start a bundle daemon that names the wrapper as
+/// its build, which clients do not recognise as the bundle's daemon and
+/// replace (`specs/Computer-Use/Computer-Use.md` beside decision D6).
+fn with_ah_bin_naming(spec: &AutostartSpec, program: PathBuf) -> AutostartSpec {
+    let mut kept = spec.clone();
+    let program_text = program.display().to_string();
+    for (key, value) in &mut kept.environment {
+        if key == "AH_BIN" {
+            value.clone_from(&program_text);
+        }
+    }
+    kept.program = program;
+    kept
+}
+
 /// The system-wide `systemd --user` unit directories a registration may live
 /// in, besides the user's own, in systemd's precedence order
 /// (systemd.unit(5) "User Unit Search Path",
@@ -2240,8 +2262,11 @@ impl<'r> AutostartEngine<'r> {
     /// nothing to displace, and `spec` is returned as it is. Elsewhere than
     /// macOS `spec` is returned as it is.
     pub fn keep_app_bundle(&self, spec: &AutostartSpec) -> (AutostartSpec, Option<String>) {
-        if self.platform != AutostartPlatform::Macos || is_app_bundle_daemon_binary(&spec.program) {
+        if self.platform != AutostartPlatform::Macos {
             return (spec.clone(), None);
+        }
+        if is_app_bundle_daemon_binary(&spec.program) {
+            return (with_ah_bin_naming(spec, spec.program.clone()), None);
         }
         let registered = fs::read_to_string(self.paths.macos_plist_path(&self.app))
             .ok()
@@ -2263,9 +2288,7 @@ impl<'r> AutostartEngine<'r> {
             bundle.display(),
             spec.program.display()
         );
-        let mut kept = spec.clone();
-        kept.program = bundle;
-        (kept, Some(note))
+        (with_ah_bin_naming(spec, bundle), Some(note))
     }
 
     /// The two refusals that must never become a fallback.

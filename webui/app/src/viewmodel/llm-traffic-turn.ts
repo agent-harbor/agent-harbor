@@ -15,6 +15,7 @@ import type {
   LlmTrafficExchangeDetail,
   LlmTrafficMessage,
 } from '@agent-harbor/rest-client';
+import { format, t, tn } from '@agent-harbor/webui-shared/l10n';
 
 // ---------------------------------------------------------------------------
 // Turn: what was added since the previous request of the thread
@@ -123,14 +124,23 @@ export function turnDelta(
 /** The rewritten banner's words: `system prompt changed, 14 messages removed`. */
 export function rewriteReason(delta: TurnDelta): string {
   const parts: string[] = [];
-  if (delta.changed.includes('system')) parts.push('system prompt changed');
-  if (delta.changed.includes('tools')) parts.push('tools changed');
+  if (delta.changed.includes('system')) parts.push(format(t`system prompt changed`));
+  if (delta.changed.includes('tools')) parts.push(format(t`tools changed`));
   // A message that changed and one that was dropped both end the shared prefix.
-  if (delta.removed > 0)
+  if (delta.removed > 0) {
+    const count = delta.removed;
     parts.push(
-      `${delta.removed} earlier message${delta.removed === 1 ? '' : 's'} changed or removed`,
+      format(
+        tn(
+          '{$count} earlier message changed or removed',
+          '{$count} earlier messages changed or removed',
+          {
+            count,
+          },
+        ),
+      ),
     );
-  else if (delta.changed.includes('messages')) parts.push('an earlier message changed');
+  } else if (delta.changed.includes('messages')) parts.push(format(t`an earlier message changed`));
   return parts.join(', ');
 }
 
@@ -310,12 +320,33 @@ export const messageText = (message: LlmTrafficMessage) =>
 /** The diff's summary line: `+3 messages, 1 changed, system unchanged, tools unchanged`. */
 export function diffSummary(diff: MessageDiff): string {
   const parts: string[] = [];
-  if (diff.added) parts.push(`+${diff.added} message${diff.added === 1 ? '' : 's'}`);
-  if (diff.removed) parts.push(`−${diff.removed} message${diff.removed === 1 ? '' : 's'}`);
-  if (diff.changed) parts.push(`${diff.changed} changed`);
-  if (parts.length === 0) parts.push('messages unchanged');
-  parts.push(diff.systemChanged ? 'system changed' : 'system unchanged');
-  parts.push(diff.toolsChanged ? 'tools changed' : 'tools unchanged');
+  if (diff.added) {
+    const count = diff.added;
+    parts.push(
+      format(
+        tn('+{$count} message', '+{$count} messages', { count }, { comment: 'Messages added' }),
+      ),
+    );
+  }
+  if (diff.removed) {
+    const count = diff.removed;
+    parts.push(
+      format(
+        tn('−{$count} message', '−{$count} messages', { count }, { comment: 'Messages removed' }),
+      ),
+    );
+  }
+  if (diff.changed) {
+    const count = diff.changed;
+    parts.push(
+      format(
+        tn('{$count} changed', '{$count} changed', { count }, { comment: 'Messages changed' }),
+      ),
+    );
+  }
+  if (parts.length === 0) parts.push(format(t`messages unchanged`));
+  parts.push(diff.systemChanged ? format(t`system changed`) : format(t`system unchanged`));
+  parts.push(diff.toolsChanged ? format(t`tools changed`) : format(t`tools unchanged`));
   return parts.join(', ');
 }
 

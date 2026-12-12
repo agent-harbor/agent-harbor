@@ -17,11 +17,13 @@
 
 import { createSignal, For, Show, type JSX } from 'solid-js';
 
+import { format, t } from '../../../l10n';
 import {
-  FULL_SELECTION_LABEL,
+  fullSelectionLabel,
   type ContractionPanelVM,
 } from '../../../viewmodel/task-details-contraction-vm.js';
 import { ActivityCard } from '../ActivityCard.js';
+import { MESSAGE_SLOTS, SlottedText } from '../../common/message-slot.js';
 
 export interface ContractionPanelProps {
   panel: ContractionPanelVM;
@@ -33,8 +35,32 @@ const copyText = (text: string) => {
   }
 };
 
+/**
+ * "removed <repository>: <reason>", the canonical record line in the current
+ * locale, with the repository and the reason in their own elements.
+ */
+function removedLine(): string {
+  const repository = MESSAGE_SLOTS[0];
+  const reason = MESSAGE_SLOTS[1];
+  return format(
+    t({
+      comment:
+        'A contraction record line. repository: a repository removed from the session; reason: why it was removed',
+    })`removed ${repository}: ${reason}`,
+  );
+}
+
 export function ContractionPanel(props: ContractionPanelProps): JSX.Element {
   const [open, setOpen] = createSignal(false);
+  const remaining = () => {
+    const repositories = props.panel.remainingRepositories.join(', ');
+    return format(
+      t({
+        comment:
+          'A contraction record line. repositories: the comma-separated repositories the session keeps',
+      })`remaining ${repositories}`,
+    );
+  };
   return (
     <div
       data-testid="contraction-panel"
@@ -42,30 +68,32 @@ export function ContractionPanel(props: ContractionPanelProps): JSX.Element {
     >
       <ActivityCard
         type="started"
-        title="Contraction"
+        title={format(t({ ctx: 'workspace contraction record' })`Contraction`)}
         timestamp=""
         onCopy={() => copyText(props.panel.lines.join('\n'))}
         onExpand={setOpen}
         collapsedBodyClass=""
       >
         <p class="text-xs text-secondary" data-testid="contraction-summary">
-          <code class="font-mono text-[11px] text-brand" data-testid="contraction-starting-point">
+          <code
+            class="font-mono text-[11px] text-brand"
+            dir="ltr"
+            data-testid="contraction-starting-point"
+          >
             {props.panel.startingPoint}
           </code>
           <span class="mx-1 text-muted">·</span>
-          <span class="font-mono text-[11px]" data-testid="contraction-cache-mode">
+          <span class="font-mono text-[11px]" dir="ltr" data-testid="contraction-cache-mode">
             {props.panel.cacheMode}
           </span>
           <span class="mx-1 text-muted">·</span>
-          <span data-testid="contraction-remaining">
-            remaining {props.panel.remainingRepositories.join(', ')}
-          </span>
+          <span data-testid="contraction-remaining">{remaining()}</span>
         </p>
         <Show
           when={!props.panel.fullSelection}
           fallback={
             <p class="mt-1 text-[11px] text-secondary" data-testid="contraction-full-selection">
-              {FULL_SELECTION_LABEL}
+              {fullSelectionLabel()}
             </p>
           }
         >
@@ -76,17 +104,30 @@ export function ContractionPanel(props: ContractionPanelProps): JSX.Element {
                   data-testid="contraction-removed-repository"
                   data-repository={removed.repository}
                 >
-                  <span class="text-muted">removed </span>
-                  <code
-                    class="font-mono text-status-warning"
-                    data-testid="contraction-removed-repository-name"
-                  >
-                    {removed.repository}
-                  </code>
-                  <span class="text-muted">: </span>
-                  <span class="text-secondary" data-testid="contraction-removed-repository-reason">
-                    {removed.reason}
-                  </span>
+                  <SlottedText
+                    text={removedLine()}
+                    wrapText={text => <span class="text-muted">{text}</span>}
+                    slots={[
+                      () => (
+                        <code
+                          class="font-mono text-status-warning"
+                          dir="ltr"
+                          data-testid="contraction-removed-repository-name"
+                        >
+                          {removed.repository}
+                        </code>
+                      ),
+                      () => (
+                        <span
+                          class="text-secondary"
+                          dir="auto"
+                          data-testid="contraction-removed-repository-reason"
+                        >
+                          {removed.reason}
+                        </span>
+                      ),
+                    ]}
+                  />
                 </li>
               )}
             </For>
@@ -102,21 +143,27 @@ export function ContractionPanel(props: ContractionPanelProps): JSX.Element {
             class="mt-2 grid grid-cols-[auto_1fr] gap-x-3 gap-y-0.5 text-[11px]"
             data-testid="contraction-artifacts"
           >
-            <dt class="text-muted">Artifact</dt>
-            <dd class="min-w-0 break-all font-mono text-secondary">{props.panel.artifact}</dd>
+            <dt class="text-muted">{format(t({ ctx: 'starting point detail' })`Artifact`)}</dt>
+            <dd class="min-w-0 break-all font-mono text-secondary" dir="ltr">
+              {props.panel.artifact}
+            </dd>
             <For each={props.panel.removedArtifacts}>
               {artifact => (
                 <>
-                  <dt class="text-muted">Removed artifact</dt>
-                  <dd class="min-w-0 break-all font-mono text-secondary">{artifact}</dd>
+                  <dt class="text-muted">{format(t`Removed artifact`)}</dt>
+                  <dd class="min-w-0 break-all font-mono text-secondary" dir="ltr">
+                    {artifact}
+                  </dd>
                 </>
               )}
             </For>
             <For each={props.panel.rebuiltArtifacts}>
               {artifact => (
                 <>
-                  <dt class="text-muted">Rebuilt artifact</dt>
-                  <dd class="min-w-0 break-all font-mono text-secondary">{artifact}</dd>
+                  <dt class="text-muted">{format(t`Rebuilt artifact`)}</dt>
+                  <dd class="min-w-0 break-all font-mono text-secondary" dir="ltr">
+                    {artifact}
+                  </dd>
                 </>
               )}
             </For>
