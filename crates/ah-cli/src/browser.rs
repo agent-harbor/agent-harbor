@@ -529,6 +529,14 @@ pub struct RunScriptArgs {
     #[arg(long, value_name = "PACK")]
     pub pack: Option<String>,
 
+    /// The real-site suite's judgement of the page a pack's script leaves
+    /// (`browser_real_sites_flow.js` with `CFG.health = "after"`): run by the
+    /// host in the pack's run, on that page, before the run's end clears it,
+    /// and reported as the run's `site_pack_after` event
+    /// (Browser-Command.md § "Site packs' health checks"). Internal.
+    #[arg(long, value_name = "FILE", requires = "pack", hide = true)]
+    pub pack_after: Option<PathBuf>,
+
     /// Profile name used when resolving or auto-creating an instance
     #[arg(long)]
     pub profile: Option<String>,
@@ -1205,6 +1213,11 @@ impl RunScriptArgs {
             Some((reference, script_name))
                 if crate::browser_session::SessionBrowserClient::from_env()?.is_some() =>
             {
+                if self.pack_after.is_some() {
+                    // The real-site suite, its only user, never runs in an
+                    // agent session (`browser_real_sites`).
+                    bail!("--pack-after does not run inside an agent session");
+                }
                 options.session_site_pack =
                     Some(ah_rest_server::browser_hosts::BrowserRunSitePack {
                         pack: reference.clone(),
@@ -1218,6 +1231,12 @@ impl RunScriptArgs {
                     .await
                     .map_err(|refusal| anyhow!("{refusal}"))?;
                 options.site_pack = Some(gated.scope.clone());
+                if let Some(path) = &self.pack_after {
+                    options.site_pack_after = Some(
+                        fs::read_to_string(path)
+                            .with_context(|| format!("reading --pack-after {}", path.display()))?,
+                    );
+                }
                 let script = gated.script.clone();
                 pack_run = Some(gated);
                 script
@@ -1987,6 +2006,10 @@ pub(crate) struct BrowserScriptOptions {
     /// Set only after the pack passed the trust gate
     /// (`crate::browser_site_pack::gate`).
     pub(crate) site_pack: Option<Value>,
+    /// With [`Self::site_pack`]: `run-script --pack-after`'s script, sent as
+    /// `options.sitePackAfter`, which the host runs on the page the pack's
+    /// script leaves, before the run's end clears it.
+    pub(crate) site_pack_after: Option<String>,
     /// Inside an agent session: the pack and script a `run-script --pack`
     /// names, for the daemon's browser host, which runs the gate on its own
     /// store and sends the script itself (`crate::browser_session`).
@@ -2021,9 +2044,15 @@ fn script_options_json(timeout: Duration, options: &BrowserScriptOptions) -> Val
     }
     if let Some(scope) = &options.site_pack {
         value[SITE_PACK_OPTION] = scope.clone();
+        if let Some(after) = &options.site_pack_after {
+            value[SITE_PACK_AFTER_OPTION] = json!(after);
+        }
     }
     value
 }
+
+/// The `sessionEvalScript` option carrying [`BrowserScriptOptions::site_pack_after`].
+pub(crate) const SITE_PACK_AFTER_OPTION: &str = "sitePackAfter";
 
 /// The `sessionEvalScript` option of a site pack's run
 /// ([`BrowserScriptOptions::site_pack`]).
@@ -2154,6 +2183,7 @@ impl Default for BrowserScriptOptions {
             person_sign_in_site: None,
             terminal_view_host: None,
             site_pack: None,
+            site_pack_after: None,
             session_site_pack: None,
         }
     }

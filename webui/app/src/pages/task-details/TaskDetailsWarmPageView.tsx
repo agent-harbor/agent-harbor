@@ -11,6 +11,8 @@
 
 import { ErrorBoundary, For, Suspense, createEffect } from 'solid-js';
 
+import { format, t } from '@agent-harbor/webui-shared/l10n';
+
 import { TaskDetailsLoadingPageView, TaskDetailsPageView } from './TaskDetailsPageView';
 import type { TaskDetailsPagesVM } from './task-details-pages-vm';
 
@@ -47,7 +49,7 @@ function TaskDetailsPageFailed(props: { id: string; error: unknown; retry: () =>
       data-testid="task-details-page-failed"
       data-session-id={props.id}
     >
-      <p class="text-sm text-secondary">This page could not be shown.</p>
+      <p class="text-sm text-secondary">{format(t`This page could not be shown.`)}</p>
       <p class="max-w-prose text-xs text-muted">
         {String((props.error as Error)?.message ?? props.error)}
       </p>
@@ -57,7 +59,7 @@ function TaskDetailsPageFailed(props: { id: string; error: unknown; retry: () =>
         data-testid="task-details-page-retry"
         onClick={props.retry}
       >
-        Try again
+        {format(t`Try again`)}
       </button>
     </div>
   );

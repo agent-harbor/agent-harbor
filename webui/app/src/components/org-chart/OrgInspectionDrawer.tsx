@@ -22,13 +22,14 @@ import type {
   OrgRoleNode,
   WorkspaceOrgChartResponse,
 } from '@agent-harbor/rest-client';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 
 import {
   REQUEST_CATEGORIES,
   envelopeLabel,
   peopleHoldingRole,
   roleUtilisation,
-  UTILISATION_NOT_PER_PERSON,
+  UTILISATION_NOT_PER_PERSON_MSG,
   type Selection,
 } from '~/viewmodel/org-chart-vm';
 
@@ -38,8 +39,7 @@ export interface OrgInspectionDrawerProps {
   onClose: () => void;
 }
 
-const NOT_AVAILABLE_PROPOSALS =
-  'Not available: the projection does not include the approval proposals held at escalation gates.';
+const NOT_AVAILABLE_PROPOSALS = t`Not available: the projection does not include the approval proposals held at escalation gates.`;
 
 const Row = (props: { label: string; testId: string; children: any }) => (
   <div>
@@ -74,7 +74,7 @@ const RoleUtilisationLine = (props: { role: OrgRoleNode }) => {
           <div
             class="mt-1 h-1.5 overflow-hidden rounded bg-surface-hover"
             role="progressbar"
-            aria-label="Envelope used this month"
+            aria-label={format(t`Envelope used this month`)}
             aria-valuemin={0}
             aria-valuemax={100}
             aria-valuenow={Math.round(m().percent)}
@@ -94,12 +94,27 @@ const RoleDetails = (props: { role: OrgRoleNode; chart: WorkspaceOrgChartRespons
   const channels = () => [...new Set(holders().flatMap(person => person.channels))];
   return (
     <dl class="space-y-4">
-      <Row label="Granted request categories" testId="drawer-grants">
+      <Row label={format(t`Granted request categories`)} testId="drawer-grants">
         <Show
           when={!props.role.grantsAll}
-          fallback={<span>All categories (*): {REQUEST_CATEGORIES.join(', ')}</span>}
+          fallback={
+            <span>
+              {(() => {
+                const categories = REQUEST_CATEGORIES.join(', ');
+                return format(
+                  t({
+                    comment:
+                      'categories is a comma-separated list of request category identifiers.',
+                  })`All categories (*): ${categories}`,
+                );
+              })()}
+            </span>
+          }
         >
-          <Show when={props.role.grants.length > 0} fallback={<span>None</span>}>
+          <Show
+            when={props.role.grants.length > 0}
+            fallback={<span>{format(t({ ctx: 'request categories' })`None`)}</span>}
+          >
             <ul class="flex flex-wrap gap-1">
               <For each={props.role.grants}>
                 {grant => (
@@ -112,22 +127,22 @@ const RoleDetails = (props: { role: OrgRoleNode; chart: WorkspaceOrgChartRespons
           </Show>
         </Show>
       </Row>
-      <Row label="Held by" testId="drawer-holders">
+      <Row label={format(t`Held by`)} testId="drawer-holders">
         {holders().length > 0
           ? holders()
               .map(person => person.name ?? person.id)
               .join(', ')
-          : 'Nobody holds this role'}
+          : format(t`Nobody holds this role`)}
       </Row>
-      <Row label="Bound channels (of the people holding it)" testId="drawer-channels">
-        {channels().length > 0 ? channels().join(', ') : 'No channels bound'}
+      <Row label={format(t`Bound channels (of the people holding it)`)} testId="drawer-channels">
+        {channels().length > 0 ? channels().join(', ') : format(t`No channels bound`)}
       </Row>
-      <Row label="Spend envelope" testId="drawer-envelope">
+      <Row label={format(t`Spend envelope`)} testId="drawer-envelope">
         <span>{envelopeLabel(props.role.spendEnvelope)}</span>
         <RoleUtilisationLine role={props.role} />
       </Row>
-      <Row label="Held approval proposals" testId="drawer-proposals">
-        <span class="text-xs text-muted">{NOT_AVAILABLE_PROPOSALS}</span>
+      <Row label={format(t`Held approval proposals`)} testId="drawer-proposals">
+        <span class="text-xs text-muted">{format(NOT_AVAILABLE_PROPOSALS)}</span>
       </Row>
     </dl>
   );
@@ -143,11 +158,17 @@ const PersonDetails = (props: { person: OrgPersonNode; chart: WorkspaceOrgChartR
   };
   return (
     <dl class="space-y-4">
-      <Row label="Roles" testId="drawer-person-roles">
-        {props.person.roles.join(', ') || 'No roles'}
+      <Row label={format(t`Roles`)} testId="drawer-person-roles">
+        {props.person.roles.join(', ') || format(t`No roles`)}
       </Row>
-      <Row label="Granted request categories (through their roles)" testId="drawer-grants">
-        <Show when={grants().length > 0} fallback={<span>None</span>}>
+      <Row
+        label={format(t`Granted request categories (through their roles)`)}
+        testId="drawer-grants"
+      >
+        <Show
+          when={grants().length > 0}
+          fallback={<span>{format(t({ ctx: 'request categories' })`None`)}</span>}
+        >
           <ul class="flex flex-wrap gap-1">
             <For each={grants()}>
               {grant => (
@@ -159,17 +180,19 @@ const PersonDetails = (props: { person: OrgPersonNode; chart: WorkspaceOrgChartR
           </ul>
         </Show>
       </Row>
-      <Row label="Bound channels" testId="drawer-channels">
-        {props.person.channels.length > 0 ? props.person.channels.join(', ') : 'No channels bound'}
+      <Row label={format(t`Bound channels`)} testId="drawer-channels">
+        {props.person.channels.length > 0
+          ? props.person.channels.join(', ')
+          : format(t`No channels bound`)}
       </Row>
-      <Row label="Spend envelope" testId="drawer-envelope">
+      <Row label={format(t`Spend envelope`)} testId="drawer-envelope">
         <span>{envelopeLabel(props.person.spendEnvelope)}</span>
         <span class="mt-1 block text-xs text-muted" data-testid="drawer-utilisation">
-          {UTILISATION_NOT_PER_PERSON}
+          {format(UTILISATION_NOT_PER_PERSON_MSG)}
         </span>
       </Row>
-      <Row label="Held approval proposals" testId="drawer-proposals">
-        <span class="text-xs text-muted">{NOT_AVAILABLE_PROPOSALS}</span>
+      <Row label={format(t`Held approval proposals`)} testId="drawer-proposals">
+        <span class="text-xs text-muted">{format(NOT_AVAILABLE_PROPOSALS)}</span>
       </Row>
     </dl>
   );
@@ -195,16 +218,16 @@ export const OrgInspectionDrawer = (props: OrgInspectionDrawerProps) => {
       <div class="mb-4 flex items-start justify-between gap-2">
         <div>
           <p class="text-xs uppercase tracking-wider text-secondary">
-            {props.selection.kind === 'role' ? 'Role' : 'Person'}
+            {props.selection.kind === 'role' ? format(t`Role`) : format(t`Person`)}
           </p>
-          <h2 id="drawer-heading" class="text-lg font-semibold text-heading">
+          <h2 id="drawer-heading" class="text-lg font-semibold text-heading" dir="auto">
             {heading()}
           </h2>
         </div>
         <button
           type="button"
           class="rounded p-1 text-secondary hover:text-heading focus-ring"
-          aria-label="Close inspection drawer"
+          aria-label={format(t`Close inspection drawer`)}
           data-testid="drawer-close"
           onClick={() => props.onClose()}
         >
@@ -215,7 +238,10 @@ export const OrgInspectionDrawer = (props: OrgInspectionDrawerProps) => {
       <Show when={person()}>{p => <PersonDetails person={p()} chart={props.chart} />}</Show>
       <Show when={!role() && !person()}>
         <p class="text-sm text-secondary">
-          {props.selection.id} is not part of this workspace's organization.
+          {(() => {
+            const id = props.selection.id;
+            return format(t`${id} is not part of this workspace's organization.`);
+          })()}
         </p>
       </Show>
     </aside>
