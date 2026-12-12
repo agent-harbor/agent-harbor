@@ -1,0 +1,62 @@
+#+TITLE: an agent desktop capability cannot be bound to a named automation session, because the mint carries no endpoint
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-12
+  :observed_in: agent-harbor @ 185c8242c6
+  :area: crates/ah-core/src/desktop_input/scope.rs (bind_target), crates/ah-core/src/control_plane_wire.rs (MintDesktopCapabilityRequest)
+  :spec: =specs/Computer-Use/Computer-Use.md= "Application scope enforcement", point 4
+  :kind: gap
+  :severity: low
+  :source: the #515 session, 2026-12-12; accepted by its manager as failing closed
+  :END:
+
+* Observed
+
+  The scope policy refuses every agent request that names an automation
+  session (=CapabilityScope::bind_target=,
+  =crates/ah-core/src/desktop_input/scope.rs:806-818@185c8242c6=,
+  =ScopeRefusal::SessionNotBound=).
+
+  It refuses because of how a named session is reached and what the policy
+  binds:
+  - A named session is reached at the endpoint its registry entry records.
+    The policy cannot see that record.
+  - The capability binds only the endpoint it was minted with.
+  - =MintDesktopCapabilityRequest= (=crates/ah-core/src/control_plane_wire.rs:860-867=)
+    has no field for a session or an endpoint.
+
+  So an agent's accessibility verbs reach only the one endpoint its
+  capability binds, never a named automation session. This fails closed.
+
+* Expected
+
+  Point 4 of the spec section: the capability binds the endpoint. An agent
+  that needs a named session should be able to have that session's endpoint
+  bound, at the mint, by the daemon.
+
+* Evidence
+
+  The test =the_accessibility_endpoint_is_the_one_bound_at_the_mint=
+  (=scope.rs:1848=) passes at 185c8242c6
+  (=timeout 3000 cargo test -p ah-core --locked desktop=, exit 0). Its
+  named-session case asserts =SessionNotBound=.
+
+* Suggested direction
+
+  Spec first, since it changes the wire:
+  1. The mint names the automation session.
+  2. The daemon looks the session up in its own registry, at the mint, and
+     binds the recorded endpoint.
+  3. The native backend reports each session's endpoint, so the daemon can
+     do that.
+
+  Point 3 is the follow-up the manager filed with item 5 of the #515 review.
+
+* Related
+
+  - issues/2026-12-12-the-daemon-still-scopes-agent-desktop-capabilities-by-the-callers-app-claim-until-the-scope-policy-is-wired-security.org
+    (#515): the daemon half, which keeps registry lookups away from agent
+    requests.
+  - issues/2026-12-12-the-daemon-exits-when-a-desktop-request-names-an-automation-session-the-registry-does-not-hold.org

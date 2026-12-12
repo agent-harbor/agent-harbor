@@ -1,5 +1,5 @@
 diff --git a/crates/ah-server/src/desktop_input.rs b/crates/ah-server/src/desktop_input.rs
-index 8613dd7944..880fbfd3aa 100644
+index 8613dd7944..e32f412b96 100644
 --- a/crates/ah-server/src/desktop_input.rs
 +++ b/crates/ah-server/src/desktop_input.rs
 @@ -19,9 +19,15 @@
@@ -36,7 +36,7 @@ index 8613dd7944..880fbfd3aa 100644
  use ah_core::desktop_input::{
      CAPABILITY_VERBS, CODE_BACKEND_UNAVAILABLE, CODE_BAD_REQUEST, CODE_GRANT_MISSING,
      CODE_INTERNAL, CODE_KILL_SWITCH, CODE_NOT_AUTHORIZED, CODE_RATE_LIMITED, DesktopClass,
-@@ -206,9 +217,59 @@ pub trait DesktopBackend: Send + Sync {
+@@ -206,9 +217,61 @@ pub trait DesktopBackend: Send + Sync {
      /// the prompt is raised. Implementations must not block on the user.
      fn request_grant(&self, grant: Grant) -> RequestOutcome;
  
@@ -74,8 +74,10 @@ index 8613dd7944..880fbfd3aa 100644
 +    /// under each point, the application holding keyboard focus, the owner of
 +    /// the accessibility tree or of the window, or the running applications,
 +    /// each with its pid and OS-reported application id. Never the request's
-+    /// `app`. The default refuses.
-+    fn resolve(&self, _op: &DesktopOp) -> Result<Resolution, DesktopBackendError> {
++    /// `app`. Resolving a tree owner or an element's window may contact the
++    /// accessibility endpoint, so this is async, like [`Self::act`]. The
++    /// default refuses.
++    async fn resolve(&self, _op: &DesktopOp) -> Result<Resolution, DesktopBackendError> {
 +        Err(DesktopBackendError::Unavailable(
 +            "this desktop backend does not resolve application scope".to_string(),
 +        ))
@@ -98,7 +100,7 @@ index 8613dd7944..880fbfd3aa 100644
  }
  
  /// Whether this daemon is the process a desktop request may be served by
-@@ -265,6 +326,14 @@ pub struct FakeBackend {
+@@ -265,6 +328,14 @@ pub struct FakeBackend {
      /// The data a verb answers with, keyed by the verb's name. A verb with no
      /// entry answers with its line and no data.
      outputs: Mutex<HashMap<&'static str, serde_json::Value>>,
@@ -113,7 +115,7 @@ index 8613dd7944..880fbfd3aa 100644
  }
  
  /// One grant prompt request the fake received: the process that made it (the
-@@ -275,11 +344,13 @@ pub struct FakeGrantRequest {
+@@ -275,11 +346,13 @@ pub struct FakeGrantRequest {
      pub grant: Grant,
  }
  
@@ -128,7 +130,7 @@ index 8613dd7944..880fbfd3aa 100644
  }
  
  impl FakeBackend {
-@@ -290,7 +361,21 @@ impl FakeBackend {
+@@ -290,7 +363,21 @@ impl FakeBackend {
  
      /// A backend whose two grants are as given.
      pub fn with_grants(accessibility: GrantState, screen_recording: GrantState) -> Arc<Self> {
@@ -151,7 +153,7 @@ index 8613dd7944..880fbfd3aa 100644
              accessibility: Mutex::new(accessibility),
              screen_recording: Mutex::new(screen_recording),
              calls: Mutex::new(Vec::new()),
-@@ -298,7 +383,21 @@ impl FakeBackend {
+@@ -298,7 +385,21 @@ impl FakeBackend {
              granted_on_prompt: Mutex::new(HashSet::new()),
              asked: Mutex::new(HashSet::new()),
              outputs: Mutex::new(HashMap::new()),
@@ -174,7 +176,7 @@ index 8613dd7944..880fbfd3aa 100644
      }
  
      /// Make `grant` given once its prompt is raised, as the user answering the
-@@ -371,6 +470,49 @@ impl DesktopBackend for FakeBackend {
+@@ -371,6 +472,49 @@ impl DesktopBackend for FakeBackend {
      }
  
      async fn act(&self, op: &DesktopOp) -> Result<DesktopOutput, DesktopBackendError> {
@@ -184,7 +186,7 @@ index 8613dd7944..880fbfd3aa 100644
 +    fn scope_enforcement(&self) -> Option<u32> {
 +        // The literal version this fake implements, never the policy's
 +        // constant: a bump of the policy stops it until it is taught the change.
-+        self.enforces_scope.then_some(1)
++        self.enforces_scope.then_some(2)
 +    }
 +
 +    fn captures_root(&self) -> Option<PathBuf> {
@@ -192,7 +194,7 @@ index 8613dd7944..880fbfd3aa 100644
 +        Some(std::env::temp_dir().join("ah-fake-desktop-captures"))
 +    }
 +
-+    fn resolve(&self, op: &DesktopOp) -> Result<Resolution, DesktopBackendError> {
++    async fn resolve(&self, op: &DesktopOp) -> Result<Resolution, DesktopBackendError> {
 +        match reach(op) {
 +            Reach::Targets(kinds) => Ok(Resolution::Targets(
 +                lock(&self.targets).clone().unwrap_or_else(|| vec![None; kinds.len()]),
@@ -224,7 +226,7 @@ index 8613dd7944..880fbfd3aa 100644
          let grant = grant_for(op);
          let state = self.state_of(grant);
          if state != GrantState::Granted {
-@@ -379,6 +521,7 @@ impl DesktopBackend for FakeBackend {
+@@ -379,6 +523,7 @@ impl DesktopBackend for FakeBackend {
          lock(&self.calls).push(FakeCall {
              caller_pid: std::process::id(),
              op: op.clone(),
@@ -232,7 +234,7 @@ index 8613dd7944..880fbfd3aa 100644
          });
          let message = fake_message(op);
          Ok(match lock(&self.outputs).get(op.verb()) {
-@@ -541,7 +684,7 @@ pub struct ConsentRequest {
+@@ -541,7 +686,7 @@ pub struct ConsentRequest {
      pub session_id: String,
      /// The agent's label, from the capability's mint.
      pub agent: String,
@@ -241,7 +243,7 @@ index 8613dd7944..880fbfd3aa 100644
      pub apps: Vec<String>,
  }
  
-@@ -706,7 +849,9 @@ pub struct CapabilitySpec {
+@@ -706,7 +851,9 @@ pub struct CapabilitySpec {
      pub agent: String,
      /// `read`, `input`, or both.
      pub verbs: Vec<String>,
@@ -252,7 +254,7 @@ index 8613dd7944..880fbfd3aa 100644
      pub apps: Vec<String>,
      pub ttl: Duration,
  }
-@@ -716,22 +861,33 @@ struct Capability {
+@@ -716,22 +863,33 @@ struct Capability {
      session_id: String,
      agent: String,
      verbs: Vec<String>,
@@ -294,7 +296,7 @@ index 8613dd7944..880fbfd3aa 100644
  /// The digest a capability is stored under. The token itself is never kept.
  fn digest(token: &str) -> String {
      hex::encode(Sha256::digest(token.as_bytes()))
-@@ -869,9 +1025,18 @@ impl DesktopService {
+@@ -869,9 +1027,18 @@ impl DesktopService {
      ///
      /// # Errors
      ///
@@ -315,7 +317,7 @@ index 8613dd7944..880fbfd3aa 100644
          if spec.session_id.trim().is_empty() {
              return Err("a capability names a session".to_string());
          }
-@@ -892,13 +1057,21 @@ impl DesktopService {
+@@ -892,13 +1059,21 @@ impl DesktopService {
              return Err("the desktop kill switch is on; run `ah desktop resume`".to_string());
          }
          let token = new_token();
@@ -339,20 +341,28 @@ index 8613dd7944..880fbfd3aa 100644
                  expires_at: now + spec.ttl,
              },
          );
-@@ -969,46 +1142,93 @@ impl DesktopService {
+@@ -969,46 +1144,124 @@ impl DesktopService {
              return Err(refusal);
          }
  
 +        // #515: an agent acts only within its capability's application scope,
-+        // decided on what the OS reports the request would reach. This runs
-+        // before `commit`, so a refused request spends no budget and raises
-+        // no indicator.
++        // decided on what the OS reports the request would reach. The check
++        // spends the session's budget first, so refused requests cannot probe
++        // the desktop at an unthrottled rate; a refused request raises no
++        // indicator. Its audit record names the application the OS reported.
 +        let admission = match caller {
 +            Caller::User => None,
-+            Caller::Agent => match self.admit_scope(session_id, capability, &op) {
++            Caller::Agent => match self.admit_scope(session_id, capability, &op).await {
 +                Ok(admission) => Some(admission),
-+                Err(refusal) => {
-+                    self.audit(session_id, caller.label(), &op, Err(&refusal), facts.pid);
++                Err((refusal, reported)) => {
++                    self.write_audit(
++                        session_id,
++                        caller.label(),
++                        &op,
++                        Err(&refusal),
++                        facts.pid,
++                        reported,
++                    );
 +                    return Err(refusal);
 +                }
 +            },
@@ -426,32 +436,55 @@ index 8613dd7944..880fbfd3aa 100644
 +    /// The application scope check for an agent (#515): the backend reads from
 +    /// the OS which processes `op` would reach, and the capability's scope
 +    /// admits or refuses that. The request's `app` is only a claim the OS must
-+    /// confirm. Every refusal is `not-authorized`.
-+    fn admit_scope(
++    /// confirm. Every scope refusal is `not-authorized`, with a message that
++    /// names nothing outside the scope; the refusal comes with the application
++    /// the OS reported, for the audit record only.
++    async fn admit_scope(
 +        &self,
 +        session_id: &str,
 +        capability: &str,
 +        op: &DesktopOp,
-+    ) -> Result<Admission, DesktopRefusal> {
++    ) -> Result<Admission, (DesktopRefusal, Option<String>)> {
++        let unreported =
++            |refusal: DesktopRefusal| -> (DesktopRefusal, Option<String>) { (refusal, None) };
 +        let scope = {
-+            let state = lock(&self.state);
-+            check_capability(&state, self.clock.now(), session_id, capability, op)?
++            let now = self.clock.now();
++            let mut state = lock(&self.state);
++            let scope = check_capability(&state, now, session_id, capability, op)
++                .map_err(unreported)?
 +                .scope
-+                .clone()
++                .clone();
++            // Spent before the scope is decided, so a refused request is
++            // charged too: each one costs the backend an OS query.
++            take_budget(&mut state, self.rate, session_id, now).map_err(unreported)?;
++            scope
 +        };
-+        let refused =
-+            |refusal: ScopeRefusal| DesktopRefusal::new(CODE_NOT_AUTHORIZED, refusal.to_string());
++        let refused = |refusal: ScopeRefusal| {
++            let reported = match &refusal {
++                ScopeRefusal::OutOfScope { app_id, .. } => app_id.clone(),
++                ScopeRefusal::ClaimMismatch { actual, .. } => actual.clone(),
++                _ => None,
++            };
++            (
++                DesktopRefusal::new(CODE_NOT_AUTHORIZED, refusal.to_string()),
++                reported,
++            )
++        };
 +        // The rules that need only the request first: resolving an
 +        // accessibility verb contacts its endpoint.
 +        scope.check_request(op).map_err(refused)?;
-+        let resolution = self.backend.resolve(op).map_err(backend_refusal)?;
++        let resolution = self
++            .backend
++            .resolve(op)
++            .await
++            .map_err(|error| (backend_refusal(error), None::<String>))?;
 +        scope.admit(op, &resolution).map_err(refused)
 +    }
 +
      /// The kill switch's state change. `stop` revokes every capability and
      /// forgets every consent, so the next agent input asks again.
      fn set_killed(&self, stop: bool) -> String {
-@@ -1047,7 +1267,7 @@ impl DesktopService {
+@@ -1047,7 +1300,7 @@ impl DesktopService {
              let entry = check_capability(&state, self.clock.now(), session_id, capability, op)?;
              (
                  entry.agent.clone(),
@@ -460,7 +493,28 @@ index 8613dd7944..880fbfd3aa 100644
                  state.consented.contains(session_id),
              )
          };
-@@ -1138,7 +1358,8 @@ impl DesktopService {
+@@ -1106,16 +1359,10 @@ impl DesktopService {
+             return Ok(());
+         }
+         // Every desktop verb spends the session's budget, so an agent cannot
+-        // pass its input limit by reading the screen instead.
+-        let bucket = state
+-            .buckets
+-            .entry(session_id.to_string())
+-            .or_insert_with(|| Bucket::full(self.rate, now));
+-        if !bucket.take(self.rate, now) {
+-            return Err(DesktopRefusal::new(
+-                CODE_RATE_LIMITED,
+-                "too many desktop requests for this session; wait a moment and retry",
+-            ));
++        // pass its input limit by reading the screen instead. An agent's
++        // request spent it before its scope was decided (`admit_scope`).
++        if caller == Caller::User {
++            take_budget(&mut state, self.rate, session_id, now)?;
+         }
+         // The visible indicator is for input only: a pointer that moves or text
+         // that is typed. Reads and captures do not raise it.
+@@ -1138,7 +1385,8 @@ impl DesktopService {
      }
  
      /// One audit record. `outcome` is `Ok` with the typed text's length, if
@@ -470,7 +524,7 @@ index 8613dd7944..880fbfd3aa 100644
      fn audit(
          &self,
          session_id: &str,
-@@ -1146,6 +1367,45 @@ impl DesktopService {
+@@ -1146,6 +1394,45 @@ impl DesktopService {
          op: &DesktopOp,
          outcome: Result<Option<usize>, &DesktopRefusal>,
          peer_pid: Option<i32>,
@@ -516,7 +570,7 @@ index 8613dd7944..880fbfd3aa 100644
      ) {
          let (outcome, code, text_len) = match outcome {
              Ok(text_len) => ("performed", None, text_len),
-@@ -1155,7 +1415,7 @@ impl DesktopService {
+@@ -1155,7 +1442,7 @@ impl DesktopService {
              session_id: session_id.to_string(),
              caller,
              verb: op.verb(),
@@ -525,10 +579,31 @@ index 8613dd7944..880fbfd3aa 100644
              outcome,
              code,
              text_len,
-@@ -1164,6 +1424,21 @@ impl DesktopService {
+@@ -1164,6 +1451,42 @@ impl DesktopService {
      }
  }
  
++/// Spend one unit of `session_id`'s rate budget, or refuse with `rate-limited`.
++fn take_budget(
++    state: &mut State,
++    rate: RateLimit,
++    session_id: &str,
++    now: Instant,
++) -> Result<(), DesktopRefusal> {
++    let bucket = state
++        .buckets
++        .entry(session_id.to_string())
++        .or_insert_with(|| Bucket::full(rate, now));
++    if bucket.take(rate, now) {
++        Ok(())
++    } else {
++        Err(DesktopRefusal::new(
++            CODE_RATE_LIMITED,
++            "too many desktop requests for this session; wait a moment and retry",
++        ))
++    }
++}
++
 +/// The refusal a backend error becomes, for a resolution or an action.
 +fn backend_refusal(error: DesktopBackendError) -> DesktopRefusal {
 +    match error {
@@ -547,7 +622,7 @@ index 8613dd7944..880fbfd3aa 100644
  /// The refusal for input while `stop-all` is in effect.
  fn kill_switch_refusal() -> DesktopRefusal {
      DesktopRefusal::new(
-@@ -1173,8 +1448,9 @@ fn kill_switch_refusal() -> DesktopRefusal {
+@@ -1173,8 +1496,9 @@ fn kill_switch_refusal() -> DesktopRefusal {
  }
  
  /// The live capability `capability` names for `session_id` and `op`: it
@@ -573,7 +648,7 @@ index 199c82c293..919fcf0d9b 100644
              ttl: std::time::Duration::from_secs(request.ttl_secs),
          })
 diff --git a/crates/ah-server/tests/desktop_rpc_authorization.rs b/crates/ah-server/tests/desktop_rpc_authorization.rs
-index c2d8075e0b..2c3e1c616d 100644
+index c2d8075e0b..48d9c4db39 100644
 --- a/crates/ah-server/tests/desktop_rpc_authorization.rs
 +++ b/crates/ah-server/tests/desktop_rpc_authorization.rs
 @@ -939,6 +939,7 @@ async fn an_unknown_grant_name_is_refused_without_a_prompt() {
@@ -663,7 +738,7 @@ index c2d8075e0b..2c3e1c616d 100644
          })
          .await;
      }
-@@ -1217,3 +1238,173 @@ mod observation_and_capture {
+@@ -1217,3 +1238,206 @@ mod observation_and_capture {
          assert_eq!(consent.requests().len(), 1, "one question per session");
      }
  }
@@ -813,6 +888,39 @@ index c2d8075e0b..2c3e1c616d 100644
 +                "{}",
 +                output.display()
 +            );
++        })
++        .await;
++    }
++
++    /// A scope refusal tells the agent nothing about the application it hit,
++    /// and spends the session's budget, so the desktop cannot be mapped
++    /// through refused requests at an unthrottled rate.
++    #[tokio::test(flavor = "multi_thread")]
++    async fn a_scope_refusal_names_no_other_application_and_spends_the_budget() {
++        let daemon = Daemon::granted(true);
++        let backend = daemon.backend.clone();
++        backend.set_targets(vec![Some(terminal())]);
++        with_socket(Some(daemon.service.clone()), true, |socket| async move {
++            let token = mint_scoped(&socket, "ses-probe", &[CAPABILITY_INPUT], &[NOTES]).await;
++            let mut refusals = 0;
++            loop {
++                let reply =
++                    sandboxed::desktop(&socket, "ses-probe", &token, &click(10.0, 10.0)).await;
++                if code_of(&reply) == CODE_RATE_LIMITED {
++                    break;
++                }
++                assert_eq!(code_of(&reply), CODE_NOT_AUTHORIZED, "{reply:?}");
++                let message = String::from_utf8_lossy(&reply.message).into_owned();
++                assert!(!message.contains(TERMINAL), "{message}");
++                assert!(!message.contains("420"), "{message}");
++                refusals += 1;
++                assert!(
++                    refusals <= 50,
++                    "refused requests never ran into the rate limit"
++                );
++            }
++            assert!(refusals > 0, "the first refusal was already rate-limited");
++            assert!(backend.calls().is_empty(), "{:?}", backend.calls());
 +        })
 +        .await;
 +    }

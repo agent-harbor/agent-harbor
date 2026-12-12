@@ -1,0 +1,87 @@
+#+TITLE: SECURITY: an unscoped agent desktop capability reaches every application, and its input is not bound to the checked target
+
+* Issue
+  :PROPERTIES:
+  :status: provisional (awaiting decision)
+  :recorded: 2026-12-12
+  :observed_in: agent-harbor @ 185c8242c6 (code reading during the #515 fix; not run)
+  :area: crates/ah-core/src/desktop_input/scope.rs (AppScope::Any, Reached::Any), crates/ah-core/src/control_plane_wire.rs (MintDesktopCapabilityRequest)
+  :spec: =specs/Computer-Use/Computer-Use.md= "Application scope enforcement", points 1 to 3
+  :kind: design
+  :severity: medium (latent: nothing mints an agent capability in production yet)
+  :source: fleet-review-1's review of d25a3c7e54 ("an empty app list must mean nothing"), and the #515 session's question to its manager, 2026-12-12
+  :class: security
+  :security: true
+  :END:
+
+* Observed
+
+  - =MintDesktopCapabilityRequest= (=crates/ah-core/src/control_plane_wire.rs:854-867@185c8242c6=)
+    documents =apps= as "an empty list means any application".
+  - =AppScope::parse= (=crates/ah-core/src/desktop_input/scope.rs:401-403=)
+    turns an empty list into =AppScope::Any=.
+  - Under =Any=, admission yields =Reached::Any= (:774, :792). The policy
+    still checks:
+    - the request's claim against the OS report;
+    - the endpoint;
+    - the capture directory.
+
+    It checks no application.
+  - The spec binds delivery to the admitted process only under a scope
+    (point 3). An unscoped capability's input goes wherever the OS routes it
+    when it is posted, which may be a window other than the one checked.
+
+  Consequence (inferred):
+  - A mint that leaves =apps= empty, by omission or by a caller's mistake,
+    grants input to the whole desktop.
+  - The consent question shows no application for it.
+
+* Expected
+
+  Not specified. Proposed:
+  - an empty list grants nothing;
+  - reaching every application needs an explicit "any application" in the
+    mint, which the consent question states in words;
+  - unscoped input is also delivered to the process the admission resolved.
+
+* Evidence
+
+  Inferred from reading; nothing beyond =ah-core='s own tests was run.
+  - Read =scope.rs= and =control_plane_wire.rs= at 185c8242c6.
+  - =timeout 3000 cargo test -p ah-core --locked desktop= at 185c8242c6
+    exits 0.
+  - Its key-combination test asserts that an unscoped capability is not
+    restricted, as designed.
+
+* Related
+
+  - issues/2026-12-12-the-daemon-still-scopes-agent-desktop-capabilities-by-the-callers-app-claim-until-the-scope-policy-is-wired-security.org
+    (#515).
+  - issues/2026-12-12-a-desktop-capabilitys-application-scope-trusts-the-id-each-application-declares-for-itself-security.org
+
+* Confirmation
+
+  Not yet confirmed. One assertion per claim, each a unit test in
+  =crates/ah-core/src/desktop_input/scope.rs=:
+  1. Mint with =apps: []=, then admit a click on a window the OS reports as
+     =com.apple.Terminal=. The test asserts a refusal; it fails today,
+     because the click is admitted.
+  2. Admit under =AppScope::Any=. The test asserts that the admission names
+     the resolved pid; it fails today, because it yields =Reached::Any=.
+
+* Decision needed
+
+  For the owner. The two reviews disagree:
+  - fleet-review-1 asks that an empty list mean nothing;
+  - the #515 session's manager answered, 2026-12-12: "Don't change unscoped
+    behaviour in this task."
+
+  The options are:
+  1. An empty list grants nothing, and "any application" is a named grant in
+     the mint and the consent question. This is a wire and consent change:
+     spec first.
+  2. Keep an empty list as any application, and state it in the consent
+     question.
+
+  Separately: should unscoped input also be bound to the resolved pid? That
+  costs the native backend a process-addressed path for every verb.

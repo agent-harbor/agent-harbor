@@ -1,0 +1,77 @@
+#+TITLE: the daemon exits when a desktop request names an automation session the registry does not hold
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-12
+  :observed_in: agent-harbor @ d25a3c7e54 (code reading during the #515 fix; not run)
+  :area: crates/ah-cli/src/use_cmd/desktop/session.rs, crates/ah-cli/src/use_cmd/desktop/provider.rs, crates/ah-cli/src/daemon/desktop_input.rs
+  :kind: divergence
+  :severity: medium
+  :source: the #515 session's reading of the native desktop backend, 2026-12-12
+  :class: reliability
+  :END:
+
+* Observed
+
+  =resolve_target_session= (=crates/ah-cli/src/use_cmd/desktop/session.rs:2026-2050@d25a3c7e54=)
+  calls =std::process::exit(EXIT_UNAVAILABLE)= in two cases:
+  - an explicit session name the registry does not hold (:2032);
+  - =AH_DESKTOP_SESSION= names a missing session (:2047).
+
+  =resolve_existing_target_session= exits the same way (:1922), and so does
+  =exit_session_not_found= (:2663).
+
+  These are CLI helpers, but the daemon calls them too:
+  1. On macOS every desktop verb goes through the daemon (=routed()=,
+     =crates/ah-cli/src/use_cmd/desktop/daemon_input.rs:71=).
+  2. Its native backend (=crates/ah-cli/src/daemon/desktop_input.rs:236-270=)
+     opens a Mac2 session (=provider.rs:384-391=).
+  3. That calls =resolve_or_create_target_session= (=session.rs:1871=, the
+     call at :1888).
+  4. That calls =resolve_target_session=.
+
+  Consequence (inferred): a desktop request naming an invented session ends
+  the daemon, and with it every session the daemon serves. Today only a
+  user's request can do this. An agent's could once agent capabilities are
+  minted, unless the daemon half of #515 lands first, since it refuses
+  named sessions for agents.
+
+* Expected
+
+  AGENTS.md, "Code quality guidelines": "raise/return errors instead of
+  terminating the program".
+
+  A request with an unknown session is refused with an error its client sees.
+  The CLI maps that error to exit 69 at its own top level, and the daemon
+  keeps running.
+
+* Evidence
+
+  Inferred from reading at d25a3c7e54; nothing was run. The path runs on
+  macOS only, and this session does not build =ah-cli=. The cited lines are
+  unchanged at 185c8242c6, which touches only =ah-core= and the spec.
+
+* Suggested direction
+
+  - The helpers return a typed "session not found" error.
+  - Only the CLI's =main= turns it into =EXIT_UNAVAILABLE=.
+  - The daemon maps it to a refusal.
+
+* Related
+
+  - issues/2026-12-10-automation-session-lifecycle-exit-code-table-says-info-on-a-missing-entity-exits-2-while-the-same-spec-and-the-code-exit-69.org:
+    the exit code for a missing entity.
+  - issues/2026-12-12-the-daemon-still-scopes-agent-desktop-capabilities-by-the-callers-app-claim-until-the-scope-policy-is-wired-security.org
+    (#515).
+  - issues/2026-12-12-an-agent-desktop-capability-cannot-be-bound-to-a-named-automation-session-because-the-mint-carries-no-endpoint.org
+
+* Confirmation
+
+  Not yet confirmed. One assertion per claim:
+  1. A unit test runs =resolve_or_create_target_session(Some("invented-missing"), false, None)=
+     against an empty registry, in a child process, and asserts it returns
+     =Err=. It fails today, because the child exits with status 69.
+  2. A macOS daemon test sends =tree= naming the session =invented-missing=,
+     then a second request, and asserts the second is answered. It fails
+     today if the first ended the daemon.

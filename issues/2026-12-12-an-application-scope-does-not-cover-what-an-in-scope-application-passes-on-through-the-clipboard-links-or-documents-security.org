@@ -1,0 +1,69 @@
+#+TITLE: SECURITY: an application scope does not cover what an in-scope application passes on, through the clipboard, links or documents
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-12
+  :observed_in: agent-harbor @ 185c8242c6 (code reading during the #515 fix; not run)
+  :area: crates/ah-core/src/desktop_input/scope.rs (key_refusal), specs/Computer-Use/Computer-Use.md
+  :spec: =specs/Computer-Use/Computer-Use.md= "Application scope enforcement", point 2 and the limits after point 7
+  :kind: gap
+  :severity: medium (latent: nothing mints an agent capability in production yet)
+  :source: fleet-review-1's review of d25a3c7e54 (paste reads the shared clipboard; in-scope hand-offs unspecified), 2026-12-12
+  :class: security
+  :security: true
+  :END:
+
+* Observed
+
+  Under a scope, =key_refusal= (=crates/ah-core/src/desktop_input/scope.rs:340@185c8242c6=)
+  refuses two kinds of key combination:
+  - the keyboard's clipboard combinations (copy, cut, paste);
+  - the system's own shortcuts.
+
+  That closes the keyboard's paths only. The other paths remain:
+  - Paste from the Edit menu or a context menu, through =action= on an
+    in-scope menu item. It reads the shared pasteboard, which holds whatever
+    another application last put there.
+  - Copy, the same way. It leaves in-scope data where other applications can
+    read it.
+  - A link or document opened in the in-scope application can start another
+    application, which may take keyboard focus. The scope refuses input to
+    that application from then on, but it has started, with what was passed
+    to it.
+  - On X11, a middle click pastes the primary selection.
+
+* Expected
+
+  Not specified. The spec lists it as a limit. Proposed:
+  - The consent question says that a scoped application can pass data on
+    and start other applications.
+  - A scoped agent runs in an isolated session with its own pasteboard (the
+    isolated macOS session).
+  - Optionally, the daemon replaces the pasteboard's contents while a scoped
+    capability is live.
+
+* Evidence
+
+  Inferred from reading; the menu paths were not run. What was run:
+  - At 185c8242c6, =a_key_combination_the_system_or_the_clipboard_handles_is_refused_under_a_scope=
+    passes (=timeout 3000 cargo test -p ah-core --locked desktop=, exit 0).
+  - Each mutation that admits a clipboard or system combination turns it
+    red.
+
+* Related
+
+  - issues/2026-12-12-the-daemon-still-scopes-agent-desktop-capabilities-by-the-callers-app-claim-until-the-scope-policy-is-wired-security.org
+    (#515).
+  - issues/2026-12-12-a-desktop-capabilitys-application-scope-trusts-the-id-each-application-declares-for-itself-security.org
+
+* Confirmation
+
+  Not yet confirmed. A macOS test confirms it:
+  1. put a marker string on the pasteboard from another process;
+  2. under an agent capability scoped to TextEdit, press TextEdit's
+     Edit > Paste menu item through =action=;
+  3. read the document back with =text=.
+
+  The test asserts the marker is absent. It fails today if the read returns
+  the marker.

@@ -1,0 +1,65 @@
+#+TITLE: SECURITY: off macOS, desktop verbs run in the caller's own process, so no capability or application scope applies
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-12
+  :observed_in: agent-harbor @ 185c8242c6 (code reading during the #515 fix; not run)
+  :area: crates/ah-cli/src/use_cmd/desktop/daemon_input.rs, crates/ah-cli/src/daemon/desktop_input.rs, specs/CLI/desktop.md
+  :spec: =specs/Computer-Use/Computer-Use.md= DMI-AREQ1 and "Application scope enforcement"; =specs/CLI/desktop.md=
+  :kind: gap
+  :severity: medium (whether a Linux or Windows agent sandbox can reach a display is unchecked)
+  :source: fleet-review-1's review of d25a3c7e54 (off macOS the commands never go through the daemon), 2026-12-12
+  :class: security
+  :security: true
+  :END:
+
+* Observed
+
+  - =routed()= (=crates/ah-cli/src/use_cmd/desktop/daemon_input.rs:71@185c8242c6=)
+    is true only on macOS, or with =AH_DESKTOP_INPUT_VIA_DAEMON=1=.
+  - =service_for_this_daemon= (=crates/ah-cli/src/daemon/desktop_input.rs:36=)
+    returns =None= off macOS (:62-66).
+  - =specs/CLI/desktop.md:127= says: "Linux and Windows are unchanged."
+
+  So on Linux and Windows, =ah desktop= drives the display from the
+  caller's own process, with whatever access that process has. None of
+  DMI-AREQ1's checks runs: capability, application scope, consent, kill
+  switch, audit.
+
+  Consequence (inferred): an agent whose sandbox can connect to the display
+  can drive every application on it, whatever capability it holds. That
+  covers an X11 or Wayland socket, an at-spi bus, or a Windows desktop
+  session.
+
+* Expected
+
+  DMI-AREQ1 says an agent's desktop input goes through the daemon. For Linux
+  and Windows this is not specified. Proposed, one of:
+  - route those platforms' verbs through the daemon too;
+  - refuse desktop verbs from an agent sandbox off macOS, and deny the
+    display sockets in that sandbox.
+
+* Evidence
+
+  Inferred from reading at 185c8242c6; nothing was run. This session does
+  not build =ah-cli=, and it has no display.
+
+* Related
+
+  - issues/2026-12-11-the-third-party-confinement-profile-hides-only-home-so-the-hosts-session-d-bus-ssh-agent-and-display-sockets-stay-connectable-security.org:
+    whether a sandbox can reach the display.
+  - issues/2026-12-12-an-agent-sandbox-with-network-reaches-the-loopback-appium-endpoint-and-drives-the-desktop-without-the-daemon-security.org:
+    the macOS way around the daemon.
+  - issues/2026-12-12-the-daemon-still-scopes-agent-desktop-capabilities-by-the-callers-app-claim-until-the-scope-policy-is-wired-security.org
+    (#515).
+
+* Confirmation
+
+  Not yet confirmed. A Linux test confirms it:
+  1. start a nested display (Xvfb, or a headless Wayland compositor);
+  2. run a sandboxed agent whose environment names that display;
+  3. inside it, run =ah desktop key return=.
+
+  The test asserts the request is refused. It fails today if the key event
+  reaches the display.

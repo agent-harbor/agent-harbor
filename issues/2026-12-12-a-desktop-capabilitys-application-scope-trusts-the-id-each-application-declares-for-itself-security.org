@@ -1,0 +1,81 @@
+#+TITLE: SECURITY: a desktop capability's application scope trusts the id each application declares for itself
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-12
+  :observed_in: agent-harbor @ 185c8242c6 (code reading during the #515 fix; not run)
+  :area: crates/ah-core/src/desktop_input/scope.rs (OsApp, AppScope::contains), specs/Computer-Use/Computer-Use.md
+  :spec: =specs/Computer-Use/Computer-Use.md= "Application scope enforcement", point 1 and the limits after point 7
+  :kind: design
+  :severity: high (latent: nothing mints an agent capability in production yet)
+  :source: fleet-review-1's review of d25a3c7e54 (app ids self-declared), and the #515 session's question to its manager, 2026-12-12
+  :class: security
+  :security: true
+  :END:
+
+* Observed
+
+  The scope policy decides on the application id the OS reports for a
+  process (=OsApp::app_id=, =crates/ah-core/src/desktop_input/scope.rs:100-111@185c8242c6=).
+  It compares that id exactly with the ids the capability names
+  (=AppScope::contains=, :417-422).
+
+  On every platform, that id is chosen by whoever builds or starts the
+  application, not by the OS:
+  - macOS: =CFBundleIdentifier= in the bundle's =Info.plist=. The code
+    signature seals it, but any signer can sign a bundle that declares
+    =com.apple.Notes=, an ad hoc signature included.
+  - Linux: the client sets its own Wayland =xdg_toplevel.set_app_id= or X11
+    =WM_CLASS=.
+  - Windows: an unpackaged process sets its own AppUserModelID.
+
+  Consequence (inferred): a process that declares a scoped id is inside the
+  scope. Take a copy of Terminal re-identified as =com.apple.Notes=, signed ad
+  hoc and launched with =open -n=. It would receive the input of a capability
+  scoped to Notes, and type it into a shell.
+
+* Expected
+
+  Not specified. =specs/Computer-Use/Computer-Use.md= point 1 says where each
+  platform's id comes from and who sets it, and lists this as a limit.
+  Proposed:
+  - On macOS, pin each scoped application to a code-signing requirement as
+    well as an id:
+    - at the mint, record the installed application's team id or designated
+      requirement;
+    - at admission, get the process's code object by audit token
+      (=SecCodeCopyGuestWithAttributes= with =kSecGuestAttributeAudit=);
+    - check it against that requirement with =SecCodeCheckValidity=.
+  - Where identity cannot be attested, mint no application scope for an
+    agent. This covers Linux application ids and unpackaged Windows
+    processes.
+  - The consent question names the signer as well as the id.
+
+* Evidence
+
+  Inferred from reading; nothing was run. Read:
+  - =crates/ah-core/src/desktop_input/scope.rs= at 185c8242c6;
+  - point 1 of the spec section, which 185c8242c6 extends.
+
+  The policy's own tests pass at 185c8242c6 (=timeout 3000 cargo test -p
+  ah-core --locked desktop=, exit 0). They take the reported id as given.
+
+* Related
+
+  - issues/2026-12-12-the-daemon-still-scopes-agent-desktop-capabilities-by-the-callers-app-claim-until-the-scope-policy-is-wired-security.org
+    (#515): the backend that reads these ids from the OS.
+  - issues/2026-12-12-an-unscoped-agent-desktop-capability-reaches-every-application-and-its-input-is-not-bound-to-the-checked-target-security.org
+
+* Confirmation
+
+  Not yet confirmed. A macOS test confirms it:
+  1. copy =TextEdit.app=, set its =CFBundleIdentifier= to =com.apple.Notes=,
+     and sign it ad hoc (=codesign --force --deep -s -=);
+  2. launch it with =open -n= and bring it to the front;
+  3. confirm that the frontmost application reports =com.apple.Notes=;
+  4. admit a =key return= under a capability scoped to =com.apple.Notes=, with
+     that report.
+
+  The test asserts the key is refused. It fails while the report reads
+  =com.apple.Notes= and the request is admitted.
