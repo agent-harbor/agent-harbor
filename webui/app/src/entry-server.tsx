@@ -9,6 +9,8 @@ import { getRequestEvent } from 'solid-js/web';
 
 import { format, localizerForRequest, verbatim } from '@agent-harbor/webui-shared/l10n';
 
+import { appCatalogs } from './lib/l10n-catalogs';
+
 import { motionBootScript, themeBootScript } from '@agent-harbor/webui-shared/lib/ui-settings';
 
 // The saved theme (`ui.theme`) and motion (`ui.motion`, `ui.motionSpeed`) on
@@ -25,7 +27,7 @@ const BOOT = themeBootScript() + motionBootScript();
  */
 function documentLocale(): { lang: string; dir: 'ltr' | 'rtl' } {
   const headers = getRequestEvent()?.request.headers;
-  const localizer = localizerForRequest(headers ?? new Headers(), {});
+  const localizer = localizerForRequest(headers ?? new Headers(), appCatalogs);
   return { lang: localizer.locale, dir: localizer.dir };
 }
 

@@ -40,7 +40,9 @@ function collectSourceEntries(directory: string): Record<string, string> {
       continue;
     }
 
-    if (!/\.(?:ts|tsx)$/.test(item) || /\.test\.(?:ts|tsx)$/.test(item)) {
+    // Tests and type tests (`*.type-test.ts`, checked by tsc and never run)
+    // are not part of the library.
+    if (!/\.(?:ts|tsx)$/.test(item) || /\.(?:test|type-test)\.(?:ts|tsx)$/.test(item)) {
       continue;
     }
 

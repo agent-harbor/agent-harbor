@@ -209,6 +209,13 @@ let
     mkdir -p "$out/assets"
     cp ${../assets/activity-presentation.json} "$out/assets/activity-presentation.json"
     cp ${../assets/model-names.json} "$out/assets/model-names.json"
+    # The WebUI's localization tree (specs/Localization.md § Namespaces): the
+    # l10n Vite plugin reads webui/l10n/namespaces.json when the WebUI's Vite
+    # config loads and compiles the PO catalogs under it, so a build without it
+    # fails at config load. It is data outside every workspace member, so
+    # `copyMemberSources` does not bring it in; tests/webui_csr_deps_contract.py
+    # requires this copy.
+    cp -a ${../webui/l10n} "$out/webui/l10n"
     # platform submodule workspace member (full source)
     cp -a ${inputs.platform} "$out/platform"
     chmod -R u+w "$out"
