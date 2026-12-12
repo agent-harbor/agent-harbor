@@ -1360,13 +1360,25 @@ impl ChildRunner {
             report.reason = Some("no_instance".into());
             return report;
         };
-        // 2. The pack's own script, on that page.
-        let args = run_script_args(
+        // 2. The pack's own script, on that page, followed in the same run by
+        // the judgement of the page it leaves (`--pack-after`): the run's end
+        // sends the page to `about:blank` (SP5, Browser-Command.md § "Site
+        // packs"), so no later command could see it.
+        let after_script = health_flow_script(None, "after", pacing, plan.timeout_secs)
+            .ok()
+            .and_then(|script| {
+                let path = capture_dir.join(format!("pack-after-{attempt}.js"));
+                fs::write(&path, script).ok().map(|()| path)
+            });
+        let mut args = run_script_args(
             profile,
             Some((&plan.qualified, &plan.script, &instance)),
             plan.timeout_secs,
             capture_dir,
         );
+        if let Some(path) = &after_script {
+            args.extend(["--pack-after".into(), path.as_os_str().to_os_string()]);
+        }
         let Ok(run) = self.run_child(&args, None, limit) else {
             return spawn_failed();
         };
@@ -1394,27 +1406,17 @@ impl ChildRunner {
         };
         report.error_code =
             run.envelope.as_ref().and_then(|envelope| token(&envelope["error"]["code"]));
-        // 3. The page the script left: the site's doing, or the pack's?
-        let judged = health_flow_script(None, "after", pacing, plan.timeout_secs)
-            .ok()
-            .and_then(|script| {
-                let args = run_script_args(
-                    profile,
-                    Some(("", "", &instance)),
-                    plan.timeout_secs,
-                    capture_dir,
-                );
-                self.run_child(&args, Some(&script), limit).ok()
-            })
-            .map(|after| {
-                attempt_from_envelope(
-                    attempt,
-                    started_at,
-                    after.wall,
-                    after.code,
-                    after.envelope.as_ref(),
-                )
-            });
+        // 3. The page the script left: the site's doing, or the pack's? Judged
+        // in the pack's run, before its end cleared the page (step 2).
+        let judged = run.envelope.as_ref().and_then(pack_after_payload).map(|payload| {
+            attempt_from_envelope(
+                attempt,
+                started_at,
+                run.wall,
+                Some(0),
+                Some(&json!({ "result": { "payload": payload } })),
+            )
+        });
         match judged {
             Some(after) if matches!(after.outcome, Outcome::Challenge | Outcome::Block) => {
                 report.steps.extend(after.steps);
@@ -1456,6 +1458,19 @@ impl ChildRunner {
     }
 }
 
+/// The judgement `--pack-after` made of the page a pack's script left: the
+/// `result` of the run's `site_pack_after` event (`automation-rpc.ts`), when
+/// it returned one.
+fn pack_after_payload(envelope: &Value) -> Option<Value> {
+    envelope["events"]
+        .as_array()?
+        .iter()
+        .rev()
+        .find(|event| event["type"] == "site_pack_after")
+        .map(|event| event["result"].clone())
+        .filter(Value::is_object)
+}
+
 /// What [`ChildRunner::run_child`] saw.
 struct ChildRun {
     code: Option<i32>,
@@ -1464,9 +1479,9 @@ struct ChildRun {
 }
 
 /// The arguments of one `ah browser run-script` child: on a fresh durable
-/// instance of `profile` (`--new`), or, with `on_instance` = `(pack, script,
-/// instance)`, on that instance: the pack's script when `pack` is not
-/// empty, else the script on stdin.
+/// instance of `profile` (`--new`) with the script on stdin, or, with
+/// `on_instance` = `(pack, script, instance)`, the pack's script on that
+/// instance.
 fn run_script_args(
     profile: &str,
     on_instance: Option<(&str, &str, &str)>,
@@ -1476,10 +1491,13 @@ fn run_script_args(
     let mut args: Vec<std::ffi::OsString> = vec!["browser".into(), "run-script".into()];
     match on_instance {
         Some((pack, script, instance)) => {
-            if !pack.is_empty() {
-                args.extend(["--pack".into(), pack.into(), script.into()]);
-            }
-            args.extend(["--instance".into(), instance.into()]);
+            args.extend([
+                "--pack".into(),
+                pack.into(),
+                script.into(),
+                "--instance".into(),
+                instance.into(),
+            ]);
         }
         None => args.push("--new".into()),
     }
@@ -2822,6 +2840,27 @@ retries = 0
         assert!(start.contains("\"capture\":false"));
         let after = health_flow_script(None, "after", &pacing, 60).unwrap();
         assert!(after.contains("\"health\":\"after\"") && after.contains("\"start_url\":null"));
+    }
+
+    /// The page a pack's script left is judged in the pack's run
+    /// (`--pack-after`) and read back from its `site_pack_after` event; an
+    /// event without a result, or none, is no judgement.
+    #[test]
+    fn the_pack_after_judgement_is_read_from_the_runs_event() {
+        let envelope = json!({ "events": [
+            { "type": "console", "text": "x" },
+            { "type": "site_pack_after", "result": { "outcome": "challenge", "reason": "captcha" } },
+        ]});
+        assert_eq!(
+            pack_after_payload(&envelope),
+            Some(json!({ "outcome": "challenge", "reason": "captcha" }))
+        );
+        let failed = json!({ "events": [
+            { "type": "site_pack_after", "error": { "code": "EVAL_ERROR" } },
+        ]});
+        assert_eq!(pack_after_payload(&failed), None);
+        assert_eq!(pack_after_payload(&json!({ "events": [] })), None);
+        assert_eq!(pack_after_payload(&json!({})), None);
     }
 
     #[test]

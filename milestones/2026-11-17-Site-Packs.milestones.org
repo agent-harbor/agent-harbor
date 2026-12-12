@@ -2,9 +2,9 @@
 
 * Document
 :PROPERTIES:
-:next_steps: SP1 (2026-11-18), SP2 (2026-11-19), SP3 (2026-11-26, landed through acq-gaps/sp3) and SP4 (2026-11-26, landed through acq-gaps/sp4) are done; SP5 (end-of-run teardown of what a pack started) is planned.
-:last_updated: 2026-11-26
-:current_milestone: SP4
+:next_steps: SP1 (2026-11-18), SP2 (2026-11-19), SP3 (2026-11-26, landed through acq-gaps/sp3), SP4 (2026-11-26, landed through acq-gaps/sp4) and SP5 (2026-12-12, landed through acq-gaps/sp5) are done; no milestone of this file remains.
+:last_updated: 2026-12-12
+:current_milestone: SP5
 :executive_summary: Package site knowledge (run-scripts, domains, login method, terms posture, health check) as site packs inside Extensions, ship global sites bundled and regional ones through the marketplace, and keep them working with scheduled health checks.
 :manager: @ah-acq-gaps-mgr
 :END:
@@ -26,6 +26,7 @@ no real account data; real site lists stay in user configuration.
 | home-pc | SP1, SP2        | Extension format, trust and promotion (Linux)  |
 | m3      | SP3             | Health checks through the real-site suite (Mac) |
 | home-pc | SP4             | Bundled packs and the reuse-first skill        |
+| home-pc | SP5             | End-of-run teardown in the Electron host       |
 
 * Milestones
 
@@ -509,14 +510,64 @@ instance's page, its timers and workers keep running under the profile's
 ordinary modes.
 
 *** Deliverables
-- [ ] Before the pack policy is cleared, every page and popup of the session
+- [x] Before the pack policy is cleared, every page and popup of the session
   is sent to =about:blank= (popups closed) and every service worker
   registered during the run is unregistered; the run's timeout covers this
-  teardown.
-- [ ] The next command on a durable instance after a pack's run starts on
+  teardown. (=endSitePackRun= in =electron-app/src/main/automation-rpc.ts=,
+  called from the run's =finally= before the policy and the run's hold are
+  cleared: popups are destroyed, the window loads =about:blank= with the
+  page's unload handlers overridden, and a window that has not reached it
+  within 1.5 s (=SITE_PACK_TEARDOWN_BUDGET_MS=, inside the CLI's 2 s grace
+  past the timeout) is destroyed. Electron 41 has no call that unregisters
+  one registration, so the service workers of each origin inside the pack's
+  domains that the run's admitted requests reached, or whose worker
+  registered or started during the run, are cleared with
+  =session.clearStorageData({ origin, storages: ['serviceworkers'] })=;
+  the policy is cleared only after that.)
+- [x] The next command on a durable instance after a pack's run starts on
   =about:blank=.
+- [x] The real-site suite still judges the page a pack's failed health-check
+  script leaves (SP3's =health_after=, Browser-Command.md § "Site packs'
+  health checks"), which the teardown above would otherwise blank before
+  the suite's next command could see it: the suite passes its =after= flow
+  as the hidden =run-script --pack-after <file>= (refused inside an agent
+  session, where the suite never runs), the host runs it in the pack's run
+  (=options.sitePackAfter=) once the pack's script ended, in a sandbox of
+  its own, still confined and loading nothing, before the teardown, and
+  reports it as the run's =site_pack_after= event. An attempt is now two
+  children, not three.
+
+*** Decisions
+- 2026-12-12, implementation agent (raised to the manager as an SP5
+  QUESTION): SP3's =health_after= judged the page a failed pack script left
+  from a later command, which SP5's "the next command starts on
+  =about:blank=" rules out. Of the two ways to keep both specs, the
+  judgement runs inside the pack's run (=--pack-after=), not as a reload of
+  the URL the pack left by a non-pack command, which would load the page
+  again (SP3 says the judgement loads nothing) and send the site a request
+  outside the pack's run.
 
 *** Verification
 - test_name: pack_policy_outlives_timers_and_workers_left_by_the_run
   description: On a durable instance, a pack script schedules a delayed fetch, starts a dedicated worker that fetches later, and registers a service worker, all aimed at an undeclared loopback fixture host, then returns. After the run reports success the fixture host receives no request, and the instance's page is =about:blank=. Control: the same delayed fetch to a declared domain from a non-pack command reaches its host.
-  status: pending
+  status: passing
+  location: crates/ah-cli/tests/browser_site_packs.rs
+  evidence: 2026-12-12 on Linux (home-pc, real =ah=, durable host and Electron 41 automation host built from this checkout, headless, loopback =*.localhost= fixtures). Red before the change: the undeclared host received =/via-late-timer=, =/via-late-dedicated-worker= and =/via-late-service-worker= after the run returned. With the change it passes: the undeclared host gets no connection, the next =eval= on the instance reads =about:blank=, and the control's delayed fetch to =shop.localhost= arrives after its command returned. The other five tests of =browser_site_packs= pass, each in its own process.
+- test_name: a site pack's run ends its pages and service workers before its policy clears
+  description: Unit test of the host (mocked Electron): after a pack's run the window's last load is =about:blank= and =clearStorageData= ran once, for the pack's origin only (not a registered worker outside the pack's domains), while the pack's policy was still set; a run that is not a pack's does neither.
+  status: passing
+  location: electron-app/src/main/__tests__/automation-rpc.test.ts
+- test_name: pack_health_check_classifies_challenge_and_block
+  description: SP3's test, unchanged: its =challenge-later= and =block-later= states put the challenge or the block on the page the pack's script reaches, so they are classified only if the judgement of the page the script left still sees it. With the teardown alone it failed (=challenge-later= reported =broken= / =script_failed=); with =--pack-after= it passes.
+  status: passing
+  location: crates/ah-cli/tests/browser_site_pack_health.rs
+- test_name: the_pack_after_judgement_is_read_from_the_runs_event
+  description: Unit test of the suite: the judgement is read from the run's =site_pack_after= event; an event with an error, or none, is no judgement (the attempt stays =broken= with the script's reason, as before).
+  status: passing
+  location: crates/ah-cli/src/browser_real_sites.rs
+- test_name: a site pack's run reports its after-script's verdict and keeps its own result
+  description: Unit test of the host: =sitePackAfter='s result or error is the run's =site_pack_after= event whether the pack's script returned or threw, the run's own result and error stay the pack's, and the option is refused without =sitePack=.
+  status: passing
+  location: electron-app/src/main/__tests__/automation-rpc.test.ts
+- Falsifying mutations (2026-12-12, Linux; each a one-line edit of =automation-rpc.ts=, the host rebuilt and the real-host test run; the file restored from a saved copy, =cmp=-identical, and the host rebuilt): no service-worker clearing → fails, the undeclared host receives =/via-late-service-worker=; no =about:blank= and no destroy fallback → fails, it receives =/via-late-timer= and =/via-late-dedicated-worker=; no teardown at all → fails with all three. Skipping only the =about:blank= load still passes, as it should: the fallback destroys the window that did not reach =about:blank=.
+- Not this change's: =submitResearchBrief opens the shared Electron session.fromPath browser path= and =submitResearchBrief honors provider URL overrides for cross-read tests= in =automation-rpc.test.ts= fail identically with this change stashed.
