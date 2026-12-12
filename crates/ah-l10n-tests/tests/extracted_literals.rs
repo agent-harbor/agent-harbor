@@ -30,6 +30,32 @@ fn ah_l10n_extracted_literals_are_current() {
     assert!(open.locations.iter().all(|l| l.starts_with("src/lib.rs:")));
 }
 
+/// A crate with no literals and no literals file is current (`just
+/// l10n-check` over ah-tui before its text is extracted), and extraction writes
+/// no empty file for it.
+#[test]
+fn ah_l10n_extractor_needs_no_file_without_literals() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"x\"\n[package.metadata.ah-l10n]\nnamespace = \"x\"\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("src/lib.rs"), "fn a() {}\n").unwrap();
+    let report = ah_l10n::extract::extract_crate(root, true).unwrap();
+    assert!(!report.changed, "no literals and no file is current");
+    ah_l10n::extract::extract_crate(root, false).unwrap();
+    assert!(
+        !report.literals_file.exists(),
+        "no empty literals file is written"
+    );
+    // Vacuity guard: with a literal, the missing file is stale.
+    std::fs::write(root.join("src/lib.rs"), "fn a() { t!(\"Hi\"); }\n").unwrap();
+    assert!(ah_l10n::extract::extract_crate(root, true).unwrap().changed);
+}
+
 #[test]
 fn ah_l10n_extractor_rejects_collisions_and_carries_rewordings() {
     let dir = tempfile::tempdir().unwrap();

@@ -1379,6 +1379,18 @@ repos:
           ^tests/unified-e2e/fixtures/.*\.(milestones|plan)\.org$
         types: [file]
 
+      # ========================================================================
+      # Localization catalogs (specs/Localization.md § Catalog checker)
+      # ========================================================================
+      - id: l10n-check
+        name: Check the WebUI localization catalogs
+        # Rules 1-6 over webui/l10n (PO, MessageFormat 2) with the first wave
+        # and glossary of l10n/. The Rust crates' Fluent catalogs are checked
+        # when they build; `just l10n-check` also checks their literal files.
+        entry: yarn tsx scripts/l10n-check.ts
+        language: system
+        pass_filenames: false
+        files: ^(webui/l10n/.*\.(po|pot|json)|l10n/(locales|glossary)\.toml)$
       - id: milestone-status-gate
         name: Milestone status gate (evidence-derived)
         # Durable-Execution-State-and-HA M8 CI status gate: a milestone may only
