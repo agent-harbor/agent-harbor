@@ -62,6 +62,16 @@ describe('l10n request locale', () => {
     expect(localizerForRequest(headers({ 'accept-language': 'ja' }), catalogs).locale).toBe('en');
   });
 
+  it('bounds the work per request and negotiates each request once', () => {
+    // Only the first 16 entries are read: a 17th 'de' is ignored.
+    const many = `${Array.from({ length: 16 }, (_, i) => `x${i};q=0.1`).join(', ')}, de`;
+    expect(acceptLanguages(many)).not.toContain('de');
+    const request = headers({ 'accept-language': 'de' });
+    expect(localizerForRequest(request, catalogs)).toBe(localizerForRequest(request, catalogs));
+    // Other catalogs, or another request: its own localizer.
+    expect(localizerForRequest(request, {})).not.toBe(localizerForRequest(request, catalogs));
+  });
+
   it('never writes the process default on the server; a request reaches its render by provider', () => {
     // No document here: this is the server.
     expect(typeof document).toBe('undefined');

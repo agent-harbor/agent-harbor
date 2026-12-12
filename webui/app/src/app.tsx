@@ -7,7 +7,8 @@ import { Router } from '@solidjs/router';
 import { FileRoutes } from '@solidjs/start/router';
 import { MetaProvider, Title, Meta } from '@solidjs/meta';
 import { isServer, getRequestEvent } from 'solid-js/web';
-import { type Accessor, Suspense, onMount } from 'solid-js';
+import { Suspense, onMount } from 'solid-js';
+import type { Accessor } from 'solid-js';
 
 import {
   defaultLocalizer,
@@ -23,6 +24,7 @@ import { AppErrorBoundary } from './components/common/AppErrorBoundary';
 import { PlatformProvider } from './contexts/PlatformContext';
 import { ThemeProvider } from './contexts/ThemeContext';
 import { apiClient } from './lib/api';
+import { appCatalogs } from './lib/l10n-catalogs';
 import { startAppAttentionReporter } from './lib/attention-startup';
 import { createLiveThemePreferenceService } from './lib/theme-account-sync';
 import { createLiveMotionPreferenceServices } from './lib/motion-account-sync';
@@ -47,7 +49,7 @@ export default function App() {
     const event = getRequestEvent();
     if (event) {
       initialUrl = event.request.url;
-      const requestLocalizer = localizerForRequest(event.request.headers, {});
+      const requestLocalizer = localizerForRequest(event.request.headers, appCatalogs);
       l10n = () => requestLocalizer;
     }
   }
