@@ -534,6 +534,50 @@ mod tests {
         assert!(place_marks("see src/foo.rs", "see src/foo.rs", 10, &[mark(4, 14)]).is_empty());
     }
 
+    /// Accepted limit (`specs/Clickable-Identifiers.md` § "Identifiers a
+    /// view leaves unmarked"): a mark that reaches into the start a card
+    /// draws differently from the line is not drawn, while one wholly in
+    /// the unchanged part is.
+    #[test]
+    fn a_mark_reaching_into_a_changed_start_is_not_drawn() {
+        let mark = |start, end| EventMark {
+            start,
+            end,
+            id_kind: "file".into(),
+            targets: vec![file_target("a.rs")],
+        };
+        // "## a.rs b.rs" drawn as "  a.rs b.rs": the heading marker is the
+        // changed start.
+        assert!(place_marks("## a.rs b.rs", "  a.rs b.rs", 100, &[mark(1, 7)]).is_empty());
+        assert_eq!(
+            place_marks("## a.rs b.rs", "  a.rs b.rs", 100, &[mark(8, 12)]).len(),
+            1,
+            "a mark in the unchanged part is drawn"
+        );
+    }
+
+    /// Accepted limit (`specs/Clickable-Identifiers.md` § "Identifiers a
+    /// view leaves unmarked"): a mark that reaches past the characters a
+    /// card shows of a line it cuts at its width is not drawn, while one
+    /// wholly within them is.
+    #[test]
+    fn a_mark_reaching_past_the_cut_off_end_is_not_drawn() {
+        let mark = |start, end| EventMark {
+            start,
+            end,
+            id_kind: "file".into(),
+            targets: vec![file_target("src/foo.rs")],
+        };
+        let line = "a.rs then src/foo.rs";
+        // The card shows 14 characters: "a.rs then src/", the path cut off.
+        assert!(place_marks(line, line, 14, &[mark(10, 20)]).is_empty());
+        assert_eq!(
+            place_marks(line, line, 14, &[mark(0, 4)]).len(),
+            1,
+            "a mark within the shown characters is drawn"
+        );
+    }
+
     #[test]
     fn the_tables_are_bounded() {
         let mut marks = EventTextMarks::default();

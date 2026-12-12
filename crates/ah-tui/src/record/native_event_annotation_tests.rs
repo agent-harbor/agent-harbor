@@ -405,6 +405,52 @@ async fn test_relayed_command_output_is_marked_on_the_recording_and_the_live_str
     assert!(!recorded.iter().chain(&live).any(|e| matches!(e, SessionEvent::Log(_))));
 }
 
+/// The recorder's annotation of relayed command output reads a bounded
+/// channel and never holds its sender (`specs/Clickable-Identifiers.md`
+/// § "When tracing fails"): output that falls further behind than the bound
+/// is skipped, so its lines are unmarked, and the newest output within the
+/// bound is still annotated. The channel here holds 4 events (the recorder's
+/// holds 1024); 10 cited chunks are relayed before the annotation reads any.
+#[tokio::test]
+async fn test_relayed_command_output_annotation_skips_what_falls_past_its_bound() {
+    use ah_core::task_manager::SessionEvent as CoreEvent;
+    let ws = workspace();
+    let (feed_tx, mut feed_rx) = mpsc::channel(64);
+    let feed = PassthroughFeed::new(feed_tx, None)
+        .with_annotation(ah_recorder::shared_stage_for_workspace(ws.path()));
+    let (trace_tx, trace_rx) = tokio::sync::broadcast::channel::<CoreEvent>(4);
+    let ts = chrono::DateTime::from_timestamp_millis(1_700_000_000_123).unwrap();
+    let chunk = |index: usize| CoreEvent::CommandChunk {
+        execution_id: "42".into(),
+        data: format!("step {index}: see {CITED}:{index}\n").into_bytes(),
+        is_stderr: false,
+        ts,
+    };
+    // The relay's sends never wait for the annotation: all ten go out
+    // before it runs.
+    for index in 0..10 {
+        trace_tx.send(chunk(index)).expect("a receiver is subscribed");
+    }
+    drop(trace_tx);
+    annotate_relayed_command_output(trace_rx, feed, None, None).await;
+
+    let mut annotated = Vec::new();
+    while let Some(fed) = feed_rx.recv().await {
+        let SessionEvent::IdentifierSpans(batch) =
+            serde_json::from_slice::<SessionEvent>(&fed.payload).unwrap()
+        else {
+            continue;
+        };
+        annotated.push(String::from_utf8_lossy(&batch.line_text).trim_end().to_string());
+    }
+    let expected: Vec<String> =
+        (6..10).map(|index| format!("step {index}: see {CITED}:{index}")).collect();
+    assert_eq!(
+        annotated, expected,
+        "the newest four chunks are annotated and the six older ones skipped"
+    );
+}
+
 /// The relayed output's annotation ends when the agent exits, while the
 /// launcher's bridge, and so its trace broadcast, is still open. The task
 /// holds a sender of the recorder's session-event feed, and the recorder

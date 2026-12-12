@@ -2070,6 +2070,385 @@ mod tests {
             );
         }
 
+        // Tracing failures upstream (`specs/Clickable-Identifiers.md` § "When
+        // tracing fails"): a tracing outage never blocks or fails the agent's
+        // command. These drive the recorder's bridge as the shim does, over
+        // real Unix sockets, against a real upstream endpoint that is missing,
+        // stalled (a listener that accepts and never reads) or healthy (the
+        // command-trace server's own test server). Nothing is mocked; the
+        // bridge is the component the recorder runs (`ah agent record`
+        // starts it with `with_upstream` when `AH_CMDTRACE_SOCKET` names a
+        // launcher's bridge), driven alone so the test can time the shim's
+        // side and read exactly what reached upstream.
+
+        /// The frames a shim sends for one command that prints `count`
+        /// output chunks of `size` bytes, numbered from `first` in their
+        /// first eight bytes: a start, the chunks, an end.
+        fn numbered_output(
+            command: &ShellCommand,
+            first: usize,
+            count: usize,
+            size: usize,
+        ) -> Vec<Request> {
+            let mut frames = vec![command.start()];
+            for index in first..first + count {
+                let mut data = format!("{index:08}").into_bytes();
+                data.resize(size.max(8), b'.');
+                frames.push(Request::CommandChunk(CommandChunk {
+                    command_id: command_id_for_pid(command.pid()),
+                    stream_type: 0,
+                    sequence_no: index as u64,
+                    data,
+                    pty_offset: None,
+                    timestamp_ns: 0,
+                }));
+            }
+            frames.push(command.end(0));
+            frames
+        }
+
+        /// The output-chunk numbers among `requests`, in the order they came.
+        fn chunk_numbers(requests: &[Request]) -> Vec<usize> {
+            requests
+                .iter()
+                .filter_map(|request| match request {
+                    Request::CommandChunk(chunk) => std::str::from_utf8(&chunk.data[..8])
+                        .ok()
+                        .and_then(|digits| digits.parse().ok()),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        /// How long the shim may take to hand a whole command's output to
+        /// the bridge. Far above what the sends cost; a relay that made the
+        /// shim wait for a missing or stalled upstream would not finish.
+        const SHIM_SEND_BOUND: Duration = Duration::from_secs(20);
+
+        /// Send `frames` as the shim would and count the output events the
+        /// bridge makes from them, within [`SHIM_SEND_BOUND`].
+        async fn shim_sends_within_bound(
+            socket: &Path,
+            frames: &[Request],
+            events: &mut broadcast::Receiver<SessionEvent>,
+            log: &TestLog,
+        ) -> usize {
+            let started = Instant::now();
+            let sent = tokio::time::timeout(SHIM_SEND_BOUND, send(socket, frames)).await;
+            assert!(
+                sent.is_ok(),
+                "the shim's sends must not wait on the upstream bridge \
+                 (still sending after {:?}) {log}",
+                started.elapsed()
+            );
+            let mut seen = 0;
+            while let Ok(Ok(event)) =
+                tokio::time::timeout(Duration::from_secs(2), events.recv()).await
+            {
+                if matches!(event, SessionEvent::CommandChunk { .. }) {
+                    seen += 1;
+                }
+            }
+            seen
+        }
+
+        /// An upstream bridge nobody listens for: the shim is never held, the
+        /// recorder's own events all arrive, and the next notification after
+        /// the upstream appears connects and is relayed.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial_test::parallel(env)]
+        async fn test_relay_to_an_unreachable_upstream_never_holds_the_shim() {
+            let log = TestLog::new("test_relay_to_an_unreachable_upstream_never_holds_the_shim");
+            let sockets = socket_dir();
+            let upstream_socket = sockets.path().join("u.sock");
+            let socket = sockets.path().join("b.sock");
+            let (event_tx, mut events) = {
+                let (tx, _) = broadcast::channel(4096);
+                let rx = tx.subscribe();
+                (tx, rx)
+            };
+            let bridge = CommandTraceBridge::start(
+                CommandTraceBridgeConfig::new(&socket).with_upstream(&upstream_socket),
+                event_tx,
+            )
+            .await
+            .expect("start the bridge");
+            let command = ShellCommand::spawn("true");
+            let frames = numbered_output(&command, 0, 500, 64);
+            let seen = shim_sends_within_bound(&socket, &frames, &mut events, &log).await;
+            assert_eq!(
+                seen, 500,
+                "the recorder's own output events all arrive {log}"
+            );
+
+            // The upstream bridge comes up: the next notification reaches it.
+            let upstream = ah_command_trace_server::test_utils::TestServer::new(&upstream_socket);
+            let received = upstream.clone();
+            let upstream_task = tokio::spawn(async move { upstream.run().await });
+            let later = ShellCommand::spawn("true");
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let relayed = loop {
+                send(&socket, &[later.start(), later.end(0)]).await;
+                let requests = received.get_requests().await;
+                if !requests.is_empty() || Instant::now() >= deadline {
+                    break requests;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            };
+            bridge.shutdown().await;
+            upstream_task.abort();
+            assert!(
+                relayed.iter().any(
+                    |request| matches!(request, Request::CommandStart(start) if start.pid == later.pid())
+                ),
+                "a notification after the upstream appears is relayed: {relayed:#?} {log}"
+            );
+        }
+
+        /// A healthy upstream bridge receives every notification, in the
+        /// order the shim sent it.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial_test::parallel(env)]
+        async fn test_relay_delivers_every_notification_in_order() {
+            let log = TestLog::new("test_relay_delivers_every_notification_in_order");
+            let sockets = socket_dir();
+            let upstream_socket = sockets.path().join("u.sock");
+            let upstream = ah_command_trace_server::test_utils::TestServer::new(&upstream_socket);
+            let received = upstream.clone();
+            let upstream_task = tokio::spawn(async move { upstream.run().await });
+            let socket = sockets.path().join("b.sock");
+            let (event_tx, _) = broadcast::channel(16);
+            let bridge = CommandTraceBridge::start(
+                CommandTraceBridgeConfig::new(&socket).with_upstream(&upstream_socket),
+                event_tx,
+            )
+            .await
+            .expect("start the bridge");
+            let command = ShellCommand::spawn("true");
+            send(&socket, &numbered_output(&command, 0, 300, 64)).await;
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let relayed = loop {
+                let requests = received.get_requests().await;
+                if requests.iter().any(|request| matches!(request, Request::CommandEnd(_)))
+                    || Instant::now() >= deadline
+                {
+                    break requests;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            };
+            bridge.shutdown().await;
+            upstream_task.abort();
+            assert_eq!(
+                chunk_numbers(&relayed),
+                (0..300).collect::<Vec<_>>(),
+                "every chunk, in order {log}"
+            );
+            assert!(
+                matches!(relayed.first(), Some(Request::CommandStart(_)))
+                    && matches!(relayed.last(), Some(Request::CommandEnd(_))),
+                "the start first and the end last {log}"
+            );
+        }
+
+        /// An upstream bridge that accepts the relay's connection and never
+        /// reads: the shim is never held, the recorder's own events all
+        /// arrive, and what reaches upstream is an in-order prefix of the
+        /// queue's worth, the rest dropped rather than queued without bound.
+        /// Mutation proof: a relay that waits for room in its queue (a
+        /// blocking send in `UpstreamRelay::forward`) holds the shim and
+        /// fails the bound in `shim_sends_within_bound`.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial_test::parallel(env)]
+        async fn test_relay_to_a_stalled_upstream_never_holds_the_shim_and_drops_past_its_bound() {
+            let log = TestLog::new(
+                "test_relay_to_a_stalled_upstream_never_holds_the_shim_and_drops_past_its_bound",
+            );
+            let sockets = socket_dir();
+            let upstream_socket = sockets.path().join("u.sock");
+            let listener =
+                std::os::unix::net::UnixListener::bind(&upstream_socket).expect("bind upstream");
+            listener.set_nonblocking(true).expect("nonblocking listener");
+            // Accept every connection the relay makes and hold each without
+            // reading: the upstream stays reachable and stays stalled, so a
+            // relay that waited for it would wait on every connection.
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let held = {
+                let stop = std::sync::Arc::clone(&stop);
+                std::thread::spawn(move || {
+                    let mut streams = Vec::new();
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        match listener.accept() {
+                            Ok((stream, _)) => streams.push(stream),
+                            Err(_) => std::thread::sleep(Duration::from_millis(10)),
+                        }
+                    }
+                    streams
+                })
+            };
+            let socket = sockets.path().join("b.sock");
+            let (event_tx, mut events) = {
+                let (tx, _) = broadcast::channel(8192);
+                let rx = tx.subscribe();
+                (tx, rx)
+            };
+            let bridge = CommandTraceBridge::start(
+                CommandTraceBridgeConfig::new(&socket).with_upstream(&upstream_socket),
+                event_tx,
+            )
+            .await
+            .expect("start the bridge");
+            // 4000 chunks of 4 KiB: more than the socket buffers and the
+            // relay's 1024-notification queue hold together.
+            const CHUNKS: usize = 4000;
+            let command = ShellCommand::spawn("true");
+            let frames = numbered_output(&command, 0, CHUNKS, 4096);
+            let seen = shim_sends_within_bound(&socket, &frames, &mut events, &log).await;
+            assert_eq!(
+                seen, CHUNKS,
+                "the recorder's own output events all arrive {log}"
+            );
+
+            // Now read what the relay managed to send on its first
+            // connection, until it goes quiet.
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            let mut streams = held.join().expect("the accepting thread");
+            assert!(
+                !streams.is_empty(),
+                "the relay connected to the upstream bridge {log}"
+            );
+            let mut stream = streams.swap_remove(0);
+            stream.set_nonblocking(false).expect("blocking reads");
+            stream.set_read_timeout(Some(Duration::from_secs(2))).expect("read timeout");
+            let mut bytes = Vec::new();
+            let mut buffer = vec![0u8; 1 << 16];
+            loop {
+                match std::io::Read::read(&mut stream, &mut buffer) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => bytes.extend_from_slice(&buffer[..n]),
+                }
+            }
+            bridge.shutdown().await;
+            let mut relayed = Vec::new();
+            let mut at = 0;
+            while at + 4 <= bytes.len() {
+                let length =
+                    u32::from_le_bytes(bytes[at..at + 4].try_into().expect("length")) as usize;
+                if at + 4 + length > bytes.len() {
+                    break;
+                }
+                relayed.push(
+                    ah_command_trace_proto::decode_ssz::<Request>(&bytes[at + 4..at + 4 + length])
+                        .expect("a relayed frame decodes"),
+                );
+                at += 4 + length;
+            }
+            let numbers = chunk_numbers(&relayed);
+            assert!(
+                !numbers.is_empty() && numbers.len() < CHUNKS,
+                "a prefix reaches the stalled upstream and the rest is dropped \
+                 ({} of {CHUNKS} relayed) {log}",
+                numbers.len()
+            );
+            assert!(
+                numbers.windows(2).all(|pair| pair[0] < pair[1]) && numbers[0] == 0,
+                "what reaches upstream is in order, from the first chunk {log}"
+            );
+        }
+
+        /// An upstream bridge that stops reading, then resumes: the relay's
+        /// write times out ([`UPSTREAM_IO_DEADLINE`]), drops the stalled
+        /// connection and what it could not deliver, and the next
+        /// notification connects again; what follows arrives, in order,
+        /// over the new connection. The shim is never held.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial_test::parallel(env)]
+        async fn test_relay_drops_a_stalled_connection_at_its_deadline_and_reconnects() {
+            let log = TestLog::new(
+                "test_relay_drops_a_stalled_connection_at_its_deadline_and_reconnects",
+            );
+            let sockets = socket_dir();
+            let upstream_socket = sockets.path().join("u.sock");
+            let listener =
+                std::os::unix::net::UnixListener::bind(&upstream_socket).expect("bind upstream");
+            // The first connection is held unread (the stall); the next one
+            // is read to its end (the bridge resumed).
+            let upstream = std::thread::spawn(move || -> std::io::Result<Vec<u8>> {
+                let (_stalled, _) = listener.accept()?;
+                let (mut resumed, _) = listener.accept()?;
+                resumed.set_read_timeout(Some(Duration::from_secs(60)))?;
+                let mut bytes = Vec::new();
+                std::io::Read::read_to_end(&mut resumed, &mut bytes)?;
+                Ok(bytes)
+            });
+            let socket = sockets.path().join("b.sock");
+            let (event_tx, mut events) = {
+                let (tx, _) = broadcast::channel(8192);
+                let rx = tx.subscribe();
+                (tx, rx)
+            };
+            let bridge = CommandTraceBridge::start(
+                CommandTraceBridgeConfig::new(&socket).with_upstream(&upstream_socket),
+                event_tx,
+            )
+            .await
+            .expect("start the bridge");
+
+            // During the stall: more than the connection and the queue hold.
+            let stalled = ShellCommand::spawn("true");
+            let during = numbered_output(&stalled, 0, 3000, 4096);
+            let seen = shim_sends_within_bound(&socket, &during, &mut events, &log).await;
+            assert_eq!(
+                seen, 3000,
+                "the recorder's own output events all arrive {log}"
+            );
+            // Past the deadline, the stalled connection is gone.
+            tokio::time::sleep(UPSTREAM_IO_DEADLINE + Duration::from_secs(2)).await;
+
+            // After it: every notification reaches the resumed bridge.
+            const AFTER: usize = 100_000;
+            let resumed = ShellCommand::spawn("true");
+            let after = numbered_output(&resumed, AFTER, 200, 64);
+            let seen = shim_sends_within_bound(&socket, &after, &mut events, &log).await;
+            assert_eq!(seen, 200, "{log}");
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            bridge.shutdown().await;
+            let bytes = tokio::task::spawn_blocking(move || upstream.join())
+                .await
+                .expect("join")
+                .expect("the upstream thread")
+                .expect("the relay reconnected to the resumed bridge");
+            let mut relayed = Vec::new();
+            let mut at = 0;
+            while at + 4 <= bytes.len() {
+                let length =
+                    u32::from_le_bytes(bytes[at..at + 4].try_into().expect("length")) as usize;
+                if at + 4 + length > bytes.len() {
+                    break;
+                }
+                relayed.push(
+                    ah_command_trace_proto::decode_ssz::<Request>(&bytes[at + 4..at + 4 + length])
+                        .expect("a relayed frame decodes"),
+                );
+                at += 4 + length;
+            }
+            let numbers = chunk_numbers(&relayed);
+            assert!(
+                numbers.windows(2).all(|pair| pair[0] < pair[1]),
+                "the new connection carries its notifications in order {log}"
+            );
+            let after_numbers: Vec<usize> =
+                numbers.iter().copied().filter(|number| *number >= AFTER).collect();
+            assert_eq!(
+                after_numbers,
+                (AFTER..AFTER + 200).collect::<Vec<_>>(),
+                "every notification after the stall reaches the resumed bridge {log}"
+            );
+            assert!(
+                numbers.iter().filter(|number| **number < AFTER).count() < 3000,
+                "what the stall held up is partly dropped, not all delivered late {log}"
+            );
+        }
+
         /// `[anti_halting] enabled = false` disables the monitor cleanly:
         /// the bridge still traces (its session events still flow), but runs
         /// no monitor, so a stalling command is never diagnosed, concluded,

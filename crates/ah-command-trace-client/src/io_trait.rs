@@ -354,3 +354,88 @@ impl SocketIO for StandardIO {
         Ok(())
     }
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// The environment variable that turns a re-run of this test binary into
+    /// the probe child of [`a_write_to_a_closed_trace_connection_never_raises_sigpipe`].
+    const PROBE: &str = "AH_TRACE_CLIENT_SIGPIPE_PROBE";
+
+    /// In the probe child: restore the default `SIGPIPE` disposition (Rust's
+    /// runtime ignores it), close the peer of a fresh socket pair and write
+    /// to it, as the shim does after its recorder exits. `client` writes
+    /// through [`StandardIO`]; `raw` through `write(2)`, the negative control.
+    fn run_probe(mode: &str) -> ! {
+        // SAFETY: this process is the probe child; it owns its disposition.
+        unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+        let mut fds = [0; 2];
+        // SAFETY: socketpair into a local array.
+        let paired =
+            unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) };
+        assert_eq!(paired, 0, "socketpair");
+        suppress_sigpipe(fds[0]).expect("suppress SIGPIPE");
+        // SAFETY: closes a descriptor this process owns.
+        unsafe { libc::close(fds[1]) };
+        let result = match mode {
+            "client" => StandardIO.write_all(fds[0], b"frame"),
+            // SAFETY: a live local buffer.
+            _ => match unsafe { libc::write(fds[0], b"frame".as_ptr().cast(), 5) } {
+                n if n < 0 => Err(Error::last_os_error()),
+                _ => Ok(()),
+            },
+        };
+        let code = match result {
+            Err(error) if error.raw_os_error() == Some(libc::EPIPE) => 0,
+            Err(_) => 2,
+            Ok(()) => 3,
+        };
+        std::process::exit(code)
+    }
+
+    /// Run this test again as a probe child in `mode` and return how it
+    /// ended.
+    fn probe(mode: &str) -> std::process::ExitStatus {
+        std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "io_trait::tests::a_write_to_a_closed_trace_connection_never_raises_sigpipe",
+                "--nocapture",
+            ])
+            .env(PROBE, mode)
+            .status()
+            .expect("run the probe child")
+    }
+
+    /// A write to a trace connection whose peer is gone (the recorder
+    /// exited) fails with `EPIPE` and leaves the traced program running,
+    /// whatever its `SIGPIPE` disposition: tracing never ends the program
+    /// (`specs/Clickable-Identifiers.md` § "When tracing fails"). The
+    /// negative control writes the same way with plain `write(2)` and is
+    /// ended by `SIGPIPE` on Linux, which shows the probe detects the
+    /// failure the client avoids. The probe is a child process because the
+    /// signal ends the process that receives it; nothing is mocked.
+    #[test]
+    fn a_write_to_a_closed_trace_connection_never_raises_sigpipe() {
+        if let Ok(mode) = std::env::var(PROBE) {
+            run_probe(&mode);
+        }
+        use std::os::unix::process::ExitStatusExt as _;
+        let client = probe("client");
+        assert_eq!(
+            client.code(),
+            Some(0),
+            "the client's write must fail with EPIPE without a signal: {client:?}"
+        );
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let raw = probe("raw");
+            assert_eq!(
+                raw.signal(),
+                Some(libc::SIGPIPE),
+                "negative control: a plain write to the closed connection raises SIGPIPE: {raw:?}"
+            );
+        }
+    }
+}

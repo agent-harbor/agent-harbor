@@ -717,6 +717,53 @@ mod tests {
         unsafe { libc::close(fds[0]) };
     }
 
+    /// The environment variable that turns a re-run of this test binary into
+    /// the probe child of
+    /// [`a_signal_path_write_to_a_closed_trace_connection_never_raises_sigpipe`].
+    const SIGPIPE_PROBE: &str = "AH_SHIM_SIGNAL_PATH_SIGPIPE_PROBE";
+
+    /// A frame the signal path writes to a trace connection whose peer is
+    /// gone (the recorder exited) reports nothing written and leaves the
+    /// traced program running with `SIGPIPE` at its default disposition
+    /// (`specs/Clickable-Identifiers.md` § "When tracing fails"). The write
+    /// runs in a child process with the default disposition, because the
+    /// signal would end the process that receives it; nothing is mocked.
+    #[test]
+    fn a_signal_path_write_to_a_closed_trace_connection_never_raises_sigpipe() {
+        if std::env::var_os(SIGPIPE_PROBE).is_some() {
+            // SAFETY: this process is the probe child; it owns its
+            // disposition.
+            unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+            let mut fds = [0; 2];
+            // SAFETY: socketpair into a local array.
+            let paired =
+                unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) };
+            assert_eq!(paired, 0, "socketpair");
+            ah_command_trace_client::io_trait::suppress_sigpipe(fds[0]).expect("SO_NOSIGPIPE");
+            // SAFETY: closes a descriptor this process owns.
+            unsafe { libc::close(fds[1]) };
+            let code = match write_frame(fds[0], &end(5, 0)) {
+                Err(FrameWriteError::NothingWritten) => 0,
+                _ => 2,
+            };
+            std::process::exit(code);
+        }
+        let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "signal_safe::tests::a_signal_path_write_to_a_closed_trace_connection_never_raises_sigpipe",
+                "--nocapture",
+            ])
+            .env(SIGPIPE_PROBE, "1")
+            .status()
+            .expect("run the probe child");
+        assert_eq!(
+            status.code(),
+            Some(0),
+            "the write must report nothing written without a signal: {status:?}"
+        );
+    }
+
     /// The signal-path helpers agree with the libc calls they replace.
     #[test]
     fn the_signal_path_helpers_agree_with_libc() {
