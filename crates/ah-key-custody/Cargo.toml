@@ -66,3 +66,16 @@ security-framework-sys = { version = "2.17", default-features = false, features 
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
+
+# Owner-only key files on Windows (APR-AREQ14, SEC-761): a protected DACL
+# naming only the process's user, set on create and checked on every open.
+# The same windows-sys major the workspace already locks.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.60", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Security_Authorization",
+  "Win32_Storage_FileSystem",
+  "Win32_System_SystemServices",
+  "Win32_System_Threading",
+] }

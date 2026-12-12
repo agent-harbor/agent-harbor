@@ -120,13 +120,11 @@ impl MacDecisionKeys {
         Some(PathBuf::from(home).join("Library/Application Support/agent-harbor/decision-keys"))
     }
 
-    /// A store in `dir` (created `0700` if missing).
+    /// A store in `dir`, created owner-only if missing. An existing `dir`
+    /// that is looser than owner-only is refused, not tightened (APR-AREQ14,
+    /// SEC-761).
     pub fn new(dir: &Path) -> Result<Self, MacKeyError> {
-        use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
-        if !dir.is_dir() {
-            std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
-        }
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        crate::owner_only::create_dir(dir)?;
         Ok(Self {
             dir: dir.to_path_buf(),
         })
@@ -236,7 +234,11 @@ impl MacDecisionKeys {
         context: Option<&Retained<AnyObject>>,
     ) -> Result<SecKey, MacKeyError> {
         let path = self.path(name)?;
-        let blob = match std::fs::read(&path) {
+        let blob = match crate::owner_only::open(&path).and_then(|mut file| {
+            use std::io::Read as _;
+            let mut blob = Vec::new();
+            file.read_to_end(&mut blob).map(|_| blob)
+        }) {
             Ok(blob) => blob,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Err(MacKeyError::NoKey(name.to_string()));

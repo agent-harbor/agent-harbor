@@ -1154,7 +1154,9 @@ the macOS decision key lives._
 - So the key is created in the Secure Enclave but is not a keychain item.
   `ah` keeps the enclave's wrapped key blob (the key's token object id, the
   same blob CryptoKit's enclave keys are built on) in a `0600` file under
-  `~/Library/Application Support/agent-harbor/decision-keys/`. Only this
+  `~/Library/Application Support/agent-harbor/decision-keys/`. The file and
+  its directory are owner-only and checked on every open, as APR-AREQ14
+  states for every decision key store. Only this
   Mac's enclave can use the blob, and only under the key's access control
   (`PrivateKeyUsage | UserPresence`, `WhenUnlockedThisDeviceOnly`): every
   signature asks for Touch ID or the login password, and the private half is
@@ -1243,6 +1245,26 @@ is asked about the process that sent it. Each key file is `0600` in a `0700`
 directory of the broker's state. It holds the TPM's public and private areas
 and the key's random auth value. A name that is not a plain front-end name
 reaches no file.
+
+_Proposed 2026-12-12 by the FES-M2 driver (Note 1433, SEC-761): owner-only
+key files on every platform._
+A decision key store keeps its key files and their directory owner-only. It
+checks this every time it opens one, not only when it creates it.
+
+- **Refusal.** A file or directory that is looser is refused, with an error
+  that names it as looser than owner-only. Nothing is read from it, and
+  nothing is tightened or loosened silently. Deleting a key still works.
+- **Unix.** A key file is `0600` or tighter, and its directory `0700` or
+  tighter, with no group or other bits. Both are owned by the store's own
+  uid.
+- **Windows.** The DACL is protected, so it inherits nothing. Its only allow
+  entries are for the store's own user and, where present, LocalSystem, and
+  its owner is that user. A missing (NULL) DACL is refused. Deny entries do
+  not widen access, so they are accepted.
+  - The directory is created with one allow entry for the user, inheritable
+    by what is created inside it. So a new key file is owner-only from its
+    first byte.
+  - Each key file is then given its own protected DACL.
 
 ### APR-AREQ15: Agent Harbor's NixOS module installs the polkit action and the helper, enabled per host `[status:approved]`
 
