@@ -176,16 +176,24 @@ again just before each push, after a lost race and in a split batch: a
 review revoked meanwhile, a takeover, or a closed or expired registration
 takes the candidate out, and the rest land without it. Review is required by
 default; `run --no-require-review` turns it off for the transition, and the
-queue logs it at start and `land-status` shows "REVIEW NOT REQUIRED".
+queue logs it at start and `land-status` shows "REVIEW NOT REQUIRED":
+unbound registered tips land without a review; a binding still guards.
 In that mode a registration with no binding lands its tip as before, but a
 binding is still a guard: where a reviewer bound sha X, only X lands, and
 any other tip waits exactly as an unreviewed tip does when review is
 required (told once, listed as "waiting for a review", neither merged nor
 bounced). A binding guards even after its review expired, and X itself
-still lands then: the expiry matters only when review is required. A
-binding dropped (by a takeover or a re-activation) is no binding. Both the
-round's collection and the re-check before each push apply this rule.
-For a registration with no binding, `register` and `land-status` read the
+still lands then: the expiry matters only when review is required, and
+`land-status` shows such a binding as "expired, still guarding". A
+re-registration that drops the review (a takeover, a re-activation after
+`close` or an expiry, a change of manager or registrant) keeps its binding
+as a guard (`kept_binding_sha`, `kept_binding_by`, `kept_binding_at`): while
+review is not required only that sha lands until a new `review` binds one,
+which clears the guard, and `register`, `land-status` and `registrations`
+print "kept binding <sha> by <reviewer>: only it lands until a new review".
+With review required the kept guard changes nothing. Both the round's
+collection and the re-check before each push apply this rule, by exact sha.
+For a registration with no binding and no kept one, `register` and `land-status` read the
 mode from the queue's lease: with `review=off` they say "review not required
 until 2027-01-08; a binding, if made, restricts landing to its sha" (the
 date is `TRANSITION_ENDS` in `scripts/land_queue.py`, the day the unit drops

@@ -62,6 +62,15 @@ step by someone else; registrations are not silently taken over.
   test_status_in_the_transition_says_review_is_not_required
   test_status_with_review_required_says_nothing_lands
     - ``unbound_review_note`` ignores the lease's ``review=off`` (or its absence).
+  test_registering_as_another_registrant_keeps_the_binding_as_a_guard
+  test_close_then_register_keeps_the_binding_as_a_guard
+  test_expire_stale_then_register_keeps_the_binding_as_a_guard
+    - ``_clear_review`` does not keep the binding, or ``landing_problem``
+      ignores ``kept_binding_sha``.
+  test_a_kept_binding_that_is_not_a_full_sha_makes_the_record_invalid
+    - ``kept_binding_*`` left out of ``Registration.problem``.
+  test_an_expired_binding_says_still_guarding_and_the_health_line_says_bindings_guard
+    - the status line or the REVIEW NOT REQUIRED line not following the lease.
 
 #492 (Revoke492Tests): a review revoked after the merge or during a retry.
   test_a_review_revoked_after_the_merge_is_not_pushed
@@ -496,6 +505,85 @@ class Transition492Tests(SecurityHarness):
         self.assertEqual(sorted(self.landed_snapshots(self.base)), sorted([bound, free]))
         self.assertEqual(q.state["waiting_for_review"], {})
 
+    # -- a re-registration keeps the binding as a guard -------------------------
+
+    REVIEWER = "host-boss:reviewer"
+
+    def kept_guard(self, reregister) -> None:
+        """Binds X, re-registers through ``reregister``: X still lands, a later Y waits until a review of Y."""
+
+        s = self.session("feat")
+        bound = self.push(s, ("a.rs", "fn a\n"), reviewed=False)
+        q = self.queue(use_lease=True)
+        self.assertTrue(q.acquire_lease())
+        printed = reregister(bound)
+        self.assertIn(f"kept binding {bound} by {self.REVIEWER}: only it lands until a new review", printed)
+        self.manager_store.refresh()
+        reg = self.manager_store.registration("feat")
+        self.assertEqual((reg.reviewed_sha, reg.kept_binding_sha, reg.kept_binding_by), (None, bound, self.REVIEWER))
+        self.assertTrue(q.step())
+        self.assertEqual(self.landed_snapshots(self.base), [bound], "the kept binding's sha lands")
+        self.run_git(s, "pull", "-q", "--no-rebase", "--no-edit", "origin", "agents")  # R2: on top of the landing
+        later =self.push(s, ("b.rs", "fn b\n"), reviewed=False)
+        q.step()
+        self.assertEqual(self.landed_snapshots(self.base), [bound], "another tip waits")
+        self.assertEqual(q.state["waiting_for_review"], {"feat": later})
+        self.assertIsNone(self.bounce("feat", later))
+        self.assertIn("kept binding", self.cli("registrations"))
+        self.review("feat", later)
+        self.manager_store.refresh()
+        self.assertIsNone(self.manager_store.registration("feat").kept_binding_sha, "a new review clears the guard")
+        self.assertTrue(q.step())
+        self.assertEqual(self.landed_snapshots(self.base), [bound, later])
+
+    def test_registering_as_another_registrant_keeps_the_binding_as_a_guard(self) -> None:
+        def reregister(bound: str) -> str:
+            self.review("feat", bound)
+            return self.cli("register", "--branch", "feat", "--session", "host-feat:feat@mgr",
+                            "--as", "host-x:other", "--unverified")
+
+        self.kept_guard(reregister)
+
+    def test_close_then_register_keeps_the_binding_as_a_guard(self) -> None:
+        def reregister(bound: str) -> str:
+            self.review("feat", bound)
+            self.cli("close", "--branch", "feat")
+            return self.cli("register", "--branch", "feat", "--session", "host-feat:feat@mgr", "--unverified")
+
+        self.kept_guard(reregister)
+
+    def test_expire_stale_then_register_keeps_the_binding_as_a_guard(self) -> None:
+        def reregister(bound: str) -> str:
+            lq.review(self.manager_store, "feat", bound, self.REVIEWER, "reviewer@test", now=time.time() - 7200, ttl=3600)
+            self.cli("registrations", "--expire-stale", "--yes")
+            self.manager_store.refresh()
+            self.assertEqual(self.manager_store.registration("feat").state, "expired")
+            return self.cli("register", "--branch", "feat", "--session", "host-feat:feat@mgr", "--unverified")
+
+        self.kept_guard(reregister)
+
+    def test_a_kept_binding_that_is_not_a_full_sha_makes_the_record_invalid(self) -> None:
+        reg = lq.Registration(repo="r", branch="feat", session="host-feat:feat@mgr", kept_binding_sha="abc")
+        self.assertIn("kept_binding_sha", reg.problem())
+        reg = lq.Registration(repo="r", branch="feat", session="host-feat:feat@mgr", kept_binding_at="soon")
+        self.assertIn("kept_binding_at", reg.problem())
+
+    def test_an_expired_binding_says_still_guarding_and_the_health_line_says_bindings_guard(self) -> None:
+        s = self.session("feat")
+        bound = self.push(s, ("a.rs", "fn a\n"), reviewed=False)
+        lq.review(self.manager_store, "feat", bound, self.REVIEWER, "reviewer@test", now=time.time() - 7200, ttl=3600)
+        self.lease(require_review=False)
+        self.assertIn(", expired, still guarding", self.cli("status", "--branch", "feat"))
+        health = self.cli("status")
+        self.assertIn("unbound registered tips land without a review; a binding still guards", health)
+        self.assertNotIn("lands unreviewed tips", health)
+        # The same instance, now requiring reviews, renews its lease without review=off.
+        q = self.make_queue("required", use_lease=True)
+        lease = self.out(self.records, "rev-parse", f"refs/landing/{self.manager_store.repo}/lease")
+        self.run_git(self.records, "update-ref", "-d", f"refs/landing/{self.manager_store.repo}/lease", lease)
+        self.assertTrue(q.acquire_lease())
+        self.assertIn(", EXPIRED", self.cli("status", "--branch", "feat"))
+
     # -- what register and status tell an unbound branch, by the lease's mode --
 
     TRANSITION = f"review not required until {lq.TRANSITION_ENDS}; a binding, if made, restricts landing to its sha"
@@ -504,7 +592,7 @@ class Transition492Tests(SecurityHarness):
                "while the queue requires reviews (land-status shows the mode)")
 
     def lease(self, require_review: bool) -> None:
-        q = self.make_queue(use_lease=True, require_review=require_review)
+        q = self.make_queue(f"lease-{require_review}", use_lease=True, require_review=require_review)
         self.assertTrue(q.acquire_lease())
 
     def register_line(self) -> str:
