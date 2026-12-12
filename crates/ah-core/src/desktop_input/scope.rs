@@ -18,10 +18,19 @@
 //!   claim the OS contradicts is refused.
 //! - **Every verb.** [`reach`] classifies every [`DesktopOp`] variant (input,
 //!   capture, query and the kill switch) without a wildcard arm, so a verb
-//!   added to the vocabulary does not compile until it is decided here.
+//!   added to the vocabulary does not compile until it is decided here. An
+//!   accessibility action reaches the window in front of its element as well
+//!   as the tree it belongs to, because a backend may perform it with events
+//!   synthesized at the element's position.
 //! - **Delivery is bound to the decision.** An [`Admission`] names the
 //!   processes the backend may deliver input to, read from or capture
-//!   ([`Reached`]), the endpoint it must use and the path it must write.
+//!   ([`Reached`]), the endpoint it must use and the path it must write. Under
+//!   a scope a drag stays in one process, and a key combination that the
+//!   system handles itself, or that copies, cuts or pastes through the shared
+//!   clipboard, is refused.
+//! - **A refusal names nothing outside the scope.** The message the caller
+//!   gets does not name the application or process the OS reported;
+//!   [`ScopeRefusal::audit_detail`] does, for the daemon's audit log.
 //! - **Captures stay in the capability's directory.** A capture is written only
 //!   as a file directly inside the capture directory bound at the mint, and is
 //!   put there without following a link ([`place_capture`]).
@@ -60,7 +69,11 @@ use super::{DesktopOp, Target};
 /// request rule, or a new field of [`Admission`] the backend must apply. A
 /// backend that has not been taught the change then stops minting instead of
 /// acting unchecked.
-pub const SCOPE_ENFORCEMENT_VERSION: u32 = 1;
+///
+/// Version 2 added [`TargetKind::WindowAtElement`] to the accessibility
+/// actions (and [`TargetKind::KeyboardFocus`] to `set_value`), and the key
+/// combination and drag rules under a scope.
+pub const SCOPE_ENFORCEMENT_VERSION: u32 = 2;
 
 /// The accessibility endpoint of the CLI's `--endpoint` default, the loopback
 /// Appium server. The daemon binds a capability to the endpoint of the
@@ -111,6 +124,12 @@ pub enum TargetKind {
     /// The application whose accessibility tree the verb reads or acts on (the
     /// application element at the root of the target session's tree).
     TreeOwner,
+    /// The owner of the topmost window at the screen position of the element
+    /// an accessibility action names (its hit point, or the centre of its
+    /// frame). A backend that performs the action with synthesized events
+    /// (XCTest's, in WebDriverAgentMac) delivers them to whatever window is in
+    /// front there, which need not be the tree owner's.
+    WindowAtElement,
     /// The owner of the window the request names by its id.
     WindowOwner,
 }
@@ -122,6 +141,7 @@ impl TargetKind {
             TargetKind::WindowAtPoint => "the window under the pointer",
             TargetKind::KeyboardFocus => "the application with keyboard focus",
             TargetKind::TreeOwner => "the application whose accessibility tree the verb uses",
+            TargetKind::WindowAtElement => "the window in front of the element",
             TargetKind::WindowOwner => "the named window",
         }
     }
@@ -148,6 +168,12 @@ const AT_POINT: &[TargetKind] = &[TargetKind::WindowAtPoint];
 const DRAG_ENDS: &[TargetKind] = &[TargetKind::WindowAtPoint, TargetKind::WindowAtPoint];
 const KEYBOARD: &[TargetKind] = &[TargetKind::KeyboardFocus];
 const TREE: &[TargetKind] = &[TargetKind::TreeOwner];
+const ELEMENT: &[TargetKind] = &[TargetKind::TreeOwner, TargetKind::WindowAtElement];
+const ELEMENT_TYPED: &[TargetKind] = &[
+    TargetKind::TreeOwner,
+    TargetKind::WindowAtElement,
+    TargetKind::KeyboardFocus,
+];
 const WINDOW: &[TargetKind] = &[TargetKind::WindowOwner];
 
 /// Which processes `op` reaches: the table every verb is classified in.
@@ -162,9 +188,19 @@ pub fn reach(op: &DesktopOp) -> Reach {
         // receive events, so both ends are targets.
         DesktopOp::Drag { .. } => Reach::Targets(DRAG_ENDS),
         DesktopOp::Type { .. } | DesktopOp::Key { .. } => Reach::Targets(KEYBOARD),
-        DesktopOp::Action { .. } | DesktopOp::Focus { .. } | DesktopOp::Tree { .. } => {
-            Reach::Targets(TREE)
+        // An action or a focus change on an element may be performed by events
+        // synthesized at the element's position, which land in the window in
+        // front of it; `set_value` (any action carrying a value) then types the
+        // value into the application holding keyboard focus.
+        DesktopOp::Action { action, value, .. } => {
+            if value.is_some() || action.eq_ignore_ascii_case("set_value") {
+                Reach::Targets(ELEMENT_TYPED)
+            } else {
+                Reach::Targets(ELEMENT)
+            }
         }
+        DesktopOp::Focus { .. } => Reach::Targets(ELEMENT),
+        DesktopOp::Tree { .. } => Reach::Targets(TREE),
         DesktopOp::FocusWindow { .. } => Reach::Targets(WINDOW),
         DesktopOp::Windows { .. }
         | DesktopOp::ListApps
@@ -187,6 +223,153 @@ pub enum Resolution {
     /// For [`Reach::Across`]: the running applications, from which the
     /// admitted processes are drawn.
     Running(Vec<OsApp>),
+}
+
+// ---------------------------------------------------------------------------
+// Key combinations under a scope
+// ---------------------------------------------------------------------------
+
+/// The keyboard conventions a key combination is judged by: which
+/// combinations the platform handles itself, whatever application holds
+/// keyboard focus.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyPlatform {
+    /// macOS: Command is the applications' modifier, and the system keeps a
+    /// set of combinations of its own (the application switcher, Spotlight,
+    /// force quit, the screenshots, logging out, the lock screen, Mission
+    /// Control and the Spaces, the input sources, the Dock, Zoom).
+    MacOs,
+    /// Linux and Windows: the Super (Windows) key belongs to the system, and
+    /// so do Ctrl+Alt, Alt+Tab, Alt+Escape, Alt+Space and Ctrl+Escape.
+    Other,
+}
+
+impl KeyPlatform {
+    /// The platform the daemon is built for, whose desktop it drives.
+    const DAEMON: KeyPlatform = if cfg!(target_os = "macos") {
+        KeyPlatform::MacOs
+    } else {
+        KeyPlatform::Other
+    };
+}
+
+/// Why a key combination is refused under an application scope.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyRefusal {
+    /// Not exactly one key the policy knows with modifiers: a second key, an
+    /// empty part, or a key name outside letters, digits and the named keys
+    /// (function keys included, which the platforms bind to system functions).
+    Unchecked,
+    /// Copy, cut or paste: the clipboard is shared by every application, so it
+    /// would carry data into or out of the scope.
+    Clipboard,
+    /// A combination the platform handles itself rather than the focused
+    /// application.
+    System,
+}
+
+/// The modifiers of a key combination, by what they press on the platform.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Modifiers {
+    /// Command on macOS; Super or the Windows key elsewhere.
+    command: bool,
+    control: bool,
+    /// Option on macOS.
+    alt: bool,
+    shift: bool,
+}
+
+/// The named keys a combination may use under a scope, besides one letter or
+/// one digit: the names the macOS backend posts, function keys excepted.
+const NAMED_KEYS: &[&str] = &[
+    "return",
+    "enter",
+    "tab",
+    "space",
+    "delete",
+    "backspace",
+    "escape",
+    "esc",
+    "left",
+    "right",
+    "up",
+    "down",
+    "home",
+    "end",
+    "pageup",
+    "pagedown",
+];
+
+/// Read `combo` as the backends do: parts separated by `+`, trimmed and
+/// lowercased, every backend's modifier names (`cmd`, `command`, `meta`,
+/// `super`, `win`, `logo`; `ctrl`, `control`; `alt`, `option`, `opt`;
+/// `shift`), and one key. `None` for anything else: a second key (the macOS
+/// backend would press the last one), an empty part, or a key outside
+/// [`NAMED_KEYS`], a letter and a digit.
+fn parse_key_combo(combo: &str) -> Option<(Modifiers, String)> {
+    let mut modifiers = Modifiers::default();
+    let mut key: Option<String> = None;
+    for part in combo.split('+') {
+        // Unicode lowercasing, as the backends do: the Kelvin sign is a `k`
+        // to them, and so it is here.
+        let part = part.trim().to_lowercase();
+        match part.as_str() {
+            "cmd" | "command" | "meta" | "super" | "win" | "logo" => modifiers.command = true,
+            "ctrl" | "control" => modifiers.control = true,
+            "alt" | "option" | "opt" => modifiers.alt = true,
+            "shift" => modifiers.shift = true,
+            _ => {
+                if key.replace(part).is_some() {
+                    return None;
+                }
+            }
+        }
+    }
+    let key = key?;
+    let single = key.len() == 1 && key.bytes().all(|byte| byte.is_ascii_alphanumeric());
+    (single || NAMED_KEYS.contains(&key.as_str())).then_some((modifiers, key))
+}
+
+/// Whether `key` is one digit.
+fn is_digit(key: &str) -> bool {
+    key.len() == 1 && key.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// Why `combo` may not be sent under an application scope on `platform`, or
+/// `None` when it may: a combination the focused application handles.
+fn key_refusal(combo: &str, platform: KeyPlatform) -> Option<KeyRefusal> {
+    let Some((held, key)) = parse_key_combo(combo) else {
+        return Some(KeyRefusal::Unchecked);
+    };
+    let key = key.as_str();
+    // Copy, cut and paste on every platform, with any further modifier (paste
+    // and match style, a terminal's Ctrl+Shift+V).
+    if (held.command || held.control) && matches!(key, "c" | "x" | "v") {
+        return Some(KeyRefusal::Clipboard);
+    }
+    let system = match platform {
+        KeyPlatform::MacOs => {
+            // The lock screen, the character viewer, screenshots to the
+            // clipboard.
+            (held.command && held.control)
+                // The application switcher, Spotlight, force quit.
+                || (held.command && matches!(key, "tab" | "space" | "escape" | "esc"))
+                // The screenshots; logging out.
+                || (held.command && held.shift && matches!(key, "3" | "4" | "5" | "6" | "q"))
+                // The Dock, hiding every other application, Zoom.
+                || (held.command && held.alt && (matches!(key, "d" | "h") || is_digit(key)))
+                // Mission Control and the Spaces, the input sources.
+                || (held.control
+                    && (matches!(key, "left" | "right" | "up" | "down" | "space") || is_digit(key)))
+        }
+        KeyPlatform::Other => {
+            held.command
+                || (held.control && held.alt)
+                || (held.alt && matches!(key, "tab" | "escape" | "esc" | "space"))
+                || (held.control && matches!(key, "escape" | "esc"))
+        }
+    };
+    system.then_some(KeyRefusal::System)
 }
 
 // ---------------------------------------------------------------------------
@@ -345,6 +528,8 @@ pub struct CapabilityScope {
     apps: AppScope,
     endpoint: LoopbackEndpoint,
     capture_dir: PathBuf,
+    /// The conventions key combinations are judged by: the daemon's platform.
+    keys: KeyPlatform,
 }
 
 impl CapabilityScope {
@@ -360,7 +545,7 @@ impl CapabilityScope {
     /// # Errors
     ///
     /// - [`MintRefusal::EnforcementMissing`] unless the backend declares
-    ///   enforcement at this policy's version or newer ([`mint_guard`]);
+    ///   enforcement at exactly this policy's version ([`mint_guard`]);
     /// - [`MintRefusal::BadAppId`] for an entry that is not an application id;
     /// - [`MintRefusal::BadEndpoint`] for an endpoint that is not loopback HTTP;
     /// - [`MintRefusal::BadCaptureDir`] for a capture directory that is not an
@@ -381,7 +566,16 @@ impl CapabilityScope {
             apps,
             endpoint,
             capture_dir: capture_dir.to_path_buf(),
+            keys: KeyPlatform::DAEMON,
         })
+    }
+
+    /// The same scope, judging key combinations by `platform`'s conventions:
+    /// the tests decide both platforms' rules on any host.
+    #[cfg(test)]
+    fn judging_keys_as(mut self, platform: KeyPlatform) -> Self {
+        self.keys = platform;
+        self
     }
 
     /// The applications the capability may reach.
@@ -409,6 +603,8 @@ impl CapabilityScope {
     /// - for a targeted verb, every target the OS reports belongs to an
     ///   application in the scope, and the application the request claims, if
     ///   any, is the one the OS reports for every target;
+    /// - under a scope, a drag starts and ends in the same process: it is one
+    ///   gesture, delivered to one process;
     /// - for a verb that reads across applications, at least one running
     ///   application is in the scope (the result is then restricted to those);
     /// - the request passes [`CapabilityScope::check_request`].
@@ -424,7 +620,18 @@ impl CapabilityScope {
         let (endpoint, output) = self.bind_request(op)?;
         let (reached, apps) = match reach(op) {
             Reach::KillSwitch => return Err(ScopeRefusal::KillSwitch),
-            Reach::Targets(kinds) => self.admit_targets(op.app(), kinds, resolution)?,
+            Reach::Targets(kinds) => {
+                let (reached, apps) = self.admit_targets(op.app(), kinds, resolution)?;
+                // A drag is one gesture, posted to one process: under a scope
+                // its two ends must belong to the same one, even when both
+                // applications are in the scope.
+                if let (DesktopOp::Drag { .. }, Reached::Only(pids)) = (op, &reached) {
+                    if pids.len() > 1 {
+                        return Err(ScopeRefusal::DragAcrossProcesses);
+                    }
+                }
+                (reached, apps)
+            }
             Reach::Across => self.admit_across(resolution)?,
         };
         Ok(Admission {
@@ -442,6 +649,9 @@ impl CapabilityScope {
     ///   and no recorded automation session, whose own endpoint would be used;
     /// - under a scope, a screenshot or OCR names no screen region, because a
     ///   region shows every application's windows in it;
+    /// - under a scope, a key combination is one the focused application
+    ///   handles: not one the system handles itself, and not copy, cut or
+    ///   paste, whose clipboard every application shares;
     /// - a screenshot or recording is written as a file directly inside the
     ///   capability's capture directory.
     ///
@@ -478,9 +688,12 @@ impl CapabilityScope {
                 self.refuse_region(region.as_deref())?;
                 (None, None)
             }
+            DesktopOp::Key { combo, .. } => {
+                self.refuse_key(combo)?;
+                (None, None)
+            }
             DesktopOp::Click { .. }
             | DesktopOp::Type { .. }
-            | DesktopOp::Key { .. }
             | DesktopOp::Scroll { .. }
             | DesktopOp::Drag { .. }
             | DesktopOp::FocusWindow { .. }
@@ -496,6 +709,17 @@ impl CapabilityScope {
     fn refuse_region(&self, region: Option<&str>) -> Result<(), ScopeRefusal> {
         match (region, &self.apps) {
             (Some(_), AppScope::Apps(_)) => Err(ScopeRefusal::RegionUnderScope),
+            _ => Ok(()),
+        }
+    }
+
+    /// Under a scope a key combination goes to the focused application only:
+    /// one the system handles itself would act outside it, and copy, cut or
+    /// paste would move data through the clipboard every application shares.
+    /// An unscoped capability already reaches every application.
+    fn refuse_key(&self, combo: &str) -> Result<(), ScopeRefusal> {
+        match (&self.apps, key_refusal(combo, self.keys)) {
+            (AppScope::Apps(_), Some(reason)) => Err(ScopeRefusal::KeyUnderScope { reason }),
             _ => Ok(()),
         }
     }
@@ -802,7 +1026,7 @@ impl fmt::Display for MintRefusal {
             } => write!(
                 f,
                 "this daemon's desktop backend enforces application scope at version \
-                 {version}, below the {required} an agent capability needs; no capability \
+                 {version}, not the version {required} this policy needs; no agent capability \
                  was minted"
             ),
             MintRefusal::EnforcementMissing {
@@ -832,7 +1056,11 @@ impl fmt::Display for MintRefusal {
 impl std::error::Error for MintRefusal {}
 
 /// Why a request made under a capability was refused by its scope. The daemon
-/// answers every one with `not-authorized` and this message.
+/// answers every one with `not-authorized` and its message (`Display`), which
+/// never names an application or process outside the scope: an agent could
+/// otherwise map what lies under any point or holds focus, which `windows` and
+/// `list-apps` hide from it. [`ScopeRefusal::audit_detail`] is the record for
+/// the daemon's audit log.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ScopeRefusal {
     /// The OS reports no application for a target, under a scope or a claim.
@@ -863,6 +1091,11 @@ pub enum ScopeRefusal {
     /// Under a scope, a capture names a screen region, which would show the
     /// windows of applications outside the scope.
     RegionUnderScope,
+    /// Under a scope, a drag whose two ends belong to different processes.
+    DragAcrossProcesses,
+    /// Under a scope, a key combination the focused application would not
+    /// be the only one to handle.
+    KeyUnderScope { reason: KeyRefusal },
     /// The capture output is not a file directly inside the capability's
     /// capture directory.
     OutputOutsideCaptureDir { requested: String },
@@ -870,31 +1103,48 @@ pub enum ScopeRefusal {
     KillSwitch,
 }
 
+impl ScopeRefusal {
+    /// The refusal as the daemon's audit log records it: the caller's message
+    /// and, for a target refusal, the application and process the OS
+    /// reported, which the caller is not told.
+    pub fn audit_detail(&self) -> String {
+        match self {
+            ScopeRefusal::OutOfScope { pid, app_id, .. } => {
+                format!(
+                    "{self} (the OS reported {}, pid {pid})",
+                    describe_app(app_id)
+                )
+            }
+            ScopeRefusal::ClaimMismatch { claimed, actual } => format!(
+                "{self} (the request claimed `{claimed}`; the OS reported {})",
+                describe_app(actual)
+            ),
+            _ => self.to_string(),
+        }
+    }
+}
+
+/// An OS-reported application id as the audit log writes it.
+fn describe_app(app_id: &Option<String>) -> String {
+    app_id.as_deref().map_or_else(
+        || "an application with no id".to_string(),
+        |id| format!("`{id}`"),
+    )
+}
+
 impl fmt::Display for ScopeRefusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            ScopeRefusal::TargetUnknown { kind } => write!(
+            // The same words whether the OS reported no owner or one outside
+            // the scope, and no id or pid: see the type's documentation.
+            ScopeRefusal::TargetUnknown { kind } | ScopeRefusal::OutOfScope { kind, .. } => write!(
                 f,
-                "the OS reports no application for {}, so the desktop capability cannot \
-                 admit the request",
+                "{} is not inside the desktop capability's application scope",
                 kind.describe()
             ),
-            ScopeRefusal::OutOfScope { kind, pid, app_id } => write!(
-                f,
-                "{} belongs to {} (pid {pid}), which the desktop capability does not name",
-                kind.describe(),
-                app_id.as_deref().map_or_else(
-                    || "an application with no id".to_string(),
-                    |id| format!("`{id}`")
-                ),
-            ),
-            ScopeRefusal::ClaimMismatch { claimed, actual } => write!(
-                f,
-                "the request names `{claimed}`, but the OS reports {} as its target",
-                actual.as_deref().map_or_else(
-                    || "an application with no id".to_string(),
-                    |id| format!("`{id}`")
-                ),
+            ScopeRefusal::ClaimMismatch { .. } => f.write_str(
+                "the application the request names is not the one the OS reports for its \
+                 target",
             ),
             ScopeRefusal::ResolutionMismatch => f.write_str(
                 "the desktop backend resolved the request in a form that does not fit the \
@@ -916,6 +1166,29 @@ impl fmt::Display for ScopeRefusal {
             ScopeRefusal::RegionUnderScope => f.write_str(
                 "a capture under an application-scoped desktop capability is of the \
                  applications' windows; a screen region is refused",
+            ),
+            ScopeRefusal::DragAcrossProcesses => f.write_str(
+                "under an application-scoped desktop capability a drag starts and ends in the \
+                 same application",
+            ),
+            ScopeRefusal::KeyUnderScope {
+                reason: KeyRefusal::Unchecked,
+            } => f.write_str(
+                "under an application-scoped desktop capability a key combination is one \
+                 letter, digit or named key (return, tab, space, delete, escape, an arrow, home, \
+                 end, page up or page down) with modifiers",
+            ),
+            ScopeRefusal::KeyUnderScope {
+                reason: KeyRefusal::Clipboard,
+            } => f.write_str(
+                "copy, cut and paste use the clipboard every application shares, which an \
+                 application-scoped desktop capability does not reach",
+            ),
+            ScopeRefusal::KeyUnderScope {
+                reason: KeyRefusal::System,
+            } => f.write_str(
+                "the system handles this key combination itself, outside the focused \
+                 application; an application-scoped desktop capability does not send it",
             ),
             ScopeRefusal::OutputOutsideCaptureDir { requested } => write!(
                 f,
@@ -1069,8 +1342,10 @@ mod tests {
                 text: "invented".to_string(),
                 app: None,
             },
+            // A combination the focused application handles on every
+            // platform; the key rules have tests of their own.
             DesktopOp::Key {
-                combo: "cmd+q".to_string(),
+                combo: "ctrl+s".to_string(),
                 app: None,
             },
             DesktopOp::Action {
@@ -1080,6 +1355,7 @@ mod tests {
                 action: "press".to_string(),
                 value: None,
             },
+            set_value(),
             DesktopOp::Focus {
                 target: target(),
                 app: None,
@@ -1090,6 +1366,24 @@ mod tests {
                 app: None,
             },
         ]
+    }
+
+    /// An accessibility action that writes a value: it types into the element.
+    fn set_value() -> DesktopOp {
+        DesktopOp::Action {
+            target: target(),
+            app: None,
+            path: "0/2".to_string(),
+            action: "set_value".to_string(),
+            value: Some("invented".to_string()),
+        }
+    }
+
+    fn key(combo: &str) -> DesktopOp {
+        DesktopOp::Key {
+            combo: combo.to_string(),
+            app: None,
+        }
     }
 
     /// Every observation verb that reads one application's tree.
@@ -1615,7 +1909,8 @@ mod tests {
             );
             assert_eq!(op.target().is_some(), accessibility, "{}", op.verb());
         }
-        assert_eq!(accessibility_verbs().len(), 7);
+        // A press, a `set_value`, a focus and the five tree reads.
+        assert_eq!(accessibility_verbs().len(), 8);
         let canonical = LoopbackEndpoint::parse(DEFAULT_ACCESSIBILITY_ENDPOINT).expect("loopback");
         for endpoint in [DEFAULT_ACCESSIBILITY_ENDPOINT, "http://127.0.0.1:4723/"] {
             let op = tree(None, endpoint);
@@ -1716,6 +2011,18 @@ mod tests {
             message.contains("does not enforce application scope"),
             "{message}"
         );
+        // A newer version is not "below" the policy's; the message says what
+        // is needed either way.
+        for declared in [SCOPE_ENFORCEMENT_VERSION - 1, SCOPE_ENFORCEMENT_VERSION + 1] {
+            let message = mint_guard(Some(declared)).expect_err("refused").to_string();
+            assert!(
+                message.contains(&format!(
+                    "at version {declared}, not the version {SCOPE_ENFORCEMENT_VERSION}"
+                )),
+                "{message}"
+            );
+            assert!(!message.contains("below"), "{message}");
+        }
     }
 
     /// A mint is refused when its scope cannot be enforced exactly: a pattern
@@ -1861,8 +2168,13 @@ mod tests {
                 DesktopOp::Type { .. } | DesktopOp::Key { .. } => {
                     Reach::Targets(&[TargetKind::KeyboardFocus])
                 }
+                DesktopOp::Action { value: Some(_), .. } => Reach::Targets(&[
+                    TargetKind::TreeOwner,
+                    TargetKind::WindowAtElement,
+                    TargetKind::KeyboardFocus,
+                ]),
                 DesktopOp::Action { .. } | DesktopOp::Focus { .. } => {
-                    Reach::Targets(&[TargetKind::TreeOwner])
+                    Reach::Targets(&[TargetKind::TreeOwner, TargetKind::WindowAtElement])
                 }
                 DesktopOp::FocusWindow { .. } => Reach::Targets(&[TargetKind::WindowOwner]),
                 _ => panic!("{} is not an input verb", op.verb()),
@@ -1877,6 +2189,19 @@ mod tests {
         }
         ops.push((DesktopOp::StopAll, Reach::KillSwitch));
         ops.push((DesktopOp::Resume, Reach::KillSwitch));
+        // `set_value` named without a value is still a write.
+        let mut named = set_value();
+        if let DesktopOp::Action { value, .. } = &mut named {
+            *value = None;
+        }
+        ops.push((
+            named,
+            Reach::Targets(&[
+                TargetKind::TreeOwner,
+                TargetKind::WindowAtElement,
+                TargetKind::KeyboardFocus,
+            ]),
+        ));
         for (op, expected) in &ops {
             assert_eq!(reach(op), *expected, "reach of {}", op.verb());
         }
@@ -1909,7 +2234,234 @@ mod tests {
             ],
             "every verb of the vocabulary at enforcement version {SCOPE_ENFORCEMENT_VERSION}"
         );
-        assert_eq!(SCOPE_ENFORCEMENT_VERSION, 1);
+        assert_eq!(SCOPE_ENFORCEMENT_VERSION, 2);
+    }
+
+    /// An accessibility action may be performed by events synthesized at the
+    /// element's position, which land in whatever window is in front of it:
+    /// a tree owned by an application in the scope is not enough when another
+    /// application's window covers the element. A written value is typed into
+    /// the application holding keyboard focus, which must be in scope too.
+    #[test]
+    fn an_action_on_an_element_another_application_covers_is_refused() {
+        let press = input_verbs()
+            .into_iter()
+            .find(|op| matches!(op, DesktopOp::Action { value: None, .. }))
+            .expect("a press");
+        let focus = input_verbs()
+            .into_iter()
+            .find(|op| matches!(op, DesktopOp::Focus { .. }))
+            .expect("a focus");
+        for op in [press, focus, set_value()] {
+            let mut covered = every_target_is(&op, &notes());
+            if let Resolution::Targets(found) = &mut covered {
+                found[1] = Some(terminal());
+            }
+            assert!(
+                matches!(
+                    notes_only().admit(&op, &covered),
+                    Err(ScopeRefusal::OutOfScope {
+                        kind: TargetKind::WindowAtElement,
+                        pid: TERMINAL_PID,
+                        ..
+                    })
+                ),
+                "{}",
+                op.verb()
+            );
+        }
+
+        let focused_elsewhere =
+            Resolution::Targets(vec![Some(notes()), Some(notes()), Some(terminal())]);
+        assert!(matches!(
+            notes_only().admit(&set_value(), &focused_elsewhere),
+            Err(ScopeRefusal::OutOfScope {
+                kind: TargetKind::KeyboardFocus,
+                pid: TERMINAL_PID,
+                ..
+            })
+        ));
+        let admitted = notes_only()
+            .admit(&set_value(), &every_target_is(&set_value(), &notes()))
+            .expect("an element of an application in scope, in front, with focus");
+        assert_eq!(admitted.reached, Reached::Only(BTreeSet::from([NOTES_PID])));
+    }
+
+    /// Under a scope a key combination goes to the focused application only.
+    /// The system's own combinations act outside it, and copy, cut and paste
+    /// move data through the clipboard every application shares (paste in an
+    /// application in scope would bring in what was copied in one outside
+    /// it). Each platform's rules are decided here on any host.
+    #[test]
+    fn a_key_combination_the_system_or_the_clipboard_handles_is_refused_under_a_scope() {
+        use KeyPlatform::{MacOs, Other};
+        use KeyRefusal::{Clipboard, System, Unchecked};
+        let cases: &[(&str, KeyPlatform, Option<KeyRefusal>)] = &[
+            // The clipboard, every spelling and platform.
+            ("cmd+v", MacOs, Some(Clipboard)),
+            ("CMD + V", MacOs, Some(Clipboard)),
+            ("command+shift+option+v", MacOs, Some(Clipboard)),
+            ("meta+c", MacOs, Some(Clipboard)),
+            ("super+x", MacOs, Some(Clipboard)),
+            ("ctrl+v", MacOs, Some(Clipboard)),
+            ("ctrl+v", Other, Some(Clipboard)),
+            ("control+shift+v", Other, Some(Clipboard)),
+            ("ctrl+shift+c", Other, Some(Clipboard)),
+            // macOS's own combinations.
+            ("cmd+tab", MacOs, Some(System)),
+            ("cmd+shift+tab", MacOs, Some(System)),
+            ("cmd+space", MacOs, Some(System)),
+            ("cmd+option+space", MacOs, Some(System)),
+            ("cmd+alt+esc", MacOs, Some(System)),
+            ("cmd+shift+3", MacOs, Some(System)),
+            ("cmd+shift+5", MacOs, Some(System)),
+            ("cmd+shift+q", MacOs, Some(System)),
+            ("cmd+option+shift+q", MacOs, Some(System)),
+            ("cmd+ctrl+q", MacOs, Some(System)),
+            ("cmd+ctrl+space", MacOs, Some(System)),
+            ("cmd+option+d", MacOs, Some(System)),
+            ("cmd+option+h", MacOs, Some(System)),
+            ("cmd+option+8", MacOs, Some(System)),
+            ("ctrl+up", MacOs, Some(System)),
+            ("ctrl+right", MacOs, Some(System)),
+            ("ctrl+2", MacOs, Some(System)),
+            ("ctrl+space", MacOs, Some(System)),
+            // Linux's and Windows'.
+            ("super+l", Other, Some(System)),
+            ("win+r", Other, Some(System)),
+            ("cmd+s", Other, Some(System)),
+            ("ctrl+alt+t", Other, Some(System)),
+            ("ctrl+alt+delete", Other, Some(System)),
+            ("alt+tab", Other, Some(System)),
+            ("alt+esc", Other, Some(System)),
+            ("alt+space", Other, Some(System)),
+            ("ctrl+escape", Other, Some(System)),
+            ("ctrl+shift+esc", Other, Some(System)),
+            // Not one key the policy can check: refused, not guessed at. The
+            // macOS backend presses the last of two keys, so `cmd+a+v` would
+            // paste.
+            ("cmd+a+v", MacOs, Some(Unchecked)),
+            ("v+a", Other, Some(Unchecked)),
+            ("cmd+", MacOs, Some(Unchecked)),
+            ("cmd++v", MacOs, Some(Unchecked)),
+            ("", MacOs, Some(Unchecked)),
+            ("cmd", MacOs, Some(Unchecked)),
+            ("super", Other, Some(Unchecked)),
+            ("f3", MacOs, Some(Unchecked)),
+            ("cmd+f5", MacOs, Some(Unchecked)),
+            ("alt+f4", Other, Some(Unchecked)),
+            ("shift+insert", Other, Some(Unchecked)),
+            ("print", Other, Some(Unchecked)),
+            ("cmd+\u{0432}", MacOs, Some(Unchecked)),
+            // The focused application's own.
+            ("return", MacOs, None),
+            ("shift+tab", MacOs, None),
+            ("a", Other, None),
+            ("ctrl+s", MacOs, None),
+            ("ctrl+s", Other, None),
+            ("cmd+s", MacOs, None),
+            ("cmd+z", MacOs, None),
+            ("cmd+shift+z", MacOs, None),
+            ("cmd+a", MacOs, None),
+            ("cmd+q", MacOs, None),
+            ("cmd+w", MacOs, None),
+            ("ctrl+a", MacOs, None),
+            ("ctrl+z", Other, None),
+            ("ctrl+shift+t", Other, None),
+            ("alt+left", Other, None),
+            ("pagedown", Other, None),
+            // The Kelvin sign lowercases to `k`, for the backends and here.
+            ("cmd+\u{212A}", MacOs, None),
+        ];
+        for (combo, platform, expected) in cases {
+            assert_eq!(
+                key_refusal(combo, *platform),
+                *expected,
+                "`{combo}` on {platform:?}"
+            );
+        }
+
+        // Through the scope, before the OS is asked and again on the
+        // resolution, on each platform's rules; an unscoped capability is not
+        // restricted.
+        let focused_notes = Resolution::Targets(vec![Some(notes())]);
+        for platform in [MacOs, Other] {
+            let scope = notes_only().judging_keys_as(platform);
+            let paste = key("ctrl+v");
+            let refusal = ScopeRefusal::KeyUnderScope { reason: Clipboard };
+            assert_eq!(scope.check_request(&paste), Err(refusal.clone()));
+            assert_eq!(scope.admit(&paste, &focused_notes), Err(refusal));
+            assert!(scope.admit(&key("ctrl+s"), &focused_notes).is_ok());
+            assert!(any_app().judging_keys_as(platform).admit(&paste, &focused_notes).is_ok());
+        }
+        assert_eq!(
+            notes_only().judging_keys_as(MacOs).admit(&key("cmd+tab"), &focused_notes),
+            Err(ScopeRefusal::KeyUnderScope { reason: System })
+        );
+    }
+
+    /// A drag is one gesture, delivered to one process: under a scope its two
+    /// ends belong to the same one, even when both applications are in it.
+    #[test]
+    fn a_drag_across_two_applications_is_refused_under_a_scope() {
+        const TEXTEDIT: &str = "com.apple.TextEdit";
+        let textedit = OsApp {
+            pid: 440,
+            app_id: Some(TEXTEDIT.to_string()),
+        };
+        let drag = DesktopOp::Drag {
+            from: (1.0, 2.0),
+            to: (300.0, 400.0),
+            app: None,
+        };
+        let across = Resolution::Targets(vec![Some(notes()), Some(textedit)]);
+        assert_eq!(
+            scope_of(&[NOTES, TEXTEDIT]).admit(&drag, &across),
+            Err(ScopeRefusal::DragAcrossProcesses)
+        );
+        let within = Resolution::Targets(vec![Some(notes()), Some(notes())]);
+        assert_eq!(
+            scope_of(&[NOTES, TEXTEDIT])
+                .admit(&drag, &within)
+                .map(|admission| admission.reached),
+            Ok(Reached::Only(BTreeSet::from([NOTES_PID])))
+        );
+        // An unscoped capability is not restricted.
+        assert_eq!(
+            any_app().admit(&drag, &across).map(|admission| admission.reached),
+            Ok(Reached::Any)
+        );
+    }
+
+    /// The caller's refusal names no application or process the OS reported,
+    /// so a refused request does not map what lies outside the scope; the
+    /// audit record does name them.
+    #[test]
+    fn a_refusal_names_nothing_outside_the_scope_except_in_the_audit() {
+        let in_terminal = Resolution::Targets(vec![Some(terminal())]);
+        let refusals = [
+            notes_only().admit(&click(None), &in_terminal).expect_err("out of scope"),
+            any_app()
+                .admit(&click(Some(NOTES)), &in_terminal)
+                .expect_err("a claim the OS contradicts"),
+        ];
+        let pid = TERMINAL_PID.to_string();
+        for refusal in &refusals {
+            let message = refusal.to_string();
+            assert!(!message.contains(TERMINAL), "{message}");
+            assert!(!message.contains(&pid), "{message}");
+            let detail = refusal.audit_detail();
+            assert!(detail.contains(TERMINAL), "{detail}");
+        }
+        assert!(refusals[0].audit_detail().contains(&pid));
+        assert_eq!(
+            notes_only()
+                .admit(&click(None), &Resolution::Targets(vec![None]))
+                .expect_err("no owner")
+                .to_string(),
+            refusals[0].to_string(),
+            "no owner and an owner outside the scope read the same"
+        );
     }
 
     /// The application ids a scope names are what the consent question shows.

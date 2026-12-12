@@ -683,8 +683,11 @@ is `DenyConsent`).
    - for `click` and `scroll`, the owner of the topmost window under the point,
      and for `drag`, under both ends;
    - for `type` and `key`, the application holding keyboard focus;
-   - for `action`, `focus` and the tree verbs, the application that owns the
-     accessibility tree;
+   - for the tree verbs, the application that owns the accessibility tree;
+   - for `action` and `focus`, that owner and the owner of the topmost window
+     at the element's position, because a backend may perform them with events
+     synthesized there; for `set_value` (an action carrying a value), also the
+     application holding keyboard focus, which receives the typed value;
    - for `focus-window`, the owner of the window;
    - for the listings and captures, the running applications.
 
@@ -694,6 +697,16 @@ is `DenyConsent`).
    not the capability is scoped; otherwise the request is refused with
    `not-authorized`. A target the OS names no owner for is refused when there is
    a scope or a claim to check it against.
+
+   The daemon reads each id for the process, so a caller cannot name its
+   target. The id itself, though, is one the application declares, on every
+   platform (see the limits below):
+   - macOS: the bundle identifier (`CFBundleIdentifier`) in the application
+     bundle's `Info.plist`, which the code signature seals but whoever signs
+     the bundle chooses;
+   - Linux: the application id the client sets (Wayland
+     `xdg_toplevel.set_app_id`, X11 `WM_CLASS`);
+   - Windows: the AppUserModelID, which a process may set for itself.
 2. **Every verb.** Input, capture and query verbs all go through this one
    decision. The table that assigns each verb its targets has no default case,
    so a verb added to the vocabulary does not build until it is classified. The
@@ -705,11 +718,37 @@ is `DenyConsent`).
      application filter), never the screen or a region. A request naming a
      region is refused under a scope, and a backend that cannot restrict a
      capture refuses it.
-3. **Delivery bound to the decision.** The backend delivers input to the
-   admitted process (`CGEventPostToPid` on macOS), not to whatever window is
-   under the pointer or focused when the event lands. Where a platform cannot
-   address a process, the backend reads the target again immediately before
-   posting and refuses if it changed.
+   - Under a scope, `key` sends only a combination the focused application
+     handles. These are refused:
+     - copy, cut and paste: Command or Control with C, X or V, with any other
+       modifier. Every application shares the clipboard, so a paste in an
+       application in scope would bring in what was copied in one outside it.
+     - the combinations the platform handles itself:
+       - on macOS: Command+Tab, Command+Space and Command+Escape; Command+Control
+         with any key; Command+Shift with 3, 4, 5, 6 or Q; Command+Option with
+         D, H or a digit; Control with an arrow, Space or a digit;
+       - on Linux and Windows: anything with Super (the Windows key); Control+Alt
+         with any key; Alt with Tab, Escape or Space; Control+Escape.
+     - anything but one key with modifiers, in the spelling every backend
+       reads. The key is a letter, a digit, or one of return, tab, space,
+       delete, escape, the arrows, home, end, page up and page down. A second
+       key, an empty part, a function key or any other name is refused rather
+       than guessed at; the macOS backend would press the last of two keys.
+   - Under a scope, a `drag` starts and ends in the same process.
+3. **Delivery bound to the decision.** Under a scope, the backend delivers
+   input only to the admitted process, not to whatever window is under the
+   pointer or focused when the event lands.
+   - On macOS, pointer and keyboard events go through `CGEventPostToPid`.
+   - `action`, `focus` and `set_value` go through accessibility calls on that
+     process's own elements (`AXUIElementPerformAction`,
+     `AXUIElementSetAttributeValue`). They never go through events synthesized
+     system-wide, such as XCTest's in WebDriverAgentMac.
+   - A backend that cannot address a process refuses the verb under a scope.
+   - `type` sends characters, never modifier combinations.
+
+   An unscoped capability's admission reaches any process: its claim is checked
+   when the request is decided, but its input is not bound to the process that
+   was checked (limits below).
 4. **Capture output in a capability-scoped directory.** An agent's capture is
    written only as a file directly inside its capability's capture directory.
    - **The directory.** The mint fixes it as
@@ -743,8 +782,10 @@ is `DenyConsent`).
      resolving an accessibility verb contacts its endpoint.
 6. **No enforcement, no mint.** The daemon mints an agent capability only if
    its desktop backend declares scope enforcement at exactly the policy's
-   version (`SCOPE_ENFORCEMENT_VERSION`, now 1). This means it resolves
+   version (`SCOPE_ENFORCEMENT_VERSION`, now 2). This means it resolves
    targets as in point 1 and applies each admission as in points 2 to 5.
+   Version 2 added the window in front of an element, the keyboard focus of
+   `set_value`, and the key and drag rules.
    - A backend built without enforcement declares no version, so every mint is
      refused: the build fails closed.
    - A backend declares its version as a literal in its own code, never by
@@ -754,16 +795,43 @@ is `DenyConsent`).
      backend, such as a new verb, a new kind of target or a new field to apply.
      A backend that has not been taught the change then stops minting instead
      of acting unchecked.
-7. **Audit.** The audit line names the application ids the OS reported for the
-   target, not the claim.
+7. **Refusals and audit.** Every scope refusal is `not-authorized`.
+   - Its message names no application or process the OS reported. So a refused
+     request does not tell an agent what lies under a point or holds focus;
+     under a scope, `windows` and `list-apps` hide that.
+   - It spends the session's rate budget like an admitted request, so refused
+     requests cannot probe the desktop at an unthrottled rate.
+   - The audit line names the application ids the OS reported for the target,
+     never the claim, and records a refusal with what the OS reported.
 
-Two limits remain outside this policy:
-- An application id is what the application declares: a re-signed copy of
-  one application can declare another's bundle identifier. Pinning the
-  code-signing identity is an open decision.
-- The policy binds what the daemon does. An agent whose sandbox reaches the
-  accessibility endpoint itself bypasses the daemon, so the agent sandbox must
-  deny that loopback port, as it denies the daemon's REST port.
+Each limit outside this policy is recorded as an issue:
+- **Self-declared ids.** The id is declared by the application on every
+  platform (point 1). So a process that declares an id in the scope is treated
+  as that application: on macOS a re-signed copy of one application can declare
+  another's bundle identifier, and on Linux and Windows any client can. Pinning
+  a code-signing identity, and minting no scope where none can be pinned, is
+  proposed in `issues/2026-12-12-a-desktop-capabilitys-application-scope-trusts-the-id-each-application-declares-for-itself-security.org`.
+- **Unscoped capabilities.** An empty application list means any application,
+  and an unscoped capability's input is not bound to the process that was
+  checked (`issues/2026-12-12-an-unscoped-agent-desktop-capability-reaches-every-application-and-its-input-is-not-bound-to-the-checked-target-security.org`).
+- **Paths around the daemon.** The policy binds what the daemon does.
+  - An agent whose sandbox reaches the automation servers itself bypasses the
+    daemon (Appium and WebDriverAgentMac, on loopback ports). A tree owner that
+    such a server reports is then not an OS report. Two remedies are open, and
+    the choice is the owner's (Q-1421-1, `issues/2026-12-12-an-agent-sandbox-with-network-reaches-the-loopback-appium-endpoint-and-drives-the-desktop-without-the-daemon-security.org`):
+    - deny those ports in every agent sandbox, as the daemon's REST port is
+      denied;
+    - or put the servers behind an authenticated proxy, or a socket only the
+      daemon can open.
+  - Off macOS the desktop verbs run in the caller's own process and never reach
+    the daemon (`issues/2026-12-12-off-macos-desktop-verbs-run-in-the-callers-own-process-so-no-capability-or-application-scope-applies-security.org`).
+- **What an application passes on.** Refusing the clipboard combinations closes
+  only the keyboard's path. An application in scope can still copy or paste
+  from its menus, and can open a link or a document in another application.
+  Only an isolated session, with its own compositor and clipboard ("Isolated
+  Agent Desktop Sessions"), keeps those inside (`issues/2026-12-12-an-application-scope-does-not-cover-what-an-in-scope-application-passes-on-through-the-clipboard-links-or-documents-security.org`).
+- **Named sessions.** A capability cannot be bound to a named automation
+  session's endpoint, because the mint request carries none (`issues/2026-12-12-an-agent-desktop-capability-cannot-be-bound-to-a-named-automation-session-because-the-mint-carries-no-endpoint.org`).
 
 **Lifecycle.** A desktop request to a stopped daemon starts it (auto-start; on
 macOS through launchd as above), waits for readiness, then retries once. The
@@ -844,6 +912,13 @@ identity, and is kept only as the fallback of M7.
   - a request whose claimed application differs from the OS-reported target;
   - every input verb aimed at a window of an application outside the scope,
     and a drag with either end outside it;
+  - an `action` or `focus` on an element that another application's window
+    covers, and a `set_value` while an application outside the scope holds
+    keyboard focus;
+  - under a scope:
+    - copy, cut and paste, the platform's own combinations, and a combination
+      with two keys, a function key or an unknown name;
+    - a drag between two processes;
   - a tree read of an out-of-scope application;
   - a listing or capture when no application in the scope is running (an
     admitted one is restricted to the scope's processes);
@@ -853,6 +928,8 @@ identity, and is kept only as the fallback of M7.
   - a request naming another endpoint or a recorded session;
   - a mint against a backend that declares no scope enforcement, or another
     version than the policy's.
+
+  A refusal's message names no application or process outside the scope.
 - _Upgrade identity, as far as testable:_ the activation execs the bundle's own
   daemon binary in place, keeping the pid and its listening sockets (no client
   refused across the exec), refuses an activation-store or Nix store binary with
