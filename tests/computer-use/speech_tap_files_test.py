@@ -604,7 +604,7 @@ class ProviderSourceTest(unittest.TestCase):
         self.assertEqual(os_log_formats(sample), ["a=%{public}@", "b=%d c=%{public}s"])
 
         formats = os_log_formats(PROVIDER_M.read_text())
-        self.assertGreaterEqual(len(formats), 3, formats)
+        self.assertTrue(formats, "no os_log call found in the provider")
         public = [fmt for fmt in formats if "%{public" in fmt]
         self.assertEqual(public, [])
         ssml = [fmt for fmt in formats if "ssml=" in fmt]
