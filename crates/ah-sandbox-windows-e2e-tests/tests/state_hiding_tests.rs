@@ -205,6 +205,37 @@ mod windows_tests {
         }
     }
 
+    /// The interpose shim DLL `cargo build -p ah-sandbox-interpose-shim` left
+    /// in this workspace's target directory: the uplifted
+    /// `target\<profile>\ah_sandbox_interpose_shim.dll`, else the shared
+    /// locator (which reads `deps\`). Panics with what the directory holds
+    /// when neither has it, rather than skipping.
+    fn shim_dll() -> PathBuf {
+        let profile = std::env::var("PROFILE").unwrap_or_else(|_| "debug".into());
+        let dir = std::env::var_os("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join(r"..\..\target"))
+            .join(&profile);
+        let uplifted = dir.join("ah_sandbox_interpose_shim.dll");
+        if uplifted.is_file() {
+            return uplifted;
+        }
+        let listing: Vec<String> = std::fs::read_dir(&dir)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .filter(|n| n.contains("interpose"))
+                    .collect()
+            })
+            .unwrap_or_default();
+        eprintln!(
+            "shim not uplifted in {}; interpose files there: {listing:?}",
+            dir.display()
+        );
+        find_shim_dll_path()
+    }
+
     /// A voice capture, which Agent Harbor keeps in
     /// `%LOCALAPPDATA%\agent-harbor\voice-captures\` under a name no entry
     /// list holds.
@@ -615,7 +646,7 @@ mod windows_tests {
         let db = f.put(&f.roaming_root().join("daemon.sqlite"), "SQLite format 3");
         let mine = f.put(&f.work().join("readme.txt"), "hello");
         let hiding = f.prepare(&[f.work()]);
-        let shim = find_shim_dll_path();
+        let shim = shim_dll();
         let dlls = [shim.as_path()];
         let db_arg = db.to_string_lossy().into_owned();
         assert_eq!(f.probe_with(&hiding, "read", &db_arg, &dlls), DENIED);

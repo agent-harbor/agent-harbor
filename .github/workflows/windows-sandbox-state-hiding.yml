@@ -175,6 +175,7 @@ jobs:
         run: |
           cargo build --locked -p ah-sandbox-interpose-shim
           if ($LASTEXITCODE -ne 0) { throw "shim build failed ($LASTEXITCODE)" }
+          Get-ChildItem -Recurse -Filter 'ah_sandbox_interpose_shim*.dll' target\debug | ForEach-Object { $_.FullName }
 
       - name: The real sandbox hides each path (end to end)
         shell: pwsh
