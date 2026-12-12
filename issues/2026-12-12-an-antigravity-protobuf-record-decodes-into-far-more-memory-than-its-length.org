@@ -38,7 +38,11 @@
   the CLI store (=cli_store.rs:184=) or from a composer's
   =conversationState= in the IDE store (=ide_store.rs:215=) is therefore
   split into up to 16 million entries, about 512 MiB, before any of it is
-  used.
+  used. This half is now bounded: =wire::fields= counts a message's fields
+  in a pass that holds none of them, and refuses one of more than
+  =MAX_FIELDS= (the parse budget over the 32-byte entry, about 8.4 million)
+  before it holds any. The AntiGravity half below stays open: =prost=
+  decodes a repeated field itself, so it needs a counting pass of its own.
 
   Severity is high (fleet review): a store value or file of the agent's own
   is enough, and the decode's memory is many times what the length cap

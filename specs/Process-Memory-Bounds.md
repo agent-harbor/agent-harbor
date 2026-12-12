@@ -259,11 +259,12 @@ SEC-680/SEC-681). The bounds are those of
 | a Zed thread decompressed                               | 32 MiB                         |
 | a Copilot Chat log's replayed state                     | 256 MiB, by the parse estimate |
 | a Cursor `workspace.json`                               | 64 KiB                         |
+| a Cursor protobuf message's decoded fields              | 256 MiB, about 8.4 million     |
 
 What they hold beyond one record is not yet bounded:
 
-- ☐ a protobuf record's decode (AntiGravity, Cursor), which can take many
-  times its length
+- ☐ an AntiGravity protobuf record's decode, which can take many times its
+  length
   (`issues/2026-12-12-an-antigravity-protobuf-record-decodes-into-far-more-memory-than-its-length.org`);
 - ☐ a whole pass of records at once (OpenCode, Cursor IDE, Goose)
   (`issues/2026-12-12-the-opencode-watcher-holds-a-whole-pass-of-records-at-once.org`);

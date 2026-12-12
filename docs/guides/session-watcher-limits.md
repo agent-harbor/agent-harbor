@@ -77,6 +77,9 @@ on the longest line, not on the size of the file.
   session id then comes from the session directory's name.
 - **A Cursor `workspace.json` larger than 64 KiB is not read.** The
   composer's working directory is then unknown.
+- **A Cursor protobuf message of more than about 8.4 million fields is not
+  decoded.** Its fields would take more than 256 MiB once decoded. It reads
+  as a message that does not decode.
 - **A JSON document inside a string that would cost more than 256 MiB to
   parse is kept as text.** The tool call shows its arguments as the string
   they were written as, unparsed, as it shows arguments that are not JSON.
