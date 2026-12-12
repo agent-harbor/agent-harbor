@@ -752,6 +752,7 @@ msgstr ""
 msgid "Not sent: {$reason}"
 msgstr ""
 
+#. Who asks a question, when unknown
 #: webui/app/src/components/task-details/OpenQuestions.tsx:193
 #: webui/app/src/pages/task-details/task-details-page-vm.ts:2515
 msgid "The agent"

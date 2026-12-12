@@ -130,4 +130,25 @@ describe('l10n catalog checker', () => {
     expect(checkPoTree(options(root)).map(f => f.rule)).toEqual([3]);
     rmSync(root, { recursive: true, force: true });
   });
+
+  it("takes a namespace's literals as English from its template (fleet-review-2, 4e M3)", () => {
+    // en/ holds only the typed ID; the literal lives in the template.
+    const typedOnly = `${HEADER}\nmsgctxt "id:fixture-greeting"\nmsgid "Hello, {$user}!"\nmsgstr ""\n`;
+    const template = `${HEADER}\nmsgid "Open in VS Code"\nmsgstr ""\n\nmsgid "Agent Harbor"\nmsgstr ""\n`;
+    const tree: Tree = {
+      'en/fixture.po': typedOnly,
+      'templates/fixture.pot': template,
+      'en/other.po': `${HEADER}`,
+      'de/fixture.po': GERMAN,
+      'de/other.po': `${HEADER}`,
+    };
+    const root = write(tree);
+    expect(checkPoTree(options(root))).toEqual([]);
+    rmSync(root, { recursive: true, force: true });
+    // Negative control: without the template the same German is reported (rule 2).
+    const { ['templates/fixture.pot']: _template, ...withoutTemplate } = tree;
+    const bare = write(withoutTemplate);
+    expect(checkPoTree(options(bare)).map(f => f.rule)).toContain(2);
+    rmSync(bare, { recursive: true, force: true });
+  });
 });

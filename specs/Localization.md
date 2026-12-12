@@ -522,8 +522,8 @@ Nim, Rust and TypeScript in this workspace meets one design three times.
     does not render, and a Fluent translation selects on it (`{ $gender -> … }`), as
     IsoNim's declared variables do.
 - **Plurals.** `tn` and `tn!` are for a source-text message whose only variation is
-  plural; a message with more than one selector, or a select shared by several call
-  sites, is a typed ID instead (§ Which form where).
+  plural; a message with more than one selector is a typed ID instead, while one written
+  at several call sites stays one literal (§ Which form where, ruling D-L10N-REUSE).
 - **Keys.** A message's key is 64 bits, the same derivation in Nim, Rust and TypeScript
   (isonim-pm `spec/isonim-i18n.md` §7.4):
   - the first eight bytes of SHA-256, read as a big-endian unsigned integer, over the

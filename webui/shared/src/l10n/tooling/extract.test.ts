@@ -118,4 +118,40 @@ describe('l10n extraction (TypeScript)', () => {
     );
     rmSync(root, { recursive: true, force: true });
   });
+
+  it("marks a typed ID's translation fuzzy when its English changes; merges comments (4e M2)", () => {
+    const root = fixtureRoot();
+    const en = join(root, 'webui/l10n/en/fixture.po');
+    // Two call sites of one literal, each with its own translator comment.
+    writeFileSync(
+      join(root, 'webui/app/src/components/fixture/editor.tsx'),
+      'export const a = t({ comment: "A button" })`Save draft`;\nexport const b = t({ comment: "A menu item" })`Save draft`;\n',
+    );
+    writeFileSync(
+      join(root, 'webui/l10n/de/fixture.po'),
+      'msgctxt "id:fixture-greeting"\nmsgid "Hello, {$user}!"\nmsgstr "Hallo, {$user}!"\n',
+    );
+    extractWebui({ root });
+    const template = parsePo(readFileSync(join(root, 'webui/l10n/templates/fixture.pot'), 'utf8'));
+    expect(template.find(e => e.id === 'Save draft')?.comments).toEqual([
+      'A button',
+      'A menu item',
+    ]);
+    const greeting = () =>
+      parsePo(readFileSync(join(root, 'webui/l10n/de/fixture.po'), 'utf8')).find(
+        e => e.ctx === 'id:fixture-greeting',
+      )!;
+    // Negative control: unchanged English stays confirmed.
+    expect(greeting().flags).not.toContain('fuzzy');
+    // The typed ID's English changes; its ID does not.
+    writeFileSync(en, 'msgctxt "id:fixture-greeting"\nmsgid "Hi, {$user}!"\nmsgstr ""\n');
+    extractWebui({ root });
+    expect(greeting()).toMatchObject({
+      id: 'Hi, {$user}!',
+      str: 'Hallo, {$user}!',
+      previous: 'Hello, {$user}!',
+    });
+    expect(greeting().flags).toContain('fuzzy');
+    rmSync(root, { recursive: true, force: true });
+  });
 });

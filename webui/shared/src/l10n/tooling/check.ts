@@ -94,16 +94,33 @@ export function checkPoTree(options: CheckOptions): Finding[] {
     }
   };
 
-  const englishFiles = existsSync(join(options.tree, 'en'))
-    ? readdirSync(join(options.tree, 'en')).filter(f => f.endsWith('.po'))
-    : [];
+  // English is two files per namespace: the typed IDs of en/<namespace>.po
+  // and the literals extraction writes to templates/<namespace>.pot
+  // (fleet-review-2, part 4e M3: with en/*.po alone, every literal a locale
+  // translates was "a message English does not have").
+  const listed = (dir: string, extension: string) =>
+    existsSync(join(options.tree, dir))
+      ? readdirSync(join(options.tree, dir))
+          .filter(f => f.endsWith(extension))
+          .map(f => f.slice(0, -extension.length))
+      : [];
+  const englishNamespaces = [
+    ...new Set([...listed('en', '.po'), ...listed('templates', '.pot')]),
+  ].sort();
+  const englishFiles = englishNamespaces.map(namespace => `${namespace}.po`);
   const english = new Map<string, Map<string, { entry: PoEntry; vars: Set<string> }>>();
-  for (const file of englishFiles) {
-    const namespace = file.slice(0, -3);
+  for (const namespace of englishNamespaces) {
+    const file = `${namespace}.po`;
     const path = join(options.tree, 'en', file);
     const messages = new Map<string, { entry: PoEntry; vars: Set<string> }>();
     const texts = new Map<string, string>();
-    for (const entry of read('en', file) ?? []) {
+    const typedIds = existsSync(path) ? (read('en', file) ?? []) : [];
+    const template = existsSync(join(options.tree, 'templates', `${namespace}.pot`))
+      ? (read('templates', `${namespace}.pot`) ?? [])
+      : [];
+    // The template repeats the typed IDs; en/<namespace>.po is their source.
+    const literals = template.filter(entry => !entry.ctx?.startsWith('id:'));
+    for (const entry of [...typedIds, ...literals]) {
       if (entry.ctx?.startsWith('id:') && !entry.ctx.slice(3).startsWith(`${namespace}-`)) {
         report(1, path, `typed ID ${entry.ctx.slice(3)} does not start with ${namespace}-`);
       }

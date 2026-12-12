@@ -84,9 +84,16 @@ export function templateEntries(namespace: string, root = repoRoot): PoEntry[] {
     const { literals } = transformSource(code, relative(root, file), namespace, registry);
     for (const literal of literals) {
       const existing = byId.get(literal.id);
-      if (existing === undefined) byId.set(literal.id, literalEntry(literal));
-      else if (!existing.references.includes(reference(literal.location)))
+      if (existing === undefined) {
+        byId.set(literal.id, literalEntry(literal));
+        continue;
+      }
+      // The same message at another call site: its location, and its
+      // translator comment if it adds one, join the entry.
+      if (!existing.references.includes(reference(literal.location)))
         existing.references.push(reference(literal.location));
+      if (literal.comment !== undefined && !existing.comments.includes(literal.comment))
+        existing.comments.push(literal.comment);
     }
   }
   // The English typed IDs: their source is the en catalog itself.
@@ -125,11 +132,16 @@ export function mergeCatalog(
     const previous = old.get(id);
     if (previous !== undefined) {
       used.add(id);
+      // A typed ID (or an explicit-id literal) keeps its ID when its English
+      // changes, so a translation of the old English is unconfirmed until a
+      // translator checks it (spec § Message format and message IDs; part 4e
+      // review M2). A text-keyed literal cannot get here with new text.
+      const reworded = previous.id !== entry.id && previous.str !== '';
       return {
         ...entry,
         str: previous.str,
-        flags: [...previous.flags],
-        previous: previous.previous,
+        flags: reworded ? [...new Set([...previous.flags, 'fuzzy'])] : [...previous.flags],
+        previous: reworded ? previous.id : previous.previous,
       };
     }
     // A reworded literal: a translated message gone from the template whose
