@@ -78,6 +78,44 @@ export const A = () => (
     ).toEqual([]);
   });
 
+  it('finds literals in conditionals, logicals, templates and every text attribute', () => {
+    const code = `${IMPORT}
+export const E = (p: { busy: boolean; i: number; name?: string }) => (
+  <section>
+    <button>{p.busy ? 'Saving' : 'Save'}</button>
+    <p>{p.name ?? 'Anonymous'}</p>
+    <p>{p.busy && 'Please wait'}</p>
+    <span aria-label={\`Comment on mark \${p.i + 1}\`} />
+    <img alt="Agent avatar" />
+    <option label="First choice" />
+    <div aria-roledescription="carousel" />
+    <EmptyState emptyMessage="No tasks yet" text="Nothing here" />
+    <div text="not a DOM attribute" data-state={p.busy ? 'busy' : 'idle'} />
+  </section>
+);
+`;
+    const messages = lint(code, AREA).map(f => f.message);
+    const joined = messages.join('\n');
+    for (const text of [
+      '"Saving"',
+      '"Save"',
+      '"Anonymous"',
+      '"Please wait"',
+      'The aria-label attribute "Comment on mark {…}"',
+      'The alt attribute "Agent avatar"',
+      'The label attribute "First choice"',
+      'The aria-roledescription attribute "carousel"',
+      'The emptyMessage attribute "No tasks yet"',
+      'The text attribute "Nothing here"',
+    ]) {
+      expect(joined).toContain(text);
+    }
+    // A DOM element's unknown `text` and a data-* value are not reported.
+    expect(joined).not.toContain('not a DOM attribute');
+    expect(joined).not.toContain('"busy"');
+    expect(messages).toHaveLength(10);
+  });
+
   it('passes localized text, code and attributes nobody reads', () => {
     const clean = `${IMPORT}
 export const B = (props: { name: string }) => (

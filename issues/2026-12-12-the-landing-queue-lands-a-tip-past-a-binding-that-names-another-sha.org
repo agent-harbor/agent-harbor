@@ -1,0 +1,49 @@
+#+TITLE: The landing queue lands a tip past a review binding that names another sha, while review is not required
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-12
+  :observed_in: agent-harbor @ origin/agents 1543a8d0a8 (the landing of l10n-ah/webui @ db42c8002f at 2026-12-12T07:23:22Z)
+  :area: =scripts/land_queue.py= (=register=, =review=, the landing loop), =scripts/land-queue.service= (=--no-require-review=)
+  :spec: =specs/Agents-Branch-Gates.md= ("A registration binds a reviewed sha")
+  :kind: ux
+  :severity: medium
+  :source: l10n-ah, reported to landing-mgr, raised with cloud-mgr
+  :END:
+
+* Observed
+
+  fleet-review-2 reviewed l10n-ah/webui and bound bc07b9a2f1 with the terms
+  "only bc07b9a2 lands, reviewed by fleet-review-2, until
+  2026-12-13T06:08:10Z". It then reviewed the next tip, db42c8002f, as REWORK
+  and did not bind it. The queue landed db42c8002f anyway, as 1543a8d0a8;
+  =just land-status --branch l10n-ah/webui= afterwards still shows only
+  "review: bc07b9a2f1a0 by fleet-review-2, until 2026-12-13T06:08:10Z".
+
+  This is the review transition working as decided: the unit runs with
+  =--no-require-review= until 2027-01-08
+  (issues/2027-01-08-switch-the-land-queue-to-review-required.org), and in that
+  mode any registered tip lands. Two things still mislead an agent:
+
+  - a binding's "only X lands" is not enforced while a later, unreviewed tip of
+    the same branch lands past it, so a REWORK verdict does not hold a branch
+    back;
+  - =land_queue.py register= prints "nothing lands until a reviewer binds a sha
+    (`land_queue.py review`)" (seen registering l10n-ah/extract-nested on
+    2026-12-12), which is false in this mode.
+
+  No harm this time: the landed rule applies only to files that import the l10n
+  runtime, and none does yet.
+
+* Expected
+
+  Either a bound review holds even in the transition (a branch that has a
+  binding lands only its bound sha), or the registration message and
+  =land-status= say plainly that tips land unreviewed until 2027-01-08.
+
+* Workaround
+
+  An author whose tip was marked REWORK does not push that branch again until
+  the rework is ready, and pushes work in progress to an unregistered
+  =<branch>-wip=, as AGENTS.md "Landing on agents" already advises.
