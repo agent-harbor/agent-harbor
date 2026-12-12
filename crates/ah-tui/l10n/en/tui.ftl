@@ -142,3 +142,27 @@ tui-keyboard-mux-switch-to-tab6 = Switch to tab 6
 tui-keyboard-mux-switch-to-tab7 = Switch to tab 7
 tui-keyboard-mux-switch-to-tab8 = Switch to tab 8
 tui-keyboard-mux-switch-to-tab9 = Switch to tab 9
+
+## Labels the TUI shows from more than one place (specs/Localization.md
+## § Which form where).
+
+# The account limits page while it reads its first list of accounts.
+tui-account-limits-reading = Reading the account limits…
+# A state the account limits page cannot name (an availability or a sign-in
+# state it does not know).
+tui-account-limits-unknown = unknown
+# The weekly usage-limit window: its name in the row detail, and the column
+# header when the table is too narrow for "Weekly limit".
+tui-account-limits-weekly = Weekly
+# A key hint: the arrow and j/k keys move the selection. Shown after the keys,
+# as in "j/k move".
+tui-key-hint-move = move
+# The live recorder's leader-mode rows: the session's context breakdown, shown
+# after its key ("c Context").
+tui-leader-context = Context
+# The live recorder's leader-mode rows: the session's cost, shown after its key
+# ("$ Cost").
+tui-leader-cost = Cost
+# The LLM traffic view: the response tab's title and the heading of the
+# response in the conversation tab.
+tui-llm-traffic-response = Response

@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 
+use ah_l10n::{t, tn};
 use ah_llm_traffic::{ExchangeSummary, ThreadKind};
 use chrono::TimeZone as _;
 use ratatui::Frame;
@@ -17,6 +18,7 @@ use ratatui::widgets::{Block, Borders, Paragraph, Tabs};
 use unicode_width::UnicodeWidthChar;
 
 use super::app::{Focus, Tab, TrafficApp, part_lines};
+use crate::l10n::tr;
 
 /// Lane colours, cycled.
 const LANE_COLORS: [Color; 6] = [
@@ -258,10 +260,10 @@ fn list_lines(app: &TrafficApp, height: usize) -> (Vec<Line<'static>>, usize) {
 
 fn detail_lines(app: &TrafficApp, width: usize, height: usize) -> Vec<Line<'static>> {
     let Some(summary) = app.selected_summary() else {
-        return vec![Line::raw("No exchange selected.")];
+        return vec![Line::raw(tr(&t!("No exchange selected.")))];
     };
     let Some(detail) = app.details.get(&summary.id) else {
-        return vec![Line::raw("Loading…")];
+        return vec![Line::raw(tr(&t!("Loading…")))];
     };
     let mut lines: Vec<Line<'static>> = Vec::new();
     match app.tab {
@@ -296,9 +298,9 @@ fn detail_lines(app: &TrafficApp, width: usize, height: usize) -> Vec<Line<'stat
         }
         Tab::Request | Tab::Response => {
             let raw = if app.tab == Tab::Request {
-                part_lines(detail.request.as_ref(), "request")
+                part_lines(detail.request.as_ref(), t!("No request was captured."))
             } else {
-                part_lines(detail.response.as_ref(), "response")
+                part_lines(detail.response.as_ref(), t!("No response was captured."))
             };
             for line in raw {
                 for wrapped in wrap(&line, width) {
@@ -308,11 +310,15 @@ fn detail_lines(app: &TrafficApp, width: usize, height: usize) -> Vec<Line<'stat
         }
         Tab::Terminal => {
             lines.push(Line::styled(
-                format!("terminal at {}", clock(app, summary.started_at_ms)),
+                tr(&t!(
+                    "terminal at {$time}",
+                    time = clock(app, summary.started_at_ms),
+                    comment = "time is a clock time (12:03:04.567)."
+                )),
                 Style::default().add_modifier(Modifier::BOLD),
             ));
             match app.terminals.get(&summary.id) {
-                None => lines.push(Line::raw("Loading the terminal…")),
+                None => lines.push(Line::raw(tr(&t!("Loading the terminal…")))),
                 Some(Err(error)) => {
                     lines.push(Line::styled(error.clone(), Style::default().fg(Color::Red)))
                 }
@@ -333,50 +339,56 @@ fn detail_lines(app: &TrafficApp, width: usize, height: usize) -> Vec<Line<'stat
             return lines;
         }
         Tab::Timing => {
+            // The field names are labels; each value is data.
             let rows = [
-                ("exchange", summary.id.clone()),
+                (t!("exchange"), summary.id.clone()),
                 (
-                    "thread",
+                    t!("thread"),
                     app.thread_of(summary).map_or("?".to_string(), |t| t.label.clone()),
                 ),
-                ("started", clock(app, summary.started_at_ms)),
-                ("responded", clock(app, summary.responded_at_ms)),
-                ("ended", clock(app, summary.ended_at_ms)),
-                ("duration", duration(summary.duration_ms).trim().to_string()),
+                (t!("started"), clock(app, summary.started_at_ms)),
+                (t!("responded"), clock(app, summary.responded_at_ms)),
+                (t!("ended"), clock(app, summary.ended_at_ms)),
                 (
-                    "precision",
+                    t!("duration"),
+                    duration(summary.duration_ms).trim().to_string(),
+                ),
+                (
+                    t!("precision"),
                     format!("{:?}", summary.timing_precision).to_lowercase(),
                 ),
                 (
-                    "account",
+                    t!("account"),
                     summary.account.clone().unwrap_or_else(|| "-".to_string()),
                 ),
                 (
-                    "route",
+                    t!("route"),
                     format!(
                         "{} {} ({})",
                         summary.method, summary.route, summary.transport
                     ),
                 ),
-                ("api", summary.api.as_str().to_string()),
+                (t!("api"), summary.api.as_str().to_string()),
                 (
-                    "tokens",
-                    format!(
-                        "in {} · out {} · cache read {} · cache write {} · reasoning {}",
-                        tokens(summary.usage.input_tokens),
-                        tokens(summary.usage.output_tokens),
-                        tokens(summary.usage.cache_read_tokens),
-                        tokens(summary.usage.cache_write_tokens),
-                        tokens(summary.usage.reasoning_tokens)
-                    ),
+                    t!("tokens"),
+                    tr(&t!(
+                        "in {$input} · out {$output} · cache read {$cache_read} · cache write {$cache_write} · reasoning {$reasoning}",
+                        input = tokens(summary.usage.input_tokens),
+                        output = tokens(summary.usage.output_tokens),
+                        cache_read = tokens(summary.usage.cache_read_tokens),
+                        cache_write = tokens(summary.usage.cache_write_tokens),
+                        reasoning = tokens(summary.usage.reasoning_tokens),
+                        comment = "Token counts of one exchange, already formatted (12k)."
+                    )),
                 ),
-                ("redactions", summary.redactions.to_string()),
+                (t!("redactions"), summary.redactions.to_string()),
                 (
-                    "timeline",
+                    t!("timeline"),
                     app.timeline_url().unwrap_or_else(|| "-".to_string()),
                 ),
             ];
             for (name, value) in rows {
+                let name = tr(&name);
                 for wrapped in wrap(&format!("{name:<11}{value}"), width) {
                     lines.push(Line::raw(wrapped));
                 }
@@ -402,25 +414,47 @@ pub fn draw(frame: &mut Frame<'_>, app: &TrafficApp) {
     let shown = app.visible().len();
     let mut header = vec![
         Span::styled(
-            " LLM traffic ",
+            format!(" {} ", tr(&t!("LLM traffic"))),
             Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED),
         ),
         Span::raw(format!(
-            " {}  {shown}/{total} exchanges  {} threads",
+            " {}  {}",
             app.session_id,
-            app.threads.len()
+            [
+                tr(&t!("{$shown}/{$total} exchanges")),
+                // English keeps one form, as it did before localization.
+                tr(&tn!(
+                    "{$count} threads",
+                    "{$count} threads",
+                    count = app.threads.len()
+                )),
+            ]
+            .join("  ")
         )),
-        Span::raw(if app.live { "  live" } else { "" }),
+        Span::raw(if app.live {
+            format!("  {}", tr(&t!("live", comment = "The session is running.")))
+        } else {
+            String::new()
+        }),
     ];
     if !app.captured {
         header.push(Span::styled(
-            "  metadata only: set [monitoring] record-llm-traffic-in-ahr = true for bodies",
+            format!(
+                "  {}",
+                tr(&t!(
+                    "metadata only: set [monitoring] record-llm-traffic-in-ahr = true for bodies",
+                    comment = "[monitoring] record-llm-traffic-in-ahr = true is a configuration setting; keep it as is."
+                ))
+            ),
             Style::default().fg(Color::Yellow),
         ));
     }
     if let Some(cap) = &app.cap {
         header.push(Span::styled(
-            format!("  capture stopped at {} bytes", cap.max_bytes),
+            format!(
+                "  {}",
+                tr(&t!("capture stopped at {$max} bytes", max = cap.max_bytes))
+            ),
             Style::default().fg(Color::Red),
         ));
     }
@@ -444,17 +478,20 @@ pub fn draw(frame: &mut Frame<'_>, app: &TrafficApp) {
                 filters.push(format!("q={q}"));
             }
             if app.filter.errors {
-                filters.push("errors".to_string());
+                filters.push(tr(&t!("errors", comment = "A filter: errors only.")));
             }
             if !app.filter.inference {
-                filters.push("all traffic".to_string());
+                filters.push(tr(&t!("all traffic")));
             }
             if let Some(thread) = &app.filter.thread {
                 let label =
                     app.threads.iter().find(|t| &t.id == thread).map_or("?", |t| t.label.as_str());
-                filters.push(format!("thread={label}"));
+                filters.push(tr(&t!(
+                    "thread={$label}",
+                    comment = "A filter: the thread whose label follows."
+                )));
             }
-            let help = "j/k move  ⏎ detail  1-5 tabs  space fold  r reread terminal  / search  e errors  a all  t thread  f follow  o timeline  q quit";
+            let help = key_hints();
             let left = if filters.is_empty() {
                 String::new()
             } else {
@@ -474,23 +511,48 @@ pub fn draw(frame: &mut Frame<'_>, app: &TrafficApp) {
     );
 }
 
+/// The status row's key hints: each key, then what it does. The keys are
+/// composed here, so a translation names only the action.
+fn key_hints() -> String {
+    let hints = [
+        ("j/k", crate::l10n::msg::tui::key_hint_move()),
+        ("\u{23ce}", t!("detail", ctx = "key hint")),
+        ("1-5", t!("tabs", ctx = "key hint")),
+        ("space", t!("fold", ctx = "key hint")),
+        ("r", t!("reread terminal", ctx = "key hint")),
+        ("/", t!("search", ctx = "key hint")),
+        ("e", t!("errors", ctx = "key hint")),
+        ("a", t!("all", ctx = "key hint")),
+        ("t", t!("thread", ctx = "key hint")),
+        ("f", t!("follow", ctx = "key hint")),
+        ("o", t!("timeline", ctx = "key hint")),
+        ("q", t!("quit", ctx = "key hint")),
+    ];
+    hints
+        .iter()
+        .map(|(key, action)| format!("{key} {}", tr(action)))
+        .collect::<Vec<_>>()
+        .join("  ")
+}
+
 fn draw_list(frame: &mut Frame<'_>, app: &TrafficApp, area: Rect) {
-    let block = Block::default().borders(Borders::ALL).title(" Exchanges ").border_style(
-        if app.focus == Focus::List {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(format!(" {} ", tr(&t!("Exchanges"))))
+        .border_style(if app.focus == Focus::List {
             Style::default().fg(Color::Cyan)
         } else {
             Style::default()
-        },
-    );
+        });
     let inner = block.inner(area);
     frame.render_widget(block, area);
     let (lines, count) = list_lines(app, inner.height as usize);
     if count == 0 {
-        let message = if app.all.is_empty() {
-            "No LLM traffic recorded for this session yet."
+        let message = tr(&if app.all.is_empty() {
+            t!("No LLM traffic recorded for this session yet.")
         } else {
-            "No exchange matches the filter."
-        };
+            t!("No exchange matches the filter.")
+        });
         frame.render_widget(Paragraph::new(message), inner);
         return;
     }
@@ -498,13 +560,14 @@ fn draw_list(frame: &mut Frame<'_>, app: &TrafficApp, area: Rect) {
 }
 
 fn draw_detail(frame: &mut Frame<'_>, app: &TrafficApp, area: Rect) {
-    let block = Block::default().borders(Borders::ALL).title(" Detail ").border_style(
-        if app.focus == Focus::Detail {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(format!(" {} ", tr(&t!("Detail"))))
+        .border_style(if app.focus == Focus::Detail {
             Style::default().fg(Color::Cyan)
         } else {
             Style::default()
-        },
-    );
+        });
     let inner = block.inner(area);
     frame.render_widget(block, area);
     let parts = Layout::default()

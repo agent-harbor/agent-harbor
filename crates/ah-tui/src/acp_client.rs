@@ -1114,7 +1114,11 @@ pub(crate) fn task_event_to_activity_row(
                                     None
                                 };
                                 let output_size = if seg.output_bytes > 0 {
-                                    Some(format!("{} bytes", seg.output_bytes))
+                                    Some(crate::l10n::tr(&ah_l10n::tn!(
+                                        "{$count} bytes",
+                                        "{$count} bytes",
+                                        count = seg.output_bytes
+                                    )))
                                 } else {
                                     None
                                 };
@@ -1162,10 +1166,12 @@ pub(crate) fn task_event_to_activity_row(
         } => {
             use ah_domain_types::LogLevel;
             let thought = match level {
-                LogLevel::Error => format!("Error: {}", message),
-                LogLevel::Warn => format!("Warning: {}", message),
+                LogLevel::Error => crate::l10n::tr(&ah_l10n::t!("Error: {$message}")),
+                LogLevel::Warn => crate::l10n::tr(&ah_l10n::t!("Warning: {$message}")),
                 LogLevel::Info => message.clone(),
-                LogLevel::Debug | LogLevel::Trace => format!("Debug: {}", message),
+                LogLevel::Debug | LogLevel::Trace => {
+                    crate::l10n::tr(&ah_l10n::t!("Debug: {$message}"))
+                }
             };
             Some(AgentActivityRow::AgentThought { thought })
         }
@@ -1186,7 +1192,15 @@ pub(crate) fn task_event_to_activity_row(
         CoreSessionEvent::ContextFiles {
             kind, total_count, ..
         } => Some(AgentActivityRow::AgentThought {
-            thought: format!("\u{1F4C4} {} files in context ({})", total_count, kind),
+            thought: format!(
+                "\u{1F4C4} {}",
+                crate::l10n::tr(&ah_l10n::tn!(
+                    "{$count} files in context ({$kind})",
+                    "{$count} files in context ({$kind})",
+                    count = *total_count,
+                    comment = "kind is the kind of context files (a protocol word)."
+                ))
+            ),
         }),
         // Fine-grained command trace events are mapped to activity rows
         CoreSessionEvent::CommandStart {

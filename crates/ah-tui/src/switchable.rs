@@ -26,6 +26,7 @@ use std::io;
 use std::path::PathBuf;
 
 use ah_domain_types::{AgentUiStyle, SplitMode};
+use ah_l10n::t;
 use ah_mux_ah::overlay::{FloatingOverlay, centered_overlay_rect};
 use ah_mux_ah::pane::AhPane;
 use ah_rest_api_contract::{LinkSpan, LinkTarget};
@@ -36,6 +37,7 @@ use ratatui::layout::{Position, Rect};
 
 use crate::click_to_open::{self, EditorPlacement, OpenAction, OpenContext};
 use crate::compositor::{ViewCompositor, ViewRef, ViewSwitcher};
+use crate::l10n::tr;
 pub use crate::live_keys::{CommandPalette, InboxSource, InboxStep, PaletteEntry};
 use crate::live_keys::{
     INBOX_STEPS, LeaderForm, leader_followers_offering, live_status_shortcuts, session_commands,
@@ -98,9 +100,10 @@ fn render_account_switch(
 /// exists. The status row sets it off from its neighbours
 /// (`specs/Session-Viewer-Status-Bar.md` § Layout).
 pub fn switch_label_to_activity(key: Option<&str>) -> String {
+    let label = tr(&t!("Switch to AH TUI"));
     match key {
-        Some(k) => format!("{k} Switch to AH TUI"),
-        None => "Switch to AH TUI".to_string(),
+        Some(k) => format!("{k} {label}"),
+        None => label,
     }
 }
 
@@ -167,7 +170,10 @@ pub fn encode_key_to_bytes(key: &KeyEvent) -> Option<Vec<u8>> {
 /// The Agent Activity view's header title for a session of `agent` (e.g.
 /// `"Claude session"`), the same concise name the footer switch uses.
 pub fn activity_title(agent: &str) -> String {
-    format!("{agent} session")
+    tr(&t!(
+        "{$agent} session",
+        comment = "The Agent Activity view's title; agent is the agent's name (Claude)."
+    ))
 }
 
 /// Build the footer affordance label shown by the **Agent Activity** UI —
@@ -176,10 +182,16 @@ pub fn activity_title(agent: &str) -> String {
 /// and is prefixed with the dynamically-resolved key hint when a binding exists.
 /// Falls back to "Native" when the recorded agent's identity is unknown/generic.
 pub fn switch_label_to_native(key: Option<&str>, agent: Option<&str>) -> String {
-    let agent = agent.unwrap_or("Native");
+    let label = match agent {
+        Some(agent) => tr(&t!(
+            "Switch to {$agent} TUI",
+            comment = "agent is the agent's name (Codex, Claude Code)."
+        )),
+        None => tr(&t!("Switch to Native TUI")),
+    };
     match key {
-        Some(k) => format!("{k} Switch to {agent} TUI"),
-        None => format!("Switch to {agent} TUI"),
+        Some(k) => format!("{k} {label}"),
+        None => label,
     }
 }
 
@@ -188,7 +200,13 @@ pub fn switch_label_to_native(key: Option<&str>, agent: Option<&str>) -> String 
 /// row falls back to when it is too narrow for the full label
 /// (`specs/Session-Viewer-Status-Bar.md` § "When the row is too narrow").
 pub fn switch_label_to_native_short(agent: Option<&str>) -> String {
-    format!("{} TUI", agent.unwrap_or("Native"))
+    match agent {
+        Some(agent) => tr(&t!(
+            "{$agent} TUI",
+            comment = "agent is the agent's name (Codex, Claude Code)."
+        )),
+        None => tr(&t!("Native TUI")),
+    }
 }
 
 /// Build the **passive**, non-interactive footer label shown by the Agent
@@ -1919,7 +1937,8 @@ impl SwitchableSession {
                 return out;
             }
         }
-        out.push_str("(file content unavailable)\r\n");
+        out.push_str(&tr(&t!("(file content unavailable)")));
+        out.push_str("\r\n");
         out
     }
 
@@ -1941,8 +1960,8 @@ impl SwitchableSession {
             .clamp(12, area.width.max(12));
         let height = (labels.len() as u16 + 2).min(area.height.max(3));
         let rect = centered_overlay_rect(area, width, height);
-        let overlay =
-            FloatingOverlay::menu(DISAMBIG_OVERLAY_ID, rect, " Open which file? ", labels, 0);
+        let title = format!(" {} ", tr(&t!("Open which file?")));
+        let overlay = FloatingOverlay::menu(DISAMBIG_OVERLAY_ID, rect, title, labels, 0);
         self.compositor.remove_overlay(DISAMBIG_OVERLAY_ID);
         self.compositor.push_overlay(overlay);
         self.disambig = Some(DisambigState { targets });
@@ -3822,7 +3841,10 @@ fn render_command_palette(
     let spec = ah_mux_ah::overlay::OverlayBoxSpec {
         border_style: Some(Style::default().fg(theme.accent)),
         background: Style::default().bg(theme.bg).fg(theme.text),
-        title: Some(Line::from(" Agent Harbor commands ")),
+        title: Some(Line::from(format!(
+            " {} ",
+            tr(&t!("Agent Harbor commands"))
+        ))),
         fill_background: true,
         ..ah_mux_ah::overlay::OverlayBoxSpec::new(rect)
     };
@@ -3849,7 +3871,10 @@ fn render_command_palette(
     let visible = inner.height.saturating_sub(1) as usize;
     if entries.is_empty() {
         if visible > 0 {
-            let none = Span::styled("No matching command", Style::default().fg(theme.muted));
+            let none = Span::styled(
+                tr(&t!("No matching command")),
+                Style::default().fg(theme.muted),
+            );
             frame.render_widget(Paragraph::new(Line::from(none)), row_rect(1));
         }
         return (rect, cursor);

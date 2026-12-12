@@ -44,11 +44,11 @@ impl HubAccountLimitsApi {
 /// vocabulary, never response text.
 fn read_failure(error: ReadError) -> String {
     match error {
-        ReadError::NotFound => "no such account".to_string(),
+        ReadError::NotFound => crate::l10n::tr(&ah_l10n::t!("no such account")),
         ReadError::BadRequest(message) => message,
-        ReadError::Unavailable => {
-            "neither the hub nor this device's local copy could be read".to_string()
-        }
+        ReadError::Unavailable => crate::l10n::tr(&ah_l10n::t!(
+            "neither the hub nor this device's local copy could be read"
+        )),
     }
 }
 

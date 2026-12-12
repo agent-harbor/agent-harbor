@@ -20,8 +20,10 @@
 //! `SwitchableSession`, which owns both views; this module holds the
 //! terminal-agnostic data and the palette model.
 
+use crate::l10n::tr;
 use crate::settings::{KeyMatcher, KeyboardOperation, KeymapConfig};
 use crate::workspace_tools::WorkspaceTool;
+use ah_l10n::{Msg, t};
 
 /// One step through the inbox (`keys:inbox-next` / `keys:inbox-prev`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -224,8 +226,9 @@ pub fn session_commands() -> impl Iterator<Item = &'static LiveCommand> {
 #[derive(Debug, Clone, Copy)]
 struct LeaderRowItem {
     operation: KeyboardOperation,
-    /// What the row says after the key (`Switch to AH TUI`).
-    label: &'static str,
+    /// What the row says after the key (`Switch to AH TUI`): a `tui`
+    /// message, formatted when the row is built.
+    label: fn() -> Msg,
     /// A second command shown under the same label, its key joined with `/`
     /// (`PgUp/PgDn Scroll`).
     paired_with: Option<KeyboardOperation>,
@@ -238,56 +241,56 @@ struct LeaderRowItem {
 const LEADER_ROW: &[LeaderRowItem] = &[
     LeaderRowItem {
         operation: KeyboardOperation::ToggleAgentActivityUi,
-        label: "Switch to AH TUI",
+        label: || t!("Switch to AH TUI"),
         paired_with: None,
     },
     LeaderRowItem {
         operation: KeyboardOperation::ShowContextBreakdown,
-        label: "Context",
+        label: context_label,
         paired_with: None,
     },
     LeaderRowItem {
         operation: KeyboardOperation::ShowCostBreakdown,
-        label: "Cost",
+        label: cost_label,
         paired_with: None,
     },
     // Listed only while the account popup is offered
     // ([`leader_followers_offering`]).
     LeaderRowItem {
         operation: KeyboardOperation::ShowAccountPopup,
-        label: "Account",
+        label: || t!("Account"),
         paired_with: None,
     },
     LeaderRowItem {
         operation: KeyboardOperation::CloseSessionToDashboard,
-        label: "Close session",
+        label: || t!("Close session"),
         paired_with: None,
     },
     LeaderRowItem {
         operation: KeyboardOperation::OpenViewSwitcher,
-        label: "Views",
+        label: || t!("Views"),
         paired_with: None,
     },
     // The workspace tools, each listed only while it is configured
     // ([`leader_followers_offering`]).
     LeaderRowItem {
         operation: KeyboardOperation::OpenWorkspaceTerminal,
-        label: "Shell",
+        label: || t!("Shell"),
         paired_with: None,
     },
     LeaderRowItem {
         operation: KeyboardOperation::OpenWorkspaceChanges,
-        label: "Changes",
+        label: || t!("Changes"),
         paired_with: None,
     },
     LeaderRowItem {
         operation: KeyboardOperation::OpenWorkspaceEditor,
-        label: "Editor",
+        label: || t!("Editor"),
         paired_with: None,
     },
     LeaderRowItem {
         operation: KeyboardOperation::ScrollUpOneScreen,
-        label: "Scroll",
+        label: || t!("Scroll"),
         paired_with: Some(KeyboardOperation::ScrollDownOneScreen),
     },
 ];
@@ -489,7 +492,7 @@ pub fn leader_followers_offering(
 ) -> Vec<String> {
     let palette_key = primary_key_label(keymap, KeyboardOperation::OpenCommandPalette)
         .unwrap_or_else(|| "?".to_string());
-    let mut items = vec![format!("{palette_key} All commands")];
+    let mut items = vec![format!("{palette_key} {}", tr(&t!("All commands")))];
     for item in LEADER_ROW {
         if item.operation == KeyboardOperation::ShowAccountPopup && !account_popup {
             continue;
@@ -505,9 +508,9 @@ pub fn leader_followers_offering(
         if let Some(paired) = item.paired_with.and_then(|op| command_key_label(keymap, op)) {
             key = format!("{key}/{paired}");
         }
-        items.push(format!("{key} {}", item.label));
+        items.push(format!("{key} {}", tr(&(item.label)())));
     }
-    items.push("Esc Cancel".to_string());
+    items.push(esc_cancel());
     items
 }
 
@@ -524,10 +527,26 @@ pub const REPLAY_FOLLOWERS: [KeyboardOperation; 3] = [
 /// order (`specs/Session-Viewer-Status-Bar.md` § Leader mode, the replay
 /// row). The version popup's follower is not listed: the version item at the
 /// row's right end is its entry.
-const REPLAY_LEADER_ROW: [(KeyboardOperation, &str); 2] = [
-    (KeyboardOperation::ShowContextBreakdown, "Context"),
-    (KeyboardOperation::ShowCostBreakdown, "Cost"),
+const REPLAY_LEADER_ROW: [(KeyboardOperation, fn() -> Msg); 2] = [
+    (KeyboardOperation::ShowContextBreakdown, context_label),
+    (KeyboardOperation::ShowCostBreakdown, cost_label),
 ];
+
+/// The context breakdown's label in both leader-mode rows.
+fn context_label() -> Msg {
+    crate::l10n::msg::tui::leader_context()
+}
+
+/// The session cost's label in both leader-mode rows.
+fn cost_label() -> Msg {
+    crate::l10n::msg::tui::leader_cost()
+}
+
+/// The leader-mode rows' last item, `Esc Cancel`: the key, then the
+/// `Cancel` message.
+fn esc_cancel() -> String {
+    format!("Esc {}", tr(&t!("Cancel")))
+}
 
 /// The replay viewer's leader-mode row, as separate items in display order:
 /// `c Context`, `$ Cost`, `Esc Cancel`, each named by its resolved follower
@@ -536,9 +555,9 @@ pub fn replay_leader_followers(keymap: &KeymapConfig) -> Vec<String> {
     REPLAY_LEADER_ROW
         .iter()
         .filter_map(|(operation, label)| {
-            primary_key_label(keymap, *operation).map(|key| format!("{key} {label}"))
+            primary_key_label(keymap, *operation).map(|key| format!("{key} {}", tr(&label())))
         })
-        .chain(std::iter::once("Esc Cancel".to_string()))
+        .chain(std::iter::once(esc_cancel()))
         .collect()
 }
 

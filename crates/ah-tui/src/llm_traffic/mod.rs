@@ -17,6 +17,7 @@ use std::collections::HashSet;
 use std::io::IsTerminal as _;
 use std::time::Duration;
 
+use ah_l10n::{t, tn};
 use ah_llm_traffic::{
     ExchangeDetail, TrafficFilter, TrafficLinks, TrafficList, TrafficUpdate, TrafficView,
 };
@@ -27,6 +28,8 @@ use crossterm::event::{self, Event, KeyEventKind};
 use futures::StreamExt as _;
 
 use app::{AppCommand, TrafficApp};
+
+use crate::l10n::tr;
 
 /// What a source delivers besides answers to requests.
 #[derive(Debug, Clone, PartialEq)]
@@ -177,7 +180,8 @@ impl Drop for RestTrafficSource {
     }
 }
 
-/// The notice a source sends when the session ended.
+/// The notice a source sends when the session ended: a marker the view
+/// recognizes, shown as its `tui` message.
 pub const SESSION_ENDED_NOTICE: &str = "the session ended";
 
 /// Read the stream until the server sends `end` (the session ended),
@@ -193,8 +197,10 @@ async fn follow_stream(client: RestClient, path: String, tx: std::sync::mpsc::Se
                         Ok(SseItem::Event(event)) => event,
                         Ok(SseItem::Comment(_)) => continue,
                         Err(error) => {
-                            let _ = tx
-                                .send(SourceEvent::Notice(format!("live stream failed: {error}")));
+                            let _ = tx.send(SourceEvent::Notice(tr(&t!(
+                                "live stream failed: {$error}",
+                                error = error.to_string()
+                            ))));
                             break;
                         }
                     };
@@ -229,18 +235,20 @@ async fn follow_stream(client: RestClient, path: String, tx: std::sync::mpsc::Se
                             }
                         }
                         Err(error) => {
-                            let _ = tx.send(SourceEvent::Notice(format!(
-                                "unreadable stream event: {error}"
-                            )));
+                            let _ = tx.send(SourceEvent::Notice(tr(&t!(
+                                "unreadable stream event: {$error}",
+                                error = error.to_string()
+                            ))));
                         }
                     }
                 }
             }
             Err(error) => {
                 if tx
-                    .send(SourceEvent::Notice(format!(
-                        "live stream unavailable: {error}"
-                    )))
+                    .send(SourceEvent::Notice(tr(&t!(
+                        "live stream unavailable: {$error}",
+                        error = error.to_string()
+                    ))))
                     .is_err()
                 {
                     return;
@@ -322,10 +330,12 @@ pub fn service(app: &mut TrafficApp, source: &mut dyn TrafficSource) -> bool {
                 app.apply(vec![update]);
             }
             SourceEvent::Notice(notice) => {
-                if notice == SESSION_ENDED_NOTICE {
+                app.status = if notice == SESSION_ENDED_NOTICE {
                     app.live = false;
-                }
-                app.status = notice;
+                    tr(&t!("the session ended"))
+                } else {
+                    notice
+                };
             }
         }
     }
@@ -362,15 +372,23 @@ pub fn execute(
         AppCommand::Quit => return false,
         AppCommand::Search(q) => match source.search(&q) {
             Ok(ids) => {
-                app.status = format!("search: {q} ({} matches)", ids.len());
+                // English keeps one form, as it did before localization.
+                app.status = tr(&tn!(
+                    "search: {$q} ({$count} matches)",
+                    "search: {$q} ({$count} matches)",
+                    count = ids.len()
+                ));
                 app.set_search_results(ids);
             }
             Err(error) => app.status = format!("{error:#}"),
         },
         AppCommand::Open(url) => {
             app.status = match open(&url) {
-                Ok(()) => format!("opened {url}"),
-                Err(error) => format!("could not open {url}: {error:#}"),
+                Ok(()) => tr(&t!("opened {$url}")),
+                Err(error) => tr(&t!(
+                    "could not open {$url}: {$error}",
+                    error = format!("{error:#}")
+                )),
             };
         }
     }

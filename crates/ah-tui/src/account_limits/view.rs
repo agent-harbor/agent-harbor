@@ -31,21 +31,57 @@ use ratatui::{
 use unicode_width::UnicodeWidthStr;
 
 use super::view_model::{BarView, PageView, RowView, Tone};
+use crate::l10n::tr;
 use crate::theme::Theme;
+use ah_l10n::t;
 
 /// The page's key hint, in its last line.
-pub const KEY_HINT: &str = "↑↓ j/k move · Enter details · s sort · Esc back";
+/// Each key, then what it does; the keys are composed here, so a translation
+/// names only the action.
+pub fn key_hint() -> String {
+    let hints = [
+        (
+            "\u{2191}\u{2193} j/k",
+            crate::l10n::msg::tui::key_hint_move(),
+        ),
+        ("Enter", t!("details", ctx = "key hint")),
+        ("s", t!("sort", ctx = "key hint")),
+        ("Esc", t!("back", ctx = "key hint")),
+    ];
+    hints
+        .iter()
+        .map(|(key, action)| format!("{key} {}", tr(action)))
+        .collect::<Vec<_>>()
+        .join(" \u{b7} ")
+}
 
 /// The column headers, in the WebUI's order and words (AL44: "Resets in",
 /// "Resets").
-pub const HEADERS: [&str; 6] = [
-    "Account",
-    "5h limit",
-    "Weekly limit",
-    "Resets in",
-    "Resets",
-    "Data",
-];
+pub fn headers() -> [String; 6] {
+    [
+        tr(&t!("Account", comment = "A column header: the account.")),
+        tr(&t!(
+            "5h limit",
+            comment = "A column header: the 5-hour usage limit."
+        )),
+        tr(&t!(
+            "Weekly limit",
+            comment = "A column header: the weekly usage limit."
+        )),
+        tr(&t!(
+            "Resets in",
+            comment = "A column header: the time until the limits reset."
+        )),
+        tr(&t!(
+            "Resets",
+            comment = "A column header: the banked limit resets."
+        )),
+        tr(&t!(
+            "Data",
+            comment = "A column header: where the reading comes from."
+        )),
+    ]
+}
 
 /// The longest bar word (`under`, `reset`).
 const WORD_WIDTH: usize = 5;
@@ -124,6 +160,7 @@ struct Columns {
 
 impl Columns {
     fn of(view: &PageView, layout: Layout) -> Self {
+        let headers = headers();
         let widest = |cells: &mut dyn Iterator<Item = usize>, header: &str| {
             cells.max().unwrap_or(0).max(header.width())
         };
@@ -136,7 +173,7 @@ impl Columns {
                 };
                 row.account_id.width().max(plan)
             }),
-            HEADERS[0],
+            &headers[0],
         );
         let eta_width = |bar: &BarView| match bar {
             BarView::Bar {
@@ -161,24 +198,24 @@ impl Columns {
                     .max()
                     .unwrap_or(0),
             )
-            .max(HEADERS[1].width())
+            .max(headers[1].width())
             .max(if layout.bar > 6 {
-                HEADERS[2].width()
+                headers[2].width()
             } else {
                 0
             });
         let resets_in = widest(
             &mut view.rows.iter().map(|row| row.resets_in.0.width().max(row.resets_in.1.width())),
-            HEADERS[3],
+            &headers[3],
         );
         let resets = widest(
             &mut view.rows.iter().map(|row| row.resets.width()),
-            HEADERS[4],
+            &headers[4],
         );
         let data = if layout.data {
             widest(
                 &mut view.rows.iter().map(|row| data_text(row, layout).width()),
-                HEADERS[5],
+                &headers[5],
             )
         } else {
             0
@@ -383,31 +420,33 @@ fn gap(columns: &Columns) -> Span<'static> {
 
 fn header_line(columns: &Columns, theme: &Theme) -> Line<'static> {
     let style = Style::default().fg(theme.muted).add_modifier(Modifier::BOLD);
+    let headers = headers();
+    let weekly = super::view_model::weekly_word();
     let mut spans = vec![
         Span::raw("  "),
-        Span::styled(cell(HEADERS[0], columns.account), style),
+        Span::styled(cell(&headers[0], columns.account), style),
         gap(columns),
-        Span::styled(cell(HEADERS[1], columns.bar), style),
+        Span::styled(cell(&headers[1], columns.bar), style),
         gap(columns),
         Span::styled(
             cell(
                 if columns.layout.bar > 6 {
-                    HEADERS[2]
+                    &headers[2]
                 } else {
-                    "Weekly"
+                    &weekly
                 },
                 columns.bar,
             ),
             style,
         ),
         gap(columns),
-        Span::styled(cell(HEADERS[3], columns.resets_in), style),
+        Span::styled(cell(&headers[3], columns.resets_in), style),
         gap(columns),
-        Span::styled(cell(HEADERS[4], columns.resets), style),
+        Span::styled(cell(&headers[4], columns.resets), style),
     ];
     if columns.layout.data {
         spans.push(gap(columns));
-        spans.push(Span::styled(cell(HEADERS[5], columns.data), style));
+        spans.push(Span::styled(cell(&headers[5], columns.data), style));
     }
     Line::from(spans)
 }
@@ -501,7 +540,7 @@ pub fn render_page(view: &PageView, area: Rect, buffer: &mut Buffer, theme: &The
         .border_style(Style::default().fg(theme.border))
         .style(Style::default().bg(theme.bg))
         .title(Span::styled(
-            " Account limits ",
+            format!(" {} ", tr(&t!("Account limits"))),
             Style::default().fg(theme.primary).add_modifier(Modifier::BOLD),
         ));
     let inner = block.inner(area);
@@ -592,7 +631,7 @@ pub fn render_page(view: &PageView, area: Rect, buffer: &mut Buffer, theme: &The
     }
     lines.truncate(height.saturating_sub(1));
     lines.push(Line::from(Span::styled(
-        cell(KEY_HINT, width).trim_end().to_string(),
+        cell(&key_hint(), width).trim_end().to_string(),
         Style::default().fg(theme.muted),
     )));
     Paragraph::new(lines).render(inner, buffer);

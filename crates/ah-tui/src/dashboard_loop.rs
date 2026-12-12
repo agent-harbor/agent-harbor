@@ -326,7 +326,7 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
                                 }
                                 view_model.status_bar.error_message = None;
                                 view_model.status_bar.status_message =
-                                    Some("Mouse capture re-enabled".to_string());
+                                    Some(crate::l10n::tr(&ah_l10n::t!("Mouse capture re-enabled")));
                                 view_model.needs_redraw = true;
                                 refresh_ui(
                                     &mut view_model,
@@ -347,9 +347,11 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
                             }
                             view_model.status_bar.error_message = None;
                             view_model.status_bar.status_message = Some(if enabled {
-                                "Mouse capture enabled".to_string()
+                                crate::l10n::tr(&ah_l10n::t!("Mouse capture enabled"))
                             } else {
-                                "Mouse capture disabled (tmux scroll/select enabled)".to_string()
+                                crate::l10n::tr(&ah_l10n::t!(
+                                    "Mouse capture disabled (tmux scroll/select enabled)"
+                                ))
                             });
                             view_model.needs_redraw = true;
                             refresh_ui(

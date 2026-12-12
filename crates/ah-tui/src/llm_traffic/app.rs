@@ -11,11 +11,14 @@
 
 use std::collections::{HashMap, HashSet};
 
+use ah_l10n::{Msg, t, tn};
 use ah_llm_traffic::{
     BlockKind, CapNotice, ExchangeDetail, ExchangeState, ExchangeSummary, ThreadKind,
     TrafficFilter, TrafficLinks, TrafficList, TrafficThread, TrafficUpdate,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+use crate::l10n::tr;
 
 /// Which pane has the keyboard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,15 +55,21 @@ impl Tab {
     ];
 
     /// The tab's title.
-    pub fn title(self) -> &'static str {
-        match self {
-            Tab::Conversation => "Conversation",
-            Tab::Request => "Request",
-            Tab::Response => "Response",
-            Tab::Timing => "Timing",
-            Tab::Terminal => "Terminal",
-        }
+    pub fn title(self) -> String {
+        tr(&match self {
+            Tab::Conversation => t!("Conversation"),
+            Tab::Request => t!("Request"),
+            Tab::Response => response_word(),
+            Tab::Timing => t!("Timing"),
+            Tab::Terminal => t!("Terminal"),
+        })
     }
+}
+
+/// `Response`, the response tab's title and the conversation tab's response
+/// header.
+fn response_word() -> Msg {
+    crate::l10n::msg::tui::llm_traffic_response()
 }
 
 /// What the run loop must do after a key.
@@ -87,15 +96,39 @@ pub struct Section {
     pub collapsed_by_default: bool,
 }
 
+/// A block's header: its message's role (the provider's own word, `user`,
+/// `assistant`) and what the block holds.
 fn block_title(role: &str, kind: BlockKind, tool: Option<&str>) -> String {
-    match kind {
-        BlockKind::Text => format!("{role} · text"),
-        BlockKind::Thinking => format!("{role} · thinking"),
-        BlockKind::ToolUse => format!("{role} · tool call {}", tool.unwrap_or("?")),
-        BlockKind::ToolResult => format!("{role} · tool result {}", tool.unwrap_or("")),
-        BlockKind::Image => format!("{role} · image"),
-        BlockKind::Other => format!("{role} · other"),
-    }
+    tr(&match kind {
+        BlockKind::Text => t!(
+            "{$role} · text",
+            comment = "role is the API's word: user, assistant."
+        ),
+        BlockKind::Thinking => {
+            t!(
+                "{$role} · thinking",
+                comment = "role is the API's word: user, assistant."
+            )
+        }
+        BlockKind::ToolUse => t!(
+            "{$role} · tool call {$tool}",
+            tool = tool.unwrap_or("?"),
+            comment = "role is the API's word: user, assistant; tool is a tool's name."
+        ),
+        BlockKind::ToolResult => t!(
+            "{$role} · tool result {$tool}",
+            tool = tool.unwrap_or(""),
+            comment = "role is the API's word: user, assistant; tool is a tool's name."
+        ),
+        BlockKind::Image => t!(
+            "{$role} · image",
+            comment = "role is the API's word: user, assistant."
+        ),
+        BlockKind::Other => t!(
+            "{$role} · other",
+            comment = "role is the API's word: user, assistant."
+        ),
+    })
 }
 
 fn pretty_json(text: &str) -> String {
@@ -113,10 +146,16 @@ fn block_lines(block: &ah_llm_traffic::Block) -> Vec<String> {
     };
     if block.kind == BlockKind::ToolResult {
         if let Some(id) = &block.tool_id {
-            text = format!(
-                "[{id}{}]\n{text}",
-                if block.is_error { ", error" } else { "" }
-            );
+            let header = if block.is_error {
+                tr(&t!(
+                    "[{$call}, error]",
+                    call = id.to_string(),
+                    comment = "call is a tool call's id."
+                ))
+            } else {
+                format!("[{id}]")
+            };
+            text = format!("{header}\n{text}");
         }
     } else if block.kind == BlockKind::ToolUse {
         if let Some(id) = &block.tool_id {
@@ -134,9 +173,9 @@ pub fn conversation_sections(detail: &ExchangeDetail) -> Vec<Section> {
             key: "none".to_string(),
             title: match detail.summary.bodies {
                 ah_llm_traffic::BodiesState::Absent => {
-                    "No bodies: traffic capture was off for this session".to_string()
+                    tr(&t!("No bodies: traffic capture was off for this session"))
                 }
-                _ => "The request has no parsable body".to_string(),
+                _ => tr(&t!("The request has no parsable body")),
             },
             lines: Vec::new(),
             collapsed_by_default: false,
@@ -146,7 +185,10 @@ pub fn conversation_sections(detail: &ExchangeDetail) -> Vec<Section> {
     if let Some(error) = &conversation.parse_error {
         sections.push(Section {
             key: "parse".to_string(),
-            title: format!("Request not parsed: {error} (see the Request tab)"),
+            title: tr(&t!(
+                "Request not parsed: {$error} (see the Request tab)",
+                error = error.to_string()
+            )),
             lines: Vec::new(),
             collapsed_by_default: false,
         });
@@ -155,7 +197,12 @@ pub fn conversation_sections(detail: &ExchangeDetail) -> Vec<Section> {
         let text = ah_llm_traffic::parse::blocks_text(&conversation.system);
         sections.push(Section {
             key: "system".to_string(),
-            title: format!("System prompt ({} chars)", text.chars().count()),
+            // English keeps one form, as it did before localization.
+            title: tr(&tn!(
+                "System prompt ({$count} chars)",
+                "System prompt ({$count} chars)",
+                count = text.chars().count()
+            )),
             lines: text.lines().map(str::to_string).collect(),
             collapsed_by_default: true,
         });
@@ -163,7 +210,7 @@ pub fn conversation_sections(detail: &ExchangeDetail) -> Vec<Section> {
     if !conversation.tools.is_empty() {
         sections.push(Section {
             key: "tools".to_string(),
-            title: format!("Tools ({})", conversation.tools.len()),
+            title: tr(&t!("Tools ({$count})", count = conversation.tools.len())),
             lines: conversation
                 .tools
                 .iter()
@@ -195,7 +242,12 @@ pub fn conversation_sections(detail: &ExchangeDetail) -> Vec<Section> {
         }
         sections.push(Section {
             key: "earlier".to_string(),
-            title: format!("{earlier} earlier messages"),
+            // English keeps one form, as it did before localization.
+            title: tr(&tn!(
+                "{$count} earlier messages",
+                "{$count} earlier messages",
+                count = earlier
+            )),
             lines,
             collapsed_by_default: true,
         });
@@ -213,20 +265,25 @@ pub fn conversation_sections(detail: &ExchangeDetail) -> Vec<Section> {
     if let Some(response) = &detail.response_content {
         let mut facts = Vec::new();
         if let Some(reason) = &response.stop_reason {
-            facts.push(format!("stop: {reason}"));
+            facts.push(tr(&t!("stop: {$reason}", reason = reason.to_string())));
         }
         if let Some(error) = &response.error {
-            facts.push(format!("error: {error}"));
+            facts.push(tr(&t!("error: {$error}", error = error.to_string())));
         }
         if let Some(error) = &response.parse_error {
-            facts.push(format!("not parsed: {error}"));
+            facts.push(tr(&t!("not parsed: {$error}", error = error.to_string())));
         }
         if response.event_count > 0 {
-            facts.push(format!("{} stream events", response.event_count));
+            // English keeps one form, as it did before localization.
+            facts.push(tr(&tn!(
+                "{$count} stream events",
+                "{$count} stream events",
+                count = response.event_count
+            )));
         }
         sections.push(Section {
             key: "response".to_string(),
-            title: format!("── Response {}", facts.join(" · ")),
+            title: format!("── {} {}", tr(&response_word()), facts.join(" · ")),
             lines: Vec::new(),
             collapsed_by_default: false,
         });
@@ -242,18 +299,22 @@ pub fn conversation_sections(detail: &ExchangeDetail) -> Vec<Section> {
     sections
 }
 
-/// The raw lines of a part tab.
-pub fn part_lines(part: Option<&ah_llm_traffic::PartView>, what: &str) -> Vec<String> {
+/// The raw lines of a part tab; `missing` is what it says when the part
+/// was not captured.
+pub fn part_lines(part: Option<&ah_llm_traffic::PartView>, missing: Msg) -> Vec<String> {
     let Some(part) = part else {
-        return vec![format!("No {what} was captured.")];
+        return vec![tr(&missing)];
     };
     let mut lines: Vec<String> =
         part.headers.iter().map(|(name, value)| format!("{name}: {value}")).collect();
     if !part.missing_chunks.is_empty() {
-        lines.push(format!("[missing chunks {:?}]", part.missing_chunks));
+        lines.push(tr(&t!(
+            "[missing chunks {$chunks}]",
+            chunks = format!("{:?}", part.missing_chunks)
+        )));
     }
     if part.incomplete {
-        lines.push("[incomplete: the exchange broke off]".to_string());
+        lines.push(tr(&t!("[incomplete: the exchange broke off]")));
     }
     lines.push(String::new());
     lines.extend(pretty_json(&part.body).lines().map(str::to_string));
@@ -548,14 +609,15 @@ impl TrafficApp {
             Some(index) => threads.get(index + 1).map(|thread| thread.id.clone()),
         };
         self.status = match &self.filter.thread {
-            Some(id) => format!(
-                "thread: {}",
-                self.threads
+            Some(id) => tr(&t!(
+                "thread: {$label}",
+                label = self
+                    .threads
                     .iter()
                     .find(|thread| &thread.id == id)
-                    .map_or("?", |t| t.label.as_str())
-            ),
-            None => "thread: all".to_string(),
+                    .map_or("?", |thread| thread.label.as_str())
+            )),
+            None => tr(&t!("thread: all")),
         };
         self.reselect();
     }
@@ -578,12 +640,12 @@ impl TrafficApp {
                     self.q_matches = None;
                     if q.is_empty() {
                         self.filter.q = None;
-                        self.status = "search cleared".to_string();
+                        self.status = tr(&t!("search cleared"));
                         self.reselect();
                         return None;
                     }
                     self.filter.q = Some(q.clone());
-                    self.status = format!("search: {q}");
+                    self.status = tr(&t!("search: {$q}"));
                     return Some(AppCommand::Search(q));
                 }
                 KeyCode::Backspace => {
@@ -602,22 +664,20 @@ impl TrafficApp {
             KeyCode::Char('/') => self.input = Some(self.filter.q.clone().unwrap_or_default()),
             KeyCode::Char('e') => {
                 self.filter.errors = !self.filter.errors;
-                self.status = format!(
-                    "errors only: {}",
-                    if self.filter.errors { "on" } else { "off" }
-                );
+                self.status = tr(&if self.filter.errors {
+                    t!("errors only: on")
+                } else {
+                    t!("errors only: off")
+                });
                 self.reselect();
             }
             KeyCode::Char('a') => {
                 self.filter.inference = !self.filter.inference;
-                self.status = format!(
-                    "non-inference traffic: {}",
-                    if self.filter.inference {
-                        "hidden"
-                    } else {
-                        "shown"
-                    }
-                );
+                self.status = tr(&if self.filter.inference {
+                    t!("non-inference traffic: hidden")
+                } else {
+                    t!("non-inference traffic: shown")
+                });
                 self.reselect();
             }
             KeyCode::Char('t') => self.cycle_thread(),
@@ -627,21 +687,25 @@ impl TrafficApp {
                     let last = self.visible().last().map(|summary| summary.id.clone());
                     self.select(last);
                 }
-                self.status = format!("follow: {}", if self.follow { "on" } else { "off" });
+                self.status = tr(&if self.follow {
+                    t!("follow: on")
+                } else {
+                    t!("follow: off")
+                });
             }
             KeyCode::Char('r') if self.tab == Tab::Terminal => {
                 // Read the terminal again: a failed read, or a live session
                 // whose recording had not caught up yet.
                 if let Some(id) = self.selected.clone() {
                     self.terminals.remove(&id);
-                    self.status = "reading the terminal again".to_string();
+                    self.status = tr(&t!("reading the terminal again"));
                 }
             }
             KeyCode::Char('o') => {
                 return match self.timeline_url() {
                     Some(url) => Some(AppCommand::Open(url)),
                     None => {
-                        self.status = "no timeline link for this exchange".to_string();
+                        self.status = tr(&t!("no timeline link for this exchange"));
                         None
                     }
                 };

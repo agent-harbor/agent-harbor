@@ -26,6 +26,8 @@ use ah_rest_api_contract::{
 };
 
 use super::model::AccountLimitsPageModel;
+use crate::l10n::tr;
+use ah_l10n::{Msg, t};
 
 /// The time zone clock times are shown in: the terminal's, or a fixed one
 /// (tests, so frames do not depend on the host).
@@ -167,11 +169,14 @@ pub fn project(model: &AccountLimitsPageModel, now_ms: i64, zone: ClockZone) -> 
     });
     let notice = if !model.has_list() {
         Some(match model.failure() {
-            Some(words) => format!("The account limits could not be read: {words}"),
-            None => "Reading the account limits…".to_string(),
+            Some(words) => tr(&t!(
+                "The account limits could not be read: {$words}",
+                words = words.to_string()
+            )),
+            None => tr(&reading_words()),
         })
     } else if accounts.is_empty() {
-        Some("No accounts.".to_string())
+        Some(tr(&t!("No accounts.")))
     } else {
         None
     };
@@ -183,7 +188,11 @@ pub fn project(model: &AccountLimitsPageModel, now_ms: i64, zone: ClockZone) -> 
             now_ms,
             zone,
         ),
-        order_label: format!("Sort: {}", model.order().label()),
+        order_label: tr(&t!(
+            "Sort: {$order}",
+            order = model.order().label().to_string(),
+            comment = "order is the sort order's name."
+        )),
         rows,
         selected,
         detail,
@@ -195,19 +204,59 @@ pub fn project(model: &AccountLimitsPageModel, now_ms: i64, zone: ClockZone) -> 
 // The view line
 // ---------------------------------------------------------------------------
 
+/// `Reading the account limits…`, shown while the first list is read.
+fn reading_words() -> Msg {
+    crate::l10n::msg::tui::account_limits_reading()
+}
+
+/// `Weekly`, the weekly window's name in the row detail and the narrow
+/// table's header.
+pub(crate) fn weekly_word() -> String {
+    tr(&crate::l10n::msg::tui::account_limits_weekly())
+}
+
 /// What the hub did, in words, from the view's `reason`: the fixed
-/// vocabulary only, never response text (spec § Failure modes).
+/// vocabulary only, never response text (spec § Failure modes). `hub` is
+/// [`hub_subject`]'s phrase.
 fn hub_failure_phrase(hub: &str, reason: Option<&str>) -> String {
-    match reason {
-        Some("unreachable") => format!("{hub} unreachable"),
-        Some("timeout") => format!("{hub} not answering"),
-        Some("refused") => format!("{hub} refused this device's credential"),
-        Some("unavailable") => format!("{hub} unavailable (server error)"),
-        Some("unsupported") => format!("{hub} does not serve account limits"),
-        Some("all_addresses_unreachable") => format!("{hub} unreachable at every address"),
-        Some("all_addresses_timeout") => format!("{hub} not answering at any address"),
-        _ => format!("{hub} could not be read"),
-    }
+    tr(&match reason {
+        Some("unreachable") => t!(
+            "{$hub} unreachable",
+            comment = "hub is the hub's name with its article (Hub ci, The hub)."
+        ),
+        Some("timeout") => t!(
+            "{$hub} not answering",
+            comment = "hub is the hub's name with its article (Hub ci, The hub)."
+        ),
+        Some("refused") => t!(
+            "{$hub} refused this device's credential",
+            comment = "hub is the hub's name with its article (Hub ci, The hub)."
+        ),
+        Some("unavailable") => t!(
+            "{$hub} unavailable (server error)",
+            comment = "hub is the hub's name with its article (Hub ci, The hub)."
+        ),
+        Some("unsupported") => t!(
+            "{$hub} does not serve account limits",
+            comment = "hub is the hub's name with its article (Hub ci, The hub)."
+        ),
+        Some("all_addresses_unreachable") => {
+            t!(
+                "{$hub} unreachable at every address",
+                comment = "hub is the hub's name with its article (Hub ci, The hub)."
+            )
+        }
+        Some("all_addresses_timeout") => {
+            t!(
+                "{$hub} not answering at any address",
+                comment = "hub is the hub's name with its article (Hub ci, The hub)."
+            )
+        }
+        _ => t!(
+            "{$hub} could not be read",
+            comment = "hub is the hub's name with its article (Hub ci, The hub)."
+        ),
+    })
 }
 
 /// Which copy the page shows in the hub's place (the WebUI's `copyPhrase`).
@@ -215,20 +264,25 @@ fn copy_phrase(view: &AccountLimitsView, now_ms: i64, zone: ClockZone) -> String
     let as_of = view.as_of_ms;
     if view.scope.as_deref() == Some("own_device") {
         let fleet = match as_of {
-            None => "this device has no fleet copy".to_string(),
-            Some(at) => format!(
-                "the fleet copy, as of {}, is too old to show",
-                zone.clock(at, now_ms)
-            ),
+            None => tr(&t!("this device has no fleet copy")),
+            Some(at) => tr(&t!(
+                "the fleet copy, as of {$time}, is too old to show",
+                time = zone.clock(at, now_ms),
+                comment = "time is a clock time or date."
+            )),
         };
-        return format!("showing this device's own readings only ({fleet})");
+        return tr(&t!(
+            "showing this device's own readings only ({$fleet})",
+            comment = "fleet says why the fleet copy is not shown."
+        ));
     }
     match as_of {
-        None => "showing this device's local copy".to_string(),
-        Some(at) => format!(
-            "showing this device's local copy as of {}",
-            zone.clock(at, now_ms)
-        ),
+        None => tr(&t!("showing this device's local copy")),
+        Some(at) => tr(&t!(
+            "showing this device's local copy as of {$time}",
+            time = zone.clock(at, now_ms),
+            comment = "time is a clock time or date."
+        )),
     }
 }
 
@@ -245,13 +299,14 @@ pub fn view_line(
     let Some(view) = view else {
         return if has_list {
             ViewLine {
-                text: "Showing this device's local copy; the source does not report a hub view"
-                    .to_string(),
+                text: tr(&t!(
+                    "Showing this device's local copy; the source does not report a hub view"
+                )),
                 warning: true,
             }
         } else {
             ViewLine {
-                text: "Reading the account limits…".to_string(),
+                text: tr(&reading_words()),
                 warning: false,
             }
         };
@@ -259,39 +314,57 @@ pub fn view_line(
     let hub_name = view.hub.as_deref().filter(|name| !name.is_empty());
     match view.origin.as_str() {
         view_origin::HUB => ViewLine {
-            text: format!(
-                "{} · {}",
-                match hub_name {
-                    Some(name) => format!("Fleet view from hub {name}"),
-                    None => "Fleet view from this hub".to_string(),
-                },
-                if live { "live" } else { "connecting" }
-            ),
+            text: tr(&match (hub_name, live) {
+                (Some(name), true) => t!("Fleet view from hub {$name} · live"),
+                (Some(name), false) => t!("Fleet view from hub {$name} · connecting"),
+                (None, true) => t!("Fleet view from this hub · live"),
+                (None, false) => t!("Fleet view from this hub · connecting"),
+            }),
             warning: false,
         },
         view_origin::LOCAL_ONLY => ViewLine {
-            text: "This device's data only (no hub configured)".to_string(),
+            text: tr(&t!("This device's data only (no hub configured)")),
             warning: false,
         },
         view_origin::LOCAL_FALLBACK => {
-            let hub = match hub_name {
-                Some(name) => format!("Hub {name}"),
-                None => "The hub".to_string(),
-            };
+            let hub = tr(&match hub_name {
+                Some(name) => t!(
+                    "Hub {$name}",
+                    comment = "Starts a sentence: the hub named name."
+                ),
+                None => t!("The hub", comment = "Starts a sentence."),
+            });
             let since = view
                 .hub_unreachable_since_ms
-                .map(|since| format!(" since {}", zone.clock(since, now_ms)))
+                .map(|since| {
+                    format!(
+                        " {}",
+                        tr(&t!(
+                            "since {$time}",
+                            time = zone.clock(since, now_ms),
+                            comment = "Follows a hub failure (Hub ci unreachable since 12:03)."
+                        ))
+                    )
+                })
                 .unwrap_or_default();
             // A refused credential is the one failure the operator fixes on
             // this device: name the catalog entry and the command.
             let fix = if view.reason.as_deref() == Some("refused") {
                 match hub_name {
-                    Some(name) => {
-                        format!(
-                            ". Check its [servers.{name}] entry, or run ah login --server {name}"
-                        )
-                    }
-                    None => ". Check its [servers] entry, or run ah login".to_string(),
+                    Some(name) => format!(
+                        ". {}",
+                        tr(&t!(
+                            "Check its [servers.{$name}] entry, or run ah login --server {$name}",
+                            comment = "[servers.name] is a configuration section and ah login a command; keep them."
+                        ))
+                    ),
+                    None => format!(
+                        ". {}",
+                        tr(&t!(
+                            "Check its [servers] entry, or run ah login",
+                            comment = "[servers] is a configuration section and ah login a command; keep them."
+                        ))
+                    ),
                 }
             } else {
                 String::new()
@@ -306,10 +379,13 @@ pub fn view_line(
             }
         }
         view_origin::LOCAL => {
-            let hub = match hub_name {
-                Some(name) => format!("hub {name}"),
-                None => "the hub".to_string(),
-            };
+            let hub = tr(&match hub_name {
+                Some(name) => t!(
+                    "hub {$name}",
+                    comment = "Inside a sentence: the hub named name."
+                ),
+                None => t!("the hub", comment = "Inside a sentence."),
+            });
             let copy = copy_phrase(view, now_ms, zone);
             let mut sentence = copy.chars();
             let copy = match sentence.next() {
@@ -317,13 +393,16 @@ pub fn view_line(
                 None => copy,
             };
             ViewLine {
-                text: format!("{copy}, as asked; not {hub}'s fleet view"),
+                text: tr(&t!(
+                    "{$copy}, as asked; not {$hub}'s fleet view",
+                    comment = "copy says which copy is shown; hub is the hub (hub ci, the hub)."
+                )),
                 warning: true,
             }
         }
         // An origin this version does not know: say only what is certain.
         _ => ViewLine {
-            text: "Showing data that is not the hub's fleet view".to_string(),
+            text: tr(&t!("Showing data that is not the hub's fleet view")),
             warning: true,
         },
     }
@@ -448,20 +527,25 @@ pub fn factor_word(kind: &str) -> &'static str {
 }
 
 /// A signed-in state in words, from its fixed vocabulary.
-fn signed_in_word(state: &str) -> &'static str {
-    match state {
-        "signed_in" => "signed in",
-        "signed_out" => "signed out",
-        "invalid" => "credential refused",
-        _ => "unknown",
-    }
+fn signed_in_word(state: &str) -> String {
+    tr(&match state {
+        "signed_in" => t!("signed in"),
+        "signed_out" => t!("signed out"),
+        "invalid" => t!("credential refused"),
+        _ => unknown_word(),
+    })
+}
+
+/// `unknown`: a state this version cannot name.
+fn unknown_word() -> Msg {
+    crate::l10n::msg::tui::account_limits_unknown()
 }
 
 /// `5h`, `Weekly`, or the window's kind and scope.
 fn window_name(window: &AccountLimitWindow) -> String {
     match (window.window_kind.as_str(), window.scope.is_empty()) {
         ("rolling_5h", true) => "5h".to_string(),
-        ("weekly", true) => "Weekly".to_string(),
+        ("weekly", true) => weekly_word(),
         (kind, true) => kind.replace('_', " "),
         (kind, false) => format!("{} {}", kind.replace('_', " "), window.scope),
     }
@@ -489,10 +573,18 @@ fn window_line(window: &AccountLimitWindow, now_ms: i64, zone: ClockZone) -> Det
         ));
     } else {
         parts.push(match window.used_percent.filter(|used| used.is_finite()) {
-            Some(used) => format!("{used:.0}% used"),
-            None => "share not stated".to_string(),
+            Some(used) => tr(&t!(
+                "{$used}% used",
+                used = format!("{used:.0}"),
+                comment = "used is a whole percentage."
+            )),
+            None => tr(&t!("share not stated")),
         });
-        parts.push(format!("status {}", window.status));
+        parts.push(tr(&t!(
+            "status {$status}",
+            status = window.status.clone(),
+            comment = "status is the provider's word for the window's state."
+        )));
     }
     match (window.used, window.limit_value) {
         _ if rolled => {}
@@ -502,31 +594,41 @@ fn window_line(window: &AccountLimitWindow, now_ms: i64, zone: ClockZone) -> Det
             number(limit),
             window.unit.as_deref().map(|unit| format!(" {unit}")).unwrap_or_default()
         )),
-        (None, Some(limit)) => parts.push(format!(
-            "limit {}{}",
-            number(limit),
-            window.unit.as_deref().map(|unit| format!(" {unit}")).unwrap_or_default()
-        )),
+        (None, Some(limit)) => parts.push(tr(&t!(
+            "limit {$limit}",
+            limit = format!(
+                "{}{}",
+                number(limit),
+                window.unit.as_deref().map(|unit| format!(" {unit}")).unwrap_or_default()
+            ),
+            comment = "limit is a number with its unit."
+        ))),
         _ => {}
     }
     if let Some(reset) = window.reset_at_ms.filter(|_| !rolled) {
         if reset > now_ms {
-            parts.push(format!(
-                "resets {} (in {})",
-                zone.clock(reset, now_ms),
-                dense::short_duration(reset - now_ms)
-            ));
+            parts.push(tr(&t!(
+                "resets {$time} (in {$left})",
+                time = zone.clock(reset, now_ms),
+                left = dense::short_duration(reset - now_ms),
+                comment = "time is a clock time or date; left a short duration (2h14m)."
+            )));
         } else {
-            parts.push(format!("reset {}", zone.clock(reset, now_ms)));
+            parts.push(tr(&t!(
+                "reset {$time}",
+                time = zone.clock(reset, now_ms),
+                comment = "The window was reset at time, a clock time or date."
+            )));
         }
     }
-    parts.push(format!(
-        "{} {} ago via {} on {}",
-        window.freshness,
-        dense::short_duration(now_ms.saturating_sub(window.observed_at_ms)),
-        dense::source_name(&window.source),
-        window.device_id
-    ));
+    parts.push(tr(&t!(
+        "{$freshness} {$ago} ago via {$source} on {$device}",
+        freshness = window.freshness.to_string(),
+        ago = dense::short_duration(now_ms.saturating_sub(window.observed_at_ms)),
+        source = dense::source_name(&window.source).to_string(),
+        device = window.device_id.clone(),
+        comment = "freshness is the reading's freshness (fresh, stale); ago a short duration; source how it was read; device a device id."
+    )));
     DetailLine {
         text: format!("{}: {}", window_name(window), parts.join(" · ")),
         tone: if window.status == "limited" && !rolled {
@@ -540,22 +642,27 @@ fn window_line(window: &AccountLimitWindow, now_ms: i64, zone: ClockZone) -> Det
 fn availability_line(account: &AccountLimits, now_ms: i64, zone: ClockZone) -> String {
     let availability = dense::availability_at(account, now_ms);
     let words = match availability.state.as_str() {
-        "now" if availability.stale => "available now (stale reading)".to_string(),
-        "now" => "available now".to_string(),
+        "now" if availability.stale => tr(&t!("available now (stale reading)")),
+        "now" => tr(&t!("available now")),
         "at" => match availability.available_at_ms {
-            Some(at) => format!(
-                "available in {} ({})",
-                dense::short_duration(at.saturating_sub(now_ms)),
-                zone.clock(at, now_ms)
-            ),
-            None => "available later".to_string(),
+            Some(at) => tr(&t!(
+                "available in {$left} ({$time})",
+                left = dense::short_duration(at.saturating_sub(now_ms)),
+                time = zone.clock(at, now_ms),
+                comment = "left is a short duration (2h14m); time a clock time or date."
+            )),
+            None => tr(&t!("available later")),
         },
         _ => match availability.reason.as_deref() {
-            Some(reason) => format!("unknown ({})", reason.replace('_', " ")),
-            None => "unknown".to_string(),
+            Some(reason) => tr(&t!(
+                "unknown ({$reason})",
+                reason = reason.replace('_', " "),
+                comment = "reason is the provider's word for why availability is not known."
+            )),
+            None => tr(&unknown_word()),
         },
     };
-    format!("Availability: {words}")
+    tr(&t!("Availability: {$words}"))
 }
 
 fn credential_line(account: &AccountLimits, now_ms: i64, zone: ClockZone) -> Option<String> {
@@ -563,23 +670,33 @@ fn credential_line(account: &AccountLimits, now_ms: i64, zone: ClockZone) -> Opt
     let mut parts = Vec::new();
     let agent = &summary.agent_credential;
     if let Some(kind) = agent.kind.as_deref() {
-        let mut part = format!("Credential: {}", agent_credential_label(kind));
-        if let Some(device) = agent.device_id.as_deref() {
-            part.push_str(&format!(" on {device}"));
-        }
-        parts.push(part);
+        let label = agent_credential_label(kind).to_string();
+        parts.push(tr(&match agent.device_id.as_deref() {
+            Some(device) => t!(
+                "Credential: {$label} on {$device}",
+                comment = "label is the credential's kind; device a device id."
+            ),
+            None => t!(
+                "Credential: {$label}",
+                comment = "label is the credential's kind."
+            ),
+        }));
     }
     if summary.soft.present {
         parts.push(match summary.soft.expires_at_ms {
-            Some(at) if at > now_ms => format!("session until {}", zone.clock(at, now_ms)),
-            Some(_) => "session expired".to_string(),
-            None => "session".to_string(),
+            Some(at) if at > now_ms => tr(&t!(
+                "session until {$time}",
+                time = zone.clock(at, now_ms),
+                comment = "A signed-in session that lasts until time, a clock time or date."
+            )),
+            Some(_) => tr(&t!("session expired")),
+            None => tr(&t!("session", comment = "A signed-in session is present.")),
         });
     } else {
-        parts.push("no session".to_string());
+        parts.push(tr(&t!("no session")));
     }
     if summary.hard.factor_kinds.is_empty() {
-        parts.push("no 2FA".to_string());
+        parts.push(tr(&t!("no 2FA")));
     } else {
         let kinds: Vec<&str> =
             summary.hard.factor_kinds.iter().map(|kind| factor_word(kind)).collect();
@@ -616,11 +733,11 @@ fn detail_of(account: &AccountLimits, now_ms: i64, zone: ClockZone) -> Vec<Detai
             .then_with(|| a.scope.cmp(&b.scope))
     });
     if account.no_limit_source {
-        lines.push(line("The provider publishes no usage limits.".to_string()));
+        lines.push(line(tr(&t!("The provider publishes no usage limits."))));
     } else if windows.is_empty() {
-        lines.push(line(
-            "No reading yet: run a prompt with the account to populate it.".to_string(),
-        ));
+        lines.push(line(tr(&t!(
+            "No reading yet: run a prompt with the account to populate it."
+        ))));
     }
     for window in windows {
         lines.push(window_line(window, now_ms, zone));
@@ -639,70 +756,105 @@ fn detail_of(account: &AccountLimits, now_ms: i64, zone: ClockZone) -> Vec<Detai
     }
     if let Some(banked) = dense::banked_resets(account) {
         let clock = |at: i64, now: i64| zone.clock(at, now);
-        lines.push(line(format!(
-            "Resets: {}{}",
-            dense::reset_phrase(&banked, &account.limit_provider, now_ms, &clock),
-            if banked.confirmed {
-                ""
-            } else {
-                " (unconfirmed)"
-            }
-        )));
+        let phrase = dense::reset_phrase(&banked, &account.limit_provider, now_ms, &clock);
+        lines.push(line(tr(&if banked.confirmed {
+            t!(
+                "Resets: {$phrase}",
+                comment = "phrase lists the banked limit resets."
+            )
+        } else {
+            t!(
+                "Resets: {$phrase} (unconfirmed)",
+                comment = "phrase lists the banked limit resets."
+            )
+        })));
     }
     lines.push(line(availability_line(account, now_ms, zone)));
-    lines.push(line(format!(
-        "Signed in: {}",
-        signed_in_word(&account.signed_in)
-    )));
+    lines.push(line(tr(&t!(
+        "Signed in: {$state}",
+        state = signed_in_word(&account.signed_in)
+    ))));
     for collector in &account.collectors {
-        let mut parts =
-            vec![collector.last_outcome.clone().unwrap_or_else(|| "not run".to_string())];
+        let mut parts = vec![collector.last_outcome.clone().unwrap_or_else(|| tr(&t!("not run")))];
         if let Some(at) = collector.last_success_at_ms {
-            parts.push(format!(
-                "last success {} ago",
-                dense::short_duration(now_ms.saturating_sub(at))
-            ));
+            parts.push(tr(&t!(
+                "last success {$ago} ago",
+                ago = dense::short_duration(now_ms.saturating_sub(at)),
+                comment = "ago is a short duration (2h14m)."
+            )));
         }
         if let Some(until) = collector.backoff_until_ms.filter(|until| *until > now_ms) {
-            parts.push(format!("backing off until {}", zone.clock(until, now_ms)));
+            parts.push(tr(&t!(
+                "backing off until {$time}",
+                time = zone.clock(until, now_ms),
+                comment = "time is a clock time or date."
+            )));
         } else if let Some(next) = collector.next_due_at_ms {
-            parts.push(format!("next {}", zone.clock(next, now_ms)));
+            parts.push(tr(&t!(
+                "next {$time}",
+                time = zone.clock(next, now_ms),
+                comment = "The collector's next run, at time (a clock time or date)."
+            )));
         }
-        lines.push(line(format!(
-            "Collector {}{}: {}",
-            collector.collector,
-            collector
-                .device_id
-                .as_deref()
-                .map(|device| format!(" on {device}"))
-                .unwrap_or_default(),
-            parts.join(", ")
-        )));
+        let name = collector.collector.clone();
+        let state = parts.join(", ");
+        lines.push(line(tr(&match collector.device_id.as_deref() {
+            Some(device) => t!(
+                "Collector {$name} on {$device}: {$state}",
+                comment = "name is a usage collector; device a device id; state its last outcome and schedule."
+            ),
+            None => t!(
+                "Collector {$name}: {$state}",
+                comment = "name is a usage collector; state its last outcome and schedule."
+            ),
+        })));
     }
     if let Some(refreshing) = &account.refreshing {
-        lines.push(line(format!(
-            "Refreshing for {}{} ({})",
-            dense::short_duration(now_ms.saturating_sub(refreshing.started_at_ms)),
-            refreshing
-                .device_id
-                .as_deref()
-                .map(|device| format!(" on {device}"))
-                .unwrap_or_default(),
-            refreshing.trigger
-        )));
+        let elapsed = dense::short_duration(now_ms.saturating_sub(refreshing.started_at_ms));
+        let trigger = refreshing.trigger.to_string();
+        lines.push(line(tr(&match refreshing.device_id.as_deref() {
+            Some(device) => t!(
+                "Refreshing for {$elapsed} on {$device} ({$trigger})",
+                comment = "elapsed is a short duration (2m); device a device id; trigger what started the refresh."
+            ),
+            None => t!(
+                "Refreshing for {$elapsed} ({$trigger})",
+                comment = "elapsed is a short duration (2m); trigger what started the refresh."
+            ),
+        })));
     }
     if let Some(last) = &account.last_refresh {
-        lines.push(line(format!(
-            "Last refresh {} ago{}{}: {}{}",
-            dense::short_duration(now_ms.saturating_sub(last.finished_at_ms)),
-            last.device_id
-                .as_deref()
-                .map(|device| format!(" on {device}"))
-                .unwrap_or_default(),
-            last.served_by.as_deref().map(|path| format!(" via {path}")).unwrap_or_default(),
-            last.outcome,
-            if last.fell_back { " (fell back)" } else { "" }
-        )));
+        // The refresh's facts: how long ago, then where it ran and the path
+        // that served it, each only when known.
+        let ago = dense::short_duration(now_ms.saturating_sub(last.finished_at_ms));
+        let mut text = tr(&t!(
+            "Last refresh {$ago} ago",
+            comment = "ago is a short duration (2h14m)."
+        ));
+        if let Some(device) = last.device_id.as_deref() {
+            text.push(' ');
+            text.push_str(&tr(&t!(
+                "on {$device}",
+                comment = "Where a refresh ran: a device id."
+            )));
+        }
+        if let Some(path) = last.served_by.as_deref() {
+            text.push(' ');
+            text.push_str(&tr(&t!(
+                "via {$path}",
+                comment = "How a refresh was served: the path's name."
+            )));
+        }
+        text.push_str(": ");
+        text.push_str(&last.outcome);
+        if last.fell_back {
+            text.push(' ');
+            text.push_str(&tr(&t!(
+                "(fell back)",
+                comment = "The refresh fell back to another path."
+            )));
+        }
+        lines.push(line(text));
     }
     if let Some(credentials) = credential_line(account, now_ms, zone) {
         lines.push(line(credentials));
