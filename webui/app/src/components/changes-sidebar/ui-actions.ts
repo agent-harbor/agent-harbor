@@ -16,6 +16,7 @@
 import type { FeatureEditField } from '@agent-harbor/webui-shared/viewmodel/feature-catalog-vm';
 
 import type { Areq, AreqStage } from './changes-api.js';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 
 /** What the operator read of an AREQ card: the expected value of an AREQ action. */
 export interface AreqExpectation {
@@ -151,10 +152,12 @@ interface ProblemBody {
   via?: string;
 }
 
-const UNREACHABLE_MESSAGE: Record<string, string> = {
-  executor: 'The machine running this session cannot be reached. Nothing was changed.',
-  origin: 'The computer this session runs on is not connected. Nothing was changed.',
-};
+/** Why a session's machine was not reached, by the server's `via`; any other: the executor's. */
+function unreachableMessage(via: string | undefined): string {
+  return via === 'origin'
+    ? format(t`The computer this session runs on is not connected. Nothing was changed.`)
+    : format(t`The machine running this session cannot be reached. Nothing was changed.`);
+}
 
 /** Maps one route's answer onto the outcomes (UIA-AREQ3, UIA-AREQ8, the REST error table). */
 export async function outcomeOfResponse(response: Response): Promise<UiActionOutcome> {
@@ -179,7 +182,12 @@ export async function outcomeOfResponse(response: Response): Promise<UiActionOut
   }
   const p = (body && typeof body === 'object' ? body : {}) as ProblemBody;
   const code = p.code ?? '';
-  const detail = p.detail ?? p.title ?? `The server answered ${response.status}.`;
+  // The server's own explanation (its English, § WebUI "Server text"), else ours.
+  const status = response.status;
+  const detail =
+    p.detail ??
+    p.title ??
+    format(t({ comment: 'status: an HTTP status code' })`The server answered ${status}.`);
   if (response.status === 409 && (code === 'base_mismatch' || code === 'target_missing')) {
     return { state: 'conflict', reason: code, message: detail, current: p.current ?? {} };
   }
@@ -201,22 +209,25 @@ export async function outcomeOfResponse(response: Response): Promise<UiActionOut
       return {
         state: 'unreachable',
         reason: 'file_busy',
-        message: 'The agent is writing this file right now. Nothing was changed; try again.',
+        message: format(
+          t`The agent is writing this file right now. Nothing was changed; try again.`,
+        ),
         ...(retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}),
       };
     }
     return {
       state: 'unreachable',
       reason: 'executor_unreachable',
-      message: UNREACHABLE_MESSAGE[p.via ?? 'executor'] ?? UNREACHABLE_MESSAGE['executor']!,
+      message: unreachableMessage(p.via),
       ...(retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}),
     };
   }
   if (response.status === 504) {
     return {
       state: 'unknown',
-      message:
-        'The session’s machine did not answer in time: the change may or may not have been made. Retrying is safe.',
+      message: format(
+        t`The session’s machine did not answer in time: the change may or may not have been made. Retrying is safe.`,
+      ),
     };
   }
   return { state: 'refused', reason: code || String(response.status), message: detail };
@@ -291,11 +302,14 @@ export function createHttpUiActionsApi(options?: {
         });
       } catch (error) {
         // The request may have left before the connection failed: unknown, retry with the key.
+        const reason = error instanceof Error ? error.message : String(error);
         return {
           state: 'unknown',
-          message: `The server could not be reached (${
-            error instanceof Error ? error.message : String(error)
-          }). The change may not have been made; retrying is safe.`,
+          message: format(
+            t({
+              comment: 'reason: the network error, as reported',
+            })`The server could not be reached (${reason}). The change may not have been made; retrying is safe.`,
+          ),
         };
       }
       return outcomeOfResponse(response);

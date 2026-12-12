@@ -22,8 +22,16 @@
 import type { JSX } from 'solid-js';
 import { Match, Show, Switch } from 'solid-js';
 
-import { SIGN_IN_LINK_CLASS, SignInButton, SignInMessage } from './SignInParts.js';
+import { MESSAGE_SLOT, aroundSlot } from '../common/message-slot.js';
+import {
+  backToDashboardLabel,
+  SIGN_IN_LINK_CLASS,
+  SignInButton,
+  SignInMessage,
+} from './SignInParts.js';
 import { SignInShell } from './SignInShell.js';
+import { signInLabel } from './PasswordSignInView.js';
+import { format, t } from '../../l10n';
 
 export type InviteAcceptViewState =
   | 'loading'
@@ -74,22 +82,87 @@ const PRIMARY_LINK_CLASS = 'btn btn-primary h-10 w-full';
 
 /** "Jane Smith invited you to join **Acme Corp** as Member", then the invited address. */
 function InvitationLines(props: { invitation: InviteAcceptInvitation }): JSX.Element {
+  // The organization and the address are set apart (bold, the heading colour):
+  // each message is formatted with MESSAGE_SLOT in their place and split around it.
+  const joinParts = () => {
+    const organization = MESSAGE_SLOT;
+    const role = props.invitation.role;
+    const inviter = props.invitation.inviter;
+    return aroundSlot(
+      inviter
+        ? format(
+            t({
+              comment:
+                'inviter: the name of the person who sent the invitation; organization: its name, shown in bold; role: the role offered, such as Member',
+            })`${inviter} invited you to join ${organization} as ${role}.`,
+          )
+        : format(
+            t({
+              comment:
+                'organization: the name of the organization, shown in bold; role: the role offered, such as Member',
+            })`You've been invited to join ${organization} as ${role}.`,
+          ),
+    );
+  };
+  const forParts = () => {
+    const email = MESSAGE_SLOT;
+    return aroundSlot(
+      format(
+        t({ comment: 'email: the invited email address, shown in bold' })`Invitation for ${email}`,
+      ),
+    );
+  };
   return (
     <div data-testid="invite-details" class="flex flex-col gap-1 text-sm text-text-secondary">
       <p>
-        {props.invitation.inviter
-          ? `${props.invitation.inviter} invited you`
-          : "You've been invited"}{' '}
-        to join{' '}
-        <strong class="font-semibold text-text-heading">{props.invitation.organization}</strong> as{' '}
-        {props.invitation.role}.
+        {joinParts()[0]}
+        <strong class="font-semibold text-text-heading" dir="auto">
+          {props.invitation.organization}
+        </strong>
+        {joinParts()[1]}
       </p>
       <p>
-        Invitation for{' '}
-        <span class="font-medium break-all text-text-heading">{props.invitation.email}</span>
+        {forParts()[0]}
+        <span class="font-medium break-all text-text-heading" dir="ltr">
+          {props.invitation.email}
+        </span>
+        {forParts()[1]}
       </p>
     </div>
   );
+}
+
+/** "Sign in as <invited email>": the switch-account button. */
+function signInAsLabel(email: string): string {
+  return format(t({ comment: 'email: the invited email address' })`Sign in as ${email}`);
+}
+
+/** The remedy under the other-account notice: "Sign in as <email> to accept it." */
+function acceptAsLine(email: string): string {
+  return format(
+    t({ comment: 'email: the invited email address' })`Sign in as ${email} to accept it.`,
+  );
+}
+
+/** Why the signed-in account cannot accept: the invited address and the signed-in one. */
+function otherAccountTitle(email: string, signedIn: string | null | undefined): string {
+  return signedIn
+    ? format(
+        t({
+          comment:
+            'email: the invited email address; signedIn: the address of the account signed in now',
+        })`This invitation is for ${email}; you are signed in as ${signedIn}.`,
+      )
+    : format(
+        t({
+          comment: 'email: the invited email address',
+        })`This invitation is for ${email}; you are signed in as another account.`,
+      );
+}
+
+/** The heading of an invitation still to answer: "Join Acme Corp". */
+function joinHeading(organization: string): string {
+  return format(t({ comment: 'organization: the name of the organization' })`Join ${organization}`);
 }
 
 export function InviteAcceptView(props: InviteAcceptViewProps): JSX.Element {
@@ -99,19 +172,19 @@ export function InviteAcceptView(props: InviteAcceptViewProps): JSX.Element {
   const invited = () => !refused() && state() !== 'accepted';
   const heading = () =>
     props.invitation && !refused()
-      ? `Join ${props.invitation.organization}`
-      : 'Join an organization';
+      ? joinHeading(props.invitation.organization)
+      : format(t`Join an organization`);
   const footer = () =>
     ['loading', 'idle', 'submitting', 'error', 'invalid', 'expired'].includes(state());
   return (
     <SignInShell
       heading={heading()}
-      {...(invited() ? { context: "You've been invited to Agent Harbor." } : {})}
+      {...(invited() ? { context: format(t`You've been invited to Agent Harbor.`) } : {})}
       testId="invite-accept"
       footer={
         <Show when={footer()}>
           <a href={props.signInHref} class={SIGN_IN_LINK_CLASS}>
-            Sign in to a different account
+            {format(t`Sign in to a different account`)}
           </a>
         </Show>
       }
@@ -123,8 +196,9 @@ export function InviteAcceptView(props: InviteAcceptViewProps): JSX.Element {
               when={props.invitation}
               fallback={
                 <p class="text-sm text-text-secondary">
-                  You have been invited to join an organization on Agent Harbor. Accept to join it
-                  with the account you are signed in with.
+                  {format(
+                    t`You have been invited to join an organization on Agent Harbor. Accept to join it with the account you are signed in with.`,
+                  )}
                 </p>
               }
             >
@@ -132,8 +206,8 @@ export function InviteAcceptView(props: InviteAcceptViewProps): JSX.Element {
             </Show>
             <SignInButton
               type="button"
-              label="Accept invitation"
-              busyLabel="Accepting…"
+              label={format(t`Accept invitation`)}
+              busyLabel={format(t`Accepting…`)}
               busy={state() === 'submitting'}
               onClick={() => props.onAccept()}
             />
@@ -143,10 +217,11 @@ export function InviteAcceptView(props: InviteAcceptViewProps): JSX.Element {
         <Match when={state() === 'invalid'}>
           <SignInMessage
             tone="error"
-            title="This invitation link is incomplete or no longer valid."
+            title={format(t`This invitation link is incomplete or no longer valid.`)}
           >
-            Open the link from your invitation email again, or ask the organization admin to send
-            you a new invitation.
+            {format(
+              t`Open the link from your invitation email again, or ask the organization admin to send you a new invitation.`,
+            )}
           </SignInMessage>
         </Match>
         <Match when={state() === 'loading'}>
@@ -156,7 +231,7 @@ export function InviteAcceptView(props: InviteAcceptViewProps): JSX.Element {
             aria-busy="true"
             class="flex flex-col gap-2"
           >
-            <span class="sr-only">Loading the invitation…</span>
+            <span class="sr-only">{format(t`Loading the invitation…`)}</span>
             <div
               aria-hidden="true"
               class="h-4 w-full rounded bg-surface-skeleton motion-safe:animate-pulse"
@@ -168,16 +243,20 @@ export function InviteAcceptView(props: InviteAcceptViewProps): JSX.Element {
           </div>
         </Match>
         <Match when={state() === 'expired'}>
-          <SignInMessage tone="error" title="This invitation has expired.">
-            Ask the organization admin to send you a new one.
+          <SignInMessage tone="error" title={format(t`This invitation has expired.`)}>
+            {format(t`Ask the organization admin to send you a new one.`)}
           </SignInMessage>
         </Match>
         <Match when={state() === 'accepted'}>
-          <SignInMessage tone="info" role="status" title="This invitation has already been used.">
-            Sign in with the invited account to reach the organization.
+          <SignInMessage
+            tone="info"
+            role="status"
+            title={format(t`This invitation has already been used.`)}
+          >
+            {format(t`Sign in with the invited account to reach the organization.`)}
           </SignInMessage>
           <a href={props.plainSignInHref ?? '/auth/login'} class={PRIMARY_LINK_CLASS}>
-            Sign in
+            {signInLabel()}
           </a>
         </Match>
         <Match when={state() === 'other-account' || state() === 'switching'}>
@@ -189,17 +268,17 @@ export function InviteAcceptView(props: InviteAcceptViewProps): JSX.Element {
                   tone="warning"
                   role="status"
                   testId="invite-other-account"
-                  title={`This invitation is for ${invitation().email}; you are signed in as ${props.signedInEmail ?? 'another account'}.`}
+                  title={otherAccountTitle(invitation().email, props.signedInEmail)}
                 >
-                  Sign in as {invitation().email} to accept it.
+                  {acceptAsLine(invitation().email)}
                 </SignInMessage>
                 <Show when={props.message}>
                   <SignInMessage tone="error">{props.message}</SignInMessage>
                 </Show>
                 <SignInButton
                   type="button"
-                  label={`Sign in as ${invitation().email}`}
-                  busyLabel="Signing out…"
+                  label={signInAsLabel(invitation().email)}
+                  busyLabel={format(t`Signing out…`)}
                   busy={state() === 'switching'}
                   onClick={() => props.onSwitchAccount?.()}
                 />
@@ -212,23 +291,23 @@ export function InviteAcceptView(props: InviteAcceptViewProps): JSX.Element {
             {props.message}
           </SignInMessage>
           <a href={props.homeHref ?? '/'} class={PRIMARY_LINK_CLASS}>
-            Go to dashboard
+            {format(t`Go to dashboard`)}
           </a>
         </Match>
         <Match when={state() === 'error'}>
-          <SignInMessage tone="error" title="This invitation can't be accepted.">
+          <SignInMessage tone="error" title={format(t`This invitation can't be accepted.`)}>
             {props.message}
           </SignInMessage>
           <Show
             when={props.needsAccount}
             fallback={
               <a href={props.homeHref ?? '/'} class="btn btn-secondary h-10 w-full">
-                Back to dashboard
+                {backToDashboardLabel()}
               </a>
             }
           >
             <a href={props.signUpHref} class={PRIMARY_LINK_CLASS}>
-              Create an account to accept
+              {format(t`Create an account to accept`)}
             </a>
           </Show>
         </Match>

@@ -18,6 +18,8 @@
 
 import { Show, For, type JSX } from 'solid-js';
 
+import { format, t, tn } from '../../../l10n';
+
 import {
   CARD_FOCUS,
   CardActions,
@@ -27,6 +29,8 @@ import {
   CardStatusGlyph,
   SESSION_CARD_FRAME,
   sessionCardSurface,
+  sessionStatusLabel,
+  statusAccessibleName,
   statusPillClass,
 } from './SessionCardView.js';
 import { STATUS_DOT_CLASS, statusTone } from '../../common/status-tone.js';
@@ -94,13 +98,35 @@ export interface TaskCardProps {
 // Constants
 // =============================================================================
 
-const PHASE_LABEL: Record<TaskPhase, string> = {
-  research: 'Research',
-  planning: 'Planning',
-  implementation: 'Implementation',
-  review: 'Review',
-  completed: 'Complete',
-};
+/** A phase's chip label, in the current locale. */
+function phaseLabel(phase: TaskPhase): string {
+  switch (phase) {
+    case 'research':
+      return format(t({ ctx: 'task phase' })`Research`);
+    case 'planning':
+      return format(t({ ctx: 'task phase' })`Planning`);
+    case 'implementation':
+      return format(t({ ctx: 'task phase' })`Implementation`);
+    case 'review':
+      return format(t({ ctx: 'task phase' })`Review`);
+    case 'completed':
+      return format(t({ ctx: 'task phase' })`Complete`);
+  }
+}
+
+/** "+3 more": the rows a panel leaves out. English keeps one form for every count. */
+function moreLabel(count: number): string {
+  return format(
+    tn(
+      '+{$count} more',
+      '+{$count} more',
+      { count },
+      {
+        comment: 'count: how many more items a card panel does not list',
+      },
+    ),
+  );
+}
 
 /**
  * A phase is not a status: its chip is neutral, told apart by its label and
@@ -124,7 +150,7 @@ const PHASE_ICON: Record<TaskPhase, string> = {
 function PhaseChip(props: { phase: TaskPhase }): JSX.Element {
   return (
     <span
-      class="ml-auto inline-flex flex-shrink-0 items-center gap-1 rounded bg-surface-hover px-1.5 py-px text-xs font-medium text-secondary"
+      class="ms-auto inline-flex flex-shrink-0 items-center gap-1 rounded bg-surface-hover px-1.5 py-px text-xs font-medium text-secondary"
       data-testid="task-card-phase"
     >
       <svg
@@ -139,35 +165,34 @@ function PhaseChip(props: { phase: TaskPhase }): JSX.Element {
       >
         <path d={PHASE_ICON[props.phase]} />
       </svg>
-      {PHASE_LABEL[props.phase]}
+      {phaseLabel(props.phase)}
     </span>
   );
 }
-
-const STATUS_LABEL: Record<TaskCardProps['status'], string> = {
-  running: 'Running',
-  paused: 'Paused',
-  completed: 'Completed',
-  failed: 'Failed',
-  queued: 'Queued',
-};
 
 // =============================================================================
 // Sub-components for phase-specific content
 // =============================================================================
 
 function ResearchPanel(props: { threads: ResearchThread[]; size: CardSize }): JSX.Element {
-  const active = () => props.threads.filter(t => t.status === 'active').length;
-  const completed = () => props.threads.filter(t => t.status === 'completed').length;
+  const active = () => props.threads.filter(thread => thread.status === 'active').length;
+  const completed = () => props.threads.filter(thread => thread.status === 'completed').length;
+  const threadCounts = () => {
+    const running = active();
+    const done = completed();
+    return format(
+      t({
+        comment: 'running: research threads under way; done: research threads finished',
+      })`${running} active · ${done} done`,
+    );
+  };
   const maxThreads = () => (props.size === 'hero' ? 6 : props.size === 'expanded' ? 4 : 2);
 
   return (
-    <div class="mt-2 pl-6">
+    <div class="mt-2 ps-6">
       <div class="flex items-center gap-2 mb-1.5">
-        <span class="text-xs font-medium text-secondary">Research Threads</span>
-        <span class="text-xs text-muted font-mono">
-          {active()} active · {completed()} done
-        </span>
+        <span class="text-xs font-medium text-secondary">{format(t`Research Threads`)}</span>
+        <span class="text-xs text-muted font-mono">{threadCounts()}</span>
       </div>
       <div class="space-y-1">
         <For each={props.threads.slice(0, maxThreads())}>
@@ -182,6 +207,7 @@ function ResearchPanel(props: { threads: ResearchThread[]; size: CardSize }): JS
               />
               <span
                 class={`truncate flex-1 ${thread.status === 'active' ? 'text-primary' : 'text-muted'}`}
+                dir="auto"
               >
                 {thread.query}
               </span>
@@ -189,7 +215,9 @@ function ResearchPanel(props: { threads: ResearchThread[]; size: CardSize }): JS
           )}
         </For>
         <Show when={props.threads.length > maxThreads()}>
-          <span class="text-xs text-muted pl-3">+{props.threads.length - maxThreads()} more</span>
+          <span class="text-xs text-muted ps-3">
+            {moreLabel(props.threads.length - maxThreads())}
+          </span>
         </Show>
       </div>
     </div>
@@ -204,10 +232,25 @@ function FeatureCatalogPanel(props: {
   const maxFeatures = () => (props.size === 'hero' ? 8 : props.size === 'expanded' ? 4 : 0);
 
   return (
-    <div class="mt-2 pl-6">
+    <div class="mt-2 ps-6">
       <div class="flex items-center gap-2 mb-1.5">
-        <span class="text-xs font-medium text-secondary">Feature Catalog</span>
-        <span class="text-xs text-muted font-mono">{fm().totalFeatures} features</span>
+        <span class="text-xs font-medium text-secondary">{format(t`Feature Catalog`)}</span>
+        <span class="text-xs text-muted font-mono">
+          {(() => {
+            const count = fm().totalFeatures;
+            // English keeps "features" for every count, as it always did.
+            return format(
+              tn(
+                '{$count} features',
+                '{$count} features',
+                { count },
+                {
+                  comment: 'count: the features in the task’s feature catalog',
+                },
+              ),
+            );
+          })()}
+        </span>
       </div>
 
       {/* Status breakdown bar */}
@@ -244,14 +287,16 @@ function FeatureCatalogPanel(props: {
           <For each={fm().topFeatures.slice(0, maxFeatures())}>
             {f => (
               <div class="flex items-center gap-1.5 text-xs">
-                <span class="text-muted font-mono w-5 text-right flex-shrink-0">{f.priority}</span>
-                <span class="text-secondary truncate">{f.name}</span>
+                <span class="text-muted font-mono w-5 text-end flex-shrink-0">{f.priority}</span>
+                <span class="text-secondary truncate" dir="auto">
+                  {f.name}
+                </span>
               </div>
             )}
           </For>
           <Show when={fm().topFeatures.length > maxFeatures()}>
-            <span class="text-xs text-muted pl-6">
-              +{fm().topFeatures.length - maxFeatures()} more
+            <span class="text-xs text-muted ps-6">
+              {moreLabel(fm().topFeatures.length - maxFeatures())}
             </span>
           </Show>
         </div>
@@ -264,8 +309,8 @@ function MilestoneTimeline(props: { milestones: MilestoneInfo[]; size: CardSize 
   const maxItems = () => (props.size === 'hero' ? 10 : 5);
 
   return (
-    <div class="mt-2 pl-6">
-      <div class="text-xs font-medium text-secondary mb-1.5">Milestones</div>
+    <div class="mt-2 ps-6">
+      <div class="text-xs font-medium text-secondary mb-1.5">{format(t`Milestones`)}</div>
       <div class="space-y-0.5">
         <For each={props.milestones.slice(0, maxItems())}>
           {m => (
@@ -277,6 +322,7 @@ function MilestoneTimeline(props: { milestones: MilestoneInfo[]; size: CardSize 
               />
               <span
                 class={`truncate ${m.status === 'completed' ? 'text-muted line-through' : m.status === 'in_progress' ? 'text-primary' : 'text-muted'}`}
+                dir="auto"
               >
                 {m.name}
               </span>
@@ -284,7 +330,9 @@ function MilestoneTimeline(props: { milestones: MilestoneInfo[]; size: CardSize 
           )}
         </For>
         <Show when={props.milestones.length > maxItems()}>
-          <span class="text-xs text-muted pl-3">+{props.milestones.length - maxItems()} more</span>
+          <span class="text-xs text-muted ps-3">
+            {moreLabel(props.milestones.length - maxItems())}
+          </span>
         </Show>
       </div>
     </div>
@@ -305,7 +353,7 @@ export function TaskCard(props: TaskCardProps): JSX.Element {
   const hasNestedInteractiveControls = () => Boolean(props.onProgressClick || props.onStop);
   const headingId = () => `task-card-heading-${props.taskId.replace(/[^A-Za-z0-9_-]/g, '-')}`;
   const metaId = () => `task-card-meta-${props.taskId.replace(/[^A-Za-z0-9_-]/g, '-')}`;
-  const statusLabel = () => STATUS_LABEL[props.status];
+  const statusLabel = () => sessionStatusLabel(props.status);
 
   const activateFromKeyboard: JSX.EventHandlerUnion<HTMLElement, KeyboardEvent> = event => {
     if (!props.onClick || event.currentTarget !== event.target) return;
@@ -344,7 +392,19 @@ export function TaskCard(props: TaskCardProps): JSX.Element {
       onKeyDown={activateFromKeyboard}
       role={props.onClick && !hasNestedInteractiveControls() ? 'button' : undefined}
       tabIndex={props.onClick ? 0 : undefined}
-      aria-label={props.onClick ? `Open task ${statusLabel()}: ${props.title}` : undefined}
+      aria-label={
+        props.onClick
+          ? (() => {
+              const status = statusLabel();
+              const title = props.title;
+              return format(
+                t({
+                  comment: 'status: the task status, e.g. Running; title: the task title',
+                })`Open task ${status}: ${title}`,
+              );
+            })()
+          : undefined
+      }
       aria-labelledby={!props.onClick ? headingId() : undefined}
       aria-describedby={metaId()}
       data-testid={`task-card-${props.taskId}`}
@@ -356,6 +416,7 @@ export function TaskCard(props: TaskCardProps): JSX.Element {
         <h3
           id={headingId()}
           class={`${titleSize()} text-primary/90 leading-snug flex-1 ${isCompact() ? 'line-clamp-2' : ''}`}
+          dir="auto"
         >
           {props.title}
         </h3>
@@ -363,9 +424,12 @@ export function TaskCard(props: TaskCardProps): JSX.Element {
 
       <div
         id={metaId()}
-        class={`flex min-w-0 flex-wrap items-center gap-1.5 pl-6 ${isHero() ? 'mb-3' : 'mb-1.5'}`}
+        class={`flex min-w-0 flex-wrap items-center gap-1.5 ps-6 ${isHero() ? 'mb-3' : 'mb-1.5'}`}
       >
-        <span aria-label={`Status: ${statusLabel()}`} class={statusPillClass(props.status)}>
+        <span
+          aria-label={statusAccessibleName(statusLabel())}
+          class={statusPillClass(props.status)}
+        >
           {statusLabel()}
         </span>
         <span class={`${metaSize()} min-w-0 truncate text-secondary`}>{props.agentName}</span>
@@ -382,7 +446,7 @@ export function TaskCard(props: TaskCardProps): JSX.Element {
           there are no milestones yet (a 0/0 bar reads as broken data). */}
       <Show when={props.progress && props.progress.total > 0 ? props.progress : undefined}>
         {progress => (
-          <div class="mb-1.5 pl-6">
+          <div class="mb-1.5 ps-6">
             <CardProgressRow
               percent={pct()}
               count={`${progress().completed}/${progress().total}`}
@@ -398,7 +462,8 @@ export function TaskCard(props: TaskCardProps): JSX.Element {
       {/* Executive summary */}
       <Show when={props.executiveSummary}>
         <p
-          class={`${isHero() ? 'text-[13px]' : 'text-xs'} text-secondary leading-relaxed mb-1.5 pl-6 ${isCompact() ? 'truncate' : ''}`}
+          class={`${isHero() ? 'text-[13px]' : 'text-xs'} text-secondary leading-relaxed mb-1.5 ps-6 ${isCompact() ? 'truncate' : ''}`}
+          dir="auto"
         >
           {props.executiveSummary}
         </p>
@@ -434,12 +499,14 @@ export function TaskCard(props: TaskCardProps): JSX.Element {
       </Show>
       <Show when={props.inputState === 'feedback'}>
         <div
-          class={`flex items-center gap-1.5 mb-1.5 ml-6 px-2 py-1 rounded bg-brand-primary/8 border border-brand/15`}
+          class={`flex items-center gap-1.5 mb-1.5 ms-6 px-2 py-1 rounded bg-brand-primary/8 border border-brand/15`}
         >
           <span class="w-1.5 h-1.5 rounded-full bg-brand-primary" />
-          <span class={`${metaSize()} text-brand font-medium`}>Feedback</span>
+          <span class={`${metaSize()} text-brand font-medium`}>
+            {format(t({ ctx: 'noun' })`Feedback`)}
+          </span>
           <Show when={props.feedbackPreview}>
-            <span class={`${metaSize()} text-secondary truncate flex-1`}>
+            <span class={`${metaSize()} text-secondary truncate flex-1`} dir="auto">
               — {props.feedbackPreview}
             </span>
           </Show>
@@ -448,13 +515,13 @@ export function TaskCard(props: TaskCardProps): JSX.Element {
 
       {/* Activity: the session card's rows (CardActivityRow). */}
       <Show when={props.activity.length > 0}>
-        <div class={`pl-6 ${isHero() ? 'mt-3' : 'mt-1.5'} space-y-0.5`}>
+        <div class={`ps-6 ${isHero() ? 'mt-3' : 'mt-1.5'} space-y-0.5`}>
           <For each={props.activity.slice(0, activityLimit())}>
             {line => <CardActivityRow text={line.text} kind={line.type} elapsed={line.elapsed} />}
           </For>
           <Show when={props.activity.length > activityLimit()}>
-            <span class="pl-5 text-xs text-muted">
-              +{props.activity.length - activityLimit()} more
+            <span class="ps-5 text-xs text-muted">
+              {moreLabel(props.activity.length - activityLimit())}
             </span>
           </Show>
         </div>

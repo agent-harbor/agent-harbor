@@ -16,25 +16,61 @@
  * `lib/motion.ts`.
  */
 
+import { format, t } from '../l10n';
+
 /** The user's choice: `system` follows `prefers-reduced-motion`. */
 export type MotionSetting = 'system' | 'on' | 'off';
 
 /** What the root shows: motion on or off. */
 export type Motion = 'on' | 'off';
 
+/** The choices; each `label` is a getter, read in the current locale. */
 export const MOTION_SETTINGS = [
-  { id: 'system', label: 'System' },
-  { id: 'on', label: 'On' },
-  { id: 'off', label: 'Off' },
+  {
+    id: 'system',
+    get label() {
+      return format(t({ ctx: 'motion setting: follow the system' })`System`);
+    },
+  },
+  {
+    id: 'on',
+    get label() {
+      return format(t({ ctx: 'motion setting' })`On`);
+    },
+  },
+  {
+    id: 'off',
+    get label() {
+      return format(t({ ctx: 'motion setting' })`Off`);
+    },
+  },
 ] as const satisfies readonly { id: MotionSetting; label: string }[];
 
 export const DEFAULT_MOTION_SETTING: MotionSetting = 'system';
 
 /** The speed steps and the factor each multiplies every motion duration by. */
 export const MOTION_SPEEDS = [
-  { id: 'slow', label: 'Slow', factor: 1.5 },
-  { id: 'normal', label: 'Normal', factor: 1 },
-  { id: 'fast', label: 'Fast', factor: 0.6 },
+  {
+    id: 'slow',
+    get label() {
+      return format(t({ ctx: 'motion speed' })`Slow`);
+    },
+    factor: 1.5,
+  },
+  {
+    id: 'normal',
+    get label() {
+      return format(t({ ctx: 'motion speed' })`Normal`);
+    },
+    factor: 1,
+  },
+  {
+    id: 'fast',
+    get label() {
+      return format(t({ ctx: 'motion speed' })`Fast`);
+    },
+    factor: 0.6,
+  },
 ] as const;
 
 export type MotionSpeed = (typeof MOTION_SPEEDS)[number]['id'];

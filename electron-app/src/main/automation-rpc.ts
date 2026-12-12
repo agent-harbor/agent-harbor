@@ -143,8 +143,8 @@ import {
   SitePolicyError,
   sitePoliciesEqual,
   SITE_MODES_KEY,
-  explicitSiteRuleFor,
   loadProfileSiteModes,
+  siteModesAdmitLocalHost,
   agentSitePolicy,
   parseSitePackOption,
   sitePackPolicy,
@@ -1268,9 +1268,10 @@ export class AutomationRpcServer {
   /**
    * What the egress proxy of the profile at `profileRoot` admits
    * (`browser-automation/egress-proxy.ts`): the session's network; local
-   * addresses only for a host an explicit `siteModes.sites` entry of the
-   * profile names with a mode other than `operator-only` (a malformed block
-   * names none: such a profile is refused anyway); never the daemon's ports,
+   * addresses only for a host an operator-written `siteModes.sites` entry
+   * of the profile names itself, with a mode other than `operator-only`
+   * (`siteModesAdmitLocalHost`; a malformed block names none: such a
+   * profile is refused anyway); never the daemon's ports,
    * this host's DevTools port, an egress proxy or an open remote view.
    */
   private egressPolicy(profileRoot: string): EgressPolicy {
@@ -1284,12 +1285,7 @@ export class AutomationRpcServer {
       // A person's own `ah browser` keeps the machine's network; its proxy
       // is there for the tunnel check only (`ensureEgressProxy`).
       network: this.sessionNetwork ?? 'host',
-      allowsLocal: host => {
-        if (siteModes === undefined) return false;
-        const authority = host.includes(':') ? `[${host}]` : host;
-        const rule = explicitSiteRuleFor(siteModes, `http://${authority}/`);
-        return rule !== null && rule.mode !== 'operator-only';
-      },
+      allowsLocal: host => siteModesAdmitLocalHost(siteModes, host),
       forbiddenLocalPorts: () => {
         const ports = new Set<number>([
           ...this.daemonPorts,
