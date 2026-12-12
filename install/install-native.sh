@@ -126,6 +126,18 @@ type=rpm-md"
   as_root "$pm" upgrade -y "$PACKAGE"
 }
 
+# pacman_conf_section NAME: the [NAME] section of /etc/pacman.conf, from its
+# header up to the next section header (a command substitution drops the
+# trailing blank lines).
+# pacman_conf_without_section NAME: the rest of the file. A section runs to
+# the next `[...]` header (pacman.conf(5), "Repository Sections").
+pacman_conf_section() {
+  awk -v want="[$1]" '/^\[/ { inside = ($0 == want) } inside' /etc/pacman.conf
+}
+pacman_conf_without_section() {
+  awk -v want="[$1]" '/^\[/ { inside = ($0 == want) } !inside' /etc/pacman.conf
+}
+
 # Pacman (the Arch family). The keys the repository serves are checked
 # against the pinned fingerprints and added to pacman's keyring
 # (bootstrap_pacman_keyring), the section requires signatures on the
@@ -137,13 +149,23 @@ type=rpm-md"
 # (https://man.archlinux.org/man/pacman.conf.5#REPOSITORY_SECTIONS).
 plan_pacman() {
   plan_prerequisites pacman
+  local section rest
   bootstrap_pacman_keyring "${ARCH_REPO_URL}/agent-harbor-archive-keyring.asc"
-  if ! grep -q '^\[agent-harbor\]' /etc/pacman.conf 2>/dev/null; then
-    # shellcheck disable=SC2016 # $arch is pacman's variable, written literally
-    write_root_file --append /etc/pacman.conf "
-[agent-harbor]
+  # shellcheck disable=SC2016 # $arch is pacman's variable, written literally
+  section="[agent-harbor]
 SigLevel = Required DatabaseRequired
 Server = ${ARCH_REPO_URL}/"'$arch'
+  if ! grep -q '^\[agent-harbor\]' /etc/pacman.conf 2>/dev/null; then
+    write_root_file --append /etc/pacman.conf "
+${section}"
+  elif [[ "$(pacman_conf_section agent-harbor)" != "$section" ]]; then
+    # A section another install wrote, such as the v0.6.17 installer's
+    # `SigLevel = Optional TrustAll`: the whole section is replaced, so the
+    # re-run leaves exactly the one this script writes.
+    rest="$(pacman_conf_without_section agent-harbor)"
+    write_root_file /etc/pacman.conf "${rest}
+
+${section}"
   fi
   # One full upgrade that also installs the packages: Arch does not support
   # partial upgrades

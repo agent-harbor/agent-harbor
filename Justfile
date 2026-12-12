@@ -8941,8 +8941,9 @@ upload-repos-dry-run:
 # Install Script E2E Testing (M19)
 # ============================================================================
 # End-to-end testing of install.sh using temporary test repositories.
-# This builds unsigned package repositories, serves them via HTTP, and
-# verifies install.sh works correctly in Docker containers.
+# This builds package repositories signed with a throwaway key, serves them
+# via HTTP, and verifies install.sh, bundled to pin that key, in Docker
+# containers.
 #
 # Workflow:
 #   1. Build packages: just bundle-deb && just bundle-rpm && just bundle-apk && just bundle-archlinux
@@ -8954,7 +8955,8 @@ upload-repos-dry-run:
 #   just test-install-script-e2e
 
 # Build test repositories from packages in dist/
-# Creates unsigned repos suitable for testing install.sh
+# Creates repos signed with a throwaway key (keys/ beside them) for testing
+# install.sh bundled with --keys-dir
 # Usage: just build-test-repos [input-dir] [output-dir]
 build-test-repos input="dist" output="dist/test-repos":
     ./scripts/build-test-repos.sh -i "{{input}}" -o "{{output}}"

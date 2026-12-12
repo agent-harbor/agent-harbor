@@ -2750,7 +2750,10 @@ Amended 2026-12-11 with the implementation, where the text above is silent.
   signing key only when the keyring has none (a fresh container image ships without one)
   and leaves an initialised keyring as it is. It then adds the checked
   `agent-harbor-archive-keyring.asc` and runs `pacman-key --lsign-key` for each key in that
-  file, every one of which is pinned.
+  file, every one of which is pinned. If `/etc/pacman.conf` already has an
+  `[agent-harbor]` section that differs from the one it writes (the v0.6.17 installer wrote
+  `SigLevel = Optional TrustAll`), it replaces that whole section, so a re-run leaves
+  exactly one section, which requires signatures.
 - **APK.** The bundle carries `APK_KEY_PINS`, `<keyname>.rsa.pub=<SHA-256>` for each key of
   `packaging/keys/apk/` (`scripts/bundle-install-script.sh`, from `apk_keys.py pins`;
   `--keys-dir` takes the keys from `<dir>/apk/`). It checks every pinned key before it
