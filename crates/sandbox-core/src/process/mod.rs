@@ -2314,9 +2314,11 @@ impl ProcessManager {
 
     /// Let slirp4netns's host side reach these address ranges (CIDR blocks,
     /// RFC 4632) although its host-reach policy refuses them: the host's own
-    /// addresses, its LAN, link-local and metadata addresses (audit #464;
+    /// addresses and its LAN, on-link or private (SEC-464;
     /// `slirp4netns_host_reach`). The host's loopback stays refused (only
-    /// [`Self::with_host_loopback_ports`] opens it, port by port).
+    /// [`Self::with_host_loopback_ports`] opens it, port by port), and so do
+    /// link-local addresses and the cloud metadata services, which no
+    /// admission opens.
     ///
     /// Unlike [`Self::with_egress_allowlist_networks`] (which this policy
     /// admits too) this installs no egress allowlist: a launch with
@@ -5292,7 +5294,13 @@ impl ProcessManager {
     /// the addresses and ranges it admits its workload to by name, and the
     /// ranges it admits slirp4netns alone to
     /// ([`Self::with_host_reach_admissions`]).
-    fn host_reach_policy(&self) -> slirp4netns_host_reach::HostReachPolicy {
+    ///
+    /// # Errors
+    ///
+    /// Refuses the launch when the host's interface addresses, whose on-link
+    /// prefixes slirp4netns may not reach, cannot be listed: the policy would
+    /// otherwise leave the host's LAN open.
+    fn host_reach_policy(&self) -> Result<slirp4netns_host_reach::HostReachPolicy> {
         let admitted = self
             .config
             .egress_allowlist_ips
@@ -5473,14 +5481,15 @@ impl ProcessManager {
         }
         // The broker that serves the filter's notifications (#464): what
         // slirp4netns may reach on the host's side.
-        let mut broker = match slirp4netns_host_reach::Broker::start(self.host_reach_policy()) {
-            Ok(broker) => broker,
-            Err(e) => {
-                let _ = close(ready_read);
-                let _ = close(ready_write);
-                return Err(e);
-            }
-        };
+        let mut broker =
+            match self.host_reach_policy().and_then(slirp4netns_host_reach::Broker::start) {
+                Ok(broker) => broker,
+                Err(e) => {
+                    let _ = close(ready_read);
+                    let _ = close(ready_write);
+                    return Err(e);
+                }
+            };
         // Last, so it covers slirp4netns from its first instruction and
         // nothing above needs a call it refuses (see
         // `slirp4netns_confinement::SocketFilter`). The listener goes to the
@@ -6607,7 +6616,9 @@ mod host_reach_admission_tests {
     /// ranges reach the policy too.
     #[test]
     fn slirp_host_reach_admissions_reach_the_policy_and_not_the_allowlist() {
-        let plain = ProcessManager::new().host_reach_policy();
+        let plain = ProcessManager::new()
+            .host_reach_policy()
+            .expect("the host's interfaces can be listed");
         assert_eq!(
             plain.check(at("10.9.8.7:80"), Transport::Tcp),
             Err(Refusal::Private),
@@ -6620,7 +6631,7 @@ mod host_reach_admission_tests {
             !admitting.has_static_egress_allowlist() && admitting.egress_admitted().is_empty(),
             "a host-reach admission installs no egress allowlist"
         );
-        let policy = admitting.host_reach_policy();
+        let policy = admitting.host_reach_policy().expect("the host's interfaces can be listed");
         for transport in [Transport::Tcp, Transport::Udp] {
             assert_eq!(
                 policy.check(at("10.9.8.7:80"), transport),
@@ -6641,7 +6652,8 @@ mod host_reach_admission_tests {
 
         let allowlisted = ProcessManager::new()
             .with_egress_allowlist_networks(vec![range("10.9.8.0/24")])
-            .host_reach_policy();
+            .host_reach_policy()
+            .expect("the host's interfaces can be listed");
         assert_eq!(allowlisted.check(at("10.9.8.7:80"), Transport::Tcp), Ok(()));
     }
 }
