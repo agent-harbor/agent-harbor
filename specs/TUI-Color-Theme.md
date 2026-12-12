@@ -146,7 +146,9 @@ that can be used to override just the TUI."
 
 <a id="tct-areq4-every-indicator-has-a-form-at-each-rung-of-the-fallback-ladder"></a>
 
-### TCT-AREQ4: Every indicator has a form at each rung of the fallback ladder `[status:proposed]`
+### TCT-AREQ4: Every indicator has a form at each rung of the fallback ladder `[status:approved]`
+
+_Approved 2026-12-12 by the operator (relayed by agent-upgrades)._
 
 Operator, 2026-12-08: "your indicator system need to have fallbacks for no
 colors, no unicode, etc". The TUI picks a colour depth and a glyph set at

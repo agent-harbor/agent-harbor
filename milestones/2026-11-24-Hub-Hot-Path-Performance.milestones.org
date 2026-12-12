@@ -693,6 +693,68 @@
 
       Without the account-limits pollers the CPU is the same (production 2.75-2.83, c990902cff 0.84-0.86 cores), so on both hubs the route is not where the CPU goes. The memory growth is the in-memory state; watch macbook-2012's memory after the deploy. Still over the HPA-AREQ2 targets: fanout (p50 about 255 ms) and append p99 (HHP-M4 and HHP-M5).
 
+** HHP-M8: R4 bound, the account limits view's staleness is bounded
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :prior_milestones: HF-al-view HF-al-view2 (forward merge stage 1, C1 and C2)
+   :complexity: small
+   :END:
+
+   Spec: [[file:../specs/REST-Service/API.md::#### Hot-path performance architecture][API.md § Hot-path performance architecture]], "The account limits are read from an in-memory view" (the maximum age, the first view, the rebuild duration). The fingerprint misses three writes: another connection's UPDATE with the same =updated_at_ms=, a PostgreSQL write to the history alone, and history pruning. Today none of them has a bound. This milestone's code starts once HF-al-view and HF-al-view2 are on agents.
+
+*** Deliverables
+    - [ ] A read of an organization whose last full rebuild is more than 10 min old (=VIEW_MAX_AGE=) starts a full rebuild in the background, on the probe's path. The read is served the current view at once and is never held for it. The rebuild is counted as =ah_hub_account_limits_view_rebuilds_total{kind="max_age"}=.
+    - [ ] =prune_history_of= announces each account it deleted history rows of, so this process's next read of it waits for its targeted rebuild.
+    - [ ] =ah_hub_account_limits_view_rebuild_seconds{kind}= (histogram): each rebuild's duration, the =R= of the spec's worst cases.
+    - [ ] The first view's =503= after =FIRST_VIEW_WAIT= carries =Retry-After: 5= and the problem type =account-limits-view-not-ready=.
+    - [ ] A =just test-account-limits-view-pg= target runs the PostgreSQL test under =scripts/with-ephemeral-postgres.sh=, as =test-hosted-serving-split-pg= does.
+
+*** Verification
+    Each =falsifying_mutation= is a revert check pinned before its run, with 3 parts: "1 test run: 0 passed, 1 failed", the named test FAILs, and the quoted message appears.
+    - test_name: a_write_no_fingerprint_shows_is_served_after_the_max_age
+      file: crates/ah-rest-server/src/account_limits/view.rs
+      description: On a SQLite file, a second connection's UPDATE that keeps a window's =updated_at_ms= is not served while the view is under 10 min old (injected clock), and is served by the reads after the next read's max-age rebuild installs.
+      status: pending
+      vacuity_guard: Before the max age, the read serves the old value and the fingerprint is unchanged, so the write is invisible to the probe; after, the new value is served and =rebuilds_total{kind="max_age"}= rose by 1.
+      negative_control: A read of an organization whose last full rebuild is 9 min old starts no max-age rebuild (=rebuilds_total{kind="max_age"}= unchanged).
+      falsifying_mutation: No max-age rebuild ("a write no fingerprint shows was never served").
+    - test_name: a_max_age_rebuild_does_not_hold_the_read
+      file: crates/ah-rest-server/src/account_limits/view.rs
+      description: With the max-age rebuild blocked on a barrier, the read that started it returns the current view in under 250 ms.
+      status: pending
+      vacuity_guard: The rebuild reached the barrier (it started) before the read's time is asserted, and the read's answer is the pre-rebuild view.
+      negative_control: A read of an organization under the max age, with no rebuild, also returns in under 250 ms and reaches no barrier.
+      falsifying_mutation: The max-age rebuild awaited on the read ("a max-age rebuild held the read past 250 ms").
+    - test_name: a_pruned_account_is_rebuilt_on_its_next_read
+      file: crates/ah-rest-server/src/account_limits/view.rs
+      description: After =prune_history_of= deletes rows the view holds for an account, that account's next read waits for its targeted rebuild and no longer serves the pruned rows.
+      status: pending
+      vacuity_guard: The rows pruned were served by the view before pruning, and the prune reported them deleted.
+      negative_control: An account with no row pruned gets no targeted rebuild from the prune (=rebuilds_total{kind="targeted"}= unchanged for it).
+      falsifying_mutation: Pruning announces nothing ("a pruned row was served after pruning").
+    - test_name: every_rebuild_observes_its_duration
+      file: crates/ah-rest-server/src/account_limits/view.rs
+      description: One full and one targeted rebuild each add one observation to =ah_hub_account_limits_view_rebuild_seconds= under their kind.
+      status: pending
+      vacuity_guard: =rebuilds_total= rose for both kinds, so both rebuilds ran.
+      negative_control: A read served from the current view with nothing written adds no observation.
+      falsifying_mutation: The duration not observed ("a rebuild's duration was not observed").
+    - test_name: the_first_view_503_says_it_is_not_ready_and_when_to_retry
+      file: crates/ah-rest-server/tests/account_limits_api.rs
+      description: With the store held past =FIRST_VIEW_WAIT=, =GET /api/v1/account-limits= answers =503= with =Retry-After: 5= and the problem type =account-limits-view-not-ready=.
+      status: pending
+      vacuity_guard: The status is asserted =503= before the header and the type are.
+      negative_control: Once the view exists, the same route answers =200= with no =Retry-After=.
+      falsifying_mutation: The generic service-unavailable type and no header ("the first-view 503 is not told apart").
+    - test_name: a_postgres_history_only_write_is_served_after_the_max_age
+      file: crates/ah-rest-server/tests/account_limits_view_pg.rs
+      description: On PostgreSQL, another connection's write to =account_limit_observations= alone is not served under the max age and is served after it, though the change watcher's digest does not move. The test fails closed: without =DATABASE_URL= it panics, as =hosted_boot_pg.rs= does, and never skips or returns early. It logs =postgres server: <host>:<port>/<database>= before its first statement. The gate runs it with PostgreSQL through =just test-account-limits-view-pg=. Its evidence is "1 passed" for this test name (not ignored or skipped) and that log line. Without both, the verdict is NOT RUN, which is not green.
+      status: pending
+      vacuity_guard: The watcher's digest is the same before and after the write, so no notice explains it; after the max age, the written history is served.
+      negative_control: Under the max age, the old history is served.
+      falsifying_mutation: No max-age rebuild ("a write no fingerprint shows was never served (PostgreSQL)").
+
 ** HHP-M9: Every pool's page cache is sized, within a budget, and kept warm
    :PROPERTIES:
    :status: planned

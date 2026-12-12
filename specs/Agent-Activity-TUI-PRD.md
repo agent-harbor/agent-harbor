@@ -128,6 +128,8 @@ not reused.
 
 #### AAT-AREQ2: Details are collapsed and open in place, as in the WebUI
 
+_Approved 2026-12-12 by the operator (relayed by agent-upgrades)._
+
 The view follows the WebUI feed's presentation rules
 ([Activity-Feed-Presentation.md](Activity-Feed-Presentation.md)): the same
 four styles (AFP-AREQ4) and the same two-step disclosure (AFP-AREQ1: **rest**,
@@ -323,6 +325,8 @@ as THOUGHT cards, and harness-internal inputs shown as the user's cards.
 
 #### AAT-AREQ6: The column's regions, and nothing under the composer
 
+_Approved 2026-12-12 by the operator (relayed by agent-upgrades)._
+
 - The column is, top to bottom: the question rows (AAT-AREQ9), the pin
   (AAT-AREQ10), the feed (AAT-AREQ7), the dock (AAT-AREQ11) and the composer
   (AAT-AREQ12). The window's status bar
@@ -348,6 +352,8 @@ as THOUGHT cards, and harness-internal inputs shown as the user's cards.
 <a id="aat-areq7"></a>
 
 #### AAT-AREQ7: The feed is a calm log: prose, and one row per call
+
+_Approved 2026-12-12 by the operator (relayed by agent-upgrades)._
 
 - **Agent prose** has no mark: its Markdown, with the time `HH:MM` at the
   right of its first row (and the model's name before the time on the first
@@ -395,6 +401,8 @@ as THOUGHT cards, and harness-internal inputs shown as the user's cards.
 
 #### AAT-AREQ8: Surfaces are plain, symmetric bands
 
+_Approved 2026-12-12 by the operator (relayed by agent-upgrades)._
+
 - Every surface in the column, the sidebars and the TUI menu (a question row,
   the pin, a user's message, a well, the dock, the composer, a sidebar's
   selected row) is a plain band: it spans the column less one cell on each
@@ -416,6 +424,8 @@ as THOUGHT cards, and harness-internal inputs shown as the user's cards.
 <a id="aat-areq9"></a>
 
 #### AAT-AREQ9: Questions are rows at the top of the column
+
+_Approved 2026-12-12 by the operator (relayed by agent-upgrades)._
 
 The terminal counterpart of the WebUI's question strip
 ([WebUI-Task-Details-Page.md → TDP-AREQ22](WebUI-Task-Details-Page.md#tdp-areq22-outstanding-feedback-requests-are-rows-at-the-top-of-the-central-column)).
@@ -451,6 +461,8 @@ The terminal counterpart of the WebUI's question strip
 
 #### AAT-AREQ10: The message being answered is pinned under the questions
 
+_Approved 2026-12-12 by the operator (relayed by agent-upgrades)._
+
 The terminal counterpart of the WebUI's sticky user message
 ([activity-feed-gui.md FST-B-30](Design-System/WebUI/activity-feed-gui.md)).
 
@@ -469,6 +481,8 @@ The terminal counterpart of the WebUI's sticky user message
 <a id="aat-areq11"></a>
 
 #### AAT-AREQ11: The dock shows what runs now
+
+_Approved 2026-12-12 by the operator (relayed by agent-upgrades)._
 
 - **Place.** A raised band directly on top of the composer, with no gap: the
   two read as one unit. The feed ends one blank row above it.
@@ -504,6 +518,8 @@ The terminal counterpart of the WebUI's sticky user message
 
 #### AAT-AREQ12: The composer wraps, grows upwards and holds the send button
 
+_Approved 2026-12-12 by the operator (relayed by agent-upgrades)._
+
 - The composer is a band under the dock with one padding row above and one
   below its lines, `›` its prompt. Its lines wrap and it grows upwards with
   its bottom edge fixed, to the cap of
@@ -526,6 +542,8 @@ The terminal counterpart of the WebUI's sticky user message
 <a id="aat-areq13"></a>
 
 #### AAT-AREQ13: The glyph vocabulary
+
+_Approved 2026-12-12 by the operator (relayed by agent-upgrades)._
 
 This table is authoritative: Agent Harbor draws no other non-ASCII glyph in
 its windows' chrome, column and sidebars (the agent's own text and its
@@ -576,6 +594,8 @@ table).
 
 #### AAT-AREQ14: Indicators move by colour, and only the dock moves its glyphs
 
+_Approved 2026-12-12 by the operator (relayed by agent-upgrades)._
+
 - **Nothing blinks or flashes.** No frame carries the blink attribute
   (SGR 5); the cursor is steady.
 - **One moving glyph per running thing, only in the dock.** The title, the
@@ -612,6 +632,8 @@ table).
 <a id="aat-areq15"></a>
 
 #### AAT-AREQ15: Every indicator at every rung of the fallback ladder
+
+_Approved 2026-12-12 by the operator (relayed by agent-upgrades)._
 
 [TUI-Color-Theme.md → TCT-AREQ4](TUI-Color-Theme.md#tct-areq4-every-indicator-has-a-form-at-each-rung-of-the-fallback-ladder)
 defines the rungs and how one is picked; each indicator is drawn at each rung
@@ -652,6 +674,8 @@ as follows:
 <a id="aat-areq16"></a>
 
 #### AAT-AREQ16: Commands and shell pipelines as the WebUI draws them
+
+_Approved 2026-12-12 by the operator (relayed by agent-upgrades)._
 
 The operator, 2026-12-09: "Something that does't look quite finished is how
 shell pipelines are rendered. These need to have the sophistication of the
