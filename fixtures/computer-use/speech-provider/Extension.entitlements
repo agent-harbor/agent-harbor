@@ -16,22 +16,16 @@
   Sandbox is therefore mandatory for any PlugInKit extension, Apple's own
   MacinTalkAUSP.appex included.
 
-  The sandbox then denies the very thing the tap exists to do (writing the
-  NDJSON capture stream to a path a separate process reads), because a
-  sandboxed process may only write inside its own container. The temporary
-  exception below reopens the per-user temporary directories under
-  /var/folders, where the capture lives in this user's private
-  T/ah-speech directory (0700, the log 0600), never in the shared /tmp that
-  every account can read and write. It is a "temporary exception" in Apple's
-  App Store sense (it would need justification in review); for a locally
-  signed test artifact on a disposable managed image it is simply the
-  documented way to give a sandboxed extension a write path outside its
-  container. The path is not narrower because each account's directory under
-  /var/folders has a generated name; the file mode of every other account's
-  T directory (0700) still keeps the extension out of theirs.
-
-  /var is a symlink to /private/var, and the sandbox matches on the resolved
-  path, so both are listed.
+  The capture needs no file exception. The App Sandbox profile lets a
+  sandboxed process read and write its own temporary directory (the
+  profile's application_darwin_temp_dir parameter), which is what
+  confstr(_CS_DARWIN_USER_TEMP_DIR) names inside the sandbox:
+  /var/folders/.../T/<container id>/, this user's, 0700. The tap keeps its
+  capture in ah-speech/ there (0700, the log 0600), and the unsandboxed `ah`
+  reads it as <per-user temp dir>/<container id>/ah-speech/, the container id
+  being this extension's bundle identifier. Without an exception the
+  extension can reach nothing else of this user's under /var/folders, and
+  nothing in the shared /tmp (SEC-518).
 
   Note for editors: AMFI parses this file with its own strict XML reader, not
   CFPropertyList. A double hyphen anywhere inside this comment (illegal in
@@ -42,10 +36,5 @@
 <dict>
   <key>com.apple.security.app-sandbox</key>
   <true/>
-  <key>com.apple.security.temporary-exception.files.absolute-path.read-write</key>
-  <array>
-    <string>/var/folders/</string>
-    <string>/private/var/folders/</string>
-  </array>
 </dict>
 </plist>

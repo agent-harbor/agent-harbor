@@ -41,20 +41,24 @@ voiceover_starter='/System/Library/CoreServices/VoiceOver.app/Contents/MacOS/Voi
 voiceover_utility='/System/Applications/Utilities/VoiceOver Utility.app'
 
 # The provider's capture socket for `$account`, as the guest names it: the
-# private directory `ah-speech/` under the account's per-user temporary
-# directory (`getconf DARWIN_USER_TEMP_DIR`, /var/folders/.../T/), with the
-# names fixtures/computer-use/speech-provider/ah_speech_tap_files.h defines.
-# The capture is never in the shared /tmp (#518), so only the guest can say
-# where it is. Prints nothing and fails when it cannot. The directory is the
-# account's and 0700: read the log with `sudo`.
+# private directory `ah-speech/` in the extension's own sandbox temporary
+# directory, `<per-user temp dir>/<container id>/`. `getconf
+# DARWIN_USER_TEMP_DIR` run as the account gives the per-user directory
+# (/var/folders/.../T/); the container id (the extension's bundle identifier)
+# and the names come from
+# fixtures/computer-use/speech-provider/ah_speech_tap_files.h. The capture is
+# never in the shared /tmp (SEC-518), so only the guest can say where it is.
+# Prints nothing and fails when it cannot. The directory is the account's and
+# 0700: read the log with `sudo`.
 vo_capture_socket() {
   local header="$repo_root/fixtures/computer-use/speech-provider/ah_speech_tap_files.h"
-  local dir_name socket_name temp_dir
+  local container dir_name socket_name temp_dir
+  container="$(sed -n 's/^#define AH_TAP_EXTENSION_CONTAINER_ID "\([^"]*\)"$/\1/p' "$header")"
   dir_name="$(sed -n 's/^#define AH_TAP_PRIVATE_DIR_NAME "\([^"]*\)"$/\1/p' "$header")"
   socket_name="$(sed -n 's/^#define AH_TAP_SOCKET_FILE_NAME "\([^"]*\)"$/\1/p' "$header")"
   temp_dir="$(vm "sudo -u '$account' getconf DARWIN_USER_TEMP_DIR" 2>/dev/null | tr -d '\r')"
-  [[ -n "$dir_name" && -n "$socket_name" && "$temp_dir" == /* ]] || return 1
-  printf '%s/%s/%s\n' "${temp_dir%/}" "$dir_name" "$socket_name"
+  [[ -n "$container" && -n "$dir_name" && -n "$socket_name" && "$temp_dir" == /* ]] || return 1
+  printf '%s/%s/%s/%s\n' "${temp_dir%/}" "$container" "$dir_name" "$socket_name"
 }
 
 # Run an `ah desktop` verb inside the guest's isolated Aqua session.

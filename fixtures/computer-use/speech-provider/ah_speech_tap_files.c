@@ -72,51 +72,6 @@ static int ah_tap_check_own_regular(int fd, uid_t uid, int private_mode, struct 
   return AH_TAP_OK;
 }
 
-int ah_tap_user_temp_root(const char *temp_dir, char *out, size_t cap) {
-  if (temp_dir == NULL || out == NULL || cap == 0 || temp_dir[0] != '/') {
-    errno = EINVAL;
-    return AH_TAP_UNSAFE;
-  }
-  // The first component named exactly `T`. The components before it are
-  // `var`, `folders` and two base-32 names that never hold an upper-case
-  // letter, so this is dirhelper's `T/`.
-  const char *t = NULL;
-  for (const char *p = temp_dir; (p = strstr(p, "/T")) != NULL; p += 2) {
-    if (p[2] == '/' || p[2] == '\0') {
-      t = p;
-      break;
-    }
-  }
-  if (t == NULL) {
-    errno = EINVAL;
-    return AH_TAP_UNSAFE;
-  }
-  // After it: nothing, or exactly one component (the sandbox container's
-  // id), with or without a trailing slash, and never `.` or `..`.
-  const char *rest = t + 2;
-  if (*rest == '/') {
-    rest++;
-  }
-  if (*rest != '\0') {
-    const char *end = strchr(rest, '/');
-    size_t len = end != NULL ? (size_t)(end - rest) : strlen(rest);
-    int dots = (len == 1 && rest[0] == '.') || (len == 2 && rest[0] == '.' && rest[1] == '.');
-    if (dots || (end != NULL && end[1] != '\0')) {
-      errno = EINVAL;
-      return AH_TAP_UNSAFE;
-    }
-  }
-  size_t root_len = (size_t)(t - temp_dir) + 2;  // through the `T`
-  if (root_len + 2 > cap) {                       // plus '/' and NUL
-    errno = ENAMETOOLONG;
-    return AH_TAP_ERROR;
-  }
-  memcpy(out, temp_dir, root_len);
-  out[root_len] = '/';
-  out[root_len + 1] = '\0';
-  return AH_TAP_OK;
-}
-
 int ah_tap_ensure_private_dir(const char *dir, uid_t uid, int create) {
   if (dir == NULL || dir[0] == '\0') {
     errno = EINVAL;

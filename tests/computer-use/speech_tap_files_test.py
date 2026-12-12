@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Copyright 2026 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Where the screen-reader speech taps keep their capture (#518).
+"""Where the screen-reader speech taps keep their capture (SEC-518).
 
 Everything the screen reader says ends up in the tap's capture log and on its
 socket, so the taps must keep both in a directory only the capturing user can
@@ -13,13 +13,14 @@ Three groups of tests, all of which run on Linux:
 
 * ``LinuxModuleCaptureTest`` drives the speech-dispatcher output module
   (fixtures/computer-use/speech-dispatcher/ah-agent-harbor.py) through its
-  path functions;
+  path functions, and its removal of the log it used to leave in /tmp;
 * ``ProviderTapFilesTest`` builds the macOS provider's file rules
   (fixtures/computer-use/speech-provider/ah_speech_tap_files.c, plain POSIX C
   for exactly this reason) as a shared library and drives it through ctypes;
 * ``ProviderSourceTest`` reads the provider's Objective-C source and its
-  entitlements: no ``%{public}`` in any ``os_log`` format, and no sandbox
-  exception for the shared /tmp.
+  entitlements: no ``%{public}`` in any ``os_log`` call, and no file
+  exception in the extension's sandbox at all (its capture lives in the
+  sandbox's own temporary directory).
 
 The functions under test take the uid whose files they may use as a
 parameter, so "another account's directory" is simulated without root: a
@@ -36,6 +37,7 @@ its summary on success.
 import contextlib
 import ctypes
 import importlib.util
+import inspect
 import os
 import pathlib
 import plistlib
@@ -56,6 +58,10 @@ TAP_FILES_C = PROVIDER_DIR / "ah_speech_tap_files.c"
 TAP_FILES_H = PROVIDER_DIR / "ah_speech_tap_files.h"
 PROVIDER_M = PROVIDER_DIR / "ah_speech_provider.m"
 ENTITLEMENTS = PROVIDER_DIR / "Extension.entitlements"
+EXTENSION_INFO = PROVIDER_DIR / "Extension-Info.plist"
+
+# Importing the module must not leave a __pycache__ in the fixture directory.
+sys.dont_write_bytecode = True
 
 
 def load_module():
@@ -319,6 +325,36 @@ class LinuxModuleCaptureTest(TempDirTestCase):
         with self.assertRaises(self.mod.UnsafeCapturePath):
             self.mod.connect_capture_socket(paths, self.euid)
 
+    def test_legacy_shared_log_of_ours_is_removed_on_start(self):
+        """The log the module used to leave in /tmp is removed when it starts.
+
+        The legacy path is passed in, so the test removes a file of its own
+        scratch dir, never the real /tmp.
+
+        Mutation: the call removed from `main`; the unlink removed.
+        """
+        self.assertEqual(self.mod.LEGACY_SHARED_LOGS, ("/tmp/ah-speech-dispatcher.sock.log",))
+        self.assertIn("remove_legacy_shared_logs()", inspect.getsource(self.mod.main))
+        legacy = self.write_file(os.path.join(self.tmp, "ah-speech-dispatcher.sock.log"), b"old utterances\n", 0o644)
+        self.assertEqual(self.mod.remove_legacy_shared_logs((legacy,), self.euid), [legacy])
+        self.assertFalse(os.path.lexists(legacy))
+
+    def test_legacy_cleanup_leaves_links_and_other_accounts_files(self):
+        """Only this user's own regular file is removed: never a link, never another account's.
+
+        Mutation: the regular-file check removed; the owner check removed.
+        """
+        victim = self.write_file(os.path.join(self.tmp, "victim"), b"keep\n")
+        link = os.path.join(self.tmp, "linked.sock.log")
+        os.symlink(victim, link)
+        absent = os.path.join(self.tmp, "absent.sock.log")
+        self.assertEqual(self.mod.remove_legacy_shared_logs((link, absent), self.euid), [])
+        self.assertTrue(os.path.islink(link))
+        self.assertEqual(self.read_file(victim), b"keep\n")
+        theirs = self.write_file(os.path.join(self.tmp, "theirs.sock.log"), b"theirs\n")
+        self.assertEqual(self.mod.remove_legacy_shared_logs((theirs,), self.other_uid), [])
+        self.assertEqual(self.read_file(theirs), b"theirs\n")
+
 
 # ---------------------------------------------------------------------------
 # The macOS provider's file rules, built and driven on any Unix
@@ -344,7 +380,6 @@ def build_tap_library(out_dir):
     lib = ctypes.CDLL(library, use_errno=True)
     uid_t = ctypes.c_uint32
     signatures = {
-        "ah_tap_user_temp_root": [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_size_t],
         "ah_tap_ensure_private_dir": [ctypes.c_char_p, uid_t, ctypes.c_int],
         "ah_tap_append_private_file": [ctypes.c_char_p, uid_t, ctypes.c_char_p, ctypes.c_size_t],
         "ah_tap_read_private_file": [
@@ -391,37 +426,6 @@ class ProviderTapFilesTest(TempDirTestCase):
         length = ctypes.c_size_t(0)
         result = self.lib.ah_tap_read_private_file(os.fsencode(path), uid, buf, cap, ctypes.byref(length))
         return result, buf.raw[: length.value] if result == self.OK else None
-
-    def temp_root(self, temp_dir):
-        out = ctypes.create_string_buffer(1024)
-        result = self.lib.ah_tap_user_temp_root(temp_dir.encode(), out, len(out))
-        return result, out.value.decode() if result == self.OK else None
-
-    # -- the per-user temporary directory ----------------------------------
-
-    def test_user_temp_root_names_the_per_user_dir_sandboxed_or_not(self):
-        """The provider and `ah` name the same per-user directory.
-
-        In the App Sandbox `confstr(_CS_DARWIN_USER_TEMP_DIR)` adds the
-        container's id below `T/`; the root drops it. Anything else is refused.
-        """
-        base = "/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/T"
-        cases = [
-            (base + "/", self.OK, base + "/"),
-            (base, self.OK, base + "/"),
-            (base + "/com.example.AgentHarborSpeechProvider.Extension/", self.OK, base + "/"),
-            (base + "/com.example.AgentHarborSpeechProvider.Extension", self.OK, base + "/"),
-            (base + "/a/b/", self.UNSAFE, None),
-            (base + "/../", self.UNSAFE, None),
-            (base + "/./", self.UNSAFE, None),
-            ("var/folders/zz/T/", self.UNSAFE, None),
-            ("/var/folders/zz/abc/Temp/", self.UNSAFE, None),
-            ("/tmp/", self.UNSAFE, None),
-            ("", self.UNSAFE, None),
-        ]
-        for temp_dir, expected, root in cases:
-            with self.subTest(temp_dir=temp_dir):
-                self.assertEqual(self.temp_root(temp_dir), (expected, root))
 
     # -- the private directory ----------------------------------------------
 
@@ -578,15 +582,48 @@ class ProviderTapFilesTest(TempDirTestCase):
 # The provider's source and entitlements
 # ---------------------------------------------------------------------------
 
-# An `os_log` family call: the log handle, then one or more adjacent string
-# literals that make up the format.
-_OS_LOG_CALL = re.compile(r"\bos_log(?:_[a-z]+)?\s*\(\s*[^,()]+,\s*((?:\"(?:[^\"\\]|\\.)*\"\s*)+)")
-_STRING_LITERAL = re.compile(r"\"((?:[^\"\\]|\\.)*)\"")
+# C and Objective-C lexemes a scan must not look inside: string and character
+# literals (kept) and comments (dropped).
+_C_LEXEME = re.compile(r'"(?:[^"\\\n]|\\.)*"|\'(?:[^\'\\\n]|\\.)*\'|//[^\n]*|/\*.*?\*/', re.DOTALL)
+# The start of any `os_log` family call: os_log, os_log_error, os_log_with_type,
+# os_log_create (a handle), and whatever else Apple adds under that prefix.
+_OS_LOG_CALL_START = re.compile(r"\bos_log\w*\s*\(")
+_PAREN_OR_LITERAL = re.compile(r'"(?:[^"\\\n]|\\.)*"|\'(?:[^\'\\\n]|\\.)*\'|[()]')
+_STRING_LITERAL = re.compile(r'"((?:[^"\\\n]|\\.)*)"')
+
+
+def strip_comments(source):
+    return _C_LEXEME.sub(lambda m: " " if m.group(0).startswith("/") else m.group(0), source)
+
+
+def os_log_calls(source):
+    """The argument text of every `os_log*(` call in `source`, to its matching `)`.
+
+    Whatever the call's shape -- the handle an expression with its own
+    parentheses (`os_log_create(...)`), a type before the format
+    (`os_log_with_type`) -- the whole argument list is kept, so no format
+    string can sit outside what is checked.
+    """
+    source = strip_comments(source)
+    calls = []
+    for start in _OS_LOG_CALL_START.finditer(source):
+        depth = 0
+        for token in _PAREN_OR_LITERAL.finditer(source, start.end() - 1):
+            if token.group(0) == "(":
+                depth += 1
+            elif token.group(0) == ")":
+                depth -= 1
+                if depth == 0:
+                    calls.append(source[start.end() : token.start()])
+                    break
+        else:
+            raise ValueError(f"unbalanced os_log call at offset {start.start()}")
+    return calls
 
 
 def os_log_formats(source):
-    """Every `os_log*` format string in `source`, adjacent literals joined."""
-    return ["".join(_STRING_LITERAL.findall(match.group(1))) for match in _OS_LOG_CALL.finditer(source)]
+    """For every `os_log*` call, all of its string literals joined (adjacent literals form one format)."""
+    return ["".join(_STRING_LITERAL.findall(arguments)) for arguments in os_log_calls(source)]
 
 
 class ProviderSourceTest(unittest.TestCase):
@@ -599,11 +636,22 @@ class ProviderSourceTest(unittest.TestCase):
 
         Mutation: the base's `ssml=%{public}@`.
         """
-        # The parser is not vacuous: it sees a `%{public}` and joins literals.
-        sample = 'os_log(OS_LOG_DEFAULT, "a=%{public}@", x);\nos_log_error(h,\n  "b=%d " "c=%{public}s", 1, y);'
-        self.assertEqual(os_log_formats(sample), ["a=%{public}@", "b=%d c=%{public}s"])
+        # The parser is not vacuous: it sees `%{public}` in every call shape,
+        # joins adjacent literals and ignores comments.
+        sample = (
+            'os_log(OS_LOG_DEFAULT, "a=%{public}@", x);\n'
+            'os_log_error(h,\n  "b=%d " "c=%{public}s", 1, y);\n'
+            'os_log_with_type(h, OS_LOG_TYPE_INFO, "d=%{public}@", f(z));\n'
+            'os_log(os_log_create("sub", "cat"), "e=%{public}s", w);\n'
+            '// os_log(OS_LOG_DEFAULT, "commented=%{public}@", v);\n'
+        )
+        self.assertEqual(
+            [fmt for fmt in os_log_formats(sample) if "%{public" in fmt],
+            ["a=%{public}@", "b=%d c=%{public}s", "d=%{public}@", "subcate=%{public}s"],
+        )
 
         formats = os_log_formats(PROVIDER_M.read_text())
+        self.assertGreaterEqual(len(formats), len(re.findall(r"\bos_log\w*\s*\(", strip_comments(PROVIDER_M.read_text()))))
         self.assertTrue(formats, "no os_log call found in the provider")
         public = [fmt for fmt in formats if "%{public" in fmt]
         self.assertEqual(public, [])
@@ -627,22 +675,31 @@ class ProviderSourceTest(unittest.TestCase):
         self.assertEqual(names["AH_TAP_PRIVATE_DIR_NAME"], load_module().PRIVATE_DIR_NAME)
         self.assertEqual(names["AH_TAP_SOCKET_FILE_NAME"], "ah-speech-voiceover.sock")
         self.assertEqual(names["AH_TAP_CONFIG_FILE_NAME"], "ah-speech-provider.json")
+        # `ah` finds the extension's capture under its container id, which is
+        # the extension's bundle identifier.
+        container = re.search(r'#define AH_TAP_EXTENSION_CONTAINER_ID "([^"]*)"', header)
+        self.assertIsNotNone(container)
+        # Read with a pattern, not plistlib: the plist's comment holds text a
+        # strict XML parser rejects, though Apple's tools accept it.
+        bundle_id = re.search(
+            r"<key>CFBundleIdentifier</key>\s*<string>([^<]*)</string>", EXTENSION_INFO.read_text()
+        )
+        self.assertIsNotNone(bundle_id)
+        self.assertEqual(container.group(1), bundle_id.group(1))
 
-    def test_sandbox_exception_excludes_the_shared_tmp(self):
-        """The extension's file exception no longer opens the shared /tmp.
+    def test_sandbox_grants_no_file_exception(self):
+        """The extension is sandboxed with no file exception: not /tmp, not /var/folders.
 
-        Mutation: the base's `/tmp/` and `/private/tmp/` exception entries.
+        Its capture lives in the sandbox's own temporary directory, which the
+        App Sandbox lets it use without one; an exception would also open
+        everything else of the user's under the excepted path.
+
+        Mutation: the base's `/tmp/` exception; the `/var/folders/` exception.
         """
         with open(ENTITLEMENTS, "rb") as handle:
             entitlements = plistlib.load(handle)
-        key = "com.apple.security.temporary-exception.files.absolute-path.read-write"
-        paths = entitlements[key]
-        self.assertTrue(paths)
-        for path in paths:
-            with self.subTest(path=path):
-                self.assertFalse(path.rstrip("/") in ("/tmp", "/private/tmp"), path)
-                self.assertTrue(path.startswith(("/var/folders/", "/private/var/folders/")), path)
-        self.assertTrue(entitlements["com.apple.security.app-sandbox"])
+        self.assertIs(entitlements.get("com.apple.security.app-sandbox"), True)
+        self.assertEqual(sorted(key for key in entitlements if "temporary-exception" in key), [])
 
 
 def main():

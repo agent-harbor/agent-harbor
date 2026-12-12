@@ -30,6 +30,16 @@
 #define AH_TAP_SOCKET_FILE_NAME "ah-speech-voiceover.sock"
 #define AH_TAP_CONFIG_FILE_NAME "ah-speech-provider.json"
 
+// The provider extension's bundle identifier, which is also the id of its App
+// Sandbox container (CFBundleIdentifier in Extension-Info.plist; the test pins
+// the two). Inside the sandbox `confstr(_CS_DARWIN_USER_TEMP_DIR)` names the
+// container's own temporary directory, `<per-user temp dir>/<this id>/` (Libc's
+// dirhelper appends XPC_ENV_SANDBOX_CONTAINER_ID), which the sandbox lets the
+// extension read and write with no file exception. The tap keeps its capture
+// in AH_TAP_PRIVATE_DIR_NAME there; `ah` and the e2e tests, outside the
+// sandbox, find it as `<per-user temp dir>/<this id>/ah-speech/`.
+#define AH_TAP_EXTENSION_CONTAINER_ID "dev.agentharbor.computer-use.speech-provider.tap"
+
 // The largest configuration the tap reads. It holds one socket path.
 #define AH_TAP_CONFIG_MAX_BYTES 4096
 
@@ -45,17 +55,6 @@ enum {
   // Any other failure; errno says which.
   AH_TAP_ERROR = 3,
 };
-
-// The per-user temporary directory, from a `confstr(_CS_DARWIN_USER_TEMP_DIR)`
-// value: the prefix through its first component named `T`, with a trailing
-// slash. An ordinary process gets `/var/folders/xx/yyy/T/` itself; inside the
-// App Sandbox -- where the tap runs -- Libc's dirhelper appends the
-// container's id (`/var/folders/xx/yyy/T/<container-id>/`), and that one
-// extra component is dropped, so the tap and `ah` name the same directory.
-// Anything else (a relative path, no `T` component, more than one component
-// after it) is AH_TAP_UNSAFE: the tap then captures nothing rather than
-// guess. See `_dirhelper` in Libc's darwin/_dirhelper.c (opensource.apple.com).
-int ah_tap_user_temp_root(const char *temp_dir, char *out, size_t cap);
 
 // Make sure `dir` is a real directory (not a symbolic link) owned by `uid`
 // with no group or other permission bits. With `create`, a missing

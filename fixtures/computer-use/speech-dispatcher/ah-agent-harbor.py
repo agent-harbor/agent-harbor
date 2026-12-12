@@ -204,6 +204,36 @@ def append_private_line(path: str, data: bytes, euid=None) -> None:
         os.close(fd)
 
 
+# What the module left in the shared /tmp before SEC-518: every utterance, in
+# a log other accounts could read. Removed when the module starts.
+LEGACY_SHARED_LOGS = ("/tmp/ah-speech-dispatcher.sock.log",)
+
+
+def remove_legacy_shared_logs(paths=LEGACY_SHARED_LOGS, euid=None) -> list:
+    """Unlink the old shared-/tmp capture logs that are this user's own regular files.
+
+    `lstat` decides, so a symbolic link is left alone (its target is never
+    touched) and so is anything another account owns. In the sticky /tmp no
+    other account can swap a file of ours between the check and the unlink.
+    Returns the paths removed.
+    """
+    euid = os.geteuid() if euid is None else euid
+    removed = []
+    for path in paths:
+        try:
+            st = os.lstat(path)
+        except OSError:
+            continue
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != euid:
+            continue
+        try:
+            os.unlink(path)
+        except OSError:
+            continue
+        removed.append(path)
+    return removed
+
+
 def append_log_line(paths: CapturePaths, line: str, euid=None) -> None:
     """Append one NDJSON line to the capture log, inside the private directory."""
     ensure_private_dir(paths.directory, create=paths.owns_directory, euid=euid)
@@ -324,6 +354,8 @@ def _classify_kind(text: str) -> str:
 
 def main():
     """Main loop: read speech-dispatcher commands from stdin."""
+    remove_legacy_shared_logs()
+
     # Acknowledge that we are ready.
     print("299-OUTPUT MODULE ACTIVE", flush=True)
     print("299 OK", flush=True)

@@ -457,6 +457,13 @@ account="$(json_get account.name)"
 account_uid="$(vm "id -u $account" 2>/dev/null | tr -d '\r')"
 ah_bin="$(json_get bundle.path)/$(json_get bundle.executable)"
 socket="$(vo_capture_socket || true)"
+if [[ -z "$socket" ]]; then
+  # Without the path every negative control below would read an empty
+  # capture and pass without testing anything.
+  ko "${live_checks[1]}" "the guest could not name the capture directory (getconf DARWIN_USER_TEMP_DIR as $account)"
+  for check in "${live_checks[@]:2}"; do skipped "$check" "no capture path"; done
+  results
+fi
 log_path="$socket.log"
 
 # --- L1. The provider, installed the way M3.b1 established --------------------

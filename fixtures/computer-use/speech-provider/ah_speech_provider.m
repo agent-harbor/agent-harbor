@@ -60,12 +60,13 @@
 // Configuration
 // ---------------------------------------------------------------------------
 
-// Where the capture lives: this user's private directory
-// `<per-user temp dir>/ah-speech/` (0700), never the shared /tmp. Everything
-// VoiceOver says ends up in the log, so the directory, the log (0600) and
-// the configuration are checked before every use by ah_speech_tap_files.c,
-// which carries the rules and their tests. `ah` (speech.rs in
-// `crates/ah-cli/src/use_cmd/desktop/`) must derive the same directory.
+// Where the capture lives: this user's private directory `ah-speech/` (0700)
+// inside the extension's own sandbox temporary directory, never the shared
+// /tmp. Everything VoiceOver says ends up in the log, so the directory, the
+// log (0600) and the configuration are checked before every use by
+// ah_speech_tap_files.c, which carries the rules and their tests. `ah`
+// (speech.rs in `crates/ah-cli/src/use_cmd/desktop/`) must derive the same
+// directory: `<per-user temp dir>/AH_TAP_EXTENSION_CONTAINER_ID/ah-speech/`.
 //
 // An app extension does not inherit the launching process's environment, so
 // the capture path cannot be passed in as one. It is read from the
@@ -77,24 +78,23 @@
 static NSString *const kAHVoiceName = @"Agent Harbor Tap";
 static NSString *const kAHVoiceIdentifier = @"dev.agentharbor.speech.tap";
 
-// This user's private capture directory, or nil when the per-user temporary
+// This user's private capture directory, or nil when the sandbox's temporary
 // directory cannot be determined -- in which case the tap captures nothing
 // rather than fall back to a directory other accounts share.
 //
 // Inside the App Sandbox `_CS_DARWIN_USER_TEMP_DIR` names the extension's own
-// per-container subdirectory; ah_tap_user_temp_root drops that component, so
-// this is the same `/var/folders/…/T/ah-speech` `ah` uses. Extension.entitlements
-// opens /var/folders to the sandbox for it.
+// temporary directory, `/var/folders/…/T/<container id>/` (0700, this user's),
+// which the sandbox profile lets it read and write with no file exception (its
+// `application_darwin_temp_dir`). Extension.entitlements therefore grants none:
+// the extension can reach nothing else under /var/folders.
 static NSString *AHPrivateDir(void) {
   char temp[PATH_MAX];
   size_t needed = confstr(_CS_DARWIN_USER_TEMP_DIR, temp, sizeof(temp));
-  if (needed == 0 || needed > sizeof(temp)) {
+  if (needed == 0 || needed > sizeof(temp) || temp[0] != '/') {
     return nil;
   }
-  char root[PATH_MAX];
   char dir[PATH_MAX];
-  if (ah_tap_user_temp_root(temp, root, sizeof(root)) != AH_TAP_OK ||
-      ah_tap_join(dir, sizeof(dir), root, AH_TAP_PRIVATE_DIR_NAME) != AH_TAP_OK) {
+  if (ah_tap_join(dir, sizeof(dir), temp, AH_TAP_PRIVATE_DIR_NAME) != AH_TAP_OK) {
     return nil;
   }
   return [[NSFileManager defaultManager] stringWithFileSystemRepresentation:dir
@@ -285,7 +285,10 @@ static NSString *AHClassifyKind(NSString *text) {
 
 // Best-effort connect. The capture socket only exists while `ah desktop
 // sr-start` is running; the log file is what makes a capture readable after
-// the fact, so a missing socket must never lose an utterance.
+// the fact, so a missing socket must never lose an utterance. The App Sandbox
+// also lets the extension connect to a Unix socket only inside its container
+// (~/Library/Containers/<id>) or /private/var/run, so a socket elsewhere is
+// refused by the sandbox as well: the log is the channel `ah` reads.
 - (void)connectLocked {
   if (_fd >= 0) {
     return;

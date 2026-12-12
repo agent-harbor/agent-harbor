@@ -111,14 +111,19 @@ fi
 # Dropping this key does not degrade the provider, it un-registers it, so the
 # key is asserted here as well as exercised by the live control below.
 
+#
+# No temporary exception either: the capture lives in the sandbox's own
+# temporary directory, which needs none, and an exception would open
+# everything else of the user's under its path to the extension (SEC-518).
+
 ent="$provider_dir/Extension.entitlements"
 if grep -q 'com.apple.security.app-sandbox' "$ent" 2>/dev/null &&
-  grep -q 'com.apple.security.temporary-exception.files.absolute-path.read-write' "$ent" 2>/dev/null; then
-  ok "the extension is signed sandboxed with one per-user write path" \
-    "app-sandbox + a /var/folders absolute-path exception"
+  ! grep -q 'com.apple.security.temporary-exception' "$ent" 2>/dev/null; then
+  ok "the extension is signed sandboxed with no file exception" \
+    "app-sandbox; the capture is in the sandbox's own temporary directory"
 else
-  ko "the extension is signed sandboxed with one per-user write path" \
-    "missing app-sandbox or the write exception in Extension.entitlements"
+  ko "the extension is signed sandboxed with no file exception" \
+    "missing app-sandbox, or a temporary exception in Extension.entitlements"
 fi
 
 # --- 4. No Xcode is involved in the build ------------------------------------
@@ -203,35 +208,51 @@ fi
 #
 # The extension inherits no environment, so the paths are compiled into both
 # sides. They have to be spelled the same or the CLI reads an empty capture
-# and reports "no speech events" instead of failing. Since #518 the capture
-# lives in the user's private directory under the per-user temporary
-# directory, `<DARWIN_USER_TEMP_DIR>/ah-speech/`, never in the shared /tmp:
-# the provider builds its paths from the names in ah_speech_tap_files.h, and
-# the CLI must spell the same names and no shared-/tmp path for them.
+# and reports "no speech events" instead of failing. Since SEC-518 the
+# capture lives in the user's private directory inside the extension's own
+# sandbox temporary directory, `<DARWIN_USER_TEMP_DIR>/<container id>/ah-speech/`,
+# never in the shared /tmp: the provider builds its paths from the names in
+# ah_speech_tap_files.h, and the CLI must spell the same names, the same
+# container id, and no shared-/tmp path for them.
 
 tap_header="$provider_dir/ah_speech_tap_files.h"
 tap_name() { sed -n "s/^#define $1 \"\([^\"]*\)\"$/\1/p" "$tap_header"; }
 tap_dir_name="$(tap_name AH_TAP_PRIVATE_DIR_NAME)"
 tap_socket_name="$(tap_name AH_TAP_SOCKET_FILE_NAME)"
 tap_config_name="$(tap_name AH_TAP_CONFIG_FILE_NAME)"
+tap_container="$(tap_name AH_TAP_EXTENSION_CONTAINER_ID)"
 tap_side="missing names in $(basename "$tap_header")"
-if [[ -n "$tap_dir_name" && -n "$tap_socket_name" && -n "$tap_config_name" ]]; then
+if [[ -n "$tap_dir_name" && -n "$tap_socket_name" && -n "$tap_config_name" && -n "$tap_container" ]]; then
   tap_side="ok"
   for needle in _CS_DARWIN_USER_TEMP_DIR AH_TAP_PRIVATE_DIR_NAME AH_TAP_SOCKET_FILE_NAME \
     AH_TAP_CONFIG_FILE_NAME; do
     grep -q "$needle" "$provider_dir/ah_speech_provider.m" || tap_side="the provider does not use $needle"
   done
 fi
+# The CLI's capture paths live in speech.rs and, once the CLI half of SEC-518
+# lands, its speech_runtime.rs. The latter may name the old shared paths only
+# in its LEGACY_SHARED_PATHS block, which lists what sr-start removes.
+speech_runtime_rs="$(dirname "$speech_rs")/speech_runtime.rs"
+cli_sources() {
+  cat "$speech_rs"
+  [[ -f "$speech_runtime_rs" ]] && cat "$speech_runtime_rs"
+}
+cli_paths_in_use() {
+  cat "$speech_rs"
+  [[ -f "$speech_runtime_rs" ]] &&
+    awk '/LEGACY_SHARED_PATHS/ { legacy = 1 } legacy && /^[[:space:]]*\];/ { legacy = 0; next } !legacy' \
+      "$speech_runtime_rs"
+}
 cli_side="ok"
-for name in "$tap_dir_name" "$tap_socket_name" "$tap_config_name"; do
-  grep -q "\"$name\"" "$speech_rs" || cli_side="the CLI does not spell \"$name\""
-  if grep -q "\"/tmp/$name\"\|\"/private/tmp/$name\"" "$speech_rs"; then
+for name in "$tap_dir_name" "$tap_socket_name" "$tap_config_name" "$tap_container"; do
+  cli_sources | grep -q "\"$name\"" || cli_side="the CLI does not spell \"$name\""
+  if cli_paths_in_use | grep -q "\"/tmp/$name\"\|\"/private/tmp/$name\""; then
     cli_side="the CLI still names /tmp/$name in the shared /tmp"
   fi
 done
 if [[ "$tap_side" == ok && "$cli_side" == ok ]]; then
   ok "the tap and the CLI agree on the socket and config paths" \
-    "<user temp>/$tap_dir_name/{$tap_socket_name,$tap_config_name}"
+    "<user temp>/$tap_container/$tap_dir_name/{$tap_socket_name,$tap_config_name}"
 else
   ko "the tap and the CLI agree on the socket and config paths" \
     "tap: $tap_side; cli: $cli_side"
@@ -448,6 +469,13 @@ fi
 # the text arrives at `-synthesizeSpeechRequest:` as SSML.
 
 socket="$(vo_capture_socket || true)"
+if [[ -z "$socket" ]]; then
+  # Without the path every negative control below would read an empty
+  # capture and pass without testing anything.
+  ko "${live_checks[6]}" "the guest could not name the capture directory (getconf DARWIN_USER_TEMP_DIR as $account)"
+  for check in "${live_checks[@]:7}"; do skipped "$check" "no capture path"; done
+  results
+fi
 log_path="$socket.log"
 
 capture_out="$(
