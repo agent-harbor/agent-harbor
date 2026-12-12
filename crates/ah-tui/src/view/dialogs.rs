@@ -443,6 +443,7 @@ fn render_general_tab(
             "  {}",
             tr(&t!(
                 "Use {$change} to change values, {$toggle} to toggle, {$navigate} to navigate",
+                comment = "change, toggle and navigate are key names (← →, Space, ↑ ↓); keep them as placeholders",
                 change = "← →",
                 toggle = "Space",
                 navigate = "↑ ↓"
@@ -515,6 +516,8 @@ fn render_keyboard_shortcuts_tab(
         lines.push(Line::from(vec![Span::styled(
             tr(&t!(
                 "Select an operation and press {$edit} to edit, {$add} to add binding",
+                comment =
+                    "edit and add are key names (Enter, Shift+Enter); keep them as placeholders",
                 edit = "Enter",
                 add = "Shift+Enter"
             )),
@@ -889,6 +892,7 @@ fn render_active_agents_tab(
             "  {}",
             tr(&t!(
                 "Press {$toggle} to toggle: top row = all agents; agent rows = all models; model rows = single model",
+                comment = "toggle is a key name (Space); keep it as a placeholder",
                 toggle = "Space"
             ))
         ),
@@ -1141,6 +1145,7 @@ fn render_teams_tab(
                 "  {}",
                 tr(&t!(
                     "No teams yet — press '{$key}' to create one.",
+                    comment = "key is the key that creates a team (c); keep it as a placeholder",
                     key = "c"
                 ))
             ),
@@ -2270,6 +2275,7 @@ pub fn render_shortcut_help_entries(
     lines.push(Line::from(vec![Span::styled(
         tr(&t!(
             "Press {$help} or {$close} to close",
+            comment = "help and close are key names (?, Esc); keep them as placeholders",
             help = "?",
             close = "Esc"
         )),
@@ -2641,5 +2647,30 @@ mod tests {
                 cursor_x
             );
         }
+    }
+
+    /// The rebuilt key-hint lines (L10N.F1): the keys stay as they are, the
+    /// actions follow the interface language, and the English line is the
+    /// one the dialogs showed before the actions became messages.
+    #[test]
+    fn key_hint_lines_keep_their_keys_and_follow_the_language() {
+        let extensions = || {
+            key_hints(&[
+                ("←/→", tr(&t!("change scope", ctx = "extensions key hint"))),
+                ("↑/↓", tr(&crate::l10n::msg::tui::label_hint_select())),
+                ("Space", tr(&t!("toggle", ctx = "extensions key hint"))),
+            ])
+        };
+        let english = crate::l10n::with_localizer(crate::l10n::for_locale("en"), extensions);
+        assert_eq!(english, "←/→ change scope · ↑/↓ select · Space toggle");
+
+        let mirrored = crate::l10n::with_localizer(crate::l10n::for_locale("ar-XB"), extensions);
+        assert_eq!(
+            mirrored,
+            "←/→ \u{202E}change scope\u{202C} · ↑/↓ \u{202E}select\u{202C} · Space \u{202E}toggle\u{202C}"
+        );
+
+        assert_eq!(key_hints(&[]), "");
+        assert_eq!(key_hints(&[("c", "create".to_string())]), "c create");
     }
 }
