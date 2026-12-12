@@ -19,7 +19,8 @@ import { CostSection } from './CacheBar';
 import { laneColor } from './TrafficTable';
 
 /** Milliseconds with their unit symbol, as the other timings show them. */
-const millis = (ms: number): string => `${ms} ms`;
+const millis = (ms: number): string =>
+  format(t({ comment: 'a duration in milliseconds' })`${ms} ms`);
 
 function reasoningText(tokens: number): string {
   const count = tokens.toLocaleString();
@@ -78,7 +79,15 @@ export function TimingTab(props: {
     [
       t({ ctx: 'timing fact' })`first byte`,
       s().respondedAtMs !== undefined
-        ? `${formatClock(s().respondedAtMs, props.utc)} (+${wait() ?? 0} ms)`
+        ? (() => {
+            const clock = formatClock(s().respondedAtMs, props.utc);
+            const ms = wait() ?? 0;
+            return format(
+              t({
+                comment: 'clock is the time of the first byte; ms the wait before it',
+              })`${clock} (+${ms} ms)`,
+            );
+          })()
         : '–',
       true,
     ],
