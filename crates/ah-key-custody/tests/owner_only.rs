@@ -48,36 +48,47 @@ fn unix_modes_wider_than_owner_only_are_refused() {
     assert!(why.contains("1000"), "{why}");
 }
 
-fn ace(kind: dacl::AceKind, trustee: dacl::Trustee) -> dacl::Ace {
+fn ace(kind: dacl::AceKind, trustee: dacl::Trustee, mask: u32) -> dacl::Ace {
     dacl::Ace {
         kind,
         inherited: false,
+        inherit_only: false,
+        mask,
         trustee,
     }
 }
 
+/// What the store writes: the sandbox deny first, then the user's allow and
+/// the `OWNER RIGHTS` entry that takes the owner's implicit rights away.
 fn owner_only_dacl() -> dacl::Dacl {
+    use dacl::{AceKind, FILE_ALL_ACCESS, OWNER_RIGHTS_MASK, Trustee};
     dacl::Dacl {
         present: true,
         protected: true,
-        owner: dacl::Trustee::User,
-        aces: vec![ace(dacl::AceKind::Allow, dacl::Trustee::User)],
+        owner: Trustee::User,
+        aces: vec![
+            ace(AceKind::Deny, Trustee::Sandbox, FILE_ALL_ACCESS),
+            ace(AceKind::Allow, Trustee::User, FILE_ALL_ACCESS),
+            ace(AceKind::Allow, Trustee::OwnerRights, OWNER_RIGHTS_MASK),
+        ],
     }
 }
 
-/// A Windows DACL is owner-only when it is protected, its owner is the
-/// user, and its only allow entries are the user's (and LocalSystem's).
-/// Each way of being looser is refused, naming it.
+/// A Windows DACL is owner-only when it is protected and owned by the user,
+/// denies the sandbox everything before any allow entry, takes the owner's
+/// implicit rights away with an `OWNER RIGHTS` entry, and allows no one but
+/// the user (and LocalSystem). Each way of falling short is refused, naming
+/// it.
 ///
 /// @tag ah-key-custody approvals security windows
 /// @spec specs/Interactive-Login-Requests.md#apr-areq14-the-linux-decision-helper-lives-inside-ah-key-custodys-broker-statusapproved
 #[test]
 fn dacls_other_than_owner_only_are_refused() {
-    use dacl::{AceKind, Trustee};
+    use dacl::{AceKind, FILE_ALL_ACCESS, OWNER_RIGHTS_MASK, Trustee};
     assert_eq!(dacl::verdict(&owner_only_dacl()), Ok(()));
 
     let mut with_system = owner_only_dacl();
-    with_system.aces.push(ace(AceKind::Allow, Trustee::System));
+    with_system.aces.push(ace(AceKind::Allow, Trustee::System, FILE_ALL_ACCESS));
     assert_eq!(
         dacl::verdict(&with_system),
         Ok(()),
@@ -85,7 +96,11 @@ fn dacls_other_than_owner_only_are_refused() {
     );
 
     let mut with_deny = owner_only_dacl();
-    with_deny.aces.push(ace(AceKind::Deny, Trustee::Other("S-1-1-0".to_string())));
+    with_deny.aces.push(ace(
+        AceKind::Deny,
+        Trustee::Other("S-1-1-0".to_string()),
+        FILE_ALL_ACCESS,
+    ));
     assert_eq!(
         dacl::verdict(&with_deny),
         Ok(()),
@@ -97,15 +112,52 @@ fn dacls_other_than_owner_only_are_refused() {
         assert!(why.contains(names), "{names}: {why}");
     };
     let mut everyone = owner_only_dacl();
-    everyone.aces.push(ace(AceKind::Allow, Trustee::Other("S-1-1-0".to_string())));
+    everyone.aces.push(ace(
+        AceKind::Allow,
+        Trustee::Other("S-1-1-0".to_string()),
+        0x0012_0089,
+    ));
     refused(everyone, "S-1-1-0");
+
+    let mut sandbox_allowed = owner_only_dacl();
+    sandbox_allowed.aces.push(ace(AceKind::Allow, Trustee::Sandbox, 0x0012_0089));
+    refused(sandbox_allowed, "sandbox");
+
+    // The sandbox deny is required, covers all access, applies to the
+    // object itself, and comes before every allow entry.
+    let mut no_deny = owner_only_dacl();
+    no_deny.aces.remove(0);
+    refused(no_deny, "sandbox");
+
+    let mut partial_deny = owner_only_dacl();
+    partial_deny.aces[0].mask = 0x0012_0089;
+    refused(partial_deny, "sandbox");
+
+    let mut deny_on_children_only = owner_only_dacl();
+    deny_on_children_only.aces[0].inherit_only = true;
+    refused(deny_on_children_only, "sandbox");
+
+    let mut allow_first = owner_only_dacl();
+    allow_first.aces.swap(0, 1);
+    refused(allow_first, "before the sandbox deny");
+
+    // OWNER RIGHTS is required and grants no more than READ_CONTROL and
+    // WRITE_DAC.
+    let mut no_owner_rights = owner_only_dacl();
+    no_owner_rights.aces.pop();
+    refused(no_owner_rights, "OWNER RIGHTS");
+
+    let mut broad_owner_rights = owner_only_dacl();
+    broad_owner_rights.aces[2].mask = FILE_ALL_ACCESS;
+    refused(broad_owner_rights, "OWNER RIGHTS");
+    assert_ne!(OWNER_RIGHTS_MASK & FILE_ALL_ACCESS, FILE_ALL_ACCESS);
 
     let mut inherits = owner_only_dacl();
     inherits.protected = false;
     refused(inherits, "inherit");
 
     let mut inherited_entry = owner_only_dacl();
-    inherited_entry.aces[0].inherited = true;
+    inherited_entry.aces[1].inherited = true;
     refused(inherited_entry, "inherit");
 
     let mut null = owner_only_dacl();
@@ -120,6 +172,7 @@ fn dacls_other_than_owner_only_are_refused() {
     other_type.aces.push(ace(
         AceKind::Other(5),
         Trustee::Other("S-1-5-11".to_string()),
+        FILE_ALL_ACCESS,
     ));
     refused(other_type, "type 5");
 }
@@ -168,9 +221,19 @@ fn assert_owner_only_by_the_system(path: &Path) {
     #[cfg(windows)]
     {
         let listing = icacls(path, &[]);
-        // One entry, for this user, not inherited ("(I)"), and no group.
+        // This user, the sandbox SID denied, OWNER RIGHTS, nothing
+        // inherited ("(I)") and no group.
         let user = std::env::var("USERNAME").expect("USERNAME");
         assert!(listing.contains(&user), "{listing}");
+        let sandbox = ah_domain_types::windows_state_hiding::sid_string(
+            &ah_domain_types::windows_state_hiding::hidden_sid(),
+        );
+        let deny_line = listing
+            .lines()
+            .find(|line| line.contains(&sandbox))
+            .unwrap_or_else(|| panic!("no entry for the sandbox SID {sandbox} in {listing}"));
+        assert!(deny_line.contains("(DENY)"), "{deny_line}");
+        assert!(listing.contains("OWNER RIGHTS"), "{listing}");
         for wider in ["Everyone", "BUILTIN\\Users", "Authenticated Users", "(I)"] {
             assert!(!listing.contains(wider), "{wider} in {listing}");
         }
@@ -246,5 +309,38 @@ fn a_file_inheriting_again_is_refused() {
     owner_only::open(&file).expect("owner-only first");
     icacls(&file, &["/inheritance:e"]);
     let refused = owner_only::open(&file).expect_err("inheriting");
+    assert!(owner_only::is_looser(&refused), "{refused}");
+}
+
+/// Windows: a key file or directory whose sandbox deny was removed is
+/// refused. Its protected DACL inherits nothing from the hidden root above
+/// it, so without its own deny a sandboxed workload would open it (Note 1434,
+/// the SEC-699 review).
+///
+/// @tag ah-key-custody approvals security windows
+/// @spec specs/Interactive-Login-Requests.md#apr-areq14-the-linux-decision-helper-lives-inside-ah-key-custodys-broker-statusapproved
+#[cfg(windows)]
+#[test]
+fn a_missing_sandbox_deny_is_refused() {
+    let sandbox = format!(
+        "*{}",
+        ah_domain_types::windows_state_hiding::sid_string(
+            &ah_domain_types::windows_state_hiding::hidden_sid()
+        )
+    );
+    let scratch = tempfile::tempdir().expect("tempdir");
+    let dir = scratch.path().join("keys");
+    owner_only::create_dir(&dir).expect("dir");
+    let file = dir.join("a.key");
+    drop(owner_only::create_new(&file).expect("file"));
+    owner_only::open(&file).expect("owner-only, with the deny, first");
+
+    icacls(&file, &["/remove:d", &sandbox]);
+    let refused = owner_only::open(&file).expect_err("no sandbox deny on the file");
+    assert!(owner_only::is_looser(&refused), "{refused}");
+    assert!(refused.to_string().contains("sandbox"), "{refused}");
+
+    icacls(&dir, &["/remove:d", &sandbox]);
+    let refused = owner_only::check_dir(&dir).expect_err("no sandbox deny on the directory");
     assert!(owner_only::is_looser(&refused), "{refused}");
 }

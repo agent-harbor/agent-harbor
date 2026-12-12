@@ -43,58 +43,19 @@
 
 use std::path::Path;
 
-use sha2::{Digest, Sha256};
-
 use ah_domain_types::windows_state_hiding::path_key;
 
-/// The identifier authority of the derived SIDs:
-/// `SECURITY_RESOURCE_MANAGER_AUTHORITY` (5-9), whose SIDs belong to no
-/// account and to no well-known group.
-const DERIVED_SID_AUTHORITY: [u8; 6] = [0, 0, 0, 0, 0, 9];
-
-/// A domain separator, so these SIDs never coincide with another derivation.
-const DERIVED_SID_CONTEXT: &[u8] = b"agent-harbor/windows-sandbox-sid/v1\0";
-
-/// The binary SID derived from `label`: `S-1-9-a-b-c-d`, the four
-/// sub-authorities the first 16 bytes of SHA-256 over the label.
-pub fn derived_sid(label: &str) -> Vec<u8> {
-    let mut hasher = Sha256::new();
-    hasher.update(DERIVED_SID_CONTEXT);
-    hasher.update(label.as_bytes());
-    let digest = hasher.finalize();
-    let mut sid = Vec::with_capacity(8 + 16);
-    sid.push(1); // revision
-    sid.push(4); // sub-authority count
-    sid.extend_from_slice(&DERIVED_SID_AUTHORITY);
-    sid.extend_from_slice(&digest[..16]);
-    sid
-}
-
-/// The SID every Windows sandbox token restricts to and every hidden path
-/// denies.
-pub fn hidden_sid() -> Vec<u8> {
-    derived_sid("hidden")
-}
+/// The sandbox SID and its derivation live with the hiding plan in
+/// `ah_domain_types::windows_state_hiding`, so every holder of Agent
+/// Harbor state that denies the sandbox (the hidden paths here, the key
+/// files of `ah-key-custody`) names the one SID (SEC-761).
+pub use ah_domain_types::windows_state_hiding::{derived_sid, hidden_sid, sid_string};
 
 /// The SID of the carve-out `path`, read-write or read-only: held by the
 /// tokens of the launches handed that path with that access, allowed on it.
 pub fn carve_out_sid(path: &Path, read_write: bool) -> Vec<u8> {
     let access = if read_write { "rw" } else { "ro" };
     derived_sid(&format!("carve-out:{access}:{}", path_key(path)))
-}
-
-/// `sid` in the `S-1-…` string form, for messages.
-pub fn sid_string(sid: &[u8]) -> String {
-    if sid.len() < 8 {
-        return "S-?".to_string();
-    }
-    let authority = sid[2..8].iter().fold(0u64, |acc, b| (acc << 8) | u64::from(*b));
-    let mut out = format!("S-{}-{authority}", sid[0]);
-    for chunk in sid[8..].chunks_exact(4) {
-        let value = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-        out.push_str(&format!("-{value}"));
-    }
-    out
 }
 
 /// The hiding plan of a launch from this process, whose environment names
