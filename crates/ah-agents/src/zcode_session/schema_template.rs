@@ -15,7 +15,12 @@
 //!
 //! The binary runs in a scratch home with a cleared environment: no
 //! credential, configuration or session of the caller reaches it, and nothing
-//! it writes outlives the call.
+//! it writes outlives the call. It gets the same `.env` guard as a launch:
+//! the variables a launch pins ([`crate::zcode::ZcodeAgent`]'s pinned
+//! environment), and an empty `.env` of its own in its private working
+//! directory, the nearest one, so ZCode reads no `.env` above it — notably
+//! not a `/tmp/.env` any local user can create, which used to fail every
+//! template build or move its session store.
 //!
 //! A `zcode` that is the ZCode desktop app is never run: its launcher starts
 //! the desktop window for any argument (`crate::zcode_probe`,
@@ -69,6 +74,12 @@ pub fn schema_template_from_binary(binary: &Path, timeout: Duration) -> Result<V
     for dir in [&home, &work] {
         std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     }
+    // The scratch directory is private (mode 0700, this process's alone),
+    // but the directories above it need not be: ZCode would load the nearest
+    // `.env` up the tree, `/tmp/.env` for one, which any local user can
+    // create. An empty `.env` in the working directory is that nearest one.
+    crate::zcode::ZcodeAgent::shield_dotenv_search(&work)
+        .with_context(|| format!("create the template run's empty .env in {}", work.display()))?;
     // Output goes to a file, not a pipe nobody reads while the wait below
     // runs (a full pipe would stall the binary until the timeout).
     let output_path = scratch.path().join("output.log");
@@ -79,6 +90,9 @@ pub fn schema_template_from_binary(binary: &Path, timeout: Duration) -> Result<V
         .args(["--resume", ABSENT_SESSION_ID, "--prompt", "schema template"])
         .args(["--output-format", "json"])
         .env_clear()
+        // The variables a launch pins (store, credentials, endpoints), set as
+        // a launch sets them, so that no `.env` can fill them either.
+        .envs(crate::zcode::ZcodeAgent::pinned_env(&home))
         // ZCode's data root (`ZCODE_DATA_BASE_DIR`, else `HOME`, else
         // `USERPROFILE`), set as the adapter sets it.
         .env("HOME", &home)

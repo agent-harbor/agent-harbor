@@ -817,8 +817,10 @@ impl ZcodeAgent {
     }
 
     /// Each variable a launch never inherits, with the value a launch whose
-    /// HOME is `home` sets it to: an in-home path, or the empty string.
-    fn pinned_env(home: &Path) -> Vec<(&'static str, std::ffi::OsString)> {
+    /// HOME is `home` sets it to: an in-home path, or the empty string. The
+    /// schema-template run sets the same
+    /// ([`crate::zcode_session::schema_template_from_binary`]).
+    pub(crate) fn pinned_env(home: &Path) -> Vec<(&'static str, std::ffi::OsString)> {
         STRIPPED_ENV
             .iter()
             .map(|&(name, pinned)| {
@@ -868,6 +870,28 @@ impl ZcodeAgent {
             }
         }
         dirs
+    }
+
+    /// Make an empty `.env` in `dir`, a private directory the caller created,
+    /// so that a ZCode run started there loads no `.env` above it.
+    ///
+    /// ZCode loads only the nearest regular file named `.env` up the tree
+    /// from its working directory (`findDotenv`), so an empty one in `dir`
+    /// ends the search there. For a run Agent Harbor starts in a directory
+    /// of its own — the schema-template run — that is the whole `.env` guard:
+    /// [`Self::refuse_stray_dotenv`] would read every `.env` above it, such
+    /// as a `/tmp/.env` any local user can create, and refuse the run on it.
+    /// The file is created exclusively (`O_CREAT | O_EXCL`, which never
+    /// follows a link) with mode `0600`.
+    pub(crate) fn shield_dotenv_search(dir: &Path) -> std::io::Result<()> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        options.open(dir.join(DOTENV_FILE)).map(drop)
     }
 
     /// The keys a `.env` file's `contents` define, each once, as written.
