@@ -3,6 +3,7 @@
 
 //! Agent Activity TUI view (mock mode).
 
+use crate::l10n::tr;
 use crate::view::Theme;
 use crate::view::card_rendering::{
     format_deleted_card_content, format_diff_lines, format_edited_card_summary,
@@ -15,6 +16,7 @@ use crate::view_model::agent_session_model::{
 };
 use crate::view_model::task_execution::{AgentActivityRow, PipelineMeta, PipelineStatus};
 use ah_domain_types::task::ToolStatus;
+use ah_l10n::{t, tn};
 use ratatui::{
     Frame,
     layout::{Constraint, Direction, Layout, Rect},
@@ -478,12 +480,13 @@ impl Card {
         if layout.hidden > 0 {
             let y = area.y + 1 + layout.shown as u16;
             if y < area.y + area.height {
-                let noun = if layout.hidden == 1 { "line" } else { "lines" };
+                let hidden = layout.hidden;
+                let more = tr(&tn!("+{$hidden} line", "+{$hidden} lines", hidden = hidden));
                 draw_styled(
                     frame,
                     area.x + BODY_INSET,
                     y,
-                    &format!("\u{2026} +{} {noun}", layout.hidden),
+                    &format!("\u{2026} {more}"),
                     fill.fg(theme.muted),
                     right,
                 );
@@ -773,12 +776,27 @@ fn format_group_card(
     card.summary = vec![(group.detail.clone(), None)];
     // `Enter` opens it in place as its members.
     card.summary.push((
-        format!("  {} rows", group.members.len()),
+        format!(
+            "  {}",
+            tr(&tn!(
+                "{$count} row",
+                "{$count} rows",
+                count = group.members.len()
+            ))
+        ),
         Some(Style::default().fg(theme.muted)),
     ));
     if group.failed > 0 && !group.summary {
         card.summary.push((
-            format!(" \u{b7} {} failed", group.failed),
+            format!(
+                " \u{b7} {}",
+                tr(&tn!(
+                    "{$count} failed",
+                    "{$count} failed",
+                    count = group.failed,
+                    ctx = "failed rows"
+                ))
+            ),
             Some(Style::default().fg(theme.error)),
         ));
     }
@@ -799,7 +817,10 @@ fn format_activity_row(row: &AgentActivityRow, theme: &Theme, ctx: CardContext<'
             } else {
                 split_summary(lines)
             };
-            let mut card = Card::new("THOUGHT", label_style(theme.success));
+            let mut card = Card::new(
+                tr(&t!("THOUGHT", ctx = "card title")),
+                label_style(theme.success),
+            );
             card.summary = summary;
             card.content_area.lines = body;
             card.message = message;
@@ -814,7 +835,10 @@ fn format_activity_row(row: &AgentActivityRow, theme: &Theme, ctx: CardContext<'
         } => {
             let summary_line =
                 format_edited_card_summary(file_path, *lines_added, *lines_removed, theme);
-            let mut card = Card::new("EDITED", label_style(theme.success));
+            let mut card = Card::new(
+                tr(&t!("EDITED", ctx = "card title")),
+                label_style(theme.success),
+            );
             card.summary = summary_of(&summary_line);
             if let Some(desc) = description {
                 card.content_area.lines = format_diff_lines(desc, theme);
@@ -825,7 +849,10 @@ fn format_activity_row(row: &AgentActivityRow, theme: &Theme, ctx: CardContext<'
         AgentActivityRow::AgentRead { file_path, range } => {
             let (summary, body) =
                 split_summary(format_read_card_content(file_path, range.as_deref(), theme));
-            let mut card = Card::new("READ", label_style(theme.success));
+            let mut card = Card::new(
+                tr(&t!("READ", ctx = "card title")),
+                label_style(theme.success),
+            );
             card.summary = summary;
             card.content_area.lines = body;
             card.rest_lines = output_clamp;
@@ -836,7 +863,10 @@ fn format_activity_row(row: &AgentActivityRow, theme: &Theme, ctx: CardContext<'
             lines_removed,
         } => {
             let line = format_deleted_card_content(file_path, *lines_removed, theme);
-            let mut card = Card::new("DELETED", label_style(theme.success));
+            let mut card = Card::new(
+                tr(&t!("DELETED", ctx = "card title")),
+                label_style(theme.success),
+            );
             card.summary = summary_of(&line);
             card
         }
@@ -848,13 +878,11 @@ fn format_activity_row(row: &AgentActivityRow, theme: &Theme, ctx: CardContext<'
             timestamp,
         } => {
             // "YOU WROTE" / "YOU SAID", or the collaborator's name.
-            let verb = input_type.verb();
             // The native session's own user is the user (AAT-AREQ1).
-            let label = if is_the_user(author) {
-                format!("YOU {}", verb)
-            } else {
-                format!("{} {}", author.to_ascii_uppercase(), verb)
-            };
+            let label = crate::view::card_rendering::format_user_input_title(
+                *input_type,
+                if is_the_user(author) { "you" } else { author },
+            );
             let display_content = if !*confirmed {
                 if let Some(spinner) = theme.spinners.get("awaiting_confirmation") {
                     let frame = spinner.current_frame(std::time::Duration::ZERO);
@@ -895,18 +923,23 @@ fn format_activity_row(row: &AgentActivityRow, theme: &Theme, ctx: CardContext<'
             // tool; the label is RAN (coloured by its exit) or RUNNING.
             let display_command = command.as_deref().unwrap_or(tool_name);
             let command_name = tool_name.split_whitespace().next().unwrap_or(tool_name);
-            let (verb, color) = if *completed {
+            let (ran, color) = if *completed {
                 let failed = matches!(status, ToolStatus::Failed)
                     || pipeline.as_ref().is_some_and(|p| {
                         p.segments.last().and_then(|s| s.exit_code).is_some_and(|code| code != 0)
                     });
-                ("RAN", if failed { theme.error } else { theme.success })
+                (true, if failed { theme.error } else { theme.success })
             } else {
-                ("RUNNING", theme.primary)
+                (false, theme.primary)
             };
             // The label names the tool (`RAN Bash`), which the native
             // clients show and AFID-AREQ4 preserves.
-            let mut card = Card::new(format!("{verb} {command_name}"), label_style(color));
+            let label = if ran {
+                t!("RAN {$command_name}", ctx = "card title")
+            } else {
+                t!("RUNNING {$command_name}", ctx = "card title")
+            };
+            let mut card = Card::new(tr(&label), label_style(color));
             let total_size: Option<String> = pipeline.as_ref().map(|p| {
                 let total_bytes: u64 = p.segments.iter().map(|s| s.output_bytes).sum();
                 crate::view_model::task_execution::format_bytes(total_bytes)
@@ -970,7 +1003,11 @@ fn format_activity_row(row: &AgentActivityRow, theme: &Theme, ctx: CardContext<'
             is_update,
             timestamp: _,
         } => {
-            let label = if *is_update { "PLAN UPDATE" } else { "PLAN" };
+            let label = if *is_update {
+                tr(&t!("PLAN UPDATE", ctx = "card title"))
+            } else {
+                tr(&t!("PLAN", ctx = "card title"))
+            };
             let lines = format_plan_card_content(entries, *is_update, theme);
             let mut card = Card::new(label, label_style(theme.primary));
             let done = entries
@@ -984,9 +1021,10 @@ fn format_activity_row(row: &AgentActivityRow, theme: &Theme, ctx: CardContext<'
                 .count();
             card.summary = vec![(
                 if entries.is_empty() {
-                    "No plan items".to_string()
+                    tr(&t!("No plan items"))
                 } else {
-                    format!("{done}/{} done", entries.len())
+                    let total = entries.len();
+                    tr(&t!("{$done}/{$total} done", ctx = "plan progress"))
                 },
                 None,
             )];
@@ -1030,7 +1068,7 @@ fn format_agent_question_card(
     if let Some(answer) = &q.answer {
         lines.push(ContentLine::with_spans(vec![
             (
-                "✓ You answered: ".to_string(),
+                format!("✓ {} ", tr(&t!("You answered:"))),
                 Some(Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
             ),
             (answer.clone(), Some(Style::default().fg(theme.text))),
@@ -1073,14 +1111,22 @@ fn format_agent_question_card(
             }
             Kind::Confirmation => {
                 lines.push(ContentLine::styled(
-                    "[y] Yes    [n] No".to_string(),
+                    // The keys are the bindings; only the words translate.
+                    format!(
+                        "[y] {}    [n] {}",
+                        tr(&t!("Yes", ctx = "answer")),
+                        tr(&t!("No", ctx = "answer"))
+                    ),
                     Style::default().fg(theme.warning).add_modifier(Modifier::BOLD),
                 ));
             }
         }
     }
 
-    let mut card = Card::new("AGENT QUESTION", label_style(theme.warning));
+    let mut card = Card::new(
+        tr(&t!("AGENT QUESTION", ctx = "card title")),
+        label_style(theme.warning),
+    );
     card.summary = vec![(
         first,
         Some(Style::default().fg(theme.text).add_modifier(Modifier::BOLD)),
@@ -1445,18 +1491,25 @@ fn render_search_footer(frame: &mut Frame, area: Rect, vm: &AgentSessionViewMode
         let current_match = vm.search_cursor().map(|c| c + 1).unwrap_or(0);
         format!(" ({}/{})", current_match, match_count)
     } else if !query.is_empty() {
-        " (no matches)".to_string()
+        format!(" {}", tr(&t!("(no matches)")))
     } else {
         String::new()
     };
 
     // Help text aligned to the right
     // Using key binding hints per PRD: "Next • Prev • Select • Cancel"
-    let help_text = "/ Next  ?  Prev  Enter Select  Esc Cancel";
+    // The keys are the bindings; only the words translate.
+    let help_text = format!(
+        "/ {}  ?  {}  Enter {}  Esc {}",
+        tr(&t!("Next", ctx = "search hint")),
+        tr(&t!("Prev", ctx = "search hint")),
+        tr(&t!("Select", ctx = "search hint")),
+        tr(&t!("Cancel", ctx = "search hint"))
+    );
 
     let search_display = format!("{}{}", search_input, match_display);
     let left_width = width_of(&search_display);
-    let help_width = width_of(help_text);
+    let help_width = width_of(&help_text);
     let spacer =
         footer_width.saturating_sub(left_width + help_width + (2 * CONTENT_MARGIN_X as usize) + 2);
 
@@ -1512,7 +1565,10 @@ fn render_context_sidebar(
     };
 
     // The context breakdown, one column in from each side.
-    let mut lines: Vec<Line<'_>> = vec![heading(" Context".to_string())];
+    let mut lines: Vec<Line<'_>> = vec![heading(format!(
+        " {}",
+        tr(&t!("Context", ctx = "context panel heading"))
+    ))];
     for line in crate::view::context_breakdown::breakdown_lines(
         vm.context_usage(),
         width.saturating_sub(2),
@@ -1529,7 +1585,8 @@ fn render_context_sidebar(
 
     // The files loaded into the context, grouped by reason.
     let files = vm.context_files();
-    lines.push(heading(format!(" Context Files ({})", files.len())));
+    let count = files.len();
+    lines.push(heading(format!(" {}", tr(&t!("Context Files ({$count})")))));
     let mut agents_md: Vec<&str> = Vec::new();
     let mut guides: Vec<&str> = Vec::new();
     let mut requested: Vec<&str> = Vec::new();
@@ -1540,12 +1597,12 @@ fn render_context_sidebar(
             _ => requested.push(&f.path),
         }
     }
-    let groups: &[(&str, &[&str])] = &[
-        ("Agent Instructions", &agents_md),
-        ("Referenced Guides", &guides),
-        ("Requested Files", &requested),
+    let groups: [(String, &[&str]); 3] = [
+        (tr(&t!("Agent Instructions")), &agents_md),
+        (tr(&t!("Referenced Guides")), &guides),
+        (tr(&t!("Requested Files")), &requested),
     ];
-    for (label, paths) in groups {
+    for (label, paths) in &groups {
         if paths.is_empty() {
             continue;
         }
@@ -1675,7 +1732,7 @@ pub fn render_agent_session(
     let header = Paragraph::new(Line::from(vec![
         Span::raw(" "),
         Span::styled(
-            "Agent Activity",
+            tr(&t!("Agent Activity")),
             Style::default().fg(theme.primary).add_modifier(Modifier::BOLD),
         ),
         Span::raw("  "),
@@ -1927,7 +1984,7 @@ pub fn render_agent_session(
             height: 1,
         };
         let tooltip = Paragraph::new(Span::styled(
-            "Click here to fork",
+            tr(&t!("Click here to fork")),
             Style::default()
                 .fg(theme.tooltip_text)
                 .bg(theme.bg)
@@ -2101,9 +2158,10 @@ pub fn render_agent_session(
         let modal_area = ah_mux_ah::overlay::centered_overlay_rect(area, modal_w, modal_h);
 
         let header = match modal.kind {
-            OutputModalKind::Text => "OUTPUT",
-            OutputModalKind::Stderr => "STDERR",
-            OutputModalKind::Binary => "BINARY",
+            OutputModalKind::Text => tr(&t!("OUTPUT", ctx = "output modal header")),
+            // The stream's name, not a word to translate.
+            OutputModalKind::Stderr => "STDERR".to_string(),
+            OutputModalKind::Binary => tr(&t!("BINARY", ctx = "output modal header")),
         };
 
         let header_style = match modal.kind {

@@ -59,7 +59,9 @@ impl Route {
     fn kind(self) -> ActKind {
         match self {
             Route::Prompt | Route::Input => ActKind::Prompt,
-            Route::Answer | Route::TaskAnswer => ActKind::AnswerQuestion,
+            // The answer routes raise a fresh feedback request the session
+            // is not held on: an async one, answered under `feedback` (q7).
+            Route::Answer | Route::TaskAnswer => ActKind::AnswerFeedback,
             Route::Permission => ActKind::DecidePermission,
         }
     }
@@ -260,8 +262,10 @@ fn a_manager_jwt_is_refused_on_a_session_without_auto_answer() {
 }
 
 /// A Manager acts only within the target's consent: a target that consents to
-/// `questions` takes an answer and refuses a permission decision (and a bare
-/// prompt is allowed: it consented to something); `all` allows everything.
+/// `feedback` takes an answer to the async feedback request it sent, one that
+/// consents to `questions` refuses it (q7), a target that consents to
+/// `permissions` takes a permission decision, a bare prompt is allowed to any
+/// target that consented to something, and `all` allows everything.
 ///
 /// Mutation: drop the consent check and this goes red.
 #[test]
@@ -274,6 +278,7 @@ fn a_manager_jwt_acts_only_within_the_targets_consent() {
         for (consent, label) in [
             (&["questions"][..], "questions"),
             (&["permissions"][..], "permissions"),
+            (&["feedback"][..], "feedback"),
             (&["all"][..], "all"),
         ] {
             let target = target(&hub, ORG_A, Some(consent)).await;
@@ -282,6 +287,7 @@ fn a_manager_jwt_acts_only_within_the_targets_consent() {
                     ActKind::Prompt => true,
                     ActKind::AnswerQuestion => label == "questions" || label == "all",
                     ActKind::DecidePermission => label == "permissions" || label == "all",
+                    ActKind::AnswerFeedback => label == "feedback" || label == "all",
                 };
                 let (status, body) = act(&hub, ORG_A, &target, route, &token).await;
                 if want {
@@ -572,11 +578,17 @@ fn the_consent_rule_pins_the_managers_own_boundary() {
             boundary.allow_answer_permission,
             "{set:?}"
         );
+        assert_eq!(
+            consent_permits(Some(&block), ActKind::AnswerFeedback),
+            boundary.allow_async_feedback,
+            "{set:?}"
+        );
     }
     for kind in [
         ActKind::Prompt,
         ActKind::AnswerQuestion,
         ActKind::DecidePermission,
+        ActKind::AnswerFeedback,
     ] {
         assert!(!consent_permits(None, kind), "no block, {kind:?}");
         let empty = ManagerRequest::default();
@@ -612,7 +624,10 @@ fn the_inbox_answer_and_approve_routes_need_the_matching_consent() {
         for (consent, answer_ok, approve_ok) in [
             (None, false, false),
             (Some(&["none"][..]), false, false),
-            (Some(&["questions"][..]), true, false),
+            // The answer route answers an async feedback request here, which
+            // `feedback` covers and `questions` alone does not (q7).
+            (Some(&["questions"][..]), false, false),
+            (Some(&["feedback"][..]), true, false),
             (Some(&["permissions"][..]), false, true),
             (Some(&["all"][..]), true, true),
         ] {
@@ -1126,7 +1141,7 @@ fn a_manager_claim_needs_the_act_its_item_kind_asks_for() {
         (Kind::LoginRequest, false, None),
         (Kind::ApprovalRequest, false, None),
         (Kind::BudgetApprovalRequired, false, None),
-        (Kind::AsyncFeedback, true, None),
+        (Kind::AsyncFeedback, true, Some(ActKind::AnswerFeedback)),
         (Kind::SecurityApproval, false, None),
         (Kind::AreqApproval, false, None),
         (Kind::InteractiveCommand, false, None),
@@ -1460,6 +1475,80 @@ fn a_manager_claim_on_a_direct_sessions_item_is_taken_at_its_origin() {
             || "the origin was sent more than one claim and one release".to_string(),
         );
         origin.abort();
+        f.finish();
+    });
+}
+
+/// q7 (approved 2026-12-10). A Manager's claim on an `async_feedback` item,
+/// a feedback request its session sent and kept working past, needs that
+/// session's consent to `feedback` (or `all`); `questions` alone, and no
+/// consent, are refused `403` naming consent and leave the item unclaimed. A
+/// release needs no consent.
+///
+/// Mutation: map `AsyncFeedback` to no act in `act_for_item` (a person's
+/// decision, as before q7) and the `feedback` and `all` rows go red; map it to
+/// `AnswerQuestion` and the `questions` row does.
+#[test]
+fn a_manager_claim_on_an_async_feedback_item_needs_feedback() {
+    run_large("manager-claim-async-feedback", || async {
+        let hub = hub().await;
+        let manager = manager_session_of(&hub, ORG_A).await;
+        let token = bearer_header(&manager_token(ORG_A, &manager));
+        let mut f = Findings::default();
+        for (consent, want) in [
+            (None, false),
+            (Some(&["questions"][..]), false),
+            (Some(&["feedback"][..]), true),
+            (Some(&["all"][..]), true),
+        ] {
+            let target = target(&hub, ORG_A, consent).await;
+            let (status, body) = hub
+                .post(
+                    ORG_A,
+                    &format!("/tasks/{}/feedback", target.task),
+                    &json!({
+                        "type": "question",
+                        "question": "Which plan?",
+                        "sessionId": target.session,
+                    }),
+                )
+                .await;
+            assert!(allowed(status), "raise a request: {status} {body}");
+            let (status, inbox) = hub.get(ORG_A, "/inbox").await;
+            assert!(allowed(status), "read the inbox: {status} {inbox}");
+            let item = inbox["items"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|item| {
+                    item["kind"] == "async_feedback" && item["session"]["id"] == target.session
+                })
+                .and_then(|item| item["id"].as_str())
+                .unwrap_or_else(|| panic!("the request's async_feedback item: {inbox}"))
+                .to_string();
+            let (status, body) = claim_with(&hub, &token, &item, None).await;
+            if want {
+                f.check(
+                    status == 200 && body["claimant"] == manager.as_str(),
+                    || format!("consent {consent:?}: the claim is {status}: {body}"),
+                );
+            } else {
+                f.check(
+                    status == 403 && body.to_string().contains("consent"),
+                    || format!("consent {consent:?}: the claim is {status}, not a 403 naming consent: {body}"),
+                );
+                f.check(hub_holder(&hub, &item).is_none(), || {
+                    format!(
+                        "consent {consent:?}: the refused claim left {:?}",
+                        hub_holder(&hub, &item)
+                    )
+                });
+            }
+            let (status, body) = release_with(&hub, &token, &item, None).await;
+            f.check(status == 204 && hub_holder(&hub, &item).is_none(), || {
+                format!("consent {consent:?}: the release is {status}: {body}")
+            });
+        }
         f.finish();
     });
 }

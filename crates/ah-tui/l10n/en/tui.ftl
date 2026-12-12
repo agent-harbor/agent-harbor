@@ -45,6 +45,8 @@ tui-keyboard-indent-or-complete = Launch task
 tui-keyboard-move-to-next-field = Next field
 tui-keyboard-move-to-previous-field = Previous field
 tui-keyboard-delete-to-beginning-of-line = Delete to beginning of line
+# Closes the open overlay (a dialog, the help, the palette) and returns to the
+# view under it; it does not quit Agent Harbor. Translate as "close", not "exit".
 tui-keyboard-dismiss-overlay = Quit
 tui-keyboard-toggle-insert-mode = Toggle insert/overwrite mode
 tui-keyboard-increment-value = Increment value
@@ -90,6 +92,7 @@ tui-keyboard-activate-current-item = Launch task
 tui-keyboard-delete-current-task = Delete current task
 tui-keyboard-share-session = Share session
 tui-keyboard-open-account-limits = Account limits
+# Moves the focus to the dashboard; shown as the name of the place it goes to.
 tui-keyboard-focus-dashboard = Dashboard
 tui-keyboard-close-session-to-dashboard = Close session, return to dashboard
 tui-keyboard-open-repository-switcher = Open repository switcher
@@ -139,3 +142,40 @@ tui-keyboard-mux-switch-to-tab6 = Switch to tab 6
 tui-keyboard-mux-switch-to-tab7 = Switch to tab 7
 tui-keyboard-mux-switch-to-tab8 = Switch to tab 8
 tui-keyboard-mux-switch-to-tab9 = Switch to tab 9
+
+## Labels the dashboard, the settings dialog and the launch options modal share
+## (lanes tui-b and tui-c): one message each, used from more than one call site
+## (specs/Localization.md § Message API, "Which form where").
+
+# Option name: the agent's user-interface style (native client or Agent Harbor's).
+tui-label-agent-ui-style = Agent UI Style
+# Option value of Agent UI Style: the agent's own (native) interface.
+tui-label-agent-ui-style-native = Native
+# Option name: whether arena runs ask the user (interactive) or not.
+tui-label-arena-mode = Arena Mode
+# Option value of Arena Mode.
+tui-label-arena-mode-interactive = Interactive
+# Option value of Arena Mode.
+tui-label-arena-mode-non-interactive = Non-Interactive
+# A key hint's action: move the selection.
+tui-label-hint-select = select
+# A count of list entries (environment variables, labels).
+tui-label-item-count =
+    { $count ->
+        [one] { $count } item
+       *[other] { $count } items
+    }
+# Heading over a list of keyboard shortcuts.
+tui-label-keyboard-shortcuts = Keyboard Shortcuts
+# The dashboard's button that opens the account limits.
+tui-label-limits = Limits
+# Option name: the agent's output format.
+tui-label-output-format = Output Format
+# Option name: the sandbox profile a task runs under.
+tui-label-sandbox-profile = Sandbox Profile
+# Label before the configuration-scope choice (User, Project, …).
+tui-label-scope = Scope:
+# The settings dialog's title.
+tui-label-settings = Settings
+# Option name: how the task's working copy is made.
+tui-label-working-copy-mode = Working Copy Mode

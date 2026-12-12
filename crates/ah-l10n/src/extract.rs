@@ -45,30 +45,109 @@ struct Scanner<'a> {
     file: &'a str,
     found: Vec<(Described, String)>,
     errors: Vec<String>,
+    /// The line of every call the scanner handled, for the completeness check.
+    lines: Vec<usize>,
 }
 
-impl<'ast> Visit<'ast> for Scanner<'_> {
-    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
-        let name = mac.path.segments.last().map(|s| s.ident.to_string());
-        let parsed = match name.as_deref() {
-            Some("t") => {
-                syn::parse2::<TInput>(mac.tokens.clone()).map(|TInput(input)| (input, false))
+/// One `t!`/`tn!` call found in a token stream.
+struct Call {
+    plural: bool,
+    tokens: proc_macro2::TokenStream,
+    line: usize,
+}
+
+/// Every `t!`/`tn!` call in `tokens`, at any depth: `t` or `tn`, an `!` that
+/// is not part of `!=`, then a delimited group. `syn` keeps the arguments of
+/// any other macro (`format!`, `vec!`, …) as opaque tokens, so a call written
+/// inside one is only visible this way (fleet-review-2, review-l10n-tui-bc).
+/// The arguments of a call are not searched again, and `macro_rules!` bodies
+/// are skipped: their `$` fragments are templates, not calls.
+fn calls_in(tokens: proc_macro2::TokenStream, out: &mut Vec<Call>) {
+    use proc_macro2::{Spacing, TokenTree};
+    let trees: Vec<TokenTree> = tokens.into_iter().collect();
+    let mut i = 0;
+    while i < trees.len() {
+        match (&trees[i], trees.get(i + 1), trees.get(i + 2)) {
+            (TokenTree::Ident(ident), Some(TokenTree::Punct(bang)), next)
+                if bang.as_char() == '!' && bang.spacing() == Spacing::Alone =>
+            {
+                let name = ident.to_string();
+                if let (true, Some(TokenTree::Group(group))) = (name == "t" || name == "tn", next) {
+                    out.push(Call {
+                        plural: name == "tn",
+                        tokens: group.stream(),
+                        line: ident.span().start().line,
+                    });
+                    i += 3;
+                    continue;
+                }
+                if name == "macro_rules" {
+                    // `macro_rules! name { … }`: skip the name and the body.
+                    i += 4;
+                    continue;
+                }
             }
-            Some("tn") => {
-                syn::parse2::<TnInput>(mac.tokens.clone()).map(|TnInput(input)| (input, true))
-            }
-            _ => {
-                syn::visit::visit_macro(self, mac);
-                return;
-            }
+            (TokenTree::Group(group), _, _) => calls_in(group.stream(), out),
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
+impl Scanner<'_> {
+    fn record(&mut self, call: Call) {
+        let location = format!("{}:{}", self.file, call.line);
+        self.lines.push(call.line);
+        let described = if call.plural {
+            syn::parse2::<TnInput>(call.tokens).and_then(|TnInput(input)| describe(&input, true))
+        } else {
+            syn::parse2::<TInput>(call.tokens).and_then(|TInput(input)| describe(&input, false))
         };
-        let line = mac.path.segments.last().map(|s| s.ident.span().start().line).unwrap_or(0);
-        let location = format!("{}:{line}", self.file);
-        match parsed.and_then(|(input, plural)| describe(&input, plural)) {
+        match described {
             Ok(described) => self.found.push((described, location)),
             Err(error) => self.errors.push(format!("{location}: {error}")),
         }
     }
+}
+
+impl<'ast> Visit<'ast> for Scanner<'_> {
+    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        let Some(last) = mac.path.segments.last() else {
+            return;
+        };
+        let name = last.ident.to_string();
+        if name == "t" || name == "tn" {
+            self.record(Call {
+                plural: name == "tn",
+                tokens: mac.tokens.clone(),
+                line: last.ident.span().start().line,
+            });
+        } else if name != "macro_rules" {
+            // Any other macro: its arguments are tokens, so search them.
+            let mut calls = Vec::new();
+            calls_in(mac.tokens.clone(), &mut calls);
+            for call in calls {
+                self.record(call);
+            }
+        }
+    }
+}
+
+/// The lines of calls `tokens` (a whole file) holds that the scanner did not
+/// handle: anywhere `syn`'s visitor does not reach, such as an attribute.
+fn missed_calls(file_tokens: proc_macro2::TokenStream, handled: &[usize]) -> Vec<usize> {
+    let mut all = Vec::new();
+    calls_in(file_tokens, &mut all);
+    let mut handled = handled.to_vec();
+    let mut missed = Vec::new();
+    for call in all {
+        if let Some(at) = handled.iter().position(|line| *line == call.line) {
+            handled.swap_remove(at);
+        } else {
+            missed.push(call.line);
+        }
+    }
+    missed
 }
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -125,9 +204,20 @@ pub fn scan_crate(crate_dir: &Path) -> Result<CrateLiterals, String> {
             file: &relative,
             found: Vec::new(),
             errors: Vec::new(),
+            lines: Vec::new(),
         };
         scanner.visit_file(&syntax);
         errors.extend(scanner.errors);
+        // Completeness: every call in the file's tokens was extracted, so a
+        // place the scanner cannot reach fails the build and `--check`
+        // instead of leaving a message out of the catalog unnoticed.
+        if let Ok(tokens) = text.parse::<proc_macro2::TokenStream>() {
+            for line in missed_calls(tokens, &scanner.lines) {
+                errors.push(format!(
+                    "{relative}:{line}: a t!/tn! call the extractor cannot reach; move it into an expression"
+                ));
+            }
+        }
         for (described, location) in scanner.found {
             match literals.get_mut(&described.fluent_id) {
                 Some(existing) => {
@@ -221,8 +311,14 @@ pub fn extract_crate(crate_dir: &Path, check: bool) -> Result<Report, String> {
     let tree = crate_dir.join("l10n");
     let literals_file = tree.join("en").join(format!("{}.literals.ftl", literals.namespace));
     let rendered = render_literals(&literals);
-    let old = std::fs::read_to_string(&literals_file).unwrap_or_default();
-    let changed = old != rendered;
+    let existing = std::fs::read_to_string(&literals_file).ok();
+    // A crate with no literals needs no literals file: only a file that exists
+    // must match what extraction writes.
+    let changed = match &existing {
+        Some(old) => *old != rendered,
+        None => !literals.literals.is_empty(),
+    };
+    let old = existing.unwrap_or_default();
     let mut report = Report {
         namespace: literals.namespace.clone(),
         literals_file: literals_file.clone(),

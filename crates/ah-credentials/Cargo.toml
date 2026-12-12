@@ -172,3 +172,9 @@ required-features = ["test-support"]
 [[example]]
 name = "meter_weights"
 required-features = ["test-support"]
+
+[target.'cfg(unix)'.dependencies]
+# Department SaaS Connectors M8 (slice E1): the connector binding load
+# (`connector_binding`) fills the broker's `ConnectorRelay` from the vault. Unix
+# only, like the broker, which links only crates this one already does.
+ah-credential-broker = { workspace = true }

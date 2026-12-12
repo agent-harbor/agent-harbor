@@ -38,6 +38,8 @@
 //! - **Presentation Only**: Focus on visual appearance and user experience
 //! - **Testable**: Rendering logic can be tested independently
 
+use crate::l10n::msg::tui;
+use crate::l10n::tr;
 use crate::view::autocomplete::{render_autocomplete, render_autocomplete_ghost};
 use crate::view::draft_card;
 use crate::view::header::render_agent_harbor_ascii_logo;
@@ -55,6 +57,7 @@ use crate::view_model::{MouseAction, ViewModel};
 use ah_domain_types::SessionPriority;
 // (no ah_core items needed at module scope)
 use ah_domain_types::TaskState;
+use ah_l10n::{t, tn};
 use ratatui::{prelude::*, widgets::*};
 use ratatui_image::StatefulImage;
 use unicode_width::UnicodeWidthStr;
@@ -153,8 +156,8 @@ fn render_limits_button(
         .into_iter()
         .next();
     let label = match key {
-        Some(key) => format!(" Limits {key} "),
-        None => " Limits ".to_string(),
+        Some(key) => format!(" {} {key} ", tr(&tui::label_limits())),
+        None => format!(" {} ", tr(&tui::label_limits())),
     };
     let width = label.width() as u16;
     if area.width < width + 4 {
@@ -715,9 +718,9 @@ fn render_tasks_grid(
         // when the filter matches no tasks.
         if !view_model.task_cards.is_empty() && grid_area.height >= 3 && grid_area.width >= 20 {
             let msg = if !view_model.task_search_query.is_empty() {
-                "No tasks match the current filter"
+                tr(&t!("No tasks match the current filter"))
             } else {
-                "No tasks"
+                tr(&t!("No tasks"))
             };
             let placeholder = Paragraph::new(msg)
                 .alignment(ratatui::layout::Alignment::Center)
@@ -929,14 +932,13 @@ fn render_compact_task_card(
     let card_bg = theme.bg;
 
     let title_prefix = match state {
-        TaskState::Completed if is_battle_complete => "⚔ ",
-        TaskState::Completed => "✓ [DONE] ",
-        TaskState::Failed if is_battle_complete => "⚔ ",
-        TaskState::Merged => "✓ [MERGED] ",
-        TaskState::Failed => "✗ ",
-        TaskState::Cancelled => "✗ ",
-        TaskState::Paused => "",
-        _ => "",
+        TaskState::Completed if is_battle_complete => "⚔ ".to_string(),
+        TaskState::Completed => format!("✓ [{}] ", tr(&t!("DONE", ctx = "task card title tag"))),
+        TaskState::Failed if is_battle_complete => "⚔ ".to_string(),
+        TaskState::Merged => format!("✓ [{}] ", tr(&t!("MERGED", ctx = "task card title tag"))),
+        TaskState::Failed => "✗ ".to_string(),
+        TaskState::Cancelled => "✗ ".to_string(),
+        _ => String::new(),
     };
     let title = format!("{}{}", title_prefix, card.title);
     let title_style = if is_reprompt_state {
@@ -958,9 +960,9 @@ fn render_compact_task_card(
             | TaskState::Resuming
             | TaskState::Stopping
     ) {
-        Some("Interrupt")
+        Some((tr(&t!("Interrupt", ctx = "task card action")), true))
     } else if state == TaskState::Paused {
-        Some("Kill")
+        Some((tr(&t!("Kill", ctx = "task card action")), true))
     } else if matches!(
         state,
         TaskState::Stopped
@@ -969,34 +971,35 @@ fn render_compact_task_card(
             | TaskState::Cancelled
             | TaskState::Merged
     ) {
-        Some("Clear")
+        Some((tr(&t!("Clear", ctx = "task card action")), false))
     } else {
         None
     };
+    let action_is_destructive = matches!(action_label, Some((_, true)));
 
     let action_style = if matches!(card.focus_element, TaskExecutionFocusState::StopButton) {
-        let bg = if matches!(action_label, Some("Interrupt" | "Kill")) {
+        let bg = if action_is_destructive {
             theme.error
         } else {
             theme.primary
         };
         Style::default().fg(theme.bg).bg(bg).add_modifier(Modifier::BOLD)
-    } else if matches!(action_label, Some("Interrupt" | "Kill")) {
+    } else if action_is_destructive {
         Style::default().fg(theme.error).add_modifier(Modifier::BOLD)
     } else {
         Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)
     };
 
     let (bottom_line, bottom_hit_zones) = if is_selected {
-        let info_label = "Info";
-        let logs_label = if card.arena_originated {
-            "Logs"
-        } else if card.show_logs {
-            "Logs*"
+        let info_label = tr(&t!("Info", ctx = "task card action"));
+        let logs = tr(&t!("Logs", ctx = "task card action"));
+        // The `*` marks the logs pane as shown; it is a marker, not text.
+        let logs_label = if !card.arena_originated && card.show_logs {
+            format!("{logs}*")
         } else {
-            "Logs"
+            logs
         };
-        let open_label = "Open";
+        let open_label = tr(&t!("Open", ctx = "task card action"));
 
         let info_style = Style::default().fg(theme.primary).add_modifier(Modifier::BOLD);
         let open_style = info_style;
@@ -1009,12 +1012,12 @@ fn render_compact_task_card(
         };
 
         let mut segments: Vec<(&str, String, Style)> = vec![
-            ("info", info_label.to_string(), info_style),
-            ("logs", logs_label.to_string(), logs_style),
-            ("open", open_label.to_string(), open_style),
+            ("info", info_label, info_style),
+            ("logs", logs_label, logs_style),
+            ("open", open_label, open_style),
         ];
-        if let Some(action) = action_label {
-            segments.push(("action", action.to_string(), action_style));
+        if let Some((action, _)) = action_label {
+            segments.push(("action", action, action_style));
         }
 
         let mut spans: Vec<Span> = Vec::new();
@@ -1098,22 +1101,66 @@ fn render_compact_task_card(
     };
 
     let (state_icon, state_color, state_label) = match state {
-        TaskState::Queued | TaskState::Provisioning => ("◌".to_string(), theme.warning, "Queued"),
-        TaskState::Paused => (idle_icon, theme.warning, "Idle"),
-        TaskState::Running | TaskState::Pausing | TaskState::Resuming => {
-            ("●".to_string(), theme.accent, "Running")
-        }
-        TaskState::Stopping => ("●".to_string(), theme.warning, "Stopping"),
-        TaskState::Stopped => ("■".to_string(), theme.muted, "Stopped"),
-        TaskState::Completed if is_battle_complete => {
-            ("⚔".to_string(), theme.success, "Battle Complete")
-        }
-        TaskState::Completed => ("✓".to_string(), theme.success, "Completed"),
-        TaskState::Merged => ("✓".to_string(), theme.success, "Merged"),
-        TaskState::Failed if is_battle_complete => ("⚔".to_string(), theme.error, "Battle Failed"),
-        TaskState::Failed => ("✗".to_string(), theme.error, "Failed"),
-        TaskState::Cancelled => ("✗".to_string(), theme.error, "Cancelled"),
-        TaskState::Draft => ("◌".to_string(), theme.muted, "Draft"),
+        TaskState::Queued | TaskState::Provisioning => (
+            "◌".to_string(),
+            theme.warning,
+            tr(&t!("Queued", ctx = "task state")),
+        ),
+        TaskState::Paused => (
+            idle_icon,
+            theme.warning,
+            tr(&t!("Idle", ctx = "task state")),
+        ),
+        TaskState::Running | TaskState::Pausing | TaskState::Resuming => (
+            "●".to_string(),
+            theme.accent,
+            tr(&t!("Running", ctx = "task state")),
+        ),
+        TaskState::Stopping => (
+            "●".to_string(),
+            theme.warning,
+            tr(&t!("Stopping", ctx = "task state")),
+        ),
+        TaskState::Stopped => (
+            "■".to_string(),
+            theme.muted,
+            tr(&t!("Stopped", ctx = "task state")),
+        ),
+        TaskState::Completed if is_battle_complete => (
+            "⚔".to_string(),
+            theme.success,
+            tr(&t!("Battle Complete", ctx = "task state")),
+        ),
+        TaskState::Completed => (
+            "✓".to_string(),
+            theme.success,
+            tr(&t!("Completed", ctx = "task state")),
+        ),
+        TaskState::Merged => (
+            "✓".to_string(),
+            theme.success,
+            tr(&t!("Merged", ctx = "task state")),
+        ),
+        TaskState::Failed if is_battle_complete => (
+            "⚔".to_string(),
+            theme.error,
+            tr(&t!("Battle Failed", ctx = "task state")),
+        ),
+        TaskState::Failed => (
+            "✗".to_string(),
+            theme.error,
+            tr(&t!("Failed", ctx = "task state")),
+        ),
+        TaskState::Cancelled => (
+            "✗".to_string(),
+            theme.error,
+            tr(&t!("Cancelled", ctx = "task state")),
+        ),
+        TaskState::Draft => (
+            "◌".to_string(),
+            theme.muted,
+            tr(&t!("Draft", ctx = "task state")),
+        ),
     };
 
     let status_left = format!(
@@ -1280,8 +1327,12 @@ fn render_compact_task_card(
                                         })
                                         .count();
                                     let total = entries.len();
-                                    let verb = if *is_update { "Updated" } else { "Plan" };
-                                    format!("📋 {} ({}/{})", verb, done, total)
+                                    let summary = if *is_update {
+                                        t!("Updated ({$done}/{$total})", ctx = "plan summary")
+                                    } else {
+                                        t!("Plan ({$done}/{$total})", ctx = "plan summary")
+                                    };
+                                    format!("📋 {}", tr(&summary))
                                 }
                                 AgentActivityRow::AgentQuestion(q) => {
                                     // Blocked marker in the dashboard card's
@@ -1299,15 +1350,11 @@ fn render_compact_task_card(
                             .agents
                             .first()
                             .and_then(|a| a.display_name.as_deref())
-                            .unwrap_or_else(|| {
-                                card.task
-                                    .agents
-                                    .first()
-                                    .map(|a| a.model.as_str())
-                                    .unwrap_or("Agent")
-                            });
+                            .or_else(|| card.task.agents.first().map(|a| a.model.as_str()))
+                            .map(str::to_string)
+                            .unwrap_or_else(|| tr(&t!("Agent")));
                         lines.push((
-                            agent_name.to_string(),
+                            agent_name,
                             Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
                         ));
 
@@ -1492,13 +1539,13 @@ fn render_arena_side(
     let (border_color, label, label_style, is_keep_action) = match side.outcome {
         ArenaOutcome::Winner => (
             theme.success,
-            "Winner",
+            tr(&t!("Winner", ctx = "arena outcome")),
             Style::default().fg(theme.success).add_modifier(Modifier::BOLD),
             false,
         ),
         ArenaOutcome::Loser => (
             theme.error,
-            "Loser",
+            tr(&t!("Loser", ctx = "arena outcome")),
             Style::default().fg(theme.error).add_modifier(Modifier::BOLD),
             false,
         ),
@@ -1506,7 +1553,7 @@ fn render_arena_side(
             if arena.is_finalized() {
                 (
                     theme.dim_border,
-                    "",
+                    String::new(),
                     Style::default().fg(theme.muted),
                     false,
                 )
@@ -1516,7 +1563,7 @@ fn render_arena_side(
                 // and visually suggest a verdict that hasn't happened yet.
                 (
                     theme.border,
-                    "Keep",
+                    tr(&t!("Keep", ctx = "arena action")),
                     Style::default().fg(theme.primary).add_modifier(Modifier::BOLD),
                     true,
                 )
@@ -1563,11 +1610,15 @@ fn render_arena_side(
         let now = chrono::Utc::now();
         let time_str = side.elapsed(now).map(format_elapsed).unwrap_or_else(|| "—".to_string());
         let out_tokens = format_tokens(side.estimated_output_tokens);
-        format!("{} | {} {}out", agent_label, time_str, out_tokens)
+        let metrics = tr(&t!(
+            "{$time_str} {$out_tokens}out",
+            ctx = "elapsed time, output tokens"
+        ));
+        format!("{} | {}", agent_label, metrics)
     } else {
         agent_label
     };
-    let action_width = UnicodeWidthStr::width(label) as u16;
+    let action_width = UnicodeWidthStr::width(label.as_str()) as u16;
     let mut keep_rect = None;
 
     if !label.is_empty() && header.width > action_width.saturating_add(1) {
@@ -1590,7 +1641,10 @@ fn render_arena_side(
                 .style(Style::default().fg(theme.text).add_modifier(Modifier::BOLD)),
             left_area,
         );
-        frame.render_widget(Paragraph::new(label).style(label_style), right_area);
+        frame.render_widget(
+            Paragraph::new(label.as_str()).style(label_style),
+            right_area,
+        );
 
         if is_keep_action {
             keep_rect = Some(right_area);
@@ -1618,7 +1672,11 @@ fn render_arena_side(
             "—".to_string()
         };
         let out_tokens = format_tokens(side.estimated_output_tokens);
-        let metrics_text = format!("{} | {}out", time_str, out_tokens);
+        let metrics_text = format!(
+            "{} | {}",
+            time_str,
+            tr(&t!("{$out_tokens}out", ctx = "output tokens"))
+        );
 
         let metrics_row = Rect {
             x: inner.x,
@@ -1671,13 +1729,13 @@ fn render_arena_side(
         if side.recent_output.is_empty() {
             // Show a placeholder when no output has arrived yet.
             let placeholder = match side.state {
-                TaskState::Running => "Waiting for response...",
-                TaskState::Queued | TaskState::Provisioning => "Queued...",
-                _ => "",
+                TaskState::Running => tr(&t!("Waiting for response...")),
+                TaskState::Queued | TaskState::Provisioning => tr(&t!("Queued...")),
+                _ => String::new(),
             };
             if !placeholder.is_empty() {
                 frame.render_widget(
-                    Paragraph::new(truncate_to_width(placeholder, inner.width as usize))
+                    Paragraph::new(truncate_to_width(&placeholder, inner.width as usize))
                         .style(Style::default().fg(theme.muted).add_modifier(Modifier::DIM)),
                     Rect {
                         x: inner.x,
@@ -1720,7 +1778,15 @@ fn render_arena_side(
 
             // Render scroll-back indicator on the last line when scrolled.
             if is_scrolled && max_output_lines > 0 {
-                let indicator = format!("↑ {} lines above ↑", side.scroll_offset);
+                let lines = side.scroll_offset;
+                let indicator = format!(
+                    "↑ {} ↑",
+                    tr(&tn!(
+                        "{$lines} line above",
+                        "{$lines} lines above",
+                        lines = lines
+                    ))
+                );
                 let indicator_y = output_start_y + (max_output_lines as u16).saturating_sub(1);
                 frame.render_widget(
                     Paragraph::new(truncate_to_width(&indicator, inner.width as usize))
@@ -1768,9 +1834,9 @@ fn render_filter_bar(
 ) {
     use crate::view_model::FilterControl;
 
-    let repo_label = "repo: all".to_string(); // TODO: bind to view_model
-    let status_label = "status: all".to_string(); // TODO: bind to view_model
-    let creator_label = "creator: all".to_string(); // TODO: bind to view_model
+    let repo_label = tr(&t!("repo: all", ctx = "task filter")); // TODO: bind to view_model
+    let status_label = tr(&t!("status: all", ctx = "task filter")); // TODO: bind to view_model
+    let creator_label = tr(&t!("creator: all", ctx = "task filter")); // TODO: bind to view_model
 
     let is_separator_focused = matches!(
         view_model.focus_element,
@@ -1787,10 +1853,10 @@ fn render_filter_bar(
     let label_style = Style::default().fg(theme.muted).add_modifier(Modifier::BOLD);
     let filter_style = Style::default().fg(theme.muted);
 
-    let label_text = "TASKS";
+    let label_text = tr(&t!("TASKS", ctx = "task list heading"));
     let mut filters_text = format!("{}  {}  {}", repo_label, status_label, creator_label);
 
-    let label_width = UnicodeWidthStr::width(label_text);
+    let label_width = UnicodeWidthStr::width(label_text.as_str());
     let mut filters_width = UnicodeWidthStr::width(filters_text.as_str());
 
     let separators_width = 0;
@@ -1855,9 +1921,10 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, view_model: &ViewModel, them
 
     // Build the right-aligned token summary (only shown when there are tokens).
     let token_summary = if view_model.footer.session_output_tokens > 0 {
+        let tokens = format_tokens(view_model.footer.session_output_tokens);
         format!(
-            "↓ {} total out",
-            format_tokens(view_model.footer.session_output_tokens)
+            "↓ {}",
+            tr(&t!("{$tokens} total out", ctx = "output tokens"))
         )
     } else {
         String::new()
@@ -1937,9 +2004,9 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, view_model: &ViewModel, them
 #[allow(dead_code)]
 fn format_save_state(state: &DraftSaveState) -> String {
     match state {
-        DraftSaveState::Unsaved => "Unsaved".to_string(),
-        DraftSaveState::Saving => "Saving...".to_string(),
-        DraftSaveState::Saved => "Saved".to_string(),
-        DraftSaveState::Error => "Error".to_string(),
+        DraftSaveState::Unsaved => tr(&t!("Unsaved", ctx = "draft save state")),
+        DraftSaveState::Saving => tr(&t!("Saving...", ctx = "draft save state")),
+        DraftSaveState::Saved => tr(&t!("Saved", ctx = "draft save state")),
+        DraftSaveState::Error => tr(&t!("Error", ctx = "draft save state")),
     }
 }
