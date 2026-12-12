@@ -1,0 +1,126 @@
+#+TITLE: The probe's tmux terminal can lose the last lines a program prints before it exits: tmux reaps the program and closes the pty before reading them
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-12
+  :observed_in: agent-harbor @ 35b4d597a6
+  :area: crates/ah-agent-activity/src/probe_tmux.rs (=PrivateTmux=), crates/ah-agent-activity/src/probe_screen.rs (=run_screen_checks=, the resume id read from the scrollback)
+  :spec: =specs/Live-Upgrades.md= § Versions no declaration covers (OD-20), the screen-only checks
+  :kind: defect
+  :severity: low
+  :source: claude/agent-activity-hardening-9xtpsy, the =probe_tmux= flake hunt, 2026-12-12
+  :END:
+
+* Observed
+  With the two causes fixed in f1a3b22f51, =tests/probe_tmux.rs= passed 25 runs of 25 in a row at
+  this host's default thread count (4 CPUs, tmux 3.4) at 35b4d597a6. Under =--test-threads=17= it
+  still failed one run of 10 (=an_executable_in_an_awkward_path_is_started_as_given=, the combined
+  assertion at =tests/probe_tmux.rs:220=) and, in a loop with temporary tracing in
+  =run_screen_checks=, one run of 26
+  (=a_resume_that_draws_the_history_but_does_not_send_it_fails_that_check_only=, =:461=).
+
+  In the traced failure the fake agent quit with status 0, yet the scrollback ended in =❯ /exit=,
+  blank rows and =Pane is dead (status 0, …)=. The two lines the agent prints just before
+  =exit 0= (=Resume this session with:= and =fake --resume conv-…=) never reached the pane, so
+  =conversation_id= found no id and the resume check was not made.
+
+  A real agent prints its resume hint the same way, just before it exits. So the lab probe can
+  report a healthy build's quit as one that gave no conversation id.
+
+* Cause
+  tmux reads a pane's pty one chunk per pass of its event loop. It then stops reading that pane
+  until the pass ends (=window_pane_read_callback=, the =bufferevent_disable= at tmux 3.4
+  =window.c:1030=). A chunk is at most what =FIONREAD= reports, and at most 4096 bytes (libevent
+  2.1.12 =evbuffer_read=, =buffer.c:2304-2308=; =EVBUFFER_MAX_READ= at =buffer.c:2209=).
+
+  When the program's =SIGCHLD= is handled while some of its output is still unread,
+  =server_child_exited= marks the pane exited. =window_pane_destroy_ready= then lets
+  =server_destroy_pane= close the pty at once, because before tmux 3.7 it looks for unread data
+  only while =pipe-pane= is active (3.4 =window.c:368-382=).
+
+  tmux 3.7 checks =FIONREAD= for every pane ("Check FIONREAD for all panes not just piped
+  panes", =CHANGES= from 3.6b to 3.7), which narrows the window. It may not close it: as I read
+  Linux's n_tty, =FIONREAD= counts only what the line discipline holds, not data the pty has not
+  yet handed to it. That reading is not verified here.
+
+  This explains the burst measurements below. The two-line failure itself did not reproduce
+  outside the test suite (0 lost in 480 runs below), so for that case the cause rests on the
+  scrollback above. The fake agent also exits 0 without the hint when =read= fails. Nothing in
+  the run points to that.
+
+* Evidence
+  Host: tmux 3.4 (Ubuntu build: libevent 2.1.12, libutempter), 4 CPUs. The script under
+  Confirmation starts a program in a private tmux. The program reads a line, prints N numbered
+  lines and the two hint lines, and exits. The script types =/exit=, waits for the pane to die,
+  and looks for the last line in the scrollback.
+
+  | lines before the hint | how the runs ran                       | lost, no pipe-pane | lost, with =pipe-pane= |
+  |-----------------------+----------------------------------------+--------------------+------------------------|
+  |                     0 | 12 at once, each with a =capture-pane= poller | 0 of 480    | 0 of 480               |
+  |                   300 | in a row                               | 0 of 20            | 0 of 20                |
+  |                  1000 | in a row                               | 0 of 20            | 0 of 20                |
+  |                  1000 | 8 at once                              | 1 of 160           | 1 of 80                |
+  |                  2000 | in a row                               | 7 of 16            | 0 of 16                |
+  |                  2000 | 8 at once                              | 83 of 160          | 11 of 160              |
+  |                 30000 | in a row                               | 7 of 10            | 0 of 10                |
+
+  "With =pipe-pane=" is =pipe-pane -O -t probe 'exec cat >/dev/null'=, chained after
+  =new-session= in the same tmux command.
+
+* Suggested direction
+  - Keep a =pipe-pane= open on the pane in =PrivateTmux::start=. tmux before 3.7 then defers the
+    teardown while the pipe has data queued or the pty has unread data. Measured above, it cuts
+    the loss for bursts but does not remove it under load. No deterministic test for it was
+    found: run alone, a burst test failed without it in only 7 runs of 16, and with it a burst
+    still failed 11 times in 160 at 8 at once.
+  - Deterministic: run the program under a small wrapper in the pane. Once the program has
+    exited, the wrapper writes a cursor-position request (=ESC [ 6 n=) and waits for tmux's answer
+    before it exits with the program's status. tmux answers only after it has parsed everything
+    written before the request. This changes the pane's process tree and its signal handling:
+    =C-c= reaches both processes, so the wrapper must catch =SIGINT= rather than ignore it (the
+    agent must keep the default), and it must re-raise a signal that killed the program. The lab
+    agents then need rerunning: =tests/probe_lab_agents.rs= is =#[ignore]=d and runs with
+    =--run-ignored all= on a lab host, with =AH_PROBE_LAB_MOCK= naming the scenario mock.
+  - Upstream tmux: read a pane's pty to the end before destroying a pane whose exit came from
+    =SIGCHLD=.
+
+* Related
+  - f1a3b22f51 fixed two other causes. The exit status was read before tmux knew it, and tmux
+    before 3.6 can lose a =SIGCHLD= while libutempter's helper runs. Together they caused 13 of
+    20 base runs to fail.
+
+* Confirmation
+  The script below reproduces the table (the 0-line row also ran a =capture-pane= loop beside
+  each run). Run it with tmux on =PATH=, as =stress.sh <pipe 0|1> <runs> <lines>=; it prints how
+  many runs lost the last line, and the "8 at once" rows run 8 copies in parallel. It measures
+  tmux alone. A fix in =PrivateTmux= holds when the same 2000-line burst through it, 8 copies at
+  once, loses nothing; tmux alone lost 83 of 160 without =pipe-pane= and 11 of 160 with it.
+
+  #+begin_src bash
+#!/bin/bash
+# usage: stress.sh <pipe 0|1> <runs> <lines before the hint>
+pipe=$1 runs=$2 lines=$3 lost=0
+program='read x; seq 1 "$0"; echo "Resume this session with:"; echo "fake --resume conv-1"; exit 0'
+for i in $(seq "$runs"); do
+  t=(tmux -f /dev/null -L "stress-$$-$i")
+  extra=()
+  [ "$pipe" = 1 ] && extra=(\; pipe-pane -O -t probe 'exec cat >/dev/null')
+  "${t[@]}" start-server \; set-option -g remain-on-exit on \
+    \; new-session -d -s probe -x 120 -y 40 -- sh -c "$program" "$lines" "${extra[@]}"
+  "${t[@]}" send-keys -t probe -l -- /exit
+  "${t[@]}" send-keys -t probe Enter
+  for _ in $(seq 300); do
+    state=$("${t[@]}" list-panes -t probe -F '#{pane_dead}:#{pane_dead_status}:#{pid}')
+    case $state in
+      1:0:*) break ;;
+      # Dead but not reaped: the SIGCHLD that f1a3b22f51 re-sends.
+      1::*) kill -CHLD "${state##*:}" 2>/dev/null ;;
+    esac
+    sleep 0.02
+  done
+  "${t[@]}" capture-pane -p -J -S - -t probe | grep -q 'fake --resume' || lost=$((lost + 1))
+  "${t[@]}" kill-server 2>/dev/null
+done
+echo "pipe=$pipe lines=$lines lost=$lost/$runs"
+  #+end_src
