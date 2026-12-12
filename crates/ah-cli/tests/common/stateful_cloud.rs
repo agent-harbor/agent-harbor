@@ -12,8 +12,12 @@
 //! Like EC2, it gives every instance a new id (ids are never reused); a
 //! create through the ledger dedupes by name and lease tag (native
 //! idempotency), while [`StatefulCloud::run_named`] creates under any name, as
-//! another owner can on EC2, where names are not unique. Every instance carries a
-//! birth serial no other instance shares, which the inventory reports as its
+//! another owner can on EC2, where names are not unique.
+//! [`StatefulCloud::keyed_by_name`] makes it a substrate whose instance id is
+//! its name, as GCE and Incus are: a named instance is listed under its name,
+//! a name is unique among listed instances, and an instance created after
+//! another ended takes the ended one's id. Every instance carries a birth
+//! serial no other instance shares, which the inventory reports as its
 //! creation identity, and [`StatefulCloud::vanish`] removes one the way a
 //! crash and the provider's own clean-up would.
 
@@ -40,6 +44,8 @@ struct SimInstance {
 
 pub struct StatefulCloud {
     cloud_id: &'static str,
+    /// The instance id is its name (GCE, Incus), not a new id per instance.
+    keyed_by_name: bool,
     instances: Mutex<Vec<SimInstance>>,
     /// Ordered log of substrate mutations: `run:<vm>` / `terminate:<vm>`.
     call_log: Mutex<Vec<String>>,
@@ -48,8 +54,21 @@ pub struct StatefulCloud {
 
 impl StatefulCloud {
     pub fn new(cloud_id: &'static str) -> Arc<Self> {
+        Self::build(cloud_id, false)
+    }
+
+    /// A substrate whose instance id is its name, as GCE's and Incus's are:
+    /// a create under a name lists the instance under that name, which no
+    /// other listed instance may hold; once it ends, a new instance can take
+    /// the name, and so the id.
+    pub fn keyed_by_name(cloud_id: &'static str) -> Arc<Self> {
+        Self::build(cloud_id, true)
+    }
+
+    fn build(cloud_id: &'static str, keyed_by_name: bool) -> Arc<Self> {
         Arc::new(Self {
             cloud_id,
+            keyed_by_name,
             instances: Mutex::new(Vec::new()),
             call_log: Mutex::new(Vec::new()),
             seq: Mutex::new(0),
@@ -60,11 +79,35 @@ impl StatefulCloud {
         self.call_log.lock().unwrap().clone()
     }
 
-    /// The next instance id and its birth serial.
-    fn next_vm_id(&self) -> (String, u64) {
+    /// The next instance id and its birth serial. Keyed by name, a named
+    /// instance's id is its name.
+    fn next_vm_id(&self, name: Option<&str>) -> (String, u64) {
         let mut s = self.seq.lock().unwrap();
         *s += 1;
-        (format!("i-{}-{:04}", self.cloud_id, *s), *s)
+        match name {
+            Some(name) if self.keyed_by_name => (name.to_string(), *s),
+            _ => (format!("i-{}-{:04}", self.cloud_id, *s), *s),
+        }
+    }
+
+    /// The owning-lease tag (`ah-lease-id`) of the instance listed under
+    /// `vm_id`: `None` when none is listed, `Some(None)` when it carries
+    /// none. Read from the inventory, beside any controller.
+    pub fn lease_tag_of(&self, vm_id: &str) -> Option<Option<String>> {
+        let rs = self.instances.lock().unwrap();
+        rs.iter().find(|r| r.vm_id == vm_id).map(|r| r.tags.get("ah-lease-id").cloned())
+    }
+
+    /// Remove every AH tag of the instance listed under `vm_id`, making it
+    /// an instance created before R3 tagging (Task-Resource-Management §8.3,
+    /// "Untagged instance"). `false` when no such instance is listed.
+    pub fn strip_tags(&self, vm_id: &str) -> bool {
+        let mut rs = self.instances.lock().unwrap();
+        let Some(r) = rs.iter_mut().find(|r| r.vm_id == vm_id) else {
+            return false;
+        };
+        r.tags.clear();
+        true
     }
 
     /// The birth serial of the instance listed under `vm_id`, `None` when none
@@ -82,21 +125,30 @@ impl StatefulCloud {
         rs.iter().find(|r| r.vm_id == vm_id).map(|r| sim_vm_info(r).name)
     }
 
-    /// `RunInstances` by someone other than AH's ledger (another owner, a
-    /// console): a new instance named `name`, with no AH tags, logged as
-    /// `run:<vm>`. EC2 does not keep names unique, so it is created even
-    /// when the name is taken. Its id and birth serial.
-    pub fn run_named(&self, name: &str) -> (String, u64) {
-        let (vm_id, birth) = self.next_vm_id();
+    /// `RunInstances` by someone other than this lease's ledger path
+    /// (another owner, a console, another lease's create): a new instance
+    /// named `name` carrying `tags`, logged as `run:<vm>`. EC2 does not keep
+    /// names unique, so there it is created even when the name is taken;
+    /// keyed by name, it takes the name as its id and is refused while
+    /// another listed instance holds it. Its id and birth serial.
+    pub fn run_named(
+        &self,
+        name: &str,
+        tags: BTreeMap<String, String>,
+    ) -> Result<(String, u64), String> {
+        if self.keyed_by_name && self.instances.lock().unwrap().iter().any(|r| r.vm_id == name) {
+            return Err(format!("an instance named {name} already exists"));
+        }
+        let (vm_id, birth) = self.next_vm_id(Some(name));
         self.instances.lock().unwrap().push(SimInstance {
             vm_id: vm_id.clone(),
             name: Some(name.to_string()),
             state: VmState::Running,
-            tags: BTreeMap::new(),
+            tags,
             birth,
         });
         self.call_log.lock().unwrap().push(format!("run:{vm_id}"));
-        (vm_id, birth)
+        Ok((vm_id, birth))
     }
 
     /// Remove `vm_id` as a crash and the provider's own clean-up would,
@@ -152,8 +204,10 @@ impl VmOrchestrator for StatefulCloud {
     fn stop_vm(&self, _vm: &VmId, _force: bool) -> Result<(), VmError> {
         Ok(())
     }
-    // TerminateInstances: remove the instance and log it. Idempotent — a repeat
-    // (already gone) is a NotFound, which the worker treats as success-equivalent.
+    // TerminateInstances (keyed by name: a delete by name, with no
+    // precondition, as GCE's and Incus's): remove the instance listed under the
+    // id and log it. Idempotent — a repeat (already gone) is a NotFound, which
+    // the worker treats as success-equivalent.
     fn delete_vm(&self, vm: &VmId, _force: bool) -> Result<(), VmError> {
         let mut rs = self.instances.lock().unwrap();
         if let Some(pos) = rs.iter().position(|r| &r.vm_id == vm) {
@@ -222,7 +276,7 @@ impl CloudOrchestrator for StatefulCloud {
                 }
             }
         }
-        let (vm_id, birth) = self.next_vm_id();
+        let (vm_id, birth) = self.next_vm_id(want_name.as_deref());
         self.instances.lock().unwrap().push(SimInstance {
             vm_id: vm_id.clone(),
             name: want_name,

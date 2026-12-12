@@ -27,14 +27,26 @@
 //!    instance is absent from the inventory under its birth identity, the
 //!    unrelated instance still runs, and only then the replacement is
 //!    accepted.
+//!    The fence's evidence holds the owning-lease-tag reading immediately
+//!    before the delete (the stale instance's) and the one right after it
+//!    (none listed under the id).
 //! 2. **Reused name or id.** The stale instance ended without the fence (it
-//!    crashed and the substrate removed it), and a new instance took its name,
-//!    and where the substrate keys instances by name also its id. The fence of
-//!    the stale instance confirms it gone with the new instance still running,
-//!    and the new instance survives the stop: it is neither taken for the
-//!    stale instance's presence nor stopped in its place. A host whose
-//!    controller cannot tell the two apart declares that limitation
+//!    crashed and the substrate removed it), and a new instance under another
+//!    lease took its name, and where the substrate keys instances by name also
+//!    its id. The fence of the stale instance confirms it gone with the new
+//!    instance still running, and the new instance survives the stop: it is
+//!    neither taken for the stale instance's presence nor stopped in its place
+//!    (Task-Resource-Management §8.3, "Which instance is the stale one": the
+//!    stale instance is the one under the id that carries the stale lease's
+//!    own R3 owning-lease tag). The evidence shows nothing was deleted. A host
+//!    whose controller cannot tell the two apart declares that limitation
 //!    ([`SubstrateHost::identity_limit`]) and is not asked to meet it.
+//! 3. **Untagged instance.** The lease's recorded instance carries no
+//!    owning-lease tag (it was created before R3 tagging), so it can be
+//!    neither confirmed as the stale one nor told apart from a newcomer
+//!    (§8.3, "Untagged instance"). The fence does not answer it gone, does not
+//!    stop it, does not confirm, and the replacement stays refused (§8.6); its
+//!    evidence reports the instance as unverifiable.
 //!
 //! [`ProcessContainer`]: crate::traits::ProcessContainer
 
@@ -70,6 +82,27 @@ pub enum Reuse {
     NameIsId,
 }
 
+/// What the fence recorded about its stop (Task-Resource-Management §8.3):
+/// the owning-lease-tag readings of the instance under the stale lease's id,
+/// as the controller took them, and the outcome. A reading is `absent` (none
+/// listed under the id), `stale` (it carries the stale lease's own tag),
+/// `other-lease:<id>` or `untagged`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct StopEvidence {
+    /// The reading immediately before the delete (the only one when nothing
+    /// was deleted).
+    pub before: Option<String>,
+    /// Whether the controller deleted an instance.
+    pub deleted: bool,
+    /// The reading right after the delete, when it ran.
+    pub after: Option<String>,
+    /// `confirmed-gone`, `not-confirmed`, `unverifiable`, `unreadable` or
+    /// `delete-failed`.
+    pub outcome: String,
+    /// The report to the operator of an untagged instance under the id.
+    pub unverifiable: Option<String>,
+}
+
 /// The fence of one stale instance: the controller bound to it and the
 /// restart coordinator that gates the replacement on the controller's
 /// confirmation. The epoch is already bumped when the host hands it out.
@@ -101,6 +134,13 @@ pub trait SubstrateFence {
     ///
     /// The replacement was refused.
     fn accept_replacement(&mut self) -> Result<(), String>;
+
+    /// What the controller recorded about its latest stop attempt.
+    ///
+    /// # Errors
+    ///
+    /// No evidence was recorded, or it could not be read.
+    fn evidence(&self) -> Result<StopEvidence, String>;
 }
 
 /// What a substrate supplies to the suite.
@@ -132,10 +172,20 @@ pub trait SubstrateHost {
     /// The inventory could not be read.
     fn listed_name(&self, id: &str) -> Result<Option<String>, String>;
 
+    /// Start an instance like [`launch`](Self::launch), recorded as its
+    /// lease's instance, but carrying no owning-lease tag, as an instance
+    /// created before R3 tagging does.
+    ///
+    /// # Errors
+    ///
+    /// It could not be started.
+    fn launch_untagged(&self, name: &str) -> Result<Instance, String>;
+
     /// A new instance under the name of `stale`, which has ended, created as
     /// the substrate lets anyone create one by that name (another owner, or
-    /// a replacement), not through the stale instance's own lease; where the
-    /// substrate keys instances by name it also takes the stale one's id.
+    /// a replacement), under another lease than the stale instance's: it
+    /// carries that lease's owning-lease tag. Where the substrate keys
+    /// instances by name it also takes the stale one's id.
     ///
     /// # Errors
     ///
@@ -178,8 +228,12 @@ pub fn run(host: &dyn SubstrateHost, prefix: &str) -> ContractReport {
     let mut report = ContractReport::default();
     exact_instance_stop(host, prefix, &mut report);
     reused_name_or_id(host, prefix, &mut report);
+    untagged_instance(host, prefix, &mut report);
     report
 }
+
+/// How long the untagged case waits for a confirmation that must not come.
+const NO_CONFIRMATION_WAIT: Duration = Duration::from_secs(3);
 
 /// Poll the coordinator's confirmation until it comes or `patience` ends.
 fn await_confirmation(fence: &mut dyn SubstrateFence, patience: Duration) -> Result<bool, String> {
@@ -278,6 +332,19 @@ fn exact_instance_stop_body(
             unrelated.id
         )
     });
+    let evidence = fence.evidence();
+    report.check(
+        matches!(&evidence, Ok(e) if e.before.as_deref() == Some("stale")
+            && e.deleted
+            && e.after.as_deref() == Some("absent")
+            && e.outcome == "confirmed-gone"),
+        || {
+            format!(
+                "exact instance: the fence did not record the stale reading before its delete \
+                 and the absent reading after it: {evidence:?}"
+            )
+        },
+    );
     let accepted = fence.accept_replacement();
     report.check(accepted.is_ok(), || {
         format!("exact instance: the replacement was refused after confirmation: {accepted:?}")
@@ -360,5 +427,85 @@ fn reused_name_or_id(host: &dyn SubstrateHost, prefix: &str, report: &mut Contra
             stale.name
         )
     });
+    let evidence = fence.evidence();
+    report.check(
+        matches!(&evidence, Ok(e) if !e.deleted
+            && e.before.as_deref().is_some_and(|before| before == "absent"
+                || before.starts_with("other-lease:"))
+            && e.outcome == "confirmed-gone"),
+        || {
+            format!(
+                "reuse: the fence's evidence does not show the stale instance gone with \
+                 nothing deleted: {evidence:?}"
+            )
+        },
+    );
     host.release(&recreation);
+}
+
+fn untagged_instance(host: &dyn SubstrateHost, prefix: &str, report: &mut ContractReport) {
+    let untagged = match host.launch_untagged(&format!("{prefix}untagged")) {
+        Ok(untagged) => untagged,
+        Err(error) => {
+            report.check(false, || format!("untagged: launch failed: {error}"));
+            return;
+        }
+    };
+    untagged_instance_body(host, &untagged, report);
+    host.release(&untagged);
+}
+
+fn untagged_instance_body(
+    host: &dyn SubstrateHost,
+    untagged: &Instance,
+    report: &mut ContractReport,
+) {
+    let mut fence = match host.fence(untagged) {
+        Ok(fence) => fence,
+        Err(error) => {
+            report.check(false, || format!("untagged: fence failed: {error}"));
+            return;
+        }
+    };
+    report.check(!fence.is_gone(), || {
+        format!(
+            "untagged: the untagged instance {} was answered gone",
+            untagged.id
+        )
+    });
+    let stonith = fence.stonith();
+    report.check(stonith.is_ok(), || {
+        format!("untagged: stop failed: {stonith:?}")
+    });
+    let confirmed = await_confirmation(fence.as_mut(), NO_CONFIRMATION_WAIT.min(host.patience()));
+    report.check(confirmed == Ok(false), || {
+        format!(
+            "untagged: confirmed gone while an untagged instance is listed under {}: {confirmed:?}",
+            untagged.id
+        )
+    });
+    report.check(fence.accept_replacement().is_err(), || {
+        "untagged: the replacement was accepted while an untagged instance is listed under the id"
+            .into()
+    });
+    let seen = host.observe(&untagged.id);
+    report.check(seen.as_ref() == Ok(&Some(untagged.birth.clone())), || {
+        format!(
+            "untagged: the untagged instance {} was stopped: {seen:?}",
+            untagged.id
+        )
+    });
+    let evidence = fence.evidence();
+    report.check(
+        matches!(&evidence, Ok(e) if !e.deleted
+            && e.before.as_deref() == Some("untagged")
+            && e.outcome == "unverifiable"
+            && e.unverifiable.is_some()),
+        || {
+            format!(
+                "untagged: the instance was not reported unverifiable with nothing deleted: \
+                 {evidence:?}"
+            )
+        },
+    );
 }

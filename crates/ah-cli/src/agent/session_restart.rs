@@ -20,10 +20,13 @@
 //! - **§8.3 — a production [`SubstrateController`] over the real operations
 //!   ledger.** [`LedgerSubstrateController`] issues STONITH as a **real,
 //!   idempotent `delete` op through [`OperationsStore`]**, drained by the **real
-//!   operations worker** ([`operations_worker::drain_once`], which force-deletes
-//!   the substrate VM and confirms it gone by inventory `list`), and answers
+//!   operations worker** ([`operations_worker::drain_once`]), and answers
 //!   `is_gone` from the substrate control plane's own inventory
-//!   ([`VmOrchestrator::list_vms`]) — never the agent's cooperation.
+//!   ([`VmOrchestrator::list_vms`]) — never the agent's cooperation. The stale
+//!   instance is the one under the lease's recorded id that carries the
+//!   lease's own R3 owning-lease tag (`ah-lease-id`, §8.3 "Which instance is
+//!   the stale one"): only it is deleted, and it is gone when no instance under
+//!   the id carries the tag and none is untagged.
 //! - **§8.4 — compose [`ResumePlan`] with a real durable snapshot store.**
 //!   [`record_fenced_snapshot`] takes the branch snapshot as a durable,
 //!   epoch-fenced session-event through the same authoritative sink
@@ -53,7 +56,7 @@ use ah_local_db::{
 };
 use ah_rest_server::executor_presence::ExecutorPresenceRegistry;
 
-use crate::agent::operations_worker::drain_once;
+use crate::agent::operations_worker::{OWNING_LEASE_FENCE, drain_once, read_owning_lease};
 
 /// §8.1 — classify a session executor's liveness from the **live presence
 /// registry**, the same surface the reconciler's `PresenceLiveness` reads.
@@ -120,14 +123,21 @@ pub async fn record_fenced_snapshot(
 ///
 /// - [`terminate`](SubstrateController::terminate) enqueues an idempotent
 ///   `delete` op (a duplicate delivery of the same `operation_id` is a ledger
-///   no-op) and then runs one real operations-worker drain pass. The worker's
-///   `process_delete` force-deletes the substrate VM (`delete_vm(_, force)`,
-///   treating `NotFound` as already-gone) and confirms it absent from the
-///   inventory `list` before marking the lease terminated (I3). This is the same
-///   teardown path `CloudVmSessionLauncher::teardown_via_outbox` enqueues.
+///   no-op) marked as the owning-lease fence
+///   ([`OWNING_LEASE_FENCE`]), and then runs one real operations-worker drain
+///   pass. The worker reads the owning-lease tag of the instance under the
+///   lease's recorded id immediately before the delete, force-deletes it only
+///   when it carries this lease's tag (the stale instance), reads the tag again
+///   right after, and records both readings with the outcome on the op
+///   ([`stop_evidence`](Self::stop_evidence)); it marks the lease terminated
+///   (I3) only once the stale instance is confirmed gone
+///   (Task-Resource-Management §8.3, "Which instance is the stale one").
 /// - [`is_gone`](SubstrateController::is_gone) asks the substrate control plane
-///   directly (`VmOrchestrator::list_vms`) — the arbiter of death is the cloud
-///   API, never the agent's cooperation.
+///   directly (its inventory and tagged inventory) — the arbiter of death is
+///   the cloud API, never the agent's cooperation. It answers "gone" when no
+///   instance under the id carries this lease's tag; an instance under the id
+///   with another lease's tag does not keep the stale one present, and an
+///   untagged one does (it is reported as unverifiable in the op's evidence).
 ///
 /// The sync trait methods bridge to the async ledger via the captured tokio
 /// [`Handle`](tokio::runtime::Handle) with `block_in_place`, so this controller
@@ -181,7 +191,11 @@ impl LedgerSubstrateController {
     /// caller can drive STONITH without the `block_in_place` bridge.
     pub async fn terminate_async(&self, instance_id: &str) -> Result<(), String> {
         let ops = OperationsStore::new(&self.pool);
-        let payload = format!(r#"{{"vm_id":{}}}"#, json_str(instance_id));
+        let payload = format!(
+            r#"{{"vm_id":{},"fence":{}}}"#,
+            json_str(instance_id),
+            json_str(OWNING_LEASE_FENCE)
+        );
         ops.enqueue(&EnqueueOp {
             identity: self.delete_identity.clone(),
             lease_id: Some(self.lease_id.clone()),
@@ -201,6 +215,24 @@ impl LedgerSubstrateController {
         .await;
         Ok(())
     }
+
+    /// The evidence the fence recorded on its `delete` op (JSON): the
+    /// owning-lease-tag reading immediately before the delete (`before`),
+    /// whether it deleted, the reading right after it (`after`), the
+    /// `outcome` (`confirmed-gone`, `not-confirmed`, `unverifiable`,
+    /// `unreadable` or `delete-failed`) and, for an untagged instance under
+    /// the id, the `unverifiable` report for the operator. `None` before the
+    /// worker attempted the delete.
+    ///
+    /// # Errors
+    ///
+    /// The ledger could not be read.
+    pub async fn stop_evidence(&self) -> Result<Option<String>, String> {
+        OperationsStore::new(&self.pool)
+            .result_of(&self.delete_identity.operation_id)
+            .await
+            .map_err(|e| format!("read the delete op's evidence: {e}"))
+    }
 }
 
 impl ah_local_db::SubstrateController for LedgerSubstrateController {
@@ -212,13 +244,13 @@ impl ah_local_db::SubstrateController for LedgerSubstrateController {
     fn is_gone(&self, instance_id: &str) -> bool {
         // Ask the substrate control plane directly (the arbiter) — never the
         // agent. `list_vms` is synchronous on the orchestrator.
+        // §8.3: gone when no instance under the id carries this lease's tag
+        // and none is untagged. An inventory that cannot be read cannot
+        // confirm (fail-closed: §8.6 refuses to launch until confirmed OR
+        // fenced+snapshot).
         match self.orchestrators.get(&self.orchestrator_id) {
-            Some(orch) => match orch.list_vms() {
-                Ok(list) => !list.iter().any(|v| v.id == instance_id),
-                // Inventory unavailable ⇒ we cannot yet confirm gone (fail-closed:
-                // §8.6 refuses to launch until confirmed OR fenced+snapshot).
-                Err(_) => false,
-            },
+            Some(orch) => read_owning_lease(orch.as_ref(), instance_id, &self.lease_id)
+                .is_ok_and(|reading| reading.confirms_gone()),
             None => false,
         }
     }

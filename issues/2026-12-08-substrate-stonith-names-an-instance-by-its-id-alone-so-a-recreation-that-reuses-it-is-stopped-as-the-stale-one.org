@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open -- needs a decision on the birth identity a substrate fence checks (options below)
+  :status: resolved (2026-12-10, proposed, pending review) by the operator's decision of 2026-12-09 (option 1, the R3 owning-lease tag; window accepted) and the fix on branch =sup-core-m4-d5-d6-impl= (reviewed and committed 2026-12-12), see Resolution
   :recorded: 2026-12-08
   :observed_in: agent-harbor sup-core-m4-substrate-fence (43054234ce + the M4 deliverable 5 substrate cases, uncommitted)
   :area: =crates/ah-cli/src/agent/session_restart.rs= (=LedgerSubstrateController=), =crates/ah-cli/src/agent/operations_worker.rs= (=process_delete=)
@@ -46,7 +46,7 @@
   two here: the recreated instance, like the stale one, was created after
   the stale lease's intent.
 
-* Decision needed (M4-D5 BLOCKED)
+* Decision needed (M4-D5 BLOCKED; answered 2026-12-09, kept for its history)
 
   Which birth identity the fence of a substrate instance checks, before the
   delete and in the confirmation:
@@ -65,3 +65,51 @@
   And whether the remaining window between that check and a delete by name
   (GCE and Incus delete by name, without a precondition) is accepted, or a
   provider without a conditional delete must not delete by name at all.
+
+* Resolution
+
+  The operator decided on 2026-12-09 (=specs/Task-Resource-Management.md=
+  §8.3, "Which instance is the stale one (substrate birth identity)"):
+  option 1, the R3 owning-lease tag =ah-lease-id=; the window between the
+  check and a delete by name is accepted; an untagged instance is not
+  terminated, keeps the stale one from counting absent, and is reported as
+  unverifiable.
+
+  The fix (2026-12-10):
+  - =LedgerSubstrateController::terminate= marks its =delete= op as the
+    owning-lease fence (payload ="fence":"owning-lease-tag"=,
+    =operations_worker::OWNING_LEASE_FENCE=). For such an op the worker
+    (=process_fenced_delete=, =fenced_delete_blocking=) reads the tag of the
+    instance under the lease's =vm_id= immediately before the delete
+    (=read_owning_lease=: presence from =list_vms=, the tag from an
+    unfiltered =list_tagged=), deletes only when it carries the lease's own
+    tag, reads it again right after, and records both readings with the
+    outcome as the op's result (=before=, =deleted=, =after=, =outcome=).
+    The lease is terminated only when the stale instance is confirmed gone;
+    otherwise the op is requeued with its evidence
+    (=OperationsStore::requeue_recording=). A teardown =delete= op (no
+    =fence=) is unchanged.
+  - =is_gone= is =read_owning_lease(..).confirms_gone()=: gone when nothing
+    is listed under the id or the instance there carries another lease's
+    tag; not gone while it carries the stale lease's tag, while it is
+    untagged, or while the inventory cannot be read.
+  - Untagged instance: no existing operator-facing path reports an
+    unassignable resource for a fence (the R3 "unassignable" hold has no
+    implementation outside the reconciler's restore-runbook approval set),
+    so it is reported in the fence's own evidence: outcome =unverifiable=
+    and an =unverifiable= text on the op's result, read with
+    =LedgerSubstrateController::stop_evidence= (=OperationsStore::result_of=).
+    On review (2026-12-12) the worker also logs it at warn level with its own
+    message; whether that suffices is an open item of the milestone's
+    Outstanding Tasks.
+
+  Tests: the substrate suite (=ah_proc_contain::contract::substrate=) checks
+  the evidence in cases 1 and 2 and adds case 3 (untagged instance); the
+  simulator can key instances by name (=StatefulCloud::keyed_by_name=) and
+  the suite runs on it
+  (=test_session_supervision_process_tree_fence_substrate_contract_keyed_by_name=),
+  and case 2 runs on Incus
+  (=test_session_supervision_process_tree_fence_substrate_contract_incus=,
+  the test controller reading =user.ah-lease-id=). Runs and mutants are in
+  the milestone's verification entry
+  =test_session_supervision_process_tree_fence_platform_contract=.

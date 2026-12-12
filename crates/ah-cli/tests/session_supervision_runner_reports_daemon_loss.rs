@@ -28,13 +28,15 @@
 //!    runner is gone; the delivered spool is gone with the runner.
 //!
 //! `test_session_supervision_end_record_spooled_while_daemon_absent`: the
-//! agent ends while no daemon runs. The runner spools its end record, exits,
-//! and the spool keeps the end record past the runner and past the daemon's
-//! restart ("one whose last report never reached a daemon stays, for the
-//! session's next runner", §3.3 "Spool"). What the restarted daemon stores
-//! of it is logged, not asserted: no runner of the same epoch is left to
-//! replay it, and who delivers it is an open question of the plan (M4
-//! deliverable 6, 2026-12-09).
+//! agent ends while no daemon runs (§3.3 "What the spool is for", operator
+//! decision 2026-12-09). The end record of the runner, which is then gone,
+//! is the `ExecutionEndRecord` in its manifest (`containment.end`, §3.4),
+//! where recovery (M5) reads it: the test asserts the manifest holds it,
+//! before and after the daemon's restart, and that it is the end record the
+//! runner reported. The runner also spools its `ended` report while no
+//! daemon runs (§3.3 "Spool"); that spool is evidence only. No daemon has
+//! to deliver it, and nothing the restarted daemon stores is asserted. It
+//! stays while the session's obligation is open (§3.3 "Spool cleanup").
 //!
 //! What these tests cannot do with real processes, and where it is covered:
 //! a second delivery of the same end record (the runner exits once it is
@@ -72,6 +74,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use ah_domain_types::session_supervision::{RunnerReport, RunnerReportKind};
 use ah_process_output::ReliableOutput as _;
 use ah_session_supervision::runner_reports::RunnerReportSpool;
+use ah_session_supervision::session_oom::ExecutionEndRecord;
 use failure_log::FailureLog;
 use supervised_daemon_world::{
     PATIENCE, World, require_user_manager, start_ticks, unit_active, unit_main_pid,
@@ -226,6 +229,16 @@ fn manifest_end(manifest: &Path, log: &FailureLog) -> serde_json::Value {
     });
     let manifest: serde_json::Value = serde_json::from_slice(&text).expect("the manifest is JSON");
     manifest["containment"]["end"].clone()
+}
+
+/// `value` read as the `ExecutionEndRecord` a runner writes (§3.4).
+fn parse_end_record(value: &serde_json::Value, log: &FailureLog) -> ExecutionEndRecord {
+    serde_json::from_value(value.clone()).unwrap_or_else(|error| {
+        panic!(
+            "{value} is not an execution end record ({error}); log: {}",
+            log.path().display()
+        )
+    })
 }
 
 #[test]
@@ -484,20 +497,40 @@ fn test_session_supervision_end_record_spooled_while_daemon_absent() {
         log.path().display()
     );
 
-    // The daemon starts again. The undelivered spool stays for the session's
-    // next runner (§3.3 "Spool"); what the daemon stores is evidence for the
-    // plan's open question, not asserted.
+    // The manifest holds the end record of the gone runner: an
+    // `ExecutionEndRecord`, the one the runner reported (§3.3 "What the
+    // spool is for", §3.4). Recovery reads it from there.
+    let end_record = parse_end_record(&end, &log);
+    let reported = in_spool.end.as_ref().map(|reported| parse_end_record(reported, &log));
+    assert_eq!(
+        reported.as_ref(),
+        Some(&end_record),
+        "the manifest's end record is not the one the runner reported; log: {}",
+        log.path().display()
+    );
+
+    // The daemon starts again. The spool is evidence only: whether the
+    // daemon stores anything of it is not asserted. The end record stays in
+    // the manifest, and the undelivered spool of an open obligation stays
+    // (§3.3 "Spool cleanup").
     world.start_daemon(&mut log);
     std::thread::sleep(HEARTBEAT * 2);
     log.note(&format!(
-        "after the restart: stored {:?}; obligation {:?}",
+        "after the restart (not asserted): stored {:?}; obligation {:?}",
         stored_report(&world, &session),
         world.obligation(&session)
     ));
+    let after_restart = manifest_end(&launched.manifest, &log);
+    assert_eq!(
+        parse_end_record(&after_restart, &log),
+        end_record,
+        "the manifest's end record changed after the daemon's restart; log: {}",
+        log.path().display()
+    );
     assert_eq!(
         spooled(&launched.spool).as_ref(),
         Some(&in_spool),
-        "the undelivered end record left the spool; log: {}",
+        "the undelivered spool of an open obligation was not kept as evidence; log: {}",
         log.path().display()
     );
 }

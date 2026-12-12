@@ -20,17 +20,27 @@
 //!    (`common/stateful_cloud.rs`). Why a simulator: the property is about the
 //!    controller and the coordinator, the simulator keeps EC2's lifecycle
 //!    (run, terminate, describe; ids never reused, names not unique) with
-//!    state; the reuse case's recreation is a `RunInstances` by another owner
+//!    state; the reuse case's recreation is a `RunInstances` by another lease
 //!    under the stale instance's name,
 //!    and a real cloud account cannot be used by a unit-level test. The real
 //!    `AwsEc2Orchestrator` runs the M11 scenario against Moto in CI, and the
-//!    second test below uses a real container substrate.
+//!    Incus test below uses a real container substrate.
+//!    `test_session_supervision_process_tree_fence_substrate_contract_keyed_by_name`
+//!    runs the same suite with the simulator keyed by name, as GCE and Incus
+//!    key their instances: the reuse case's recreation takes the stale
+//!    instance's id, and the fence tells them apart by the R3 owning-lease
+//!    tag (Task-Resource-Management §8.3, "Which instance is the stale one").
 //! 2. `test_session_supervision_process_tree_fence_substrate_contract_incus`
 //!    runs them against real Incus containers, with Incus's own
 //!    `incus delete --force` and inventory as the arbiter, through the same
 //!    coordinator. There is no production Incus controller; the one here
-//!    (`IncusController`) has the semantics of the M11 Incus rung's arbiter:
-//!    it names an instance by its container name. It runs only when
+//!    (`IncusController`) has the M11 Incus rung's arbiter (an instance named
+//!    by its container name) and the owning-lease fence of §8.3: a container
+//!    is launched with its lease's tag as the Incus user key
+//!    `user.ah-lease-id` (an untagged one without it), the tag is read from
+//!    Incus's inventory immediately before the delete and right after it,
+//!    only the container carrying the stale lease's tag is deleted, and the
+//!    stale one is gone when no container of that name carries it. It runs only when
 //!    `AH_M4_STONITH_INCUS_IMAGE` names a container image already in the
 //!    local image store (it never downloads one), and it touches only the
 //!    containers it created, by exact name under a prefix unique to the run,
@@ -55,7 +65,9 @@ use ah_local_db::{
     LeaseStore, LivenessVerdict, OperationsStore, RestartCoordinator, SessionEpochFence,
     SubstrateController, shard_id_for,
 };
-use ah_proc_contain::contract::substrate::{Instance, Reuse, SubstrateFence, SubstrateHost, run};
+use ah_proc_contain::contract::substrate::{
+    Instance, Reuse, StopEvidence, SubstrateFence, SubstrateHost, run,
+};
 use ah_proc_contain::contract::{ContractReport, TestLog};
 use stateful_cloud::StatefulCloud;
 
@@ -64,15 +76,20 @@ const DEPLOYMENT: &str = "deploy-m4-substrate";
 const ORG: &str = "org-m4-substrate";
 const WORKER: &str = "worker-m4-substrate";
 
+/// A controller that can show what its latest stop recorded.
+trait Evidenced {
+    fn evidence(&self) -> Result<StopEvidence, String>;
+}
+
 /// The fence of one stale instance: `controller` bound to it, behind the
 /// production restart coordinator, whose epoch is bumped on construction.
-struct CoordinatedFence<C: SubstrateController> {
+struct CoordinatedFence<C: SubstrateController + Evidenced> {
     coordinator: RestartCoordinator,
     controller: C,
     stale_id: String,
 }
 
-impl<C: SubstrateController> CoordinatedFence<C> {
+impl<C: SubstrateController + Evidenced> CoordinatedFence<C> {
     fn new(session: &str, stale_id: &str, controller: C) -> Result<Self, String> {
         let mut coordinator = RestartCoordinator::new(session, stale_id, "fenced-snapshot");
         coordinator
@@ -86,7 +103,7 @@ impl<C: SubstrateController> CoordinatedFence<C> {
     }
 }
 
-impl<C: SubstrateController> SubstrateFence for CoordinatedFence<C> {
+impl<C: SubstrateController + Evidenced> SubstrateFence for CoordinatedFence<C> {
     fn is_gone(&self) -> bool {
         self.controller.is_gone(&self.stale_id)
     }
@@ -106,6 +123,55 @@ impl<C: SubstrateController> SubstrateFence for CoordinatedFence<C> {
             .launch_replacement(false)
             .map(|_| ())
             .map_err(|error| error.to_string())
+    }
+
+    fn evidence(&self) -> Result<StopEvidence, String> {
+        self.controller.evidence()
+    }
+}
+
+/// The evidence a fence recorded (the JSON the operations worker writes on
+/// the `delete` op), as the suite reads it.
+fn parse_evidence(json: &str) -> Result<StopEvidence, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(json).map_err(|error| format!("evidence {json}: {error}"))?;
+    let reading = |key: &str| match &value[key] {
+        serde_json::Value::Null => None,
+        serde_json::Value::String(reading) => Some(reading.clone()),
+        other => Some(other.to_string()),
+    };
+    Ok(StopEvidence {
+        before: reading("before"),
+        deleted: value["deleted"].as_bool().unwrap_or(false),
+        after: reading("after"),
+        outcome: value["outcome"].as_str().unwrap_or_default().to_string(),
+        unverifiable: value["unverifiable"].as_str().map(str::to_string),
+    })
+}
+
+/// The production controller, with its evidence read from the ledger.
+struct LedgerController {
+    controller: LedgerSubstrateController,
+    handle: tokio::runtime::Handle,
+}
+
+impl SubstrateController for LedgerController {
+    fn terminate(&self, instance_id: &str) -> Result<(), String> {
+        self.controller.terminate(instance_id)
+    }
+
+    fn is_gone(&self, instance_id: &str) -> bool {
+        self.controller.is_gone(instance_id)
+    }
+}
+
+impl Evidenced for LedgerController {
+    fn evidence(&self) -> Result<StopEvidence, String> {
+        let json = self
+            .handle
+            .block_on(self.controller.stop_evidence())?
+            .ok_or("the fence recorded no evidence")?;
+        parse_evidence(&json)
     }
 }
 
@@ -132,6 +198,8 @@ struct LedgerHost {
     orchestrators: BTreeMap<String, Arc<dyn CloudOrchestrator>>,
     handle: tokio::runtime::Handle,
     serial: Cell<u32>,
+    /// What a recreation shares with the instance it replaced on `cloud`.
+    reuse: Reuse,
 }
 
 impl LedgerHost {
@@ -210,8 +278,20 @@ impl SubstrateHost for LedgerHost {
         Ok(self.cloud.name_of(id))
     }
 
+    fn launch_untagged(&self, name: &str) -> Result<Instance, String> {
+        let instance = self.launch(name)?;
+        // As created before R3 tagging: the lease records it, it carries no
+        // owning-lease tag.
+        if !self.cloud.strip_tags(&instance.id) {
+            return Err(format!("{} is not listed after its create", instance.id));
+        }
+        Ok(instance)
+    }
+
     fn recreate(&self, stale: &Instance) -> Result<Instance, String> {
-        let (id, birth) = self.cloud.run_named(&stale.name);
+        let other = format!("lease-other-{}", self.next());
+        let tags = BTreeMap::from([("ah-lease-id".to_string(), other)]);
+        let (id, birth) = self.cloud.run_named(&stale.name, tags)?;
         Ok(Instance {
             id: id.clone(),
             name: stale.name.clone(),
@@ -232,15 +312,18 @@ impl SubstrateHost for LedgerHost {
     }
 
     fn fence(&self, stale: &Instance) -> Result<Box<dyn SubstrateFence + '_>, String> {
-        let controller = LedgerSubstrateController::new(
-            self.pool.clone(),
-            self.orchestrators.clone(),
-            CLOUD,
-            WORKER,
-            DEPLOYMENT,
-            stale.handle.clone(),
-            Self::identity(&format!("op-delete-{}", stale.handle)),
-        );
+        let controller = LedgerController {
+            controller: LedgerSubstrateController::new(
+                self.pool.clone(),
+                self.orchestrators.clone(),
+                CLOUD,
+                WORKER,
+                DEPLOYMENT,
+                stale.handle.clone(),
+                Self::identity(&format!("op-delete-{}", stale.handle)),
+            ),
+            handle: self.handle.clone(),
+        };
         Ok(Box::new(CoordinatedFence::new(
             &stale.name,
             &stale.id,
@@ -249,7 +332,7 @@ impl SubstrateHost for LedgerHost {
     }
 
     fn reuse(&self) -> Reuse {
-        Reuse::Name
+        self.reuse
     }
 
     fn identity_limit(&self) -> Option<String> {
@@ -269,12 +352,11 @@ impl SubstrateHost for LedgerHost {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_session_supervision_process_tree_fence_substrate_contract() {
-    const NAME: &str = "test_session_supervision_process_tree_fence_substrate_contract";
-    let mut log = TestLog::new(NAME).expect("test log");
+/// Run the suite against the production controller on `cloud`, keyed as
+/// `reuse` says, and assert it passed in full.
+async fn ledger_contract(name: &str, cloud: Arc<StatefulCloud>, reuse: Reuse) {
+    let mut log = TestLog::new(name).expect("test log");
     let db = Database::open_in_memory().await.expect("in-memory database");
-    let cloud = StatefulCloud::new(CLOUD);
     let orchestrator: Arc<dyn CloudOrchestrator> = cloud.clone();
     let host = LedgerHost {
         pool: db.pool().clone(),
@@ -282,19 +364,23 @@ async fn test_session_supervision_process_tree_fence_substrate_contract() {
         orchestrators: BTreeMap::from([(CLOUD.to_string(), orchestrator)]),
         handle: tokio::runtime::Handle::current(),
         serial: Cell::new(0),
+        reuse,
     };
     // The controller and the host bridge to the async ledger with
     // `block_on`, which needs a thread that may block.
     let report = tokio::task::block_in_place(|| run(&host, "sess-m4-"));
-    log.record(summarize("ledger controller on the simulator", &report));
+    log.record(summarize(
+        &format!("ledger controller on the simulator ({reuse:?})"),
+        &report,
+    ));
     log.record(format!("substrate calls: {:?}", cloud.call_log()));
     for failure in &report.failures {
         log.record(format!("failure: {failure}"));
     }
-    // Vacuity guards: both cases ran in full; the simulator gives a recreated
-    // instance its predecessor's name, so the reuse case is not declared out
-    // of reach.
-    assert!(report.checks >= 16, "too few checks ran: {}", report.checks);
+    // Vacuity guards: every case ran in full; the simulator gives a
+    // recreated instance its predecessor's name (and id, keyed by name), so
+    // the reuse case is not declared out of reach.
+    assert!(report.checks >= 24, "too few checks ran: {}", report.checks);
     assert!(
         report.not_applicable.is_empty(),
         "a case was skipped: {:?}",
@@ -307,13 +393,38 @@ async fn test_session_supervision_process_tree_fence_substrate_contract() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_session_supervision_process_tree_fence_substrate_contract() {
+    ledger_contract(
+        "test_session_supervision_process_tree_fence_substrate_contract",
+        StatefulCloud::new(CLOUD),
+        Reuse::Name,
+    )
+    .await;
+}
+
+/// The simulator keyed by name, as GCE and Incus key their instances: the
+/// reuse case's recreation takes the stale instance's id
+/// (Task-Resource-Management §8.3, "Observation").
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_session_supervision_process_tree_fence_substrate_contract_keyed_by_name() {
+    ledger_contract(
+        "test_session_supervision_process_tree_fence_substrate_contract_keyed_by_name",
+        StatefulCloud::keyed_by_name(CLOUD),
+        Reuse::NameIsId,
+    )
+    .await;
+}
+
 // ===========================================================================
 // Real Incus containers.
 // ===========================================================================
 
 #[cfg(target_os = "linux")]
 mod incus {
-    use super::{CoordinatedFence, Instance, Reuse, SubstrateFence, SubstrateHost};
+    use super::{
+        CoordinatedFence, Evidenced, Instance, Reuse, StopEvidence, SubstrateFence, SubstrateHost,
+    };
     use ah_m15_substrate::{IncusSubstrate as _, LinuxIncusSubstrate};
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
@@ -337,10 +448,41 @@ mod incus {
         }
     }
 
+    /// The Incus user key a container carries its owning lease in: Incus's
+    /// native free-form instance metadata (`user.*` keys), the R3
+    /// owning-lease tag `ah-lease-id` as this substrate stamps it.
+    pub const LEASE_KEY: &str = "user.ah-lease-id";
+
     /// One instance of `incus list --format json <name>` whose name is
     /// exactly `name`: its `volatile.uuid` (Incus's per-instance UUID, new at
     /// every creation), or `None` when none is listed.
     fn listed_uuid(incus: &LinuxIncusSubstrate, name: &str) -> Result<Option<String>, String> {
+        Ok(listed(incus, name)?.map(|(uuid, _)| uuid))
+    }
+
+    /// The owning-lease reading of the container named `name` against
+    /// `lease`, from one inventory read (`absent`, `stale`,
+    /// `other-lease:<id>`, `untagged`), as the production fence's
+    /// (`ah_cli::agent::operations_worker::OwningLeaseReading`).
+    fn lease_reading(
+        incus: &LinuxIncusSubstrate,
+        name: &str,
+        lease: &str,
+    ) -> Result<String, String> {
+        Ok(match listed(incus, name)? {
+            None => "absent".to_string(),
+            Some((_, Some(tag))) if tag == lease => "stale".to_string(),
+            Some((_, Some(tag))) => format!("other-lease:{tag}"),
+            Some((_, None)) => "untagged".to_string(),
+        })
+    }
+
+    /// The container named exactly `name`: its `volatile.uuid` and its
+    /// [`LEASE_KEY`], or `None` when none is listed.
+    fn listed(
+        incus: &LinuxIncusSubstrate,
+        name: &str,
+    ) -> Result<Option<(String, Option<String>)>, String> {
         let out = incus
             .incus_cli(&["list", "--format", "json", name])
             .map_err(|error| format!("incus list {name}: {error}"))?;
@@ -356,10 +498,11 @@ mod incus {
         let Some(instance) = listed.iter().find(|i| i["name"].as_str() == Some(name)) else {
             return Ok(None);
         };
-        instance["config"]["volatile.uuid"]
+        let uuid = instance["config"]["volatile.uuid"]
             .as_str()
-            .map(|uuid| Some(uuid.to_string()))
-            .ok_or_else(|| format!("{name} is listed without a volatile.uuid"))
+            .ok_or_else(|| format!("{name} is listed without a volatile.uuid"))?;
+        let lease = instance["config"][LEASE_KEY].as_str().map(str::to_string);
+        Ok(Some((uuid.to_string(), lease)))
     }
 
     /// `incus delete --force` of a container this run created.
@@ -370,23 +513,70 @@ mod incus {
             .map_err(|error| format!("incus delete --force {name}: {error}"))
     }
 
-    /// A substrate controller over Incus with the M11 Incus rung's semantics:
-    /// `terminate` force-deletes the container named by the instance id,
-    /// `is_gone` asks Incus's inventory whether a container of that name is
-    /// listed. It refuses every name this run did not create.
+    /// A substrate controller over Incus with the M11 Incus rung's arbiter
+    /// (an instance named by its container name) and the owning-lease fence
+    /// of Task-Resource-Management §8.3, as the production controller's
+    /// worker does it: `terminate` reads the container's [`LEASE_KEY`]
+    /// immediately before the delete, force-deletes it only when it carries
+    /// the stale lease's tag, reads it again right after, and records both
+    /// readings with the outcome; `is_gone` holds when no container of that
+    /// name carries the tag and none is untagged. It refuses every name this
+    /// run did not create.
     pub struct IncusController<'a> {
         incus: &'a LinuxIncusSubstrate,
         prefix: &'a str,
+        lease: String,
+        evidence: Mutex<Option<StopEvidence>>,
     }
 
     impl ah_local_db::SubstrateController for IncusController<'_> {
         fn terminate(&self, instance_id: &str) -> Result<(), String> {
-            delete_owned(self.incus, self.prefix, instance_id)
+            let name = owned(self.prefix, instance_id)?;
+            let before = lease_reading(self.incus, name, &self.lease)?;
+            let mut evidence = StopEvidence {
+                before: Some(before.clone()),
+                ..StopEvidence::default()
+            };
+            let last = if before == "stale" {
+                delete_owned(self.incus, self.prefix, name)?;
+                evidence.deleted = true;
+                let after = lease_reading(self.incus, name, &self.lease)?;
+                evidence.after = Some(after.clone());
+                after
+            } else {
+                before
+            };
+            evidence.outcome = match last.as_str() {
+                "absent" => "confirmed-gone",
+                other if other.starts_with("other-lease:") => "confirmed-gone",
+                "untagged" => "unverifiable",
+                _ => "not-confirmed",
+            }
+            .to_string();
+            if last == "untagged" {
+                evidence.unverifiable = Some(format!(
+                    "the container {name} carries no {LEASE_KEY}: it is not terminated and the \
+                     stale instance is not counted absent while it is there"
+                ));
+            }
+            *self.evidence.lock().map_err(|_| "the evidence is poisoned")? = Some(evidence);
+            Ok(())
         }
 
         fn is_gone(&self, instance_id: &str) -> bool {
             owned(self.prefix, instance_id).is_ok()
-                && matches!(listed_uuid(self.incus, instance_id), Ok(None))
+                && lease_reading(self.incus, instance_id, &self.lease)
+                    .is_ok_and(|reading| reading == "absent" || reading.starts_with("other-lease:"))
+        }
+    }
+
+    impl Evidenced for IncusController<'_> {
+        fn evidence(&self) -> Result<StopEvidence, String> {
+            self.evidence
+                .lock()
+                .map_err(|_| "the evidence is poisoned".to_string())?
+                .clone()
+                .ok_or_else(|| "the fence recorded no evidence".to_string())
         }
     }
 
@@ -431,17 +621,37 @@ mod incus {
         }
     }
 
-    impl SubstrateHost for IncusHost {
-        fn launch(&self, name: &str) -> Result<Instance, String> {
+    impl IncusHost {
+        /// `incus launch` of a container this run names, carrying `lease` as
+        /// its [`LEASE_KEY`] (none for an untagged one), and wait until it
+        /// runs. `handle` is the lease that records it, which the fence of
+        /// the container names as the stale lease.
+        fn launch_with(
+            &self,
+            name: &str,
+            lease: Option<&str>,
+            handle: &str,
+        ) -> Result<Instance, String> {
             let name = owned(&self.prefix, name)?;
-            self.created
-                .lock()
-                .map_err(|_| "the record of created containers is poisoned".to_string())?
-                .push(name.to_string());
+            {
+                let mut created = self
+                    .created
+                    .lock()
+                    .map_err(|_| "the record of created containers is poisoned".to_string())?;
+                // A recreation takes a name again; it is removed once.
+                if !created.iter().any(|known| known == name) {
+                    created.push(name.to_string());
+                }
+            }
             let image = format!("local:{}", self.image);
+            let config = lease.map(|lease| format!("{LEASE_KEY}={lease}"));
+            let mut args = vec!["launch", image.as_str(), name];
+            if let Some(config) = config.as_deref() {
+                args.extend(["-c", config]);
+            }
             let out = self
                 .incus
-                .incus_cli(&["launch", &image, name])
+                .incus_cli(&args)
                 .map_err(|error| format!("incus launch {image} {name}: {error}"))?;
             if !out.ok() {
                 return Err(format!(
@@ -470,8 +680,20 @@ mod incus {
                 id: name.to_string(),
                 name: name.to_string(),
                 birth,
-                handle: name.to_string(),
+                handle: handle.to_string(),
             })
+        }
+    }
+
+    impl SubstrateHost for IncusHost {
+        fn launch(&self, name: &str) -> Result<Instance, String> {
+            let lease = format!("lease-{name}");
+            self.launch_with(name, Some(&lease), &lease)
+        }
+
+        fn launch_untagged(&self, name: &str) -> Result<Instance, String> {
+            // Recorded as its lease's instance, created before R3 tagging.
+            self.launch_with(name, None, &format!("lease-{name}"))
         }
 
         fn observe(&self, id: &str) -> Result<Option<String>, String> {
@@ -484,7 +706,9 @@ mod incus {
         }
 
         fn recreate(&self, stale: &Instance) -> Result<Instance, String> {
-            self.launch(&stale.name)
+            // Another lease's container under the stale one's name (and id).
+            let other = format!("lease-other-{}", stale.name);
+            self.launch_with(&stale.name, Some(&other), &other)
         }
 
         fn vanish(&self, instance: &Instance) -> Result<(), String> {
@@ -495,6 +719,8 @@ mod incus {
             let controller = IncusController {
                 incus: &self.incus,
                 prefix: &self.prefix,
+                lease: stale.handle.clone(),
+                evidence: Mutex::new(None),
             };
             Ok(Box::new(CoordinatedFence::new(
                 &stale.name,
@@ -508,12 +734,7 @@ mod incus {
         }
 
         fn identity_limit(&self) -> Option<String> {
-            Some(
-                "the controller names an Incus instance by its container name, which a \
-                 recreated container takes again; which birth identity a substrate fence \
-                 checks is not settled (M4-D5 BLOCKED, pending the operator's decision)"
-                    .into(),
-            )
+            None
         }
 
         fn patience(&self) -> Duration {
@@ -594,13 +815,12 @@ fn test_session_supervision_process_tree_fence_substrate_contract_incus() {
     }
     let leaked: Vec<_> = cleaned.iter().filter(|(_, outcome)| outcome.is_err()).collect();
     assert!(leaked.is_empty(), "containers not removed: {leaked:?}");
-    // Vacuity guards: the exact-instance case ran in full, and only the
-    // reuse case is declared out of reach (by the controller's limit).
-    assert!(report.checks >= 10, "too few checks ran: {}", report.checks);
-    assert_eq!(
-        report.not_applicable.len(),
-        1,
-        "{:?}",
+    // Vacuity guards: every case ran in full, the reuse case on a
+    // recreation that took the stale container's name, which is its id.
+    assert!(report.checks >= 24, "too few checks ran: {}", report.checks);
+    assert!(
+        report.not_applicable.is_empty(),
+        "a case was skipped: {:?}",
         report.not_applicable
     );
     assert!(

@@ -886,6 +886,19 @@ async fn process_delete(
         let _ = ops.mark_succeeded(&op.operation_id, None, None, Some(worker_node)).await;
         return;
     }
+    if is_owning_lease_fence(op.payload.as_deref()) {
+        process_fenced_delete(
+            pool,
+            adapter,
+            op,
+            &lease_id,
+            &vm_id,
+            lease.session_id,
+            worker_node,
+        )
+        .await;
+        return;
+    }
     let adapter_for_blocking = adapter.clone();
     let vm_for_blocking = vm_id.clone();
     let lease_for_blocking = lease_id.clone();
@@ -961,6 +974,307 @@ async fn process_delete(
         Err(_) => {
             let _ = ops.requeue(&op.operation_id, 15, Some(worker_node)).await;
         }
+    }
+}
+
+/// The `fence` value of a `delete` op's payload that makes it the STONITH of
+/// a lease's instance (Task-Resource-Management §8.3, "Which instance is the
+/// stale one"): the worker deletes the instance under the lease's recorded
+/// id only while it carries the lease's own R3 owning-lease tag
+/// (`ah-lease-id`), and confirms it gone when no instance under the id
+/// carries that tag. [`crate::agent::session_restart::LedgerSubstrateController`]
+/// sets it. A `delete` op without it (a teardown) deletes the recorded id as
+/// before.
+pub const OWNING_LEASE_FENCE: &str = "owning-lease-tag";
+
+/// Whether a `delete` op's payload asks for the owning-lease fence
+/// ([`OWNING_LEASE_FENCE`]).
+fn is_owning_lease_fence(payload: Option<&str>) -> bool {
+    payload
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+        .is_some_and(|value| {
+            value.get("fence").and_then(|f| f.as_str()) == Some(OWNING_LEASE_FENCE)
+        })
+}
+
+/// One reading of the instance a lease recorded, by its R3 owning-lease tag
+/// (Task-Resource-Management §8.3, "Which instance is the stale one").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OwningLeaseReading {
+    /// No instance is listed under the id.
+    Absent,
+    /// The instance under the id carries the lease's own tag: it is the
+    /// stale one.
+    Stale,
+    /// The instance under the id carries another lease's tag: not the stale
+    /// one, never terminated by this lease's fence.
+    OtherLease(String),
+    /// The instance under the id carries no owning-lease tag (created before
+    /// R3 tagging, or by someone else): it can be neither confirmed as the
+    /// stale one nor told apart from a newcomer, so it is not terminated and
+    /// the stale one is not counted absent while it is there.
+    Untagged,
+}
+
+impl OwningLeaseReading {
+    /// Whether this reading confirms the stale instance gone: no instance
+    /// under the id carries the lease's tag, and none is untagged.
+    pub fn confirms_gone(&self) -> bool {
+        matches!(self, Self::Absent | Self::OtherLease(_))
+    }
+
+    /// The reading as recorded in the fence's evidence.
+    pub fn as_evidence(&self) -> String {
+        match self {
+            Self::Absent => "absent".to_string(),
+            Self::Stale => "stale".to_string(),
+            Self::OtherLease(lease) => format!("other-lease:{lease}"),
+            Self::Untagged => "untagged".to_string(),
+        }
+    }
+}
+
+/// Read the owning-lease tag of the instance `adapter` lists under `vm_id`,
+/// against `lease_id`. Presence is the inventory's (`list_vms`, as the
+/// confirmation has always read it); the tag is the one the tagged inventory
+/// reports for that id (`list_tagged` with no filter, so an instance without
+/// AH tags is seen too). Blocking: it calls the provider. An inventory that
+/// cannot be read is an error: nothing can be confirmed or deleted on it.
+pub fn read_owning_lease(
+    adapter: &dyn CloudOrchestrator,
+    vm_id: &str,
+    lease_id: &str,
+) -> Result<OwningLeaseReading, VmError> {
+    if !adapter.list_vms()?.iter().any(|v| v.id == vm_id) {
+        return Ok(OwningLeaseReading::Absent);
+    }
+    let tagged = adapter.list_tagged(&ah_cloud_vm::ListFilter::default())?;
+    let tags: Vec<&String> = tagged
+        .iter()
+        .filter(|r| r.vm_id == vm_id)
+        .filter_map(|r| r.tags.get(ah_cloud_vm::LEASE_ID_KEY))
+        .collect();
+    Ok(if tags.iter().any(|tag| tag.as_str() == lease_id) {
+        OwningLeaseReading::Stale
+    } else if let Some(other) = tags.first() {
+        OwningLeaseReading::OtherLease((*other).clone())
+    } else {
+        OwningLeaseReading::Untagged
+    })
+}
+
+/// What the owning-lease fence of one `delete` attempt did: the reading
+/// immediately before the delete, whether it deleted, and the reading right
+/// after the delete (Task-Resource-Management §8.3, "Known limit": both
+/// readings are recorded with the outcome).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FencedDelete {
+    before: Result<OwningLeaseReading, String>,
+    deleted: bool,
+    after: Option<Result<OwningLeaseReading, String>>,
+    delete_error: Option<String>,
+}
+
+impl FencedDelete {
+    /// The reading the outcome rests on: the one after the delete when it
+    /// ran, the one before it otherwise.
+    fn last(&self) -> &Result<OwningLeaseReading, String> {
+        self.after.as_ref().unwrap_or(&self.before)
+    }
+
+    /// The outcome named in the evidence.
+    fn outcome(&self) -> &'static str {
+        if self.delete_error.is_some() {
+            return "delete-failed";
+        }
+        match self.last() {
+            Ok(reading) if reading.confirms_gone() => "confirmed-gone",
+            Ok(OwningLeaseReading::Untagged) => "unverifiable",
+            Ok(_) => "not-confirmed",
+            Err(_) => "unreadable",
+        }
+    }
+
+    /// The evidence recorded on the op: both readings and the outcome, and
+    /// for an untagged instance the report that it is unverifiable.
+    fn evidence(&self, lease_id: &str, vm_id: &str, teardown: Option<&str>) -> String {
+        let reading = |r: &Result<OwningLeaseReading, String>| match r {
+            Ok(reading) => serde_json::Value::String(reading.as_evidence()),
+            Err(error) => serde_json::json!({ "error": error }),
+        };
+        let outcome = self.outcome();
+        let mut value = serde_json::json!({
+            "fence": OWNING_LEASE_FENCE,
+            "lease_id": lease_id,
+            "vm_id": vm_id,
+            "before": reading(&self.before),
+            "deleted": self.deleted,
+            "after": self.after.as_ref().map(reading),
+            "outcome": outcome,
+        });
+        if outcome == "unverifiable" {
+            value["unverifiable"] = serde_json::Value::String(format!(
+                "the instance listed under {vm_id} carries no owning-lease tag: it can be \
+                 neither confirmed as lease {lease_id}'s instance nor told apart from a \
+                 newcomer; it is not terminated, and the stale instance is not counted \
+                 absent while it is there"
+            ));
+        }
+        if let Some(error) = &self.delete_error {
+            value["delete_error"] = serde_json::Value::String(error.clone());
+        }
+        if let Some(teardown) = teardown {
+            // `teardown` is `aws_teardown_result`'s `{"teardown": {..}}`;
+            // its inner report sits beside the readings, not nested twice.
+            value["teardown"] = match serde_json::from_str::<serde_json::Value>(teardown) {
+                Ok(mut parsed) => {
+                    parsed.get_mut("teardown").map(serde_json::Value::take).unwrap_or(parsed)
+                }
+                Err(_) => serde_json::Value::String(teardown.to_string()),
+            };
+        }
+        value.to_string()
+    }
+}
+
+/// The owning-lease fence's delete of `vm_id` (Task-Resource-Management
+/// §8.3): read the tag immediately before the delete, delete only the stale
+/// instance (the one carrying `lease_id`'s tag), and read it again right
+/// after. Blocking: it calls the provider.
+///
+/// A substrate that deletes by name with no precondition (GCE, Incus) can
+/// give the name to another instance between the reading and the delete;
+/// that window is accepted by the operator's decision of 2026-12-09, and the
+/// two readings recorded with the outcome are its evidence.
+fn fenced_delete_blocking(
+    adapter: &Arc<dyn CloudOrchestrator>,
+    lease_id: &str,
+    session_id: Option<&str>,
+    vm_id: &str,
+) -> FencedDelete {
+    let before = read_owning_lease(adapter.as_ref(), vm_id, lease_id).map_err(|e| e.to_string());
+    if before != Ok(OwningLeaseReading::Stale) {
+        return FencedDelete {
+            before,
+            deleted: false,
+            after: None,
+            delete_error: None,
+        };
+    }
+    // The same delete as a teardown's: the run's ledger teardown on an AWS
+    // adapter that mints sessions, a forced delete of the id otherwise.
+    let deleted =
+        aws_run_teardown(adapter.as_ref(), lease_id, session_id, vm_id).and_then(|aws_launch| {
+            match aws_launch {
+                Some(aws) => Ok(Some(aws)),
+                None => match adapter.delete_vm(&vm_id.to_string(), true) {
+                    Ok(()) | Err(VmError::NotFound(_)) => Ok(None),
+                    Err(e) => Err(e),
+                },
+            }
+        });
+    match deleted {
+        Ok(aws_launch) => {
+            let reader: &dyn CloudOrchestrator = match &aws_launch {
+                Some(aws) => aws,
+                None => adapter.as_ref(),
+            };
+            let after = read_owning_lease(reader, vm_id, lease_id).map_err(|e| e.to_string());
+            FencedDelete {
+                before,
+                deleted: true,
+                after: Some(after),
+                delete_error: None,
+            }
+        }
+        Err(error) => FencedDelete {
+            before,
+            deleted: false,
+            after: None,
+            delete_error: Some(error.to_string()),
+        },
+    }
+}
+
+/// [`process_delete`] for a `delete` op that is a substrate fence
+/// ([`OWNING_LEASE_FENCE`]). The lease is marked terminated and the op
+/// succeeds once the stale instance is confirmed gone (no instance under the
+/// id carries the lease's tag, and none is untagged). Otherwise the op is
+/// retried, recording the attempt's evidence: an untagged instance under the
+/// id is reported there as unverifiable (Task-Resource-Management §8.3,
+/// "Untagged instance"), and the replacement stays blocked (§8.6) because
+/// the confirmation does not come.
+async fn process_fenced_delete(
+    pool: &AnyPool,
+    adapter: Arc<dyn CloudOrchestrator>,
+    op: &ClaimedOp,
+    lease_id: &str,
+    vm_id: &str,
+    session_id: Option<String>,
+    worker_node: &str,
+) {
+    let ops = OperationsStore::new(pool);
+    let store = LeaseStore::new(pool);
+    let fenced = {
+        let (adapter, lease_id, vm_id) = (adapter.clone(), lease_id.to_string(), vm_id.to_string());
+        let session_id = session_id.clone();
+        tokio::task::spawn_blocking(move || {
+            fenced_delete_blocking(&adapter, &lease_id, session_id.as_deref(), &vm_id)
+        })
+        .await
+        .unwrap_or_else(|error| FencedDelete {
+            before: Err(format!("join: {error}")),
+            deleted: false,
+            after: None,
+            delete_error: None,
+        })
+    };
+    if fenced.outcome() == "confirmed-gone" {
+        let _ = store.mark_terminated(lease_id, true).await;
+        let teardown = {
+            let lease_id = lease_id.to_string();
+            tokio::task::spawn_blocking(move || {
+                aws_teardown_result(
+                    adapter.as_ref(),
+                    &lease_id,
+                    session_id.as_deref(),
+                    &ah_cloud_vm::aws_teardown::TeardownPolicy::default(),
+                )
+            })
+            .await
+            .unwrap_or(None)
+        };
+        let evidence = fenced.evidence(lease_id, vm_id, teardown.as_deref());
+        info!(operation_id = %op.operation_id, %evidence, "§8.3: the stale instance is confirmed gone");
+        let _ = ops
+            .mark_succeeded(
+                &op.operation_id,
+                Some(vm_id),
+                Some(&evidence),
+                Some(worker_node),
+            )
+            .await;
+    } else {
+        let evidence = fenced.evidence(lease_id, vm_id, None);
+        if fenced.outcome() == "unverifiable" {
+            // §8.3 "Untagged instance": the report to the operator. No
+            // operator-facing channel exists for a fence's unassignable
+            // resource yet, so it is this warning and the op's evidence.
+            warn!(
+                operation_id = %op.operation_id,
+                lease_id,
+                vm_id,
+                %evidence,
+                "§8.3: an untagged instance is listed under the stale lease's id; it is \
+                 unverifiable, not terminated, and blocks the replacement until an operator \
+                 resolves it"
+            );
+        } else {
+            warn!(operation_id = %op.operation_id, %evidence, "§8.3: the stale instance is not confirmed gone");
+        }
+        let _ = ops
+            .requeue_recording(&op.operation_id, 15, Some(&evidence), Some(worker_node))
+            .await;
     }
 }
 

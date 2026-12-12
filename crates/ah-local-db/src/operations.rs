@@ -577,6 +577,22 @@ impl<'a> OperationsStore<'a> {
         backoff_secs: i64,
         owner: Option<&str>,
     ) -> OpResult<()> {
+        self.requeue_recording(operation_id, backoff_secs, None, owner).await
+    }
+
+    /// [`requeue`](Self::requeue), also recording `result` (JSON) as the op's
+    /// latest result when it is `Some`: what the attempt found, for an op that
+    /// is retried rather than finished. The substrate fence of
+    /// Task-Resource-Management §8.3 records its owning-lease-tag readings
+    /// here when it cannot confirm the stale instance gone (an untagged
+    /// instance under the lease's id, reported as unverifiable).
+    pub async fn requeue_recording(
+        &self,
+        operation_id: &str,
+        backoff_secs: i64,
+        result: Option<&str>,
+        owner: Option<&str>,
+    ) -> OpResult<()> {
         let now = db_now(self.pool).await?;
         let next = db_now_plus(self.pool, backoff_secs).await?;
         let fence = if owner.is_some() {
@@ -590,13 +606,13 @@ impl<'a> OperationsStore<'a> {
                 r#"
             UPDATE operations
                SET state = 'queued', next_attempt_at = ?, claim_owner = NULL,
-                   claim_deadline = NULL, updated_at = ?
+                   claim_deadline = NULL, result = COALESCE(?, result), updated_at = ?
              WHERE operation_id = ?{fence}
             "#
             ),
         )
         .await?;
-        let mut q = sqlx::query(&sql).bind(&next).bind(&now).bind(operation_id);
+        let mut q = sqlx::query(&sql).bind(&next).bind(result).bind(&now).bind(operation_id);
         if let Some(o) = owner {
             q = q.bind(o);
         }
@@ -715,6 +731,20 @@ impl<'a> OperationsStore<'a> {
                 let s: String = row.try_get("state")?;
                 Ok(OpState::from_str(&s))
             }
+        }
+    }
+
+    /// Read an op's latest recorded result (JSON), `None` when it has none.
+    pub async fn result_of(&self, operation_id: &str) -> OpResult<Option<String>> {
+        let sql = portable(
+            self.pool,
+            "SELECT result FROM operations WHERE operation_id = ?",
+        )
+        .await?;
+        let row = sqlx::query(&sql).bind(operation_id).fetch_optional(self.pool).await?;
+        match row {
+            None => Ok(None),
+            Some(row) => Ok(row.try_get::<Option<String>, _>("result")?),
         }
     }
 
