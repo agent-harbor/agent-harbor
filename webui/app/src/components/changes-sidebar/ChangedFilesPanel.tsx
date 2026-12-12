@@ -22,6 +22,7 @@ import {
   STATUS_TEXT_CLASS,
   statusTone,
 } from '@agent-harbor/webui-shared/components/common/status-tone';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 
 import { FileDiff } from '@agent-harbor/webui-shared/components/task-details/FileDiff';
 import {
@@ -36,6 +37,7 @@ import {
 } from '@agent-harbor/webui-shared/components/task-details/file-types';
 import { SelectionComment, diffLineOf, type SelectedRange } from './SelectionComment';
 import { scrollIntoView } from '@agent-harbor/webui-shared/lib/motion';
+import { changedFilesHeading } from './changes-vm';
 
 export interface DiffRange {
   path: string;
@@ -55,8 +57,10 @@ export interface ChangedFilesPanelProps {
   title?: JSX.Element;
   /** Under the title, e.g. the repository and session. */
   subtitle?: string;
-  /** The state marker beside the title ("running", "waiting for review"). */
+  /** The state marker beside the title ("running", "waiting for review"): its tone's key. */
   status?: string;
+  /** The state marker's text in the current locale; absent: `status` as it is. */
+  statusLabel?: string;
   /** The panel scrolls itself and its header sticks (the Files view). */
   scroll?: boolean;
   /** Sends a diff range comment to the Manager; without it none is offered. */
@@ -104,6 +108,7 @@ export function ChangedFilesPanel(props: ChangedFilesPanelProps): JSX.Element {
       filesChanged: props.files.length,
       linesAdded: added,
       linesRemoved: removed,
+      // The git-style one-line stat, which TaskDiffSummary parses: not shown as text.
       stat: `${props.files.length} files changed, +${added} -${removed}`,
     };
   });
@@ -134,7 +139,7 @@ export function ChangedFilesPanel(props: ChangedFilesPanelProps): JSX.Element {
       class={`cursor-pointer rounded p-1 transition-colors ${
         pinned() ? 'text-brand' : 'text-muted hover:text-primary'
       }`}
-      title={pinned() ? 'Unpin file list' : 'Pin file list'}
+      title={pinned() ? format(t`Unpin file list`) : format(t`Pin file list`)}
       aria-pressed={pinned()}
       data-testid="changed-files-pin"
     >
@@ -157,10 +162,10 @@ export function ChangedFilesPanel(props: ChangedFilesPanelProps): JSX.Element {
   const pinnedList = () => (
     // Narrow, the list sits above the diffs at its own height (max-h-72, it
     // scrolls inside): never shrunk by the scrolling column to a clipped sliver.
-    <div class="flex flex-none flex-col border-b border-bdr @4xl:min-h-0 @4xl:w-72 @4xl:border-b-0 @4xl:border-r">
+    <div class="flex flex-none flex-col border-b border-bdr @4xl:min-h-0 @4xl:w-72 @4xl:border-b-0 @4xl:border-e">
       <div class="flex items-center justify-between px-3 pt-2">
         <span class="text-[11px] font-semibold uppercase tracking-wide text-muted">
-          Changed files
+          {changedFilesHeading()}
         </span>
         {pinButton()}
       </div>
@@ -202,8 +207,12 @@ export function ChangedFilesPanel(props: ChangedFilesPanelProps): JSX.Element {
               fallback={
                 <div class="flex items-center gap-2 border-b border-bdr px-4 py-2 text-xs">
                   <StatusLetter status={file.status} />
-                  <span class="min-w-0 truncate font-mono text-secondary">{file.path}</span>
-                  <span class="ml-auto flex-none text-muted">no diff in the record</span>
+                  <span class="min-w-0 truncate font-mono text-secondary" dir="ltr">
+                    {file.path}
+                  </span>
+                  <span class="ms-auto flex-none text-muted">
+                    {format(t`no diff in the record`)}
+                  </span>
                 </div>
               }
             >
@@ -229,7 +238,7 @@ export function ChangedFilesPanel(props: ChangedFilesPanelProps): JSX.Element {
         )}
       </For>
       <Show when={shown().length === 0 && props.files.length > 0}>
-        <p class="p-4 text-xs text-muted">No files match the current filters.</p>
+        <p class="p-4 text-xs text-muted">{format(t`No files match the current filters.`)}</p>
       </Show>
     </div>
   );
@@ -245,30 +254,34 @@ export function ChangedFilesPanel(props: ChangedFilesPanelProps): JSX.Element {
       >
         <Show when={props.title || props.status}>
           <div class="flex items-center justify-between gap-2">
-            <h2 class="min-w-0 truncate text-sm font-medium text-heading">{props.title}</h2>
+            <h2 class="min-w-0 truncate text-sm font-medium text-heading" dir="auto">
+              {props.title}
+            </h2>
             <Show when={props.status}>
               {status => (
                 <span
                   class={`flex-none text-xs ${STATUS_TEXT_CLASS[statusTone(status())]}`}
                   data-testid="changed-files-status"
                 >
-                  ● {status()}
+                  ● {props.statusLabel ?? status()}
                 </span>
               )}
             </Show>
           </div>
         </Show>
         <Show when={props.subtitle}>
-          <div class="truncate font-mono text-[11px] text-muted">{props.subtitle}</div>
+          <div class="truncate font-mono text-[11px] text-muted" dir="ltr">
+            {props.subtitle}
+          </div>
         </Show>
         {/* No files: no "No changes" selector over nothing; the notice says it. */}
         <Show when={props.files.length > 0}>
           <div class="relative mt-1.5">
             <button
               type="button"
-              class="flex w-full items-center overflow-hidden rounded-md border border-bdr-interactive bg-surface-inset text-left transition-colors hover:border-brand/60"
+              class="flex w-full items-center overflow-hidden rounded-md border border-bdr-interactive bg-surface-inset text-start transition-colors hover:border-brand/60"
               onClick={() => setListOpen(v => !v)}
-              title="Show the changed files"
+              title={format(t`Show the changed files`)}
               aria-expanded={listOpen() || pinned()}
               data-testid="changed-files-summary"
             >
@@ -293,12 +306,12 @@ export function ChangedFilesPanel(props: ChangedFilesPanelProps): JSX.Element {
             </button>
             <Show when={listOpen() && !pinned()}>
               <div
-                class="popup-surface absolute left-0 right-0 z-30 mt-1"
+                class="popup-surface absolute inset-x-0 z-30 mt-1"
                 data-testid="changed-files-popup"
               >
                 <div class="flex items-center justify-between border-b border-bdr px-3 py-1.5">
                   <span class="text-[11px] font-semibold uppercase tracking-wide text-muted">
-                    Changed files
+                    {changedFilesHeading()}
                   </span>
                   {pinButton()}
                 </div>
@@ -315,9 +328,11 @@ export function ChangedFilesPanel(props: ChangedFilesPanelProps): JSX.Element {
                       >
                         <span class="flex min-w-0 items-center gap-2">
                           <StatusLetter status={file.status} />
-                          <span class="truncate">{file.path}</span>
+                          <span class="truncate" dir="ltr">
+                            {file.path}
+                          </span>
                         </span>
-                        <LineCounts file={file} class="ml-2 flex-shrink-0" />
+                        <LineCounts file={file} class="ms-2 flex-shrink-0" />
                       </button>
                     )}
                   </For>

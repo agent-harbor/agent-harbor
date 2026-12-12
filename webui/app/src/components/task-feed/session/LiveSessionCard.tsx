@@ -14,6 +14,7 @@
 
 import { Show, createMemo, createResource, createSignal, type JSX } from 'solid-js';
 import { Modal } from '@agent-harbor/webui-shared/components/common/Modal';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 
 import { type Session } from '../../../lib/api.js';
 import { useSessionCardServices } from '../../../contexts/SessionCardServicesContext';
@@ -53,18 +54,19 @@ function copyToClipboard(text: string): Promise<void> {
     return navigator.clipboard.writeText(text);
   }
   if (typeof document === 'undefined') {
-    return Promise.reject(new Error('Clipboard API is not available.'));
+    return Promise.reject(new Error(format(t`Clipboard API is not available.`)));
   }
   const textarea = document.createElement('textarea');
   textarea.value = text;
   textarea.setAttribute('readonly', '');
   textarea.style.position = 'fixed';
   textarea.style.left = '-9999px';
+
   document.body.appendChild(textarea);
   textarea.select();
   try {
     if (!document.execCommand('copy')) {
-      throw new Error('Clipboard copy command was rejected.');
+      throw new Error(format(t`Clipboard copy command was rejected.`));
     }
     return Promise.resolve();
   } catch (error) {
@@ -111,7 +113,10 @@ export const LiveSessionCard = (props: LiveSessionCardProps) => {
   const openShareDialog = () => {
     const scope = defaultShareScope();
     if (scope === null) {
-      addToast('error', 'This task does not have an AgentHarborFS branch or snapshot to share.');
+      addToast(
+        'error',
+        format(t`This task does not have an AgentHarborFS branch or snapshot to share.`),
+      );
       return;
     }
     setShareDialog({
@@ -131,7 +136,10 @@ export const LiveSessionCard = (props: LiveSessionCardProps) => {
     if (!identifier) {
       setShareDialog({
         ...dialog,
-        error: `No ${dialog.scope} identifier is available for this task.`,
+        error:
+          dialog.scope === 'branch'
+            ? format(t`No branch identifier is available for this task.`)
+            : format(t`No snapshot identifier is available for this task.`),
       });
       return;
     }
@@ -173,12 +181,12 @@ export const LiveSessionCard = (props: LiveSessionCardProps) => {
     try {
       await copyToClipboard(dialog.url);
       setShareDialog({ ...dialog, copied: true });
-      addToast('success', 'Share URL copied to clipboard.');
+      addToast('success', format(t`Share URL copied to clipboard.`));
     } catch (error) {
       setShareDialog({
         ...dialog,
         copied: false,
-        error: error instanceof Error ? error.message : 'Failed to copy share URL.',
+        error: error instanceof Error ? error.message : format(t`Failed to copy share URL.`),
       });
     }
   };
@@ -260,12 +268,12 @@ export const LiveSessionCard = (props: LiveSessionCardProps) => {
       <Show when={shareDialog()}>
         {dialog => (
           <Modal
-            title="Share task"
+            title={format(t`Share task`)}
             subtitle={session().prompt}
             onClose={() => setShareDialog(null)}
             size="sm"
             testId="share-task-dialog"
-            closeLabel="Close share dialog"
+            closeLabel={format(t`Close share dialog`)}
             footer={
               <>
                 <button
@@ -275,7 +283,7 @@ export const LiveSessionCard = (props: LiveSessionCardProps) => {
                   onClick={() => void createShareUrl()}
                   data-testid="share-create-button"
                 >
-                  {dialog().isCreating ? 'Creating...' : 'Create URL'}
+                  {dialog().isCreating ? format(t`Creating...`) : format(t`Create URL`)}
                 </button>
                 <button
                   type="button"
@@ -284,7 +292,7 @@ export const LiveSessionCard = (props: LiveSessionCardProps) => {
                   onClick={() => void copyShareUrl()}
                   data-testid="share-copy-button"
                 >
-                  {dialog().copied ? 'Copied' : 'Copy'}
+                  {dialog().copied ? format(t`Copied`) : format(t({ ctx: 'verb' })`Copy`)}
                 </button>
               </>
             }
@@ -292,7 +300,7 @@ export const LiveSessionCard = (props: LiveSessionCardProps) => {
             <div class="space-y-4">
               <div>
                 <label class="mb-1 block text-xs font-medium text-secondary" for="share-scope">
-                  Scope
+                  {format(t({ ctx: 'share scope' })`Scope`)}
                 </label>
                 <select
                   id="share-scope"
@@ -310,10 +318,10 @@ export const LiveSessionCard = (props: LiveSessionCardProps) => {
                   }
                 >
                   <option value="branch" disabled={!shareableScopes().branch}>
-                    Branch
+                    {format(t({ ctx: 'share scope' })`Branch`)}
                   </option>
                   <option value="snapshot" disabled={!shareableScopes().snapshot}>
-                    Snapshot
+                    {format(t({ ctx: 'share scope' })`Snapshot`)}
                   </option>
                 </select>
               </div>
@@ -321,10 +329,13 @@ export const LiveSessionCard = (props: LiveSessionCardProps) => {
               <div>
                 <div class="mb-1 flex items-center justify-between gap-3">
                   <label class="text-xs font-medium text-secondary" for="share-ttl">
-                    TTL
+                    {format(t({ comment: 'time to live of a share link' })`TTL`)}
                   </label>
                   <span class="text-xs text-muted" data-testid="share-ttl-value">
-                    {dialog().ttlHours}h
+                    {(() => {
+                      const hours = dialog().ttlHours;
+                      return format(t({ comment: 'a duration in hours, abbreviated' })`${hours}h`);
+                    })()}
                   </span>
                 </div>
                 <input
@@ -355,6 +366,7 @@ export const LiveSessionCard = (props: LiveSessionCardProps) => {
                 {url => (
                   <textarea
                     data-testid="share-url-output"
+                    dir="ltr"
                     readOnly
                     rows="3"
                     class="w-full resize-none rounded-md border border-bdr-interactive bg-surface-input p-2 font-mono text-xs text-primary"
@@ -366,7 +378,10 @@ export const LiveSessionCard = (props: LiveSessionCardProps) => {
 
               <Show when={dialog().error}>
                 {message => (
-                  <p class="rounded-md border border-status-error/40 bg-status-error-bg px-2 py-1.5 text-xs text-status-error-text">
+                  <p
+                    class="rounded-md border border-status-error/40 bg-status-error-bg px-2 py-1.5 text-xs text-status-error-text"
+                    dir="auto"
+                  >
                     {message()}
                   </p>
                 )}

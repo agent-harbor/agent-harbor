@@ -10,6 +10,7 @@
  */
 
 import type { Milestone, MilestoneStatus } from '@agent-harbor/webui-shared/viewmodel/milestone-vm';
+import { format, t, tn } from '@agent-harbor/webui-shared/l10n';
 
 import type { LoadedSpecDocument } from './spec-document';
 
@@ -119,14 +120,26 @@ export function diffMilestonePlans(
     const details: string[] = [];
     const bs = before.statusText.get(m.id) ?? b.status;
     const as = after.statusText.get(m.id) ?? m.status;
+    // The statuses as the file writes them (`:status:` values).
     if (bs !== as) details.push(`${bs.replace(/_/g, ' ')} → ${as.replace(/_/g, ' ')}`);
     const done = (x: Milestone) => new Set(x.deliverables.filter(d => d.done).map(d => d.text));
-    const ticked = [...done(m)].filter(t => !done(b).has(t)).length;
-    if (ticked) details.push(`${ticked} deliverable${ticked === 1 ? '' : 's'} done`);
+    const ticked = [...done(m)].filter(text => !done(b).has(text)).length;
+    if (ticked) {
+      const count = ticked;
+      details.push(
+        format(tn('{$count} deliverable done', '{$count} deliverables done', { count })),
+      );
+    }
     const texts = new Set(b.deliverables.map(d => d.text));
     const added = m.deliverables.filter(d => !texts.has(d.text)).length;
-    if (added) details.push(`${added} deliverable${added === 1 ? '' : 's'} added`);
-    if (b.title !== m.title) details.push('renamed');
+    if (added) {
+      const count = added;
+      details.push(
+        format(tn('{$count} deliverable added', '{$count} deliverables added', { count })),
+      );
+    }
+    if (b.title !== m.title) details.push(format(t({ ctx: 'milestone change' })`renamed`));
+
     if (details.length) out.set(m.id, { kind: 'modified', details });
   }
   for (const b of before.milestones) {

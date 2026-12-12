@@ -24,7 +24,9 @@ import {
 
 import type { FileChange } from '../changes-api';
 import type { UiActionsApi } from '../ui-actions';
-import { toModifiedFile } from '../changes-vm';
+import { fileStatusText, toModifiedFile } from '../changes-vm';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
+
 import { SIDEBAR_CARD } from '../AreqCard';
 import { ChangedFilesPanel } from '../ChangedFilesPanel';
 import { rendererFor, hasSpecializedRenderer, type SpecRenderContext } from './registry';
@@ -101,17 +103,21 @@ export function SpecDocumentView(props: SpecDocumentViewProps): JSX.Element {
             data-testid="spec-document-back"
             onClick={() => props.onBack()}
           >
-            ← Specs
+            <span class="inline-block rtl:-scale-x-100" aria-hidden="true">
+              ←
+            </span>{' '}
+            {format(t({ comment: 'back to the list of spec documents' })`Specs`)}
           </button>
           <span
             class="min-w-0 flex-1 truncate font-mono text-xs text-heading"
+            dir="ltr"
             title={props.doc.key}
           >
             {props.doc.key}
           </span>
         </div>
         <div class="flex flex-wrap items-center gap-2">
-          <div class="segmented" role="tablist" aria-label="Document view">
+          <div class="segmented" role="tablist" aria-label={format(t`Document view`)}>
             <For each={['rendered', 'diff', 'source'] as const}>
               {m => (
                 <button
@@ -125,16 +131,18 @@ export function SpecDocumentView(props: SpecDocumentViewProps): JSX.Element {
                   {m === 'rendered'
                     ? specialized()
                       ? renderer().label
-                      : 'Rendered'
+                      : format(t({ ctx: 'document view' })`Rendered`)
                     : m === 'diff'
-                      ? 'Diff'
-                      : 'Source'}
+                      ? format(t({ ctx: 'document view' })`Diff`)
+                      : format(t({ ctx: 'document view' })`Source`)}
                 </button>
               )}
             </For>
           </div>
           <Show when={props.branchLabel}>
-            <span class="min-w-0 truncate text-[11px] text-muted">{props.branchLabel}</span>
+            <span class="min-w-0 truncate text-[11px] text-muted" dir="ltr">
+              {props.branchLabel}
+            </span>
           </Show>
         </div>
       </header>
@@ -144,8 +152,10 @@ export function SpecDocumentView(props: SpecDocumentViewProps): JSX.Element {
           class="rounded-md border border-status-warning/40 bg-status-warning-bg px-2.5 py-1.5 text-xs"
           data-testid="spec-document-errors"
         >
-          <p class="font-medium text-status-warning-text">Some files could not be read</p>
-          <ul class="font-mono text-[11px] text-secondary">
+          <p class="font-medium text-status-warning-text">
+            {format(t`Some files could not be read`)}
+          </p>
+          <ul class="font-mono text-[11px] text-secondary" dir="ltr">
             <For each={loaded()!.errors}>
               {e => (
                 <li>
@@ -168,19 +178,27 @@ export function SpecDocumentView(props: SpecDocumentViewProps): JSX.Element {
           />
         </Match>
         <Match when={loaded.loading && !loaded()}>
-          <p class="p-2 text-xs text-muted">Loading the document…</p>
+          <p class="p-2 text-xs text-muted">{format(t`Loading the document…`)}</p>
         </Match>
         <Match when={loaded.error}>
           <p class="p-2 text-xs text-status-error-text">
-            The document could not be loaded: {String(loaded.error)}
+            {(() => {
+              const reason = String(loaded.error);
+              return format(
+                t({
+                  comment: 'reason: the error, as reported',
+                })`The document could not be loaded: ${reason}`,
+              );
+            })()}
           </p>
         </Match>
         <Match when={mode() === 'source' && loaded()}>
           <div class="flex flex-col gap-1.5" data-testid="spec-document-source">
             <Show when={sources().length > 1}>
               <select
-                class="h-7 w-full min-w-0 pl-2 font-mono text-xs"
-                aria-label="File"
+                class="h-7 w-full min-w-0 ps-2 font-mono text-xs"
+                dir="ltr"
+                aria-label={format(t({ ctx: 'a file to show' })`File`)}
                 data-testid="spec-document-source-file"
                 value={source()?.path ?? ''}
                 onChange={e => setSourcePath(e.currentTarget.value)}
@@ -189,13 +207,14 @@ export function SpecDocumentView(props: SpecDocumentViewProps): JSX.Element {
                   {f => (
                     <option value={f.path}>
                       {f.path.slice(props.doc.key.length + 1) || f.path}
-                      {f.status === 'unchanged' ? '' : ` (${f.status})`}
+                      {f.status === 'unchanged' ? '' : ` (${fileStatusText(f.status)})`}
                     </option>
                   )}
                 </For>
               </select>
             </Show>
             <pre
+              dir="ltr"
               class="overflow-x-auto whitespace-pre rounded-lg border border-bdr-subtle bg-surface-inset p-2.5 font-mono text-xs leading-5 text-primary"
               data-testid="spec-document-source-text"
               data-path={source()?.path}

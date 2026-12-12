@@ -14,6 +14,7 @@
 import { For, Show, createSignal, onCleanup, onMount, type JSX } from 'solid-js';
 import { Portal } from 'solid-js/web';
 import { CommentComposer } from '@agent-harbor/webui-shared/components/common/CommentComposer';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 
 // The one comment composer lives in shared (the feature catalog uses it too).
 export {
@@ -307,7 +308,7 @@ export function SelectionComment<T>(props: SelectionCommentProps<T>): JSX.Elemen
                   onMouseDown={e => e.preventDefault()}
                   onClick={openPopover}
                 >
-                  + Comment
+                  {format(t({ comment: 'adds a comment on the selected text' })`+ Comment`)}
                 </button>
               }
             >
@@ -315,7 +316,7 @@ export function SelectionComment<T>(props: SelectionCommentProps<T>): JSX.Elemen
                 class="popup-surface fixed z-50 p-2.5 text-xs"
                 style={popoverPlacement(p().at)}
                 role="dialog"
-                aria-label="Comment on the selection"
+                aria-label={format(t`Comment on the selection`)}
                 data-testid="selection-comment-popover"
               >
                 <CommentComposer
