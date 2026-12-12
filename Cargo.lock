@@ -1263,6 +1263,7 @@ version = "0.6.19"
 dependencies = [
  "ah-core",
  "ah-domain-types",
+ "ah-l10n",
  "ah-macos-install-check",
  "ah-mux",
  "ah-mux-core",
@@ -5387,6 +5388,7 @@ dependencies = [
  "ah-hang-diag",
  "ah-intents",
  "ah-ipc",
+ "ah-l10n",
  "ah-llm-cost",
  "ah-llm-traffic",
  "ah-llm-usage",

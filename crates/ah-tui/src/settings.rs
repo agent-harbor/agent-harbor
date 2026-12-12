@@ -359,300 +359,190 @@ pub enum KeyboardOperation {
 }
 
 impl KeyboardOperation {
-    /// Get the localization key for this operation
+    /// The operation's message ID in the `tui` catalog
+    /// (`tui-keyboard-<operation>`), derived from [`Self::description`] so it
+    /// cannot drift from the catalog (specs/Localization.md § TUI).
     pub fn localization_key(&self) -> &'static str {
-        match self {
-            KeyboardOperation::MoveToBeginningOfLine => "shortcut-move-to-beginning-of-line",
-            KeyboardOperation::MoveToEndOfLine => "shortcut-move-to-end-of-line",
-            KeyboardOperation::MoveForwardOneCharacter => "shortcut-move-forward-one-character",
-            KeyboardOperation::MoveBackwardOneCharacter => "shortcut-move-backward-one-character",
-            KeyboardOperation::MoveToNextLine => "shortcut-move-to-next-line",
-            KeyboardOperation::MoveToPreviousLine => "shortcut-move-to-previous-line",
-            KeyboardOperation::MoveForwardOneWord => "shortcut-move-forward-one-word",
-            KeyboardOperation::MoveBackwardOneWord => "shortcut-move-backward-one-word",
-            KeyboardOperation::MoveToBeginningOfSentence => {
-                "shortcut-move-to-beginning-of-sentence"
-            }
-            KeyboardOperation::MoveToEndOfSentence => "shortcut-move-to-end-of-sentence",
-            KeyboardOperation::ScrollDownOneScreen => "shortcut-scroll-down-one-screen",
-            KeyboardOperation::ScrollUpOneScreen => "shortcut-scroll-up-one-screen",
-            KeyboardOperation::RecenterScreenOnCursor => "shortcut-recenter-screen-on-cursor",
-            KeyboardOperation::MoveToBeginningOfDocument => {
-                "shortcut-move-to-beginning-of-document"
-            }
-            KeyboardOperation::MoveToEndOfDocument => "shortcut-move-to-end-of-document",
-            KeyboardOperation::MoveToBeginningOfParagraph => {
-                "shortcut-move-to-beginning-of-paragraph"
-            }
-            KeyboardOperation::MoveToEndOfParagraph => "shortcut-move-to-end-of-paragraph",
-            KeyboardOperation::GoToLineNumber => "shortcut-go-to-line-number",
-            KeyboardOperation::MoveToMatchingParenthesis => "shortcut-move-to-matching-parenthesis",
-            KeyboardOperation::DeleteCharacterForward => "shortcut-delete-character-forward",
-            KeyboardOperation::DeleteCharacterBackward => "shortcut-delete-character-backward",
-            KeyboardOperation::DeleteWordForward => "shortcut-delete-word-forward",
-            KeyboardOperation::DeleteWordBackward => "shortcut-delete-word-backward",
-            KeyboardOperation::DeleteToEndOfLine => "shortcut-delete-to-end-of-line",
-            KeyboardOperation::Cut => "shortcut-cut",
-            KeyboardOperation::Copy => "shortcut-copy",
-            KeyboardOperation::Paste => "shortcut-paste",
-            KeyboardOperation::CycleThroughClipboard => "shortcut-cycle-through-clipboard",
-            KeyboardOperation::TransposeCharacters => "shortcut-transpose-characters",
-            KeyboardOperation::TransposeWords => "shortcut-transpose-words",
-            KeyboardOperation::Undo => "shortcut-undo",
-            KeyboardOperation::Redo => "shortcut-redo",
-            KeyboardOperation::OpenNewLine => "shortcut-open-new-line",
-            KeyboardOperation::IndentOrComplete => "shortcut-indent-or-complete",
-            KeyboardOperation::MoveToNextField => "shortcut-move-to-next-field",
-            KeyboardOperation::MoveToPreviousField => "shortcut-move-to-previous-field",
-            KeyboardOperation::DeleteToBeginningOfLine => "shortcut-delete-to-beginning-of-line",
-            KeyboardOperation::DismissOverlay => "shortcut-dismiss-overlay",
-            KeyboardOperation::ToggleInsertMode => "shortcut-toggle-insert-mode",
-            KeyboardOperation::IncrementValue => "shortcut-increment-value",
-            KeyboardOperation::DecrementValue => "shortcut-decrement-value",
-            KeyboardOperation::UppercaseWord => "shortcut-uppercase-word",
-            KeyboardOperation::LowercaseWord => "shortcut-lowercase-word",
-            KeyboardOperation::CapitalizeWord => "shortcut-capitalize-word",
-            KeyboardOperation::JustifyParagraph => "shortcut-justify-paragraph",
-            KeyboardOperation::JoinLines => "shortcut-join-lines",
-            KeyboardOperation::MoveToNextSnapshot => "shortcut-move-to-next-snapshot",
-            KeyboardOperation::MoveToPreviousSnapshot => "shortcut-move-to-previous-snapshot",
-            KeyboardOperation::Bold => "shortcut-bold",
-            KeyboardOperation::Italic => "shortcut-italic",
-            KeyboardOperation::Underline => "shortcut-underline",
-            KeyboardOperation::ToggleComment => "shortcut-toggle-comment",
-            KeyboardOperation::DuplicateLineSelection => "shortcut-duplicate-line-selection",
-            KeyboardOperation::MoveLineUp => "shortcut-move-line-up",
-            KeyboardOperation::MoveLineDown => "shortcut-move-line-down",
-            KeyboardOperation::IndentRegion => "shortcut-indent-region",
-            KeyboardOperation::DedentRegion => "shortcut-dedent-region",
-            KeyboardOperation::IncrementalSearchForward => "shortcut-incremental-search-forward",
-            KeyboardOperation::IncrementalSearchBackward => "shortcut-incremental-search-backward",
-            KeyboardOperation::FindAndReplace => "shortcut-find-and-replace",
-            KeyboardOperation::FindAndReplaceWithRegex => "shortcut-find-and-replace-with-regex",
-            KeyboardOperation::FindNext => "shortcut-find-next",
-            KeyboardOperation::FindPrevious => "shortcut-find-previous",
-            KeyboardOperation::SetMark => "shortcut-set-mark",
-            KeyboardOperation::SelectAll => "shortcut-select-all",
-            KeyboardOperation::SelectWordUnderCursor => "shortcut-select-word-under-cursor",
-            KeyboardOperation::NavigateUp => "shortcut-navigate-up",
-            KeyboardOperation::NavigateDown => "shortcut-navigate-down",
-            KeyboardOperation::NavigateLeft => "shortcut-navigate-left",
-            KeyboardOperation::NavigateRight => "shortcut-navigate-right",
-            KeyboardOperation::DraftNewTask => "shortcut-draft-new-task",
-            KeyboardOperation::NewConversation => "shortcut-new-conversation",
-            KeyboardOperation::ShowLaunchOptions => "shortcut-show-launch-options",
-            KeyboardOperation::LaunchAndFocus => "shortcut-launch-and-focus",
-            KeyboardOperation::LaunchInSplitView => "shortcut-launch-in-split-view",
-            KeyboardOperation::LaunchInSplitViewAndFocus => {
-                "shortcut-launch-in-split-view-and-focus"
-            }
-            KeyboardOperation::LaunchInHorizontalSplit => "shortcut-launch-in-horizontal-split",
-            KeyboardOperation::LaunchInVerticalSplit => "shortcut-launch-in-vertical-split",
-            KeyboardOperation::ActivateCurrentItem => "shortcut-activate-current-item",
-            KeyboardOperation::DeleteCurrentTask => "shortcut-delete-current-task",
-            KeyboardOperation::ShareSession => "shortcut-share-session",
-            KeyboardOperation::OpenAccountLimits => "shortcut-open-account-limits",
-            KeyboardOperation::FocusDashboard => "shortcut-focus-dashboard",
-            KeyboardOperation::CloseSessionToDashboard => "shortcut-close-session-to-dashboard",
-            KeyboardOperation::OpenRepositorySwitcher => "shortcut-open-repository-switcher",
-            KeyboardOperation::OpenBranchSwitcher => "shortcut-open-branch-switcher",
-            KeyboardOperation::ToggleContextSidebar => "shortcut-toggle-context-sidebar",
-            KeyboardOperation::CycleVerbosity => "shortcut-cycle-verbosity",
-            KeyboardOperation::ShowContextBreakdown => "shortcut-show-context-breakdown",
-            KeyboardOperation::ShowCostBreakdown => "shortcut-show-cost-breakdown",
-            KeyboardOperation::ShowVersionPopup => "shortcut-show-version-popup",
-            KeyboardOperation::ShowAccountPopup => "shortcut-show-account-popup",
-            KeyboardOperation::ToggleRealCost => "shortcut-toggle-real-cost",
-            KeyboardOperation::ToggleAgentActivityUi => "shortcut-toggle-agent-activity-ui",
-            KeyboardOperation::OpenViewSwitcher => "shortcut-open-view-switcher",
-            KeyboardOperation::ShowExecutionFollower => "shortcut-show-execution-follower",
-            KeyboardOperation::AhLeader => "shortcut-ah-leader",
-            KeyboardOperation::OpenCommandPalette => "shortcut-open-command-palette",
-            KeyboardOperation::SwitchToAhTui => "shortcut-switch-to-ah-tui",
-            KeyboardOperation::OpenWorkspaceTerminal => "shortcut-open-workspace-terminal",
-            KeyboardOperation::OpenWorkspaceChanges => "shortcut-open-workspace-changes",
-            KeyboardOperation::OpenWorkspaceEditor => "shortcut-open-workspace-editor",
-            KeyboardOperation::OpenNewWorkspaceTerminal => "shortcut-open-new-workspace-terminal",
-            KeyboardOperation::OpenNewWorkspaceChanges => "shortcut-open-new-workspace-changes",
-            KeyboardOperation::OpenNewWorkspaceEditor => "shortcut-open-new-workspace-editor",
-            KeyboardOperation::InboxNext => "shortcut-inbox-next",
-            KeyboardOperation::InboxPrev => "shortcut-inbox-prev",
-            KeyboardOperation::ShowRecordedChanges => "shortcut-show-recorded-changes",
-            KeyboardOperation::ScrollUpThreeLines => "shortcut-scroll-up-three-lines",
-            KeyboardOperation::ScrollDownThreeLines => "shortcut-scroll-down-three-lines",
-            // AH Multiplexer - Pane Operations
-            KeyboardOperation::MuxSplitHorizontal => "shortcut-mux-split-horizontal",
-            KeyboardOperation::MuxSplitVertical => "shortcut-mux-split-vertical",
-            KeyboardOperation::MuxFocusLeft => "shortcut-mux-focus-left",
-            KeyboardOperation::MuxFocusRight => "shortcut-mux-focus-right",
-            KeyboardOperation::MuxFocusUp => "shortcut-mux-focus-up",
-            KeyboardOperation::MuxFocusDown => "shortcut-mux-focus-down",
-            KeyboardOperation::MuxCloseFocusedPane => "shortcut-mux-close-focused-pane",
-            KeyboardOperation::MuxToggleZoom => "shortcut-mux-toggle-zoom",
-            // AH Multiplexer - Tab Operations
-            KeyboardOperation::MuxNewTab => "shortcut-mux-new-tab",
-            KeyboardOperation::MuxCloseTab => "shortcut-mux-close-tab",
-            KeyboardOperation::MuxNextTab => "shortcut-mux-next-tab",
-            KeyboardOperation::MuxPreviousTab => "shortcut-mux-previous-tab",
-            KeyboardOperation::MuxSwitchToTab1 => "shortcut-mux-switch-to-tab-1",
-            KeyboardOperation::MuxSwitchToTab2 => "shortcut-mux-switch-to-tab-2",
-            KeyboardOperation::MuxSwitchToTab3 => "shortcut-mux-switch-to-tab-3",
-            KeyboardOperation::MuxSwitchToTab4 => "shortcut-mux-switch-to-tab-4",
-            KeyboardOperation::MuxSwitchToTab5 => "shortcut-mux-switch-to-tab-5",
-            KeyboardOperation::MuxSwitchToTab6 => "shortcut-mux-switch-to-tab-6",
-            KeyboardOperation::MuxSwitchToTab7 => "shortcut-mux-switch-to-tab-7",
-            KeyboardOperation::MuxSwitchToTab8 => "shortcut-mux-switch-to-tab-8",
-            KeyboardOperation::MuxSwitchToTab9 => "shortcut-mux-switch-to-tab-9",
-        }
+        self.description()
+            .catalog_id()
+            .expect("a keyboard operation's description is a catalog message")
     }
 
     /// Get the default English description for this operation
-    pub fn english_description(&self) -> &'static str {
+    /// The operation's description, as the TUI shows it in its shortcut help
+    /// and hints: a `tui` message (specs/Localization.md § TUI).
+    pub fn description(&self) -> ah_l10n::Msg {
+        use crate::l10n::msg::tui;
         match self {
-            KeyboardOperation::MoveToBeginningOfLine => "Move cursor to beginning of line",
-            KeyboardOperation::MoveToEndOfLine => "Move cursor to end of line",
-            KeyboardOperation::MoveForwardOneCharacter => "Move cursor forward one character",
-            KeyboardOperation::MoveBackwardOneCharacter => "Move cursor backward one character",
-            KeyboardOperation::MoveToNextLine => "Move cursor to next line",
-            KeyboardOperation::MoveToPreviousLine => "Move cursor to previous line",
-            KeyboardOperation::MoveForwardOneWord => "Move cursor forward one word",
-            KeyboardOperation::MoveBackwardOneWord => "Move cursor backward one word",
-            KeyboardOperation::MoveToBeginningOfSentence => "Move cursor to beginning of sentence",
-            KeyboardOperation::MoveToEndOfSentence => "Move cursor to end of sentence",
-            KeyboardOperation::ScrollDownOneScreen => "Scroll viewport down",
-            KeyboardOperation::ScrollUpOneScreen => "Scroll viewport up",
-            KeyboardOperation::RecenterScreenOnCursor => "Recenter screen on cursor",
-            KeyboardOperation::MoveToBeginningOfDocument => "Move cursor to beginning of document",
-            KeyboardOperation::MoveToEndOfDocument => "Move cursor to end of document",
+            KeyboardOperation::MoveToBeginningOfLine => tui::keyboard_move_to_beginning_of_line(),
+            KeyboardOperation::MoveToEndOfLine => tui::keyboard_move_to_end_of_line(),
+            KeyboardOperation::MoveForwardOneCharacter => {
+                tui::keyboard_move_forward_one_character()
+            }
+            KeyboardOperation::MoveBackwardOneCharacter => {
+                tui::keyboard_move_backward_one_character()
+            }
+            KeyboardOperation::MoveToNextLine => tui::keyboard_move_to_next_line(),
+            KeyboardOperation::MoveToPreviousLine => tui::keyboard_move_to_previous_line(),
+            KeyboardOperation::MoveForwardOneWord => tui::keyboard_move_forward_one_word(),
+            KeyboardOperation::MoveBackwardOneWord => tui::keyboard_move_backward_one_word(),
+            KeyboardOperation::MoveToBeginningOfSentence => {
+                tui::keyboard_move_to_beginning_of_sentence()
+            }
+            KeyboardOperation::MoveToEndOfSentence => tui::keyboard_move_to_end_of_sentence(),
+            KeyboardOperation::ScrollDownOneScreen => tui::keyboard_scroll_down_one_screen(),
+            KeyboardOperation::ScrollUpOneScreen => tui::keyboard_scroll_up_one_screen(),
+            KeyboardOperation::RecenterScreenOnCursor => tui::keyboard_recenter_screen_on_cursor(),
+            KeyboardOperation::MoveToBeginningOfDocument => {
+                tui::keyboard_move_to_beginning_of_document()
+            }
+            KeyboardOperation::MoveToEndOfDocument => tui::keyboard_move_to_end_of_document(),
             KeyboardOperation::MoveToBeginningOfParagraph => {
-                "Move cursor to beginning of paragraph"
+                tui::keyboard_move_to_beginning_of_paragraph()
             }
-            KeyboardOperation::MoveToEndOfParagraph => "Move cursor to end of paragraph",
-            KeyboardOperation::GoToLineNumber => "Open go to line dialog",
-            KeyboardOperation::MoveToMatchingParenthesis => "Jump to matching parenthesis",
-            KeyboardOperation::DeleteCharacterForward => "Delete character forward",
-            KeyboardOperation::DeleteCharacterBackward => "Delete character backward",
-            KeyboardOperation::DeleteWordForward => "Delete word forward",
-            KeyboardOperation::DeleteWordBackward => "Delete word backward",
-            KeyboardOperation::DeleteToEndOfLine => "Delete to end of line",
-            KeyboardOperation::Cut => "Cut selection",
-            KeyboardOperation::Copy => "Copy selection",
-            KeyboardOperation::Paste => "Paste",
-            KeyboardOperation::CycleThroughClipboard => "Cycle clipboard entries",
-            KeyboardOperation::TransposeCharacters => "Transpose characters",
-            KeyboardOperation::TransposeWords => "Transpose words",
-            KeyboardOperation::Undo => "Undo last edit",
-            KeyboardOperation::Redo => "Redo last edit",
-            KeyboardOperation::OpenNewLine => "New line",
-            KeyboardOperation::IndentOrComplete => "Launch task",
-            KeyboardOperation::MoveToNextField => "Next field",
-            KeyboardOperation::MoveToPreviousField => "Previous field",
-            KeyboardOperation::DeleteToBeginningOfLine => "Delete to beginning of line",
-            KeyboardOperation::DismissOverlay => "Quit",
-            KeyboardOperation::ToggleInsertMode => "Toggle insert/overwrite mode",
-            KeyboardOperation::IncrementValue => "Increment value",
-            KeyboardOperation::DecrementValue => "Decrement value",
-            KeyboardOperation::UppercaseWord => "Uppercase word",
-            KeyboardOperation::LowercaseWord => "Lowercase word",
-            KeyboardOperation::CapitalizeWord => "Capitalize word",
-            KeyboardOperation::JustifyParagraph => "Justify paragraph",
-            KeyboardOperation::JoinLines => "Join lines",
-            KeyboardOperation::MoveToNextSnapshot => "Move to next snapshot",
-            KeyboardOperation::MoveToPreviousSnapshot => "Move to previous snapshot",
-            KeyboardOperation::Bold => "Toggle bold formatting",
-            KeyboardOperation::Italic => "Toggle italic formatting",
-            KeyboardOperation::Underline => "Toggle underline formatting",
-            KeyboardOperation::ToggleComment => "Toggle comment",
-            KeyboardOperation::DuplicateLineSelection => "Duplicate line or selection",
-            KeyboardOperation::MoveLineUp => "Move line up",
-            KeyboardOperation::MoveLineDown => "Move line down",
-            KeyboardOperation::IndentRegion => "Indent region",
-            KeyboardOperation::DedentRegion => "Dedent region",
-            KeyboardOperation::IncrementalSearchForward => "Search tasks",
-            KeyboardOperation::IncrementalSearchBackward => "Incremental search backward",
-            KeyboardOperation::FindAndReplace => "Find and replace",
-            KeyboardOperation::FindAndReplaceWithRegex => "Find and replace with regex",
-            KeyboardOperation::FindNext => "Find next match",
-            KeyboardOperation::FindPrevious => "Find previous match",
-            KeyboardOperation::SetMark => "Set mark for selection",
-            KeyboardOperation::SelectAll => "Select all text",
-            KeyboardOperation::SelectWordUnderCursor => "Select word under cursor",
-            KeyboardOperation::NavigateUp => "Navigate up",
-            KeyboardOperation::NavigateDown => "Navigate down",
-            KeyboardOperation::NavigateLeft => "Navigate left",
-            KeyboardOperation::NavigateRight => "Navigate right",
-            KeyboardOperation::DraftNewTask => "New task",
-            KeyboardOperation::NewConversation => "New conversation",
-            KeyboardOperation::ShowLaunchOptions => "Launch options",
-            KeyboardOperation::LaunchAndFocus => "Launch task and focus",
-            KeyboardOperation::LaunchInSplitView => "Launch task in split view",
-            KeyboardOperation::LaunchInSplitViewAndFocus => "Launch task in split view and focus",
-            KeyboardOperation::LaunchInHorizontalSplit => "Launch task in horizontal split",
-            KeyboardOperation::LaunchInVerticalSplit => "Launch task in vertical split",
-            KeyboardOperation::ActivateCurrentItem => "Launch task",
-            KeyboardOperation::DeleteCurrentTask => "Delete current task",
-            KeyboardOperation::ShareSession => "Share session",
-            KeyboardOperation::OpenAccountLimits => "Account limits",
-            KeyboardOperation::FocusDashboard => "Dashboard",
-            KeyboardOperation::CloseSessionToDashboard => "Close session, return to dashboard",
-            KeyboardOperation::OpenRepositorySwitcher => "Open repository switcher",
-            KeyboardOperation::OpenBranchSwitcher => "Open branch switcher",
-            KeyboardOperation::ToggleContextSidebar => "Toggle the context sidebar",
-            KeyboardOperation::CycleVerbosity => "Cycle the activity verbosity",
-            KeyboardOperation::ShowContextBreakdown => "Show the context breakdown",
-            KeyboardOperation::ShowCostBreakdown => "Show the session cost",
-            KeyboardOperation::ShowVersionPopup => "Show the Agent Harbor versions",
-            KeyboardOperation::ShowAccountPopup => "Show the session's account",
-            KeyboardOperation::ToggleRealCost => "Show real cost",
-            KeyboardOperation::ToggleAgentActivityUi => {
-                "Switch between the agent's TUI and the AH TUI"
+            KeyboardOperation::MoveToEndOfParagraph => tui::keyboard_move_to_end_of_paragraph(),
+            KeyboardOperation::GoToLineNumber => tui::keyboard_go_to_line_number(),
+            KeyboardOperation::MoveToMatchingParenthesis => {
+                tui::keyboard_move_to_matching_parenthesis()
             }
-            KeyboardOperation::OpenViewSwitcher => "Open the view switcher sub-menu",
-            KeyboardOperation::ShowExecutionFollower => "Show sandbox execution follower pane",
-            KeyboardOperation::AhLeader => "Leader for Agent Harbor commands in the live recorder",
-            KeyboardOperation::OpenCommandPalette => "Show all commands",
-            KeyboardOperation::SwitchToAhTui => "Switch to the AH TUI",
-            KeyboardOperation::OpenWorkspaceTerminal => {
-                "Open (or focus) a terminal in the task's workspace"
+            KeyboardOperation::DeleteCharacterForward => tui::keyboard_delete_character_forward(),
+            KeyboardOperation::DeleteCharacterBackward => tui::keyboard_delete_character_backward(),
+            KeyboardOperation::DeleteWordForward => tui::keyboard_delete_word_forward(),
+            KeyboardOperation::DeleteWordBackward => tui::keyboard_delete_word_backward(),
+            KeyboardOperation::DeleteToEndOfLine => tui::keyboard_delete_to_end_of_line(),
+            KeyboardOperation::Cut => tui::keyboard_cut(),
+            KeyboardOperation::Copy => tui::keyboard_copy(),
+            KeyboardOperation::Paste => tui::keyboard_paste(),
+            KeyboardOperation::CycleThroughClipboard => tui::keyboard_cycle_through_clipboard(),
+            KeyboardOperation::TransposeCharacters => tui::keyboard_transpose_characters(),
+            KeyboardOperation::TransposeWords => tui::keyboard_transpose_words(),
+            KeyboardOperation::Undo => tui::keyboard_undo(),
+            KeyboardOperation::Redo => tui::keyboard_redo(),
+            KeyboardOperation::OpenNewLine => tui::keyboard_open_new_line(),
+            KeyboardOperation::IndentOrComplete => tui::keyboard_indent_or_complete(),
+            KeyboardOperation::MoveToNextField => tui::keyboard_move_to_next_field(),
+            KeyboardOperation::MoveToPreviousField => tui::keyboard_move_to_previous_field(),
+            KeyboardOperation::DeleteToBeginningOfLine => {
+                tui::keyboard_delete_to_beginning_of_line()
             }
-            KeyboardOperation::OpenWorkspaceChanges => {
-                "Open (or focus) the configured VCS changes viewer on the task's branch"
+            KeyboardOperation::DismissOverlay => tui::keyboard_dismiss_overlay(),
+            KeyboardOperation::ToggleInsertMode => tui::keyboard_toggle_insert_mode(),
+            KeyboardOperation::IncrementValue => tui::keyboard_increment_value(),
+            KeyboardOperation::DecrementValue => tui::keyboard_decrement_value(),
+            KeyboardOperation::UppercaseWord => tui::keyboard_uppercase_word(),
+            KeyboardOperation::LowercaseWord => tui::keyboard_lowercase_word(),
+            KeyboardOperation::CapitalizeWord => tui::keyboard_capitalize_word(),
+            KeyboardOperation::JustifyParagraph => tui::keyboard_justify_paragraph(),
+            KeyboardOperation::JoinLines => tui::keyboard_join_lines(),
+            KeyboardOperation::MoveToNextSnapshot => tui::keyboard_move_to_next_snapshot(),
+            KeyboardOperation::MoveToPreviousSnapshot => tui::keyboard_move_to_previous_snapshot(),
+            KeyboardOperation::Bold => tui::keyboard_bold(),
+            KeyboardOperation::Italic => tui::keyboard_italic(),
+            KeyboardOperation::Underline => tui::keyboard_underline(),
+            KeyboardOperation::ToggleComment => tui::keyboard_toggle_comment(),
+            KeyboardOperation::DuplicateLineSelection => tui::keyboard_duplicate_line_selection(),
+            KeyboardOperation::MoveLineUp => tui::keyboard_move_line_up(),
+            KeyboardOperation::MoveLineDown => tui::keyboard_move_line_down(),
+            KeyboardOperation::IndentRegion => tui::keyboard_indent_region(),
+            KeyboardOperation::DedentRegion => tui::keyboard_dedent_region(),
+            KeyboardOperation::IncrementalSearchForward => {
+                tui::keyboard_incremental_search_forward()
             }
-            KeyboardOperation::OpenWorkspaceEditor => {
-                "Open (or focus) the configured editor on the task's workspace"
+            KeyboardOperation::IncrementalSearchBackward => {
+                tui::keyboard_incremental_search_backward()
             }
-            KeyboardOperation::OpenNewWorkspaceTerminal => "Open another terminal",
-            KeyboardOperation::OpenNewWorkspaceChanges => "Open another changes viewer",
-            KeyboardOperation::OpenNewWorkspaceEditor => "Open another editor",
-            KeyboardOperation::InboxNext => "Next in inbox",
-            KeyboardOperation::InboxPrev => "Previous in inbox",
-            KeyboardOperation::ShowRecordedChanges => "Open the recorded-changes management modal",
-            KeyboardOperation::ScrollUpThreeLines => "Scroll the session view up three lines",
-            KeyboardOperation::ScrollDownThreeLines => "Scroll the session view down three lines",
-            // AH Multiplexer - Pane Operations
-            KeyboardOperation::MuxSplitHorizontal => "Split pane horizontally",
-            KeyboardOperation::MuxSplitVertical => "Split pane vertically",
-            KeyboardOperation::MuxFocusLeft => "Focus pane to the left",
-            KeyboardOperation::MuxFocusRight => "Focus pane to the right",
-            KeyboardOperation::MuxFocusUp => "Focus pane above",
-            KeyboardOperation::MuxFocusDown => "Focus pane below",
-            KeyboardOperation::MuxCloseFocusedPane => "Close focused pane",
-            KeyboardOperation::MuxToggleZoom => "Toggle pane zoom",
-            // AH Multiplexer - Tab Operations
-            KeyboardOperation::MuxNewTab => "Create new tab",
-            KeyboardOperation::MuxCloseTab => "Close current tab",
-            KeyboardOperation::MuxNextTab => "Switch to next tab",
-            KeyboardOperation::MuxPreviousTab => "Switch to previous tab",
-            KeyboardOperation::MuxSwitchToTab1 => "Switch to tab 1",
-            KeyboardOperation::MuxSwitchToTab2 => "Switch to tab 2",
-            KeyboardOperation::MuxSwitchToTab3 => "Switch to tab 3",
-            KeyboardOperation::MuxSwitchToTab4 => "Switch to tab 4",
-            KeyboardOperation::MuxSwitchToTab5 => "Switch to tab 5",
-            KeyboardOperation::MuxSwitchToTab6 => "Switch to tab 6",
-            KeyboardOperation::MuxSwitchToTab7 => "Switch to tab 7",
-            KeyboardOperation::MuxSwitchToTab8 => "Switch to tab 8",
-            KeyboardOperation::MuxSwitchToTab9 => "Switch to tab 9",
+            KeyboardOperation::FindAndReplace => tui::keyboard_find_and_replace(),
+            KeyboardOperation::FindAndReplaceWithRegex => {
+                tui::keyboard_find_and_replace_with_regex()
+            }
+            KeyboardOperation::FindNext => tui::keyboard_find_next(),
+            KeyboardOperation::FindPrevious => tui::keyboard_find_previous(),
+            KeyboardOperation::SetMark => tui::keyboard_set_mark(),
+            KeyboardOperation::SelectAll => tui::keyboard_select_all(),
+            KeyboardOperation::SelectWordUnderCursor => tui::keyboard_select_word_under_cursor(),
+            KeyboardOperation::NavigateUp => tui::keyboard_navigate_up(),
+            KeyboardOperation::NavigateDown => tui::keyboard_navigate_down(),
+            KeyboardOperation::NavigateLeft => tui::keyboard_navigate_left(),
+            KeyboardOperation::NavigateRight => tui::keyboard_navigate_right(),
+            KeyboardOperation::DraftNewTask => tui::keyboard_draft_new_task(),
+            KeyboardOperation::NewConversation => tui::keyboard_new_conversation(),
+            KeyboardOperation::ShowLaunchOptions => tui::keyboard_show_launch_options(),
+            KeyboardOperation::LaunchAndFocus => tui::keyboard_launch_and_focus(),
+            KeyboardOperation::LaunchInSplitView => tui::keyboard_launch_in_split_view(),
+            KeyboardOperation::LaunchInSplitViewAndFocus => {
+                tui::keyboard_launch_in_split_view_and_focus()
+            }
+            KeyboardOperation::LaunchInHorizontalSplit => {
+                tui::keyboard_launch_in_horizontal_split()
+            }
+            KeyboardOperation::LaunchInVerticalSplit => tui::keyboard_launch_in_vertical_split(),
+            KeyboardOperation::ActivateCurrentItem => tui::keyboard_activate_current_item(),
+            KeyboardOperation::DeleteCurrentTask => tui::keyboard_delete_current_task(),
+            KeyboardOperation::ShareSession => tui::keyboard_share_session(),
+            KeyboardOperation::OpenAccountLimits => tui::keyboard_open_account_limits(),
+            KeyboardOperation::FocusDashboard => tui::keyboard_focus_dashboard(),
+            KeyboardOperation::CloseSessionToDashboard => {
+                tui::keyboard_close_session_to_dashboard()
+            }
+            KeyboardOperation::OpenRepositorySwitcher => tui::keyboard_open_repository_switcher(),
+            KeyboardOperation::OpenBranchSwitcher => tui::keyboard_open_branch_switcher(),
+            KeyboardOperation::ToggleContextSidebar => tui::keyboard_toggle_context_sidebar(),
+            KeyboardOperation::CycleVerbosity => tui::keyboard_cycle_verbosity(),
+            KeyboardOperation::ShowContextBreakdown => tui::keyboard_show_context_breakdown(),
+            KeyboardOperation::ShowCostBreakdown => tui::keyboard_show_cost_breakdown(),
+            KeyboardOperation::ShowVersionPopup => tui::keyboard_show_version_popup(),
+            KeyboardOperation::ShowAccountPopup => tui::keyboard_show_account_popup(),
+            KeyboardOperation::ToggleRealCost => tui::keyboard_toggle_real_cost(),
+            KeyboardOperation::ToggleAgentActivityUi => tui::keyboard_toggle_agent_activity_ui(),
+            KeyboardOperation::OpenViewSwitcher => tui::keyboard_open_view_switcher(),
+            KeyboardOperation::ShowExecutionFollower => tui::keyboard_show_execution_follower(),
+            KeyboardOperation::AhLeader => tui::keyboard_ah_leader(),
+            KeyboardOperation::OpenCommandPalette => tui::keyboard_open_command_palette(),
+            KeyboardOperation::SwitchToAhTui => tui::keyboard_switch_to_ah_tui(),
+            KeyboardOperation::OpenWorkspaceTerminal => tui::keyboard_open_workspace_terminal(),
+            KeyboardOperation::OpenWorkspaceChanges => tui::keyboard_open_workspace_changes(),
+            KeyboardOperation::OpenWorkspaceEditor => tui::keyboard_open_workspace_editor(),
+            KeyboardOperation::OpenNewWorkspaceTerminal => {
+                tui::keyboard_open_new_workspace_terminal()
+            }
+            KeyboardOperation::OpenNewWorkspaceChanges => {
+                tui::keyboard_open_new_workspace_changes()
+            }
+            KeyboardOperation::OpenNewWorkspaceEditor => tui::keyboard_open_new_workspace_editor(),
+            KeyboardOperation::InboxNext => tui::keyboard_inbox_next(),
+            KeyboardOperation::InboxPrev => tui::keyboard_inbox_prev(),
+            KeyboardOperation::ShowRecordedChanges => tui::keyboard_show_recorded_changes(),
+            KeyboardOperation::ScrollUpThreeLines => tui::keyboard_scroll_up_three_lines(),
+            KeyboardOperation::ScrollDownThreeLines => tui::keyboard_scroll_down_three_lines(),
+            KeyboardOperation::MuxSplitHorizontal => tui::keyboard_mux_split_horizontal(),
+            KeyboardOperation::MuxSplitVertical => tui::keyboard_mux_split_vertical(),
+            KeyboardOperation::MuxFocusLeft => tui::keyboard_mux_focus_left(),
+            KeyboardOperation::MuxFocusRight => tui::keyboard_mux_focus_right(),
+            KeyboardOperation::MuxFocusUp => tui::keyboard_mux_focus_up(),
+            KeyboardOperation::MuxFocusDown => tui::keyboard_mux_focus_down(),
+            KeyboardOperation::MuxCloseFocusedPane => tui::keyboard_mux_close_focused_pane(),
+            KeyboardOperation::MuxToggleZoom => tui::keyboard_mux_toggle_zoom(),
+            KeyboardOperation::MuxNewTab => tui::keyboard_mux_new_tab(),
+            KeyboardOperation::MuxCloseTab => tui::keyboard_mux_close_tab(),
+            KeyboardOperation::MuxNextTab => tui::keyboard_mux_next_tab(),
+            KeyboardOperation::MuxPreviousTab => tui::keyboard_mux_previous_tab(),
+            KeyboardOperation::MuxSwitchToTab1 => tui::keyboard_mux_switch_to_tab1(),
+            KeyboardOperation::MuxSwitchToTab2 => tui::keyboard_mux_switch_to_tab2(),
+            KeyboardOperation::MuxSwitchToTab3 => tui::keyboard_mux_switch_to_tab3(),
+            KeyboardOperation::MuxSwitchToTab4 => tui::keyboard_mux_switch_to_tab4(),
+            KeyboardOperation::MuxSwitchToTab5 => tui::keyboard_mux_switch_to_tab5(),
+            KeyboardOperation::MuxSwitchToTab6 => tui::keyboard_mux_switch_to_tab6(),
+            KeyboardOperation::MuxSwitchToTab7 => tui::keyboard_mux_switch_to_tab7(),
+            KeyboardOperation::MuxSwitchToTab8 => tui::keyboard_mux_switch_to_tab8(),
+            KeyboardOperation::MuxSwitchToTab9 => tui::keyboard_mux_switch_to_tab9(),
         }
+    }
+
+    /// The description in English, for surfaces that stay English (the
+    /// CLIs, under D-L10N-2 A). The `tui` catalog's English text is the one
+    /// source, so the two cannot drift.
+    pub fn english_description(&self) -> String {
+        crate::l10n::english().format(&self.description())
     }
 }
 
@@ -812,40 +702,6 @@ impl KeyboardShortcut {
     /// Get display strings for all bindings
     pub fn display_strings(&self) -> Vec<String> {
         self.bindings.iter().map(|matcher| matcher.to_string()).collect()
-    }
-}
-
-/// Localization context for keyboard shortcuts
-pub struct KeyboardLocalization {
-    pub locale: unic_langid::LanguageIdentifier,
-}
-
-impl KeyboardLocalization {
-    /// Create a new localization context
-    pub fn new(locale: unic_langid::LanguageIdentifier) -> Self {
-        // In a real implementation, you'd create a FluentBundle and load .ftl files here
-        Self { locale }
-    }
-
-    /// Get localized description for an operation
-    pub fn get_description(&self, operation: KeyboardOperation) -> String {
-        // For now, return English descriptions - in full implementation,
-        // this would use fluent to get localized strings
-        operation.english_description().to_string()
-    }
-
-    /// Get localized modifier name
-    pub fn get_modifier_name(&self, modifier: &str) -> String {
-        // For now, return English names - in full implementation,
-        // this would use fluent for localization
-        match modifier.to_lowercase().as_str() {
-            "ctrl" => "Ctrl".to_string(),
-            "alt" => "Alt".to_string(),
-            "shift" => "Shift".to_string(),
-            "cmd" | "super" | "meta" => "Cmd".to_string(),
-            "option" => "Option".to_string(),
-            _ => modifier.to_string(),
-        }
     }
 }
 
@@ -3580,7 +3436,7 @@ mod tests {
         // Check localization key
         assert_eq!(
             op.localization_key(),
-            "shortcut-open-repository-switcher",
+            "tui-keyboard-open-repository-switcher",
             "OpenRepositorySwitcher should have correct localization key"
         );
 

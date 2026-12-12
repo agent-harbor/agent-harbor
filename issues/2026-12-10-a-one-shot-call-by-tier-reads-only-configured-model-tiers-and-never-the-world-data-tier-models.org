@@ -62,8 +62,8 @@
 
 * Related
 
-  - [[file:2026-12-07-the-shipped-model-tiers-leave-out-codex-whose-own-model-catalog-names-gpt-6-luna-its-fast-model.org][2026-12-07 the shipped model tiers leave out Codex]]
-    (the issue SAC-M14 answers).
+  - issues/2026-12-07-the-shipped-model-tiers-leave-out-codex-whose-own-model-catalog-names-gpt-6-luna-its-fast-model.org
+    (the issue SAC-M14 answered; closed with SAC-M14, see git history).
   - milestones/2026-12-04-Shared-Agent-Configuration.milestones.org, SAC-M14.
 
 * Confirmation
