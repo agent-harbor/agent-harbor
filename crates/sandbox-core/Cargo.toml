@@ -61,6 +61,9 @@ tracing = { workspace = true }
 # EG2a e2e drives the domain request through the ONE socket with.
 ah-egress-broker = { workspace = true }
 ah-sudo-broker = { workspace = true }
+# `write_executable`: the fake `slirp4netns` scripts the slirp4netns tests run
+# at once, without the `ETXTBSY` race of `fs::write` in a threaded test.
+ah-test-process-tree = { workspace = true }
 ci-skip-tracker = { workspace = true }
 serial_test = { version = "3", features = ["file_locks"] }
 tempfile = { workspace = true }

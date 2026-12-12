@@ -541,19 +541,20 @@ fn setup_ruleset(
     manager.load_nft_ruleset(helpers, ruleset)
 }
 
+/// The launcher's slirp4netns, probed as a launch probes it (which runs it,
+/// from its resolved path, with `--help`).
+fn prepare_slirp4netns(helpers: &NetworkHelpers) -> crate::Result<super::Slirp4netns> {
+    super::prepare_slirp4netns(helpers.require(NetworkHelper::Slirp4netns)?)
+}
+
 /// The launcher's slirp4netns, attached to this process's own namespaces.
 fn spawn_slirp4netns(
     manager: &ProcessManager,
-    helpers: &NetworkHelpers,
+    slirp4netns: &super::Slirp4netns,
     net_fd: i32,
     user_fd: i32,
 ) -> crate::Result<std::process::Child> {
-    manager.spawn_slirp4netns_with_fd(
-        helpers.slirp4netns.as_ref(),
-        nix::unistd::getpid(),
-        net_fd,
-        user_fd,
-    )
+    manager.spawn_slirp4netns_with_fd(slirp4netns, nix::unistd::getpid(), net_fd, user_fd)
 }
 
 // ---------------------------------------------------------------------------
@@ -871,17 +872,23 @@ fn run_setup_scenario() {
         let user = std::fs::File::open("/proc/self/ns/user").expect("userns fd");
         use std::os::fd::AsRawFd as _;
         // Whether slirp4netns can attach here does not matter: that it was
-        // executed, and which program was, does. Give it a moment to exit on
-        // its own (a planted one exits at once, after writing the marker),
-        // then stop it.
-        let mut child = spawn_slirp4netns(&manager, &helpers, net.as_raw_fd(), user.as_raw_fd())
-            .expect("slirp4netns spawns from its resolved path");
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while child.try_wait().ok().flatten().is_none() && std::time::Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(50));
+        // executed, and which program was, does. A launch runs it twice, from
+        // its resolved path: the probe (`--help`), which must succeed, then
+        // the spawn, which waits until it reports its network ready and
+        // stops it if it does not (it cannot create `tap0` without
+        // `/dev/net/tun`). The anchor it runs on must work here either way.
+        let slirp4netns =
+            prepare_slirp4netns(&helpers).expect("slirp4netns is probed from its resolved path");
+        match spawn_slirp4netns(&manager, &slirp4netns, net.as_raw_fd(), user.as_raw_fd()) {
+            Ok(mut child) => {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            Err(e) => assert!(
+                !e.to_string().contains("anchor process"),
+                "slirp4netns's anchor failed in the namespaces it attaches to: {e}"
+            ),
         }
-        let _ = child.kill();
-        let _ = child.wait();
     } else {
         not_run.push("slirp4netns");
     }

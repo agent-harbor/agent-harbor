@@ -1076,7 +1076,7 @@ impl ProcessManager {
         // It does as the root of the sandbox's own user namespace (every
         // production launch); an unprivileged launch without a user
         // namespace does not, and cannot change either at all.
-        let holds_setpcap = match holds_effective_capability(CAP_SETPCAP) {
+        let holds_setpcap = match super::holds_effective_capability(CAP_SETPCAP) {
             Ok(holds) => holds,
             Err(e) => abort_sandbox_setup(format_args!(
                 "Failed to read the sandbox's capabilities: {e}; refusing to run the command"
@@ -1195,16 +1195,6 @@ impl ProcessManager {
 
 /// `CAP_SETPCAP` from `<linux/capability.h>`.
 const CAP_SETPCAP: u32 = 8;
-
-/// Whether the calling thread has `cap` in its effective set (`capget(2)`,
-/// version 3). See <https://man7.org/linux/man-pages/man2/capget.2.html>.
-fn holds_effective_capability(cap: u32) -> std::io::Result<bool> {
-    let (_, data) = super::capget_self()?;
-    let word = data
-        .get((cap / 32) as usize)
-        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
-    Ok(word.effective & (1 << (cap % 32)) != 0)
-}
 
 /// Drop from the root of the sandbox's user namespace to the caller's real
 /// UID and GID (mapped inside it), so the workload sees its usual identity,
