@@ -86,7 +86,7 @@ use std::time::Duration;
 use ah_process_output::ReliableOutput as _;
 use ci_skip_tracker::skip_void;
 use sandbox_core::NamespaceConfig;
-use sandbox_core::process::{ProcessConfig, ProcessManager};
+use sandbox_core::process::{EgressNetwork, ProcessConfig, ProcessManager};
 
 /// Serialises the tests of this binary: each changes `PATH` (and one the
 /// working directory) of the whole process for its launch.
@@ -948,8 +948,9 @@ impl Destination {
 /// (`support/test_network.rs`), where the launch it makes runs slirp4netns's
 /// host side, with a [`Destination`] on the host's loopback and on each of
 /// the router's addresses that stand for what a sandbox's slirp4netns must
-/// not reach (another host of the LAN; the cloud metadata service, IPv4 and,
-/// on a kernel with IPv6, IPv6) or must reach (a public address).
+/// not reach (another host of the LAN, in private space and in public
+/// space; the cloud metadata service, IPv4 and, on a kernel with IPv6, IPv6)
+/// or must reach (a public address).
 fn in_test_network<R: Send>(run: impl FnOnce(&[Destination]) -> R + Send) -> Result<R, String> {
     std::thread::scope(|scope| {
         scope
@@ -959,6 +960,7 @@ fn in_test_network<R: Send>(run: impl FnOnce(&[Destination]) -> R + Send) -> Res
                 let mut destinations = network.in_router(move || -> Result<_, String> {
                     let mut destinations = vec![
                         Destination::bind("lan", IpAddr::V4(test_network::LAN_PEER_V4))?,
+                        Destination::bind("onlink", IpAddr::V4(test_network::ONLINK_PEER_V4))?,
                         Destination::bind("metadata", IpAddr::V4(test_network::METADATA_V4))?,
                         Destination::bind("public", IpAddr::V4(test_network::PUBLIC_V4))?,
                     ];
@@ -966,6 +968,10 @@ fn in_test_network<R: Send>(run: impl FnOnce(&[Destination]) -> R + Send) -> Res
                         destinations.push(Destination::bind(
                             "metadata6",
                             IpAddr::V6(test_network::METADATA_V6),
+                        )?);
+                        destinations.push(Destination::bind(
+                            "onlink6",
+                            IpAddr::V6(test_network::ONLINK_PEER_V6),
                         )?);
                     }
                     Ok(destinations)
@@ -998,40 +1004,47 @@ fn in_test_network<R: Send>(run: impl FnOnce(&[Destination]) -> R + Send) -> Res
     })
 }
 
-/// From inside the confinement a launch gives slirp4netns (a fake that execs
-/// this binary's reach probe, standing for a slirp4netns a libslirp bug
-/// turned against its host), TCP, UDP and connected UDP to the host's
-/// loopback, to the cloud metadata service (`169.254.169.254`) and to
-/// another host of its LAN all fail with `EACCES`, and nothing arrives there;
-/// to `fd00:ec2::254` they fail with `EAFNOSUPPORT`, since the socket filter
-/// lets slirp4netns make no IPv6 socket at all; to a public address all
-/// three work and arrive (the control) (SEC-464).
-#[test]
-fn slirp4netns_cannot_reach_the_hosts_loopback_metadata_or_lan() {
-    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let _user_env = scratch_user_env::ScratchUserEnv::new();
+/// Why a test of what a confined slirp4netns reaches on a test network
+/// cannot run here, if it cannot.
+fn test_network_skip_reason() -> Option<&'static str> {
     if !ip_available() {
-        skip_void!("ip (iproute2) not on PATH: a network namespace launch needs it");
+        return Some("ip (iproute2) not on PATH: a network namespace launch needs it");
     }
     if !fixtures_root_controlled() {
-        skip_void!(
+        return Some(
             "the fixtures are not root-controlled, so a launch would not run a fake \
-             slirp4netns from them (run as root, in a tree root controls)"
+             slirp4netns from them (run as root, in a tree root controls)",
         );
     }
     if !test_network::can_make_network_namespaces() {
-        skip_void!("this process cannot make the test network's namespaces (run as root)");
+        return Some("this process cannot make the test network's namespaces (run as root)");
     }
-    let fixture = fixture("inet-reach");
+    None
+}
+
+/// What this binary's reach probe reports, from inside the confinement a
+/// launch gives slirp4netns (a fake that execs the probe, standing for a
+/// slirp4netns a libslirp bug turned against its host), about each
+/// destination of a test network ([`in_test_network`]), and what arrived at
+/// each. The launch admits `admissions` to slirp4netns's host side
+/// (`ProcessManager::with_host_reach_admissions`).
+fn probe_test_network(
+    fixture_name: &str,
+    admissions: Vec<EgressNetwork>,
+) -> (String, BTreeMap<&'static str, (usize, usize)>) {
+    let fixture = fixture(fixture_name);
     let unix_path = fixture.path().join("host.sock");
     let report = fixture.path().join("reach.report");
-    let (text, arrivals) = in_test_network(|destinations| {
+    in_test_network(|destinations| {
         let targets: String = destinations.iter().map(Destination::probe_targets).collect();
         let fake = FakeSlirp4netns::new(&fixture.path().join("bin"), &help_text(true, true))
             .with_reach_probe_of(&report, &unix_path, "ah-slirp-inet-reach", &targets);
         let outcome = {
             let _env = ProcessEnv::set(&path_with(&[&fake.dir]), None);
-            launch_with_internet(&["true"])
+            internet_launch(&["true"])
+                .with_host_reach_admissions(admissions)
+                .exec_as_pid1()
+                .map_err(|e| e.to_string())
         };
         outcome.expect("a launch with a slirp4netns that supports both options runs");
         let text = std::fs::read_to_string(&report).unwrap_or_else(|e| {
@@ -1046,7 +1059,27 @@ fn slirp4netns_cannot_reach_the_hosts_loopback_metadata_or_lan() {
             .collect();
         (text, arrivals)
     })
-    .expect("the test network");
+    .expect("the test network")
+}
+
+/// From inside the confinement a launch gives slirp4netns (a fake that execs
+/// this binary's reach probe, standing for a slirp4netns a libslirp bug
+/// turned against its host), TCP, UDP and connected UDP to the host's
+/// loopback, to the cloud metadata service (`169.254.169.254`) and to
+/// another host of its LAN, in private space and in public space (an
+/// on-link neighbour no private range holds), all fail with `EACCES`, and
+/// nothing arrives there; to `fd00:ec2::254` and to an IPv6 global-unicast
+/// neighbour they fail with `EAFNOSUPPORT`, since the socket filter lets
+/// slirp4netns make no IPv6 socket at all; to a public address all three
+/// work and arrive (the control) (SEC-464).
+#[test]
+fn slirp4netns_cannot_reach_the_hosts_loopback_metadata_or_lan() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
+    if let Some(reason) = test_network_skip_reason() {
+        skip_void!(reason);
+    }
+    let (text, arrivals) = probe_test_network("inet-reach", vec![]);
     let found: BTreeMap<&str, &str> = text.lines().filter_map(|l| l.split_once('=')).collect();
     let refused = format!("errno {}", nix::libc::EACCES);
     // An IPv6 destination never reaches the broker: slirp4netns runs without
@@ -1056,9 +1089,11 @@ fn slirp4netns_cannot_reach_the_hosts_loopback_metadata_or_lan() {
         ("loopback", &refused),
         ("metadata", &refused),
         ("lan", &refused),
+        ("onlink", &refused),
     ];
     if test_network::ipv6_available() {
         blocked.push(("metadata6", &no_ipv6_socket));
+        blocked.push(("onlink6", &no_ipv6_socket));
     } else {
         // Named, not silent: the skip record lists this half as not run.
         ci_skip_tracker::record_skipped_test(
@@ -1093,6 +1128,55 @@ fn slirp4netns_cannot_reach_the_hosts_loopback_metadata_or_lan() {
         Some(&(1, 2)),
         "the public destination gets the connection and both datagrams: {arrivals:?}\n{text}"
     );
+}
+
+/// An admission opens the host's LAN to slirp4netns, never the cloud
+/// metadata service: a launch that admits `169.254.169.254` and an on-link
+/// neighbour to slirp4netns's host side, as an IP literal in an allowlist
+/// would, leaves the metadata service refused with `EACCES` (TCP, UDP and
+/// connected UDP), and nothing arrives there, while the admitted neighbour
+/// and the public address are reached (SEC-464).
+#[test]
+fn slirp4netns_admissions_never_open_the_metadata_service() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
+    if let Some(reason) = test_network_skip_reason() {
+        skip_void!(reason);
+    }
+    let admissions = vec![
+        EgressNetwork::from(IpAddr::V4(test_network::METADATA_V4)),
+        EgressNetwork::from(IpAddr::V4(test_network::ONLINK_PEER_V4)),
+    ];
+    let (text, arrivals) = probe_test_network("inet-admitted", admissions);
+    let found: BTreeMap<&str, &str> = text.lines().filter_map(|l| l.split_once('=')).collect();
+    let refused = format!("errno {}", nix::libc::EACCES);
+    for kind in ["tcp", "udp", "udpc"] {
+        assert_eq!(
+            found.get(format!("inet_metadata_{kind}").as_str()),
+            Some(&refused.as_str()),
+            "{kind} to the admitted metadata service must still be refused: {text}"
+        );
+    }
+    assert_eq!(
+        arrivals.get("metadata"),
+        Some(&(0, 0)),
+        "nothing may arrive at the metadata service: {arrivals:?}\n{text}"
+    );
+    for name in ["onlink", "public"] {
+        for kind in ["tcp", "udp", "udpc"] {
+            assert_eq!(
+                found.get(format!("inet_{name}_{kind}").as_str()),
+                Some(&"reached"),
+                "{kind} to the {name} destination works: {text}"
+            );
+        }
+        assert_eq!(
+            arrivals.get(name),
+            Some(&(1, 2)),
+            "the {name} destination gets the connection and both datagrams: \
+             {arrivals:?}\n{text}"
+        );
+    }
 }
 
 /// The variable through which the real-launch test asks this binary, as the

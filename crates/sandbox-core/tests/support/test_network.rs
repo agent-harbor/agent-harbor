@@ -6,9 +6,10 @@
 //! `#[path = "support/test_network.rs"] mod test_network;`).
 //!
 //! slirp4netns gives a sandbox its internet access from the launcher's
-//! network namespace, and since audit #464 it refuses the host's loopback,
+//! network namespace, and since SEC-464 it refuses the host's loopback,
 //! the host's own addresses, link-local and cloud metadata addresses and the
-//! host's LAN (`src/process/slirp4netns_host_reach.rs`). A test whose sandbox
+//! host's LAN, every on-link prefix in whatever range
+//! (`src/process/slirp4netns_host_reach.rs`). A test whose sandbox
 //! must reach a listener therefore cannot bind that listener to one of the
 //! machine's own addresses: [`TestNetwork`] gives it a "host" network
 //! namespace, where the launch runs slirp4netns's host side, and a router
@@ -19,7 +20,9 @@
 //!   host (the calling thread)                router
 //!   lo   127.0.0.1                          lo   203.0.113.2/32, 203.0.113.3/32  (public)
 //!   ah0  192.168.77.1/24  ------ veth ----- ah1  192.168.77.2/24                (LAN)
+//!        198.51.100.1/24                         198.51.100.2/24      (LAN, public space)
 //!        fd77::1/64                              fd77::2/64
+//!        2001:db8:77::1/64                       2001:db8:77::2/64   (LAN, global unicast)
 //!   default via 192.168.77.2 (fd77::2)      lo   169.254.169.254/32, fd00:ec2::254/128
 //! ```
 //!
@@ -44,6 +47,16 @@ use nix::sched::{CloneFlags, setns, unshare};
 pub const HOST_LAN_V4: Ipv4Addr = Ipv4Addr::new(192, 168, 77, 1);
 /// The router's address on the LAN: another host of the host's LAN.
 pub const LAN_PEER_V4: Ipv4Addr = Ipv4Addr::new(192, 168, 77, 2);
+/// The host's and the router's addresses on a second prefix of the same
+/// link, numbered in public space (TEST-NET-2, RFC 5737) as a cloud or
+/// campus LAN can be: no private range holds the router's, but it is
+/// on-link, so it is the host's LAN all the same.
+pub const HOST_ONLINK_V4: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 1);
+pub const ONLINK_PEER_V4: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 2);
+/// The same in IPv6 global unicast space (the documentation prefix,
+/// RFC 3849).
+pub const HOST_ONLINK_V6: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 0x77, 0, 0, 0, 0, 1);
+pub const ONLINK_PEER_V6: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 0x77, 0, 0, 0, 0, 2);
 /// Two public addresses beyond the router (TEST-NET-3, RFC 5737): what a
 /// sandbox's ordinary egress reaches.
 pub const PUBLIC_V4: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 2);
@@ -87,11 +100,21 @@ impl TestNetwork {
             veth_rx.recv().map_err(|_| "the host made no veth".to_string())?;
             ip(&["link", "set", "lo", "up"])?;
             ip(&["addr", "add", &format!("{LAN_PEER_V4}/24"), "dev", "ah1"])?;
+            ip(&["addr", "add", &format!("{ONLINK_PEER_V4}/24"), "dev", "ah1"])?;
             for address in [PUBLIC_V4, PUBLIC_V4_B, METADATA_V4] {
                 ip(&["addr", "add", &format!("{address}/32"), "dev", "lo"])?;
             }
             if ipv6 {
                 ip(&["-6", "addr", "add", "fd77::2/64", "dev", "ah1", "nodad"])?;
+                ip(&[
+                    "-6",
+                    "addr",
+                    "add",
+                    &format!("{ONLINK_PEER_V6}/64"),
+                    "dev",
+                    "ah1",
+                    "nodad",
+                ])?;
                 ip(&[
                     "-6",
                     "addr",
@@ -124,8 +147,18 @@ impl TestNetwork {
                 "link", "add", "ah0", "type", "veth", "peer", "name", "ah1", "netns", &tid,
             ])?;
             ip(&["addr", "add", &format!("{HOST_LAN_V4}/24"), "dev", "ah0"])?;
+            ip(&["addr", "add", &format!("{HOST_ONLINK_V4}/24"), "dev", "ah0"])?;
             if ipv6 {
                 ip(&["-6", "addr", "add", "fd77::1/64", "dev", "ah0", "nodad"])?;
+                ip(&[
+                    "-6",
+                    "addr",
+                    "add",
+                    &format!("{HOST_ONLINK_V6}/64"),
+                    "dev",
+                    "ah0",
+                    "nodad",
+                ])?;
             }
             ip(&["link", "set", "ah0", "up"])?;
             veth_tx.send(()).map_err(|e| e.to_string())?;
