@@ -116,6 +116,38 @@ export const E = (p: { busy: boolean; i: number; name?: string }) => (
     expect(messages).toHaveLength(10);
   });
 
+  it("finds Solid's fallback text, attribute conditionals and the other ARIA text attributes", () => {
+    const code = `${IMPORT}
+export const F = (p: { ready: boolean; label?: string }) => (
+  <section>
+    <Show when={p.ready} fallback="Thinking">ok</Show>
+    <Suspense fallback={'Loading the exchange…'}>{null}</Suspense>
+    <button title={p.ready ? 'Ready' : 'Not ready'} aria-label={p.label ?? 'Go'} />
+    <input aria-placeholder="Search" aria-valuetext={p.ready && 'Done'} />
+    <div aria-description="Results update as you type" />
+    <div fallback="not a component prop" />
+  </section>
+);
+`;
+    const joined = lint(code, AREA)
+      .map(f => f.message)
+      .join('\n');
+    for (const text of [
+      'The fallback attribute "Thinking"',
+      'The fallback attribute "Loading the exchange…"',
+      'The title attribute "Ready"',
+      'The title attribute "Not ready"',
+      'The aria-label attribute "Go"',
+      'The aria-placeholder attribute "Search"',
+      'The aria-valuetext attribute "Done"',
+      'The aria-description attribute "Results update as you type"',
+    ]) {
+      expect(joined).toContain(text);
+    }
+    // On a DOM element `fallback` is not a text attribute.
+    expect(joined).not.toContain('not a component prop');
+  });
+
   it('passes localized text, code and attributes nobody reads', () => {
     const clean = `${IMPORT}
 export const B = (props: { name: string }) => (

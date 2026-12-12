@@ -6,9 +6,13 @@
  * (L10N-AREQ1, L10N.T6): in a file that imports the localization runtime it
  * reports
  *
- * - JSX text and string-literal JSX children with a letter in them;
- * - string literals in the user-facing attributes `title`, `aria-label`,
- *   `placeholder`, `alt` and `label`;
+ * - JSX text, and the string literals a JSX child expression can produce
+ *   (conditionals, `||`/`??`/`&&`, templates by their fixed text), with a
+ *   letter in them;
+ * - the same in user-facing attributes: `title`, `alt`, `label`,
+ *   `placeholder` and the ARIA text attributes on any element, and a
+ *   component's text props (`text`, `message`, `fallback`, `emptyMessage`,
+ *   …);
  * - a `msg.<namespace>` typed ID of another namespace than the file's own
  *   (`webui/l10n/namespaces.json`).
  *
@@ -48,12 +52,13 @@ const USER_FACING_ATTRIBUTES = new Set([
 ]);
 
 /**
- * A component's text props: `text`, `message`, … and names ending in one of
- * those words (`emptyMessage`, `confirmLabel`). Components only: on a DOM
+ * A component's text props: `text`, `message`, `fallback` (Solid's `<Show>`
+ * and `<Suspense>` render it), … and names ending in one of those words
+ * (`emptyMessage`, `confirmLabel`). Components only: on a DOM
  * element the attributes above are the whole list.
  */
 const COMPONENT_TEXT_PROP =
-  /^(text|label|title|message|caption|tooltip|heading|description|placeholder|subtitle|hint|.+(Label|Text|Message|Title|Caption|Tooltip|Heading|Description|Placeholder|Subtitle|Hint))$/;
+  /^(text|label|title|message|caption|tooltip|heading|description|placeholder|subtitle|hint|fallback|.+(Label|Text|Message|Title|Caption|Tooltip|Heading|Description|Placeholder|Subtitle|Hint|Fallback))$/;
 
 /** Whether `name` on `element` (a JSXOpeningElement) carries user-facing text. */
 function isUserFacing(name, element) {

@@ -14,10 +14,12 @@
 
 * Observed
 
-  fleet-review-2 reviewed l10n-ah/webui and bound bc07b9a2f1 with the terms
+  landing-mgr bound bc07b9a2f1 on fleet-review-2's review, with the terms
   "only bc07b9a2 lands, reviewed by fleet-review-2, until
   2026-12-13T06:08:10Z". It then reviewed the next tip, db42c8002f, as REWORK
-  and did not bind it. The queue landed db42c8002f anyway, as 1543a8d0a8;
+  and it was not bound. The queue landed db42c8002f anyway, as 1543a8d0a8
+  (merge commit dated 07:22:17Z; the queue's landing notice says 07:23:22Z,
+  when the push to agents completed);
   =just land-status --branch l10n-ah/webui= afterwards still shows only
   "review: bc07b9a2f1a0 by fleet-review-2, until 2026-12-13T06:08:10Z".
 
