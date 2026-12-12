@@ -46,6 +46,14 @@ already exposes:
   the accessibility-less screens live.
 - The client speaks **RFB 3.8**: `FramebufferUpdateRequest` → framebuffer pixels
   (screenshots); `PointerEvent` / `KeyEvent` → mouse + keyboard input.
+- **The client treats the server as untrusted.** It authenticates with VNC-Auth
+  (security type 2) using the URL's password, and refuses a server offering only
+  security type None (1) unless the caller explicitly opts in
+  (`VncClient::allow_unauthenticated` / `VncClient::connect_with`, CLI
+  `--allow-unauthenticated`), so an impostor on the expected port gets no trusted
+  session. Every server-supplied size is capped before allocation: length-prefixed
+  strings (desktop name, failure reasons) at 64 KiB and the `ServerInit`
+  framebuffer at 8192 × 8192 pixels; anything larger is a `LengthLimit` error.
 - The same client generalizes to any RFB server (QEMU's `-vnc`, wayvnc, …), so
   other hypervisors slot in later without changing the primitive surface.
 
