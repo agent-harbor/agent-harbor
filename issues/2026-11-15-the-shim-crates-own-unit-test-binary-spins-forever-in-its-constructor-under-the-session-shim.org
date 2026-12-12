@@ -83,6 +83,41 @@
   - nextest's list step has a timeout setting; give it one, so this is a
     failure of the run and not a half-hour spin.
 
+* Re-observed 2026-12-12
+
+  Still open, with fleet shim =agent-harbor-cli-0.6.26= preloaded in the
+  session (=ah 0.6.26-dev=) and the crate built from =clk2= (=agents=
+  =427c47d67d= plus the clickable-identifiers work, which does not touch
+  =stackable-hooks=). =scripts/run-test-suite.sh= starting
+  =cargo nextest run -p ah-command-trace-shim --lib= sat in the listing
+  step for 26 minutes: the =--list --format terse= and =--ignored=
+  processes were in state =R=, single-threaded, no wait channel. The
+  listing process's environment carried =LD_PRELOAD= (the 0.6.26 shim,
+  twice) and =AH_CMDTRACE_SOCKET=.
+
+  Wrapping the run in =env -u LD_PRELOAD -u AH_CMDTRACE_SOCKET -u …= did
+  not help: the listing process had =LD_PRELOAD= naming the shim again and
+  spun for 5 minutes before it was stopped. That part is specified
+  behaviour (=specs/Command-Execution-Tracing.md=, "A child can leave the
+  session by saying so": =env -u LD_PRELOAD= and =env -i= do not help, and
+  the shim puts itself back). The defect is still the spin.
+
+  Reproduced directly, against the same built binary:
+
+  #+begin_example
+  B=~/.cache/ah/cargo-target/<hash>/debug/deps/ah_command_trace_shim-2e0130e882f1275d
+  timeout -s KILL 15 $B --list --format terse            # rc=137, killed
+  AH_CMDTRACE_DISABLE_AUTO_PROPAGATION=1 timeout -s KILL 15 \
+      env -u LD_PRELOAD $B --list --format terse         # rc=0, 69 lines
+  #+end_example
+
+  The marker works in this (unarmed) session, but neither
+  =scripts/run-test-suite.sh=, the =just= recipes nor =.config/nextest.toml=
+  sets it on =agents= =d8e9ba2865=, so the first suggested direction is
+  still not taken. To get a result, the shim tests were run in a transient
+  user unit (=systemd-run --user --pipe --wait= with the environment minus
+  =LD_PRELOAD= and =AH_CMDTRACE_*=): 69 tests, all passed, in 0.36 s.
+
 * Related
 
   - =issues/2026-11-08-the-command-trace-shim-follows-a-process-started-without-the-session-environment.org=
