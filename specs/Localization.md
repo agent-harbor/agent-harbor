@@ -1014,6 +1014,11 @@ Serves: L10N-AREQ1.
   the localization module, so each extraction task turns them on for its own files by
   extracting them, and no task edits a shared list. L10N.T29 extends both to every file
   in the namespace map once all areas are extracted.
+- **Counting what is left.** `just l10n-literal-count [--max N] <path>...` runs the
+  literal-string rule on every file under the paths, whether or not it imports the
+  runtime, and prints the literals per file and in total, marking a file that renders
+  text without importing the runtime. An extraction task's acceptance is `--max 0` over
+  its area, which the lint rule alone cannot show.
 
 ### Tests
 
