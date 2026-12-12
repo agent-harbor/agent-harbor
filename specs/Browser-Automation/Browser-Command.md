@@ -963,8 +963,35 @@ in this order, and the first check that fails sends the page to the person
    cannot overshoot either. A daemon that cannot reach the server refuses
    (`cap_unavailable`) rather than spend unreserved, and a ledger that cannot
    be read refuses rather than starts empty. A refusal is audited as
-   `captcha_spend_cap_reached`, naming the cap it would pass. ☐ Planned:
-   [AQ12](../../milestones/2026-11-12-Agent-Driven-Acquisition-Gaps.milestones.org).
+   `captcha_spend_cap_reached`, naming the cap it would pass
+   (`organization` or `user`).
+
+   **How it is built** (AQ12). Steps 3 to 5 are one call from the helper to
+   the daemon that started it, which holds the session's grant: `POST
+/api/v1/browser-helpers/captcha-reservations` with `{ site, attemptId }`
+   (`ah_rest_server::captcha_ledger`). The call names no organization,
+   session, user, provider or cap: the daemon registered the helper with a
+   random id and 256-bit key bound to the organization and session it serves
+   (the handoff attestation of [Handing the page to a person](#handing-the-page-to-a-person)),
+   and the helper sends the id (`X-Ah-Helper-Id`) and the key's HMAC over the
+   route and the body's SHA-256 (`X-Ah-Helper-Mac`). The daemon resolves the
+   provider and its caps from its own layers: the organization's layer in its
+   database (`monthly-cap-minor`, `monthly-cap-per-user-minor`) and its own
+   file layers (the user's `monthly-cap-minor`); the requesting user is the
+   session's owner as its database records it (`local-owner` for a session no
+   user created). It answers `reserved` with the reservation's id, the grant
+   that covers it and the provider to call (its URL, credential name,
+   currency, `max-cost-per-solve-minor` and timeout), or `refused` with the
+   reason. The ledger is three tables of the daemon's database
+   (`captcha_ledger_spend`, `captcha_ledger_reservations`,
+   `captcha_ledger_suspensions`); the reservation's transaction inserts the
+   reservation first (on SQLite that takes the write lock before the spend is
+   read; on PostgreSQL an advisory lock per organization, provider, currency
+   and month serializes it), checks the suspension and each cap, and adds the
+   reservation to the organization's row and the user's. The daemons of an
+   organization share the ledger by sharing that database. A helper the
+   daemon gave no ledger URL, or one whose call fails, refuses
+   `cap_unavailable` and calls no provider.
 
 **What goes to the provider is the page's.** The Electron host, not the
 script, gives the page URL (the top-level page's). A token captcha's
@@ -992,14 +1019,33 @@ provider that fails (`solver_failed`, audited as `captcha_solve_failed`)
 sends the page to the person; the cost it reports is counted, and when it
 reports none (a timeout, a broken connection) the whole reservation stays
 counted, as it does when the run ends mid-solve: the ledger errs on the side
-of spending less. Proposed: a settlement names the reservation it settles,
-and the ledger settles each reservation once, so a settlement sent again (a
-retry after a lost answer) changes nothing. Approved — Zahary Karadjov, 2026-12-03: a reported cost above `max-cost-per-solve-minor`,
+of spending less. A settlement names the reservation it settles (`POST
+/api/v1/browser-helpers/captcha-settlements` with `{ reservationId,
+costMinor?, attemptId }`, attested like the reservation), and the ledger
+settles each reservation once, so a settlement sent again (a retry after a
+lost answer) changes nothing (`already_settled`). Approved — Zahary Karadjov, 2026-12-03: a reported cost above `max-cost-per-solve-minor`,
 of a solve or of a failure, is counted as charged, audited as
 `captcha_overcharged`, and suspends the provider for the organization: every
 later captcha of the month goes to the person (`provider_suspended`) until an
 administrator of the organization re-enables it, which is audited too. The secret and the solution are never logged; the script
 receives the solution, nothing else does.
+
+**Re-enabling a suspended provider.** `POST
+/api/v1/captcha-solvers/{provider}/reenable` with an optional
+`{ "month": "YYYY-MM" }` (this month when absent) lifts the provider's
+suspension for the caller's organization in that month. Only a person
+holding `org.change` may, with the person credential (an agent's
+credential and an API key are refused), as for a change of the capability
+policy. It answers `404` when the provider is not suspended that month, and
+is audited as `captcha_provider_reenabled` with the person. The CLI is
+
+```bash
+ah browser captcha-solver reenable <provider> [--month YYYY-MM] [--json]
+```
+
+which asks the local daemon with the person's credential the daemon mints for
+the command on its control socket. A later overcharge suspends the provider
+again.
 
 **The generic HTTP wire format** (`adapter = "http"`, the only adapter Agent
 Harbor ships; a service with another API sits behind a small bridge that
