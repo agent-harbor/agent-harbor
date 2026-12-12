@@ -502,7 +502,7 @@ fn test_code_header_distinct_from_body() {
 fn test_code_block_content_rendered() {
     let theme = Theme::default();
     let events = vec![thought_with_rust_code()];
-    let vm = vm_with_events("code-content-test", events, 10);
+    let vm = everything(vm_with_events("code-content-test", events, 10));
 
     let buffer = render_buffer(&vm, 100, 32, &theme);
 
@@ -526,7 +526,7 @@ fn test_code_block_content_rendered() {
 fn test_multiple_code_blocks_rendered() {
     let theme = Theme::default();
     let events = vec![thought_with_multiple_code_blocks()];
-    let vm = vm_with_events("multiple-code-blocks", events, 12);
+    let vm = everything(vm_with_events("multiple-code-blocks", events, 12));
 
     let buffer = render_buffer(&vm, 120, 40, &theme);
 
@@ -554,7 +554,7 @@ fn test_multiple_code_blocks_rendered() {
 fn test_plain_code_block_rendered() {
     let theme = Theme::default();
     let events = vec![thought_with_plain_code()];
-    let vm = vm_with_events("plain-code-block", events, 8);
+    let vm = everything(vm_with_events("plain-code-block", events, 8));
 
     let buffer = render_buffer(&vm, 100, 28, &theme);
 
@@ -585,7 +585,7 @@ fn test_plain_code_block_rendered() {
 fn test_code_block_header_shows_language() {
     let theme = Theme::default();
     let events = vec![thought_with_rust_code()];
-    let vm = vm_with_events("code-header-language", events, 10);
+    let vm = everything(vm_with_events("code-header-language", events, 10));
 
     let buffer = render_buffer(&vm, 100, 32, &theme);
 
@@ -618,7 +618,7 @@ fn test_code_block_header_shows_language() {
 fn test_code_block_header_shows_copy_button() {
     let theme = Theme::default();
     let events = vec![thought_with_rust_code()];
-    let vm = vm_with_events("code-header-copy", events, 10);
+    let vm = everything(vm_with_events("code-header-copy", events, 10));
 
     let buffer = render_buffer(&vm, 100, 32, &theme);
 
@@ -652,7 +652,7 @@ fn test_code_block_header_shows_copy_button() {
 fn test_code_block_body_padding() {
     let theme = Theme::default();
     let events = vec![thought_with_long_code_block()];
-    let vm = vm_with_events("code-body-padding", events, 16);
+    let vm = everything(vm_with_events("code-body-padding", events, 16));
 
     let buffer = render_buffer(&vm, 120, 40, &theme);
 
@@ -689,7 +689,7 @@ fn test_code_block_body_padding() {
 fn test_rust_syntax_highlighting() {
     let _theme = Theme::default();
     let events = vec![thought_with_rust_code()];
-    let vm = vm_with_events("rust-syntax", events, 10);
+    let vm = everything(vm_with_events("rust-syntax", events, 10));
 
     // Render with default theme
     let buffer = render_buffer(&vm, 100, 32, &Theme::default());
@@ -719,7 +719,7 @@ fn test_rust_syntax_highlighting() {
 fn test_python_syntax_highlighting() {
     let _theme = Theme::default();
     let events = vec![thought_with_python_code()];
-    let vm = vm_with_events("python-syntax", events, 10);
+    let vm = everything(vm_with_events("python-syntax", events, 10));
 
     let buffer = render_buffer(&vm, 100, 32, &Theme::default());
 
@@ -741,7 +741,7 @@ fn test_python_syntax_highlighting() {
 fn test_javascript_syntax_highlighting() {
     let _theme = Theme::default();
     let events = vec![thought_with_javascript_code()];
-    let vm = vm_with_events("javascript-syntax", events, 10);
+    let vm = everything(vm_with_events("javascript-syntax", events, 10));
 
     let buffer = render_buffer(&vm, 100, 32, &Theme::default());
 
@@ -762,7 +762,7 @@ fn test_javascript_syntax_highlighting() {
 fn test_bash_syntax_highlighting() {
     let _theme = Theme::default();
     let events = vec![thought_with_bash_code()];
-    let vm = vm_with_events("bash-syntax", events, 10);
+    let vm = everything(vm_with_events("bash-syntax", events, 10));
 
     let buffer = render_buffer(&vm, 100, 32, &Theme::default());
 
@@ -784,7 +784,7 @@ fn test_bash_syntax_highlighting() {
 fn test_string_literal_highlighting() {
     let theme = Theme::default();
     let events = vec![thought_with_rust_code()];
-    let vm = vm_with_events("string-highlight", events, 10);
+    let vm = everything(vm_with_events("string-highlight", events, 10));
 
     let buffer = render_buffer(&vm, 100, 32, &theme);
 
@@ -812,7 +812,7 @@ fn test_code_block_rust_snapshot() {
     let _guard = make_settings().bind_to_scope();
 
     let events = vec![thought_with_rust_code()];
-    let vm = vm_with_events("code-rust-snap", events, 10);
+    let vm = everything(vm_with_events("code-rust-snap", events, 10));
 
     assert_snapshots_all_sizes_and_themes("code_block_rust", &vm);
 }
@@ -823,7 +823,7 @@ fn test_code_block_python_snapshot() {
     let _guard = make_settings().bind_to_scope();
 
     let events = vec![thought_with_python_code()];
-    let vm = vm_with_events("code-python-snap", events, 10);
+    let vm = everything(vm_with_events("code-python-snap", events, 10));
 
     assert_snapshots_all_sizes_and_themes("code_block_python", &vm);
 }
@@ -834,7 +834,7 @@ fn test_code_block_javascript_snapshot() {
     let _guard = make_settings().bind_to_scope();
 
     let events = vec![thought_with_javascript_code()];
-    let vm = vm_with_events("code-js-snap", events, 10);
+    let vm = everything(vm_with_events("code-js-snap", events, 10));
 
     assert_snapshots_all_sizes_and_themes("code_block_javascript", &vm);
 }
@@ -845,7 +845,7 @@ fn test_code_block_bash_snapshot() {
     let _guard = make_settings().bind_to_scope();
 
     let events = vec![thought_with_bash_code()];
-    let vm = vm_with_events("code-bash-snap", events, 10);
+    let vm = everything(vm_with_events("code-bash-snap", events, 10));
 
     assert_snapshots_all_sizes_and_themes("code_block_bash", &vm);
 }
@@ -856,7 +856,7 @@ fn test_code_block_multiple_snapshot() {
     let _guard = make_settings().bind_to_scope();
 
     let events = vec![thought_with_multiple_code_blocks()];
-    let vm = vm_with_events("code-multiple-snap", events, 12);
+    let vm = everything(vm_with_events("code-multiple-snap", events, 12));
 
     assert_snapshots_all_sizes_and_themes("code_block_multiple", &vm);
 }
@@ -867,7 +867,7 @@ fn test_code_block_plain_snapshot() {
     let _guard = make_settings().bind_to_scope();
 
     let events = vec![thought_with_plain_code()];
-    let vm = vm_with_events("code-plain-snap", events, 8);
+    let vm = everything(vm_with_events("code-plain-snap", events, 8));
 
     assert_snapshots_all_sizes_and_themes("code_block_plain", &vm);
 }
@@ -878,7 +878,7 @@ fn test_code_block_long_snapshot() {
     let _guard = make_settings().bind_to_scope();
 
     let events = vec![thought_with_long_code_block()];
-    let vm = vm_with_events("code-long-snap", events, 16);
+    let vm = everything(vm_with_events("code-long-snap", events, 16));
 
     assert_snapshots_all_sizes_and_themes("code_block_long", &vm);
 }
@@ -923,7 +923,7 @@ fn test_code_block_in_conversation() {
         },
     ];
 
-    let vm = vm_with_events("code-conversation-snap", events, 12);
+    let vm = everything(vm_with_events("code-conversation-snap", events, 12));
 
     assert_snapshots_all_sizes_and_themes("code_block_conversation", &vm);
 }
@@ -947,7 +947,7 @@ fn test_code_blocks_multiple_languages_sequence() {
         thought_with_bash_code(),
     ];
 
-    let vm = vm_with_events("code-multi-lang-snap", events, 20);
+    let vm = everything(vm_with_events("code-multi-lang-snap", events, 20));
 
     assert_snapshots_all_sizes_and_themes("code_block_multi_language", &vm);
 }
@@ -965,7 +965,7 @@ fn test_code_block_special_characters() {
         ts: chrono::Utc::now(),
     }];
 
-    let vm = vm_with_events("code-special-snap", events, 10);
+    let vm = everything(vm_with_events("code-special-snap", events, 10));
 
     assert_snapshots_all_sizes_and_themes("code_block_special_chars", &vm);
 }
@@ -982,7 +982,7 @@ fn test_code_block_empty() {
         ts: chrono::Utc::now(),
     }];
 
-    let vm = vm_with_events("code-empty", events, 6);
+    let vm = everything(vm_with_events("code-empty", events, 6));
     let buffer = render_buffer(&vm, 80, 24, &theme);
 
     // Verify the thought card is rendered
@@ -1006,7 +1006,7 @@ fn test_code_block_indentation() {
         ts: chrono::Utc::now(),
     }];
 
-    let vm = vm_with_events("code-indent-snap", events, 10);
+    let vm = everything(vm_with_events("code-indent-snap", events, 10));
 
     assert_snapshots_all_sizes_and_themes("code_block_indentation", &vm);
 }
@@ -1022,7 +1022,7 @@ fn test_code_block_indentation() {
 fn test_code_block_narrow_viewport() {
     let theme = Theme::default();
     let events = vec![thought_with_rust_code()];
-    let vm = vm_with_events("code-narrow", events, 8);
+    let vm = everything(vm_with_events("code-narrow", events, 8));
 
     // Render with a very narrow viewport
     let buffer = render_buffer(&vm, 60, 20, &theme);
@@ -1040,7 +1040,7 @@ fn test_code_block_narrow_viewport() {
 fn test_code_block_short_viewport() {
     let theme = Theme::default();
     let events = vec![thought_with_long_code_block()];
-    let vm = vm_with_events("code-short", events, 4);
+    let vm = everything(vm_with_events("code-short", events, 4));
 
     // Render with a very short viewport
     let buffer = render_buffer(&vm, 100, 12, &theme);
@@ -1051,4 +1051,13 @@ fn test_code_block_short_viewport() {
         thought_label.is_some(),
         "THOUGHT card should render even in short viewport"
     );
+}
+
+/// The session at the Everything style (AFP-AREQ4): a thought's whole text,
+/// its code blocks included, is shown without opening the card.
+fn everything(
+    mut vm: ah_tui::view_model::agent_session_model::AgentSessionViewModel,
+) -> ah_tui::view_model::agent_session_model::AgentSessionViewModel {
+    vm.set_verbosity(u8::MAX);
+    vm
 }
