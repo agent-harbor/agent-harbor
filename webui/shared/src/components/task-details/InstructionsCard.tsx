@@ -24,6 +24,7 @@
 
 import { children, createSignal, createUniqueId, Show, For, type JSX } from 'solid-js';
 
+import { format, t } from '../../l10n';
 import type { AutocompleteVM } from '../../viewmodel/autocomplete-vm.js';
 import { COMPOSER_PROSE, ComposerField } from './ComposerField.js';
 import { ModelsDropdown, type ModelEntry } from '../common/ModelsDropdown.js';
@@ -153,7 +154,7 @@ export interface InstructionsCardProps {
   /** The composer's buttons before the options and Go: attach files, record a voice message. */
   composerControls?: JSX.Element;
   /**
-   * While `collapsed`: what takes the composer's buttons' place, right-aligned
+   * While `collapsed`: what takes the composer's buttons' place, right aligned
    * in their box (the Terminal view's Watch only, the operator 2026-11-19).
    */
   collapsedControls?: JSX.Element;
@@ -176,7 +177,54 @@ export interface InstructionsCardProps {
 // Helper Components
 // =============================================================================
 
+/** A composer's send in progress (the Go button's tooltip, the suggest composer's button). */
+export const sendingLabel = () => format(t`Sending…`);
+
+/** The fork label's time: `· from 10:42`. */
+function forkFromLabel(time: string): string {
+  return format(t({ comment: 'time: the time of the fork point, such as 10:42' })`· from ${time}`);
+}
+
+/**
+ * The stuck fork label's accessible name: where the fork point is (its time,
+ * when known) and which way the click scrolls.
+ */
+function forkRevealLabel(time: string | undefined, up: boolean): string {
+  if (time === undefined) {
+    return up
+      ? format(t`Fork Instructions, from the fork point: scroll up to the fork point`)
+      : format(t`Fork Instructions, from the fork point: scroll down to the fork point`);
+  }
+  return up
+    ? format(
+        t({
+          comment: 'time: the time of the fork point, such as 10:42',
+        })`Fork Instructions, from ${time}: scroll up to the fork point`,
+      )
+    : format(
+        t({
+          comment: 'time: the time of the fork point, such as 10:42',
+        })`Fork Instructions, from ${time}: scroll down to the fork point`,
+      );
+}
+
 function ContextIndicator(props: { percent: number }): JSX.Element {
+  const title = () => {
+    const percent = props.percent;
+    return format(
+      t({
+        comment: 'percent: the part of the context window used, a number',
+      })`Context: ${percent}% used`,
+    );
+  };
+  const ariaLabel = () => {
+    const percent = props.percent;
+    return format(
+      t({
+        comment: 'percent: the part of the context window used, a number',
+      })`Context window ${percent}% used`,
+    );
+  };
   const radius = 8;
   const circumference = 2 * Math.PI * radius;
   const strokeDashoffset = () => circumference - (props.percent / 100) * circumference;
@@ -190,8 +238,8 @@ function ContextIndicator(props: { percent: number }): JSX.Element {
   return (
     <div
       class="flex items-center gap-1"
-      title={`Context: ${props.percent}% used`}
-      aria-label={`Context window ${props.percent}% used`}
+      title={title()}
+      aria-label={ariaLabel()}
       data-testid="context-indicator"
     >
       <svg class="w-4 h-4 -rotate-90" viewBox="0 0 24 24">
@@ -295,8 +343,8 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
       <button
         type="button"
         class="inline-flex h-6 w-6 flex-none items-center justify-center rounded-md text-secondary hover:bg-surface-hover hover:text-primary focus-ring"
-        aria-label="Cancel the fork"
-        title="Cancel the fork (Esc)"
+        aria-label={format(t`Cancel the fork`)}
+        title={format(t`Cancel the fork (Esc)`)}
         data-testid={testId}
         onClick={() => props.onCancelFork?.()}
       >
@@ -313,12 +361,16 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
   );
 
   const submitButtonTitle = () => {
-    if (props.isProcessing) return 'Stop the agent';
-    if (isSending()) return 'Sending…';
-    if (!canSubmit()) return props.disabled ? 'The input is disabled' : 'Type an instruction first';
+    if (props.isProcessing) return format(t`Stop the agent`);
+    if (isSending()) return sendingLabel();
+    if (!canSubmit()) {
+      return props.disabled
+        ? format(t`The input is disabled`)
+        : format(t`Type an instruction first`);
+    }
     return props.onSubmitAndStay
-      ? 'Send and open (Enter) · Send and stay here (Ctrl+Enter / ⌘+Enter)'
-      : 'Send (Enter)';
+      ? format(t`Send and open (Enter) · Send and stay here (Ctrl+Enter / ⌘+Enter)`)
+      : format(t`Send (Enter)`);
   };
 
   return (
@@ -364,7 +416,7 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
       </Show>
       <Show when={props.isForkMode && props.forkEdge !== 'inline'}>
         <div
-          class="flex min-h-8 items-center gap-1 rounded-t-[inherit] bg-surface-elevated pl-1.5 pr-1 text-xs"
+          class="flex min-h-8 items-center gap-1 rounded-t-[inherit] bg-surface-elevated ps-1.5 pe-1 text-xs"
           data-testid="fork-indicator"
           data-edge={props.forkEdge ?? 'docked'}
         >
@@ -387,9 +439,9 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
                     d="M8 7h12m0 0l-4-4m4 4l-4 4m0 6H4m0 0l4 4m-4-4l4-4"
                   />
                 </svg>
-                <span class="font-medium text-primary">Fork Instructions</span>
+                <span class="font-medium text-primary">{format(t`Fork Instructions`)}</span>
                 <Show when={props.forkFrom}>
-                  <span class="truncate text-secondary">· from {props.forkFrom}</span>
+                  {time => <span class="truncate text-secondary">{forkFromLabel(time())}</span>}
                 </Show>
                 <Show when={arrow()}>
                   <span class="text-secondary" aria-hidden="true" data-testid="fork-direction">
@@ -410,10 +462,8 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
                 <button
                   type="button"
                   class="inline-flex min-h-6 min-w-0 items-center gap-1.5 rounded-md px-1.5 hover:bg-surface-hover focus-ring"
-                  aria-label={`Fork Instructions, from ${props.forkFrom ?? 'the fork point'}: scroll ${
-                    props.forkEdge === 'top' ? 'up' : 'down'
-                  } to the fork point`}
-                  title="Scroll to the fork point"
+                  aria-label={forkRevealLabel(props.forkFrom, props.forkEdge === 'top')}
+                  title={format(t`Scroll to the fork point`)}
                   data-testid="fork-reveal"
                   onClick={() => props.onRevealFork?.()}
                 >
@@ -454,7 +504,7 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
               autocomplete={props.autocomplete}
               onKeyDown={handlePromptKeyDown}
               onFocus={props.onPromptFocus}
-              placeholder={props.placeholder ?? 'Enter your instructions...'}
+              placeholder={props.placeholder ?? format(t`Enter your instructions...`)}
               disabled={isDisabled()}
               class={`
             block w-full bg-transparent text-primary ${COMPOSER_PROSE}
@@ -464,7 +514,7 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
               ghostClass={COMPOSER_PROSE}
               testId="instructions-input"
               sendAndStay={Boolean(props.onSubmitAndStay)}
-              ariaLabel="Instructions input"
+              ariaLabel={format(t`Instructions input`)}
               ariaInvalid={hasValidationErrors()}
               ariaDescribedBy={
                 [
@@ -572,8 +622,8 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
           </Show>
           <span>
             {props.submissionState === 'unconfirmed'
-              ? 'Waiting for server confirmation…'
-              : 'Submitted successfully'}
+              ? format(t`Waiting for server confirmation…`)
+              : format(t`Submitted successfully`)}
           </span>
         </div>
       </Show>
@@ -616,14 +666,14 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
               {...(props.availableModels ? { availableModels: props.availableModels } : {})}
               {...(props.selectedModels ? { selectedModels: props.selectedModels } : {})}
               {...(props.onModelsChange ? { onSelectionChange: props.onModelsChange } : {})}
-              placeholder="Agents"
+              placeholder={format(t({ ctx: 'agent picker placeholder' })`Agents`)}
             />
           </div>
         </Show>
 
         {/* Right controls: save + context + options + GO/STOP */}
         <div
-          class={`flex items-center gap-1.5 flex-shrink-0 ${center() ? 'ml-auto @min-[440px]:ml-0' : 'ml-auto'}`}
+          class={`flex items-center gap-1.5 flex-shrink-0 ${center() ? 'ms-auto @min-[440px]:ms-0' : 'ms-auto'}`}
         >
           <Show when={props.saveStatus}>
             {status => (
@@ -674,8 +724,8 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
                 }}
                 class={barIconButtonClass({ on: showOptions() })}
                 disabled={props.disabled}
-                title="Advanced launch options"
-                aria-label="Launch options"
+                title={format(t`Advanced launch options`)}
+                aria-label={format(t`Launch options`)}
                 data-testid="options-button"
               >
                 {/* Sliders: the launch options (CARD-22), the stroke icons of Attach and Record. */}
@@ -707,7 +757,9 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
                 disabled={!props.isProcessing && !canSubmit()}
                 class={`btn btn-sm h-7 w-16 px-2 ${submitButtonClass()}`}
                 title={submitButtonTitle()}
-                aria-label={props.isProcessing ? 'Stop agent' : 'Submit instructions'}
+                aria-label={
+                  props.isProcessing ? format(t`Stop agent`) : format(t`Submit instructions`)
+                }
                 aria-busy={isSending() ? 'true' : undefined}
                 data-testid="submit-button"
               >
@@ -723,7 +775,11 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
                 </Show>
                 {/* While sending, the shared busy primary (.btn-primary[aria-busy])
                     draws its spinner before the label. */}
-                <span>{props.isProcessing ? 'Stop' : 'Go'}</span>
+                <span>
+                  {props.isProcessing
+                    ? format(t({ ctx: 'stop the agent' })`Stop`)
+                    : format(t({ ctx: 'send the instructions' })`Go`)}
+                </span>
               </button>
               {/* Remove this draft (draft cards): a 28 px icon button at the
                   row's end, visible at rest (CARD-39). */}
@@ -735,8 +791,8 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
                     props.onRemove?.();
                   }}
                   class={barIconButtonClass()}
-                  aria-label="Remove draft"
-                  title="Remove draft task"
+                  aria-label={format(t`Remove draft`)}
+                  title={format(t`Remove draft task`)}
                   data-testid="remove-draft-button"
                 >
                   <svg
@@ -756,7 +812,7 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
             </div>
             <Show when={props.collapsed && collapsedControls()}>
               <div
-                class="absolute inset-y-0 right-0 flex items-center justify-end gap-1.5"
+                class="absolute inset-y-0 end-0 flex items-center justify-end gap-1.5"
                 data-testid="instructions-collapsed-controls"
               >
                 {collapsedControls()}

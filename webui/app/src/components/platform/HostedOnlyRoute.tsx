@@ -21,6 +21,8 @@
 import { A } from '@solidjs/router';
 import { Show, type JSX } from 'solid-js';
 
+import { format, t } from '@agent-harbor/webui-shared/l10n';
+
 import { usePlatform } from '~/contexts/PlatformContext';
 import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
 
@@ -28,6 +30,15 @@ export interface HostedOnlyRouteProps {
   /** What the route is, in a few words ("The admin dashboard"). */
   areaLabel: string;
   children: JSX.Element;
+}
+
+/** The explanation that a hosted-only area is missing from this deployment. */
+function hostedOnlyText(area: string): string {
+  return format(
+    t({
+      comment: 'area is what the route is, such as The admin dashboard',
+    })`${area} is part of the hosted Agent Harbor Platform. This server runs the open-source edition, which does not include it.`,
+  );
 }
 
 /** The page an open-source deployment renders for a hosted-only route. */
@@ -39,13 +50,12 @@ export function HostedRouteUnavailable(props: { areaLabel: string }) {
         data-testid="hosted-route-unavailable"
         role="alert"
       >
-        <h1 class="text-xl font-semibold text-heading">Not available on this server</h1>
-        <p class="mt-3 text-sm text-secondary">
-          {props.areaLabel} is part of the hosted Agent Harbor Platform. This server runs the
-          open-source edition, which does not include it.
-        </p>
+        <h1 class="text-xl font-semibold text-heading">
+          {format(t`Not available on this server`)}
+        </h1>
+        <p class="mt-3 text-sm text-secondary">{hostedOnlyText(props.areaLabel)}</p>
         <A class="btn btn-primary mt-6" href="/">
-          Back to Agent Harbor
+          {format(t`Back to Agent Harbor`)}
         </A>
       </section>
     </div>

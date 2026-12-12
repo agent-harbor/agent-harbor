@@ -52,12 +52,29 @@ export function __msg(
 /** Compiled catalogs: locale → namespace → catalog ID → MessageFormat 2 source. */
 export type Catalogs = Record<string, Record<string, Record<string, string>>>;
 
+/**
+ * The arguments as the formatter gets them: numbers and bigints as their plain
+ * `String()` form, everything else as is. MessageFormat 2 formats a bare
+ * number placeholder with `:number`, which groups digits ("5,234"), so a
+ * `t\`waiting ${ms} ms\`` would change today's English output; with plain
+ * strings a bare `{$ms}` renders as the template literal did. A message that
+ * wants locale formatting declares it (`{$x :number}`), and `:number` accepts
+ * a numeric string, so `tn`'s `.input {$count :number}` still selects plurals
+ * (specs/Localization.md § Message API).
+ */
+function plainArgs(args: Readonly<Record<string, unknown>>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [name, value] of Object.entries(args))
+    out[name] = typeof value === 'number' || typeof value === 'bigint' ? String(value) : value;
+  return out;
+}
+
 /** Languages written right to left (l10n/locales.toml), by language subtag. */
 const RIGHT_TO_LEFT = new Set(['ar', 'fa', 'he', 'ur']);
 
 /** The writing direction of a locale. */
 export function directionOf(locale: string): 'ltr' | 'rtl' {
-  return RIGHT_TO_LEFT.has(locale.split('-')[0].toLowerCase()) ? 'rtl' : 'ltr';
+  return RIGHT_TO_LEFT.has((locale.split('-')[0] ?? '').toLowerCase()) ? 'rtl' : 'ltr';
 }
 
 /** Formats messages for one resolved locale. */
@@ -87,7 +104,8 @@ export class Localizer {
     }
     const available = [SOURCE_LOCALE, ...Object.keys(catalogs).filter(l => l !== SOURCE_LOCALE)];
     this.chain = negotiate(requested, available);
-    this.locale = this.chain[0];
+    // negotiate() always ends the chain with the source locale.
+    this.locale = this.chain[0] ?? SOURCE_LOCALE;
     this.pseudo = undefined;
     this.dir = directionOf(this.locale);
   }
@@ -114,22 +132,32 @@ export class Localizer {
       const source = this.catalogs[locale]?.[msg.ns]?.[msg.id];
       if (source !== undefined) {
         try {
-          return this.formatter(locale, source).format(msg.args as Record<string, unknown>);
+          return this.formatter(locale, source).format(plainArgs(msg.args));
         } catch {
           // A translation that does not format falls through to the next locale.
         }
       }
     }
-    return this.formatter(SOURCE_LOCALE, msg.source).format(msg.args as Record<string, unknown>);
+    try {
+      return this.formatter(SOURCE_LOCALE, msg.source).format(plainArgs(msg.args));
+    } catch {
+      // English source that does not format (a build that skipped the plugin's
+      // checks): show it as written rather than throw inside a render.
+      return msg.source;
+    }
   }
 
   private formatPseudo(msg: Msg): string {
     const parts: Part[] = [];
     for (const part of this.formatter(SOURCE_LOCALE, msg.source).formatToParts(
-      msg.args as Record<string, unknown>,
+      plainArgs(msg.args),
     )) {
       if (part.type === 'text') parts.push({ text: String(part.value) });
-      else if (part.type === 'bidiIsolation') continue;
+      // Markup has no text of its own, and isolation is the transform's job.
+      else if (part.type === 'bidiIsolation' || part.type === 'markup') continue;
+      // An expression that failed to format shows its source, as format() does.
+      else if (part.type === 'fallback')
+        parts.push({ placeholder: `{${String((part as { source?: unknown }).source ?? '')}}` });
       else if ('parts' in part && Array.isArray(part.parts))
         parts.push({
           placeholder: part.parts.map((p: { value?: unknown }) => String(p.value ?? '')).join(''),

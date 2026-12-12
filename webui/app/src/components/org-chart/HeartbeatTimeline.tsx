@@ -20,7 +20,12 @@
 
 import { For, Show } from 'solid-js';
 import { A } from '@solidjs/router';
-import type { DepartmentScheduleHeartbeat, OrgChartLiveSources } from '@agent-harbor/rest-client';
+import type {
+  DepartmentScheduleHeartbeat,
+  HeartbeatRunStatus,
+  OrgChartLiveSources,
+} from '@agent-harbor/rest-client';
+import { format, type Msg, t } from '@agent-harbor/webui-shared/l10n';
 import type { ScheduledTaskDto } from '@agent-harbor/webui-shared/services/scheduled-tasks-client';
 
 import {
@@ -45,6 +50,50 @@ const HEALTH_CLASS: Record<HeartbeatHealth, string> = {
   'not-observed': 'chip-neutral border border-dashed border-bdr-interactive',
 };
 
+const KIND_LABEL: Record<DepartmentScheduleHeartbeat['kind'], Msg> = {
+  schedule: t({
+    ctx: 'heartbeat kind',
+    comment: 'A heartbeat that runs on a cron schedule.',
+  })`schedule`,
+  trigger: t({
+    ctx: 'heartbeat kind',
+    comment: 'A heartbeat that runs when an event fires.',
+  })`trigger`,
+};
+
+/** The scheduler's status of the last run, as shown after its time. */
+const RUN_STATUS_LABEL: Record<HeartbeatRunStatus, Msg> = {
+  succeeded: t({ ctx: 'run status' })`succeeded`,
+  running: t({ ctx: 'run status' })`running`,
+  failed: t({ ctx: 'run status' })`failed`,
+  misfired: t({ ctx: 'run status' })`misfired`,
+  skipped: t({ ctx: 'run status' })`skipped`,
+  cancelled: t({ ctx: 'run status' })`cancelled`,
+};
+
+/** "Last: 2h ago (succeeded) • Next: in 22h" for a heartbeat the scheduler reports on. */
+function lastAndNext(
+  live: { lastRunAt?: string; lastRunStatus?: HeartbeatRunStatus; nextRunAt?: string },
+  now: Date,
+): string {
+  const last = relativeTime(live.lastRunAt, now) ?? format(t({ ctx: 'last run' })`never`);
+  const next = relativeTime(live.nextRunAt, now) ?? format(t`not scheduled`);
+  if (live.lastRunStatus) {
+    const status = format(RUN_STATUS_LABEL[live.lastRunStatus]);
+    return format(
+      t({
+        comment:
+          'last and next are relative times such as "2h ago" and "in 22h"; status is the outcome of the last run.',
+      })`Last: ${last} (${status}) • Next: ${next}`,
+    );
+  }
+  return format(
+    t({
+      comment: 'last and next are relative times such as "2h ago" and "in 22h".',
+    })`Last: ${last} • Next: ${next}`,
+  );
+}
+
 export interface HeartbeatTimelineProps {
   heartbeats: DepartmentScheduleHeartbeat[];
   liveSources: OrgChartLiveSources;
@@ -61,12 +110,13 @@ export interface HeartbeatTimelineProps {
 export const HeartbeatTimeline = (props: HeartbeatTimelineProps) => (
   <section aria-labelledby="heartbeats-heading" data-testid="heartbeat-timeline" class="space-y-2">
     <h2 id="heartbeats-heading" class="text-lg font-semibold text-heading">
-      Recurring heartbeats
+      {format(t`Recurring heartbeats`)}
     </h2>
     <Show when={!props.liveSources.scheduledTasks}>
       <p class="text-xs text-muted" data-testid="scheduler-note">
-        Scheduler state was not read for this projection: cadences are shown as declared, without
-        run status.
+        {format(
+          t`Scheduler state was not read for this projection: cadences are shown as declared, without run status.`,
+        )}
       </p>
     </Show>
     <Show when={props.runNowOutcome}>
@@ -88,7 +138,7 @@ export const HeartbeatTimeline = (props: HeartbeatTimelineProps) => (
       when={props.heartbeats.length > 0}
       fallback={
         <p class="text-sm text-secondary" data-testid="no-heartbeats">
-          This workspace declares no schedules or triggers.
+          {format(t`This workspace declares no schedules or triggers.`)}
         </p>
       }
     >
@@ -116,43 +166,63 @@ export const HeartbeatTimeline = (props: HeartbeatTimelineProps) => (
                   >
                     {HEARTBEAT_HEALTH_LABEL[health()]}
                   </span>
-                  <span class="font-medium text-heading">{heartbeat.title ?? heartbeat.id}</span>
-                  <span class="chip chip-neutral">{heartbeat.kind}</span>
+                  <span class="font-medium text-heading" dir="auto">
+                    {heartbeat.title ?? heartbeat.id}
+                  </span>
+                  <span class="chip chip-neutral">{format(KIND_LABEL[heartbeat.kind])}</span>
                   <Show when={heartbeat.cron}>
-                    <code class="font-mono text-xs text-secondary">({heartbeat.cron})</code>
+                    <code class="font-mono text-xs text-secondary" dir="ltr">
+                      ({heartbeat.cron})
+                    </code>
                   </Show>
                   <Show when={heartbeat.source}>
-                    <code class="font-mono text-xs text-secondary">
+                    <code class="font-mono text-xs text-secondary" dir="ltr">
                       {heartbeat.source}
                       {heartbeat.mode ? ` / ${heartbeat.mode}` : ''}
                     </code>
                   </Show>
                   <Show when={heartbeat.target}>
-                    <span class="text-xs text-secondary">→ {heartbeat.target}</span>
+                    <span class="text-xs text-secondary" dir="ltr">
+                      → {heartbeat.target}
+                    </span>
                   </Show>
                 </div>
                 <div class="mt-1 flex flex-wrap gap-x-4 gap-y-1 text-xs text-secondary">
                   <Show when={heartbeat.department}>
-                    <span>Department: {heartbeat.department}</span>
+                    {(() => {
+                      const department = heartbeat.department;
+                      return <span>{format(t`Department: ${department}`)}</span>;
+                    })()}
                   </Show>
                   <Show when={heartbeat.ownerRole}>
-                    <span>Owner: {heartbeat.ownerRole}</span>
+                    {(() => {
+                      const owner = heartbeat.ownerRole;
+                      return (
+                        <span>
+                          {format(
+                            t({
+                              comment: 'owner is the role that owns the heartbeat.',
+                            })`Owner: ${owner}`,
+                          )}
+                        </span>
+                      );
+                    })()}
                   </Show>
                   <Show
                     when={heartbeat.live}
                     fallback={
                       <span data-testid={`heartbeat-live-${heartbeat.id}`}>
                         {heartbeat.kind === 'trigger'
-                          ? 'Trigger run state is not available (no trigger-binding store yet)'
-                          : 'No run state reported'}
+                          ? format(
+                              t`Trigger run state is not available (no trigger-binding store yet)`,
+                            )
+                          : format(t`No run state reported`)}
                       </span>
                     }
                   >
                     {live => (
                       <span data-testid={`heartbeat-live-${heartbeat.id}`}>
-                        Last: {relativeTime(live().lastRunAt, props.now) ?? 'never'}
-                        {live().lastRunStatus ? ` (${live().lastRunStatus})` : ''} • Next:{' '}
-                        {relativeTime(live().nextRunAt, props.now) ?? 'not scheduled'}
+                        {lastAndNext(live(), props.now)}
                       </span>
                     )}
                   </Show>
@@ -167,7 +237,7 @@ export const HeartbeatTimeline = (props: HeartbeatTimelineProps) => (
                     data-testid={`run-now-${heartbeat.id}`}
                     onClick={() => props.onRunNow(heartbeat)}
                   >
-                    {pending() ? 'Running…' : 'Run Now'}
+                    {pending() ? format(t`Running…`) : format(t`Run Now`)}
                   </button>
                   <Show when={blocked()}>
                     <span id={`run-now-reason-${heartbeat.id}`} class="text-xs text-muted">
@@ -181,13 +251,16 @@ export const HeartbeatTimeline = (props: HeartbeatTimelineProps) => (
                         class="text-xs text-brand underline hover:text-brand-hover"
                         data-testid={`session-link-${heartbeat.id}`}
                       >
-                        Session transcript
+                        {format(t`Session transcript`)}
                       </A>
                     )}
                   </Show>
                   <Show when={heartbeat.live?.latestTaskId && !heartbeat.live?.latestSessionId}>
                     <span class="text-xs text-muted" data-testid={`task-note-${heartbeat.id}`}>
-                      Latest task {heartbeat.live?.latestTaskId} has no session yet
+                      {(() => {
+                        const taskId = heartbeat.live?.latestTaskId ?? '';
+                        return format(t`Latest task ${taskId} has no session yet`);
+                      })()}
                     </span>
                   </Show>
                 </div>

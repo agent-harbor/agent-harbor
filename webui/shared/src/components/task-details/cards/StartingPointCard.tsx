@@ -16,7 +16,9 @@
 import { createSignal, For, Show, type JSX } from 'solid-js';
 
 import type { StartingPointEventVM } from '../../../viewmodel/task-details-starting-point-event-vm.js';
+import { format, t } from '../../../l10n';
 import { ActivityCard } from '../ActivityCard.js';
+import { MESSAGE_SLOT, SlottedText } from '../../common/message-slot.js';
 
 export interface StartingPointCardProps {
   event: StartingPointEventVM;
@@ -43,6 +45,12 @@ const copyText = (text: string) => {
 
 export function StartingPointCard(props: StartingPointCardProps): JSX.Element {
   const [open, setOpen] = createSignal(false);
+  // "Started from <name>", the name in its own <code> element.
+  const headline = () => {
+    // The view-model's headline message: one translation for both.
+    const name = MESSAGE_SLOT;
+    return format(t({ comment: 'name: the starting point name' })`Started from ${name}`);
+  };
   const detailsText = () =>
     [props.event.headline, ...props.event.details.map(d => `${d.label}: ${d.value}`)].join('\n');
   return (
@@ -50,7 +58,7 @@ export function StartingPointCard(props: StartingPointCardProps): JSX.Element {
       <ActivityCard
         type="started"
         frameless
-        title={props.event.name ?? 'Starting point'}
+        title={props.event.name ?? format(t`Starting point`)}
         timestamp={eventTime(props.event.at)}
         onCopy={() => copyText(detailsText())}
         onExpand={setOpen}
@@ -61,10 +69,21 @@ export function StartingPointCard(props: StartingPointCardProps): JSX.Element {
           title={detailsText()}
           data-testid="starting-point-headline"
         >
-          <span class="text-primary">Started from </span>
-          <code class="font-mono text-[11px] text-brand" data-testid="starting-point-name">
-            {props.event.name ?? 'a starting point'}
-          </code>
+          <SlottedText
+            text={headline()}
+            wrapText={text => <span class="text-primary">{text}</span>}
+            slots={[
+              () => (
+                <code
+                  class="font-mono text-[11px] text-brand"
+                  dir={props.event.name !== undefined ? 'ltr' : undefined}
+                  data-testid="starting-point-name"
+                >
+                  {props.event.name ?? format(t`a starting point`)}
+                </code>
+              ),
+            ]}
+          />
           <For each={props.event.parts}>
             {part => (
               <>
@@ -98,7 +117,9 @@ export function StartingPointCard(props: StartingPointCardProps): JSX.Element {
               {detail => (
                 <>
                   <dt class="text-muted">{detail.label}</dt>
-                  <dd class="min-w-0 break-all font-mono text-secondary">{detail.value}</dd>
+                  <dd class="min-w-0 break-all font-mono text-secondary" dir="auto">
+                    {detail.value}
+                  </dd>
                 </>
               )}
             </For>

@@ -26,7 +26,7 @@ export type Part = { text: string } | { placeholder: string };
 /** The look-alike of one character (itself when it is not an ASCII letter). */
 export function accent(char: string): string {
   const index = PLAIN.indexOf(char);
-  return index >= 0 && char.length === 1 ? ACCENTED[index] : char;
+  return index >= 0 && char.length === 1 ? (ACCENTED[index] ?? char) : char;
 }
 
 /** Characters `en-XA` adds for n characters of message text: ceil(2n/5) + 2. */
@@ -54,7 +54,8 @@ export function transformParts(pseudo: Pseudo, parts: readonly Part[]): string {
     while (filler.length < pad) filler += FILLER;
     return `[${body} ${filler.slice(0, pad).trimEnd()}]`;
   }
-  if (parts.length === 1 && 'placeholder' in parts[0]) return parts[0].placeholder;
+  const only = parts.length === 1 ? parts[0] : undefined;
+  if (only !== undefined && 'placeholder' in only) return only.placeholder;
   return parts
     .map(part =>
       'text' in part

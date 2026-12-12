@@ -14,6 +14,7 @@
 
 import { RouteSectionProps, useLocation } from '@solidjs/router';
 import { Title, Meta } from '@solidjs/meta';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 
 import { AppShell } from '~/components/layout/AppShell';
 import { SectionTabsPage, activeSectionItem } from '~/components/layout/SectionTabsPage';
@@ -31,20 +32,20 @@ export default function AdminLayout(props: RouteSectionProps) {
 
   return (
     <>
-      <Title>Agent Harbor Admin</Title>
+      <Title>{format(t`Agent Harbor Admin`)}</Title>
       <Meta
         name="description"
-        content="Admin dashboard for managing Agent Harbor multi-tenant deployment"
+        content={format(t`Admin dashboard for managing Agent Harbor multi-tenant deployment`)}
       />
 
       {/* Self-Hosted-Fleet M14: the admin plane exists only in a hosted
           deployment; an open-source server says so instead of rendering
           pages whose endpoints it does not serve. */}
-      <HostedOnlyRoute areaLabel="The admin dashboard">
+      <HostedOnlyRoute areaLabel={format(t`The admin dashboard`)}>
         <HostedAuthGate requireAdmin>
-          <AppShell title={active()?.name ?? 'Admin'}>
+          <AppShell title={active()?.name ?? format(t`Admin`)}>
             <SectionTabsPage
-              label="Admin"
+              label={format(t`Admin`)}
               sections={sections()}
               isActive={item => item === active()}
               contentId="admin-main"

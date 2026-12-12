@@ -1068,7 +1068,7 @@ fn format_agent_question_card(
     if let Some(answer) = &q.answer {
         lines.push(ContentLine::with_spans(vec![
             (
-                format!("✓ {}", tr(&t!("You answered: "))),
+                format!("✓ {} ", tr(&t!("You answered:"))),
                 Some(Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
             ),
             (answer.clone(), Some(Style::default().fg(theme.text))),
@@ -1111,7 +1111,12 @@ fn format_agent_question_card(
             }
             Kind::Confirmation => {
                 lines.push(ContentLine::styled(
-                    tr(&t!("[y] Yes    [n] No")),
+                    // The keys are the bindings; only the words translate.
+                    format!(
+                        "[y] {}    [n] {}",
+                        tr(&t!("Yes", ctx = "answer")),
+                        tr(&t!("No", ctx = "answer"))
+                    ),
                     Style::default().fg(theme.warning).add_modifier(Modifier::BOLD),
                 ));
             }
@@ -1493,7 +1498,14 @@ fn render_search_footer(frame: &mut Frame, area: Rect, vm: &AgentSessionViewMode
 
     // Help text aligned to the right
     // Using key binding hints per PRD: "Next • Prev • Select • Cancel"
-    let help_text = tr(&t!("/ Next  ?  Prev  Enter Select  Esc Cancel"));
+    // The keys are the bindings; only the words translate.
+    let help_text = format!(
+        "/ {}  ?  {}  Enter {}  Esc {}",
+        tr(&t!("Next", ctx = "search hint")),
+        tr(&t!("Prev", ctx = "search hint")),
+        tr(&t!("Select", ctx = "search hint")),
+        tr(&t!("Cancel", ctx = "search hint"))
+    );
 
     let search_display = format!("{}{}", search_input, match_display);
     let left_width = width_of(&search_display);

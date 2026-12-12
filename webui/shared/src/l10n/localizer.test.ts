@@ -11,6 +11,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { __msg, type Catalogs, Localizer, verbatim } from './localizer';
+import { transformParts } from './pseudo';
 
 const catalogs: Catalogs = {
   de: {
@@ -79,5 +80,38 @@ describe('l10n localizer', () => {
     const ar = new Localizer(['ar'], catalogs);
     expect(ar.dir).toBe('rtl');
     expect(ar.format(greeting('Ana'))).toMatch(/⁨Ana⁩|⁧Ana⁩|⁦Ana⁩/u);
+  });
+
+  it('passes numbers as plain text; a message that annotates :number gets locale formatting', () => {
+    const en = new Localizer(['en'], catalogs);
+    expect(en.format(__msg('fixture', 't-n', 'id {$n}', { n: 5234 }))).toBe('id 5234');
+    expect(en.format(__msg('fixture', 't-big', 'id {$n}', { n: 12345678901234567890n }))).toBe(
+      'id 12345678901234567890',
+    );
+    expect(en.format(__msg('fixture', 't-g', '{$n :number} files', { n: 5234 }))).toBe(
+      '5,234 files',
+    );
+  });
+
+  it('shows English source that does not format instead of throwing (fleet-review-2)', () => {
+    const broken = __msg('fixture', 't-broken', 'Hello, {$user');
+    expect(new Localizer(['de'], catalogs).format(broken)).toBe('Hello, {$user');
+  });
+
+  it('drops markup under a pseudo-locale instead of an empty placeholder (fleet-review-2)', () => {
+    const marked = __msg('fixture', 't-marked', 'Read {#b}this{/b} now');
+    // ar-XB isolates every placeholder, so markup taken for one shows as an empty ⁨⁩ pair.
+    const arXB = new Localizer(['ar-XB'], catalogs, true);
+    const text = arXB.format(marked);
+    expect(text).not.toContain('⁨⁩');
+    expect(text).toBe(
+      transformParts('ar-XB', [{ text: 'Read ' }, { text: 'this' }, { text: ' now' }]),
+    );
+  });
+
+  it('shows a failed expression as its {source} under a pseudo-locale (fleet-review-2)', () => {
+    // No `user` argument: the expression falls back, and shows as {$user}, not as nothing.
+    const missing = __msg('fixture', 'fixture-greeting', 'Hello, {$user}!');
+    expect(new Localizer(['en-XA'], catalogs, true).format(missing)).toContain('{$user}');
   });
 });

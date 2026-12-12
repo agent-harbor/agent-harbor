@@ -11,6 +11,8 @@
 
 import { Show } from 'solid-js';
 
+import { format, t } from '@agent-harbor/webui-shared/l10n';
+
 export interface IncomingCallProps {
   kind: 'urgent' | 'call_request';
   ring: {
@@ -26,6 +28,12 @@ export interface IncomingCallProps {
   textMe: () => void;
 }
 
+function whyNowLine(reason: string) {
+  return t({
+    comment: 'reason is the agent-written reason the call is urgent',
+  })`Why now: ${reason}`;
+}
+
 const button = 'rounded-md px-3 py-2 text-sm font-semibold focus:outline-none focus-ring';
 
 export function IncomingCall(props: IncomingCallProps) {
@@ -35,7 +43,7 @@ export function IncomingCall(props: IncomingCallProps) {
       class="w-full max-w-xl space-y-3 rounded-lg border border-default bg-surface-overlay p-4 shadow-lg"
       data-testid="incoming-call"
       role="alertdialog"
-      aria-label={urgent() ? 'Urgent call' : 'Call request'}
+      aria-label={urgent() ? format(t`Urgent call`) : format(t`Call request`)}
     >
       <div class="flex items-center gap-2 text-xs font-semibold uppercase tracking-wide text-secondary">
         <span
@@ -44,23 +52,29 @@ export function IncomingCall(props: IncomingCallProps) {
         >
           ●
         </span>
-        {urgent() ? 'Urgent call from the Manager' : 'The Manager asks for a call'}
+        {urgent()
+          ? format(t`Urgent call from the Manager`)
+          : format(t`The Manager asks for a call`)}
       </div>
-      <h2 class="text-lg font-semibold text-primary">{props.ring.title}</h2>
+      <h2 class="text-lg font-semibold text-primary" dir="auto">
+        {props.ring.title}
+      </h2>
       <Show when={urgent() && props.ring.why_now}>
         <p class="text-sm font-medium text-primary" data-testid="incoming-why-now">
-          Why now: {props.ring.why_now}
+          {format(whyNowLine(props.ring.why_now ?? ''))}
         </p>
       </Show>
-      <p class="text-sm text-secondary">{props.ring.situation}</p>
-      <p class="text-xs text-muted">Nothing is captured until you answer.</p>
+      <p class="text-sm text-secondary" dir="auto">
+        {props.ring.situation}
+      </p>
+      <p class="text-xs text-muted">{format(t`Nothing is captured until you answer.`)}</p>
       <div class="flex flex-wrap gap-2">
         <button
           type="button"
           class={`${button} bg-status-success text-white`}
           onClick={() => props.answer()}
         >
-          {urgent() ? 'Answer' : 'Accept'}
+          {urgent() ? format(t({ ctx: 'call' })`Answer`) : format(t({ ctx: 'call' })`Accept`)}
         </button>
         <Show when={urgent()}>
           <button
@@ -68,7 +82,7 @@ export function IncomingCall(props: IncomingCallProps) {
             class={`${button} bg-status-error text-white`}
             onClick={() => props.decline()}
           >
-            Decline
+            {format(t({ ctx: 'call' })`Decline`)}
           </button>
         </Show>
         <button
@@ -76,7 +90,7 @@ export function IncomingCall(props: IncomingCallProps) {
           class={`${button} border border-default text-primary`}
           onClick={() => props.later()}
         >
-          Later
+          {format(t({ ctx: 'call' })`Later`)}
         </button>
         <Show when={urgent()}>
           <button
@@ -84,7 +98,7 @@ export function IncomingCall(props: IncomingCallProps) {
             class={`${button} border border-default text-primary`}
             onClick={() => props.textMe()}
           >
-            Text me instead
+            {format(t`Text me instead`)}
           </button>
         </Show>
         <Show when={!urgent()}>
@@ -93,7 +107,7 @@ export function IncomingCall(props: IncomingCallProps) {
             class={`${button} border border-default text-primary`}
             onClick={() => props.decline()}
           >
-            Decline
+            {format(t({ ctx: 'call' })`Decline`)}
           </button>
         </Show>
       </div>

@@ -11,6 +11,7 @@
 import { onMount, type JSX } from 'solid-js';
 import { DeviceVerificationView } from '@agent-harbor/webui-shared/components/sign-in/index';
 
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 import { PlatformOnly } from '../../components/platform/PlatformOnly';
 import type { DeviceVerificationPageVM } from './device-verification-page-vm';
 
@@ -30,7 +31,7 @@ function Content(props: { vm: DeviceVerificationPageVM }): JSX.Element {
 
 export function DeviceVerificationPageView(props: { vm: DeviceVerificationPageVM }): JSX.Element {
   return (
-    <PlatformOnly feature="auth" featureLabel="Authentication">
+    <PlatformOnly feature="auth" featureLabel={format(t`Authentication`)}>
       <Content vm={props.vm} />
     </PlatformOnly>
   );

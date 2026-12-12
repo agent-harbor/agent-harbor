@@ -14,6 +14,7 @@
  * collide. Every rewritten literal is returned, for extraction.
  */
 
+import MagicString from 'magic-string';
 import * as ts from 'typescript';
 
 import { idKey, literalKey, pluralKey, spell } from './keys';
@@ -23,12 +24,12 @@ export type Literal = {
   /** Catalog ID: `t-` and the key's spelling. */
   id: string;
   key: bigint;
-  ctx?: string;
-  comment?: string;
-  explicitId?: string;
+  ctx?: string | undefined;
+  comment?: string | undefined;
+  explicitId?: string | undefined;
   /** The text a translator reads: `${name}` written as `{$name}`. */
   text: string;
-  plural?: string;
+  plural?: string | undefined;
   /** The English MessageFormat 2 source. */
   source: string;
   location: string;
@@ -65,12 +66,29 @@ export class KeyRegistry {
   }
 }
 
-/** MessageFormat 2 escaping of literal text inside a pattern. */
-function escapeMf2(text: string): string {
-  return text.replace(/[\\{}|]/g, c => `\\${c}`);
+/**
+ * Refuses text a source-text message cannot carry as plain MessageFormat 2
+ * text: braces and backslashes (syntax there, and the key hashes the text as
+ * written), and a leading `.` (it starts a declaration). Such a message is a
+ * typed ID in the namespace's catalog instead.
+ */
+function checkText(text: string, where: string): void {
+  if (/[{}\\]/.test(text)) {
+    throw new L10nSourceError(
+      `${where}: t\`…\` text cannot contain {, } or \\ (MessageFormat 2 syntax); make it a typed ID`,
+    );
+  }
+  if (text.startsWith('.')) {
+    throw new L10nSourceError(
+      `${where}: t\`…\` text cannot start with "." (it opens a MessageFormat 2 declaration); make it a typed ID`,
+    );
+  }
 }
 
-type Options = { ctx?: string; comment?: string; id?: string; vars: string[] };
+/** A declared argument the English text does not render: its name and value expression. */
+type Var = { name: string; expr: string };
+
+type Options = { ctx?: string; comment?: string; id?: string; vars: Var[] };
 
 function stringOption(prop: ts.PropertyAssignment, sf: ts.SourceFile): string {
   if (
@@ -103,8 +121,10 @@ function parseOptions(arg: ts.Expression | undefined, sf: ts.SourceFile): Option
       ts.isObjectLiteralExpression(prop.initializer)
     ) {
       for (const v of prop.initializer.properties) {
-        if (ts.isShorthandPropertyAssignment(v) || ts.isPropertyAssignment(v))
-          options.vars.push(v.name.getText(sf));
+        if (ts.isShorthandPropertyAssignment(v))
+          options.vars.push({ name: v.name.text, expr: v.name.text });
+        else if (ts.isPropertyAssignment(v))
+          options.vars.push({ name: v.name.getText(sf), expr: v.initializer.getText(sf) });
         else throw new L10nSourceError(`${where(v, sf)}: vars takes name: value pairs`);
       }
     } else if (
@@ -112,6 +132,11 @@ function parseOptions(arg: ts.Expression | undefined, sf: ts.SourceFile): Option
       ts.isPropertyAssignment(prop)
     ) {
       options[name] = stringOption(prop, sf);
+      if (name === 'ctx' && options.ctx!.startsWith('id:')) {
+        throw new L10nSourceError(
+          `${where(prop, sf)}: a context cannot start with "id:", which marks a typed ID in the catalogs`,
+        );
+      }
     } else {
       throw new L10nSourceError(
         `${where(prop, sf)}: unknown t(…) option \`${name}\` (ctx, comment, id, vars)`,
@@ -126,11 +151,14 @@ function templatePieces(
   template: ts.TemplateLiteral,
   sf: ts.SourceFile,
 ): { text: string; source: string; names: string[] } {
+  const at = where(template, sf);
   if (ts.isNoSubstitutionTemplateLiteral(template)) {
-    return { text: template.text, source: escapeMf2(template.text), names: [] };
+    checkText(template.text, at);
+    return { text: template.text, source: template.text, names: [] };
   }
+  checkText(template.head.text, at);
   let text = template.head.text;
-  let source = escapeMf2(template.head.text);
+  let source = template.head.text;
   const names: string[] = [];
   for (const span of template.templateSpans) {
     if (!ts.isIdentifier(span.expression)) {
@@ -141,8 +169,9 @@ function templatePieces(
     }
     const name = span.expression.text;
     if (!names.includes(name)) names.push(name);
+    if (/[{}\\]/.test(span.literal.text)) checkText(span.literal.text, at);
     text += `{$${name}}${span.literal.text}`;
-    source += `{$${name}}${escapeMf2(span.literal.text)}`;
+    source += `{$${name}}${span.literal.text}`;
   }
   return { text, source, names };
 }
@@ -162,24 +191,27 @@ export function transformSource(
   namespace: string,
   registry: KeyRegistry,
   msgFn = '__ahL10nMsg',
-): { code: string; literals: Literal[] } {
+): { code: string; literals: Literal[]; magic: MagicString } {
   const kind = fileName.endsWith('.tsx') ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
   const sf = ts.createSourceFile(fileName, code, ts.ScriptTarget.Latest, true, kind);
-  const edits: { start: number; end: number; text: string }[] = [];
+  // Edits go through magic-string, so the plugin can return a source map of
+  // the rewritten file (fleet-review-2, M3).
+  const magic = new MagicString(code);
   const literals: Literal[] = [];
 
-  const emit = (node: ts.Node, literal: Literal, args: string[]) => {
+  const emit = (node: ts.Node, literal: Literal, args: Var[]) => {
     registry.register(literal);
     literals.push(literal);
     const argObject = args.length
-      ? `{ ${args.map(a => `${JSON.stringify(a)}: ${a}`).join(', ')} }`
+      ? `{ ${args.map(a => `${JSON.stringify(a.name)}: ${a.expr}`).join(', ')} }`
       : '{}';
-    edits.push({
-      start: node.getStart(sf),
-      end: node.getEnd(),
-      text: `${msgFn}(${JSON.stringify(namespace)}, ${JSON.stringify(literal.id)}, ${JSON.stringify(literal.source)}, ${argObject})`,
-    });
+    magic.overwrite(
+      node.getStart(sf),
+      node.getEnd(),
+      `${msgFn}(${JSON.stringify(namespace)}, ${JSON.stringify(literal.id)}, ${JSON.stringify(literal.source)}, ${argObject})`,
+    );
   };
+  const bare = (names: string[]): Var[] => names.map(name => ({ name, expr: name }));
 
   const visit = (node: ts.Node): void => {
     if (ts.isTaggedTemplateExpression(node)) {
@@ -192,24 +224,28 @@ export function transformSource(
           ? parseOptions((tag as ts.CallExpression).arguments[0], sf)
           : { vars: [] };
         const { text, source: body, names } = templatePieces(node.template, sf);
-        const vars = [...options.vars].sort();
+        const vars = [...options.vars].sort((a, b) =>
+          a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
+        );
         for (const v of vars) {
-          if (names.includes(v)) {
+          if (names.includes(v.name)) {
             throw new L10nSourceError(
-              `${where(node, sf)}: \`${v}\` is rendered by the text; it is not a vars entry`,
+              `${where(node, sf)}: \`${v.name}\` is rendered by the text; it is not a vars entry`,
             );
           }
         }
         // With declarations a MessageFormat 2 message quotes its body; the key
         // hashes that complete form (spec § Message API, Keys).
-        const declarations = vars.map(v => `.input {$${v} :string}`).join('\n');
+        const declarations = vars.map(v => `.input {$${v.name} :string}`).join('\n');
         const source = vars.length ? `${declarations}\n{{${body}}}` : body;
         const hashed = vars.length ? `${declarations}\n{{${text}}}` : text;
         const key = options.id !== undefined ? idKey(options.id) : literalKey(options.ctx, hashed);
         emit(
           node,
           {
-            id: spell(key),
+            // A literal with an explicit id is stored as that id (PO msgctxt
+            // "id:<id>"), as a typed ID is (fleet-review-2, M1).
+            id: options.id ?? spell(key),
             key,
             ctx: options.ctx,
             comment: options.comment,
@@ -218,10 +254,19 @@ export function transformSource(
             source,
             location: where(node, sf),
           },
-          [...names, ...vars],
+          [...bare(names), ...vars],
         );
         return;
       }
+    }
+    if (
+      ts.isCallExpression(node) &&
+      ts.isIdentifier(node.expression) &&
+      node.expression.text === 't'
+    ) {
+      throw new L10nSourceError(
+        `${where(node, sf)}: t is a template tag: write t\`Save draft\`, or t({ ctx })\`Open\`, not t("…")`,
+      );
     }
     if (
       ts.isCallExpression(node) &&
@@ -248,9 +293,14 @@ export function transformSource(
       });
       const options = parseOptions(optionsNode, sf);
       const count = names[0];
+      // Unreachable: the check above requires at least one argument.
+      if (count === undefined) throw new L10nSourceError(`${where(node, sf)}: tn(…) needs a count`);
       // tn's texts are written with MessageFormat 2 placeholders already
-      // ({$count} file, as in Rust's tn!), so they are used as they are.
-      const source = `.input {$${count} :number}\n.match $${count}\none {{${singular}}}\n* {{${plural}}}`;
+      // ({$count} file, as in Rust's tn!), so they are used as they are. The
+      // plural is selected on a local :number copy of the count, and the
+      // variants show the count as the plain string the runtime passes, so an
+      // English "1234 files" stays ungrouped (spec § Message API).
+      const source = `.local $__n = {$${count} :number}\n.match $__n\none {{${singular}}}\n* {{${plural}}}`;
       const key = pluralKey(options.ctx, count, singular, plural);
       emit(
         node,
@@ -264,7 +314,7 @@ export function transformSource(
           source,
           location: where(node, sf),
         },
-        names,
+        bare(names),
       );
       return;
     }
@@ -272,9 +322,5 @@ export function transformSource(
   };
   visit(sf);
 
-  let out = code;
-  for (const edit of edits.sort((a, b) => b.start - a.start)) {
-    out = out.slice(0, edit.start) + edit.text + out.slice(edit.end);
-  }
-  return { code: out, literals };
+  return { code: magic.toString(), literals, magic };
 }

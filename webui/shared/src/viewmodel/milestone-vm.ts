@@ -29,6 +29,8 @@
  * ```
  */
 
+import { format, t, tn } from '../l10n';
+
 // =============================================================================
 // Types and Interfaces
 // =============================================================================
@@ -225,11 +227,43 @@ export function progressPercent(progress: PlanProgress): number {
  */
 export function progressText(progress: PlanProgress): string {
   const { deliverables, milestones } = progress;
-  const ms = `${milestones.done} of ${milestones.total} milestone${milestones.total === 1 ? '' : 's'}`;
+  const ms = milestoneRatioText(milestones);
   if (!deliverables || deliverables.total <= 0) return ms;
-  return `${deliverables.done} of ${deliverables.total} deliverable${
-    deliverables.total === 1 ? '' : 's'
-  } · ${ms}`;
+  // The two ratios are separate messages joined by a middle dot, a list
+  // separator rather than a sentence.
+  return `${deliverableRatioText(deliverables)} · ${ms}`;
+}
+
+/** "3 of 5 milestones": milestones completed of total. */
+export function milestoneRatioText(ratio: ProgressRatio): string {
+  const total = ratio.total;
+  const done = ratio.done;
+  return format(
+    tn(
+      '{$done} of {$total} milestone',
+      '{$done} of {$total} milestones',
+      { total, done },
+      {
+        comment: 'done: milestones completed; total: milestones in the plan',
+      },
+    ),
+  );
+}
+
+/** "3 of 5 deliverables": deliverables checked of total. */
+export function deliverableRatioText(ratio: ProgressRatio): string {
+  const total = ratio.total;
+  const done = ratio.done;
+  return format(
+    tn(
+      '{$done} of {$total} deliverable',
+      '{$done} of {$total} deliverables',
+      { total, done },
+      {
+        comment: 'done: deliverables checked; total: deliverables in the plan',
+      },
+    ),
+  );
 }
 
 /**
@@ -253,7 +287,7 @@ export function calculateProgress(milestones: readonly Milestone[]): number {
 export function getDeliverableProgress(milestone: Milestone): string {
   const done = milestone.deliverables.filter(d => d.done).length;
   const total = milestone.deliverables.length;
-  return `${done} of ${total} deliverable${total === 1 ? '' : 's'}`;
+  return deliverableRatioText({ done, total });
 }
 
 /**
@@ -279,7 +313,11 @@ export function getBlockedReason(milestone: Milestone, allMilestones: Milestone[
   }
 
   const depNames = incompleteDeps.map(m => m.title).join(', ');
-  return `Blocked by: ${depNames}`;
+  return format(
+    t({
+      comment: 'depNames: comma-separated titles of the unfinished milestones it depends on',
+    })`Blocked by: ${depNames}`,
+  );
 }
 
 /**

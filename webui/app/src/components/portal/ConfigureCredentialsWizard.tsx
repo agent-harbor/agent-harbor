@@ -19,6 +19,7 @@
  */
 
 import { createSignal, Index, Show } from 'solid-js';
+import { format, t, type Msg } from '@agent-harbor/webui-shared/l10n';
 import type { ConnectorCard } from '~/viewmodel/department-connectors-vm';
 import type { CredentialHealth } from '~/viewmodel/connector-credential-health-vm';
 import {
@@ -68,6 +69,32 @@ function StepView(props: { step: WizardStep; connector: string; copy: CopyText }
     const status = step().status;
     return status.kind === 'unavailable' ? status.reason : undefined;
   };
+  // Messages over the step's values (bound to bare identifiers, which is
+  // what a message placeholder takes).
+  const stepHeading = (): Msg => {
+    const index = step().index;
+    return t({
+      comment: 'index: the step number; the credential name follows it in monospace',
+    })`Step ${index}:`;
+  };
+  const serviceNote = (service: string): Msg =>
+    t({
+      comment: 'service: the vault service name the credential is sealed under',
+    })`service ${service}`;
+  const copyLabel = (): Msg => {
+    const name = step().name;
+    return t({ comment: 'name: the credential name' })`Copy the command for ${name}`;
+  };
+  const statusLine = (): Msg => {
+    const status = statusLabel(step().status);
+    return t({ comment: 'status: the credential state, e.g. ready' })`Status: ${status}`;
+  };
+  const expiryNote = (expiry: string): Msg =>
+    t({ comment: 'expiry: when the token expires' })`token expires ${expiry}`;
+  const releasedNote = (hosts: string): Msg =>
+    t({
+      comment: 'hosts: the comma-separated hosts the credential is released to',
+    })`released to ${hosts}`;
   const onCopy = async () => {
     try {
       await props.copy(step().addCommand);
@@ -80,11 +107,14 @@ function StepView(props: { step: WizardStep; connector: string; copy: CopyText }
     <li class="rounded-lg border border-bdr-subtle bg-surface-page p-3" data-testid={testId()}>
       <div class="flex flex-wrap items-center justify-between gap-2">
         <p class="text-xs font-medium text-heading">
-          Step {step().index}: <span class="font-mono">{step().name}</span>
+          {format(stepHeading())}{' '}
+          <span class="font-mono" dir="ltr">
+            {step().name}
+          </span>
           <span class="font-mono text-[11px] font-normal text-muted">
             {' '}
             ({step().kind}
-            {step().service ? ` · service ${step().service}` : ''})
+            {step().service ? ` · ${format(serviceNote(step().service!))}` : ''})
           </span>
         </p>
         <span
@@ -95,13 +125,16 @@ function StepView(props: { step: WizardStep; connector: string; copy: CopyText }
           }`}
           data-testid={`${testId()}-role`}
         >
-          {step().role === 'executor' ? 'executor-only · write-scoped' : 'session'}
+          {step().role === 'executor'
+            ? format(t`executor-only · write-scoped`)
+            : format(t({ ctx: 'credential role' })`session`)}
         </span>
       </div>
       <p class="mt-1 text-[11px] text-secondary">{step().roleText}</p>
       <div class="mt-2 flex items-start gap-2">
         <code
           class="flex-1 break-all rounded bg-surface-overlay px-2 py-1 font-mono text-[11px] text-heading"
+          dir="ltr"
           data-testid={`${testId()}-command`}
         >
           {step().addCommand}
@@ -109,29 +142,33 @@ function StepView(props: { step: WizardStep; connector: string; copy: CopyText }
         <button
           type="button"
           class="btn btn-secondary btn-sm flex-none"
-          aria-label={`Copy the command for ${step().name}`}
+          aria-label={format(copyLabel())}
           onClick={() => void onCopy()}
         >
-          {copied() === 'copied' ? 'Copied' : copied() === 'failed' ? 'Copy failed' : 'Copy'}
+          {copied() === 'copied'
+            ? format(t`Copied`)
+            : copied() === 'failed'
+              ? format(t`Copy failed`)
+              : format(t({ ctx: 'verb' })`Copy`)}
         </button>
       </div>
       <p class="mt-1 text-[11px] text-secondary">{step().routeText}</p>
       <p class="mt-1 text-[11px] text-muted">
-        Scopes the manifest declares:{' '}
+        {format(t`Scopes the manifest declares:`)}{' '}
         <span class="font-mono">
-          {step().scopes.length > 0 ? step().scopes.join(', ') : 'none declared'}
+          {step().scopes.length > 0 ? step().scopes.join(', ') : format(t`none declared`)}
         </span>
       </p>
       <p class={`mt-1 text-[11px] ${statusTone(step().status)}`} data-testid={`${testId()}-status`}>
-        Status: {statusLabel(step().status)}
+        {format(statusLine())}
         <Show when={reported()}>
           {status => (
             <>
               <Show when={status().expiresAt}>
-                {expiry => <span> · token expires {expiry()}</span>}
+                {expiry => <span> · {format(expiryNote(expiry()))}</span>}
               </Show>
               <Show when={(status().intersectedHosts ?? []).length > 0}>
-                <span> · released to {status().intersectedHosts!.join(', ')}</span>
+                <span> · {format(releasedNote(status().intersectedHosts!.join(', ')))}</span>
               </Show>
             </>
           )}
@@ -146,6 +183,10 @@ export function ConfigureCredentialsWizard(props: ConfigureCredentialsWizardProp
   const model = () => configureCredentialsModel(props.card, props.health);
   const copy = () => props.copy ?? browserCopy;
   const titleId = () => `configure-credentials-${props.card.name}-title`;
+  const wizardTitle = (): Msg => {
+    const title = model().title;
+    return t({ comment: 'title: the connector title' })`Configure Credentials: ${title}`;
+  };
   return (
     <section
       class="mt-3 space-y-2 rounded-lg border border-brand-primary/40 bg-surface-overlay p-3"
@@ -155,7 +196,7 @@ export function ConfigureCredentialsWizard(props: ConfigureCredentialsWizardProp
     >
       <div class="flex flex-wrap items-center justify-between gap-2">
         <h5 id={titleId()} class="text-xs font-semibold text-heading">
-          Configure Credentials: {model().title}
+          {format(wizardTitle())}
         </h5>
         <Show when={props.onClose}>
           {close => (
@@ -164,7 +205,7 @@ export function ConfigureCredentialsWizard(props: ConfigureCredentialsWizardProp
               class="text-[11px] text-secondary hover:text-heading focus-ring"
               onClick={() => close()()}
             >
-              Close
+              {format(t`Close`)}
             </button>
           )}
         </Show>
@@ -177,9 +218,9 @@ export function ConfigureCredentialsWizard(props: ConfigureCredentialsWizardProp
       </p>
       <Show when={!model().nothingToSetUp}>
         <p class="text-[11px] text-muted">
-          Run each command in a terminal on the machine whose Agent Harbor vault this server reads.
-          It seals the credential under the service the connector declares; this page never asks for
-          a secret.
+          {format(
+            t`Run each command in a terminal on the machine whose Agent Harbor vault this server reads. It seals the credential under the service the connector declares; this page never asks for a secret.`,
+          )}
         </p>
         <ol class="space-y-2">
           {/* Index, not For: a re-check rebuilds the model, and each step
@@ -196,11 +237,12 @@ export function ConfigureCredentialsWizard(props: ConfigureCredentialsWizardProp
             onClick={() => props.onRecheck()}
             data-testid={`configure-credentials-recheck-${props.card.name}`}
           >
-            {props.rechecking ? 'Re-checking…' : 'Re-check'}
+            {props.rechecking ? format(t`Re-checking…`) : format(t`Re-check`)}
           </button>
           <span class="text-[11px] text-muted">
-            The server reuses one vault read for up to 15 seconds, so a credential sealed just now
-            may show on a re-check a little later.
+            {format(
+              t`The server reuses one vault read for up to 15 seconds, so a credential sealed just now may show on a re-check a little later.`,
+            )}
           </span>
         </div>
       </Show>

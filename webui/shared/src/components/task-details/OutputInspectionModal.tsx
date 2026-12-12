@@ -23,8 +23,10 @@
  */
 
 import { createMemo, createSignal, Show, For, type JSX } from 'solid-js';
+import { format, t, tn } from '../../l10n';
 import { Modal } from '../common/Modal.js';
 import { barIconButtonClass } from './bar-icon-button.js';
+import { viewGroupLabel } from './TaskProgressViewer.js';
 
 import {
   hex2,
@@ -141,22 +143,32 @@ function lineKind(line: OutputLine): 'stdout' | 'warning' | 'stderr' {
 
 /** Row tint, gutter tint and edge, text colour and gutter glyph of each kind (the status tokens). */
 const LINE_STYLE = {
-  stdout: { row: '', gutter: 'border-bdr', text: 'text-primary', glyph: '', label: '' },
+  stdout: { row: '', gutter: 'border-bdr', text: 'text-primary', glyph: '' },
   warning: {
     row: 'bg-[var(--output-warning-bg)]',
     gutter: 'bg-[var(--output-warning-gutter)] border-status-warning/40',
     text: 'text-status-warning-text',
     glyph: '▲',
-    label: 'stderr warning',
   },
   stderr: {
     row: 'bg-[var(--output-error-bg)]',
     gutter: 'bg-[var(--output-error-gutter)] border-status-error/40',
     text: 'text-status-error-text',
     glyph: '!',
-    label: 'stderr',
   },
 } as const;
+
+/** The gutter's tooltip and the glyph's name for a line of each kind; none for stdout. */
+function lineKindLabel(kind: 'stdout' | 'warning' | 'stderr'): string | undefined {
+  switch (kind) {
+    case 'warning':
+      return format(t`stderr warning`);
+    case 'stderr':
+      return format(t({ ctx: 'output stream' })`stderr`);
+    default:
+      return undefined;
+  }
+}
 
 /** The shell's 128 + n exit codes of the usual terminating signals. */
 const SIGNALS: Record<number, string> = {
@@ -182,12 +194,14 @@ function TextView(props: { lines: OutputLine[] }): JSX.Element {
   return (
     <div
       class="popup-scroll font-mono text-sm overflow-auto max-h-[60vh] [font-variant-ligatures:none]"
+      dir="ltr"
       data-testid="text-view"
     >
       <For each={props.lines}>
         {(line, index) => {
           const kind = lineKind(line);
           const style = LINE_STYLE[kind];
+          const label = lineKindLabel(kind);
           return (
             <div
               class={`flex ${style.row}`}
@@ -196,16 +210,16 @@ function TextView(props: { lines: OutputLine[] }): JSX.Element {
             >
               {/* Line number and the stderr glyph: the gutter */}
               <div
-                class={`flex w-14 flex-shrink-0 select-none items-baseline gap-1 border-r py-0.5 pl-1 pr-2 text-secondary ${style.gutter}`}
-                title={style.label || undefined}
+                class={`flex w-14 flex-shrink-0 select-none items-baseline gap-1 border-e py-0.5 ps-1 pe-2 text-secondary ${style.gutter}`}
+                title={label}
               >
                 <span
                   class={`w-3 flex-none text-center text-[11px] font-bold ${style.text}`}
-                  aria-label={style.label || undefined}
+                  aria-label={label}
                 >
                   {style.glyph}
                 </span>
-                <span class="flex-1 text-right">{index() + 1}</span>
+                <span class="flex-1 text-end">{index() + 1}</span>
               </div>
               {/* Content */}
               <pre class={`flex-1 px-3 py-0.5 whitespace-pre-wrap break-all ${style.text}`}>
@@ -236,7 +250,11 @@ function HexView(props: { lines: OutputLine[] }): JSX.Element {
   const rows = () => chunkArray(allBytes(), 16);
 
   return (
-    <div class="popup-scroll font-mono text-sm overflow-auto max-h-[60vh]" data-testid="hex-view">
+    <div
+      class="popup-scroll font-mono text-sm overflow-auto max-h-[60vh]"
+      dir="ltr"
+      data-testid="hex-view"
+    >
       <For each={rows()}>
         {(row, rowIndex) => (
           <div class="flex hover:bg-surface-hover/50" data-testid={`hex-row-${rowIndex()}`}>
@@ -309,6 +327,7 @@ function BytesHexView(props: { bytes: Uint8Array }): JSX.Element {
   return (
     <div
       class="popup-scroll font-mono text-sm overflow-auto max-h-[60vh] py-1"
+      dir="ltr"
       data-testid="hex-view"
       data-hex-source="bytes"
     >
@@ -361,6 +380,9 @@ export function OutputInspectionModal(props: OutputInspectionModalProps): JSX.El
   );
 }
 
+/** The copy button's name (and its tooltip until a copy succeeds). */
+const copyOutputLabel = () => format(t`Copy output`);
+
 /** The open modal (mounted only while `isOpen`). */
 function OutputInspectionPanel(props: OutputInspectionModalProps): JSX.Element {
   /** The raw bytes are binary: they open in the hex view of the bytes themselves. */
@@ -386,6 +408,56 @@ function OutputInspectionPanel(props: OutputInspectionModalProps): JSX.Element {
   const warningLineCount = () => lines().filter(l => lineKind(l) === 'warning').length;
   const stderrLineCount = () => lines().filter(l => lineKind(l) === 'stderr').length;
 
+  // The footer's and header's texts.
+  const outputLabel = () => {
+    const command = props.command;
+    return format(
+      t({ comment: 'command: the shell command that produced the output' })`Output of ${command}`,
+    );
+  };
+  const exitCodeTitle = () => {
+    const code = props.exitCode;
+    return format(
+      t({ comment: 'code: the exit code of the command, a number' })`exit code ${code}`,
+    );
+  };
+  const exitChipText = () => {
+    const code = props.exitCode;
+    if (code === 0) return format(t({ ctx: 'command exit status' })`SUCCESS`);
+    return (
+      signalOf(code) ??
+      format(t({ comment: 'code: the exit code of the command, a number' })`EXIT ${code}`)
+    );
+  };
+  const bytesTitle = () => {
+    const count = props.totalBytes;
+    return format(tn('{$count :number} byte', '{$count :number} bytes', { count }));
+  };
+  const linesLabel = () => {
+    const count = lines().length;
+    return format(tn('{$count} line', '{$count} lines', { count }));
+  };
+  const truncatedLabel = () => {
+    const size = formatBytes(HEX_VIEW_LIMIT);
+    const count = (props.bytes?.length ?? 0) - HEX_VIEW_LIMIT;
+    return format(
+      tn(
+        'first {$size} shown, {$count :number} more byte',
+        'first {$size} shown, {$count :number} more bytes',
+        { count, size },
+        { comment: 'size: the amount of the bytes the hex view shows, such as 64 KiB' },
+      ),
+    );
+  };
+  const stderrLinesLabel = () => {
+    const count = stderrLineCount();
+    return format(tn('{$count} stderr line', '{$count} stderr lines', { count }));
+  };
+  const warningsLabel = () => {
+    const count = warningLineCount();
+    return format(tn('{$count} warning', '{$count} warnings', { count }));
+  };
+
   // Handle copy
   const handleCopy = async () => {
     try {
@@ -403,12 +475,13 @@ function OutputInspectionPanel(props: OutputInspectionModalProps): JSX.Element {
         <code
           class="block truncate font-mono text-[13px] font-medium [font-variant-ligatures:none]"
           title={props.command}
+          dir="ltr"
           data-testid="output-inspection-title"
         >
           {props.title ?? `$ ${props.command}`}
         </code>
       }
-      ariaLabel={`Output of ${props.command}`}
+      ariaLabel={outputLabel()}
       onClose={() => props.onClose()}
       size="lg"
       testId="output-inspection-modal"
@@ -426,19 +499,17 @@ function OutputInspectionPanel(props: OutputInspectionModalProps): JSX.Element {
                   ? 'bg-status-warning/15 text-status-warning-text'
                   : 'bg-status-error/15 text-status-error-text'
             }`}
-            title={props.exitCode === 0 ? undefined : `exit code ${props.exitCode}`}
+            title={props.exitCode === 0 ? undefined : exitCodeTitle()}
             data-testid="output-exit-chip"
           >
-            {props.exitCode === 0
-              ? 'SUCCESS'
-              : (signalOf(props.exitCode) ?? `EXIT ${props.exitCode}`)}
+            {exitChipText()}
           </span>
         </Show>
       }
       headerActions={
         <>
           {/* View mode toggle */}
-          <div class="segmented" role="group" aria-label="View">
+          <div class="segmented" role="group" aria-label={viewGroupLabel()}>
             <button
               type="button"
               onClick={() => setViewMode('text')}
@@ -446,7 +517,7 @@ function OutputInspectionPanel(props: OutputInspectionModalProps): JSX.Element {
               aria-pressed={viewMode() === 'text'}
               data-testid="view-mode-text"
             >
-              Text
+              {format(t({ ctx: 'output view' })`Text`)}
             </button>
             <button
               type="button"
@@ -455,7 +526,7 @@ function OutputInspectionPanel(props: OutputInspectionModalProps): JSX.Element {
               aria-pressed={viewMode() === 'hex'}
               data-testid="view-mode-hex"
             >
-              Hex
+              {format(t({ ctx: 'output view' })`Hex`)}
             </button>
           </div>
 
@@ -464,8 +535,8 @@ function OutputInspectionPanel(props: OutputInspectionModalProps): JSX.Element {
             type="button"
             onClick={handleCopy}
             class={barIconButtonClass()}
-            title={isCopied() ? 'Copied!' : 'Copy output'}
-            aria-label="Copy output"
+            title={isCopied() ? format(t`Copied!`) : copyOutputLabel()}
+            aria-label={copyOutputLabel()}
             data-testid="copy-button"
           >
             <Show
@@ -500,29 +571,21 @@ function OutputInspectionPanel(props: OutputInspectionModalProps): JSX.Element {
       }
       footerStart={
         <div class="flex items-center gap-4 tabular-nums">
-          <span title={`${props.totalBytes.toLocaleString()} bytes`}>
-            {formatBytes(props.totalBytes)}
-          </span>
-          <Show when={!binary()} fallback={<span>binary</span>}>
-            <span>
-              {lines().length} {lines().length === 1 ? 'line' : 'lines'}
-            </span>
+          <span title={bytesTitle()}>{formatBytes(props.totalBytes)}</span>
+          <Show
+            when={!binary()}
+            fallback={<span>{format(t({ ctx: 'output kind' })`binary`)}</span>}
+          >
+            <span>{linesLabel()}</span>
           </Show>
           <Show when={binary() && props.bytes && props.bytes.length > HEX_VIEW_LIMIT}>
-            <span>
-              first {formatBytes(HEX_VIEW_LIMIT)} shown,{' '}
-              {((props.bytes?.length ?? 0) - HEX_VIEW_LIMIT).toLocaleString()} more bytes
-            </span>
+            <span>{truncatedLabel()}</span>
           </Show>
           <Show when={stderrLineCount() > 0}>
-            <span class="text-status-error-text">
-              {stderrLineCount()} stderr {stderrLineCount() === 1 ? 'line' : 'lines'}
-            </span>
+            <span class="text-status-error-text">{stderrLinesLabel()}</span>
           </Show>
           <Show when={warningLineCount() > 0}>
-            <span class="text-status-warning-text">
-              {warningLineCount()} {warningLineCount() === 1 ? 'warning' : 'warnings'}
-            </span>
+            <span class="text-status-warning-text">{warningsLabel()}</span>
           </Show>
         </div>
       }
@@ -539,7 +602,7 @@ function OutputInspectionPanel(props: OutputInspectionModalProps): JSX.Element {
           when={!binary()}
           fallback={
             <div class="px-4 py-3 text-sm text-secondary" data-testid="text-view">
-              Binary output: shown in the Hex view.
+              {format(t`Binary output: shown in the Hex view.`)}
             </div>
           }
         >
@@ -547,7 +610,7 @@ function OutputInspectionPanel(props: OutputInspectionModalProps): JSX.Element {
             when={lines().length > 0}
             fallback={
               <div class="px-4 py-6 text-center text-[13px] text-muted" data-testid="text-view">
-                No output
+                {format(t`No output`)}
               </div>
             }
           >

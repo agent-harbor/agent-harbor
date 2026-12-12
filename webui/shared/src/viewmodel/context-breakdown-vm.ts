@@ -49,6 +49,9 @@ import {
   type ContextBreakdownRefusal,
 } from '@agent-harbor/rest-client';
 
+import { format, t, tn } from '../l10n';
+import { noFilesLabel } from './context-files-vm.js';
+
 // =============================================================================
 // Words and formats (the status row's, as the TUI writes them)
 // =============================================================================
@@ -90,31 +93,93 @@ export function formatColdCost(microUsd: number): string {
   return dollars < 1 ? `$${dollars.toFixed(4)}` : `$${dollars.toFixed(2)}`;
 }
 
-const PART_LABELS: Record<ContextBreakdownPartKind, string> = {
-  system: 'System prompt',
-  tools: 'Tool definitions',
-  memory: 'Memory files',
-  messages: 'Messages',
-};
+/** A part of the request in words; formatted at call time so the locale is current. */
+function partLabel(kind: ContextBreakdownPartKind): string {
+  switch (kind) {
+    case 'system':
+      return format(t`System prompt`);
+    case 'tools':
+      return format(t`Tool definitions`);
+    case 'memory':
+      return format(t`Memory files`);
+    case 'messages':
+      return format(t({ ctx: 'context part' })`Messages`);
+  }
+}
 
-const LIFETIME_LABELS: Record<ContextBreakdownCacheLifetime, string> = {
-  '5m': '5 minutes',
-  '1h': '1 hour',
-  default: 'provider default',
-  unknown: 'unknown',
-};
+/** A cache lifetime in words. */
+function lifetimeLabel(lifetime: ContextBreakdownCacheLifetime): string {
+  switch (lifetime) {
+    case '5m':
+      return format(t({ ctx: 'cache lifetime' })`5 minutes`);
+    case '1h':
+      return format(t({ ctx: 'cache lifetime' })`1 hour`);
+    case 'default':
+      return format(t({ ctx: 'cache lifetime' })`provider default`);
+    case 'unknown':
+      return format(t({ ctx: 'cache lifetime' })`unknown`);
+  }
+}
 
-const METHOD_LABELS: Record<ContextBreakdownCountingMethod, string> = {
-  tiktoken: 'tiktoken',
-  'claude-legacy-bpe': 'the legacy Claude tokenizer',
-  estimated: 'characters / 4',
-};
+/** A counting method in words, as it reads inside the estimate footnote. */
+function methodLabel(method: ContextBreakdownCountingMethod): string {
+  switch (method) {
+    case 'tiktoken':
+      // The tokenizer's name, never translated.
+      return 'tiktoken';
+    case 'claude-legacy-bpe':
+      return format(t`the legacy Claude tokenizer`);
+    case 'estimated':
+      return format(
+        t({ comment: 'An estimate: the count of characters divided by four' })`characters / 4`,
+      );
+  }
+}
 
 /** A largest item named by its tool (or media type) and its turn, never by content. */
 function largestLabel(item: ContextBreakdownLargestItem): string {
-  return item.kind === 'toolResult'
-    ? `${item.tool} result, turn ${item.turn}`
-    : `${item.mediaType}, turn ${item.turn}`;
+  // A string, so a long session's turn reads `1234` as before, not `1,234`.
+  const turn = String(item.turn);
+  if (item.kind === 'toolResult') {
+    const tool = item.tool;
+    return format(
+      t({
+        comment: 'tool: the tool name (e.g. Bash); turn: the conversation turn number',
+      })`${tool} result, turn ${turn}`,
+    );
+  }
+  const mediaType = item.mediaType;
+  return format(
+    t({
+      comment:
+        'mediaType: an attachment MIME type (e.g. image/png); turn: the conversation turn number',
+    })`${mediaType}, turn ${turn}`,
+  );
+}
+
+/** The note that the answer describes an earlier request than the latest one. */
+function newerRequestWords(): string {
+  return format(t`a newer request finished; press Refresh`);
+}
+
+/** The refusal of a rate-limited ask with no retry time. */
+function tooManyRequestsWords(): string {
+  return format(t`too many requests, try again shortly`);
+}
+
+/** The refusal of a session or sign-in that is not available. */
+function notAvailableWords(): string {
+  return format(t({ ctx: 'context breakdown refusal' })`not available`);
+}
+
+/** The refusal when the proxy holding the request did not answer. */
+function proxyDidNotAnswerWords(): string {
+  return format(t`the proxy did not answer`);
+}
+
+/** `counting...` while the answer is being counted. */
+function countingWords(): string {
+  return format(t`counting...`);
 }
 
 // =============================================================================
@@ -127,31 +192,36 @@ export function refusalWords(refusal: ContextBreakdownRefusal): string {
     case 'body_unavailable':
       switch (refusal.reason) {
         case 'session_ended':
-          return 'the session has ended, so its request is no longer held';
+          return format(t`the session has ended, so its request is no longer held`);
         case 'evicted':
-          return 'the request is no longer held';
+          return format(t`the request is no longer held`);
         case 'too_large':
-          return 'the request was too large to be held';
+          return format(t`the request was too large to be held`);
         default:
-          return 'no request of this session was captured here';
+          return format(t`no request of this session was captured here`);
       }
     case 'request_superseded':
-      return 'a newer request finished; press Refresh';
-    case 'too_many_requests':
-      return refusal.retryAfterSeconds !== undefined
-        ? `too many requests, try again in ${refusal.retryAfterSeconds}s`
-        : 'too many requests, try again shortly';
+      return newerRequestWords();
+    case 'too_many_requests': {
+      if (refusal.retryAfterSeconds === undefined) return tooManyRequestsWords();
+      const seconds = String(refusal.retryAfterSeconds);
+      return format(
+        t({
+          comment: 'seconds: whole seconds before the viewer may ask again (abbreviated "s")',
+        })`too many requests, try again in ${seconds}s`,
+      );
+    }
     case 'unparseable_body':
-      return 'the held request could not be read';
+      return format(t`the held request could not be read`);
     case 'session_not_found':
     case 'unauthorized':
-      return 'not available';
+      return notAvailableWords();
     case 'holder_error':
     case 'holder_unreachable':
     case 'holder_timeout':
-      return 'the proxy did not answer';
+      return proxyDidNotAnswerWords();
     case 'invalid_request_id':
-      return 'the viewer asked a malformed question';
+      return format(t`the viewer asked a malformed question`);
     default:
       break;
   }
@@ -159,18 +229,22 @@ export function refusalWords(refusal: ContextBreakdownRefusal): string {
   switch (refusal.status) {
     case 401:
     case 404:
-      return 'not available';
+      return notAvailableWords();
     case 409:
-      return 'a newer request finished; press Refresh';
+      return newerRequestWords();
     case 429:
-      return 'too many requests, try again shortly';
+      return tooManyRequestsWords();
     case 0:
     case 502:
     case 503:
     case 504:
-      return 'the proxy did not answer';
-    default:
-      return `the server answered HTTP ${refusal.status}`;
+      return proxyDidNotAnswerWords();
+    default: {
+      const status = String(refusal.status);
+      return format(
+        t({ comment: 'status: the HTTP status code number' })`the server answered HTTP ${status}`,
+      );
+    }
   }
 }
 
@@ -254,9 +328,14 @@ const EMPTY_VIEW: ContextBreakdownView = {
 
 /** How an estimated answer is footnoted. */
 function estimateFootnote(answer: ContextBreakdown): string | null {
-  return answer.counting.estimated
-    ? `~ estimated: each count is ${METHOD_LABELS[answer.counting.method]}'s share of the provider's total`
-    : null;
+  if (!answer.counting.estimated) return null;
+  const method = methodLabel(answer.counting.method);
+  return format(
+    t({
+      comment:
+        "method: how the share was counted, e.g. 'tiktoken', 'the legacy Claude tokenizer' or 'characters / 4'",
+    })`~ estimated: each count is ${method}'s share of the provider's total`,
+  );
 }
 
 /**
@@ -283,7 +362,7 @@ export function breakdownRows(
   const parts: BreakdownRow[] = [];
   for (const part of answer.parts) {
     parts.push({
-      label: PART_LABELS[part.kind],
+      label: partLabel(part.kind),
       value: formatBreakdownCount(part.tokens, part.estimated),
     });
     // The tools part is shown by set: built-in and each MCP server.
@@ -303,33 +382,55 @@ export function breakdownRows(
     value: formatBreakdownCount(item.tokens, item.estimated),
   }));
   if (answer.otherToolResults.count > 0) {
+    const count = String(answer.otherToolResults.count);
     largest.push({
-      label: `Other tool results (${answer.otherToolResults.count})`,
+      label: format(
+        t({
+          comment: 'count: how many other tool results there are',
+        })`Other tool results (${count})`,
+      ),
       value: formatBreakdownCount(answer.otherToolResults.tokens, answer.counting.estimated),
     });
   }
 
   const cache: BreakdownRow[] = [
-    { label: 'Lifetime', value: LIFETIME_LABELS[answer.cache.lifetime] },
+    { label: format(t({ ctx: 'cache' })`Lifetime`), value: lifetimeLabel(answer.cache.lifetime) },
   ];
   let ticking = false;
   if (answer.cache.expiresInMs !== undefined) {
     const left = Math.max(0, answer.cache.expiresInMs - Math.max(0, elapsedMs));
     const expired = answer.cache.expired || left === 0;
     ticking = !expired;
-    cache.push({ label: 'Expires in', value: expired ? 'expired' : formatDuration(left) });
+    cache.push({
+      label: format(t({ ctx: 'cache' })`Expires in`),
+      value: expired ? format(t({ ctx: 'cache' })`expired`) : formatDuration(left),
+    });
   }
   if (answer.costIfColdMicroUsd !== undefined) {
-    cache.push({ label: 'Cost if cold', value: formatColdCost(answer.costIfColdMicroUsd) });
+    cache.push({
+      label: format(t`Cost if cold`),
+      value: formatColdCost(answer.costIfColdMicroUsd),
+    });
   }
 
+  const count = answer.filesOmitted.count;
   return {
     files,
-    filesNote: files.length === 0 ? 'No files' : null,
+    filesNote: files.length === 0 ? noFilesLabel() : null,
     filesOmitted:
-      answer.filesOmitted.count > 0
+      count > 0
         ? {
-            label: `+${answer.filesOmitted.count} more files`,
+            // The English says "files" for any count, as it always has.
+            label: format(
+              tn(
+                '+{$count} more files',
+                '+{$count} more files',
+                { count },
+                {
+                  comment: 'count: files the 200-entry bound of the answer left out',
+                },
+              ),
+            ),
             value: formatBreakdownCount(answer.filesOmitted.tokens, answer.counting.estimated),
           }
         : null,
@@ -471,9 +572,9 @@ export class ContextBreakdownVM {
     if (latest?.kind === 'loading') {
       // An older answer stays on screen, marked stale, while the new one is counted.
       if (shownAnswer && shownAnswer.answer.requestId !== this.latestRequestId) {
-        return { ...this.readyView(shownAnswer, true), loadingNote: 'counting...' };
+        return { ...this.readyView(shownAnswer, true), loadingNote: countingWords() };
       }
-      return { ...EMPTY_VIEW, status: 'loading', loadingNote: 'counting...' };
+      return { ...EMPTY_VIEW, status: 'loading', loadingNote: countingWords() };
     }
     // Nothing asked for the latest request: the last answer, if any, is stale.
     if (shownAnswer) return this.readyView(shownAnswer, false);
@@ -520,7 +621,7 @@ export class ContextBreakdownVM {
       ...EMPTY_VIEW,
       ...breakdownRows(entry.answer, this.services.now() - entry.receivedAtMs),
       status: 'ready',
-      staleNote: stale ? 'stale: a newer request finished; press Refresh' : null,
+      staleNote: stale ? format(t`stale: a newer request finished; press Refresh`) : null,
       canRefresh: !counting,
     };
   }

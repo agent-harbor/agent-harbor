@@ -69,7 +69,9 @@ let
   );
   # Moved for L10N.T6 (specs/Localization.md, L10N-AREQ4), which adds
   # `messageformat` 4 (the MessageFormat 2 implementation) and `@fluent/langneg`
-  # 0.7 to webui/shared/package.json, and its `./l10n` export. The dependency SET changed and yarn.lock
+  # 0.7 to webui/shared/package.json, and its `./l10n` export; then
+  # `magic-string` (already in yarn.lock through Vite) for the l10n plugin's
+  # source maps. The dependency SET changed and yarn.lock
   # with it, so the fixed-output hash below moved too.
   #
   # Moved before that for the 0.6.19 version bump (the Linux-only v0.6.19 release,
@@ -129,7 +131,7 @@ let
   # commit time, and the `webui-deps-pin` pre-push hook evaluates it for the
   # pushed commit, so the next such change is refused there; both name
   # `just repin-webui-deps`, which moves every pin in one step.
-  expectedDependencyManifestFingerprint = "a0ca9ddd5519fbd536d00e3cf19ec559701abae0997d26e7c587bbd223481e98";
+  expectedDependencyManifestFingerprint = "c79e83a56661115361b123da0ba5ffb46697bad48864ead971bf404b3671d140";
 
   # cp commands that place each workspace member's package.json into a staging
   # dir, used to build the deps-only source for the cache FOD.
@@ -207,6 +209,13 @@ let
     mkdir -p "$out/assets"
     cp ${../assets/activity-presentation.json} "$out/assets/activity-presentation.json"
     cp ${../assets/model-names.json} "$out/assets/model-names.json"
+    # The WebUI's localization tree (specs/Localization.md § Namespaces): the
+    # l10n Vite plugin reads webui/l10n/namespaces.json when the WebUI's Vite
+    # config loads and compiles the PO catalogs under it, so a build without it
+    # fails at config load. It is data outside every workspace member, so
+    # `copyMemberSources` does not bring it in; tests/webui_csr_deps_contract.py
+    # requires this copy.
+    cp -a ${../webui/l10n} "$out/webui/l10n"
     # platform submodule workspace member (full source)
     cp -a ${inputs.platform} "$out/platform"
     chmod -R u+w "$out"
