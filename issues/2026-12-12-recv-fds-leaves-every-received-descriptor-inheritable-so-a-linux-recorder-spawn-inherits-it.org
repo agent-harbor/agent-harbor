@@ -1,0 +1,73 @@
+#+TITLE: recv_fds leaves every received descriptor inheritable, so a child the Linux recorder spawns with std inherits it
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-12
+  :observed_in: agent-harbor @ 0d72dc0703
+  :area: crates/ah-proc-contain/src/fd_passing.rs (=recv_fds=), crates/ah-recorder/src/pty_utils.rs (=recv_fds=, =recv_pty_slave=), crates/ah-recorder/src/child_fds.rs
+  :kind: security
+  :severity: medium
+  :source: #666 macOS remainder (posix_spawn with POSIX_SPAWN_CLOEXEC_DEFAULT), 2026-12-12
+  :END:
+
+* Observed
+
+  =ah_proc_contain::fd_passing::recv_fds=
+  (=crates/ah-proc-contain/src/fd_passing.rs:228@0d72dc0703=) calls
+  =recvmsg(sock_fd, &mut msg, 0)=, without =MSG_CMSG_CLOEXEC=. It wraps each
+  descriptor it receives in an =OwnedFd= without setting =FD_CLOEXEC=. The
+  recorder re-exports it as =ah_recorder::pty_utils::recv_fds=
+  (=crates/ah-recorder/src/pty_utils.rs:1256=), and =recv_pty_slave= is
+  built on it. So on every platform a received descriptor stays
+  inheritable for as long as it is held, not just for a moment.
+
+  On macOS the recorder no longer depends on this. Since #666 (=d283c9285e=)
+  every child it spawns there gets exactly an allowlist of descriptors,
+  through =posix_spawn= with =POSIX_SPAWN_CLOEXEC_DEFAULT=
+  (=crates/ah-recorder/src/child_fds.rs=).
+
+  On Linux that spawn is not used, and the recorder relies on creating each
+  descriptor close-on-exec atomically. Only the PTY child is swept, by
+  portable-pty's =close_random_fds=. The recorder's other children go
+  through =ah_recorder::child_fds::only_standard_streams=, which changes
+  nothing on Linux, and =std= spawns them closing nothing. Those children
+  are the enforcement and propagation self-tests, which the recording
+  process runs, and the sandbox probe. Each one inherits every descriptor
+  the process has received and still holds.
+
+* Expected
+
+  The Linux path creates every descriptor close-on-exec atomically (#666).
+  =MSG_CMSG_CLOEXEC= does that for a received descriptor: Linux 2.6.23 and
+  later, and FreeBSD, NetBSD and OpenBSD, see =recvmsg(2)=. macOS has no such
+  flag. There, =fcntl(F_SETFD, FD_CLOEXEC)= right after =recvmsg= narrows
+  the window, and the recorder's own spawns no longer depend on it.
+
+* Evidence
+
+  - =crates/ah-proc-contain/src/fd_passing.rs:224-228@0d72dc0703=: =msg_flags = 0=
+    and =recvmsg(sock_fd, &mut msg, 0)=. Nothing in the function sets
+    =FD_CLOEXEC= on the descriptors it pushes.
+  - =crates/ah-recorder/src/child_fds.rs=, =macos_tests::received_descriptor=:
+    the macOS tests assert that a descriptor received this way starts
+    inheritable. They rely on it to make a missing
+    =POSIX_SPAWN_CLOEXEC_DEFAULT= fail deterministically.
+
+* Related
+
+  - #666: the macOS remainder, fixed in =d283c9285e=. The CI job =test=,
+    leg =Rust tests | aarch64-darwin=, runs its tests.
+  - Linked to the ah-tui spawn sites in
+    =issues/2026-12-12-ah-tui-spawns-in-the-recording-process-hand-children-unmarked-descriptors-on-macos.org=.
+
+* Confirmation
+
+  A Linux test like
+  =a_command_child_holds_only_its_standard_streams_while_descriptors_arrive_on_another_thread=
+  would show it. It holds a descriptor from =recv_fds= while the recorder
+  spawns a child through =only_standard_streams=, and requires the child's
+  descriptors to be exactly 0, 1 and 2. It fails until =recv_fds= passes
+  =MSG_CMSG_CLOEXEC=, or until =only_standard_streams= also closes the
+  others on Linux, for example with =close_range(3, ~0U, 0)= in a
+  =pre_exec= hook.

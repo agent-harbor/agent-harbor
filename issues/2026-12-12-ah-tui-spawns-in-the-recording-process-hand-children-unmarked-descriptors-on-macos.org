@@ -1,0 +1,77 @@
+#+TITLE: ah-tui's own spawns in the recording process still hand their children every unmarked descriptor on macOS
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-12
+  :observed_in: agent-harbor @ 0d72dc0703
+  :area: crates/ah-tui/src (spawn sites below), crates/ah-recorder/src/child_fds.rs (=only_standard_streams=)
+  :kind: security
+  :severity: medium
+  :source: #666 macOS remainder, the half outside ah-recorder (ah-tui and ah-cli were out of its scope), 2026-12-12
+  :END:
+
+* Observed
+
+  #666 (=d283c9285e=) makes every child that =ah-recorder= itself spawns on
+  macOS receive exactly an allowlist of descriptors, through =posix_spawn=
+  with =POSIX_SPAWN_CLOEXEC_DEFAULT=. That covers the PTY child, the
+  enforcement and propagation self-tests, the sandbox probe and =plutil=.
+  The commands ah-tui builds for the self-tests
+  (=crates/ah-tui/src/session_safety.rs:587,607=) are covered too, because
+  the recorder's =run= functions spawn them.
+
+  ah-tui also spawns its own children, with =std::process::Command= or
+  =tokio::process::Command=, and none of them goes through
+  =ah_recorder::child_fds::only_standard_streams=. On macOS, =std= spawns
+  them with a plain =posix_spawn= (or =fork= and =execvp=). Each child
+  inherits every descriptor of the spawning process that is not yet
+  close-on-exec at that moment. That includes the recorder's relay
+  connections and descriptors received over =SCM_RIGHTS=, which macOS
+  cannot create close-on-exec. The sites, at =0d72dc0703=:
+
+  - =crates/ah-tui/src/silence_investigation.rs:437= (=run_investigation=, =tokio::process::Command=)
+  - =crates/ah-tui/src/external_focus.rs:188= (=run_command=)
+  - =crates/ah-tui/src/status_widgets.rs:397= (=open_link_with_platform=)
+  - =crates/ah-tui/src/shell_completion.rs:185,310= (=detect_shell_from_process_tree=, =run_shell_command=)
+  - =crates/ah-tui/src/view_model/agents_selector_model.rs:14265= (=pbcopy=, macOS only)
+  - =crates/ah-tui/src/view_model/session_viewer_model.rs:195,213= (=switch_to_dashboard_window=, =switch_to_dashboard_window_sync=)
+
+  Only production code is listed. Spawns in test functions are left out,
+  and so is the Linux clipboard fallback at =agents_selector_model.rs:14279=.
+
+  Not every one of these may run in a process that holds the recorder's
+  sockets. Which ones do is the first thing to settle. ah-cli was not
+  audited beyond =agent/start.rs='s safety preflight, which is Linux-only
+  and spawns through the sandbox.
+
+* Expected
+
+  On macOS, a child of a process that holds the recorder's sockets receives
+  only the descriptors it needs (#666). Each site above that runs in such a
+  process calls =ah_recorder::child_fds::only_standard_streams(&mut command)=
+  right before spawning. For a =tokio::process::Command= that is
+  =command.as_std_mut()=. The call does nothing on other platforms.
+
+* Evidence
+
+  - =crates/ah-recorder/src/child_fds.rs=, =only_standard_streams= and the
+    module documentation: why =std='s spawn alone does not close the
+    descriptors.
+  - The macOS test
+    =a_command_child_holds_only_its_standard_streams_while_descriptors_arrive_on_another_thread=
+    covers the helper. It runs in the CI job =test=, leg
+    =Rust tests | aarch64-darwin=.
+
+* Related
+
+  - #666.
+  - Linked to the Linux half, for received descriptors in particular, in
+    =issues/2026-12-12-recv-fds-leaves-every-received-descriptor-inheritable-so-a-linux-recorder-spawn-inherits-it.org=.
+
+* Confirmation
+
+  For each site that runs in the recording process: on macOS, the child's
+  open descriptors (=proc_pidinfo= with =PROC_PIDLISTFDS=) are exactly its
+  standard streams, while another thread receives descriptors. This is the
+  harness =child_fds::macos_tests= uses.
