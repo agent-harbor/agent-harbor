@@ -227,6 +227,14 @@ breaker_escalation_after_secs = 1800
 #   the same scope
 unpriced_model_policy = "refuse"
 
+# Proposed (q9; see "The Manager's own budget"): caps on Manager turns that
+# evaluate no session, such as a feedback request with no session that the
+# Manager answers under its task creator's default auto-answer set. Counted
+# per user, separate from every campaign. Unset keys take the defaults shown.
+[spend.manager_own]
+daily_usd = 5.00
+monthly_usd = 50.00
+
 # Department / Team budgets (keyed by team slug from Organizations-and-Teams.md).
 [spend.departments.platform-engineering]
 daily_usd = 100.00
@@ -656,7 +664,12 @@ remote proxy service
    `manager`, and its own session as the branch. The Manager's turns
    therefore count against the caps of the campaign it serves and against
    that task's own ceiling, as the dispatch gate admits a Manager turn into
-   that campaign (§ "Boundary 2" item 1, "A Manager turn").
+   that campaign (§ "Boundary 2" item 1, "A Manager turn"). ☐ Not built.
+   _Proposed 2026-12-13 (ah-manager-questions q9)._ An evaluation of no
+   session records the request it answers instead. Its gate is resolved from
+   the Manager's own budget of that request's user (§ "The Manager's own
+   budget"), the role `manager`, and its own session as the branch. No
+   campaign, department, workspace or task ceiling is part of it.
 6. **A server that does not answer.** Admission fails closed: a turn whose
    admission the server does not answer (unreachable, timed out, or a
    `5xx`) is not sent upstream, and the proxy answers it with
@@ -723,7 +736,11 @@ The Manager Agent (`crates/ah-manager-agent`) and the Task Orchestration SDK
 
    **A Manager turn.** The server's evaluation scheduler admits every Manager turn
    before the Manager is asked. The turn is a dispatch of the `manager` role into
-   the campaign of the session it evaluates. It needs the `manager` role's token
+   the campaign of the session it evaluates. ☐ Not built. _Proposed 2026-12-13
+   (ah-manager-questions q9)._ A turn that evaluates no session, such as one
+   answering a feedback request with no session, is a dispatch into the
+   **Manager's own budget** of the request's user instead, separate from every
+   campaign (§ "The Manager's own budget"). It needs the `manager` role's token
    estimate and no USD. The turn runs on the Manager agent's model, which the
    server does not price at dispatch, and the turn gate (Boundary 1) prices each of
    its requests. So a usd cap refuses a Manager turn only once committed spend and
@@ -787,6 +804,66 @@ remainingUsd, remainingTokens }`.
    because another node may still fit. The `PausedByBudget` transition of the
    running sub-sessions and the consolidated approval item are specified below
    (§"Graceful Pause, Smart Inbox Escalation, and Resumption Flow").
+
+### The Manager's own budget
+
+☐ Not built. _Proposed 2026-12-13 (ah-manager-questions q9)._ The operator,
+2026-12-13: "these may truly be cases where the manager is acting outside any
+particular task or campaign, so we can name this budget separately".
+
+1. **What it covers.** A Manager turn that evaluates no session. Today that is
+   the evaluation scheduler answering a feedback request that names no
+   session, such as a human-response wait's, which a Manager answers only when
+   its task creator's default auto-answer set holds `feedback` or `all`
+   ([Manager-Agent.md → The evaluation scheduler](Manager-Agent.md),
+   [REST-Service/API.md → User Preferences](REST-Service/API.md#user-preferences)).
+   Such a turn is charged to no campaign: not the request's task's campaign,
+   and not that task's ceiling.
+2. **One per user.** Each user of an organization has a Manager's own budget.
+   A turn is charged to the budget of the user whose default auto-answer set
+   let the Manager act, which is the user who created the request's task, or
+   the deployment owner when the task records no creator. Spend is kept in
+   the ledger under the scope `manager-own`, keyed by organization and user,
+   in UTC calendar windows like the organization's.
+3. **Its caps.** `[spend.manager_own]` takes `daily_usd`, `weekly_usd`,
+   `monthly_usd`, `daily_tokens`, `weekly_tokens`, `monthly_tokens` and
+   `soft_warn_percent`. Any other key is rejected, as in every `[spend]`
+   table. When unset, the caps are **$5.00 a day and $50.00 a month**, with
+   no token cap and the organization's `soft_warn_percent`. They are kept
+   small on purpose, because these turns act with no campaign's caps around
+   them. Every user of the organization has the same caps, each counted
+   separately.
+4. **Where it is configured.** In the layers every `[spend]` key is read from,
+   with the same layered precedence and monotonic tightening
+   (§ "Layered Precedence and Monotonic Tightening"):
+   - A multi-user server reads `[spend.manager_own]` from the organization's
+     database configuration layers, which its administrators write.
+   - A local server reads it from the system and user configuration files.
+   - A layer lower in the chain may tighten a cap and never loosen it.
+5. **Other caps that still apply.** The organization's calendar caps
+   (`[spend] daily_usd`, …) and the `manager` role's calendar caps
+   (`[org.roles.budget] daily_usd`, …) bound this turn as they bound all of
+   the organization's spend and all of the role's. The role's
+   `per_branch_*` caps apply to the Manager's own session as the branch, as
+   for any Manager turn. No `per_campaign_*` cap applies, because there is no
+   campaign.
+6. **The same gate.** The turn is admitted as "A Manager turn" is (§
+   "Boundary 2" item 1): under the organization's admission lock, before the
+   Manager is asked, with the `manager` role's token estimate.
+   - **Refused:** a refusal ends the evaluation as deferred with
+     `budget_exhausted`. The Manager is not asked, nothing is delivered, and
+     the request stays in the user's inbox for them to answer.
+   - **Fails closed:** an admission the server cannot decide (its ledger
+     unreadable) asks no Manager, and the evaluation is retried as one that
+     did not decide. The Manager's model requests in that turn pass the turn
+     gate of its session, which is resolved from this budget (Boundary 1,
+     item 5).
+7. **Warning, no pause, no page.** Between `soft_warn_percent` and the cap,
+   the Manager's context carries the soft warning (§ "Boundary 2" item 2) naming the
+   `manager-own` scope. A refused turn pauses no session and pages no one:
+   the request is already the user's, waiting in their inbox. The budget
+   admits turns again when its window rolls over or its cap is raised in
+   configuration.
 
 ### Workspace-Template Circuit Breaker
 
