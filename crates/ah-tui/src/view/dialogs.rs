@@ -9,10 +9,12 @@
 use ratatui::{prelude::*, widgets::*};
 
 use super::Theme;
+use crate::l10n::tr;
 use crate::view_model::settings_dialog::{
     ConfigurationScope, SaveConfirmationSelection, SaveConfirmationState, SettingsDialogState,
     SettingsTab, ShortcutEditingState,
 };
+use ah_l10n::{t, tn};
 
 /// Modal state enumeration
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,9 +125,9 @@ pub fn render_settings_dialog(
 
     // Main modal with title showing unsaved changes indicator
     let title_text = if settings_state.has_unsaved_changes {
-        " Settings * "
+        format!(" {} * ", tr(&t!("Settings", ctx = "dialog title")))
     } else {
-        " Settings "
+        format!(" {} ", tr(&t!("Settings", ctx = "dialog title")))
     };
 
     let title_line = Line::from(vec![
@@ -234,11 +236,20 @@ pub(crate) fn pinned_notice_lines(settings_state: &SettingsDialogState) -> Vec<S
     if settings_state.unsaved_pinned.is_empty() {
         return Vec::new();
     }
-    let mut lines = vec![
-        "Saved, except these admin-enforced values (left as they are in the file):".to_owned(),
-    ];
+    let mut lines = vec![tr(&t!(
+        "Saved, except these admin-enforced values (left as they are in the file):"
+    ))];
     lines.extend(settings_state.unsaved_pinned.iter().map(|refusal| format!("• {refusal}")));
     lines
+}
+
+/// The value a settings field shows for a boolean option.
+fn on_off(on: bool) -> String {
+    if on {
+        tr(&t!("On", ctx = "setting value"))
+    } else {
+        tr(&t!("Off", ctx = "setting value"))
+    }
 }
 
 /// Rows the word-wrapped `notice` needs at `width`, at most `max`. A line that
@@ -325,73 +336,77 @@ fn render_general_tab(
     let activity_lines_str = settings_state.general.activity_lines.to_string();
     let card_height_str = settings_state.general.card_height.to_string();
 
-    let fields = [
+    // Font style names (Unicode, Nerd Font, ASCII) are proper names and
+    // the theme value is a configuration identifier: both stay verbatim.
+    let fields: [(String, String, String); 8] = [
         (
-            "Theme",
-            settings_state.general.theme.as_str(),
-            "Visual theme for the TUI",
+            tr(&t!("Theme")),
+            settings_state.general.theme.clone(),
+            tr(&t!("Visual theme for the TUI")),
         ),
         (
-            "Font Style",
+            tr(&t!("Font Style")),
             match settings_state.general.font_style {
                 crate::settings::FontStyle::Unicode => "Unicode",
                 crate::settings::FontStyle::NerdFont => "Nerd Font",
                 crate::settings::FontStyle::Ascii => "ASCII",
-            },
-            "Font rendering style",
+            }
+            .to_string(),
+            tr(&t!("Font rendering style")),
         ),
         (
-            "High Contrast",
-            if settings_state.general.high_contrast {
-                "On"
-            } else {
-                "Off"
-            },
-            "Enhanced contrast for accessibility",
+            tr(&t!("High Contrast")),
+            on_off(settings_state.general.high_contrast),
+            tr(&t!("Enhanced contrast for accessibility")),
         ),
         (
-            "Activity Lines",
-            activity_lines_str.as_str(),
-            "Number of activity lines per card",
+            tr(&t!("Activity Lines")),
+            activity_lines_str,
+            tr(&t!("Number of activity lines per card")),
         ),
         (
-            "Card Height",
-            card_height_str.as_str(),
-            "Default height for task cards",
+            tr(&t!("Card Height")),
+            card_height_str,
+            tr(&t!("Default height for task cards")),
         ),
         (
-            "Dialog Style",
+            tr(&t!("Dialog Style")),
             match settings_state.general.dialog_style {
-                crate::settings::SelectionDialogStyle::Modal => "Modal",
-                crate::settings::SelectionDialogStyle::Inline => "Inline",
-                crate::settings::SelectionDialogStyle::Default => "Default",
+                crate::settings::SelectionDialogStyle::Modal => {
+                    tr(&t!("Modal", ctx = "dialog style"))
+                }
+                crate::settings::SelectionDialogStyle::Inline => {
+                    tr(&t!("Inline", ctx = "dialog style"))
+                }
+                crate::settings::SelectionDialogStyle::Default => {
+                    tr(&t!("Default", ctx = "dialog style"))
+                }
             },
-            "Selection dialog display style",
+            tr(&t!("Selection dialog display style")),
         ),
         (
-            "Word Wrap",
-            if settings_state.general.word_wrap {
-                "On"
-            } else {
-                "Off"
-            },
-            "Wrap long lines in text areas",
+            tr(&t!("Word Wrap")),
+            on_off(settings_state.general.word_wrap),
+            tr(&t!("Wrap long lines in text areas")),
         ),
         (
-            "Workspace Terms",
+            tr(&t!("Workspace Terms")),
             if settings_state.general.workspace_terms_menu {
-                "Menu"
+                tr(&t!("Menu", ctx = "workspace terms"))
             } else {
-                "Inline only"
+                tr(&t!("Inline only", ctx = "workspace terms"))
             },
-            "Show suggestions menu for workspace term autocomplete",
+            tr(&t!("Show suggestions menu for workspace term autocomplete")),
         ),
     ];
 
     let mut lines = Vec::new();
     lines.push(Line::from(
-        Span::styled("General Options", Style::default().fg(theme.primary))
-            .add_modifier(Modifier::BOLD),
+        Span::styled(
+            tr(&t!("General Options")),
+            Style::default().fg(theme.primary),
+        )
+        .add_modifier(Modifier::BOLD),
     ));
     lines.push(Line::from(""));
 
@@ -414,13 +429,21 @@ fn render_general_tab(
         lines.push(Line::from(vec![
             Span::styled(format!("  {:<20}", label), label_style),
             Span::styled(format!("{:<25}", value), field_style),
-            Span::styled(*description, Style::default().fg(theme.muted).italic()),
+            Span::styled(
+                description.as_str(),
+                Style::default().fg(theme.muted).italic(),
+            ),
         ]));
     }
 
     lines.push(Line::from(""));
     lines.push(Line::from(vec![Span::styled(
-        "  Use ← → to change values, Space to toggle, ↑ ↓ to navigate",
+        format!(
+            "  {}",
+            tr(&t!(
+                "Use ← → to change values, Space to toggle, ↑ ↓ to navigate"
+            ))
+        ),
         Style::default().fg(theme.muted).italic(),
     )]));
 
@@ -452,8 +475,11 @@ fn render_keyboard_shortcuts_tab(
 ) {
     let mut lines = Vec::new();
     lines.push(Line::from(
-        Span::styled("Keyboard Shortcuts", Style::default().fg(theme.primary))
-            .add_modifier(Modifier::BOLD),
+        Span::styled(
+            tr(&t!("Keyboard Shortcuts")),
+            Style::default().fg(theme.primary),
+        )
+        .add_modifier(Modifier::BOLD),
     ));
     lines.push(Line::from(""));
 
@@ -465,7 +491,7 @@ fn render_keyboard_shortcuts_tab(
     {
         lines.push(Line::from(vec![
             Span::styled(
-                "Press key combination for ",
+                format!("{} ", tr(&t!("Press key combination for"))),
                 Style::default().fg(theme.accent),
             ),
             Span::styled(
@@ -475,15 +501,17 @@ fn render_keyboard_shortcuts_tab(
         ]));
         lines.push(Line::from(vec![Span::styled(
             if *is_adding {
-                "(Adding additional binding)"
+                tr(&t!("(Adding additional binding)"))
             } else {
-                "(Replacing current binding)"
+                tr(&t!("(Replacing current binding)"))
             },
             Style::default().fg(theme.muted).italic(),
         )]));
     } else {
         lines.push(Line::from(vec![Span::styled(
-            "Select an operation and press Enter to edit, Shift+Enter to add binding",
+            tr(&t!(
+                "Select an operation and press Enter to edit, Shift+Enter to add binding"
+            )),
             Style::default().fg(theme.muted).italic(),
         )]));
     }
@@ -492,11 +520,11 @@ fn render_keyboard_shortcuts_tab(
 
     // Display placeholder operations (will be populated with actual KeyboardOperation enum)
     let sample_operations = [
-        ("Move to Beginning of Line", "Ctrl+A, Home"),
-        ("Move to End of Line", "Ctrl+E, End"),
-        ("Delete Character Forward", "Delete, Ctrl+D"),
-        ("Activate Current Item", "Enter"),
-        ("Create New Draft Task", "Ctrl+N"),
+        (tr(&t!("Move to Beginning of Line")), "Ctrl+A, Home"),
+        (tr(&t!("Move to End of Line")), "Ctrl+E, End"),
+        (tr(&t!("Delete Character Forward")), "Delete, Ctrl+D"),
+        (tr(&t!("Activate Current Item")), "Enter"),
+        (tr(&t!("Create New Draft Task")), "Ctrl+N"),
     ];
 
     // Remember how many lines are used before we start listing operations so we
@@ -549,69 +577,69 @@ fn render_agent_settings_tab(
     theme: &Theme,
     _hit_registry: &mut crate::view::HitTestRegistry<crate::view_model::MouseAction>,
 ) {
-    let fields = [
+    // The profile, mode, provider and format values are configuration
+    // identifiers, and "Agent Harbor" is the product name: all stay verbatim.
+    let fields: [(String, String, String); 8] = [
         (
-            "Sandbox Profile",
-            settings_state.agent.sandbox_profile.as_str(),
-            "Isolation level for agent execution",
+            tr(&t!("Sandbox Profile")),
+            settings_state.agent.sandbox_profile.clone(),
+            tr(&t!("Isolation level for agent execution")),
         ),
         (
-            "Working Copy Mode",
-            settings_state.agent.working_copy_mode.as_str(),
-            "Filesystem isolation strategy",
+            tr(&t!("Working Copy Mode")),
+            settings_state.agent.working_copy_mode.clone(),
+            tr(&t!("Filesystem isolation strategy")),
         ),
         (
-            "FS Snapshots Provider",
-            settings_state.agent.fs_snapshots_provider.as_str(),
-            "Snapshot backend selection",
+            tr(&t!("FS Snapshots Provider")),
+            settings_state.agent.fs_snapshots_provider.clone(),
+            tr(&t!("Snapshot backend selection")),
         ),
         (
-            "Output Format",
-            settings_state.agent.output_format.as_str(),
-            "text, basic-text, json, or stream-json",
+            tr(&t!("Output Format")),
+            settings_state.agent.output_format.clone(),
+            tr(&t!("text, basic-text, json, or stream-json")),
         ),
         (
-            "Agent UI Style",
+            tr(&t!("Agent UI Style")),
             match settings_state.agent.agent_ui_style.as_str() {
-                "ah" => "Agent Harbor",
-                "native" => "Native",
-                other => other,
+                "ah" => "Agent Harbor".to_string(),
+                "native" => tr(&t!("Native", ctx = "agent UI style")),
+                other => other.to_string(),
             },
-            "Native: agent TUI, Agent Harbor: unified TUI",
+            tr(&t!("Native: agent TUI, Agent Harbor: unified TUI")),
         ),
         (
-            "Network Permissions",
+            tr(&t!("Network Permissions")),
             if settings_state.agent.allow_network {
-                "Allowed"
+                tr(&t!("Allowed", ctx = "network access"))
             } else {
-                "Blocked"
+                tr(&t!("Blocked", ctx = "network access"))
             },
-            "Allow agent network access",
+            tr(&t!("Allow agent network access")),
         ),
         (
-            "Record Sessions",
-            if settings_state.agent.record_sessions {
-                "On"
-            } else {
-                "Off"
-            },
-            "Persist agent session recordings",
+            tr(&t!("Record Sessions")),
+            on_off(settings_state.agent.record_sessions),
+            tr(&t!("Persist agent session recordings")),
         ),
         (
-            "Arena Mode",
+            tr(&t!("Arena Mode")),
             if settings_state.agent.arena_non_interactive {
-                "Non-Interactive"
+                tr(&t!("Non-Interactive", ctx = "arena mode"))
             } else {
-                "Interactive"
+                tr(&t!("Interactive", ctx = "arena mode"))
             },
-            "Interactive: reprompt & collapse; Non-Interactive: one-shot",
+            tr(&t!(
+                "Interactive: reprompt & collapse; Non-Interactive: one-shot"
+            )),
         ),
     ];
 
     let mut lines = Vec::new();
     lines.push(Line::from(
         Span::styled(
-            "Agent Execution Settings",
+            tr(&t!("Agent Execution Settings")),
             Style::default().fg(theme.primary),
         )
         .add_modifier(Modifier::BOLD),
@@ -636,7 +664,10 @@ fn render_agent_settings_tab(
         lines.push(Line::from(vec![
             Span::styled(format!("  {:<25}", label), label_style),
             Span::styled(format!("{:<20}", value), field_style),
-            Span::styled(*description, Style::default().fg(theme.muted).italic()),
+            Span::styled(
+                description.as_str(),
+                Style::default().fg(theme.muted).italic(),
+            ),
         ]));
     }
 
@@ -645,7 +676,8 @@ fn render_agent_settings_tab(
 
     // Add MCP Tools section header
     lines.push(Line::from(
-        Span::styled("MCP Tools", Style::default().fg(theme.primary)).add_modifier(Modifier::BOLD),
+        Span::styled(tr(&t!("MCP Tools")), Style::default().fg(theme.primary))
+            .add_modifier(Modifier::BOLD),
     ));
     lines.push(Line::from(""));
 
@@ -660,10 +692,10 @@ fn render_agent_settings_tab(
 
     let mcp_value_display = if settings_state.agent.mcp_config_path_editing {
         // Show buffer with editing indicator
-        format!(
-            "{} (editing...)",
-            settings_state.agent.mcp_config_path_buffer
-        )
+        tr(&t!(
+            "{$buffer} (editing...)",
+            buffer = settings_state.agent.mcp_config_path_buffer
+        ))
     } else {
         // Show current value or "none"
         match &settings_state.agent.mcp_config_path {
@@ -675,7 +707,7 @@ fn render_agent_settings_tab(
                     path.clone()
                 }
             }
-            None => "none".to_string(),
+            None => tr(&t!("none", ctx = "no MCP config path")),
         }
     };
 
@@ -686,10 +718,10 @@ fn render_agent_settings_tab(
     };
 
     lines.push(Line::from(vec![
-        Span::styled(format!("  {:<25}", "Config Path"), mcp_label_style),
+        Span::styled(format!("  {:<25}", tr(&t!("Config Path"))), mcp_label_style),
         Span::styled(format!("{:<20}", mcp_value_display), mcp_field_style),
         Span::styled(
-            "Path to mcp-config.json file",
+            tr(&t!("Path to mcp-config.json file")),
             Style::default().fg(theme.muted).italic(),
         ),
     ]));
@@ -708,12 +740,14 @@ fn render_active_agents_tab(
 ) {
     let mut lines = vec![
         Line::from(
-            Span::styled("Active Agents", Style::default().fg(theme.primary))
+            Span::styled(tr(&t!("Active Agents")), Style::default().fg(theme.primary))
                 .add_modifier(Modifier::BOLD),
         ),
         Line::from(""),
         Line::from(vec![Span::styled(
-            "Select which agent/model combinations are available in task creation",
+            tr(&t!(
+                "Select which agent/model combinations are available in task creation"
+            )),
             Style::default().fg(theme.muted).italic(),
         )]),
         Line::from(""),
@@ -728,7 +762,9 @@ fn render_active_agents_tab(
 
     if available_agents.is_empty() {
         lines.push(Line::from(vec![Span::styled(
-            "No agents available. Configure agents in your Agent Harbor installation.",
+            tr(&t!(
+                "No agents available. Configure agents in your Agent Harbor installation."
+            )),
             Style::default().fg(theme.muted).italic(),
         )]));
     } else {
@@ -766,7 +802,7 @@ fn render_active_agents_tab(
 
                     lines.push(Line::from(vec![
                         Span::styled(format!("  {} ", checkbox), checkbox_style),
-                        Span::styled("All agents and models", style),
+                        Span::styled(tr(&t!("All agents and models")), style),
                     ]));
                 }
                 ActiveAgentsRow::AgentGroup { software, version } => {
@@ -843,7 +879,12 @@ fn render_active_agents_tab(
 
     lines.push(Line::from(""));
     lines.push(Line::from(vec![Span::styled(
-        "  Press Space to toggle: top row = all agents; agent rows = all models; model rows = single model",
+        format!(
+            "  {}",
+            tr(&t!(
+                "Press Space to toggle: top row = all agents; agent rows = all models; model rows = single model"
+            ))
+        ),
         Style::default().fg(theme.muted).italic(),
     )]));
     // Scroll the content based on the logical scroll offset for the
@@ -898,8 +939,11 @@ fn render_extras_tab(
 
     let mut lines = vec![
         Line::from(
-            Span::styled("Extensions Defaults", Style::default().fg(theme.primary))
-                .add_modifier(Modifier::BOLD),
+            Span::styled(
+                tr(&t!("Extensions Defaults")),
+                Style::default().fg(theme.primary),
+            )
+            .add_modifier(Modifier::BOLD),
         ),
         Line::from(""),
     ];
@@ -918,7 +962,10 @@ fn render_extras_tab(
     }
 
     // Scope picker row (org|team|workspace|repo), highlighting the selection.
-    let mut scope_spans = vec![Span::styled("  Scope: ", Style::default().fg(theme.muted))];
+    let mut scope_spans = vec![Span::styled(
+        format!("  {} ", tr(&t!("Scope:"))),
+        Style::default().fg(theme.muted),
+    )];
     for scope in ExtensionDefaultsScope::all() {
         let is_selected = scope == selected_scope;
         let style = if is_selected {
@@ -931,7 +978,10 @@ fn render_extras_tab(
     }
     lines.push(Line::from(scope_spans));
     lines.push(Line::from(vec![Span::styled(
-        "  ←/→ change scope · ↑/↓ select · Space toggle",
+        format!(
+            "  {}",
+            tr(&t!("←/→ change scope · ↑/↓ select · Space toggle"))
+        ),
         Style::default().fg(theme.muted).italic(),
     )]));
     lines.push(Line::from(""));
@@ -939,7 +989,7 @@ fn render_extras_tab(
     // Enabled set for the scope, with the disabled (EX16) badges surfaced.
     if extras.editor.entries.is_empty() {
         lines.push(Line::from(vec![Span::styled(
-            "  No Extensions enabled at this scope.",
+            format!("  {}", tr(&t!("No Extensions enabled at this scope."))),
             Style::default().fg(theme.muted).italic(),
         )]));
     } else {
@@ -989,7 +1039,7 @@ fn render_extras_tab(
             {
                 if let Some(reason) = reason {
                     lines.push(Line::from(vec![Span::styled(
-                        format!("      disabled: {reason}"),
+                        format!("      {}", tr(&t!("disabled: {$reason}", reason = reason))),
                         Style::default().fg(theme.warning).italic(),
                     )]));
                 }
@@ -1007,7 +1057,7 @@ fn render_extras_tab(
     if !extras.editor.effective.is_empty() {
         lines.push(Line::from(""));
         lines.push(Line::from(vec![Span::styled(
-            "  Effective set (all scopes):",
+            format!("  {}", tr(&t!("Effective set (all scopes):"))),
             Style::default().fg(theme.muted),
         )]));
         lines.push(Line::from(vec![Span::styled(
@@ -1035,8 +1085,11 @@ fn render_teams_tab(
 
     let mut lines = vec![
         Line::from(
-            Span::styled("Team Management", Style::default().fg(theme.primary))
-                .add_modifier(Modifier::BOLD),
+            Span::styled(
+                tr(&t!("Team Management")),
+                Style::default().fg(theme.primary),
+            )
+            .add_modifier(Modifier::BOLD),
         ),
         Line::from(""),
     ];
@@ -1053,14 +1106,19 @@ fn render_teams_tab(
     }
 
     lines.push(Line::from(vec![Span::styled(
-        "  ↑/↓ select · Enter expand · c create · e rename · x delete · a add · r role · d remove",
+        format!(
+            "  {}",
+            tr(&t!(
+                "↑/↓ select · Enter expand · c create · e rename · x delete · a add · r role · d remove"
+            ))
+        ),
         Style::default().fg(theme.muted).italic(),
     )]));
     lines.push(Line::from(""));
 
     if teams.teams.is_empty() {
         lines.push(Line::from(vec![Span::styled(
-            "  No teams yet — press 'c' to create one.",
+            format!("  {}", tr(&t!("No teams yet — press 'c' to create one."))),
             Style::default().fg(theme.muted).italic(),
         )]));
     } else {
@@ -1077,7 +1135,15 @@ fn render_teams_tab(
                 Span::styled(format!("  {marker} "), Style::default().fg(theme.muted)),
                 Span::styled(team.name.clone(), label_style),
                 Span::styled(
-                    format!("  ({})  {} members", team.slug, team.member_count),
+                    format!(
+                        "  ({})  {}",
+                        team.slug,
+                        tr(&tn!(
+                            "{$count} member",
+                            "{$count} members",
+                            count = team.member_count
+                        ))
+                    ),
                     Style::default().fg(theme.muted),
                 ),
             ]));
@@ -1086,7 +1152,7 @@ fn render_teams_tab(
             if is_expanded {
                 if teams.members.is_empty() {
                     lines.push(Line::from(vec![Span::styled(
-                        "      (no members)",
+                        format!("      {}", tr(&t!("(no members)"))),
                         Style::default().fg(theme.muted).italic(),
                     )]));
                 } else {
@@ -1177,7 +1243,10 @@ fn render_settings_footer(
     // General Options rows.
     let footer_style = Style::default().bg(theme.surface);
 
-    let mut spans = vec![Span::styled("Scope: ", Style::default().fg(theme.muted))];
+    let mut spans = vec![Span::styled(
+        format!("{} ", tr(&t!("Scope:"))),
+        Style::default().fg(theme.muted),
+    )];
 
     for (i, (scope, text)) in scopes.iter().zip(scope_texts.iter()).enumerate() {
         let is_active = *scope == settings_state.config_scope;
@@ -1217,7 +1286,12 @@ fn render_settings_footer(
     }
 
     spans.push(Span::styled(
-        "  [Tab: Tabs] [↓: Scope Bar] [Enter: Save to Scope…] [Esc: Cancel]",
+        format!(
+            "  {}",
+            tr(&t!(
+                "[Tab: Tabs] [↓: Scope Bar] [Enter: Save to Scope…] [Esc: Cancel]"
+            ))
+        ),
         Style::default().fg(theme.muted).italic(),
     ));
 
@@ -1247,15 +1321,8 @@ fn render_save_confirmation_popup(
 
     frame.render_widget(Clear, popup_area);
 
-    let title = format!(
-        " Save to {} scope? ",
-        match confirm.scope {
-            ConfigurationScope::User => "User",
-            ConfigurationScope::Project => "Project",
-            ConfigurationScope::RepoUser => "Repo-User",
-            ConfigurationScope::System => "System (Read-Only)",
-        }
-    );
+    let scope = confirmation_scope_name(confirm.scope);
+    let title = format!(" {} ", tr(&t!("Save to {$scope} scope?")));
 
     let block = Block::default()
         .title(Span::styled(
@@ -1271,15 +1338,9 @@ fn render_save_confirmation_popup(
     let inner = block.inner(popup_area);
     frame.render_widget(block, popup_area);
 
-    let message = format!(
-        "Settings will be saved to the {} scope. Are you sure?",
-        match confirm.scope {
-            ConfigurationScope::User => "User",
-            ConfigurationScope::Project => "Project",
-            ConfigurationScope::RepoUser => "Repo-User",
-            ConfigurationScope::System => "System (Read-Only)",
-        }
-    );
+    let message = tr(&t!(
+        "Settings will be saved to the {$scope} scope. Are you sure?"
+    ));
 
     let yes_selected = matches!(confirm.selection, SaveConfirmationSelection::Yes);
     let yes_style = if yes_selected {
@@ -1309,12 +1370,15 @@ fn render_save_confirmation_popup(
     lines.push(Line::from(Span::raw("")));
 
     let buttons = vec![
-        Span::styled(" [ Yes ] ", yes_style),
+        Span::styled(
+            format!(" [ {} ] ", tr(&t!("Yes", ctx = "button"))),
+            yes_style,
+        ),
         Span::raw("  "),
-        Span::styled(" [ No ] ", no_style),
+        Span::styled(format!(" [ {} ] ", tr(&t!("No", ctx = "button"))), no_style),
         Span::raw("  "),
         Span::styled(
-            "(Enter: Select • Tab/←/→: Switch • Esc: Cancel)",
+            tr(&t!("(Enter: Select • Tab/←/→: Switch • Esc: Cancel)")),
             Style::default().fg(theme.muted).italic(),
         ),
     ];
@@ -1324,6 +1388,16 @@ fn render_save_confirmation_popup(
     let content = Paragraph::new(lines).alignment(Alignment::Center).wrap(Wrap { trim: false });
 
     frame.render_widget(content, inner);
+}
+
+/// The scope name the save confirmation shows in its title and message.
+fn confirmation_scope_name(scope: ConfigurationScope) -> String {
+    match scope {
+        ConfigurationScope::User => tr(&t!("User", ctx = "configuration scope")),
+        ConfigurationScope::Project => tr(&t!("Project", ctx = "configuration scope")),
+        ConfigurationScope::RepoUser => tr(&t!("Repo-User", ctx = "configuration scope")),
+        ConfigurationScope::System => tr(&t!("System (Read-Only)", ctx = "configuration scope")),
+    }
 }
 
 /// Render fuzzy search modal
@@ -1356,7 +1430,8 @@ pub fn render_fuzzy_modal(
     // Main modal with Charm styling
     let title_line = Line::from(vec![
         Span::raw("┤").fg(theme.primary),
-        Span::raw(" Select ").style(Style::default().fg(theme.text).add_modifier(Modifier::BOLD)),
+        Span::raw(format!(" {} ", tr(&t!("Select", ctx = "modal title"))))
+            .style(Style::default().fg(theme.text).add_modifier(Modifier::BOLD)),
         Span::raw("├").fg(theme.primary),
     ]);
 
@@ -1477,7 +1552,7 @@ pub fn render_model_selection_modal_with_hit_regions(
     // Main modal
     let title_line = Line::from(vec![
         Span::raw("┤").fg(theme.primary),
-        Span::raw(" Agent Selection ")
+        Span::raw(format!(" {} ", tr(&t!("Agent Selection"))))
             .style(Style::default().fg(theme.text).add_modifier(Modifier::BOLD)),
         Span::raw("├").fg(theme.primary),
     ]);
@@ -1522,7 +1597,10 @@ pub fn render_model_selection_modal_with_hit_regions(
     // The filter box is the picker's (TPK-AREQ2, TPK-AREQ3): out of the way
     // while focus is on the list, which is where the cursor is not.
     let input_text = if modal.input_value.is_empty() {
-        Span::styled("Type to search agents...", Style::default().fg(theme.muted))
+        Span::styled(
+            tr(&t!("Type to search agents...")),
+            Style::default().fg(theme.muted),
+        )
     } else if focus == crate::view_model::PickerFocus::List {
         Span::styled(modal.input_value.as_str(), Style::default().fg(theme.muted))
     } else {
@@ -1546,7 +1624,7 @@ pub fn render_model_selection_modal_with_hit_regions(
 
     // Show loading message if agents are being loaded
     if is_loading {
-        let loading_text = "Loading agents...";
+        let loading_text = tr(&t!("Loading agents..."));
         let loading_paragraph = Paragraph::new(loading_text)
             .style(Style::default().fg(theme.muted))
             .alignment(Alignment::Center);
@@ -1747,22 +1825,37 @@ pub fn render_model_selection_modal_with_hit_regions(
             "↑/↓",
             Style::default().fg(theme.primary).add_modifier(Modifier::BOLD),
         ),
-        Span::styled(" Navigate  ", Style::default().fg(theme.text)),
+        Span::styled(
+            format!(" {}  ", tr(&t!("Navigate", ctx = "key hint"))),
+            Style::default().fg(theme.text),
+        ),
         Span::styled(
             "Enter",
             Style::default().fg(theme.primary).add_modifier(Modifier::BOLD),
         ),
-        Span::styled(" Select  ", Style::default().fg(theme.text)),
+        Span::styled(
+            format!(" {}  ", tr(&t!("Select", ctx = "key hint"))),
+            Style::default().fg(theme.text),
+        ),
         Span::styled(
             "+/-",
             Style::default().fg(theme.primary).add_modifier(Modifier::BOLD),
         ),
-        Span::styled(" Count  ", Style::default().fg(theme.text)),
+        Span::styled(
+            format!(
+                " {}  ",
+                tr(&t!("Count", ctx = "key hint: change the instance count"))
+            ),
+            Style::default().fg(theme.text),
+        ),
         Span::styled(
             "Esc",
             Style::default().fg(theme.primary).add_modifier(Modifier::BOLD),
         ),
-        Span::styled(" Cancel", Style::default().fg(theme.text)),
+        Span::styled(
+            format!(" {}", tr(&t!("Cancel", ctx = "key hint"))),
+            Style::default().fg(theme.text),
+        ),
     ]);
     let footer_paragraph = Paragraph::new(footer_text).alignment(Alignment::Center);
     let footer_rect = Rect {
@@ -1815,7 +1908,7 @@ pub fn render_go_to_line_modal(
     // Main modal
     let title_line = Line::from(vec![
         Span::raw("┤").fg(theme.primary),
-        Span::raw(" Go to Line ")
+        Span::raw(format!(" {} ", tr(&t!("Go to Line"))))
             .style(Style::default().fg(theme.text).add_modifier(Modifier::BOLD)),
         Span::raw("├").fg(theme.primary),
     ]);
@@ -1835,7 +1928,10 @@ pub fn render_go_to_line_modal(
 
     // Input content
     let mut content_lines = vec![Line::from(vec![
-        Span::styled("Line number: ", Style::default().fg(theme.muted)),
+        Span::styled(
+            format!("{} ", tr(&t!("Line number:"))),
+            Style::default().fg(theme.muted),
+        ),
         Span::styled(&modal.input, Style::default().fg(theme.text)),
     ])];
 
@@ -1878,8 +1974,8 @@ pub fn render_find_replace_modal(
 
     // Main modal
     let title_text = match modal.stage {
-        FindReplaceStage::EnterSearch => "Find",
-        FindReplaceStage::EnterReplacement => "Replace",
+        FindReplaceStage::EnterSearch => tr(&t!("Find", ctx = "modal title")),
+        FindReplaceStage::EnterReplacement => tr(&t!("Replace", ctx = "modal title")),
     };
 
     let title_line = Line::from(vec![
@@ -1909,19 +2005,25 @@ pub fn render_find_replace_modal(
 
     if modal.is_regex {
         content_lines.push(Line::from(vec![Span::styled(
-            "Regex mode",
+            tr(&t!("Regex mode")),
             Style::default().fg(theme.accent),
         )]));
     }
 
     content_lines.push(Line::from(vec![
-        Span::styled("Find: ", Style::default().fg(theme.muted)),
+        Span::styled(
+            format!("{} ", tr(&t!("Find:"))),
+            Style::default().fg(theme.muted),
+        ),
         Span::styled(&modal.search_input, Style::default().fg(theme.text)),
     ]));
 
     if modal.stage == FindReplaceStage::EnterReplacement {
         content_lines.push(Line::from(vec![
-            Span::styled("Replace: ", Style::default().fg(theme.muted)),
+            Span::styled(
+                format!("{} ", tr(&t!("Replace:"))),
+                Style::default().fg(theme.muted),
+            ),
             Span::styled(&modal.replace_input, Style::default().fg(theme.text)),
         ]));
     }
@@ -1966,52 +2068,60 @@ pub fn build_session_viewer_shortcuts(
         }
     };
 
+    // The category names group the rows, so each is formatted once.
+    let navigation = tr(&t!("Navigation", ctx = "shortcut category"));
+    let view = tr(&t!("View", ctx = "shortcut category"));
+
     // Session-viewer navigation (moved out of the footer chips).
-    push(key_of(Op::FocusDashboard), "Dashboard", "Navigation");
+    push(
+        key_of(Op::FocusDashboard),
+        &tr(&t!("Dashboard", ctx = "shortcut")),
+        &navigation,
+    );
     push(
         key_of(Op::ToggleContextSidebar),
-        "Context breakdown and files",
-        "Navigation",
+        &tr(&t!("Context breakdown and files")),
+        &navigation,
     );
     push(
         key_of(Op::CycleVerbosity),
-        "Activity verbosity (cycle)",
-        "Navigation",
+        &tr(&t!("Activity verbosity (cycle)")),
+        &navigation,
     );
     push(
         "Alt+\u{2191}\u{2193}".to_string(),
-        "Select activity card",
-        "Navigation",
+        &tr(&t!("Select activity card")),
+        &navigation,
     );
     push(
         "Ctrl+\u{2191}\u{2193}".to_string(),
-        "Fork from selected card",
-        "Navigation",
+        &tr(&t!("Fork from selected card")),
+        &navigation,
     );
 
     // Runtime view-switch controls.
     push(
         key_of(Op::ToggleAgentActivityUi),
-        "Switch between the agent's TUI and the AH TUI",
-        "View",
+        &tr(&t!("Switch between the agent's TUI and the AH TUI")),
+        &view,
     );
     push(
         key_of(Op::OpenViewSwitcher),
-        "Open the view switcher",
-        "View",
+        &tr(&t!("Open the view switcher")),
+        &view,
     );
     push(
         key_of(Op::ShowExecutionFollower),
-        "Show sandbox execution follower pane",
-        "View",
+        &tr(&t!("Show sandbox execution follower pane")),
+        &view,
     );
     // In the live recorder's agent terminal the keys above are the agent's;
     // Agent Harbor's are reached after the leader, and leader `?` lists them
     // all in the command palette (`specs/ah-agent-record.md` §6.0.5).
     push(
         key_of(Op::AhLeader),
-        "Leader in the live recorder (then ? lists all)",
-        "View",
+        &tr(&t!("Leader in the live recorder (then ? lists all)")),
+        &view,
     );
     // The live recorder's switch to the AH TUI is the leader's `Tab`
     // follower (leader `F4` too; `specs/ah-agent-record.md` §6.0.5
@@ -2021,8 +2131,8 @@ pub fn build_session_viewer_shortcuts(
     if !leader.is_empty() && !switch_follower.is_empty() {
         push(
             format!("{leader} {switch_follower}"),
-            "Switch to the AH TUI in the live recorder",
-            "View",
+            &tr(&t!("Switch to the AH TUI in the live recorder")),
+            &view,
         );
     }
 
@@ -2069,7 +2179,7 @@ pub fn render_shortcut_help_entries(
 
     let title_line = Line::from(vec![
         Span::raw("┤").fg(theme.primary),
-        Span::raw(" Keyboard Shortcuts ")
+        Span::raw(format!(" {} ", tr(&t!("Keyboard Shortcuts"))))
             .style(Style::default().fg(theme.text).add_modifier(Modifier::BOLD)),
         Span::raw("├").fg(theme.primary),
     ]);
@@ -2110,7 +2220,7 @@ pub fn render_shortcut_help_entries(
         ]));
     }
     lines.push(Line::from(vec![Span::styled(
-        "Press ? or Esc to close",
+        tr(&t!("Press ? or Esc to close")),
         Style::default().fg(theme.muted),
     )]));
 

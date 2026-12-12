@@ -6,11 +6,13 @@
 //! This module provides the comprehensive state and logic for the settings dialog,
 //! including tabbed interface, configuration management, and keyboard shortcut editing.
 
+use crate::l10n::tr;
 use crate::settings::{FontStyle, KeyBinding, KeyboardOperation, SelectionDialogStyle, Settings};
 use ah_domain_types::{
     AgentChoice, AgentSoftware, DEFAULT_AGENT_UI_STYLE_STR, DEFAULT_ALLOW_NETWORK,
     DEFAULT_OUTPUT_FORMAT_STR, DEFAULT_RECORD_OUTPUT,
 };
+use ah_l10n::t;
 use ratatui::crossterm::event::{KeyEvent, KeyModifiers};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -57,13 +59,15 @@ pub struct SaveConfirmationState {
 }
 
 impl ConfigurationScope {
-    /// Get human-readable name for the scope
-    pub fn display_name(&self) -> &'static str {
+    /// Get human-readable name for the scope, in the interface language
+    pub fn display_name(&self) -> String {
         match self {
-            ConfigurationScope::User => "User",
-            ConfigurationScope::Project => "Project",
-            ConfigurationScope::RepoUser => "Repo-User",
-            ConfigurationScope::System => "System (Read-Only)",
+            ConfigurationScope::User => tr(&t!("User", ctx = "configuration scope")),
+            ConfigurationScope::Project => tr(&t!("Project", ctx = "configuration scope")),
+            ConfigurationScope::RepoUser => tr(&t!("Repo-User", ctx = "configuration scope")),
+            ConfigurationScope::System => {
+                tr(&t!("System (Read-Only)", ctx = "configuration scope"))
+            }
         }
     }
 
@@ -128,16 +132,17 @@ pub enum SettingsTab {
 }
 
 impl SettingsTab {
-    /// Get human-readable tab name
-    pub fn display_name(&self) -> &'static str {
-        match self {
-            SettingsTab::General => "General",
-            SettingsTab::KeyboardShortcuts => "Keyboard Shortcuts",
-            SettingsTab::AgentSettings => "Agent Settings",
-            SettingsTab::ActiveAgents => "Active Agents",
-            SettingsTab::Extensions => "Extensions",
-            SettingsTab::Teams => "Teams",
-        }
+    /// Get human-readable tab name, in the interface language
+    pub fn display_name(&self) -> String {
+        let msg = match self {
+            SettingsTab::General => t!("General", ctx = "settings tab"),
+            SettingsTab::KeyboardShortcuts => t!("Keyboard Shortcuts", ctx = "settings tab"),
+            SettingsTab::AgentSettings => t!("Agent Settings", ctx = "settings tab"),
+            SettingsTab::ActiveAgents => t!("Active Agents", ctx = "settings tab"),
+            SettingsTab::Extensions => t!("Extensions", ctx = "settings tab"),
+            SettingsTab::Teams => t!("Teams", ctx = "settings tab"),
+        };
+        tr(&msg)
     }
 
     /// Get a label that fits inside a tab cell of `cell_width` columns.
@@ -146,29 +151,33 @@ impl SettingsTab {
     /// where the full labels no longer fit after adding the Extensions and Teams
     /// tabs. Reserve one blank column on either side whenever possible so
     /// adjacent labels stay visually distinct.
-    pub fn display_name_for_width(&self, cell_width: u16) -> &'static str {
+    pub fn display_name_for_width(&self, cell_width: u16) -> String {
+        use unicode_width::UnicodeWidthStr;
         let available_width = cell_width.saturating_sub(2) as usize;
         let compact_name = match self {
-            SettingsTab::General => "General",
-            SettingsTab::KeyboardShortcuts => "Shortcuts",
-            SettingsTab::AgentSettings => "Agent",
-            SettingsTab::ActiveAgents => "Active",
-            SettingsTab::Extensions => "Extension",
-            SettingsTab::Teams => "Teams",
+            SettingsTab::General => t!("General", ctx = "settings tab, compact"),
+            SettingsTab::KeyboardShortcuts => t!("Shortcuts", ctx = "settings tab, compact"),
+            SettingsTab::AgentSettings => t!("Agent", ctx = "settings tab, compact"),
+            SettingsTab::ActiveAgents => t!("Active", ctx = "settings tab, compact"),
+            SettingsTab::Extensions => t!("Extension", ctx = "settings tab, compact"),
+            SettingsTab::Teams => t!("Teams", ctx = "settings tab, compact"),
         };
+        // Three-letter abbreviations for the narrowest cells.
         let minimal_name = match self {
-            SettingsTab::General => "Gen",
-            SettingsTab::KeyboardShortcuts => "Key",
-            SettingsTab::AgentSettings => "Agt",
-            SettingsTab::ActiveAgents => "Act",
-            SettingsTab::Extensions => "Ext",
-            SettingsTab::Teams => "Tms",
+            SettingsTab::General => t!("Gen", ctx = "settings tab, minimal"),
+            SettingsTab::KeyboardShortcuts => t!("Key", ctx = "settings tab, minimal"),
+            SettingsTab::AgentSettings => t!("Agt", ctx = "settings tab, minimal"),
+            SettingsTab::ActiveAgents => t!("Act", ctx = "settings tab, minimal"),
+            SettingsTab::Extensions => t!("Ext", ctx = "settings tab, minimal"),
+            SettingsTab::Teams => t!("Tms", ctx = "settings tab, minimal"),
         };
 
-        [self.display_name(), compact_name, minimal_name]
+        // Display width, not bytes, so translated labels fit too (the same
+        // for ASCII English).
+        [self.display_name(), tr(&compact_name), tr(&minimal_name)]
             .into_iter()
-            .find(|name| name.len() <= available_width)
-            .unwrap_or("")
+            .find(|name| UnicodeWidthStr::width(name.as_str()) <= available_width)
+            .unwrap_or_default()
     }
 
     /// Get all tabs in order
