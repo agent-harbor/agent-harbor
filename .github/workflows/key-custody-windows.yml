@@ -1,0 +1,134 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+# cspell:words LASTEXITCODE vswhere
+
+name: Windows key custody owner-only
+
+# The decision key stores keep their key files owner-only on every platform
+# and check them on every open (specs/Interactive-Login-Requests.md
+# APR-AREQ14, "owner-only key files on every platform", audit SEC-761). On
+# Windows that is a protected DACL that denies the sandbox SID, allows the
+# user and limits OWNER RIGHTS, checked here on a real Windows host with
+# real NTFS permissions and the system's own icacls:
+#
+#   * crates/ah-key-custody (every test that builds on Windows: the pure
+#     DACL verdicts, the owner_only filesystem tests, the broker's
+#     decision_keys tests);
+#   * ah-domain-types' windows_state_hiding, which holds the sandbox SID the
+#     key files deny.
+#
+# A sandboxed workload being denied a key file deep in a hidden root is
+# checked by the real sandbox in windows-sandbox-state-hiding.yml
+# (state_hiding_tests::an_owner_only_key_file_deep_in_a_hidden_root_is_hidden),
+# which also type-checks ah-cli on Windows; it runs on the same changes.
+#
+# Like windows-update-tests.yml, this runs on a branch push or a pull request
+# into `dev` that touches the code it covers, never on `agents` or an
+# `agents-to-dev-*` branch (tests/agents_branch_ci_contract.py).
+
+on:
+  push:
+    branches-ignore:
+      - agents
+      - 'agents-to-dev-*'
+    paths:
+      - crates/ah-key-custody/**
+      - crates/ah-domain-types/src/windows_state_hiding.rs
+      - .github/workflows/key-custody-windows.yml
+  pull_request:
+    branches:
+      - dev
+    paths:
+      - crates/ah-key-custody/**
+      - crates/ah-domain-types/src/windows_state_hiding.rs
+      - .github/workflows/key-custody-windows.yml
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  owner-only:
+    name: Windows key custody | owner-only key files
+    runs-on: [self-hosted, windows, x64]
+    # ah-key-custody's dependency tree is small; a cold build and the tests
+    # take a few minutes. Bound a hung run instead of holding a runner.
+    timeout-minutes: 60
+    steps:
+      - name: Generate token for internal submodules
+        id: submodule-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: |
+            agent-harbor
+            agent-harbor-public
+            platform
+          permission-contents: read
+
+      # The `platform` submodule is required: cargo will not load the
+      # workspace manifest without it.
+      - name: Checkout code with internal submodules
+        uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          token: ${{ steps.submodule-token.outputs.token }}
+          persist-credentials: false
+
+      - name: Job identity
+        shell: pwsh
+        run: whoami /user /groups
+
+      - name: Install the Rust toolchain
+        shell: pwsh
+        run: |
+          # The Rust release repro.nim pins (the stdlib catalog's one Rust
+          # release); a newer stable does not build every locked dependency.
+          $rust = '1.94.0'
+          if (-not (Get-Command rustup -ErrorAction SilentlyContinue)) {
+            $init = Join-Path $env:RUNNER_TEMP 'rustup-init.exe'
+            Invoke-WebRequest -Uri 'https://win.rustup.rs/x86_64' -OutFile $init
+            & $init -y --profile minimal --default-toolchain none
+            if ($LASTEXITCODE -ne 0) { throw "rustup-init failed ($LASTEXITCODE)" }
+            "$env:USERPROFILE\.cargo\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+            $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
+          }
+          rustup toolchain install $rust --profile minimal
+          if ($LASTEXITCODE -ne 0) { throw "rustup toolchain install failed ($LASTEXITCODE)" }
+          "RUSTUP_TOOLCHAIN=$rust" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      # The MSVC linker links the test binaries; load the Visual Studio
+      # developer environment once for every later step.
+      - name: Enter the Visual Studio developer environment
+        shell: pwsh
+        run: |
+          $vswhere = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFilesX86)) 'Microsoft Visual Studio\Installer\vswhere.exe'
+          if (-not (Test-Path $vswhere)) { throw "no Visual Studio installation on runner '$env:RUNNER_NAME'" }
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw "no Visual Studio installation with the x64 C++ tools" }
+          $vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
+          $before = @{}
+          Get-ChildItem env: | ForEach-Object { $before[$_.Name] = $_.Value }
+          $lines = cmd /c "`"$vcvars`" >nul && set"
+          if ($LASTEXITCODE -ne 0) { throw "vcvars64.bat failed ($LASTEXITCODE)" }
+          foreach ($line in $lines) {
+            if ($line -match '^([^=]+)=(.*)$' -and $before[$Matches[1]] -ne $Matches[2]) {
+              "$($Matches[1])=$($Matches[2])" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            }
+          }
+          Write-Host "Visual Studio developer environment from $vs"
+
+      - name: Owner-only key files (ah-key-custody)
+        shell: pwsh
+        run: |
+          cargo test --locked -p ah-key-custody
+          if ($LASTEXITCODE -ne 0) { throw "ah-key-custody tests failed ($LASTEXITCODE)" }
+
+      - name: The sandbox SID (ah-domain-types)
+        shell: pwsh
+        run: |
+          cargo test --locked -p ah-domain-types --lib windows_state_hiding
+          if ($LASTEXITCODE -ne 0) { throw "ah-domain-types tests failed ($LASTEXITCODE)" }
