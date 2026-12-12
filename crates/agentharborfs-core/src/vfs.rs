@@ -3620,8 +3620,7 @@ impl FsCore {
         if let Some(child) = child {
             let sticky = (dir_node.mode & platform::S_ISVTX) != 0;
             let should_log = sticky && user.uid != 0;
-            let should_deny =
-                sticky && user.uid != 0 && user.uid != dir_node.uid && user.uid != child.uid;
+            let should_deny = Self::sticky_rule_denies(dir_node.mode, dir_node.uid, &user, child);
 
             if should_log {
                 let action = if should_deny { "deny" } else { "allow" };
@@ -3634,6 +3633,29 @@ impl FsCore {
         }
 
         Ok(())
+    }
+
+    /// The sticky rule ([`EntryOwner`]): may `user` not remove or rename
+    /// `child` from a directory of mode `dir_mode` that `dir_uid` owns? Not
+    /// when `S_ISVTX` is set and `user` is neither root nor the owner of
+    /// the directory or of `child`.
+    fn sticky_rule_denies(dir_mode: u32, dir_uid: u32, user: &User, child: EntryOwner) -> bool {
+        (dir_mode & platform::S_ISVTX) != 0
+            && user.uid != 0
+            && user.uid != dir_uid
+            && user.uid != child.uid
+    }
+
+    /// The owner, group and mode the lower layer gives its object at `path`
+    /// as `branch` sees it ([`Self::lower_stat_in_branch`]): the ones `stat`
+    /// reports for an object the branch has no node for.
+    fn lower_posix_mode_in_branch(&self, branch: BranchId, path: &Path) -> FsResult<PosixMode> {
+        let attrs = self.lower_stat_in_branch(branch, path)?;
+        Ok(PosixMode {
+            owner_uid: attrs.uid,
+            owner_gid: attrs.gid,
+            bits: attrs.mode(),
+        })
     }
 
     fn ensure_search_permission(&self, pid: &PID, dir_id: NodeId) -> FsResult<()> {
@@ -13139,15 +13161,14 @@ impl FsCore {
     }
 
     /// Decide what [`FsCore::rmdir`] does to remove `path`, or why it
-    /// refuses, changing nothing the branch shows. Returns the path with
-    /// the branch's links expanded, which is the one the removal acts on.
+    /// refuses, without changing anything. Returns the path with the
+    /// branch's links expanded, which is the one the removal acts on.
     ///
     /// Every refusal `rmdir` can give is made here, so [`FsCore::check_rmdir`]
     /// answers as `rmdir` would. A directory only the lower layer has is
     /// judged as `unlink` judges such a file, by the directory that holds
-    /// it, which that copies up when the lower layer alone has it too
-    /// ([`Self::check_lower_object_removal`]; `check_rmdir_in_branch` copies
-    /// up the directory it judges itself).
+    /// it, and nothing is copied up for that
+    /// ([`Self::check_lower_object_removal`]).
     fn plan_rmdir(&self, pid: &PID, path: &Path) -> FsResult<(PathBuf, RmdirPlan)> {
         let nscope = self.branch_for_process(pid);
         // Links in the branch are followed before classification (M2).
@@ -17927,16 +17948,19 @@ impl FsCore {
     // These methods allow operations on specific branches without binding the process
 
     /// Would [`FsCore::rmdir_in_branch`] remove the directory `path` of
-    /// `branch` now? Answers exactly what it would, without changing
-    /// anything — see [`FsCore::check_rmdir`] for why a caller asks first.
+    /// `branch` now? Answers exactly what it would — see
+    /// [`FsCore::check_rmdir`] for why a caller asks first. It changes
+    /// nothing, except that a directory only the lower layer has is copied
+    /// up when it may be removed, as `rmdir_in_branch` copies it up
+    /// ([`Self::copy_up_lower_dir_to_remove_in_branch`]).
     pub fn check_rmdir_in_branch(&self, branch: BranchId, pid: &PID, path: &Path) -> FsResult<()> {
-        self.copy_up_lower_object_in_branch(branch, pid, path)?;
+        self.copy_up_lower_dir_to_remove_in_branch(branch, pid, path)?;
         self.plan_rmdir_in_branch(branch, pid, path).map(|_| ())
     }
 
     /// Remove a directory in a specific branch
     pub fn rmdir_in_branch(&self, branch: BranchId, pid: &PID, path: &Path) -> FsResult<()> {
-        self.copy_up_lower_object_in_branch(branch, pid, path)?;
+        self.copy_up_lower_dir_to_remove_in_branch(branch, pid, path)?;
         let (node_id, parent_id, name) = self.plan_rmdir_in_branch(branch, pid, path)?;
         self.unlink_child_from_parent(branch, parent_id, &name);
         // A directory held open stays the object of the opens that hold it
@@ -17958,6 +17982,50 @@ impl FsCore {
         });
 
         Ok(())
+    }
+
+    /// Give `branch` a node for the directory `path` when only the lower
+    /// layer has it, so [`FsCore::rmdir_in_branch`] removes it as a
+    /// directory of the branch — the opens on it take the node and keep
+    /// their object ([`Self::copy_up_lower_object_in_branch`]) — but only
+    /// once it may: first refused, with nothing copied, as `rmdir` refuses
+    /// it ([`Self::plan_rmdir`]) when it is not a directory, when it is not
+    /// empty in the branch's view, or when the caller may not remove it
+    /// from the directory that holds it
+    /// ([`Self::check_lower_object_removal`]). Nothing for a directory the
+    /// branch has a node for, or a name nothing is at: the plan judges it
+    /// ([`Self::plan_rmdir_in_branch`]).
+    ///
+    /// Until 2026-12-12 the directory was copied up first, and the copy
+    /// judged. Outside an interpose session a copy-up hands the copy, and
+    /// each directory above it that it copies too, to the caller
+    /// ([`Self::copy_up_from_lower_in_branch`]): the caller passed as the
+    /// owner of the directory holding it, and so could remove an empty
+    /// directory from another user's directory, sticky or not — through a
+    /// FUSE host's `/branches/<id>/` — and a refusal left the copies.
+    fn copy_up_lower_dir_to_remove_in_branch(
+        &self,
+        branch: BranchId,
+        pid: &PID,
+        path: &Path,
+    ) -> FsResult<()> {
+        if !matches!(
+            self.resolve_path_impl(branch, path, self.user_for_process(pid)),
+            Err(FsError::NotFound)
+        ) {
+            return Ok(());
+        }
+        let Ok(attrs) = self.lower_stat_in_branch(branch, path) else {
+            return Ok(());
+        };
+        if !attrs.is_dir || attrs.is_symlink {
+            return Err(FsError::NotADirectory);
+        }
+        if self.branch_directory_has_entries(branch, path, None)? {
+            return Err(FsError::DirectoryNotEmpty);
+        }
+        self.check_lower_object_removal(branch, pid, path, &attrs)?;
+        self.copy_up_lower_object_in_branch(branch, pid, path)
     }
 
     /// The node [`FsCore::rmdir_in_branch`] removes — with its parent and
@@ -18071,13 +18139,22 @@ impl FsCore {
     /// <https://pubs.opengroup.org/onlinepubs/9799919799/functions/unlink.html>,
     /// <https://pubs.opengroup.org/onlinepubs/9799919799/functions/rmdir.html>).
     ///
-    /// The directory is copied up first when only the lower layer has it,
-    /// as a create in it copies it up, so it is judged by the node the
-    /// branch serves for it: the lower directory's mode, owned as copy-up
-    /// owns it ([`Self::copy_up_lower_object_in_branch`]). The object itself
-    /// is not copied up, which would copy its bytes only to drop them: the
-    /// sticky rule takes its owner from `attrs`, the one `stat` reports for
-    /// it and an interposed copy-up keeps ([`EntryOwner::of_lower`]).
+    /// Each directory is judged by what the branch serves for it: its node
+    /// when the branch has one, else the owner, group and mode the lower
+    /// layer gives it, the ones `stat` reports for it — as
+    /// [`Self::check_path_access`] judges an object only the lower layer
+    /// has, and as `AgentHarborFS.md` § "Copy-up" has it: "Access checks
+    /// on unmodified paths use lower metadata". The sticky rule takes the
+    /// object's owner from `attrs` ([`EntryOwner::of_lower`]).
+    ///
+    /// Nothing is copied up, whatever the answer: the removal leaves a
+    /// whiteout, which needs no node for the directory. Outside an
+    /// interpose session a copy-up hands the copy to the caller
+    /// ([`Self::copy_up_from_lower_in_branch`]), and the first version of
+    /// this check, of 2026-12-12 too, copied the directory up and judged
+    /// the copy: the caller passed as the directory's owner, so it could
+    /// remove what another user's directory held, sticky or not, and a
+    /// refusal left the caller's copy behind.
     ///
     /// Until 2026-12-12 [`Self::unlink`], [`Self::unlink_in_branch`] and
     /// [`Self::rmdir`] whited such an object out with no check at all: a
@@ -18094,10 +18171,56 @@ impl FsCore {
         if !self.config.security.enforce_posix_permissions {
             return Ok(());
         }
+        let object = EntryOwner::of_lower(attrs);
+        let user_opt = self.user_for_process(pid);
+        let path = Self::lexically_normalize_path(path);
         let parent = path.parent().ok_or(FsError::InvalidArgument)?;
-        self.copy_up_lower_object_in_branch(branch, pid, parent)?;
-        let (parent_id, _) = self.resolve_path_impl(branch, parent, self.user_for_process(pid))?;
-        self.check_dir_permissions_for(branch, pid, parent_id, Some(EntryOwner::of_lower(attrs)))
+        // The walk checks search on each directory it passes through
+        // (`Self::resolve_path_impl`): every one above the directory when
+        // the branch has a node for it, else every one down to the deepest
+        // above it that the branch has a node for.
+        match self.resolve_path_impl(branch, parent, user_opt.clone()) {
+            Ok((parent_id, _)) => {
+                return self.check_dir_permissions_for(branch, pid, parent_id, Some(object));
+            }
+            Err(FsError::NotFound) => {}
+            Err(err) => return Err(err),
+        }
+        let Some(user) = user_opt else {
+            return Err(FsError::AccessDenied);
+        };
+        // Only the lower layer has the directory, nor the ones between it
+        // and that deepest one. The branch root always has a node, so the
+        // walk up ends there at the latest: the workspace root, for the
+        // path of an interposed process.
+        let search = RequestedAccess {
+            read: false,
+            write: false,
+            execute: true,
+        };
+        for dir in parent.ancestors().skip(1) {
+            match self.resolve_path_impl(branch, dir, Some(user.clone())) {
+                Ok(_) => break,
+                Err(FsError::NotFound) => {
+                    let mode = self.lower_posix_mode_in_branch(branch, dir)?;
+                    if !self.mode_allowed_for_user(mode, &user, search) {
+                        return Err(FsError::AccessDenied);
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        let dir = self.lower_posix_mode_in_branch(branch, parent)?;
+        let write_and_search = RequestedAccess {
+            write: true,
+            ..search
+        };
+        if !self.mode_allowed_for_user(dir, &user, write_and_search)
+            || Self::sticky_rule_denies(dir.bits, dir.owner_uid, &user, object)
+        {
+            return Err(FsError::AccessDenied);
+        }
+        Ok(())
     }
 
     /// Give `branch` a node of its own for the lower-layer object at `path`
