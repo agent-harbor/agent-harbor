@@ -24,9 +24,9 @@ mod scratch_user_env;
 
 pub use namespaces::{NamespaceConfig, NamespaceManager};
 pub use process::{
-    AgentHarborFsOverlayConfig, EgressNetwork, MountNamespaceScope, PinnedDirectory, ProcessConfig,
-    ProcessEnvironmentPolicy, ProcessManager, SLIRP_HOST_ADDR, SandboxOutput, SandboxedChild,
-    exit_code_for_exec_failure,
+    AgentHarborFsOverlayConfig, EgressNetwork, MountNamespaceScope, PRIVATE_DESTINATIONS_FILE_NAME,
+    PinnedDirectory, PrivateDestination, ProcessConfig, ProcessEnvironmentPolicy, ProcessManager,
+    SLIRP_HOST_ADDR, SandboxOutput, SandboxedChild, exit_code_for_exec_failure,
 };
 pub use session::{
     DEFAULT_SESSION_PATH, DEFAULT_SESSION_READABLE_PATHS, SessionCommand, SessionNetwork,
@@ -93,6 +93,8 @@ pub struct Sandbox {
     egress_port_restrictions: Vec<std::net::SocketAddr>,
     /// See [`Sandbox::with_egress_allowlist_networks`].
     egress_allowlist_networks: Vec<process::EgressNetwork>,
+    /// See [`Sandbox::with_private_destinations`].
+    private_destinations: Vec<process::PrivateDestination>,
     /// See [`Sandbox::with_agent_harbor_daemon_dir`].
     agent_harbor_daemon_dir: Option<std::path::PathBuf>,
     /// See [`Sandbox::allowing_nested_sandboxes`].
@@ -161,6 +163,7 @@ impl Sandbox {
             host_loopback_ports: Vec::new(),
             egress_port_restrictions: Vec::new(),
             egress_allowlist_networks: Vec::new(),
+            private_destinations: Vec::new(),
             agent_harbor_daemon_dir: None,
             nested_sandboxes: false,
         }
@@ -201,6 +204,7 @@ impl Sandbox {
             host_loopback_ports: Vec::new(),
             egress_port_restrictions: Vec::new(),
             egress_allowlist_networks: Vec::new(),
+            private_destinations: Vec::new(),
             agent_harbor_daemon_dir: None,
             nested_sandboxes: false,
         }
@@ -395,6 +399,17 @@ impl Sandbox {
     /// [`process::ProcessManager::with_egress_allowlist_networks`]).
     pub fn with_egress_allowlist_networks(mut self, networks: Vec<process::EgressNetwork>) -> Self {
         self.egress_allowlist_networks = networks;
+        self
+    }
+
+    /// Let the command reach these destinations on the host's LAN, which
+    /// slirp4netns refuses by default (see
+    /// [`process::ProcessManager::with_private_destinations`]).
+    pub fn with_private_destinations(
+        mut self,
+        destinations: Vec<process::PrivateDestination>,
+    ) -> Self {
+        self.private_destinations = destinations;
         self
     }
 
@@ -645,6 +660,8 @@ impl Sandbox {
             process_manager.with_egress_port_restrictions(self.egress_port_restrictions.clone());
         process_manager =
             process_manager.with_egress_allowlist_networks(self.egress_allowlist_networks.clone());
+        process_manager =
+            process_manager.with_private_destinations(self.private_destinations.clone());
         process_manager =
             process_manager.with_agent_harbor_daemon_dir(self.agent_harbor_daemon_dir.clone());
         if let Some(placement) = nested {

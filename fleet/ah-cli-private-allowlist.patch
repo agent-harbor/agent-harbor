@@ -1,0 +1,146 @@
+diff --git a/crates/ah-cli/src/agent/start.rs b/crates/ah-cli/src/agent/start.rs
+index 995cbfbe25..10ecac946e 100644
+--- a/crates/ah-cli/src/agent/start.rs
++++ b/crates/ah-cli/src/agent/start.rs
+@@ -3123,6 +3123,38 @@ fn llm_endpoint_host_loopback_ports(
+     ports
+ }
+ 
++/// The private destinations the launched agent's own LLM traffic needs
++/// (SEC-464; interim, pending the owner's ruling, operator item 173).
++///
++/// slirp4netns's host-reach broker refuses the host's LAN (its on-link
++/// prefixes) and the private ranges, for the agent's connections too, so an
++/// endpoint there must be admitted (`sandbox_core::PrivateDestination`):
++/// the remote LLM proxy's address at its port when the relay reaches it
++/// through the egress allowlist (`LinuxSandboxRoute::egress_port_restrictions`),
++/// otherwise each endpoint [`llm_endpoint_urls`] names, at its port. An
++/// endpoint on the host's loopback (reached through the named host loopback
++/// ports instead), a link-local or metadata address, and a URL that is not
++/// `http(s)` admit nothing.
++#[cfg(target_os = "linux")]
++fn llm_private_destinations(
++    remote_route: Option<&super::remote_llm_proxy::LinuxSandboxRoute>,
++    api_server: Option<&str>,
++    launch_env: &[(String, String)],
++    agent_software: AgentSoftware,
++) -> Vec<sandbox_core::PrivateDestination> {
++    match remote_route {
++        Some(route) => route
++            .egress_port_restrictions
++            .iter()
++            .filter_map(|service| service.to_string().parse().ok())
++            .collect(),
++        None => llm_endpoint_urls(api_server, launch_env, agent_software)
++            .iter()
++            .filter_map(|url| sandbox_core::PrivateDestination::from_endpoint_url(url))
++            .collect(),
++    }
++}
++
+ /// The `--llm-api` endpoint as a sandboxed agent must dial it.
+ ///
+ /// Inside the sandbox's network namespace `127.0.0.1` is the sandbox's own
+@@ -12612,6 +12644,17 @@ impl AgentStartArgs {
+                     }
+                     _ => Vec::new(),
+                 };
++                // SEC-464 (interim, pending the owner's ruling, operator item
++                // 173): slirp4netns's host-reach broker refuses the host's LAN
++                // and the private ranges, so the agent's own LLM endpoint is
++                // admitted there at its port alone: a model server on the LAN,
++                // a VPN or an intranet stays reachable, the rest of it does not.
++                let private_destinations = llm_private_destinations(
++                    remote_route.as_ref(),
++                    config.api_server.as_deref(),
++                    &env_vars,
++                    egress_agent,
++                );
+                 let mut host_loopback_ports = match remote_route {
+                     Some(route) => route.host_loopback_ports,
+                     None => {
+@@ -12819,7 +12862,8 @@ impl AgentStartArgs {
+                     .with_process_environment_policy(ProcessEnvironmentPolicy::Clear)
+                     .with_host_loopback_ports(host_loopback_ports)
+                     .with_egress_port_restrictions(egress_port_restrictions)
+-                    .with_egress_allowlist_networks(spec_networks);
++                    .with_egress_allowlist_networks(spec_networks)
++                    .with_private_destinations(private_destinations);
+ 
+                 tracing::info!(
+                     "Linux sandbox: starting sandboxed process execution (network_isolated={}, working_dir={:?})",
+diff --git a/crates/ah-cli/src/agent/start_tests.rs b/crates/ah-cli/src/agent/start_tests.rs
+index 767bd6b175..34577d702a 100644
+--- a/crates/ah-cli/src/agent/start_tests.rs
++++ b/crates/ah-cli/src/agent/start_tests.rs
+@@ -508,6 +508,70 @@ fn host_loopback_ports_are_only_the_llm_endpoints_own() {
+     assert!(llm_endpoint_host_loopback_ports(None, &[]).is_empty());
+ }
+ 
++/// SEC-464 (interim, operator item 173): the agent's own LLM endpoint is
++/// admitted past slirp4netns's host-reach broker at its port alone, from the
++/// same sources as its egress hosts; the remote LLM proxy's address when the
++/// relay dials it; nothing for an endpoint on the host's loopback (the named
++/// host loopback ports open it) or at a metadata address.
++#[cfg(target_os = "linux")]
++#[test]
++#[serial_test::parallel(env)]
++fn llm_private_destinations_admit_the_llm_endpoint_at_its_port() {
++    let destination = |text: &str| text.parse::<sandbox_core::PrivateDestination>().expect(text);
++    assert_eq!(
++        llm_private_destinations(
++            None,
++            Some("http://192.168.1.50:11434/v1"),
++            &[],
++            AgentSoftware::Claude
++        ),
++        vec![destination("192.168.1.50:11434")]
++    );
++    assert_eq!(
++        llm_private_destinations(
++            None,
++            None,
++            &[(
++                "OPENAI_BASE_URL".to_string(),
++                "https://gateway.corp.example/v1".to_string()
++            )],
++            AgentSoftware::Codex
++        ),
++        vec![destination("gateway.corp.example:443")]
++    );
++    // The default provider endpoint: admitting a public name changes nothing.
++    assert_eq!(
++        llm_private_destinations(None, None, &[], AgentSoftware::Claude),
++        vec![destination("api.anthropic.com:443")]
++    );
++    for endpoint in [
++        "http://10.0.2.2:36127/v1",
++        "http://127.0.0.1:8080",
++        "http://169.254.169.254/",
++    ] {
++        assert!(
++            llm_private_destinations(None, Some(endpoint), &[], AgentSoftware::Claude).is_empty(),
++            "{endpoint}"
++        );
++    }
++    let service: std::net::SocketAddr = "10.20.30.40:8443".parse().expect("socket address");
++    let route = crate::agent::remote_llm_proxy::LinuxSandboxRoute {
++        egress_hosts: vec!["10.20.30.40".to_string()],
++        host_loopback_ports: Vec::new(),
++        dial: None,
++        egress_port_restrictions: vec![service],
++    };
++    assert_eq!(
++        llm_private_destinations(
++            Some(&route),
++            Some("http://192.168.1.50:11434/v1"),
++            &[],
++            AgentSoftware::Claude
++        ),
++        vec![destination("10.20.30.40:8443")]
++    );
++}
++
+ /// With neither an explicit override nor a base-URL env, the agent's default
+ /// provider endpoint is used (Claude → api.anthropic.com, Codex →
+ /// api.openai.com). This is the common `ah claude --allow-dynamic-domains`

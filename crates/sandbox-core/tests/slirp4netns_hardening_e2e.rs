@@ -1179,6 +1179,68 @@ fn slirp4netns_admissions_never_open_the_metadata_service() {
     }
 }
 
+/// The private destinations a user lists in their Agent Harbor configuration
+/// directory (`sandbox-private-destinations.toml`, SEC-464's interim
+/// allowlist) are what a launch's slirp4netns may reach on the host's LAN,
+/// and nothing more: the LAN host the file names whole gets the connection
+/// and both datagrams, the on-link neighbour it names at another port only
+/// and the metadata service stay refused with `EACCES`, and nothing arrives
+/// there.
+#[test]
+fn slirp4netns_reaches_the_private_destinations_the_user_lists() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let user_env = scratch_user_env::ScratchUserEnv::new();
+    if let Some(reason) = test_network_skip_reason() {
+        skip_void!(reason);
+    }
+    let config = user_env.home().join(".config").join("agent-harbor");
+    std::fs::create_dir_all(&config).expect("the scratch configuration directory");
+    let file = config.join(sandbox_core::PRIVATE_DESTINATIONS_FILE_NAME);
+    // The probe's listeners take ephemeral ports, never port 1.
+    std::fs::write(
+        &file,
+        format!(
+            "destinations = [\"{}\", \"{}:1\"]\n",
+            test_network::LAN_PEER_V4,
+            test_network::ONLINK_PEER_V4
+        ),
+    )
+    .expect("the user's private destinations");
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+    let (text, arrivals) = probe_test_network("inet-user-listed", vec![]);
+    let found: BTreeMap<&str, &str> = text.lines().filter_map(|l| l.split_once('=')).collect();
+    let refused = format!("errno {}", nix::libc::EACCES);
+    for name in ["onlink", "metadata", "loopback"] {
+        for kind in ["tcp", "udp", "udpc"] {
+            assert_eq!(
+                found.get(format!("inet_{name}_{kind}").as_str()),
+                Some(&refused.as_str()),
+                "{kind} to the {name} destination must still be refused: {text}"
+            );
+        }
+        assert_eq!(
+            arrivals.get(name),
+            Some(&(0, 0)),
+            "nothing may arrive at the {name} destination: {arrivals:?}\n{text}"
+        );
+    }
+    for name in ["lan", "public"] {
+        for kind in ["tcp", "udp", "udpc"] {
+            assert_eq!(
+                found.get(format!("inet_{name}_{kind}").as_str()),
+                Some(&"reached"),
+                "{kind} to the {name} destination works: {text}"
+            );
+        }
+        assert_eq!(
+            arrivals.get(name),
+            Some(&(1, 2)),
+            "the {name} destination gets the connection and both datagrams: \
+             {arrivals:?}\n{text}"
+        );
+    }
+}
+
 /// The variable through which the real-launch test asks this binary, as the
 /// sandbox's workload, to connect to the host (see [`guest_client`]).
 const GUEST_CONNECT: &str = "AH_SLIRP_GUEST_CONNECT";

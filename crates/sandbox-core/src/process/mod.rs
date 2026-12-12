@@ -77,6 +77,10 @@ pub mod hosts_only;
 /// Writable directories pinned by descriptor at validation and mounted only
 /// after their identity is verified in the sandbox (no swap window).
 mod pinned;
+/// The private destinations on the host's LAN a user or a launcher lets
+/// sandboxes reach past slirp4netns's host-reach policy (SEC-464; interim,
+/// pending the owner's ruling).
+mod private_destinations;
 /// The sandbox setup in a freshly executed, single-threaded helper process
 /// (the fork-safety boundary of [`ProcessManager`]).
 mod setup_helper;
@@ -86,6 +90,9 @@ mod setup_log;
 /// its inherited descriptors and the libslirp version floor.
 mod slirp4netns_confinement;
 mod slirp4netns_host_reach;
+pub use private_destinations::{
+    PrivateDestination, USER_FILE_NAME as PRIVATE_DESTINATIONS_FILE_NAME,
+};
 pub use slirp4netns_confinement::{
     HOST_SLIRP4NETNS_POLICY_PATH, HostSlirpPolicy, LIBSLIRP_VERSION_FLOOR, LibslirpVersion,
 };
@@ -208,6 +215,12 @@ struct LaunchOptions {
     /// host-reach policy refuses them, without admitting them through the
     /// egress allowlist (see [`ProcessManager::with_host_reach_admissions`]).
     host_reach_admissions: Vec<EgressNetwork>,
+    /// Private destinations the launcher lets the sandbox reach on the
+    /// host's LAN (see [`ProcessManager::with_private_destinations`]); the
+    /// user's own are read when slirp4netns starts. Only the launcher's
+    /// host-reach broker reads them, so they never go to the setup helper.
+    #[serde(skip)]
+    private_destinations: Vec<PrivateDestination>,
     /// The directory of the Agent Harbor daemon this launch belongs to (see
     /// [`ProcessManager::with_agent_harbor_daemon_dir`]); `None` resolves it
     /// from this process's environment.
@@ -2327,6 +2340,25 @@ impl ProcessManager {
     /// allowlist admits. Empty (the default) admits nothing.
     pub fn with_host_reach_admissions(mut self, networks: Vec<EgressNetwork>) -> Self {
         self.launch_options.host_reach_admissions = networks;
+        self
+    }
+
+    /// Let the sandbox reach these destinations on the host's LAN, which
+    /// slirp4netns's host-reach policy refuses by default (SEC-464): a range
+    /// whole, or one service (`host:port`) alone, a host name resolved when
+    /// the launch starts. The launcher's own (`ah` adds the agent's LLM
+    /// endpoint, [`PrivateDestination::from_endpoint_url`]), beside those the
+    /// user lists in [`PRIVATE_DESTINATIONS_FILE_NAME`] in their Agent Harbor
+    /// configuration directory, which every launch with internet access
+    /// reads. Interim, pending the owner's ruling on the default
+    /// (`specs/Sandboxing/Local-Sandboxing-on-Linux.md` §7).
+    ///
+    /// Like [`Self::with_host_reach_admissions`] this installs no egress
+    /// allowlist; a launch whose egress is restricted still reaches only what
+    /// its allowlist admits. No destination opens the host's loopback, a
+    /// link-local address or a cloud metadata service.
+    pub fn with_private_destinations(mut self, destinations: Vec<PrivateDestination>) -> Self {
+        self.launch_options.private_destinations = destinations;
         self
     }
 
@@ -5298,8 +5330,9 @@ impl ProcessManager {
     /// # Errors
     ///
     /// Refuses the launch when the host's interface addresses, whose on-link
-    /// prefixes slirp4netns may not reach, cannot be listed: the policy would
-    /// otherwise leave the host's LAN open.
+    /// prefixes slirp4netns may not reach, cannot be listed (the policy would
+    /// otherwise leave the host's LAN open), or when the user's
+    /// private-destination file cannot be trusted or read.
     fn host_reach_policy(&self) -> Result<slirp4netns_host_reach::HostReachPolicy> {
         let admitted = self
             .config
@@ -5317,6 +5350,7 @@ impl ProcessManager {
         slirp4netns_host_reach::HostReachPolicy::for_launch(
             &self.launch_options.host_loopback_ports,
             admitted,
+            &self.launch_options.private_destinations,
             self.config.dns_upstream,
         )
     }
@@ -6593,7 +6627,7 @@ mod host_reach_admission_tests {
     //! What a launch lets slirp4netns's host side reach (audit #464; see
     //! `slirp4netns_host_reach`).
     use super::slirp4netns_host_reach::{Refusal, Transport};
-    use super::{EgressNetwork, ProcessManager};
+    use super::{EgressNetwork, PrivateDestination, ProcessManager};
     use std::net::SocketAddr;
 
     fn range(cidr: &str) -> EgressNetwork {
@@ -6655,6 +6689,55 @@ mod host_reach_admission_tests {
             .host_reach_policy()
             .expect("the host's interfaces can be listed");
         assert_eq!(allowlisted.check(at("10.9.8.7:80"), Transport::Tcp), Ok(()));
+    }
+
+    /// The private destinations a launcher names (the agent's LLM endpoint,
+    /// SEC-464's interim allowlist), on the process manager or on the
+    /// `Sandbox` that builds it, reach the launch's host-reach policy: a
+    /// service at its port alone, a range whole; the rest of the LAN stays
+    /// refused, and a destination built around the parser's refusals still
+    /// opens no metadata service and no loopback port.
+    #[test]
+    fn slirp_host_reach_private_destinations_reach_the_policy() {
+        let destination = |text: &str| text.parse::<PrivateDestination>().expect(text);
+        let destinations = vec![
+            destination("10.9.8.7:8443"),
+            destination("10.20.0.0/16"),
+            PrivateDestination::Service(at("169.254.169.254:80")),
+            PrivateDestination::Service(at("127.0.0.1:8080")),
+        ];
+        let managers = [
+            ProcessManager::new().with_private_destinations(destinations.clone()),
+            crate::Sandbox::new()
+                .with_private_destinations(destinations)
+                .build_process_manager(None),
+        ];
+        for (transport, manager) in [Transport::Tcp, Transport::Udp]
+            .into_iter()
+            .flat_map(|t| managers.iter().map(move |m| (t, m)))
+        {
+            let policy = manager.host_reach_policy().expect("the host's interfaces can be listed");
+            assert_eq!(policy.check(at("10.9.8.7:8443"), transport), Ok(()));
+            assert_eq!(policy.check(at("10.20.30.40:22"), transport), Ok(()));
+            assert_eq!(
+                policy.check(at("10.9.8.7:443"), transport),
+                Err(Refusal::Private),
+                "another port of the admitted service"
+            );
+            assert_eq!(
+                policy.check(at("10.9.8.8:8443"), transport),
+                Err(Refusal::Private),
+                "another address at the admitted port"
+            );
+            assert_eq!(
+                policy.check(at("169.254.169.254:80"), transport),
+                Err(Refusal::Metadata)
+            );
+            assert_eq!(
+                policy.check(at("127.0.0.1:8080"), transport),
+                Err(Refusal::Loopback)
+            );
+        }
     }
 }
 

@@ -71,12 +71,15 @@
 //!
 //! And it allows what the launch names for its sandbox: the addresses and
 //! ranges of the egress allowlist and of
-//! `ProcessManager::with_host_reach_admissions`, whatever their range, the
-//! host's LAN and own addresses included, and the DNS upstream of the
-//! in-netns resolver (`ProcessConfig::dns_upstream`, at its port). No
-//! admission opens the host's loopback (the named host loopback ports alone
-//! do), the unspecified addresses, link-local addresses or the metadata
-//! services: an IP literal in an allowlist cannot open the metadata service.
+//! `ProcessManager::with_host_reach_admissions`, the private destinations
+//! the user lists and the launcher adds (`super::private_destinations`, at
+//! one port or at every one; interim, pending the owner's ruling), whatever
+//! their range, the host's LAN and own addresses included, and the DNS
+//! upstream of the in-netns resolver (`ProcessConfig::dns_upstream`, at its
+//! port). No admission opens the host's loopback (the named host loopback
+//! ports alone do), the unspecified addresses, link-local addresses or the
+//! metadata services: an IP literal in an allowlist cannot open the metadata
+//! service.
 //!
 //! The host's addresses and on-link prefixes are read when the launch
 //! starts (`getifaddrs(3)`); a launch whose host cannot list them is refused,
@@ -89,6 +92,7 @@ use std::time::Duration;
 use nix::libc;
 use tracing::{debug, warn};
 
+use super::private_destinations::{self, PrivateDestination};
 use crate::Result;
 use crate::error::Error;
 
@@ -241,10 +245,13 @@ pub(crate) struct IpPrefix {
     prefix_len: u8,
 }
 
-/// A range a launch admits its workload to.
+/// A range a launch admits its workload to: whole, or one address at one
+/// port (a service on the LAN, `host:port`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct AdmittedRange {
     range: IpPrefix,
+    /// The one port admitted (TCP and UDP alike), or every port.
+    port: Option<u16>,
 }
 
 impl AdmittedRange {
@@ -252,12 +259,22 @@ impl AdmittedRange {
     pub(crate) fn new(addr: IpAddr, prefix_len: u8) -> Self {
         Self {
             range: IpPrefix::new(addr, prefix_len),
+            port: None,
+        }
+    }
+
+    /// `addr` alone, at `port` alone.
+    pub(crate) fn at_port(addr: IpAddr, port: u16) -> Self {
+        Self {
+            range: IpPrefix::new(addr, 128),
+            port: Some(port),
         }
     }
 
     /// Whether this admits `destination` (canonical).
     fn admits(&self, destination: SocketAddr) -> bool {
         self.range.contains(destination.ip())
+            && self.port.is_none_or(|port| port == destination.port())
     }
 }
 
@@ -334,11 +351,12 @@ pub(crate) struct HostReachPolicy {
     /// The ranges the launch admits its workload to by name
     /// (`ProcessConfig::egress_allowlist_ips`,
     /// `ProcessManager::with_egress_allowlist_networks`,
-    /// `ProcessManager::with_host_reach_admissions`): an address in one is
-    /// the operator's choice for the sandbox, and slirp4netns may reach it
-    /// whatever its range, the host's LAN and own addresses included. Never
-    /// the host's loopback (reached through the named host loopback ports
-    /// alone), link-local addresses or the metadata services.
+    /// `ProcessManager::with_host_reach_admissions`, the private
+    /// destinations): an address in one is the operator's choice for the
+    /// sandbox, and slirp4netns may reach it whatever its range, the host's
+    /// LAN and own addresses included. Never the host's loopback (reached
+    /// through the named host loopback ports alone), link-local addresses or
+    /// the metadata services.
     admitted: Vec<AdmittedRange>,
 }
 
@@ -372,13 +390,20 @@ impl HostReachPolicy {
     }
 
     /// The policy of a launch on this host: its interfaces' addresses and
-    /// on-link prefixes now, the nameservers of its `/etc/resolv.conf`, and
-    /// the host loopback ports, admitted ranges and DNS upstream the launch
-    /// names. A host whose interfaces cannot be listed is refused: an empty
-    /// list would leave its public addresses and its LAN open.
+    /// on-link prefixes now, the nameservers of its `/etc/resolv.conf`, the
+    /// host loopback ports, admitted ranges and DNS upstream the launch
+    /// names, and the private destinations the launcher adds (`private`) and
+    /// the user lists ([`private_destinations::from_user_config`], read now).
+    ///
+    /// # Errors
+    ///
+    /// A host whose interfaces cannot be listed is refused (an empty list
+    /// would leave its public addresses and its LAN open), and so is a
+    /// user's private-destination file that cannot be trusted or read.
     pub(crate) fn for_launch(
         host_loopback_ports: &[u16],
         admitted: Vec<AdmittedRange>,
+        private: &[PrivateDestination],
         dns_upstream: Option<SocketAddr>,
     ) -> Result<Self> {
         let interfaces = host_interfaces().map_err(|e| {
@@ -388,19 +413,45 @@ impl HostReachPolicy {
                  the command with internet access"
             ))
         })?;
+        let users = private_destinations::from_user_config(&|key| std::env::var_os(key))?;
+        let mut admitted = admitted;
+        admitted.extend(private_destinations::admissions(
+            private.iter().chain(&users),
+        ));
         let resolv_conf = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
-        let resolvers = resolv_conf_nameservers(&resolv_conf)
+        Ok(Self::from_host(
+            &interfaces,
+            &resolv_conf,
+            host_loopback_ports,
+            admitted,
+            dns_upstream,
+        ))
+    }
+
+    /// The policy [`Self::for_launch`] builds, from what it read: the host's
+    /// `interfaces` (their addresses refused, their on-link prefixes and
+    /// point-to-point peers refused as the host's LAN), its `resolv_conf`
+    /// (whose nameservers' port 53 stays open, with `dns_upstream`), and the
+    /// launch's host loopback ports and admissions.
+    pub(crate) fn from_host(
+        interfaces: &[HostInterfaceAddress],
+        resolv_conf: &str,
+        host_loopback_ports: &[u16],
+        admitted: Vec<AdmittedRange>,
+        dns_upstream: Option<SocketAddr>,
+    ) -> Self {
+        let resolvers = resolv_conf_nameservers(resolv_conf)
             .into_iter()
             .map(|ip| SocketAddr::new(ip, 53))
             .chain(dns_upstream)
             .collect();
-        Ok(Self::new(
+        Self::new(
             interfaces.iter().map(|interface| interface.address).collect(),
             resolvers,
             host_loopback_ports.to_vec(),
             admitted,
         )
-        .with_on_link(interfaces.iter().flat_map(HostInterfaceAddress::on_link).collect()))
+        .with_on_link(interfaces.iter().flat_map(HostInterfaceAddress::on_link).collect())
     }
 
     /// Whether slirp4netns may send to `destination` over `transport`.
@@ -1714,11 +1765,15 @@ mod tests {
                 AdmittedRange::new(v6("fe80::"), 10),
                 AdmittedRange::new(v6("::ffff:169.254.169.254"), 128),
                 AdmittedRange::new(v6("64:ff9b::a9fe:a9fe"), 128),
+                AdmittedRange::at_port(v4(169, 254, 169, 254), 80),
+                AdmittedRange::new(v4(100, 64, 0, 0), 10),
+                AdmittedRange::new(v4(168, 63, 129, 16), 32),
             ],
         );
         for transport in [Transport::Tcp, Transport::Udp] {
             let check = |ip: IpAddr| policy.check(SocketAddr::new(ip, 80), transport);
             assert_eq!(check(v4(10, 9, 8, 7)), Ok(()), "{transport:?}");
+            assert_eq!(check(v4(100, 64, 0, 7)), Ok(()), "{transport:?}");
             assert_eq!(check(v6("fd00::1")), Ok(()), "{transport:?}");
             for metadata in [
                 v4(169, 254, 169, 254),
@@ -1726,6 +1781,8 @@ mod tests {
                 v6("::ffff:169.254.169.254"),
                 v6("64:ff9b::a9fe:a9fe"),
                 v4(169, 254, 170, 2),
+                v4(100, 100, 100, 200),
+                v4(168, 63, 129, 16),
             ] {
                 assert_eq!(
                     check(metadata),
@@ -1770,7 +1827,7 @@ mod tests {
     /// The host's LAN is refused in public space as much as in private, in
     /// both families: every on-link prefix of its interfaces and the far end
     /// (and the prefix around it) of each point-to-point link. An empty `/0`
-    /// prefix names no LAN.
+    /// prefix names no LAN. An admission at one port opens that one service.
     #[test]
     fn slirp_host_reach_policy_refuses_the_hosts_lan_in_any_range() {
         let interfaces = [
@@ -1804,7 +1861,7 @@ mod tests {
             interfaces.iter().map(|interface| interface.address).collect(),
             vec![],
             vec![],
-            vec![],
+            vec![AdmittedRange::at_port(v4(198, 51, 100, 30), 8443)],
         )
         .with_on_link(interfaces.iter().flat_map(HostInterfaceAddress::on_link).collect());
         for transport in [Transport::Tcp, Transport::Udp, Transport::Other] {
@@ -1843,27 +1900,93 @@ mod tests {
                 assert_eq!(check(public), Ok(()), "{public} {transport:?}");
             }
         }
+        let at = |ip: IpAddr, port: u16, transport: Transport| {
+            policy.check(SocketAddr::new(ip, port), transport)
+        };
+        assert_eq!(at(v4(198, 51, 100, 30), 8443, Transport::Tcp), Ok(()));
+        assert_eq!(at(v4(198, 51, 100, 30), 8443, Transport::Udp), Ok(()));
+        assert_eq!(
+            at(v4(198, 51, 100, 30), 443, Transport::Tcp),
+            Err(Refusal::OnLink),
+            "only the admitted port"
+        );
+        assert_eq!(
+            at(v4(198, 51, 100, 31), 8443, Transport::Tcp),
+            Err(Refusal::OnLink),
+            "only the admitted address"
+        );
+    }
+
+    /// The policy a launch builds from what it read of the host
+    /// (`HostReachPolicy::from_host`, which `for_launch` feeds with
+    /// `getifaddrs(3)` and `/etc/resolv.conf`) refuses the host's on-link
+    /// prefixes and its own addresses, and keeps its nameservers' port 53,
+    /// on-link or not.
+    #[test]
+    fn slirp_host_reach_policy_of_a_launch_refuses_what_the_host_has_on_link() {
+        let interfaces = [
+            HostInterfaceAddress {
+                address: v4(127, 0, 0, 1),
+                prefix_len: 8,
+                peer: None,
+            },
+            HostInterfaceAddress {
+                address: v4(198, 51, 100, 10),
+                prefix_len: 24,
+                peer: None,
+            },
+        ];
+        let policy = HostReachPolicy::from_host(
+            &interfaces,
+            "nameserver 198.51.100.1\n",
+            &[8080],
+            vec![],
+            None,
+        );
+        let check = |destination: &str, transport| {
+            policy.check(destination.parse().expect("socket address"), transport)
+        };
+        assert_eq!(check("198.51.100.1:53", Transport::Udp), Ok(()));
+        assert_eq!(check("198.51.100.1:53", Transport::Tcp), Ok(()));
+        assert_eq!(
+            check("198.51.100.1:80", Transport::Tcp),
+            Err(Refusal::OnLink)
+        );
+        assert_eq!(
+            check("198.51.100.200:443", Transport::Udp),
+            Err(Refusal::OnLink)
+        );
+        assert_eq!(
+            check("198.51.100.10:22", Transport::Tcp),
+            Err(Refusal::HostAddress)
+        );
+        assert_eq!(check("127.0.0.1:8080", Transport::Tcp), Ok(()));
+        assert_eq!(check("203.0.113.9:443", Transport::Tcp), Ok(()));
     }
 
     /// `getifaddrs(3)` is read with each address's prefix: the loopback
-    /// interface holds `127.0.0.1/8` on the hosts the tests run on, and puts
-    /// `127.0.0.0/8` on-link.
+    /// interface holds `127.0.0.1/8` wherever it is up (skipped, and
+    /// recorded, where it is not), and puts `127.0.0.0/8` on-link.
     #[test]
     fn slirp_host_reach_interfaces_are_listed_with_their_prefixes() {
         let interfaces = host_interfaces().expect("getifaddrs(3)");
-        let loopback = interfaces
-            .iter()
-            .find(|interface| interface.address == v4(127, 0, 0, 1))
-            .unwrap_or_else(|| panic!("no 127.0.0.1 among {interfaces:?}"));
+        for interface in &interfaces {
+            let bits = if interface.address.is_ipv4() { 32 } else { 128 };
+            assert!(interface.prefix_len <= bits, "{interface:?}");
+        }
+        let Some(loopback) =
+            interfaces.iter().find(|interface| interface.address == v4(127, 0, 0, 1))
+        else {
+            ci_skip_tracker::skip_void!(
+                "the loopback interface holds no 127.0.0.1 here (a network namespace whose lo \
+                 was never brought up), so its prefix cannot be checked"
+            );
+        };
         assert_eq!((loopback.prefix_len, loopback.peer), (8, None));
         assert_eq!(
             loopback.on_link().collect::<Vec<_>>(),
             vec![IpPrefix::new(v4(127, 0, 0, 0), 8)]
         );
-        for interface in &interfaces {
-            let bits = if interface.address.is_ipv4() { 32 } else { 128 };
-            assert!(interface.prefix_len <= bits, "{interface:?}");
-        }
     }
 
     #[test]
