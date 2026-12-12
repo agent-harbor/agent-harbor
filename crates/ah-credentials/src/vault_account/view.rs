@@ -301,6 +301,48 @@ impl VaultSnapshot {
             .unwrap_or(credential)
     }
 
+    /// Whether the merge `absorbed` records (its `merged_into`, Q82 rule 5)
+    /// is into the account the vault holds under that name **now**, not into
+    /// an earlier account of the name that was removed and created again.
+    ///
+    /// The tombstone names its target by label only, but the merge's other
+    /// writes belong to the target's generation: the credentials it
+    /// re-recorded under the target carry the target's `created`, and the
+    /// alias it added is in that generation's entry. The merge is current
+    /// while the target's present entry still has one of them: one of the
+    /// absorbed account's credentials among its own ([`Self::credentials_of`],
+    /// which never lists an earlier generation's), or the absorbed name among
+    /// its aliases. An account created again under the target's name has
+    /// neither (a new entry starts with no alias and none of the old one's
+    /// credentials), so it is never joined to the old merge: the absorbed
+    /// name's policies, denials, `default-accounts` and affinity records do
+    /// not reach it, and a device that kept the absorbed entry reads it as
+    /// removed ([`project`]). The alias alone decides when the absorbed
+    /// account had no credential to move (an entry of the older format, or
+    /// every credential removed before the merge); an operator who gives the
+    /// new account the absorbed name as an alias joins them, as any alias
+    /// does.
+    pub fn merge_is_current(&self, absorbed: &RegistryVaultPayload) -> bool {
+        let Some(target) = absorbed.entry.as_ref().and_then(|meta| meta.merged_into.as_deref())
+        else {
+            return false;
+        };
+        let Some(target) = self.account(target, absorbed.account.agent) else {
+            return false;
+        };
+        if target.account.aliases.contains(&absorbed.account.name) {
+            return true;
+        }
+        let moved: BTreeSet<&str> = self
+            .credentials_of(absorbed)
+            .into_iter()
+            .map(|credential| credential.credential.id.as_str())
+            .collect();
+        self.credentials_of(target)
+            .into_iter()
+            .any(|credential| moved.contains(credential.credential.id.as_str()))
+    }
+
     /// The state `credential` is in (its own, or its account's when that is
     /// later; Q88), following a merge ([`Self::current_record`]).
     pub fn effective_state_of(&self, credential: &CredentialEntry) -> EntryState {
@@ -467,8 +509,14 @@ pub fn project(
                 // credential is on this device: the entry stays, so that the
                 // key file is found where it is (a merge never moves one)
                 // and a launch under the old name keeps working; it is
-                // listed under the account it was merged into.
+                // listed under the account it was merged into. A merge into
+                // an earlier account of the target's name, removed and
+                // created again since, is not followed
+                // ([`VaultSnapshot::merge_is_current`]): the entry reads as
+                // removed, like any other, and joins the new account in
+                // nothing.
                 Some(index) if merged_into.is_some() => {
+                    let merged_into = merged_into.filter(|_| snapshot.merge_is_current(payload));
                     let account = &mut registry.accounts[index];
                     account.vault = Some(AccountVaultView {
                         state,
@@ -641,10 +689,14 @@ fn carry_vault_aliases(registry: &mut AccountRegistry, snapshot: &VaultSnapshot)
 /// `merged_into = C`, aliases `[A]`). Policies, `default-accounts` and
 /// affinity records naming `A` must still resolve to `C`, so every removed
 /// entry whose `merged_into` chain ends at `name` (or at one of
-/// `target_aliases`) contributes its name and its aliases. Each chain is
-/// walked with a visited set: a cycle of tombstones (two devices merging
-/// `A` into `B` and `B` into `A` before they synced) ends at no live
-/// account and contributes nothing.
+/// `target_aliases`) contributes its name and its aliases. A hop counts only
+/// while its merge is into the account the vault holds under that name now
+/// ([`VaultSnapshot::merge_is_current`]): when `B` was removed and created
+/// again before the new `B` was merged into `C`, `A` was merged into the
+/// earlier `B`, and its name never reaches `C`. Each chain is walked with a
+/// visited set: a cycle of tombstones (two devices merging `A` into `B` and
+/// `B` into `A` before they synced) ends at no live account and contributes
+/// nothing.
 fn absorbed_names(
     snapshot: &VaultSnapshot,
     agent: AgentSoftware,
@@ -677,6 +729,9 @@ fn absorbed_names(
             let Some(next) = merged_into(current) else {
                 break false;
             };
+            if !snapshot.merge_is_current(current) {
+                break false;
+            }
             if ends_here(&next) {
                 break true;
             }

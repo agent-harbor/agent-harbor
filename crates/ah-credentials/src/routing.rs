@@ -90,10 +90,17 @@ pub fn with_custom_provider_accounts<'a>(
 /// included); every resolver of this crate that is handed a list applies it
 /// before matching.
 ///
-/// Equality and hashing compare what the entry **is** (agent, label,
-/// provider), never these derived names, so a view built with
-/// [`Self::new`] still equals the [`Self::from_account`] view of the same
-/// registry entry.
+/// # Identity
+///
+/// Equality and hashing compare the **account id**, never the derived
+/// names: the agent and the label, which are together the key of the
+/// account in the registry and in the vault (`acct/<label>/<agent>`), plus
+/// the provider fields, which every view of one registry entry shares (a
+/// custom provider's id stands in for the account it names, [`Self::custom`]).
+/// So a view built with [`Self::new`] still equals the
+/// [`Self::from_account`] view of the same registry entry, and two entries of
+/// one merged account stay two accounts (`dedup`, `permits` and `rank` look
+/// an entry up by that id, after matching by name).
 #[derive(Clone, Debug, Serialize)]
 pub struct ConfiguredAccount {
     /// The agent software spelling (`claude`, `codex`, …) used by
@@ -122,7 +129,8 @@ pub struct ConfiguredAccount {
     pub merged_into: Option<String>,
 }
 
-/// The identity of the entry: agent, label and provider. The derived names
+/// The account id of the entry (see "Identity" on the type): agent, label
+/// and provider. The derived names
 /// ([`ConfiguredAccount::aliases`], [`ConfiguredAccount::merged_into`]) are
 /// left out, so the same registry entry compares equal however its view was
 /// built (`permits`, `rank` and `dedup` look accounts up by equality).
@@ -289,9 +297,11 @@ impl ConfiguredAccount {
 /// name with another account's alias (a name re-created after its merge) is
 /// not joined, so an allowance of one never extends to the other; a token
 /// naming that shared name names both, as before. `merged_into` is a bare
-/// label (the vault records no generation), so an entry merged into a name
-/// that a later account re-uses joins that account: the record cannot tell
-/// them apart.
+/// label, so the join trusts its source to report a merge only into the
+/// account that holds the name now: the vault view reports none into an
+/// earlier account of the name, removed and created again since
+/// ([`crate::vault_account::VaultSnapshot::merge_is_current`]), so a
+/// re-created account is never joined to an old merge.
 ///
 /// Idempotent, and it never changes what an entry is (equality is by agent,
 /// label and provider), only the names it answers to.

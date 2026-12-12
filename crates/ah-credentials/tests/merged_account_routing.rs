@@ -40,7 +40,9 @@ mod routing_merged_accounts {
     };
     use ah_credentials::types::{Account, AccountRegistry, AgentSoftware, HolderRecord};
     use ah_credentials::vault_account::{
-        AccountEntryMeta, AccountIdentity, AccountVaultView, EntryState, VaultSnapshot, project,
+        ACCOUNT_CREDENTIAL_FORMAT, AccountEntryMeta, AccountIdentity, AccountVaultView,
+        CredentialAccountRef, CredentialEntry, CredentialEntryMeta, CredentialInfo,
+        CredentialReuse, EntryState, MintedBy, VaultSnapshot, project,
     };
     use ah_credentials::vault_payload::RegistryVaultPayload;
     use chrono::{DateTime, TimeZone as _, Utc};
@@ -498,7 +500,19 @@ mod routing_merged_accounts {
         aliases: &[&str],
         merged_into: Option<&str>,
     ) -> RegistryVaultPayload {
+        vault_entry_of(name, at(1), aliases, merged_into)
+    }
+
+    /// [`vault_entry`] of the generation `created` (the account entry's
+    /// `created`, which a name removed and added again changes).
+    fn vault_entry_of(
+        name: &str,
+        created: DateTime<Utc>,
+        aliases: &[&str],
+        merged_into: Option<&str>,
+    ) -> RegistryVaultPayload {
         let mut account = live(name);
+        account.created = created;
         for alias in aliases {
             account.add_alias((*alias).to_string());
         }
@@ -532,8 +546,11 @@ mod routing_merged_accounts {
                 vault_entry("a", &[], Some("b")),
                 vault_entry("b", &["a"], Some("c")),
                 vault_entry("c", &["b"], None),
-                vault_entry("x", &[], Some("y")),
-                vault_entry("y", &[], Some("x")),
+                // Each names the other as merged into it, so every hop of
+                // the cycle is a current merge and only the visited set
+                // ends the walk.
+                vault_entry("x", &["y"], Some("y")),
+                vault_entry("y", &["x"], Some("x")),
                 vault_entry("d", &[], None),
             ],
             ..VaultSnapshot::default()
@@ -566,6 +583,151 @@ mod routing_merged_accounts {
                     .find_account_by_name_and_agent(merged_away, &AgentSoftware::Codex)
                     .is_none(),
                 "{merged_away} is not listed: {listed:?}"
+            );
+        }
+    }
+
+    /// The credential `id` as the vault records it under the account `name`
+    /// of the generation `created`: a login's own entry, or, under the
+    /// target's name and generation, the copy a merge re-records (Q82 rule
+    /// 5, its first write).
+    fn credential_entry(id: &str, name: &str, created: DateTime<Utc>) -> CredentialEntry {
+        CredentialEntry {
+            format: ACCOUNT_CREDENTIAL_FORMAT.into(),
+            account: CredentialAccountRef {
+                name: name.into(),
+                agent: AgentSoftware::Codex,
+                created,
+            },
+            credential: CredentialInfo {
+                id: id.into(),
+                label: "dev-laptop".into(),
+                kind: CredentialReuse::NonReusable,
+                credential_kind: None,
+                minted_at: at(1),
+                minted_on: "dev-laptop".into(),
+                minted_by: MintedBy::Migration,
+                family_sha256: format!("family-{id}"),
+                provider_account_sha256: String::new(),
+            },
+            holder: None,
+            secret: None,
+            secret_in: None,
+            entry: CredentialEntryMeta {
+                revision: 1,
+                state: EntryState::Active,
+                retired_at: None,
+                updated_at: at(2),
+                updated_by: "dev-laptop".into(),
+            },
+        }
+    }
+
+    /// The registry of the device that holds `old`'s credential, projected
+    /// after `merge old --into target`: the merge moved the credential into
+    /// the `target` created at hour 2, and the vault's `target` is now the
+    /// one created at `target_created`. The target lists no alias `old` (as
+    /// after an operator removed it), so only the moved credential ties the
+    /// merge to the target's generation.
+    fn holder_device_after_merge(target_created: DateTime<Utc>) -> AccountRegistry {
+        let snapshot = VaultSnapshot {
+            accounts: vec![
+                vault_entry_of("old", at(1), &[], Some("target")),
+                vault_entry_of("target", target_created, &[], None),
+            ],
+            credentials: vec![
+                credential_entry("c-old", "old", at(1)),
+                credential_entry("c-old", "target", at(2)),
+                credential_entry("c-new", "target", at(5)),
+            ],
+            ..VaultSnapshot::default()
+        };
+        let mut registry = AccountRegistry::new();
+        registry.accounts.push(live("old"));
+        project(&mut registry, &snapshot, Some("dev-laptop"), at(9));
+        registry
+    }
+
+    /// A merge joins the account it was made into, never a later account of
+    /// the same name: after `target` was removed and created again, the
+    /// entry the holder device kept for `old` reads as removed, and a policy
+    /// that allows `old` does not extend to the new `target` (the merge
+    /// record names the target by label only; the generation of the moved
+    /// credential tells the two apart). The control is the same device
+    /// while the merge's `target` is still the vault's.
+    #[test]
+    fn a_merge_never_joins_an_account_created_again_under_the_targets_name() {
+        let log = TestLog::new("recreated-target");
+        for (target_created, joined) in [(at(2), true), (at(5), false)] {
+            let registry = holder_device_after_merge(target_created);
+            let old = registry
+                .find_account_by_name_and_agent("old", &AgentSoftware::Codex)
+                .expect("the holder keeps the old entry");
+            let merged_into = old.vault.as_ref().and_then(|view| view.merged_into.clone());
+            let allowed = permitted("codex:old", &registry.accounts);
+            log.record(&format!(
+                "target created {target_created}: old merged_into {merged_into:?}, \
+                 a policy allowing old permits {allowed:?}"
+            ));
+            if joined {
+                assert_eq!(merged_into.as_deref(), Some("target"));
+                assert_eq!(allowed, ["codex:old", "codex:target"]);
+            } else {
+                assert_eq!(merged_into, None, "a merge into the earlier target");
+                assert_eq!(ConfiguredAccount::from_account(old).merged_into, None);
+                assert_eq!(
+                    allowed,
+                    ["codex:old"],
+                    "the new target is not the merged one"
+                );
+            }
+        }
+    }
+
+    /// `a` merged into `b`, then `b` merged into `c` (which lists `b`); the
+    /// tombstone of `b` is of the generation `b_created` and lists no alias,
+    /// so the moved credential of `a` decides whether `a`'s merge was into
+    /// this `b`.
+    fn chain_through(b_created: DateTime<Utc>) -> AccountRegistry {
+        let snapshot = VaultSnapshot {
+            accounts: vec![
+                vault_entry_of("a", at(1), &[], Some("b")),
+                vault_entry_of("b", b_created, &[], Some("c")),
+                vault_entry_of("c", at(3), &["b"], None),
+            ],
+            credentials: vec![
+                credential_entry("c-a", "a", at(1)),
+                credential_entry("c-a", "b", at(2)),
+                credential_entry("c-b", "b", b_created),
+                credential_entry("c-b", "c", at(3)),
+            ],
+            ..VaultSnapshot::default()
+        };
+        let mut registry = AccountRegistry::new();
+        project(&mut registry, &snapshot, Some("dev-laptop"), at(9));
+        registry
+    }
+
+    /// A chain carries a name only through current merges: when `b` was
+    /// removed and created again (hour 4) before the new `b` was merged into
+    /// `c`, `a` had been merged into the earlier `b`, and `c` answers to `b`
+    /// only. The control is the chain whose `b` is the one `a` was merged
+    /// into (hour 2).
+    #[test]
+    fn a_chain_through_an_account_created_again_stops_at_it() {
+        let log = TestLog::new("recreated-chain");
+        for (b_created, reaches) in [(at(2), true), (at(4), false)] {
+            let registry = chain_through(b_created);
+            let c = registry
+                .find_account_by_name_and_agent("c", &AgentSoftware::Codex)
+                .expect("c is listed");
+            log.record(&format!("b created {b_created}: c aliases {:?}", c.aliases));
+            let view = ConfiguredAccount::from_account(c);
+            assert!(view.matches_token("codex:b"), "{:?}", c.aliases);
+            assert_eq!(view.matches_token("codex:a"), reaches, "{:?}", c.aliases);
+            assert_eq!(
+                registry.find_account("a").map(|account| account.name.as_str()),
+                reaches.then_some("c")
             );
         }
     }
