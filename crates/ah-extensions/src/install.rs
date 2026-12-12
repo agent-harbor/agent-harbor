@@ -65,6 +65,7 @@ use crate::grants::{
 };
 use crate::market::VerifiedArtifact;
 use crate::provenance::{ExtensionProvenance, InstallSource};
+use crate::replacement::{InstalledTree, ReleaseFacts};
 use crate::update_policy::{CheckStatus, HardCheck, PartKey, UpdatePolicy};
 
 /// Scratch directory for in-flight transactions, inside the store root so every
@@ -80,9 +81,6 @@ const JOURNAL_TEMP_SUFFIX: &str = ".journal.writing";
 /// before refusing. Bounded on purpose: an install must fail closed rather than
 /// block forever behind a wedged peer.
 const FRAGMENT_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// Poll interval while waiting for the exclusive fragment lock.
-const FRAGMENT_LOCK_POLL: Duration = Duration::from_millis(20);
 
 /// How many times recovery re-reads and re-applies a fragment whose generation
 /// moved underneath it before giving up and reporting the journal unresolved.
@@ -191,6 +189,23 @@ pub trait FragmentStore {
         expected: FragmentGeneration,
         next: &FragmentDocument,
     ) -> Result<(), InstallError>;
+
+    /// The install records (each the `installed` object of an
+    /// `extensions.<extension>` entry) that the **other** owners of the same
+    /// installed store hold for `extension`: on a host where several tenants'
+    /// fragments share one store root, every other tenant's record of the
+    /// name. The install transaction holds the incoming release to each of
+    /// them, together with the installed tree and this store's own record,
+    /// under the Extension's write lock (#635): a write replaces the tree all
+    /// of them run.
+    ///
+    /// A store no other owner shares has none, which is the default. A record
+    /// that cannot be read must be an error, never skipped: skipping it would
+    /// replace a tree that owner runs without comparing against it.
+    fn shared_install_records(&self, extension: &str) -> Result<Vec<J>, InstallError> {
+        let _ = extension;
+        Ok(Vec::new())
+    }
 }
 
 /// A [`FragmentStore`] backed by one JSON file, replaced by rename.
@@ -199,9 +214,10 @@ pub trait FragmentStore {
 /// lock on a sibling `.lock` file, taken **only** for the duration of the
 /// read-verify-write inside [`FragmentStore::commit`]. Because the lock is held
 /// by the OS it is released when the holder exits for any reason, so a crashed
-/// installer cannot leave a lock that blocks recovery; because it is the only
-/// lock this crate takes and is never held across another acquisition, there is
-/// no lock order to violate; and because acquisition is bounded by
+/// installer cannot leave a lock that blocks recovery; because it is never held
+/// across another acquisition, and the one other lock this crate takes (an
+/// Extension's write lock, [`crate::store_lock`]) is always taken before it,
+/// there is no lock order to violate; and because acquisition is bounded by
 /// [`FRAGMENT_LOCK_TIMEOUT`] a wedged peer produces an explicit
 /// [`InstallError::FragmentLocked`] instead of an indefinite hang.
 pub struct FileFragmentStore {
@@ -289,41 +305,16 @@ struct FragmentLock {
 impl FragmentLock {
     /// Acquire the exclusive lock, polling until [`FRAGMENT_LOCK_TIMEOUT`].
     fn acquire(path: &Path) -> Result<Self, InstallError> {
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)
-            .map_err(|source| InstallError::Io {
-                context: format!("open extras fragment lock {}", path.display()),
+        match crate::store_lock::lock_exclusive(path, FRAGMENT_LOCK_TIMEOUT) {
+            Ok(file) => Ok(Self { file }),
+            Err(crate::store_lock::LockFailure::Contended) => Err(InstallError::FragmentLocked {
+                path: path.to_path_buf(),
+                waited: FRAGMENT_LOCK_TIMEOUT,
+            }),
+            Err(crate::store_lock::LockFailure::Io(source)) => Err(InstallError::Io {
+                context: format!("lock extras fragment {}", path.display()),
                 source,
-            })?;
-        let deadline = std::time::Instant::now() + FRAGMENT_LOCK_TIMEOUT;
-        loop {
-            match fs2::FileExt::try_lock_exclusive(&file) {
-                Ok(()) => return Ok(Self { file }),
-                Err(error)
-                    if error.raw_os_error() == fs2::lock_contended_error().raw_os_error()
-                        && std::time::Instant::now() < deadline =>
-                {
-                    std::thread::sleep(FRAGMENT_LOCK_POLL);
-                }
-                Err(error)
-                    if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() =>
-                {
-                    return Err(InstallError::FragmentLocked {
-                        path: path.to_path_buf(),
-                        waited: FRAGMENT_LOCK_TIMEOUT,
-                    });
-                }
-                Err(source) => {
-                    return Err(InstallError::Io {
-                        context: format!("lock extras fragment {}", path.display()),
-                        source,
-                    });
-                }
-            }
+            }),
         }
     }
 }
@@ -470,7 +461,8 @@ pub fn install_verified_extension_with(
 /// The transaction. `continuity` is `None` only for an update
 /// ([`crate::update::apply_update`]), whose plan already applied the package's
 /// update policy to the publisher and the release order of exactly this
-/// candidate against exactly this record.
+/// candidate against exactly this record; the installed tree is held to the
+/// continuity rule either way ([`require_installed_continuity`]).
 pub(crate) fn install_verified(
     request: InstallRequest<'_>,
     continuity: Option<&crate::manage::InstallApprovals>,
@@ -557,13 +549,32 @@ pub(crate) fn install_verified(
     // 6. Build the next fragment. Approvals are pruned to what this revision
     //    actually contains, so the commit cannot record a grant for a part that
     //    did not install.
+    //    The Extension's write lock is taken first and held through the
+    //    commit, so the continuity check below and the write it allows see the
+    //    same installed tree: no other writer of this name, in this process or
+    //    another, can replace the tree between them (#635).
+    let _lock = crate::store_lock::ExtensionWriteLock::acquire(request.store_root, &name).map_err(
+        |source| InstallError::Io {
+            context: format!(
+                "lock Extension '{name}' for writing under {}",
+                request.store_root.display()
+            ),
+            source,
+        },
+    )?;
     let LoadedFragment {
         generation,
         fragment: mut next,
     } = request.fragment.load()?;
-    if let Some(approvals) = continuity {
-        require_recorded_continuity(&next.document, &name, artifact, approvals)?;
-    }
+    let shared = request.fragment.shared_install_records(&name)?;
+    require_installed_continuity(
+        &next.document,
+        &shared,
+        request.store_root,
+        &name,
+        artifact,
+        continuity,
+    )?;
     let mut pruned = request.owner.clone();
     pruned.retain_installed(&installed);
     pruned.write_into(&mut next.document, &mut next.enforced, &name);
@@ -1388,46 +1399,73 @@ pub struct RegrantRequest<'a> {
     pub runtime: &'a RuntimeSupport,
 }
 
-/// Refuse to replace the copy `document` records for `extra` with another
-/// publisher's artifact or an earlier release, unless `approvals` approves
-/// exactly that ([`crate::manage::require_continuity`], the rule the CLI's
-/// install applies to the store's provenance record). Nothing recorded means
-/// a first install, which continues nothing.
-fn require_recorded_continuity(
+/// Refuse to replace what is installed for `extra` with another publisher's
+/// artifact or an earlier release, unless `approvals` approves exactly that
+/// ([`crate::manage::require_continuity`], the rule every install path
+/// applies, #419, #635). It compares the candidate with:
+///
+/// - the tree installed under `store_root`, always. On a host that serves
+///   several tenants it is the one copy all of them run, whichever tenant's
+///   record names it, and a tree no record names (installed by the CLI, or
+///   left behind when its last record was removed) is still what runs;
+/// - every other owner's install record of the store
+///   ([`FragmentStore::shared_install_records`], `shared`), always;
+/// - the caller's own install record in `document`, when `approvals` is given.
+///   An update passes `None`: its plan already judged this candidate against
+///   this record, and the tree and the other records are then held to the
+///   rule with nothing approved.
+///
+/// Nothing installed means a first install, which continues nothing.
+fn require_installed_continuity(
     document: &J,
+    shared: &[J],
+    store_root: &Path,
     extra: &str,
     artifact: &VerifiedArtifact,
-    approvals: &crate::manage::InstallApprovals,
+    approvals: Option<&crate::manage::InstallApprovals>,
 ) -> Result<(), InstallError> {
-    let Some(installed) = document
-        .get("extensions")
-        .and_then(|e| e.get(extra))
-        .and_then(|e| e.get(crate::grants::INSTALLED_KEY))
-    else {
-        return Ok(());
-    };
-    let text = |key: &str| installed.get(key).and_then(J::as_str);
-    let copy = crate::manage::InstalledCopy {
-        publisher_id: text("publisher"),
-        publisher_key: text("publisher-key"),
-        version: text("version").map(str::to_string),
-    };
+    let own = approvals.and_then(|_| {
+        document
+            .get("extensions")
+            .and_then(|e| e.get(extra))
+            .and_then(|e| e.get(crate::grants::INSTALLED_KEY))
+    });
+    let tree = InstalledTree::read(extra, &store_root.join(extra));
+    let mut installed: Vec<ReleaseFacts<'_>> = own
+        .into_iter()
+        .chain(shared)
+        .map(|record| recorded_release(extra, record))
+        .collect();
+    installed.extend(tree.iter().map(InstalledTree::facts));
+    let nothing_approved = crate::manage::InstallApprovals::default();
     crate::manage::require_continuity(
         extra,
-        &copy,
-        artifact.publisher_id(),
-        artifact.publisher_key(),
-        &artifact.identity().version,
-        approvals,
+        &installed,
+        &ReleaseFacts::of_artifact(artifact),
+        approvals.unwrap_or(&nothing_approved),
     )
     .map_err(
         |error| match error.downcast::<crate::manage::InstallApprovalNeeded>() {
             Ok(needed) => InstallError::NeedsApproval(Box::new(needed)),
             Err(error) => InstallError::Fragment(format!(
-                "the install record of '{extra}' cannot be compared with the candidate: {error:#}"
+                "what is installed for '{extra}' cannot be compared with the candidate: {error:#}"
             )),
         },
     )
+}
+
+/// The release an install record (`extensions.<extra>.installed`) names:
+/// the publisher account and key that verified it, its version and its
+/// content hash (`revision`). A field the record lacks is unknown.
+fn recorded_release<'a>(extra: &'a str, record: &'a J) -> ReleaseFacts<'a> {
+    let text = |key: &str| record.get(key).and_then(J::as_str);
+    ReleaseFacts {
+        extension: extra,
+        publisher: text("publisher"),
+        publisher_key: text("publisher-key"),
+        version: text("version"),
+        content: text("revision"),
+    }
 }
 
 /// The signed request envelope of each capability-bearing part of the

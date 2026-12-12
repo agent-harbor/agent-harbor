@@ -24,11 +24,12 @@ use crate::floor::{
 use crate::market::{PublisherIdentity, Registry};
 use crate::org::OrgContext;
 use crate::provenance::{ExtensionProvenance, InstallSource};
+use crate::replacement::{ContinuityBreak, InstalledTree, ReleaseFacts, continuity_breaks};
 use crate::revocation::RevocationList;
 use crate::schema::VersionIdentity;
 use crate::store::{DirExtensionStore, extensions_store_root, extensions_store_roots, ref_name};
+use crate::store_lock::ExtensionWriteLock;
 use crate::trust_root::{NeedsTrustDecision, PublisherTrust, TrustRoot, key_fingerprint};
-use crate::update_policy::publisher_continues;
 use crate::{Extension, ExtensionRef, load_extension};
 
 /// The grant that gates an outward Marketplace publish
@@ -504,104 +505,110 @@ pub struct InstallApprovals {
 /// provenance records). A first install continues nothing and passes.
 fn check_install_continuity(
     name: &str,
-    candidate_version: &str,
     verified: &crate::market::VerifiedArtifact,
     approvals: &InstallApprovals,
 ) -> Result<()> {
-    let Some(dir) = store_dir_for(name) else {
-        return Ok(());
-    };
-    let prior = ExtensionProvenance::load_from_store_dir(&dir);
-    // The installed version: what verified at install, else the installed
-    // manifest's own.
-    let version = prior
-        .as_ref()
-        .and_then(|prior| prior.version_identity.as_deref())
-        .and_then(|identity| version_of_identity(name, identity))
-        .or_else(|| {
-            load_extension(&dir).ok().map(|installed| installed.version_identity().version)
-        });
-    let installed = InstalledCopy {
-        publisher_id: prior.as_ref().and_then(|prior| prior.publisher_id.as_deref()),
-        publisher_key: prior.as_ref().and_then(|prior| prior.publisher_key.as_deref()),
-        version,
-    };
-    require_continuity(
-        name,
-        &installed,
-        verified.publisher_id(),
-        verified.publisher_key(),
-        candidate_version,
-        approvals,
-    )
+    require_installed_continuity(name, &ReleaseFacts::of_artifact(verified), approvals)
 }
 
-/// The installed copy an install would replace, as its record names it.
-pub(crate) struct InstalledCopy<'a> {
-    /// The account whose key verified the installed copy, if recorded.
-    pub(crate) publisher_id: Option<&'a str>,
-    /// That key (hex), if recorded.
-    pub(crate) publisher_key: Option<&'a str>,
-    /// The installed version, if it can be read.
-    pub(crate) version: Option<String>,
+/// Hold `incoming` to the continuity rule against the tree installed for
+/// `name` in the local store, if any.
+fn require_installed_continuity(
+    name: &str,
+    incoming: &ReleaseFacts<'_>,
+    approvals: &InstallApprovals,
+) -> Result<()> {
+    let tree = store_dir_for(name).and_then(|dir| InstalledTree::read(name, &dir));
+    let installed: Vec<ReleaseFacts<'_>> = tree.iter().map(InstalledTree::facts).collect();
+    require_continuity(name, &installed, incoming, approvals)
 }
 
 /// The continuity rule every install over an existing copy applies, the CLI's
-/// and the server's alike (#419): the candidate must come from the publisher
-/// the installed copy records, continuing it ([`publisher_continues`]: the
-/// same account signing with the same key), and must not be an earlier
+/// and the server's alike (#419, #635): [`continuity_breaks`], against each
+/// installed copy (the installed tree's provenance, and an install record).
+/// The candidate must come from the publisher the copy records, continuing it
+/// (the same account signing with the same key), and must not be an earlier
 /// release, or one whose release order cannot be established
-/// ([`crate::version_order::compare`]). Otherwise it is refused with the
-/// [`InstallApprovalNeeded`] naming exactly what to approve, unless
-/// `approvals` approves exactly that.
+/// ([`crate::version_order`]), nor reuse the installed version for other
+/// bytes. Each break is refused with the [`InstallApprovalNeeded`] naming
+/// exactly what to approve, unless `approvals` approves exactly that:
+///
+/// - another publisher: [`InstallApprovals::publisher_change`] holding the new
+///   key's fingerprint; an unsigned candidate over a signed copy:
+///   [`InstallApprovals::unsigned_replacement`];
+/// - an earlier or unordered release, or other bytes under the installed
+///   version: [`InstallApprovals::allow_downgrade`].
 pub(crate) fn require_continuity(
     name: &str,
-    installed: &InstalledCopy<'_>,
-    candidate_publisher: &str,
-    candidate_key: &str,
-    candidate_version: &str,
+    installed: &[ReleaseFacts<'_>],
+    incoming: &ReleaseFacts<'_>,
     approvals: &InstallApprovals,
 ) -> Result<()> {
-    let new_fingerprint = key_fingerprint(candidate_key)?;
-    let continues = match (installed.publisher_id, installed.publisher_key) {
-        (Some(publisher), Some(key)) => {
-            publisher_continues(publisher, key, candidate_publisher, candidate_key)
+    // A person approves a key by its fingerprint; a candidate key that has
+    // none is refused before anything is compared.
+    let new_fingerprint = incoming.publisher_key.map(key_fingerprint).transpose()?;
+    for copy in installed {
+        for broken in continuity_breaks(copy, incoming) {
+            match broken {
+                ContinuityBreak::ExtensionChanged {
+                    installed,
+                    incoming,
+                } => bail!(
+                    "refusing to install Extension '{incoming}' over the installed Extension \
+                     '{installed}'"
+                ),
+                ContinuityBreak::PublisherChanged { .. } => {
+                    let old_fingerprint = copy.publisher_key.map(key_fingerprint).transpose()?;
+                    match (incoming.publisher, new_fingerprint.as_deref()) {
+                        (Some(new_publisher), Some(new_fingerprint)) => {
+                            if approvals.publisher_change.as_deref() != Some(new_fingerprint) {
+                                return Err(InstallApprovalNeeded::NeedsPublisherChangeApproval {
+                                    name: name.to_string(),
+                                    old_publisher: copy.publisher.map(str::to_string),
+                                    old_fingerprint,
+                                    new_publisher: new_publisher.to_string(),
+                                    new_fingerprint: new_fingerprint.to_string(),
+                                }
+                                .into());
+                            }
+                        }
+                        _ => {
+                            if !approvals.unsigned_replacement {
+                                return Err(
+                                    InstallApprovalNeeded::NeedsUnsignedReplacementApproval {
+                                        name: name.to_string(),
+                                        old_publisher: copy.publisher.map(str::to_string),
+                                        old_fingerprint,
+                                    }
+                                    .into(),
+                                );
+                            }
+                        }
+                    }
+                }
+                ContinuityBreak::ImmutableVersionChanged { .. }
+                | ContinuityBreak::ReleaseOrdering(_) => {
+                    if !approvals.allow_downgrade {
+                        return Err(InstallApprovalNeeded::NeedsDowngradeApproval {
+                            name: name.to_string(),
+                            installed: copy.version.map(str::to_string),
+                            candidate: incoming.version.unwrap_or("(no version)").to_string(),
+                        }
+                        .into());
+                    }
+                }
+            }
         }
-        _ => false,
-    };
-    if !continues && approvals.publisher_change.as_deref() != Some(new_fingerprint.as_str()) {
-        return Err(InstallApprovalNeeded::NeedsPublisherChangeApproval {
-            name: name.to_string(),
-            old_publisher: installed.publisher_id.map(str::to_string),
-            old_fingerprint: installed.publisher_key.map(key_fingerprint).transpose()?,
-            new_publisher: candidate_publisher.to_string(),
-            new_fingerprint,
-        }
-        .into());
-    }
-
-    let forwards = installed.version.as_deref().is_some_and(|installed| {
-        installed == candidate_version
-            || matches!(
-                crate::version_order::compare(candidate_version, installed),
-                Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)
-            )
-    });
-    if !forwards && !approvals.allow_downgrade {
-        return Err(InstallApprovalNeeded::NeedsDowngradeApproval {
-            name: name.to_string(),
-            installed: installed.version.clone(),
-            candidate: candidate_version.to_string(),
-        }
-        .into());
     }
     Ok(())
 }
 
-/// The version of a `name@version+blake3:hash` identity of `name`.
-fn version_of_identity(name: &str, identity: &str) -> Option<String> {
-    let (version, _) = identity.strip_prefix(name)?.strip_prefix('@')?.rsplit_once("+blake3:")?;
-    Some(version.to_string())
+/// Take the write lock of `name` in the writable local store
+/// ([`crate::store_lock`]): held from a writer's continuity check to the end
+/// of its write.
+fn lock_extension(name: &str) -> Result<ExtensionWriteLock> {
+    ExtensionWriteLock::acquire(&extensions_store_root(), name)
+        .with_context(|| format!("failed to lock Extension '{name}' for writing"))
 }
 
 /// Compose the floor-clamped effective layered default from the resolved
@@ -698,9 +705,42 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The shared add-from-file path: validate the source with [`load_extension`],
-/// materialize it into the store under `name`, and return the loaded Extension.
+/// The shared add-from-file path: validate the source with
+/// [`load_local_source`], materialize it into the store under `name`, and
+/// return the loaded Extension. The caller holds `name`'s write lock and has
+/// applied the continuity rule.
 fn add_from_file(name: &str, from: &Path) -> Result<Extension> {
+    let extra = load_local_source(name, from)?;
+    let dst = extensions_store_root().join(name);
+    materialize_into_store(from, &dst)?;
+    Ok(extra)
+}
+
+/// The `--from` path of `install` and `add` (#419, #635). A local tree is
+/// unsigned: it continues only an unsigned install, and like any release it
+/// must not go backwards ([`require_continuity`]). The check, the copy into
+/// the store and the provenance record happen under `name`'s write lock, so
+/// no other writer replaces the tree between them.
+fn add_local_source(name: &str, from: &Path, approvals: &InstallApprovals) -> Result<Extension> {
+    let _lock = lock_extension(name)?;
+    let extra = load_local_source(name, from)?;
+    let incoming = ReleaseFacts {
+        extension: name,
+        publisher: None,
+        publisher_key: None,
+        version: Some(&extra.manifest.version),
+        content: None,
+    };
+    require_installed_continuity(name, &incoming, approvals)?;
+    materialize_into_store(from, &extensions_store_root().join(name))?;
+    // A local `--from` source is UNSIGNED: record unsigned provenance (D3).
+    record_provenance(name, &ExtensionProvenance::local_unsigned_from(from))?;
+    Ok(extra)
+}
+
+/// Validate a source tree for `name` with [`load_extension`]: its manifest
+/// names `name`, it runs on this host, and it does not enable itself.
+fn load_local_source(name: &str, from: &Path) -> Result<Extension> {
     let extra = load_extension(from)
         .with_context(|| format!("failed to load Extension from {}", from.display()))?;
     if extra.manifest.name != name {
@@ -722,8 +762,6 @@ fn add_from_file(name: &str, from: &Path) -> Result<Extension> {
              `ah extensions enable {name}`"
         );
     }
-    let dst = extensions_store_root().join(name);
-    materialize_into_store(from, &dst)?;
     Ok(extra)
 }
 
@@ -874,9 +912,10 @@ pub fn add_extra(
     // already in the store introduces no new source, so no trust decision.
     let (privileged, trust_warning) = if let Some(from) = from {
         let trust_warning = policy.enforce(false, name)?;
-        let extra = add_from_file(name, from)?;
-        // A local `--from` source is UNSIGNED: record unsigned provenance (D3).
-        record_provenance(name, &ExtensionProvenance::local_unsigned_from(from))?;
+        // The continuity rule, with nothing approved: `add` asks no one, so a
+        // tree that does not continue the installed copy is refused here and
+        // a person approves it through `install --from` instead.
+        let extra = add_local_source(name, from, &InstallApprovals::default())?;
         (extra.is_privileged(), trust_warning)
     } else {
         let privileged = match store_dir_for(name) {
@@ -914,6 +953,7 @@ pub fn remove_extra(
 ) -> Result<Vec<String>> {
     let default = write_extras_default(scope, paths, name, false)?;
     if purge {
+        let _lock = lock_extension(name)?;
         if let Some(dir) = store_dir_for(name) {
             std::fs::remove_dir_all(&dir)
                 .with_context(|| format!("failed to purge store dir {}", dir.display()))?;
@@ -978,28 +1018,9 @@ pub fn install_extra_with(
     let (staged, trust_warning): (Extension, Option<String>) = if let Some(from) = from {
         // A local `--from` directory is an UNSIGNED source: enforce trust first.
         let trust_warning = policy.enforce(false, &name)?;
-        // #419: an unsigned tree does not silently replace an install a
-        // publisher signed; the person approves dropping that publisher.
-        if let Some(prior) = store_dir_for(&name)
-            .and_then(|dir| ExtensionProvenance::load_from_store_dir(&dir))
-            .filter(|prior| prior.publisher_id.is_some())
-        {
-            if !approvals.unsigned_replacement {
-                return Err(InstallApprovalNeeded::NeedsUnsignedReplacementApproval {
-                    name,
-                    old_publisher: prior.publisher_id,
-                    old_fingerprint: prior
-                        .publisher_key
-                        .as_deref()
-                        .map(key_fingerprint)
-                        .transpose()?,
-                }
-                .into());
-            }
-        }
-        let staged = add_from_file(&name, from)?;
-        // Record unsigned local-file provenance in the store (D3).
-        record_provenance(&name, &ExtensionProvenance::local_unsigned_from(from))?;
+        // #419, #635: an unsigned tree does not silently replace an install a
+        // publisher signed, nor an installed release with an earlier one.
+        let staged = add_local_source(&name, from, approvals)?;
         (staged, trust_warning)
     } else if let Some(market_root) = marketplace {
         // Fetch → verify → add-from-file. `fetch_verified` verifies the Ed25519
@@ -1048,7 +1069,11 @@ pub fn install_extra_with(
                 warning
             }
         };
-        check_install_continuity(&name, &version, &verified, approvals)?;
+        // The check and the write that it allows happen under the
+        // Extension's write lock, so no other writer replaces the installed
+        // tree between them.
+        let _lock = lock_extension(&name)?;
+        check_install_continuity(&name, &verified, approvals)?;
         let staged = add_from_file(&name, temp.path())?;
 
         // D3: record the publisher provenance — the account and key whose

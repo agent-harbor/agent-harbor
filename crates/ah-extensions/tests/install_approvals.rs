@@ -224,3 +224,158 @@ fn a_signed_install_is_not_replaced_by_a_local_tree_silently() {
         Ok(())
     });
 }
+
+/// The policy that lets a local, unsigned tree in, so the continuity rule is
+/// what decides.
+fn allow_unsigned() -> TrustPolicy {
+    TrustPolicy {
+        unsigned: UnsignedDisposition::Allow,
+        require_signature: false,
+    }
+}
+
+/// The version of the tree installed for `name`, as its manifest declares it.
+fn installed_version(name: &str) -> String {
+    let dir = ah_extensions::manage::store_dir_for(name).expect("installed");
+    ah_extensions::load_extension(&dir)
+        .expect("the installed tree loads")
+        .version_identity()
+        .version
+}
+
+/// #635 on `install --from`: a local tree, like any release, does not move the
+/// installed Extension backwards unless the person approves the downgrade.
+#[test]
+fn a_local_tree_does_not_downgrade_the_installed_extension_silently() {
+    logged("local-tree-downgrade", |log| {
+        let tmp = tempfile::tempdir()?;
+        let world = World::new(tmp.path());
+        let newer = tmp.path().join("ci-2");
+        write_extension(&newer, "ci", "2.0.0");
+        let older = tmp.path().join("ci-1");
+        write_extension(&older, "ci", "1.0.0");
+        let install_from = |from: &std::path::Path, approvals: &InstallApprovals| {
+            install_extra_with(
+                &world.cfg,
+                "ci",
+                Some(from),
+                ExtensionsScope::User,
+                None,
+                &allow_unsigned(),
+                approvals,
+            )
+            .map(drop)
+        };
+        install_from(&newer, &InstallApprovals::default())?;
+
+        let error = install_from(&older, &InstallApprovals::default())
+            .expect_err("an earlier local tree needs a person's approval");
+        writeln!(log, "downgrade: {error:#}")?;
+        assert_eq!(
+            approval_needed(&error),
+            InstallApprovalNeeded::NeedsDowngradeApproval {
+                name: "ci".to_string(),
+                installed: Some("2.0.0".to_string()),
+                candidate: "1.0.0".to_string(),
+            }
+        );
+        assert_eq!(installed_version("ci"), "2.0.0", "nothing was installed");
+
+        install_from(&newer, &InstallApprovals::default())?;
+        install_from(
+            &older,
+            &InstallApprovals {
+                allow_downgrade: true,
+                ..InstallApprovals::default()
+            },
+        )?;
+        assert_eq!(installed_version("ci"), "1.0.0");
+        Ok(())
+    });
+}
+
+/// #635 on `add --from`, the path `POST /api/v1/extensions` takes: it neither
+/// replaces a signed install with an unsigned tree nor moves the installed
+/// Extension backwards. It asks no one, so both are refused, naming what a
+/// person would approve through `install --from`; re-adding the installed
+/// version, and a later one, still works.
+#[test]
+fn adding_a_local_tree_is_held_to_the_installed_extension() {
+    logged("add-from-continuity", |log| {
+        let tmp = tempfile::tempdir()?;
+        let world = World::new(tmp.path());
+        world.publish("a", "ci", "1.0.0", &world.acme)?;
+        world.install("ci", "a")?;
+        let local = tmp.path().join("local-ci");
+        write_extension(&local, "ci", "2.0.0");
+        let add = |name: &str, from: &std::path::Path| {
+            add_extra(
+                &world.cfg,
+                name,
+                Some(from),
+                ExtensionsScope::User,
+                &allow_unsigned(),
+            )
+            .map(drop)
+        };
+
+        let error = add("ci", &local).expect_err("an unsigned tree does not replace a signed one");
+        writeln!(log, "local over signed: {error:#}")?;
+        assert_eq!(
+            approval_needed(&error),
+            InstallApprovalNeeded::NeedsUnsignedReplacementApproval {
+                name: "ci".to_string(),
+                old_publisher: Some("acme".to_string()),
+                old_fingerprint: Some(fingerprint(&world.acme)),
+            }
+        );
+        assert_eq!(
+            world.installed("ci"),
+            (Some("acme".to_string()), Some("1.0.0".to_string())),
+            "the signed install is untouched"
+        );
+
+        let lint_2 = tmp.path().join("lint-2");
+        write_extension(&lint_2, "lint", "2.0.0");
+        let lint_1 = tmp.path().join("lint-1");
+        write_extension(&lint_1, "lint", "1.0.0");
+        add("lint", &lint_2)?;
+        let error = add("lint", &lint_1).expect_err("an earlier tree does not replace a later one");
+        writeln!(log, "downgrade: {error:#}")?;
+        assert_eq!(
+            approval_needed(&error),
+            InstallApprovalNeeded::NeedsDowngradeApproval {
+                name: "lint".to_string(),
+                installed: Some("2.0.0".to_string()),
+                candidate: "1.0.0".to_string(),
+            }
+        );
+        assert_eq!(installed_version("lint"), "2.0.0", "nothing was installed");
+        add("lint", &lint_2)?;
+        let lint_3 = tmp.path().join("lint-3");
+        write_extension(&lint_3, "lint", "3.0.0-rc.1");
+        add("lint", &lint_3)?;
+        assert_eq!(installed_version("lint"), "3.0.0-rc.1");
+        Ok(())
+    });
+}
+
+/// SemVer precedence on a registry install: a release candidate continues to
+/// its release, which is the latest version.
+#[test]
+fn a_registry_install_moves_a_release_candidate_to_its_release() {
+    logged("registry-candidate-to-release", |log| {
+        let tmp = tempfile::tempdir()?;
+        let world = World::new(tmp.path());
+        world.publish("a", "ci", "1.0.0-rc.1", &world.acme)?;
+        world.install("ci", "a")?;
+        world.publish("a", "ci", "1.0.0", &world.acme)?;
+        world.install("ci", "a")?;
+        writeln!(log, "installed: {:?}", world.installed("ci"))?;
+        assert_eq!(
+            world.installed("ci"),
+            (Some("acme".to_string()), Some("1.0.0".to_string()))
+        );
+        Ok(())
+    });
+}

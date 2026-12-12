@@ -31,13 +31,14 @@ use std::path::Path;
 
 use ah_extensions::active_proxy::payload_digest;
 use ah_extensions::capability::{CapabilityEnvelope, PartType};
+use ah_extensions::grants::INSTALLED_KEY;
 use ah_extensions::grants::{
     PartGrant, RepositoryNarrowing, RuntimeSupport, TrustedGrants, TrustedScope,
 };
 use ah_extensions::install::{
-    FileFragmentStore, FragmentStore, InstallError, InstallOutcome, InstallRequest,
-    install_verified_extension, install_verified_extension_with, pending_installs,
-    recover_interrupted_installs,
+    FileFragmentStore, FragmentDocument, FragmentGeneration, FragmentStore, InstallError,
+    InstallOutcome, InstallRequest, LoadedFragment, install_verified_extension,
+    install_verified_extension_with, pending_installs, recover_interrupted_installs,
 };
 use ah_extensions::manage::{InstallApprovalNeeded, InstallApprovals};
 use ah_extensions::update::{
@@ -1043,6 +1044,18 @@ fn install_owned(
     artifact: &VerifiedArtifact,
     approvals: &InstallApprovals,
 ) -> Result<InstallOutcome, InstallError> {
+    install_into(world, &world.fragment, artifact, approvals)
+}
+
+/// Install `artifact` into the world's store as the owner of `fragment` would:
+/// on a host that serves several tenants, each tenant commits its own record
+/// while the installed tree is the one every tenant runs.
+fn install_into(
+    world: &World,
+    fragment: &dyn FragmentStore,
+    artifact: &VerifiedArtifact,
+    approvals: &InstallApprovals,
+) -> Result<InstallOutcome, InstallError> {
     let envelopes = envelope_map(artifact).expect("the artifact's envelopes");
     let owner = owner_approving_all(artifact, UpdatePolicy::AutoUpdateAlways).expect("owner");
     let admin = administrator(UpdatePolicy::AutoUpdateAlways).expect("administrator");
@@ -1050,7 +1063,7 @@ fn install_owned(
         InstallRequest {
             artifact,
             store_root: &world.store,
-            fragment: &world.fragment,
+            fragment,
             owner: &owner,
             admin: &admin,
             repository: &RepositoryNarrowing::unrestricted(),
@@ -1144,6 +1157,344 @@ fn an_install_over_the_recorded_copy_keeps_its_publisher_and_release_line() {
         };
         install_owned(&world, &swapped, &change)?;
         assert_eq!(version(&world)?, "3.0.0");
+        Ok(())
+    });
+}
+
+/// A second tenant on the world's host: its own fragment (no record yet) over
+/// the same installed store.
+fn second_tenant(world: &World) -> FileFragmentStore {
+    FileFragmentStore::new(world.workdir.join("tenant-b/extras.json"))
+}
+
+/// The world's Extension, published at `version` by a publisher other than the
+/// installed one (pinned, so trust is not what refuses it).
+fn other_publishers_release(world: &World, version: &'static str) -> R<VerifiedArtifact> {
+    let other = PublisherIdentity::from_seed("other-labs", [12; 32]);
+    let registry = Registry::with_trust_root(
+        world.workdir.join("other-market"),
+        TrustRoot::empty().with_pinned(other.designation(), TrustRootScope::User)?,
+    );
+    publish(
+        &world.workdir.join("other"),
+        &registry,
+        &other,
+        &Shape { version, ..V1 },
+    )
+}
+
+/// Whether `fragment` records the world's Extension at all.
+fn records_extension(fragment: &FileFragmentStore) -> R<bool> {
+    Ok(fragment.load()?.fragment.document["extensions"].get(EXTRA).is_some())
+}
+
+/// #635 on the install transaction every server install takes. On a host that
+/// serves several tenants the installed tree is shared, so a tenant whose own
+/// record names nothing cannot use an install to roll the tree back, or to
+/// swap its publisher, under every other tenant: the tree is held to the
+/// continuity rule whoever installed it, and nothing is written. The same
+/// release and a later one still install.
+#[test]
+fn an_install_for_another_tenant_cannot_roll_back_or_swap_the_shared_tree() {
+    logged("install-holds-the-shared-tree", |log| {
+        let world = World::new(
+            UpdatePolicy::AutoUpdateAlways,
+            UpdatePolicy::AutoUpdateAlways,
+        )?;
+        let v2_shape = Shape {
+            version: "2.0.0",
+            skill: "v2 skill",
+            ..V1
+        };
+        let v2 = world.publish(&v2_shape)?;
+        install_owned(&world, &v2, &InstallApprovals::default())?;
+        let tenant_b = second_tenant(&world);
+
+        let error = install_into(&world, &tenant_b, &world.v1, &InstallApprovals::default())
+            .expect_err("an earlier release does not replace the shared tree");
+        writeln!(log, "rollback: {error}")?;
+        match question(&error) {
+            InstallApprovalNeeded::NeedsDowngradeApproval {
+                installed,
+                candidate,
+                ..
+            } => {
+                assert_eq!(installed.as_deref(), Some("2.0.0"));
+                assert_eq!(candidate, "1.0.0");
+            }
+            other => panic!("expected a downgrade question, got {other}"),
+        }
+        assert_tree_is(&world.store, &v2_shape)?;
+        assert!(!records_extension(&tenant_b)?, "nothing was recorded");
+
+        let swapped = other_publishers_release(&world, "3.0.0")?;
+        let error = install_into(&world, &tenant_b, &swapped, &InstallApprovals::default())
+            .expect_err("another publisher's artifact does not replace the shared tree");
+        writeln!(log, "swap: {error}")?;
+        match question(&error) {
+            InstallApprovalNeeded::NeedsPublisherChangeApproval {
+                old_publisher,
+                new_publisher,
+                ..
+            } => {
+                assert_eq!(old_publisher.as_deref(), Some("figma-labs"));
+                assert_eq!(new_publisher, "other-labs");
+            }
+            other => panic!("expected a publisher-change question, got {other}"),
+        }
+        assert_tree_is(&world.store, &v2_shape)?;
+        assert!(!records_extension(&tenant_b)?, "nothing was recorded");
+        assert_no_transaction_residue(&world.store, &tenant_b, log)?;
+
+        install_into(&world, &tenant_b, &v2, &InstallApprovals::default())?;
+        let rc_shape = Shape {
+            version: "3.0.0-rc.1",
+            skill: "v3 candidate skill",
+            ..V1
+        };
+        let rc = world.publish(&rc_shape)?;
+        install_into(&world, &tenant_b, &rc, &InstallApprovals::default())?;
+        assert_tree_is(&world.store, &rc_shape)?;
+        Ok(())
+    });
+}
+
+/// #635 on the update path. An update is planned against the updating tenant's
+/// own record, but applying it replaces the shared tree, so the tree is held to
+/// the continuity rule too: a tenant whose record is behind cannot "update"
+/// the tree to a release older than the one another tenant installed.
+#[test]
+fn an_update_planned_against_an_older_record_cannot_roll_back_the_shared_tree() {
+    logged("update-holds-the-shared-tree", |log| {
+        let world = World::new(
+            UpdatePolicy::AutoUpdateAlways,
+            UpdatePolicy::AutoUpdateAlways,
+        )?;
+        let tenant_b = second_tenant(&world);
+        install_into(&world, &tenant_b, &world.v1, &InstallApprovals::default())?;
+        let v2_shape = Shape {
+            version: "2.0.0",
+            skill: "v2 skill",
+            ..V1
+        };
+        let v2 = world.publish(&v2_shape)?;
+        install_owned(&world, &v2, &InstallApprovals::default())?;
+
+        let middle = world.publish(&Shape {
+            version: "1.5.0",
+            skill: "v1.5 skill",
+            ..V1
+        })?;
+        let owner = owner_approving_all(&middle, UpdatePolicy::AutoUpdateAlways)?;
+        let admin = administrator(UpdatePolicy::AutoUpdateAlways)?;
+        let planned = plan(&tenant_b, &middle, &owner, &admin, &passing_checks())?;
+        assert!(
+            planned.permits_automatic_update(),
+            "against tenant B's own record 1.5.0 is an update: {:?}",
+            planned.decision
+        );
+        let error = apply(&planned, &middle, &world.store, &tenant_b, &owner, &admin)
+            .expect_err("the shared tree is at 2.0.0");
+        writeln!(log, "apply: {error}")?;
+        match error {
+            UpdateError::Install(InstallError::NeedsApproval(needed)) => match *needed {
+                InstallApprovalNeeded::NeedsDowngradeApproval {
+                    installed,
+                    candidate,
+                    ..
+                } => {
+                    assert_eq!(installed.as_deref(), Some("2.0.0"));
+                    assert_eq!(candidate, "1.5.0");
+                }
+                other => panic!("expected a downgrade question, got {other}"),
+            },
+            other => panic!("expected the install to refuse, got {other}"),
+        }
+        assert_tree_is(&world.store, &v2_shape)?;
+        assert_eq!(
+            installed_revision(&tenant_b.load()?.fragment.document, EXTRA)?.version(),
+            "1.0.0",
+            "tenant B's record did not move"
+        );
+        assert_no_transaction_residue(&world.store, &tenant_b, log)?;
+        Ok(())
+    });
+}
+
+/// The release order of an update is the versions' own (SemVer 2.0.0), never
+/// the caller's: a plan handed `ReleaseRelation::Upgrade` for an earlier
+/// release is blocked as a downgrade, and applying it writes nothing.
+#[test]
+fn an_update_handed_upgrade_for_an_earlier_release_is_blocked_as_a_downgrade() {
+    logged("update-ignores-a-callers-upgrade", |log| {
+        let world = World::new(
+            UpdatePolicy::AutoUpdateAlways,
+            UpdatePolicy::AutoUpdateAlways,
+        )?;
+        let v2_shape = Shape {
+            version: "2.0.0",
+            skill: "v2 skill",
+            ..V1
+        };
+        let v2 = world.publish(&v2_shape)?;
+        install_owned(&world, &v2, &InstallApprovals::default())?;
+
+        let owner = owner_approving_all(&world.v1, UpdatePolicy::AutoUpdateAlways)?;
+        let admin = administrator(UpdatePolicy::AutoUpdateAlways)?;
+        // `plan` hands `plan_update` `ReleaseRelation::Upgrade`.
+        let planned = plan(
+            &world.fragment,
+            &world.v1,
+            &owner,
+            &admin,
+            &passing_checks(),
+        )?;
+        writeln!(log, "plan: {:?}", planned.decision)?;
+        assert!(
+            planned
+                .decision
+                .blockers
+                .contains(&UpdateBlocker::ReleaseOrdering(ReleaseRelation::Downgrade)),
+            "{:?}",
+            planned.decision
+        );
+        assert!(!planned.permits_automatic_update());
+        let error = apply(
+            &planned,
+            &world.v1,
+            &world.store,
+            &world.fragment,
+            &owner,
+            &admin,
+        )
+        .expect_err("a blocked plan applies nothing");
+        writeln!(log, "apply: {error}")?;
+        assert!(matches!(error, UpdateError::Blocked { .. }), "{error}");
+        assert_tree_is(&world.store, &v2_shape)?;
+        assert_no_transaction_residue(&world.store, &world.fragment, log)?;
+        Ok(())
+    });
+}
+
+/// SemVer precedence on the install and update paths: a release candidate
+/// installs over the release before it, and updates to its own release.
+#[test]
+fn a_release_candidate_installs_and_updates_to_its_release() {
+    logged("release-candidate-to-release", |log| {
+        let world = World::new(
+            UpdatePolicy::AutoUpdateAlways,
+            UpdatePolicy::AutoUpdateAlways,
+        )?;
+        let rc = world.publish(&Shape {
+            version: "1.1.0-rc.1",
+            skill: "candidate skill",
+            ..V1
+        })?;
+        install_owned(&world, &rc, &InstallApprovals::default())?;
+        let release_shape = Shape {
+            version: "1.1.0",
+            skill: "release skill",
+            ..V1
+        };
+        let release = world.publish(&release_shape)?;
+        let owner = owner_approving_all(&release, UpdatePolicy::AutoUpdateAlways)?;
+        let admin = administrator(UpdatePolicy::AutoUpdateAlways)?;
+        let planned = plan(&world.fragment, &release, &owner, &admin, &passing_checks())?;
+        writeln!(log, "plan: {:?}", planned.decision)?;
+        assert!(planned.permits_automatic_update(), "{:?}", planned.decision);
+        apply(
+            &planned,
+            &release,
+            &world.store,
+            &world.fragment,
+            &owner,
+            &admin,
+        )?;
+        assert_tree_is(&world.store, &release_shape)?;
+        Ok(())
+    });
+}
+
+/// One tenant's fragment on a host whose installed store other tenants share:
+/// its own record, plus the other tenants' records as the server reads them
+/// for the install transaction.
+struct CoTenant<'a> {
+    own: &'a FileFragmentStore,
+    others: Vec<&'a FileFragmentStore>,
+}
+
+impl FragmentStore for CoTenant<'_> {
+    fn load(&self) -> Result<LoadedFragment, InstallError> {
+        self.own.load()
+    }
+
+    fn commit(
+        &self,
+        expected: FragmentGeneration,
+        next: &FragmentDocument,
+    ) -> Result<(), InstallError> {
+        self.own.commit(expected, next)
+    }
+
+    fn shared_install_records(&self, extension: &str) -> Result<Vec<J>, InstallError> {
+        let mut records = Vec::new();
+        for other in &self.others {
+            let document = other.load()?.fragment.document;
+            if let Some(installed) =
+                document["extensions"].get(extension).and_then(|entry| entry.get(INSTALLED_KEY))
+            {
+                records.push(installed.clone());
+            }
+        }
+        Ok(records)
+    }
+}
+
+/// #635: the install transaction holds the incoming release to every other
+/// tenant's record of the shared store too
+/// (`FragmentStore::shared_install_records`), under the same lock as the
+/// tree. A record that names a later release than the tree (whose tree was
+/// purged since) still keeps a rollback out; a store that reports no other
+/// tenant compares nothing more.
+#[test]
+fn an_install_is_held_to_every_other_tenants_record_of_the_shared_store() {
+    logged("install-holds-every-record", |log| {
+        let world = World::new(
+            UpdatePolicy::AutoUpdateAlways,
+            UpdatePolicy::AutoUpdateAlways,
+        )?;
+        let v2 = world.publish(&Shape {
+            version: "2.0.0",
+            skill: "v2 skill",
+            ..V1
+        })?;
+        install_owned(&world, &v2, &InstallApprovals::default())?;
+        fs::remove_dir_all(world.store.join(EXTRA))?;
+        let own = second_tenant(&world);
+        let tenant_b = CoTenant {
+            own: &own,
+            others: vec![&world.fragment],
+        };
+
+        let error = install_into(&world, &tenant_b, &world.v1, &InstallApprovals::default())
+            .expect_err("tenant A's record names 2.0.0");
+        writeln!(log, "rollback past a record: {error}")?;
+        match question(&error) {
+            InstallApprovalNeeded::NeedsDowngradeApproval {
+                installed,
+                candidate,
+                ..
+            } => {
+                assert_eq!(installed.as_deref(), Some("2.0.0"));
+                assert_eq!(candidate, "1.0.0");
+            }
+            other => panic!("expected a downgrade question, got {other}"),
+        }
+        assert!(!world.store.join(EXTRA).exists(), "nothing was installed");
+        assert!(!records_extension(&own)?, "nothing was recorded");
+
+        install_into(&world, &tenant_b, &v2, &InstallApprovals::default())?;
+        assert!(records_extension(&own)?);
         Ok(())
     });
 }

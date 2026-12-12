@@ -71,6 +71,7 @@ pub mod site_pack_promotion;
 pub mod slots;
 pub mod status_bar_widgets;
 pub mod store;
+pub(crate) mod store_lock;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 pub mod trust_root;
@@ -117,8 +118,8 @@ pub use org::OrgContext;
 pub use part_requests::{PartRequests, derive_part_requests};
 pub use provenance::{ExtensionProvenance, InstallSource, TrustClass};
 pub use replacement::{
-    ContinuityBreak, InstallScope, InstallerRole, Replacement, ReplacementError,
-    ReplacementRequest, check_replacement,
+    ContinuityBreak, InstallScope, InstallerRole, ReleaseFacts, Replacement, ReplacementError,
+    ReplacementRequest, check_replacement, continuity_breaks,
 };
 pub use resolver::{EffectiveExtensionSet, ExtensionRef, resolve};
 pub use revocation::{Revocation, RevocationList};

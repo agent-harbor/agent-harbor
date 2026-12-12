@@ -1,60 +1,86 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! The one decision every path that writes an Extension makes before it writes
-//! anything: may this caller write this Extension at all, and does the incoming
-//! release continue the one already installed?
+//! The one rule every path that writes an installed Extension applies before it
+//! writes anything: may this caller write this Extension at all, and does the
+//! incoming release continue every copy already installed under its name?
 //!
-//! Two front ends write an installed Extension. The EX18 update path
-//! ([`crate::update_policy::evaluate_update`], reached through
-//! [`crate::update::plan_update`]) refused a publisher change and a release
-//! that is not strictly newer, while an install over an installed Extension
-//! compared neither. [`check_replacement`] is the single definition of both
-//! refusals; `evaluate_update` reports its result as update blockers, and an
-//! install path calls it directly before its first write, so the two paths
-//! cannot drift apart again.
+//! [`continuity_breaks`] is the rule (#419, #635). Every writer reaches it:
 //!
-//! # What it decides
+//! - an update ([`crate::update_policy::evaluate_update`], through
+//!   [`crate::update::plan_update`]) reports each break as an update blocker;
+//! - an install from a registry, `ah extensions install … --from` and `ah
+//!   extensions add --from` ([`crate::manage`]), and the install transaction
+//!   the server and the update path use
+//!   ([`crate::install::install_verified_extension`]), refuse each break with
+//!   the [`crate::manage::InstallApprovalNeeded`] that names what a person must
+//!   approve;
+//! - a management plane acting for a tenant asks [`check_replacement`], which
+//!   decides the caller's authority first.
 //!
-//! 1. **Authority**: an [`InstallerRole`] against an [`InstallScope`]. A
-//!    platform administrator may write any Extension. A tenant administrator
-//!    may write only an Extension scoped to its own tenant, never a shared
-//!    one: one installed tree that serves every tenant is replaced for all of
-//!    them at once, so no single tenant's administrator may swap it or roll it
-//!    back. Authority is decided **first**, so a caller who may not write the
-//!    Extension learns nothing about what is installed from the refusal.
-//! 2. **Continuity**, when an Extension is installed. Each failure is one
-//!    typed [`ContinuityBreak`], and every one that applies is reported:
-//!    - the incoming artifact names the same Extension;
-//!    - it is signed by the same publisher account with the same key
-//!      ("Changing publisher identity always requires manual approval");
-//!    - it does not reuse the installed version for different bytes;
-//!    - it is strictly newer ("Downgrades are manual unless an administrator
-//!      invokes a separately audited rollback"). An order that could not be
-//!      established is refused like a downgrade, never treated as newer.
+//! # The rule
 //!
-//! # What it does not decide
+//! An incoming release continues an installed one when all of these hold, and
+//! each that fails is one typed [`ContinuityBreak`]:
 //!
-//! The specification names no mechanism that authorizes a publisher transfer
-//! or a rollback: no statement signed by the previous key, no audited rollback
-//! command, no override flag. So nothing here waives either refusal. Changing
-//! an Extension's publisher means removing the installed Extension and
-//! installing the other publisher's artifact as a first install, which the
-//! authority rule still governs.
+//! 1. it names the same Extension;
+//! 2. its publisher carries over: the same account signed it with the same key
+//!    ([`crate::update_policy::publisher_continues`]: keys compare as hex,
+//!    ignoring case), or neither copy is signed. A publisher the installed copy
+//!    does not record never continues, so a signed release over an unsigned or
+//!    pre-key install is a publisher change too ("Changing publisher identity
+//!    always requires manual approval", `specs/Extensions.md` § Per-plugin
+//!    update authorization);
+//! 3. it does not go backwards: its version is the installed version (a
+//!    reinstall of that release, whose bytes must then be the installed bytes
+//!    wherever both are known: published versions are immutable), or a later
+//!    one by SemVer 2.0.0 precedence ([`crate::version_order`]), so
+//!    `1.0.0-rc.1` → `1.0.0` continues. An earlier release is a
+//!    [`ReleaseRelation::Downgrade`]; a pair whose order cannot be established
+//!    (a version that is not SemVer, an installed version that cannot be read,
+//!    or two versions of equal precedence that differ only in build metadata)
+//!    is [`ReleaseRelation::Unknown`] and refused like a downgrade, never taken
+//!    for newer ("Downgrades are manual unless an administrator invokes a
+//!    separately audited rollback").
 //!
-//! Every input is trusted. The caller authenticates the role, derives the
-//! scope from where the write lands, rebuilds `installed` from the durable
-//! install record ([`crate::update::installed_revision`]) and derives
-//! `incoming` from the verified artifact's own bytes
-//! ([`crate::market::VerifiedArtifact::revision_snapshot`]). Nothing here
-//! writes, and a permitted decision is not an installation token: the install
-//! transaction revalidates before it commits.
+//! The order is always computed here from the two versions. Nothing a caller
+//! supplies can turn a break into a continuation: an update's caller-supplied
+//! [`ReleaseRelation`] can only hold an update back.
+//!
+//! # Authority
+//!
+//! [`check_replacement`] first decides an [`InstallerRole`] against an
+//! [`InstallScope`]. A platform administrator may write any Extension. A tenant
+//! administrator may write only an Extension scoped to its own tenant, never a
+//! shared one: one installed tree that serves every tenant is replaced for all
+//! of them at once, so no single tenant's administrator may swap it or roll it
+//! back. Authority is decided before continuity, so a caller who may not write
+//! the Extension learns nothing about what is installed from the refusal.
+//!
+//! # What waives a break
+//!
+//! Nothing here does. The specification's waiver is a person's explicit
+//! approval, which [`crate::manage::InstallApprovals`] carries: the exact new
+//! key for a publisher change, and a downgrade. Only a path that asks a person
+//! honours one; [`check_replacement`] and an update honour none.
+//!
+//! Every input is trusted: the caller authenticates the role, derives the scope
+//! from where the write lands, and reads the installed facts from the durable
+//! records ([`ReleaseFacts::of_provenance`], an install record) and the
+//! incoming ones from the verified artifact ([`ReleaseFacts::of_artifact`]).
+//! Nothing here writes, and a permitted decision is not an installation token:
+//! a writer holds the Extension's write lock ([`crate::store_lock`]) from its
+//! check to its write.
 //!
 //! See [Extensions](https://github.com/agent-harbor/agent-harbor/blob/dev/specs/Public/Extensions.md#per-plugin-update-authorization).
 
 use std::fmt;
+use std::path::Path;
 
-use crate::update_policy::{ExtensionRevision, ReleaseRelation};
+use crate::market::VerifiedArtifact;
+use crate::provenance::ExtensionProvenance;
+use crate::update_policy::{ExtensionRevision, ReleaseRelation, publisher_continues};
+use crate::version_order;
 
 /// The authenticated role of whoever installs or updates an Extension.
 ///
@@ -96,6 +122,126 @@ impl fmt::Display for InstallScope<'_> {
     }
 }
 
+/// What is known of one release of an Extension: an installed copy, as its
+/// records name it, or an incoming one. `None` is "not recorded" (an unsigned
+/// copy has no publisher; an old record may lack the key), and the rule reads
+/// it as unknown, never as a match.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReleaseFacts<'a> {
+    /// The Extension name.
+    pub extension: &'a str,
+    /// The publisher account whose signature verified the release.
+    pub publisher: Option<&'a str>,
+    /// That publisher's key (hex).
+    pub publisher_key: Option<&'a str>,
+    /// The release's version.
+    pub version: Option<&'a str>,
+    /// The verified content hash of the release's bytes (hex): what the
+    /// version identity `name@version+blake3:<hash>` names.
+    pub content: Option<&'a str>,
+}
+
+impl<'a> ReleaseFacts<'a> {
+    /// The facts of a complete revision snapshot
+    /// ([`crate::market::VerifiedArtifact::revision_snapshot`], or an install
+    /// record read back by [`crate::update::installed_revision`]).
+    pub fn of_revision(revision: &'a ExtensionRevision) -> Self {
+        let identity = revision.identity();
+        Self {
+            extension: identity.extra(),
+            publisher: Some(identity.publisher()),
+            publisher_key: Some(identity.publisher_key()),
+            version: Some(revision.version()),
+            content: Some(revision.artifact_digest()),
+        }
+    }
+
+    /// The facts of a verified artifact: the account and key its signature
+    /// verified against, its version and its content hash.
+    pub fn of_artifact(artifact: &'a VerifiedArtifact) -> Self {
+        Self {
+            extension: &artifact.identity().name,
+            publisher: Some(artifact.publisher_id()),
+            publisher_key: Some(artifact.publisher_key()),
+            version: Some(&artifact.identity().version),
+            content: Some(artifact.revision()),
+        }
+    }
+
+    /// The facts an installed tree's provenance sidecar records
+    /// ([`ExtensionProvenance`]). `version` is the version to use when the
+    /// sidecar records no version identity (an unsigned `--from` install
+    /// records none): the installed manifest's own.
+    pub fn of_provenance(
+        extension: &'a str,
+        provenance: Option<&'a ExtensionProvenance>,
+        version: Option<&'a str>,
+    ) -> Self {
+        let identity = provenance
+            .and_then(|provenance| provenance.version_identity.as_deref())
+            .and_then(|identity| split_version_identity(extension, identity));
+        Self {
+            extension,
+            publisher: provenance.and_then(|provenance| provenance.publisher_id.as_deref()),
+            publisher_key: provenance.and_then(|provenance| provenance.publisher_key.as_deref()),
+            version: identity.map(|(version, _)| version).or(version),
+            content: identity.map(|(_, content)| content),
+        }
+    }
+}
+
+/// What an installed tree records of the release it holds: its provenance
+/// sidecar, and its manifest's version when the sidecar records no version
+/// identity. A tree with no readable sidecar records no publisher, so a signed
+/// release never continues it silently.
+pub(crate) struct InstalledTree {
+    name: String,
+    provenance: Option<ExtensionProvenance>,
+    manifest_version: Option<String>,
+}
+
+impl InstalledTree {
+    /// Read the tree installed for `name` at `dir`, or `None` when nothing is
+    /// installed there.
+    pub(crate) fn read(name: &str, dir: &Path) -> Option<Self> {
+        if !dir.exists() {
+            return None;
+        }
+        let provenance = ExtensionProvenance::load_from_store_dir(dir);
+        let recorded = provenance
+            .as_ref()
+            .and_then(|provenance| provenance.version_identity.as_deref())
+            .is_some_and(|identity| split_version_identity(name, identity).is_some());
+        let manifest_version = if recorded {
+            None
+        } else {
+            crate::load_extension(dir).ok().map(|installed| installed.manifest.version)
+        };
+        Some(Self {
+            name: name.to_string(),
+            provenance,
+            manifest_version,
+        })
+    }
+
+    /// The facts the continuity rule compares.
+    pub(crate) fn facts(&self) -> ReleaseFacts<'_> {
+        ReleaseFacts::of_provenance(
+            &self.name,
+            self.provenance.as_ref(),
+            self.manifest_version.as_deref(),
+        )
+    }
+}
+
+/// The version and the content hash of a `name@version+blake3:<hash>` version
+/// identity of `name`, or `None` when `identity` is not one. A version may
+/// carry SemVer build metadata (`+…`), so the hash is split at the last
+/// `+blake3:`.
+pub fn split_version_identity<'a>(name: &str, identity: &'a str) -> Option<(&'a str, &'a str)> {
+    identity.strip_prefix(name)?.strip_prefix('@')?.rsplit_once("+blake3:")
+}
+
 /// Everything [`check_replacement`] reads.
 #[derive(Clone, Copy, Debug)]
 pub struct ReplacementRequest<'a> {
@@ -103,15 +249,13 @@ pub struct ReplacementRequest<'a> {
     pub role: InstallerRole<'a>,
     /// Whose Extension the write changes.
     pub scope: InstallScope<'a>,
-    /// What is installed now, rebuilt from the durable install record, or
-    /// `None` when nothing is installed under the incoming name.
-    pub installed: Option<&'a ExtensionRevision>,
-    /// The verified candidate, derived from the artifact's own bytes.
-    pub incoming: &'a ExtensionRevision,
-    /// How `incoming`'s release orders against `installed`'s, as the trusted
-    /// version selection established it; [`ReleaseRelation::between`] derives
-    /// it from the two declared versions. Not read for a first install.
-    pub release: ReleaseRelation,
+    /// Every installed copy the write replaces and must continue: on a host
+    /// that serves several tenants, each tenant's install record of the name
+    /// and the installed tree itself (its provenance), whichever exist. Empty
+    /// when nothing is installed under the incoming name.
+    pub installed: &'a [ReleaseFacts<'a>],
+    /// The verified candidate.
+    pub incoming: ReleaseFacts<'a>,
 }
 
 /// What a permitted write is.
@@ -119,14 +263,14 @@ pub struct ReplacementRequest<'a> {
 pub enum Replacement {
     /// Nothing is installed under the incoming name.
     FirstInstall,
-    /// The incoming artifact is the installed one, byte for byte.
-    AlreadyInstalled,
-    /// A strictly newer release of the same Extension, signed by the same
-    /// publisher account with the same key.
+    /// Every installed copy is the incoming release (same version, and the
+    /// same bytes wherever both are known): a reinstall.
+    SameRelease,
+    /// A later release from the same publisher, for at least one copy.
     Upgrade,
 }
 
-/// One way an incoming release fails to continue the installed one.
+/// One way an incoming release fails to continue an installed one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ContinuityBreak {
     /// The incoming artifact is a different Extension.
@@ -136,26 +280,27 @@ pub enum ContinuityBreak {
         /// The name the incoming artifact carries.
         incoming: String,
     },
-    /// The incoming artifact is signed by a different publisher account or
-    /// with a different key. An existing installation never follows either.
+    /// The incoming release is signed by another publisher account or key, or
+    /// one side records no publisher while the other does. An installed
+    /// Extension never follows either without a person's approval.
     PublisherChanged {
-        /// The account that signed the installed revision.
-        installed_account: String,
-        /// The key that signed the installed revision.
-        installed_key: String,
-        /// The account that signed the incoming artifact.
-        incoming_account: String,
-        /// The key that signed the incoming artifact.
-        incoming_key: String,
+        /// The account that signed the installed copy, if recorded.
+        installed_account: Option<String>,
+        /// The key that signed the installed copy, if recorded.
+        installed_key: Option<String>,
+        /// The account that signed the incoming release, if signed.
+        incoming_account: Option<String>,
+        /// The key that signed the incoming release, if signed.
+        incoming_key: Option<String>,
     },
     /// Different bytes reuse the installed version. Published versions are
     /// immutable, so this is a trust failure rather than a release.
     ImmutableVersionChanged {
-        /// The version both artifacts claim.
+        /// The version both copies claim.
         version: String,
     },
-    /// The incoming release is not strictly newer: it is older
-    /// ([`ReleaseRelation::Downgrade`]) or no order between the two could be
+    /// The incoming release goes backwards: it is older
+    /// ([`ReleaseRelation::Downgrade`]), or no order between the two could be
     /// established ([`ReleaseRelation::Unknown`]).
     ReleaseOrdering(ReleaseRelation),
 }
@@ -177,8 +322,9 @@ impl fmt::Display for ContinuityBreak {
                 incoming_key,
             } => write!(
                 f,
-                "the publisher changed from '{installed_account}' (key {installed_key}) to \
-                 '{incoming_account}' (key {incoming_key})"
+                "the publisher changed from {} to {}",
+                describe_publisher(installed_account.as_deref(), installed_key.as_deref()),
+                describe_publisher(incoming_account.as_deref(), incoming_key.as_deref())
             ),
             Self::ImmutableVersionChanged { version } => {
                 write!(f, "different bytes reuse the installed version {version}")
@@ -186,11 +332,19 @@ impl fmt::Display for ContinuityBreak {
             Self::ReleaseOrdering(ReleaseRelation::Downgrade) => {
                 f.write_str("the incoming release is older than the installed one")
             }
-            Self::ReleaseOrdering(relation) => write!(
-                f,
-                "the incoming release is not newer than the installed one ({relation:?})"
+            Self::ReleaseOrdering(_) => f.write_str(
+                "the incoming release cannot be ordered after the installed one (a version that \
+                 is not SemVer 2.0.0, or one of equal precedence)",
             ),
         }
+    }
+}
+
+fn describe_publisher(account: Option<&str>, key: Option<&str>) -> String {
+    match (account, key) {
+        (Some(account), Some(key)) => format!("'{account}' (key {key})"),
+        (Some(account), None) => format!("'{account}' (key not recorded)"),
+        (None, _) => "no publisher (unsigned)".to_string(),
     }
 }
 
@@ -210,21 +364,25 @@ pub enum ReplacementError {
         /// The tenant the Extension belongs to, or `None` when it is shared.
         scope_tenant: Option<String>,
     },
-    /// The incoming release does not continue the installed one. A server
+    /// The incoming release does not continue an installed copy. A server
     /// reports this as `409 Conflict`: the request conflicts with what is
-    /// installed, and the Extension stays at its installed version.
+    /// installed, and the Extension stays at its installed release.
     #[error(
-        "'{extension}' stays at {installed_version}; {incoming_version} cannot replace it: {}",
+        "'{extension}' stays at {}; {} cannot replace it: {}",
+        Self::version_label(.installed_version.as_deref(), "its installed release"),
+        Self::version_label(.incoming_version.as_deref(), "the incoming release"),
         Self::list(.breaks)
     )]
     Discontinuous {
         /// The installed Extension.
         extension: String,
-        /// The version it stays at.
-        installed_version: String,
+        /// The version of the copy the incoming release does not continue,
+        /// if it can be read.
+        installed_version: Option<String>,
         /// The refused incoming version.
-        incoming_version: String,
-        /// Every break that applies, never empty, in a fixed order.
+        incoming_version: Option<String>,
+        /// Every break that applies, never empty, in a fixed order
+        /// (Extension, publisher, immutable version, release order).
         breaks: Vec<ContinuityBreak>,
     },
 }
@@ -237,40 +395,51 @@ impl ReplacementError {
         }
     }
 
+    fn version_label(version: Option<&str>, otherwise: &str) -> String {
+        version.map_or_else(|| otherwise.to_string(), str::to_string)
+    }
+
     fn list(breaks: &[ContinuityBreak]) -> String {
         breaks.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ")
     }
 }
 
-/// Decide whether `request.role` may write `request.incoming` over what is
-/// installed. Call it before the first write of every install and update.
+/// Decide whether `request.role` may write `request.incoming` over every copy
+/// installed under its name. Call it, holding the Extension's write lock,
+/// before the first write of every install and update a management plane
+/// performs for a caller.
 ///
 /// Authority is decided first and is total: a refused caller gets
-/// [`ReplacementError::Forbidden`] whatever is installed. Then, when something
-/// is installed, every [`ContinuityBreak`] that applies is reported together in
-/// [`ReplacementError::Discontinuous`], in a fixed order (Extension, publisher,
-/// immutable version, release order), so a caller can name every reason the
-/// Extension stays where it is.
+/// [`ReplacementError::Forbidden`] whatever is installed. Then each installed
+/// copy is held to [`continuity_breaks`]; the first copy the incoming release
+/// does not continue is reported with every break that applies to it.
 pub fn check_replacement(
     request: &ReplacementRequest<'_>,
 ) -> Result<Replacement, ReplacementError> {
     authorize(request.role, request.scope)?;
-    let Some(installed) = request.installed else {
+    if request.installed.is_empty() {
         return Ok(Replacement::FirstInstall);
-    };
-    let incoming = request.incoming;
-    if installed == incoming {
-        return Ok(Replacement::AlreadyInstalled);
     }
-    let breaks = continuity_breaks(installed, incoming, request.release);
-    if breaks.is_empty() {
-        return Ok(Replacement::Upgrade);
+    let incoming = &request.incoming;
+    for installed in request.installed {
+        let breaks = continuity_breaks(installed, incoming);
+        if !breaks.is_empty() {
+            return Err(ReplacementError::Discontinuous {
+                extension: installed.extension.to_string(),
+                installed_version: installed.version.map(str::to_string),
+                incoming_version: incoming.version.map(str::to_string),
+                breaks,
+            });
+        }
     }
-    Err(ReplacementError::Discontinuous {
-        extension: installed.identity().extra().to_string(),
-        installed_version: installed.version().to_string(),
-        incoming_version: incoming.version().to_string(),
-        breaks,
+    let same_release = request
+        .installed
+        .iter()
+        .all(|installed| installed.version.is_some() && installed.version == incoming.version);
+    Ok(if same_release {
+        Replacement::SameRelease
+    } else {
+        Replacement::Upgrade
     })
 }
 
@@ -293,35 +462,65 @@ fn authorize(role: InstallerRole<'_>, scope: InstallScope<'_>) -> Result<(), Rep
     }
 }
 
-/// Every way `incoming` fails to continue `installed`, which must differ.
-fn continuity_breaks(
-    installed: &ExtensionRevision,
-    incoming: &ExtensionRevision,
-    release: ReleaseRelation,
+/// The continuity rule: every way `incoming` fails to continue `installed`, in
+/// a fixed order (Extension, publisher, immutable version, release order).
+/// Empty when it continues it, which includes a reinstall of the installed
+/// release. See the module documentation for the rule itself.
+pub fn continuity_breaks(
+    installed: &ReleaseFacts<'_>,
+    incoming: &ReleaseFacts<'_>,
 ) -> Vec<ContinuityBreak> {
-    let (before, after) = (installed.identity(), incoming.identity());
     let mut breaks = Vec::new();
-    if before.extra() != after.extra() {
+    if installed.extension != incoming.extension {
         breaks.push(ContinuityBreak::ExtensionChanged {
-            installed: before.extra().to_string(),
-            incoming: after.extra().to_string(),
+            installed: installed.extension.to_string(),
+            incoming: incoming.extension.to_string(),
         });
     }
-    if before.publisher() != after.publisher() || before.publisher_key() != after.publisher_key() {
+    if !publisher_carries_over(installed, incoming) {
         breaks.push(ContinuityBreak::PublisherChanged {
-            installed_account: before.publisher().to_string(),
-            installed_key: before.publisher_key().to_string(),
-            incoming_account: after.publisher().to_string(),
-            incoming_key: after.publisher_key().to_string(),
+            installed_account: installed.publisher.map(str::to_string),
+            installed_key: installed.publisher_key.map(str::to_string),
+            incoming_account: incoming.publisher.map(str::to_string),
+            incoming_key: incoming.publisher_key.map(str::to_string),
         });
     }
-    if installed.version() == incoming.version() {
-        breaks.push(ContinuityBreak::ImmutableVersionChanged {
-            version: installed.version().to_string(),
-        });
-    }
-    if release != ReleaseRelation::Upgrade {
-        breaks.push(ContinuityBreak::ReleaseOrdering(release));
+    match (installed.version, incoming.version) {
+        (Some(before), Some(after)) if before == after => {
+            // A reinstall of the installed release: the same bytes, or a
+            // trust failure. Unknown content (an unsigned copy) compares as
+            // nothing, never as a difference.
+            if let (Some(a), Some(b)) = (installed.content, incoming.content) {
+                if !a.eq_ignore_ascii_case(b) {
+                    breaks.push(ContinuityBreak::ImmutableVersionChanged {
+                        version: before.to_string(),
+                    });
+                }
+            }
+        }
+        (Some(before), Some(after)) => match version_order::release_relation(before, after) {
+            ReleaseRelation::Upgrade => {}
+            relation => breaks.push(ContinuityBreak::ReleaseOrdering(relation)),
+        },
+        // An installed version that cannot be read, or an incoming release
+        // without one, has no order: refused like a downgrade.
+        _ => breaks.push(ContinuityBreak::ReleaseOrdering(ReleaseRelation::Unknown)),
     }
     breaks
+}
+
+/// Rule 2: the same account with the same key, or no signature on either side.
+fn publisher_carries_over(installed: &ReleaseFacts<'_>, incoming: &ReleaseFacts<'_>) -> bool {
+    match (
+        installed.publisher,
+        installed.publisher_key,
+        incoming.publisher,
+        incoming.publisher_key,
+    ) {
+        (Some(before), Some(before_key), Some(after), Some(after_key)) => {
+            publisher_continues(before, before_key, after, after_key)
+        }
+        (None, None, None, None) => true,
+        _ => false,
+    }
 }
