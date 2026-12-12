@@ -403,7 +403,14 @@ the agent-side shim owns the PTY master, the daemon gets the slave FD), the same
 `session_socket` relay for `Signal` / `PtyResize` / `ExitStatus`
 (`TaskManagerMessage`), and the same `SO_PEERCRED` / `getpeereid` authorization.
 Critically, the daemon authorizes the run via the broker's `decision_token`, not
-merely the peer uid — the broker, not the daemon, owns sudo policy.
+merely the peer uid — the broker, not the daemon, owns sudo policy. The daemon
+serves `RegisterDecisionToken` and `RunElevated` only to root and to its own
+user, and the child runs in a fixed environment, with an `argv[0]` that names
+the program, in the requested working directory only when that is absolute
+and reached with no symlink ([Privileged Daemon](Privileged-Daemon.md) §
+"Elevation is armed only by the daemon's own user or root"). The request's
+`env` is not used. A broker that runs as an ordinary user is therefore refused
+by a root daemon and uses the `sudo -n` backend.
 
 When no privileged daemon is present, the per-session broker runs the command
 itself under `sudo -n`, reusing the identical PTY/FD/signal forwarding code path
@@ -694,9 +701,14 @@ These are added to `configuration-keys-inventory.md` and the config JSON schema.
   and metacharacters are denied unless the allowlist explicitly permits them,
   preventing `sudo sh -c '<allowed>; <evil>'`.
 - **Peer verification**: every socket/pipe request is checked with
-  `SO_PEERCRED` / `getpeereid` / Windows token SID; the daemon additionally
-  requires a broker-minted single-use `decision_token`, so a stray client that
-  can reach the socket still cannot run privileged commands.
+  `SO_PEERCRED` / `getpeereid` / Windows token SID; the daemon serves
+  `RegisterDecisionToken` and `RunElevated` only to root and its own user, and
+  additionally requires a broker-minted single-use `decision_token`, so a stray
+  client that can reach the socket, a sandboxed agent among them, cannot arm or
+  run an elevation through a root daemon, not even as its own uid. A daemon
+  that runs as a user (development, tests) serves that user, so an agent
+  sandboxed as that same user can still reach it; such a daemon must not be
+  carried into a sandbox.
 - **Credential handling**: the broker never persists a password; the fallback
   backend holds only an OS sudo timestamp, dropped on disarm. With a root
   daemon, no credential is transmitted at all.
@@ -733,10 +745,12 @@ These are added to `configuration-keys-inventory.md` and the config JSON schema.
    identity; the daemon stores it in `DecisionTokenTable` and, on the matching
    `RunElevated`, `validate_and_consume`s it — removing the entry on any lookup
    so it is strictly single-use and replay-proof, and refusing a command or
-   identity that does not match the binding. Registration is itself authorized
-   (root or own-uid only, mirroring `authorize_sandbox_launch`), and the daemon
-   additionally refuses to assume an identity it cannot reach (a non-root daemon
-   may only run as its own euid). The HMAC-with-shared-key alternative was
+   identity that does not match the binding. Registration and redemption are
+   served only to root and the daemon's own user (a token records its
+   registrant's uid, re-checked on redemption), the registered identity must
+   pass `authorize_requested_identity`, and the daemon additionally refuses to
+   assume an identity it cannot reach (a non-root daemon may only run as its
+   own euid). The HMAC-with-shared-key alternative was
    rejected: the capability table needs no key distribution and makes
    single-use/binding enforcement a local, auditable property of the daemon.
 3. **Windows `runas` semantics** — `runas /user:` switches identity (not just

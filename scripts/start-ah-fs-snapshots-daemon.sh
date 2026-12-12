@@ -173,7 +173,10 @@ DAEMON_BIN="$TARGET_ROOT/$BUILD_MODE/ah-fs-snapshots-daemon"
 CLI_BIN="$TARGET_ROOT/$BUILD_MODE/ah-fs-snapshots-daemonctl"
 HOST_BIN="${AGENTHARBORFS_FUSE_HOST_BIN:-$TARGET_ROOT/$BUILD_MODE/agentharborfs-fuse-host}"
 INTERPOSE_DAEMON_BIN="${AGENTHARBORFS_INTERPOSE_DAEMON_BIN:-$TARGET_ROOT/$BUILD_MODE/agentharborfs-daemon}"
-RUNTIME_INTERPOSE_DIR="${AGENTHARBORFS_INTERPOSE_RUNTIME_DIR:-$RUNTIME_BASE/agentharborfs-interpose}"
+# The daemon's default interpose runtime directory. Empty unless the caller
+# names one: the daemon then defaults to `<per-user root>/interpose`, the only
+# place it serves (a directory outside the per-user root is refused).
+RUNTIME_INTERPOSE_DIR="${AGENTHARBORFS_INTERPOSE_RUNTIME_DIR:-}"
 
 NEED_SUDO=1
 if [ "$OS_NAME" = "Darwin" ] && [ "$DO_MOUNT" = "0" ]; then
@@ -559,16 +562,43 @@ fi
 # Platform detection - choose mount mode (FUSE on Linux, interpose on macOS)
 AUTOMOUNT="${AGENTHARBORFS_FUSE_AUTOMOUNT:-1}"
 
-# Worktree-isolated mount point: compute BEFORE running sudo.
+# The daemon just started serves a mount point or interpose runtime
+# directory only strictly beneath the caller's per-user root
+# (`<base>/<uid>/`, `/run/agentharborfsd-users/<uid>/` for this root daemon), which
+# it names and makes once it is up (`print-user-root`). Ask the daemon on
+# $SOCKET_PATH, not the default socket: the mount point printed is beneath
+# the root of the daemon this script started. The root and everything above
+# what the daemon hands the caller are the daemon's, so nothing is made here.
+# A daemon that predates per-user roots answers nothing: the former paths.
+# `print-user-root`/`print-mount-point` name the real user's root (SUDO_UID)
+# for the FUSE mount, which passes `--uid "$REAL_UID"`; the interpose mount
+# names this process's uid, so its root is asked for without SUDO_UID.
+USER_ROOT="$("$CLI_BIN" --socket-path "$SOCKET_PATH" print-user-root 2>/dev/null || true)"
+SELF_USER_ROOT="$(env -u SUDO_UID -u SUDO_GID "$CLI_BIN" --socket-path "$SOCKET_PATH" print-user-root 2>/dev/null || true)"
 if [ -n "${AGENTHARBORFS_FUSE_MOUNT_POINT:-}" ]; then
   MOUNT_POINT="$AGENTHARBORFS_FUSE_MOUNT_POINT"
 else
-  MOUNT_POINT="$("$CLI_BIN" print-mount-point)"
+  MOUNT_POINT="$("$CLI_BIN" --socket-path "$SOCKET_PATH" print-mount-point)"
 fi
 
-RUNTIME_INTERPOSE_DIR="${AGENTHARBORFS_INTERPOSE_RUNTIME_DIR:-$RUNTIME_BASE/agentharborfs-interpose}"
+if [ -n "${AGENTHARBORFS_INTERPOSE_RUNTIME_DIR:-}" ]; then
+  RUNTIME_INTERPOSE_DIR="$AGENTHARBORFS_INTERPOSE_RUNTIME_DIR"
+elif [ -n "$SELF_USER_ROOT" ]; then
+  RUNTIME_INTERPOSE_DIR="$SELF_USER_ROOT/interpose-sessions/start-script"
+else
+  RUNTIME_INTERPOSE_DIR="$RUNTIME_BASE/agentharborfs-interpose"
+fi
 
-ah_run_as_real_user mkdir -p -- "$(dirname "$MOUNT_POINT")" "$RUNTIME_INTERPOSE_DIR"
+# Make only what lies outside a per-user root (an explicit path, or the
+# former location an older daemon serves), as the real user: the daemon makes
+# and owns everything beneath a per-user root.
+under_user_root() {
+  local path="$1"
+  { [ -n "$USER_ROOT" ] && [[ "$path" == "$USER_ROOT"/* ]]; } ||
+    { [ -n "$SELF_USER_ROOT" ] && [[ "$path" == "$SELF_USER_ROOT"/* ]]; }
+}
+under_user_root "$MOUNT_POINT" || ah_run_as_real_user mkdir -p -- "$(dirname "$MOUNT_POINT")"
+under_user_root "$RUNTIME_INTERPOSE_DIR" || ah_run_as_real_user mkdir -p -- "$RUNTIME_INTERPOSE_DIR"
 # `allow_other` is required for sandbox tests because the sandbox creates a user
 # namespace with UID remapping. Without `allow_other`, the FUSE kernel module rejects
 # access from the remapped UID. Requires `user_allow_other` in `/etc/fuse.conf`.
@@ -631,10 +661,14 @@ if [ "$AUTOMOUNT" = "1" ]; then
       exit 1
     fi
     # Ensure runtime dir and socket are accessible to the invoking user for
-    # CLI/tests. Not as root: `chown -R` of a path in the developer's
-    # directories follows whatever they planted at it, and the root-owned
-    # copies the agent-iteration drop-in names do not support macOS.
-    if [ "$AS_ROOT" = "1" ]; then
+    # CLI/tests. Under a per-user root the daemon already gave them to the
+    # caller, and the directories above them must stay the daemon's. Never as
+    # root: `chown -R` of a path in the developer's directories follows
+    # whatever they planted at it, and the root-owned copies the
+    # agent-iteration drop-in names do not support macOS.
+    if under_user_root "$RUNTIME_INTERPOSE_DIR"; then
+      :
+    elif [ "$AS_ROOT" = "1" ]; then
       echo "Not changing the owner of $RUNTIME_INTERPOSE_DIR as root; run the unprivileged start script on macOS." >&2
     else
       "${SUDO[@]}" chown -R "$REAL_USER:$REAL_GID" "$RUNTIME_INTERPOSE_DIR" || true
