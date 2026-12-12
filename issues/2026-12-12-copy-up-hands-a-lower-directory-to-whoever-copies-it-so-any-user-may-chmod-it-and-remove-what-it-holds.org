@@ -1,22 +1,25 @@
-#+TITLE: Copy-up hands a lower-layer directory to whoever copies it, so any user may chmod another user's directory and then remove what it holds
+#+TITLE: Copy-up hands a lower-layer object to whoever copies it, so any user may take another user's directory (by a create in it, a chmod, a utimens...) and then remove what it holds
 
 * Issue
   :PROPERTIES:
   :status: open
   :recorded: 2026-12-12
-  :observed_in: agent-harbor @ 1cdacff5a
-  :area: crates/agentharborfs-core/src/vfs.rs (=copy_up_from_lower_in_branch=, =ensure_overlay_copy_up=, =set_mode=, =sanitize_mode_change=, =check_lower_object_removal=)
+  :observed_in: agent-harbor @ fe4704418 (first at 1cdacff5a)
+  :area: crates/agentharborfs-core/src/vfs.rs (=copy_up_from_lower_in_branch=; =ensure_overlay_copy_up= and the operations that call it before their own check: =create=, =mkdir=, =symlink=, =link=, =rename=, =open=, =set_times=, =xattr_set=, =xattr_remove=, =set_mode=, =set_owner=, =truncate=)
   :spec: specs/AgentHarborFS/AgentHarborFS.md § Security and Access Control, § Metadata Initialization in Overlay Mode
-  :kind: security
-  :severity: medium
-  :source: agentharborfs-core three-bug task, item 3 (lower-layer deletes skip the parent check), follow-up, 2026-12-12
+  :kind: divergence
+  :class: security
+  :severity: high
+  :source: agentharborfs-core three-bug task, item 3 (lower-layer deletes skip the parent check), follow-up and its security review (landing-mgr, 2026-12-12)
   :END:
 
 * Observed
 
-  =copy_up_from_lower_in_branch= gives the copy of a lower-layer object to
-  the calling process's user whenever that user does not own the object
-  (=vfs.rs:2927-2935@1cdacff5a=):
+  =copy_up_from_lower_in_branch= gives the copy of a lower-layer object,
+  and of each directory above it that it copies too, to the calling
+  process's user whenever that user does not own the object
+  (=vfs.rs:2927-2935@fe4704418=, the same code as
+  =vfs.rs:2878-2886@f195b080e=):
 
   #+begin_example
   let (effective_uid, effective_gid) = match &user_opt {
@@ -25,50 +28,103 @@
   };
   #+end_example
 
-  =set_mode= copies the object up first (=ensure_overlay_copy_up=,
-  =vfs.rs:15260=) and only then asks =sanitize_mode_change= whether the
-  caller owns it (=vfs.rs:16765-16767=), which the copy now says it does.
-  So a process may change the mode of a lower-layer directory another user
-  owns, make it writable, and then remove what it holds: the parent check
-  that =34c46f7a9= and =1cdacff5a= gave the removal of a lower-only object
-  (=check_lower_object_removal=, =vfs.rs:18079=) judges the directory by
-  its copy, which is the caller's.
+  Every operation that copies through it does so before its own
+  permission check, so the check judges the caller's copy, and passes. The
+  operations, by their copy-up call (=@fe4704418=):
 
-  Both overlay modes do it. In an interpose session an =unlink= alone is
-  refused, since its copy-up (=copy_up_for_move= →
-  =register_lower_copyup_node= → =register_fd_node=, =vfs.rs:2649=) keeps
-  the host's owner; but =set_mode= takes the generic copy-up, which does
-  not. Outside an interpose session every copy-up re-owns, so a removal
-  copies the directory up as the caller's own and the parent check refuses
-  only what the directory's mode refuses its owner too (0555, 0600).
+  - in the directory: =create= (=vfs.rs:9056=), =mkdir= (=:12818=),
+    =symlink= (=create_link=, =:17365=, and =create_link_node_at=,
+    =:17580=), =link= (=:17623=, =:17657=), =rename= (=rename_with=,
+    =:17067=, =:17069=);
+  - on a file in it: =open= for writing (=copy_up_from_lower=, =:9377=),
+    =truncate= (=:16448=);
+  - on the directory itself: =set_times= (=:12622=), =xattr_set=
+    (=:14033=), =xattr_remove= (=:14090=), =set_mode= (=:15289=, then
+    =sanitize_mode_change=, =:16779=, sees the caller as the owner), and
+    =set_owner= (=:4987=).
 
-  The removal changes only the branch (a whiteout), never the host; what
-  the branch hands back (its export, a merge) no longer has the object.
+  The branch-explicit forms copy through =copy_up_lower_object_in_branch=
+  (=resolve_dir_for_new_name_in_branch=, =:18278=; =rename_in_branch_with=,
+  =:18346=), which takes the same copy-up outside an interpose session.
+
+  So another user may take a directory the runner owns, with mode 0755:
+  each of those operations succeeds where it should fail =EACCES= or
+  =EPERM=, and leaves the directory the caller's. From then on a removal
+  in it is judged by that node, which the caller owns, and removes what
+  the directory holds. No =chmod= is needed: a create in the directory is
+  enough. In an interpose session the same holds for every operation but
+  =rename=, whose copy-up (=copy_up_for_move= → =register_lower_copyup_node=
+  → =register_fd_node=) keeps the host's owner.
+
+  A removal by itself no longer hands the directory over. From =1cdacff5a=
+  to =2fb1cf44c= the parent check of a lower-only object's removal
+  (=check_lower_object_removal=) copied the directory up first, so outside
+  an interpose session a plain =unlink= or =rmdir= was enough, and
+  =rmdir_in_branch= judged such a copy too. =fe4704418= judges a
+  directory only the lower layer has by its lower owner and mode and
+  copies nothing up for the check.
+
+  A removal changes only the branch (a whiteout), never the host. What
+  the branch hands back (its export, a merge) no longer has the object. A
+  write through a taken file changes the branch's copy of it.
+
+  Severity =high= by the guide's table: a security failure on a path in
+  use. FUSE branch mounts enforce POSIX permissions
+  (=crates/ah-fs-snapshots-daemon/src/fuse_manager.rs:931-934@2fb1cf44c=:
+  =enforce_posix_permissions = true=, =root_bypass_permissions = false=),
+  and interpose sessions do too.
 
 * Expected
 
   The spec: "On copy-up, initial *mode/owner/ACLs* are cloned from the
-  lower entry", and "When an upper entry is created by *copy-up*,
+  lower entry"
+  (=specs/AgentHarborFS/AgentHarborFS.md:266=, § Security and Access
+  Control), and "When an upper entry is created by *copy-up*,
   AgentHarborFS initializes: =owner_uid=, =owner_gid=, =mode= [...] *from
   the lower object* [...], then applies the operation's requested changes";
-  "*Access checks* on unmodified paths use *lower metadata*"
-  (=specs/AgentHarborFS/AgentHarborFS.md:264-277=). A =chmod= by a user who
-  owns neither the object nor appropriate privileges fails =EPERM=
-  (<https://pubs.opengroup.org/onlinepubs/9799919799/functions/chmod.html>),
-  and copying the object up does not change who owns it.
+  "*Access checks* on unmodified paths use *lower metadata*" (=:274-277=,
+  § Metadata Initialization in Overlay Mode). A create in a directory the
+  caller may not write fails =EACCES=, and a =chmod= or =chown= by a user
+  who owns neither the object nor appropriate privileges fails =EPERM=
+  (<https://pubs.opengroup.org/onlinepubs/9799919799/functions/open.html>,
+  <https://pubs.opengroup.org/onlinepubs/9799919799/functions/chmod.html>,
+  <https://pubs.opengroup.org/onlinepubs/9799919799/functions/chown.html>).
+  Copying an object up changes neither who owns it nor what that allows.
 
 * Evidence
 
-  A probe at =1cdacff5a= (runner root, so the lower tree is root's):
+  The test in * Confirmation, run once at =fe4704418= (runner root, so
+  the lower tree is root's; caller uid 4242; each operation on a fresh
+  overlay and a fresh interpose session). It reports each case in which
+  the operation succeeded, the directory changed owner, or the =unlink=
+  that followed was not refused:
 
   #+begin_example
-  interpose session, shared 0755, caller 4242:
-    chmod(shared, 0777) = Ok(())   stat(shared) = uid 4242, mode 0777
-    unlink(shared/victim.txt) = Ok(())   stat afterwards = NotFound
-  overlay without interpose, locked 0555, caller 1000:
-    chmod(/locked, 0777) = Ok(())   stat(/locked) = uid 1000, mode 0777
-    unlink(/locked/victim.txt) = Ok(())
+  overlay create: Ok(()); owner after: Ok(4242); unlink after: Ok(())
+  interpose create: Ok(()); owner after: Ok(4242); unlink after: Ok(())
+  overlay mkdir: Ok(()); owner after: Ok(4242); unlink after: Ok(())
+  interpose mkdir: Ok(()); owner after: Ok(4242); unlink after: Ok(())
+  overlay symlink: Ok(()); owner after: Ok(4242); unlink after: Ok(())
+  interpose symlink: Ok(()); owner after: Ok(4242); unlink after: Ok(())
+  overlay link: Ok(()); owner after: Ok(4242); unlink after: Ok(())
+  interpose link: Ok(()); owner after: Ok(4242); unlink after: Ok(())
+  overlay rename: Ok(()); owner after: Ok(4242); unlink after: Err(NotFound)
+  overlay open for writing: Ok(()); owner after: Ok(4242); unlink after: Ok(())
+  interpose open for writing: Ok(()); owner after: Ok(4242); unlink after: Ok(())
+  overlay utimens: Ok(()); owner after: Ok(4242); unlink after: Ok(())
+  interpose utimens: Ok(()); owner after: Ok(4242); unlink after: Ok(())
+  overlay setxattr: Ok(()); owner after: Ok(4242); unlink after: Ok(())
+  interpose setxattr: Ok(()); owner after: Ok(4242); unlink after: Ok(())
+  overlay chmod: Ok(()); owner after: Ok(4242); unlink after: Ok(())
+  interpose chmod: Ok(()); owner after: Ok(4242); unlink after: Ok(())
+  overlay chown: Ok(()); owner after: Ok(4242); unlink after: Ok(())
+  interpose chown: Ok(()); owner after: Ok(4242); unlink after: Ok(())
   #+end_example
+
+  (The overlay =rename= moved the file away, hence =NotFound=.) An
+  earlier probe at =1cdacff5a= showed the =chmod= route alone: in an
+  interpose session =chmod(shared, 0777)= then =unlink(shared/victim.txt)=
+  both =Ok(())=, and outside one a plain =unlink= was enough.
 
 * Suggested direction
 
@@ -84,76 +140,164 @@
     whoever makes it);
   - re-owning only objects of the daemon's own uid, never another user's;
   - keeping the re-own and amending the spec to say that the permission
-    checks of lower-layer objects are advisory outside interpose sessions,
-    and closing the =set_mode= route inside them.
+    checks of lower-layer objects are advisory, and closing the routes
+    above where they are not.
 
-  The controls in =src/tests/lower_delete_permissions.rs= that remove a
-  lower object from a 0755 directory the runner owns
-  (=a_lower_file_in_a_writable_directory_is_removed_from_the_view_only=,
-  =a_lower_directory_in_a_writable_directory_is_removed_from_the_view_only=)
-  pass because of the re-own, when the caller (uid 1000) is not the runner;
-  a fix of the first or second kind changes what they may expect.
+  Whichever it is, each operation above should check its own permission
+  against the lower metadata before it copies anything, as
+  =check_lower_object_removal= does since =fe4704418=, so a refused
+  operation leaves no copy behind.
 
 * Related
 
+  - =issues/2026-12-10-copy-up-drops-a-lower-objects-xattrs-and-acls-and-the-first-open-is-checked-only-after-the-copy-up-re-owned-it.org=
+    (=:class: security=): the =open= route, from the open's side.
+  - =issues/2026-12-10-a-read-only-open-of-a-lower-only-file-through-a-branch-copies-it-up-into-the-branch-and-re-owns-it-to-the-reader.org=:
+    a read-only open through a branch takes the same copy-up.
   - =34c46f7a9= fix(agentharborfs-core): check the parent directory before
     deleting a lower-layer file
   - =1cdacff5a= fix(agentharborfs-core): check every removal of a
     lower-layer object
+  - =fe4704418= fix(agentharborfs-core): judge a lower-only directory by
+    its lower owner and mode
 
 * Confirmation
 
-  The test below, =an_interposed_chmod_of_a_directory_another_user_owns_is_refused=
+  The test below, =another_user_may_not_take_a_directory_by_copying_it_up=
   in =crates/agentharborfs-core/src/tests/lower_delete_permissions.rs=,
-  demonstrates the weakness and so is kept here as a patch, not committed.
-  A fix flips it.
+  demonstrates the weakness, so it is kept here as a patch and is not
+  committed. It runs each operation of * Observed except =xattr_remove=
+  and =truncate=, which take the same copy-up. For each it asserts three
+  things:
+  - the operation is refused;
+  - the directory is still the runner's afterwards;
+  - an =unlink= of the file in it is refused =EACCES=.
+  It covers an overlay outside and inside an interpose session, on Unix.
+  A fix of the first or second kind above turns it green, and then it
+  belongs in that file.
 
-  Applies to =1cdacff5a=:
+  Applies to =fe4704418=:
 
   #+begin_src diff
   diff --git a/crates/agentharborfs-core/src/tests/lower_delete_permissions.rs b/crates/agentharborfs-core/src/tests/lower_delete_permissions.rs
-  index 627d84e80c0874be31f7c78e30951eea1f007c6c..07b80329728424bde5b2dc691ae1c4645781a32a 100644
+  index b75d9fb406c1d238beb7a4ca6d85f920fc5a3b84..fce8a7116ff7d1cf002d7ce2d38f1538e6fe236d 100644
   --- a/crates/agentharborfs-core/src/tests/lower_delete_permissions.rs
   +++ b/crates/agentharborfs-core/src/tests/lower_delete_permissions.rs
-  @@ -480,3 +480,29 @@ fn an_interposed_removal_by_the_owner_removes_the_objects_from_the_view() {
+  @@ -518,3 +518,106 @@ fn an_interposed_removal_by_the_owner_removes_the_objects_from_the_view() {
            assert!(empty.is_dir(), "the host's directory is gone");
        }
    }
   +
-  +/// Another user may not change the mode of the runner's directory (POSIX
-  +/// `chmod(2)`, `EPERM`), so may not make it writable to remove what it
-  +/// holds: copying the directory up does not hand it to whoever copies it.
+  +// ── Taking another user's directory by copying it up ─────────────────────
+  +
+  +/// The operations that copy a lower-layer directory up, or an object in it
+  +/// with the directory above it ([`copy_up_route`]).
+  +const COPY_UP_ROUTES: [&str; 10] = [
+  +    "create",
+  +    "mkdir",
+  +    "symlink",
+  +    "link",
+  +    "rename",
+  +    "open for writing",
+  +    "utimens",
+  +    "setxattr",
+  +    "chmod",
+  +    "chown",
+  +];
+  +
+  +/// Run `route` as `pid` on the directory `dir`, which holds `victim.txt`,
+  +/// naming objects through `path`.
+  +fn copy_up_route(
+  +    core: &FsCore,
+  +    pid: &PID,
+  +    path: &dyn Fn(&str) -> PathBuf,
+  +    dir: &str,
+  +    route: &str,
+  +) -> crate::error::FsResult<()> {
+  +    let d = path(dir);
+  +    let inside = |name: &str| path(&format!("{dir}/{name}"));
+  +    let write = OpenOptions {
+  +        read: true,
+  +        write: true,
+  +        ..Default::default()
+  +    };
+  +    let opened = |result: crate::error::FsResult<HandleId>| {
+  +        result.map(|handle| {
+  +            let _ = core.close(pid, handle);
+  +        })
+  +    };
+  +    match route {
+  +        "create" => {
+  +            let create = OpenOptions {
+  +                create: true,
+  +                ..write
+  +            };
+  +            opened(core.create(pid, &inside("new.txt"), &create))
+  +        }
+  +        "mkdir" => core.mkdir(pid, &inside("new"), 0o755),
+  +        "symlink" => core.symlink(pid, "victim.txt", &inside("link")),
+  +        "link" => core.link(pid, &inside("victim.txt"), &inside("hard")),
+  +        "rename" => core.rename(pid, &inside("victim.txt"), &inside("moved.txt")),
+  +        "open for writing" => opened(core.open(pid, &inside("victim.txt"), &write)),
+  +        "utimens" => {
+  +            let times = core.getattr(pid, &d)?.times;
+  +            core.set_times(pid, &d, times)
+  +        }
+  +        "setxattr" => core.xattr_set(pid, &d, "user.probe", b"1"),
+  +        "chmod" => core.set_mode(pid, &d, 0o777),
+  +        "chown" => core.set_owner(pid, &d, other_than_runner(), other_than_runner()),
+  +        _ => unreachable!("{route}"),
+  +    }
+  +}
+  +
+  +/// Another user may not take the runner's 0755 directory: each operation
+  +/// that copies it up is refused (it needs write permission on the
+  +/// directory, or to own the directory or the file), the directory stays
+  +/// the runner's, and so the file in it may still not be removed. A copy-up
+  +/// clones the lower object's owner (`AgentHarborFS.md` § "Copy-up"): it
+  +/// does not hand the object to whoever copies it.
   +#[test]
-  +fn an_interposed_chmod_of_a_directory_another_user_owns_is_refused() {
-  +    let s = Interposed::new(Interposed::other_than_runner(), 0o755);
-  +    let shared = s.path("shared");
-  +    let result = s.core.set_mode(&s.pid, &shared, 0o777);
+  +fn another_user_may_not_take_a_directory_by_copying_it_up() {
+  +    let mut taken = Vec::new();
+  +    let mut record = |session: &str, route: &str, result, owner, unlink| {
+  +        let kept = matches!(owner, Ok(uid) if uid == runner());
+  +        let refused = matches!(unlink, Err(FsError::AccessDenied));
+  +        if !(matches!(result, Err(_)) && kept && refused) {
+  +            taken.push(format!(
+  +                "{session} {route}: {result:?}; owner after: {owner:?}; unlink after: {unlink:?}"
+  +            ));
+  +        }
+  +    };
+  +    for route in COPY_UP_ROUTES {
+  +        let w = Workspace::as_user(other_than_runner());
+  +        let path = |rel: &str| PathBuf::from(format!("/{rel}"));
+  +        let result = copy_up_route(&w.core, &w.pid, &path, "open", route);
+  +        let owner = w.core.getattr(&w.owner, Path::new("/open")).map(|a| a.uid);
+  +        let unlink = w.core.unlink(&w.pid, Path::new("/open/victim.txt"));
+  +        record("overlay", route, result, owner, unlink);
+  +
+  +        let s = Interposed::new(other_than_runner(), 0o755);
+  +        let root = s.ws.path().to_path_buf();
+  +        let path = move |rel: &str| root.join(rel);
+  +        let result = copy_up_route(&s.core, &s.pid, &path, "shared", route);
+  +        let owner = s.core.getattr(&s.pid, &s.path("shared")).map(|a| a.uid);
+  +        let unlink = s.core.unlink(&s.pid, &s.path("shared/victim.txt"));
+  +        record("interpose", route, result, owner, unlink);
+  +    }
   +    assert!(
-  +        matches!(result, Err(FsError::OperationNotPermitted)),
-  +        "chmod of the runner's directory by another user: {result:?}"
+  +        taken.is_empty(),
+  +        "another user took the runner's directory:\n{}",
+  +        taken.join("\n")
   +    );
-  +    let attrs = s.core.getattr(&s.pid, &shared).expect("getattr");
-  +    assert_eq!(
-  +        (attrs.uid, attrs.mode_bits & 0o7777),
-  +        (Interposed::runner(), 0o755),
-  +        "the directory's owner and mode after the refused chmod"
-  +    );
-  +    let result = s.core.unlink(&s.pid, &s.path("shared/victim.txt"));
-  +    assert!(
-  +        matches!(result, Err(FsError::AccessDenied)),
-  +        "unlink in the runner's directory after the chmod: {result:?}"
-  +    );
-  +    s.assert_kept("shared/victim.txt");
   +}
   #+end_src
 
   Run on 2026-12-12, Linux x86_64 (cloud container, rustup stable 1.97.0,
-  no dev shell), at =1cdacff5a= with the patch applied:
+  no dev shell), at =fe4704418= with the patch applied:
 
   #+begin_example
-  $ timeout 900 cargo test -p agentharborfs-core --lib -- tests::lower_delete_permissions::an_interposed_chmod
-  test tests::lower_delete_permissions::an_interposed_chmod_of_a_directory_another_user_owns_is_refused ... FAILED
-  panicked at crates/agentharborfs-core/src/tests/lower_delete_permissions.rs:492:5:
-  chmod of the runner's directory by another user: Ok(())
-  test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 428 filtered out
+  $ timeout 900 cargo test -p agentharborfs-core --lib -- tests::lower_delete_permissions::another_user_may_not_take
+  test tests::lower_delete_permissions::another_user_may_not_take_a_directory_by_copying_it_up ... FAILED
+  another user took the runner's directory: (the 19 lines of * Evidence)
+  test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 430 filtered out
   #+end_example
