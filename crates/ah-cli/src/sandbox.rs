@@ -1618,6 +1618,22 @@ impl SandboxRunArgs {
         // Validate the effective configuration
         effective_config.validate().map_err(|e| anyhow::anyhow!("{}", e))?;
 
+        // A nested sandbox starts by creating a user namespace, which
+        // `containers = false` denies the workload (Local-Sandboxing-on-Linux
+        // §9, §31.1): refused before anything is acquired, with the exit
+        // code and id of a selection refusal, as sandbox-core would refuse
+        // the launch itself.
+        if allow_nested_sandbox && !effective_config.effective_containers() {
+            return Err(crate::sandbox_selection::conflicting_settings(
+                &resolved.spec,
+                "allow-nested-sandbox",
+                "--allow-nested-sandbox yes needs containers = true: a nested sandbox creates \
+                 a user namespace, which --allow-containers no denies the workload"
+                    .to_string(),
+            )
+            .into());
+        }
+
         // Every Linux sandbox has default PID/memory limits, so cgroup
         // enforcement is mandatory even when the caller supplies no explicit
         // limit flags. Delegation happens before preparing a writable
@@ -5576,6 +5592,22 @@ pub fn create_sandbox(args: SandboxArgs) -> Result<sandbox_core::Sandbox> {
         };
         sandbox = sandbox.with_seccomp(seccomp_config);
     }
+
+    // `containers = false` denies the user namespace a rootless container
+    // runtime starts with (Local-Sandboxing-on-Linux §9), on every launch
+    // path built here. The mechanism is sandbox-core's namespace-creation
+    // seccomp filter: the session sandbox's deny-risky filter's namespace
+    // rules alone, installed on the workload right before its `execve`, so
+    // the sandbox's own setup still creates its namespaces. The whole
+    // deny-risky filter would also deny `ptrace` (which `debug = true`
+    // grants), `mount`, `io_uring`, `keyctl` and socket families that
+    // `containers` does not govern. A `user.max_user_namespaces` of 0 in the
+    // sandbox's user namespace was the alternative; it leaves `unshare` of
+    // the other namespace types to the missing capabilities instead of
+    // denying it, and fails with `ENOSPC` rather than `EPERM`. With
+    // `containers = true` nothing is installed and a rootless runtime
+    // creates its user namespace as on the host (§23).
+    sandbox = sandbox.with_namespace_creation_denied(!args.allow_containers);
 
     if args.allow_containers || args.allow_kvm {
         if args.allow_containers && args.allow_kvm {
@@ -10400,9 +10432,14 @@ mod tests {
 
         #[cfg(target_os = "linux")]
         {
+            // Enforced on Linux `local` (namespace creation denied, SBP-M4):
+            // admitted and lowered as given.
             let mut args = sandbox_run_args_for_test();
             args.overrides.allow_containers = Some(false);
-            assert_refused_naming(&args, "nesting.containers");
+            let effective =
+                lowered_for_test(&args, &Default::default(), SandboxHostCapacity::UNKNOWN);
+            assert_eq!(effective.containers, Some(false));
+            effective.validate().expect("explicit containers disable should validate");
             let mut args = sandbox_run_args_for_test();
             args.overrides.allow_vms = Some(false);
             assert_refused_naming(&args, "nesting.vms");
