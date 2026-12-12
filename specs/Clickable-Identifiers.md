@@ -272,34 +272,49 @@ requests, makes the same `Log` event from each with the conversion `ah serve` us
 to the session's event stream. `ah serve` keeps making the events and recognizes nothing; the batches
 name their event as every event-text batch does.
 
-**When tracing fails.** A tracing outage never blocks or fails the agent's command. The recorder's
-bridge takes each request from the shim, answers it, and only queues the notifications (command start,
-output chunk, end, file write) for the upstream bridge; nothing the shim waits on depends on the
-upstream bridge.
+**When tracing fails.** A tracing outage never blocks or fails the agent's command, and never changes
+what the command prints. The recorder's bridge takes each request from the shim, answers it, and
+only queues the notifications (command start, output chunk, end, file write) for the upstream
+bridge; nothing the shim waits on depends on the upstream bridge.
 
 - **The upstream bridge is unreachable** (no listener at its socket, or a refused connection): the
   relay connects when it has a notification to send. A notification whose connection fails is
   dropped; the first failure is logged, and the next notification tries to connect again. The
-  recorder's own events and marks are unaffected.
+  recorder's own events and marks are unaffected. Test:
+  `test_relay_to_an_unreachable_upstream_never_holds_the_shim`
+  (`crates/ah-agents/src/command_trace_bridge.rs`).
 - **The upstream bridge is slow or stalled**: the relay writes over one connection, one
   notification after another, so what reaches `ah serve` is in the order the shim sent it, with
   nothing reordered or coalesced. While a write waits, later notifications queue, at most 1024 of
   them. A notification that finds the queue full is dropped, and the first such drop is logged as a
-  warning, once for the recorder's lifetime. A write has no deadline: a bridge that stops reading
-  holds the relay, every later notification is dropped, and the shim and the agent's command run
-  on at full speed. A write that fails drops its notification and its connection; the next
-  notification reconnects.
+  warning, once for the recorder's lifetime. A connection attempt or a notification's write that
+  takes longer than **5 seconds** fails: the notification and the connection are dropped (the
+  first such stall is logged), and the next notification connects again, so a bridge that stalls
+  loses what came during the stall, not the rest of the session. The shim and the agent's command
+  run on at full speed throughout. Tests: `test_relay_delivers_every_notification_in_order`,
+  `test_relay_to_a_stalled_upstream_never_holds_the_shim_and_drops_past_its_bound` and
+  `test_relay_drops_a_stalled_connection_at_its_deadline_and_reconnects`
+  (`crates/ah-agents/src/command_trace_bridge.rs`).
 - **The recorder exits while a command runs**: the notifications still queued for the upstream
   bridge are lost, so `ah serve` may see a command start with no end. The shim's sends to the
   recorder's closed socket fail without raising `SIGPIPE` in the command (Linux sends with
-  `MSG_NOSIGNAL`; macOS sets `SO_NOSIGPIPE` on the connection), so tracing alone never ends the
-  command; the shim reports each failed send on the command's standard error and the command's
-  later output is not traced. Whether the command itself outlives the recorder is the PTY's
-  business: the recorder's exit hangs up the agent's terminal.
+  `MSG_NOSIGNAL`; macOS sets `SO_NOSIGPIPE` on the connection). A failed send drops the shim's
+  connection, and its next event connects again, which fails fast while nothing listens. The shim
+  reports the first failed send, and the first failed connection, once per process in its own log
+  (written only when `AH_CMDTRACE_LOG` asks for it), never on the command's output: the command's
+  standard output and standard error are byte-identical to an untraced run. Whether the command
+  itself outlives the recorder is the PTY's business: the recorder's exit hangs up the agent's
+  terminal. Tests: `a_write_to_a_closed_trace_connection_never_raises_sigpipe`
+  (`crates/ah-command-trace-client/src/io_trait.rs`),
+  `a_signal_path_write_to_a_closed_trace_connection_never_raises_sigpipe`
+  (`crates/ah-command-trace-shim/src/signal_safe.rs`) and
+  `a_traced_command_keeps_its_output_when_its_bridge_goes_away`
+  (`crates/ah-command-trace-e2e-tests/tests/shim_bridge_loss.rs`).
 - **The recorder's own annotation of relayed output** reads the same notifications from a bounded
   in-process channel (1024 events). An annotation that falls further behind skips the oldest
   output, which is then unmarked, and logs how much it skipped; the relay and the shim never wait
-  for it.
+  for it. Test: `test_relayed_command_output_annotation_skips_what_falls_past_its_bound`
+  (`crates/ah-tui/src/record/native_event_annotation_tests.rs`).
 
 ### The registry
 
