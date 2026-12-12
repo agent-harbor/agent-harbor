@@ -1,0 +1,173 @@
+#+TITLE: SECURITY: the daemon still scopes an agent's desktop capability by the caller's own app claim until the scope policy is wired in (#515, fleet half)
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-12
+  :observed_in: agent-harbor =agents= @ 033f783bd8
+  :area: crates/ah-server/src/desktop_input.rs (Capability::allows, DesktopService::mint_capability, DesktopService::handle), crates/ah-server/src/rpc/server.rs (mint_desktop_capability), crates/ah-server/tests/desktop_rpc_authorization.rs, crates/ah-cli/src/daemon/desktop_input.rs (NativeMacBackend), crates/ah-cli/src/use_cmd/desktop/
+  :spec: =specs/Computer-Use/Computer-Use.md= "Application scope enforcement"
+  :severity: high (latent: nothing mints an agent capability in production; consent is =DenyConsent=)
+  :class: security
+  :security: true
+  :source: #515; docs/audits/2026-12-10-threat-audit-tm-ah-computer-use.md, deferred item 4
+  :END:
+
+* Summary
+
+  #515: a desktop capability's application scope is cosmetic. Commit
+  10e522ae93 (=fix(desktop): decide desktop capability scope on the
+  OS-reported target=) adds the policy in =ah-core=
+  (=ah_core::desktop_input::scope=): the decision on the OS-reported target,
+  every verb, the capture directory, the bound endpoint and the mint guard,
+  with its tests. Its daemon half is not applied, because that session could
+  not build =ah-server= or =ah-cli=. Until it is applied, the daemon still
+  decides on the request's own =app= field.
+
+  Actor: an agent holding a desktop capability scoped to one application.
+  Gain, once agent capabilities are minted:
+  - input into any window, by claiming the scoped application;
+  - captures written to any path the daemon can write;
+  - the daemon pointed at any WebDriver endpoint.
+
+* Observed
+
+  At 033f783bd8:
+  - =crates/ah-server/src/desktop_input.rs:727-731= (=Capability::allows=)
+    admits a request when =op.app()= is in the scope. =op.app()= is the
+    caller's field.
+  - The native backend's =click=, =type=, =key=, =scroll= and =drag= ignore
+    =app= and post to the HID event tap
+    (=crates/ah-cli/src/daemon/desktop_input.rs=).
+  - =screenshot= and =record= write the caller's =output= path, after
+    =create_dir_all= of its parent and =remove_file= of the path.
+  - =action=, =focus= and the tree verbs connect to the caller's
+    =target.endpoint=, or start an Appium server there.
+  - =mint_capability= (874-913) validates neither =apps= nor any enforcement.
+
+* Expected
+
+  As =specs/Computer-Use/Computer-Use.md= "Application scope enforcement"
+  points 1 to 7 describe: decide on what the OS reports, for every verb; act
+  only within the admission; capture only into the capability's directory;
+  bind the endpoint; mint nothing without enforcement.
+
+* Remaining work: =ah-server= (patch)
+
+  The patch beside this file,
+  =2026-12-12-the-daemon-still-scopes-agent-desktop-capabilities-by-the-callers-app-claim-until-the-scope-policy-is-wired-security.ah-server.patch=,
+  applies to 10e522ae93 (=git apply=). It was written in a session that may
+  not build =ah-server=, so it has passed =rustfmt --check= and nothing
+  else. Build and test it before landing. It does the following:
+  - =DesktopBackend= gains =scope_enforcement=, =captures_root=,
+    =accessibility_endpoint=, =resolve= and =act_admitted=. Each default
+    refuses, so =NativeMacBackend= keeps compiling and mints nothing (fail
+    closed) until the native half below lands.
+  - =Capability= holds a =CapabilityScope=. =allows= checks the verb class
+    only.
+  - =mint_capability= calls =mint_guard= first, then requires a captures
+    root. It mints the scope with the capture directory
+    =<root>/capability-<first 32 hex of the token digest>=.
+  - =handle=, for an agent, after consent and launch readiness and before
+    =commit=: =check_request=, then =backend.resolve=, then =scope.admit=.
+    Every refusal is =not-authorized=, with the policy's message. The action
+    is =act_admitted=.
+  - The consent question names the scope's ids. The audit line names the
+    OS-reported ids (=Admission.apps=), never the claim.
+  - =FakeBackend= scripts the OS (=set_targets=, =set_running=), declares the
+    literal version 1, has =without_scope_enforcement()=, and records each
+    admission on its =FakeCall=.
+  - =tests/desktop_rpc_authorization.rs=:
+    - The =screenshot()= fixture writes a bare name.
+    - The scoped-tree test now scripts OS owners and uses bundle ids.
+    - New attack tests in =mod application_scope=:
+      - a claim the OS contradicts is refused;
+      - input into an out-of-scope window is refused, and admitted input is
+        bound to the OS pid;
+      - an agent capture to an arbitrary path is refused;
+      - nothing is minted without enforcement.
+
+  Run, on the patched tree:
+  - =just test-rust-package-focused ah-server desktop=;
+  - =just test-rust-package ah-cli desktop_daemon_boundary=, which uses
+    =FakeBackend=;
+  - =cargo clippy -p ah-server --all-targets -- -D warnings=.
+
+  Prove each new test: revert the service change (=Capability::allows=,
+  =mint_capability=, =handle=) but keep the =FakeBackend= additions, and
+  watch the test fail.
+
+* Remaining work: =ah-cli= native backend (macOS)
+
+  Declare =scope_enforcement() = Some(1)=, as a literal, only once all of the
+  following holds:
+  - *Resolve from the OS*, for each =scope::reach= kind:
+    - the window under a point: =CGWindowListCopyWindowInfo= front to back,
+      first on-screen window containing the point, its
+      =kCGWindowOwnerPID=;
+    - keyboard focus: the system-wide AX focused application, or
+      =NSWorkspace.frontmostApplication=;
+    - the tree owner: the pid of the AX application element the tree is read
+      from;
+    - a window's owner: from its window id;
+    - running applications: =NSRunningApplication= with =bundleIdentifier=.
+
+    Map each to =OsApp { pid, app_id: bundle id }=. Never take the request's
+    =app= as the target.
+  - *Act within the admission*:
+    - Post input with =CGEventPostToPid= to the admitted pid, never to
+      =kCGHIDEventTap=.
+    - Under a scope, refuse a =drag= whose two ends resolve to different
+      processes: a drag cannot be posted to two pids.
+    - =action=, =focus= and =set_value= run in WebDriverAgentMac through
+      XCTest's system-wide event synthesis, so they cannot be posted to a
+      pid. Select the Mac2 application by the exact bundle id in
+      =Admission.apps=, never by the display-name substring of
+      =crates/ah-cli/src/use_cmd/desktop/macos_substrate.rs:839-853=. Then
+      read the tree owner again immediately before acting, and refuse if it
+      changed.
+    - Filter =windows= and =list-apps= with =Reached::retain=.
+    - Capture under =Reached::Only= with a window capture
+      (=screencapture -l <windowid>= or ScreenCaptureKit's application
+      filter), never the screen.
+  - *Captures*:
+    - The captures root is =<daemon state>/desktop-captures=. Create each
+      capability's directory with =mkdir= (mode 0700), not =create_dir_all=,
+      and open it =O_DIRECTORY|O_NOFOLLOW=.
+    - Capture to a daemon-private staging path on the same file system, then
+      =scope::place_capture=, or =linkat= relative to the directory handle,
+      which also protects the components above it.
+    - For an agent, never =remove_file= or =create_dir_all= anything on the
+      request's path.
+    - Remove the directory when the capability expires or is revoked.
+  - *The endpoint*: use =Admission.endpoint= both to connect and for
+    =internal-session-host --endpoint=. For an agent, never look a session up
+    in the registry, named or default. The default-session walk in
+    =crates/ah-automation-sessions/src/lib.rs:749-782= and
+    =endpoint_from_entity= (=crates/ah-cli/src/use_cmd/desktop/session.rs:2331-2344=)
+    both substitute the recorded endpoint.
+  - *Do not exit the daemon*: =resolve_target_session=
+    (=crates/ah-cli/src/use_cmd/desktop/session.rs:2026-2034=) calls
+    =std::process::exit= on an unknown session name. Inside the daemon that
+    ends the daemon. Return an error instead. The policy now refuses a named
+    session for an agent, but the user's own client still reaches this.
+  - =service_for_this_daemon= passes the captures root.
+
+* Open decisions
+
+  - An application id is what the application declares (=CFBundleIdentifier=).
+    A re-signed copy of Terminal can declare =com.apple.Notes=. Should a
+    scope also pin the code-signing identity (team id or designated
+    requirement)?
+  - An unscoped capability's admission is =Reached::Any=. The claim is
+    verified at decision time but delivery is not bound to the pid. Should it
+    be?
+  - Per-session endpoints: the mint wire (=MintDesktopCapabilityRequest=) has
+    no endpoint field, so a capability binds the backend's endpoint for the
+    session (by default =http://127.0.0.1:4723=).
+
+* Related
+
+  - issues/2026-12-12-an-agent-sandbox-with-network-reaches-the-loopback-appium-endpoint-and-drives-the-desktop-without-the-daemon-security.org:
+    the policy binds what the daemon does. An agent that reaches Appium
+    itself bypasses it.

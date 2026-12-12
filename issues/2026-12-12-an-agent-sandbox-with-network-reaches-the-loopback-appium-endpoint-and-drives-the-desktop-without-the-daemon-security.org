@@ -1,0 +1,60 @@
+#+TITLE: SECURITY: an agent sandbox with network reaches the loopback Appium endpoint and drives the desktop without the daemon
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-12
+  :observed_in: agent-harbor =agents= @ 033f783bd8 (code reading during the #515 fix; not run)
+  :area: crates/ah-cli/src/sandbox.rs (macOS Seatbelt profile, loopback ports), crates/ah-cli/src/use_cmd/desktop/macos_appium.rs
+  :spec: =specs/Computer-Use/Computer-Use.md= "Application scope enforcement" (the limits after point 7)
+  :kind: divergence
+  :severity: high (once agent sandboxes run on a Mac with a desktop session)
+  :class: security
+  :security: true
+  :source: independent review of the #515 scope policy, 2026-12-12
+  :END:
+
+* Summary
+
+  Every check on an agent's desktop request lives in the daemon: capability,
+  application scope, consent, kill switch and audit. The accessibility
+  automation itself runs in an Appium server with the Mac2 driver, at
+  =http://127.0.0.1:4723= by default, and in WebDriverAgentMac on its own
+  loopback port. Neither authenticates its client.
+
+  A sandboxed agent whose profile allows the network can reach both servers
+  directly. It can create a session for any bundle id and type, click or read
+  accessibility trees, and the daemon never sees it.
+
+* Observed
+
+  =crates/ah-cli/src/sandbox.rs:3157-3171@033f783bd8=: with =allow_network=,
+  the macOS profile denies one loopback port, the daemon's main REST port
+  (=deny_loopback_tcp_port=), "SDS5". Every other loopback port stays
+  connectable, including the Appium and WebDriverAgentMac ports.
+
+* Expected
+
+  An agent cannot reach any desktop automation server except through the
+  daemon. Either:
+  - deny those loopback ports in every agent sandbox, as the REST port is
+    denied; or
+  - put the servers behind an authenticated proxy, or a unix socket only the
+    daemon can open.
+
+* Related
+
+  - issues/2026-12-12-the-daemon-still-scopes-agent-desktop-capabilities-by-the-callers-app-claim-until-the-scope-policy-is-wired-security.org
+    (#515): binding the endpoint limits only what the daemon connects to.
+
+* Confirmation
+
+  Not yet demonstrated. It is demonstrated by a macOS test that:
+  1. starts an Appium Mac2 server on a loopback port;
+  2. launches a sandboxed child with =allow_network=;
+  3. has the child =POST /session= with ={"capabilities": {"alwaysMatch":
+     {"platformName": "mac", "appium:automationName": "mac2",
+     "appium:bundleId": "com.apple.TextEdit"}}}= and then read the tree.
+
+  The test fails while the request succeeds. On a fixed tree the connection
+  is refused.

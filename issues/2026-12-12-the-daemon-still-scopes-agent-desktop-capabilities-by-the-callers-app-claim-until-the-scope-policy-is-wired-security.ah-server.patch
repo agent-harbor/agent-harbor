@@ -1,0 +1,839 @@
+diff --git a/crates/ah-server/src/desktop_input.rs b/crates/ah-server/src/desktop_input.rs
+index 8613dd7944..880fbfd3aa 100644
+--- a/crates/ah-server/src/desktop_input.rs
++++ b/crates/ah-server/src/desktop_input.rs
+@@ -19,9 +19,15 @@
+ //! 2. The kill switch: `stop-all` revokes every capability and refuses input
+ //!    until `resume`. Only the user's own client may send either.
+ //! 3. An agent presents a capability minted for its session, which allows the
+-//!    verb and the application, has not expired, and was not revoked. The
+-//!    user is asked to consent once per session, and the answer is remembered
+-//!    for that session only.
++//!    verb's class, has not expired, and was not revoked. The user is asked to
++//!    consent once per session, and the answer is remembered for that session
++//!    only. Then the application scope: the backend reads from the OS which
++//!    processes the request would reach ([`DesktopBackend::resolve`]), and
++//!    [`ah_core::desktop_input::scope`] admits it only inside the capability's
++//!    applications, endpoint and capture directory. The backend acts within
++//!    that admission ([`DesktopBackend::act_admitted`]). A capability is
++//!    minted only by a backend that declares scope enforcement
++//!    ([`DesktopBackend::scope_enforcement`]).
+ //! 4. The per-session rate limit (a token bucket).
+ //! 5. The visible indicator: the first input after thirty seconds idle.
+ //! 6. The backend performs the action. Each request is audited, with the
+@@ -33,9 +39,14 @@
+ //! here calls an OS input API.
+ 
+ use std::collections::{HashMap, HashSet};
++use std::path::PathBuf;
+ use std::sync::{Arc, Mutex};
+ use std::time::{Duration, Instant};
+ 
++use ah_core::desktop_input::scope::{
++    Admission, CapabilityScope, DEFAULT_ACCESSIBILITY_ENDPOINT, OsApp, Reach, Resolution,
++    ScopeRefusal, mint_guard, reach,
++};
+ use ah_core::desktop_input::{
+     CAPABILITY_VERBS, CODE_BACKEND_UNAVAILABLE, CODE_BAD_REQUEST, CODE_GRANT_MISSING,
+     CODE_INTERNAL, CODE_KILL_SWITCH, CODE_NOT_AUTHORIZED, CODE_RATE_LIMITED, DesktopClass,
+@@ -206,9 +217,59 @@ pub trait DesktopBackend: Send + Sync {
+     /// the prompt is raised. Implementations must not block on the user.
+     fn request_grant(&self, grant: Grant) -> RequestOutcome;
+ 
+-    /// Perform one desktop verb and return its result: the line the CLI prints
+-    /// and, for the verbs that read, the data.
++    /// Perform one desktop verb for the user's own client and return its
++    /// result: the line the CLI prints and, for the verbs that read, the data.
+     async fn act(&self, op: &DesktopOp) -> Result<DesktopOutput, DesktopBackendError>;
++
++    /// The application scope enforcement this backend implements: the version
++    /// of `ah_core::desktop_input::scope` whose resolutions [`Self::resolve`]
++    /// produces and whose admissions [`Self::act_admitted`] applies, written as
++    /// a literal (never the policy's `SCOPE_ENFORCEMENT_VERSION`, which would
++    /// follow every bump untaught). `None`, the default, for a backend built
++    /// without it: the service then mints no agent capability
++    /// (`ah_core::desktop_input::scope::mint_guard`).
++    fn scope_enforcement(&self) -> Option<u32> {
++        None
++    }
++
++    /// The daemon-owned directory below which each capability's capture
++    /// directory lies (`<daemon state>/desktop-captures`). `None`, the default,
++    /// refuses every mint as well.
++    fn captures_root(&self) -> Option<PathBuf> {
++        None
++    }
++
++    /// The accessibility endpoint a capability for `session_id` is bound to.
++    fn accessibility_endpoint(&self, _session_id: &str) -> String {
++        DEFAULT_ACCESSIBILITY_ENDPOINT.to_string()
++    }
++
++    /// Read from the OS, immediately before acting, which processes `op` would
++    /// reach, in the form `scope::reach(op)` names: the owner of the window
++    /// under each point, the application holding keyboard focus, the owner of
++    /// the accessibility tree or of the window, or the running applications,
++    /// each with its pid and OS-reported application id. Never the request's
++    /// `app`. The default refuses.
++    fn resolve(&self, _op: &DesktopOp) -> Result<Resolution, DesktopBackendError> {
++        Err(DesktopBackendError::Unavailable(
++            "this desktop backend does not resolve application scope".to_string(),
++        ))
++    }
++
++    /// Perform one desktop verb for an agent within `admission`: deliver input
++    /// only to the admitted processes (to the pid where the platform can),
++    /// read, list and capture only theirs, use the admitted endpoint, and put a
++    /// capture only at the admitted output with `scope::place_capture`. The
++    /// default refuses.
++    async fn act_admitted(
++        &self,
++        _op: &DesktopOp,
++        _admission: &Admission,
++    ) -> Result<DesktopOutput, DesktopBackendError> {
++        Err(DesktopBackendError::Unavailable(
++            "this desktop backend does not act within an application scope".to_string(),
++        ))
++    }
+ }
+ 
+ /// Whether this daemon is the process a desktop request may be served by
+@@ -265,6 +326,14 @@ pub struct FakeBackend {
+     /// The data a verb answers with, keyed by the verb's name. A verb with no
+     /// entry answers with its line and no data.
+     outputs: Mutex<HashMap<&'static str, serde_json::Value>>,
++    /// Whether the fake declares scope enforcement (it does unless a test
++    /// builds it [`FakeBackend::without_scope_enforcement`]).
++    enforces_scope: bool,
++    /// What the fake's OS reports for every target of a targeted verb; `None`
++    /// reports no owner for each target.
++    targets: Mutex<Option<Vec<Option<OsApp>>>>,
++    /// What the fake's OS reports as running, for listings and captures.
++    running: Mutex<Vec<OsApp>>,
+ }
+ 
+ /// One grant prompt request the fake received: the process that made it (the
+@@ -275,11 +344,13 @@ pub struct FakeGrantRequest {
+     pub grant: Grant,
+ }
+ 
+-/// One action the fake performed: the process that performed it, and the verb.
++/// One action the fake performed: the process that performed it, the verb,
++/// and, for an agent, the admission it was performed within.
+ #[derive(Clone, Debug, PartialEq)]
+ pub struct FakeCall {
+     pub caller_pid: u32,
+     pub op: DesktopOp,
++    pub admission: Option<Admission>,
+ }
+ 
+ impl FakeBackend {
+@@ -290,7 +361,21 @@ impl FakeBackend {
+ 
+     /// A backend whose two grants are as given.
+     pub fn with_grants(accessibility: GrantState, screen_recording: GrantState) -> Arc<Self> {
+-        Arc::new(Self {
++        Arc::new(Self::build(accessibility, screen_recording, true))
++    }
++
++    /// A granted backend that declares no scope enforcement, as a backend
++    /// built without it would: the service must mint no capability for it.
++    pub fn without_scope_enforcement() -> Arc<Self> {
++        Arc::new(Self::build(GrantState::Granted, GrantState::Granted, false))
++    }
++
++    fn build(
++        accessibility: GrantState,
++        screen_recording: GrantState,
++        enforces_scope: bool,
++    ) -> Self {
++        Self {
+             accessibility: Mutex::new(accessibility),
+             screen_recording: Mutex::new(screen_recording),
+             calls: Mutex::new(Vec::new()),
+@@ -298,7 +383,21 @@ impl FakeBackend {
+             granted_on_prompt: Mutex::new(HashSet::new()),
+             asked: Mutex::new(HashSet::new()),
+             outputs: Mutex::new(HashMap::new()),
+-        })
++            enforces_scope,
++            targets: Mutex::new(None),
++            running: Mutex::new(Vec::new()),
++        }
++    }
++
++    /// Script what the OS reports for each target of a targeted verb (the
++    /// window under the point, the focused application, the tree owner).
++    pub fn set_targets(&self, targets: Vec<Option<OsApp>>) {
++        *lock(&self.targets) = Some(targets);
++    }
++
++    /// Script the running applications the OS reports.
++    pub fn set_running(&self, running: Vec<OsApp>) {
++        *lock(&self.running) = running;
+     }
+ 
+     /// Make `grant` given once its prompt is raised, as the user answering the
+@@ -371,6 +470,49 @@ impl DesktopBackend for FakeBackend {
+     }
+ 
+     async fn act(&self, op: &DesktopOp) -> Result<DesktopOutput, DesktopBackendError> {
++        self.perform(op, None)
++    }
++
++    fn scope_enforcement(&self) -> Option<u32> {
++        // The literal version this fake implements, never the policy's
++        // constant: a bump of the policy stops it until it is taught the change.
++        self.enforces_scope.then_some(1)
++    }
++
++    fn captures_root(&self) -> Option<PathBuf> {
++        // Only the path's form is checked at the mint; the fake writes nothing.
++        Some(std::env::temp_dir().join("ah-fake-desktop-captures"))
++    }
++
++    fn resolve(&self, op: &DesktopOp) -> Result<Resolution, DesktopBackendError> {
++        match reach(op) {
++            Reach::Targets(kinds) => Ok(Resolution::Targets(
++                lock(&self.targets).clone().unwrap_or_else(|| vec![None; kinds.len()]),
++            )),
++            Reach::Across => Ok(Resolution::Running(lock(&self.running).clone())),
++            Reach::KillSwitch => Err(DesktopBackendError::Unavailable(
++                "the kill switch reaches no application".to_string(),
++            )),
++        }
++    }
++
++    async fn act_admitted(
++        &self,
++        op: &DesktopOp,
++        admission: &Admission,
++    ) -> Result<DesktopOutput, DesktopBackendError> {
++        self.perform(op, Some(admission.clone()))
++    }
++}
++
++impl FakeBackend {
++    /// The fake's action: refused without its grant, otherwise recorded with
++    /// the admission it was performed within.
++    fn perform(
++        &self,
++        op: &DesktopOp,
++        admission: Option<Admission>,
++    ) -> Result<DesktopOutput, DesktopBackendError> {
+         let grant = grant_for(op);
+         let state = self.state_of(grant);
+         if state != GrantState::Granted {
+@@ -379,6 +521,7 @@ impl DesktopBackend for FakeBackend {
+         lock(&self.calls).push(FakeCall {
+             caller_pid: std::process::id(),
+             op: op.clone(),
++            admission,
+         });
+         let message = fake_message(op);
+         Ok(match lock(&self.outputs).get(op.verb()) {
+@@ -541,7 +684,7 @@ pub struct ConsentRequest {
+     pub session_id: String,
+     /// The agent's label, from the capability's mint.
+     pub agent: String,
+-    /// The applications the capability names (empty: any).
++    /// The application ids the capability's scope names (empty: any).
+     pub apps: Vec<String>,
+ }
+ 
+@@ -706,7 +849,9 @@ pub struct CapabilitySpec {
+     pub agent: String,
+     /// `read`, `input`, or both.
+     pub verbs: Vec<String>,
+-    /// Applications it may target; empty allows any.
++    /// Application ids (bundle identifiers on macOS) it may reach, compared
++    /// exactly with what the OS reports for each request's targets; empty
++    /// allows any.
+     pub apps: Vec<String>,
+     pub ttl: Duration,
+ }
+@@ -716,22 +861,33 @@ struct Capability {
+     session_id: String,
+     agent: String,
+     verbs: Vec<String>,
+-    apps: Vec<String>,
++    /// The applications, accessibility endpoint and capture directory the
++    /// capability is confined to. Only `CapabilityScope::mint`, behind the
++    /// enforcement guard, constructs one.
++    scope: CapabilityScope,
+     expires_at: Instant,
+ }
+ 
+ impl Capability {
+-    /// Whether this capability admits `op`: its class is one the verbs name
+-    /// (`capability_admits`), and its application scope, if any, names the
+-    /// application the operation targets.
++    /// Whether this capability's verbs admit `op`'s class
++    /// (`capability_admits`). The application scope is not decided here, on
++    /// the request's `app`, but by [`DesktopService::admit_scope`], on what the
++    /// OS reports the request would reach.
+     fn allows(&self, op: &DesktopOp) -> bool {
+-        let class_ok = capability_admits(&self.verbs, op.class());
+-        let app_ok = self.apps.is_empty()
+-            || op.app().is_some_and(|app| self.apps.iter().any(|allowed| allowed == app));
+-        class_ok && app_ok
++        capability_admits(&self.verbs, op.class())
+     }
+ }
+ 
++/// The name of a capability's capture directory below the backend's captures
++/// root: derived from the digest the capability is stored under, so the token
++/// itself never reaches the file system.
++fn capture_dir_name(token_digest: &str) -> String {
++    format!(
++        "capability-{}",
++        token_digest.get(..32).unwrap_or(token_digest)
++    )
++}
++
+ /// The digest a capability is stored under. The token itself is never kept.
+ fn digest(token: &str) -> String {
+     hex::encode(Sha256::digest(token.as_bytes()))
+@@ -869,9 +1025,18 @@ impl DesktopService {
+     ///
+     /// # Errors
+     ///
+-    /// Refuses an empty session, an unknown verb, no verb, a lifetime outside
+-    /// `1 s ..= 24 h`, and any mint while the kill switch is on.
++    /// Refuses any mint while the backend declares no application scope
++    /// enforcement (#515) or has no captures root, then an empty session, an
++    /// unknown verb, no verb, a lifetime outside `1 s ..= 24 h`, an application
++    /// id the scope cannot compare exactly, and any mint while the kill switch
++    /// is on.
+     pub fn mint_capability(&self, spec: CapabilitySpec) -> Result<String, String> {
++        // #515: no agent capability exists unless the backend enforces its
++        // application scope; a build without enforcement fails closed here.
++        mint_guard(self.backend.scope_enforcement()).map_err(|refusal| refusal.to_string())?;
++        let Some(captures_root) = self.backend.captures_root() else {
++            return Err("this daemon has no directory for desktop captures".to_string());
++        };
+         if spec.session_id.trim().is_empty() {
+             return Err("a capability names a session".to_string());
+         }
+@@ -892,13 +1057,21 @@ impl DesktopService {
+             return Err("the desktop kill switch is on; run `ah desktop resume`".to_string());
+         }
+         let token = new_token();
++        let key = digest(&token);
++        let scope = CapabilityScope::mint(
++            self.backend.scope_enforcement(),
++            &spec.apps,
++            &self.backend.accessibility_endpoint(&spec.session_id),
++            &captures_root.join(capture_dir_name(&key)),
++        )
++        .map_err(|refusal| refusal.to_string())?;
+         state.capabilities.insert(
+-            digest(&token),
++            key,
+             Capability {
+                 session_id: spec.session_id.clone(),
+                 agent: spec.agent.clone(),
+                 verbs: spec.verbs,
+-                apps: spec.apps,
++                scope,
+                 expires_at: now + spec.ttl,
+             },
+         );
+@@ -969,46 +1142,93 @@ impl DesktopService {
+             return Err(refusal);
+         }
+ 
++        // #515: an agent acts only within its capability's application scope,
++        // decided on what the OS reports the request would reach. This runs
++        // before `commit`, so a refused request spends no budget and raises
++        // no indicator.
++        let admission = match caller {
++            Caller::User => None,
++            Caller::Agent => match self.admit_scope(session_id, capability, &op) {
++                Ok(admission) => Some(admission),
++                Err(refusal) => {
++                    self.audit(session_id, caller.label(), &op, Err(&refusal), facts.pid);
++                    return Err(refusal);
++                }
++            },
++        };
++
+         // The last check before the backend, under one lock: the kill switch,
+         // the capability and the consent are all re-read here, because the
+         // consent question may have waited on the user while the user stopped
+         // desktop automation.
+         if let Err(refusal) = self.commit(caller, session_id, capability, &op) {
+-            self.audit(session_id, caller.label(), &op, Err(&refusal), facts.pid);
++            self.audit_admitted(
++                session_id,
++                caller,
++                &op,
++                Err(&refusal),
++                facts.pid,
++                &admission,
++            );
+             return Err(refusal);
+         }
+ 
+-        match self.backend.act(&op).await {
++        let acted = match &admission {
++            Some(admission) => self.backend.act_admitted(&op, admission).await,
++            None => self.backend.act(&op).await,
++        };
++        match acted {
+             Ok(output) => {
+-                self.audit(
++                self.audit_admitted(
+                     session_id,
+-                    caller.label(),
++                    caller,
+                     &op,
+                     Ok(op.text_len()),
+                     facts.pid,
++                    &admission,
+                 );
+                 Ok(output)
+             }
+             Err(error) => {
+-                let refusal = match error {
+-                    DesktopBackendError::MissingGrant(grant) => DesktopRefusal {
+-                        code: CODE_GRANT_MISSING,
+-                        grant: Some(grant),
+-                        message: grant_missing_message(grant),
+-                    },
+-                    DesktopBackendError::Unavailable(message) => {
+-                        DesktopRefusal::new(CODE_BACKEND_UNAVAILABLE, message)
+-                    }
+-                    DesktopBackendError::Failed(message) => {
+-                        DesktopRefusal::new(CODE_INTERNAL, message)
+-                    }
+-                };
+-                self.audit(session_id, caller.label(), &op, Err(&refusal), facts.pid);
++                let refusal = backend_refusal(error);
++                self.audit_admitted(
++                    session_id,
++                    caller,
++                    &op,
++                    Err(&refusal),
++                    facts.pid,
++                    &admission,
++                );
+                 Err(refusal)
+             }
+         }
+     }
+ 
++    /// The application scope check for an agent (#515): the backend reads from
++    /// the OS which processes `op` would reach, and the capability's scope
++    /// admits or refuses that. The request's `app` is only a claim the OS must
++    /// confirm. Every refusal is `not-authorized`.
++    fn admit_scope(
++        &self,
++        session_id: &str,
++        capability: &str,
++        op: &DesktopOp,
++    ) -> Result<Admission, DesktopRefusal> {
++        let scope = {
++            let state = lock(&self.state);
++            check_capability(&state, self.clock.now(), session_id, capability, op)?
++                .scope
++                .clone()
++        };
++        let refused =
++            |refusal: ScopeRefusal| DesktopRefusal::new(CODE_NOT_AUTHORIZED, refusal.to_string());
++        // The rules that need only the request first: resolving an
++        // accessibility verb contacts its endpoint.
++        scope.check_request(op).map_err(refused)?;
++        let resolution = self.backend.resolve(op).map_err(backend_refusal)?;
++        scope.admit(op, &resolution).map_err(refused)
++    }
++
+     /// The kill switch's state change. `stop` revokes every capability and
+     /// forgets every consent, so the next agent input asks again.
+     fn set_killed(&self, stop: bool) -> String {
+@@ -1047,7 +1267,7 @@ impl DesktopService {
+             let entry = check_capability(&state, self.clock.now(), session_id, capability, op)?;
+             (
+                 entry.agent.clone(),
+-                entry.apps.clone(),
++                entry.scope.apps().names(),
+                 state.consented.contains(session_id),
+             )
+         };
+@@ -1138,7 +1358,8 @@ impl DesktopService {
+     }
+ 
+     /// One audit record. `outcome` is `Ok` with the typed text's length, if
+-    /// any, or `Err` with the refusal.
++    /// any, or `Err` with the refusal. The application is the request's own
++    /// `app`, which is all there is before a scope admission.
+     fn audit(
+         &self,
+         session_id: &str,
+@@ -1146,6 +1367,45 @@ impl DesktopService {
+         op: &DesktopOp,
+         outcome: Result<Option<usize>, &DesktopRefusal>,
+         peer_pid: Option<i32>,
++    ) {
++        self.write_audit(
++            session_id,
++            caller,
++            op,
++            outcome,
++            peer_pid,
++            op.app().map(str::to_string),
++        );
++    }
++
++    /// The audit record of a request past the scope admission: for an agent it
++    /// names the application ids the OS reported (#515), never the claim.
++    fn audit_admitted(
++        &self,
++        session_id: &str,
++        caller: Caller,
++        op: &DesktopOp,
++        outcome: Result<Option<usize>, &DesktopRefusal>,
++        peer_pid: Option<i32>,
++        admission: &Option<Admission>,
++    ) {
++        let app = match admission {
++            Some(admission) if admission.apps.is_empty() => None,
++            Some(admission) => Some(admission.apps.iter().cloned().collect::<Vec<_>>().join(",")),
++            None => op.app().map(str::to_string),
++        };
++        self.write_audit(session_id, caller.label(), op, outcome, peer_pid, app);
++    }
++
++    /// Write one audit record.
++    fn write_audit(
++        &self,
++        session_id: &str,
++        caller: &'static str,
++        op: &DesktopOp,
++        outcome: Result<Option<usize>, &DesktopRefusal>,
++        peer_pid: Option<i32>,
++        app: Option<String>,
+     ) {
+         let (outcome, code, text_len) = match outcome {
+             Ok(text_len) => ("performed", None, text_len),
+@@ -1155,7 +1415,7 @@ impl DesktopService {
+             session_id: session_id.to_string(),
+             caller,
+             verb: op.verb(),
+-            app: op.app().map(str::to_string),
++            app,
+             outcome,
+             code,
+             text_len,
+@@ -1164,6 +1424,21 @@ impl DesktopService {
+     }
+ }
+ 
++/// The refusal a backend error becomes, for a resolution or an action.
++fn backend_refusal(error: DesktopBackendError) -> DesktopRefusal {
++    match error {
++        DesktopBackendError::MissingGrant(grant) => DesktopRefusal {
++            code: CODE_GRANT_MISSING,
++            grant: Some(grant),
++            message: grant_missing_message(grant),
++        },
++        DesktopBackendError::Unavailable(message) => {
++            DesktopRefusal::new(CODE_BACKEND_UNAVAILABLE, message)
++        }
++        DesktopBackendError::Failed(message) => DesktopRefusal::new(CODE_INTERNAL, message),
++    }
++}
++
+ /// The refusal for input while `stop-all` is in effect.
+ fn kill_switch_refusal() -> DesktopRefusal {
+     DesktopRefusal::new(
+@@ -1173,8 +1448,9 @@ fn kill_switch_refusal() -> DesktopRefusal {
+ }
+ 
+ /// The live capability `capability` names for `session_id` and `op`: it
+-/// exists, belongs to the session, has not expired, and allows the verb and
+-/// the application. Every refusal is `not-authorized`; the caller decides
++/// exists, belongs to the session, has not expired, and allows the verb's
++/// class. The application scope is decided afterwards, on what the OS
++/// reports ([`DesktopService::admit_scope`]). Every refusal is `not-authorized`; the caller decides
+ /// whether the kill switch is the reason first.
+ fn check_capability<'a>(
+     state: &'a State,
+diff --git a/crates/ah-server/src/rpc/server.rs b/crates/ah-server/src/rpc/server.rs
+index 199c82c293..919fcf0d9b 100644
+--- a/crates/ah-server/src/rpc/server.rs
++++ b/crates/ah-server/src/rpc/server.rs
+@@ -1390,7 +1390,7 @@ fn mint_desktop_capability(
+             apps: request
+                 .apps
+                 .iter()
+-                .map(|app| text(app, "an application name"))
++                .map(|app| text(app, "an application id"))
+                 .collect::<Result<_, _>>()?,
+             ttl: std::time::Duration::from_secs(request.ttl_secs),
+         })
+diff --git a/crates/ah-server/tests/desktop_rpc_authorization.rs b/crates/ah-server/tests/desktop_rpc_authorization.rs
+index c2d8075e0b..2c3e1c616d 100644
+--- a/crates/ah-server/tests/desktop_rpc_authorization.rs
++++ b/crates/ah-server/tests/desktop_rpc_authorization.rs
+@@ -939,6 +939,7 @@ async fn an_unknown_grant_name_is_refused_without_a_prompt() {
+ 
+ mod observation_and_capture {
+     use super::*;
++    use ah_core::desktop_input::scope::OsApp;
+     use ah_core::desktop_input::{CAPABILITY_CAPTURE, CAPABILITY_OBSERVE, TreeVerb};
+ 
+     fn tree() -> DesktopOp {
+@@ -954,10 +955,12 @@ mod observation_and_capture {
+         }
+     }
+ 
++    /// A bare file name: an agent's capture is written only inside its
++    /// capability's capture directory (#515).
+     fn screenshot() -> DesktopOp {
+         DesktopOp::Screenshot {
+             region: None,
+-            output: Some("/invented/capture/shot.png".to_string()),
++            output: Some("shot.png".to_string()),
+         }
+     }
+ 
+@@ -1057,10 +1060,11 @@ mod observation_and_capture {
+         assert!(refused.is_err(), "{refused:?}");
+     }
+ 
+-    /// An app-scoped observe capability reads only the named application's
+-    /// tree. A tree read that names no application is not inside the scope.
++    /// An app-scoped observe capability reads only a tree the OS reports is
++    /// owned by an application in the scope (#515). A tree whose owner the OS
++    /// does not name is refused, and so is a claim the OS does not confirm.
+     #[tokio::test(flavor = "multi_thread")]
+-    async fn an_app_scoped_observe_capability_refuses_an_unnamed_tree() {
++    async fn an_app_scoped_observe_capability_reads_only_a_tree_the_scope_owns() {
+         let daemon = Daemon::granted(true);
+         let backend = daemon.backend.clone();
+         with_socket(Some(daemon.service.clone()), true, |socket| async move {
+@@ -1070,16 +1074,17 @@ mod observation_and_capture {
+                 "ses-scope",
+                 "invented-agent",
+                 &[CAPABILITY_OBSERVE],
+-                &["Notes".to_string()],
++                &["com.apple.Notes".to_string()],
+                 60,
+             )
+             .await
+             .expect("the user mints a scoped capability");
+ 
++            // The OS names no owner for the tree.
+             let reply = sandboxed::desktop(&socket, "ses-scope", &token, &tree()).await;
+             assert_eq!(code_of(&reply), CODE_NOT_AUTHORIZED, "{reply:?}");
+-            assert!(backend.calls().is_empty());
+ 
++            // The request claims Notes; the OS reports Terminal.
+             let named = DesktopOp::Tree {
+                 verb: TreeVerb::Find,
+                 target: ah_core::desktop_input::Target {
+@@ -1087,11 +1092,27 @@ mod observation_and_capture {
+                     force_new: false,
+                     endpoint: "http://127.0.0.1:4723".to_string(),
+                 },
+-                app: Some("Notes".to_string()),
++                app: Some("com.apple.Notes".to_string()),
+                 max_depth: 4,
+             };
++            backend.set_targets(vec![Some(OsApp {
++                pid: 420,
++                app_id: Some("com.apple.Terminal".to_string()),
++            })]);
+             let reply = sandboxed::desktop(&socket, "ses-scope", &token, &named).await;
+-            assert!(reply.ok, "{reply:?}");
++            assert_eq!(code_of(&reply), CODE_NOT_AUTHORIZED, "{reply:?}");
++            assert!(backend.calls().is_empty(), "{:?}", backend.calls());
++
++            // The OS reports Notes: admitted, claimed or not.
++            backend.set_targets(vec![Some(OsApp {
++                pid: 410,
++                app_id: Some("com.apple.Notes".to_string()),
++            })]);
++            for op in [tree(), named] {
++                let reply = sandboxed::desktop(&socket, "ses-scope", &token, &op).await;
++                assert!(reply.ok, "{}: {reply:?}", op.verb());
++            }
++            assert_eq!(backend.calls().len(), 2, "{:?}", backend.calls());
+         })
+         .await;
+     }
+@@ -1217,3 +1238,173 @@ mod observation_and_capture {
+         assert_eq!(consent.requests().len(), 1, "one question per session");
+     }
+ }
++
++// ---------------------------------------------------------------------------
++// #515: the application scope is decided on what the OS reports
++// ---------------------------------------------------------------------------
++//
++// The fake backend's OS reports the owner of each target (`set_targets`) and
++// the running applications (`set_running`). The service admits a sandboxed
++// caller's request only inside its capability's scope, and the backend acts
++// within that admission, which each `FakeCall` records.
++
++#[cfg(any(target_os = "linux", target_os = "macos"))]
++mod application_scope {
++    use std::collections::BTreeSet;
++
++    use super::*;
++    use ah_core::desktop_input::scope::{OsApp, Reached};
++    use ah_core::desktop_input::{CAPABILITY_CAPTURE, CAPABILITY_INPUT};
++
++    const NOTES: &str = "com.apple.Notes";
++    const TERMINAL: &str = "com.apple.Terminal";
++
++    fn notes() -> OsApp {
++        OsApp {
++            pid: 410,
++            app_id: Some(NOTES.to_string()),
++        }
++    }
++
++    fn terminal() -> OsApp {
++        OsApp {
++            pid: 420,
++            app_id: Some(TERMINAL.to_string()),
++        }
++    }
++
++    /// Mint a capability for `session` scoped to `apps` and return its token.
++    async fn mint_scoped(socket: &Path, session: &str, verbs: &[&str], apps: &[&str]) -> String {
++        let mut user = connect(socket).await;
++        let apps: Vec<String> = apps.iter().map(|app| (*app).to_string()).collect();
++        ah_server::rpc::client::mint_desktop_capability_on_stream(
++            &mut user,
++            session,
++            "invented-agent",
++            verbs,
++            &apps,
++            60,
++        )
++        .await
++        .expect("the user mints a scoped capability")
++    }
++
++    /// The base daemon admitted a click because its `app` field named an
++    /// application in the scope, and the backend then clicked whatever window
++    /// was under the point. The claim is now checked against the OS.
++    #[tokio::test(flavor = "multi_thread")]
++    async fn a_claimed_application_the_os_does_not_report_is_refused() {
++        let daemon = Daemon::granted(true);
++        let backend = daemon.backend.clone();
++        backend.set_targets(vec![Some(terminal())]);
++        with_socket(Some(daemon.service.clone()), true, |socket| async move {
++            let token = mint_scoped(&socket, "ses-claim", &[CAPABILITY_INPUT], &[NOTES]).await;
++            let claiming = DesktopOp::Click {
++                x: 10.0,
++                y: 10.0,
++                button: "left".to_string(),
++                app: Some(NOTES.to_string()),
++            };
++            let reply = sandboxed::desktop(&socket, "ses-claim", &token, &claiming).await;
++            assert_eq!(code_of(&reply), CODE_NOT_AUTHORIZED, "{reply:?}");
++            assert!(backend.calls().is_empty(), "{:?}", backend.calls());
++        })
++        .await;
++    }
++
++    /// The input verbs refuse a window outside the scope, and admitted input
++    /// is delivered only to the process the OS reported.
++    #[tokio::test(flavor = "multi_thread")]
++    async fn input_into_a_window_outside_the_scope_is_refused() {
++        let daemon = Daemon::granted(true);
++        let backend = daemon.backend.clone();
++        with_socket(Some(daemon.service.clone()), true, |socket| async move {
++            let token = mint_scoped(&socket, "ses-window", &[CAPABILITY_INPUT], &[NOTES]).await;
++            backend.set_targets(vec![Some(terminal())]);
++            for op in [click(10.0, 10.0), typed("invented")] {
++                let reply = sandboxed::desktop(&socket, "ses-window", &token, &op).await;
++                assert_eq!(
++                    code_of(&reply),
++                    CODE_NOT_AUTHORIZED,
++                    "{}: {reply:?}",
++                    op.verb()
++                );
++            }
++            assert!(backend.calls().is_empty(), "{:?}", backend.calls());
++
++            backend.set_targets(vec![Some(notes())]);
++            let reply = sandboxed::desktop(&socket, "ses-window", &token, &click(10.0, 10.0)).await;
++            assert!(reply.ok, "{reply:?}");
++            let calls = backend.calls();
++            assert_eq!(calls.len(), 1, "{calls:?}");
++            let admission = calls[0].admission.as_ref().expect("an agent acts within an admission");
++            assert_eq!(admission.reached, Reached::Only(BTreeSet::from([410])));
++        })
++        .await;
++    }
++
++    /// An agent's capture is written only inside its capability's capture
++    /// directory: a path anywhere else is refused before the backend runs.
++    #[tokio::test(flavor = "multi_thread")]
++    async fn an_agent_capture_to_an_arbitrary_path_is_refused() {
++        let daemon = Daemon::granted(true);
++        let backend = daemon.backend.clone();
++        backend.set_running(vec![notes()]);
++        with_socket(Some(daemon.service.clone()), true, |socket| async move {
++            let token = mint_scoped(&socket, "ses-capture", &[CAPABILITY_CAPTURE], &[]).await;
++            for output in [
++                "/invented/elsewhere/shot.png",
++                "../shot.png",
++                "nested/shot.png",
++            ] {
++                let op = DesktopOp::Screenshot {
++                    region: None,
++                    output: Some(output.to_string()),
++                };
++                let reply = sandboxed::desktop(&socket, "ses-capture", &token, &op).await;
++                assert_eq!(code_of(&reply), CODE_NOT_AUTHORIZED, "{output}: {reply:?}");
++            }
++            assert!(backend.calls().is_empty(), "{:?}", backend.calls());
++
++            let op = DesktopOp::Screenshot {
++                region: None,
++                output: Some("shot.png".to_string()),
++            };
++            let reply = sandboxed::desktop(&socket, "ses-capture", &token, &op).await;
++            assert!(reply.ok, "{reply:?}");
++            let calls = backend.calls();
++            let output = calls[0]
++                .admission
++                .as_ref()
++                .and_then(|admission| admission.output.clone())
++                .expect("the admitted output");
++            assert_eq!(output.file_name(), Some(std::ffi::OsStr::new("shot.png")));
++            assert!(
++                output.starts_with(std::env::temp_dir().join("ah-fake-desktop-captures")),
++                "{}",
++                output.display()
++            );
++        })
++        .await;
++    }
++
++    /// A daemon whose backend declares no scope enforcement mints no agent
++    /// capability: a build without enforcement fails closed.
++    #[test]
++    fn no_capability_is_minted_without_scope_enforcement() {
++        let daemon = Daemon::with_backend(FakeBackend::without_scope_enforcement(), true);
++        let refused = daemon.service.mint_capability(ah_server::desktop_input::CapabilitySpec {
++            session_id: "ses-unenforced".to_string(),
++            agent: "invented-agent".to_string(),
++            verbs: vec![CAPABILITY_INPUT.to_string()],
++            apps: Vec::new(),
++            ttl: Duration::from_secs(60),
++        });
++        let message = refused.expect_err("no capability without enforcement");
++        assert!(
++            message.contains("does not enforce application scope"),
++            "{message}"
++        );
++        assert_eq!(daemon.service.active_capabilities(), 0);
++    }
++}
