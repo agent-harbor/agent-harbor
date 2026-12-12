@@ -25,6 +25,7 @@ import {
 import type { FileChange } from '../changes-api';
 import type { UiActionsApi } from '../ui-actions';
 import { fileStatusText, toModifiedFile } from '../changes-vm';
+import type { CommentDestination } from '@agent-harbor/webui-shared/components/common/CommentComposer';
 import { format, t } from '@agent-harbor/webui-shared/l10n';
 
 import { SIDEBAR_CARD } from '../AreqCard';
@@ -47,7 +48,7 @@ export interface SpecDocumentViewProps {
   onSend?: (text: string) => Promise<void>;
   /** The UI action service the renderer writes its edits through (absent: read-only). */
   actions?: UiActionsApi;
-  sendDestination: string;
+  sendDestination: CommentDestination;
   initialMode?: SpecDocumentMode;
   initialSourcePath?: string;
   /** The renderer's initial state (stories, tests). */

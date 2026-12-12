@@ -27,6 +27,7 @@
  */
 
 import { For, Show, createSignal, type JSX } from 'solid-js';
+import type { CommentDestination } from '@agent-harbor/webui-shared/components/common/CommentComposer';
 import { format, t } from '@agent-harbor/webui-shared/l10n';
 
 import type { Areq, ChangesApi } from './changes-api';
@@ -40,7 +41,6 @@ import {
   ageInStage,
   areqActiveBranch,
   areqCommentText,
-  commentDestinationText,
   reflowParagraphs,
   reflowText,
   stageLabel,
@@ -170,10 +170,8 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
     }
   };
   const fromConversation = () => !!a().conversationId;
-  const destination = () =>
-    fromConversation()
-      ? format(t`in the conversation it came from`)
-      : commentDestinationText(false);
+  const destination = (): CommentDestination =>
+    fromConversation() ? 'origin-conversation' : 'new-conversation';
   const paragraphs = () => reflowParagraphs(a().text);
   const excerpt = () => paragraphs().join(' ');
   /** Whether three lines may clamp it (a heuristic: the card's width is not known here). */
@@ -653,7 +651,7 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
           >
             <CommentComposer
               quote={d().quote}
-              whole={format(t`the whole AREQ`)}
+              regarding={format(t`Regarding the whole AREQ`)}
               destination={destination()}
               value={draftText()}
               onInput={setDraftText}

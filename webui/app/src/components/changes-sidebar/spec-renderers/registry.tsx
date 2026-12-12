@@ -11,6 +11,7 @@
  */
 
 import { Show, type JSX } from 'solid-js';
+import type { CommentDestination } from '@agent-harbor/webui-shared/components/common/CommentComposer';
 import { format, t } from '@agent-harbor/webui-shared/l10n';
 
 import { FeatureCatalogRenderer } from './FeatureCatalogRenderer';
@@ -36,7 +37,7 @@ export interface SpecRenderContext {
    */
   actions?: UiActionsApi;
   /** Where a sent turn lands ("in this conversation"). */
-  sendDestination: string;
+  sendDestination: CommentDestination;
   /** Story and test hooks: the renderer's initial state. */
   initial?: Record<string, string>;
 }

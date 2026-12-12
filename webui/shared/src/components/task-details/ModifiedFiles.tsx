@@ -6,6 +6,7 @@
 import { Present } from '../common/Present';
 import { For, Show } from 'solid-js';
 import { SIDEBAR_INPUT_FRAME } from './HistorySearch.js';
+import { format, t } from '../../l10n';
 
 import {
   LINES_ADDED_CLASS,
@@ -27,7 +28,7 @@ export function LineCounts(props: {
   const removed = () => props.file.linesRemoved;
   return (
     <span class={`whitespace-nowrap font-mono text-[11px] text-secondary ${props.class ?? ''}`}>
-      <Show when={!props.file.binary} fallback="binary">
+      <Show when={!props.file.binary} fallback={format(t({ ctx: 'file kind' })`binary`)}>
         <Show when={added() > 0 || removed() === 0}>
           <span class={LINES_ADDED_CLASS}>+{added()}</span>
         </Show>
@@ -56,11 +57,32 @@ type ModifiedFilesProps = {
   heading?: string;
 };
 
+/** The status filters; each label is a getter, so it follows the current locale. */
 const filters = [
-  { label: 'All', value: 'all' },
-  { label: 'Modified', value: 'modified' },
-  { label: 'Added', value: 'added' },
-  { label: 'Deleted', value: 'deleted' },
+  {
+    get label() {
+      return format(t({ ctx: 'file status filter' })`All`);
+    },
+    value: 'all',
+  },
+  {
+    get label() {
+      return format(t({ ctx: 'file status filter' })`Modified`);
+    },
+    value: 'modified',
+  },
+  {
+    get label() {
+      return format(t({ ctx: 'file status filter' })`Added`);
+    },
+    value: 'added',
+  },
+  {
+    get label() {
+      return format(t({ ctx: 'file status filter' })`Deleted`);
+    },
+    value: 'deleted',
+  },
 ];
 
 export const ModifiedFiles = (props: ModifiedFilesProps) => (
@@ -72,7 +94,7 @@ export const ModifiedFiles = (props: ModifiedFilesProps) => (
   >
     <Show when={props.heading !== ''}>
       <h3 class="mb-2 flex-shrink-0 text-[11px] font-semibold uppercase tracking-wide text-secondary">
-        {props.heading ?? 'Modified Files'}
+        {props.heading ?? format(t`Modified Files`)}
       </h3>
     </Show>
     <Present when={props.comparisonNote}>
@@ -85,8 +107,8 @@ export const ModifiedFiles = (props: ModifiedFilesProps) => (
     <div class="mb-3 flex-shrink-0 space-y-2">
       <input
         type="text"
-        placeholder="Filter files…"
-        aria-label="Filter files"
+        placeholder={format(t`Filter files…`)}
+        aria-label={format(t`Filter files`)}
         class={`w-full px-2.5 py-1.5 text-xs leading-5 text-primary placeholder:text-text-muted focus:outline-none ${SIDEBAR_INPUT_FRAME}`}
         value={props.searchQuery}
         onInput={event => props.onSearchChange(event.currentTarget.value)}
@@ -130,7 +152,7 @@ export const ModifiedFiles = (props: ModifiedFilesProps) => (
                 >
                   {badge.letter}
                 </span>
-                <span class="truncate font-mono text-xs text-primary" title={file.path}>
+                <span class="truncate font-mono text-xs text-primary" title={file.path} dir="ltr">
                   {file.path}
                 </span>
               </div>
@@ -146,7 +168,7 @@ export const ModifiedFiles = (props: ModifiedFilesProps) => (
           }`}
           data-testid="modified-files-empty-state"
         >
-          {props.emptyMessage ?? 'No files match the current filters'}
+          {props.emptyMessage ?? format(t`No files match the current filters`)}
         </div>
       </Show>
     </div>

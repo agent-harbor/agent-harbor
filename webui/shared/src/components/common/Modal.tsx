@@ -39,6 +39,7 @@ import {
 } from 'solid-js';
 import { Portal } from 'solid-js/web';
 
+import { format, t } from '../../l10n';
 import { animateHeightChanges } from '../../lib/motion.js';
 import { barIconButtonClass } from '../task-details/bar-icon-button.js';
 
@@ -51,6 +52,9 @@ const WIDTH = {
 } as const;
 
 export type ModalSize = keyof typeof WIDTH;
+
+/** "Close": the accessible name of a button that closes a dialog or a list. */
+export const closeLabel = (): string => format(t({ ctx: 'verb' })`Close`);
 
 /** The open modals, the top-most last: only it answers Escape. */
 const openModals: symbol[] = [];
@@ -76,7 +80,7 @@ export interface ModalProps {
   headerStart?: JSX.Element;
   /** Actions between the title and the close button (Copy, a view switch). */
   headerActions?: JSX.Element;
-  /** The footer's right-aligned actions; no footer when absent. */
+  /** The footer's right aligned actions; no footer when absent. */
   footer?: JSX.Element;
   /** A hint at the footer's left (key hints, an estimate). */
   footerStart?: JSX.Element;
@@ -214,7 +218,7 @@ export function Modal(props: ModalProps): JSX.Element {
           aria-labelledby={props.ariaLabel ? undefined : titleId}
           aria-label={props.ariaLabel}
           tabindex="-1"
-          class={`popup-surface flex max-h-[85vh] w-full flex-col overflow-hidden rounded-xl text-left font-manrope text-sm font-normal text-primary outline-none ${props.animateSize ? 'shrink-0' : ''} ${WIDTH[props.size ?? 'md']} ${props.class ?? ''}`}
+          class={`popup-surface flex max-h-[85vh] w-full flex-col overflow-hidden rounded-xl text-start font-manrope text-sm font-normal text-primary outline-none ${props.animateSize ? 'shrink-0' : ''} ${WIDTH[props.size ?? 'md']} ${props.class ?? ''}`}
           data-testid={props.testId}
           onKeyDown={props.onKeyDown}
           {...props.panelAttrs}
@@ -237,9 +241,9 @@ export function Modal(props: ModalProps): JSX.Element {
             </Show>
             <button
               type="button"
-              class={`${barIconButtonClass()} -mr-1.5`}
-              aria-label={props.closeLabel ?? 'Close'}
-              title="Close (Esc)"
+              class={`${barIconButtonClass()} -me-1.5`}
+              aria-label={props.closeLabel ?? closeLabel()}
+              title={format(t`Close (Esc)`)}
               data-testid={props.closeTestId}
               disabled={!dismissible()}
               onClick={() => props.onClose()}
@@ -268,7 +272,7 @@ export function Modal(props: ModalProps): JSX.Element {
           <Show when={footer() || footerStart()}>
             <footer class="flex flex-none items-center justify-end gap-2 border-t border-bdr px-5 py-3">
               <Show when={footerStart()}>
-                <div class="mr-auto min-w-0 text-xs text-muted">{footerStart()}</div>
+                <div class="me-auto min-w-0 text-xs text-muted">{footerStart()}</div>
               </Show>
               {footer()}
             </footer>

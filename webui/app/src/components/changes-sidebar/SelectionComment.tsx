@@ -13,7 +13,10 @@
 
 import { For, Show, createSignal, onCleanup, onMount, type JSX } from 'solid-js';
 import { Portal } from 'solid-js/web';
-import { CommentComposer } from '@agent-harbor/webui-shared/components/common/CommentComposer';
+import {
+  CommentComposer,
+  type CommentDestination,
+} from '@agent-harbor/webui-shared/components/common/CommentComposer';
 import { format, t } from '@agent-harbor/webui-shared/l10n';
 
 // The one comment composer lives in shared (the feature catalog uses it too).
@@ -33,8 +36,8 @@ export interface SelectionCommentProps<T> {
   children: JSX.Element;
   describe: (range: Range, root: HTMLElement) => T | null;
   onSend: (selection: SelectedRange<T>, comment: string) => Promise<void>;
-  /** Names the destination in the popover, e.g. "the conversation it came from". */
-  destination?: string;
+  /** Where the comment goes, named in the popover. */
+  destination?: CommentDestination;
   /** Opens the popover at once on this selection (Storybook, tests). */
   initial?: SelectedRange<T> & { comment?: string };
   class?: string;

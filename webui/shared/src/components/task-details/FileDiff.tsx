@@ -10,6 +10,7 @@ import { SESSION_CARD_SURFACE } from '../task-feed/session/SessionCardView.js';
 import { DiffViewer } from './DiffViewer.js';
 import { formatBytes } from '../../lib/pipe-bytes.js';
 import { Show, onCleanup, onMount } from 'solid-js';
+import { format, t, tn, verbatim } from '../../l10n';
 
 export type FilePreviewState = {
   loading: boolean;
@@ -41,6 +42,12 @@ type FileDiffProps = {
     | undefined;
   preview?: FilePreviewState;
 };
+
+/** The busy label of the header's and the placeholder's load buttons. */
+const loadingLabel = () => format(t`Loading…`);
+const loadFullFileLabel = () => format(t`Load Full File`);
+const previousFileLabel = () => format(t`Previous file`);
+const nextFileLabel = () => format(t`Next file`);
 
 export const FileDiff = (props: FileDiffProps) => {
   let root: HTMLDivElement | undefined;
@@ -127,6 +134,7 @@ export const FileDiff = (props: FileDiffProps) => {
             class="flex min-w-0 whitespace-nowrap font-mono text-[13px] font-semibold leading-6 text-heading"
             data-testid="file-diff-path"
             title={file().path}
+            dir="ltr"
           >
             <Show when={pathParts().dir}>
               {/* rtl: the ellipsis at the start, the end of the directory kept;
@@ -161,12 +169,14 @@ export const FileDiff = (props: FileDiffProps) => {
                 class="btn btn-secondary btn-sm whitespace-nowrap @max-[26rem]:w-6 @max-[26rem]:px-0"
                 disabled={preview()?.loading}
                 onClick={handleLoadFullFile}
-                aria-label={preview()?.loading ? 'Loading the full file' : 'Load Full File'}
-                title="Load the full file"
+                aria-label={
+                  preview()?.loading ? format(t`Loading the full file`) : loadFullFileLabel()
+                }
+                title={format(t`Load the full file`)}
                 data-testid={`load-full-file-${anchorId()}`}
               >
                 <span class="@max-[26rem]:hidden">
-                  {preview()?.loading ? 'Loading…' : 'Load Full File'}
+                  {preview()?.loading ? loadingLabel() : loadFullFileLabel()}
                 </span>
                 <svg
                   class="hidden h-3.5 w-3.5 @max-[26rem]:block"
@@ -187,10 +197,10 @@ export const FileDiff = (props: FileDiffProps) => {
             <button
               type="button"
               class="btn btn-secondary btn-sm w-6 px-0"
-              aria-label="Previous file"
+              aria-label={previousFileLabel()}
               disabled={props.index === 0}
               onClick={() => props.onNavigate('prev', props.index)}
-              title="Previous file"
+              title={previousFileLabel()}
             >
               <svg
                 class="h-3.5 w-3.5"
@@ -210,10 +220,10 @@ export const FileDiff = (props: FileDiffProps) => {
             <button
               type="button"
               class="btn btn-secondary btn-sm w-6 px-0"
-              aria-label="Next file"
+              aria-label={nextFileLabel()}
               disabled={props.index === props.totalFiles - 1}
               onClick={() => props.onNavigate('next', props.index)}
-              title="Next file"
+              title={nextFileLabel()}
             >
               <svg
                 class="h-3.5 w-3.5"
@@ -251,7 +261,9 @@ export const FileDiff = (props: FileDiffProps) => {
                   when={props.diffState?.error}
                   fallback={
                     <span data-testid={`file-diff-loading-state-${anchorId()}`}>
-                      {props.diffState?.loading ? 'Loading diff…' : 'Diff not loaded'}
+                      {props.diffState?.loading
+                        ? format(t`Loading diff…`)
+                        : format(t`Diff not loaded`)}
                     </span>
                   }
                 >
@@ -268,7 +280,7 @@ export const FileDiff = (props: FileDiffProps) => {
                   onClick={() => requestDiff(true)}
                   data-testid={`load-diff-${anchorId()}`}
                 >
-                  {props.diffState?.loading ? 'Loading…' : 'Load diff'}
+                  {props.diffState?.loading ? loadingLabel() : format(t`Load diff`)}
                 </button>
               </div>
             }
@@ -293,11 +305,11 @@ export const FileDiff = (props: FileDiffProps) => {
                     {/* "Full file · text/typescript · 416 B · text": labelled, one muted line. */}
                     <div class="mb-2 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] text-muted">
                       <span class="font-semibold uppercase tracking-wide text-secondary">
-                        Full file
+                        {format(t`Full file`)}
                       </span>
                       <span aria-hidden="true">·</span>
-                      <span class="font-mono" data-testid="file-preview-content-type">
-                        {metadata().contentType ?? 'application/octet-stream'}
+                      <span class="font-mono" data-testid="file-preview-content-type" dir="ltr">
+                        {metadata().contentType ?? format(verbatim('application/octet-stream'))}
                       </span>
                       <span aria-hidden="true">·</span>
                       <span data-testid="file-preview-size">
@@ -305,7 +317,9 @@ export const FileDiff = (props: FileDiffProps) => {
                       </span>
                       <span aria-hidden="true">·</span>
                       <span data-testid="file-preview-kind">
-                        {metadata().binary ? 'binary' : 'text'}
+                        {metadata().binary
+                          ? format(t({ ctx: 'file content kind' })`binary`)
+                          : format(t({ ctx: 'file content kind' })`text`)}
                       </span>
                       <Show when={state().contentRange}>
                         <span aria-hidden="true">·</span>
@@ -318,14 +332,14 @@ export const FileDiff = (props: FileDiffProps) => {
                       <pre
                         class="max-h-64 overflow-auto whitespace-pre-wrap rounded border border-bdr-subtle bg-surface-elevated p-2 font-mono text-xs text-heading"
                         data-testid="file-preview-text"
+                        dir="ltr"
                       >
                         {state().text}
                       </pre>
                     </Show>
                     <Show when={metadata().binary}>
                       <div class="font-mono text-muted" data-testid="file-preview-binary">
-                        {state().bytesLoaded ?? 0} bytes loaded from snapshot{' '}
-                        {metadata().snapshotId ?? ''}
+                        {bytesLoadedText(state().bytesLoaded ?? 0, metadata().snapshotId ?? '')}
                       </div>
                     </Show>
                   </>
@@ -338,3 +352,18 @@ export const FileDiff = (props: FileDiffProps) => {
     </div>
   );
 };
+
+/**
+ * "N bytes loaded from snapshot <id>". The English does not vary with the
+ * count; a translation may. An absent snapshot id leaves the trailing space.
+ */
+function bytesLoadedText(count: number, snapshot: string): string {
+  return format(
+    tn(
+      '{$count} bytes loaded from snapshot {$snapshot}',
+      '{$count} bytes loaded from snapshot {$snapshot}',
+      { count, snapshot },
+      { comment: 'count: bytes of the binary file loaded; snapshot: the snapshot id' },
+    ),
+  );
+}

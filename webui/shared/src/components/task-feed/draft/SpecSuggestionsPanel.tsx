@@ -12,6 +12,8 @@
 
 import { Show, For } from 'solid-js';
 
+import { format, t, tn } from '../../../l10n';
+
 import type { SpecSuggestionItem } from '../../../viewmodel/spec-suggestions-vm.js';
 
 // =============================================================================
@@ -37,6 +39,26 @@ export interface SpecSuggestionsPanelProps {
 // =============================================================================
 
 export const SpecSuggestionsPanel = (props: SpecSuggestionsPanelProps) => {
+  // The collapsed header: "3 specs (2 selected)". English keeps "specs" for
+  // every count, as it always did; the plural form lets translations agree.
+  const collapsedSummary = () => {
+    const count = props.totalCount;
+    const selected = props.selectedCount;
+    return format(
+      tn(
+        '{$count} specs ({$selected} selected)',
+        '{$count} specs ({$selected} selected)',
+        {
+          count,
+          selected,
+        },
+        {
+          comment:
+            'count: the number of suggested spec files; selected: how many of them are selected',
+        },
+      ),
+    );
+  };
   return (
     <Show when={props.isPanelVisible}>
       <div data-testid="spec-suggestions-panel" class="border-t border-bdr mt-2 pt-1.5">
@@ -49,7 +71,11 @@ export const SpecSuggestionsPanel = (props: SpecSuggestionsPanelProps) => {
               props.onToggleCollapse();
             }}
             class="flex items-center gap-1 cursor-pointer bg-transparent border-0 p-0"
-            aria-label={props.isCollapsed ? 'Expand spec suggestions' : 'Collapse spec suggestions'}
+            aria-label={
+              props.isCollapsed
+                ? format(t`Expand spec suggestions`)
+                : format(t`Collapse spec suggestions`)
+            }
           >
             <Show
               when={props.isCollapsed}
@@ -58,7 +84,7 @@ export const SpecSuggestionsPanel = (props: SpecSuggestionsPanelProps) => {
                   class="text-[10px] text-secondary cursor-pointer"
                   classList={{ 'animate-pulse': props.status === 'searching' }}
                 >
-                  &#x25BE; Relevant Specs
+                  &#x25BE; {format(t`Relevant Specs`)}
                 </span>
               }
             >
@@ -66,7 +92,7 @@ export const SpecSuggestionsPanel = (props: SpecSuggestionsPanelProps) => {
                 class="text-[10px] text-muted cursor-pointer hover:text-secondary"
                 classList={{ 'animate-pulse': props.status === 'searching' }}
               >
-                &#x25B8; {props.totalCount} specs ({props.selectedCount} selected)
+                <span class="inline-block rtl:-scale-x-100">&#x25B8;</span> {collapsedSummary()}
               </span>
             </Show>
           </button>
@@ -79,9 +105,9 @@ export const SpecSuggestionsPanel = (props: SpecSuggestionsPanelProps) => {
                 props.onClearOverrides();
               }}
               data-testid="spec-suggestions-reset"
-              class="text-[9px] text-brand hover:text-brand-hover cursor-pointer bg-transparent border-0 p-0 ml-2"
+              class="text-[9px] text-brand hover:text-brand-hover cursor-pointer bg-transparent border-0 p-0 ms-2"
             >
-              (reset)
+              {format(t`(reset)`)}
             </button>
           </Show>
         </div>

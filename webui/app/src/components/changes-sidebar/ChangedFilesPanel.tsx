@@ -22,6 +22,7 @@ import {
   STATUS_TEXT_CLASS,
   statusTone,
 } from '@agent-harbor/webui-shared/components/common/status-tone';
+import type { CommentDestination } from '@agent-harbor/webui-shared/components/common/CommentComposer';
 import { format, t } from '@agent-harbor/webui-shared/l10n';
 
 import { FileDiff } from '@agent-harbor/webui-shared/components/task-details/FileDiff';
@@ -66,7 +67,7 @@ export interface ChangedFilesPanelProps {
   /** Sends a diff range comment to the Manager; without it none is offered. */
   onComment?: (selection: SelectedRange<DiffRange>, comment: string) => Promise<void>;
   /** Where a comment goes, for the popover. */
-  commentDestination?: string;
+  commentDestination?: CommentDestination;
   /** Shown above the diffs (e.g. the wide-blast-radius files). */
   notice?: JSX.Element;
   initialListOpen?: boolean;

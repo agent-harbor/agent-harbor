@@ -33,6 +33,7 @@ import {
   statusTone,
 } from '@agent-harbor/webui-shared/components/common/status-tone';
 import { Markdown } from '@agent-harbor/webui-shared/components/markdown/Markdown';
+import type { CommentDestination } from '@agent-harbor/webui-shared/components/common/CommentComposer';
 import { format, t } from '@agent-harbor/webui-shared/l10n';
 
 import type {
@@ -89,7 +90,7 @@ import {
   changedFilesHeading,
   changeKindLabel,
   chooseInitialTab,
-  commentDestinationText,
+  commentDestination,
   groupFilterItem,
   milestoneFilterItem,
   filterAreqs,
@@ -508,7 +509,7 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
                   onSend={text =>
                     sendToManager({ conversationId: managerConversation() ?? null, text })
                   }
-                  sendDestination={commentDestinationText(managerConversation() !== undefined)}
+                  sendDestination={commentDestination(managerConversation() !== undefined)}
                   {...(props.initialSpecDocument?.key === opened().doc.key
                     ? {
                         ...(props.initialSpecDocument.mode
@@ -551,7 +552,7 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
                   tab={currentTab()}
                   groups={groups()}
                   onComment={commentOnDiff}
-                  commentDestination={commentDestinationText(managerConversation() !== undefined)}
+                  commentDestination={commentDestination(managerConversation() !== undefined)}
                   {...(currentTab() === 'code' ? {} : { heading: changedFilesHeading() })}
                 />
               </div>
@@ -1158,7 +1159,7 @@ function FilesTab(props: {
     selection: SelectedRange<DiffRange>,
     comment: string,
   ) => Promise<void>;
-  commentDestination: string;
+  commentDestination: CommentDestination;
   /** A heading over the groups (the categories that show milestone data above them). */
   heading?: string;
 }): JSX.Element {

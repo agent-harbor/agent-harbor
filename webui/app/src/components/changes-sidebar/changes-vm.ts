@@ -11,6 +11,7 @@
  * to the Manager stay English (§ Never-localized outputs).
  */
 
+import type { CommentDestination } from '@agent-harbor/webui-shared/components/common/CommentComposer';
 import { format, t } from '@agent-harbor/webui-shared/l10n';
 
 import {
@@ -454,9 +455,9 @@ export function changedFilesHeading(): string {
   return format(t`Changed files`);
 }
 
-/** Where a comment to the Manager goes, for the comment popovers. */
-export function commentDestinationText(inConversation: boolean): string {
-  return inConversation ? format(t`in this conversation`) : format(t`in a new conversation`);
+/** Where a comment to the Manager goes: this conversation, or a new one. */
+export function commentDestination(inConversation: boolean): CommentDestination {
+  return inConversation ? 'this-conversation' : 'new-conversation';
 }
 
 // ---------------------------------------------------------------------------

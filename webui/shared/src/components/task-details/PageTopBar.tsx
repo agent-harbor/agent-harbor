@@ -33,7 +33,17 @@
 
 import { For, Show, children, createSignal, onCleanup, onMount, type JSX } from 'solid-js';
 
+import { format, t } from '../../l10n';
 import { barIconButtonClass } from './bar-icon-button.js';
+
+/** A search box's accessible name (the top bar's, the session search box's). */
+export const searchLabel = () => format(t({ ctx: 'search box label' })`Search`);
+/** The accessible name of a search box's drop-down list of hits. */
+export const searchResultsLabel = () => format(t`Search results`);
+/** A search box's list while a query runs. */
+export const searchingLabel = () => format(t`Searching…`);
+/** A search box's list when a query found nothing. */
+export const noMatchesLabel = () => format(t`No matches`);
 
 export interface PageTopBarProps {
   left?: JSX.Element;
@@ -126,7 +136,7 @@ export function PageTopBar(props: PageTopBarProps): JSX.Element {
           </div>
         </Show>
         <Show when={right()}>
-          <div class="ml-0.5 flex flex-none items-center border-l border-bdr pl-1.5">{right()}</div>
+          <div class="ms-0.5 flex flex-none items-center border-s border-bdr ps-1.5">{right()}</div>
         </Show>
       </div>
       <Show when={edgeContent() && edgeAt() === 'bottom'}>{edge()}</Show>
@@ -190,6 +200,13 @@ export interface TopBarSearchProps {
   /** A query typed in when it mounts, its list open and the box focused (a story's). */
   initialQuery?: string;
   testId?: string;
+}
+
+/** The top bar's search failed: the service's error. */
+function searchFailed(error: string): string {
+  return format(
+    t({ comment: 'error: the error the search service reported' })`The search failed: ${error}`,
+  );
 }
 
 const isMac = () => typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform);
@@ -315,7 +332,16 @@ export function TopBarSearch(props: TopBarSearchProps): JSX.Element {
     });
   });
 
-  const placeholder = () => props.placeholder ?? 'Search specs, tasks, sessions…';
+  const placeholder = () => props.placeholder ?? format(t`Search specs, tasks, sessions…`);
+  const shortcutKeys = () => (isMac() ? '⌘K' : 'Ctrl K');
+  const searchTitle = () => {
+    const keys = shortcutKeys();
+    return format(
+      t({
+        comment: 'keys: the shortcut that focuses the search box, such as Ctrl K',
+      })`Search (${keys})`,
+    );
+  };
   const showList = () => open() && state().kind !== 'idle';
   return (
     <div
@@ -329,7 +355,7 @@ export function TopBarSearch(props: TopBarSearchProps): JSX.Element {
           has the 2 px brand ring (border + ring). */}
       <label
         class="group flex h-7 w-7 cursor-text items-center justify-center gap-0 rounded-md border border-bdr-interactive bg-surface-input text-secondary transition-[width,border-color] focus-within:w-56 focus-within:justify-start focus-within:gap-2 focus-within:border-brand focus-within:px-2 focus-ring-within has-[:disabled]:cursor-not-allowed has-[:disabled]:text-muted lg:w-72 lg:justify-start lg:gap-2 lg:px-2 lg:focus-within:w-72"
-        title={props.title ?? `Search (${isMac() ? '⌘K' : 'Ctrl K'})`}
+        title={props.title ?? searchTitle()}
       >
         <svg
           class="h-3.5 w-3.5 flex-none"
@@ -350,7 +376,7 @@ export function TopBarSearch(props: TopBarSearchProps): JSX.Element {
           type="search"
           class="w-0 min-w-0 flex-none text-ellipsis bg-transparent text-xs text-text-primary placeholder:text-text-muted focus:flex-1 focus:outline-none disabled:cursor-not-allowed lg:flex-1 [&::-webkit-search-cancel-button]:hidden"
           placeholder={placeholder()}
-          aria-label="Search"
+          aria-label={searchLabel()}
           role="combobox"
           aria-autocomplete="list"
           aria-expanded={showList()}
@@ -375,30 +401,32 @@ export function TopBarSearch(props: TopBarSearchProps): JSX.Element {
           onKeyDown={onKeyDown}
           data-testid={`${props.testId ?? 'top-bar-search'}-input`}
         />
-        <kbd class="kbd hidden lg:inline-flex">{isMac() ? '⌘K' : 'Ctrl K'}</kbd>
+        <kbd class="kbd hidden lg:inline-flex" dir="ltr">
+          {shortcutKeys()}
+        </kbd>
       </label>
       <Show when={showList()}>
         <div
           id={listId}
-          class="popup-surface popup-list absolute right-0 top-full z-50 mt-1 max-h-[60vh] w-[28rem] max-w-[calc(100vw-1rem)] overflow-y-auto"
+          class="popup-surface popup-list absolute end-0 top-full z-50 mt-1 max-h-[60vh] w-[28rem] max-w-[calc(100vw-1rem)] overflow-y-auto"
           role="listbox"
-          aria-label="Search results"
+          aria-label={searchResultsLabel()}
           data-testid={`${props.testId ?? 'top-bar-search'}-results`}
         >
           <Show when={state().kind === 'loading'}>
             <div class="popup-item-meta px-2.5 py-1.5" role="status">
-              Searching…
+              {searchingLabel()}
             </div>
           </Show>
           <Show when={state().kind === 'error' && (state() as { message: string }).message}>
             {message => (
               <div class="px-2.5 py-1.5 text-xs text-status-error-text" role="alert">
-                The search failed: {message()}
+                {searchFailed(message())}
               </div>
             )}
           </Show>
           <Show when={state().kind === 'results' && items().length === 0}>
-            <div class="popup-item-meta px-2.5 py-1.5">No matches</div>
+            <div class="popup-item-meta px-2.5 py-1.5">{noMatchesLabel()}</div>
           </Show>
           <For each={items()}>
             {(item, index) => (
@@ -414,9 +442,13 @@ export function TopBarSearch(props: TopBarSearchProps): JSX.Element {
                 data-testid="top-bar-search-result"
               >
                 <div class="min-w-0 flex-1">
-                  <div class="truncate">{item.title}</div>
+                  <div class="truncate" dir="auto">
+                    {item.title}
+                  </div>
                   <Show when={item.detail}>
-                    <div class="popup-item-meta truncate font-mono">{item.detail}</div>
+                    <div class="popup-item-meta truncate font-mono" dir="auto">
+                      {item.detail}
+                    </div>
                   </Show>
                 </div>
                 <Show when={item.kind}>
