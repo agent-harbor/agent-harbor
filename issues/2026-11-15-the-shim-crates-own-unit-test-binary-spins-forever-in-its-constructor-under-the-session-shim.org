@@ -111,6 +111,23 @@
       env -u LD_PRELOAD $B --list --format terse         # rc=0, 69 lines
   #+end_example
 
+  The spin does not come from the clickable-identifiers changes to the shim
+  (=posix.rs=, =signal_safe.rs=, =hook_safe_io.rs=). A clean worktree of
+  =agents= =427c47d67d= does the same:
+  =cargo nextest run --no-run -p ah-command-trace-shim --lib= there left
+  =ah_command_trace_shim-557ec6a6b9b3996a --list --format terse= and
+  =… --ignored= (working directory that worktree's
+  =crates/ah-command-trace-shim=, =LD_PRELOAD= the 0.6.26 session shim)
+  in state =R= at about 98% CPU for 32 minutes, until they were killed.
+  The same pair run by hand on both binaries, from each worktree's
+  =crates/ah-command-trace-shim=, in the session's environment
+  (=LD_PRELOAD= the 0.6.26 shim, twice; =AH_CMDTRACE_SOCKET= set):
+
+  | tree                        | =timeout 120 $B --list --format terse= | =AH_CMDTRACE_DISABLE_AUTO_PROPAGATION=1 timeout 120 env -u LD_PRELOAD $B --list --format terse= |
+  |-----------------------------+----------------------------------------+-----------------------------------------------------------------------------------------------|
+  | =agents= =427c47d67d=         | rc=124 after 120 s, nothing listed       | rc=0 in 21 ms, 68 tests                                                                         |
+  | =clk2= =1e1ee6a4cd=           | rc=124 after 120 s, nothing listed       | rc=0 in 63 ms, 69 tests                                                                         |
+
   The marker works in this (unarmed) session, but neither
   =scripts/run-test-suite.sh=, the =just= recipes nor =.config/nextest.toml=
   sets it on =agents= =d8e9ba2865=, so the first suggested direction is
