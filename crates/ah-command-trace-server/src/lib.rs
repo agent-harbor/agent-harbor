@@ -106,9 +106,28 @@ pub enum ServerError {
     /// [`ServerLimits::frame_read_timeout`].
     #[error("request frame not complete within {0:?} of its first byte")]
     FrameTimeout(Duration),
+
+    /// The listener failed in a way no later `accept` recovers from (see
+    /// [`is_transient_accept_error`]): its descriptor is gone or is not a
+    /// listening stream socket. The server stops instead of retrying, and
+    /// its session's connections close with it, so the session's command
+    /// tracing ends and its exec checks fail closed: a client that cannot
+    /// reach the server denies.
+    #[error(
+        "the command trace server's listener at {} failed and cannot accept again, so the \
+         server stopped and its session's exec checks now fail closed: {source}",
+        .socket.display()
+    )]
+    ListenerFailed {
+        /// The socket the listener was bound to.
+        socket: std::path::PathBuf,
+        /// What `accept` failed with.
+        #[source]
+        source: std::io::Error,
+    },
 }
 
-// cspell:ignore bprm argmax
+// cspell:ignore bprm argmax ECONNABORTED ENOTSOCK
 /// The longest request frame this server buffers: 16 MiB of SSZ body, the
 /// 4-byte length prefix not counted.
 ///
@@ -320,10 +339,19 @@ const MAX_REFUSALS_IN_FLIGHT: usize = 64;
 /// told no.
 const REFUSAL_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// How long the accept loop waits after a transient `accept` failure (out of
-/// descriptors, a connection aborted before it was accepted) before trying
-/// again.
-const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
+/// How long the accept loop waits after the first of a run of transient
+/// `accept` failures (out of descriptors, a connection aborted before it was
+/// accepted; see [`is_transient_accept_error`]) before trying again. Each
+/// further failure in a row doubles the wait, up to
+/// [`ACCEPT_RETRY_MAX_DELAY`], and an accepted connection ends the run. Go's
+/// `net/http` server waits out its listener's temporary errors the same way,
+/// from 5 ms doubling to 1 s (`Server.Serve`,
+/// <https://github.com/golang/go/blob/master/src/net/http/server.go>).
+const ACCEPT_RETRY_FIRST_DELAY: Duration = Duration::from_millis(5);
+
+/// The longest wait between two attempts in a run of transient `accept`
+/// failures; see [`ACCEPT_RETRY_FIRST_DELAY`].
+const ACCEPT_RETRY_MAX_DELAY: Duration = Duration::from_secs(1);
 
 /// The limits a [`CommandTraceServer`] holds its clients to.
 ///
@@ -519,12 +547,17 @@ impl CommandTraceServer {
     ///
     /// This method will bind to the socket, accept connections, and handle
     /// incoming requests using the provided handler function. The server
-    /// will continue running until an error occurs or shutdown is requested
-    /// via the shutdown receiver.
+    /// will continue running until shutdown is requested via the shutdown
+    /// receiver, or until an error occurs. An `accept` that fails for want of
+    /// descriptors, buffers or memory, or because its connection went away
+    /// first, is tried again after a wait that doubles while it keeps
+    /// failing; a listener that fails for good ends the server with
+    /// [`ServerError::ListenerFailed`]. The session's connections end with
+    /// the server.
     pub async fn run<F, Fut>(
         &mut self,
         handler: F,
-        mut shutdown: tokio::sync::oneshot::Receiver<()>,
+        shutdown: tokio::sync::oneshot::Receiver<()>,
     ) -> Result<(), ServerError>
     where
         F: Fn(Request) -> Fut + Send + Sync + Clone + 'static,
@@ -536,13 +569,30 @@ impl CommandTraceServer {
             std::fs::remove_file(&self.socket_path)?;
         }
 
-        let mut listener = PlatformListener::bind(&self.socket_path)?;
+        let listener = PlatformListener::bind(&self.socket_path)?;
 
         #[cfg(unix)]
         info!(?self.socket_path, "Command trace server listening");
         #[cfg(windows)]
         info!(path = %self.socket_path.display(), "Command trace server listening");
 
+        self.serve(listener, handler, shutdown).await
+    }
+
+    /// [`run`](Self::run) on a listener already bound: accept connections
+    /// from `listener` and serve them until `shutdown`, or until the listener
+    /// fails for good.
+    async fn serve<L, F, Fut>(
+        &mut self,
+        mut listener: L,
+        handler: F,
+        mut shutdown: tokio::sync::oneshot::Receiver<()>,
+    ) -> Result<(), ServerError>
+    where
+        L: Accept,
+        F: Fn(Request) -> Fut + Send + Sync + Clone + 'static,
+        Fut: Future<Output = Option<Response>> + Send + 'static,
+    {
         let limits = self.limits;
         let pool = self.pool.clone().unwrap_or_else(ConnectionPool::process);
         // This session's share of the pool: its own cap, and never more than
@@ -567,7 +617,7 @@ impl CommandTraceServer {
                 limits.max_buffered_bytes.min(Semaphore::MAX_PERMITS),
             )),
             reclaims: Reclaims::default(),
-            denials: DenialLog::default(),
+            denials: RateLimitedLog::default(),
             share,
             pool_capacity: pool.capacity(),
         });
@@ -583,11 +633,13 @@ impl CommandTraceServer {
         // (Such a process sees its trace connection closed, and the shim
         // does not survive that yet: see the SIGPIPE issue under `issues/`.)
         let (_session_open, session_ended) = tokio::sync::watch::channel(());
-        // The limit the last connection was refused by, and whether the last
-        // accept failed, so a burst logs one warning rather than one per
-        // connection.
+        // The limit the last connection was refused by, so a burst logs one
+        // warning rather than one per connection.
         let mut refusing: Option<Refusal> = None;
-        let mut accept_failing = false;
+        // The run of transient accept failures the server is in, if any, and
+        // how often they are logged.
+        let mut accept_failures = AcceptBackoff::default();
+        let accept_failure_log = RateLimitedLog::default();
 
         loop {
             // Wait for a connection or for shutdown. The shutdown receiver is
@@ -603,28 +655,50 @@ impl CommandTraceServer {
             };
             let stream = match accepted {
                 Ok(stream) => {
-                    accept_failing = false;
+                    let failures = accept_failures.succeeded();
+                    if failures > 0 {
+                        debug!(
+                            failures,
+                            "Command trace server is accepting connections again"
+                        );
+                    }
                     stream
                 }
                 // Out of descriptors, or a connection that went away before
                 // it was accepted: the listener is fine, so wait and accept
-                // again. Ending here would end tracing, and the exec-time
-                // veto, for the rest of the session.
+                // again, twice as long each time while it keeps failing, so
+                // it never spins. Ending here would end tracing, and the
+                // exec-time veto, for the rest of the session.
                 Err(e) if is_transient_accept_error(&e) => {
-                    if !accept_failing {
-                        warn!(error = %e, "Command trace server could not accept a connection; retrying");
-                        accept_failing = true;
+                    let wait = accept_failures.failed();
+                    if let Some(left_out) = accept_failure_log.note(Instant::now()) {
+                        warn!(
+                            error = %e,
+                            retry_in = ?wait,
+                            in_a_row = accept_failures.failures,
+                            left_out,
+                            "Command trace server could not accept a connection; retrying \
+                             (left_out: failures not logged since the last)"
+                        );
                     }
                     tokio::select! {
                         biased;
                         _ = &mut shutdown => return Ok(()),
-                        () = tokio::time::sleep(ACCEPT_RETRY_DELAY) => {}
+                        () = tokio::time::sleep(wait) => {}
                     }
                     continue;
                 }
+                // The listener itself failed: no later accept can succeed, so
+                // stop instead of retrying, and say so. The session's
+                // connections close as the server returns, and a client that
+                // cannot reach it denies its exec checks.
                 Err(e) => {
-                    error!(error = ?e, "Accept error");
-                    return Err(ServerError::Io(e));
+                    let failed = ServerError::ListenerFailed {
+                        socket: self.socket_path.clone(),
+                        source: e,
+                    };
+                    error!(error = %failed, "Command trace server stopped");
+                    return Err(failed);
                 }
             };
             // A slot of the session's share first, then one of the
@@ -718,7 +792,7 @@ struct Session<F> {
     /// Idle connections the session may close to make room for new ones.
     reclaims: Reclaims,
     /// How often the session's denied frames and requests are logged.
-    denials: DenialLog,
+    denials: RateLimitedLog,
     /// The session's share of the pool, for the refusal reasons.
     share: usize,
     /// The pool's capacity, for the refusal reasons.
@@ -808,35 +882,37 @@ impl Refusal {
     }
 }
 
-/// How often a session's denied frames and requests are logged: the first
-/// in each 10-second window, with the count of those left out since.
-const DENIAL_LOG_WINDOW: Duration = Duration::from_secs(10);
+/// How often a rate-limited warning is logged (a session's denied frames
+/// and requests, its listener's transient `accept` failures): the first in
+/// each 10-second window, with the count of those left out since.
+const RATE_LIMITED_LOG_WINDOW: Duration = Duration::from_secs(10);
 
-/// Rate-limits the warnings a session's denials log. A denied frame or
-/// request costs the server microseconds, so without this one session's
-/// client could write tens of thousands of warning lines a second into a
-/// shared host's log.
+/// Rate-limits a warning that can recur far faster than anyone reads it.
+/// A denied frame or request costs the server microseconds, so without this
+/// one session's client could write tens of thousands of warning lines a
+/// second into a shared host's log; a listener out of descriptors fails
+/// every time it is retried.
 #[derive(Default)]
-struct DenialLog {
-    window: Mutex<DenialWindow>,
+struct RateLimitedLog {
+    window: Mutex<RateLimitedWindow>,
 }
 
 #[derive(Default)]
-struct DenialWindow {
-    /// When the last logged denial was.
+struct RateLimitedWindow {
+    /// When the last logged occurrence was.
     since: Option<Instant>,
-    /// Denials since then that were not logged.
+    /// Occurrences since then that were not logged.
     left_out: u64,
 }
 
-impl DenialLog {
-    /// Note one denial at `now`. `Some(left_out)` when it is to be logged
-    /// (the first of a window), with how many were left out since the last
-    /// line; `None` when it is not.
+impl RateLimitedLog {
+    /// Note one occurrence at `now`. `Some(left_out)` when it is to be
+    /// logged (the first of a window), with how many were left out since the
+    /// last line; `None` when it is not.
     fn note(&self, now: Instant) -> Option<u64> {
         let mut window = self.window.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         match window.since {
-            Some(since) if now.saturating_duration_since(since) < DENIAL_LOG_WINDOW => {
+            Some(since) if now.saturating_duration_since(since) < RATE_LIMITED_LOG_WINDOW => {
                 window.left_out = window.left_out.saturating_add(1);
                 None
             }
@@ -1777,12 +1853,33 @@ fn refusal_response(kind: RequestKind, reason: &str) -> Option<Response> {
 }
 
 /// Whether an `accept` failure is about this moment rather than the
-/// listener: the process or the system out of descriptors (`EMFILE`,
-/// `ENFILE`, which are 24 and 23 on Linux, macOS and the BSDs alike), or a
-/// connection aborted or reset before it was accepted.
+/// listener, so that the accept loop waits and tries again (see
+/// [`ACCEPT_RETRY_FIRST_DELAY`]) instead of stopping:
+///
+/// - the process or the system out of a resource: descriptors (`EMFILE`,
+///   `ENFILE`), socket buffers (`ENOBUFS`) or memory (`ENOMEM`);
+/// - a connection that went away before it was accepted (`ECONNABORTED`,
+///   `ECONNRESET`);
+/// - a call interrupted by a signal (`EINTR`), or one that found nothing
+///   to accept after all (`EAGAIN`).
+///
+/// Anything else stops the server ([`ServerError::ListenerFailed`]), and
+/// first of all the failures that say the listener itself is unusable: its
+/// descriptor closed (`EBADF`), not a socket (`ENOTSOCK`), not listening
+/// (`EINVAL`), or not a stream socket (`EOPNOTSUPP`); see `accept(2)`,
+/// <https://man7.org/linux/man-pages/man2/accept.2.html>. A failure not
+/// known to pass is not waited out either: retrying it forever would hide a
+/// server that no longer serves, while stopping fails closed and says why.
 fn is_transient_accept_error(error: &std::io::Error) -> bool {
+    // These three have no `ErrorKind` of their own; the rest are told by
+    // theirs, which `std` maps from `ENOMEM`, `ECONNABORTED`, `ECONNRESET`,
+    // `EINTR` and `EAGAIN`, and which a named pipe's failures carry on
+    // Windows too.
     #[cfg(unix)]
-    if matches!(error.raw_os_error(), Some(23 | 24)) {
+    if matches!(
+        error.raw_os_error(),
+        Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS)
+    ) {
         return true;
     }
     matches!(
@@ -1793,6 +1890,52 @@ fn is_transient_accept_error(error: &std::io::Error) -> bool {
             | std::io::ErrorKind::WouldBlock
             | std::io::ErrorKind::OutOfMemory
     )
+}
+
+/// A run of transient `accept` failures in a row: how many there have been,
+/// and how long to wait before the next attempt.
+#[derive(Debug, Default)]
+struct AcceptBackoff {
+    /// The last wait, while the failures continue; `None` once a connection
+    /// has been accepted.
+    wait: Option<Duration>,
+    /// Failures since the last accepted connection.
+    failures: u64,
+}
+
+impl AcceptBackoff {
+    /// One more failure: how long to wait before trying again. That is
+    /// [`ACCEPT_RETRY_FIRST_DELAY`] the first time, and twice the last wait
+    /// after that, but never more than [`ACCEPT_RETRY_MAX_DELAY`].
+    fn failed(&mut self) -> Duration {
+        let wait = self.wait.map_or(ACCEPT_RETRY_FIRST_DELAY, |last| {
+            last.saturating_mul(2).min(ACCEPT_RETRY_MAX_DELAY)
+        });
+        self.wait = Some(wait);
+        self.failures = self.failures.saturating_add(1);
+        wait
+    }
+
+    /// A connection was accepted, so the next failure starts a new run.
+    /// Returns how many failures the run that ended had.
+    fn succeeded(&mut self) -> u64 {
+        self.wait = None;
+        std::mem::take(&mut self.failures)
+    }
+}
+
+/// Where a server takes its connections from: its session's listener or,
+/// in this crate's tests, a listener whose accepts fail on cue
+/// (`accept_tests`).
+trait Accept {
+    /// The next connection, or why `accept` could not take one.
+    fn accept(&mut self) -> impl Future<Output = std::io::Result<ah_ipc::BoxedIpcStream>> + Send;
+}
+
+impl Accept for PlatformListener {
+    fn accept(&mut self) -> impl Future<Output = std::io::Result<ah_ipc::BoxedIpcStream>> + Send {
+        PlatformListener::accept(self)
+    }
 }
 
 impl Drop for CommandTraceServer {
@@ -2099,21 +2242,40 @@ mod limit_tests {
     };
     use std::io::{Error, ErrorKind};
 
-    /// Out of descriptors, or a connection gone before it was accepted: the
-    /// listener is fine, so the server waits and accepts again. Anything
-    /// else still ends it, as before.
+    /// Out of descriptors, buffers or memory, interrupted, or a connection
+    /// gone before it was accepted: the listener is fine, so the server
+    /// waits and accepts again. A listener that is itself unusable, and
+    /// anything else, ends it.
     #[test]
     fn transient_accept_failures_are_waited_out_and_others_end_the_server() {
         #[cfg(unix)]
         {
-            assert!(
-                is_transient_accept_error(&Error::from_raw_os_error(24)),
-                "EMFILE"
-            );
-            assert!(
-                is_transient_accept_error(&Error::from_raw_os_error(23)),
-                "ENFILE"
-            );
+            for (errno, name) in [
+                (libc::EMFILE, "EMFILE"),
+                (libc::ENFILE, "ENFILE"),
+                (libc::ENOBUFS, "ENOBUFS"),
+                (libc::ENOMEM, "ENOMEM"),
+                (libc::ECONNABORTED, "ECONNABORTED"),
+                (libc::ECONNRESET, "ECONNRESET"),
+                (libc::EINTR, "EINTR"),
+                (libc::EAGAIN, "EAGAIN"),
+            ] {
+                assert!(
+                    is_transient_accept_error(&Error::from_raw_os_error(errno)),
+                    "{name} is waited out"
+                );
+            }
+            for (errno, name) in [
+                (libc::EBADF, "EBADF"),
+                (libc::EINVAL, "EINVAL"),
+                (libc::ENOTSOCK, "ENOTSOCK"),
+                (libc::EOPNOTSUPP, "EOPNOTSUPP"),
+            ] {
+                assert!(
+                    !is_transient_accept_error(&Error::from_raw_os_error(errno)),
+                    "{name} ends the server"
+                );
+            }
         }
         for kind in [
             ErrorKind::ConnectionAborted,
@@ -2131,6 +2293,23 @@ mod limit_tests {
         ] {
             assert!(!is_transient_accept_error(&Error::from(kind)), "{kind:?}");
         }
+    }
+
+    /// While accepts keep failing, each wait is twice the last, from 5 ms
+    /// up to 1 s; an accepted connection starts the next run from 5 ms.
+    #[test]
+    fn each_retry_of_a_failing_accept_waits_twice_as_long_up_to_a_second() {
+        let mut backoff = AcceptBackoff::default();
+        let waits: Vec<u128> = (0..10).map(|_| backoff.failed().as_millis()).collect();
+        assert_eq!(waits, [5, 10, 20, 40, 80, 160, 320, 640, 1000, 1000]);
+        assert_eq!(
+            backoff.succeeded(),
+            10,
+            "the failures of the run that ended"
+        );
+        assert_eq!(backoff.failed(), ACCEPT_RETRY_FIRST_DELAY);
+        assert_eq!(backoff.failed(), 2 * ACCEPT_RETRY_FIRST_DELAY);
+        assert_eq!(backoff.succeeded(), 2);
     }
 
     /// Each request that expects an answer is told no in its own form, the
@@ -2463,7 +2642,7 @@ mod answer_write_tests {
         })
     }
 
-    fn frame(request: &Request) -> Vec<u8> {
+    pub(super) fn frame(request: &Request) -> Vec<u8> {
         let body = encode_ssz(request);
         let mut frame = u32::try_from(body.len()).expect("frame length").to_le_bytes().to_vec();
         frame.extend_from_slice(&body);
@@ -2505,15 +2684,15 @@ mod answer_write_tests {
     /// first after the window with the count left out in between.
     #[test]
     fn denials_are_logged_once_per_window_with_the_count_left_out() {
-        let log = DenialLog::default();
+        let log = RateLimitedLog::default();
         let start = Instant::now();
         assert_eq!(log.note(start), Some(0));
         for millis in 1..=1000 {
             assert_eq!(log.note(start + Duration::from_millis(millis)), None);
         }
-        assert_eq!(log.note(start + DENIAL_LOG_WINDOW), Some(1000));
+        assert_eq!(log.note(start + RATE_LIMITED_LOG_WINDOW), Some(1000));
         assert_eq!(
-            log.note(start + DENIAL_LOG_WINDOW + Duration::from_millis(1)),
+            log.note(start + RATE_LIMITED_LOG_WINDOW + Duration::from_millis(1)),
             None
         );
     }
@@ -2551,7 +2730,7 @@ mod answer_write_tests {
             limits,
             budget: Arc::new(Semaphore::new(BUDGET)),
             reclaims: Reclaims::default(),
-            denials: DenialLog::default(),
+            denials: RateLimitedLog::default(),
             share: 1,
             pool_capacity: 1,
         };
@@ -2587,6 +2766,221 @@ mod answer_write_tests {
             other => panic!("expected the answer's write to time out, got {other:?}"),
         }
         drop(client);
+    }
+}
+
+/// The accept loop over a real listener whose accepts fail on cue. A
+/// transient failure is waited out, and the server serves again; a listener
+/// that failed for good stops the server, says why, and takes the session's
+/// connections down with it.
+#[cfg(all(test, unix))]
+mod accept_tests {
+    use super::answer_write_tests::frame;
+    use super::*;
+    use ah_command_trace_proto::ExecCheckRequest;
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::net::UnixStream;
+    use tokio::sync::oneshot;
+
+    /// What one `accept` of a [`Scripted`] listener does.
+    enum Step {
+        /// Pass the accept to the real listener.
+        Pass,
+        /// Fail at once with this OS error, as `accept(2)` does.
+        Fail(i32),
+        /// Fail with this OS error once the cue is sent.
+        FailWhen(oneshot::Receiver<()>, i32),
+    }
+
+    /// A real listener whose accepts follow a script, a step each. Once the
+    /// script is done, every accept passes to the listener.
+    struct Scripted {
+        listener: PlatformListener,
+        script: VecDeque<Step>,
+        /// How many accepts the server has started.
+        attempts: Arc<AtomicUsize>,
+    }
+
+    impl Accept for Scripted {
+        fn accept(
+            &mut self,
+        ) -> impl Future<Output = std::io::Result<ah_ipc::BoxedIpcStream>> + Send {
+            self.attempts.fetch_add(1, Ordering::SeqCst);
+            let step = self.script.pop_front().unwrap_or(Step::Pass);
+            let listener = &mut self.listener;
+            async move {
+                match step {
+                    Step::Pass => listener.accept().await,
+                    Step::Fail(errno) => Err(std::io::Error::from_raw_os_error(errno)),
+                    Step::FailWhen(cue, errno) => {
+                        // A dropped sender fails it as well as a sent cue.
+                        let _ = cue.await;
+                        Err(std::io::Error::from_raw_os_error(errno))
+                    }
+                }
+            }
+        }
+    }
+
+    /// Starts a server on a listener at `socket` that follows `script`. It
+    /// has no exec policy, so it answers every exec check, with a denial.
+    /// Returns the server's task, its shutdown sender (the server stops when
+    /// it is used or dropped) and its count of accepts.
+    fn start(
+        socket: &Path,
+        script: impl IntoIterator<Item = Step>,
+    ) -> (
+        tokio::task::JoinHandle<Result<(), ServerError>>,
+        oneshot::Sender<()>,
+        Arc<AtomicUsize>,
+    ) {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let listener = Scripted {
+            listener: PlatformListener::bind(socket).expect("bind the test socket"),
+            script: script.into_iter().collect(),
+            attempts: Arc::clone(&attempts),
+        };
+        let mut server =
+            CommandTraceServer::new(socket).with_connection_pool(ConnectionPool::new(8, 8));
+        let (stop, stopped) = oneshot::channel();
+        let serving = tokio::spawn(async move {
+            server
+                .serve(
+                    listener,
+                    |_request: Request| std::future::ready(None::<Response>),
+                    stopped,
+                )
+                .await
+        });
+        (serving, stop, attempts)
+    }
+
+    /// Sends an exec check on `stream` and reads its answer.
+    async fn exec_check(stream: &mut UnixStream) -> Response {
+        let check = Request::ExecCheck(ExecCheckRequest {
+            command_id: 1,
+            pid: 1,
+            ppid: 0,
+            cwd: b"/".to_vec(),
+            executable: b"rm".to_vec(),
+            args: vec![b"rm".to_vec()],
+            session_id: Vec::new(),
+        });
+        stream.write_all(&frame(&check)).await.expect("send the exec check");
+        let mut prefix = [0u8; 4];
+        stream.read_exact(&mut prefix).await.expect("read the answer's length");
+        let mut body = vec![0u8; u32::from_le_bytes(prefix) as usize];
+        stream.read_exact(&mut body).await.expect("read the answer");
+        decode_ssz(&body).expect("decode the answer")
+    }
+
+    /// Out of descriptors, the server waits and tries again, twice as long
+    /// each time, and serves the connection waiting in its backlog once an
+    /// accept works again.
+    #[tokio::test]
+    async fn a_listener_out_of_descriptors_is_waited_out_and_serves_again() {
+        const FAILURES: u32 = 4;
+        // The waits before the fifth attempt: 5 + 10 + 20 + 40 ms.
+        let waits: Duration = (0..FAILURES).map(|n| ACCEPT_RETRY_FIRST_DELAY * 2u32.pow(n)).sum();
+        let dir = tempfile::tempdir().expect("a directory for the socket");
+        let socket = dir.path().join("trace.sock");
+        let started = Instant::now();
+        let (serving, stop, attempts) =
+            start(&socket, (0..FAILURES).map(|_| Step::Fail(libc::EMFILE)));
+
+        let mut client = UnixStream::connect(&socket).await.expect("connect while accepts fail");
+        let answer = tokio::time::timeout(Duration::from_secs(10), exec_check(&mut client))
+            .await
+            .expect("the server never served the connection once accepting worked again");
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(answer, Response::ExecCheck(_)),
+            "expected an exec check's answer, got {answer:?}"
+        );
+        assert!(
+            elapsed >= waits,
+            "answered {elapsed:?} after the first failure, before the {waits:?} its \
+             {FAILURES} failures wait: the server tried again without waiting"
+        );
+        let tries = attempts.load(Ordering::SeqCst);
+        assert!(
+            (FAILURES as usize + 1..=FAILURES as usize + 2).contains(&tries),
+            "{tries} accepts for {FAILURES} failures and one connection"
+        );
+
+        stop.send(()).expect("the server is still running");
+        let ended = tokio::time::timeout(Duration::from_secs(10), serving)
+            .await
+            .expect("the server did not stop when told to")
+            .expect("the server's task");
+        assert!(ended.is_ok(), "the server ended with {ended:?}");
+    }
+
+    /// A listener that failed for good stops the server at once, with that
+    /// failure and the socket it was for. It is not tried again, the
+    /// connection the server was serving is closed, and no new client gets
+    /// in, so the session's exec checks fail closed.
+    #[tokio::test]
+    async fn a_listener_that_failed_for_good_stops_the_server_with_its_error() {
+        let dir = tempfile::tempdir().expect("a directory for the socket");
+        let socket = dir.path().join("trace.sock");
+        let (fail, cue) = oneshot::channel();
+        let (serving, _stop, attempts) =
+            start(&socket, [Step::Pass, Step::FailWhen(cue, libc::EBADF)]);
+
+        // Served while its listener works.
+        let mut client = UnixStream::connect(&socket).await.expect("connect");
+        let answer = tokio::time::timeout(Duration::from_secs(10), exec_check(&mut client))
+            .await
+            .expect("the server never answered");
+        assert!(
+            matches!(answer, Response::ExecCheck(_)),
+            "expected an exec check's answer, got {answer:?}"
+        );
+
+        // Then the listener's descriptor is gone.
+        fail.send(()).expect("the server is waiting on its next accept");
+        let ended = tokio::time::timeout(Duration::from_secs(10), serving)
+            .await
+            .expect("the server kept going after its listener failed for good")
+            .expect("the server's task");
+        let error = ended.expect_err("the server stopped without its listener's failure");
+        let message = error.to_string();
+        match error {
+            ServerError::ListenerFailed {
+                socket: failed,
+                source,
+            } => {
+                assert_eq!(failed, socket);
+                assert_eq!(source.raw_os_error(), Some(libc::EBADF), "{source}");
+            }
+            other => panic!("expected the listener's failure, got {other:?}"),
+        }
+        assert!(
+            message.contains(&socket.display().to_string()) && message.contains("fail closed"),
+            "the error does not say which listener failed and what that means: {message}"
+        );
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            2,
+            "the failed listener was tried again"
+        );
+
+        // The connection it was serving closed with it...
+        let mut byte = [0u8; 1];
+        let read = tokio::time::timeout(Duration::from_secs(10), client.read(&mut byte))
+            .await
+            .expect("the connection stayed open after its server stopped");
+        assert!(
+            matches!(read, Ok(0)),
+            "expected the connection closed, read {read:?}"
+        );
+        // ...and no new client gets in.
+        assert!(
+            UnixStream::connect(&socket).await.is_err(),
+            "a client connected to the stopped server"
+        );
     }
 }
 

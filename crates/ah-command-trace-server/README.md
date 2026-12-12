@@ -167,6 +167,8 @@ The length prefix is the client's to declare, so the server judges it before it 
 
 Bodies are read in reads of at most 64 KiB into a buffer that grows with what arrives, never one allocation of the declared length.
 
+An `accept` that fails for want of descriptors, socket buffers or memory, because its connection went away first, or because a signal interrupted it, is tried again after 5 ms, then twice as long after each further failure, up to 1 s; the failures are logged at most once per 10 s. Any other failure, first of all one that says the listener itself is unusable (its descriptor closed, or not a listening stream socket), stops the server with `ServerError::ListenerFailed`, which names the socket: the session's connections close, and its exec checks fail closed.
+
 ## Configuration
 
 The server is configured primarily through the socket path provided at construction time. The shim connects using environment variables:
