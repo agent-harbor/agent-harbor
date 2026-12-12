@@ -80,12 +80,80 @@ impl Node {
     }
 }
 
+/// The test's own log file (AGENTS.md, "Test writing guidelines"): every
+/// call the policy made of the model, and the model's final state, written
+/// when the test ends. Its path and size are printed only when the test
+/// fails, so a passing run prints nothing.
+struct TestLog {
+    path: PathBuf,
+    lines: RefCell<Vec<String>>,
+}
+
+impl TestLog {
+    /// A log named after the running test (libtest names each test's
+    /// thread after it) and this process.
+    fn start() -> Self {
+        let test = std::thread::current().name().unwrap_or("private_dir-test").replace("::", "-");
+        let path = std::env::temp_dir()
+            .join("agentharborfs-core-test-logs")
+            .join(format!("{test}-{}.log", std::process::id()));
+        Self {
+            path,
+            lines: RefCell::new(Vec::new()),
+        }
+    }
+
+    fn line(&self, line: impl Into<String>) {
+        self.lines.borrow_mut().push(line.into());
+    }
+}
+
+impl Drop for TestLog {
+    fn drop(&mut self) {
+        let mut text = self.lines.borrow().join("\n");
+        text.push('\n');
+        let written = self
+            .path
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| std::fs::write(&self.path, &text));
+        if std::thread::panicking() {
+            use std::io::Write as _;
+            let mut stderr = std::io::stderr().lock();
+            let _ = match written {
+                Ok(()) => writeln!(
+                    stderr,
+                    "test log: {} ({} bytes)",
+                    self.path.display(),
+                    text.len()
+                ),
+                Err(e) => writeln!(
+                    stderr,
+                    "could not write the test log {}: {e}",
+                    self.path.display()
+                ),
+            };
+        }
+    }
+}
+
 /// Windows as the policy sees it, in memory.
 struct FakeWindows {
     user: String,
     nodes: RefCell<BTreeMap<PathBuf, Node>>,
     /// Every directory whose DACL the policy replaced, in order.
     dacl_writes: RefCell<Vec<PathBuf>>,
+    log: TestLog,
+}
+
+impl Drop for FakeWindows {
+    fn drop(&mut self) {
+        self.log.line("final state:");
+        for (path, node) in self.nodes.borrow().iter() {
+            self.log.line(format!("  {}: {node:?}", path.display()));
+        }
+        self.log.line(format!("DACL writes: {:?}", self.dacl_writes.borrow()));
+    }
 }
 
 impl FakeWindows {
@@ -101,7 +169,9 @@ impl FakeWindows {
             user: user.to_string(),
             nodes: RefCell::new(BTreeMap::new()),
             dacl_writes: RefCell::new(Vec::new()),
+            log: TestLog::start(),
         };
+        fake.log.line(format!("process user: {user}"));
         let root_acl = parse_dacl("D:P(A;OICI;FA;;;SY)").expect("root DACL");
         fake.put("/", Node::new(Kind::Dir, SYSTEM_SID, root_acl));
         let volume_acl = parse_dacl(VOLUME_ROOT_DACL).expect("volume DACL");
@@ -163,6 +233,7 @@ impl AclPlatform for FakeWindows {
     }
 
     fn create_dir_with_sddl(&self, path: &Path, sddl: &str) -> io::Result<()> {
+        self.log.line(format!("create_dir_with_sddl({}, {sddl})", path.display()));
         if self.nodes.borrow().contains_key(path) {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
@@ -185,6 +256,7 @@ impl AclPlatform for FakeWindows {
     }
 
     fn open_no_follow(&self, path: &Path) -> io::Result<PathBuf> {
+        self.log.line(format!("open_no_follow({})", path.display()));
         if self.nodes.borrow().contains_key(path) {
             Ok(path.to_path_buf())
         } else {
@@ -211,6 +283,7 @@ impl AclPlatform for FakeWindows {
     }
 
     fn set_dacl(&self, object: &PathBuf, dacl_sddl: &str) -> io::Result<()> {
+        self.log.line(format!("set_dacl({}, {dacl_sddl})", object.display()));
         self.dacl_writes.borrow_mut().push(object.clone());
         let mut nodes = self.nodes.borrow_mut();
         let node = nodes.get_mut(object).expect("open object exists");
@@ -611,6 +684,7 @@ fn a_filesystem_root_is_never_restricted() {
 
 #[test]
 fn the_sddl_names_the_three_principals_as_the_updaters_private_directory_does() {
+    let _log = TestLog::start();
     // `ah-windows-updater`'s `acl::private_dir_sddl`, for the same SID.
     assert_eq!(
         private_dir_sddl("S-1-5-21-1-2-3-1001").unwrap(),
@@ -624,6 +698,7 @@ fn the_sddl_names_the_three_principals_as_the_updaters_private_directory_does() 
 
 #[test]
 fn a_process_running_as_system_gets_one_entry_for_system() {
+    let _log = TestLog::start();
     // A service-hosted Agent Harbor runs as LocalSystem: the user is SYSTEM.
     assert_eq!(
         private_dir_sddl(SYSTEM_SID).unwrap(),
@@ -698,6 +773,7 @@ fn a_service_running_as_system_creates_a_private_base_and_then_reuses_it() {
 
 #[test]
 fn a_sid_cannot_smuggle_entries_into_the_sddl() {
+    let _log = TestLog::start();
     for bad in ["", "S-1-", "S-1-5-21-1)(A;;FA;;;WD", "BA", "s-1-5-18"] {
         assert!(private_dir_sddl(bad).is_err(), "{bad:?}");
         assert!(private_dacl_sddl(bad).is_err(), "{bad:?}");
@@ -715,6 +791,7 @@ fn ace(sid: &str) -> AceFacts {
 
 #[test]
 fn the_private_dacl_passes_in_any_order() {
+    let _log = TestLog::start();
     let aces = [ace(SYSTEM_SID), ace(USER), ace(ADMINISTRATORS_SID)];
     assert_eq!(check_private_dacl(USER, true, Some(&aces)), Ok(()));
     // Running as SYSTEM: two entries, since the user is SYSTEM.
@@ -724,6 +801,7 @@ fn the_private_dacl_passes_in_any_order() {
 
 #[test]
 fn every_deviation_from_the_private_dacl_is_wider() {
+    let _log = TestLog::start();
     let good = vec![ace(USER), ace(SYSTEM_SID), ace(ADMINISTRATORS_SID)];
     assert!(
         check_private_dacl(USER, false, Some(&good)).is_err(),
@@ -767,6 +845,7 @@ fn every_deviation_from_the_private_dacl_is_wider() {
 
 #[test]
 fn the_owner_decides_between_tightening_and_refusing() {
+    let _log = TestLog::start();
     let wide = SecurityFacts {
         owner_sid: USER.to_string(),
         dacl_protected: false,
@@ -783,4 +862,329 @@ fn the_owner_decides_between_tightening_and_refusing() {
         ..wide
     };
     assert_eq!(judge(&foreign, USER), Judgement::ForeignOwner);
+}
+
+// ── Persistent store roots: refused, never tightened (#639 follow-up) ──
+
+/// A workspace's persistent store root, `<base>\<leaf>-<hash>`: the
+/// directory the WinFsp host's `--backstore persistent` reopens on every
+/// start (`config::default_backstore_root`).
+const ROOT: &str = "/vol/AgentHarbor/agentharborfs-backstores/proj-0123456789abcdef";
+
+/// The old code created the base, and the store root below it, with
+/// `create_dir_all`: both inherited `Authenticated Users: Modify` from the
+/// volume root. Tightening the base rewrites the base's own DACL only, so
+/// the root keeps the entry, and another account may already have replaced
+/// the blobs inside it. Tightening the root now would protect those, so it
+/// is refused, and left as it is.
+#[test]
+fn a_store_root_created_before_its_base_was_made_private_is_refused_not_tightened() {
+    let fake = FakeWindows::with_volume();
+    fake.mkdir_plain("/vol/AgentHarbor", USER);
+    fake.mkdir_plain(BASE, USER);
+    fake.mkdir_plain(ROOT, USER);
+
+    let (outcome, _) =
+        ensure_private_dir_with(&fake, Path::new(BASE)).expect("the base is tightened");
+    assert_eq!(outcome, PrivateDirOutcome::Tightened);
+    assert!(
+        grants(&fake.node(ROOT).acl, AUTHENTICATED_USERS),
+        "the premise: tightening the base leaves the root's inherited entry in place"
+    );
+
+    let err = ensure_trusted_dir_with(&fake, Path::new(ROOT))
+        .expect_err("a store root other accounts could write to must be refused");
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
+    let message = err.to_string();
+    for needle in [ROOT, AUTHENTICATED_USERS, "delete it"] {
+        assert!(
+            message.contains(needle),
+            "{needle:?} missing from: {message}"
+        );
+    }
+    assert_eq!(
+        fake.node(ROOT).history.len(),
+        1,
+        "the root must be left as it was"
+    );
+    assert_eq!(*fake.dacl_writes.borrow(), vec![PathBuf::from(BASE)]);
+}
+
+/// A store root created after the base was made private inherits the
+/// private entries — unprotected, and marked inherited — and nobody else
+/// can have written to it: it is used as it is, whether the user or an
+/// elevated process (Administrators) created it.
+#[test]
+fn a_store_root_created_inside_the_private_base_is_used_as_it_is() {
+    let fake = FakeWindows::with_volume();
+    ensure_private_dir_with(&fake, Path::new(BASE)).expect("the base is created");
+    let elevated_root = format!("{ROOT}-elevated");
+    fake.mkdir_plain(ROOT, USER);
+    fake.mkdir_plain(&elevated_root, ADMINISTRATORS_SID);
+    for root in [ROOT, elevated_root.as_str()] {
+        let acl = fake.node(root).acl;
+        assert!(
+            !acl.protected,
+            "the premise: an inherited, unprotected DACL: {acl:?}"
+        );
+        let (outcome, _) =
+            ensure_trusted_dir_with(&fake, Path::new(root)).expect("an inherited private root");
+        assert_eq!(outcome, PrivateDirOutcome::AlreadyPrivate, "{root}");
+        assert_eq!(
+            fake.node(root).history.len(),
+            1,
+            "{root} must not be rewritten"
+        );
+    }
+    assert!(fake.dacl_writes.borrow().is_empty());
+}
+
+/// A missing store root is created private, together with any missing
+/// parent, each by the call that creates it.
+#[test]
+fn a_missing_store_root_is_created_private_with_its_base() {
+    let fake = FakeWindows::with_volume();
+    let (outcome, _) =
+        ensure_trusted_dir_with(&fake, Path::new(ROOT)).expect("a missing root is created");
+    assert_eq!(outcome, PrivateDirOutcome::Created);
+    for dir in ["/vol/AgentHarbor", BASE, ROOT] {
+        let node = fake.node(dir);
+        assert_private(&node.acl, dir);
+        assert_eq!(node.history.len(), 1, "{dir} carried another DACL first");
+        assert_eq!(node.owner, USER, "{dir}");
+    }
+}
+
+/// Owned by another account, on a volume without access control, or a
+/// link: refused like a wide DACL, and nothing is changed.
+#[test]
+fn a_store_root_another_account_owns_or_a_link_in_its_place_is_refused() {
+    let fake = FakeWindows::with_volume();
+    ensure_private_dir_with(&fake, Path::new(BASE)).expect("the base is created");
+
+    // Inside the private base another account cannot create anything, but
+    // one that predates it, or an administrator's chown, can leave a root
+    // with a private-looking DACL and a foreign owner.
+    fake.mkdir_plain(ROOT, OTHER_USER);
+    let err = ensure_trusted_dir_with(&fake, Path::new(ROOT)).expect_err("foreign owner");
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
+    assert!(
+        err.to_string().contains(OTHER_USER) && err.to_string().contains(ROOT),
+        "{err}"
+    );
+
+    fake.update(ROOT, |node| node.owner = "S-1-1-0".to_string());
+    let err = ensure_trusted_dir_with(&fake, Path::new(ROOT)).expect_err("owned by Everyone");
+    assert!(err.to_string().contains("FAT"), "{err}");
+
+    fake.update(ROOT, |node| {
+        node.owner = USER.to_string();
+        node.kind = Kind::Link;
+    });
+    let err = ensure_trusted_dir_with(&fake, Path::new(ROOT)).expect_err("a link");
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
+    assert!(err.to_string().contains("reparse point"), "{err}");
+
+    assert!(fake.dacl_writes.borrow().is_empty());
+    assert_eq!(fake.node(ROOT).history.len(), 1);
+}
+
+/// What "nobody else can have written to it" accepts and refuses, entry by
+/// entry.
+#[test]
+fn only_allow_entries_for_the_private_principals_make_a_directory_trusted() {
+    let _log = TestLog::start();
+    let check = |sddl: &str| {
+        let acl = parse_dacl(sddl).expect("test SDDL");
+        check_grants_only_private_principals(USER, acl.aces.as_deref())
+    };
+    let trusted = [
+        // The private DACL itself.
+        format!("D:P(A;OICI;FA;;;{USER})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"),
+        // Inherited from a private parent: unprotected, marked inherited.
+        format!("D:(A;OICIID;FA;;;{USER})(A;OICIID;FA;;;SY)(A;OICIID;FA;;;BA)"),
+        // Less than full control, or fewer principals.
+        format!("D:(A;;0x1200a9;;;{USER})"),
+        // A deny entry only takes access away.
+        format!("D:(D;OICI;FA;;;AU)(A;OICI;FA;;;{USER})"),
+        // An empty DACL grants nobody anything.
+        "D:".to_string(),
+    ];
+    for sddl in &trusted {
+        assert_eq!(check(sddl), Ok(()), "{sddl}");
+    }
+    let untrusted = [
+        (
+            "D:(A;OICIID;0x1301bf;;;AU)".to_string(),
+            AUTHENTICATED_USERS,
+        ),
+        // Inherit-only: lets Authenticated Users into whatever is created
+        // inside, which is where a store's blobs are.
+        (
+            format!("D:(A;OICI;FA;;;{USER})(A;OICIIO;0x1301bf;;;AU)"),
+            AUTHENTICATED_USERS,
+        ),
+        (format!("D:(A;;FA;;;{OTHER_USER})"), OTHER_USER),
+        ("D:(A;;0x1;;;WD)".to_string(), "S-1-1-0"),
+    ];
+    for (sddl, who) in &untrusted {
+        let why = check(sddl).expect_err(sddl);
+        assert!(why.contains(who), "{sddl}: {why}");
+    }
+    let null = check_grants_only_private_principals(USER, None).expect_err("NULL DACL");
+    assert!(null.contains("NULL"), "{null}");
+    // An entry type whose trustee is not read (an object or callback
+    // entry) could let anyone in.
+    let unread = [AceFacts {
+        ace_type: 5,
+        flags: 0,
+        mask: FILE_ALL_ACCESS,
+        sid: String::new(),
+    }];
+    assert!(check_grants_only_private_principals(USER, Some(&unread)).is_err());
+}
+
+/// Which store roots a core checks before opening them
+/// (`config::ensure_backstore_root_trusted`): one directly in its
+/// workspace's backstore base, the persistent store among them. A root
+/// elsewhere is the operator's explicit choice, and a session backstore in
+/// `interpose-sessions` is created fresh by its session.
+#[test]
+fn only_a_store_root_directly_in_the_workspace_base_is_checked() {
+    use crate::config::{BackstoreMode, FsConfig, managed_backstore_root};
+    let _log = TestLog::start();
+    let base_of = |workspace: &Path| {
+        assert_eq!(
+            workspace,
+            Path::new("/vol/ws"),
+            "the base of the core's own workspace"
+        );
+        PathBuf::from(BASE)
+    };
+    let mut config = FsConfig::default();
+    config.overlay.lower_root = Some(PathBuf::from("/vol/ws"));
+
+    config.backstore = BackstoreMode::Persistent { root: ROOT.into() };
+    assert_eq!(
+        managed_backstore_root(&config, base_of),
+        Some(Path::new(ROOT))
+    );
+    config.backstore = BackstoreMode::HostFs {
+        root: ROOT.into(),
+        prefer_native_snapshots: true,
+    };
+    assert_eq!(
+        managed_backstore_root(&config, base_of),
+        Some(Path::new(ROOT))
+    );
+
+    for elsewhere in [
+        "/elsewhere/store",
+        BASE,
+        "/vol/AgentHarbor/agentharborfs-backstores/interpose-sessions/proj-1.session-2",
+    ] {
+        config.backstore = BackstoreMode::Persistent {
+            root: elsewhere.into(),
+        };
+        assert_eq!(
+            managed_backstore_root(&config, base_of),
+            None,
+            "{elsewhere}"
+        );
+    }
+
+    config.backstore = BackstoreMode::InMemory;
+    assert_eq!(managed_backstore_root(&config, base_of), None);
+
+    config.backstore = BackstoreMode::Persistent { root: ROOT.into() };
+    config.overlay.lower_root = None;
+    assert_eq!(
+        managed_backstore_root(&config, |_| PathBuf::from(BASE)),
+        None,
+        "no workspace, no workspace base"
+    );
+}
+
+// ── Placement: `<volume>\AgentHarbor` and the base (#639 follow-up) ──
+
+/// `compute_backstore_placement`'s per-volume step, against the model.
+fn place(
+    fake: &FakeWindows,
+    workspace: &str,
+) -> Result<PathBuf, crate::config::BackstorePlacementReason> {
+    crate::config::prepare_per_volume_base(Path::new(workspace), Path::new(VOLUME), |dir| {
+        ensure_private_dir_with(fake, dir).map(|(outcome, _)| outcome)
+    })
+}
+
+/// Any account may create `<volume>\AgentHarbor` in a default volume root.
+/// One that another account created is refused before anything is created
+/// inside it: its owner could replace the base at will. The placement then
+/// falls back to the per-user directory.
+#[test]
+fn an_agentharbor_directory_another_account_created_keeps_the_base_off_the_volume() {
+    use crate::config::BackstorePlacementReason::WorkspaceVolumeUnusable;
+    let fake = FakeWindows::with_volume();
+    fake.mkdir_plain("/vol/AgentHarbor", OTHER_USER);
+    assert_eq!(place(&fake, "/vol/ws"), Err(WorkspaceVolumeUnusable));
+    assert!(
+        !fake.nodes.borrow().contains_key(Path::new(BASE)),
+        "no base may be created in a directory another account owns"
+    );
+    assert_eq!(fake.node("/vol/AgentHarbor").history.len(), 1, "left alone");
+
+    // Nor one whose `<volume>\AgentHarbor` is a junction.
+    let fake = FakeWindows::with_volume();
+    fake.mkdir_plain("/vol/AgentHarbor", USER);
+    fake.update("/vol/AgentHarbor", |node| node.kind = Kind::Link);
+    assert_eq!(place(&fake, "/vol/ws"), Err(WorkspaceVolumeUnusable));
+    assert!(!fake.nodes.borrow().contains_key(Path::new(BASE)));
+}
+
+/// The placement wiring: a missing tree is created private; a wide one the
+/// user owns — `<volume>\AgentHarbor` and the base, as the old code left
+/// them — is tightened, the parent first; a base another account owns is
+/// refused; and a workspace at or above `<volume>\AgentHarbor` never gets
+/// a base inside it.
+#[test]
+fn placement_makes_the_agentharbor_directory_and_the_base_private_or_falls_back() {
+    use crate::config::BackstorePlacementReason::WorkspaceVolumeUnusable;
+    let fake = FakeWindows::with_volume();
+    assert_eq!(place(&fake, "/vol/ws"), Ok(PathBuf::from(BASE)));
+    for dir in ["/vol/AgentHarbor", BASE] {
+        assert_private(&fake.node(dir).acl, dir);
+        assert_eq!(fake.node(dir).history.len(), 1, "{dir}");
+    }
+
+    let fake = FakeWindows::with_volume();
+    fake.mkdir_plain("/vol/AgentHarbor", USER);
+    fake.mkdir_plain(BASE, USER);
+    assert_eq!(place(&fake, "/vol/ws"), Ok(PathBuf::from(BASE)));
+    for dir in ["/vol/AgentHarbor", BASE] {
+        assert_private(&fake.node(dir).acl, dir);
+    }
+    assert_eq!(
+        *fake.dacl_writes.borrow(),
+        vec![PathBuf::from("/vol/AgentHarbor"), PathBuf::from(BASE)]
+    );
+
+    let fake = FakeWindows::with_volume();
+    fake.mkdir_plain("/vol/AgentHarbor", USER);
+    fake.mkdir_plain(BASE, OTHER_USER);
+    assert_eq!(place(&fake, "/vol/ws"), Err(WorkspaceVolumeUnusable));
+    assert_eq!(
+        fake.node(BASE).history.len(),
+        1,
+        "a foreign base is left alone"
+    );
+
+    let fake = FakeWindows::with_volume();
+    for workspace in ["/vol", "/vol/AgentHarbor"] {
+        assert_eq!(
+            place(&fake, workspace),
+            Err(WorkspaceVolumeUnusable),
+            "{workspace}"
+        );
+    }
+    assert!(!fake.nodes.borrow().contains_key(Path::new("/vol/AgentHarbor")));
 }

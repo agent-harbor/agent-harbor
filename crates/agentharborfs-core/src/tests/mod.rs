@@ -16,6 +16,11 @@ mod unix;
 
 mod case_sensitivity;
 
+/// A core refuses a store root in its workspace's backstore base that other
+/// accounts could have written to (#639). Compiled everywhere, run on
+/// Windows.
+mod backstore_root_trust;
+
 /// Windows copy-up ladder (clone → bounded copy →
 /// `FORWARDING_UNAVAILABLE`) and reflink-aware backstore placement.
 /// Compiled everywhere so the placement assertions that are not

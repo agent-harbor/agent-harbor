@@ -74,8 +74,26 @@
 //! inheritance: in a directory other accounts could write to, such a child
 //! may be a hard link to a file elsewhere, and the walk would rewrite that
 //! file's ACL. Children that predate the tightening keep the ACL they were
-//! created with; stale session backstores among them are removed by the next
-//! sweep (`session_backstore::sweep_backstore_base`).
+//! created with. Session backstores are never reused: each session creates
+//! its own, and stale ones are removed by the next sweep
+//! (`session_backstore::sweep_backstore_base`). The children that *are*
+//! reused — a workspace's persistent store root, `<base>\<leaf>-<hash>`,
+//! which the WinFsp host's `--backstore persistent` opens again on every
+//! start — go through [`ensure_trusted_dir`] instead.
+//!
+//! # Trusted directories: refused, never tightened
+//!
+//! [`ensure_trusted_dir`] is for a directory whose **contents** are reused.
+//! A missing one is created private, as above. An existing one is used only
+//! if nobody but the user, `SYSTEM` and Administrators can have written to
+//! it: owned by the user or Administrators, and every allow entry of its
+//! DACL — inherited or not — naming one of the three. That is exactly what
+//! a directory created inside a private one carries. Anything else is
+//! refused, with an error naming the path and telling the user to delete
+//! it: tightening it would protect whatever another account may already
+//! have put inside. `crate::config::ensure_backstore_root_trusted` applies
+//! it to every HostFs and persistent store root a core opens directly in
+//! its workspace's backstore base (#639).
 //!
 //! # Other platforms
 //!
@@ -104,7 +122,9 @@ pub enum PrivateDirOutcome {
     /// Nothing was there: the directory was created with the private ACL
     /// already in place.
     Created,
-    /// A private directory was already there; nothing was changed.
+    /// A private directory was already there — or, for
+    /// [`ensure_trusted_dir`], one nobody else can have written to; nothing
+    /// was changed.
     AlreadyPrivate,
     /// A directory with a wider ACL, owned by the current user or by
     /// Administrators, was there: its DACL was replaced by the private one.
@@ -152,36 +172,73 @@ impl PrivateDir {
 pub fn ensure_private_dir_all(path: &Path) -> io::Result<PrivateDir> {
     #[cfg(windows)]
     {
-        let (outcome, held) = ensure_private_dir_with(&windows::WindowsAcl::current_user(), path)?;
-        match outcome {
-            PrivateDirOutcome::Tightened => tracing::warn!(
-                target: "agentharborfs::backstore",
-                path = %path.display(),
-                "restricted a directory other accounts could write to: its DACL now \
-                 grants only the current user, SYSTEM and Administrators"
-            ),
-            PrivateDirOutcome::Created => tracing::debug!(
-                target: "agentharborfs::backstore",
-                path = %path.display(),
-                "created a directory private to the current user"
-            ),
-            PrivateDirOutcome::AlreadyPrivate | PrivateDirOutcome::NotEnforced => {}
-        }
-        Ok(PrivateDir {
-            path: path.to_path_buf(),
-            outcome,
-            _held: Some(held),
-        })
+        let checked = ensure_private_dir_with(&windows::WindowsAcl::current_user(), path)?;
+        Ok(held(path, checked))
     }
     #[cfg(not(windows))]
     {
-        std::fs::create_dir_all(path)?;
-        Ok(PrivateDir {
-            path: path.to_path_buf(),
-            outcome: PrivateDirOutcome::NotEnforced,
-            _held: None,
-        })
+        not_enforced(path)
     }
+}
+
+/// Make sure `path` is a directory that nobody but the current user,
+/// `SYSTEM` and Administrators can have written to, creating it — and any
+/// missing parent — private when it is missing (see "Trusted directories"
+/// in the module documentation).
+///
+/// For a directory whose contents are reused, such as a persistent store
+/// root. Unlike [`ensure_private_dir_all`], an existing directory that is
+/// owned by another account, or whose DACL lets another account in, is
+/// refused — [`io::ErrorKind::PermissionDenied`], naming the path and
+/// telling the user to delete it — and never tightened.
+///
+/// On platforms other than Windows this is [`std::fs::create_dir_all`].
+pub fn ensure_trusted_dir(path: &Path) -> io::Result<PrivateDir> {
+    #[cfg(windows)]
+    {
+        let checked = ensure_trusted_dir_with(&windows::WindowsAcl::current_user(), path)?;
+        Ok(held(path, checked))
+    }
+    #[cfg(not(windows))]
+    {
+        not_enforced(path)
+    }
+}
+
+/// A [`PrivateDir`] holding the directory a policy checked, after logging
+/// what was done to it.
+#[cfg(windows)]
+fn held(path: &Path, (outcome, held): (PrivateDirOutcome, std::fs::File)) -> PrivateDir {
+    match outcome {
+        PrivateDirOutcome::Tightened => tracing::warn!(
+            target: "agentharborfs::backstore",
+            path = %path.display(),
+            "restricted a directory other accounts could write to: its DACL now \
+             grants only the current user, SYSTEM and Administrators"
+        ),
+        PrivateDirOutcome::Created => tracing::debug!(
+            target: "agentharborfs::backstore",
+            path = %path.display(),
+            "created a directory private to the current user"
+        ),
+        PrivateDirOutcome::AlreadyPrivate | PrivateDirOutcome::NotEnforced => {}
+    }
+    PrivateDir {
+        path: path.to_path_buf(),
+        outcome,
+        _held: Some(held),
+    }
+}
+
+/// Not Windows: `create_dir_all`, and nothing checked.
+#[cfg(not(windows))]
+fn not_enforced(path: &Path) -> io::Result<PrivateDir> {
+    std::fs::create_dir_all(path)?;
+    Ok(PrivateDir {
+        path: path.to_path_buf(),
+        outcome: PrivateDirOutcome::NotEnforced,
+        _held: None,
+    })
 }
 
 // The policy, platform-neutral: on Windows it runs for real; elsewhere only

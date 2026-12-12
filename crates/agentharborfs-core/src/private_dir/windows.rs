@@ -7,7 +7,7 @@
 //! `verify_dir_security`, `create_private_dir`), which creates and checks
 //! the same private ACL.
 
-use super::{ACCESS_ALLOWED, AceFacts, AclPlatform, ObjectKind, SecurityFacts};
+use super::{ACCESS_ALLOWED, ACCESS_DENIED, AceFacts, AclPlatform, ObjectKind, SecurityFacts};
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
@@ -31,10 +31,6 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, READ_CONTROL, WRITE_DAC,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-
-/// `ACCESS_DENIED_ACE_TYPE`: laid out like an allow ACE, so its trustee is
-/// read too, for the error message.
-const ACCESS_DENIED: u8 = 1;
 
 /// The Windows security API, judging for the user this process runs as.
 pub(crate) struct WindowsAcl {
@@ -337,6 +333,9 @@ unsafe fn read_aces(dacl: *mut ACL) -> io::Result<Vec<AceFacts>> {
         }
         // SAFETY: every ACE starts with an `ACE_HEADER`.
         let header = unsafe { &*ace.cast::<ACE_HEADER>() };
+        // A deny entry is laid out like an allow entry, so its trustee is
+        // read too: the policy lets deny entries pass, and names them in
+        // error messages.
         let (mask, sid) = if header.AceType == ACCESS_ALLOWED || header.AceType == ACCESS_DENIED {
             // SAFETY: an allow or deny ACE, both laid out as
             // `ACCESS_ALLOWED_ACE`, whose SID starts at `SidStart`.

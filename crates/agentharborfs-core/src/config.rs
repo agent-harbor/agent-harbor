@@ -477,7 +477,43 @@ fn compute_backstore_placement(workspace_root: &Path) -> BackstorePlacement {
         return fallback(BackstorePlacementReason::WorkspaceVolumeCannotClone);
     }
 
-    let candidate = volume_root.join("AgentHarbor").join("agentharborfs-backstores");
+    match prepare_per_volume_base(
+        workspace_root,
+        &volume_root,
+        crate::private_dir::ensure_private_dir_all,
+    ) {
+        Ok(base) => BackstorePlacement {
+            base,
+            clone_capable: true,
+            reason: BackstorePlacementReason::WorkspaceVolumeSupportsCloning,
+        },
+        Err(reason) => fallback(reason),
+    }
+}
+
+/// The per-volume base on `volume_root`,
+/// `<volume>\AgentHarbor\agentharborfs-backstores`, made private to the
+/// current user by `ensure_private` (`crate::private_dir::ensure_private_dir_all`
+/// in production): first `<volume>\AgentHarbor`, then the base inside it.
+/// `Err` carries the placement reason to fall back with.
+///
+/// Both directories, not just the base: the volume root's ACL lets every
+/// authenticated user create entries in it, and an `<volume>\AgentHarbor`
+/// that another account created — as a directory or as a junction — or
+/// that inherited that ACL is one whose children other accounts can
+/// replace, the base among them (#639). Created private when missing,
+/// tightened when the user or Administrators own it, refused otherwise.
+/// The volume root itself is never changed.
+///
+/// Each directory is held while the next is checked, so neither can be
+/// swapped out between the two checks.
+pub(crate) fn prepare_per_volume_base<G>(
+    workspace_root: &Path,
+    volume_root: &Path,
+    ensure_private: impl Fn(&Path) -> std::io::Result<G>,
+) -> Result<PathBuf, BackstorePlacementReason> {
+    let agent_harbor = volume_root.join("AgentHarbor");
+    let candidate = agent_harbor.join("agentharborfs-backstores");
 
     // Never let the upper layer land inside the lower layer — see
     // `default_backstore_root`'s doc comment for the three contracts that
@@ -485,7 +521,7 @@ fn compute_backstore_placement(workspace_root: &Path) -> BackstorePlacement {
     // `<volume>\AgentHarbor`, but that is exactly the kind of edge a
     // silent placement rule must not get wrong.
     if candidate.starts_with(workspace_root) {
-        return fallback(BackstorePlacementReason::WorkspaceVolumeUnusable);
+        return Err(BackstorePlacementReason::WorkspaceVolumeUnusable);
     }
 
     // Created private to the current user — or an existing one checked,
@@ -493,24 +529,78 @@ fn compute_backstore_placement(workspace_root: &Path) -> BackstorePlacement {
     // volume root it would inherit the root's ACL, which on a default NTFS
     // or ReFS volume lets every authenticated user plant or replace the
     // backstores and leases kept here (#639; `crate::private_dir`).
-    if let Err(e) = crate::private_dir::ensure_private_dir_all(&candidate) {
-        tracing::warn!(
-            target: "agentharborfs::backstore",
-            candidate = %candidate.display(),
-            error = %e,
-            "Workspace volume supports block cloning but its backstore \
-             directory could not be created or made private to this user; \
-             falling back to the per-user cache directory (copy-up will \
-             byte-copy, not clone)"
-        );
-        return fallback(BackstorePlacementReason::WorkspaceVolumeUnusable);
+    let mut held = Vec::with_capacity(2);
+    for dir in [&agent_harbor, &candidate] {
+        match ensure_private(dir) {
+            Ok(guard) => held.push(guard),
+            Err(e) => {
+                tracing::warn!(
+                    target: "agentharborfs::backstore",
+                    candidate = %candidate.display(),
+                    directory = %dir.display(),
+                    error = %e,
+                    "Workspace volume supports block cloning but its backstore \
+                     directory could not be created or made private to this user; \
+                     falling back to the per-user cache directory (copy-up will \
+                     byte-copy, not clone)"
+                );
+                return Err(BackstorePlacementReason::WorkspaceVolumeUnusable);
+            }
+        }
     }
+    Ok(candidate)
+}
 
-    BackstorePlacement {
-        base: candidate,
-        clone_capable: true,
-        reason: BackstorePlacementReason::WorkspaceVolumeSupportsCloning,
+/// Check the backstore root `config` opens before a core uses it, when that
+/// root sits directly in its workspace's backstore base (Windows; #639).
+///
+/// The base is made private
+/// ([`crate::private_dir::ensure_private_dir_all`]), and the root must be a
+/// directory nobody but the current user, `SYSTEM` and Administrators can
+/// have written to ([`crate::private_dir::ensure_trusted_dir`]): created
+/// private when missing, refused — never tightened — otherwise. A root that
+/// predates the base being made private (a persistent store the WinFsp
+/// host's `--backstore persistent` reopens on every start) inherited the
+/// volume root's ACL, so another account may already have replaced its
+/// blobs; tightening it now would protect them.
+///
+/// `None` when nothing was checked: another backstore mode, no workspace
+/// (`overlay.lower_root`), a root elsewhere — an explicit root is the
+/// operator's choice and used as it is — or a platform other than Windows.
+/// Otherwise the checked root, held open; keep it until the store is open.
+pub fn ensure_backstore_root_trusted(
+    config: &FsConfig,
+) -> std::io::Result<Option<crate::private_dir::PrivateDir>> {
+    if !cfg!(windows) {
+        return Ok(None);
     }
+    let Some(root) =
+        managed_backstore_root(config, |ws| backstore_placement_for_workspace(ws).base)
+    else {
+        return Ok(None);
+    };
+    if let Some(base) = root.parent() {
+        crate::private_dir::ensure_private_dir_all(base)?;
+    }
+    crate::private_dir::ensure_trusted_dir(root).map(Some)
+}
+
+/// The HostFs or persistent store root `config` opens, when it sits
+/// directly in `base_of(workspace)`, the workspace's backstore base:
+/// whichever of the per-volume base, the per-user fallback and
+/// `AH_AGENTHARBORFS_BACKSTORE_BASE` placement chose.
+pub(crate) fn managed_backstore_root(
+    config: &FsConfig,
+    base_of: impl FnOnce(&Path) -> PathBuf,
+) -> Option<&Path> {
+    let (BackstoreMode::HostFs { root, .. } | BackstoreMode::Persistent { root }) =
+        &config.backstore
+    else {
+        return None;
+    };
+    let workspace = config.overlay.lower_root.as_deref()?;
+    let parent = root.parent()?;
+    (parent == base_of(workspace)).then_some(root.as_path())
 }
 
 /// `true` when both paths resolve to the same volume, so an intra-volume
@@ -565,8 +655,10 @@ fn same_volume(a: &Path, b: &Path) -> bool {
 /// never share one, and it must go away with its last user. The WinFsp
 /// host therefore does not use this directory; it allocates a leased
 /// `<base>/<leaf>-<hash>.host-<token>` session backstore instead, which is
-/// removed or swept once the host is gone. The Linux/macOS FUSE hosts still
-/// use this path directly (see
+/// removed or swept once the host is gone — except under `--backstore
+/// persistent`, whose store lives here and is reopened on every start; a
+/// core checks it first ([`ensure_backstore_root_trusted`], #639). The
+/// Linux/macOS FUSE hosts still use this path directly (see
 /// `specs/AgentHarborFS/AgentHarborFS-Backing-Storage-Lifecycle.md` § 7).
 pub fn default_backstore_root(workspace_root: &Path) -> PathBuf {
     backstore_placement_for_workspace(workspace_root)

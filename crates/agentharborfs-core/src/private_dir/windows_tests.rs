@@ -540,3 +540,56 @@ fn windows_session_backstores_are_created_in_private_directories() {
         );
     }
 }
+
+/// The store root the old code left below a base that inherited
+/// `Authenticated Users: Modify` keeps that entry when the base is
+/// tightened, so it is refused — not tightened — and left as it is. Deleted,
+/// as the refusal says, it comes back private; and a root created inside the
+/// private base afterwards is trusted as it is.
+#[test]
+fn windows_a_store_root_created_before_its_base_was_private_is_refused() {
+    let mut log = TestLog::new("windows_a_store_root_created_before_its_base_was_private");
+    let user = current_user_sid().expect("user SID");
+    let (_temp, volume) = hazardous_volume(&user, &mut log);
+    let base = volume.join("AgentHarbor").join("agentharborfs-backstores");
+    let root = base.join("proj-0123456789abcdef");
+    // What the code before the fix did.
+    std::fs::create_dir_all(&root).expect("plain store root");
+    let tightened = ensure_private_dir_all(&base).unwrap_or_else(|e| panic!("{e} ({log})"));
+    assert_eq!(tightened.outcome(), PrivateDirOutcome::Tightened, "{log}");
+    drop(tightened);
+    let before = sddl_of(&root);
+    log.line(format!("root once the base is tightened: {before}"));
+    assert!(
+        Sddl::parse(&before).grants(&canonical_sid("AU")),
+        "precondition: tightening the base leaves the root's inherited entry: {before} ({log})"
+    );
+
+    let err = ensure_trusted_dir(&root).expect_err("a root other accounts could write to");
+    log.line(format!("refused: {err}"));
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err} ({log})");
+    assert!(
+        err.to_string().contains(&root.display().to_string()),
+        "the refusal names the root: {err} ({log})"
+    );
+    assert_eq!(
+        sddl_of(&root),
+        before,
+        "a refused root is left as it was ({log})"
+    );
+
+    std::fs::remove_dir(&root).expect("delete the refused root");
+    let created = ensure_trusted_dir(&root).unwrap_or_else(|e| panic!("{e} ({log})"));
+    assert_eq!(created.outcome(), PrivateDirOutcome::Created, "{log}");
+    drop(created);
+    assert_private(&root, &user, &mut log);
+
+    let sibling = base.join("proj-fedcba9876543210");
+    std::fs::create_dir(&sibling).expect("a root created inside the private base");
+    let inherited = ensure_trusted_dir(&sibling).unwrap_or_else(|e| panic!("{e} ({log})"));
+    assert_eq!(
+        inherited.outcome(),
+        PrivateDirOutcome::AlreadyPrivate,
+        "{log}"
+    );
+}

@@ -788,6 +788,10 @@ impl FsCore {
         ) {
             return Self::open_persistent(config);
         }
+        // A HostFs root kept in the workspace's backstore base must be one
+        // nobody else can have written to (#639); held until the storage
+        // below has opened it.
+        let _trusted_root = crate::config::ensure_backstore_root_trusted(&config)?;
         // Initialize storage backend based on backstore configuration
         let storage: Arc<dyn StorageBackend> = match &config.backstore {
             crate::config::BackstoreMode::Persistent { .. } => unreachable!("handled above"),
@@ -914,6 +918,11 @@ impl FsCore {
             _ => return Err(FsError::InvalidArgument),
         };
         let root = root.clone();
+        // A store kept in the workspace's backstore base is reopened on
+        // every start, so it must be one nobody else can have written to —
+        // in particular not one created before the base was made private to
+        // the current user (#639). Held until the store is open.
+        let _trusted_root = crate::config::ensure_backstore_root_trusted(&config)?;
         // Interposed content is kept in the store's blobs, like every
         // transport's (`AgentHarborFS-Persistence.md` § The interpose
         // transport). What still needs a host directory (the session-local
