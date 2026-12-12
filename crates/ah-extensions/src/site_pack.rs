@@ -452,17 +452,22 @@ pub enum SitePackSource {
     /// trusted configuration selects. Signed.
     Bundled,
     /// Installed from the Marketplace (or an organization registry) after its
-    /// signature verified against the registry's trust anchor, and the bytes
-    /// on disk are still the ones that verified (the install record's
-    /// version identity equals the loaded one). Signed.
+    /// signature verified against a key the configured publisher trust root
+    /// trusts — the built-in first-party key, or a key an operator pinned
+    /// outside every registry, still pinned now ([`crate::trust_root`]) — and
+    /// the bytes on disk are still the ones that verified (the install
+    /// record's version identity equals the loaded one). Signed. A key only
+    /// the registry offered is never enough: such a pack is [`Self::Unsigned`].
     Marketplace {
         /// The publisher whose key verified the signature.
         publisher: String,
     },
     /// Anything else: a local `--from` install (an organization's or a
-    /// workspace's own pack), an Extension placed in the store by hand, or a
-    /// marketplace install whose bytes changed since. Runs in a credentialed
-    /// profile only after a person approved this exact version.
+    /// workspace's own pack), an Extension placed in the store by hand, a
+    /// registry install signed by a key no configured trust root pins (or
+    /// pinned no longer), or a marketplace install whose bytes changed since.
+    /// Runs in a credentialed profile only after a person approved this exact
+    /// version.
     Unsigned,
 }
 
@@ -569,10 +574,24 @@ pub fn load_site_pack(
     let source = if builtin {
         SitePackSource::Bundled
     } else {
+        // Signed means signed, over exactly these bytes, by a key the
+        // configured trust root trusts NOW (SITE-AREQ3). The install record
+        // is a file in the store, so it is believed only when its recorded
+        // publication signature verifies under the root's key for the
+        // recorded account over the identity captured from this tree
+        // (#633-a): a store writer can rewrite the record and the tree, not
+        // the signature. The root is read afresh, so un-pinning a publisher
+        // stops its packs running unapproved, and a root that cannot be read
+        // trusts nothing (fail closed to the approval path).
+        let captured = extension.version_identity();
+        let trust_root = crate::trust_root::TrustRoot::discover();
         match crate::provenance::ExtensionProvenance::load_from_store_dir(dir) {
             Some(provenance)
-                if provenance.is_known_publisher()
-                    && provenance.version_identity.as_deref() == Some(identity.as_str()) =>
+                if trust_root.as_ref().is_ok_and(|root| {
+                    provenance
+                        .verified_trust(&captured, root)
+                        .is_some_and(|trust| trust.is_trusted())
+                }) =>
             {
                 SitePackSource::Marketplace {
                     publisher: provenance.publisher_id.unwrap_or_default(),

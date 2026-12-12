@@ -29,7 +29,9 @@ use ah_extensions::install::{
 };
 use ah_extensions::provenance::{ExtensionProvenance, InstallSource};
 use ah_extensions::update_policy::{CheckStatus, HardCheck, PartKey, UpdatePolicy};
-use ah_extensions::{PublisherIdentity, Registry, VerifiedArtifact, load_extension};
+use ah_extensions::{
+    PublisherIdentity, Registry, TrustRoot, TrustRootScope, VerifiedArtifact, load_extension,
+};
 use config_core::Scope;
 use serde_json::json;
 use support::logged;
@@ -773,8 +775,11 @@ fn install_approval_is_per_part_and_repo_cannot_grant() {
         let workdir = temp.path().join("work");
         let store = temp.path().join("store");
         fs::create_dir_all(&store)?;
-        let registry = Registry::new(temp.path().join("market"));
         let publisher = PublisherIdentity::from_seed("figma-labs", [7; 32]);
+        let registry = Registry::with_trust_root(
+            temp.path().join("market"),
+            TrustRoot::empty().with_pinned(publisher.designation(), TrustRootScope::User)?,
+        );
         let fragment = FileFragmentStore::new(temp.path().join("config/extras.json"));
         let checks = passing_checks();
 
@@ -1722,8 +1727,11 @@ fn a_first_install_crash_before_the_fragment_commit_rolls_forward() {
         let workdir = temp.path().join("work");
         let store = temp.path().join("store");
         fs::create_dir_all(&store)?;
-        let registry = Registry::new(temp.path().join("market"));
         let publisher = PublisherIdentity::from_seed("figma-labs", [11; 32]);
+        let registry = Registry::with_trust_root(
+            temp.path().join("market"),
+            TrustRoot::empty().with_pinned(publisher.designation(), TrustRootScope::User)?,
+        );
         let fragment = FileFragmentStore::new(temp.path().join("config/extras.json"));
         let checks = passing_checks();
 
@@ -1878,8 +1886,11 @@ fn an_approval_naming_a_different_publisher_subject_is_never_persisted() {
         let workdir = temp.path().join("work");
         let store = temp.path().join("store");
         fs::create_dir_all(&store)?;
-        let registry = Registry::new(temp.path().join("market"));
         let publisher = PublisherIdentity::from_seed("figma-labs", [13; 32]);
+        let registry = Registry::with_trust_root(
+            temp.path().join("market"),
+            TrustRoot::empty().with_pinned(publisher.designation(), TrustRootScope::User)?,
+        );
         let fragment = FileFragmentStore::new(temp.path().join("config/extras.json"));
         let checks = passing_checks();
 
@@ -2321,8 +2332,11 @@ fn a_concurrent_fragment_commit_is_refused_instead_of_erasing_another_install() 
         let workdir = temp.path().join("work");
         let store = temp.path().join("store");
         fs::create_dir_all(&store)?;
-        let registry = Registry::new(temp.path().join("market"));
         let publisher = PublisherIdentity::from_seed("figma-labs", [17; 32]);
+        let registry = Registry::with_trust_root(
+            temp.path().join("market"),
+            TrustRoot::empty().with_pinned(publisher.designation(), TrustRootScope::User)?,
+        );
         let fragment = FileFragmentStore::new(temp.path().join("config/extras.json"));
         let checks = passing_checks();
 

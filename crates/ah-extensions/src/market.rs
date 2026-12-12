@@ -10,7 +10,7 @@
 //!
 //! ```text
 //! <root>/
-//! ├── publishers.toml                 # trust anchor: publisher id → ed25519 key
+//! ├── publishers.toml                 # offered keys: publisher id → ed25519 key (not trusted)
 //! └── <name>/<version>/
 //!     ├── extension.toml              # the manifest, copied verbatim under the
 //!     │                               # source's filename (legacy: extra.toml)
@@ -29,11 +29,17 @@
 //! manifest + payload, so the signature binds to the exact bytes an installer
 //! will materialize.
 //!
-//! **Trust.** `publishers.toml` is the trust anchor, mirroring the vault's
-//! `RefresherDesignation` model: verification trusts the *authorized* publisher
-//! key recorded there, never a key an artifact merely claims. The registry
-//! establishes a publisher's key on first publish (trust-on-first-use) and
-//! rejects a later publish that presents a different key for the same id.
+//! **Trust comes from outside the registry.** `publishers.toml` is the
+//! registry's own record of the keys its publishers registered: it is written on
+//! a publisher's first publish and refuses a later publish that presents a
+//! different key for the same id, but whoever controls the directory controls
+//! it, so it is never a trust anchor. Verification takes the key of an account
+//! the configured [`crate::trust_root::TrustRoot`] trusts (the built-in
+//! first-party key, or a key an operator pinned outside every registry) from
+//! that root, and checks an account the root does not trust against the key the
+//! registry *offers*, classifying the result
+//! [`crate::trust_root::PublisherTrust::Unpinned`]: consistent, but not trusted
+//! until a person decides (`specs/Extensions.md` § "Publisher trust root").
 //!
 //! **Install reduces to add-from-file.** [`Registry::fetch_verified`] fetches an
 //! artifact into a caller-supplied directory *after* verifying its signature;
@@ -56,6 +62,7 @@ use crate::payload::{
 };
 use crate::revocation::RevocationList;
 use crate::schema::VersionIdentity;
+use crate::trust_root::{NeedsTrustDecision, PublisherTrust, TrustRoot};
 
 /// Basename of the trust-anchor file at a registry root.
 const PUBLISHERS_FILE: &str = "publishers.toml";
@@ -104,23 +111,39 @@ impl PublisherIdentity {
     /// Load a persisted publisher seed from `<dir>/publisher.seed`, or generate
     /// and persist a fresh one — so a host publishes under a stable key across
     /// invocations. Shared by the CLI and REST publish paths.
+    ///
+    /// The seed is the publisher's private signing key. A new seed is written
+    /// readable and writable by its owner only (0600 on Unix), and an existing
+    /// seed is read only when it is a regular file this user owns that its
+    /// group and others cannot access: anyone who can read it can publish as
+    /// this publisher, and anyone who can write it (or plant a link in its
+    /// place) can swap the key the host signs with. A link is refused, not
+    /// followed, whether it resolves or dangles.
     pub fn load_or_create(dir: &Path, publisher_id: impl Into<String>) -> Result<Self> {
         let publisher_id = publisher_id.into();
         let seed_path = dir.join("publisher.seed");
-        if seed_path.is_file() {
-            let bytes = std::fs::read(&seed_path)
-                .with_context(|| format!("failed to read {}", seed_path.display()))?;
-            let seed: [u8; 32] = bytes.as_slice().try_into().map_err(|_| {
-                anyhow::anyhow!("publisher seed at {} is malformed", seed_path.display())
-            })?;
-            Ok(Self::from_seed(publisher_id, seed))
-        } else {
-            let identity = Self::generate(publisher_id);
-            std::fs::create_dir_all(dir)
-                .with_context(|| format!("failed to create {}", dir.display()))?;
-            std::fs::write(&seed_path, identity.seed())
-                .with_context(|| format!("failed to write {}", seed_path.display()))?;
-            Ok(identity)
+        // `symlink_metadata` does not follow a link, so a link (even a
+        // dangling one) counts as an existing seed and is refused when read,
+        // rather than replaced or written through.
+        match std::fs::symlink_metadata(&seed_path) {
+            Ok(_) => {
+                let bytes = read_private_seed(&seed_path)?;
+                let seed: [u8; 32] = bytes.as_slice().try_into().map_err(|_| {
+                    anyhow::anyhow!("publisher seed at {} is malformed", seed_path.display())
+                })?;
+                Ok(Self::from_seed(publisher_id, seed))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let identity = Self::generate(publisher_id);
+                std::fs::create_dir_all(dir)
+                    .with_context(|| format!("failed to create {}", dir.display()))?;
+                write_private_seed(&seed_path, &identity.seed())
+                    .with_context(|| format!("failed to write {}", seed_path.display()))?;
+                Ok(identity)
+            }
+            Err(error) => {
+                Err(error).with_context(|| format!("failed to inspect {}", seed_path.display()))
+            }
         }
     }
 
@@ -153,9 +176,10 @@ impl PublisherIdentity {
 }
 
 /// A **publisher designation**: the id permitted to publish, bound to its
-/// published Ed25519 public key. This is the trust anchor an installer verifies
-/// against — a signature from any other key fails, even if an artifact claims
-/// the right id.
+/// published Ed25519 public key. An installer verifies an artifact against the
+/// designation for its claimed id — a signature from any other key fails, even
+/// if an artifact claims the right id — and trusts it only when the configured
+/// [`TrustRoot`] holds that designation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PublisherDesignation {
     /// The publisher's stable id.
@@ -166,7 +190,7 @@ pub struct PublisherDesignation {
 
 impl PublisherDesignation {
     /// The [`ProvenanceVerifier`] for this designation's public key.
-    fn verifier(&self) -> Result<ProvenanceVerifier> {
+    pub(crate) fn verifier(&self) -> Result<ProvenanceVerifier> {
         let bytes = hex::decode(&self.ed25519_public)
             .with_context(|| format!("publisher '{}' has a non-hex key", self.publisher_id))?;
         let arr: [u8; 32] = bytes.as_slice().try_into().map_err(|_| {
@@ -226,17 +250,51 @@ impl PublisherDesignation {
     }
 }
 
-/// The trust anchor at a registry root: the set of authorized publisher
-/// designations.
+/// A registry root's own record of its publishers' keys (`publishers.toml`).
+/// It is what the registry *offers* an installer, never a trust anchor: the
+/// configured [`crate::trust_root::TrustRoot`] decides which keys are trusted.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct PublisherRegistry {
     #[serde(default)]
     publishers: Vec<PublisherDesignation>,
+    /// Which publisher owns each Extension name in this registry: the first
+    /// account (and key) to publish it. A later publish of the name by any
+    /// other account or key is refused, and [`Registry::verify`] refuses an
+    /// artifact under an owned name that another publisher signed. A registry
+    /// written before names were owned has no entries; the next publish of a
+    /// name records its owner from the versions already published.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    names: Vec<NameOwner>,
+}
+
+/// The owner of one Extension name in a registry (`[[names]]` in
+/// `publishers.toml`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct NameOwner {
+    name: String,
+    publisher_id: String,
+    ed25519_public: String,
+}
+
+impl NameOwner {
+    /// Whether `publisher_id` signing with `ed25519_public` is this owner.
+    fn is(&self, publisher_id: &str, ed25519_public: &str) -> bool {
+        crate::update_policy::publisher_continues(
+            &self.publisher_id,
+            &self.ed25519_public,
+            publisher_id,
+            ed25519_public,
+        )
+    }
 }
 
 impl PublisherRegistry {
     fn get(&self, publisher_id: &str) -> Option<&PublisherDesignation> {
         self.publishers.iter().find(|p| p.publisher_id == publisher_id)
+    }
+
+    fn owner_of(&self, name: &str) -> Option<&NameOwner> {
+        self.names.iter().find(|owner| owner.name == name)
     }
 
     fn validate_designation(&self, designation: &PublisherDesignation) -> Result<()> {
@@ -253,6 +311,97 @@ impl PublisherRegistry {
     }
 }
 
+/// Read a publisher seed that is private to this user: opened without
+/// following a link (`O_NOFOLLOW`; `O_NONBLOCK` so a FIFO planted in its place
+/// cannot stall the open), then checked on the opened file itself, so nothing
+/// can swap the path between the check and the read. The file must be a
+/// regular file this process's effective user owns, and its group and others
+/// must have no access (Unix mode bits `0o077`).
+#[cfg(unix)]
+fn read_private_seed(path: &Path) -> Result<Vec<u8>> {
+    use std::io::Read as _;
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .with_context(|| {
+            format!(
+                "failed to open publisher seed {} (a link in its place is refused, not followed)",
+                path.display()
+            )
+        })?;
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("failed to inspect {}", path.display()))?;
+    ensure!(
+        metadata.is_file(),
+        "publisher seed {} is not a regular file",
+        path.display()
+    );
+    let mode = metadata.mode();
+    ensure!(
+        mode & 0o077 == 0,
+        "publisher seed {} is accessible to its group or others (mode {:o}); a signing key \
+         must be private to its owner: `chmod 600 {}`",
+        path.display(),
+        mode & 0o7777,
+        path.display()
+    );
+    let euid = nix::unistd::geteuid().as_raw();
+    ensure!(
+        metadata.uid() == euid,
+        "publisher seed {} is owned by uid {}, not by this user (uid {euid}); a signing key \
+         another account controls is not this publisher's",
+        path.display(),
+        metadata.uid()
+    );
+    // A seed is 32 bytes; reading one more is enough to call a longer file
+    // malformed without reading an arbitrarily large one.
+    let mut bytes = Vec::with_capacity(33);
+    file.take(33)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("failed to read {}", path.display()))?;
+    Ok(bytes)
+}
+
+/// Windows has no mode bits or `O_NOFOLLOW` here (the file's ACL is the
+/// host's); a link in the seed's place is still refused rather than followed.
+#[cfg(not(unix))]
+fn read_private_seed(path: &Path) -> Result<Vec<u8>> {
+    let metadata = std::fs::symlink_metadata(path)
+        .with_context(|| format!("failed to inspect {}", path.display()))?;
+    ensure!(
+        metadata.is_file(),
+        "publisher seed {} is not a regular file (a link in its place is refused, not followed)",
+        path.display()
+    );
+    std::fs::read(path).with_context(|| format!("failed to read {}", path.display()))
+}
+
+/// Write a new publisher seed readable and writable by its owner only. The
+/// file must not exist yet, so a planted file or symlink is never written
+/// through.
+#[cfg(unix)]
+fn write_private_seed(path: &Path, seed: &[u8]) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(seed)?;
+    file.sync_all()
+}
+
+/// Windows: the file inherits its directory's ACL.
+#[cfg(not(unix))]
+fn write_private_seed(path: &Path, seed: &[u8]) -> std::io::Result<()> {
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+    file.write_all(seed)?;
+    file.sync_all()
+}
+
 /// An absent selector means only the historical v1 format, not autodetection.
 /// Exact closed names prevent unsupported schemes from silently downgrading.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -262,6 +411,49 @@ enum ArtifactSignatureScheme {
     LegacyV1,
     #[serde(rename = "AH/extra/publish/v2")]
     AccountV2,
+}
+
+impl ArtifactSignatureScheme {
+    /// The scheme's name: the domain its signatures are made in, as the
+    /// artifact sidecar and an install record spell it.
+    fn label(self) -> &'static str {
+        match self {
+            Self::LegacyV1 => "AH/extra/publish/v1",
+            Self::AccountV2 => "AH/extra/publish/v2",
+        }
+    }
+
+    /// The scheme named exactly `label`; any other name is unsupported.
+    fn from_label(label: &str) -> Option<Self> {
+        [Self::LegacyV1, Self::AccountV2]
+            .into_iter()
+            .find(|scheme| scheme.label() == label)
+    }
+}
+
+/// Verify a publication signature an install recorded: `signature_hex` under
+/// the scheme named `scheme`, by `designation`'s key, over `identity`. A reader
+/// of an installed tree calls this with the identity captured from the tree
+/// and the key the trust root holds for the recorded account, so a record that
+/// anyone able to write the store could have written is believed only when a
+/// key it trusts signed exactly those bytes.
+pub(crate) fn verify_recorded_signature(
+    designation: &PublisherDesignation,
+    scheme: &str,
+    identity: &VersionIdentity,
+    signature_hex: &str,
+) -> Result<()> {
+    let scheme = ArtifactSignatureScheme::from_label(scheme)
+        .ok_or_else(|| anyhow::anyhow!("unsupported signature scheme '{scheme}'"))?;
+    let bytes = hex::decode(signature_hex.trim()).context("the recorded signature is not hex")?;
+    let signature: [u8; 64] = bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("the recorded signature must be 64 bytes"))?;
+    match scheme {
+        ArtifactSignatureScheme::LegacyV1 => designation.verify(identity, &signature),
+        ArtifactSignatureScheme::AccountV2 => designation.verify_for_account(identity, &signature),
+    }
 }
 
 /// Sidecar identity fields are advisory, never the captured-byte authority.
@@ -292,6 +484,8 @@ pub struct VerifiedArtifact {
     identity: VersionIdentity,
     publisher: PublisherDesignation,
     signature_scheme: ArtifactSignatureScheme,
+    signature: [u8; 64],
+    trust: PublisherTrust,
 }
 
 impl VerifiedArtifact {
@@ -305,11 +499,34 @@ impl VerifiedArtifact {
         &self.snapshot.extra().manifest
     }
 
-    /// Account selected through the trust-anchor designation that verified.
+    /// Account selected through the designation that verified.
     /// This accessor alone is NOT evidence that the account was signed. Use
     /// [`Self::authenticated_publisher_id`] for that stronger requirement.
     pub fn publisher_id(&self) -> &str {
         &self.publisher.publisher_id
+    }
+
+    /// How the configured trust root classifies the key that verified: the
+    /// built-in first-party key, a pinned key, or a key only the registry
+    /// offered ([`PublisherTrust::Unpinned`], carrying the decision a person
+    /// must make). This is the only trust evidence a verification carries: a
+    /// signature that verified against an offered key proves the artifact is
+    /// consistent with the registry, nothing more.
+    pub fn publisher_trust(&self) -> &PublisherTrust {
+        &self.trust
+    }
+
+    /// The publication signature that verified, as hex. An install records it
+    /// with [`Self::signature_scheme_label`] so a later reader can re-verify
+    /// the installed bytes against the trust root instead of believing the
+    /// install record ([`crate::provenance::ExtensionProvenance::verified_trust`]).
+    pub fn signature_hex(&self) -> String {
+        hex::encode(self.signature)
+    }
+
+    /// The name of the scheme [`Self::signature_hex`] was made in.
+    pub fn signature_scheme_label(&self) -> &'static str {
+        self.signature_scheme.label()
     }
 
     /// Account authenticated by the v2 signature, or `None` for legacy v1.
@@ -477,12 +694,42 @@ pub struct PublishedArtifact {
 /// or a workspace's `.ah/org/extensions/`).
 pub struct Registry {
     root: PathBuf,
+    /// The trust root verification classifies publisher keys against. `None`
+    /// loads this process's configured root ([`TrustRoot::discover`]) at each
+    /// verification, so a caller that names only a directory still never
+    /// trusts the directory.
+    trust_root: Option<TrustRoot>,
 }
 
 impl Registry {
-    /// A registry rooted at `root`.
+    /// A registry rooted at `root`, verified against this process's configured
+    /// publisher trust root ([`TrustRoot::discover`]).
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self {
+            root: root.into(),
+            trust_root: None,
+        }
+    }
+
+    /// A registry rooted at `root`, verified against `trust_root`.
+    pub fn with_trust_root(root: impl Into<PathBuf>, trust_root: TrustRoot) -> Self {
+        Self {
+            root: root.into(),
+            trust_root: Some(trust_root),
+        }
+    }
+
+    /// The registry root directory.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// The trust root this registry's artifacts are classified against.
+    fn trust_root(&self) -> Result<std::borrow::Cow<'_, TrustRoot>> {
+        match &self.trust_root {
+            Some(root) => Ok(std::borrow::Cow::Borrowed(root)),
+            None => Ok(std::borrow::Cow::Owned(TrustRoot::discover()?)),
+        }
     }
 
     /// The org-internal registry for a workspace: `<repo_root>/.ah/org/extensions`.
@@ -527,6 +774,16 @@ impl Registry {
                 publisher.publisher_id
             );
         }
+        // Nor let two owners of one name turn ownership into first-match.
+        let mut names = std::collections::BTreeSet::new();
+        for owner in &registry.names {
+            ensure!(
+                names.insert(&owner.name),
+                "duplicate owner of Extension name '{}' in {}",
+                owner.name,
+                self.publishers_path().display()
+            );
+        }
         Ok(registry)
     }
 
@@ -554,20 +811,92 @@ impl Registry {
         Ok(())
     }
 
-    /// Establish (trust-on-first-use) or confirm the publisher's key in the
-    /// trust anchor. Rejects a later publish that presents a *different* key for
-    /// an already-recorded id.
-    fn register_publisher(&self, designation: &PublisherDesignation) -> Result<()> {
+    /// Record the publisher's key in the registry's own `publishers.toml` on its
+    /// first publish, or confirm it, and bind `name` to that publisher on the
+    /// name's first publish, or confirm the binding. Rejects a later publish
+    /// that presents a *different* key for an already-recorded id, and a
+    /// publish of a name another account or key owns. This runs under the
+    /// registry's publisher lock, so of two publishers racing for a new name
+    /// only one can own it. The record only lets the registry offer the key to
+    /// installers; it confers no trust (an installer trusts the configured
+    /// [`TrustRoot`], see the module documentation).
+    fn register_publisher(&self, designation: &PublisherDesignation, name: &str) -> Result<()> {
         let _lock = crate::payload::publisher_lock(&open_root(&self.root)?)?;
         let mut registry = self.load_publishers()?;
         registry.validate_designation(designation)?;
-        match registry.get(&designation.publisher_id) {
-            Some(_) => Ok(()),
-            None => {
-                registry.publishers.push(designation.clone());
-                self.save_publishers(&registry)
-            }
+        let mut changed = false;
+        if registry.get(&designation.publisher_id).is_none() {
+            registry.publishers.push(designation.clone());
+            changed = true;
         }
+        if !self.check_name_owner(&registry, designation, name)? {
+            registry.names.push(NameOwner {
+                name: name.to_string(),
+                publisher_id: designation.publisher_id.clone(),
+                ed25519_public: designation.ed25519_public.clone(),
+            });
+            changed = true;
+        }
+        if changed {
+            self.save_publishers(&registry)?;
+        }
+        Ok(())
+    }
+
+    /// Refuse `designation` publishing `name` when another account or key owns
+    /// the name. Returns whether `registry` already records the owner (`false`:
+    /// the name is new, or the registry predates name owners and `designation`
+    /// published every version it holds, so the caller may bind it). In a
+    /// registry from before names were owned, the versions already published
+    /// name their publisher, and only that publisher may claim the name.
+    fn check_name_owner(
+        &self,
+        registry: &PublisherRegistry,
+        designation: &PublisherDesignation,
+        name: &str,
+    ) -> Result<bool> {
+        if let Some(owner) = registry.owner_of(name) {
+            ensure!(
+                owner.is(&designation.publisher_id, &designation.ed25519_public),
+                "Extension name '{name}' in registry {} belongs to publisher '{}' (key {}); \
+                 publisher '{}' (key {}) cannot publish it",
+                self.root.display(),
+                owner.publisher_id,
+                crate::trust_root::key_fingerprint(&owner.ed25519_public)?,
+                designation.publisher_id,
+                crate::trust_root::key_fingerprint(&designation.ed25519_public)?
+            );
+            return Ok(true);
+        }
+        for (version, publisher_id) in self.published_publishers(name)? {
+            ensure!(
+                publisher_id == designation.publisher_id,
+                "Extension name '{name}' in registry {} belongs to publisher '{publisher_id}', \
+                 which published version {version}; publisher '{}' cannot publish it",
+                self.root.display(),
+                designation.publisher_id
+            );
+        }
+        Ok(false)
+    }
+
+    /// The publisher each published version of `name` names in its sidecar.
+    fn published_publishers(&self, name: &str) -> Result<Vec<(String, String)>> {
+        let versions = self.versions(name);
+        if versions.is_empty() {
+            // Also the case of a registry that does not exist yet.
+            return Ok(Vec::new());
+        }
+        let root = open_root(&self.root)?;
+        let mut publishers = Vec::new();
+        for version in versions {
+            let artifact = child_dir(&child_dir(&root, name)?, &version)?;
+            let publisher_id = read_sidecar_publisher(&artifact).ok_or_else(|| {
+                anyhow::anyhow!("Extension '{name}@{version}' has no readable publisher sidecar")
+            })?;
+            publishers.push((version, publisher_id));
+        }
+        Ok(publishers)
     }
 
     /// Publish a validated Extension loaded from `src_dir`, signing it with
@@ -602,7 +931,13 @@ impl Registry {
         let identity = captured.version_identity();
         validate_registry_component(&identity.name)?;
         validate_registry_component(&identity.version)?;
-        self.load_publishers()?.validate_designation(&publisher.designation())?;
+        let offered = self.load_publishers()?;
+        offered.validate_designation(&publisher.designation())?;
+        // A name another publisher owns is refused before a version is
+        // reserved under it, so nobody can squat the owner's version numbers.
+        // The binding itself is made (and re-checked) under the publisher
+        // lock below.
+        self.check_name_owner(&offered, &publisher.designation(), &identity.name)?;
         std::fs::create_dir_all(&self.root)
             .with_context(|| format!("create Extension registry root {}", self.root.display()))?;
         let root = open_root(&self.root)?;
@@ -622,7 +957,7 @@ impl Registry {
             .create_dir(&identity.version)
             .context("immutable Extension version already exists or cannot be reserved")?;
         let destination = child_dir(&name_dir, &identity.version)?;
-        self.register_publisher(&publisher.designation())?;
+        self.register_publisher(&publisher.designation(), &identity.name)?;
         let artifact_dir = self.artifact_dir(&identity.name, &identity.version);
         snapshot.materialize(&destination)?;
         let sidecar = ArtifactSidecar {
@@ -652,7 +987,9 @@ impl Registry {
         })
     }
 
-    /// The versions available for `name`, sorted ascending (lexical).
+    /// The versions available for `name`, sorted ascending in release order
+    /// (SemVer precedence, [`crate::version_order::sort_versions`]): `10.0.0`
+    /// sorts after `9.0.0`, and the last is the highest release.
     pub fn versions(&self, name: &str) -> Vec<String> {
         let mut versions = Vec::new();
         if validate_registry_component(name).is_err() {
@@ -685,7 +1022,7 @@ impl Registry {
                 }
             }
         }
-        versions.sort();
+        crate::version_order::sort_versions(&mut versions);
         versions
     }
 
@@ -748,7 +1085,8 @@ impl Registry {
         self.list_published()
     }
 
-    /// Resolve `version` (or the highest available when `None`) for `name`.
+    /// Resolve `version` (or the highest release available when `None`, by
+    /// SemVer precedence) for `name`.
     pub fn resolve_version(&self, name: &str, version: Option<&str>) -> Result<String> {
         validate_registry_component(name)?;
         match version {
@@ -773,16 +1111,18 @@ impl Registry {
     }
 
     /// Fetch `name@version` into `dst_dir` **after** verifying its Ed25519
-    /// signature against the registry's trust anchor. Recomputes the content
+    /// signature ([`Self::verify`]: the trusted key of a first-party or pinned
+    /// account, else the key the registry offers). Recomputes the content
     /// address from the artifact bytes (via [`crate::load_extension`]) and verifies the
     /// signature in its declared scheme, so a tampered payload
-    /// or manifest, or a signature from a non-authorized key, fails. On success
+    /// or manifest, or a signature from another key, fails. On success
     /// the manifest + payload are copied to `dst_dir` (a ready add-from-file
     /// source); the sidecar/signature metadata are not copied.
     ///
-    /// Returns the verified [`VersionIdentity`] together with the trust-anchored
-    /// publisher id (the id whose authorized key verified the signature), so the
-    /// install path can record known-publisher provenance in the local store.
+    /// Returns the verified evidence: the [`VersionIdentity`], the publisher
+    /// designation whose key verified the signature, and how the configured
+    /// trust root classifies that key ([`VerifiedArtifact::publisher_trust`]),
+    /// which is what the install path records as provenance.
     pub fn fetch_verified(
         &self,
         name: &str,
@@ -833,16 +1173,30 @@ impl Registry {
             );
         }
 
-        // Verify against the AUTHORIZED publisher key from the trust anchor.
-        let publishers = self.load_publishers()?;
-        let designation = publishers.get(&sidecar.publisher_id).ok_or_else(|| {
-            anyhow::anyhow!(
-                "artifact '{name}@{version}' claims publisher '{}', which is not in the registry \
-                 trust anchor ({})",
-                sidecar.publisher_id,
-                self.publishers_path().display()
-            )
-        })?;
+        // The key comes from the configured trust root when it trusts the
+        // claimed account (first-party or pinned): a registry can neither re-key
+        // a trusted publisher nor vouch for one. Otherwise the registry's own
+        // record only OFFERS a key, which must still verify the signature, and
+        // the result is unpinned: a decision for a person, not trust.
+        let trust_root = self.trust_root()?;
+        let (designation, trust) = match trust_root.designation_for(&sidecar.publisher_id) {
+            Some((designation, trust)) => (designation.clone(), trust),
+            None => {
+                let publishers = self.load_publishers()?;
+                let offered = publishers.get(&sidecar.publisher_id).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "artifact '{name}@{version}' claims publisher '{}', which no configured \
+                         publisher trust root pins and the registry offers no key for ({}; not a \
+                         trust anchor)",
+                        sidecar.publisher_id,
+                        self.publishers_path().display()
+                    )
+                })?;
+                let decision = NeedsTrustDecision::for_designation(offered)?;
+                (offered.clone(), PublisherTrust::Unpinned(decision))
+            }
+        };
+        let designation = &designation;
         match sidecar.signature_scheme {
             ArtifactSignatureScheme::LegacyV1 => designation.verify(&identity, &signature)?,
             ArtifactSignatureScheme::AccountV2 => {
@@ -854,6 +1208,21 @@ impl Registry {
                     "account-signed artifact sidecar disagrees with captured identity"
                 );
             }
+        }
+
+        // Name ownership: an artifact under a name this registry gives to
+        // another account or key is refused even when its signature verifies.
+        if let Some(owner) = self.load_publishers()?.owner_of(name) {
+            ensure!(
+                owner.is(&sidecar.publisher_id, &designation.ed25519_public),
+                "artifact '{name}@{version}' is signed by publisher '{}' (key {}), but registry {} \
+                 gives the name '{name}' to publisher '{}' (key {})",
+                sidecar.publisher_id,
+                crate::trust_root::key_fingerprint(&designation.ed25519_public)?,
+                self.root.display(),
+                owner.publisher_id,
+                crate::trust_root::key_fingerprint(&owner.ed25519_public)?
+            );
         }
 
         // Refuse a revoked artifact even when its signature verifies: a
@@ -870,6 +1239,8 @@ impl Registry {
             identity,
             publisher: designation.clone(),
             signature_scheme: sidecar.signature_scheme,
+            signature,
+            trust,
         })
     }
 

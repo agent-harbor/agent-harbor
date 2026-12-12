@@ -45,9 +45,7 @@ use crate::capability::{CapabilityAccess, CapabilityError, CapabilitySubject, Pa
 use crate::grants::{
     INSTALLED_KEY, PARTS_KEY, PartGrantState, TrustedGrants, effective_update_policy,
 };
-use crate::install::{
-    FragmentDocument, InstallError, InstallOutcome, InstallRequest, install_verified_extension,
-};
+use crate::install::{FragmentDocument, InstallError, InstallOutcome, InstallRequest};
 use crate::market::VerifiedArtifact;
 use crate::revision::package_subject;
 use crate::update_policy::{
@@ -219,11 +217,22 @@ pub fn plan_update(
         });
     }
     let installed = installed_revision(&fragment.document, extra)?;
+    // A candidate signed by a key no configured trust root pins verified only
+    // against what its registry offered: that is a blocked signature check,
+    // whatever the caller supplied for it, and the update stays pending.
+    let untrusted = !candidate.publisher_trust().is_trusted();
     let candidate = candidate
         .revision_snapshot()
         .map_err(|error| UpdateError::Derivation(format!("{error:#}")))?;
     let policies = resolve_policies(&installed, &candidate, owner, admin);
-    let decision = evaluate_update(&installed, &candidate, &policies, relation, checks);
+    let mut decision = evaluate_update(&installed, &candidate, &policies, relation, checks);
+    let signature_blocked = UpdateBlocker::HardCheck {
+        check: HardCheck::SignatureAndContent,
+        status: CheckStatus::Blocked,
+    };
+    if untrusted && !decision.blockers.contains(&signature_blocked) {
+        decision.blockers.push(signature_blocked);
+    }
     Ok(PlannedUpdate {
         extra: extra.to_string(),
         installed,
@@ -264,9 +273,10 @@ fn resolve_policies(
 /// Install the planned candidate, or refuse without touching anything.
 ///
 /// The order of the guards below is the guarantee: every refusal happens before
-/// [`install_verified_extension`] is entered, so a refused update reserves no
-/// transaction, writes no journal, materializes no staging tree and commits no
-/// fragment. The Extension stays exactly at the version the record already names.
+/// the install transaction ([`crate::install::install_verified_extension`]) is
+/// entered, so a refused update reserves no transaction, writes no journal,
+/// materializes no staging tree and commits no fragment. The Extension stays
+/// exactly at the version the record already names.
 ///
 /// Both identities are revalidated here rather than trusted from the plan,
 /// because a plan is a description of a moment: another install may have moved
@@ -307,7 +317,9 @@ pub fn apply_update(
             detail: plan.explain(),
         });
     }
-    Ok(install_verified_extension(request)?)
+    // The plan applied the package's update policy to this candidate's
+    // publisher and release order against this record (`evaluate_update`).
+    Ok(crate::install::install_verified(request, None)?)
 }
 
 /// Why an installed record could not be read back as a comparable artifact.

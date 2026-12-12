@@ -17,11 +17,15 @@ use ah_extensions::{
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 fn fixture(root: &Path, version: &str) -> TestResult {
+    fixture_named(root, "account-fixture", version)
+}
+
+fn fixture_named(root: &Path, name: &str, version: &str) -> TestResult {
     fs::create_dir_all(root.join("skills"))?;
     fs::write(
         root.join("extra.toml"),
         format!(
-            "name='account-fixture'\nversion='{version}'\ndescription='d'\n[[skills]]\npath='skills/help.md'\n"
+            "name='{name}'\nversion='{version}'\ndescription='d'\n[[skills]]\npath='skills/help.md'\n"
         ),
     )?;
     fs::write(root.join("skills/help.md"), b"# Original signed skill\n")?;
@@ -74,9 +78,19 @@ fn test_account_signature_rejects_same_key_relabel_and_accepts_both_real_publish
         fixture(&source, "1.0.0")?;
         let first = registry.publish(&load_extension(&source)?, &source, &a)?;
         fixture(&source, "1.1.0")?;
-        registry.publish(&load_extension(&source)?, &source, &b)?;
-        for (version, account) in [("1.0.0", "publisher-a"), ("1.1.0", "publisher-b")] {
-            let verified = registry.verify("account-fixture", version)?;
+        // The name belongs to its first publisher: B cannot publish under it,
+        // though it shares A's key, so B's real release has its own name.
+        let error = registry.publish(&load_extension(&source)?, &source, &b).unwrap_err();
+        writeln!(log, "second account refused for an owned name: {error:#}")?;
+        assert!(error.to_string().contains("belongs to publisher 'publisher-a'"));
+        let source_b = temporary.path().join("source-b");
+        fixture_named(&source_b, "account-fixture-b", "1.1.0")?;
+        registry.publish(&load_extension(&source_b)?, &source_b, &b)?;
+        for (name, version, account) in [
+            ("account-fixture", "1.0.0", "publisher-a"),
+            ("account-fixture-b", "1.1.0", "publisher-b"),
+        ] {
+            let verified = registry.verify(name, version)?;
             assert_eq!(verified.authenticated_publisher_id(), Some(account));
             assert_eq!(verified.publisher_id(), account);
         }
@@ -94,7 +108,7 @@ fn test_account_signature_rejects_same_key_relabel_and_accepts_both_real_publish
         assert!(!destination.exists());
         // A real B release is not collateral damage from rejecting relabeling.
         assert_eq!(
-            registry.verify("account-fixture", "1.1.0")?.authenticated_publisher_id(),
+            registry.verify("account-fixture-b", "1.1.0")?.authenticated_publisher_id(),
             Some("publisher-b")
         );
         fs::write(sidecar_path, original)?;

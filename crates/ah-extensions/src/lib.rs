@@ -73,8 +73,10 @@ pub mod status_bar_widgets;
 pub mod store;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
+pub mod trust_root;
 pub mod update;
 pub mod update_policy;
+pub mod version_order;
 pub mod with_selection;
 
 pub use ah_org_context;
@@ -98,8 +100,9 @@ pub use install::{
     FileFragmentStore, FragmentDocument, FragmentGeneration, FragmentStore, InstallError,
     InstallOutcome, InstallRequest, JournalRead, LoadedFragment, PendingEntry, PendingInstall,
     RecoveryReport, RegrantRequest, UI_PLUGINS_KEY, UiPluginLink, UnresolvedJournal,
-    forget_installed, install_verified_extension, installed_part_envelopes, pending_installs,
-    recover_interrupted_installs, regrant_installed, ui_plugin_link,
+    forget_installed, install_verified_extension, install_verified_extension_with,
+    installed_part_envelopes, pending_installs, recover_interrupted_installs, regrant_installed,
+    ui_plugin_link,
 };
 pub use manage::{
     ExtensionCredentialSummary, ExtensionInfoData, ExtensionMcpSummary, ExtensionsScope,
@@ -139,6 +142,10 @@ pub use schema::{
     load_extension, load_extension_payload, validate_egress_host,
 };
 pub use store::{DirExtensionStore, ExtensionStore, extensions_store_root, extensions_store_roots};
+pub use trust_root::{
+    BUILTIN_FIRST_PARTY, NeedsTrustDecision, PinOutcome, PublisherTrust, TRUST_ROOT_FILE,
+    TrustRoot, TrustRootScope, key_fingerprint, pin_publisher,
+};
 pub use update::{
     InstalledRecordError, PlannedUpdate, UpdateError, apply_update, installed_revision, plan_update,
 };

@@ -27,6 +27,8 @@ use crate::provenance::{ExtensionProvenance, InstallSource};
 use crate::revocation::RevocationList;
 use crate::schema::VersionIdentity;
 use crate::store::{DirExtensionStore, extensions_store_root, extensions_store_roots, ref_name};
+use crate::trust_root::{NeedsTrustDecision, PublisherTrust, TrustRoot, key_fingerprint};
+use crate::update_policy::publisher_continues;
 use crate::{Extension, ExtensionRef, load_extension};
 
 /// The grant that gates an outward Marketplace publish
@@ -240,10 +242,11 @@ pub enum UnsignedDisposition {
 /// the raw `[extensions.trust]` config (`ah-config-types`) so this crate carries no
 /// config dependency.
 ///
-/// A **signed** source (a Marketplace artifact whose Ed25519 signature verifies
-/// against the registry trust anchor — see [`crate::market::Registry`]) always
-/// installs cleanly; the policy governs only the **unsigned** path (a local
-/// `--from` directory, or an artifact lacking a valid trust-anchored signature).
+/// A source signed by a **trusted** key (the built-in first-party key, or a key
+/// pinned in the configured publisher trust root, [`crate::trust_root`]) always
+/// installs cleanly; the policy governs the **untrusted** paths: a local
+/// `--from` directory, and a registry artifact signed by a key only the
+/// registry offers (an unpinned publisher), which is treated as unsigned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TrustPolicy {
     /// How to treat an unsigned/untrusted source.
@@ -296,7 +299,7 @@ impl TrustPolicy {
     }
 
     /// Enforce the policy for a source. `signed` is `true` when the source
-    /// carried a trust-anchored signature (a verified Marketplace fetch).
+    /// carried a signature by a trusted key (first-party or pinned).
     ///
     /// - Signed ⇒ `Ok(None)` (installs cleanly under any policy).
     /// - Unsigned + `allow` ⇒ `Ok(None)`.
@@ -321,6 +324,284 @@ impl TrustPolicy {
             ),
         }
     }
+
+    /// Enforce the policy for a registry artifact signed by a key no configured
+    /// trust root pins. Such a source is untrusted exactly like an unsigned
+    /// one: `refuse` (or `require-signature`) refuses it with the
+    /// [`InstallApprovalNeeded::NeedsTrustDecision`] a caller can put to a
+    /// person; `warn` installs it with a warning naming the key's fingerprint;
+    /// `allow` installs it silently. Nothing here pins the key.
+    pub fn enforce_unpinned(
+        &self,
+        name: &str,
+        decision: &NeedsTrustDecision,
+    ) -> Result<Option<String>> {
+        match self.unsigned_disposition() {
+            UnsignedDisposition::Allow => Ok(None),
+            UnsignedDisposition::Warn => Ok(Some(format!(
+                "Extension '{name}' is signed by publisher '{}' (key {}), which no configured \
+                 publisher trust root pins: the registry that offered the key cannot vouch for it, \
+                 so the Extension is installed as UNTRUSTED (third-party; its site packs need a \
+                 person's approval). Check the fingerprint with the publisher and pin the key \
+                 to trust it. (`[extensions.trust] unsigned = \"refuse\"` to fail closed.)",
+                decision.publisher, decision.fingerprint
+            ))),
+            UnsignedDisposition::Refuse => Err(InstallApprovalNeeded::NeedsTrustDecision {
+                name: name.to_string(),
+                decision: decision.clone(),
+            }
+            .into()),
+        }
+    }
+}
+
+/// An install a person can unblock: the caller shows the question (with the
+/// fingerprints it carries), and retries with the person's answer.
+///
+/// Returned inside the `anyhow` error of [`install_extra`]; find it with
+/// `error.downcast_ref::<InstallApprovalNeeded>()`.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum InstallApprovalNeeded {
+    /// The artifact is signed by a key no configured trust root pins, and the
+    /// trust policy refuses untrusted sources. "Trust this publisher key?":
+    /// a yes is [`crate::trust_root::pin_publisher`], then a retry.
+    #[error(
+        "refusing to install Extension '{name}': the trust policy is `refuse` (or \
+         `require-signature = true`) and {decision}. To trust it, pin the key in the publisher \
+         trust root (`[[publishers]]` in extension-publishers.toml beside your configuration file)"
+    )]
+    NeedsTrustDecision {
+        /// The Extension being installed.
+        name: String,
+        /// The publisher and the fingerprint of the offered key.
+        decision: NeedsTrustDecision,
+    },
+    /// The Extension requests privileged access
+    /// ([`crate::ExtensionManifest::is_privileged`]: credentials, MCP servers,
+    /// plugins, site packs, programs) and is signed by a key no configured
+    /// trust root pins. Under every trust policy that needs a pinned publisher
+    /// or a person's yes for this exact key (#634). "Install it from this
+    /// key?": a yes is a retry with [`InstallApprovals::unpinned_publisher`]
+    /// set to the decision's fingerprint; "trust this key from now on" is
+    /// [`crate::trust_root::pin_publisher`], then a retry.
+    #[error(
+        "refusing to install Extension '{name}': it requests privileged access and {decision}. \
+         Check the fingerprint with the publisher, then approve installing from this exact key, \
+         or pin the key in the publisher trust root (`[[publishers]]` in \
+         extension-publishers.toml beside your configuration file)"
+    )]
+    NeedsUnpinnedPublisherApproval {
+        /// The Extension being installed.
+        name: String,
+        /// The publisher and the fingerprint of the offered key.
+        decision: NeedsTrustDecision,
+    },
+    /// The Extension is installed from another publisher account or key (or
+    /// from a source that recorded none: a local `--from` install, or a record
+    /// from before keys were recorded), and the candidate would replace it.
+    /// "Replace it with this publisher's key?": a yes is a retry with
+    /// [`InstallApprovals::publisher_change`] set to `new_fingerprint`.
+    #[error(
+        "refusing to install Extension '{name}': it would replace {} with publisher \
+         '{new_publisher}' (key {new_fingerprint}). Check the new key with the publisher, then \
+         approve this exact publisher change to proceed",
+        describe_installed_publisher(.old_publisher, .old_fingerprint)
+    )]
+    NeedsPublisherChangeApproval {
+        /// The Extension being installed.
+        name: String,
+        /// The installed Extension's publisher, if it recorded one.
+        old_publisher: Option<String>,
+        /// The fingerprint of the installed publisher's key, if recorded.
+        old_fingerprint: Option<String>,
+        /// The candidate's publisher.
+        new_publisher: String,
+        /// The fingerprint of the candidate's key: the value to approve.
+        new_fingerprint: String,
+    },
+    /// A local, unsigned `--from` tree would replace an install a publisher
+    /// signed (#419). "Replace it with this unsigned copy?": a yes is a retry
+    /// with [`InstallApprovals::unsigned_replacement`].
+    #[error(
+        "refusing to install Extension '{name}' from a local directory: it would replace {} \
+         with an UNSIGNED copy; approve replacing the signed install to proceed",
+        describe_installed_publisher(.old_publisher, .old_fingerprint)
+    )]
+    NeedsUnsignedReplacementApproval {
+        /// The Extension being installed.
+        name: String,
+        /// The installed copy's publisher.
+        old_publisher: Option<String>,
+        /// The fingerprint of the installed publisher's key, if recorded.
+        old_fingerprint: Option<String>,
+    },
+    /// The candidate is older than the installed version, or their release
+    /// order cannot be established (a version that is not SemVer). A yes is a
+    /// retry with [`InstallApprovals::allow_downgrade`].
+    #[error(
+        "refusing to install Extension '{name}' {candidate}: {} and {candidate} is not a later \
+         release; approve the downgrade to proceed",
+        describe_installed_version(.installed)
+    )]
+    NeedsDowngradeApproval {
+        /// The Extension being installed.
+        name: String,
+        /// The installed version, if it can be read.
+        installed: Option<String>,
+        /// The candidate version.
+        candidate: String,
+    },
+}
+
+fn describe_installed_publisher(
+    publisher: &Option<String>,
+    fingerprint: &Option<String>,
+) -> String {
+    match (publisher, fingerprint) {
+        (Some(publisher), Some(fingerprint)) => {
+            format!("the installed copy from publisher '{publisher}' (key {fingerprint})")
+        }
+        (Some(publisher), None) => {
+            format!("the installed copy from publisher '{publisher}' (key not recorded)")
+        }
+        (None, _) => "the installed copy, which records no publisher".to_string(),
+    }
+}
+
+fn describe_installed_version(installed: &Option<String>) -> String {
+    match installed {
+        Some(installed) => format!("{installed} is installed"),
+        None => "the installed version cannot be read".to_string(),
+    }
+}
+
+/// A person's answers to the questions an install from a registry can raise.
+/// The default answers nothing: a publisher change and a downgrade are both
+/// refused, with the [`InstallApprovalNeeded`] that names what to approve.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InstallApprovals {
+    /// The fingerprint (`SHA256:…`, [`key_fingerprint`]) of the new publisher
+    /// key the person approved replacing the installed Extension's publisher
+    /// with. It approves exactly that key: a candidate signed by any other key
+    /// still needs its own approval.
+    pub publisher_change: Option<String>,
+    /// Install a version older than the installed one, or one whose release
+    /// order relative to it cannot be established.
+    pub allow_downgrade: bool,
+    /// The fingerprint of a key no trust root pins that the person approved
+    /// installing a privileged Extension from, without pinning it (#634). It
+    /// approves exactly that key, for this install: the key stays unpinned,
+    /// so the Extension stays third-party and its site packs still ask.
+    pub unpinned_publisher: Option<String>,
+    /// Replace an install a publisher signed with a local, unsigned `--from`
+    /// tree.
+    pub unsigned_replacement: bool,
+}
+
+/// Refuse an install from a registry that would silently replace the
+/// installed `name` with another publisher's artifact or with an earlier
+/// release ([`require_continuity`], against what the installed copy's
+/// provenance records). A first install continues nothing and passes.
+fn check_install_continuity(
+    name: &str,
+    candidate_version: &str,
+    verified: &crate::market::VerifiedArtifact,
+    approvals: &InstallApprovals,
+) -> Result<()> {
+    let Some(dir) = store_dir_for(name) else {
+        return Ok(());
+    };
+    let prior = ExtensionProvenance::load_from_store_dir(&dir);
+    // The installed version: what verified at install, else the installed
+    // manifest's own.
+    let version = prior
+        .as_ref()
+        .and_then(|prior| prior.version_identity.as_deref())
+        .and_then(|identity| version_of_identity(name, identity))
+        .or_else(|| {
+            load_extension(&dir).ok().map(|installed| installed.version_identity().version)
+        });
+    let installed = InstalledCopy {
+        publisher_id: prior.as_ref().and_then(|prior| prior.publisher_id.as_deref()),
+        publisher_key: prior.as_ref().and_then(|prior| prior.publisher_key.as_deref()),
+        version,
+    };
+    require_continuity(
+        name,
+        &installed,
+        verified.publisher_id(),
+        verified.publisher_key(),
+        candidate_version,
+        approvals,
+    )
+}
+
+/// The installed copy an install would replace, as its record names it.
+pub(crate) struct InstalledCopy<'a> {
+    /// The account whose key verified the installed copy, if recorded.
+    pub(crate) publisher_id: Option<&'a str>,
+    /// That key (hex), if recorded.
+    pub(crate) publisher_key: Option<&'a str>,
+    /// The installed version, if it can be read.
+    pub(crate) version: Option<String>,
+}
+
+/// The continuity rule every install over an existing copy applies, the CLI's
+/// and the server's alike (#419): the candidate must come from the publisher
+/// the installed copy records, continuing it ([`publisher_continues`]: the
+/// same account signing with the same key), and must not be an earlier
+/// release, or one whose release order cannot be established
+/// ([`crate::version_order::compare`]). Otherwise it is refused with the
+/// [`InstallApprovalNeeded`] naming exactly what to approve, unless
+/// `approvals` approves exactly that.
+pub(crate) fn require_continuity(
+    name: &str,
+    installed: &InstalledCopy<'_>,
+    candidate_publisher: &str,
+    candidate_key: &str,
+    candidate_version: &str,
+    approvals: &InstallApprovals,
+) -> Result<()> {
+    let new_fingerprint = key_fingerprint(candidate_key)?;
+    let continues = match (installed.publisher_id, installed.publisher_key) {
+        (Some(publisher), Some(key)) => {
+            publisher_continues(publisher, key, candidate_publisher, candidate_key)
+        }
+        _ => false,
+    };
+    if !continues && approvals.publisher_change.as_deref() != Some(new_fingerprint.as_str()) {
+        return Err(InstallApprovalNeeded::NeedsPublisherChangeApproval {
+            name: name.to_string(),
+            old_publisher: installed.publisher_id.map(str::to_string),
+            old_fingerprint: installed.publisher_key.map(key_fingerprint).transpose()?,
+            new_publisher: candidate_publisher.to_string(),
+            new_fingerprint,
+        }
+        .into());
+    }
+
+    let forwards = installed.version.as_deref().is_some_and(|installed| {
+        installed == candidate_version
+            || matches!(
+                crate::version_order::compare(candidate_version, installed),
+                Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)
+            )
+    });
+    if !forwards && !approvals.allow_downgrade {
+        return Err(InstallApprovalNeeded::NeedsDowngradeApproval {
+            name: name.to_string(),
+            installed: installed.version.clone(),
+            candidate: candidate_version.to_string(),
+        }
+        .into());
+    }
+    Ok(())
+}
+
+/// The version of a `name@version+blake3:hash` identity of `name`.
+fn version_of_identity(name: &str, identity: &str) -> Option<String> {
+    let (version, _) = identity.strip_prefix(name)?.strip_prefix('@')?.rsplit_once("+blake3:")?;
+    Some(version.to_string())
 }
 
 /// Compose the floor-clamped effective layered default from the resolved
@@ -647,9 +928,18 @@ pub fn remove_extra(
 ///    same add-from-file primitive as `add --from`.
 /// 2. `marketplace` — a signed registry root (an outward Marketplace mirror or a
 ///    workspace's `.ah/org/extensions`): the artifact is fetched into a temp dir and
-///    its Ed25519 signature verified against the registry trust anchor *before*
-///    it reduces to add-from-file. No separate download-and-apply code.
+///    its Ed25519 signature verified *before* it reduces to add-from-file. The
+///    key is the configured trust root's for a first-party or pinned publisher
+///    (loaded for `paths`, never from the registry); a key only the registry
+///    offers is an unpinned publisher, governed by `policy` like an unsigned
+///    source. No separate download-and-apply code.
 /// 3. neither — an error explaining how to supply a source.
+///
+/// An install from a registry over an installed Extension must continue it:
+/// another publisher's account or key, or an earlier release, is refused with
+/// the [`InstallApprovalNeeded`] a caller puts to a person
+/// ([`install_extra_with`] carries the answers). The latest release is chosen
+/// by SemVer precedence ([`crate::version_order`]).
 pub fn install_extra(
     paths: &Paths,
     spec: &str,
@@ -657,6 +947,28 @@ pub fn install_extra(
     scope: ExtensionsScope,
     marketplace: Option<&Path>,
     policy: &TrustPolicy,
+) -> Result<MutationOutcome> {
+    install_extra_with(
+        paths,
+        spec,
+        from,
+        scope,
+        marketplace,
+        policy,
+        &InstallApprovals::default(),
+    )
+}
+
+/// [`install_extra`] with a person's answers to the questions it can raise: a
+/// publisher change and a downgrade ([`InstallApprovals`]).
+pub fn install_extra_with(
+    paths: &Paths,
+    spec: &str,
+    from: Option<&Path>,
+    scope: ExtensionsScope,
+    marketplace: Option<&Path>,
+    policy: &TrustPolicy,
+    approvals: &InstallApprovals,
 ) -> Result<MutationOutcome> {
     let reference = spec
         .parse::<ExtensionRef>()
@@ -666,19 +978,43 @@ pub fn install_extra(
     let (staged, trust_warning): (Extension, Option<String>) = if let Some(from) = from {
         // A local `--from` directory is an UNSIGNED source: enforce trust first.
         let trust_warning = policy.enforce(false, &name)?;
+        // #419: an unsigned tree does not silently replace an install a
+        // publisher signed; the person approves dropping that publisher.
+        if let Some(prior) = store_dir_for(&name)
+            .and_then(|dir| ExtensionProvenance::load_from_store_dir(&dir))
+            .filter(|prior| prior.publisher_id.is_some())
+        {
+            if !approvals.unsigned_replacement {
+                return Err(InstallApprovalNeeded::NeedsUnsignedReplacementApproval {
+                    name,
+                    old_publisher: prior.publisher_id,
+                    old_fingerprint: prior
+                        .publisher_key
+                        .as_deref()
+                        .map(key_fingerprint)
+                        .transpose()?,
+                }
+                .into());
+            }
+        }
         let staged = add_from_file(&name, from)?;
         // Record unsigned local-file provenance in the store (D3).
         record_provenance(&name, &ExtensionProvenance::local_unsigned_from(from))?;
         (staged, trust_warning)
     } else if let Some(market_root) = marketplace {
         // Fetch → verify → add-from-file. `fetch_verified` verifies the Ed25519
-        // signature against the registry trust anchor AND refuses a revoked
-        // artifact, so this is a SIGNED, trust-anchored source: the trust policy
-        // installs it cleanly (the always-verify Marketplace path is never
-        // weakened). The fetched artifact is staged into a temp dir, then
-        // materialized into the store over the exact same add-from-file path a
-        // local `--from` uses.
-        let registry = Registry::new(market_root);
+        // signature AND refuses a revoked artifact. Which key verifies is the
+        // configured trust root's business, loaded for `paths` and never from
+        // the registry: a first-party or pinned publisher is verified with its
+        // trusted key and installs cleanly under any policy (the always-verify
+        // path is never weakened); a key only the registry offers is an
+        // UNPINNED publisher, which the policy treats like an unsigned source.
+        // The fetched artifact is staged into a temp dir, then materialized
+        // into the store over the exact same add-from-file path a local
+        // `--from` uses.
+        let trust_root =
+            TrustRoot::load(paths).context("failed to load the publisher trust root")?;
+        let registry = Registry::with_trust_root(market_root, trust_root);
         let version = registry.resolve_version(&name, reference.version.as_deref())?;
         let temp = tempfile::tempdir().context("failed to create Marketplace staging dir")?;
         let verified =
@@ -688,21 +1024,41 @@ pub fn install_extra(
                     market_root.display()
                 )
             })?;
-        let trust_warning = policy.enforce(true, &name)?;
+        let trust_warning = match verified.publisher_trust() {
+            PublisherTrust::FirstParty | PublisherTrust::Pinned(_) => {
+                policy.enforce(true, &name)?
+            }
+            PublisherTrust::Unpinned(decision) => {
+                let warning = policy.enforce_unpinned(&name, decision)?;
+                // #634: privileged capabilities need a pinned publisher or a
+                // person's yes for this exact key, whatever the policy says.
+                // `warn` and `allow` let an unpinned key through unasked only
+                // for an Extension that requests nothing privileged. Asked
+                // here, before anything is written.
+                if verified.manifest().is_privileged()
+                    && approvals.unpinned_publisher.as_deref()
+                        != Some(decision.fingerprint.as_str())
+                {
+                    return Err(InstallApprovalNeeded::NeedsUnpinnedPublisherApproval {
+                        name: name.clone(),
+                        decision: decision.clone(),
+                    }
+                    .into());
+                }
+                warning
+            }
+        };
+        check_install_continuity(&name, &version, &verified, approvals)?;
         let staged = add_from_file(&name, temp.path())?;
 
-        // D3: record KNOWN-PUBLISHER provenance — the artifact's Ed25519 signature
-        // verified against the registry trust anchor for `publisher_id`, binding
-        // the exact installed bytes. The launch trust tier reads this to keep a
-        // signature-verified Extension first-party even in a trusted scope, and to
-        // distinguish it from an unsigned local install.
+        // D3: record the publisher provenance — the account and key whose
+        // signature verified, binding the exact installed bytes, and how the
+        // trust root classified the key. The launch trust tier keeps only a
+        // first-party install first-party; the site-pack gate counts only a
+        // first-party or pinned install as signed.
         record_provenance(
             &name,
-            &ExtensionProvenance::known_publisher(
-                InstallSource::Marketplace,
-                verified.publisher_id().to_string(),
-                verified.identity().to_string(),
-            ),
+            &ExtensionProvenance::from_verified(InstallSource::Marketplace, &verified),
         )?;
 
         // D4: propagate the source registry's revocations FOR THIS EXTRA NAME

@@ -35,16 +35,21 @@ use ah_extensions::grants::{
     PartGrant, RepositoryNarrowing, RuntimeSupport, TrustedGrants, TrustedScope,
 };
 use ah_extensions::install::{
-    FileFragmentStore, FragmentStore, InstallOutcome, InstallRequest, install_verified_extension,
-    pending_installs, recover_interrupted_installs,
+    FileFragmentStore, FragmentStore, InstallError, InstallOutcome, InstallRequest,
+    install_verified_extension, install_verified_extension_with, pending_installs,
+    recover_interrupted_installs,
 };
+use ah_extensions::manage::{InstallApprovalNeeded, InstallApprovals};
 use ah_extensions::update::{
     InstalledRecordError, PlannedUpdate, UpdateError, apply_update, installed_revision, plan_update,
 };
 use ah_extensions::update_policy::{
     CheckStatus, HardCheck, PartKey, ReleaseRelation, UpdateBlocker, UpdatePolicy,
 };
-use ah_extensions::{PublisherIdentity, Registry, VerifiedArtifact, load_extension};
+use ah_extensions::{
+    PublisherIdentity, Registry, TrustRoot, TrustRootScope, VerifiedArtifact, key_fingerprint,
+    load_extension,
+};
 use config_core::Scope;
 use serde_json::{Value as J, json};
 use support::logged;
@@ -331,8 +336,11 @@ impl World {
         let workdir = temp.path().join("work");
         let store = temp.path().join("store");
         fs::create_dir_all(&store)?;
-        let registry = Registry::new(temp.path().join("market"));
         let publisher = PublisherIdentity::from_seed("figma-labs", [11; 32]);
+        let registry = Registry::with_trust_root(
+            temp.path().join("market"),
+            TrustRoot::empty().with_pinned(publisher.designation(), TrustRootScope::User)?,
+        );
         let fragment = FileFragmentStore::new(temp.path().join("config/extras.json"));
         let v1 = publish(&workdir, &registry, &publisher, &V1)?;
         install(
@@ -1016,6 +1024,126 @@ fn applying_revalidates_the_candidate_and_the_record_it_was_planned_against() {
             Err(UpdateError::AlreadyInstalled { .. })
         ));
         assert_no_transaction_residue(&world.store, &world.fragment, log)?;
+        Ok(())
+    });
+}
+
+/// The question for a person an install refused with.
+fn question(error: &InstallError) -> &InstallApprovalNeeded {
+    match error {
+        InstallError::NeedsApproval(needed) => needed,
+        other => panic!("expected a question for a person, got {other}"),
+    }
+}
+
+/// Install `artifact` over the world's record as its owner would, with
+/// `approvals` answering the questions an install over a recorded copy raises.
+fn install_owned(
+    world: &World,
+    artifact: &VerifiedArtifact,
+    approvals: &InstallApprovals,
+) -> Result<InstallOutcome, InstallError> {
+    let envelopes = envelope_map(artifact).expect("the artifact's envelopes");
+    let owner = owner_approving_all(artifact, UpdatePolicy::AutoUpdateAlways).expect("owner");
+    let admin = administrator(UpdatePolicy::AutoUpdateAlways).expect("administrator");
+    install_verified_extension_with(
+        InstallRequest {
+            artifact,
+            store_root: &world.store,
+            fragment: &world.fragment,
+            owner: &owner,
+            admin: &admin,
+            repository: &RepositoryNarrowing::unrestricted(),
+            runtime: &runtime_for(&envelopes),
+            checks: &passing_checks(),
+        },
+        approvals,
+    )
+}
+
+/// #419 on the install every server install takes: installing over the copy
+/// the fragment records keeps it on its publisher and its release line. An
+/// earlier release, or another (pinned) publisher's artifact of the name, is
+/// refused before anything is written, naming exactly what to approve; with
+/// exactly that approval it installs.
+#[test]
+fn an_install_over_the_recorded_copy_keeps_its_publisher_and_release_line() {
+    logged("install-over-recorded-continuity", |log| {
+        let world = World::new(
+            UpdatePolicy::AutoUpdateAlways,
+            UpdatePolicy::AutoUpdateAlways,
+        )?;
+        let version = |world: &World| -> R<String> {
+            Ok(installed_revision(&world.document()?, EXTRA)?.version().to_string())
+        };
+        let v2 = world.publish(&Shape {
+            version: "2.0.0",
+            skill: "v2 skill",
+            ..V1
+        })?;
+        install_owned(&world, &v2, &InstallApprovals::default())?;
+        assert_eq!(version(&world)?, "2.0.0");
+
+        let error = install_owned(&world, &world.v1, &InstallApprovals::default())
+            .expect_err("an earlier release needs an approval");
+        writeln!(log, "downgrade: {error}")?;
+        match question(&error) {
+            InstallApprovalNeeded::NeedsDowngradeApproval {
+                installed,
+                candidate,
+                ..
+            } => {
+                assert_eq!(installed.as_deref(), Some("2.0.0"));
+                assert_eq!(candidate, "1.0.0");
+            }
+            other => panic!("expected a downgrade question, got {other}"),
+        }
+        assert_eq!(version(&world)?, "2.0.0", "nothing was installed");
+        let downgrade = InstallApprovals {
+            allow_downgrade: true,
+            ..InstallApprovals::default()
+        };
+        install_owned(&world, &world.v1, &downgrade)?;
+        assert_eq!(version(&world)?, "1.0.0");
+
+        let other = PublisherIdentity::from_seed("other-labs", [12; 32]);
+        let registry = Registry::with_trust_root(
+            world.workdir.join("other-market"),
+            TrustRoot::empty().with_pinned(other.designation(), TrustRootScope::User)?,
+        );
+        let swapped = publish(
+            &world.workdir.join("other"),
+            &registry,
+            &other,
+            &Shape {
+                version: "3.0.0",
+                ..V1
+            },
+        )?;
+        let error = install_owned(&world, &swapped, &InstallApprovals::default())
+            .expect_err("another publisher's artifact needs an approval");
+        writeln!(log, "swap: {error}")?;
+        let expected = key_fingerprint(&other.designation().ed25519_public)?;
+        match question(&error) {
+            InstallApprovalNeeded::NeedsPublisherChangeApproval {
+                old_publisher,
+                new_publisher,
+                new_fingerprint,
+                ..
+            } => {
+                assert_eq!(old_publisher.as_deref(), Some("figma-labs"));
+                assert_eq!(new_publisher, "other-labs");
+                assert_eq!(new_fingerprint, &expected);
+            }
+            other => panic!("expected a publisher-change question, got {other}"),
+        }
+        assert_eq!(version(&world)?, "1.0.0", "nothing was installed");
+        let change = InstallApprovals {
+            publisher_change: Some(expected),
+            ..InstallApprovals::default()
+        };
+        install_owned(&world, &swapped, &change)?;
+        assert_eq!(version(&world)?, "3.0.0");
         Ok(())
     });
 }
