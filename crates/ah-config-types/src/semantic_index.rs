@@ -67,9 +67,10 @@ pub const STATE_DIR: &str = ".ah";
 /// # Errors
 ///
 /// Why `value` names no file inside the state directory: it is absolute (a
-/// root, a drive or a share), a `..` climbs above the repository root, or the
-/// normalized path is not below [`STATE_DIR`]. The value itself is not
-/// repeated: it is the repository's text.
+/// root, a drive or a share), a `..` climbs above the repository root, a name
+/// in it is not one plain file name ([`is_plain_name`]), or the normalized
+/// path is not below [`STATE_DIR`]. The value itself is not repeated: it is
+/// the repository's text.
 pub fn state_dir_db_path(value: &str) -> Result<Vec<String>, String> {
     let mut components: Vec<String> = Vec::new();
     for component in Path::new(value).components() {
@@ -84,7 +85,17 @@ pub fn state_dir_db_path(value: &str) -> Result<Vec<String>, String> {
                 }
             }
             // `value` is a `&str`, so every component is UTF-8.
-            Component::Normal(name) => components.push(name.to_string_lossy().into_owned()),
+            Component::Normal(name) => {
+                let name = name.to_string_lossy().into_owned();
+                if !is_plain_name(&name) {
+                    return Err(
+                        "a name in it is not a plain file name: a `:` is a drive or a stream \
+                         on Windows"
+                            .into(),
+                    );
+                }
+                components.push(name);
+            }
         }
     }
     match components.split_first() {
@@ -93,6 +104,24 @@ pub fn state_dir_db_path(value: &str) -> Result<Vec<String>, String> {
             "it names no file inside the repository's state directory `{STATE_DIR}/`"
         )),
     }
+}
+
+/// Whether `name`, one component of a path, joins as that one file name on
+/// this platform and on every other: it holds no `:` and reads back as itself.
+///
+/// Windows reads a drive (`C:`) only at the start of a path, so
+/// `.ah/C:../.gitconfig` splits into the three names `.ah`, `C:..` and
+/// `.gitconfig`; but joining the name `C:..` to a path replaces the path,
+/// leaving `C:..\.gitconfig`, which is beside the current directory
+/// (<https://learn.microsoft.com/en-us/dotnet/standard/io/file-path-formats>,
+/// [`std::path::PathBuf::push`]). A `:` later in a name names an NTFS stream.
+/// `:` is refused on every platform, so a value means the same everywhere.
+fn is_plain_name(name: &str) -> bool {
+    !name.contains(':')
+        && matches!(
+            Path::new(name).components().collect::<Vec<_>>().as_slice(),
+            [Component::Normal(only)] if only.to_str() == Some(name)
+        )
 }
 
 /// Where embeddings come from.
@@ -488,6 +517,11 @@ mod tests {
                 (".ah/sub/..", "state directory"),
                 ("", "state directory"),
                 (".AH/x.db", "state directory"),
+                // On Windows: `C:..\.gitconfig` and `D:Users\victim\x.db`
+                // once joined, and a stream of `index.db`.
+                (".ah/C:../.gitconfig", "not a plain file name"),
+                (".ah/D:/Users/victim/x.db", "not a plain file name"),
+                (".ah/index.db:stream", "not a plain file name"),
             ] {
                 let why = state_dir_db_path(value).unwrap_err();
                 assert!(why.contains(reason), "{value:?}: {why}");

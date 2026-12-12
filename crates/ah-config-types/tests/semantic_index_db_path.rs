@@ -84,9 +84,11 @@ fn db_path(value: &str) -> String {
 
 /// Paths a cloned repository could use to reach outside its state
 /// directory: absolute, climbing out with `..` (directly, or after entering
-/// `.ah`), or simply elsewhere in the checkout, and the state directory
-/// itself, which is not a file inside it.
-const OUTSIDE: [&str; 9] = [
+/// `.ah`), or simply elsewhere in the checkout, the state directory itself,
+/// which is not a file inside it, and a drive inside the path, which Windows
+/// reads once the name is joined (`C:..\.gitconfig`, beside the current
+/// directory).
+const OUTSIDE: [&str; 10] = [
     "/home/victim/.bashrc",
     "/etc/passwd",
     "../outside.db",
@@ -96,6 +98,7 @@ const OUTSIDE: [&str; 9] = [
     "docs/index.db",
     ".ah",
     "./.ah/.",
+    ".ah/C:../.gitconfig",
 ];
 
 #[test]
