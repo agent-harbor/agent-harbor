@@ -3,18 +3,18 @@ source: crates/ah-tui/tests/agent_activity/output_modal.rs
 expression: snapshot
 ---
 ╔════════════════════════════════════════════════════════════════════════════════════════════════════╗
-║ Agent Activity  modal-stderr-snapshot                                                              ║
+║ Agent Activity  modal-stderr-snapshot  · Default                                                   ║
 ║                                                                                                    ║
 ║                                                                                                    ║
 ║                                                                                                    ║
 ║                STDERR────────────────────────────────────────────────────────────┐                 ║
 ║                Compilation Errors                                                │                 ║
 ║                error[E0382]: use of moved value: `x`                             │                 ║
-║     ╭─────────╮   --> src/main.rs:10:5                                           │───┬───────╮     ║
-║   ╭─┤ THOUGHT ├    |                                                             │ ▼ │ --:-- ├─╮   ║
-║   │ ╰─────────╯10  |     println!("{}", x);                                      │───┴───────╯ │   ║
-║   │ test row       |                    ^ value used here after move             │             │   ║
-║   ╰────────────│                                                                 │─────────────╯   ║
+║                   --> src/main.rs:10:5                                           │                 ║
+║                    |                                                             │                 ║
+║                10  |     println!("{}", x);                                      │                 ║
+║                    |                    ^ value used here after move             │                 ║
+║   THOUGHT test │                                                                 │                 ║
 ║    ╭──────────╮│                                                                 │                 ║
 ║  ╭─┤ New Task ├│                                                                 │──────────────╮  ║
 ║  │ ╰──────────╯│                                                                 │              │  ║
@@ -30,5 +30,5 @@ expression: snapshot
 ║  │ ╭─────────┬───────────╮                                                 ╭──────┬───────────╮ │  ║
 ║  ╰─┤ ⚔ ARENA │ 🤖  AGENTS ├─────────────────────────────────────────────────┤ ⏎ GO │ ≡ OPTIONS ├─╯  ║
 ║    ╰─────────┴───────────╯                                                 ╰──────┴───────────╯    ║
-║ ? All shortcuts                   0 halts prevented • 0 changes recorded · 0 MB                    ║
+║ ? All shortcuts                                      0 halts prevented • 0 changes recorded · 0 MB ║
 ╚════════════════════════════════════════════════════════════════════════════════════════════════════╝

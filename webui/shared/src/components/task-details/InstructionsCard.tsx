@@ -429,8 +429,9 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
 
       <Show when={!props.collapsed}>
         {/* The text area is visibly an input in both themes (CARD-2, HOME-37):
-            the input fill, a >= 3:1 boundary and a focus ring; it grows with
-            its content up to 40 % of the viewport, then scrolls (CARD-3). */}
+            the input fill, a >= 3:1 boundary and a focus ring. One line when
+            empty, it wraps and grows upwards up to 40 % of the viewport, then
+            scrolls (CARD-3, ds-composer-grow): the feed above gives way. */}
         <div class="relative px-3 pt-2 pb-2">
           <div
             class={`rounded-md px-2.5 py-1.5 transition-colors ${
@@ -455,10 +456,9 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
               onFocus={props.onPromptFocus}
               placeholder={props.placeholder ?? 'Enter your instructions...'}
               disabled={isDisabled()}
-              rows={2}
               class={`
             block w-full bg-transparent text-primary ${COMPOSER_PROSE}
-            placeholder:text-muted resize-none outline-none [field-sizing:content] min-h-[2lh] max-h-[40vh] overflow-y-auto
+            placeholder:text-muted outline-none
             ${isDisabled() ? 'cursor-not-allowed' : ''}
           `}
               ghostClass={COMPOSER_PROSE}

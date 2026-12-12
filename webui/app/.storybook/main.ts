@@ -11,6 +11,7 @@ import type { UserConfig } from 'vite';
 import solidSvg from 'vite-plugin-solid-svg';
 
 import { ahRecordingPlugin } from '../vite/ah-recording-plugin';
+import { ahTuiCapturePlugin } from '../vite/ah-tui-capture-plugin';
 import {
   FEEDBACK_KIT_STATIC_ROOT,
   feedbackKitStaticPath,
@@ -184,6 +185,9 @@ const config: StorybookConfig = {
     // recorded once and cached under target/webui-recordings/ (WTA-AREQ13),
     // the same plugin as Vitest's.
     config.plugins.push(ahRecordingPlugin());
+    // `ah-tui-capture:<scenario>/<theme>/<script>`: the TUI's own views, the
+    // real viewer replaying a recording under a key script (WTA-AREQ15).
+    config.plugins.push(ahTuiCapturePlugin());
     return config;
   },
   // The feedback kit at the REST server's own paths: `/api/v1/feedback-kit.css`,
