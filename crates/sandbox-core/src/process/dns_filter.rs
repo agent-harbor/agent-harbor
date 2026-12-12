@@ -41,6 +41,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+use super::dns_rebinding::{AnswerFilter, AnswerVerdict, RebindingPolicy};
+
 /// nftables object names shared between the ruleset builder and the resolver's
 /// dynamic-set population path.
 pub const NFT_TABLE: &str = "ah_egress";
@@ -60,6 +62,26 @@ pub const RESOLVER_FW_MARK: u32 = 0x1;
 const QTYPE_A: u16 = 1;
 /// DNS record type AAAA (IPv6 address).
 const QTYPE_AAAA: u16 = 28;
+/// DNS record type CNAME (RFC 1035 §3.2.2): its RDATA is one domain name.
+const RTYPE_CNAME: u16 = 5;
+/// DNS record type DNAME (RFC 6672 §2.1): its RDATA is one domain name.
+const RTYPE_DNAME: u16 = 39;
+/// The EDNS(0) OPT pseudo-record (RFC 6891 §6.1.2).
+const RTYPE_OPT: u16 = 41;
+/// Response code NXDOMAIN (RFC 1035 §4.1.1): the answer to a denied name.
+pub const RCODE_NXDOMAIN: u8 = 3;
+/// Response code REFUSED (RFC 1035 §4.1.1, "refuses to perform the specified
+/// operation for policy reasons"): the answer to an allowed lookup that
+/// resolved only to internal addresses (see [`filter_reply`]).
+pub const RCODE_REFUSED: u8 = 5;
+/// The AD (authenticated data) bit of the header's fourth byte (RFC 4035
+/// §3.2.3): cleared in a reply the filter rebuilt, which no longer holds the
+/// data the upstream validated.
+const FLAG_AD: u8 = 0x20;
+/// The longest domain name on the wire, in bytes (RFC 1035 §2.3.4).
+const MAX_NAME_LEN: usize = 255;
+/// The size of the fixed DNS header (RFC 1035 §4.1.1).
+const HEADER_LEN: usize = 12;
 
 /// Runtime configuration for the in-netns filtering resolver.
 #[derive(Debug, Clone)]
@@ -97,6 +119,13 @@ pub struct ResolverConfig {
     /// it is never a name looked up on a `PATH` the workload could plant a
     /// program on. A path that is not absolute is never run.
     pub nft: PathBuf,
+    /// The DNS-rebinding defence: which internal answers for an allowed name
+    /// still pass (see [`super::dns_rebinding`]). It comes from the launcher
+    /// alone (the host's networks, the static allowlist, the operator's
+    /// internal-answer allowlist); neither the declared hosts nor an EG0
+    /// grant change it. A malformed operator allowlist fails the resolver
+    /// before it is ready.
+    pub rebinding: RebindingPolicy,
 }
 
 // The resolver control-channel wire format lives in the cross-platform
@@ -394,15 +423,24 @@ pub fn extract_answer_ips(msg: &[u8]) -> Vec<(IpAddr, u32)> {
 /// section, with `QR=1`, `RA=1`, `RCODE=3` and zero answer/authority/additional
 /// records. Returns `None` if the question cannot be parsed.
 pub fn build_nxdomain(query: &[u8]) -> Option<Vec<u8>> {
+    build_error_response(query, RCODE_NXDOMAIN)
+}
+
+/// Build a response with response code `rcode` echoing the query's header id
+/// and its first question, with `QR=1`, `RA=1` and no answer, authority or
+/// additional records. Returns `None` if the question cannot be parsed.
+pub fn build_error_response(query: &[u8], rcode: u8) -> Option<Vec<u8>> {
     let q = parse_first_question(query)?;
     // Header (12) + the single question we parsed.
     let mut resp = query.get(0..q.end)?.to_vec();
     // Flags byte 2: set QR (0x80), preserve Opcode + RD; clear AA/TC.
     let opcode_rd = query[2] & 0b0111_1001; // Opcode(4) + RD(1) bits.
     resp[2] = 0x80 | opcode_rd;
-    // Flags byte 3: RA (0x80) + RCODE=3 (NXDOMAIN).
-    resp[3] = 0x80 | 0x03;
-    // QDCOUNT stays 1; zero the remaining counts.
+    // Flags byte 3: RA (0x80) + the response code (its low four bits).
+    resp[3] = 0x80 | (rcode & 0x0f);
+    // QDCOUNT is the one question echoed; zero the remaining counts.
+    resp[4] = 0;
+    resp[5] = 1;
     resp[6] = 0;
     resp[7] = 0;
     resp[8] = 0;
@@ -410,6 +448,390 @@ pub fn build_nxdomain(query: &[u8]) -> Option<Vec<u8>> {
     resp[10] = 0;
     resp[11] = 0;
     Some(resp)
+}
+
+// --------------------------------------------------------------------------
+// The DNS-rebinding filter over upstream replies (see `dns_rebinding`).
+// --------------------------------------------------------------------------
+
+/// The section of a message a record is in (RFC 1035 §4.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Section {
+    Answer,
+    Authority,
+    Additional,
+}
+
+/// One resource record of a message, located by offsets.
+#[derive(Debug, Clone)]
+struct RecordAt {
+    section: Section,
+    /// The offset of the owner name (the record's first byte).
+    start: usize,
+    rtype: u16,
+    ttl: u32,
+    /// The RDATA's span.
+    rdata: std::ops::Range<usize>,
+}
+
+impl RecordAt {
+    /// The offset just past the record.
+    fn end(&self) -> usize {
+        self.rdata.end
+    }
+}
+
+/// Locate the end of the question section and every record of `msg`.
+///
+/// `None` when the message does not hold what its header counts promise: a
+/// truncated or malformed name, a record running past the end, or an A or
+/// AAAA record whose RDATA is not one address (4 or 16 bytes). A reply the
+/// filter cannot read whole is refused, never relayed, so no parser in the
+/// guest reads an address the filter did not judge.
+fn locate_records(msg: &[u8]) -> Option<(usize, Vec<RecordAt>)> {
+    let qdcount = read_u16(msg, 4)?;
+    let sections = [
+        (Section::Answer, read_u16(msg, 6)?),
+        (Section::Authority, read_u16(msg, 8)?),
+        (Section::Additional, read_u16(msg, 10)?),
+    ];
+    let mut pos = HEADER_LEN;
+    for _ in 0..qdcount {
+        // QTYPE + QCLASS follow the name.
+        pos = skip_name(msg, pos)?.checked_add(4)?;
+        if pos > msg.len() {
+            return None;
+        }
+    }
+    let question_end = pos;
+    let mut records = Vec::new();
+    for (section, count) in sections {
+        for _ in 0..count {
+            let start = pos;
+            let after_name = skip_name(msg, pos)?;
+            let rtype = read_u16(msg, after_name)?;
+            let ttl = read_u32(msg, after_name + 4)?;
+            let rdlen = usize::from(read_u16(msg, after_name + 8)?);
+            let rdata = after_name + 10..after_name + 10 + rdlen;
+            if rdata.end > msg.len() {
+                return None;
+            }
+            let address_len = match rtype {
+                QTYPE_A => Some(4),
+                QTYPE_AAAA => Some(16),
+                _ => None,
+            };
+            if address_len.is_some_and(|len| len != rdlen) {
+                return None;
+            }
+            pos = rdata.end;
+            records.push(RecordAt {
+                section,
+                start,
+                rtype,
+                ttl,
+                rdata,
+            });
+        }
+    }
+    Some((question_end, records))
+}
+
+/// The address an A or AAAA record carries (`locate_records` checked the
+/// RDATA length); `None` for a record of another type.
+fn record_address(msg: &[u8], record: &RecordAt) -> Option<IpAddr> {
+    let rdata = msg.get(record.rdata.clone())?;
+    match record.rtype {
+        QTYPE_A => <[u8; 4]>::try_from(rdata).ok().map(IpAddr::from),
+        QTYPE_AAAA => <[u8; 16]>::try_from(rdata).ok().map(IpAddr::from),
+        _ => None,
+    }
+}
+
+/// Read the possibly compressed name at `pos` (RFC 1035 §4.1.4) as its
+/// labels. A compression pointer must point into the message after the
+/// header and before the previous one (the name's own start, for the first),
+/// so a name cannot loop; a name longer than 255 bytes is malformed.
+fn read_name_labels(msg: &[u8], mut pos: usize) -> Option<Vec<Vec<u8>>> {
+    let mut labels = Vec::new();
+    let mut wire_len = 1; // the root label
+    let mut limit = pos;
+    loop {
+        let len = *msg.get(pos)?;
+        match len & 0xc0 {
+            0x00 if len == 0 => return Some(labels),
+            0x00 => {
+                let label = msg.get(pos + 1..pos + 1 + usize::from(len))?;
+                wire_len += 1 + label.len();
+                if wire_len > MAX_NAME_LEN {
+                    return None;
+                }
+                labels.push(label.to_vec());
+                pos += 1 + label.len();
+            }
+            0xc0 => {
+                let target = usize::from(read_u16(msg, pos)? & 0x3fff);
+                if target < HEADER_LEN || target >= limit {
+                    return None;
+                }
+                limit = target;
+                pos = target;
+            }
+            // 0x40 and 0x80: reserved label types (RFC 6891 §5).
+            _ => return None,
+        }
+    }
+}
+
+/// Writes names into a message being built, compressed (RFC 1035 §4.1.4):
+/// a name is written up to its first suffix already in the message, then a
+/// pointer to that suffix. Suffixes compare byte for byte, so every name
+/// keeps its case.
+#[derive(Default)]
+struct NameWriter {
+    /// Each suffix written so far and its offset.
+    suffixes: Vec<(Vec<Vec<u8>>, u16)>,
+}
+
+impl NameWriter {
+    /// Note that the name `suffix` is written out at `offset`.
+    fn note(&mut self, suffix: &[Vec<u8>], offset: usize) {
+        // A pointer holds a 14-bit offset.
+        if let Some(at) = u16::try_from(offset).ok().filter(|at| *at < 0x4000) {
+            self.suffixes.push((suffix.to_vec(), at));
+        }
+    }
+
+    /// Note the suffixes of a name already in the message, uncompressed, at
+    /// `offset`.
+    fn register(&mut self, labels: &[Vec<u8>], mut offset: usize) {
+        for i in 0..labels.len() {
+            self.note(&labels[i..], offset);
+            offset += 1 + labels[i].len();
+        }
+    }
+
+    /// Append the name `labels` to `out`, compressed. Each suffix is noted
+    /// only once its first label is written, so no pointer points at itself
+    /// or ahead.
+    fn write(&mut self, out: &mut Vec<u8>, labels: &[Vec<u8>]) {
+        for i in 0..labels.len() {
+            let suffix = &labels[i..];
+            if let Some((_, at)) = self.suffixes.iter().find(|(known, _)| known == suffix) {
+                out.extend_from_slice(&(0xc000 | at).to_be_bytes());
+                return;
+            }
+            self.note(suffix, out.len());
+            // `read_name_labels` read each label from one length byte.
+            out.push(labels[i].len() as u8);
+            out.extend_from_slice(&labels[i]);
+        }
+        out.push(0);
+    }
+}
+
+/// What the rebinding filter made of an upstream reply to an allowed lookup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilteredReply {
+    /// The reply to relay to the guest: the upstream's own bytes when no
+    /// address was refused; else the reply without the refused records, or a
+    /// `REFUSED` response when the answer kept no address.
+    pub reply: Vec<u8>,
+    /// The answer section's addresses that passed, with their TTLs: what the
+    /// resolver admits to the nftables sets for an A or AAAA lookup.
+    pub admitted: Vec<(IpAddr, u32)>,
+    /// The addresses refused, in any section, with what makes each internal.
+    pub refused: Vec<(IpAddr, String)>,
+    /// The internal addresses that passed because the operator's
+    /// internal-answer allowlist names them, with what makes each internal.
+    pub operator_allowed: Vec<(IpAddr, String)>,
+    /// The reply could not be read whole: answered `REFUSED`, nothing
+    /// admitted.
+    pub malformed: bool,
+}
+
+/// Apply the DNS-rebinding defence ([`super::dns_rebinding`]) to `reply`, the
+/// upstream's answer to `query`, a lookup of the allowed name `qname`.
+///
+/// Every A and AAAA record, in any section, is judged as an answer to
+/// `qname` ([`AnswerFilter::judge`]):
+///
+/// - none refused: the reply is relayed byte for byte;
+/// - refused records only outside the answer section: the reply keeps its
+///   question and answer sections as sent, its authority section is
+///   dropped, and its additional section keeps only the EDNS(0) OPT record;
+/// - refused records in the answer section, and some address passed: the
+///   answer section is rebuilt from the CNAME/DNAME chain and the addresses
+///   that passed (other records, signatures over the changed sets among
+///   them, are dropped; names are decompressed and compressed again), with
+///   the authority and additional sections dropped as above;
+/// - every address in the answer section refused: `REFUSED`
+///   ([`RCODE_REFUSED`]), so the lookup fails rather than resolving to an
+///   internal address or to nothing;
+/// - a reply the filter cannot read whole: `REFUSED`, nothing admitted.
+///
+/// A rebuilt reply has its AD bit cleared. Only the answer section's
+/// addresses that passed are ever admitted ([`FilteredReply::admitted`]).
+pub fn filter_reply(
+    query: &[u8],
+    reply: &[u8],
+    filter: &AnswerFilter,
+    qname: &str,
+) -> FilteredReply {
+    let refuse_whole = |malformed: bool, refused: Vec<(IpAddr, String)>| FilteredReply {
+        reply: build_error_response(query, RCODE_REFUSED).unwrap_or_default(),
+        admitted: Vec::new(),
+        refused,
+        operator_allowed: Vec::new(),
+        malformed,
+    };
+    let Some((question_end, records)) = locate_records(reply) else {
+        return refuse_whole(true, Vec::new());
+    };
+
+    let mut admitted = Vec::new();
+    let mut refused = Vec::new();
+    let mut operator_allowed = Vec::new();
+    // Per record: whether it is an address the filter refused.
+    let mut refused_record = vec![false; records.len()];
+    let mut refused_answer = false;
+    for (record, refused_flag) in records.iter().zip(refused_record.iter_mut()) {
+        let Some(ip) = record_address(reply, record) else {
+            continue;
+        };
+        match filter.judge(qname, ip) {
+            AnswerVerdict::Refused { internal } => {
+                *refused_flag = true;
+                refused_answer |= record.section == Section::Answer;
+                refused.push((ip, internal));
+                continue;
+            }
+            AnswerVerdict::OperatorAllowed { internal } => operator_allowed.push((ip, internal)),
+            AnswerVerdict::Public | AnswerVerdict::AlreadyAdmitted { .. } => {}
+        }
+        if record.section == Section::Answer {
+            admitted.push((ip, record.ttl));
+        }
+    }
+
+    if refused.is_empty() {
+        return FilteredReply {
+            reply: reply.to_vec(),
+            admitted,
+            refused,
+            operator_allowed,
+            malformed: false,
+        };
+    }
+    if refused_answer && admitted.is_empty() {
+        let mut whole = refuse_whole(false, refused);
+        whole.operator_allowed = operator_allowed;
+        return whole;
+    }
+
+    let rebuilt = rebuild_reply(
+        reply,
+        question_end,
+        &records,
+        &refused_record,
+        refused_answer,
+    );
+    match rebuilt {
+        Some(reply) => FilteredReply {
+            reply,
+            admitted,
+            refused,
+            operator_allowed,
+            malformed: false,
+        },
+        // A name the relay would have passed as sent but cannot be read
+        // whole: refuse rather than relay the internal records.
+        None => refuse_whole(true, refused),
+    }
+}
+
+/// Rebuild `reply` without the records `refused_record` marks (see
+/// [`filter_reply`]): its header (AD cleared, counts recomputed) and question
+/// section as sent; the answer section as sent when `rebuild_answer` is
+/// false, else rebuilt from its CNAME/DNAME records and the addresses that
+/// passed; no authority records; and the first EDNS(0) OPT record of the
+/// additional section. `None` when a name to rebuild cannot be read.
+fn rebuild_reply(
+    reply: &[u8],
+    question_end: usize,
+    records: &[RecordAt],
+    refused_record: &[bool],
+    rebuild_answer: bool,
+) -> Option<Vec<u8>> {
+    let mut out = reply.get(..question_end)?.to_vec();
+    out[3] &= !FLAG_AD;
+    let answers: Vec<(usize, &RecordAt)> = records
+        .iter()
+        .enumerate()
+        .filter(|(_, record)| record.section == Section::Answer)
+        .collect();
+
+    let ancount = if !rebuild_answer {
+        // The answer section follows the question section, which is copied
+        // unchanged, so its names' compression pointers stay valid.
+        if let Some((_, last)) = answers.last() {
+            out.extend_from_slice(reply.get(question_end..last.end())?);
+        }
+        answers.len()
+    } else {
+        let mut names = NameWriter::default();
+        // The question's name at offset 12 is the usual target of the
+        // answers' owner names. `read_name_labels` reads it only when it is
+        // uncompressed (no pointer can point before it), as `register` needs.
+        if let Some(labels) = read_name_labels(reply, HEADER_LEN) {
+            names.register(&labels, HEADER_LEN);
+        }
+        let mut kept = 0usize;
+        for (index, record) in answers {
+            let keep = match record.rtype {
+                RTYPE_CNAME | RTYPE_DNAME => true,
+                QTYPE_A | QTYPE_AAAA => !refused_record[index],
+                _ => false,
+            };
+            if !keep {
+                continue;
+            }
+            let owner = read_name_labels(reply, record.start)?;
+            names.write(&mut out, &owner);
+            let after_name = skip_name(reply, record.start)?;
+            // TYPE, CLASS and TTL as sent.
+            out.extend_from_slice(reply.get(after_name..after_name + 8)?);
+            if matches!(record.rtype, RTYPE_CNAME | RTYPE_DNAME) {
+                let target = read_name_labels(reply, record.rdata.start)?;
+                let rdlen_at = out.len();
+                out.extend_from_slice(&[0, 0]);
+                names.write(&mut out, &target);
+                let rdlen = u16::try_from(out.len() - rdlen_at - 2).ok()?;
+                out[rdlen_at..rdlen_at + 2].copy_from_slice(&rdlen.to_be_bytes());
+            } else {
+                out.extend_from_slice(reply.get(after_name + 8..record.end())?);
+            }
+            kept += 1;
+        }
+        kept
+    };
+
+    // The EDNS(0) OPT record (owner name the root, no names in its RDATA)
+    // tells the guest the upstream's UDP payload size and extended flags.
+    let opt = records.iter().find(|record| {
+        record.section == Section::Additional
+            && record.rtype == RTYPE_OPT
+            && reply.get(record.start) == Some(&0)
+    });
+    if let Some(opt) = opt {
+        out.extend_from_slice(reply.get(opt.start..opt.end())?);
+    }
+
+    let ancount = u16::try_from(ancount).ok()?;
+    out[6..8].copy_from_slice(&ancount.to_be_bytes());
+    out[8..10].copy_from_slice(&0u16.to_be_bytes());
+    out[10..12].copy_from_slice(&u16::from(opt.is_some()).to_be_bytes());
+    Some(out)
 }
 
 // --------------------------------------------------------------------------
@@ -601,6 +1023,10 @@ pub fn run_filtering_resolver(cfg: &ResolverConfig, ready_fd: RawFd) -> std::io:
     // The allowlist is shared behind an `RwLock` so the EG0 control channel can
     // widen it at runtime (grant application) while the DNS loop reads it.
     let matcher = Arc::new(RwLock::new(AllowlistMatcher::new(&cfg.allow_hosts)));
+    // The DNS-rebinding filter is fixed for the session; a malformed operator
+    // allowlist fails the resolver before it is ready (fail-closed).
+    let answer_filter = AnswerFilter::new(&cfg.rebinding)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
     let sock = UdpSocket::bind(cfg.bind_addr)?;
 
     // Before any thread starts (capabilities are per thread, and the control
@@ -624,7 +1050,11 @@ pub fn run_filtering_resolver(cfg: &ResolverConfig, ready_fd: RawFd) -> std::io:
         bind = %cfg.bind_addr,
         upstream = %cfg.upstream,
         hosts = ?cfg.allow_hosts,
-        "EX8b: in-netns filtering DNS resolver listening"
+        host_networks = cfg.rebinding.host_networks.len(),
+        statically_admitted = cfg.rebinding.statically_admitted.len(),
+        operator_internal_answer_allowlist = %answer_filter.operator_allowlist(),
+        "EX8b: in-netns filtering DNS resolver listening; internal answers for allowed \
+         names are refused unless the operator's internal-answer allowlist names them"
     );
 
     let mut buf = vec![0u8; 4096];
@@ -670,22 +1100,60 @@ pub fn run_filtering_resolver(cfg: &ResolverConfig, ready_fd: RawFd) -> std::io:
             }
         };
 
+        // DNS rebinding: an allowed name's internal answers are dropped from
+        // the reply and never admitted (see `dns_rebinding`).
+        let filtered = filter_reply(query, &response, &answer_filter, &question.name);
+        log_filtered_reply(&question.name, &filtered);
+
         // Admit resolved IPs to the dynamic set BEFORE relaying the answer, so
         // the guest never races a connect ahead of the firewall update.
-        if question.qtype == QTYPE_A || question.qtype == QTYPE_AAAA {
-            let ips = extract_answer_ips(&response);
-            if !ips.is_empty() {
-                populate_nft_sets(&cfg.nft, &ips, cfg.min_ttl_secs);
-                tracing::debug!(
-                    target: "ah::sandbox::dns",
-                    qname = %question.name,
-                    ips = ?ips,
-                    "EX8b: admitted resolved IP(s) to the dynamic egress set"
-                );
-            }
+        if (question.qtype == QTYPE_A || question.qtype == QTYPE_AAAA)
+            && !filtered.admitted.is_empty()
+        {
+            populate_nft_sets(&cfg.nft, &filtered.admitted, cfg.min_ttl_secs);
+            tracing::debug!(
+                target: "ah::sandbox::dns",
+                qname = %question.name,
+                ips = ?filtered.admitted,
+                "EX8b: admitted resolved IP(s) to the dynamic egress set"
+            );
         }
 
-        let _ = sock.send_to(&response, client);
+        if !filtered.reply.is_empty() {
+            let _ = sock.send_to(&filtered.reply, client);
+        }
+    }
+}
+
+/// Log what the rebinding filter did to one reply: each refusal as a
+/// warning (an allowed name answering with an internal address is what a
+/// rebinding attack looks like), each internal answer the operator's
+/// allowlist passed, and an unreadable reply.
+fn log_filtered_reply(qname: &str, filtered: &FilteredReply) {
+    for (address, internal) in &filtered.refused {
+        tracing::warn!(
+            target: "ah::sandbox::dns",
+            qname = %qname,
+            address = %address,
+            internal = %internal,
+            "EX8b: refused an internal answer for an allowed name (possible DNS rebinding)"
+        );
+    }
+    for (address, internal) in &filtered.operator_allowed {
+        tracing::info!(
+            target: "ah::sandbox::dns",
+            qname = %qname,
+            address = %address,
+            internal = %internal,
+            "EX8b: passed an internal answer the operator's internal-answer allowlist names"
+        );
+    }
+    if filtered.malformed {
+        tracing::warn!(
+            target: "ah::sandbox::dns",
+            qname = %qname,
+            "EX8b: refused an upstream reply the rebinding filter cannot read"
+        );
     }
 }
 
@@ -725,6 +1193,15 @@ pub fn build_dynamic_egress_nft_ruleset(
     ));
     r.push_str(&format!(
         "    meta mark 0x{mark:x} {daddr_kw} {ip_str} tcp dport {up_port} accept\n"
+    ));
+    // Nothing else reaches the upstream's DNS port, even when an address
+    // range below covers the upstream (slirp's resolver forwards to the
+    // host's, unfiltered): the filtering resolver is the only way to it.
+    r.push_str(&format!(
+        "    {daddr_kw} {ip_str} udp dport {up_port} drop\n"
+    ));
+    r.push_str(&format!(
+        "    {daddr_kw} {ip_str} tcp dport {up_port} drop\n"
     ));
     // IP-literal base URLs and allowlisted address ranges never issue a DNS
     // query, so they cannot populate the dynamic sets. Admit those immutable
@@ -1104,6 +1581,460 @@ mod tests {
         assert!(
             !ips.iter().any(|(ip, _)| *ip == IpAddr::V4(evil)),
             "the attacker's IP must never be admitted to the allow set"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // DNS rebinding: the reply filter (`filter_reply`).
+    // ------------------------------------------------------------------
+
+    use super::super::EgressNetwork;
+    use super::super::dns_rebinding::{InternalNetwork, RebindingPolicy};
+
+    /// The name every reply below answers.
+    const QNAME: &str = "app.rebind.test";
+    /// Where `app`, `rebind` and `test` of [`QNAME`] start in its query.
+    const AT_QNAME: [u8; 2] = [0xc0, 12];
+    const AT_TEST: [u8; 2] = [0xc0, 23];
+    /// The question section of a [`QNAME`] query ends here.
+    const QUESTION_END: usize = 12 + 17 + 4;
+
+    /// The filter of a launch whose host network is `93.184.216.0/24` (a
+    /// globally reachable range, so only the host-network rule refuses it)
+    /// and whose operator lists `operator`.
+    fn rebinding_filter(operator: &[&str]) -> AnswerFilter {
+        AnswerFilter::new(&RebindingPolicy {
+            host_networks: vec![InternalNetwork {
+                network: EgressNetwork::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 0)), 24)
+                    .expect("valid network"),
+                what: "host network (test0)".into(),
+            }],
+            statically_admitted: vec![
+                EgressNetwork::new(IpAddr::V4(Ipv4Addr::new(10, 40, 0, 0)), 16)
+                    .expect("valid network"),
+            ],
+            operator_allowlist: operator.iter().map(|entry| entry.to_string()).collect(),
+        })
+        .expect("a valid policy")
+    }
+
+    /// The bytes of a resource record of class IN.
+    fn rr(owner: &[u8], rtype: u16, ttl: u32, rdata: &[u8]) -> Vec<u8> {
+        let mut record = owner.to_vec();
+        record.extend_from_slice(&rtype.to_be_bytes());
+        record.extend_from_slice(&1u16.to_be_bytes());
+        record.extend_from_slice(&ttl.to_be_bytes());
+        record.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+        record.extend_from_slice(rdata);
+        record
+    }
+
+    /// An EDNS(0) OPT record: the root name, a 1232-byte payload size.
+    fn opt() -> Vec<u8> {
+        let mut record = vec![0];
+        record.extend_from_slice(&RTYPE_OPT.to_be_bytes());
+        record.extend_from_slice(&1232u16.to_be_bytes());
+        record.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+        record
+    }
+
+    /// A reply to `build_query(0x4242, qname, qtype)` holding `records`, each
+    /// with its section (0 answer, 1 authority, 2 additional; in order), and
+    /// `flags3` as the header's fourth byte.
+    fn reply_to(qname: &str, qtype: u16, flags3: u8, records: &[(usize, Vec<u8>)]) -> Vec<u8> {
+        let mut msg = build_query(0x4242, qname, qtype);
+        msg[2] = 0x81;
+        msg[3] = flags3;
+        let mut counts = [0u16; 3];
+        for (section, record) in records {
+            counts[*section] += 1;
+            msg.extend_from_slice(record);
+        }
+        for (i, count) in counts.iter().enumerate() {
+            msg[6 + 2 * i..8 + 2 * i].copy_from_slice(&count.to_be_bytes());
+        }
+        msg
+    }
+
+    /// Read the name at `pos`, following compression pointers, independently
+    /// of the code under test: the dotted name and the offset past it.
+    fn test_name(msg: &[u8], mut pos: usize) -> (String, usize) {
+        let mut labels = Vec::new();
+        let mut end = None;
+        for _ in 0..64 {
+            let len = usize::from(msg[pos]);
+            if len == 0 {
+                return (labels.join("."), end.unwrap_or(pos + 1));
+            }
+            if len & 0xc0 == 0xc0 {
+                end.get_or_insert(pos + 2);
+                pos = usize::from(u16::from_be_bytes([msg[pos], msg[pos + 1]]) & 0x3fff);
+                continue;
+            }
+            labels.push(String::from_utf8(msg[pos + 1..pos + 1 + len].to_vec()).unwrap());
+            pos += 1 + len;
+        }
+        panic!("a compression loop at {pos}");
+    }
+
+    /// One record of a message, as [`decode`] reads it.
+    #[derive(Debug, PartialEq, Eq)]
+    struct Decoded {
+        owner: String,
+        rtype: u16,
+        ttl: u32,
+        rdata: Vec<u8>,
+        /// The name a CNAME or DNAME points to.
+        target: Option<String>,
+    }
+
+    /// Decode every record of `msg` by section, independently of the code
+    /// under test, checking that nothing follows the last one.
+    fn decode(msg: &[u8]) -> [Vec<Decoded>; 3] {
+        let u16_at = |at: usize| usize::from(u16::from_be_bytes([msg[at], msg[at + 1]]));
+        let mut pos = 12;
+        for _ in 0..u16_at(4) {
+            pos = test_name(msg, pos).1 + 4;
+        }
+        let mut sections: [Vec<Decoded>; 3] = Default::default();
+        for (i, section) in sections.iter_mut().enumerate() {
+            for _ in 0..u16_at(6 + 2 * i) {
+                let (owner, after) = test_name(msg, pos);
+                let rtype = u16::from_be_bytes([msg[after], msg[after + 1]]);
+                let ttl = u32::from_be_bytes(msg[after + 4..after + 8].try_into().unwrap());
+                let rdlen = u16_at(after + 8);
+                let rdata = msg[after + 10..after + 10 + rdlen].to_vec();
+                let target = matches!(rtype, RTYPE_CNAME | RTYPE_DNAME).then(|| {
+                    let (name, end) = test_name(msg, after + 10);
+                    assert_eq!(end, after + 10 + rdlen, "the RDATA length of {owner}");
+                    name
+                });
+                section.push(Decoded {
+                    owner,
+                    rtype,
+                    ttl,
+                    rdata,
+                    target,
+                });
+                pos = after + 10 + rdlen;
+            }
+        }
+        assert_eq!(pos, msg.len(), "bytes after the last record");
+        sections
+    }
+
+    fn v4(a: u8, b: u8, c: u8, d: u8) -> IpAddr {
+        IpAddr::V4(Ipv4Addr::new(a, b, c, d))
+    }
+
+    /// A reply with only public addresses is relayed byte for byte, and all
+    /// of them are admitted.
+    #[test]
+    fn dns_rebinding_filter_relays_a_public_reply_unchanged() {
+        let query = build_query(0x4242, QNAME, QTYPE_A);
+        let reply = reply_to(
+            QNAME,
+            QTYPE_A,
+            0xa0,
+            &[
+                (0, rr(&AT_QNAME, QTYPE_A, 300, &[1, 1, 1, 1])),
+                (0, rr(&AT_QNAME, QTYPE_A, 60, &[1, 0, 0, 1])),
+                (2, opt()),
+            ],
+        );
+        let filtered = filter_reply(&query, &reply, &rebinding_filter(&[]), QNAME);
+        assert_eq!(filtered.reply, reply);
+        assert_eq!(
+            filtered.admitted,
+            [(v4(1, 1, 1, 1), 300), (v4(1, 0, 0, 1), 60)]
+        );
+        assert_eq!((filtered.refused, filtered.malformed), (vec![], false));
+    }
+
+    /// Internal answers are dropped and the rest of the chain kept: a
+    /// CNAME (its target compressed against the question), the public
+    /// address, the OPT record. The authority section, signatures over the
+    /// changed answer and internal glue go; AD is cleared. Only the public
+    /// address is admitted.
+    #[test]
+    fn dns_rebinding_filter_drops_internal_answers_and_keeps_the_chain() {
+        let query = build_query(0x4242, QNAME, QTYPE_A);
+        // `edge.cdn.test`, its `test` a pointer into the question; it starts
+        // at 45, after the CNAME's owner pointer and fixed fields.
+        let mut target = vec![4];
+        target.extend_from_slice(b"edge");
+        target.push(3);
+        target.extend_from_slice(b"cdn");
+        target.extend_from_slice(&AT_TEST);
+        let at_target = [0xc0, 45];
+        assert_eq!(QUESTION_END + 2 + 10, 45);
+        let reply = reply_to(
+            QNAME,
+            QTYPE_A,
+            0xa0, // RA + AD
+            &[
+                (0, rr(&AT_QNAME, RTYPE_CNAME, 600, &target)),
+                (0, rr(&at_target, QTYPE_A, 300, &[10, 1, 2, 3])),
+                (0, rr(&at_target, QTYPE_A, 300, &[1, 1, 1, 1])),
+                (0, rr(&at_target, QTYPE_A, 300, &[93, 184, 216, 34])),
+                (0, rr(&at_target, 46, 300, &[0xde, 0xad])),
+                (1, rr(&[0xc0, 16], 2, 900, &AT_QNAME)),
+                (2, rr(&at_target, QTYPE_A, 300, &[192, 168, 1, 1])),
+                (2, opt()),
+            ],
+        );
+        let filtered = filter_reply(&query, &reply, &rebinding_filter(&[]), QNAME);
+        assert!(!filtered.malformed);
+        assert_eq!(filtered.admitted, [(v4(1, 1, 1, 1), 300)]);
+        let refused: Vec<IpAddr> = filtered.refused.iter().map(|(ip, _)| *ip).collect();
+        assert_eq!(
+            refused,
+            [v4(10, 1, 2, 3), v4(93, 184, 216, 34), v4(192, 168, 1, 1)]
+        );
+        assert!(
+            filtered.refused[1].1.contains("host network (test0)"),
+            "{:?}",
+            filtered.refused
+        );
+
+        let out = &filtered.reply;
+        assert_eq!(&out[..2], &[0x42, 0x42]);
+        assert_eq!(out[3] & FLAG_AD, 0, "AD must be cleared");
+        assert_eq!(out[3] & 0x0f, 0, "NOERROR");
+        assert_eq!(&out[12..QUESTION_END], &reply[12..QUESTION_END]);
+        let [answers, authority, additional] = decode(out);
+        assert_eq!(
+            answers,
+            [
+                Decoded {
+                    owner: QNAME.into(),
+                    rtype: RTYPE_CNAME,
+                    ttl: 600,
+                    rdata: out[QUESTION_END + 12..QUESTION_END + 12 + target.len()].to_vec(),
+                    target: Some("edge.cdn.test".into()),
+                },
+                Decoded {
+                    owner: "edge.cdn.test".into(),
+                    rtype: QTYPE_A,
+                    ttl: 300,
+                    rdata: vec![1, 1, 1, 1],
+                    target: None,
+                },
+            ]
+        );
+        assert_eq!(authority, []);
+        assert_eq!(additional.len(), 1);
+        assert_eq!(additional[0].rtype, RTYPE_OPT);
+        // The rebuilt reply is no larger than the one it replaces.
+        assert!(out.len() < reply.len());
+    }
+
+    /// A lookup whose every answer is internal fails with REFUSED and admits
+    /// nothing: slirp4netns's resolver, a private address, and an
+    /// IPv4-mapped one.
+    #[test]
+    fn dns_rebinding_filter_refuses_a_lookup_left_without_addresses() {
+        let cases: [(u16, &[u8]); 4] = [
+            (QTYPE_A, &[10, 0, 2, 3]),
+            (QTYPE_A, &[169, 254, 169, 254]),
+            (
+                QTYPE_AAAA,
+                &[0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+            ),
+            (
+                QTYPE_AAAA,
+                &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 10, 1, 2, 3],
+            ),
+        ];
+        for (qtype, rdata) in cases {
+            let query = build_query(0x4242, QNAME, qtype);
+            let reply = reply_to(QNAME, qtype, 0x80, &[(0, rr(&AT_QNAME, qtype, 300, rdata))]);
+            let filtered = filter_reply(&query, &reply, &rebinding_filter(&[]), QNAME);
+            assert_eq!(
+                filtered.reply,
+                build_error_response(&query, RCODE_REFUSED).unwrap(),
+                "{rdata:?}"
+            );
+            assert_eq!(filtered.reply[3] & 0x0f, RCODE_REFUSED);
+            assert_eq!(filtered.admitted, []);
+            assert_eq!(filtered.refused.len(), 1);
+            assert!(!filtered.malformed);
+        }
+    }
+
+    /// An internal address outside the answer section (glue) is stripped,
+    /// and the answers are relayed as sent.
+    #[test]
+    fn dns_rebinding_filter_strips_internal_glue() {
+        let query = build_query(0x4242, QNAME, QTYPE_A);
+        let answer = rr(&AT_QNAME, QTYPE_A, 300, &[1, 1, 1, 1]);
+        let reply = reply_to(
+            QNAME,
+            QTYPE_A,
+            0x80,
+            &[
+                (0, answer.clone()),
+                (1, rr(&[0xc0, 16], 2, 900, &AT_QNAME)),
+                (2, rr(&AT_QNAME, QTYPE_A, 300, &[127, 0, 0, 1])),
+            ],
+        );
+        let filtered = filter_reply(&query, &reply, &rebinding_filter(&[]), QNAME);
+        assert_eq!(filtered.admitted, [(v4(1, 1, 1, 1), 300)]);
+        assert_eq!(filtered.refused.len(), 1);
+        let mut expected = reply[..QUESTION_END].to_vec();
+        expected[8..12].copy_from_slice(&[0, 0, 0, 0]);
+        expected.extend_from_slice(&answer);
+        assert_eq!(filtered.reply, expected);
+    }
+
+    /// The operator's allowlist passes an internal answer only for the name
+    /// it lists, as asked by the workload: not for another name, not through
+    /// a CNAME to the listed name, and never for slirp4netns's resolver.
+    /// An address the static allowlist admits passes for any name.
+    #[test]
+    fn dns_rebinding_filter_operator_exceptions_are_keyed_on_the_query() {
+        let filter = rebinding_filter(&["git.corp.test", "10.0.2.0/24"]);
+        let lookup = |qname: &str, records: &[(usize, Vec<u8>)]| {
+            let query = build_query(0x4242, qname, QTYPE_A);
+            let reply = reply_to(qname, QTYPE_A, 0x80, records);
+            (reply.clone(), filter_reply(&query, &reply, &filter, qname))
+        };
+        let (reply, listed) = lookup(
+            "git.corp.test",
+            &[(0, rr(&AT_QNAME, QTYPE_A, 300, &[10, 20, 0, 5]))],
+        );
+        assert_eq!(listed.reply, reply);
+        assert_eq!(listed.admitted, [(v4(10, 20, 0, 5), 300)]);
+        assert_eq!(listed.operator_allowed.len(), 1);
+
+        let (_, other) = lookup(
+            "other.corp.test",
+            &[(0, rr(&AT_QNAME, QTYPE_A, 300, &[10, 20, 0, 5]))],
+        );
+        assert_eq!(other.reply[3] & 0x0f, RCODE_REFUSED);
+
+        // `evil.rebind.test` CNAME `git.corp.test` A 10.20.0.5.
+        let cname = rr(&AT_QNAME, RTYPE_CNAME, 300, &encode_name("git.corp.test"));
+        // The CNAME's RDATA follows the 18-byte question name, QTYPE and
+        // QCLASS, and the CNAME's owner pointer and fixed fields.
+        let at_git = [0xc0, (12 + 18 + 4 + 2 + 10) as u8];
+        let (_, chained) = lookup(
+            "evil.rebind.test",
+            &[(0, cname), (0, rr(&at_git, QTYPE_A, 300, &[10, 20, 0, 5]))],
+        );
+        assert_eq!(chained.reply[3] & 0x0f, RCODE_REFUSED);
+        assert_eq!(chained.admitted, []);
+
+        let (_, slirp) = lookup(
+            "git.corp.test",
+            &[(0, rr(&AT_QNAME, QTYPE_A, 300, &[10, 0, 2, 3]))],
+        );
+        assert_eq!(slirp.reply[3] & 0x0f, RCODE_REFUSED);
+        assert_eq!(slirp.operator_allowed, []);
+
+        let (reply, admitted) = lookup(
+            "any.rebind.test",
+            &[(0, rr(&AT_QNAME, QTYPE_A, 300, &[10, 40, 3, 4]))],
+        );
+        assert_eq!(admitted.reply, reply);
+        assert_eq!(admitted.admitted, [(v4(10, 40, 3, 4), 300)]);
+    }
+
+    /// A reply the filter cannot read whole is refused and admits nothing:
+    /// counts promising absent records, an address of the wrong length, and
+    /// a compression loop in a name the filter must rebuild.
+    #[test]
+    fn dns_rebinding_filter_refuses_unreadable_replies() {
+        let query = build_query(0x4242, QNAME, QTYPE_A);
+        let mut short = reply_to(
+            QNAME,
+            QTYPE_A,
+            0x80,
+            &[(0, rr(&AT_QNAME, QTYPE_A, 300, &[1, 1, 1, 1]))],
+        );
+        short[7] = 2;
+        let long_a = reply_to(
+            QNAME,
+            QTYPE_A,
+            0x80,
+            &[(0, rr(&AT_QNAME, QTYPE_A, 300, &[1, 1, 1, 1, 0]))],
+        );
+        // The first answer's owner points at itself; the second, internal,
+        // forces a rebuild that must read it.
+        let looping = reply_to(
+            QNAME,
+            QTYPE_A,
+            0x80,
+            &[
+                (
+                    0,
+                    rr(&[0xc0, QUESTION_END as u8], QTYPE_A, 300, &[1, 1, 1, 1]),
+                ),
+                (0, rr(&AT_QNAME, QTYPE_A, 300, &[10, 1, 2, 3])),
+            ],
+        );
+        for reply in [short, long_a, looping] {
+            let filtered = filter_reply(&query, &reply, &rebinding_filter(&[]), QNAME);
+            assert!(filtered.malformed, "{reply:?}");
+            assert_eq!(
+                filtered.reply,
+                build_error_response(&query, RCODE_REFUSED).unwrap()
+            );
+            assert_eq!(filtered.admitted, []);
+        }
+    }
+
+    /// A rebuilt name longer than 255 bytes, or reached through a pointer
+    /// into the header, is malformed.
+    #[test]
+    fn dns_rebinding_names_are_bounded() {
+        let mut msg = vec![0u8; 12];
+        for _ in 0..5 {
+            msg.push(63);
+            msg.extend_from_slice(&[b'a'; 63]);
+        }
+        msg.push(0);
+        assert_eq!(read_name_labels(&msg, 12), None, "a 321-byte name");
+        let header_pointer = [0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xc0, 2];
+        assert_eq!(read_name_labels(&header_pointer, 12), None);
+        let mut fine = vec![0u8; 12];
+        fine.extend_from_slice(&encode_name("a.b"));
+        fine.extend_from_slice(&[1, b'c', 0xc0, 12]);
+        assert_eq!(
+            read_name_labels(&fine, 17),
+            Some(vec![b"c".to_vec(), b"a".to_vec(), b"b".to_vec()])
+        );
+    }
+
+    /// REFUSED echoes the query's id and its one question.
+    #[test]
+    fn refused_response_shape() {
+        let query = build_query(0xbeef, QNAME, QTYPE_AAAA);
+        let resp = build_error_response(&query, RCODE_REFUSED).expect("a response");
+        assert_eq!(&resp[..2], &[0xbe, 0xef]);
+        assert_eq!(resp[2] & 0x80, 0x80);
+        assert_eq!(resp[3] & 0x0f, RCODE_REFUSED);
+        assert_eq!(&resp[4..12], &[0, 1, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(&resp[12..], &query[12..]);
+    }
+
+    /// Only the resolver's marked sockets reach the upstream's DNS port,
+    /// even when an admitted range covers the upstream's address: the drop
+    /// comes after the marked accepts and before every other accept.
+    #[test]
+    fn ruleset_drops_unmarked_traffic_to_the_upstream_dns_port() {
+        let up: SocketAddr = "10.0.2.3:53".parse().unwrap();
+        let covering = EgressNetwork::new(v4(10, 0, 0, 0), 8).expect("valid range");
+        let r = build_dynamic_egress_nft_ruleset(up, RESOLVER_FW_MARK, &[covering]);
+        let at = |rule: &str| r.find(rule).unwrap_or_else(|| panic!("no {rule:?} in\n{r}"));
+        let marked = at("meta mark 0x1 ip daddr 10.0.2.3 tcp dport 53 accept");
+        let udp_drop = at("    ip daddr 10.0.2.3 udp dport 53 drop\n");
+        let tcp_drop = at("    ip daddr 10.0.2.3 tcp dport 53 drop\n");
+        let range = at("ip daddr 10.0.0.0/8 accept");
+        let sets = at("ip daddr @allowed_egress accept");
+        assert!(
+            marked < udp_drop && udp_drop < tcp_drop && tcp_drop < range && range < sets,
+            "{r}"
         );
     }
 }

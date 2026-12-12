@@ -665,7 +665,12 @@ exit 0
         gid_map: None,
     };
 
-    let manager = ProcessManager::with_config(config).with_namespace_config(ns_config);
+    // `allowed.test` resolves to this host's own address, which the resolver
+    // refuses as DNS rebinding unless the operator lists the name: the test
+    // stands for the operator here.
+    let manager = ProcessManager::with_config(config)
+        .with_namespace_config(ns_config)
+        .with_internal_answer_allowlist(vec!["allowed.test".to_string()]);
     let result = manager.exec_as_pid1();
 
     assert!(
@@ -988,7 +993,12 @@ exit 0
         gid_map: None,
     };
 
-    let manager = ProcessManager::with_config(config).with_namespace_config(ns_config);
+    // `allowed.test` resolves to this host's own address, which the resolver
+    // refuses as DNS rebinding unless the operator lists the name: the test
+    // stands for the operator here.
+    let manager = ProcessManager::with_config(config)
+        .with_namespace_config(ns_config)
+        .with_internal_answer_allowlist(vec!["allowed.test".to_string()]);
     let result = manager.exec_as_pid1();
 
     // Tear the broker down.
@@ -1372,7 +1382,12 @@ exit 0
         gid_map: Some(gid_map),
     };
 
-    let manager = ProcessManager::with_config(config).with_namespace_config(ns_config);
+    // `allowed.test` resolves to this host's own address, which the resolver
+    // refuses as DNS rebinding unless the operator lists the name: the test
+    // stands for the operator here.
+    let manager = ProcessManager::with_config(config)
+        .with_namespace_config(ns_config)
+        .with_internal_answer_allowlist(vec!["allowed.test".to_string()]);
     let result = manager.exec_as_pid1();
 
     assert!(

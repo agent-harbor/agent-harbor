@@ -835,12 +835,11 @@ impl ProcessManager {
                             // allowlist — so the in-netns filtering
                             // resolver runs and an approved `AddHost` grant
                             // can widen it live.
-                            let dynamic = !self.config.egress_allowlist_hosts.is_empty()
-                                || self.config.resolver_control_fd.is_some();
+                            let dynamic = self.dynamic_egress_requested();
                             let static_ip = !dynamic && self.has_static_egress_allowlist();
                             let helpers = &prepared.network_helpers;
                             let outcome = if dynamic {
-                                self.setup_dynamic_egress_firewall(helpers)
+                                self.setup_dynamic_egress_firewall(helpers, &prepared.host_networks)
                             } else if static_ip {
                                 self.setup_egress_firewall(helpers)
                             } else {
@@ -1278,7 +1277,8 @@ mod tests {
             command: vec!["sh".into(), "-c".into(), "true".into()],
             ..Default::default()
         })
-        .with_hosts_only_resolution(vec!["example.org".into()]);
+        .with_hosts_only_resolution(vec!["example.org".into()])
+        .with_internal_answer_allowlist(vec!["git.corp.test".into(), "10.20.0.0/16".into()]);
         let program = vec![
             libc::sock_filter {
                 code: 0x20,
@@ -1312,6 +1312,11 @@ mod tests {
             )),
             slirp4netns: None,
         };
+        let host_networks = vec![super::super::dns_rebinding::InternalNetwork {
+            network: super::super::EgressNetwork::new("192.168.1.0".parse().unwrap(), 24)
+                .expect("valid network"),
+            what: "host network (eth0)".into(),
+        }];
         let prepared = PreparedLaunch {
             hosts_file: Some("127.0.0.1 example.org\n".into()),
             syscall_filter: Some(program.clone()),
@@ -1321,6 +1326,9 @@ mod tests {
                 PathBuf::from("/ah"),
             ],
             network_helpers: network_helpers.clone(),
+            // The rebinding filter's host networks are found in the parent,
+            // before the namespace, and reach the resolver only through here.
+            host_networks: host_networks.clone(),
         };
         let cwd = PathBuf::from(std::ffi::OsStr::from_bytes(b"/tmp/not-utf8-\xff"));
         let payload = SetupPayload::new(
@@ -1356,6 +1364,11 @@ mod tests {
         );
         assert_eq!(decoded.prepared.protected_config, protected_config);
         assert_eq!(decoded.prepared.network_helpers, network_helpers);
+        assert_eq!(decoded.prepared.host_networks, host_networks);
+        assert_eq!(
+            decoded.manager.launch_options.internal_answer_allowlist,
+            ["git.corp.test", "10.20.0.0/16"]
+        );
         assert_eq!(
             decoded.prepared.state_roots,
             [

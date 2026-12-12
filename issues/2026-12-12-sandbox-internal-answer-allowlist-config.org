@@ -1,0 +1,59 @@
+#+TITLE: No configuration fills the sandbox resolver's internal-answer allowlist, so a name on the operator's network no longer resolves in a filtered sandbox
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-12
+  :observed_in: agent-harbor @ claude/sandbox-dns-rebinding-fix-aijg2h (audit #473), Linux x86_64
+  :area: =crates/sandbox-core= (=Sandbox::with_internal_answer_allowlist=), =crates/ah-cli= (launch configuration), =crates/ah-sandbox/tests/spec_admission_linux.rs=
+  :END:
+
+* Observed
+
+  Audit #473 fixed DNS rebinding in the in-netns filtering resolver (EX8b).
+  The resolver now drops every internal A/AAAA answer for an allowed name:
+  private, loopback, link-local and unique-local addresses, the host's own
+  networks, and slirp4netns's =10.0.2.0/24=. The one exception is an
+  operator-only allowlist,
+  =Sandbox::with_internal_answer_allowlist= /
+  =ProcessManager::with_internal_answer_allowlist=. Nothing calls either
+  outside the tests yet, so:
+
+  - A sandbox whose egress is filtered can no longer reach a host on the
+    operator's network by name. Examples are an =--llm-api= endpoint such as
+    =http://gpu-box.lan:8000=, or a declared MCP host that resolves to a LAN
+    address. The lookup gets =REFUSED= and the resolver logs "refused an
+    internal answer for an allowed name (possible DNS rebinding)". The same
+    host is still reachable by address, through the static allowlist, which
+    is a separate path.
+  - =crates/ah-sandbox/tests/spec_admission_linux.rs=,
+    =network_brokered_row=, grants =granted.test=, which its stub resolves to
+    one of the host's own interface addresses. The resolver now refuses that
+    answer, so the row should fail wherever the test can run (it needs
+    slirp4netns and =ip=; the session that made the fix could run neither).
+    The row's =Sandbox= needs
+    =.with_internal_answer_allowlist(vec!["granted.test".into()])=, as the
+    three DNS tests in =crates/sandbox-core/tests/egress_allowlist_e2e.rs=
+    now have. That crate was out of the fix's scope.
+
+* Expected
+
+  An operator can list the names (and addresses or CIDRs) that may resolve
+  to internal addresses inside a sandbox, in a configuration scope a session
+  cannot write. The precedent is =[workspace-feed] fetch-allow= in
+  =specs/Configuration.md=: the same syntax, exact names and no wildcards,
+  read from the system or user configuration only. It must never be read
+  from a repository, a project, an Extension manifest or a sandbox spec. The
+  launch passes it to =Sandbox::with_internal_answer_allowlist=. The
+  =ah-sandbox= row above is adapted in the same change.
+
+* Related
+
+  - =specs/Sandboxing/Local-Sandboxing-on-Linux.md= § 7, "Internal answers
+    are refused", describes the filter and the list.
+  - An answer inside the static allowlist's ranges (pre-resolved addresses
+    and CIDRs, =Sandbox::with_egress_allowlist_networks=) passes without the
+    list, because the static path admits those addresses whatever DNS says.
+    The static path filters nothing itself. The rebinding fix did not
+    examine which inputs fill it, nor whether an Extension's literal
+    address can.

@@ -93,6 +93,8 @@ pub struct Sandbox {
     egress_port_restrictions: Vec<std::net::SocketAddr>,
     /// See [`Sandbox::with_egress_allowlist_networks`].
     egress_allowlist_networks: Vec<process::EgressNetwork>,
+    /// See [`Sandbox::with_internal_answer_allowlist`].
+    internal_answer_allowlist: Vec<String>,
     /// See [`Sandbox::with_agent_harbor_daemon_dir`].
     agent_harbor_daemon_dir: Option<std::path::PathBuf>,
     /// See [`Sandbox::allowing_nested_sandboxes`].
@@ -161,6 +163,7 @@ impl Sandbox {
             host_loopback_ports: Vec::new(),
             egress_port_restrictions: Vec::new(),
             egress_allowlist_networks: Vec::new(),
+            internal_answer_allowlist: Vec::new(),
             agent_harbor_daemon_dir: None,
             nested_sandboxes: false,
         }
@@ -201,6 +204,7 @@ impl Sandbox {
             host_loopback_ports: Vec::new(),
             egress_port_restrictions: Vec::new(),
             egress_allowlist_networks: Vec::new(),
+            internal_answer_allowlist: Vec::new(),
             agent_harbor_daemon_dir: None,
             nested_sandboxes: false,
         }
@@ -395,6 +399,15 @@ impl Sandbox {
     /// [`process::ProcessManager::with_egress_allowlist_networks`]).
     pub fn with_egress_allowlist_networks(mut self, networks: Vec<process::EgressNetwork>) -> Self {
         self.egress_allowlist_networks = networks;
+        self
+    }
+
+    /// The operator's exceptions to the filtering resolver's DNS-rebinding
+    /// defence: names, addresses and ranges an allowed name may resolve to
+    /// although they are internal. Operator-only; see
+    /// [`process::ProcessManager::with_internal_answer_allowlist`].
+    pub fn with_internal_answer_allowlist(mut self, entries: Vec<String>) -> Self {
+        self.internal_answer_allowlist = entries;
         self
     }
 
@@ -645,6 +658,8 @@ impl Sandbox {
             process_manager.with_egress_port_restrictions(self.egress_port_restrictions.clone());
         process_manager =
             process_manager.with_egress_allowlist_networks(self.egress_allowlist_networks.clone());
+        process_manager =
+            process_manager.with_internal_answer_allowlist(self.internal_answer_allowlist.clone());
         process_manager =
             process_manager.with_agent_harbor_daemon_dir(self.agent_harbor_daemon_dir.clone());
         if let Some(placement) = nested {

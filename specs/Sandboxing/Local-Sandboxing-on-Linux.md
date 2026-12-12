@@ -481,6 +481,21 @@ fails with `EROFS`, and passes after.
 
 - Policy must allow per‑session enabling/disabling and optional egress filtering (domain/IP allow‑lists).
 
+- **Internal answers are refused (DNS rebinding).** The filtering resolver (EX8b) admits the addresses an allowed name resolves to, and many allowed names are declared by third-party Extensions, whose publishers control those names' DNS. So it judges every A and AAAA record of a reply before anything is admitted, and refuses an **internal** one: an address in
+  - a range the IANA IPv4 and IPv6 Special-Purpose Address Registries do not mark globally reachable (RFC 1918, loopback, link-local with the cloud metadata service `169.254.169.254`, shared address space, `fc00::/7`, `fe80::/10`, `::1`, the documentation ranges, and the like), multicast, or IPv6 outside `2000::/3`. An IPv6 address that embeds an IPv4 one (IPv4-mapped `::ffff:a.b.c.d`, IPv4-compatible, the NAT64 prefix `64:ff9b::/96`, 6to4) is judged by the embedded address. The classifier is the one the server's outbound fetches use (`ah-outbound-address`);
+  - a network of one of the host's own interfaces, with the far end of a point-to-point link: the host's LAN, a VPN, a container bridge. slirp4netns's traffic leaves from those interfaces, and the sandbox's network namespace cannot see them, so the launcher lists them with `getifaddrs(3)` before it forks, and a failure to list them fails the launch closed;
+  - slirp4netns's own network `10.0.2.0/24`: its gateway `10.0.2.2` is the host's loopback, and its resolver `10.0.2.3` forwards to the host's resolver, so admitting it would reopen unfiltered DNS.
+
+  A refused record is dropped from the reply the guest receives and never enters the nftables sets. When no address of the answer is left, the lookup is answered `REFUSED`, so it fails rather than resolving internally. Otherwise the rest of the answer is relayed: the CNAME chain and the addresses that passed, the EDNS(0) OPT record, no authority records, no other records of the answer section, and the AD bit cleared. A reply with nothing refused is relayed unchanged. A reply the resolver cannot read whole is answered `REFUSED`, and admits nothing. Each refusal is logged as a warning naming the name, the address and the range.
+
+  Two cases pass an internal answer:
+  - _The static allowlist already admits the address_ (the launch's CIDRs and pre-resolved addresses, `Sandbox::with_egress_allowlist_networks`): the answer widens nothing.
+  - _The operator's internal-answer allowlist names it_ (`Sandbox::with_internal_answer_allowlist`). Its entries are exact host names (matched against the name the workload asked for, never a CNAME target), addresses and CIDR networks, in the syntax of the server's `fetch-allow` ([Configuration.md](../Configuration.md)); a wildcard or a malformed entry fails the launch. The resolver logs the list at start, and each answer it passes through it. Even this list never admits slirp4netns's network.
+
+  The list is **operator-only**. Nothing a session or an Extension supplies reaches it: an Extension's declared hosts, the agent, the spec's `allowlist` patterns and egress-broker grants (including the `*` grant) widen only the set of names the resolver forwards. No `ah` configuration key fills the list yet, so until one does, a name on the operator's own network does not resolve inside a sandbox with a filtered egress ([issue](../../issues/2026-12-12-sandbox-internal-answer-allowlist-config.org)).
+
+  Only the resolver's marked sockets reach the upstream resolver's DNS port. Any other packet to it is dropped, even when an admitted range covers the upstream's address.
+
 - **The spec's network.** The sandbox spec's `network` ([Sandbox-Spec.md](Sandbox-Spec.md) § Backend admission) lowers onto these mechanisms: `none` is loopback only, plus the necessary services above; `host` is the unrestricted slirp4netns uplink; `allowlist` is the uplink behind the deny-by-default egress chain, its host patterns admitted through the in-netns filtering resolver (EX8b) and its CIDRs admitted whole (`Sandbox::with_egress_allowlist_networks`, in both the static and the dynamic chain); `brokered` has no direct egress: every launch of a brokered spec runs the egress broker ([Egress-Broker.md](Egress-Broker.md)), and a host becomes reachable only by a grant of that broker over the resolver control channel; its domain requests go to the session's approval queue, or to the terminal of a standalone `ah sandbox`, and a launch with neither is refused, naming `network`. An `allowlist` launch whose third-party Extensions restrict egress too keeps only the Extension hosts an allowlist pattern covers.
 
 ---
@@ -759,6 +774,8 @@ fails with `EROFS`, and passes after.
 - **Default**: only `lo` is up; no routes except local.
 
 - **Egress (no‑sudo)**: spawn `slirp4netns <sandbox-pid>`; set DNS (e.g., bind‑mount `/etc/resolv.conf` into the netns) and optional per‑session egress allow‑list enforced by slirp or by in‑ns nftables rules.
+
+- **Filtered DNS (EX8b)**: the in-netns filtering resolver forwards only allowed names. It drops every internal answer for them before it admits an address to the nftables sets (§7, "Internal answers are refused"). It receives the host's networks from the launcher, which lists them in the host's namespace before it forks.
 
 - **Egress (privileged option)**: set up `veth` → bridge → NAT on host; keep firewall rules scoped to the netns; optionally expose specific inbound ports via DNAT.
 

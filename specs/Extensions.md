@@ -2181,6 +2181,16 @@ allowlist** running entirely inside the session's network namespace (the
 - **CDN rotation is tracked automatically** because every re-resolution
   refreshes the set with the current IPs and a fresh timeout — the exact
   brittleness of resolving hostnames to IPs once at launch.
+- **An allowed name cannot resolve inward (DNS rebinding).** The Extension's
+  publisher controls its declared names' DNS. So the resolver drops every
+  **internal** answer for them: a private, loopback, link-local or
+  unique-local address, the host's own networks, and slirp4netns's
+  `10.0.2.0/24` (its `10.0.2.3` is the host's resolver, unfiltered). A
+  dropped answer is never admitted, and a lookup left without an address gets
+  `REFUSED`. Only the operator's internal-answer allowlist makes an exception;
+  an Extension cannot add one. See
+  [Local-Sandboxing-on-Linux § 7](Sandboxing/Local-Sandboxing-on-Linux.md#7-networking-requirements),
+  "Internal answers are refused".
 
 The base allowlist that seeds this resolver is NOT only the Extension-declared MCP
 hosts: whenever the egress firewall is active it **always also includes the

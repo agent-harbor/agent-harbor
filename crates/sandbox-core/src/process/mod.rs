@@ -57,9 +57,14 @@ use crate::namespaces::NamespaceConfig;
 /// DNS-informed dynamic egress allowlist (EX8b): the in-netns filtering
 /// resolver and the deny-by-default dynamic-set nftables ruleset.
 pub mod dns_filter;
-/// Regression tests for the resolver's confinement and the helper lookup.
+/// Regression tests for the resolver's confinement, the helper lookup and
+/// the rebinding defence.
 #[cfg(test)]
 mod dns_hardening_tests;
+/// The DNS-rebinding defence of the filtering resolver: which answers for an
+/// allowed name are internal, and the operator's allowlist of the names
+/// that may resolve to one.
+pub mod dns_rebinding;
 /// `ip`, `nft` and `slirp4netns`, found only through root-controlled entries
 /// and executed by absolute path with a fixed environment.
 mod network_helpers;
@@ -197,6 +202,10 @@ struct LaunchOptions {
     /// [`ProcessConfig::egress_allowlist_ips`] (see
     /// [`ProcessManager::with_egress_allowlist_networks`]).
     egress_allowlist_networks: Vec<EgressNetwork>,
+    /// The operator's internal-answer allowlist: host names, addresses and
+    /// networks the filtering resolver may answer with an internal address
+    /// (see [`ProcessManager::with_internal_answer_allowlist`]).
+    internal_answer_allowlist: Vec<String>,
     /// The directory of the Agent Harbor daemon this launch belongs to (see
     /// [`ProcessManager::with_agent_harbor_daemon_dir`]); `None` resolves it
     /// from this process's environment.
@@ -235,6 +244,11 @@ struct PreparedLaunch {
     /// host (see [`network_helpers`]). The setup and the filtering resolver
     /// execute these paths and never look a helper up by name.
     network_helpers: network_helpers::NetworkHelpers,
+    /// The networks of the host's interfaces, found in the parent (the
+    /// sandbox's network namespace sees none of them) when the filtering
+    /// resolver will run: its rebinding filter refuses answers inside them
+    /// (see [`dns_rebinding`]).
+    host_networks: Vec<dns_rebinding::InternalNetwork>,
 }
 
 /// (De)serialize cBPF instructions as `(code, jt, jf, k)` tuples, for the
@@ -770,6 +784,40 @@ impl EgressNetwork {
     /// The prefix length.
     pub fn prefix_len(&self) -> u8 {
         self.prefix_len
+    }
+
+    /// The range of length `prefix_len` that holds `addr` (its host bits
+    /// cleared), with the prefix clamped to the family's address length: an
+    /// interface address and its netmask's length name the interface's
+    /// network this way.
+    pub fn containing(addr: std::net::IpAddr, prefix_len: u8) -> Self {
+        match addr {
+            std::net::IpAddr::V4(v4) => {
+                let prefix_len = prefix_len.min(32);
+                let mask = u32::MAX.checked_shl(32 - u32::from(prefix_len)).unwrap_or(0);
+                Self {
+                    addr: std::net::IpAddr::V4((u32::from(v4) & mask).into()),
+                    prefix_len,
+                }
+            }
+            std::net::IpAddr::V6(v6) => {
+                let prefix_len = prefix_len.min(128);
+                let mask = u128::MAX.checked_shl(128 - u32::from(prefix_len)).unwrap_or(0);
+                Self {
+                    addr: std::net::IpAddr::V6((u128::from(v6) & mask).into()),
+                    prefix_len,
+                }
+            }
+        }
+    }
+
+    /// Whether `ip` lies in this range. An address of the other family never
+    /// does (an IPv4-mapped IPv6 address is not its IPv4 address here; the
+    /// rebinding filter judges embedded addresses itself).
+    pub fn contains(&self, ip: std::net::IpAddr) -> bool {
+        // `containing` keeps the family, so a range only holds its own.
+        self.addr.is_ipv4() == ip.is_ipv4()
+            && Self::containing(ip, self.prefix_len).addr == self.addr
     }
 
     /// The nftables match for a destination in this range
@@ -1464,6 +1512,51 @@ impl ProcessManager {
             || !self.launch_options.egress_allowlist_networks.is_empty()
     }
 
+    /// The operator's internal-answer allowlist: the host names, addresses
+    /// and address ranges (CIDR, RFC 4632) for which the filtering resolver
+    /// may hand the workload an **internal** address (private, loopback,
+    /// link-local, unique-local, or one of the host's own networks; see
+    /// [`dns_rebinding`]). Every other internal answer for an allowed name is
+    /// dropped as DNS rebinding, and slirp4netns' own addresses are refused
+    /// even when listed.
+    ///
+    /// **Operator-only.** Fill this from the operator's own configuration,
+    /// never from an Extension's declared network needs, the agent, or an
+    /// egress-broker grant: an entry is what lets an allowed name reach the
+    /// host's private networks. Entries are exact (no wildcards); a host name
+    /// matches the name the workload asked for. A malformed entry fails the
+    /// launch closed, and the resolver logs the list it enforces at start and
+    /// every answer it admits through it.
+    pub fn with_internal_answer_allowlist(mut self, entries: Vec<String>) -> Self {
+        self.launch_options.internal_answer_allowlist = entries;
+        self
+    }
+
+    /// Whether the launch runs the DNS-informed (EX8b) allowlist: declared
+    /// host names, or an egress-broker grant channel that can add them live.
+    /// The setup helper and the launch path decide it the same way.
+    fn dynamic_egress_requested(&self) -> bool {
+        !self.config.egress_allowlist_hosts.is_empty() || self.config.resolver_control_fd.is_some()
+    }
+
+    /// The host's own networks (its LAN, a VPN, a container bridge) when
+    /// this launch runs the filtering resolver, which refuses answers inside
+    /// them; empty otherwise. The resolver runs in the sandbox's network
+    /// namespace, where they are not visible, so the launcher lists them in
+    /// the host's, before it forks. Failing to list them fails the launch
+    /// closed rather than running the resolver blind to them.
+    fn rebinding_host_networks(&self) -> Result<Vec<dns_rebinding::InternalNetwork>> {
+        let has_net_ns = self.namespace_config.as_ref().is_some_and(|c| c.net_ns);
+        if !(has_net_ns && self.config.allow_internet && self.dynamic_egress_requested()) {
+            return Ok(Vec::new());
+        }
+        dns_rebinding::host_interface_networks().map_err(|e| {
+            Error::Execution(format!(
+                "cannot list the host's networks for the DNS-rebinding filter: {e}"
+            ))
+        })
+    }
+
     /// Name the directory of the Agent Harbor daemon this launch belongs to:
     /// the one holding its database and its step-up factor file, whose
     /// sensitive entries the sandbox hides and whose factor file it protects
@@ -1728,6 +1821,12 @@ impl ProcessManager {
     /// from them, in the parent, so bad input fails here with a real error.
     fn prepare_launch(&self) -> Result<PreparedLaunch> {
         let mut prepared = PreparedLaunch::default();
+
+        // The operator's internal-answer allowlist is parsed again by the
+        // resolver; refusing a malformed one here fails the launch before
+        // anything forks, with the entry named.
+        dns_rebinding::parse_operator_allowlist(&self.launch_options.internal_answer_allowlist)
+            .map_err(Error::Config)?;
 
         if let Some(names) = &self.launch_options.hosts_only_resolution {
             let ns = self.namespace_config.as_ref();
@@ -2011,6 +2110,10 @@ impl ProcessManager {
         )?;
         // The parent runs slirp4netns itself; `prepared` goes to the helper.
         let slirp4netns = prepared.network_helpers.slirp4netns.clone();
+
+        // Before the fork, in the host's network namespace: the networks the
+        // filtering resolver refuses as answers (fails the launch closed).
+        prepared.host_networks = self.rebinding_host_networks()?;
 
         // Create pipes for parent-child synchronization
         // child_to_parent: child signals when unshare() is complete
@@ -4076,6 +4179,7 @@ impl ProcessManager {
     fn setup_dynamic_egress_firewall(
         &self,
         helpers: &network_helpers::NetworkHelpers,
+        host_networks: &[dns_rebinding::InternalNetwork],
     ) -> Result<()> {
         let upstream = self.config.dns_upstream.unwrap_or_else(default_dns_upstream);
         let min_ttl = self.config.dns_min_ttl_secs.unwrap_or(DEFAULT_DNS_MIN_TTL_SECS);
@@ -4113,6 +4217,15 @@ impl ProcessManager {
             // while the workload runs: only ever the `nft` the launcher
             // resolved through root-controlled entries.
             nft: helpers.require(network_helpers::NetworkHelper::Nft)?.path().to_path_buf(),
+            // Refuse internal answers for allowed names (DNS rebinding): the
+            // host's networks found before the namespace was entered, what the
+            // static allowlist already admits by address, and the operator's
+            // exceptions. Nothing the workload or an Extension supplies.
+            rebinding: dns_rebinding::RebindingPolicy {
+                host_networks: host_networks.to_vec(),
+                statically_admitted: self.egress_admitted(),
+                operator_allowlist: self.launch_options.internal_answer_allowlist.clone(),
+            },
         };
         self.spawn_filtering_resolver(resolver_cfg)?;
 
@@ -5300,5 +5413,124 @@ mod egress_port_restriction_tests {
             ruleset,
             "table inet ah_egress_ports {\n  chain output {\n    type filter hook output priority -10; policy accept;\n    ip daddr 192.0.2.10 tcp dport { 18443, 18444 } accept\n    ip daddr 192.0.2.10 drop\n    ip daddr 198.51.100.7 tcp dport { 443 } accept\n    ip daddr 198.51.100.7 drop\n    ip6 daddr 2001:db8::10 tcp dport { 443 } accept\n    ip6 daddr 2001:db8::10 drop\n  }\n}\n"
         );
+    }
+}
+
+/// The launch side of the filtering resolver's DNS-rebinding defence (see
+/// [`dns_rebinding`]): the operator's internal-answer allowlist is checked
+/// before anything forks, and the host's networks are listed for every launch
+/// that runs the resolver.
+#[cfg(test)]
+mod rebinding_launch_tests {
+    use super::*;
+    use std::net::IpAddr;
+
+    /// Whether `ip` lies in `addr/prefix`: computed here, independently of
+    /// [`EgressNetwork::contains`].
+    fn covers(addr: IpAddr, prefix: u8, ip: IpAddr) -> bool {
+        let (bits, a, b) = match (addr, ip) {
+            (IpAddr::V4(a), IpAddr::V4(b)) => {
+                (32, u128::from(u32::from(a)), u128::from(u32::from(b)))
+            }
+            (IpAddr::V6(a), IpAddr::V6(b)) => (128, u128::from(a), u128::from(b)),
+            _ => return false,
+        };
+        let host_bits = bits - u32::from(prefix);
+        host_bits >= 128 || (a >> host_bits) == (b >> host_bits)
+    }
+
+    /// Every address of this host's interfaces, read with `getifaddrs(3)`.
+    fn interface_addresses() -> Vec<IpAddr> {
+        nix::ifaddrs::getifaddrs()
+            .expect("getifaddrs")
+            .filter_map(|interface| {
+                let address = interface.address?;
+                address
+                    .as_sockaddr_in()
+                    .map(|v4| IpAddr::V4(v4.ip().into()))
+                    .or_else(|| address.as_sockaddr_in6().map(|v6| IpAddr::V6(v6.ip())))
+            })
+            .collect()
+    }
+
+    fn with_net_ns(manager: ProcessManager) -> ProcessManager {
+        manager.with_namespace_config(NamespaceConfig {
+            user_ns: true,
+            net_ns: true,
+            ..NamespaceConfig::default()
+        })
+    }
+
+    /// A malformed internal-answer allowlist (a wildcard, an impossible
+    /// prefix, an empty entry) refuses the launch before it forks, naming
+    /// the list; exact names, addresses and networks are accepted.
+    #[test]
+    fn dns_rebinding_operator_allowlist_is_checked_before_launch() {
+        let launch = |entries: &[&str]| {
+            ProcessManager::new()
+                .with_internal_answer_allowlist(entries.iter().map(|e| e.to_string()).collect())
+                .prepare_launch()
+        };
+        for bad in [
+            &["*"][..],
+            &["*.corp.test"],
+            &["10.0.0.0/33"],
+            &["git.corp.test", ""],
+        ] {
+            assert!(
+                matches!(launch(bad), Err(Error::Config(m)) if m.contains("internal-answer allowlist")),
+                "{bad:?} was accepted"
+            );
+        }
+        assert!(launch(&["git.corp.test", "10.20.0.5", "10.20.0.0/16", "fd00:1::/64"]).is_ok());
+    }
+
+    /// A launch that runs the filtering resolver lists the networks of every
+    /// interface of the host (so an answer inside the host's LAN is refused);
+    /// one that does not run it lists nothing.
+    #[test]
+    fn dns_rebinding_host_networks_cover_every_interface_address() {
+        let resolver_launch = with_net_ns(ProcessManager::with_config(ProcessConfig {
+            command: vec!["true".into()],
+            allow_internet: true,
+            egress_allowlist_hosts: vec!["api.example.com".into()],
+            ..Default::default()
+        }));
+        let networks = resolver_launch.rebinding_host_networks().expect("the host's networks");
+        let addresses = interface_addresses();
+        assert!(
+            !addresses.is_empty(),
+            "no interface address to check against"
+        );
+        for address in addresses {
+            assert!(
+                networks
+                    .iter()
+                    .any(|n| covers(n.network.addr(), n.network.prefix_len(), address)),
+                "the host address {address} is in no listed network: {networks:?}"
+            );
+        }
+
+        // Without the resolver (no host allowlist, no internet, no network
+        // namespace) there is nothing to filter.
+        let static_launch = with_net_ns(ProcessManager::with_config(ProcessConfig {
+            command: vec!["true".into()],
+            allow_internet: true,
+            ..Default::default()
+        }));
+        let offline_launch = with_net_ns(ProcessManager::with_config(ProcessConfig {
+            command: vec!["true".into()],
+            egress_allowlist_hosts: vec!["api.example.com".into()],
+            ..Default::default()
+        }));
+        let host_net_launch = ProcessManager::with_config(ProcessConfig {
+            command: vec!["true".into()],
+            allow_internet: true,
+            egress_allowlist_hosts: vec!["api.example.com".into()],
+            ..Default::default()
+        });
+        for manager in [static_launch, offline_launch, host_net_launch] {
+            assert_eq!(manager.rebinding_host_networks().expect("no listing"), []);
+        }
     }
 }

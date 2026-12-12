@@ -470,6 +470,13 @@ namespace's capabilities (the production uid map's shape).
   `allow-dynamic-domains` capability, never raise it above the user/org floor.
 - **Add-only allowlist**: grants can only widen egress; a dropped control channel
   never narrows the allowlist, and a still-non-allowlisted host stays `NXDOMAIN`.
+- **Grants widen names, never inward**: a granted name, the `*` grant included,
+  resolves through the same DNS-rebinding filter as a declared one: its
+  internal answers (private, loopback, link-local, unique-local, the host's
+  networks, slirp4netns's `10.0.2.0/24`) are dropped and never admitted. Only
+  the operator's internal-answer allowlist makes an exception, and no grant
+  reaches it ([Local-Sandboxing-on-Linux § 7](Local-Sandboxing-on-Linux.md#7-networking-requirements),
+  "Internal answers are refused").
 - **Minimal base allowlist (EG3)**: the only host the base allowlist always adds
   is the agent's OWN LLM endpoint (so a sandboxed agent can function); every other
   host still requires an Extension declaration or a runtime grant. The LLM host is

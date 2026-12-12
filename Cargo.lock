@@ -18089,6 +18089,7 @@ version = "0.6.19"
 dependencies = [
  "ah-domain-types",
  "ah-egress-broker",
+ "ah-outbound-address",
  "ah-proc-contain",
  "ah-process-output",
  "ah-sudo-broker",
