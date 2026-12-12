@@ -97,6 +97,8 @@ pub struct Sandbox {
     agent_harbor_daemon_dir: Option<std::path::PathBuf>,
     /// See [`Sandbox::allowing_nested_sandboxes`].
     nested_sandboxes: bool,
+    /// See [`Sandbox::with_namespace_creation_denied`].
+    deny_namespace_creation: bool,
 }
 
 impl Default for Sandbox {
@@ -163,6 +165,7 @@ impl Sandbox {
             egress_allowlist_networks: Vec::new(),
             agent_harbor_daemon_dir: None,
             nested_sandboxes: false,
+            deny_namespace_creation: false,
         }
     }
 
@@ -203,6 +206,7 @@ impl Sandbox {
             egress_allowlist_networks: Vec::new(),
             agent_harbor_daemon_dir: None,
             nested_sandboxes: false,
+            deny_namespace_creation: false,
         }
     }
 
@@ -264,6 +268,19 @@ impl Sandbox {
         if let Some(config) = self.cgroup_config.clone() {
             self.cgroup_manager = Some(self.new_cgroup_manager(config));
         }
+        self
+    }
+
+    /// Deny the workload the creation of namespaces, a user namespace in
+    /// particular, when `deny` is true: the sandbox of a launch whose
+    /// `containers` setting is off
+    /// (`specs/Sandboxing/Local-Sandboxing-on-Linux.md` §9). See
+    /// [`process::ProcessManager::with_namespace_creation_denied`]. A sandbox
+    /// that also allows nesting ([`Self::allowing_nested_sandboxes`]) is
+    /// refused at launch: a nested sandbox starts by creating a user
+    /// namespace.
+    pub fn with_namespace_creation_denied(mut self, deny: bool) -> Self {
+        self.deny_namespace_creation = deny;
         self
     }
 
@@ -633,7 +650,8 @@ impl Sandbox {
         let mut process_manager = process::ProcessManager::with_config(self.process_config.clone())
             .with_namespace_config(self.namespace_config.clone())
             .with_environment_policy(self.process_environment_policy)
-            .with_mount_namespace_scope(self.mount_namespace_scope);
+            .with_mount_namespace_scope(self.mount_namespace_scope)
+            .with_namespace_creation_denied(self.deny_namespace_creation);
         if self.launcher_lifecycle {
             process_manager = process_manager.with_launcher_lifecycle();
         } else if self.die_with_launcher {
