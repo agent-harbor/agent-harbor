@@ -448,6 +448,7 @@ impl ShareModalViewModel {
                     self.confirm_anyone = true;
                     self.status = Some(tr(&t!(
                         "Anyone with the link can open this session — press {$key} again to confirm",
+                        comment = "key is a key name (Enter); keep it as a placeholder",
                         key = "Enter"
                     )));
                     return None;
