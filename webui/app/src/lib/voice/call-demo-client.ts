@@ -340,7 +340,7 @@ export function createCallDemoClient(
     else ringer.stop();
   };
   socket.onerror = () =>
-    options.onEvent({ type: 'error', message: 'the call server connection failed' });
+    options.onEvent({ type: 'error', message: format(t`the call server connection failed`) });
   socket.onmessage = event => {
     if (event.data instanceof ArrayBuffer) {
       if (phase === 'in-call') {
@@ -359,7 +359,7 @@ export function createCallDemoClient(
     } catch {
       options.onEvent({
         type: 'error',
-        message: 'the call server sent something that is not JSON',
+        message: format(t`the call server sent something that is not JSON`),
       });
       return;
     }

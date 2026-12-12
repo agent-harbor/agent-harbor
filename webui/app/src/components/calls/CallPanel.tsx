@@ -20,6 +20,7 @@
 import { For, Show, type JSX } from 'solid-js';
 
 import { format, t, verbatim, type Msg } from '@agent-harbor/webui-shared/l10n';
+import { formatDecimal } from '~/lib/voice/number-format';
 
 import {
   callStateLabel,
@@ -53,7 +54,7 @@ const button =
 /** What the assistant's row says about its outcome. */
 function assistantOutcome(row: CallAssistantRow): Msg {
   // The time the assistant took, in seconds with one decimal, when the hub sent it.
-  const secs = row.secs === undefined ? undefined : row.secs.toFixed(1);
+  const secs = row.secs === undefined ? undefined : formatDecimal(row.secs, 1);
   switch (row.state) {
     case 'asked':
       return t`Looking…`;
@@ -87,7 +88,7 @@ function timingLine(timing: CallTiming): Msg {
   const turn = timing.turn;
   // The hub's measure identifier (`first_audio`), shown as data.
   const what = timing.what.replace('_', ' ');
-  const secs = timing.secs.toFixed(2);
+  const secs = formatDecimal(timing.secs, 2);
   if (timing.prepared === undefined)
     return t({
       comment: 'what is the hub measure name, e.g. first audio',
