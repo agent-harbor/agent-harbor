@@ -21,11 +21,22 @@
   workload as they are to any program the user runs, together with what they
   can reach.
 
-  Agent Harbor protects its own processes: the launcher and the daemon deny
-  the sandbox SID access to their process object and to each thread running
-  when they protect themselves, and a workload's processes keep other
-  sessions out through the token's default DACL. Threads those processes
-  create afterwards keep the default permissions.
+  Agent Harbor protects some of its own processes: the launcher and the
+  daemon deny the sandbox SID the dangerous rights on their process object
+  and on each thread running when they protect themselves (with an =OWNER
+  RIGHTS= entry, since the workload runs as the owner), and a workload's
+  processes keep other sessions out through the token's default DACL. Not
+  covered yet:
+
+  - threads the launcher and the daemon create afterwards (both run Tokio
+    thread pools, so such a thread is always available);
+  - Agent Harbor's helper processes (the session-file writer helpers, the
+    LLM proxy, others), which keep the default permissions;
+  - a hidden entry that is a junction or link: the link itself and its
+    target's parent are not guarded, so a workload can swap or move it;
+  - a missing override directory (=AH_RECORDINGS_DIR=, the directory of
+    =AH_DAEMON_DB_PATH= or =AH_CHAT_HISTORY_KEY_FILE=), which a workload can
+    create first.
 
 * Expected
 
@@ -39,6 +50,12 @@
     longer depends on deny entries.
   - Short of that: run the workload under a separate local account per user,
     or at a lower integrity level with the workspace relabelled.
-  - For the residual threads: have the daemon set its own threads' DACL when
-    it creates them (its thread pools), or move key material into a process
-    that creates no threads after it protects itself.
+  - For the residual threads and helpers: have the launcher and the daemon
+    set their own token's default DACL to deny the sandbox SID (with
+    =OWNER RIGHTS=), which covers later threads and child processes, after
+    giving the named pipes a workload must open explicit permissions.
+  - For link entries: guard the link itself (opened without following it)
+    and its target's parent, or refuse link entries.
+  - For override directories: create them (and the parents of override
+    files) before the hiding, or deny creation on the nearest existing
+    ancestor that is Agent Harbor's.

@@ -434,6 +434,40 @@ mod windows_tests {
         assert_eq!(f.probe(&hiding, "write", &mine), ALLOWED);
         assert_eq!(f.probe(&hiding, "read", &neighbour), ALLOWED);
         assert_eq!(f.probe(&hiding, "list", &f.work()), ALLOWED);
+        // The guarded directories above Agent Harbor's roots still take new
+        // files: the profile and `Roaming` are guarded only against moving
+        // or deleting what is in them.
+        assert_eq!(
+            f.probe(&hiding, "write", &f.profile().join("new-note.txt")),
+            ALLOWED
+        );
+        assert_eq!(
+            f.probe(
+                &hiding,
+                "write",
+                &f.profile().join(r"AppData\Roaming\new-app.txt")
+            ),
+            ALLOWED
+        );
+    }
+
+    /// With Agent Harbor's state in the user's profile (`AH_HOME` set to it),
+    /// the profile is guarded but still takes new files, so an agent can
+    /// create its configuration files there.
+    ///
+    /// Falsified by putting the create-deny on every guarded parent.
+    #[test]
+    #[serial]
+    fn a_profile_holding_agent_harbor_state_still_takes_new_files() {
+        let f = Fixture::new();
+        std::env::set_var("AH_HOME", f.profile());
+        let db = f.put(&f.profile().join("daemon.sqlite"), "SQLite format 3");
+        let hiding = f.prepare(&[f.work()]);
+        f.assert_hidden(&hiding, &db);
+        assert_eq!(
+            f.probe(&hiding, "write", &f.profile().join(".gitconfig")),
+            ALLOWED
+        );
     }
 
     /// A hidden root cannot be renamed away or deleted, nor can the directory
@@ -528,7 +562,8 @@ mod windows_tests {
 
     /// The workload cannot open the launcher's process to read its memory.
     ///
-    /// Falsified by dropping `protect_current_process` from `prepare`.
+    /// Falsified by dropping `protect_current_process` from `prepare`, or its
+    /// `OWNER RIGHTS` entries (the permissions can then be rewritten first).
     #[test]
     #[serial]
     fn the_workload_cannot_open_the_launchers_process() {
@@ -536,12 +571,23 @@ mod windows_tests {
         let hiding = f.prepare(&[f.work()]);
         let me = std::process::id().to_string();
         assert_eq!(f.probe_with(&hiding, "open-process", &me, &[]), DENIED);
+        // Not by rewriting its permissions first (the workload runs as the
+        // owner), nor through one of its threads.
+        assert_eq!(f.probe_with(&hiding, "open-process-dac", &me, &[]), DENIED);
+        assert_eq!(f.probe_with(&hiding, "open-thread-ctx", &me, &[]), DENIED);
+        // Positive control: the workload opens its own process.
+        assert_eq!(f.probe_with(&hiding, "open-process", "self", &[]), ALLOWED);
+        assert_eq!(
+            f.probe_with(&hiding, "open-process-dac", "self", &[]),
+            ALLOWED
+        );
     }
 
     /// One session's workload cannot open another session's processes; each
     /// opens its own.
     ///
-    /// Falsified by dropping the default DACL of the sandbox token.
+    /// Falsified by dropping the default DACL of the sandbox token, or its
+    /// `OWNER RIGHTS` entry.
     #[test]
     #[serial]
     fn sessions_cannot_open_each_others_processes() {
@@ -581,10 +627,9 @@ mod windows_tests {
             std::thread::sleep(std::time::Duration::from_millis(100));
         };
         let hiding_a = f.prepare(&[f.work()]);
-        assert_eq!(
-            f.probe_with(&hiding_a, "open-process", pid.trim(), &[]),
-            DENIED
-        );
+        for op in ["open-process", "open-process-dac", "open-thread-ctx"] {
+            assert_eq!(f.probe_with(&hiding_a, op, pid.trim(), &[]), DENIED, "{op}");
+        }
         assert_eq!(
             b.join().expect("session B").expect("run session B"),
             ALLOWED

@@ -303,3 +303,33 @@ fn verbatim_and_unc_paths_compare_the_windows_way() {
     assert!(whole_root_blocker(Path::new(r"\\server\share"), &[], None, None).is_some());
     assert!(whole_root_blocker(Path::new(r"\\server\share\ah"), &[], None, None).is_none());
 }
+
+/// Only Agent Harbor's own directories above a hidden entry refuse new
+/// entries; the user's home never does, even when it holds Agent Harbor's
+/// state (an `AH_HOME` set to the profile).
+///
+/// Falsified by guarding every parent against creation: the profile then
+/// refuses new files for every sandbox, durably.
+#[test]
+fn only_agent_harbor_directories_refuse_new_entries() {
+    let plan = plan_for(&windows_env(&[]), &[], None);
+    let refuses = |path: &str| plan.create_guarded.iter().any(|g| same_path(g, Path::new(path)));
+    assert!(refuses(r"C:\Users\u\.config\agent-harbor"), "{plan:?}");
+    assert!(
+        refuses(r"C:\Users\u\.config\agent-harbor\credentials"),
+        "{plan:?}"
+    );
+    assert!(!refuses(r"C:\Users\u"), "{plan:?}");
+    assert!(!refuses(r"C:\Users\u\AppData\Roaming"), "{plan:?}");
+    assert!(!refuses(r"C:\Users\u\.local\state"), "{plan:?}");
+
+    let plan = plan_for(&windows_env(&[("AH_HOME", PROFILE)]), &[], None);
+    assert!(
+        plan.guarded_ancestors.iter().any(|g| same_path(g, Path::new(PROFILE))),
+        "{plan:?}"
+    );
+    assert!(
+        !plan.create_guarded.iter().any(|g| same_path(g, Path::new(PROFILE))),
+        "{plan:?}"
+    );
+}

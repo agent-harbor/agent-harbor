@@ -191,7 +191,7 @@ jobs:
   ah-cli-check:
     name: Windows sandbox | ah agent start compiles (ah-cli type check)
     runs-on: [self-hosted, windows, x64]
-    timeout-minutes: 150
+    timeout-minutes: 200
     steps:
       # The steps up to the dev environment are ci.yml's
       # build-electron-windows ones, spelled out: YAML anchors do not cross
@@ -284,7 +284,7 @@ jobs:
           gh-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Set up the Reprobuild dev environment
-        timeout-minutes: 75
+        timeout-minutes: 120
         uses: ./.mga/setup-dev-env
         with:
           env-flavor: reprobuild

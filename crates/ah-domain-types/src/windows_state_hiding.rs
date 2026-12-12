@@ -50,16 +50,25 @@ pub struct WindowsHidePlan {
     pub third_party: Vec<PathBuf>,
     /// Agent Harbor's own entry directories outside every hidden root (the
     /// credential `vault\`, `keys\` and `temp\` and the server key store
-    /// `keys\` beside each user configuration directory): created, empty and
-    /// owner-only, when missing, so the hiding covers them before anything is
-    /// stored there and a workload cannot create one of its own first.
+    /// `keys\` beside each user configuration directory): created, empty
+    /// (with their parent's permissions), when missing, so the hiding covers
+    /// them before anything is stored there and a workload cannot create one
+    /// of its own first.
     pub dirs_to_create: Vec<PathBuf>,
     /// Directories above a hidden path that must not let the workload move or
     /// delete what is below them: each hidden path's parent and, for a path in
     /// the user's profile, every directory up to the profile itself. They are
-    /// not hidden; they deny only deleting themselves and deleting a child
-    /// through them, so a hidden path cannot be renamed away and replaced.
+    /// not hidden; they deny deleting or renaming themselves, deleting or
+    /// renaming a child through them, and changing their permissions or
+    /// owner, so a hidden path cannot be moved away and replaced.
     pub guarded_ancestors: Vec<PathBuf>,
+    /// The subset of [`Self::guarded_ancestors`] that are Agent Harbor's own
+    /// directories (an `agent-harbor` configuration directory and its
+    /// `credentials`), which also deny creating files and directories in
+    /// them, so a workload cannot create a missing entry first. Never the
+    /// user's home or the workload's home, which the workload must be able to
+    /// write.
+    pub create_guarded: Vec<PathBuf>,
     /// Paths strictly inside a hidden path the workload may read but not
     /// change: the user configuration files there
     /// ([`agent_harbor_protected_config`]'s `config_files`, such as
@@ -201,6 +210,13 @@ pub fn windows_hide_plan(env: EnvLookup<'_>, launch: WindowsHideLaunch<'_>) -> W
             push_unique(&mut guarded, ancestor);
         }
     }
+    // Agent Harbor's own directories among them also refuse new entries.
+    let homes: Vec<&Path> = user_home.as_deref().into_iter().chain(launch.workload_home).collect();
+    plan.create_guarded = guarded
+        .iter()
+        .filter(|dir| is_agent_harbor_dir(dir) && !homes.iter().any(|h| same_path(h, dir)))
+        .cloned()
+        .collect();
     plan.guarded_ancestors = guarded;
     plan.read_only = read_only;
     plan.read_write = read_write;
@@ -238,6 +254,17 @@ pub fn whole_root_blocker(
         return Some("the root is the workload's home");
     }
     None
+}
+
+/// Whether `dir` is one of Agent Harbor's own directories: an
+/// `agent-harbor` directory, or the `credentials` directory in one.
+fn is_agent_harbor_dir(dir: &Path) -> bool {
+    let parts = components(dir);
+    match parts.as_slice() {
+        [.., last] if last == "agent-harbor" => true,
+        [.., app, last] => app == "agent-harbor" && last == "credentials",
+        _ => false,
+    }
 }
 
 /// `path`'s text without a Win32 verbatim prefix: `\\?\UNC\server\share` is

@@ -867,7 +867,9 @@ const PROBE_ERROR: i32 = 4;
 /// - `rename`: rename the path to `<path>.moved` (through its parent).
 /// - `delete`: delete the file, or the directory and its contents.
 /// - `mkdir`: create the directory.
-/// - `open-process`: open the process whose id is `<path>` to read its memory.
+/// - `open-process`: open the process whose id is `<path>` (or `self`) to read
+///   its memory; `open-process-dac`: open it to change its permissions;
+///   `open-thread-ctx`: open its first thread to set the thread's context.
 /// - `has-privilege`: whether this process's token holds the privilege named
 ///   `<path>` (denied when it does not).
 /// - `pid-sleep`: write this process's id to the file and sleep 30 seconds.
@@ -893,7 +895,9 @@ fn cmd_probe(op: &str, path: &str) -> Result<(), String> {
             }
         }
         "mkdir" => std::fs::create_dir(path),
-        "open-process" => open_process_memory(path),
+        "open-process" => open_process_with(path, 0x0010), // PROCESS_VM_READ
+        "open-process-dac" => open_process_with(path, 0x0004_0000), // WRITE_DAC
+        "open-thread-ctx" => open_first_thread_with(path, 0x0010), // THREAD_SET_CONTEXT
         "has-privilege" => has_privilege(path),
         "pid-sleep" => std::fs::write(path, std::process::id().to_string())
             .map(|()| std::thread::sleep(std::time::Duration::from_secs(30))),
@@ -956,13 +960,22 @@ fn open_for_write_dac(_path: &str) -> std::io::Result<()> {
     Err(std::io::Error::other("set-dacl is Windows-only"))
 }
 
+/// The process id `<arg>` names: a number, or `self` for this process.
 #[cfg(windows)]
-fn open_process_memory(pid: &str) -> std::io::Result<()> {
+fn pid_of(arg: &str) -> std::io::Result<u32> {
+    if arg == "self" {
+        return Ok(std::process::id());
+    }
+    arg.parse().map_err(std::io::Error::other)
+}
+
+#[cfg(windows)]
+fn open_process_with(pid: &str, access: u32) -> std::io::Result<()> {
     use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_VM_READ};
-    let pid: u32 = pid.parse().map_err(std::io::Error::other)?;
+    use windows_sys::Win32::System::Threading::OpenProcess;
+    let pid = pid_of(pid)?;
     // SAFETY: opening a process by id; the handle is closed below.
-    let handle = unsafe { OpenProcess(PROCESS_VM_READ, 0, pid) };
+    let handle = unsafe { OpenProcess(access, 0, pid) };
     if handle.is_null() {
         return Err(std::io::Error::last_os_error());
     }
@@ -972,8 +985,57 @@ fn open_process_memory(pid: &str) -> std::io::Result<()> {
 }
 
 #[cfg(not(windows))]
-fn open_process_memory(_pid: &str) -> std::io::Result<()> {
+fn open_process_with(_pid: &str, _access: u32) -> std::io::Result<()> {
     Err(std::io::Error::other("open-process is Windows-only"))
+}
+
+/// Open the first thread of the process `pid` with `access`.
+#[cfg(windows)]
+fn open_first_thread_with(pid: &str, access: u32) -> std::io::Result<()> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+    };
+    use windows_sys::Win32::System::Threading::OpenThread;
+    let pid = pid_of(pid)?;
+    // SAFETY: a snapshot of every thread; closed below.
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: zero is a valid THREADENTRY32 once its size is set.
+    let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
+    entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+    // SAFETY: `entry.dwSize` is set as the API requires.
+    let mut more = unsafe { Thread32First(snapshot, &mut entry) } != 0;
+    let mut result = Err(std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        "no thread",
+    ));
+    while more {
+        if entry.th32OwnerProcessID == pid {
+            // SAFETY: opening a thread by id; the handle is closed below.
+            let thread = unsafe { OpenThread(access, 0, entry.th32ThreadID) };
+            result = if thread.is_null() {
+                Err(std::io::Error::last_os_error())
+            } else {
+                // SAFETY: a handle this function opened.
+                unsafe { CloseHandle(thread) };
+                Ok(())
+            };
+            break;
+        }
+        // SAFETY: as above.
+        more = unsafe { Thread32Next(snapshot, &mut entry) } != 0;
+    }
+    // SAFETY: the snapshot handle opened above.
+    unsafe { CloseHandle(snapshot) };
+    result
+}
+
+#[cfg(not(windows))]
+fn open_first_thread_with(_pid: &str, _access: u32) -> std::io::Result<()> {
+    Err(std::io::Error::other("open-thread is Windows-only"))
 }
 
 /// `Ok` when this process's token holds the privilege `name`, a

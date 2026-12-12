@@ -27,8 +27,13 @@
 //! - Each carve-out carries an explicit **allow** for its own SID, which a
 //!   Windows access check reads before the inherited deny; only a launch
 //!   that was handed the path holds that SID.
-//! - Agent Harbor's own unsandboxed processes deny the sandbox SID access to
-//!   their process and thread objects ([`protect_current_process`]).
+//! - The launcher and the daemon deny the sandbox SID every dangerous access
+//!   to their process object and to the threads running when they protect
+//!   themselves ([`protect_current_process`]); threads created later and
+//!   Agent Harbor's helper processes are not covered (the spec's residual).
+//!   Every such deny comes with an `OWNER RIGHTS` entry, since the workload
+//!   runs as the owner and would otherwise keep the right to rewrite the
+//!   object's permissions.
 //!
 //! The entries are durable: they name SIDs no unsandboxed process holds, and
 //! a launch adds only those still missing. Before the workload starts, the
@@ -207,10 +212,10 @@ mod windows_impl {
         DISABLE_MAX_PRIVILEGE, DuplicateTokenEx, GENERIC_MAPPING, GROUP_SECURITY_INFORMATION,
         GetAce, GetAclInformation, GetLengthSid, GetSecurityDescriptorControl, GetTokenInformation,
         InitializeAcl, InitializeSecurityDescriptor, OWNER_SECURITY_INFORMATION, PRIVILEGE_SET,
-        PSECURITY_DESCRIPTOR, PSID, SECURITY_DESCRIPTOR, SID_AND_ATTRIBUTES, SecurityImpersonation,
-        SetFileSecurityW, SetSecurityDescriptorControl, SetSecurityDescriptorDacl,
-        SetTokenInformation, TOKEN_DEFAULT_DACL, TOKEN_GROUPS, TOKEN_USER, TokenDefaultDacl,
-        TokenGroups, TokenImpersonation, TokenUser,
+        PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SID_AND_ATTRIBUTES,
+        SecurityImpersonation, SetFileSecurityW, SetSecurityDescriptorControl,
+        SetSecurityDescriptorDacl, SetTokenInformation, TOKEN_DEFAULT_DACL, TOKEN_GROUPS,
+        TOKEN_USER, TokenDefaultDacl, TokenGroups, TokenImpersonation, TokenUser,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         DELETE, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_ALL_ACCESS, FILE_DELETE_CHILD,
@@ -244,15 +249,49 @@ mod windows_impl {
     const TOKEN_ADJUST_DEFAULT: u32 = 0x0080;
     const TOKEN_ADJUST_SESSIONID: u32 = 0x0100;
     const GENERIC_ALL: u32 = 0x1000_0000;
-    /// `PROCESS_ALL_ACCESS` and `THREAD_ALL_ACCESS` without `SYNCHRONIZE`:
-    /// what a sandboxed workload is denied on Agent Harbor's own processes
-    /// and threads (it may still wait on them).
-    const PROCESS_DENY: u32 = 0x001F_FFFF & !SYNCHRONIZE;
-    const THREAD_DENY: u32 = 0x001F_FFFF & !SYNCHRONIZE;
+    /// What a sandboxed workload is denied on Agent Harbor's own processes:
+    /// terminating, creating threads or processes for it, its memory
+    /// (`PROCESS_VM_*`), duplicating its handles, changing its settings or
+    /// quotas, suspending it, and changing its permissions or owner or
+    /// deleting it. Waiting on it, querying it and reading its permissions
+    /// stay allowed: they expose nothing.
+    const PROCESS_DENY: u32 = 0x0001
+        | 0x0002
+        | 0x0008
+        | 0x0010
+        | 0x0020
+        | 0x0040
+        | 0x0080
+        | 0x0100
+        | 0x0200
+        | 0x0800
+        | DELETE
+        | WRITE_DAC
+        | WRITE_OWNER;
+    /// What a sandboxed workload is denied on Agent Harbor's own threads:
+    /// terminating, suspending, its context (get and set), its settings,
+    /// its token and impersonation, and changing its permissions or owner or
+    /// deleting it. Waiting on it and querying it stay allowed.
+    const THREAD_DENY: u32 = 0x0001
+        | 0x0002
+        | 0x0008
+        | 0x0010
+        | 0x0020
+        | 0x0080
+        | 0x0100
+        | 0x0200
+        | 0x0400
+        | DELETE
+        | WRITE_DAC
+        | WRITE_OWNER;
+    /// How long a preparation waits for another one on this machine before
+    /// refusing the launch.
+    const PREPARE_WAIT_MS: u32 = 10 * 60 * 1000;
+    const WAIT_OBJECT_0: u32 = 0;
+    const WAIT_ABANDONED: u32 = 0x80;
     const DRIVE_REMOTE: u32 = 4;
     const SE_DACL_AUTO_INHERITED: u16 = 0x0400;
     const SE_DACL_PROTECTED: u16 = 0x1000;
-    const INFINITE: u32 = 0xFFFF_FFFF;
 
     /// Inheritance flags of an ACE (`ACE_HEADER::AceFlags` and
     /// `EXPLICIT_ACCESS_W::grfInheritance` share the low bits).
@@ -403,6 +442,17 @@ mod windows_impl {
             if std::fs::symlink_metadata(path).is_err() {
                 continue; // an entry that does not exist (its parent is guarded)
             }
+            if std::fs::metadata(path).is_err() && !plan.is_third_party(path) {
+                return Err(HidingError::Os {
+                    call: "metadata",
+                    path: path.display().to_string(),
+                    error: std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "this hidden entry is a link whose target does not exist; remove the \
+                         link (or restore its target) so it can be hidden",
+                    ),
+                });
+            }
             let result = check_local(path).and_then(|()| hide_path(path, &hidden));
             match result {
                 Ok(changed) => changed_paths += usize::from(changed),
@@ -423,12 +473,8 @@ mod windows_impl {
             if std::fs::metadata(dir).is_err() {
                 continue;
             }
-            let parent_of_missing = plan.hidden.iter().any(|h| {
-                !plan.is_third_party(h)
-                    && std::fs::symlink_metadata(h).is_err()
-                    && h.parent().is_some_and(|p| same_path(p, dir))
-            });
-            let mask = if parent_of_missing {
+            let refuses_new_entries = plan.create_guarded.iter().any(|g| same_path(g, dir));
+            let mask = if refuses_new_entries {
                 GUARD_DENY | GUARD_CREATE_DENY
             } else {
                 GUARD_DENY
@@ -738,12 +784,13 @@ mod windows_impl {
     }
 
     /// Keep sandboxed workloads out of this process: deny the sandbox SID
-    /// every access but waiting to this process object and to each of its
-    /// threads now running. Agent Harbor's own unsandboxed processes call it
-    /// (the launcher before it starts a workload, the daemon at start-up), so
-    /// a workload, which runs as the same user, cannot read their memory or
-    /// take over a thread. Threads the process creates later keep the
-    /// default permissions (the residual the spec names).
+    /// the dangerous rights ([`PROCESS_DENY`], [`THREAD_DENY`]) on this
+    /// process object and on each of its threads running now, each with an
+    /// `OWNER RIGHTS` entry so the workload, which runs as the owner, cannot
+    /// rewrite the permissions instead. The launcher calls it before it starts
+    /// a workload, the daemon at start-up. Threads the process creates later
+    /// keep the default permissions, and Agent Harbor's helper processes are
+    /// not covered: the residual the spec names.
     ///
     /// # Errors
     ///
@@ -751,12 +798,20 @@ mod windows_impl {
     /// thread is best effort.
     pub fn protect_current_process() -> Result<(), HidingError> {
         let hidden = hidden_sid();
-        let deny_process = [Ace {
-            allow: false,
-            sid: &hidden,
-            mask: PROCESS_DENY,
-            inheritance: NO_INHERITANCE,
-        }];
+        let deny_process = [
+            Ace {
+                allow: false,
+                sid: &hidden,
+                mask: PROCESS_DENY,
+                inheritance: NO_INHERITANCE,
+            },
+            Ace {
+                allow: true,
+                sid: &OWNER_RIGHTS_SID,
+                mask: READ_CONTROL,
+                inheritance: NO_INHERITANCE,
+            },
+        ];
         // SAFETY: the pseudo-handle of this process is always valid.
         ensure_object_aces(
             unsafe { GetCurrentProcess() },
@@ -772,12 +827,20 @@ mod windows_impl {
         let snapshot = OwnedHandle::new(snapshot);
         // SAFETY: no preconditions.
         let me = unsafe { GetCurrentProcessId() };
-        let deny_thread = [Ace {
-            allow: false,
-            sid: &hidden,
-            mask: THREAD_DENY,
-            inheritance: NO_INHERITANCE,
-        }];
+        let deny_thread = [
+            Ace {
+                allow: false,
+                sid: &hidden,
+                mask: THREAD_DENY,
+                inheritance: NO_INHERITANCE,
+            },
+            Ace {
+                allow: true,
+                sid: &OWNER_RIGHTS_SID,
+                mask: READ_CONTROL,
+                inheritance: NO_INHERITANCE,
+            },
+        ];
         let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
         entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
         // SAFETY: `entry.dwSize` is set as the API requires.
@@ -804,8 +867,39 @@ mod windows_impl {
     impl PrepareLock {
         fn acquire() -> Result<Self, HidingError> {
             let name: Vec<u16> = PREPARE_MUTEX.encode_utf16().chain(std::iter::once(0)).collect();
+            // The mutex keeps sandboxed workloads out (they run as the same
+            // user): a deny of the sandbox SID, with `OWNER RIGHTS` so the
+            // owner's implicit right to rewrite the permissions goes too.
+            let hidden = hidden_sid();
+            let user = current_user_sid()?;
+            let acl_buf = build_acl(&[
+                (false, GENERIC_ALL, hidden.as_ptr()),
+                (true, READ_CONTROL, OWNER_RIGHTS_SID.as_ptr()),
+                (true, GENERIC_ALL, user.as_ptr()),
+                (true, GENERIC_ALL, SYSTEM_SID.as_ptr()),
+            ])?;
+            let mut sd: SECURITY_DESCRIPTOR = unsafe { std::mem::zeroed() };
+            let sd_ptr = (&mut sd as *mut SECURITY_DESCRIPTOR).cast::<c_void>();
+            // SAFETY: `sd` is a zeroed descriptor of the right size and the
+            // ACL in `acl_buf` outlives the `CreateMutexW` call.
+            let ok = unsafe {
+                InitializeSecurityDescriptor(sd_ptr, 1) != 0
+                    && SetSecurityDescriptorDacl(sd_ptr, 1, acl_buf.as_ptr().cast::<ACL>(), 0) != 0
+            };
+            if !ok {
+                return Err(HidingError::Os {
+                    call: "InitializeSecurityDescriptor",
+                    path: PREPARE_MUTEX.to_string(),
+                    error: std::io::Error::last_os_error(),
+                });
+            }
+            let attributes = SECURITY_ATTRIBUTES {
+                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: sd_ptr,
+                bInheritHandle: 0,
+            };
             // SAFETY: `name` is NUL-terminated; the handle is closed on drop.
-            let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+            let handle = unsafe { CreateMutexW(&attributes, 0, name.as_ptr()) };
             if handle.is_null() {
                 return Err(HidingError::Os {
                     call: "CreateMutexW",
@@ -816,9 +910,24 @@ mod windows_impl {
             let handle = OwnedHandle::new(handle);
             // SAFETY: a mutex handle this function owns. An abandoned mutex
             // (WAIT_ABANDONED) is owned as well: its previous holder exited,
-            // and every entry is checked again by this preparation.
-            unsafe { WaitForSingleObject(handle.raw(), INFINITE) };
-            Ok(Self(handle))
+            // and every entry is checked again by this preparation. The wait
+            // is bounded, so a holder that never lets go refuses the launch
+            // instead of hanging it.
+            match unsafe { WaitForSingleObject(handle.raw(), PREPARE_WAIT_MS) } {
+                WAIT_OBJECT_0 | WAIT_ABANDONED => Ok(Self(handle)),
+                code => Err(HidingError::Os {
+                    call: "WaitForSingleObject",
+                    path: PREPARE_MUTEX.to_string(),
+                    error: if code == 0x102 {
+                        std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "another launch held the state-hiding lock for 10 minutes",
+                        )
+                    } else {
+                        std::io::Error::last_os_error()
+                    },
+                }),
+            }
         }
     }
 
@@ -1008,6 +1117,7 @@ mod windows_impl {
             inheritance: NO_INHERITANCE,
         };
         let (_sd, dacl) = security_of(path, DACL_SECURITY_INFORMATION)?;
+        refuse_null_dacl(path, dacl)?;
         let missing: Vec<&Ace<'_>> = aces.iter().filter(|a| !has_explicit_ace(dacl, a)).collect();
         if missing.is_empty() && has_explicit_ace(dacl, &marker_ace) {
             return Ok(false);
@@ -1040,6 +1150,7 @@ mod windows_impl {
     /// does not propagate). Returns whether anything changed.
     fn ensure_aces_here(path: &Path, aces: &[Ace<'_>]) -> Result<bool, HidingError> {
         let (sd, dacl) = security_of(path, DACL_SECURITY_INFORMATION)?;
+        refuse_null_dacl(path, dacl)?;
         let missing: Vec<&Ace<'_>> = aces.iter().filter(|a| !has_explicit_ace(dacl, a)).collect();
         if missing.is_empty() {
             return Ok(false);
@@ -1134,6 +1245,71 @@ mod windows_impl {
             });
         }
         Ok(())
+    }
+
+    /// Refuse to add entries to a NULL DACL (everyone allowed everything):
+    /// a DACL built from it would hold only the new entries and lock the
+    /// user out.
+    fn refuse_null_dacl(path: &Path, dacl: *const ACL) -> Result<(), HidingError> {
+        if dacl.is_null() {
+            return Err(HidingError::Os {
+                call: "GetNamedSecurityInfoW",
+                path: path.display().to_string(),
+                error: std::io::Error::other(
+                    "it has a NULL DACL (no access control at all); give it permissions first",
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    /// An ACL holding `entries` (allow?, mask, SID) in the order given, in a
+    /// buffer aligned for it.
+    fn build_acl(entries: &[(bool, u32, *const u8)]) -> Result<Vec<u32>, HidingError> {
+        let mut buf = vec![0u32; 256];
+        let acl = buf.as_mut_ptr().cast::<ACL>();
+        // SAFETY: `buf` is 1 KiB and aligned for an ACL; each SID pointer is
+        // valid for its call (the caller keeps them alive).
+        let mut ok = unsafe { InitializeAcl(acl, (buf.len() * 4) as u32, ACL_REVISION) != 0 };
+        for (allow, mask, sid) in entries {
+            ok = ok
+                && unsafe {
+                    if *allow {
+                        AddAccessAllowedAce(acl, ACL_REVISION, *mask, *sid as PSID)
+                    } else {
+                        AddAccessDeniedAce(acl, ACL_REVISION, *mask, *sid as PSID)
+                    }
+                } != 0;
+        }
+        if !ok {
+            return Err(HidingError::Os {
+                call: "InitializeAcl",
+                path: "an access-control list".to_string(),
+                error: std::io::Error::last_os_error(),
+            });
+        }
+        Ok(buf)
+    }
+
+    /// The SID of this process's user.
+    fn current_user_sid() -> Result<Vec<u8>, HidingError> {
+        let mut token: HANDLE = std::ptr::null_mut();
+        // SAFETY: this process's own token, for querying.
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+            return Err(HidingError::Os {
+                call: "OpenProcessToken",
+                path: "this process".to_string(),
+                error: std::io::Error::last_os_error(),
+            });
+        }
+        let token = OwnedHandle::new(token);
+        let user = token_information(token.raw(), TokenUser)?;
+        // SAFETY: the buffer holds a `TOKEN_USER`; its SID lies inside it.
+        let sid = unsafe {
+            let sid = (*(user.as_ptr() as *const TOKEN_USER)).User.Sid;
+            std::slice::from_raw_parts(sid as *const u8, GetLengthSid(sid) as usize).to_vec()
+        };
+        Ok(sid)
     }
 
     /// The token information of class `class`, in a buffer aligned for it.
@@ -1261,8 +1437,11 @@ mod windows_impl {
 
         // The default DACL, in this order (non-canonical on purpose): the
         // session first, so the workload reaches its own processes; then a
-        // deny of every sandbox, so no other session does; then the user
-        // and SYSTEM, as a default DACL has them.
+        // deny of every sandbox, so no other session does; then `OWNER
+        // RIGHTS` (read the permissions only), which takes the owner's
+        // implicit right to rewrite them from every sandbox, since the
+        // workloads all run as the owner; then the user and SYSTEM, as a
+        // default DACL has them.
         let mut acl_buf = vec![0u32; 256];
         let acl = acl_buf.as_mut_ptr().cast::<ACL>();
         // SAFETY: `acl_buf` is 1 KiB, aligned for an ACL, and outlives the
@@ -1272,6 +1451,12 @@ mod windows_impl {
                 && AddAccessAllowedAce(acl, ACL_REVISION, GENERIC_ALL, session.as_ptr() as PSID)
                     != 0
                 && AddAccessDeniedAce(acl, ACL_REVISION, GENERIC_ALL, hidden.as_ptr() as PSID) != 0
+                && AddAccessAllowedAce(
+                    acl,
+                    ACL_REVISION,
+                    READ_CONTROL,
+                    OWNER_RIGHTS_SID.as_ptr() as PSID,
+                ) != 0
                 && AddAccessAllowedAce(acl, ACL_REVISION, GENERIC_ALL, user_sid) != 0
                 && AddAccessAllowedAce(acl, ACL_REVISION, GENERIC_ALL, SYSTEM_SID.as_ptr() as PSID)
                     != 0
