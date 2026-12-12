@@ -22,8 +22,10 @@
 //! - Numbered lists preserved as-is
 //! - Code blocks with language header and copy button indicator
 
+use crate::l10n::tr;
 use crate::view::Theme;
 use crate::view::agent_session_view::ContentLine;
+use ah_l10n::t;
 use ratatui::style::Style;
 
 /// Represents a parsed line of markdown content.
@@ -322,7 +324,7 @@ pub fn format_read_card_content(
 
     if let Some(r) = range {
         // Format: "file.rs (lines 40-50)"
-        let range_text = format!("(lines {})", r);
+        let range_text = tr(&t!("(lines {$r})", ctx = "file excerpt line range"));
         lines.push(ContentLine::with_spans(vec![
             (
                 file_path.to_string(),
@@ -340,7 +342,7 @@ pub fn format_read_card_content(
             ),
             (" ".to_string(), None),
             (
-                "(all)".to_string(),
+                tr(&t!("(all)", ctx = "file excerpt line range")),
                 Some(Style::default().fg(theme.dim_text)),
             ),
         ]));
@@ -839,12 +841,22 @@ pub fn format_user_input_title(
     input_type: crate::view_model::task_execution::InputType,
     author: &str,
 ) -> String {
-    let verb = input_type.verb();
-    if author.eq_ignore_ascii_case("you") {
-        format!("YOU {}", verb)
+    use crate::view_model::task_execution::InputType;
+    // One whole message per subject and verb, so a translation can order
+    // them as its language needs. `you` is the current user (any case).
+    let message = if author.eq_ignore_ascii_case("you") {
+        match input_type {
+            InputType::Text => t!("YOU WROTE", ctx = "user input card title"),
+            InputType::Audio => t!("YOU SAID", ctx = "user input card title"),
+        }
     } else {
-        format!("{} {}", author.to_ascii_uppercase(), verb)
-    }
+        let author = author.to_ascii_uppercase();
+        match input_type {
+            InputType::Text => t!("{$author} WROTE", ctx = "user input card title"),
+            InputType::Audio => t!("{$author} SAID", ctx = "user input card title"),
+        }
+    };
+    tr(&message)
 }
 
 /// Format user input card content with appropriate styling.

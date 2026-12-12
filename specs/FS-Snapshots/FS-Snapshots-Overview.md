@@ -616,8 +616,30 @@ The paths below show **production** locations (no `AH_DEV_MODE`). In dev mode, a
   a stale or inaccessible one included, which then fails socket validation loudly
   rather than being bypassed — and the user-started socket otherwise. A daemon running
   as root with no `--socket-path` binds the system socket.
-- FUSE mount: `/run/user/{uid}/agentharborfs`
-  - Or: `$XDG_RUNTIME_DIR/agentharborfs`
+- Per-user root: `/run/agentharborfsd-users/{uid}/` for the system service,
+  a sibling of the socket directory (a user-started daemon:
+  `$XDG_RUNTIME_DIR/agentharborfsd-users/{uid}/`;
+  `AGENTHARBORFSD_USER_ROOT` overrides the base). The daemon serves a FUSE
+  mount point, an interpose runtime directory or an interpose socket only
+  strictly beneath the caller's per-user root, and refuses every other path
+  ([Privileged-Daemon.md § Request paths are contained](../Sandboxing/Privileged-Daemon.md#request-paths-are-contained)).
+  The root and every directory above a caller's are the daemon's; clients
+  create nothing there and learn the root with `ResolveUserRoot`.
+- On-demand FUSE mount (one per workspace):
+  `<per-user root>/agentharborfs-{workspace-hash}` (dev mode:
+  `agentharborfs-{workspace-id}-{workspace-hash}`), made by the daemon and
+  given to the caller. `AGENTHARBORFS_FUSE_MOUNT_POINT` names one mount point
+  verbatim; the daemon refuses it unless it lies beneath the per-user root.
+- Interpose session (a client that names its paths):
+  `<per-user root>/interpose-sessions/{session}/agentharborfs.sock`, the runtime
+  directory `{session}` made by the daemon for the caller and removed with the
+  session. A request that names no paths gets `<per-user root>/interpose/`.
+  `AGENTHARBORFS_INTERPOSE_SOCKET_HINT` / `AGENTHARBORFS_INTERPOSE_RUNTIME_DIR_HINT`
+  are sent verbatim, under the same rule.
+- A daemon that predates `ResolveUserRoot` (and per-user roots) is served the
+  former paths: the FUSE mount beside `$XDG_RUNTIME_DIR/agentharborfs`, and the
+  interpose runtime directory under
+  `$XDG_RUNTIME_DIR/agentharborfs-interpose-sessions/`.
 
 ##### How the daemon resolves its helper binaries
 
@@ -681,7 +703,8 @@ the helper.
 **macOS:**
 
 - Daemon socket: `/var/run/agent-harbor/ah-fs-snapshots-daemon`
-- Interpose socket: `$XDG_RUNTIME_DIR/agentharborfs-interpose/agentharborfs.sock` (or temp dir)
+- Interpose socket: beneath the caller's per-user root, as on Linux
+  (`<per-user root>/interpose-sessions/{session}/agentharborfs.sock`)
 - FUSE mount: `/tmp/agentharborfs-fuse`
 
 **Windows:**
