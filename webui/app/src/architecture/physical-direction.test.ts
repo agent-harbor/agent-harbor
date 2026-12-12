@@ -21,9 +21,20 @@ import { describe, expect, it } from 'vitest';
 const APP_SRC = resolve(__dirname, '..');
 const SHARED_SRC = resolve(__dirname, '../../../shared/src');
 
-/** A physical-direction utility, with any variant prefixes (`md:`, `hover:`) and a `-` value. */
-const PHYSICAL =
-  /(?<=^|["'`\s:])-?(?:m[lr]|p[lr]|left|right|scroll-m[lr]|scroll-p[lr]|border-[lr]|rounded-[lr]|rounded-[tb][lr])-[a-z0-9[\]./%-]+(?=$|["'`\s])|(?<=^|["'`\s:])(?:text-left|text-right|float-left|float-right|clear-left|clear-right)(?=$|["'`\s])/g;
+/**
+ * A physical-direction utility, with any variant prefixes (`md:`, `hover:`).
+ * Margins, paddings and insets take a Tailwind spacing value (a number, a
+ * fraction, `px`, `auto`, `full` or an arbitrary `[…]`), so hyphenated prose
+ * such as "right-click", "left-to-right" or "right-aligned" is not a utility;
+ * borders and corners take any suffix (`border-l-transparent`, `rounded-l-md`).
+ */
+const SPACING_VALUE = String.raw`(?:\d+(?:\.\d+)?(?:\/\d+)?|px|auto|full|\[[^\]\s]+\])`;
+const PHYSICAL = new RegExp(
+  String.raw`(?<=^|["'\x60\s:])-?(?:m[lr]|p[lr]|left|right|scroll-m[lr]|scroll-p[lr])-${SPACING_VALUE}(?=$|["'\x60\s])` +
+    String.raw`|(?<=^|["'\x60\s:])(?:border-[lr]|rounded-[lr]|rounded-[tb][lr])-[a-z0-9[\]./%-]+(?=$|["'\x60\s])` +
+    String.raw`|(?<=^|["'\x60\s:])(?:text-left|text-right|float-left|float-right|clear-left|clear-right)(?=$|["'\x60\s])`,
+  'g',
+);
 
 /** Whether a source uses the localization runtime. */
 export function usesL10nRuntime(source: string): boolean {
@@ -71,10 +82,20 @@ describe('physical-direction utilities', () => {
     expect(physicalDirectionClasses(logical)).toEqual([]);
     // A file that does not import the runtime is not checked yet.
     expect(usesL10nRuntime('<div class="ml-2">')).toBe(false);
-    // Prose and CSS properties are not utilities.
+    // Prose and CSS properties are not utilities (l10n-web-gb: "right-click the
+    // dot" is English UI text in ActivityStrip).
     expect(
       physicalDirectionClasses(`${imports}const s = "margin-left: 2px; padding-right";`),
     ).toEqual([]);
+    expect(
+      physicalDirectionClasses(
+        `${imports}// left-edge, right-aligned, right-to-left and left-to-right text\nformat(t\`Fork point · right-click the dot\`)\n<aside data-testid="left-sidebar" />`,
+      ),
+    ).toEqual([]);
+    // Spacing values in every Tailwind shape are still found.
+    expect(
+      physicalDirectionClasses(`${imports}<i class="left-1/2 right-[3px] ml-auto pl-0.5 -mr-px">`),
+    ).toEqual(['left-1/2', 'right-[3px]', 'ml-auto', 'pl-0.5', '-mr-px']);
   });
 
   it('files that use the localization runtime lay out with logical utilities', () => {
