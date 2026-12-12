@@ -217,13 +217,40 @@ recommends pushing work in progress to an unregistered `<b>-wip` first.
 `register --allow-unbound` registers anyway: it warns, and the record keeps
 `registered_unbound_by`, `registered_unbound_at` and `registered_unbound_tip`
 (none when the branch was not on the remote), which `land-status` and
-`registrations` show; a later registration of a bound tip clears them. Such
-a registration lands as the mode allows, like any unbound one.
+`registrations` show; a later registration of a bound tip clears them. A
+binding whose reviewer is the new registration's session, manager or
+registrant is dropped, even with `--allow-unbound`: it never survives as a
+live `reviewed_sha` (a kept guard by them stays a guard, binding nothing).
+
+`register` runs on the registrant's host, so an older copy of
+`land_queue.py` still registers an unbound tip without refusing or
+recording it. The queue checks it too, from a cutoff the operator chooses:
+`run --enforce-unbound-since <UTC time>` (or `all`). An active registration
+with no binding (no `reviewed_sha`, no `kept_binding_sha`) whose
+`registered_at` is at or after the cutoff lands only if
+`registered_unbound_by` is set, and only at `registered_unbound_tip`
+(nothing when that is none); any other tip waits like an unreviewed one
+(told once with the `review` command, listed as "waiting for a review",
+neither merged nor bounced). Registrations written before the cutoff keep
+the transition behaviour above; without the option the queue enforces
+nothing (the behaviour before it). The queue logs the cutoff at start and
+publishes it in its lease (`unbound_since=`), and `land-status` shows
+"unbound registrations written since <t> land only when registered unbound,
+at the recorded tip". Rollout: deploy on bare-004 together with this
+change's landing, with `--enforce-unbound-since <deploy time>` (the live
+store holds several hundred unbound registrations, which the cutoff
+grandfathers; existing unbound registrations that should stop landing are
+bound or expired first). From 2027-01-08, when review becomes required, all
+of this is moot: everything is enforced, and only a reviewed sha lands.
 
 To bind first, `review` of a branch with no active registration (none,
 closed or expired) writes a record in state `pending` that holds only the
-binding; the reviewer's separation is checked when the branch is
-registered, against that registration. The queue never lands a pending
+binding. The reviewer may not be the record's own session, manager or
+registrant (for a closed or expired record, its last registration's), and
+separation is checked again when the branch is registered, against that
+registration. A review never erases a binding: one that replaces a binding
+on a non-active record moves the old one into `kept_binding_*`, so a session
+cannot close its registration and lift its guard. The queue never lands a pending
 record: its collection, its re-check before each push and the pre-push
 check act on `active` records only. `land-status` shows it as "pending:
 bound, not registered", `registrations` lists it (stale once its review

@@ -445,13 +445,18 @@ class Registration:
             return f"it is reviewed by {self.reviewed_by or 'no one'}, who is its session, its manager or its registrant"
         return None
 
-    def landing_problem(self, sha: str, now: float, require_review: bool) -> str | None:
+    def landing_problem(self, sha: str, now: float, require_review: bool,
+                        enforce_unbound_since: float | None = None) -> str | None:
         """Why the queue may not land ``sha`` for this registration now, or None.
 
         With review required, ``review_problem``. In the transition
         (``--no-require-review``) a binding is still a guard: only the bound
         sha lands, even after its review expired (the expiry matters only when
-        review is required); a registration with no binding lands any tip.
+        review is required). A registration with no binding lands any tip,
+        except one registered at or after ``enforce_unbound_since`` (epoch
+        seconds; ``-inf``: all; None: none, ``run --enforce-unbound-since``):
+        that lands only the tip it was registered unbound at (``register
+        --allow-unbound``), and nothing if it was not so registered.
         """
 
         if require_review:
@@ -462,7 +467,28 @@ class Registration:
         if not self.reviewed_sha and self.kept_binding_sha and sha != self.kept_binding_sha:
             return (f"its tip {sha[:12]} is not {self.kept_binding_sha[:12]}, the binding by "
                     f"{self.kept_binding_by or '?'} kept across a re-registration; only it lands until a new review")
+        if not self.reviewed_sha and not self.kept_binding_sha and self.unbound_enforced(enforce_unbound_since):
+            # Enforced here too, not only by ``register``: an older copy of
+            # this script registers an unbound tip without refusing or
+            # recording it (the unbound landing of 2026-12-12).
+            if not self.registered_unbound_by:
+                return ("no review binds it, and it was not registered with --allow-unbound; nothing unbound lands "
+                        "until a reviewer binds a sha")
+            if sha != self.registered_unbound_tip:
+                return (f"its tip {sha[:12]} is not {(self.registered_unbound_tip or 'none')[:12]}, the tip it was "
+                        f"registered unbound at (by {self.registered_unbound_by}); only that one lands unbound")
         return None
+
+    def unbound_enforced(self, since: float | None) -> bool:
+        """Whether the queue holds this registration to its recorded unbound tip (``run --enforce-unbound-since``).
+
+        A ``registered_at`` that does not parse counts as after any cutoff.
+        """
+
+        if since is None:
+            return False
+        registered = _parse_iso(self.registered_at)
+        return registered is None or registered >= since
 
     def kept_binding_note(self) -> str:
         """What ``register`` and ``status`` say of a kept binding."""
@@ -1035,8 +1061,29 @@ def register(store: Store, branch: str, session: str, by: str, now: float | None
         raise LandQueueError(f"the remote tip of {branch} is a full 40-character commit id, not {tip!r}")
     new_registrant = registered_as or manager or session
 
+    new_principals = {_principal(h) for h in (session, manager, new_registrant) if h}
+
     def change(existing: Registration | None) -> Registration:
-        unbound = unbound_tip_problem(branch, tip, existing, remote)
+        # A binding counts only if its reviewer is none of the registration's
+        # principals (for a pending record known only now): a self-review
+        # binds nothing. A failing review is dropped outright, even with
+        # --allow-unbound, never moved into the kept guard; a kept guard that
+        # fails stays a guard (it only narrows what lands) but binds nothing.
+        failed = None
+        if existing is not None and existing.reviewed_sha and (
+                not existing.reviewed_by or _principal(existing.reviewed_by) in new_principals):
+            failed = existing.reviewed_by or "no one"
+            existing.reviewed_sha = existing.reviewed_by = existing.reviewed_at = None
+            existing.review_expires = existing.review_recorded_by = None
+        elif existing is not None and not existing.reviewed_sha and existing.kept_binding_sha and (
+                not existing.kept_binding_by or _principal(existing.kept_binding_by) in new_principals):
+            failed = existing.kept_binding_by or "no one"
+        if failed is not None:
+            unbound = (f"its binding is by {failed}, who would be its session ({session}), its manager "
+                       f"({manager or 'none'}) or its registrant ({new_registrant}). Another manager, or landing-mgr, "
+                       f"reviews it: {review_command(branch, tip or '<its tip>')}.")
+        else:
+            unbound = unbound_tip_problem(branch, tip, existing, remote)
         if unbound and not allow_unbound:
             raise LandQueueError(f"{branch} is not registered: {unbound}")
         active = existing is not None and existing.state == "active"
@@ -1057,7 +1104,7 @@ def register(store: Store, branch: str, session: str, by: str, now: float | None
         if pending:
             # A pending record has no registration the review bound: the
             # binding is the reviewer's word on the sha, kept when it is the
-            # tip; who may not have reviewed it is checked below, against the
+            # tip; who may not have reviewed it was checked above, against the
             # registration made now.
             if not (reg.reviewed_sha and reg.reviewed_sha == tip):
                 _clear_review(reg, stamp)
@@ -1068,16 +1115,6 @@ def register(store: Store, branch: str, session: str, by: str, now: float | None
         reg.registered_by = by
         reg.registered_as = new_registrant
         reg.expired_by = reg.expired_at = None
-        # The binding the tip matched counts only if its reviewer is none of
-        # the registration's principals, which for a pending record are known
-        # only now: a self-review binds nothing.
-        bound_by = reg.reviewed_by if reg.reviewed_sha else reg.kept_binding_by if reg.kept_binding_sha else None
-        if not unbound and bound_by is not None and _principal(bound_by) in reg.not_reviewers():
-            unbound = (f"its binding is by {bound_by}, who would be its session ({session}), its manager "
-                       f"({manager or 'none'}) or its registrant ({new_registrant}). Another manager, or landing-mgr, "
-                       f"reviews it: {review_command(branch, tip or '<its tip>')}.")
-            if not allow_unbound:
-                raise LandQueueError(f"{branch} is not registered: {unbound}")
         if unbound:
             reg.registered_unbound_by, reg.registered_unbound_at, reg.registered_unbound_tip = by, _iso(stamp), tip
         else:
@@ -1131,6 +1168,21 @@ def review(store: Store, branch: str, sha: str, reviewer: str, by: str, now: flo
             # registration's principals.
             if existing is None:
                 existing = Registration(repo=store.repo, branch=branch, session="")
+            elif _principal(reviewer) in existing.not_reviewers():
+                # The record's own principals may not review it, registered
+                # or not: else a session closes its registration and binds
+                # its own tip (the identities of a closed or expired record
+                # are the last registration's).
+                raise LandQueueError(
+                    f"{branch} is reviewed by someone other than its last session ({existing.session or 'none'}), "
+                    f"its manager ({existing.manager or 'none'}) and its registrant ({existing.registrant() or 'none'}); "
+                    f"this review is by {reviewer}. Another manager, or landing-mgr, reviews it."
+                )
+            if existing.reviewed_sha:
+                # Never erased: a replaced binding becomes the kept guard, so a
+                # review of an ended registration cannot lift what it bound.
+                existing.kept_binding_sha, existing.kept_binding_by = existing.reviewed_sha, existing.reviewed_by
+                existing.kept_binding_at = _iso(stamp)
             existing.state, existing.expired_by, existing.expired_at = "pending", None, None
         elif _principal(reviewer) in existing.not_reviewers():
             raise LandQueueError(
@@ -1140,7 +1192,10 @@ def review(store: Store, branch: str, sha: str, reviewer: str, by: str, now: flo
             )
         existing.reviewed_sha, existing.reviewed_by, existing.reviewed_at = sha, reviewer.strip(), _iso(stamp)
         existing.review_expires, existing.review_recorded_by = _iso(stamp + ttl), by
-        existing.kept_binding_sha = existing.kept_binding_by = existing.kept_binding_at = None
+        if existing.state == "active":
+            # A review of a registration lifts its kept guard; a pending
+            # record keeps it (above) until the branch is registered.
+            existing.kept_binding_sha = existing.kept_binding_by = existing.kept_binding_at = None
         return existing
 
     reg = update_registration(store, branch, change, f"landing: review {store.repo} {branch} {sha[:12]} by {reviewer}")
@@ -2025,6 +2080,10 @@ class Config:
     #: Land a branch only at the reviewed sha its registration binds, before
     #: the review expires (#492). ``run --no-require-review`` turns it off.
     require_review: bool = True
+    #: ``run --enforce-unbound-since``: an unbound registration made at or
+    #: after this time (epoch seconds; ``-inf``: every one) lands only at the
+    #: tip ``register --allow-unbound`` recorded; None: not enforced here.
+    enforce_unbound_since: float | None = None
     #: The managed pre-push hook's SHA-256 the operator pins (#493). Without
     #: one the queue verifies the hook's path, marker and ``core.hooksPath``
     #: before every gate push, and logs a change of its hash.
@@ -2304,6 +2363,9 @@ class Queue:
             message += "waiting=" + ",".join(f"{b}@{sha[:12]}" for b, sha in sorted(waiting.items())[:40]) + "\n"
         if not self.c.require_review:
             message += "review=off\n"
+        if self.c.enforce_unbound_since is not None:
+            since = self.c.enforce_unbound_since
+            message += f"unbound_since={'all' if since == float('-inf') else _iso(since)}\n"
         error = self.state.get("queue_error")
         if error:
             # One line each: the codes, and since when (§3.5).
@@ -2360,7 +2422,7 @@ class Queue:
             # Only the reviewed sha lands (#492); in the transition only a bound
             # one, if any is bound. Any other tip waits, neither merged nor
             # bounced, until a review names it.
-            unreviewed = reg.landing_problem(sha, now, self.c.require_review)
+            unreviewed = reg.landing_problem(sha, now, self.c.require_review, self.c.enforce_unbound_since)
             if unreviewed is not None:
                 waiting[reg.branch] = sha
                 if self.state.setdefault("unreviewed_seen", {}).get(reg.branch) != sha:
@@ -2691,7 +2753,7 @@ class Queue:
                 gone.append((cand, "its registration is gone or not active"))
             elif reg.session != cand.session:
                 gone.append((cand, f"its registration is now session {reg.session}'s"))
-            elif (why := reg.landing_problem(cand.sha, now, self.c.require_review)) is not None:
+            elif (why := reg.landing_problem(cand.sha, now, self.c.require_review, self.c.enforce_unbound_since)) is not None:
                 gone.append((cand, why))
         return gone
 
@@ -3925,6 +3987,10 @@ class Queue:
         return bool(candidates or bounces)
 
     def run(self, once: bool = False) -> None:
+        if self.c.enforce_unbound_since is not None:
+            since = self.c.enforce_unbound_since
+            self.log(f"unbound registrations written since {'all' if since == float('-inf') else _iso(since)} land "
+                     f"only when registered unbound, at the recorded tip (--enforce-unbound-since)")
         if self.c.require_review:
             self.log("only a reviewed sha lands (#492): a registration without an unexpired review waits")
         else:
@@ -4275,6 +4341,9 @@ def unbound_review_note(reg: Registration, mode: str | None) -> str:
     if mode is None:
         return ("no review bound: lands only once a reviewer binds a sha (`land_queue.py review`) "
                 "while the queue requires reviews (land-status shows the mode)")
+    if reg.registered_unbound_by and reg.registered_unbound_tip:
+        return (f"review not required until {TRANSITION_ENDS}; registered unbound at "
+                f"{reg.registered_unbound_tip[:12]}: only that tip lands until a review binds one")
     return f"review not required until {TRANSITION_ENDS}; a binding, if made, restricts landing to its sha"
 
 
@@ -4316,6 +4385,9 @@ def queue_health(store: Store, now: float, stale_seconds: float = Config.lease_s
             measured = _epoch(fields.get("depth_at"))
             when = f" measured at {_utc(measured)}" if measured is not None else ""
             lines.append(f"  depth {depth} ready candidate(s){when}")
+        if fields.get("unbound_since"):
+            lines.append(f"  unbound registrations written since {_typed(fields['unbound_since'])} land only when "
+                         "registered unbound, at the recorded tip (--enforce-unbound-since)")
         if fields.get("review") == "off":
             lines.append(f"  REVIEW NOT REQUIRED (--no-require-review, until {TRANSITION_ENDS}): unbound registered tips "
                          "land without a review; a binding still guards its branch")
@@ -4343,6 +4415,19 @@ def queue_health(store: Store, now: float, stale_seconds: float = Config.lease_s
 #: scripts/land-queue.service, operator Q-118-LANDQ): what ``register`` and
 #: ``status`` tell a branch with no binding while the lease says review=off.
 TRANSITION_ENDS = "2027-01-08"
+
+
+def enforce_unbound_since(value: str | None) -> float | None:
+    """``run --enforce-unbound-since``: None (absent), ``-inf`` (``all``), or the epoch of a UTC time."""
+
+    if value is None:
+        return None
+    if value.strip() == "all":
+        return float("-inf")
+    since = _parse_iso(value.strip())
+    if since is None:
+        raise LandQueueError(f"--enforce-unbound-since takes 'all' or a UTC time like 2026-12-13T00:00:00Z, not {value!r}")
+    return since
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -4477,6 +4562,10 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--no-require-review", action="store_true",
                      help=f"land a registered branch's tip without a review binding it (#492); the transition "
                           f"ends {TRANSITION_ENDS}")
+    run.add_argument("--enforce-unbound-since", default=None, metavar="ISO_TIME|all",
+                     help="an unbound registration made at or after this UTC time (YYYY-MM-DDTHH:MM:SSZ), or every "
+                          "one with 'all', lands only at the tip `register --allow-unbound` recorded; default: not "
+                          "enforced by the queue")
     run.add_argument("--managed-hook-sha256", default=None,
                      help="the digest the managed pre-push hook's files (pre-push, pre-push.repro-managed, "
                           "pre-push.repro-local) must have before each gate push: `land_queue.py hook-digest` (#493)")
@@ -4660,6 +4749,7 @@ def main(argv: list[str] | None = None) -> int:
                 app_key=args.app_key,
                 gate_lease=gate_lease,
                 require_review=not args.no_require_review,
+                enforce_unbound_since=enforce_unbound_since(args.enforce_unbound_since),
                 managed_hook_sha256=args.managed_hook_sha256,
                 submodule_urls=tuple(args.submodule_url),
             )

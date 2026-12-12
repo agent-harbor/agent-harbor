@@ -3502,6 +3502,7 @@ class UnitFileTests(unittest.TestCase):
             "gate_lease_width": "4:4",
             "app_key": None,
             "no_require_review": True,
+            "enforce_unbound_since": None,  # the deploy adds it (its cutoff is the operator's choice)
             "managed_hook_sha256": None,
             "submodule_url": [],
         })

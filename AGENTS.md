@@ -239,7 +239,21 @@ and no workspace lint).
   which for an unregistered branch writes a "pending" record (bound, not
   registered; never landed); then `register`, which keeps that binding.
   `register --allow-unbound` registers anyway: it is logged and recorded
-  (`registered_unbound_by`/`_at`/`_tip`), and `land-status` shows it.
+  (`registered_unbound_by`/`_at`/`_tip`), and `land-status` shows it. A
+  binding by the new session, manager or registrant is dropped, even then.
+  A review of a closed or expired branch by its own session, manager or
+  registrant is refused, and a review never erases an earlier binding (it
+  becomes the kept guard). The queue enforces this too, from a cutoff the
+  operator chooses (a deploy choice): with
+  `run --enforce-unbound-since <UTC time>` (or `all`), an unbound
+  registration written since then lands
+  only when registered with `--allow-unbound`, and only at the recorded tip;
+  any other tip waits for a review (`land-status` shows the cutoff). Older
+  registrations land as before; without the flag nothing is enforced by the
+  queue. Rollout: deploy on bare-004 together with this landing, with the
+  deploy time as the cutoff; existing unbound registrations that must stop
+  are bound or expired first. From 2027-01-08, when review becomes
+  required, everything is enforced.
 
   **Reviewed sha** (☐ Proposed (2026-12-11; audit-mgr #491/#492/#493);
   [specs/Agents-Branch-Gates.md](specs/Agents-Branch-Gates.md), "The landing
