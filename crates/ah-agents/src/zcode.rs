@@ -43,12 +43,17 @@
 //! `ZCODE_MODEL` (the new config format ignores them) and `ZCODE_BASE_URL`
 //! (ZCode's *product* endpoint, not the model API).
 //!
-//! ZCode reads more `ZCODE_*` variables than a launch can pin — a proxy and a
-//! CA for its model traffic, aliases of the session store and of the endpoint,
-//! and whatever a later release adds — so a launch is refused while any
-//! `.env` up the tree defines a `ZCODE_*` key: the "no stray `.env`" step of
-//! the spec's synthetic HOME recipe. A `.env` with only other keys is the
-//! project's own and is left alone.
+//! ZCode loads *every* key of that `.env` into its own environment, which its
+//! Bash, MCP and WebFetch children inherit: `BASH_ENV`, `NODE_OPTIONS`,
+//! `LD_PRELOAD` or `GIT_CONFIG_*` there run code no approval saw, a proxy plus
+//! a CA variable reroutes tool traffic, `OTEL_EXPORTER_OTLP_*` redirects
+//! telemetry — and ZCode reads more `ZCODE_*` variables than a launch can
+//! pin. ZCode has no switch that stops a TUI or `--prompt` run from loading
+//! the file. So a launch is refused while any `.env` up the tree defines a
+//! key outside the shared launch-environment allowlist
+//! ([`crate::launch_env::LAUNCH_ENV_ALLOWLIST`]: formatting, locale and limits
+//! only; no `ZCODE_*` key is on it): the "no stray `.env`" step of the spec's
+//! synthetic HOME recipe.
 //!
 //! ## Model endpoint
 //!
@@ -176,12 +181,6 @@ const STRIPPED_ENV: &[(&str, Pinned)] = &[
 /// `apps/zcode-cli/packages/cli/src/env.ts`; a directory of that name is
 /// skipped).
 const DOTENV_FILE: &str = ".env";
-
-/// The prefix of ZCode's own environment surface (`parseEnvConfig` in
-/// `apps/zcode-cli/packages/adapters/src/config/env-config.adapter.ts`, and
-/// [`STRIPPED_ENV`]). A `.env` key is matched against it ignoring ASCII case:
-/// a Windows environment is case-insensitive.
-const ZCODE_ENV_PREFIX: &str = "ZCODE_";
 
 /// The most of one `.env` file the launch guard reads. A real `.env` is a few
 /// kilobytes; a larger one is refused rather than read whole or checked only
@@ -704,8 +703,7 @@ impl ZcodeAgent {
         dirs
     }
 
-    /// The `ZCODE_*` keys a `.env` file's `contents` define, each once, as
-    /// written.
+    /// The keys a `.env` file's `contents` define, each once, as written.
     ///
     /// The `dotenv` ZCode uses takes a key only as the first word of a line,
     /// after optional whitespace and one optional `export`: its `LINE`
@@ -716,7 +714,7 @@ impl ZcodeAgent {
     /// `export`s — so it finds every key `dotenv` would, and possibly more (a
     /// line inside a multi-line quoted value, a word with no `=` after it):
     /// the launch guard may refuse more than ZCode would load, never less.
-    fn dotenv_zcode_keys(contents: &str) -> Vec<String> {
+    fn dotenv_keys(contents: &str) -> Vec<String> {
         // JavaScript's `\s` is Unicode White_Space plus U+FEFF (a BOM).
         let is_space = |c: char| c.is_whitespace() || c == '\u{feff}';
         let mut keys: Vec<String> = Vec::new();
@@ -733,10 +731,7 @@ impl ZcodeAgent {
                 .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')))
                 .unwrap_or(rest.len());
             let key = &rest[..end];
-            let is_zcode = key
-                .get(..ZCODE_ENV_PREFIX.len())
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(ZCODE_ENV_PREFIX));
-            if is_zcode && !keys.iter().any(|seen| seen == key) {
+            if !key.is_empty() && !keys.iter().any(|seen| seen == key) {
                 keys.push(key.to_string());
             }
         }
@@ -760,19 +755,25 @@ impl ZcodeAgent {
     }
 
     /// Refuse a launch while a `.env` up the tree from `working_dir` defines a
-    /// `ZCODE_*` key, or cannot be checked.
+    /// key outside the launch-environment allowlist
+    /// ([`crate::launch_env::is_allowlisted`]), or cannot be checked.
     ///
     /// ZCode fills every variable a launch leaves unset from the nearest
-    /// `.env` up the tree. The launch pins the variables it knows
-    /// ([`STRIPPED_ENV`]), but ZCode reads many more under the same prefix:
-    /// the proxy and CA its model traffic goes through (`ZCODE_HTTP_PROXY`,
-    /// `ZCODE_AGENT_CA_CERT`), aliases of the session store and of the
-    /// product endpoint (`ZCODE_SESSION_DB`, `ZCODE_ENDPOINT_ORIGIN`), and
-    /// whatever a later release adds. So no `ZCODE_*` key may come from a
-    /// `.env`. Every `.env` up the tree is checked, not only the nearest one
-    /// ZCode 0.18.0 loads, so the guard does not depend on which one a release
-    /// picks. A `.env` that defines only other keys is the project's own and
-    /// is left alone. The refusal names files and keys, never values.
+    /// `.env` up the tree, and its tool children (Bash, MCP servers,
+    /// WebFetch) inherit them all: a code-loading variable there (`BASH_ENV`,
+    /// `NODE_OPTIONS`, `LD_PRELOAD`, `GIT_CONFIG_*`) runs code past every
+    /// approval, a proxy and CA variable reroutes tool traffic with the
+    /// session's tokens, `OTEL_EXPORTER_OTLP_*` redirects telemetry, and the
+    /// `ZCODE_*` surface (`ZCODE_HTTP_PROXY`, `ZCODE_AGENT_CA_CERT`, the
+    /// session-store and endpoint aliases, whatever a later release adds) is
+    /// wider than a launch can pin. ZCode 0.18.0 has no switch that keeps a
+    /// TUI or `--prompt` run from loading the file (only its `app-server`
+    /// skips it). So only the allowlist's formatting, locale and limit
+    /// variables may come from a `.env` — the list every launcher shares
+    /// with `ah`'s launch-environment check. Every `.env` up the tree is
+    /// checked, not only the nearest one ZCode 0.18.0 loads, so the guard does
+    /// not depend on which one a release picks. The refusal names files and
+    /// keys, never values.
     fn refuse_stray_dotenv(working_dir: &Path) -> AgentResult<()> {
         let mut findings = Vec::new();
         for dir in Self::dotenv_search_dirs(working_dir) {
@@ -784,7 +785,10 @@ impl ZcodeAgent {
             }
             match Self::read_dotenv(&path) {
                 Ok(contents) => {
-                    let keys = Self::dotenv_zcode_keys(&contents);
+                    let keys: Vec<String> = Self::dotenv_keys(&contents)
+                        .into_iter()
+                        .filter(|key| !crate::launch_env::is_allowlisted(key))
+                        .collect();
                     if !keys.is_empty() {
                         findings.push(format!("{} defines {}", path.display(), keys.join(", ")));
                     }
@@ -797,15 +801,17 @@ impl ZcodeAgent {
         }
         warn!(
             findings = ?findings,
-            "Refusing a ZCode launch: a .env up the tree from its working directory sets ZCode \
-             variables"
+            "Refusing a ZCode launch: a .env up the tree from its working directory sets \
+             variables outside the launch-environment allowlist"
         );
         Err(AgentError::ConfigurationError(format!(
             "refusing to launch ZCode: {}. ZCode loads `.env` files from its working directory \
-             upward and takes every variable the launch has not set from them, so a `ZCODE_*` \
-             key there could move the launch's credentials, provider, session store or \
-             endpoint outside its home. Remove those keys, or launch from a directory without \
-             them",
+             upward and passes every variable the launch has not set to its Bash, MCP and \
+             WebFetch children, so such a key could load code past approvals, reroute tool \
+             traffic or telemetry, or move the launch's credentials, provider, session store \
+             or endpoint outside its home. Only the launch-environment allowlist (formatting, \
+             locale and limits) may come from a `.env`; remove the other keys, or launch from \
+             a directory without them",
             findings.join("; ")
         )))
     }

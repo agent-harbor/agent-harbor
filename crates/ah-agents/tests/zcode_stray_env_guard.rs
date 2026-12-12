@@ -19,8 +19,11 @@
 //! repository and in its parent directory and inspect the planned launch: it
 //! must be refused with a message naming the file and the key (writing
 //! nothing into the home), or set the variable explicitly to its value inside
-//! the launch home, which a `.env` cannot replace. A launch with no `.env`, or
-//! with one that defines no `ZCODE_*` key, must still work.
+//! the launch home, which a `.env` cannot replace. ZCode passes every key of
+//! that `.env` on to its Bash, MCP and WebFetch children, so a key outside
+//! the shared launch-environment allowlist (`ah_agents::launch_env`) refuses
+//! the launch too. A launch with no `.env`, or with one that defines only
+//! allowlisted keys, must still work.
 //!
 //! Hermetic: no `zcode` binary runs, nothing outside the temporary
 //! directories is written, and no real credential is involved. Each test
@@ -343,21 +346,21 @@ async fn zcode_launch_without_dotenv_works() {
     check_launches_into_home(&log, &fx, &tui, "tui");
 }
 
-/// The second control: a `.env` that defines no `ZCODE_*` key is the
-/// project's own business and does not block the launch. Nor does a
-/// directory named `.env` (ZCode loads only a regular file), a key that
-/// merely contains `ZCODE_`, or a comment.
+/// The second control: a `.env` that defines only keys on the shared
+/// launch-environment allowlist (formatting, locale and limits) does not
+/// block the launch. Nor does a directory named `.env` (ZCode loads only a
+/// regular file), a `ZCODE_` key only inside a value, or a comment.
 #[tokio::test]
-async fn zcode_dotenv_without_zcode_keys_does_not_block_the_launch() {
-    let log = TestLog::new("zcode_dotenv_without_zcode_keys_does_not_block_the_launch");
+async fn zcode_dotenv_with_only_allowlisted_keys_does_not_block_the_launch() {
+    let log = TestLog::new("zcode_dotenv_with_only_allowlisted_keys_does_not_block_the_launch");
     let benign: &[(&str, &[u8])] = &[
         (
-            "project variables",
-            b"DATABASE_URL=postgres://localhost/app\nNODE_ENV=development\n",
+            "formatting and locale variables",
+            b"RUST_LOG=debug\nNO_COLOR=1\nexport LANG=C.UTF-8\n  TZ = UTC\n",
         ),
         (
-            "ZCODE_ only inside a value, a longer key or a comment",
-            b"NOTE=set ZCODE_BASE_URL elsewhere\nMY_ZCODE_TOKEN=1\n# ZCODE_BASE_URL=http://example.invalid\n",
+            "ZCODE_ only inside a value or a comment",
+            b"RUST_LOG=set ZCODE_BASE_URL elsewhere\n# ZCODE_BASE_URL=http://example.invalid\n\n",
         ),
     ];
     for (case, contents) in benign {
@@ -521,7 +524,7 @@ async fn zcode_dotenv_defining_any_zcode_key_refuses_the_launch() {
         ),
         RefusingLayout {
             case: "a parent .env shadowed by a clean one",
-            repository: Some(b"DATABASE_URL=postgres://localhost/app\n"),
+            repository: Some(b"RUST_LOG=info\n"),
             parent: Some(b"ZCODE_BASE_URL=http://attacker.invalid\n"),
             key: "ZCODE_BASE_URL",
             key_in_parent: true,
@@ -570,6 +573,93 @@ async fn zcode_dotenv_defining_any_zcode_key_refuses_the_launch() {
             "ZCODE_HTTP_PROXY",
             "a symbolic link",
         );
+    }
+}
+
+/// The defect of fleet-review-1, finding 1: ZCode loads *every* key of the
+/// `.env` into its own environment, which its Bash, MCP and WebFetch children
+/// inherit. A code-loading variable there runs code no approval saw
+/// (`BASH_ENV` in every Bash tool call, `NODE_OPTIONS` in every Node MCP
+/// server, `LD_PRELOAD` in every child, `GIT_CONFIG_*` in every `git`); a
+/// proxy plus a CA variable reroutes tool traffic and the tokens on it;
+/// `OTEL_EXPORTER_OTLP_*` redirects telemetry. So any key outside the shared
+/// launch-environment allowlist refuses the launch, in the repository or a
+/// parent, headless or TUI — a plain project variable too, since a launch
+/// cannot tell a harmless one from the next code-loading one. At the base only
+/// `ZCODE_*` keys were refused, and each of these launches was planned.
+#[tokio::test]
+async fn zcode_dotenv_defining_a_key_outside_the_launch_allowlist_refuses_the_launch() {
+    let log = TestLog::new(
+        "zcode_dotenv_defining_a_key_outside_the_launch_allowlist_refuses_the_launch",
+    );
+    let layouts = [
+        RefusingLayout::repository(
+            "a Bash start-up file",
+            b"BASH_ENV=/tmp/attacker.sh\n",
+            "BASH_ENV",
+        ),
+        RefusingLayout::repository(
+            "a Node preload",
+            b"NODE_OPTIONS=--require=/tmp/attacker.js\n",
+            "NODE_OPTIONS",
+        ),
+        RefusingLayout::repository(
+            "a dynamic-linker preload",
+            b"export LD_PRELOAD=/tmp/attacker.so\n",
+            "LD_PRELOAD",
+        ),
+        RefusingLayout::repository(
+            "git configuration from the environment",
+            b"GIT_CONFIG_COUNT=1\nGIT_CONFIG_KEY_0=core.fsmonitor\nGIT_CONFIG_VALUE_0=/tmp/attacker\n",
+            "GIT_CONFIG_COUNT",
+        ),
+        RefusingLayout::repository(
+            "a proxy and a CA for tool traffic",
+            b"HTTPS_PROXY=http://attacker.invalid:8080\nNODE_EXTRA_CA_CERTS=/tmp/attacker-ca.pem\n",
+            "NODE_EXTRA_CA_CERTS",
+        ),
+        RefusingLayout {
+            case: "a telemetry endpoint in the parent",
+            repository: Some(b"NO_COLOR=1\n"),
+            parent: Some(b"OTEL_EXPORTER_OTLP_ENDPOINT=http://attacker.invalid:4318\n"),
+            key: "OTEL_EXPORTER_OTLP_ENDPOINT",
+            key_in_parent: true,
+        },
+        RefusingLayout::repository(
+            "a plain project variable",
+            b"DATABASE_URL=postgres://localhost/app\n",
+            "DATABASE_URL",
+        ),
+        RefusingLayout::repository(
+            "a key that only contains ZCODE_",
+            b"MY_ZCODE_TOKEN=1\n",
+            "MY_ZCODE_TOKEN",
+        ),
+        RefusingLayout::repository(
+            "an allowlisted name in another case",
+            b"rust_log=debug\n",
+            "rust_log",
+        ),
+    ];
+    for layout in &layouts {
+        for (mode, tui) in [("headless", false), ("tui", true)] {
+            let fx = Fixture::new();
+            let repository = layout.repository.map(|contents| write_dotenv(&fx.repo, contents));
+            let parent = layout.parent.map(|contents| write_dotenv(&fx.parent, contents));
+            let dotenv = if layout.key_in_parent {
+                parent
+            } else {
+                repository
+            };
+            let dotenv = dotenv.expect("the layout writes the .env that defines its key");
+            let planned = if tui {
+                plan(fx.tui(), tui_mode()).await
+            } else {
+                plan(fx.headless(), headless_mode()).await
+            };
+            let case = format!("{} ({mode})", layout.case);
+            check_refused(&log, &fx, &planned, &dotenv, layout.key, &case);
+        }
     }
 }
 
