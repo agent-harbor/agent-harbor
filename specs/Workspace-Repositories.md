@@ -301,8 +301,22 @@ response carries `protocol_version`, `operation` and either `result` or `error`
 answered with the error code `unsupported-protocol-version` and the
 `supported_versions`; the client surfaces it, a response in another version, and
 a descriptor declaring another version as one typed error
-(`ProjectMaterializerError::UnsupportedProtocolVersion`). Resolution is split from
-planning so that planning can be pure:
+(`ProjectMaterializerError::UnsupportedProtocolVersion`).
+
+✓ No error `message` carries the user information of a URL (SEC-664): a
+request, a membership file, a Reprobuild repo fragment or a plan may write a
+repository URL with a credential in it (`https://user:token@host/…`), and a
+refusal or a fetch diagnostic may quote it. Every error response of the
+adapter side (`serve`) passes through one redaction
+(`ah_project_materializer::redact::redact_userinfo`), given every URL of the
+request, which removes a URL's user information wherever the message quotes
+the URL, cuts it at a space in its password, or repeats it without its scheme
+as ssh does (`user:token@host: Permission denied`); `https://user:token@host/repo`
+is reported as `https://host/repo`. The Reprobuild adapter's errors pass
+through it too, given also the fetch URLs its projects declared, and so does
+the credential broker's log line for a grant it holds no HTTP credential for.
+
+Resolution is split from planning so that planning can be pure:
 
 | Operation     | Network and writes                                                       | Request/result contract                                                                                                                                                                                                                                    |
 | ------------- | ------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

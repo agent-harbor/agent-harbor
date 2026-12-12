@@ -1,19 +1,22 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! The user information of URLs, removed from text (#664).
+//! The user information of URLs, removed from text (SEC-664).
 //!
 //! A repository URL, as a membership file, a Reprobuild repo fragment or a
 //! request writes it, may embed a credential (`https://user:token@host/…`).
 //! No message or log line that quotes such a URL may carry it.
 //! [`redact_userinfo`] is the one redaction that the protocol's adapter side
 //! ([`crate::adapter`]), the credential broker ([`crate::credentials`]) and
-//! the adapters built on this crate pass such text through.
+//! the adapters built on this crate pass such text through, each with the
+//! URLs it was given ([`url_strings`]).
 //!
-//! It is #664's redaction of the Git materializer's paths, unchanged, kept in
-//! the crate every adapter and the preparer depend on: the protocol boundary
-//! and the credential broker sit below `ah-git-materializer` and cannot call
-//! into it.
+//! It is SEC-664's redaction of the Git materializer's paths, unchanged, kept
+//! in the crate every adapter and the preparer depend on: the protocol
+//! boundary and the credential broker sit below `ah-git-materializer` and
+//! cannot call into it.
+
+use serde_json::Value;
 
 /// `text` with the user information (`user[:password]@`, RFC 3986
 /// § 3.2.1, <https://www.rfc-editor.org/rfc/rfc3986#section-3.2.1>) of every
@@ -23,10 +26,10 @@
 ///
 /// A repository URL, as a membership file or a request writes it, may embed a
 /// credential, and Git's own messages may repeat it. This is the one
-/// redaction of the adapter (#664): every error and log line that can carry a
-/// URL passes through it. `urls` are the URLs the failing operation was
-/// given: their user information is removed even where the message repeats
-/// it without the `scheme://` before it, as Git does for `git://`
+/// redaction of the adapter (SEC-664): every error and log line that can
+/// carry a URL passes through it. `urls` are the URLs the failing operation
+/// was given: their user information is removed even where the message
+/// repeats it without the `scheme://` before it, as Git does for `git://`
 /// (`unable to look up user:password@host`) and ssh does for `ssh://`
 /// (`user:password@host: Permission denied`).
 ///
@@ -61,6 +64,34 @@ pub fn redact_userinfo(text: &str, urls: &[&str]) -> String {
     fragments.iter().fold(text.to_string(), |redacted, fragment| {
         redacted.replace(fragment.as_str(), "")
     })
+}
+
+/// Every string of `value`, object keys included, that holds `://`: the URLs
+/// a request or a configuration gives an operation, as [`redact_userinfo`]
+/// takes them. Only a given URL loses its user information where a message
+/// cuts it at a space in its password (`https://user:pass word@host/…`) or
+/// repeats it without its scheme (`user:pass@host: Permission denied`).
+pub fn url_strings(value: &Value) -> Vec<&str> {
+    let mut found = Vec::new();
+    // Depth first without recursion: a request's nesting is the sender's.
+    let mut pending = vec![value];
+    while let Some(value) = pending.pop() {
+        match value {
+            Value::String(text) => found.push(text.as_str()),
+            Value::Array(items) => pending.extend(items),
+            Value::Object(fields) => {
+                for (key, field) in fields {
+                    found.push(key.as_str());
+                    pending.push(field);
+                }
+            }
+            Value::Null | Value::Bool(_) | Value::Number(_) => {}
+        }
+    }
+    found.retain(|text| text.contains("://"));
+    found.sort_unstable();
+    found.dedup();
+    found
 }
 
 /// The shortest password [`redact_userinfo`] removes on its own, outside its
@@ -157,9 +188,10 @@ mod tests {
     //! at the protocol boundary and in the credential broker is tested end to
     //! end in `tests/url_userinfo_redaction.rs`.
 
-    use super::redact_userinfo;
+    use super::{redact_userinfo, url_strings};
+    use serde_json::json;
 
-    /// #664: the user information of a URL is removed whole, whatever it
+    /// SEC-664: the user information of a URL is removed whole, whatever it
     /// holds, and the scheme, host, port and path are kept.
     #[test]
     fn redaction_strips_the_userinfo_and_keeps_the_rest_of_the_url() {
@@ -304,5 +336,35 @@ mod tests {
             ),
             "ssh://host/repo: host: Permission denied"
         );
+    }
+
+    /// The URLs a document gives are its strings, keys included and at any
+    /// depth, that hold `://`, once each; other strings are not URLs.
+    #[test]
+    fn url_strings_are_every_string_of_a_document_that_quotes_a_url() {
+        let document = json!({
+            "source": { "repository": "ssh://user:secret@host/repo", "revision": "main" },
+            "repositories": [
+                { "url": "https://user:secret word@host/a" },
+                { "url": "ssh://user:secret@host/repo" },
+                [["file:///srv/b.git"]],
+            ],
+            "by url": { "git://user:secret@host/c": 1 },
+            "plain": "user:secret@host",
+            "count": 2,
+            "flag": true,
+            "none": null,
+        });
+        assert_eq!(
+            url_strings(&document),
+            [
+                "file:///srv/b.git",
+                "git://user:secret@host/c",
+                "https://user:secret word@host/a",
+                "ssh://user:secret@host/repo",
+            ]
+        );
+        assert!(url_strings(&json!("no url here")).is_empty());
+        assert_eq!(url_strings(&json!("https://host/r")), ["https://host/r"]);
     }
 }

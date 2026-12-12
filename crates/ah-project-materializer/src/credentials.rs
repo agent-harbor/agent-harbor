@@ -282,9 +282,10 @@ impl CredentialBroker {
                 }
                 // The grant's URL is the repository's as its membership
                 // writes it, which may embed a credential: the log line names
-                // it without its user information (#664).
+                // it without its user information (SEC-664). Given as a URL,
+                // a password with a space in it goes too.
                 None => tracing::debug!(
-                    url = %redact_userinfo(&grant.url, &[]),
+                    url = %redact_userinfo(&grant.url, &[grant.url.as_str()]),
                     "no HTTP credential for a non-HTTP repository URL"
                 ),
             }

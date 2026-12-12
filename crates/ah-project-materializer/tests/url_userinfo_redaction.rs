@@ -1,15 +1,18 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! #664: a repository URL with user information
+//! SEC-664: a repository URL with user information
 //! (`https://user:secret@host/repo`) never leaves the protocol's adapter side
 //! or the credential broker with it.
 //!
 //! - The serve path: every error response a request can draw (a value the
 //!   schema refuses, an unknown protocol version or operation, an adapter's
-//!   own error) names the URL without its user information.
+//!   own error) names the URL without its user information, also when its
+//!   password holds a space (which ends the URL as a message quotes it) or
+//!   the error repeats it without its scheme, as ssh does.
 //! - The credential broker: the debug line for a grant it holds no HTTP
-//!   credential for names the URL without it.
+//!   credential for names the URL without it, a space in its password
+//!   included.
 //!
 //! Each case asserts that the redacted URL is still named, so a message that
 //! stops quoting the URL at all cannot pass for a redacted one.
@@ -33,6 +36,9 @@ use std::path::PathBuf;
 const SECRET: &str = "secret";
 /// A repository URL that embeds it.
 const URL: &str = "https://user:secret@host/repo";
+/// [`URL`] with a space in its password, which ends the URL as a message
+/// quotes it.
+const SPACED_URL: &str = "https://user:secret word@host/repo";
 /// [`URL`] as a report may name it.
 const REDACTED: &str = "https://host/repo";
 
@@ -71,7 +77,9 @@ impl TestLog {
 }
 
 /// An adapter whose every operation fails with a message that quotes
-/// [`URL`], or the source repository it was given, as a fetch error does.
+/// [`URL`], or the source repository it was given, as a fetch error does
+/// (Git's, or for an `ssh://` URL ssh's, which repeats its user information
+/// and host without the scheme).
 struct Failing;
 
 impl ProjectMaterializerAdapter for Failing {
@@ -92,13 +100,17 @@ impl ProjectMaterializerAdapter for Failing {
         params: ResolveParams,
     ) -> Result<ResolveResult, ProtocolError> {
         let url = params.source.repository;
-        Err(ProtocolError::new(
-            ErrorCode::ResolveFailed,
-            format!(
+        let message = match url.strip_prefix("ssh://") {
+            Some(after_scheme) => format!(
+                "{}: Permission denied (publickey).",
+                after_scheme.split('/').next().unwrap_or_default()
+            ),
+            None => format!(
                 "git fetch --quiet -- {url} +HEAD:refs/ah/fetch failed: \
                  fatal: unable to access '{url}/': Could not resolve host: host"
             ),
-        ))
+        };
+        Err(ProtocolError::new(ErrorCode::ResolveFailed, message))
     }
 
     fn plan(&self, _config: &Value, _params: PlanParams) -> Result<Plan, ProtocolError> {
@@ -123,11 +135,22 @@ impl ProjectMaterializerAdapter for Failing {
 /// Every error response a request can draw on the serve path names the URL
 /// the request or the adapter quoted without its user information: the
 /// schema's refusal of a value, an unknown protocol version, an unknown
-/// operation, and the adapter's own error.
+/// operation, and the adapter's own error; also when the password holds a
+/// space, and when the error repeats the URL without its scheme.
 #[test]
 fn serve_never_echoes_url_userinfo() {
     let mut log = TestLog::new("serve_never_echoes_url_userinfo");
     let source = json!({ "repository": URL, "revision": "main" });
+    let resolve = |repository: &str| {
+        json!({
+            "protocol_version": 1,
+            "operation": "resolve",
+            "params": {
+                "source": { "repository": repository, "revision": "main" },
+                "cache_dir": "/cache",
+            },
+        })
+    };
     let cases = [
         (
             "a value the schema refuses",
@@ -137,33 +160,60 @@ fn serve_never_echoes_url_userinfo() {
                 "params": { "source": source, "cache_dir": [URL] },
             }),
             "invalid-request",
+            REDACTED,
+        ),
+        (
+            // The source quotes no URL, so only the refused value names one.
+            "a value the schema refuses, its password holding a space",
+            json!({
+                "protocol_version": 1,
+                "operation": "resolve",
+                "params": {
+                    "source": { "repository": "/srv/metadata", "revision": "main" },
+                    "cache_dir": [SPACED_URL],
+                },
+            }),
+            "invalid-request",
+            REDACTED,
         ),
         (
             "an unknown protocol version",
             json!({ "protocol_version": URL, "operation": "describe", "params": {} }),
             "unsupported-protocol-version",
+            REDACTED,
         ),
         (
             "an unknown operation",
             json!({ "protocol_version": 1, "operation": URL, "params": {} }),
             "unknown-operation",
+            REDACTED,
         ),
         (
             "the adapter's own error",
-            json!({
-                "protocol_version": 1,
-                "operation": "resolve",
-                "params": { "source": source, "cache_dir": "/cache" },
-            }),
+            resolve(URL),
             "resolve-failed",
+            REDACTED,
+        ),
+        (
+            "the adapter's own error, its password holding a space",
+            resolve(SPACED_URL),
+            "resolve-failed",
+            REDACTED,
+        ),
+        (
+            "the adapter's own error, as ssh repeats the URL without its scheme",
+            resolve("ssh://user:secret@host/repo"),
+            "resolve-failed",
+            "host: Permission denied",
         ),
         (
             "the adapter's own error, of describe",
             json!({ "protocol_version": 1, "operation": "describe", "params": {} }),
             "invalid-configuration",
+            REDACTED,
         ),
     ];
-    for (case, request, code) in cases {
+    for (case, request, code, named) in cases {
         let mut output = Vec::new();
         let status = serve(&Failing, request.to_string().as_bytes(), &mut output);
         let output = String::from_utf8(output).expect("the response is UTF-8");
@@ -183,8 +233,8 @@ fn serve_never_echoes_url_userinfo() {
         );
         let message = response["error"]["message"].as_str().unwrap_or_default();
         assert!(
-            message.contains(REDACTED),
-            "{case}: the error names the URL; {}",
+            message.contains(named),
+            "{case}: the error names {named}; {}",
             log.see()
         );
     }
@@ -246,6 +296,8 @@ async fn the_credential_broker_never_logs_url_userinfo() {
     let guard = tracing::subscriber::set_default(subscriber);
     let grants = [
         "ssh://user:secret@host/repo",
+        // A space in the password ends the URL as a message quotes it.
+        "ssh://user:secret word@host:2222/repo",
         "git://user:secret@host/repo",
         // An HTTP URL whose port is no number: it does not parse.
         "https://user:secret@host:port/repo",
@@ -269,6 +321,7 @@ async fn the_credential_broker_never_logs_url_userinfo() {
     );
     for named in [
         "ssh://host/repo",
+        "ssh://host:2222/repo",
         "git://host/repo",
         "https://host:port/repo",
     ] {

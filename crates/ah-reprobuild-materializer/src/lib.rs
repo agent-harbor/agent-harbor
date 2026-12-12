@@ -41,7 +41,9 @@
 //! a pin's record store may embed a credential (`https://user:token@host/…`),
 //! and the errors quote them, as do `repro`'s and Git's diagnostics. No error
 //! the adapter returns carries it: every one passes through
-//! [`ah_project_materializer::redact::redact_userinfo`] (#664).
+//! [`ah_project_materializer::redact::redact_userinfo`] (SEC-664), given the
+//! URLs of the configuration and the parameters (a plan's included) and the
+//! fetch URLs the projects declared before it failed.
 
 pub mod repro;
 
@@ -54,7 +56,7 @@ use ah_project_materializer::protocol::{
     MaterializeResult, Plan, PlanParams, PlannedRepository, ProtocolError, ResolutionSnapshot,
     ResolveParams, ResolveResult, ResolvedSource, SUPPORTED_PROTOCOL_VERSIONS,
 };
-use ah_project_materializer::redact::redact_userinfo;
+use ah_project_materializer::redact::{redact_userinfo, url_strings};
 use ah_project_materializer::track::check_tracked_branch;
 use repro::{PinSource, ReportedRepository, Repro};
 use serde::{Deserialize, Serialize};
@@ -292,15 +294,17 @@ fn same_declaration(a: &ReportedRepository, b: &ReportedRepository) -> bool {
 /// Every protocol error of the adapter leaves through here. What an error
 /// quotes may be a repository URL (a fragment's fetch URL, as the refusal of
 /// two projects that declare one repository differently names both), the
-/// workspace source, or a URL that `repro` or Git repeats: none reaches the
-/// preparer with its user information (#664).
+/// workspace source, or a URL that `repro` or Git repeats, cut at a space in
+/// its password or without its scheme (ssh's `user:token@host: Permission
+/// denied`): none reaches the preparer with its user information (SEC-664).
 impl ProjectMaterializerAdapter for ReprobuildMaterializer {
     fn describe(
         &self,
         config: &Value,
         params: DescribeParams,
     ) -> Result<DescribeResult, ProtocolError> {
-        self.describe_unredacted(config, params).map_err(redacted)
+        let given = given_urls(config, &params);
+        self.describe_unredacted(config, params).map_err(|e| redacted(e, &given))
     }
 
     fn resolve(
@@ -308,11 +312,14 @@ impl ProjectMaterializerAdapter for ReprobuildMaterializer {
         config: &Value,
         params: ResolveParams,
     ) -> Result<ResolveResult, ProtocolError> {
-        self.resolve_unredacted(config, params).map_err(redacted)
+        let mut given = given_urls(config, &params);
+        self.resolve_unredacted(config, params, &mut given)
+            .map_err(|e| redacted(e, &given))
     }
 
     fn plan(&self, config: &Value, params: PlanParams) -> Result<Plan, ProtocolError> {
-        self.plan_unredacted(config, params).map_err(redacted)
+        let given = given_urls(config, &params);
+        self.plan_unredacted(config, params).map_err(|e| redacted(e, &given))
     }
 
     fn materialize(
@@ -320,14 +327,30 @@ impl ProjectMaterializerAdapter for ReprobuildMaterializer {
         config: &Value,
         params: MaterializeParams,
     ) -> Result<MaterializeResult, ProtocolError> {
-        self.materialize_unredacted(config, params).map_err(redacted)
+        let given = given_urls(config, &params);
+        self.materialize_unredacted(config, params).map_err(|e| redacted(e, &given))
     }
 }
 
-/// `error` with the user information of every URL its message quotes
-/// removed ([`redact_userinfo`]).
-fn redacted(mut error: ProtocolError) -> ProtocolError {
-    error.message = redact_userinfo(&error.message, &[]);
+/// The URLs an operation is given, which its error may quote: those of its
+/// configuration (a pin's record store) and of its parameters (the workspace
+/// source, the repositories of a snapshot or a plan).
+fn given_urls(config: &Value, params: &impl Serialize) -> Vec<String> {
+    // The parameter types are plain data, so this fails for none of them.
+    let params = serde_json::to_value(params).unwrap_or(Value::Null);
+    [config, &params]
+        .into_iter()
+        .flat_map(url_strings)
+        .map(str::to_string)
+        .collect()
+}
+
+/// `error` with the user information of every URL its message quotes, and of
+/// every URL of `given` wherever the message repeats it, removed
+/// ([`redact_userinfo`]).
+fn redacted(mut error: ProtocolError, given: &[String]) -> ProtocolError {
+    let given: Vec<&str> = given.iter().map(String::as_str).collect();
+    error.message = redact_userinfo(&error.message, &given);
     error
 }
 
@@ -357,10 +380,14 @@ impl ReprobuildMaterializer {
         })
     }
 
+    /// `resolve`, its error not yet redacted. `declared_urls` gathers the
+    /// fetch URLs the projects declare as `repro` reports them, so that an
+    /// error that repeats one later loses its user information too.
     fn resolve_unredacted(
         &self,
         config: &Value,
         params: ResolveParams,
+        declared_urls: &mut Vec<String>,
     ) -> Result<ResolveResult, ProtocolError> {
         let config = config_of(config)?;
         let cache = PathBuf::from(&params.cache_dir);
@@ -396,6 +423,7 @@ impl ReprobuildMaterializer {
         let mut pinned: BTreeMap<String, String> = BTreeMap::new();
         for name in &names {
             let repositories = repro.resolve_set(&bare, &commit, name).map_err(invalid)?;
+            declared_urls.extend(repositories.iter().map(|r| r.fetch_url.clone()));
             let mut members = Vec::new();
             for repository in &repositories {
                 match declared.get(&repository.name) {

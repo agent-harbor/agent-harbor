@@ -10,17 +10,17 @@
 //! then the operation, then the request against the published schema; only a
 //! valid request reaches the adapter.
 //!
-//! No error leaves with the user information of a URL it quotes (#664): what
-//! a refusal quotes from the request (a value the schema or the parameter
-//! types refused) or an adapter's error quotes (a repository URL) may embed a
-//! credential, and every error response passes through
-//! [`crate::redact::redact_userinfo`].
+//! No error leaves with the user information of a URL it quotes (SEC-664):
+//! what a refusal quotes from the request (a value the schema or the
+//! parameter types refused) or an adapter's error quotes (a repository URL)
+//! may embed a credential, and every error response passes through
+//! [`crate::redact::redact_userinfo`], given every URL of the request.
 
 use crate::protocol::{
     DescribeParams, DescribeResult, ErrorCode, MaterializeParams, MaterializeResult, Operation,
     PROTOCOL_VERSION, Plan, PlanParams, ProtocolError, ResolveParams, ResolveResult, Response,
 };
-use crate::redact::redact_userinfo;
+use crate::redact::{redact_userinfo, url_strings};
 use crate::schema::{self, Definition, Direction};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -57,20 +57,30 @@ pub fn handle(adapter: &dyn ProjectMaterializerAdapter, request: &str) -> (Value
     let document: Value = match serde_json::from_str(request.trim()) {
         Ok(document) => document,
         Err(error) => {
+            // A syntax error names a place in the request, never its text.
             return failure(
                 None,
                 ProtocolError::new(
                     ErrorCode::InvalidRequest,
                     format!("the request is not JSON: {error}"),
                 ),
+                &[],
             );
         }
     };
+    // What an error may quote: every URL of the request, wherever it sits.
+    let urls = url_strings(&document);
     let operation = document.get("operation").and_then(Value::as_str).and_then(Operation::parse);
     match document.get("protocol_version") {
         Some(Value::Number(n)) if n.as_u64() == Some(u64::from(PROTOCOL_VERSION)) => {}
-        Some(other) => return failure(operation, ProtocolError::unsupported_version(other)),
-        None => return failure(operation, ProtocolError::unsupported_version(&Value::Null)),
+        Some(other) => return failure(operation, ProtocolError::unsupported_version(other), &urls),
+        None => {
+            return failure(
+                operation,
+                ProtocolError::unsupported_version(&Value::Null),
+                &urls,
+            );
+        }
     }
     let Some(operation) = operation else {
         return failure(
@@ -82,6 +92,7 @@ pub fn handle(adapter: &dyn ProjectMaterializerAdapter, request: &str) -> (Value
                     document.get("operation").unwrap_or(&Value::Null)
                 ),
             ),
+            &urls,
         );
     };
     if let Err(errors) = schema::validate(
@@ -91,21 +102,27 @@ pub fn handle(adapter: &dyn ProjectMaterializerAdapter, request: &str) -> (Value
         return failure(
             Some(operation),
             ProtocolError::new(ErrorCode::InvalidRequest, errors.join("; ")),
+            &urls,
         );
     }
     let config = document.get("config").cloned().unwrap_or_else(|| serde_json::json!({}));
     let params = document.get("params").cloned().unwrap_or(Value::Null);
     match operation {
-        Operation::Describe => dispatch(operation, params, |p| adapter.describe(&config, p)),
-        Operation::Resolve => dispatch(operation, params, |p| adapter.resolve(&config, p)),
-        Operation::Plan => dispatch(operation, params, |p| adapter.plan(&config, p)),
-        Operation::Materialize => dispatch(operation, params, |p| adapter.materialize(&config, p)),
+        Operation::Describe => dispatch(operation, params, &urls, |p| adapter.describe(&config, p)),
+        Operation::Resolve => dispatch(operation, params, &urls, |p| adapter.resolve(&config, p)),
+        Operation::Plan => dispatch(operation, params, &urls, |p| adapter.plan(&config, p)),
+        Operation::Materialize => dispatch(operation, params, &urls, |p| {
+            adapter.materialize(&config, p)
+        }),
     }
 }
 
+/// Run `run` on `params` as the operation's parameter type. `urls` are the
+/// request's URLs, for [`failure`].
 fn dispatch<P: DeserializeOwned, R: Serialize>(
     operation: Operation,
     params: Value,
+    urls: &[&str],
     run: impl FnOnce(P) -> Result<R, ProtocolError>,
 ) -> (Value, bool) {
     let params: P = match serde_json::from_value(params) {
@@ -117,6 +134,7 @@ fn dispatch<P: DeserializeOwned, R: Serialize>(
                     ErrorCode::InvalidRequest,
                     format!("invalid params: {error}"),
                 ),
+                urls,
             );
         }
     };
@@ -125,7 +143,7 @@ fn dispatch<P: DeserializeOwned, R: Serialize>(
             serde_json::to_value(Response::ok(operation, result)).expect("responses serialize"),
             true,
         ),
-        Err(error) => failure(Some(operation), error),
+        Err(error) => failure(Some(operation), error, urls),
     }
 }
 
@@ -133,9 +151,12 @@ fn dispatch<P: DeserializeOwned, R: Serialize>(
 /// so here its message loses the user information of every URL it quotes:
 /// `invalid params: invalid type: string "https://user:token@host/repo", …`
 /// becomes `… "https://host/repo", …`, and so do a schema violation that
-/// quotes the refused value and an adapter's own error (#664).
-fn failure(operation: Option<Operation>, mut error: ProtocolError) -> (Value, bool) {
-    error.message = redact_userinfo(&error.message, &[]);
+/// quotes the refused value and an adapter's own error (SEC-664). `urls` are
+/// the request's URLs ([`url_strings`]): their user information goes too
+/// where a message cuts one at a space in its password or repeats it without
+/// its scheme, as ssh does (`user:token@host: Permission denied`).
+fn failure(operation: Option<Operation>, mut error: ProtocolError, urls: &[&str]) -> (Value, bool) {
+    error.message = redact_userinfo(&error.message, urls);
     (
         serde_json::to_value(Response::<Value>::error(operation, error))
             .expect("responses serialize"),
@@ -179,28 +200,36 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// #664: the `invalid params` refusal quotes the value the parameter
+    /// SEC-664: the `invalid params` refusal quotes the value the parameter
     /// types refused, here a repository URL with user information where the
-    /// source belongs. The response names the URL without it.
+    /// source belongs, its password with or without a space. The response
+    /// names the URL without it.
     #[test]
     fn invalid_params_never_echo_url_userinfo() {
-        let (response, ok) = dispatch(
-            Operation::Resolve,
-            json!({ "source": "https://user:secret@host/repo", "cache_dir": "/cache" }),
-            |_: ResolveParams| -> Result<ResolveResult, ProtocolError> {
-                unreachable!("refused parameters never reach the adapter")
-            },
-        );
-        assert!(
-            !response.to_string().contains("secret"),
-            "the refusal carries the URL's user information: {response}"
-        );
-        assert!(!ok);
-        let message = response["error"]["message"].as_str().unwrap_or_default();
-        assert!(message.starts_with("invalid params: "), "{response}");
-        assert!(
-            message.contains("\"https://host/repo\""),
-            "the refusal names the URL: {response}"
-        );
+        for url in [
+            "https://user:secret@host/repo",
+            "https://user:secret word@host/repo",
+        ] {
+            let params = json!({ "source": url, "cache_dir": "/cache" });
+            let (response, ok) = dispatch(
+                Operation::Resolve,
+                params.clone(),
+                &url_strings(&params),
+                |_: ResolveParams| -> Result<ResolveResult, ProtocolError> {
+                    unreachable!("refused parameters never reach the adapter")
+                },
+            );
+            assert!(
+                !response.to_string().contains("secret"),
+                "the refusal carries the URL's user information: {response}"
+            );
+            assert!(!ok);
+            let message = response["error"]["message"].as_str().unwrap_or_default();
+            assert!(message.starts_with("invalid params: "), "{response}");
+            assert!(
+                message.contains("\"https://host/repo\""),
+                "the refusal names the URL: {response}"
+            );
+        }
     }
 }

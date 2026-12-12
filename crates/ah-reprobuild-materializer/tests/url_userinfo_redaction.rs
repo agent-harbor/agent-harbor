@@ -1,13 +1,18 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! #664: no error of the Reprobuild adapter carries the user information of
-//! a fetch URL (`https://user:secret@host/repo`).
+//! SEC-664: no error of the Reprobuild adapter carries the user information
+//! of a fetch URL (`https://user:secret@host/repo`).
 //!
 //! - Two projects that declare one repository differently are refused with
-//!   both fetch URLs named: without their user information.
+//!   both fetch URLs named: without their user information, also when the
+//!   password holds a space, which ends the URL as a message quotes it.
 //! - A fetch URL that cannot be fetched fails `resolve` with Git's argv and
 //!   diagnostic: without its user information.
+//! - A project's diagnostic that repeats a declared URL's user information
+//!   without its scheme, as ssh does, loses it.
+//! - A plan URL that cannot be cloned fails `materialize`: without its user
+//!   information.
 //!
 //! Each case asserts that the redacted URL is still named, so an error that
 //! stops quoting the URL at all cannot pass for a redacted one.
@@ -28,11 +33,11 @@ mod support;
 use ah_process_output::ReliableOutput as _;
 use ah_project_materializer::adapter::ProjectMaterializerAdapter;
 use ah_project_materializer::protocol::{
-    ErrorCode, ProtocolError, ResolveParams, ResolveResult, SourceSpec,
+    ErrorCode, MaterializeParams, ProtocolError, ResolveParams, ResolveResult, SourceSpec,
 };
 use ah_reprobuild_materializer::ReprobuildMaterializer;
 use ah_reprobuild_materializer::repro::{LIST_SCHEMA, RESOLVE_SCHEMA};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use support::TestLog;
@@ -74,6 +79,23 @@ fn git(dir: &Path, args: &[&str]) {
     );
 }
 
+/// The resolve report of a project that declares the one repository `lib`,
+/// fetched from `url`.
+fn resolved(url: &str) -> Value {
+    json!({
+        "schema": RESOLVE_SCHEMA,
+        "status": "resolved",
+        "repos": [{
+            "name": "lib",
+            "path": "lib",
+            "fetchUrl": url,
+            "revision": "main",
+            "branch": "main",
+            "vcs": "git",
+        }],
+    })
+}
+
 /// A metadata repository with one commit, and a `repro` stub whose catalog
 /// is `projects`: each `(name, fetch URL)` declares the one repository `lib`
 /// with that fetch URL.
@@ -83,6 +105,13 @@ struct Fixture {
 
 impl Fixture {
     fn new(projects: &[(&str, &str)]) -> Self {
+        let reports: Vec<_> = projects.iter().map(|(name, url)| (*name, resolved(url))).collect();
+        Self::with_reports(&reports)
+    }
+
+    /// The fixture whose catalog is `reports`: each `(name, report)` is what
+    /// `repro ws projects resolve` prints for that project.
+    fn with_reports(reports: &[(&str, Value)]) -> Self {
         let dir = tempfile::tempdir().expect("a temporary directory");
         let metadata = dir.path().join("metadata");
         git(dir.path(), &["init", "--quiet", "metadata"]);
@@ -104,7 +133,7 @@ impl Fixture {
         );
         let stub = dir.path().join("repro");
         std::fs::create_dir_all(&stub).expect("the stub directory");
-        let sets: Vec<_> = projects
+        let sets: Vec<_> = reports
             .iter()
             .map(|(name, _)| json!({ "name": name, "defined": true }))
             .collect();
@@ -113,19 +142,7 @@ impl Fixture {
             json!({ "schema": LIST_SCHEMA, "sets": sets }).to_string(),
         )
         .expect("the catalog report");
-        for (name, url) in projects {
-            let report = json!({
-                "schema": RESOLVE_SCHEMA,
-                "status": "resolved",
-                "repos": [{
-                    "name": "lib",
-                    "path": "lib",
-                    "fetchUrl": url,
-                    "revision": "main",
-                    "branch": "main",
-                    "vcs": "git",
-                }],
-            });
+        for (name, report) in reports {
             std::fs::write(stub.join(format!("{name}.json")), report.to_string())
                 .expect("a resolve report");
         }
@@ -159,10 +176,15 @@ impl Fixture {
 /// Check that `resolve` of `fixture` fails with `code` and an error that
 /// names every one of `named` and carries no user information.
 fn check_refusal(log: &mut TestLog, fixture: &Fixture, code: ErrorCode, named: &[&str]) {
-    let error = match fixture.resolve() {
+    match fixture.resolve() {
         Ok(result) => panic!("resolve succeeded: {result:?}"),
-        Err(error) => error,
-    };
+        Err(error) => check_error(log, &error, code, named),
+    }
+}
+
+/// Check that `error` has `code`, names every one of `named` and carries no
+/// user information.
+fn check_error(log: &mut TestLog, error: &ProtocolError, code: ErrorCode, named: &[&str]) {
     log.line(format!("{error}"));
     let see = format!("see {}", log.path().display());
     assert!(
@@ -208,4 +230,90 @@ fn a_failed_fetch_never_reports_the_fetch_url_userinfo() {
         ErrorCode::ResolveFailed,
         &[&format!("file://{}", missing.display())],
     );
+}
+
+/// SEC-664: the password of a declared fetch URL holds a space, so the
+/// refusal that quotes the URL cuts it there: the URL as `repro` declared it
+/// still loses its user information whole.
+#[test]
+fn a_password_with_a_space_never_reaches_a_refusal() {
+    let mut log = TestLog::new("a_password_with_a_space_never_reaches_a_refusal");
+    let fixture = Fixture::new(&[
+        ("a", "https://user:secret word@host/repo"),
+        ("b", "https://host/other"),
+    ]);
+    check_refusal(
+        &mut log,
+        &fixture,
+        ErrorCode::InvalidMembership,
+        &["https://host/repo", "https://host/other"],
+    );
+}
+
+/// SEC-664: project `a` declares an `ssh://` fetch URL with user information
+/// and project `b` does not resolve, with a diagnostic that repeats it as ssh
+/// does, without its scheme: the refusal names the host without it.
+#[test]
+fn an_ssh_echo_of_a_declared_url_never_reports_its_userinfo() {
+    let mut log = TestLog::new("an_ssh_echo_of_a_declared_url_never_reports_its_userinfo");
+    let fixture = Fixture::with_reports(&[
+        ("a", resolved("ssh://user:secret@host/repo")),
+        (
+            "b",
+            json!({
+                "schema": RESOLVE_SCHEMA,
+                "status": "error",
+                "error": "cannot fetch lib: user:secret@host: Permission denied (publickey).",
+            }),
+        ),
+    ]);
+    check_refusal(
+        &mut log,
+        &fixture,
+        ErrorCode::InvalidMembership,
+        &["cannot fetch lib: host: Permission denied"],
+    );
+}
+
+/// SEC-664: the plan's one repository is fetched from a URL whose password
+/// holds a space and which names no repository: the `materialize` failure
+/// names the URL without its user information. (A `file://` URL fails
+/// offline; Git ignores its user information.)
+#[test]
+fn a_failed_materialize_never_reports_the_plan_url_userinfo() {
+    let mut log = TestLog::new("a_failed_materialize_never_reports_the_plan_url_userinfo");
+    let scratch = tempfile::tempdir().expect("a temporary directory");
+    let missing = scratch.path().join("missing.git");
+    let destination = scratch.path().join("destination");
+    std::fs::create_dir(&destination).expect("the destination");
+    let params: MaterializeParams = serde_json::from_value(json!({
+        "plan": {
+            "snapshot_id": "snapshot",
+            "projects": ["a"],
+            "catalog": [],
+            "repositories": [{
+                "id": "lib",
+                "path": "lib",
+                "url": format!("file://user:{SECRET} word@{}", missing.display()),
+                "commit": "0123456789abcdef0123456789abcdef01234567",
+                "depends_on": [],
+                "reasons": [],
+            }],
+            "build_inputs": [],
+            "required_credentials": [],
+            "required_capabilities": [],
+        },
+        "destination": destination.display().to_string(),
+        "invocation_key": "invocation",
+    }))
+    .expect("a plan");
+    match ReprobuildMaterializer.materialize(&json!({}), params) {
+        Ok(result) => panic!("materialize succeeded: {result:?}"),
+        Err(error) => check_error(
+            &mut log,
+            &error,
+            ErrorCode::MaterializeFailed,
+            &[&format!("file://{}", missing.display())],
+        ),
+    }
 }
