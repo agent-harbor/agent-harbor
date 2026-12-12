@@ -254,8 +254,8 @@
   +/// that copies it up is refused (it needs write permission on the
   +/// directory, or to own the directory or the file), the directory stays
   +/// the runner's, and so the file in it may still not be removed. A copy-up
-  +/// clones the lower object's owner (`AgentHarborFS.md` § "Copy-up"): it
-  +/// does not hand the object to whoever copies it.
+  +/// clones the lower object's owner (`AgentHarborFS.md` § "Security and
+  +/// Access Control"): it does not hand the object to whoever copies it.
   +#[test]
   +fn another_user_may_not_take_a_directory_by_copying_it_up() {
   +    let mut taken = Vec::new();
