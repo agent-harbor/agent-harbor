@@ -2421,6 +2421,14 @@ which every Linux binary the organisation distributes follows. A system older th
 floor (RHEL 8, for example) takes the musl static tarball, which carries `ah`, `oq` and
 `ah-mcp-connector` and no AgentHarborFS.
 
+A sandbox with internet access additionally needs Linux 5.6 or newer and a Yama
+`ptrace_scope` of 0 or 1 (2 serves a root launcher only): slirp4netns's host-reach broker
+needs `pidfd_getfd(2)` and ptrace-attach rights over slirp4netns
+([Local-Sandboxing-on-Linux.md § 3](Sandboxing/Local-Sandboxing-on-Linux.md#3-kernelos-prerequisites)).
+Elsewhere such a launch is refused, naming the cause, whichever package runs it; a system
+on an older kernel (RHEL 8's 4.18, unless its vendor backported both calls) runs sandboxes
+without internet access.
+
 ### Why Self-Contained Packages
 
 Nix-built binaries cannot run on standard Linux systems as-is because:

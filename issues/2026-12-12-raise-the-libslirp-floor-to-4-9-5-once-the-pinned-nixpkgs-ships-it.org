@@ -1,0 +1,56 @@
+#+TITLE: The libslirp floor is 4.6.0, although libslirp 4.9.2 and 4.9.5 fix holes a sandbox's guest can reach
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-12
+  :observed_in: agent-harbor claude/slirp-host-isolation-nqthki
+  :area: crates/sandbox-core/src/process/slirp4netns_confinement.rs (LIBSLIRP_VERSION_FLOOR), specs/Sandboxing/Local-Sandboxing-on-Linux.md §3 and §7, the pinned nixpkgs' libslirp
+  :END:
+
+* Observed
+
+  A launch with internet access refuses a slirp4netns whose libslirp is
+  older than 4.6.0, or whose version it cannot read (SEC-465). Two later
+  releases fix holes that a sandbox's guest can reach:
+
+  - 4.9.2 fixes CVE-2026-9539 (TCP urgent data);
+  - 4.9.5 fixes CVE-2026-95507 (NCSI OEM commands).
+
+  The same 4.9.5 release also fixes CVE-2026-95508, but that hole needs
+  IPv6, which slirp4netns leaves off.
+
+  The floor cannot pass 4.9.1 today. This repository's pinned nixpkgs ships
+  libslirp 4.9.1, so a higher floor would refuse internet access to every
+  install from its Nix packages.
+
+* Why the floor can wait for the pin
+
+  A compromised slirp4netns is confined:
+
+  - the launch's socket filter allows `AF_INET` sockets only;
+  - the host-reach broker refuses the host's loopback, its addresses, its
+    LAN, link-local addresses and the metadata services (SEC-464);
+  - a root launch runs it as nobody (SEC-561).
+
+  So a libslirp hole runs code inside that confinement, not with the
+  launcher's reach. The floor still matters: what the confinement leaves
+  open is listed in §7, "What slirp4netns's confinement does not stop".
+
+* Expected
+
+  The floor is 4.9.5, or the first release that fixes every guest-reachable
+  hole known at the time, once the pinned nixpkgs ships it.
+
+* Fix
+
+  1. Bump the nixpkgs pin to one whose libslirp is 4.9.5 or newer.
+  2. In one change, raise =LIBSLIRP_VERSION_FLOOR= to 4.9.5 and update:
+     - the §3 prerequisite and the §7 bullet "Over a libslirp with the known
+       holes fixed" in =specs/Sandboxing/Local-Sandboxing-on-Linux.md=;
+     - =slirp4netns_with_an_old_libslirp_refuses_the_launch=, which must
+       then refuse 4.9.1.
+
+  A distribution that backports the fixes without changing the version
+  keeps the escape it has today: =accept-libslirp-versions= in the
+  root-owned =/etc/agent-harbor/slirp4netns.toml=.

@@ -57,7 +57,9 @@ The patch has been formatted with `rustfmt` (`style_edition = "2024"`). It has
    - the `ah-cli` tests that launch Linux sandboxes with an LLM endpoint
      (`just test-rust-package ah-cli`)
    - `just lint-rust`
-3. Delete `fleet/` in the same commit.
+3. Delete `fleet/` in the same commit, and update the sentence of
+   `specs/Sandboxing/Local-Sandboxing-on-Linux.md` §7 ("Private destinations")
+   that names this patch as not yet built.
 
 ## Gates the fleet must also run
 
