@@ -96,7 +96,7 @@ fn user_document_component(user_id: &str) -> Result<String, ServerError> {
 fn multi_tenant_preferences_path(
     config: &ServerConfig,
     tenant_ctx: &TenantContext,
-    principal: &AuthenticatedTenantPrincipal,
+    user_id: Option<&str>,
 ) -> Result<PathBuf, ServerError> {
     let storage_root = if let Some(recordings_dir) = &config.recordings_dir {
         recordings_dir.join("user-preferences")
@@ -114,7 +114,7 @@ fn multi_tenant_preferences_path(
             .join("user-preferences")
     };
 
-    let component = match principal.user_id.as_deref() {
+    let component = match user_id {
         Some(user_id) => user_document_component(user_id)?,
         None => OWNER_DOCUMENT.to_string(),
     };
@@ -131,8 +131,33 @@ fn preferences_path(
 ) -> Result<PathBuf, ServerError> {
     match config.deployment_mode {
         DeploymentMode::SingleUser => single_user_preferences_path(),
-        DeploymentMode::MultiTenant => multi_tenant_preferences_path(config, tenant_ctx, principal),
+        DeploymentMode::MultiTenant => {
+            multi_tenant_preferences_path(config, tenant_ctx, principal.user_id.as_deref())
+        }
     }
+}
+
+/// The preferences of user `user_id` of `tenant_ctx` (`None`: the deployment
+/// owner's document), as [`read_preferences`] reads a caller's own; defaults
+/// when there are none. For a server-side reader acting for that user, such
+/// as the consent of a feedback request that names no session (q7): a
+/// single-user server has one document, the owner's.
+pub(crate) fn read_preferences_of(
+    config: &ServerConfig,
+    tenant_ctx: &TenantContext,
+    user_id: Option<&str>,
+) -> Result<UserPreferences, ServerError> {
+    let path = match config.deployment_mode {
+        DeploymentMode::SingleUser => single_user_preferences_path()?,
+        DeploymentMode::MultiTenant => multi_tenant_preferences_path(config, tenant_ctx, user_id)?,
+    };
+    if !path.exists() {
+        return Ok(UserPreferences::default());
+    }
+    let data = std::fs::read_to_string(&path)
+        .map_err(|e| ServerError::Internal(format!("Failed to read preferences file: {}", e)))?;
+    serde_json::from_str(&data)
+        .map_err(|e| ServerError::Internal(format!("Failed to parse preferences file: {}", e)))
 }
 
 /// Read the current preferences from disk, returning defaults when the file
@@ -214,6 +239,55 @@ fn merge_voice_preferences(
     }
 }
 
+/// The default auto-answer set when the user has not set one (q7, the
+/// operator, 2026-12-10): `all` without `product-decisions`, so a Manager
+/// starts with broad rights the user narrows or widens.
+pub(crate) const DEFAULT_AUTO_ANSWER: [&str; 4] =
+    ["questions", "permissions", "feedback", "continue"];
+
+/// The categories a default auto-answer set may name: the auto-answer
+/// categories (`specs/Agent-Question-Automation.md` § Category values) and
+/// `continue`, which that table also lists.
+fn is_auto_answer_category(name: &str) -> bool {
+    let name = name.trim().to_lowercase().replace('_', "-");
+    name == "continue" || name.parse::<ah_domain_types::AutoAnswerCategory>().is_ok()
+}
+
+/// Refuse a default auto-answer set naming something that is not a category,
+/// naming each one.
+pub(crate) fn validate_default_auto_answer(set: &[String]) -> Result<(), String> {
+    let unknown: Vec<&str> = set
+        .iter()
+        .map(String::as_str)
+        .filter(|name| !is_auto_answer_category(name))
+        .collect();
+    if unknown.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "manager_default_auto_answer names {} that {} not an auto-answer category: {}",
+            if unknown.len() == 1 {
+                "a value"
+            } else {
+                "values"
+            },
+            if unknown.len() == 1 { "is" } else { "are" },
+            unknown.join(", ")
+        ))
+    }
+}
+
+/// Whether the user's default auto-answer set (`preferences`, or the default
+/// when it is unset) lets a Manager answer a feedback request that names no
+/// session: it names `feedback` or `all`, and not only `none`.
+pub(crate) fn default_set_allows_feedback(preferences: &UserPreferences) -> bool {
+    let set: Vec<String> = match preferences.manager_default_auto_answer.as_deref() {
+        Some(set) => set.iter().map(|name| name.trim().to_lowercase()).collect(),
+        None => DEFAULT_AUTO_ANSWER.iter().map(|name| (*name).to_string()).collect(),
+    };
+    set.iter().any(|name| name == "feedback" || name == "all")
+}
+
 fn merge_preferences(existing: &mut UserPreferences, incoming: UserPreferences) {
     if incoming.auto_show_inbox.is_some() {
         existing.auto_show_inbox = incoming.auto_show_inbox;
@@ -229,6 +303,9 @@ fn merge_preferences(existing: &mut UserPreferences, incoming: UserPreferences) 
     }
     if incoming.show_real_cost.is_some() {
         existing.show_real_cost = incoming.show_real_cost;
+    }
+    if incoming.manager_default_auto_answer.is_some() {
+        existing.manager_default_auto_answer = incoming.manager_default_auto_answer;
     }
     if let Some(voice_preferences) = incoming.voice_preferences {
         merge_voice_preferences(&mut existing.voice_preferences, voice_preferences);
@@ -276,6 +353,9 @@ pub async fn update_preferences(
 ) -> ServerResult<Json<UserPreferences>> {
     // A poisoned lock only means another request panicked mid-update; the
     // guarded state is the file system, so continuing is safe.
+    if let Some(set) = body.preferences.manager_default_auto_answer.as_deref() {
+        validate_default_auto_answer(set).map_err(ServerError::BadRequest)?;
+    }
     let _guard = WRITE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut existing = read_preferences(&state.config, &tenant_ctx, &principal)?;
     merge_preferences(&mut existing, body.preferences);
@@ -346,18 +426,11 @@ mod tests {
         let owner = multi_tenant_preferences_path(
             &config,
             &tenant,
-            &AuthenticatedTenantPrincipal::default(),
+            AuthenticatedTenantPrincipal::default().user_id.as_deref(),
         )
         .expect("owner path");
-        let user = multi_tenant_preferences_path(
-            &config,
-            &tenant,
-            &AuthenticatedTenantPrincipal {
-                user_id: Some("deployment-owner".to_string()),
-                role: None,
-            },
-        )
-        .expect("user path");
+        let user = multi_tenant_preferences_path(&config, &tenant, Some("deployment-owner"))
+            .expect("user path");
         let org = tenant.org_id().as_str().to_string();
         assert_eq!(
             owner,
@@ -386,7 +459,8 @@ mod tests {
             user_id: Some("alice".to_string()),
             role: None,
         };
-        let path = multi_tenant_preferences_path(&config, &tenant, &principal).expect("path");
+        let path = multi_tenant_preferences_path(&config, &tenant, principal.user_id.as_deref())
+            .expect("path");
         // A directory where the document belongs makes the rename fail.
         std::fs::create_dir_all(&path).expect("directory in place of the document");
         let prefs = UserPreferences::default();
@@ -421,6 +495,60 @@ mod tests {
         ));
     }
 
+    /// q7's default auto-answer set: unset means `questions`, `permissions`,
+    /// `feedback` and `continue`, so a request with no session may be
+    /// answered; a set the user narrows without `feedback` (or `none`) may
+    /// not; `all` may.
+    ///
+    /// Fails if the unset default is read as no consent, or if a narrowed set
+    /// still lets the Manager answer.
+    #[test]
+    fn the_default_auto_answer_set_is_broad_until_the_user_narrows_it() {
+        let with = |set: Option<&[&str]>| UserPreferences {
+            manager_default_auto_answer: set.map(|set| set.iter().map(|s| s.to_string()).collect()),
+            ..UserPreferences::default()
+        };
+        assert!(default_set_allows_feedback(&with(None)));
+        assert!(default_set_allows_feedback(&with(Some(&["feedback"]))));
+        assert!(default_set_allows_feedback(&with(Some(&["All"]))));
+        assert!(!default_set_allows_feedback(&with(Some(&[
+            "questions",
+            "continue"
+        ]))));
+        assert!(!default_set_allows_feedback(&with(Some(&["none"]))));
+        assert!(!default_set_allows_feedback(&with(Some(&[]))));
+    }
+
+    /// A `PUT` of a default auto-answer set takes the auto-answer categories
+    /// and `continue`, and refuses anything else, naming each value.
+    ///
+    /// Fails if a typo is stored (and silently consents to nothing), or if a
+    /// real category such as `product-decisions` is refused.
+    #[test]
+    fn the_default_auto_answer_set_takes_only_categories() {
+        let set = |names: &[&str]| names.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(
+            validate_default_auto_answer(&set(&[
+                "questions",
+                "permissions",
+                "feedback",
+                "continue",
+                "product_decisions",
+                "safety-prompts",
+                "all",
+                "none",
+            ]))
+            .is_ok()
+        );
+        let refused = validate_default_auto_answer(&set(&["feedback", "feedbak", "everything"]))
+            .expect_err("unknown values are refused");
+        assert!(
+            refused.contains("feedbak") && refused.contains("everything"),
+            "{refused}"
+        );
+        assert!(!refused.contains("feedback,"), "{refused}");
+    }
+
     #[test]
     #[serial_test::parallel(env)]
     fn merge_preferences_merges_voice_preferences_field_by_field() {
@@ -430,6 +558,7 @@ mod tests {
             theme: Some("dark".to_string()),
             open_ide_preference: Some(OpenIdePreference::Cursor),
             show_real_cost: Some(false),
+            manager_default_auto_answer: Some(vec!["questions".to_string()]),
             voice_preferences: Some(UserVoicePreferences {
                 audio_mode: Some(VoiceAudioModePreference::AlwaysOn),
                 tts_engine_id: Some("fixture-tts".to_string()),
