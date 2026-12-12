@@ -18,9 +18,12 @@
 //!
 //! - [`SocketFilter`]: a seccomp filter installed on slirp4netns before it
 //!   execs, so it covers the whole process tree from its first instruction.
-//!   `socket(2)` may create `AF_INET` and `AF_INET6` sockets only (all
-//!   slirp4netns and libslirp create without `--api-socket`, which a launch
-//!   never passes), `socketpair(2)` only the `AF_UNIX` `SOCK_STREAM` pair
+//!   `socket(2)` may create `AF_INET` sockets only (all slirp4netns and
+//!   libslirp create without `--api-socket` and `--enable-ipv6`, which a
+//!   launch never passes: libslirp then drops every IPv6 packet before it
+//!   makes a socket for one, `ip6_input` in its `ip6_input.c`, so an
+//!   `AF_INET6` socket could only serve a slirp4netns turned against its
+//!   host), `socketpair(2)` only the `AF_UNIX` `SOCK_STREAM` pair
 //!   slirp4netns hands its tap helper (a datagram pair could still be
 //!   `sendto`'d to any Unix datagram path), `io_uring` (which can create and
 //!   connect sockets without `socket(2)`), the keyring calls (the launcher
@@ -134,41 +137,29 @@ const DENIED_SYSCALLS: [libc::c_long; 11] = [
     libc::SYS_process_vm_writev,
 ];
 
-/// The options libslirp sets (`slirp_socket_set_*` in its `util.h`,
-/// `tcp_fconnect`, `udp_output`, `icmp_send`), by level: every other
-/// `setsockopt(2)` fails with `EPERM`. Among those refused: `IP_OPTIONS` and
-/// `IPV6_RTHDR` (a source route sends a connection to the host through its
+/// The options libslirp sets on its IPv4 sockets (`slirp_socket_set_*` in
+/// its `util.h`, `tcp_fconnect`, `udp_output`, `icmp_send`), by level: every
+/// other `setsockopt(2)` fails with `EPERM`. Among those refused:
+/// `IP_OPTIONS` (a source route sends a connection to the host through its
 /// first hop, whatever the checked destination), `SO_BINDTODEVICE` and
-/// `SO_MARK` (another route), and the SCTP and MPTCP options that connect
-/// through `setsockopt(2)`.
-const SETSOCKOPT_ALLOWED: [(libc::c_int, &[libc::c_int]); 4] = [
+/// `SO_MARK` (another route), the SCTP and MPTCP options that connect through
+/// `setsockopt(2)`, and every IPv6 option, `IPV6_RTHDR` among them (there is
+/// no IPv6 socket to set one on: see [`SocketFilter`]).
+const SETSOCKOPT_ALLOWED: [(libc::c_int, &[libc::c_int]); 3] = [
     (libc::SOL_SOCKET, &[libc::SO_REUSEADDR, libc::SO_OOBINLINE]),
     (libc::IPPROTO_TCP, &[libc::TCP_NODELAY]),
     (
         libc::IPPROTO_IP,
         &[libc::IP_TTL, libc::IP_RECVERR, libc::IP_RECVTTL],
     ),
-    (
-        libc::IPPROTO_IPV6,
-        &[
-            libc::IPV6_V6ONLY,
-            libc::IPV6_UNICAST_HOPS,
-            libc::IPV6_RECVERR,
-        ],
-    ),
 ];
 
 /// The `socket(2)` protocols slirp4netns and libslirp ask for: the family's
-/// default (0), TCP, UDP and the ICMP echo ("ping") sockets. Every other
+/// default (0), TCP, UDP and the ICMP echo ("ping") socket. Every other
 /// fails with `EPROTONOSUPPORT`: SCTP and MPTCP connect through
 /// `setsockopt(2)`, out of the broker's sight.
-const SOCKET_PROTOCOLS: [libc::c_int; 5] = [
-    0,
-    libc::IPPROTO_TCP,
-    libc::IPPROTO_UDP,
-    libc::IPPROTO_ICMP,
-    libc::IPPROTO_ICMPV6,
-];
+const SOCKET_PROTOCOLS: [libc::c_int; 4] =
+    [0, libc::IPPROTO_TCP, libc::IPPROTO_UDP, libc::IPPROTO_ICMP];
 
 /// Where a jump of [`Insn`] lands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -319,13 +310,13 @@ fn socket_filter_insns(arch: u32) -> Vec<Insn> {
         Insn::Load(seccomp_data_arg_low(1)),
         Insn::And(libc::SECCOMP_FILTER_FLAG_NEW_LISTENER as u32),
         Insn::JumpEq(0, To(Label::Allow), To(Label::Denied)),
-        // socket(2): the family, `args[0]`, then the type (flags aside) and
-        // the protocol.
+        // socket(2): the family, `args[0]` (IPv4 alone: slirp4netns runs
+        // without `--enable-ipv6`), then the type (flags aside) and the
+        // protocol.
         Insn::Mark(Label::Socket),
         Insn::Load(seccomp_data_arg_low(0)),
-        Insn::JumpEq(libc::AF_INET as u32, To(Label::SocketType), Next),
         Insn::JumpEq(
-            libc::AF_INET6 as u32,
+            libc::AF_INET as u32,
             To(Label::SocketType),
             To(Label::NoFamily),
         ),
@@ -949,11 +940,11 @@ mod tests {
         raw(unsafe { libc::socketpair(family, kind, 0, pair.as_mut_ptr()) }.into())
     }
 
-    /// slirp4netns keeps what it creates: its `AF_INET` and `AF_INET6`
-    /// sockets and the `AF_UNIX` stream pair of its tap helper.
+    /// slirp4netns keeps what it creates: its `AF_INET` sockets and the
+    /// `AF_UNIX` stream pair of its tap helper.
     #[test]
     fn socket_filter_lets_slirp4netns_create_what_it_uses() {
-        let ops: [(&str, Op); 5] = [
+        let ops: [(&str, Op); 4] = [
             ("AF_INET stream", || {
                 socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_NONBLOCK)
             }),
@@ -966,9 +957,6 @@ mod tests {
                     unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, libc::IPPROTO_ICMP) }
                         .into(),
                 )
-            }),
-            ("AF_INET6 datagram", || {
-                socket(libc::AF_INET6, libc::SOCK_DGRAM)
             }),
             ("AF_UNIX stream pair", || {
                 socketpair(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC)
@@ -983,10 +971,13 @@ mod tests {
     }
 
     /// Every other family fails with `EAFNOSUPPORT`: Unix sockets (path and
-    /// abstract alike), netlink, packet and vsock among them.
+    /// abstract alike), IPv6, netlink, packet and vsock among them. (A kernel
+    /// without IPv6 refuses `AF_INET6` itself, with the same errno; the
+    /// program's own answer is checked in
+    /// `socket_filter_program_refuses_ipv6_on_any_kernel`.)
     #[test]
     fn socket_filter_refuses_unix_and_other_families() {
-        let ops: [(&str, Op, bool); 6] = [
+        let ops: [(&str, Op, bool); 8] = [
             (
                 "AF_UNIX stream",
                 || socket(libc::AF_UNIX, libc::SOCK_STREAM),
@@ -1001,6 +992,16 @@ mod tests {
                 "AF_UNIX seqpacket",
                 || socket(libc::AF_UNIX, libc::SOCK_SEQPACKET),
                 true,
+            ),
+            (
+                "AF_INET6 stream",
+                || socket(libc::AF_INET6, libc::SOCK_STREAM),
+                false,
+            ),
+            (
+                "AF_INET6 datagram",
+                || socket(libc::AF_INET6, libc::SOCK_DGRAM),
+                false,
             ),
             (
                 "AF_NETLINK",
@@ -1280,10 +1281,13 @@ mod tests {
     }
 
     /// The options libslirp sets go through unchanged; a source route, a
-    /// bound device, a mark and a Nagle-free cork do not (audit #464).
+    /// bound device, a mark, SCTP's options and every IPv6 option do not
+    /// (SEC-464). The IPv6 options are set on an IPv4 socket, the only kind
+    /// there is under the filter: the kernel would answer `ENOPROTOOPT`, so
+    /// `EPERM` is the filter's.
     #[test]
     fn socket_filter_lets_through_only_the_options_libslirp_sets() {
-        let allowed: [(&str, Op); 5] = [
+        let allowed: [(&str, Op); 3] = [
             ("SO_REUSEADDR", || {
                 set_option(libc::AF_INET, libc::SOL_SOCKET, libc::SO_REUSEADDR)
             }),
@@ -1293,18 +1297,12 @@ mod tests {
             ("IP_RECVERR", || {
                 set_option(libc::AF_INET, libc::IPPROTO_IP, libc::IP_RECVERR)
             }),
-            ("IPV6_V6ONLY", || {
-                set_option(libc::AF_INET6, libc::IPPROTO_IPV6, libc::IPV6_V6ONLY)
-            }),
-            ("IPV6_UNICAST_HOPS", || {
-                set_option(libc::AF_INET6, libc::IPPROTO_IPV6, libc::IPV6_UNICAST_HOPS)
-            }),
         ];
         for (name, op) in allowed {
             let (baseline, filtered) = baseline_and_filtered(op);
             assert_eq!(filtered, baseline, "{name}: the filter must not change it");
         }
-        let refused: [(&str, Op); 5] = [
+        let refused: [(&str, Op); 7] = [
             ("IP_OPTIONS", || {
                 set_option(libc::AF_INET, libc::IPPROTO_IP, libc::IP_OPTIONS)
             }),
@@ -1315,7 +1313,13 @@ mod tests {
                 set_option(libc::AF_INET, libc::SOL_SOCKET, libc::SO_MARK)
             }),
             ("IPV6_RTHDR", || {
-                set_option(libc::AF_INET6, libc::IPPROTO_IPV6, libc::IPV6_RTHDR)
+                set_option(libc::AF_INET, libc::IPPROTO_IPV6, libc::IPV6_RTHDR)
+            }),
+            ("IPV6_V6ONLY", || {
+                set_option(libc::AF_INET, libc::IPPROTO_IPV6, libc::IPV6_V6ONLY)
+            }),
+            ("IPV6_UNICAST_HOPS", || {
+                set_option(libc::AF_INET, libc::IPPROTO_IPV6, libc::IPV6_UNICAST_HOPS)
             }),
             ("SOL_SCTP", || set_option(libc::AF_INET, 132, 1)),
         ];
@@ -1337,7 +1341,7 @@ mod tests {
         assert_eq!(filtered, Outcome::Errno(libc::ESOCKTNOSUPPORT), "SOCK_RAW");
         let (_, filtered) = baseline_and_filtered(|| {
             // SAFETY: plain system call.
-            raw(unsafe { libc::socket(libc::AF_INET6, libc::SOCK_SEQPACKET, 0) }.into())
+            raw(unsafe { libc::socket(libc::AF_INET, libc::SOCK_SEQPACKET, 0) }.into())
         });
         assert_eq!(
             filtered,
@@ -1354,6 +1358,14 @@ mod tests {
             raw(unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 262) }.into())
         });
         assert_eq!(filtered, Outcome::Errno(libc::EPROTONOSUPPORT), "MPTCP");
+        let (_, filtered) = baseline_and_filtered(|| {
+            // SAFETY: plain system call.
+            raw(
+                unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, libc::IPPROTO_ICMPV6) }
+                    .into(),
+            )
+        });
+        assert_eq!(filtered, Outcome::Errno(libc::EPROTONOSUPPORT), "ICMPv6");
         let (baseline, filtered) = baseline_and_filtered(|| {
             // SAFETY: plain system call.
             raw(unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, libc::IPPROTO_TCP) }.into())
@@ -1391,6 +1403,91 @@ mod tests {
             "a datagram socket connects to the host's loopback"
         );
         assert_eq!(filtered, Outcome::Errno(libc::ENOSYS));
+    }
+
+    /// What `program` answers for `data`, as the kernel's classic BPF
+    /// interpreter would (`seccomp_run_filters`; the instructions
+    /// [`assemble`] emits only).
+    fn run_program(program: &[libc::sock_filter], data: &libc::seccomp_data) -> u32 {
+        // SAFETY: `seccomp_data` is plain data of 64 bytes.
+        let bytes: [u8; 64] = unsafe { std::mem::transmute_copy(data) };
+        let mut accumulator = 0u32;
+        let mut pc = 0usize;
+        loop {
+            let insn = program[pc];
+            let code = u32::from(insn.code);
+            pc += 1;
+            if code == libc::BPF_LD | libc::BPF_W | libc::BPF_ABS {
+                let at = insn.k as usize;
+                accumulator = u32::from_ne_bytes(bytes[at..at + 4].try_into().expect("4 bytes"));
+            } else if code == libc::BPF_ALU | libc::BPF_AND | libc::BPF_K {
+                accumulator &= insn.k;
+            } else if code == libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K {
+                pc += usize::from(if accumulator == insn.k {
+                    insn.jt
+                } else {
+                    insn.jf
+                });
+            } else if code == libc::BPF_JMP | libc::BPF_JGE | libc::BPF_K {
+                pc += usize::from(if accumulator >= insn.k {
+                    insn.jt
+                } else {
+                    insn.jf
+                });
+            } else if code == libc::BPF_RET | libc::BPF_K {
+                return insn.k;
+            } else {
+                panic!("instruction {code:#x} is not one `assemble` emits");
+            }
+        }
+    }
+
+    /// The program itself refuses an `AF_INET6` socket with `EAFNOSUPPORT`,
+    /// whatever the kernel would answer (a kernel booted without IPv6, as
+    /// some test machines are, refuses it on its own) and keeps `AF_INET`
+    /// ones (SEC-464: slirp4netns runs without `--enable-ipv6`).
+    #[test]
+    fn socket_filter_program_refuses_ipv6_on_any_kernel() {
+        let filter = SocketFilter::new().expect("socket filter");
+        let socket_call = |family: libc::c_int, kind: libc::c_int, protocol: libc::c_int| {
+            // SAFETY: `seccomp_data` is plain data; zero is a valid value.
+            let mut data: libc::seccomp_data = unsafe { std::mem::zeroed() };
+            data.nr = libc::SYS_socket as libc::c_int;
+            data.arch = NATIVE_AUDIT_ARCH.expect("a supported architecture");
+            data.args[0] = family as u64;
+            data.args[1] = kind as u64;
+            data.args[2] = protocol as u64;
+            run_program(&filter.program, &data)
+        };
+        for (kind, protocol) in [
+            (libc::SOCK_STREAM, 0),
+            (libc::SOCK_DGRAM, 0),
+            (libc::SOCK_DGRAM, libc::IPPROTO_ICMPV6),
+            (libc::SOCK_STREAM | libc::SOCK_NONBLOCK, libc::IPPROTO_TCP),
+        ] {
+            assert_eq!(
+                socket_call(libc::AF_INET6, kind, protocol),
+                ret_errno(libc::EAFNOSUPPORT),
+                "AF_INET6 type {kind:#x} protocol {protocol}"
+            );
+            assert_ne!(
+                socket_call(libc::AF_INET, kind, protocol),
+                ret_errno(libc::EAFNOSUPPORT),
+                "AF_INET type {kind:#x} protocol {protocol}"
+            );
+        }
+        assert_eq!(
+            socket_call(libc::AF_INET, libc::SOCK_DGRAM, 0),
+            libc::SECCOMP_RET_ALLOW
+        );
+        assert_eq!(
+            socket_call(libc::AF_INET, libc::SOCK_DGRAM, libc::IPPROTO_ICMP),
+            libc::SECCOMP_RET_ALLOW
+        );
+        assert_eq!(
+            socket_call(libc::AF_UNIX, libc::SOCK_STREAM, 0),
+            ret_errno(libc::EAFNOSUPPORT)
+        );
     }
 
     /// The program assembles, and every label it jumps to is marked.

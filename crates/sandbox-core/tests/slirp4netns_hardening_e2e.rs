@@ -1001,10 +1001,11 @@ fn in_test_network<R: Send>(run: impl FnOnce(&[Destination]) -> R + Send) -> Res
 /// From inside the confinement a launch gives slirp4netns (a fake that execs
 /// this binary's reach probe, standing for a slirp4netns a libslirp bug
 /// turned against its host), TCP, UDP and connected UDP to the host's
-/// loopback, to the cloud metadata service (`169.254.169.254` and
-/// `fd00:ec2::254`) and to another host of its LAN all fail with `EACCES`,
-/// and nothing arrives there; to a public address all three work and arrive
-/// (the control) (audit #464).
+/// loopback, to the cloud metadata service (`169.254.169.254`) and to
+/// another host of its LAN all fail with `EACCES`, and nothing arrives there;
+/// to `fd00:ec2::254` they fail with `EAFNOSUPPORT`, since the socket filter
+/// lets slirp4netns make no IPv6 socket at all; to a public address all
+/// three work and arrive (the control) (SEC-464).
 #[test]
 fn slirp4netns_cannot_reach_the_hosts_loopback_metadata_or_lan() {
     let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -1048,9 +1049,16 @@ fn slirp4netns_cannot_reach_the_hosts_loopback_metadata_or_lan() {
     .expect("the test network");
     let found: BTreeMap<&str, &str> = text.lines().filter_map(|l| l.split_once('=')).collect();
     let refused = format!("errno {}", nix::libc::EACCES);
-    let mut blocked = vec!["loopback", "metadata", "lan"];
+    // An IPv6 destination never reaches the broker: slirp4netns runs without
+    // `--enable-ipv6`, and its socket filter refuses every `AF_INET6` socket.
+    let no_ipv6_socket = format!("errno {}", nix::libc::EAFNOSUPPORT);
+    let mut blocked = vec![
+        ("loopback", &refused),
+        ("metadata", &refused),
+        ("lan", &refused),
+    ];
     if test_network::ipv6_available() {
-        blocked.push("metadata6");
+        blocked.push(("metadata6", &no_ipv6_socket));
     } else {
         // Named, not silent: the skip record lists this half as not run.
         ci_skip_tracker::record_skipped_test(
@@ -1059,11 +1067,11 @@ fn slirp4netns_cannot_reach_the_hosts_loopback_metadata_or_lan() {
              address; the policy's unit tests cover fd00:ec2::254",
         );
     }
-    for name in blocked {
+    for (name, refusal) in blocked {
         for kind in ["tcp", "udp", "udpc"] {
             assert_eq!(
                 found.get(format!("inet_{name}_{kind}").as_str()),
-                Some(&refused.as_str()),
+                Some(&refusal.as_str()),
                 "{kind} to the {name} destination must be refused: {text}"
             );
         }
