@@ -1,0 +1,159 @@
+#+TITLE: Copy-up hands a lower-layer directory to whoever copies it, so any user may chmod another user's directory and then remove what it holds
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-12
+  :observed_in: agent-harbor @ 1cdacff5a
+  :area: crates/agentharborfs-core/src/vfs.rs (=copy_up_from_lower_in_branch=, =ensure_overlay_copy_up=, =set_mode=, =sanitize_mode_change=, =check_lower_object_removal=)
+  :spec: specs/AgentHarborFS/AgentHarborFS.md § Security and Access Control, § Metadata Initialization in Overlay Mode
+  :kind: security
+  :severity: medium
+  :source: agentharborfs-core three-bug task, item 3 (lower-layer deletes skip the parent check), follow-up, 2026-12-12
+  :END:
+
+* Observed
+
+  =copy_up_from_lower_in_branch= gives the copy of a lower-layer object to
+  the calling process's user whenever that user does not own the object
+  (=vfs.rs:2927-2935@1cdacff5a=):
+
+  #+begin_example
+  let (effective_uid, effective_gid) = match &user_opt {
+      Some(user) if user.uid != attrs.uid => (user.uid, user.gid),
+      _ => (attrs.uid, attrs.gid),
+  };
+  #+end_example
+
+  =set_mode= copies the object up first (=ensure_overlay_copy_up=,
+  =vfs.rs:15260=) and only then asks =sanitize_mode_change= whether the
+  caller owns it (=vfs.rs:16765-16767=), which the copy now says it does.
+  So a process may change the mode of a lower-layer directory another user
+  owns, make it writable, and then remove what it holds: the parent check
+  that =34c46f7a9= and =1cdacff5a= gave the removal of a lower-only object
+  (=check_lower_object_removal=, =vfs.rs:18079=) judges the directory by
+  its copy, which is the caller's.
+
+  Both overlay modes do it. In an interpose session an =unlink= alone is
+  refused, since its copy-up (=copy_up_for_move= →
+  =register_lower_copyup_node= → =register_fd_node=, =vfs.rs:2649=) keeps
+  the host's owner; but =set_mode= takes the generic copy-up, which does
+  not. Outside an interpose session every copy-up re-owns, so a removal
+  copies the directory up as the caller's own and the parent check refuses
+  only what the directory's mode refuses its owner too (0555, 0600).
+
+  The removal changes only the branch (a whiteout), never the host; what
+  the branch hands back (its export, a merge) no longer has the object.
+
+* Expected
+
+  The spec: "On copy-up, initial *mode/owner/ACLs* are cloned from the
+  lower entry", and "When an upper entry is created by *copy-up*,
+  AgentHarborFS initializes: =owner_uid=, =owner_gid=, =mode= [...] *from
+  the lower object* [...], then applies the operation's requested changes";
+  "*Access checks* on unmodified paths use *lower metadata*"
+  (=specs/AgentHarborFS/AgentHarborFS.md:264-277=). A =chmod= by a user who
+  owns neither the object nor appropriate privileges fails =EPERM=
+  (<https://pubs.opengroup.org/onlinepubs/9799919799/functions/chmod.html>),
+  and copying the object up does not change who owns it.
+
+* Evidence
+
+  A probe at =1cdacff5a= (runner root, so the lower tree is root's):
+
+  #+begin_example
+  interpose session, shared 0755, caller 4242:
+    chmod(shared, 0777) = Ok(())   stat(shared) = uid 4242, mode 0777
+    unlink(shared/victim.txt) = Ok(())   stat afterwards = NotFound
+  overlay without interpose, locked 0555, caller 1000:
+    chmod(/locked, 0777) = Ok(())   stat(/locked) = uid 1000, mode 0777
+    unlink(/locked/victim.txt) = Ok(())
+  #+end_example
+
+* Suggested direction
+
+  The re-own has a reason, in its comment: a daemon running as root serving
+  a non-root user's workspace, whose lower directories are root's or
+  "otherwise foreign-owned", should leave the workspace writable. That is
+  an owner decision between:
+
+  - cloning the owner as the spec says, as the interposed copy-up already
+    does, and serving the case the comment names some other way (for
+    example, taking the workspace's own uid as the lower objects' owner
+    when the lower layer is the daemon's, not by handing every copy to
+    whoever makes it);
+  - re-owning only objects of the daemon's own uid, never another user's;
+  - keeping the re-own and amending the spec to say that the permission
+    checks of lower-layer objects are advisory outside interpose sessions,
+    and closing the =set_mode= route inside them.
+
+  The controls in =src/tests/lower_delete_permissions.rs= that remove a
+  lower object from a 0755 directory the runner owns
+  (=a_lower_file_in_a_writable_directory_is_removed_from_the_view_only=,
+  =a_lower_directory_in_a_writable_directory_is_removed_from_the_view_only=)
+  pass because of the re-own, when the caller (uid 1000) is not the runner;
+  a fix of the first or second kind changes what they may expect.
+
+* Related
+
+  - =34c46f7a9= fix(agentharborfs-core): check the parent directory before
+    deleting a lower-layer file
+  - =1cdacff5a= fix(agentharborfs-core): check every removal of a
+    lower-layer object
+
+* Confirmation
+
+  The test below, =an_interposed_chmod_of_a_directory_another_user_owns_is_refused=
+  in =crates/agentharborfs-core/src/tests/lower_delete_permissions.rs=,
+  demonstrates the weakness and so is kept here as a patch, not committed.
+  A fix flips it.
+
+  Applies to =1cdacff5a=:
+
+  #+begin_src diff
+  diff --git a/crates/agentharborfs-core/src/tests/lower_delete_permissions.rs b/crates/agentharborfs-core/src/tests/lower_delete_permissions.rs
+  index 627d84e80c0874be31f7c78e30951eea1f007c6c..07b80329728424bde5b2dc691ae1c4645781a32a 100644
+  --- a/crates/agentharborfs-core/src/tests/lower_delete_permissions.rs
+  +++ b/crates/agentharborfs-core/src/tests/lower_delete_permissions.rs
+  @@ -480,3 +480,29 @@ fn an_interposed_removal_by_the_owner_removes_the_objects_from_the_view() {
+           assert!(empty.is_dir(), "the host's directory is gone");
+       }
+   }
+  +
+  +/// Another user may not change the mode of the runner's directory (POSIX
+  +/// `chmod(2)`, `EPERM`), so may not make it writable to remove what it
+  +/// holds: copying the directory up does not hand it to whoever copies it.
+  +#[test]
+  +fn an_interposed_chmod_of_a_directory_another_user_owns_is_refused() {
+  +    let s = Interposed::new(Interposed::other_than_runner(), 0o755);
+  +    let shared = s.path("shared");
+  +    let result = s.core.set_mode(&s.pid, &shared, 0o777);
+  +    assert!(
+  +        matches!(result, Err(FsError::OperationNotPermitted)),
+  +        "chmod of the runner's directory by another user: {result:?}"
+  +    );
+  +    let attrs = s.core.getattr(&s.pid, &shared).expect("getattr");
+  +    assert_eq!(
+  +        (attrs.uid, attrs.mode_bits & 0o7777),
+  +        (Interposed::runner(), 0o755),
+  +        "the directory's owner and mode after the refused chmod"
+  +    );
+  +    let result = s.core.unlink(&s.pid, &s.path("shared/victim.txt"));
+  +    assert!(
+  +        matches!(result, Err(FsError::AccessDenied)),
+  +        "unlink in the runner's directory after the chmod: {result:?}"
+  +    );
+  +    s.assert_kept("shared/victim.txt");
+  +}
+  #+end_src
+
+  Run on 2026-12-12, Linux x86_64 (cloud container, rustup stable 1.97.0,
+  no dev shell), at =1cdacff5a= with the patch applied:
+
+  #+begin_example
+  $ timeout 900 cargo test -p agentharborfs-core --lib -- tests::lower_delete_permissions::an_interposed_chmod
+  test tests::lower_delete_permissions::an_interposed_chmod_of_a_directory_another_user_owns_is_refused ... FAILED
+  panicked at crates/agentharborfs-core/src/tests/lower_delete_permissions.rs:492:5:
+  chmod of the runner's directory by another user: Ok(())
+  test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 428 filtered out
+  #+end_example
