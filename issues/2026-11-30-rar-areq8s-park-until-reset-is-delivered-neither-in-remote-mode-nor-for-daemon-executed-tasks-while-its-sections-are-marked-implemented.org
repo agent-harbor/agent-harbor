@@ -136,6 +136,16 @@
   remote-path test under * Confirmation cover it; the fix's test adds a
   daemon restart between the intent and the reset.
 
+  2026-12-04: a third review (deep-think review of the remote-llm-proxy
+  cluster, batch x007) raised it again with a concrete case: Claude Code's
+  only permitted account resets in ten minutes, inside the fifteen-minute
+  wait-out threshold but beyond the 328-second hold limit, so the =429= is
+  passed on. Its independent reader found the =park= bullet and its =☐=
+  status line unchanged at =6ec3aadea4=. It adds one variant to the
+  remote-path test: the account binding changes (an operator switch, or the
+  account is removed) while the session is parked, and the session resumes
+  under the binding current at the reset, never the stale one.
+
 * Related
 
   - [[file:2026-11-04-a-remote-mode-claude-session-met-its-5-hour-limit-without-a-switch-and-nothing-records-why.org][2026-11-04 remote-mode limit without a switch]] (decision Q114).

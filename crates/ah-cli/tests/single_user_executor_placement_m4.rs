@@ -207,7 +207,14 @@ fn agent_start(hub: &Hub, root: &Path, extra: &[&str], log: &mut TestLog) -> Res
     std::fs::create_dir_all(&workspace)?;
     let mut command = Command::new(ah_bin());
     command
-        .args(["agent", "start", "--agent", AGENT, "--non-interactive"])
+        .args([
+            "agent",
+            "start",
+            "--no-sandbox",
+            "--agent",
+            AGENT,
+            "--non-interactive",
+        ])
         .args(["--prompt", "Self-Hosted-Fleet M4 placement probe"])
         .args(["--output-format", "json"])
         .arg("--cwd")
@@ -765,6 +772,7 @@ async fn test_placed_session_recording_reaches_oss_hub() -> Result<()> {
         &[
             "agent",
             "start",
+            "--no-sandbox",
             "--server",
             "hub-m5",
             "--executor",

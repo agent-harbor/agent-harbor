@@ -2,6 +2,45 @@
 
 <!-- cspell:words agentharborfs remount remounting subagent subagents vacuity wireframing -->
 
+## Authoritative Requirements
+
+Namespace `AHLIB`.
+
+<a id="ahlib-areq1"></a>
+
+### AHLIB-AREQ1: ah-lib carries world data, updated independently of Agent Harbor releases behind a stable, versioned contract `[status:approved]`
+
+Stated by the operator on 2026-12-08:
+
+> "I've recently asked for a new type of resource to be added which updates
+> independently of agent harbor. This are data file that describe the reality
+> of the world outside of agent harbor. Our browser automation scripts can also
+> fall under this resource. ... I think it should be part of ah-lib (or ah-lib
+> is this resource - there is little downside to updating prompts and scripts
+> as long as we have a stable contract between agent harbor and ah-lib)"
+
+and, the same day:
+
+> "Capability facts stemming directly from the software code stay in our static
+> model. But what are the latest models of the upstream LLM providers and their
+> prices changes over time, so it belongs to this new resource."
+
+ah-lib carries **world data**: data files describing the world outside Agent
+Harbor, such as the upstream LLM providers' current models and their prices,
+and browser-automation scripts. World data is updated independently of Agent
+Harbor releases, behind a stable, versioned contract between Agent Harbor and
+ah-lib: each data kind has a schema version, and Agent Harbor refuses a schema
+version it does not know and reports it, never guessing at its meaning. Facts
+that stem from an agent's own code stay in the
+[Agent Capability Model](../Agent-Capability-Model.md#configuration-facet)'s
+static records.
+
+Rationale: the providers' models and prices change over time, independently
+of Agent Harbor's releases (the operator's words above).
+
+Observed when it holds: a provider's new model or price reaches a running
+Agent Harbor by updating ah-lib alone.
+
 ## 1. Overview & Purpose
 
 The **Agent Harbor Standard Library (`ah-lib`)** is the canonical collection of runtime assets, prompt topologies, reference guides, procedural skills, and executable loop drivers shipped with Agent Harbor. It forms the foundational operating environment for both autonomous third-party agents (Claude Code, Codex, OpenCode, Gemini, Cursor) and the higher-level orchestration loops.
@@ -14,7 +53,7 @@ This document specifies the architecture, directory topology, delivery mechanism
 
 ## 2. Directory Topology & Resource Taxonomy
 
-`ah-lib` resources are organized into three distinct operational classes:
+`ah-lib` resources are organized into four distinct operational classes:
 
 ```
 ah-lib/
@@ -85,6 +124,9 @@ ah-lib/
 ├── extras/                                # First-class bundled extensions
 │   └── figma-wireframing/                 # Shipped Figma MCP + credential mapping + skill
 │
+├── world-data/                            # World data (AHLIB-AREQ1), one directory per data kind (§5)
+│   └── providers/                         # Provider model catalogs: <provider>.toml
+│
 └── loops/                                 # Generalized Workflow Engine loop drivers (TypeScript)
     ├── milestone-execution.ts             # Core supervision, review, and coordination driver
     ├── smart/                             # Manager-injected judgment loop
@@ -104,6 +146,7 @@ ah-lib/
 | **Control & Persona Assets**       | Define agent operating identities, invariant rules, and ephemeral task parameters. | `roles/`, `workflows/`, `review-agents/` | LLM APIs & Agent CLI launchers          |
 | **Reference & Educational Assets** | Authoritative guidelines, format schemas, and procedural instructions.             | `guides/`, `skills/`, `specs/`           | Agents via file-reading tools           |
 | **Executable Orchestration Code**  | Deterministic TypeScript loop engines and workflow routers.                        | `loops/`, `workflows/*.ts`               | Generalized Workflow Engine (`ah exec`) |
+| **World Data**                     | Versioned data describing the world outside Agent Harbor (AHLIB-AREQ1, §5).        | `world-data/`                            | Agent Harbor's world-data loader        |
 
 ---
 
@@ -164,7 +207,65 @@ Agent Harbor maintains a clear distinction between standard library assets and d
 
 ---
 
-## 5. Program Mode: Ready-to-Run Scaffold Project
+## 5. World Data (`world-data/`)
+
+Serves: AHLIB-AREQ1.
+
+World data is the part of `ah-lib` that Agent Harbor reads as data: facts
+about the world outside Agent Harbor that change on the world's schedule, not
+on Agent Harbor's. Each **data kind** is one directory under `world-data/` with
+one schema. The kind defined today is `providers/`, the provider model
+catalogs. Browser-automation scripts are world data too (AHLIB-AREQ1); they
+become a data kind of their own, with their own schema, when they move into
+`ah-lib`.
+
+### The contract
+
+- **Schema identifier and version in every file.** Each file names its data
+  kind (`schema`, e.g. `provider-models`) and that kind's schema version
+  (`schema-version`, an integer). A change that a reader of the previous
+  version can ignore (a new optional field) keeps the version; any other
+  change is a new version.
+- **An unknown version is refused and reported, never guessed at.** A file
+  whose schema or schema version the running Agent Harbor does not read, or
+  that does not parse, is not used. The operation that needed it reports the
+  file, its schema and version and the versions this Agent Harbor reads (for
+  the model tiers, a launch report line), and the data that file would have
+  replaced stays in effect: the same file from the next layer down the overlay
+  chain, ending at the copy embedded in the release.
+- **Read through the ah-lib overlay chain.** World data is read through the
+  ah-lib overlay chain the trusted configuration layers select
+  ([Packaging.md § Customization](../Packaging.md#customization),
+  [Configuration.md § `[ah-lib]` Section](../Configuration.md#ah-lib-section)),
+  like every other `ah-lib://` asset. Every use reads the current files, so a
+  catalog updated in an overlay or in the selected `ah-lib` directory applies
+  from its next use, with no Agent Harbor rebuild or release.
+- **Each fact carries its date and source.** A fact (a model, its tier, its
+  price) records when it was last checked (`as-of`, a date) and where it was
+  read (`source`: a URL, or the installed artifact it came from, such as a
+  harness's own model catalog file).
+- **Each catalog states its refresh interval.** A catalog names how often its
+  facts must be rechecked (`refresh-interval-days`). The world-data freshness
+  check reports a catalog holding a fact whose `as-of` is older than that
+  interval. Stale data stays in use; the check only reports it.
+
+### Provider model catalogs (`world-data/providers/<provider>.toml`)
+
+One file per upstream LLM provider (schema `provider-models`). It lists the
+provider's current models, each with its price and its `as-of` and `source`,
+and the models that fill each model tier (`fast`, `balanced`, `strongest`), in
+order of preference. The tier resolver of the Shared Agent Configuration reads
+the tiers
+([Session-Settings.md § Model and reasoning effort](../Shared-Agent-Configuration/Session-Settings.md#model-and-reasoning-effort));
+which of those models an agent version can select is a static fact of the
+[Agent Capability Model](../Agent-Capability-Model.md#configuration-facet),
+not world data. For example, the OpenAI catalog's tiers as of 2026-12-08,
+which Codex resolves to: `fast` `gpt-6-luna`, `balanced` `gpt-6.1-sol`,
+`strongest` `gpt-6-astra`.
+
+---
+
+## 6. Program Mode: Ready-to-Run Scaffold Project
 
 In Program Mode (`ah implement --loop=program`), the Manager agent does not author orchestration code from a blank slate. Instead, `prepareAuthoringWorkspace()` scaffolds `.ah/program-authoring/` as a **complete, runnable project**:
 
@@ -209,7 +310,7 @@ Workflows running under `--loop=program` can provide bespoke visual representati
 
 ---
 
-## 6. Retirement of Legacy `--mode=transparent`
+## 7. Retirement of Legacy `--mode=transparent`
 
 All execution of `ah implement` routes strictly through the **Generalized Workflow Engine** (`ah exec implement` / `ah-lib/workflows/implement.ts`).
 
@@ -221,7 +322,7 @@ The legacy `--mode=transparent` flag and the ad-hoc copying of `packages/loop-dr
 
 ---
 
-## 7. Automated Testing Architecture
+## 8. Automated Testing Architecture
 
 Per [**`docs/contributors/Designing-Automated-Tests.md`**](../../docs/contributors/Designing-Automated-Tests.md):
 
@@ -231,13 +332,15 @@ Per [**`docs/contributors/Designing-Automated-Tests.md`**](../../docs/contributo
 
 ---
 
-## 8. Cross-Reference Table
+## 9. Cross-Reference Table
 
 | Topic                                  | Primary Governing Specification                                                                              |
 | -------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
 | **File Inventory & Asset Catalog**     | [`specs/ah-lib/ah-lib-file-inventory.md`](ah-lib-file-inventory.md)                                          |
 | **System Prompt Delivery & Config**    | [`specs/Configuration.md`](../Configuration.md#prompts-section)                                              |
 | **Add-on Tools, MCPs, and Extensions** | [`specs/Extensions.md`](../Extensions.md)                                                                    |
+| **ah-lib Overlay Chain**               | [`specs/Packaging.md`](../Packaging.md#customization)                                                        |
+| **Model Tiers from World Data**        | [`Session-Settings.md`](../Shared-Agent-Configuration/Session-Settings.md#model-and-reasoning-effort)        |
 | **Workflow Step Templates**            | [`specs/Workflows.md`](../Workflows.md)                                                                      |
 | **Long-Horizon Orchestration & Roles** | [`specs/Long-Horizon-Task-Execution.md`](../Long-Horizon-Task-Execution.md)                                  |
 | **Packaging & Distribution**           | [`specs/Packaging.md`](../Packaging.md)                                                                      |

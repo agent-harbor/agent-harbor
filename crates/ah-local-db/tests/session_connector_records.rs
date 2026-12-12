@@ -6,7 +6,7 @@
 //! through the out-of-uid broker", rule 5 and decision 21: "a second
 //! registration for the same session is refused, and no request updates or
 //! deletes it while the session lives"; migration
-//! `20261205001000_session_connector_records`) on both database backends.
+//! `20261208150000_session_connector_records`) on both database backends.
 //!
 //! What it proves: a session's record is written once and read back as
 //! written; a second insert for the same session, with other content, is
@@ -16,7 +16,7 @@
 //! and reopening the database.
 //!
 //! The records are keyed by organization and session (migration
-//! `20261206000100_session_registration_tokens`): another organization's
+//! `20261208150100_session_registration_tokens`): another organization's
 //! record for the same session id is its own row, so it can neither take the
 //! owning organization's place nor leave the owning organization without one.
 //!
@@ -516,17 +516,17 @@ async fn session_connector_record_store_on_postgres() {
 
 /// E2a's migration, then E2b's, as the files the runners apply.
 const E2A_UP_SQLITE: &str =
-    include_str!("../migrations/20261205001000_session_connector_records.up.sql");
+    include_str!("../migrations/20261208150000_session_connector_records.up.sql");
 const E2B_UP_SQLITE: &str =
-    include_str!("../migrations/20261206000100_session_registration_tokens.up.sql");
+    include_str!("../migrations/20261208150100_session_registration_tokens.up.sql");
 const E2B_DOWN_SQLITE: &str =
-    include_str!("../migrations/20261206000100_session_registration_tokens.down.sql");
+    include_str!("../migrations/20261208150100_session_registration_tokens.down.sql");
 const E2A_UP_POSTGRES: &str =
-    include_str!("../migrations/postgres/20261205001000_session_connector_records.up.sql");
+    include_str!("../migrations/postgres/20261208150000_session_connector_records.up.sql");
 const E2B_UP_POSTGRES: &str =
-    include_str!("../migrations/postgres/20261206000100_session_registration_tokens.up.sql");
+    include_str!("../migrations/postgres/20261208150100_session_registration_tokens.up.sql");
 const E2B_DOWN_POSTGRES: &str =
-    include_str!("../migrations/postgres/20261206000100_session_registration_tokens.down.sql");
+    include_str!("../migrations/postgres/20261208150100_session_registration_tokens.down.sql");
 
 /// The rows the re-keying migration must keep: two sessions in two
 /// organizations, both trust classes, both grant values.

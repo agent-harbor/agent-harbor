@@ -160,6 +160,15 @@ fn test_slow_cleanup() {
 /// does (`ah_local_db::connection::deferred_migrations::enable_test_extra_migration`).
 pub const TEST_EXTRA_MIGRATION_ENV: &str = "AH_TEST_EXEC_HANDOVER_EXTRA_MIGRATION";
 
+/// Test hook: the path of a file. While it exists, every database open of
+/// this daemon (any image) holds back the migrations it finds pending, as the
+/// image started as the new build does until its commit; that image's commit
+/// still applies them. A test stands in this way for a previous build that
+/// does not know a newer build's migrations: it creates the file, gives the
+/// database an older schema, and hands the daemon over in place
+/// (`ah_local_db::connection::deferred_migrations::hold_while_file_exists`).
+pub const TEST_HOLD_MIGRATIONS_ENV: &str = "AH_TEST_EXEC_HANDOVER_HOLD_MIGRATIONS";
+
 /// Write a line to standard error, where the service manager keeps the
 /// daemon's output: used where logging does not run (before it is set up, or
 /// in the moments before an exec, whose buffered log lines may be lost).

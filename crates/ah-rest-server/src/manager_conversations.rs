@@ -405,6 +405,20 @@ impl ConversationStore {
     /// The operator's first message of each conversation the operator
     /// started that `scope` sees, with when it was sent (the composer's
     /// prompt history).
+    /// The session that answered conversation `id`'s latest Manager turn
+    /// (its summary's `current_session_id`), without building the summary:
+    /// the inbox reads it for every AREQ awaiting approval on every read.
+    pub fn current_session_id(&self, scope: Scope<'_>, id: &str) -> Option<String> {
+        let conversations = self.lock();
+        let stored = conversations.get(id).filter(|stored| stored.visible_to(scope))?;
+        stored
+            .turns
+            .iter()
+            .rev()
+            .find(|t| t.author == TurnAuthor::Manager)
+            .and_then(|t| t.fork_session_id.clone())
+    }
+
     pub fn first_operator_messages(&self, scope: Scope<'_>) -> Vec<(String, DateTime<Utc>)> {
         self.lock()
             .values()

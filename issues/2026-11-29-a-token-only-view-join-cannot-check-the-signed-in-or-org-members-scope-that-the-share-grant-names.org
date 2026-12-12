@@ -105,6 +105,27 @@
   hits are unrelated (ACP's organization claim, the hub WebUI password
   prompt, webhook routing).
 
+  2026-12-04 (batch x001 of the spec-review campaign): a later deep-think
+  review of the session-core cluster reported the same contradiction
+  ("Token-only viewing contradicts authenticated audience scopes"). An
+  independent reader upheld it at =8ea00ef18=: the three quotes above are
+  unchanged, and it added that =milestones/Session-Sharing.milestones.org=
+  M11 gives the OSS server a =GranteeSsoGate= seam whose default permits,
+  with hosted enforcement for these scopes left to the platform package.
+  No new evidence on the decision; the specification is not edited while
+  * Decision needed is open.
+
+  2026-12-05 (batch y001 of the spec-review campaign): a third review
+  reported it again. Its independent reader, at =0d0a59c40a14=, added two
+  facts. =stream_permalink= takes no request principal; the actor it hands
+  the SSO gate is the client-supplied =HDR_USER_ID= header
+  (=let actor = header_str(&headers, HDR_USER_ID);=), so even the hosted
+  gate sees a self-asserted identity on that route. And while § "Access
+  Control" closes open streams when a grant is revoked, downgraded or
+  expires, nothing says what happens to an open =org_members= stream whose
+  viewer leaves the organization. The "Yes" answer below would need that
+  rule too.
+
 * Related
 
   - [[file:../specs/Session-Sharing.md][Session-Sharing.md]] § "Permalink and Token Model", § "CLI/TUI — =ah session join=", § "Access Control".

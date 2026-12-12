@@ -1,0 +1,58 @@
+#+TITLE: ah-portable-release is not byte-reproducible: two builds of one derivation give different bytes
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-07
+  :observed_in: agent-harbor @ e58efb5307d (tag v0.6.18), release run 47553558733 and dry run 47491209722
+  :area: the Nix output =ah-portable-release= (and probably every =*-portable-release= and =ah-background-portable-release= output); =nix/packages.nix=
+  :kind: defect
+  :severity: medium
+  :END:
+
+* Observed
+
+  The v0.6.18 release built =ah-portable-release= twice, from the same
+  derivation, on two GPU-server runners: once in "Build Electron Linux (x64)"
+  and once in "Build Linux packages". Both jobs evaluated the same
+  derivations (the hand-over checks this). The two outputs differed: the
+  unified .deb's Electron tree, whose =resources/cli/ah= is a link to the
+  package's own =ah=, had content digest =c6e59a7b5302…=, while the
+  =electron-linux-x64-app= manifest of the Electron job's app had
+  =fb093c129c22…=. "Check the unified packages carry the Electron x64 app"
+  failed, and the release published nothing.
+
+  The dry run of the same commit (47491209722) had passed, because there the
+  Electron job built the output and the packages job found it in the host's
+  store. The four CLI payloads served by the binary cache
+  (=ah-fs-snapshots-daemon=, =ah-mcp-connector=, =llm-api-proxy=, =oq=)
+  matched the manifest byte for byte. =ah-portable-release= and
+  =agent-harbor-background-portable= were not in the cache, so each job built
+  its own.
+
+  The release no longer depends on this: since this issue was recorded,
+  =build-linux= packages the app's own CLI binaries, each checked against the
+  manifest, instead of building them (specs/Packaging.md § "WebUI embedding
+  and verification", Build contract). The portable and static tarballs that
+  the same job builds still carry their own =ah=, so their =ah= can differ
+  from the packages' =ah= of the same release.
+
+* Expected
+
+  Two builds of one derivation are byte-identical. The dev shell sets
+  =DETERMINISTIC_BUILD=1=, the record store promises reproducible builds,
+  and a release should not ship two different =ah= binaries under one
+  version.
+
+* Next steps
+
+  1. Build =ah-portable-release= twice on one host
+     (=nix build .#ah-portable-release --rebuild --keep-failed=, which keeps
+     the differing output) and on two hosts, then compare the outputs with
+     =diffoscope= to find what differs: embedded paths, timestamps, build
+     IDs, codegen-unit ordering, or the embedded WebUI bundle.
+  2. Fix the cause in the derivation or the build script, and add a check
+     that builds the output twice and compares the bytes.
+  3. Once the outputs are reproducible, the tarballs can take the same
+     binaries as the packages, and the hand-over's CLI copy becomes a check
+     rather than the only guarantee.

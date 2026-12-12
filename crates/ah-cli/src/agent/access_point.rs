@@ -3130,6 +3130,7 @@ impl AccessPointArgs {
         let recording_upload_tokens = self.recording_upload_tokens(token_signing_key.as_deref());
         Ok(crate::daemon::runtime::UnifiedServerConfig {
             pid_file_path,
+            startup_service: self.at_startup,
             control_sock_path,
             // The access-point ACP UDS (`--acp-uds`) is bound separately
             // by `AccessPointArgs::run`; the daemon's ACP-bridge socket
@@ -3263,6 +3264,7 @@ impl AccessPointArgs {
         let recording_upload_tokens = self.recording_upload_tokens(token_signing_key.as_deref());
         Ok(crate::daemon::runtime::UnifiedServerConfig {
             pid_file_path,
+            startup_service: self.at_startup,
             control_sock_path,
             acp_sock_path,
             task_manager_sock_path,
@@ -6463,9 +6465,26 @@ pub async fn handle_executor_connection(
 
     // Remove this connection's entry from the registry on disconnect; another
     // organization's executor under the same id is a different entry.
-    registry
+    let removed = registry
         .remove_if_connection_matches(&executor_id, &authoritative_tenant_id, &connection)
         .await;
+
+    // A newer connection of the same executor (a hand-over's successor, or a
+    // reconnect that beat this connection's timeout) already holds the
+    // executor: its registry entry, presence, feature inventory and session
+    // routes are the newer connection's, and this close must not undo them.
+    // The lease above is fenced by its epoch and the presence below by its
+    // connection; the registry entry decides for the rest
+    // (`specs/Auto-Daemonization.md` § Automatic fleet enrollment, step 4).
+    if removed.is_none() && registry.get_in(&executor_id, &authoritative_tenant_id).await.is_some()
+    {
+        info!(
+            executor_id = %executor_id,
+            remote = %remote_addr,
+            "Executor connection closed after a newer connection of the same executor took over; its registration stays"
+        );
+        return Ok(());
+    }
 
     // A disconnected executor is not a placement target. Leaving it registered
     // would let assignment pick a machine whose QUIC connection is gone, which

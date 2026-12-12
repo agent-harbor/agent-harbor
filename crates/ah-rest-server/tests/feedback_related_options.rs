@@ -173,6 +173,7 @@ async fn create_task(
         priority: None,
         origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     };
     let client = RestClient::from_url(&server.base_url, AuthConfig::default())?;
     let task = client.create_task(&request).await?;

@@ -256,6 +256,10 @@ source or a configuration without the volume, run `terraform plan` and confirm
 the volume is not destroyed. Each provider's retention rules are in the
 [specification](../../specs/One-Click-Cloud-Launchers.md).
 
+To bring a hub back on a volume that survived its instance or its Terraform state, stop the former
+instance, detach the volume and launch again with the existing volume named; see
+[Recovering a hub onto a retained data volume](../../specs/One-Click-Cloud-Launchers.md#recovering-a-hub-onto-a-retained-data-volume).
+
 ## What is built from where
 
 A release tag runs the release pipeline, which assembles `stack.zip`, the

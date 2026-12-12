@@ -71,8 +71,8 @@ use ah_fs_snapshots::resource_provider::zfs_identity::{
 };
 use ah_fs_snapshots::{FsSnapshotProvider, SnapshotPresence, SnapshotProviderKind, SnapshotRef};
 use ah_local_db::{
-    Database, PersistedStartingPointBacking, SessionStore, StartingPointRecord, StartingPointStore,
-    TenantContext,
+    CloudImageIntentRecordStore, Database, PersistedStartingPointBacking, SessionStore,
+    StartingPointRecord, StartingPointStore, TenantContext,
 };
 use ah_starting_point::{
     CloudImageArtifact, CloudImageCreateRequest, CloudImageCreateResult, CloudImageDeleteOutcome,
@@ -87,7 +87,6 @@ use ah_starting_point::{
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
 use serde::Serialize;
-use sqlx::Row;
 use tracing::{debug, info, warn};
 
 use crate::agent::cloud_vm_session_launcher::async_safe_cloud_orchestrator;
@@ -467,22 +466,22 @@ impl ImageGcBackend for LocalImageGcBackend {
     }
 }
 
-/// SQLite-backed durable store for cloud image create/delete intents.
+/// Durable store for cloud image create/delete intents.
 ///
 /// This implements the provider-neutral starting-point adapter's intent store
-/// against the daemon DB. The table is tenant-scoped so multi-tenant daemon
-/// deployments do not reconcile another tenant's unfinished image mutations.
+/// against the daemon DB, on SQLite or on a hub's single-owner PostgreSQL,
+/// through `ah_local_db::CloudImageIntentRecordStore`, which owns the SQL.
+/// The table is tenant-scoped so multi-tenant daemon deployments do not
+/// reconcile another tenant's unfinished image mutations.
 #[derive(Clone)]
 pub struct SqliteCloudImageIntentStore {
-    pool: sqlx::AnyPool,
-    tenant: TenantContext,
+    records: CloudImageIntentRecordStore,
 }
 
 impl SqliteCloudImageIntentStore {
-    pub fn new(pool: &sqlx::AnyPool, tenant: &TenantContext) -> Self {
+    pub fn new(db: &Database, tenant: &TenantContext) -> Self {
         Self {
-            pool: pool.clone(),
-            tenant: tenant.clone(),
+            records: CloudImageIntentRecordStore::new(db, tenant),
         }
     }
 }
@@ -491,61 +490,27 @@ impl SqliteCloudImageIntentStore {
 impl CloudImageIntentStore for SqliteCloudImageIntentStore {
     async fn put_intent(&self, intent: CloudImageIntent) -> Result<()> {
         let intent_json = serde_json::to_string(&intent)?;
-        sqlx::query(
-            r#"
-            INSERT INTO cloud_image_intents
-                (org_id, logical_artifact_id, intent_json, updated_at)
-            VALUES (?, ?, ?, ?)
-            ON CONFLICT(org_id, logical_artifact_id)
-            DO UPDATE SET
-                intent_json = excluded.intent_json,
-                updated_at = excluded.updated_at
-            "#,
-        )
-        .bind(self.tenant.org_id().as_str())
-        .bind(&intent.logical_artifact_id)
-        .bind(intent_json)
-        .bind(intent.updated_at.to_rfc3339())
-        .execute(&self.pool)
-        .await?;
+        self.records
+            .put_intent_json(
+                &intent.logical_artifact_id,
+                &intent_json,
+                &intent.updated_at.to_rfc3339(),
+            )
+            .await?;
         Ok(())
     }
 
     async fn get_intent(&self, logical_artifact_id: &str) -> Result<Option<CloudImageIntent>> {
-        let row = sqlx::query(
-            r#"
-            SELECT intent_json
-            FROM cloud_image_intents
-            WHERE org_id = ? AND logical_artifact_id = ?
-            "#,
-        )
-        .bind(self.tenant.org_id().as_str())
-        .bind(logical_artifact_id)
-        .fetch_optional(&self.pool)
-        .await?;
-
-        row.map(|row| {
-            let json: String = row.try_get(0)?;
-            Ok(serde_json::from_str(&json)?)
-        })
-        .transpose()
+        self.records
+            .get_intent_json(logical_artifact_id)
+            .await?
+            .map(|json| Ok(serde_json::from_str(&json)?))
+            .transpose()
     }
 
     async fn list_unfinished_intents(&self) -> Result<Vec<CloudImageIntent>> {
-        let rows = sqlx::query(
-            r#"
-            SELECT intent_json
-            FROM cloud_image_intents
-            WHERE org_id = ?
-            ORDER BY updated_at ASC, logical_artifact_id ASC
-            "#,
-        )
-        .bind(self.tenant.org_id().as_str())
-        .fetch_all(&self.pool)
-        .await?;
         let mut intents = Vec::new();
-        for row in rows {
-            let json: String = row.try_get(0)?;
+        for json in self.records.list_intent_json().await? {
             let intent: CloudImageIntent = serde_json::from_str(&json)?;
             if !matches!(
                 intent.status,
@@ -1049,17 +1014,10 @@ impl<S> ProductionImageGcBackend<S> {
 
 impl ProductionImageGcBackend<SqliteCloudImageIntentStore> {
     pub fn with_default_backends(db: &Database, tenant: &TenantContext) -> Result<Self> {
-        Self::with_default_backends_from_pool(db.pool().clone(), tenant.clone())
-    }
-
-    pub fn with_default_backends_from_pool(
-        pool: sqlx::AnyPool,
-        tenant: TenantContext,
-    ) -> Result<Self> {
         Ok(Self::new(
             LocalImageGcBackend::with_default_local_adapters()?,
             CloudImageGcBackend::new(
-                SqliteCloudImageIntentStore::new(&pool, &tenant),
+                SqliteCloudImageIntentStore::new(db, tenant),
                 default_provider_cloud_image_operations(),
             ),
         ))
@@ -1069,9 +1027,9 @@ impl ProductionImageGcBackend<SqliteCloudImageIntentStore> {
         db: &Database,
         tenant: &TenantContext,
     ) -> Result<Self> {
-        let pool = db.pool().clone();
+        let db = db.clone();
         let tenant = tenant.clone();
-        tokio::task::spawn_blocking(move || Self::with_default_backends_from_pool(pool, tenant))
+        tokio::task::spawn_blocking(move || Self::with_default_backends(&db, &tenant))
             .await
             .context("constructing production image GC backend on blocking worker")?
     }

@@ -122,6 +122,9 @@ if command -v zfs >/dev/null 2>&1; then
   if ! cleanup_legacy_zfs_workspace_pairs_exact "$SHARED_ZFS_TEST_DATASET"; then
     ZFS_CLEANUP_FAILED=1
   fi
+  if ! cleanup_branch_zfs_workspace_chains_exact "$SHARED_ZFS_TEST_DATASET"; then
+    ZFS_CLEANUP_FAILED=1
+  fi
   if ! cleanup_scoped_zfs_test_residue_exact "$SHARED_ZFS_TEST_DATASET"; then
     ZFS_CLEANUP_FAILED=1
   fi

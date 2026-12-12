@@ -1,0 +1,45 @@
+#+TITLE: Storybook recordings are keyed on whichever =ah= is first on PATH, so a host profile upgrade silently re-records them
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-06
+  :observed_in: agent-harbor =halt-leaves= @ =9377790d5f= plus M7 D6; nixos-ci-bare-001, =~/.nix-profile/bin/ah= at 0.6.22, recordings cached with 0.6.20
+  :area: =webui/app/vite/ah-recording-plugin.ts= (the recording cache key, line 274), =webui/app/.storybook/main.ts=
+  :owner: the WebUI Storybook recorded fixtures (=webui/app/src/stories/fixtures/recorded/=)
+  :related: [[file:2026-12-06-the-session-analytics-m4-and-m5-playwright-specs-fail-before-reaching-what-they-test.org][the Session-Analytics M4/M5 Playwright specs issue]] (same Storybook, different defect)
+  :severity: medium (any Storybook-backed Playwright spec on an upgraded host times out for minutes before reaching what it tests)
+  :END:
+
+* Observed
+
+  The M7 D6 review ran =e2e_webui_halts_chip_opens_popup.spec.ts= (project
+  =task-details-tests=). It timed out three times on a blank Storybook
+  loading spinner. The recording plugin hashes =ah --version= of the first
+  =ah= it finds (or of =$AH= when set) into each scenario's cache key. On
+  this host that is =~/.nix-profile/bin/ah=, which had moved from 0.6.20, the
+  version the cached recordings were made with, to 0.6.22. Every scenario's
+  key changed, and Storybook began re-recording all four fixtures while the
+  story stayed blank. Nothing said a re-record was in progress.
+
+  Pointing =AH= at the 0.6.20 store path (=/nix/store/pfvvzwa6r9762hws30i5cl8z5jigy0s8-agent-harbor-cli-0.6.20/bin/ah=)
+  reproduced the cached key, and the spec passed (1 passed). The aborted run
+  left four stale lock directories and four empty temp directories under
+  =target/webui-recordings/=, owned by its dead PID.
+
+* Expected
+
+  The plugin's header states that a change to the version of =ah= records
+  again, and that is intended. But the version it reads comes from the
+  developer's PATH, not from the tree being tested, so the same commit gets
+  different keys on different hosts, and the same host gets new keys after an
+  unrelated profile upgrade. A re-record should also be visible: a Playwright
+  run that triggers one should say so, not time out on a spinner. Locks left
+  by a dead recorder should be reclaimed.
+
+* Decision needed
+
+  Either key the recordings on the =ah= the tree builds (or a pinned one
+  declared in the repo), or keep PATH but make the import announce a
+  re-record and fail fast under Playwright. Either way, reclaim locks whose
+  owning PID is gone.

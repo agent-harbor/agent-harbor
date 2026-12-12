@@ -6,7 +6,7 @@
 // Reads compressed AHR blocks, decompresses them, and yields individual records
 // for replay or analysis.
 
-use crate::format::{AhrBlockHeader, REC_AGENT_EVENT, RecHeader, Record};
+use crate::format::{AHR_VERSION, AhrBlockHeader, REC_AGENT_EVENT, RecHeader, Record};
 use byteorder::{ByteOrder, LittleEndian};
 // use byteorder::{LittleEndian, ReadBytesExt}; // Unused
 use std::fs::File;
@@ -218,6 +218,8 @@ impl<R: Read> AhrReader<R> {
 
     /// Decompress a block's data
     fn decompress_block(&self, compressed: &[u8], expected_len: usize) -> io::Result<Vec<u8>> {
+        #[cfg(test)]
+        DECOMPRESSED_BLOCKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // use std::io::Write; // Unused
         let mut decompressed = Vec::with_capacity(expected_len);
 
@@ -404,6 +406,72 @@ pub struct AhrBlockSpan {
     uncompressed_len: u32,
     /// The header's `compressed_len`.
     compressed_len: u32,
+    /// The header's format version ([`AHR_VERSION`] for every block written now).
+    pub version: u16,
+}
+
+/// How many blocks this crate's readers decompressed (tests).
+#[cfg(test)]
+static DECOMPRESSED_BLOCKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Why [`AhrReader::agent_event_count_from_headers`] did not trust the block
+/// headers' record counts: the stream is not the one shape that makes them the
+/// count (every block of the current format, every record an agent event,
+/// numbered from 0 with no gap or repeat, nothing after the last block).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeaderCountFallback {
+    /// A block of a format version this build does not write.
+    FormatVersion,
+    /// Bytes follow the last complete block: a block cut short (its writer
+    /// still appending it, or torn), which a full count reads to its own end.
+    PartialTail,
+    /// The first or the last block holds no record to check.
+    EmptyEdgeBlock,
+    /// The first block holds a record that is not an agent event.
+    NonAgentFirst,
+    /// The first block's lowest event index is not 0.
+    OffsetStart,
+    /// The last block holds a record that is not an agent event.
+    NonAgentLast,
+    /// The highest event index + 1 exceeds the records counted: indexes were
+    /// skipped.
+    SkippedIndexes,
+    /// The highest event index + 1 is below the records counted: records that
+    /// are not agent events, or indexes used twice.
+    ExtraRecords,
+}
+
+impl HeaderCountFallback {
+    /// The reason as a log field or metric label.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::FormatVersion => "format_version",
+            Self::PartialTail => "partial_tail",
+            Self::EmptyEdgeBlock => "empty_edge_block",
+            Self::NonAgentFirst => "non_agent_first",
+            Self::OffsetStart => "offset_start",
+            Self::NonAgentLast => "non_agent_last",
+            Self::SkippedIndexes => "skipped_indexes",
+            Self::ExtraRecords => "extra_records",
+        }
+    }
+}
+
+/// The lowest and highest event index of `records`, which must all be agent
+/// events: `Err(true)` when one is not, `Err(false)` when there is none.
+fn agent_event_index_range(records: &[Record]) -> Result<(u32, u32), bool> {
+    let mut range = None::<(u32, u32)>;
+    for record in records {
+        let Record::AgentEvent(event) = record else {
+            return Err(true);
+        };
+        range = Some(
+            range.map_or((event.event_idx, event.event_idx), |(low, high)| {
+                (low.min(event.event_idx), high.max(event.event_idx))
+            }),
+        );
+    }
+    range.ok_or(false)
 }
 
 impl<R: Read + Seek> AhrReader<R> {
@@ -434,7 +502,77 @@ impl<R: Read + Seek> AhrReader<R> {
             record_count: header.record_count,
             uncompressed_len: header.uncompressed_len,
             compressed_len: header.compressed_len,
+            version: header.version,
         }))
+    }
+
+    /// Every complete block within the first `limit` bytes of the stream, in
+    /// stream order, from the blocks' headers alone: each header is read and
+    /// its payload seeked past, nothing is decompressed. A block cut short
+    /// ends the list, as [`Self::block_at`] finds none there.
+    pub fn block_spans(&mut self, limit: u64) -> io::Result<Vec<AhrBlockSpan>> {
+        let mut spans = Vec::new();
+        let mut offset = 0;
+        while let Some(span) = self.block_at(offset, limit)? {
+            offset = span.end;
+            spans.push(span);
+        }
+        Ok(spans)
+    }
+
+    /// The number of agent-event records in a stream of `limit` bytes, from
+    /// its block headers, decompressing only its first and last blocks to check
+    /// that the headers' record counts are that number: every block of the
+    /// current format, the blocks end exactly at `limit`, and the first and
+    /// last blocks hold only agent events numbered from 0 to one less than
+    /// the records counted. A stream written by one numbering of agent events
+    /// alone (an `events.ahr`) meets all of it. `Ok(Err(reason))` when one
+    /// check fails, and the caller counts in full
+    /// ([`Self::visit_agent_event_records`]); an empty stream is 0.
+    pub fn agent_event_count_from_headers(
+        &mut self,
+        limit: u64,
+    ) -> io::Result<Result<usize, HeaderCountFallback>> {
+        let spans = self.block_spans(limit)?;
+        let (Some(first), Some(last)) = (spans.first().copied(), spans.last().copied()) else {
+            return Ok(if limit == 0 {
+                Ok(0)
+            } else {
+                Err(HeaderCountFallback::PartialTail)
+            });
+        };
+        if last.end != limit {
+            return Ok(Err(HeaderCountFallback::PartialTail));
+        }
+        if spans.iter().any(|span| span.version != AHR_VERSION) {
+            return Ok(Err(HeaderCountFallback::FormatVersion));
+        }
+        let records: u64 = spans.iter().map(|span| u64::from(span.record_count)).sum();
+        let first_records = self.read_block_records(&first)?;
+        let (lowest, mut highest) = match agent_event_index_range(&first_records) {
+            Ok(range) => range,
+            Err(true) => return Ok(Err(HeaderCountFallback::NonAgentFirst)),
+            Err(false) => return Ok(Err(HeaderCountFallback::EmptyEdgeBlock)),
+        };
+        if lowest != 0 {
+            return Ok(Err(HeaderCountFallback::OffsetStart));
+        }
+        if last.offset != first.offset {
+            drop(first_records);
+            highest = match agent_event_index_range(&self.read_block_records(&last)?) {
+                Ok((_, highest)) => highest,
+                Err(true) => return Ok(Err(HeaderCountFallback::NonAgentLast)),
+                Err(false) => return Ok(Err(HeaderCountFallback::EmptyEdgeBlock)),
+            };
+        }
+        let numbered = u64::from(highest) + 1;
+        Ok(match numbered.cmp(&records) {
+            std::cmp::Ordering::Equal => Ok(usize::try_from(records).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "record count overflow")
+            })?),
+            std::cmp::Ordering::Greater => Err(HeaderCountFallback::SkippedIndexes),
+            std::cmp::Ordering::Less => Err(HeaderCountFallback::ExtraRecords),
+        })
     }
 
     /// Decode the records of `block`, a span [`Self::block_at`] returned for
@@ -472,5 +610,215 @@ impl<R: Read + Seek> AhrReader<R> {
             ));
         }
         Ok(records)
+    }
+}
+
+#[cfg(test)]
+mod header_count_tests {
+    use super::*;
+    use crate::format::{EVENT_TAG_TOOL_EXECUTION, RecAgentEvent, RecData};
+    use crate::writer::{AhrWriter, WriterConfig};
+    use std::sync::atomic::Ordering;
+
+    /// One record of a test stream.
+    #[derive(Clone, Copy)]
+    enum Item {
+        /// An agent event with this index.
+        Agent(u32),
+        /// A PTY data record (not an agent event).
+        Data,
+    }
+
+    /// A stream at `path` with one block per entry of `blocks`.
+    fn stream(path: &Path, blocks: &[Vec<Item>]) {
+        let mut writer = AhrWriter::create(path, WriterConfig::default()).unwrap();
+        let mut ts = 1_000;
+        for block in blocks {
+            for item in block {
+                ts += 1;
+                let record = match *item {
+                    Item::Agent(index) => Record::AgentEvent(RecAgentEvent::new(
+                        ts,
+                        index,
+                        EVENT_TAG_TOOL_EXECUTION,
+                        format!(r#"{{"type":"log","message":"event {index}"}}"#).into_bytes(),
+                    )),
+                    Item::Data => Record::Data(RecData::new(ts, 0, b"pty bytes".to_vec())),
+                };
+                writer.append_record(record).unwrap();
+            }
+            writer.flush_current_block().unwrap();
+        }
+        writer.finalize().unwrap();
+    }
+
+    fn agents(indexes: std::ops::Range<u32>) -> Vec<Item> {
+        indexes.map(Item::Agent).collect()
+    }
+
+    /// Today's count: every agent-event record, every block decoded.
+    fn full_count(path: &Path) -> io::Result<usize> {
+        AhrReader::new(path)?.visit_agent_event_records(|_, _, _, _| Ok(()))
+    }
+
+    fn header_count(path: &Path) -> io::Result<Result<usize, HeaderCountFallback>> {
+        let len = std::fs::metadata(path)?.len();
+        AhrReader::new(path)?.agent_event_count_from_headers(len)
+    }
+
+    /// The header count of every shape of stream (S3): the count itself where
+    /// the headers are the count, the full count's figure; the fallback, and
+    /// its reason, everywhere else.
+    #[test]
+    fn a_header_count_is_the_full_count_or_falls_back_with_its_reason() {
+        use HeaderCountFallback as F;
+        let tmp = tempfile::tempdir().unwrap();
+        /// A case: its name, its blocks, and the count or the fallback it gives.
+        type Case = (&'static str, Vec<Vec<Item>>, Result<usize, F>);
+        let cases: Vec<Case> = vec![
+            (
+                "dense",
+                vec![agents(0..50), agents(50..100), agents(100..150)],
+                Ok(150),
+            ),
+            ("one block", vec![agents(0..10)], Ok(10)),
+            (
+                "gapped",
+                vec![agents(0..50), agents(51..101)],
+                Err(F::SkippedIndexes),
+            ),
+            (
+                "repeated",
+                vec![agents(0..50), agents(0..50)],
+                Err(F::ExtraRecords),
+            ),
+            ("offset start", vec![agents(5..55)], Err(F::OffsetStart)),
+            (
+                "mixed (last block)",
+                vec![agents(0..50), [agents(50..60), vec![Item::Data]].concat()],
+                Err(F::NonAgentLast),
+            ),
+            (
+                "mixed (first block), a clean last block",
+                vec![[vec![Item::Data], agents(0..50)].concat(), agents(50..100)],
+                Err(F::NonAgentFirst),
+            ),
+            (
+                "mixed (a middle block), clean first and last blocks",
+                vec![agents(0..50), vec![Item::Data, Item::Data], agents(50..100)],
+                Err(F::ExtraRecords),
+            ),
+        ];
+        for (case, blocks, expected) in cases {
+            let path = tmp.path().join(format!("{}.ahr", case.replace([' ', '(', ')', ','], "-")));
+            stream(&path, &blocks);
+            let full = full_count(&path).unwrap();
+            let counted = header_count(&path).unwrap();
+            assert_eq!(
+                counted, expected,
+                "{case}: the count differs from the full count"
+            );
+            if let Ok(count) = counted {
+                assert_eq!(count, full, "{case}: the count differs from the full count");
+            }
+        }
+
+        // A block cut short at the end: the full count reads to its own end.
+        let path = tmp.path().join("cut.ahr");
+        stream(&path, &[agents(0..50), agents(50..100)]);
+        let len = std::fs::metadata(&path).unwrap().len();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(len - 10)
+            .unwrap();
+        assert_eq!(
+            header_count(&path).unwrap(),
+            Err(F::PartialTail),
+            "a cut last block"
+        );
+
+        // A block of another format version.
+        let path = tmp.path().join("version.ahr");
+        stream(&path, &[agents(0..50), agents(50..100)]);
+        let second = {
+            let len = std::fs::metadata(&path).unwrap().len();
+            AhrReader::new(&path).unwrap().block_spans(len).unwrap()[1].offset
+        };
+        {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            file.seek(SeekFrom::Start(second + 4)).unwrap();
+            file.write_all(&0_u16.to_le_bytes()).unwrap();
+        }
+        assert_eq!(
+            header_count(&path).unwrap(),
+            Err(F::FormatVersion),
+            "an older format version"
+        );
+
+        // An empty stream.
+        let path = tmp.path().join("empty.ahr");
+        std::fs::write(&path, b"").unwrap();
+        assert_eq!(header_count(&path).unwrap(), Ok(0));
+        assert_eq!(full_count(&path).unwrap(), 0);
+    }
+
+    /// A dense stream of many blocks is counted with its first and last
+    /// blocks decompressed and no other (S3); a stream of one block, with one.
+    #[test]
+    fn a_header_count_decompresses_only_the_first_and_last_blocks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("dense.ahr");
+        let blocks: Vec<Vec<Item>> =
+            (0..20).map(|block| agents(block * 10..block * 10 + 10)).collect();
+        stream(&path, &blocks);
+        DECOMPRESSED_BLOCKS.store(0, Ordering::Relaxed);
+        assert_eq!(header_count(&path).unwrap(), Ok(200));
+        let decompressed = DECOMPRESSED_BLOCKS.load(Ordering::Relaxed);
+        assert_eq!(
+            decompressed, 2,
+            "decompressed {decompressed} blocks to count a dense recording"
+        );
+
+        let path = tmp.path().join("single.ahr");
+        stream(&path, &[agents(0..10)]);
+        DECOMPRESSED_BLOCKS.store(0, Ordering::Relaxed);
+        assert_eq!(header_count(&path).unwrap(), Ok(10));
+        assert_eq!(
+            DECOMPRESSED_BLOCKS.load(Ordering::Relaxed),
+            1,
+            "a single block is decoded once"
+        );
+    }
+
+    /// The span walk lists the blocks [`AhrReader::block_at`] finds one by
+    /// one, stops at a block cut short, and decompresses nothing (S3).
+    #[test]
+    fn block_spans_list_the_complete_blocks_from_their_headers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("spans.ahr");
+        stream(&path, &[agents(0..5), agents(5..10), agents(10..15)]);
+        let len = std::fs::metadata(&path).unwrap().len();
+        DECOMPRESSED_BLOCKS.store(0, Ordering::Relaxed);
+        let spans = AhrReader::new(&path).unwrap().block_spans(len).unwrap();
+        assert_eq!(
+            DECOMPRESSED_BLOCKS.load(Ordering::Relaxed),
+            0,
+            "nothing decompressed"
+        );
+        let mut reader = AhrReader::new(&path).unwrap();
+        let mut one_by_one = Vec::new();
+        let mut offset = 0;
+        while let Some(span) = reader.block_at(offset, len).unwrap() {
+            offset = span.end;
+            one_by_one.push(span);
+        }
+        assert_eq!(spans, one_by_one);
+        assert_eq!(spans.len(), 3);
+        assert_eq!(spans.iter().map(|span| span.record_count).sum::<u32>(), 15);
+        let cut = AhrReader::new(&path).unwrap().block_spans(len - 10).unwrap();
+        assert_eq!(cut, spans[..2], "a block cut short ends the list");
     }
 }

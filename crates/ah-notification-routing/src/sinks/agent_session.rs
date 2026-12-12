@@ -142,9 +142,10 @@ impl Sink for AgentSessionSink {
             // A session recipient published from outside the substrate is not
             // delivered through the router's sinks at all: the router stores
             // it and stops (`BasicNotificationRouter::publish_inner`).
-            // TODO(phase C, Agent-Notification-Channel.md ANC-AREQ3): its
-            // delivery travels by the fleet feed to the holder's daemon, which
-            // writes it into the session's queue; it never fails over.
+            // Its delivery travels down the holder's daemon's connection to
+            // the hub, and that daemon writes it into the session's queue
+            // (Agent-Notification-Channel.md ANC-AREQ3,
+            // `crate::agent_session_duties`); it never fails over.
             NotificationRecipient::Session { .. } => {
                 return Err(SinkError::Unavailable(
                     "a session recipient is delivered by the holder's daemon, not by this sink"

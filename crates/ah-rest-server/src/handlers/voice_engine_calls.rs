@@ -12,6 +12,13 @@
 //!   only `ping`/`pong` and `player_stats`. Closing it ends the call
 //!   (`client_closed`).
 //! - `POST /api/v1/voice/calls/{callId}/hangup`: the user hangs up.
+//! - `GET /api/v1/voice/calls/{callId}/verdicts`: the call's verdicts, each
+//!   with its number, state and text (VCP-M1e, WCALL-AREQ5).
+//! - `POST /api/v1/voice/calls/{callId}/verdicts/{n}`: `{ "action": "confirm"
+//!   | "discard", "text"?: "..." }`; `confirm` with `text` confirms the edited
+//!   verdict, and a second confirm is a no-op. A verdict confirmed now goes
+//!   back to the call's origin (`specs/Voice-Channel.md` § The Prepared
+//!   Call): posted into an origin conversation as a Manager turn.
 
 use std::convert::Infallible;
 use std::time::Duration;
@@ -37,7 +44,11 @@ use std::sync::Arc;
 use tokio::sync::broadcast::error::RecvError;
 
 use crate::state::AppState;
-use crate::voice_engine::{CallFrame, EngineCall, ToSurface};
+use crate::voice_engine::{
+    CallFrame, CallVerdict, EngineCall, ToSurface, VerdictAction, VerdictAnswerError, VerdictState,
+};
+use crate::voice_rings::CallOrigin;
+use ah_rest_api_contract::areq_ledger::TurnAuthor;
 
 const KEEP_ALIVE: Duration = Duration::from_secs(15);
 
@@ -187,4 +198,105 @@ pub async fn hang_up_call(
     }
     call.hang_up("user_requested").await;
     (StatusCode::ACCEPTED, Json(json!({ "callId": call_id }))).into_response()
+}
+
+/// `GET /api/v1/voice/calls/{callId}/verdicts`.
+pub async fn list_verdicts(
+    Extension(tenant): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path(call_id): Path<String>,
+) -> Response {
+    let Some(call) = state.voice_rings.engine.call(tenant.org_id().as_ref(), &call_id) else {
+        return no_such_call();
+    };
+    Json(json!({ "verdicts": call.verdicts() })).into_response()
+}
+
+/// The body of `POST /api/v1/voice/calls/{callId}/verdicts/{n}`.
+#[derive(Debug, Deserialize)]
+pub struct VerdictAnswerBody {
+    action: VerdictAction,
+    #[serde(default)]
+    text: Option<String>,
+}
+
+/// `POST /api/v1/voice/calls/{callId}/verdicts/{n}`.
+pub async fn answer_verdict(
+    Extension(tenant): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path((call_id, n)): Path<(String, u64)>,
+    Json(body): Json<VerdictAnswerBody>,
+) -> Response {
+    let Some(call) = state.voice_rings.engine.call(tenant.org_id().as_ref(), &call_id) else {
+        return no_such_call();
+    };
+    match call.answer_verdict(n, body.action, body.text).await {
+        Ok((verdict, changed)) => {
+            if changed && verdict.state == VerdictState::Confirmed {
+                relay_confirmed(&state, &call, &verdict);
+            }
+            Json(json!({ "verdict": verdict })).into_response()
+        }
+        Err(VerdictAnswerError::NotFound) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "no such verdict" })),
+        )
+            .into_response(),
+        Err(VerdictAnswerError::Conflict(verdict_state)) => (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "the verdict is already decided", "state": verdict_state })),
+        )
+            .into_response(),
+    }
+}
+
+/// The Manager turn a confirmed verdict becomes in its origin conversation.
+fn relayed_turn(title: &str, verdict: &str) -> String {
+    format!(
+        "The user confirmed the verdict of the call \"{title}\":\n\n{}",
+        verdict.trim()
+    )
+}
+
+/// Relays a verdict the user just confirmed to the call's origin, once (the
+/// caller relays only on the change to confirmed). In an origin conversation
+/// it is a Manager turn. A session origin's owning manager has no delivery
+/// from the hub yet, and a call without an origin keeps the verdict in its
+/// record only; neither fails the confirm, nor does a conversation the post
+/// cannot reach (logged).
+fn relay_confirmed(state: &AppState, call: &EngineCall, verdict: &CallVerdict) {
+    let Some(text) = verdict.text.as_deref() else {
+        return;
+    };
+    match &call.origin {
+        Some(CallOrigin::Conversation(conversation)) => {
+            if let Err(error) = state.config.manager_conversations.post_turn(
+                Some(&call.tenant),
+                conversation,
+                TurnAuthor::Manager,
+                &relayed_turn(&call.title, text),
+                None,
+                chrono::Utc::now(),
+            ) {
+                tracing::warn!(call_id = %call.call_id, %conversation, %error, "the confirmed verdict could not be posted to its origin conversation");
+            }
+        }
+        Some(CallOrigin::Session(session)) => {
+            tracing::info!(call_id = %call.call_id, %session, "a confirmed verdict for a session origin is kept in the call's record; the hub does not deliver it to the session's owning manager yet");
+        }
+        None => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::relayed_turn;
+
+    #[test]
+    fn the_relayed_turn_names_the_call_and_says_it_was_confirmed() {
+        assert_eq!(
+            relayed_turn("A force-push to dev", "# Verdict\n\nHold the branch.\n"),
+            "The user confirmed the verdict of the call \"A force-push to dev\":\n\n# Verdict\n\nHold the branch."
+        );
+    }
 }

@@ -266,6 +266,21 @@ impl TerminalSession {
         Ok(())
     }
 
+    /// How many bytes the process has written to its screen (the prior output
+    /// included): a counter that grows whenever the screen may have changed,
+    /// and only after the screen shows the bytes it counts.
+    #[must_use]
+    pub fn total_bytes(&self) -> u64 {
+        self.total_bytes.load(Ordering::Acquire)
+    }
+
+    /// The prompt the process waits on: the last non-empty line of its
+    /// screen, if any.
+    #[must_use]
+    pub fn prompt_line(&self) -> Option<String> {
+        self.snapshot(1).recent_output.pop()
+    }
+
     /// A snapshot of the current terminal screen, at most `max_lines` trailing
     /// non-empty lines.
     #[must_use]
@@ -461,8 +476,14 @@ fn read_into_screen(
             return; // EOF: the process closed its end
         }
         let data = &buf[..n as usize];
-        total_bytes.fetch_add(n as u64, Ordering::Relaxed);
-        let mut state = screen.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        feed(&mut state.parser, data, translate_newlines, &mut previous);
+        {
+            let mut state = screen.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            feed(&mut state.parser, data, translate_newlines, &mut previous);
+        }
+        // Counted only once the screen shows them (released to the
+        // `Acquire` load of `TerminalSession::total_bytes`): the watchdog's
+        // secret-prompt check renders a screen once per new count, so a count
+        // ahead of the screen could hide a prompt printed in one write.
+        total_bytes.fetch_add(n as u64, Ordering::Release);
     }
 }

@@ -15,10 +15,15 @@
 #                describes → a tracking record per new (agent, version).
 #   2. test    — for each new version: capture request fixtures, run the
 #                fixture-validation test, the native-TUI recognizer verdicts, the
-#                real-agent question matrices, and mode-entry smoke checks; emit a
+#                real-agent question matrices, mode-entry smoke checks, the
+#                screen-facts check and the configuration-facet check
+#                (`agent_question::config_facet::config_facet_diff` over the
+#                observations `config_facet_check_plan` asks for); emit a
 #                capability-facet diff.
 #   3. propose — launch an Agent Harbor coding-agent task that drafts the
-#                capability-model edit as a reviewed PR with cited evidence.
+#                capability-model edit as a reviewed PR with cited evidence
+#                (`Proposal::facet_edits` names each configuration-facet record
+#                to change).
 #   4. gate    — the proposal lands ONLY when the fixture-validation test passes,
 #                the affected matrices/recognizers pass (or an expected diff is
 #                acknowledged), AND a human approves the PR. Fixture drift is a
@@ -76,6 +81,12 @@ jobs:
             --test screen_facts_m16
           scripts/run-test-suite.sh cargo test -p ah-scenario-format \
             --lib agent_question::upkeep
+          # The configuration facet (SAC-AREQ5): an entry for every agent and
+          # key, and the facet-diff lines of the configuration-facet check.
+          scripts/run-test-suite.sh cargo test -p ah-scenario-format \
+            --lib agent_question::config_facet
+          scripts/run-test-suite.sh cargo test -p ah-agents \
+            --test agent_config_sac_m10
 
   propose-and-gate:
     needs: detect-and-test

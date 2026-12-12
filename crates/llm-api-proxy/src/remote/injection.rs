@@ -3304,8 +3304,8 @@ impl RemoteAccounts {
     /// it as that account's latest binding in the proxy's store
     /// (`ah_credentials::account_bindings`), where `ah credentials status` on
     /// this host reads whether the weekly reset ordering decided it, and from
-    /// which the limit reporter uploads it to the hub (milestone EWS10,
-    /// `crate::account_limits::IngestBufferSink::with_binding_store`). A store
+    /// which the limit outbox uploads it to the hub (milestone EWS10,
+    /// `crate::remote::limit_outbox::LimitObservationOutbox`). A store
     /// that cannot be written is logged and never affects the session.
     pub(crate) async fn record_binding(
         &self,
@@ -5024,7 +5024,11 @@ impl UpstreamRequestHooks for ConnectionInjection {
         self.record_cold_cache(capture, request_body, response_body, detour);
         // A proxy-made answer (a switch's local answer) is not an upstream
         // response: the fault it replaced was counted by the replay loop.
+        // MAS-AREQ10: an inference request the provider answered (not a
+        // proxy-made answer) moves the session's live-load clock; nothing
+        // else does (a bind, an auth answer, a local refusal).
         if !capture.local_answer {
+            self.session.note_inference_at(chrono::Utc::now());
             self.record_usage_metrics(
                 capture.origin_host.as_str(),
                 &capture.path,

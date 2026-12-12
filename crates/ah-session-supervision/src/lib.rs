@@ -20,6 +20,8 @@ pub mod recovery_decision;
 pub mod recovery_instruction_text;
 pub mod recovery_registry_report;
 pub mod requirements;
+#[cfg(target_os = "linux")]
+pub mod runner_adoption;
 pub mod runner_reports;
 pub mod runner_settings;
 pub mod runtime;

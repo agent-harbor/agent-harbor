@@ -108,7 +108,7 @@ use crate::spend_dispatch::DispatchTarget;
 use crate::state::AppState;
 
 /// The longest approval note kept in the audit row.
-const MAX_REASON_CHARS: usize = 2_000;
+pub(crate) const MAX_REASON_CHARS: usize = 2_000;
 
 /// The refusal of a message or a plain resume that reached a session paused
 /// by budget: `409 session_paused_by_budget`, saying what does resume it.
@@ -127,7 +127,7 @@ pub(crate) fn paused_by_budget_refusal(session_id: &str) -> ServerError {
     )
 }
 
-fn refusal(
+pub(crate) fn refusal(
     status: StatusCode,
     code: &str,
     detail: String,
@@ -144,7 +144,7 @@ fn refusal(
     }
 }
 
-fn invalid(detail: String) -> ServerError {
+pub(crate) fn invalid(detail: String) -> ServerError {
     refusal(
         StatusCode::UNPROCESSABLE_ENTITY,
         SPEND_TOP_UP_INVALID,
@@ -211,20 +211,20 @@ pub(crate) async fn trip_predates_approval(
 
 /// A session paused by budget, with what an approval of its pause needs.
 #[derive(Debug, Clone)]
-struct PausedSession {
-    session: Session,
-    pause: BudgetPauseState,
+pub(crate) struct PausedSession {
+    pub(crate) session: Session,
+    pub(crate) pause: BudgetPauseState,
     /// The tripped ceiling's hard threshold, from its trip event.
     hard_limit_percent: u8,
-    target: DispatchTarget,
+    pub(crate) target: DispatchTarget,
     /// [`crate::budget_pause::pause_key`]: the sessions sharing it stand on
     /// the same ceiling.
-    key: String,
+    pub(crate) key: String,
 }
 
 /// `session`'s pause, when it is `paused_by_budget` and its timeline holds
 /// the trip.
-async fn paused_session(
+pub(crate) async fn paused_session(
     state: &AppState,
     session: &Session,
 ) -> ServerResult<Option<PausedSession>> {
@@ -235,6 +235,7 @@ async fn paused_session(
         state.session_store.as_ref(),
         state.config.recordings_dir.as_deref(),
         &session.id,
+        "budget_approval",
     )
     .await;
     let fold = WaitFold::of(&history);
@@ -272,7 +273,7 @@ async fn paused_session(
 }
 
 /// Who is asking, as far as an approval can trust it.
-struct Caller {
+pub(crate) struct Caller {
     /// The authenticated account: a signed token's subject, the hosted
     /// principal, or the user a per-user API key maps to.
     account: Option<String>,
@@ -289,7 +290,7 @@ struct Caller {
     hosted_org_admin: bool,
 }
 
-async fn caller(
+pub(crate) async fn caller(
     state: &AppState,
     principal: &AuthenticatedTenantPrincipal,
     claims: &RequestPrincipal,
@@ -346,15 +347,15 @@ async fn caller(
 }
 
 /// The approver an approval is recorded under.
-struct Approver {
-    user_id: Option<String>,
-    person: Option<String>,
+pub(crate) struct Approver {
+    pub(crate) user_id: Option<String>,
+    pub(crate) person: Option<String>,
     /// `approved_by` of the event and the response.
-    label: String,
+    pub(crate) label: String,
     /// The monthly envelope in microdollars; `None` when unlimited.
-    envelope_microdollars: Option<u64>,
+    pub(crate) envelope_microdollars: Option<u64>,
     /// Who to name when the envelope check fails.
-    next: Option<SpendNextApprover>,
+    pub(crate) next: Option<SpendNextApprover>,
 }
 
 /// The next role of the `spend.approve` chain after `person`'s, or its first
@@ -373,7 +374,7 @@ fn next_approver(org: &OrgContext, person: Option<&str>) -> Option<SpendNextAppr
     })
 }
 
-fn naming(next: Option<&SpendNextApprover>) -> String {
+pub(crate) fn naming(next: Option<&SpendNextApprover>) -> String {
     match next {
         Some(next) if next.people.is_empty() => {
             format!(
@@ -449,9 +450,23 @@ async fn authorize(
             )
         })?;
 
+    authorize_in(state, caller, &org_id, org.as_ref(), units)
+}
+
+/// [`authorize`] against an organization context already resolved: `org`
+/// is `None` for a workspace with no `[org]`, whose operator holds
+/// unlimited `spend.approve`. The approval of a workspace breaker's window
+/// resolves the workspace's own context (`crate::workspace_breaker_approval`).
+pub(crate) fn authorize_in(
+    state: &AppState,
+    caller: &Caller,
+    org_id: &str,
+    org: Option<&OrgContext>,
+    units: &[SpendApprovalUnit],
+) -> ServerResult<Approver> {
     let Some(org) = org else {
         // Solo: the operator holds unlimited spend.approve.
-        if solo_operator(state.config.deployment_mode, caller, &org_id) {
+        if solo_operator(state.config.deployment_mode, caller, org_id) {
             return Ok(Approver {
                 user_id: caller.account.clone(),
                 person: None,
@@ -484,7 +499,7 @@ async fn authorize(
         .and_then(|account| org.person_for_account(account))
         .map(str::to_string);
     let Some(person) = person else {
-        let next = next_approver(&org, None);
+        let next = next_approver(org, None);
         return Err(refusal(
             StatusCode::FORBIDDEN,
             SPEND_APPROVAL_FORBIDDEN,
@@ -496,7 +511,7 @@ async fn authorize(
             next,
         ));
     };
-    let next = next_approver(&org, Some(&person));
+    let next = next_approver(org, Some(&person));
     if !org.resolve(&person, None).holds(RequestCategory::SpendApprove) {
         return Err(refusal(
             StatusCode::FORBIDDEN,
@@ -547,7 +562,7 @@ async fn authorize(
 }
 
 /// An amount of `unit` for a person to read.
-fn display(unit: &str, value: u64) -> String {
+pub(crate) fn display(unit: &str, value: u64) -> String {
     match unit {
         "usd" => format!("${:.2}", value as f64 / 1_000_000.0),
         _ => format!("{value} {unit}"),
@@ -627,7 +642,7 @@ fn top_up_delta(
 /// force now (that cap plus the window's approved top-ups). A window the
 /// policy no longer caps in the unit falls back to the ceiling the trip
 /// recorded.
-async fn ceiling_now(
+pub(crate) async fn ceiling_now(
     state: &AppState,
     paused: &PausedSession,
     key: &SpendRollupKey,
@@ -758,7 +773,7 @@ fn level_kind(level: BudgetAncestorLevel) -> SpendScopeKind {
 }
 
 /// The level of a scope kind, as `--top-up` and `topUps` name it.
-fn kind_level(kind: SpendScopeKind) -> BudgetAncestorLevel {
+pub(crate) fn kind_level(kind: SpendScopeKind) -> BudgetAncestorLevel {
     match kind {
         SpendScopeKind::Branch => BudgetAncestorLevel::Branch,
         SpendScopeKind::Campaign => BudgetAncestorLevel::Campaign,
@@ -768,14 +783,14 @@ fn kind_level(kind: SpendScopeKind) -> BudgetAncestorLevel {
     }
 }
 
-fn ledger_unit(unit: BudgetTopUpUnit) -> SpendApprovalUnit {
+pub(crate) fn ledger_unit(unit: BudgetTopUpUnit) -> SpendApprovalUnit {
     match unit {
         BudgetTopUpUnit::Usd => SpendApprovalUnit::Usd,
         BudgetTopUpUnit::Tokens => SpendApprovalUnit::Tokens,
     }
 }
 
-fn wire_unit(unit: SpendApprovalUnit) -> BudgetTopUpUnit {
+pub(crate) fn wire_unit(unit: SpendApprovalUnit) -> BudgetTopUpUnit {
     match unit {
         SpendApprovalUnit::Usd => BudgetTopUpUnit::Usd,
         SpendApprovalUnit::Tokens => BudgetTopUpUnit::Tokens,
@@ -784,7 +799,7 @@ fn wire_unit(unit: SpendApprovalUnit) -> BudgetTopUpUnit {
 
 /// A top-up for a person to read and to type back: `+$12.01` (USD rounded
 /// up to the cent, so it still clears what it names) or `+40001t`.
-fn top_up_text(unit: SpendApprovalUnit, value: u64) -> String {
+pub(crate) fn top_up_text(unit: SpendApprovalUnit, value: u64) -> String {
     match unit {
         SpendApprovalUnit::Usd => {
             let cents = value.div_ceil(10_000);
@@ -799,7 +814,7 @@ fn top_up_text(unit: SpendApprovalUnit, value: u64) -> String {
 /// and unit (`spend_top_up_invalid` otherwise). Which levels need one, and
 /// whether a `set` amount is a valid new ceiling, depends on the ceilings
 /// (the ledger transaction).
-fn explicit_top_ups(
+pub(crate) fn explicit_top_ups(
     request: &ApproveBudgetRequest,
 ) -> ServerResult<Vec<ah_rest_api_contract::BudgetAncestorTopUp>> {
     let mut top_ups: Vec<ah_rest_api_contract::BudgetAncestorTopUp> =
@@ -1009,7 +1024,7 @@ fn not_required(level: &str, unit: &str, bound: bool, tripped: bool) -> ServerEr
 /// each of the level's windows that would trip again, each recorded as its
 /// own difference from its ceiling in force (M5-1 (b),
 /// `ah_local_db::BudgetTopUpAmount::Set`).
-fn ledger_top_ups(
+pub(crate) fn ledger_top_ups(
     requested: &[ah_rest_api_contract::BudgetAncestorTopUp],
 ) -> Vec<BudgetAncestorTopUp> {
     requested
@@ -1029,7 +1044,7 @@ fn ledger_top_ups(
 /// of its level's windows that would trip again:
 /// `422 spend_top_up_invalid`, naming the window and why.
 #[allow(clippy::too_many_arguments)]
-fn absolute_top_up_refusal(
+pub(crate) fn absolute_top_up_refusal(
     level: SpendScopeKind,
     key: &SpendRollupKey,
     unit: SpendApprovalUnit,
@@ -1452,7 +1467,7 @@ struct RaisedForResume {
 }
 
 /// The continuation a resumed session's agent is handed.
-fn resume_message(
+pub(crate) fn resume_message(
     scope: &str,
     window: &str,
     unit: &str,
@@ -1505,7 +1520,7 @@ async fn sessions_paused_on(
 /// Resume one session paused on the approved ceiling (step 6 of the module
 /// docs). Never fails the approval, which is already recorded: what happened
 /// is reported per session.
-async fn resume(
+pub(crate) async fn resume(
     state: &AppState,
     session_id: &str,
     approved: &SessionBudgetOverrideApprovedEvent,
@@ -1626,7 +1641,7 @@ async fn wake(
 }
 
 /// Retract the open page of the pause `key`: the approval answered it.
-async fn retract_pages(state: &AppState, org_id: &str, key: &str) {
+pub(crate) async fn retract_pages(state: &AppState, org_id: &str, key: &str) {
     let Some(store) = state.notification_routes.as_ref() else {
         return;
     };

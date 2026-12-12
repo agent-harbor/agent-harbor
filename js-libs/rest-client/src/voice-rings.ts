@@ -206,3 +206,59 @@ export function voiceRingResponseRequest(
     body: response === 'later' ? { response, surface, laterUntil } : { response, surface },
   };
 }
+
+/**
+ * One of an answered call's verdicts, as the hub keeps it
+ * (`GET`/`POST /api/v1/voice/calls/{callId}/verdicts`; specs/WebUI-PRD.md
+ * WCALL-AREQ5): its number (the item's, 1 for a call's one verdict; `null`
+ * where the engine numbers it so), its state, its text, the error of one the
+ * engine could not write, and the assistant's confidence when the engine
+ * gives it.
+ */
+export interface VoiceCallVerdict {
+  n: number | null;
+  /** `to_confirm`, `confirmed`, `discarded`, `delegated` or `failed`. */
+  state: string;
+  text?: string | undefined;
+  error?: string | undefined;
+  /** The assistant's confidence: `high`, `medium` or `low`. */
+  confidence?: string | undefined;
+  /** The turns the confidence cites, ascending. */
+  confidenceTurns?: number[] | undefined;
+}
+
+const CONFIDENCE_LEVELS = ['high', 'medium', 'low'];
+
+/** A verdict's confidence: the hub's `{level, turns}`, or a bare level. */
+function readConfidence(value: unknown): { level: string; turns: number[] } | undefined {
+  if (typeof value === 'string') {
+    return CONFIDENCE_LEVELS.includes(value) ? { level: value, turns: [] } : undefined;
+  }
+  if (!isRecord(value) || typeof value['level'] !== 'string') return undefined;
+  if (!CONFIDENCE_LEVELS.includes(value['level'])) return undefined;
+  const turns = Array.isArray(value['turns'])
+    ? value['turns'].filter((turn): turn is number => Number.isInteger(turn))
+    : [];
+  return { level: value['level'], turns };
+}
+
+/** What the user does with a verdict. */
+export type VoiceCallVerdictAction = 'confirm' | 'discard';
+
+/** Reads a verdict, or `null` when the value is not one. */
+export function readVoiceCallVerdict(value: unknown): VoiceCallVerdict | null {
+  if (!isRecord(value) || typeof value['state'] !== 'string') return null;
+  const n = value['n'];
+  if (n !== null && typeof n !== 'number') return null;
+  const verdict: VoiceCallVerdict = { n, state: value['state'] };
+  for (const key of ['text', 'error'] as const) {
+    const field = value[key];
+    if (typeof field === 'string') verdict[key] = field;
+  }
+  const confidence = readConfidence(value['confidence']);
+  if (confidence) {
+    verdict.confidence = confidence.level;
+    if (confidence.turns.length > 0) verdict.confidenceTurns = confidence.turns;
+  }
+  return verdict;
+}

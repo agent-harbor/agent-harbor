@@ -3684,3 +3684,65 @@
 *** Outstanding Tasks
     - [ ] Decision (a), then its change.
     - [ ] Decision (b), then a signed-in =agy models= run and the new id.
+
+** HL24: A launch with its own endpoint is captured, and its traffic goes to that endpoint
+   :PROPERTIES:
+   :status: planned
+   :depends_on: HL4
+   :complexity: medium
+   :END:
+
+   Serves specs/LLM-Request-Capture.md § "When capture runs: the default and
+   the opt-outs" (the paragraph "A launch with its own endpoint is captured")
+   and specs/LLM-Traffic-Sources.md § "The sources declaration" ("Which
+   sessions run uncaptured"). Operator decision of 2026-12-03: a launch that
+   points the agent at an endpoint of its own (=--llm-api=, or the agent's
+   base-URL variable such as =ANTHROPIC_BASE_URL=, =OPENAI_BASE_URL= or
+   =AMP_URL=) is captured like any other, and the capture proxy forwards its
+   traffic to the endpoint the launch named. No capture is for diagnostics
+   only.
+
+   Today HL4's rule 6 holds: =transparent_request_capture_enabled=
+   (=crates/ah-agents/src/request_capture.rs=) returns false for a launch
+   with =endpoint_overridden= unless =AH_REQUEST_CAPTURE= requires capture,
+   and the routes the wrapper builds cover production provider hosts only, so
+   a wrapped Claude launch would be moved off its =ANTHROPIC_BASE_URL= to the
+   real provider. =capture_is_on_by_default_and_each_rule_applies_in_order=
+   asserts the old rule (=own_endpoint= with an empty environment is not
+   wrapped). No new flag or variable.
+
+*** Deliverables
+    - [ ] The predicate wraps a launch with its own endpoint by default; a
+      launch given =--llm-api-proxy-url= stays unwrapped (the Agent Harbor
+      proxy captures it); =AH_REQUEST_CAPTURE= =1=/=required= no longer
+      changes the outcome. =CaptureLaunch= distinguishes the two (an endpoint
+      of the launch's own vs an Agent Harbor proxy).
+    - [ ] The wrapper builds the launch's route with the named endpoint as
+      its upstream: Claude's =ANTHROPIC_BASE_URL= points at the MITM, which
+      forwards to the launch's value; for an agent redirected at the network
+      the route covers the endpoint's host and port (TLS and plain HTTP),
+      besides the production hosts. Requests to the endpoint are classified
+      by the agent's provider protocol, so inference exchanges become
+      =LlmApiCall= records.
+    - [ ] Hermetic tests that set =AH_REQUEST_CAPTURE=1= to reach a local
+      backend keep passing without it.
+    - [ ] The module documentation of =request_capture.rs= and HL4's rule
+      list follow the spec.
+
+*** Verification
+    - test_name: a_launch_with_its_own_endpoint_is_captured_by_default
+      description: The predicate returns true for a monitored launch with endpoint_overridden and an empty environment, and false for one given --llm-api-proxy-url; --no-monitoring, AH_REQUEST_CAPTURE=0 and the nesting marker still turn capture off.
+      file: crates/ah-agents/src/request_capture.rs
+      status: pending
+    - test_name: own_endpoint_capture_forwards_to_the_named_endpoint
+      description: ah claude with ANTHROPIC_BASE_URL pointing at a local provider-shaped backend and no capture variable leaves an AHR with one token-bearing LlmRequest, and the backend (not the production host route) received the inference request; the same launch with AH_REQUEST_CAPTURE=0 reaches the backend and records no LlmRequest (control).
+      file: crates/ah-command-trace-e2e-tests/tests/transparent_capture_ahr.rs
+      status: pending
+
+*** Key Source Files
+    - crates/ah-agents/src/request_capture.rs - The predicate, =CaptureLaunch=, =provider_endpoint_env_vars=.
+    - crates/ah-cli/src/agent/start.rs - =request_capture_should_wrap_agent=.
+    - crates/ah-cli/src/agent_launchers.rs - The wrapper builder and its routes.
+
+*** Outstanding Tasks
+    - [ ] The deliverables above.

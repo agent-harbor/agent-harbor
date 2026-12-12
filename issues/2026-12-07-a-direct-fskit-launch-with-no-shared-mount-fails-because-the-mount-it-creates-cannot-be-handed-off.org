@@ -1,0 +1,64 @@
+#+TITLE: A direct FSKit launch with no shared mount fails, because the mount it creates cannot be handed off
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-07
+  :observed_in: agent-harbor =m2-mac= @ =688b4c5dee= (TUI Workspace Tools M2), m3 (macOS 26.5, Apple silicon, extension =com.agentharbor.AgentHarbor.AgentHarborFS= 0.2 enabled), a debug =ah= built from that tree; the code is the same on =agents= @ =d045763689=
+  :area: =crates/ah-fs-snapshots/src/agentharborfs.rs= (=release_cleanup_ownership=, the FSKit session's =owns_mount=, =discover_existing_fskit_mount=); =crates/ah-cli/src/agent/branch.rs= (the =ah branch create= hand-off)
+  :owner: =specs/AgentHarborFS/AgentHarborFS-Backing-Storage-Lifecycle.md= § 4 "Mount Lifecycle"
+  :severity: medium (on a Mac without a pre-made AgentHarborFS mount, =ah <agent> --working-copy cow-overlay --fs-snapshots agentharborfs-fskit=, and the bare =agentharborfs= that picks FSKit, cannot start)
+  :END:
+
+* Observed
+
+  A direct launch, =ah claude --no-sandbox --home-isolation host
+  --working-copy cow-overlay --fs-snapshots agentharborfs-fskit -- -p …=,
+  with no =AGENTHARBORFS_FSKIT_MOUNT_POINT= and no current-mount pointer
+  under its =HOME=, exits 1 before the agent starts:
+
+  #+begin_example
+  Error: `ah branch create` command failed: Error: Generic database error: Failed to transfer prepared workspace cleanup ownership: Provider error: this AgentHarborFS session owns process-local resources and cannot be handed off
+  #+end_example
+
+  With no mount to reuse, the provider in =ah branch create= mounts one
+  itself (=owns_mount=), and =release_cleanup_ownership= refuses to hand
+  an FSKit session that owns its mount to the launch. The same launch
+  pinned to an existing mount (=AGENTHARBORFS_FSKIT_MOUNT_POINT=, a mount
+  made by =ah system mount-fskit-image=) starts and runs. The REST executor
+  works around the same limit by pinning the shared test mount
+  (=resolve_shared_fskit_mount= in =crates/ah-rest-server/src/executor.rs=);
+  a direct launch has no such step.
+
+* Expected
+
+  =specs/AgentHarborFS/AgentHarborFS-Backing-Storage-Lifecycle.md= § 4
+  "Mount Lifecycle", "FSKit Mount Lifecycle (macOS)": the mount is created
+  lazily on first use. "When =prepare_writable_workspace= is called and no
+  active FSKit mount exists, AgentHarborFS creates one", the extension stays
+  alive as long as the mount exists, and later requests reuse it. A first
+  direct launch should therefore create the mount and run; the
+  mount's lifetime belongs to the mount, not to the =ah branch create=
+  process that made it. Only the test integration ("Test Filesystem
+  Integration") relies on a mount made beforehand.
+
+* Evidence
+
+  - The error above, from a manual direct launch on m3 with an isolated
+    =AH_HOME= and =HOME= (TUI Workspace Tools M2 implementation, 2026-12-07).
+  - =crates/ah-fs-snapshots/src/agentharborfs.rs=, =release_cleanup_ownership=:
+    =Some(MacOsSession::FSKit(session)) if !session.owns_mount => Ok(())=,
+    and every other FSKit session gets the error above.
+  - The FSKit end-to-end tests in =crates/ah-cli/tests/session_run_snapshot.rs=
+    (=e2e_session_run_in_an_agentharborfs_fskit_session_runs_in_its_branch_directory=,
+    =e2e_a_bare_agentharborfs_launch_on_macos_records_its_fskit_transport=)
+    mount a volume of their own and pin the launch to it for this reason.
+    They cover what a launch records and how =ah session run= enters it, not
+    the lazy mount. When this is fixed, a case without the pin should be
+    added.
+
+* Related
+
+  - =issues/2026-11-27-ah-snapshot-create-cannot-capture-a-plain-directory-over-fskit.org=
+    (names the same hand-off limit for =ah snapshot create=).
+  - =issues/2026-11-30-no-end-to-end-test-covers-a-direct-fskit-agentharborfs-launch-recording-its-workspace-and-transport.org=

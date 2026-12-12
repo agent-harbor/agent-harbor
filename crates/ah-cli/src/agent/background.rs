@@ -2,10 +2,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! `ah agent list-background`, `ah agent pty-snapshot <ID>`,
-//! `ah agent send-keys <ID> [KEYS]` and `ah agent kill <ID>` — the commands
-//! the `[AH-ANTI-HALT]` block tells an agent to run when one of its commands
-//! has been taken over (`specs/Agent-Anti-Halting.md` § "CLI Commands for
-//! Background Process Interaction").
+//! `ah agent send-keys <ID> [KEYS]`, `ah agent kill <ID>` and
+//! `ah agent ask-user <ID>` — the commands an agent runs when one of its
+//! commands has been taken over (`specs/Agent-Anti-Halting.md` § "CLI
+//! Commands for Background Process Interaction", and § "Handing a command to
+//! a person" for `ask-user`).
 //!
 //! # Where the answer comes from
 //!
@@ -41,6 +42,7 @@
 use std::path::PathBuf;
 
 use ah_background_proc::control::{BackgroundEntry, ControlAnswer, ControlClientError, ControlOp};
+use ah_background_proc::handover::HandoverRefusal;
 use ah_background_proc::{KeySequence, SpecialKey};
 use anyhow::{Result, anyhow, bail};
 use clap::Args;
@@ -290,6 +292,144 @@ impl AgentKillArgs {
     }
 }
 
+/// `ah agent ask-user <COMMAND_ID>`.
+#[derive(Args, Clone, Debug)]
+pub struct AgentAskUserArgs {
+    /// The backgrounded command, as the `[AH-ANTI-HALT]` block printed it, or
+    /// any unique prefix of it.
+    #[arg(value_name = "COMMAND_ID")]
+    pub id: String,
+
+    /// The session whose recorder owns the process. Defaults to
+    /// `AH_SESSION_ID`, else whichever recorder on this host holds the id.
+    #[arg(long, value_name = "ID")]
+    pub session: Option<String>,
+
+    /// Why a person is needed, one line: the inbox card's first line.
+    /// Default: the command's last output line.
+    #[arg(long, value_name = "TEXT")]
+    pub reason: Option<String>,
+}
+
+impl AgentAskUserArgs {
+    /// The `--reason` to send: `None` when not given, refused when it is
+    /// blank or spans more than one line (the card shows one line, and the
+    /// recorder would otherwise keep only the first without saying so).
+    fn reason(&self) -> Result<Option<String>> {
+        let Some(reason) = self.reason.as_deref() else {
+            return Ok(None);
+        };
+        if reason.contains(['\n', '\r']) {
+            bail!(
+                "--reason is one line (the inbox card's first line); give it without line breaks"
+            );
+        }
+        let reason = reason.trim();
+        if reason.is_empty() {
+            bail!(
+                "--reason is empty; say why a person is needed, or omit it to use the command's \
+                 last output line"
+            );
+        }
+        Ok(Some(reason.to_string()))
+    }
+
+    /// Execute `ah agent ask-user`: one request to the recorder, answered at
+    /// once. Nothing here waits for the person.
+    ///
+    /// # Errors
+    ///
+    /// When `--reason` is not one line, when no recorder holds the id, when
+    /// more than one does, or when the recorder refuses the hand-over (see
+    /// [`handover_refusal`]).
+    pub fn run(&self, json: bool) -> Result<()> {
+        let reason = self.reason()?;
+        let target = Target::locate(self.session.as_deref(), Some(&self.id))?;
+        let answer = target.ask(ControlOp::AskUser {
+            id: self.id.clone(),
+            reason,
+        })?;
+        match answer {
+            // The hand-over is named by its session, command and millisecond,
+            // never by an inbox item id: the inbox assigns that id, and it is
+            // not always `<session>@<handed_over_at_ms>`
+            // (`specs/Agent-Anti-Halting.md` § "Handing a command to a
+            // person").
+            ControlAnswer::HandedToPerson { id, item } => {
+                if json {
+                    print_json(&serde_json::json!({
+                        "session_id": target.session,
+                        "id": id,
+                        "handed_over_at_ms": item.handed_over_at_ms,
+                    }))
+                } else {
+                    println!(
+                        "handed {id} in session {} to a person at {}",
+                        target.session,
+                        utc_time(item.handed_over_at_ms)
+                    );
+                    println!(
+                        "It waits for a person and is not auto-terminated meanwhile. `ah agent \
+                         monitor` will report when it is back: when it exits, or when the person \
+                         hands it back to you. Keep working, or end your turn."
+                    );
+                    Ok(())
+                }
+            }
+            ControlAnswer::HandoverRefused { refusal, message } => Err(handover_refusal(
+                &target.session,
+                &self.id,
+                refusal,
+                &message,
+            )),
+            other => refusal(other),
+        }
+    }
+}
+
+/// The error `ah agent ask-user` exits with when the recorder refused the
+/// hand-over: the recorder's own reason (which names the resolved command,
+/// and its session and time of hand-over when it is already with a person),
+/// followed by what to do instead, different for every refusal
+/// (`specs/CLI/server.md` → `ah agent ask-user`, EXIT STATUS).
+fn handover_refusal(
+    session: &str,
+    id: &str,
+    refusal: HandoverRefusal,
+    message: &str,
+) -> anyhow::Error {
+    let advice = match refusal {
+        // The recorder's message already names the id; the advice names
+        // only where to look.
+        HandoverRefusal::Unknown => format!(
+            "`ah agent list-background --session {session}` shows the commands session \
+             {session} has"
+        ),
+        HandoverRefusal::Ambiguous => format!(
+            "give more of the id; `ah agent list-background --session {session}` shows them"
+        ),
+        HandoverRefusal::Ended => "the command has ended, so there is no prompt left for a \
+             person to answer; do not hand it over, and run it again only if it still has to \
+             happen"
+            .to_string(),
+        HandoverRefusal::NoTerminal => format!(
+            "it has no terminal (it runs on pipes, was taken over without one, or was never \
+             taken over), so a person could not answer its prompt; end it with \
+             `ah agent kill {id}` and ask the user, in your reply, to run it themselves"
+        ),
+        HandoverRefusal::AlreadyWithPerson => "it stays with the person until they hand it \
+             back or it ends, and `ah agent monitor` reports when it does; keep working or end \
+             your turn"
+            .to_string(),
+        // Only a hand-back is refused this way; an `ask-user` answer
+        // carrying it is a recorder out of step with this CLI.
+        HandoverRefusal::NotWithPerson => {
+            return anyhow!("unexpected refusal from the recorder: {message}");
+        }
+    };
+    anyhow!("{message}: {advice}")
+}
+
 /// `ah agent list-background`.
 #[derive(Args, Clone, Debug)]
 pub struct AgentListBackgroundArgs {
@@ -444,8 +584,17 @@ fn ambient_session() -> Option<String> {
 
 /// One line of `ah agent list-background`.
 fn describe(session_id: &str, process: &BackgroundEntry) -> String {
+    // A command with a person has no running deadline: it is never
+    // auto-terminated until it is handed back.
+    let deadline = match process.with_person_since_ms {
+        Some(since_ms) => format!(
+            "with a person since {}, no auto-termination",
+            utc_time(since_ms)
+        ),
+        None => format!("auto-terminated in {}s", process.auto_terminate_in_secs),
+    };
     format!(
-        "{id}  pid {pid}  {status}{terminal}  {age}s old, auto-terminated in {left}s  \
+        "{id}  pid {pid}  {status}{terminal}  {age}s old, {deadline}  \
          session {session_id}  {command}",
         id = process.id,
         pid = process.pid,
@@ -456,10 +605,23 @@ fn describe(session_id: &str, process: &BackgroundEntry) -> String {
             " (no terminal)"
         },
         age = process.age_secs,
-        left = process.auto_terminate_in_secs,
         // The command line came from the agent, not from Agent Harbor.
         command = crate::session_report::inert_text(&process.command),
     )
+}
+
+/// `at_ms` (milliseconds since the Unix epoch) as an RFC 3339 UTC time to the
+/// millisecond (`2023-11-14T22:13:20.123Z`): what a person reads, and what a
+/// script parses back to the same millisecond. A time chrono cannot represent
+/// is printed as the raw milliseconds rather than dropped.
+fn utc_time(at_ms: u64) -> String {
+    i64::try_from(at_ms)
+        .ok()
+        .and_then(chrono::DateTime::from_timestamp_millis)
+        .map_or_else(
+            || format!("{at_ms} ms since the Unix epoch"),
+            |at| at.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string(),
+        )
 }
 
 /// Turn a refusal into this command's failure, so a script (and the agent's
@@ -551,6 +713,89 @@ mod tests {
         };
         let error = args.run(false).expect_err("nothing to send");
         assert!(error.to_string().contains("nothing to send"), "{error:#}");
+    }
+
+    fn ask_user(reason: Option<&str>) -> AgentAskUserArgs {
+        AgentAskUserArgs {
+            id: "cmd-1".to_string(),
+            session: None,
+            reason: reason.map(str::to_string),
+        }
+    }
+
+    /// `--reason` is one line, the inbox card's first: a reason with a line
+    /// break, or with nothing in it, is refused before any recorder is
+    /// asked, rather than cut down to its first line without a word.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_reason_is_one_line() {
+        assert_eq!(ask_user(None).reason().ok(), Some(None));
+        assert_eq!(
+            ask_user(Some("  npm asks for the package name ")).reason().ok(),
+            Some(Some("npm asks for the package name".to_string()))
+        );
+        for bad in ["first\nsecond", "first\r\nsecond", "trailing\n", "   "] {
+            let error = ask_user(Some(bad)).reason().expect_err(bad);
+            assert!(error.to_string().contains("--reason"), "{bad:?}: {error:#}");
+        }
+    }
+
+    /// Every refusal `ask-user` can get says something different, beyond
+    /// the recorder's own reason.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn every_hand_over_refusal_has_its_own_advice() {
+        let messages: std::collections::HashSet<String> = [
+            HandoverRefusal::Unknown,
+            HandoverRefusal::Ambiguous,
+            HandoverRefusal::Ended,
+            HandoverRefusal::NoTerminal,
+            HandoverRefusal::AlreadyWithPerson,
+        ]
+        .into_iter()
+        .map(|refusal| handover_refusal("ses_a", "cmd-1", refusal, "refused").to_string())
+        .collect();
+        assert_eq!(messages.len(), 5, "{messages:?}");
+    }
+
+    /// A list entry as the recorder sends it: decoded from the wire, so the
+    /// line is checked against the keys the recorder really writes.
+    fn entry(with_person_since_ms: Option<u64>) -> BackgroundEntry {
+        let mut wire = serde_json::json!({
+            "id": "cmd-1",
+            "command": "sudo apt upgrade",
+            "pid": 4242,
+            "taken_over": true,
+            "has_terminal": true,
+            "age_secs": 12,
+            "auto_terminate_in_secs": 300,
+            "status": "running",
+        });
+        if let Some(ms) = with_person_since_ms {
+            wire["with_person_since_ms"] = ms.into();
+        }
+        serde_json::from_value(wire).expect("a list entry")
+    }
+
+    /// A command with a person is never auto-terminated while it is with
+    /// them, so its line says whose it is and since when, rather than a
+    /// deadline that is not running. It quotes no inbox item id: the inbox
+    /// may give the item another millisecond than the hand-over's.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_command_with_a_person_is_listed_as_such() {
+        let with_person = describe("ses_a", &entry(Some(1_700_000_000_123)));
+        assert!(
+            with_person
+                .contains("with a person since 2023-11-14T22:13:20.123Z, no auto-termination"),
+            "{with_person}"
+        );
+        assert!(!with_person.contains("auto-terminated in"), "{with_person}");
+        assert!(!with_person.contains("item"), "{with_person}");
+
+        let agents = describe("ses_a", &entry(None));
+        assert!(agents.contains("auto-terminated in 300s"), "{agents}");
+        assert!(!agents.contains("with a person"), "{agents}");
     }
 
     #[test]

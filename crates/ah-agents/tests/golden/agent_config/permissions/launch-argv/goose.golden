@@ -1,0 +1,18 @@
+== interactive
+program <bin>/goose
+arg session
+env GOOSE_MODE=auto
+== prompt
+program <bin>/goose
+arg run
+arg --no-profile
+arg --with-builtin
+arg developer
+arg --no-session
+arg --provider
+arg openai
+arg --output-format
+arg text
+arg --text
+arg say ok
+env GOOSE_MODE=auto

@@ -147,6 +147,25 @@ pub async fn probe_native_cli(
     ) else {
         return failed(format!("`{program}` was not found for the launch"));
     };
+    // A `zcode` that is the ZCode desktop app opens its GUI for any argument,
+    // `--version` included (`crate::zcode_probe`): it is refused unrun, and
+    // the declared arguments must be exactly the guarded probe's.
+    if software == AgentSoftware::Zcode {
+        if version_args
+            .iter()
+            .map(String::as_str)
+            .ne(crate::zcode_probe::ZCODE_VERSION_PROBE_ARGS.iter().copied())
+        {
+            return failed(format!(
+                "the ZCode probe may run only `zcode {}`, not `zcode {}`",
+                crate::zcode_probe::ZCODE_VERSION_PROBE_ARGS.join(" "),
+                version_args.join(" ")
+            ));
+        }
+        if let Err(reason) = crate::zcode_probe::check_probe_target(&executable) {
+            return failed(reason);
+        }
+    }
     let executable_digest = match executable_digest(&executable).await {
         Ok(digest) => digest,
         Err(error) => return failed(error),

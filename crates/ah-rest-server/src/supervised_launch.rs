@@ -640,6 +640,28 @@ mod tests {
         assert!(why.contains("sandbox"), "{why}");
     }
 
+    /// Task-Completion-Criteria.md TCC-AREQ9: an agent cannot declare
+    /// completion criteria for the sub-session it launches through this
+    /// socket. Its task's fields are an allow-list that does not include
+    /// them, so a validator (which would run outside the sandbox) is refused
+    /// with the rest; task admission refuses a validator for a sub-session
+    /// again (`completion_criteria::admit_validator_caller`).
+    #[test]
+    fn test_tcc_a_sandboxed_caller_cannot_declare_completion_criteria() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let parent = parent_in(root.path());
+        for criteria in [
+            serde_json::json!({ "requiredPaths": ["out"], "validator": { "argv": ["/bin/sh"] } }),
+            serde_json::json!({ "requiredPaths": ["out"] }),
+        ] {
+            let mut task = sub_session_task(root.path(), "s-parent");
+            task.completion_criteria = Some(serde_json::from_value(criteria).expect("criteria"));
+            let why = inherit_parent_authority(&mut task, &parent)
+                .expect_err("a sub-session names no completion criteria");
+            assert!(why.contains("completionCriteria"), "{why}");
+        }
+    }
+
     /// The reply names one session, so a request for several, or for none
     /// named, is refused before anything is created.
     #[test]

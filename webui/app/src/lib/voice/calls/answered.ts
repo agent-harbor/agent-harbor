@@ -15,6 +15,7 @@ import { startBrowserVoiceCapture } from '../audio-capture';
 import { CALL_OUT_RATE, StreamingPcmPlayer } from '../pcm-stream';
 import { CALL_EVENT_NAMES, parseCallEvent, type CallServices } from './call';
 import {
+  CALL_AUDIO,
   mediaSocketUrl,
   startCallMedia,
   type CallMedia,
@@ -25,37 +26,34 @@ import type { Surface } from './rings';
 
 export interface AnsweredCallServices {
   call: CallServices;
-  /** Starts the call's media on this surface; absent: no audio (stories, tests). */
+  /**
+   * Starts the call's media on this surface, capturing from `microphone`, the
+   * stream the answer opened, when given; absent: no audio (stories, tests).
+   */
   startMedia?: (
     callId: string,
     onClosed: (why: 'closed' | 'microphone_failed') => void,
+    microphone?: MediaStream,
   ) => CallMedia;
 }
 
 /** The REST client's methods an answered call uses. */
 export type AnsweredCallApi = Pick<
   ApiClient,
-  'voiceCallEventsUrl' | 'voiceCallMediaUrl' | 'hangUpVoiceCall'
+  'voiceCallEventsUrl' | 'voiceCallMediaUrl' | 'hangUpVoiceCall' | 'answerVoiceCallVerdict'
 >;
-
-/**
- * A call asks for echo cancellation explicitly, since the talker's voice plays
- * while the microphone is open
- * (https://developer.mozilla.org/docs/Web/API/MediaTrackConstraints/echoCancellation).
- */
-const CALL_AUDIO: MediaTrackConstraints = {
-  echoCancellation: true,
-  noiseSuppression: true,
-  autoGainControl: true,
-  channelCount: 1,
-};
 
 /** The browser's socket, microphone and audio output for a call's media. */
 export function browserCallMediaDeps(): CallMediaDeps {
   return {
     openSocket: url => new WebSocket(url) as unknown as CallMediaSocket,
-    startCapture: onSamples =>
-      startBrowserVoiceCapture({ audio: CALL_AUDIO, bufferSize: 1024, onSamples }),
+    startCapture: (onSamples, microphone) =>
+      startBrowserVoiceCapture({
+        audio: CALL_AUDIO,
+        bufferSize: 1024,
+        onSamples,
+        ...(microphone ? { stream: microphone } : {}),
+      }),
     createPlayer: () => {
       const context = new AudioContext({ sampleRate: CALL_OUT_RATE });
       const streaming = new StreamingPcmPlayer(context);
@@ -107,6 +105,7 @@ export function createApiAnsweredCallServices(
       };
     },
     hangUp: callId => api.hangUpVoiceCall(callId),
+    answerVerdict: (callId, n, action, text) => api.answerVoiceCallVerdict(callId, n, action, text),
     now: () => Date.now(),
     every(ms, tick) {
       const timer = setInterval(tick, ms);
@@ -119,10 +118,11 @@ export function createApiAnsweredCallServices(
     call,
     ...(media && location
       ? {
-          startMedia: (callId, onClosed) =>
+          startMedia: (callId, onClosed, microphone) =>
             startCallMedia(media, {
               url: mediaSocketUrl(api.voiceCallMediaUrl(callId, surface.id), location),
               onClosed,
+              ...(microphone ? { microphone } : {}),
             }),
         }
       : {}),

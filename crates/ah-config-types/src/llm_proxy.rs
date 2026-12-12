@@ -114,6 +114,26 @@ pub struct LlmProxyConfig {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_plain_http: bool,
 
+    /// For a hub this configuration starts (`ah server start`): commit each
+    /// usage record the remote proxy posts as a database row before answering
+    /// the post, so a hub restart, or a session no recorder reads, loses none
+    /// (`specs/LLM-Request-Capture.md` LRC-AREQ7). Off by default. The server
+    /// takes it only from the layers its operator controls, as
+    /// `allow-plain-http` (`specs/Configuration.md` § "`[llm-proxy]` Section
+    /// (server)"). A device's own launches ignore it.
+    ///
+    /// Key: `llm-proxy.persist-usage`
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub persist_usage: bool,
+
+    /// With `persist-usage` on, how many days a stored usage record is kept
+    /// after it was written (at least 1; the server's default, 30, when
+    /// unset).
+    ///
+    /// Key: `llm-proxy.usage-retention-days`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_retention_days: Option<std::num::NonZeroU32>,
+
     /// Agents that launch directly, with the device's own login and the
     /// local capture proxy, even when remote mode is on (decision Q31). The
     /// names are those `--agent` takes (`agy`, `cursor-cli`, …), stored in
@@ -691,6 +711,44 @@ mod tests {
         assert!(!schema_accepts(wrong_type), "and refused by the schema");
     }
 
+    /// LRC-AREQ7: the hub's `persist-usage` (boolean, off) and
+    /// `usage-retention-days` (integer, at least 1, 30 when unset) read from
+    /// the `ah` configuration `ah server start` loads, spelled exactly as the
+    /// server's own `[llm-proxy]` section spells them; neither selects remote
+    /// mode.
+    #[test]
+    fn llm_proxy_usage_persistence_keys_validate_and_select_nothing() {
+        let defaults = section("[llm-proxy]\nurl = \"https://proxy.example.com\"\n")
+            .expect("valid")
+            .expect("present");
+        assert!(!defaults.persist_usage, "off by default");
+        assert_eq!(defaults.usage_retention_days, None, "unset by default");
+
+        let text = "[llm-proxy]\npersist-usage = true\nusage-retention-days = 7\n";
+        let only = section(text).expect("valid").expect("present");
+        assert!(only.persist_usage);
+        assert_eq!(only.usage_retention_days.map(u32::from), Some(7));
+        assert!(schema_accepts(text), "the schema accepts both keys");
+        assert_eq!(
+            select_llm_proxy_mode(Some(&only), None),
+            Ok(LlmProxyMode::Off),
+            "the keys alone do not turn remote mode on"
+        );
+
+        for refused in [
+            "[llm-proxy]\nusage-retention-days = 0\n",
+            "[llm-proxy]\nusage-retention-days = -3\n",
+            "[llm-proxy]\npersist-usage = \"yes\"\n",
+        ] {
+            assert!(section(refused).is_err(), "refused: {refused}");
+            assert!(!schema_accepts(refused), "and by the schema: {refused}");
+        }
+        assert!(
+            section("[llm-proxy]\npersist_usage = true\n").is_err(),
+            "the key is spelled persist-usage"
+        );
+    }
+
     /// Decision Q31: `direct-agents` names agents by any spelling `--agent`
     /// takes and stores them canonically, refuses unknown names, and neither
     /// key selects remote mode.
@@ -742,6 +800,8 @@ mod tests {
             server: Some("home".into()),
             ca_sha256: Some(PIN.into()),
             allow_plain_http: false,
+            persist_usage: false,
+            usage_retention_days: None,
             direct_agents: Vec::new(),
             unserved_agents: Default::default(),
         };

@@ -102,6 +102,9 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 const PUBLIC_NAME: &str = "localhost";
 const PROVIDER_HOST: &str = "api.anthropic.com";
 const STEP_TIMEOUT: Duration = Duration::from_secs(60);
+/// The hub's context poller-freshness window in the context breakdown test:
+/// short, so a stopped proxy is refused within seconds.
+const CONTEXT_POLLER_FRESH: Duration = Duration::from_secs(2);
 const LAUNCH_DEADLINE: Duration = Duration::from_secs(240);
 const PLACEHOLDER: &str = "ah-proxy-managed";
 /// The fake key of the proxy host's default Claude account: the "real"
@@ -165,6 +168,8 @@ impl TestLog {
 #[derive(Debug)]
 struct Seen {
     head: String,
+    /// The request body, when its head gave a `content-length`.
+    body: String,
 }
 
 impl Seen {
@@ -241,11 +246,12 @@ impl Provider {
                     let Ok(mut stream) = acceptor.accept(stream).await else {
                         return;
                     };
-                    let Some(head) = read_head(&mut stream).await else {
+                    let Some((head, body)) = read_request(&mut stream).await else {
                         return;
                     };
-                    let turn = Seen { head: head.clone() }.header_values("x-e2e-turn").pop();
-                    let _ = tx.send(Seen { head });
+                    let seen = Seen { head, body };
+                    let turn = seen.header_values("x-e2e-turn").pop();
+                    let _ = tx.send(seen);
                     let replayed = turn.and_then(|turn| replay.as_ref()?.get(&turn).cloned());
                     if let Some((headers, body)) = replayed {
                         let extra: String = headers
@@ -294,19 +300,39 @@ impl Provider {
     }
 }
 
-/// Read one request head (the body, if any, is not needed).
-async fn read_head<S: AsyncRead + Unpin>(stream: &mut S) -> Option<String> {
+/// Read one request: its head, and its body when the head gives a
+/// `content-length` (empty otherwise).
+async fn read_request<S: AsyncRead + Unpin>(stream: &mut S) -> Option<(String, String)> {
     let mut buffer = Vec::new();
     let mut chunk = [0_u8; 4096];
-    while !buffer.windows(4).any(|window| window == b"\r\n\r\n") {
+    let end = loop {
+        if let Some(end) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+            break end;
+        }
         let read = timeout(STEP_TIMEOUT, stream.read(&mut chunk)).await.ok()?.ok()?;
         if read == 0 {
             return None;
         }
         buffer.extend_from_slice(&chunk[..read]);
+    };
+    let head = String::from_utf8_lossy(&buffer[..end]).into_owned();
+    let length = Seen {
+        head: head.clone(),
+        body: String::new(),
     }
-    let end = buffer.windows(4).position(|window| window == b"\r\n\r\n")?;
-    Some(String::from_utf8_lossy(&buffer[..end]).into_owned())
+    .header_values("content-length")
+    .pop()
+    .and_then(|value| value.parse::<usize>().ok())
+    .unwrap_or(0);
+    let mut body = buffer[end + 4..].to_vec();
+    while body.len() < length {
+        let read = timeout(STEP_TIMEOUT, stream.read(&mut chunk)).await.ok()?.ok()?;
+        if read == 0 {
+            break;
+        }
+        body.extend_from_slice(&chunk[..read]);
+    }
+    Some((head, String::from_utf8_lossy(&body).into_owned()))
 }
 
 // ---------------------------------------------------------------------------
@@ -330,6 +356,13 @@ impl Server {
 
     /// [`Server::start`], with the proxy's service token minted with `scopes`.
     async fn start_with_scopes(scopes: &[&str]) -> Self {
+        Self::start_with_poller_fresh(scopes, ah_rest_server::context_asks::POLLER_FRESH).await
+    }
+
+    /// [`Server::start_with_scopes`], with the hub counting a proxy as
+    /// polling for `context_poller_fresh` after its last context poll ended
+    /// (`ServerConfig::context_poller_fresh`).
+    async fn start_with_poller_fresh(scopes: &[&str], context_poller_fresh: Duration) -> Self {
         let owner_key = format!("owner-key-{}", uuid::Uuid::new_v4().simple());
         let bob_key = format!("bob-key-{}", uuid::Uuid::new_v4().simple());
         let config = ServerConfig {
@@ -344,6 +377,7 @@ impl Server {
                 bind_addr: "127.0.0.1:0".parse().expect("acp addr"),
                 ..AcpConfig::default()
             },
+            context_poller_fresh,
             ..ServerConfig::default()
         };
         let harness =
@@ -891,6 +925,20 @@ impl Device {
         std::fs::write(self.ah_home.join("config.toml"), text).expect("config");
     }
 
+    /// Name the status row's widgets in the user file
+    /// (`[tui.status-bar] template`, read from `AH_HOME/config.toml` alone):
+    /// written ahead of what [`Device::write_config`] wrote, so `[llm-proxy]`
+    /// still ends the file for [`Device::append_llm_proxy`].
+    fn write_status_template(&self, template: &str) {
+        let path = self.ah_home.join("config.toml");
+        let rest = std::fs::read_to_string(&path).expect("config");
+        std::fs::write(
+            &path,
+            format!("[tui.status-bar]\ntemplate = \"{template}\"\n\n{rest}"),
+        )
+        .expect("status-row template");
+    }
+
     /// Append `lines` to the `[llm-proxy]` section [`Device::write_config`]
     /// wrote last (the section ends the file).
     fn append_llm_proxy(&self, lines: &str) {
@@ -1400,6 +1448,8 @@ async fn launch(
                     env!("CARGO_BIN_EXE_ah"),
                     "agent",
                     "start",
+                    // Unsandboxed, as before SBP-M3 made `local` the default.
+                    "--no-sandbox",
                     "--agent",
                     "claude",
                 ])
@@ -1433,6 +1483,7 @@ async fn launch(
                 .args([
                     "agent",
                     "start",
+                    "--no-sandbox",
                     "--agent",
                     "claude",
                     "--no-record",
@@ -4996,6 +5047,7 @@ async fn launch_acp(device: &Device, bridge: &str, log: &mut TestLog) -> Launch 
         .args([
             "agent",
             "start",
+            "--no-sandbox",
             "--agent",
             "acp",
             "--acp-agent-cmd",
@@ -5518,6 +5570,10 @@ struct LiveExtras {
     fleet_burn: Vec<FleetBurn>,
     /// The script typed into the live view ([`LiveView::script`]).
     script: Vec<LiveStep>,
+    /// The device user's status-row template (`[tui.status-bar] template`,
+    /// `specs/Session-Viewer-Status-Bar.md` § Configuration), when the
+    /// script reads a widget the default templates leave out.
+    status_template: Option<&'static str>,
 }
 
 /// [`usage_session_for`] with `extras`: the fleet's observations seeded into
@@ -5547,6 +5603,9 @@ async fn usage_session_with(
     let proxy = Proxy::start(&server, &provider, work.path(), &mut log).await;
     let mut device = Device::new(&server);
     device.write_config(&server, Some(&proxy.url()), None);
+    if let Some(template) = extras.status_template {
+        device.write_status_template(template);
+    }
     let script = device.dir.path().join("usage-script.json");
     usage_script_for(turns, &script);
     let recording = device.dir.path().join("session.ahr");
@@ -6218,7 +6277,15 @@ async fn e2e_remote_proxy_context_breakdown_reaches_the_viewer_through_the_hub()
     let test = "e2e_remote_proxy_context_breakdown_reaches_the_viewer_through_the_hub";
     let mut log = TestLog::new(test);
     let work = tempfile::tempdir().expect("work");
-    let server = Server::start_with_scopes(&[ah_local_db::LLM_USAGE_WRITE_SCOPE]).await;
+    // The hub stops counting a stopped proxy as polling two seconds after its
+    // last poll ended, not the production 45, so the 503 below comes within
+    // seconds of the stop (a waiting long poll counts as polling, so a short
+    // window refuses no ask while the proxy runs).
+    let server = Server::start_with_poller_fresh(
+        &[ah_local_db::LLM_USAGE_WRITE_SCOPE],
+        CONTEXT_POLLER_FRESH,
+    )
+    .await;
     let mut provider = Provider::start_with(work.path(), Some(replay_for(BREAKDOWN_TURNS))).await;
     // A revoked device token closes its capture sessions within a second.
     let mut proxy = Proxy::start_with_args(
@@ -6563,9 +6630,35 @@ async fn e2e_remote_proxy_context_breakdown_reaches_the_viewer_through_the_hub()
 
     // ---- no proxy polling is 503 ----
     proxy.stop();
-    // The hub treats a proxy as polling for 45 seconds after its last poll.
-    sleep(Duration::from_secs(47)).await;
-    let (status, body) = breakdown_get(&server, &session, "", owner.clone()).await;
+    // Wait for the event: the hub answers 503 once the stopped proxy's last
+    // poll is a window old. Its poll ends when the stop drops the connection,
+    // or at the latest when the poll's own 25 s wait runs out; each try is
+    // cut off after a window, since an ask queued before the refusal waits
+    // for a proxy that will not come.
+    let stopped_at = std::time::Instant::now();
+    let deadline = stopped_at
+        + CONTEXT_POLLER_FRESH * 2
+        + Duration::from_secs(llm_api_proxy::context_breakdown::hub::POLL_WAIT_SECS)
+        + Duration::from_secs(5);
+    let (status, body) = loop {
+        let tried = tokio::time::timeout(
+            CONTEXT_POLLER_FRESH,
+            breakdown_get(&server, &session, "", owner.clone()),
+        )
+        .await;
+        match tried {
+            Ok((503, body)) => break (503, body),
+            Ok(other) if std::time::Instant::now() >= deadline => break other,
+            Err(_) if std::time::Instant::now() >= deadline => {
+                break (0, json!({"error": "no answer within the deadline"}));
+            }
+            _ => sleep(Duration::from_millis(250)).await,
+        }
+    };
+    log.line(format!(
+        "the stopped proxy's answer came {:?} after the stop",
+        stopped_at.elapsed()
+    ));
     log.check(
         status == 503 && body["code"] == "holder_unreachable",
         format!("with no proxy polling the answer is 503 holder_unreachable: {status} {body}"),
@@ -7155,6 +7248,33 @@ async fn e2e_remote_proxy_account_switch_refuses_pinned_and_unpermitted() {
     let token = server.issue_for(&uuid::Uuid::new_v4().simple().to_string()).await;
     let owner = Some(format!("ApiKey {}", server.owner_key));
 
+    // An ordinary session, for the vacuity guard. It opens FIRST: a new
+    // binding is held to its account's bound (`new_binding_bound`: the
+    // configured cap, or min(cap, 2) while the account's gate has no limit
+    // data, as here), and a hint naming an account already at that bound is
+    // not honoured, so opened after the governed and the pinned sessions it
+    // would spill to the other account (a4ea62df8e) and the guard's switch
+    // would name its own account. The pinned session is named, which the
+    // bound does not measure, and the governed one is the second binding,
+    // within it.
+    let (status, free) = open_session_with(
+        &proxy,
+        &token,
+        // Started on the account the switch leaves by the device's hint (the
+        // scored selection could otherwise put it on either account), and not
+        // named.
+        json!({
+            "ah_session_id": "e2e-switch-free", "agent": "claude",
+            "associated_account": HOST_CLAUDE_ACCOUNT
+        }),
+    )
+    .await;
+    log.check(
+        status == 201 && free["account"] == HOST_CLAUDE_ACCOUNT,
+        format!("the ordinary session opens on the account its hint names: {status} {free}"),
+    );
+    let free_capture = free["capture_session_id"].as_str().expect("id").to_string();
+
     // A pinned session: named at launch.
     let (status, pinned) = open_session_with(
         &proxy,
@@ -7184,20 +7304,6 @@ async fn e2e_remote_proxy_account_switch_refuses_pinned_and_unpermitted() {
         format!("the governed session opens on the permitted account: {status} {governed}"),
     );
     let governed_capture = governed["capture_session_id"].as_str().expect("id").to_string();
-    // An ordinary session, for the vacuity guard.
-    let (_, free) = open_session_with(
-        &proxy,
-        &token,
-        // Started on the account the switch leaves by the device's hint (the
-        // scored selection would otherwise balance it away from the two
-        // sessions already on that account), and not named.
-        json!({
-            "ah_session_id": "e2e-switch-free", "agent": "claude",
-            "associated_account": HOST_CLAUDE_ACCOUNT
-        }),
-    )
-    .await;
-    let free_capture = free["capture_session_id"].as_str().expect("id").to_string();
 
     // Wait until the hub knows the sessions and the proxy polls (the guard
     // is the first switch, which must succeed).
@@ -7474,12 +7580,20 @@ const FLEET_ACCOUNT_ID: &str = "claude:host-claude";
 const FLEET_ALTERNATE_ID: &str = "claude:host-claude-team";
 
 /// The words of `text` that follow `⟳ ` on its status row: `1h40m`,
-/// `resets 2h`.
+/// `resets 2h`. The segment ends at the next widget's separator: `•` inside
+/// a group, or the two or more blank columns before a docked widget or the
+/// next group (`specs/Session-Viewer-Status-Bar.md`, the status row's
+/// template: "Adjacent widgets in a group are separated by `•`").
 fn runway_words(screen: &str) -> Option<String> {
-    screen
-        .lines()
-        .find_map(|line| line.split_once('\u{27f3}'))
-        .map(|(_, rest)| rest.trim_start().split("  ").next().unwrap_or("").trim().to_string())
+    screen.lines().find_map(|line| line.split_once('\u{27f3}')).map(|(_, rest)| {
+        let rest = rest.trim_start();
+        let end = [rest.find('\u{2022}'), rest.find("  ")]
+            .into_iter()
+            .flatten()
+            .min()
+            .unwrap_or(rest.len());
+        rest[..end].trim().to_string()
+    })
 }
 
 /// The minutes in a duration the account limits page words (`1h40m`, `2h`,
@@ -7574,6 +7688,16 @@ async fn e2e_remote_proxy_runway_and_account_popup_reach_the_live_view() {
                     wait_for: HOST_TEAM_ACCOUNT.to_string(),
                 },
             ],
+            // The runway is not in the default templates (SVSB-AREQ17,
+            // operator 2026-12-02); a template may name it, as here. This
+            // is the live view's default (`StatusView::NativeLive`) with
+            // `{runway}` added, at the highest priority so a narrow terminal
+            // keeps it.
+            status_template: Some(
+                "{leader:5} {new:20} {help:40} {inbox:95} {next:90} {tools:10} {switch:35} \
+                 {spacer} {model:75} {cost:80} {cost-rate:50} {context:85} {runway:99} \
+                 {halts:70} {changes:65} {shared:60}",
+            ),
         },
     )
     .await;
@@ -8113,4 +8237,395 @@ async fn webui_account_switch_real_hub_body() {
         "after the refused switch the replay provider still sees the session's credential",
     );
     log.line("webui_account_switch_real_hub: passed");
+}
+
+// ---------------------------------------------------------------------------
+// The seeded start in fleet mode (FM20 Follow-ups 1)
+// ---------------------------------------------------------------------------
+
+/// The fixed text of the seed's hand-off turn in [`seed_script`].
+const SEED_HANDOFF: &str = "SEEDED-HANDOFF";
+/// What the test writes into the seeded file just before the launch; an
+/// earlier version of the file says [`SEED_STALE`].
+const SEED_FRESH: &str = "SEED-BYTES-FRESH";
+const SEED_STALE: &str = "SEED-BYTES-STALE";
+/// The fork's question, the first turn of the Manager's that the fleet proxy
+/// forwards.
+const SEED_FORK_QUESTION: &str = "SEED-FORK-QUESTION: what does the journal say?";
+
+/// One step reading `file`, then the hand-off.
+/// Built from the format's own types, so a change to the format breaks this
+/// test as it breaks the launcher's.
+fn seed_script(file: &Path) -> ah_domain_types::manager_seed::SeedScript {
+    use ah_domain_types::manager_seed::{
+        SEED_AGENT_CLAUDE, SEED_SCRIPT_VERSION, SeedCall, SeedHandoff, SeedScript, SeedStep,
+    };
+    SeedScript {
+        version: SEED_SCRIPT_VERSION,
+        agent: SEED_AGENT_CLAUDE.to_string(),
+        steps: vec![SeedStep {
+            text: Some("Reading the journal.".to_string()),
+            calls: vec![SeedCall {
+                name: "Read".to_string(),
+                input: json!({"file_path": file}),
+            }],
+        }],
+        handoff: SeedHandoff {
+            text: SEED_HANDOFF.to_string(),
+        },
+        watches: Vec::new(),
+    }
+    .validated()
+    .expect("a valid seed script")
+}
+
+/// The real Claude Code on `PATH`, or why there is none.
+fn real_claude_on_path() -> Result<PathBuf, String> {
+    let found = std::env::var_os("PATH")
+        .and_then(|path| {
+            std::env::split_paths(&path)
+                .map(|dir| dir.join("claude"))
+                .find(|candidate| candidate.is_file())
+        })
+        .ok_or("no `claude` on PATH")?;
+    std::fs::canonicalize(&found).map_err(|error| format!("resolve {}: {error}", found.display()))
+}
+
+/// What one `ah claude --manager-feed` launch did.
+struct SeedRun {
+    status: std::process::ExitStatus,
+    /// Claude Code's `result` text, when it printed one.
+    reply: Option<String>,
+}
+
+/// Run `ah claude … --manager-feed <spec> <prompt> -- <Claude Code args>` on
+/// `device` with the real Claude Code `claude`, as the Manager host launches
+/// one turn of the baseline `conversation` (`ManagerFeedLaunch`'s spec and
+/// arguments, as the local seed e2e in `manager_fork.rs` does). The baseline's
+/// spec carries `seed`. In remote mode the spec travels in the capture-session
+/// request, and the fleet proxy runs the feed stage.
+async fn seed_launch(
+    device: &mut Device,
+    claude: &Path,
+    conversation: &str,
+    seed: Option<&ah_domain_types::manager_seed::SeedScript>,
+    kind: ah_domain_types::manager_feed_launch::ManagerFeedLaunchKind,
+    prompt: &str,
+    log: &mut TestLog,
+) -> SeedRun {
+    use ah_domain_types::manager_feed::ManagerFeedRole;
+    use ah_domain_types::manager_feed_launch::ManagerFeedLaunch;
+    device.launches += 1;
+    let run = device.launches;
+    let launch = ManagerFeedLaunch {
+        conversation: conversation.to_string(),
+        launch: kind,
+        // A path on the device, which the fleet proxy ignores.
+        state_dir: device.dir.path().join("feed-state"),
+        fork_conversation: None,
+        launch_config: None,
+    };
+    let mut spec = launch.to_feed_spec().expect("a feed spec");
+    if spec.role == ManagerFeedRole::Baseline {
+        spec.seed = seed.cloned();
+    }
+    let cli_args = launch
+        .cli_args(|conversation| -> Result<Vec<String>, String> {
+            ah_recovery_capability::registry()
+                .native_resume(ah_domain_types::AgentSoftware::Claude)
+                .map_err(|refusal| format!("Claude Code's native resume: {refusal:?}"))?
+                .passthrough_args(conversation)
+                .map_err(|error| format!("Claude Code's resume of the baseline: {error:?}"))
+        })
+        .expect("the launch's Claude Code arguments");
+    let mut command = device_ah(device);
+    command
+        .args([
+            "claude",
+            "--no-record",
+            "--no-sandbox",
+            "--non-interactive",
+            "--working-copy",
+            "in-place",
+            "--cwd",
+        ])
+        .arg(&device.work)
+        // The baseline's transcript must be where its forks and resumes look.
+        .args(["--home-isolation", "host", "--output-format", "json"])
+        .arg("--manager-feed")
+        .arg(serde_json::to_string(&spec).expect("spec JSON"))
+        .arg(prompt)
+        .args(&cli_args)
+        .env("AH_CLAUDE_BINARY", claude)
+        .env(
+            "AH_LLM_API_PROXY_BIN",
+            ah_test_paths::require_executable("llm-api-proxy"),
+        )
+        .env("AH_REQUEST_CAPTURE_OUT_DIR", &device.relay_out)
+        // The operator exported a key of their own; remote mode removes it.
+        .env("ANTHROPIC_API_KEY", OPERATOR_KEY)
+        .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
+        // Claude Code's other traffic reaches no real network.
+        .env(
+            llm_api_proxy::remote::relay::REFUSE_LOCAL_TUNNELS_TEST_ENV,
+            "1",
+        )
+        .env("AH_LOG_LEVEL", "info")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let child = command.spawn().expect("spawn ah claude");
+    let output = timeout(LAUNCH_DEADLINE, child.wait_with_output())
+        .await
+        .unwrap_or_else(|_| panic!("ah claude did not finish (log {})", log.path.display()))
+        .expect("wait for ah");
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let reply = stdout
+        .lines()
+        .rev()
+        .find_map(|line| serde_json::from_str::<Value>(line.trim()).ok())
+        .and_then(|result| result.get("result").and_then(Value::as_str).map(str::to_string));
+    log.line(format!(
+        "seed launch {run} ({}): {}\nstdout:\n{stdout}\nstderr:\n{}",
+        kind.as_str(),
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    ));
+    SeedRun {
+        status: output.status,
+        reply,
+    }
+}
+
+/// The fleet proxy's ledger records of `kind` for the baseline
+/// `conversation`, from every capture session's directory.
+fn fleet_ledger(proxy: &Proxy, conversation: &str, kind: &str) -> Vec<Value> {
+    let mut records = Vec::new();
+    let Ok(sessions) = std::fs::read_dir(proxy.state_dir.join("capture-sessions")) else {
+        return records;
+    };
+    for session in sessions.flatten() {
+        let ledger = session.path().join("synthesized-turns.jsonl");
+        let text = std::fs::read_to_string(&ledger).unwrap_or_default();
+        records.extend(
+            text.lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .filter(|record| record["kind"] == kind && record["conversation"] == conversation),
+        );
+    }
+    records
+}
+
+/// The `tool_result` content Claude Code recorded in conversation
+/// `conversation`'s transcript (under `home`) for the call `id`.
+fn transcript_tool_result(home: &Path, conversation: &str, id: &str) -> Option<String> {
+    let name = format!("{conversation}.jsonl");
+    files_under(&[&home.join(".claude").join("projects")])
+        .into_iter()
+        .filter(|path| path.file_name().is_some_and(|file| file == name.as_str()))
+        .filter_map(|path| std::fs::read_to_string(path).ok())
+        .flat_map(|text| {
+            text.lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .collect::<Vec<_>>()
+        })
+        .flat_map(|record| {
+            record
+                .pointer("/message/content")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default()
+        })
+        .find(|block| block["type"] == "tool_result" && block["tool_use_id"] == id)
+        .map(|block| match &block["content"] {
+            Value::String(text) => text.clone(),
+            other => other.to_string(),
+        })
+}
+
+/// The Messages requests the provider has received so far.
+fn messages_requests(provider: &mut Provider) -> Vec<String> {
+    provider
+        .seen()
+        .iter()
+        .filter(|seen| seen.head.starts_with("POST /v1/messages"))
+        .map(|seen| seen.body.clone())
+        .collect()
+}
+
+/// FM20 Follow-ups 1, the seeded start (`FM-AREQ36`) in fleet mode: the real
+/// Claude Code, started by `ah claude … --manager-feed <spec>` on a device
+/// configured for the fleet proxy, so the spec, with its seed script, travels
+/// in the capture-session request and the fleet proxy plays the seed
+/// (`specs/Active-Proxy.md` § Journal-feed turns, "The seed script"). The
+/// script's one step reads a file the test rewrote just before the launch.
+/// It checks:
+///
+/// - **seeded**: the fleet proxy answered S with the step, then the
+///   hand-off (`manager_seed_turn`, `manager_seed_handoff` in the capture
+///   session's ledger), Claude Code ended its turn on the hand-off text, and
+///   no Messages request of S reached the provider;
+/// - **current bytes**: S's transcript holds the Read's result as written
+///   just before the launch, not its earlier version;
+/// - **forks are forwarded**: a fork of S sends its first turn to the
+///   provider, carrying the seeded history (the fresh bytes and the
+///   hand-off). The simulated provider's answer is not a Messages response,
+///   so the fork's turn itself fails; what is asserted is the request.
+///
+/// The negative control: a seed whose Read names a missing file records
+/// `manager_seed_failed`, and S's next turn is refused: no further ledger
+/// record, nothing reaches the provider.
+///
+/// # Mocks
+///
+/// The simulated provider only; `ah`, the device relay, the fleet proxy, the
+/// server and Claude Code are the real binaries.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_fleet_proxy_plays_the_seed_for_the_real_claude_code() {
+    use ah_domain_types::manager_feed_launch::ManagerFeedLaunchKind as Kind;
+    use ah_domain_types::manager_seed::{SEED_START_PROMPT, seed_tool_use_id};
+    let test = "e2e_fleet_proxy_plays_the_seed_for_the_real_claude_code";
+    let mut log = TestLog::new(test);
+    let claude = match real_claude_on_path() {
+        Ok(claude) => claude,
+        Err(reason) => return guest_unavailable(&mut log, test, REQUIRE_REAL_AGENTS_ENV, &reason),
+    };
+    log.line(format!("claude {}", claude.display()));
+    let (_work, _server, mut provider, proxy, mut device) = topology(&mut log).await;
+    let journal = device.work.join("journal.org");
+    std::fs::write(&journal, format!("* Journal\n{SEED_STALE}\n")).expect("journal");
+    let seed = seed_script(&journal);
+    let conversation = uuid::Uuid::new_v4().to_string();
+
+    // The file changes just before the launch.
+    std::fs::write(&journal, format!("* Journal\n{SEED_FRESH}\n")).expect("journal");
+    let start = seed_launch(
+        &mut device,
+        &claude,
+        &conversation,
+        Some(&seed),
+        Kind::Start,
+        SEED_START_PROMPT,
+        &mut log,
+    )
+    .await;
+    log.check(
+        start.status.success() && start.reply.as_deref() == Some(SEED_HANDOFF),
+        format!(
+            "S ended on the hand-off: {} {:?}",
+            start.status, start.reply
+        ),
+    );
+    let steps = fleet_ledger(&proxy, &conversation, "manager_seed_turn");
+    let handoffs = fleet_ledger(&proxy, &conversation, "manager_seed_handoff");
+    log.check(
+        steps.len() == 1 && steps[0]["step"] == 1 && handoffs.len() == 1,
+        format!("the capture session's ledger holds steps {steps:?} and hand-offs {handoffs:?}"),
+    );
+    log.check(
+        fleet_ledger(&proxy, &conversation, "manager_seed_failed").is_empty(),
+        "the seed did not fail",
+    );
+    let reached = messages_requests(&mut provider);
+    log.check(
+        reached.is_empty(),
+        format!(
+            "no Messages request of S reached the provider: {}",
+            reached.len()
+        ),
+    );
+    let read = transcript_tool_result(&device.home, &conversation, &seed_tool_use_id(0, 0));
+    log.check(
+        read.as_deref()
+            .is_some_and(|read| read.contains(SEED_FRESH) && !read.contains(SEED_STALE)),
+        format!("the seeded Read holds the bytes written just before the launch: {read:?}"),
+    );
+
+    // A fork's first turn goes to the provider, carrying the seeded history.
+    let _fork = seed_launch(
+        &mut device,
+        &claude,
+        &conversation,
+        None,
+        Kind::Fork,
+        SEED_FORK_QUESTION,
+        &mut log,
+    )
+    .await;
+    let forwarded = messages_requests(&mut provider);
+    log.check(
+        !forwarded.is_empty() && forwarded.iter().all(|body| body.contains(SEED_FORK_QUESTION)),
+        format!(
+            "only the fork's turn reached the provider: {} requests",
+            forwarded.len()
+        ),
+    );
+    log.check(
+        forwarded
+            .first()
+            .is_some_and(|body| body.contains(SEED_FRESH) && body.contains(SEED_HANDOFF)),
+        "the fork's first request carries the seeded Read and the hand-off",
+    );
+
+    // The negative control: a seed that cannot read its file fails.
+    let failing = uuid::Uuid::new_v4().to_string();
+    let missing = seed_script(&device.work.join("missing.org"));
+    let failed = seed_launch(
+        &mut device,
+        &claude,
+        &failing,
+        Some(&missing),
+        Kind::Start,
+        SEED_START_PROMPT,
+        &mut log,
+    )
+    .await;
+    let records = fleet_ledger(&proxy, &failing, "manager_seed_failed");
+    log.check(
+        records.len() == 1
+            && records[0]["reason"] == "tool_error"
+            && records[0]["tool"] == "Read"
+            && fleet_ledger(&proxy, &failing, "manager_seed_handoff").is_empty(),
+        format!("the failing seed recorded {records:?}"),
+    );
+    log.check(
+        failed
+            .reply
+            .as_deref()
+            .is_some_and(|reply| reply.contains("seed failed at step 1")),
+        format!(
+            "the failing S ended on the failure text: {:?}",
+            failed.reply
+        ),
+    );
+    let before = messages_requests(&mut provider).len();
+    // The start's side requests (no tools) got the fixed reply, recorded as
+    // feed turns; the refused resume must add none.
+    let answered = |kind: &str| fleet_ledger(&proxy, &failing, kind).len();
+    let (fed_before, seeded_before) =
+        (answered("manager_feed_turn"), answered("manager_seed_turn"));
+    let next = seed_launch(
+        &mut device,
+        &claude,
+        &failing,
+        None,
+        Kind::Resume,
+        "MANAGER-JOURNAL-ENTRY 01",
+        &mut log,
+    )
+    .await;
+    log.check(
+        !next.status.success()
+            && answered("manager_feed_turn") == fed_before
+            && answered("manager_seed_turn") == seeded_before,
+        format!(
+            "a failed seed's next turn was refused, not answered: {}",
+            next.status
+        ),
+    );
+    log.check(
+        messages_requests(&mut provider).len() == before,
+        "a failed seed's next turn did not reach the provider",
+    );
 }

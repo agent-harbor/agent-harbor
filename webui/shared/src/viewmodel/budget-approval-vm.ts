@@ -653,7 +653,7 @@ export function budgetItemFor(
   return items.find(
     item =>
       item.kind === 'budget_approval_required' &&
-      (item.session.id === sessionId || item.budget?.pausedSessions.includes(sessionId) === true),
+      (item.session?.id === sessionId || item.budget?.pausedSessions.includes(sessionId) === true),
   );
 }
 

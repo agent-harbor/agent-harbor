@@ -276,6 +276,8 @@ mod tests {
             last_error: None,
             reconciliation_outcome: None,
             projection_completed_at: None,
+            delivery_evidence: None,
+            processed_at: None,
         }
     }
 

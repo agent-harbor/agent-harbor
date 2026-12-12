@@ -3214,6 +3214,68 @@
           doCheck = true;
         };
 
+        # The sandbox crates for the static musl target the release builds
+        # (`ah-musl-static`, `ah-portable-release`): sandbox-fs,
+        # sandbox-cgroups, sandbox-core with every default feature, and
+        # sbx-helper, the binary over sandbox-core. They call the kernel
+        # through `libc` (mount_setattr, openat2, statx, cgroup files),
+        # where glibc and musl differ in what the libc crate defines: a call
+        # that compiles against glibc can fail to compile for musl, which
+        # only the release build used to find. The unit tests of sandbox-fs
+        # and sandbox-cgroups then run against musl too. Gated before a push
+        # by the `sandbox-crates-musl` hook (scripts/hooks/check-sandbox-musl.sh).
+        sandbox-crates-musl = workspaceStaticRustPlatform.buildRustPackage {
+          pname = "ah-sandbox-crates-musl-check";
+          version = agentHarborVersion;
+          src = rustWorkspaceSource;
+          cargoLock = workspaceCargoLock;
+          cargoBuildFlags = [
+            "--package"
+            "sandbox-fs"
+            "--package"
+            "sandbox-cgroups"
+            "--package"
+            "sandbox-core"
+            "--package"
+            "sbx-helper"
+          ];
+          cargoTestFlags = [
+            "--package"
+            "sandbox-fs"
+            "--package"
+            "sandbox-cgroups"
+            "--lib"
+          ];
+          # Built and linked exactly as `ah-musl` is: for the release's musl
+          # target, fully static.
+          CARGO_BUILD_TARGET = muslRustTarget;
+          CARGO_BUILD_RUSTFLAGS = "-C target-feature=+crt-static -C link-arg=-static";
+          nativeBuildInputs = [ pkgs.pkgsStatic.pkg-config ];
+          buildInputs = with pkgs.pkgsStatic; [
+            libseccomp.dev
+            libseccomp.lib
+            openssl.dev
+            openssl.out
+          ];
+          PKG_CONFIG_ALL_STATIC = "1";
+          OPENSSL_STATIC = "1";
+          # Link libseccomp as a static library, after the objects that
+          # use it; as a plain `-lseccomp` it lands after `-lc` and its libc
+          # references (fdopen, fclose) stay unresolved.
+          LIBSECCOMP_LINK_TYPE = "static";
+          LIBSECCOMP_LIB_PATH = "${pkgs.pkgsStatic.libseccomp.lib}/lib";
+          LIBSECCOMP_STATIC = "1";
+          OPENSSL_NO_VENDOR = "1";
+          doCheck = true;
+          # A check: nothing to install beyond proof that it built and passed.
+          installPhase = ''
+            runHook preInstall
+            mkdir -p "$out"
+            touch "$out/passed"
+            runHook postInstall
+          '';
+        };
+
         agent-harbor-ah-lib-runtime =
           pkgs.runCommand "agent-harbor-ah-lib-runtime-check"
             {

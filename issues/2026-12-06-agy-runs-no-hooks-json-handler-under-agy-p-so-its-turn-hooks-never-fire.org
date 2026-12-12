@@ -1,0 +1,53 @@
+#+TITLE: agy 1.5.5 runs no hooks.json handler under `agy -p`, so Agent Harbor's Antigravity turn hooks never fire there
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-06
+  :observed_in: agent-harbor @ 31de8a1152 (sac branch, SAC-M5), agy 1.5.5 (google-antigravity-cli-1.5.5-6740358537805824)
+  :area: crates/ah-agents/src/notification_capability/tui.rs (TurnHookFormat::AntiGravity); specs/Shared-Agent-Configuration/Hooks.md § Native registration (Antigravity CLI row)
+  :kind: divergence
+  :severity: medium
+  :source: SAC-M5 measurement, xps-nixos, 2026-12-06
+  :END:
+
+* Observed
+
+  Six `agy -p` runs against Agent Harbor's scripted backend
+  (`llm-api-proxy test-server --agent-type agy` behind `llm-api-proxy
+  raw-tls-mitm`, a synthetic login, a private `HOME`). A session-private
+  plugin `~/.gemini/config/plugins/ahprobe/` (`plugin.json`, `hooks.json`
+  with `SessionStart`, `PreToolUse`, `PostToolUse`, `Stop`) and, in the last
+  run, the user-level `~/.gemini/config/hooks.json` with `SessionStart`,
+  `PreInvocation`, `PreToolUse` and `Stop` (the events
+  `TurnHookFormat::AntiGravity` installs are `PreInvocation` and `Stop`).
+
+  agy's log says `hooks_manager.go:53] loaded 2 named hooks from 2
+  hooks.json file(s)`, but **no handler of any event ran** in any run: the
+  capture script recorded nothing, and with `--dangerously-skip-permissions`
+  the command the `PreToolUse` hook would have denied ran. Without the flag,
+  agy's own permission review refused the call before any `PreToolUse` hook.
+
+  The record of the runs:
+  =crates/ah-agents/tests/fixtures/agent-hooks/antigravity/1.5.5/observations.md=.
+
+* Expected
+
+  agy's embedded "Lifecycle Hooks" document says the handlers of
+  `hooks.json` run at those events; the Antigravity turn-boundary hooks rely
+  on `PreInvocation` and `Stop` firing to report a turn's edges.
+
+* Impact
+
+  - Agent Harbor's turn-boundary reporting for a non-interactive `agy`
+    launch receives no edges (whether the interactive TUI runs the hooks was
+    not tested).
+  - SAC-M5 does not register Agent Harbor hooks for Antigravity CLI: its
+    `hooks` facet record is `unverified`, so a user hook is reported and not
+    registered, rather than failing open silently.
+
+* Next step
+
+  Run the same probe in an interactive `agy` session (TUI), and check
+  whether a setting or flag enables hooks in `-p` mode; update the facet
+  record, the Hooks.md row and the turn-hook installer from what is found.

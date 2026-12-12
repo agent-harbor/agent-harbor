@@ -1578,6 +1578,28 @@ pub(crate) async fn read_limits_list(
     Ok(list)
 }
 
+/// Every account of `org_id` as `GET /api/v1/account-limits` serves it now,
+/// in its default order: the inputs of the fleet balance's inference supply
+/// (`crate::fleet_balance`), read through the same path as the route
+/// (the hub's view on a relaying daemon, this server's store otherwise) so
+/// the popup and the account dashboard show one set of numbers.
+pub(crate) async fn served_accounts(
+    state: &AppState,
+    org_id: &str,
+) -> ServerResult<Vec<AccountLimits>> {
+    let tenant_id = ah_local_db::TenantId::new(org_id)
+        .map_err(|error| ServerError::Internal(format!("organization id {org_id:?}: {error}")))?;
+    let tenant = TenantContext::new(tenant_id);
+    let list = read_limits_list(
+        state,
+        &tenant,
+        &AccountLimitsQuery::default(),
+        ReadMode::Hub,
+    )
+    .await?;
+    Ok(list.accounts)
+}
+
 #[utoipa::path(
     get,
     path = "/api/v1/account-limits/{account_id}",

@@ -738,10 +738,11 @@ fn check_ungated_bindings_join_the_live_set() {
         live: 0,
     }]);
     // The proxy's own session table: 11, then 12 sessions bound to `half`
-    // (the twelfth by an ungated binding), each used a minute ago.
+    // (the twelfth by an ungated binding), each with an inference a minute
+    // ago (MAS-AREQ10).
     for (bound, admitted) in [(11, true), (12, false)] {
-        let table: Vec<(&str, DateTime<Utc>)> =
-            (0..bound).map(|_| ("half", now() - chrono::Duration::minutes(1))).collect();
+        let minute_ago = now() - chrono::Duration::minutes(1);
+        let table: Vec<_> = (0..bound).map(|_| ("half", Some(minute_ago), minute_ago)).collect();
         fleet.live = live_counts(table, now());
         let proxy = fleet.proxy(&weights, &admission, None);
         let local = fleet.local(&weights, &admission, 1);

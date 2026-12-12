@@ -11,7 +11,9 @@
 //!
 //! 1. when the footprint crosses the soft limit ([`SOFT_LIMIT_PERCENT`] of
 //!    the cap) it sheds (runs the registered shedders and returns freed heap
-//!    to the system) and warns;
+//!    to the system), warns in its log and tells the process's warning
+//!    listeners ([`add_warning_listener`]); while the footprint stays above
+//!    the soft limit it returns freed heap to the system at every check;
 //! 2. at the cap it sheds, measures again, and if the footprint is still at or
 //!    above the cap it logs an error and asks the process to stop the way an
 //!    operator would ([`request_stop_with_sigterm`]), so that the process's
@@ -31,6 +33,8 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -618,6 +622,100 @@ pub fn force_exit() {
 /// it can rebuild). Called on the guard's thread.
 pub type Shedder = Box<dyn Fn() + Send>;
 
+/// What the guard tells the process's warning listeners when the process
+/// crosses its soft limit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoryWarning {
+    /// The guarded component (`agent-recorder`, `daemon`, …).
+    pub component: String,
+    /// The footprint that crossed the soft limit, in bytes.
+    pub footprint: u64,
+    /// The soft limit, in bytes.
+    pub soft_limit: u64,
+    /// The cap, in bytes.
+    pub cap: u64,
+}
+
+impl MemoryWarning {
+    /// One line for a person reading the session: what crossed, what
+    /// follows at the cap.
+    pub fn message(&self) -> String {
+        format!(
+            "memory guard: this {} process uses {} of memory, over its soft limit of {} (cap {}); \
+             it is returning freed memory to the system, and at the cap it is stopped \
+             (specs/Process-Memory-Bounds.md, {CAP_ENV})",
+            self.component,
+            human_bytes(self.footprint),
+            human_bytes(self.soft_limit),
+            human_bytes(self.cap),
+        )
+    }
+}
+
+/// `bytes` for a person: GiB with one decimal, whole MiB, or bytes.
+fn human_bytes(bytes: u64) -> String {
+    if bytes >= GIB {
+        format!("{:.1} GiB", bytes as f64 / GIB as f64)
+    } else if bytes >= MIB {
+        format!("{} MiB", bytes / MIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// A listener for [`MemoryWarning`]s. Called on the guard's thread, so it
+/// must not block: hand the warning to a channel and return.
+pub type WarningListener = Box<dyn Fn(&MemoryWarning) + Send + Sync>;
+
+/// A registered listener, shared so that it can be called outside the
+/// registry's lock.
+type SharedListener = Arc<dyn Fn(&MemoryWarning) + Send + Sync>;
+
+/// The registered listeners, each with the id its handle removes it by.
+type ListenerRegistry = Vec<(u64, SharedListener)>;
+
+/// The process's warning listeners. Process-wide, because the guard is: it
+/// starts with the process (`ah`'s `main`), before the component that can
+/// tell anyone about it (the recorder and its session) exists.
+static WARNING_LISTENERS: Mutex<ListenerRegistry> = Mutex::new(Vec::new());
+static NEXT_WARNING_LISTENER: AtomicU64 = AtomicU64::new(0);
+
+fn warning_listeners() -> MutexGuard<'static, ListenerRegistry> {
+    // A listener that panicked left a list that is still a valid list.
+    WARNING_LISTENERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Tell `listener` of every soft-limit crossing of this process's guard
+/// until the returned handle is dropped.
+#[must_use = "the listener is removed when the handle is dropped"]
+pub fn add_warning_listener(listener: WarningListener) -> WarningListenerHandle {
+    let id = NEXT_WARNING_LISTENER.fetch_add(1, Ordering::Relaxed);
+    warning_listeners().push((id, Arc::from(listener)));
+    WarningListenerHandle { id }
+}
+
+/// Keeps a listener of [`add_warning_listener`] registered; dropping it
+/// removes the listener.
+#[derive(Debug)]
+pub struct WarningListenerHandle {
+    id: u64,
+}
+
+impl Drop for WarningListenerHandle {
+    fn drop(&mut self) {
+        warning_listeners().retain(|(id, _)| *id != self.id);
+    }
+}
+
+/// Tell every registered listener of `warning`, outside the registry's lock
+/// so that a listener may add or drop listeners.
+fn tell_warning_listeners(warning: &MemoryWarning) {
+    let listeners: Vec<_> = warning_listeners().iter().map(|(_, l)| Arc::clone(l)).collect();
+    for listener in listeners {
+        listener(warning);
+    }
+}
+
 /// The check interval [`INTERVAL_ENV`] sets, else [`DEFAULT_INTERVAL`].
 fn interval_from_env() -> Duration {
     std::env::var(INTERVAL_ENV)
@@ -636,6 +734,9 @@ pub struct MemoryGuard {
     interval: Duration,
     probe: Box<dyn FootprintProbe>,
     shedders: Vec<(String, Shedder)>,
+    /// Returns freed heap to the system: [`trim_allocator`], replaced by
+    /// tests that count the calls.
+    trimmer: Box<dyn Fn() + Send>,
     probe_failed: bool,
     growth: Option<GrowthWatch>,
 }
@@ -656,6 +757,7 @@ impl MemoryGuard {
             interval,
             probe,
             shedders: Vec::new(),
+            trimmer: Box::new(trim_allocator),
             probe_failed: false,
             growth: None,
         }
@@ -828,7 +930,14 @@ impl MemoryGuard {
             }
         }
         match self.escalation.assess(footprint) {
-            Assessment::Below | Assessment::Soft { crossed: false } => false,
+            Assessment::Below => false,
+            // Still above the soft limit: give back what was freed since the
+            // last check. glibc keeps freed heap in its arenas; without this
+            // a process climbs to its cap on memory it no longer uses.
+            Assessment::Soft { crossed: false } => {
+                (self.trimmer)();
+                false
+            }
             Assessment::Soft { crossed: true } => {
                 self.shed();
                 warn!(
@@ -838,6 +947,12 @@ impl MemoryGuard {
                     cap_bytes = thresholds.cap,
                     "memory guard: the process crossed its soft memory limit; shedding caches"
                 );
+                tell_warning_listeners(&MemoryWarning {
+                    component: self.component.clone(),
+                    footprint,
+                    soft_limit: thresholds.soft,
+                    cap: thresholds.cap,
+                });
                 false
             }
             Assessment::OverCap => {
@@ -934,7 +1049,7 @@ impl MemoryGuard {
             debug!(component = %self.component, shedder = %name, "memory guard: shedding");
             shedder();
         }
-        trim_allocator();
+        (self.trimmer)();
     }
 }
 

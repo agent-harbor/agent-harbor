@@ -25,12 +25,13 @@
 //! (`ah-user-ids`). Its kind is the routing contract's `QuotaExceeded`, as for
 //! the budget pause of M5, with `extras.type` [`TRIP_EXTRAS_TYPE`].
 //!
-//! It carries no action yet: a trip pauses no session, so none of M5's
-//! approval routes applies to it. The operator decided on 2026-11-24 (M6
-//! operator question 2, answer (a)) that the item will carry an approval of
-//! the breaker's window, raised by a `spend.approve` holder through M5's
-//! override store and inbox card; that card is built in a later M7 round.
-//! Until then its text says when the breaker admits work again.
+//! It carries the approval of the breaker's window (the operator's decision
+//! of 2026-11-24, M6 operator question 2, answer (a); spec item 11): its
+//! `extras.approval` names the route and the command a `spend.approve`
+//! holder raises the window's ceiling with
+//! ([`crate::workspace_breaker_approval`]), and its text says how, with no
+//! dollar amount. It still expects no response: the approval is that route,
+//! not an answer to the page, and an acknowledgement only takes the page.
 //!
 //! # Exactly once per window epoch
 //!
@@ -239,6 +240,21 @@ pub fn escalation_idempotency_key(row: &WorkspaceBreakerReading, recipient_index
     format!("{}|escalation|{recipient_index}", trip_idempotency_key(row))
 }
 
+/// The route an approval of a breaker window of workspace `workspace_uid` is
+/// posted to (spec item 11); the window is named in its body.
+pub fn approval_route(workspace_uid: &str) -> String {
+    format!("/api/v1/workspaces/{workspace_uid}/breaker/approve")
+}
+
+/// The CLI command an approval of the breaker window `window` of workspace
+/// `workspace_uid` is made with, its amount left as `<delta>` (the page
+/// quotes no dollar amount).
+pub fn approval_command(workspace_uid: &str, window: &str) -> String {
+    format!(
+        "ah workspace approve-breaker {workspace_uid} --window {window} --approve-budget <delta>"
+    )
+}
+
 /// The correlation id of a workspace window's trip pages: the breaker window
 /// they are about, whatever the epoch.
 pub fn trip_correlation_id(row: &WorkspaceBreakerReading) -> String {
@@ -251,8 +267,9 @@ pub fn trip_correlation_id(row: &WorkspaceBreakerReading) -> String {
 
 /// The page of the trip recorded in `row`, delivered to `to`: the trip's
 /// first page when `escalated` is `None`, else the escalation page to the
-/// next person of the chain. It names the chain in order and says when the
-/// breaker admits work again. It quotes no spent amount in dollars
+/// next person of the chain. It names the chain in order, says when the
+/// breaker admits work again and offers the approval of the window
+/// (`extras.approval`, spec item 11). It quotes no amount in dollars
 /// (`specs/WebUI-PRD.md` § WUI-AREQ1); the figures are in `extras`, in
 /// microdollars.
 pub fn trip_notification(
@@ -302,6 +319,12 @@ pub fn trip_notification(
         "humanOfLastResort": escalation.last_resort,
         "person": to.person,
         "recipientIndex": to.index,
+        "approval": {
+            "method": "POST",
+            "route": approval_route(&row.workspace_uid),
+            "window": window,
+            "command": approval_command(&row.workspace_uid, window),
+        },
     });
     if let (Some(fields), Some(escalated)) = (extras.as_object_mut(), escalated) {
         fields.insert("escalatedFrom".to_string(), json!(escalated.from_person));
@@ -331,9 +354,12 @@ pub fn trip_notification(
                  workspace (new sessions, asks, graph nodes and Manager turns). Sessions already \
                  running finish their turns. The breaker admits work again when the {window} \
                  window rolls over, or when an approved top-up of the organization's {window} \
-                 window raises the ceiling above the spend. This page is an alert: it carries \
-                 no approval. {why_you}",
+                 window raises the ceiling above the spend. A person of the chain who holds \
+                 spend.approve raises it, within their [org.spend] envelope, with `{}` or POST \
+                 {}. {why_you}",
                 row.workspace_uid,
+                approval_command(&row.workspace_uid, window),
+                approval_route(&row.workspace_uid),
             )),
             body_format: ContentFormat::Text,
             attachments: Vec::new(),
@@ -938,9 +964,10 @@ mod tests {
     }
 
     /// The page names the chain in order, is delivered to the first reachable
-    /// person, carries no action and quotes no dollar amount.
+    /// person, offers the approval of its window (spec item 11) and quotes no
+    /// dollar amount.
     #[test]
-    fn the_page_names_the_chain_and_carries_no_approval() {
+    fn the_page_names_the_chain_and_offers_the_approval() {
         let ctx = org(json!({ "spend.approve": ["finance_legal_owner", "founder_owner"] }));
         let escalation = TripEscalation::of(&ctx);
         let (person, account) = escalation.first_reachable().expect("someone is reachable");
@@ -972,11 +999,24 @@ mod tests {
         assert_eq!(extras["recipientIndex"], 1);
         assert!(extras.get("escalatedFrom").is_none(), "{extras}");
         assert_eq!(extras["ceilingMicrodollars"], 2_500_000_000u64);
+        assert_eq!(
+            extras["approval"],
+            json!({
+                "method": "POST",
+                "route": format!("/api/v1/workspaces/{}/breaker/approve", trip.workspace_uid),
+                "window": "monthly",
+                "command": format!(
+                    "ah workspace approve-breaker {} --window monthly --approve-budget <delta>",
+                    trip.workspace_uid
+                ),
+            }),
+            "the page offers the approval of its window"
+        );
         let body = page.payload.body.as_deref().unwrap_or_default();
         assert!(!body.contains('$'), "no dollar figure: {body}");
         assert!(
-            !body.contains("--approve-budget"),
-            "no approval action: {body}"
+            body.contains(&approval_command(&trip.workspace_uid, "monthly")),
+            "the text says how to approve: {body}"
         );
         assert!(body.contains("solo-full-company"), "{body}");
     }

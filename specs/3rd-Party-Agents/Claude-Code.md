@@ -1,3 +1,5 @@
+<!-- cspell:words claudeMdExcludes keybindings opusplan Elicitation outputStyle -->
+
 # Claude Code — Integration Notes
 
 ## Overview
@@ -313,14 +315,9 @@ The most relevant hook event for Agent Time Travel is `PostToolUse`:
 
 #### Available Hook Events
 
-- **PreToolUse**: Runs before tool execution
-- **PostToolUse**: Runs after tool execution (perfect for Agent Time Travel)
-- **UserPromptSubmit**: Runs when user submits a prompt
-- **Stop**: Runs when agent stops
-- **SubagentStop**: Runs when subagent stops
-- **SessionStart**: Runs when session starts
-- **SessionEnd**: Runs when session ends
-- **Notification**: Runs on notifications
+The hooks reference lists 34 events (<https://code.claude.com/docs/en/hooks>, checked 2026-12-04 against Claude Code 2.1.322). They include `SessionStart`, `SessionEnd`, `Setup`, `UserPromptSubmit`, `UserPromptExpansion`, `Stop`, `StopFailure`, `PreToolUse`, `PermissionRequest`, `PermissionDenied`, `PostToolUse`, `PostToolUseFailure`, `PostToolBatch`, `SubagentStart`, `SubagentStop`, the `Task*` events, `Notification`, `InstructionsLoaded`, `ConfigChange`, `CwdChanged`, `FileChanged`, the `Worktree*` events, `PreCompact`, `PostCompact`, `PreModelSwitch`, `PostModelSwitch` and the `Elicitation*` events; the reference page is the authoritative list. `PostToolUse` is the one Agent Time Travel uses.
+
+Hooks are configured under `hooks` in user, project, local or managed settings, in a plugin's `hooks/hooks.json`, and in skill and subagent frontmatter. Handler types are `command` (with an `args` exec form), `http`, `prompt`, `agent` and `mcp_tool`; an `if` field takes a permission rule. A JSON answer can carry `decision` or `hookSpecificOutput.permissionDecision` (`allow`/`deny`/`ask`/`defer`), `updatedInput` and `additionalContext`. `onFailure: "block"`, `disableAllHooks` and `allowManagedHooksOnly` control failure and scope.
 
 #### Hook Input/Output
 
@@ -679,6 +676,18 @@ This makes Claude Code highly flexible for enterprise deployments with custom LL
 Claude Code discovers skill files from `.claude/skills/<skill-name>/SKILL.md` in the project directory, the user's home directory (`~/.claude/skills/`), or directories added via `--add-dir`. Skill files use YAML frontmatter with `name` and `description` fields.
 
 Agent Harbor's `supports_skills()` returns `true` for Claude Code. When `--use-desktop-skill` is set, the desktop automation skill is written to `.claude/skills/desktop-automation/SKILL.md` in the agent's home directory.
+
+### Instruction files, rules, output styles and themes
+
+Sources: <https://code.claude.com/docs/en/memory>, <https://code.claude.com/docs/en/settings>, <https://code.claude.com/docs/en/claude-directory>, checked 2026-12-04 (Claude Code 2.1.322).
+
+- **Instruction files:** managed `CLAUDE.md` (`/Library/Application Support/ClaudeCode/`, `/etc/claude-code/`, `C:\Program Files\ClaudeCode\`); user `~/.claude/CLAUDE.md`; project `./CLAUDE.md` or `./.claude/CLAUDE.md` in the cwd and every ancestor, concatenated root to cwd; `CLAUDE.local.md` (personal) after them; subdirectory files load on demand. `@path` imports recurse up to 4 hops; `claudeMdExcludes` takes globs to skip.
+- **AGENTS.md fallback:** from v2.1.277, Claude Code reads `AGENTS.md` only when no `CLAUDE.md`, `.claude/CLAUDE.md` or `CLAUDE.local.md` exists in the cwd or above. A repository with both must import `AGENTS.md` from `CLAUDE.md` (`@AGENTS.md`) for Claude Code to see it.
+- **Rules:** `~/.claude/rules/**/*.md` (user) and `.claude/rules/**/*.md` (project). A rule with `paths:` frontmatter globs loads only when a matching file is in play; one without loads always.
+- **Output styles:** `output-styles/*.md` under `~/.claude/` or `.claude/` (frontmatter `name`, `description`, `keep-coding-instructions`), selected with the `outputStyle` setting.
+- **Themes and keys:** custom themes in `~/.claude/themes/*.json`; key bindings in `~/.claude/keybindings.json`.
+- **Commands:** `.claude/commands/<name>.md` and `~/.claude/commands/<name>.md` still work, but a skill (`skills/<name>/SKILL.md`) is the preferred form and wins over a command of the same name (<https://code.claude.com/docs/en/slash-commands>).
+- **Workflows:** `.claude/workflows/*.js` (project) and `~/.claude/workflows/*.js` (user; a project workflow of the same name wins) hold dynamic workflow scripts that the runtime executes to spawn and coordinate subagents. They load at startup when workflows are on, and each saved workflow runs as a `/<name>` command; they are written by Claude and saved from `/workflows` (<https://code.claude.com/docs/en/claude-directory>, <https://code.claude.com/docs/en/workflows>, checked 2026-12-04). Agent Harbor delivers none; a workflow is code for Claude Code's own runtime, with no counterpart in the other agents, so it is not an `agent-config` concept.
 
 ## Findings — Session File Experiments (2025-09-10)
 

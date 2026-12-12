@@ -855,6 +855,27 @@ the step when the hub starts, so the hub's own run changes nothing: its units an
 All provider templates live under `packaging/cloud-launchers/` and are tested in CI for schema
 validity, Terraform `validate`/`plan` cleanliness, and end-to-end bootstrap payload rendering.
 
+### Recovering a hub onto a retained data volume
+
+The data volume outlives its instance and the launcher's own state (a deleted stack, a lost
+Terraform state file, a terminated VM). Every launcher, each template and each Terraform module,
+therefore takes an optional input naming an existing data volume (`existing_data_volume_id` in the
+modules, `ExistingDataVolumeId` or the provider's equivalent parameter in the templates). With it,
+the launcher creates no data volume, attaches the named one at the device or by-id path that
+§ First-boot UserData names for that provider, and checks before it creates the instance that the
+volume is in the instance's region and zone. The appliance then treats the boot as a new instance on
+a retained volume: § Runtime Selection §5 (the recorded choice wins, the new creator key is
+installed) and § Initial Admin Bootstrap Token (a claimed hub is not bootstrapped again) apply
+unchanged, and `fs_setup` leaves the existing file system alone.
+
+The former instance is fenced by the attachment itself. Every launcher creates its data volume
+single-attach, so the provider attaches it read-write to one instance at a time, and the launcher
+never force-detaches: when the volume is still attached
+elsewhere, the apply fails with the provider's error and creates nothing. The documented procedure is
+to stop or terminate the former instance, detach the volume, then launch with the input set. A
+Terraform user who still has the volume in a state file may instead `terraform import` it into a
+module that sets the input; the guide gives both routes for each provider.
+
 ### 1. Amazon Web Services (AWS)
 
 - **Artifacts**:

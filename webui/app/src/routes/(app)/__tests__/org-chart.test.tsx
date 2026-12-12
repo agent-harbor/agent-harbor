@@ -188,10 +188,15 @@ describe('Org-Chart & Heartbeat view', () => {
     fireEvent.click(screen.getByTestId('escalation-toggle-legal.approve'));
     expect(screen.queryByTestId('escalation-chain')).toBeNull();
 
-    // The circuit-breaker gauge shows the observed spend.
+    // The circuit-breaker gauge shows the observed spend as a share of each
+    // ceiling (no spent dollar amount: WUI-AREQ1 and the pending currency rule).
     expect(screen.getByTestId('breaker-state').textContent).toBe('ARMED');
-    expect(screen.getByTestId('gauge-text-monthly').textContent).toBe('$412 / $2,500 (16.5%)');
-    expect(screen.getByTestId('gauge-text-daily').textContent).toBe('$12.50 / $100 (12.5%)');
+    expect(screen.getByTestId('gauge-text-monthly').textContent).toBe(
+      '16.5% of the $2,500 ceiling used',
+    );
+    expect(screen.getByTestId('gauge-text-daily').textContent).toBe(
+      '12.5% of the $100 ceiling used',
+    );
     expect(screen.getByTestId('gauge-monthly').dataset['tone']).toBe('ok');
 
     // Recurring heartbeats: health, cadence, last/next run, transcript link.
@@ -335,14 +340,16 @@ describe('Org-Chart & Heartbeat view', () => {
     expect(within(drawer).getByTestId('drawer-holders').textContent).toBe('Alice');
     expect(within(drawer).getByTestId('drawer-channels').textContent).toBe('slack, telegram');
     expect(within(drawer).getByTestId('drawer-envelope').textContent).toContain('$2,500/mo');
-    expect(within(drawer).getByTestId('drawer-utilisation').textContent).toContain('Not available');
     expect(within(drawer).getByTestId('drawer-proposals').textContent).toContain('Not available');
 
-    // A person: roles, channels, envelope.
+    // A person: roles, channels, envelope; no utilisation of their own.
     fireEvent.click(screen.getByTestId('person-node-bob'));
     expect(screen.getByTestId('drawer-person-roles').textContent).toBe('marketing_lead');
     expect(screen.getByTestId('drawer-channels').textContent).toBe('slack');
     expect(screen.getByTestId('drawer-envelope').textContent).toContain('No spend authority');
+    expect(screen.getByTestId('drawer-utilisation').textContent).toContain(
+      'records spend by role, not by person',
+    );
 
     // A wildcard role lists every category.
     fireEvent.click(
@@ -355,6 +362,86 @@ describe('Org-Chart & Heartbeat view', () => {
 
     fireEvent.click(screen.getByTestId('drawer-close'));
     expect(screen.queryByTestId('inspection-drawer')).toBeNull();
+  });
+
+  /**
+   * Spend Circuit-Breakers M8. Vacuity guard: the exact utilisation text and
+   * meter of a role in the fully live fixture, and the "not read" reason for
+   * a role of a projection without per-role spend. Negative control: that
+   * role shows no number and no meter. Falsifying mutation: drawing a missing
+   * reading as 0% fails the absent-not-zero assertions.
+   */
+  it('test_org_chart_view_shows_role_spend_utilization_when_the_projection_carries_it', async () => {
+    stubScheduler([]);
+    const view = renderOrgChart();
+    await screen.findByTestId('role-node-engineering_lead');
+
+    // The gauge: the measured windows, as shares of their ceilings.
+    expect(screen.getByTestId('gauge-text-daily').textContent).toBe(
+      '12.5% of the $100 ceiling used',
+    );
+    expect(screen.getByTestId('gauge-text-monthly').textContent).toBe(
+      '16.5% of the $2,500 ceiling used',
+    );
+    expect(screen.getByTestId('spend-gauge').textContent).not.toContain('$412');
+    expect(screen.queryByTestId('spend-ledger-note')).toBeNull();
+
+    // A role with a finite envelope: its share used and left, and a meter.
+    fireEvent.click(
+      within(screen.getByTestId('role-node-engineering_lead')).getByRole('button', {
+        name: /Engineering Lead/,
+      }),
+    );
+    let drawer = await screen.findByTestId('inspection-drawer');
+    expect(within(drawer).getByTestId('drawer-utilisation').textContent).toBe(
+      '16.5% of the envelope used this month, 83.5% left',
+    );
+    const meter = within(drawer).getByTestId('drawer-utilisation-meter');
+    expect(meter.getAttribute('role')).toBe('progressbar');
+    expect(meter.getAttribute('aria-valuenow')).toBe('16');
+    expect(drawer.textContent).not.toContain('$412');
+
+    // A role that spent but has no envelope: no share, no meter.
+    fireEvent.click(
+      within(screen.getByTestId('role-node-marketing_lead')).getByRole('button', {
+        name: /Marketing Lead/,
+      }),
+    );
+    drawer = screen.getByTestId('inspection-drawer');
+    expect(within(drawer).getByTestId('drawer-utilisation').textContent).toBe(
+      'No monthly envelope, so there is no utilisation to show.',
+    );
+    expect(within(drawer).queryByTestId('drawer-utilisation-meter')).toBeNull();
+    expect(drawer.textContent).not.toContain('$37.50');
+
+    // An unlimited role.
+    fireEvent.click(
+      within(screen.getByTestId('role-node-founder_owner')).getByRole('button', {
+        name: /Founder/,
+      }),
+    );
+    expect(screen.getByTestId('drawer-utilisation').textContent).toBe(
+      'Unlimited envelope: there is no share of it to use up.',
+    );
+    view.unmount();
+
+    // A projection without per-role spend: the reason, never a number or meter.
+    getWorkspaceOrgChart.mockResolvedValue(zeroHumanOfflineChart());
+    renderOrgChart();
+    await screen.findByTestId('role-node-autonomous_governor');
+    fireEvent.click(
+      within(screen.getByTestId('role-node-autonomous_governor')).getByRole('button', {
+        name: /Autonomous Governor/,
+      }),
+    );
+    drawer = await screen.findByTestId('inspection-drawer');
+    const unread = within(drawer).getByTestId('drawer-utilisation').textContent ?? '';
+    expect(unread).toBe(
+      'Not available: the spend ledger was not read for this projection, so utilisation of this envelope is unknown.',
+    );
+    expect(unread).not.toMatch(/\d/);
+    expect(within(drawer).queryByTestId('drawer-utilisation-meter')).toBeNull();
+    expect(within(drawer).queryByRole('progressbar')).toBeNull();
   });
 
   it('opens the workspace named by ?workspace= and lets the operator switch', async () => {

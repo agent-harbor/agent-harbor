@@ -31,12 +31,13 @@
 //!   7. the notification is stored with `trust: external`, `source:
 //!      external_service { token_name }` and the resolved session id.
 //!
-//! What this phase does not do (Agent-Notification-Channel.md ANC-AREQ3,
-//! phase C): carry the notification to the holder's daemon by the fleet feed
-//! and admit it into the session's queue as a standing entry. Until then the
-//! notification is stored and stays `pending`; the router gives a session
+//! The stored notification stays `pending`: the router gives a session
 //! recipient no delivery at all, so it can never fall through to a person
-//! (`crate::router::BasicNotificationRouter::publish_inner`).
+//! (`crate::router::BasicNotificationRouter::publish_inner`). Its holder is
+//! told through [`crate::agent_session_duties::HolderFeed`]: the hub sends
+//! the holder's daemon the responsibility's standing entry
+//! (Agent-Notification-Channel.md ANC-AREQ3), which that daemon writes into
+//! the session's queue.
 
 use crate::handlers::{CodedRefusal, HandlerError, NotificationApiState, TenantId, build_router};
 use crate::model::{
@@ -312,7 +313,18 @@ pub(crate) async fn publish_from_outside(
     body.response_schema = None;
     let router = build_router(state, &token.org_id);
     match router.publish(body).await {
-        Ok(notification) => Ok((StatusCode::CREATED, Json(notification))),
+        Ok(notification) => {
+            // Its responsibility's count changed: the holder's daemon is sent
+            // the standing entry's new condition (Agent-Notification-Channel.md
+            // ANC-AREQ3). A replay above restates nothing.
+            if let (Some(feed), Some(reference)) = (
+                state.holder_feed.as_ref(),
+                crate::agent_session_duties::digest_reference(&notification),
+            ) {
+                feed.restate(&token.org_id, reference);
+            }
+            Ok((StatusCode::CREATED, Json(notification)))
+        }
         // A concurrent publish with the same key won the unique index
         // (`notifications_idempotency`): this one is its replay.
         Err(RouterError::Store(StoreError::Db(sqlx::Error::Database(db))))

@@ -1,0 +1,63 @@
+#+TITLE: An in-place hand-over to a build that adds a session column falls back: the start-up reconciliation queries the column before the commit migrates
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :recorded: 2026-12-04
+  :resolved: 2026-12-04
+  :observed_in: m4 (macOS, launchd daemon from the signed app bundle), 0.6.17 → 0.6.20 (c5654e5c651c + the 0.6.20 bump), 2026-12-04 20:30Z
+  :area: crates/ah-cli/src/daemon/runtime.rs (start-up reconciliation, in-place commit point); specs/Daemon-Hot-Upgrades.md § "In-place hand-over (macOS)", step 6, "The database"
+  :END:
+
+* Observed
+
+  The bundle was updated in place to 0.6.20 and activated with
+  =--daemon-bin <App>/Contents/Resources/cli/ah=. The daemon exec'd the new
+  build, which adopted the passed listeners, opened the database with its
+  migrations held back ("the migrations of this database are deferred until
+  the in-place hand-over commits"), and then failed its start:
+
+  #+begin_example
+  ERROR ah_cli::daemon::exec_in_place: the new build failed to start; running the previous
+  build in place error=settling persisted running sessions whose event logs ended: Database
+  error: error returned from database: (code: 1) no such column: origin_front_end
+  #+end_example
+
+  The daemon then fell back to the previous build in place, as step 6
+  prescribes. That fallback image died at load (SIGABRT from dyld,
+  =OS_REASON_DYLD=), which is a separate defect, recorded in
+  =2026-12-04-the-retained-previous-build-of-an-in-place-hand-over-cannot-load-its-loader-path-libraries.org=.
+  The daemon was down until a fresh launchd start of 0.6.20 migrated as it
+  opened and served. One operator-side error is not a daemon defect: the
+  first in-place copy of the bundle was incomplete, because rsync skipped
+  files whose size and 1970 store timestamp matched. The bundle was mixed
+  until it was copied again with =--ignore-times=.
+
+* Cause
+
+  =settle_running_sessions_whose_events_ended= reads full =sessions= rows
+  (=SessionStore::list_by_status=), which select =origin_front_end= (FES-M2,
+  migration =20261126001100_session_origin_front_end=). The start-up
+  reconciliation ran before the in-place commit point, so in the image
+  started as the new build it met the previous build's schema. The query fails
+  while it is prepared, so it fails on any 0.6.17 database, with or without
+  running sessions. The spec required exactly this ("a step a new migration
+  breaks fails there, and the previous build runs again"), which made every
+  build that changes =sessions= impossible to hand over in place.
+
+* Expected
+
+  An in-place hand-over to a build whose migrations change =sessions=
+  serves, applies the migrations at its commit, and settles the sessions the
+  previous daemon left.
+
+* Resolution
+
+  The start-up reconciliation of the persisted sessions runs, in the image
+  started as the new build, at the commit point, right after the held-back
+  migrations are applied and before the image serves. A fresh start, and a
+  fallback or restart image, run it where they did. Spec amended:
+  =specs/Daemon-Hot-Upgrades.md= § "In-place hand-over (macOS)", step 6,
+  "The database". Test:
+  =a_new_build_that_adds_a_session_column_settles_the_previous_builds_sessions_after_its_commit=
+  (=crates/ah-cli/tests/daemon_exec_in_place.rs=).

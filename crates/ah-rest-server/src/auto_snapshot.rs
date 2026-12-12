@@ -9,7 +9,9 @@
 //! logic lives in a lower-layer crate and can be shared by other entrypoints.
 
 use ah_fs_snapshots::{SnapshotOptions, SnapshotProviderKind, SnapshotRef, provider_for_kind};
-use ah_rest_api_contract::{Session, SessionDiffEvent, SessionEvent, SessionToolStatus};
+use ah_rest_api_contract::{
+    ContinuousSnapshots, Session, SessionDiffEvent, SessionEvent, SessionToolStatus, WorkspaceInfo,
+};
 use ah_snapshot_service::{SnapshotRequest, delete_snapshot, take_snapshot};
 use anyhow::Result;
 use std::{
@@ -112,6 +114,7 @@ pub fn should_snapshot(event: &SessionEvent) -> bool {
 /// previous snapshot.
 pub async fn create_snapshot(
     session: &Session,
+    creator: SessionCreator,
     event: &SessionEvent,
 ) -> Result<Option<SessionEvent>> {
     if !should_snapshot(event) {
@@ -142,7 +145,7 @@ pub async fn create_snapshot(
     let label = build_label(session, event);
     let mut request = SnapshotRequest::from_workspace(&session.workspace.mount_path);
     request.label = Some(label.clone());
-    let Some(provider) = session_snapshot_provider(session) else {
+    let Some(provider) = session_snapshot_provider(session, creator) else {
         debug!(
             session_id = %session.id,
             "Skipping auto snapshot: the session did not opt into continuous snapshots"
@@ -370,37 +373,95 @@ async fn build_diff_plan(
     })
 }
 
+/// Who created a session, as the server's automatic per-event snapshots ask it
+/// ([`session_snapshot_provider`]; `crate::models::InternalSession::creator`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionCreator {
+    /// This server created the session from a request (a task, a session, a
+    /// branch or sub-session it launches through its executor).
+    Request,
+    /// A launcher started the session and registered it (a direct launch, a
+    /// `--branch` launch, an ACP launch), or nothing recorded who created it.
+    Launch,
+}
+
+impl SessionCreator {
+    /// `Request` when the session's record says this server created it from
+    /// a request, `Launch` otherwise.
+    #[must_use]
+    pub fn of(created_from_request: bool) -> Self {
+        if created_from_request {
+            Self::Request
+        } else {
+            Self::Launch
+        }
+    }
+}
+
 /// The provider a session's automatic (per-event) snapshots use, or `None`
-/// when the session did not opt into them.
+/// when the session takes none.
 ///
-/// Continuous snapshots are opt-in on every launch path
-/// (`specs/FS-Snapshots/FS-Snapshots-Overview.md` § "Continuous snapshots are
-/// opt-in"). A session opts in by naming a provider in its workspace
-/// `snapshot_provider`. The value REST requests carry there by default is a
-/// working-copy mode (`isolated`, `in_place`, …) or nothing; those, `auto` and
-/// `disable` all mean no automatic snapshots. They used to mean
-/// auto-detection, which on a ZFS host snapshotted the whole dataset under an
-/// in-place session's workspace after every tool event.
+/// The rule (`specs/FS-Snapshots/FS-Snapshots-Overview.md` § "Continuous
+/// snapshots are opt-in"; the manager's reading of it, 2026-12-01): this
+/// server takes automatic per-event snapshots only of a session it created
+/// itself from a request ([`SessionCreator::Request`]), and only when the
+/// session's workspace record says `continuousSnapshots: on`
+/// ([`WorkspaceInfo::continuous_snapshots_on`]; the server records `on` when
+/// the request names a provider, [`requested_continuous_snapshots`]).
 ///
-/// A session whose workspace is a clone bound over its source path in the
-/// agent's own mount namespace (a direct launch's ZFS/Btrfs `cow-overlay`
-/// workspace: `workspace.boundClone` names a clone path other than
-/// `workspace.mountPath`) takes none either. Its record names the provider
-/// that made the clone, as the launch records it (`specs/CLI/README.md`
-/// § "Session Workspace Recording"), not a request for these snapshots, and
-/// its `mountPath` is the source checkout, a dataset the session does not
-/// own; the launch's own snapshot hook takes its continuous snapshots when
-/// the launch opted in (`specs/FS-Snapshots/FS-Snapshots-Overview.md`
-/// § "Continuous snapshots are opt-in").
-pub fn session_snapshot_provider(session: &Session) -> Option<SnapshotProviderKind> {
-    let bound_over_its_source = session.workspace.bound_clone.as_ref().is_some_and(|clone| {
-        let clone_path = clone.clone_path.trim();
-        !clone_path.is_empty() && Path::new(clone_path) != Path::new(&session.workspace.mount_path)
-    });
-    if bound_over_its_source {
+/// - Every launch that records its own workspace (a direct ZFS/Btrfs or
+///   AgentHarborFS launch, a `--branch` launch, an ACP launch in place or in a
+///   clone at its own path) takes its continuous snapshots through its own
+///   agent's snapshot hook when it opted in, so the server takes none of it:
+///   its snapshots on top would double them.
+/// - The opt-in is never inferred from `snapshotProvider`, which names the
+///   provider that made the workspace, and a record without
+///   `continuousSnapshots` is off.
+/// - The agent the executor launches for a session the server created
+///   records its own workspace afterwards; it keeps the server's opt-in
+///   (a launcher writes its decision only where the record has none), and
+///   the session stays the server's to snapshot.
+///
+/// For a session that takes them, `snapshotProvider` selects the provider;
+/// one that names none leaves the choice to the snapshot service's
+/// detection, and `disable` takes none.
+pub fn session_snapshot_provider(
+    session: &Session,
+    creator: SessionCreator,
+) -> Option<SnapshotProviderKind> {
+    if creator != SessionCreator::Request || !session.workspace.continuous_snapshots_on() {
         return None;
     }
-    parse_named_snapshot_provider(&session.workspace.snapshot_provider)
+    let provider = session.workspace.snapshot_provider.trim();
+    if provider.eq_ignore_ascii_case("disable") {
+        return None;
+    }
+    Some(parse_named_snapshot_provider(provider).unwrap_or(SnapshotProviderKind::Auto))
+}
+
+/// The `continuousSnapshots` the server records for a session it creates from
+/// a request whose workspace `snapshot_provider` is `snapshot_provider`: `on`
+/// when it names a provider (`zfs`, `btrfs`, `agentharborfs`, `git`), `off`
+/// for a working-copy mode (`isolated`, `in_place`, …), `auto`, `disable` or
+/// nothing (`specs/FS-Snapshots/FS-Snapshots-Overview.md` § "Continuous
+/// snapshots are opt-in").
+pub fn requested_continuous_snapshots(snapshot_provider: &str) -> ContinuousSnapshots {
+    ContinuousSnapshots::from_opted_in(parse_named_snapshot_provider(snapshot_provider).is_some())
+}
+
+/// The `continuousSnapshots` the server records for a session it derives from
+/// `parent` (a child, a branch or a template's copy) with `snapshot_provider`
+/// as its own: `on` only when the parent's record says `on` and the
+/// session's provider still names one, so a session never opts in where the
+/// one it came from did not.
+pub fn inherited_continuous_snapshots(
+    parent: &WorkspaceInfo,
+    snapshot_provider: &str,
+) -> ContinuousSnapshots {
+    ContinuousSnapshots::from_opted_in(
+        parent.continuous_snapshots_on()
+            && requested_continuous_snapshots(snapshot_provider) == ContinuousSnapshots::On,
+    )
 }
 
 fn parse_named_snapshot_provider(value: &str) -> Option<SnapshotProviderKind> {
@@ -630,7 +691,11 @@ mod tests {
                 "model": "sonnet"
             },
             "runtime": { "type": "local" },
-            "workspace": { "snapshotProvider": "git", "mountPath": workspace },
+            "workspace": {
+                "snapshotProvider": "git",
+                "mountPath": workspace,
+                "continuousSnapshots": "on"
+            },
             "vcs": { "repoUrl": null, "branch": null, "commit": null },
             "status": "running",
             "createdAt": "2026-01-01T00:00:00Z",
@@ -832,73 +897,299 @@ leaked_readonly_mounts={leaked:?}"
         }
     }
 
-    /// D1: a REST session's automatic snapshots are opt-in. The defaults the
-    /// task handlers store (`isolated`, `in_place`), `auto`, `disable` and
-    /// nothing all mean off; only a named provider opts in. These values used
-    /// to map to auto-detection, which snapshotted the whole ZFS dataset under
-    /// an in-place session after every tool event.
+    /// A session takes automatic snapshots only when its record says
+    /// `continuousSnapshots: on` (`specs/FS-Snapshots/FS-Snapshots-Overview.md`
+    /// § "Continuous snapshots are opt-in"). The recorded `snapshotProvider`
+    /// never decides: with the key `off` or absent, a record naming any
+    /// provider — the one an `auto` launch resolved to included — takes none.
+    /// With it `on`, the provider selects the snapshot provider, and one that
+    /// names none leaves the choice to detection.
     #[test]
     #[serial_test::parallel(env)]
-    fn automatic_snapshots_need_a_named_provider() {
+    fn automatic_snapshots_follow_the_recorded_opt_in_never_the_provider() {
         let log_path = write_test_log(
-            "automatic_snapshots_need_a_named_provider",
+            "automatic_snapshots_follow_the_recorded_opt_in_never_the_provider",
             "REST auto-snapshot opt-in\n",
         );
-        for (value, expected) in [
-            ("isolated", None),
-            ("in_place", None),
-            ("in-place", None),
-            ("", None),
-            ("auto", None),
-            ("disable", None),
-            ("git", Some(SnapshotProviderKind::Git)),
+        for (provider, when_on) in [
+            ("zfs", Some(SnapshotProviderKind::Zfs)),
             ("ZFS", Some(SnapshotProviderKind::Zfs)),
+            ("btrfs", Some(SnapshotProviderKind::Btrfs)),
+            ("git", Some(SnapshotProviderKind::Git)),
+            ("agentharborfs", Some(SnapshotProviderKind::AgentHarborFs)),
+            ("in_place", Some(SnapshotProviderKind::Auto)),
+            ("isolated", Some(SnapshotProviderKind::Auto)),
+            ("", Some(SnapshotProviderKind::Auto)),
+            ("disable", None),
         ] {
             let mut session = test_session("opt-in", Path::new("/w"), &log_path);
-            session.workspace.snapshot_provider = value.to_string();
+            session.workspace.snapshot_provider = provider.to_string();
+            for (recorded, expected) in [
+                (None, None),
+                (Some(ContinuousSnapshots::Off), None),
+                (Some(ContinuousSnapshots::On), when_on.clone()),
+            ] {
+                session.workspace.continuous_snapshots = recorded;
+                assert_eq!(
+                    session_snapshot_provider(&session, SessionCreator::Request),
+                    expected,
+                    "{provider:?} recorded {recorded:?}; full log: {}",
+                    log_path.display()
+                );
+            }
+        }
+    }
+
+    /// A record read back from the database: no `continuousSnapshots` key, or
+    /// one that is neither `on` nor `off`, is off and leaves the rest of the
+    /// record readable.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_record_without_the_opt_in_key_takes_no_automatic_snapshots() {
+        for (record, expected) in [
+            (
+                json!({ "snapshotProvider": "zfs", "mountPath": "/w" }),
+                None,
+            ),
+            (
+                json!({ "snapshotProvider": "zfs", "mountPath": "/w", "continuousSnapshots": "maybe" }),
+                None,
+            ),
+            (
+                json!({ "snapshotProvider": "zfs", "mountPath": "/w", "continuousSnapshots": 1 }),
+                None,
+            ),
+            (
+                json!({ "snapshotProvider": "zfs", "mountPath": "/w", "continuousSnapshots": "off" }),
+                Some(ContinuousSnapshots::Off),
+            ),
+            (
+                json!({ "snapshotProvider": "zfs", "mountPath": "/w", "continuousSnapshots": "on" }),
+                Some(ContinuousSnapshots::On),
+            ),
+        ] {
+            let workspace: WorkspaceInfo =
+                serde_json::from_value(record.clone()).expect("the record stays readable");
+            assert_eq!(workspace.snapshot_provider, "zfs", "{record}");
+            assert_eq!(workspace.continuous_snapshots, expected, "{record}");
+        }
+    }
+
+    /// What the server records for a session it creates from a request: `on`
+    /// only when the request names a provider in `snapshot_provider`. The
+    /// defaults the task handlers store (`isolated`, `in_place`), `auto`,
+    /// `disable` and nothing are off. A derived session opts in only where
+    /// the one it came from did.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_request_opts_in_by_naming_a_provider() {
+        for (value, expected) in [
+            ("isolated", ContinuousSnapshots::Off),
+            ("in_place", ContinuousSnapshots::Off),
+            ("in-place", ContinuousSnapshots::Off),
+            ("overlay_interpose", ContinuousSnapshots::Off),
+            ("", ContinuousSnapshots::Off),
+            ("auto", ContinuousSnapshots::Off),
+            ("disable", ContinuousSnapshots::Off),
+            ("git", ContinuousSnapshots::On),
+            ("ZFS", ContinuousSnapshots::On),
+            ("btrfs", ContinuousSnapshots::On),
+            ("agentharborfs", ContinuousSnapshots::On),
+        ] {
+            assert_eq!(requested_continuous_snapshots(value), expected, "{value:?}");
+        }
+        let log_path = write_test_log(
+            "a_request_opts_in_by_naming_a_provider",
+            "REST auto-snapshot inheritance\n",
+        );
+        let mut parent = test_session("parent", Path::new("/w"), &log_path).workspace;
+        assert_eq!(
+            inherited_continuous_snapshots(&parent, "git"),
+            ContinuousSnapshots::On
+        );
+        assert_eq!(
+            inherited_continuous_snapshots(&parent, "in_place"),
+            ContinuousSnapshots::Off,
+            "a child that runs in place takes none"
+        );
+        for recorded in [None, Some(ContinuousSnapshots::Off)] {
+            parent.continuous_snapshots = recorded;
             assert_eq!(
-                session_snapshot_provider(&session),
-                expected,
-                "{value:?}; full log: {}",
-                log_path.display()
+                inherited_continuous_snapshots(&parent, "git"),
+                ContinuousSnapshots::Off,
+                "a parent recorded {recorded:?} passes on no opt-in"
             );
         }
     }
 
-    /// A direct launch's clone bound over its source path records the
-    /// clone's provider, but its `mountPath` is the source checkout: no
-    /// automatic snapshot may be taken of it. A clone recorded at the
-    /// workspace path itself (the executor's own sessions) still opts in by
-    /// its provider.
+    /// Only a session this server created from a request takes automatic
+    /// snapshots. A session a launcher recorded takes none even recorded
+    /// `on`, whatever its workspace: a direct ZFS/Btrfs clone bound over its
+    /// source path, a ZFS clone at its own path, a direct AgentHarborFS
+    /// branch, an ACP launch in place, a `--branch` launch's branch. Its own
+    /// hook takes its continuous snapshots. The same records created from a
+    /// request take them when `on`.
     #[test]
     #[serial_test::parallel(env)]
-    fn a_clone_bound_over_its_source_takes_no_automatic_snapshots() {
+    fn only_a_session_created_from_a_request_takes_automatic_snapshots() {
         let log_path = write_test_log(
-            "a_clone_bound_over_its_source_takes_no_automatic_snapshots",
-            "REST auto-snapshot of a bound clone\n",
+            "only_a_session_created_from_a_request_takes_automatic_snapshots",
+            "REST auto-snapshot creator rule\n",
         );
-        let mut session = test_session("bound", Path::new("/w/repo"), &log_path);
-        session.workspace.snapshot_provider = "zfs".to_string();
-        session.workspace.bound_clone = Some(ah_rest_api_contract::BoundClone {
-            clone_path: "/tmp/ah-zfs-clones/pool-w-ah_branch_x".to_string(),
-            dataset: "pool/w-ah_branch_x".to_string(),
+        let bound = |clone_path: &str| {
+            Some(ah_rest_api_contract::BoundClone {
+                clone_path: clone_path.to_string(),
+                dataset: "pool/w-ah_branch_x".to_string(),
+            })
+        };
+        // (what the launch recorded, provider, mountPath, bound clone, transport, expected kind)
+        let cases = [
+            (
+                "direct ZFS clone bound over its source",
+                "zfs",
+                "/w/repo",
+                bound("/tmp/ah-zfs-clones/pool-w-ah_branch_x"),
+                None,
+                SnapshotProviderKind::Zfs,
+            ),
+            (
+                "ZFS clone at its own path",
+                "zfs",
+                "/w/clone",
+                bound("/w/clone"),
+                None,
+                SnapshotProviderKind::Zfs,
+            ),
+            (
+                "direct AgentHarborFS branch",
+                "agentharborfs",
+                "/run/user/1000/agentharborfs-d2d91b8d/branches/b1",
+                None,
+                Some("fuse"),
+                SnapshotProviderKind::AgentHarborFs,
+            ),
+            (
+                "ACP launch in place",
+                "in_place",
+                "/w/repo",
+                None,
+                None,
+                SnapshotProviderKind::Auto,
+            ),
+            (
+                "--branch launch",
+                "btrfs",
+                "/w/branch",
+                None,
+                None,
+                SnapshotProviderKind::Btrfs,
+            ),
+        ];
+        for (what, provider, mount_path, bound_clone, transport, kind) in cases {
+            let mut session = test_session("creator", Path::new(mount_path), &log_path);
+            session.workspace.snapshot_provider = provider.to_string();
+            session.workspace.bound_clone = bound_clone;
+            session.workspace.transport = transport.map(str::to_string);
+            session.workspace.continuous_snapshots = Some(ContinuousSnapshots::On);
+            assert_eq!(
+                session_snapshot_provider(&session, SessionCreator::Launch),
+                None,
+                "{what}, recorded on by its launch: none; full log: {}",
+                log_path.display()
+            );
+            assert_eq!(
+                session_snapshot_provider(&session, SessionCreator::Request),
+                Some(kind),
+                "{what}, created from a request and on; full log: {}",
+                log_path.display()
+            );
+            session.workspace.continuous_snapshots = Some(ContinuousSnapshots::Off);
+            assert_eq!(
+                session_snapshot_provider(&session, SessionCreator::Request),
+                None,
+                "{what}, created from a request but off; full log: {}",
+                log_path.display()
+            );
+        }
+        assert_eq!(SessionCreator::of(true), SessionCreator::Request);
+        assert_eq!(SessionCreator::of(false), SessionCreator::Launch);
+    }
+
+    /// The end of `create_snapshot` that the opt-in governs: a completed tool
+    /// event on a session recorded `off`, or with no record of the opt-in,
+    /// takes no snapshot of its workspace; the same event on a session
+    /// recorded `on` takes one. Runs the real Git provider in a temporary
+    /// repository.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_session_recorded_off_or_absent_gets_no_per_event_snapshot() {
+        let log_path = write_test_log(
+            "a_session_recorded_off_or_absent_gets_no_per_event_snapshot",
+            "REST per-event snapshots follow the recorded opt-in\n",
+        );
+        let repo = create_git_repo(None).await.unwrap_or_else(|err| {
+            panic!(
+                "create Git repository: {err:#}; full log: {}",
+                log_path.display()
+            )
         });
-        assert_eq!(
-            session_snapshot_provider(&session),
-            None,
-            "full log: {}",
+        append_test_log(&log_path, &format!("workspace={}", repo.path.display()));
+        fs::write(repo.path.join("foo.txt"), "edited").unwrap_or_else(|err| {
+            panic!(
+                "write the edited file: {err}; full log: {}",
+                log_path.display()
+            )
+        });
+        let event = SessionEvent::file_edit("foo.txt".into(), 1, 0, None, 1);
+        assert!(
+            should_snapshot(&event),
+            "vacuity: the event is one that snapshots"
+        );
+        for (index, recorded) in [None, Some(ContinuousSnapshots::Off)].into_iter().enumerate() {
+            let session_id = format!(
+                "per-event-off-{index}-{}",
+                ah_fs_snapshots::generate_unique_id()
+            );
+            let _guard = TestSessionStateGuard::new(&session_id, &log_path);
+            let mut session = test_session(&session_id, &repo.path, &log_path);
+            session.workspace.continuous_snapshots = recorded;
+            let result = create_snapshot(&session, SessionCreator::Request, &event).await;
+            append_test_log(&log_path, &format!("recorded {recorded:?}: {result:#?}"));
+            assert!(
+                matches!(result, Ok(None)) && last_snapshot(&session_id).is_none(),
+                "recorded {recorded:?}: no per-event snapshot; full log: {}",
+                log_path.display()
+            );
+        }
+        // A session a launcher recorded `on` takes none: its own hook does.
+        let launched_id = format!(
+            "per-event-launch-on-{}",
+            ah_fs_snapshots::generate_unique_id()
+        );
+        let _launched_guard = TestSessionStateGuard::new(&launched_id, &log_path);
+        let launched = test_session(&launched_id, &repo.path, &log_path);
+        let result = create_snapshot(&launched, SessionCreator::Launch, &event).await;
+        append_test_log(&log_path, &format!("launch-recorded on: {result:#?}"));
+        assert!(
+            matches!(result, Ok(None)) && last_snapshot(&launched_id).is_none(),
+            "a launch-recorded session recorded on: no per-event snapshot; full log: {}",
             log_path.display()
         );
-        session.workspace.bound_clone = Some(ah_rest_api_contract::BoundClone {
-            clone_path: session.workspace.mount_path.clone(),
-            dataset: "pool/w-ah_branch_x".to_string(),
-        });
-        assert_eq!(
-            session_snapshot_provider(&session),
-            Some(SnapshotProviderKind::Zfs),
-            "full log: {}",
+        let session_id = format!("per-event-on-{}", ah_fs_snapshots::generate_unique_id());
+        let _guard = TestSessionStateGuard::new(&session_id, &log_path);
+        let session = test_session(&session_id, &repo.path, &log_path);
+        assert!(
+            session.workspace.continuous_snapshots_on(),
+            "vacuity: recorded on"
+        );
+        let result = create_snapshot(&session, SessionCreator::Request, &event).await;
+        append_test_log(&log_path, &format!("recorded on: {result:#?}"));
+        assert!(
+            result.is_ok() && last_snapshot(&session_id).is_some(),
+            "recorded on: a per-event snapshot is taken; full log: {}",
             log_path.display()
         );
+        cleanup_test_session(&session_id, &repo.path, &log_path).await;
     }
 
     #[tokio::test]
@@ -1011,7 +1302,7 @@ leaked_readonly_mounts={leaked:?}"
 
         let ts = 1;
         let first_edit = SessionEvent::file_edit("foo.txt".into(), 1, 0, None, ts);
-        let initial_result = create_snapshot(&session, &first_edit).await;
+        let initial_result = create_snapshot(&session, SessionCreator::Request, &first_edit).await;
         append_test_log(&log_path, &format!("initial_result={initial_result:#?}"));
         assert!(
             initial_result
@@ -1048,7 +1339,7 @@ leaked_readonly_mounts={leaked:?}"
             )
         });
         let second_edit = SessionEvent::file_edit("foo.txt".into(), 1, 1, None, ts + 1);
-        let second_result = create_snapshot(&session, &second_edit).await;
+        let second_result = create_snapshot(&session, SessionCreator::Request, &second_edit).await;
         append_test_log(&log_path, &format!("second_result={second_result:#?}"));
         let diff = expect_diff(
             second_result.unwrap_or_else(|err| {
@@ -1165,7 +1456,7 @@ leaked_readonly_mounts={leaked:?}"
         let session = test_session(&session_id, &repo.path, &log_path);
         let first_edit =
             SessionEvent::file_edit(ignored_path.to_string_lossy().into_owned(), 1, 0, None, 1);
-        let first_result = create_snapshot(&session, &first_edit).await;
+        let first_result = create_snapshot(&session, SessionCreator::Request, &first_edit).await;
         append_test_log(&log_path, &format!("first_result={first_result:#?}"));
         assert!(
             first_result
@@ -1202,7 +1493,7 @@ leaked_readonly_mounts={leaked:?}"
         });
         let second_edit =
             SessionEvent::file_edit(ignored_path.to_string_lossy().into_owned(), 1, 1, None, 2);
-        let second_result = create_snapshot(&session, &second_edit).await;
+        let second_result = create_snapshot(&session, SessionCreator::Request, &second_edit).await;
         append_test_log(&log_path, &format!("second_result={second_result:#?}"));
         let diff = expect_diff(
             second_result.unwrap_or_else(|err| {

@@ -162,6 +162,25 @@ pub trait AccountSource: Send + Sync {
     fn poll_interval(&self) -> Option<Duration> {
         None
     }
+
+    /// The span the FIRST poll is drawn over, for a source whose interval is
+    /// too long to wait out before the view shows anything (the daemon
+    /// source's 5-minute hub fallback); `None` (the default): the whole
+    /// interval. Only the first read moves earlier: the cadence after it is
+    /// the interval's, so a launch adds no read.
+    fn first_poll_spread(&self) -> Option<Duration> {
+        None
+    }
+}
+
+/// The pacer of a model's poll: `interval`, its first poll drawn over
+/// `first_spread` when the source names one.
+fn new_pacer(interval: Duration, first_spread: Option<Duration>) -> PollPacer {
+    let pacer = PollPacer::new(interval);
+    match first_spread {
+        Some(spread) => pacer.with_first_spread(spread),
+        None => pacer,
+    }
 }
 
 /// What a stream-fed source ([`AccountSource::live`]) says of itself.
@@ -569,6 +588,12 @@ impl AccountModel {
             .unwrap_or(self.poll_interval)
     }
 
+    /// The span the first poll is drawn over, when the source names one
+    /// ([`AccountSource::first_poll_spread`]).
+    fn first_spread(&self) -> Option<Duration> {
+        self.source.as_ref().and_then(|source| source.first_poll_spread())
+    }
+
     /// Follow a stream-fed source's state on a task of this runtime, once.
     /// The task holds the model's state weakly: it ends with the model, or
     /// with the source's stream.
@@ -587,14 +612,14 @@ impl AccountModel {
             return;
         };
         let (inner, changed) = (Arc::downgrade(&self.inner), Arc::clone(&self.changed));
-        let interval = self.interval();
+        let (interval, first_spread) = (self.interval(), self.first_spread());
         handle.spawn(async move {
             while let Some(state) = states.next().await {
                 let Some(inner) = inner.upgrade() else {
                     return;
                 };
                 let mut guard = inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                apply_source_state(&mut guard, interval, state);
+                apply_source_state(&mut guard, interval, first_spread, state);
                 drop(guard);
                 changed.set();
             }
@@ -713,11 +738,12 @@ impl AccountModel {
             self.follow_source(&handle);
         }
         let interval = self.interval();
+        let first_spread = self.first_spread();
         let due = {
             let mut inner = self.lock();
             let inner = &mut *inner;
             if inner.pacer.is_none() {
-                let pacer = PollPacer::new(interval);
+                let pacer = new_pacer(interval, first_spread);
                 inner.next_poll = Some(now + pacer.first_wait(&mut inner.rng));
                 inner.pacer = Some(pacer);
             }
@@ -882,7 +908,12 @@ fn apply_paced_limits(
 /// answer and no poll is due; a source that falls back to polling is polled
 /// from a draw within one `interval`, so the viewers of a host that lost its
 /// relay together do not poll together.
-fn apply_source_state(inner: &mut Inner, interval: Duration, state: SourceState) {
+fn apply_source_state(
+    inner: &mut Inner,
+    interval: Duration,
+    first_spread: Option<Duration>,
+    state: SourceState,
+) {
     match state {
         SourceState::Pushed(list) => {
             inner.pushed = true;
@@ -896,7 +927,7 @@ fn apply_source_state(inner: &mut Inner, interval: Duration, state: SourceState)
         SourceState::Poll => {
             if inner.pushed {
                 inner.pushed = false;
-                let pacer = inner.pacer.get_or_insert_with(|| PollPacer::new(interval));
+                let pacer = inner.pacer.get_or_insert_with(|| new_pacer(interval, first_spread));
                 inner.answered_wait = Some(pacer.first_wait(&mut inner.rng));
             }
         }
@@ -1839,6 +1870,9 @@ mod feed_tests {
     struct FedSource {
         states: watch::Receiver<SourceState>,
         polls: AtomicUsize,
+        /// The first poll's spread it names (the daemon source's fallback
+        /// names 3 s), or none.
+        first_spread: Option<Duration>,
     }
 
     fn list(now_ms: i64) -> AccountLimitsList {
@@ -1881,13 +1915,24 @@ mod feed_tests {
         fn poll_interval(&self) -> Option<Duration> {
             Some(Duration::from_secs(300))
         }
+        fn first_poll_spread(&self) -> Option<Duration> {
+            self.first_spread
+        }
     }
 
     fn fed(start: SourceState) -> (AccountModel, Arc<FedSource>, watch::Sender<SourceState>) {
+        fed_with(start, None)
+    }
+
+    fn fed_with(
+        start: SourceState,
+        first_spread: Option<Duration>,
+    ) -> (AccountModel, Arc<FedSource>, watch::Sender<SourceState>) {
         let (tx, rx) = watch::channel(start);
         let source = Arc::new(FedSource {
             states: rx,
             polls: AtomicUsize::new(0),
+            first_spread,
         });
         let mut model = AccountModel::default();
         model.set_source(source.clone());
@@ -1938,6 +1983,57 @@ mod feed_tests {
             "a fed source is not polled"
         );
         assert_eq!(model.asks(), 0);
+    }
+
+    /// issues/2026-12-03-a-launch-without-a-daemon-relay-shows-no-runway-for-
+    /// up-to-five-minutes.org: a launch whose source polls every 5 minutes
+    /// (no daemon relay) and names a 3 s first spread reads ONCE within 3 s of
+    /// the launch, so the runway shows at once, and not again before the
+    /// 5-minute cadence: one hub read before its first periodic poll, no
+    /// read added.
+    #[tokio::test]
+    async fn a_launch_on_the_hub_fallback_reads_once_at_launch_then_keeps_the_cadence() {
+        let (model, source, _tx) = fed_with(SourceState::Poll, Some(Duration::from_secs(3)));
+        let mut now = Instant::now();
+        model.tick_at(true, 0, now);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while model.next_poll_in(now).is_none() {
+            assert!(Instant::now() < deadline, "no first read was scheduled");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            model.tick_at(true, 0, now);
+        }
+        let first = model.next_poll_in(now).expect("the first read is scheduled");
+        assert!(
+            first <= Duration::from_secs(3),
+            "the launch's read comes within 3 s, not within the 5 minutes: {first:?}"
+        );
+
+        now += first;
+        model.tick_at(true, 0, now);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while source.polls.load(Ordering::SeqCst) == 0 || model.next_poll_in(now).is_none() {
+            assert!(Instant::now() < deadline, "the first read was not made");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            model.tick_at(true, 0, now);
+        }
+        assert_eq!(source.polls.load(Ordering::SeqCst), 1, "one read at launch");
+        assert_eq!(model.view().list.expect("the launch's answer").now_ms, 7);
+        let next = model.next_poll_in(now).expect("the next poll");
+        assert!(
+            (Duration::from_secs(240)..=Duration::from_secs(360)).contains(&next),
+            "then the 5-minute cadence, ±20 %: {next:?}"
+        );
+        // Four minutes of ticks: no second read before the cadence's.
+        for _ in 0..24 {
+            now += Duration::from_secs(10);
+            model.tick_at(true, 0, now);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            source.polls.load(Ordering::SeqCst),
+            1,
+            "at most one read before the first periodic poll"
+        );
     }
 
     #[tokio::test]

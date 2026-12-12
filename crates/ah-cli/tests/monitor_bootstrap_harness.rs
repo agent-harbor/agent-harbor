@@ -1839,7 +1839,14 @@ async fn launch_with_ah_agent_start(
             .env("AH_SESSION_ID", LAUNCHED_SESSION);
     } else {
         command
-            .args(["agent", "start", "--agent", "claude", "--no-record"])
+            .args([
+                "agent",
+                "start",
+                "--no-sandbox",
+                "--agent",
+                "claude",
+                "--no-record",
+            ])
             .args((mode == LaunchMode::NonInteractive).then_some("--non-interactive"))
             .args(["--working-copy", "in-place", "--cwd"])
             .arg(&work)

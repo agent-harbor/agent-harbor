@@ -42,6 +42,17 @@
 //! conversation searches (`herons`, `go`, `14`) and of most chat searches
 //! differed, by up to about 3.)
 //!
+//! HSS6 (`milestones/2026-11-23-Hub-Synced-Session-Search.milestones.org`;
+//! `specs/Encrypted-Chat-History-Database.md`, "A single-owner hub on
+//! PostgreSQL serves them") adds the backfill's sync state and bundle import:
+//! `backfill_sync_state_and_bundle_import_conform_on_both_backends` drives a
+//! single-owner hub's content store and the SQLite store through the same
+//! keyed writes, listing pages, reads, sync-state records, exports and
+//! imports and compares every answer, every session and the sync state row
+//! for row, and that the store of another organization or member sees none
+//! of it; `a_multi_tenant_postgres_store_still_refuses_import_and_sync_state`
+//! is the negative control.
+//!
 //! Conversation ids of adapter sources are minted by each store under its own
 //! key (a keyed HMAC on SQLite, a fixed key on PostgreSQL), so the comparison
 //! names conversations by their title, which is unique in the corpus.
@@ -56,10 +67,15 @@ use std::collections::BTreeMap;
 use std::str::FromStr as _;
 
 use ah_local_db::chat_history::{
-    ChatAeadCipher, ChatConversationPayload, ChatHistoryFilter, ChatModelFacetCache, ChatOrigin,
-    ChatOriginFilter, ChatOriginKind, ChatRole, ChatSearchHit, ChatSearchQuery, ChatSurface,
-    ChatTurn, CodingSessionIndexInput, DecryptedChatSession, EncryptedChatHistoryStore,
-    HistoryScope, SessionKind, SessionKindFilter, UpsertChatSessionRequest,
+    AccountSighting, BackfillOutcomeRecord, BackfillSweepState, BundleBuilder, BundleEntry,
+    BundleError, BundleExportFilter, BundleHeader, BundleTrust, ChatAccountRow, ChatAeadCipher,
+    ChatConversationPayload, ChatHistoryError, ChatHistoryFilter, ChatModelFacetCache, ChatOrigin,
+    ChatOriginFilter, ChatOriginKind, ChatRole, ChatSearchHit, ChatSearchQuery, ChatSessionAccount,
+    ChatSourceCapture, ChatSurface, ChatTurn, CodingSessionIndexInput, CompleteListing,
+    DecryptedChatSession, EncryptedChatHistoryStore, EnvelopeInput, EnvelopePage, HistoryScope,
+    ImportReport, ImportTarget, ParsedBundle, SessionKind, SessionKindFilter, SweepReason,
+    SyncFailureKind, SyncQueueOptions, SyncReadFailure, SyncReadWrite, UpsertChatSessionRequest,
+    VerifiedBundle, export_bundle_from, import_bundle_into,
 };
 use ah_local_db::history::conversation::{
     Conversation, ConversationTranscript, ConversationUnit, EMAIL_SOURCE, HistoryAuthorRole,
@@ -74,7 +90,7 @@ use ah_local_db::{Database, PoolConfig};
 use ah_vault_crypto::SymmetricKey;
 use chrono::{DateTime, Duration, TimeZone as _, Utc};
 use sqlx::postgres::{PgConnectOptions, PgConnection};
-use sqlx::{ConnectOptions as _, Connection as _};
+use sqlx::{ConnectOptions as _, Connection as _, Row as _};
 
 /// The relative difference under which two SQLite scores count as a tie, so
 /// their hits may appear in either order on PostgreSQL (see the module
@@ -1105,7 +1121,8 @@ fn chat(
 
 /// The chats of the chat-session corpus: WebUI and CLI chats and agent
 /// consultations (sessions without a provider account; the keyed backfill
-/// and its sync state are SQLite's alone, see `PgContentStore`).
+/// and its sync state are compared by
+/// `backfill_sync_state_and_bundle_import_conform_on_both_backends`).
 fn chats() -> Vec<UpsertChatSessionRequest> {
     let webui = || ChatOrigin::Human {
         surface: ChatSurface::Webui,
@@ -1530,4 +1547,1209 @@ async fn chat_session_seam_conforms(db: &Database) -> f64 {
     assert_eq!(facets[0], facets[1], "the facets");
     assert_eq!(counts[0], counts[1], "the session counts");
     largest
+}
+
+// --- HSS6: the backfill's sync state and bundle import ----------------------
+//
+// `specs/Encrypted-Chat-History-Database.md`, "A single-owner hub on
+// PostgreSQL serves them": on a hub opened in the single-owner PostgreSQL
+// mode the content store serves bundle import and the backfill's sync state
+// with the same results as the SQLite store, every statement scoped to the
+// tenant and the member; any other PostgreSQL database keeps refusing them.
+
+/// Invented provider account ids, of each provider's id shape
+/// (`specs/Chat-History-Sync-State.md` §4.1.2).
+const ADA: &str = "user-FixtureAdaAccount0000001";
+const CY: &str = "0e0e0e0e-1111-4222-8333-944444444444";
+const GEM: &str = "123456789012345678901";
+
+/// The fixed clock of the backfill cases: every time the state machine
+/// stores comes from it, so both stores hold the same values.
+fn sync_clock() -> DateTime<Utc> {
+    Utc.with_ymd_and_hms(2026, 11, 20, 12, 0, 0).single().expect("valid instant")
+}
+
+/// A chat of a backfill provider, with its account (`id:<account id>`) and,
+/// when given, the label its payload names.
+#[allow(clippy::too_many_arguments)]
+fn keyed_chat(
+    session_id: &str,
+    provider: &str,
+    profile: &str,
+    conversation: &str,
+    origin: ChatOrigin,
+    account_id: &str,
+    label: Option<&str>,
+    title: &str,
+    turns: Vec<ChatTurn>,
+    day: u32,
+) -> UpsertChatSessionRequest {
+    let mut req = chat(session_id, profile, origin, title, turns, day);
+    req.provider = provider.to_string();
+    req.provider_conversation_id = Some(conversation.to_string());
+    req.payload.provider_url = Some(format!("https://example.invalid/c/{conversation}"));
+    if let Some(label) = label {
+        req.payload
+            .extra_metadata
+            .insert("account_email".to_string(), label.to_string());
+    }
+    req.account = Some(ChatSessionAccount {
+        account_key: format!("id:{account_id}"),
+        label: label.map(str::to_string),
+    });
+    req
+}
+
+fn backfilled() -> ChatOrigin {
+    ChatOrigin::Human {
+        surface: ChatSurface::Backfill,
+    }
+}
+
+fn capture(provider: &str, conversation: &str) -> ChatSourceCapture {
+    ChatSourceCapture {
+        provider: provider.to_string(),
+        schema: format!("{provider}.fixture.conversation/v1"),
+        captured_at: "2026-11-02T00:00:00Z".to_string(),
+        body: format!("{{\"id\":\"{conversation}\"}}"),
+    }
+}
+
+/// The backfill corpus, in write order: chats of three providers' accounts,
+/// one with a source capture; a rewrite of a ChatGPT conversation from
+/// another profile (matched by its account, so it keeps the first id); a
+/// Gemini conversation in both spellings of its id; an `ah ask`
+/// consultation a later backfill write must not reclassify; and a WebUI
+/// chat without an account.
+fn backfill_corpus() -> Vec<UpsertChatSessionRequest> {
+    let ada = Some("fixture.ada@example.invalid");
+    let mut gpt = keyed_chat(
+        "chat-gpt-1",
+        "chatgpt",
+        "default",
+        "c-0001",
+        backfilled(),
+        ADA,
+        ada,
+        "Rust lifetimes explained",
+        vec![
+            turn(0, ChatRole::User, "How do lifetimes work in Rust borrowck?"),
+            turn(
+                1,
+                ChatRole::Assistant,
+                "They describe how long references stay valid.",
+            ),
+        ],
+        10,
+    );
+    gpt.source = Some(capture("chatgpt", "c-0001"));
+    let mut from_another_profile = keyed_chat(
+        "chat-gpt-1-profile-2",
+        "chatgpt",
+        "Profile 2",
+        "c-0001",
+        backfilled(),
+        ADA,
+        ada,
+        "Rust lifetimes explained",
+        vec![
+            turn(0, ChatRole::User, "How do lifetimes work in Rust borrowck?"),
+            turn(
+                1,
+                ChatRole::Assistant,
+                "They describe how long references stay valid.",
+            ),
+            turn(2, ChatRole::User, "And for async closures?"),
+        ],
+        11,
+    );
+    from_another_profile.source = Some(capture("chatgpt", "c-0001"));
+    let ask = keyed_chat(
+        "ask-gpt",
+        "chatgpt",
+        "default",
+        "c-0003",
+        ChatOrigin::AgentAsk {
+            in_agent_shell: true,
+            incognito: false,
+            ahr_session_id: Some("fixture-ahr-session".to_string()),
+            ahr_path: Some("/fixture/ask.ahr".to_string()),
+        },
+        ADA,
+        ada,
+        "Consultation about parsers",
+        vec![turn(
+            0,
+            ChatRole::User,
+            "Which parser combinator crate fits?",
+        )],
+        9,
+    );
+    let backfill_over_ask = keyed_chat(
+        "chat-gpt-3",
+        "chatgpt",
+        "default",
+        "c-0003",
+        backfilled(),
+        ADA,
+        ada,
+        "Consultation about parsers",
+        vec![
+            turn(0, ChatRole::User, "Which parser combinator crate fits?"),
+            turn(1, ChatRole::Assistant, "nom or winnow are common choices."),
+        ],
+        12,
+    );
+    vec![
+        gpt,
+        from_another_profile,
+        keyed_chat(
+            "chat-claude-1",
+            "claude",
+            "default",
+            "claude-conv-1",
+            backfilled(),
+            CY,
+            Some("fixture.cy@example.invalid"),
+            "Sourdough hydration",
+            vec![turn(
+                0,
+                ChatRole::User,
+                "What hydration for a sourdough loaf?",
+            )],
+            13,
+        ),
+        keyed_chat(
+            "chat-gemini-1",
+            "gemini",
+            "default",
+            "c_gem0001",
+            backfilled(),
+            GEM,
+            None,
+            "Weekend hiking plan",
+            vec![turn(0, ChatRole::User, "Plan a hike near the fixture lake")],
+            14,
+        ),
+        keyed_chat(
+            "chat-gemini-1-bare",
+            "gemini",
+            "default",
+            "gem0001",
+            backfilled(),
+            GEM,
+            None,
+            "Weekend hiking plan",
+            vec![
+                turn(0, ChatRole::User, "Plan a hike near the fixture lake"),
+                turn(1, ChatRole::Assistant, "Take the ridge trail."),
+            ],
+            15,
+        ),
+        ask,
+        backfill_over_ask,
+        chat(
+            "webui-shell",
+            "laptop",
+            ChatOrigin::Human {
+                surface: ChatSurface::Webui,
+            },
+            "Shell scripting help",
+            vec![turn(0, ChatRole::User, "Quote variables in bash scripts?")],
+            16,
+        ),
+    ]
+}
+
+fn envelope(id: &str, updated_at: &str) -> EnvelopeInput {
+    EnvelopeInput {
+        id: id.to_string(),
+        title: Some(format!("Listed {id}")),
+        model: Some("fixture-model".to_string()),
+        created_at: Some("2026-10-01T00:00:00.000Z".to_string()),
+        updated_at: Some(updated_at.to_string()),
+        archived: false,
+        account_context: "personal".to_string(),
+        context_rank: 0,
+    }
+}
+
+/// The sync state one store keeps for `scope`, table by table, every column
+/// as text, sorted: the seven relations of the spec's "Sync state" but for
+/// the columns a store fills from its own clock (`chat_accounts`'
+/// `first_seen_at` and `email_reported_at`) or seals with its own key (the
+/// listing envelope, which `ChatSyncState::sync_envelope_title` compares
+/// instead).
+async fn sync_state_rows(
+    pool: &sqlx::AnyPool,
+    postgres: bool,
+    scope: &HistoryScope,
+) -> BTreeMap<&'static str, Vec<String>> {
+    const TABLES: [(&str, &[&str]); 7] = [
+        (
+            "chat_accounts",
+            &["provider", "account_key", "provider_account_id", "email"],
+        ),
+        (
+            "chat_sync_conversations",
+            &[
+                "provider",
+                "account_key",
+                "provider_conversation_id",
+                "remote_created_at",
+                "remote_updated_at",
+                "remote_archived",
+                "first_listed_at",
+                "last_listed_at",
+                "body_state",
+                "fetched_remote_updated_at",
+                "fetched_at",
+                "fetched_turn_count",
+                "session_id",
+                "attempts",
+                "last_error_status",
+                "last_error_kind",
+                "next_attempt_at",
+                "gone_at",
+            ],
+        ),
+        (
+            "chat_sync_listings",
+            &[
+                "provider",
+                "account_key",
+                "provider_conversation_id",
+                "profile_name",
+                "account_context",
+                "context_rank",
+                "last_listed_at",
+            ],
+        ),
+        (
+            "chat_sync_accounts",
+            &[
+                "provider",
+                "account_key",
+                "account_context",
+                "watermark",
+                "archived_watermark",
+                "last_listing_started_at",
+                "last_listing_completed_at",
+                "last_complete_listing_count",
+                "listing_trusted",
+            ],
+        ),
+        (
+            "chat_sync_account_throttle",
+            &[
+                "provider",
+                "account_key",
+                "throttled_until",
+                "last_outcome",
+                "deferred_count",
+                "updated_at",
+            ],
+        ),
+        (
+            "chat_backfill_cursors",
+            &[
+                "provider",
+                "profile_name",
+                "throttled_until",
+                "last_outcome",
+                "deferred_count",
+                "last_outcome_at",
+                "last_reason",
+                "last_error_detail",
+                "last_success_at",
+                "last_account_key",
+            ],
+        ),
+        ("chat_session_aliases", &["old_session_id", "session_id"]),
+    ];
+    let (org, owner) = if postgres { ("$1", "$2") } else { ("?", "?") };
+    let mut out = BTreeMap::new();
+    for (table, columns) in TABLES {
+        let select = columns
+            .iter()
+            .enumerate()
+            .map(|(n, column)| format!("CAST({column} AS TEXT) AS c{n}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let rows = sqlx::query(&format!(
+            "SELECT {select} FROM {table} WHERE org_id = {org} AND owner_user_id = {owner}"
+        ))
+        .bind(scope.org_id())
+        .bind(scope.owner_user_id())
+        .fetch_all(pool)
+        .await
+        .unwrap_or_else(|error| panic!("read {table}: {error}"));
+        let mut lines: Vec<String> = rows
+            .iter()
+            .map(|row| {
+                (0..columns.len())
+                    .map(|n| {
+                        row.try_get::<Option<String>, _>(n)
+                            .expect("a text column")
+                            .unwrap_or_else(|| "NULL".to_string())
+                    })
+                    .collect::<Vec<_>>()
+                    .join("|")
+            })
+            .collect();
+        lines.sort();
+        out.insert(table, lines);
+    }
+    out
+}
+
+/// An account row but for the times a store takes from its own clock when
+/// it creates the row (`first_seen_at`, `email_reported_at`).
+fn account_view(account: &ChatAccountRow) -> String {
+    format!(
+        "{} {} {:?} {:?} archived {}",
+        account.provider,
+        account.account_key,
+        account.provider_account_id,
+        account.email,
+        account.archived_at.is_some()
+    )
+}
+
+/// One store of each backend under test, with what reads their sync state.
+struct SyncPair {
+    _dir: tempfile::TempDir,
+    _state: Database,
+    sqlite: Fts5HistoryStore,
+    sqlite_state: sqlx::AnyPool,
+    postgres: PgContentStore,
+    postgres_pool: sqlx::AnyPool,
+}
+
+impl SyncPair {
+    /// A fresh SQLite store with its sync state, and the PostgreSQL store of
+    /// `scope` on `db`.
+    async fn open(db: &Database, scope: HistoryScope) -> Self {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state =
+            Database::open_sqlite_path(&dir.path().join("daemon.sqlite"), &PoolConfig::default())
+                .await
+                .expect("the sync state's daemon.sqlite");
+        let sync = EncryptedChatHistoryStore::open_with_master_key(
+            state.pool().clone(),
+            SymmetricKey::from_bytes([0x51; 32]),
+        )
+        .await
+        .expect("the sync state");
+        let sqlite = Fts5HistoryStore::open(
+            &dir.path().join("history.sqlite"),
+            SymmetricKey::from_bytes([0x52; 32]),
+        )
+        .await
+        .expect("history.sqlite")
+        .with_sync_state(sync)
+        .await
+        .expect("attach the sync state");
+        Self {
+            sqlite_state: state.pool().clone(),
+            _state: state,
+            sqlite,
+            postgres: PgContentStore::new(db.clone(), scope).expect("the PostgreSQL store"),
+            postgres_pool: db.pool().clone(),
+            _dir: dir,
+        }
+    }
+
+    fn both(&self) -> [(&'static str, &dyn ChatSessionStore); 2] {
+        [("sqlite", &self.sqlite), ("postgres", &self.postgres)]
+    }
+
+    /// The sync state of each store, which must be the same.
+    async fn assert_same_state(&self, what: &str) -> BTreeMap<&'static str, Vec<String>> {
+        let left = sync_state_rows(
+            &self.sqlite_state,
+            false,
+            ChatSessionStore::scope(&self.sqlite),
+        )
+        .await;
+        let right = sync_state_rows(
+            &self.postgres_pool,
+            true,
+            ChatSessionStore::scope(&self.postgres),
+        )
+        .await;
+        assert_eq!(left, right, "{what}: the sync state");
+        left
+    }
+
+    /// Every read of the sync state and of `ids` answers the same.
+    async fn assert_same_reads(&self, what: &str, ids: &[&str]) {
+        let mut views = Vec::new();
+        for (name, store) in self.both() {
+            let state = store
+                .sync_state()
+                .unwrap_or_else(|error| panic!("{name}: {what}: sync state: {error}"));
+            let mut view = Vec::new();
+            for id in ids.iter().copied().chain(["c-0001", "unknown-session", ""]) {
+                let session = store
+                    .get_session(id)
+                    .await
+                    .unwrap_or_else(|error| panic!("{name}: get {id}: {error}"));
+                view.push(format!(
+                    "{id}: {:?} source {:?}",
+                    session.as_ref().map(session_view),
+                    store
+                        .get_session_source(id)
+                        .await
+                        .unwrap_or_else(|error| panic!("{name}: source {id}: {error}"))
+                ));
+            }
+            view.push(format!(
+                "listed {:?}",
+                store
+                    .list_sessions_filtered(
+                        SessionKindFilter::All,
+                        ChatOriginFilter::All,
+                        None,
+                        None,
+                        100,
+                    )
+                    .await
+                    .unwrap_or_else(|error| panic!("{name}: list: {error}"))
+                    .iter()
+                    .map(session_view)
+                    .collect::<Vec<_>>()
+            ));
+            view.push(format!(
+                "status {:?}",
+                state.sync_status().await.expect("status")
+            ));
+            view.push(format!(
+                "accounts {:?} {:?}",
+                state.list_sync_account_states().await.expect("account states"),
+                state
+                    .list_chat_accounts()
+                    .await
+                    .expect("accounts")
+                    .iter()
+                    .map(account_view)
+                    .collect::<Vec<_>>()
+            ));
+            view.push(format!(
+                "summaries {:?}",
+                state.account_sync_summaries().await.expect("summaries")
+            ));
+            view.push(format!(
+                "throttles {:?} {:?} {:?}",
+                state.list_account_throttles().await.expect("throttles"),
+                state.list_backfill_profile_statuses().await.expect("profiles"),
+                state.list_backfill_cursors().await.expect("cursors")
+            ));
+            for (provider, key) in [
+                ("chatgpt", format!("id:{ADA}")),
+                ("claude", format!("id:{CY}")),
+                ("gemini", format!("id:{GEM}")),
+            ] {
+                view.push(format!(
+                    "{provider} queue {:?} account {:?} throttle {:?} last key {:?} sweep {:?} \
+                     cursor {:?} context {:?}",
+                    state
+                        .sync_fetch_queue(
+                            provider,
+                            &key,
+                            "default",
+                            &SyncQueueOptions {
+                                force: false,
+                                retry_unreadable: false,
+                                unversioned_refresh: Duration::days(7),
+                                now: sync_clock(),
+                            },
+                        )
+                        .await
+                        .expect("queue"),
+                    state
+                        .get_chat_account(provider, &key)
+                        .await
+                        .expect("account")
+                        .as_ref()
+                        .map(account_view),
+                    state.get_account_throttle(provider, &key).await.expect("throttle"),
+                    state.backfill_last_account_key(provider, "default").await.expect("key"),
+                    state.get_backfill_sweep_state(provider, "default").await.expect("sweep"),
+                    state.get_backfill_cursor(provider, "default").await.expect("cursor"),
+                    state
+                        .get_sync_account_state(provider, &key, "personal")
+                        .await
+                        .expect("context"),
+                ));
+                for conversation in ["c-0001", "c-0002", "claude-conv-1", "gem0001"] {
+                    view.push(format!(
+                        "{provider} {conversation} envelope {:?}",
+                        state
+                            .sync_envelope_title(provider, &key, conversation)
+                            .await
+                            .expect("envelope title")
+                    ));
+                }
+            }
+            views.push(view);
+        }
+        let right = views.pop().expect("two views");
+        let left = views.pop().expect("two views");
+        for (l, r) in left.iter().zip(&right) {
+            assert_eq!(l, r, "{what}");
+        }
+        assert_eq!(left.len(), right.len(), "{what}");
+    }
+}
+
+/// A vault identity for the bundle cases: real X25519 and Ed25519 keypairs.
+struct Identity {
+    x25519: ah_vault_crypto::wrap::RecipientKeypair,
+    ed25519: ah_vault_crypto::sign::ProvenanceSigner,
+}
+
+impl Identity {
+    fn new() -> Self {
+        Self {
+            x25519: ah_vault_crypto::wrap::RecipientKeypair::generate(),
+            ed25519: ah_vault_crypto::sign::ProvenanceSigner::generate(),
+        }
+    }
+
+    fn header(&self) -> BundleHeader {
+        BundleHeader {
+            source_device: "device-fixture".to_string(),
+            recipient_device: "device-fixture-b".to_string(),
+            recipient_x25519_public: self.x25519.public().to_bytes(),
+            signer_ed25519_public: self.ed25519.verifying_key().to_bytes(),
+            created_at_ms: 1_790_000_000_000,
+            session_count: 0,
+        }
+    }
+
+    /// The bundle `store` exports under `filter`, and its entries.
+    async fn export(
+        &self,
+        store: &dyn ChatSessionStore,
+        filter: &BundleExportFilter,
+    ) -> (Vec<u8>, Vec<BundleEntry>) {
+        let bundle = export_bundle_from(store, filter, self.header(), |digest| {
+            Ok(self.ed25519.sign_chat_history_bundle(digest))
+        })
+        .await
+        .expect("export");
+        let entries = self.open(&bundle.bytes, |verified| {
+            (0..verified.len()).map(|i| verified.entry(i).expect("entry")).collect()
+        });
+        (bundle.bytes, entries)
+    }
+
+    fn open<T>(&self, bytes: &[u8], read: impl FnOnce(&VerifiedBundle<'_>) -> T) -> T {
+        let trust = BundleTrust {
+            x25519_public: self.x25519.public().to_bytes(),
+            ed25519_public: self.ed25519.verifying_key().to_bytes(),
+        };
+        let verified = ParsedBundle::parse(bytes)
+            .expect("parse")
+            .verify(&trust, |wrapped| {
+                ah_vault_crypto::wrap::unwrap_with_recipient(&self.x25519, wrapped)
+                    .map_err(|e| e.to_string())
+            })
+            .expect("verify");
+        read(&verified)
+    }
+}
+
+/// Import `bytes` into both stores of `pair` (a dry run, then for real,
+/// then again), and require the same report from each; the real import
+/// must write `written` sessions (inserted, updated), and the last import
+/// nothing.
+async fn import_alike(
+    pair: &SyncPair,
+    identity: &Identity,
+    bytes: &[u8],
+    what: &str,
+    written: (usize, usize),
+) {
+    let mut last = None;
+    for (step, dry_run) in [("dry run", true), ("import", false), ("re-import", false)] {
+        let mut reports = Vec::new();
+        for (name, store) in pair.both() {
+            let report = identity
+                .open_async(bytes, store, dry_run)
+                .await
+                .unwrap_or_else(|error| panic!("{name}: {what}: {step}: {error}"));
+            reports.push(report);
+        }
+        assert_eq!(reports[0], reports[1], "{what}: {step}: the import reports");
+        if step == "import" {
+            assert_eq!(
+                (reports[0].inserted, reports[0].updated),
+                written,
+                "{what}: the sessions the import writes: {:?}",
+                reports[0]
+            );
+        }
+        last = Some(reports.remove(0));
+    }
+    let last = last.expect("three imports");
+    assert_eq!(
+        (last.inserted, last.updated),
+        (0, 0),
+        "{what}: a second import of the same bundle writes nothing: {last:?}"
+    );
+}
+
+impl Identity {
+    async fn open_async(
+        &self,
+        bytes: &[u8],
+        store: &dyn ChatSessionStore,
+        dry_run: bool,
+    ) -> Result<ImportReport, BundleError> {
+        let trust = BundleTrust {
+            x25519_public: self.x25519.public().to_bytes(),
+            ed25519_public: self.ed25519.verifying_key().to_bytes(),
+        };
+        let parsed = ParsedBundle::parse(bytes).expect("parse");
+        let verified = parsed
+            .verify(&trust, |wrapped| {
+                ah_vault_crypto::wrap::unwrap_with_recipient(&self.x25519, wrapped)
+                    .map_err(|e| e.to_string())
+            })
+            .expect("verify");
+        import_bundle_into(store, &verified, dry_run).await
+    }
+}
+
+/// The bundle filters the export cases compare.
+fn bundle_filters() -> Vec<BundleExportFilter> {
+    vec![
+        BundleExportFilter::default(),
+        BundleExportFilter {
+            providers: Some(vec!["chatgpt".to_string()]),
+            ..BundleExportFilter::default()
+        },
+        BundleExportFilter {
+            profile: Some("fixture.ada.renamed@example.invalid".to_string()),
+            ..BundleExportFilter::default()
+        },
+        BundleExportFilter {
+            profile: Some("laptop".to_string()),
+            ..BundleExportFilter::default()
+        },
+        BundleExportFilter {
+            since: Some(Utc.with_ymd_and_hms(2026, 10, 13, 0, 0, 0).single().expect("instant")),
+            ..BundleExportFilter::default()
+        },
+    ]
+}
+
+/// HSS6: a single-owner hub's PostgreSQL content store runs the backfill's
+/// sync state machine and bundle import as the SQLite store does. Both
+/// stores receive the same writes, listing pages, reads and sync-state
+/// records; their answers, their sessions and their sync state, row for row,
+/// must agree. A bundle exported from SQLite imports into both with the same
+/// decisions (and again, changing nothing), into populated stores and into
+/// empty ones of another tenant; `bundle_session_ids` agrees under every
+/// filter.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn backfill_sync_state_and_bundle_import_conform_on_both_backends() {
+    sqlx::any::install_default_drivers();
+    let database = OwnedDatabase::create().await;
+    let db = Database::open_single_owner_postgres(&database.url, &PoolConfig::default())
+        .await
+        .expect("open the hub's PostgreSQL database in single-owner mode");
+    let pair = SyncPair::open(&db, HistoryScope::single_user()).await;
+
+    // Writes: every keyed write resolves to the same session, account row
+    // and sync row.
+    for req in backfill_corpus() {
+        let mut stored = Vec::new();
+        for (name, store) in pair.both() {
+            stored.push(
+                store
+                    .upsert_session(&req)
+                    .await
+                    .unwrap_or_else(|error| panic!("{name}: upsert {}: {error}", req.session_id)),
+            );
+        }
+        assert_eq!(stored[0], stored[1], "{}: the stored id", req.session_id);
+    }
+    let ids = [
+        "chat-gpt-1",
+        "chat-claude-1",
+        "chat-gemini-1",
+        "ask-gpt",
+        "webui-shell",
+    ];
+    pair.assert_same_state("after the writes").await;
+    pair.assert_same_reads("after the writes", &ids).await;
+
+    // A listing page whose sighting relabels the account, over a seeded
+    // conversation, a new one and a seeded consultation; then a page of
+    // another account with a newer listed time.
+    let ada = format!("id:{ADA}");
+    let cy = format!("id:{CY}");
+    let items = [
+        envelope("c-0001", "2026-10-11T09:30:00.250Z"),
+        envelope("c-0002", "2026-11-02T00:00:00.000Z"),
+        envelope("c-0003", "2026-11-03T00:00:00.000Z"),
+        envelope("c-0002", "2026-11-02T00:00:00.000Z"),
+    ];
+    let claude_items = [envelope("claude-conv-1", "2026-11-04T00:00:00.000Z")];
+    let pages = [
+        EnvelopePage {
+            provider: "chatgpt",
+            account_key: &ada,
+            profile_name: "default",
+            sighting: Some(AccountSighting {
+                provider_account_id: ADA,
+                email: Some("fixture.ada.renamed@example.invalid"),
+            }),
+            items: &items,
+            listed_at: sync_clock(),
+        },
+        EnvelopePage {
+            provider: "claude",
+            account_key: &cy,
+            profile_name: "default",
+            sighting: None,
+            items: &claude_items,
+            listed_at: sync_clock(),
+        },
+    ];
+    for page in &pages {
+        let mut comparisons = Vec::new();
+        for (name, store) in pair.both() {
+            comparisons.push(
+                store
+                    .apply_envelope_page(page)
+                    .await
+                    .unwrap_or_else(|error| panic!("{name}: page of {}: {error}", page.provider)),
+            );
+        }
+        assert_eq!(
+            comparisons[0], comparisons[1],
+            "the page of {}",
+            page.provider
+        );
+    }
+    pair.assert_same_state("after the listing pages").await;
+    pair.assert_same_reads("after the listing pages", &ids).await;
+
+    // Reads: a new conversation written, the same content again (an
+    // unversioned refresh: unchanged), a page-scraped copy over the
+    // captured session (kept, and counted as a failed attempt), and a read
+    // over the consultation (it keeps its origin).
+    let mut read_req = keyed_chat(
+        "chat-gpt-2",
+        "chatgpt",
+        "default",
+        "c-0002",
+        backfilled(),
+        ADA,
+        None,
+        "Listed c-0002",
+        vec![turn(0, ChatRole::User, "a freshly read conversation body")],
+        20,
+    );
+    read_req.source = Some(capture("chatgpt", "c-0002"));
+    let mut scraped = read_req.clone();
+    scraped.source = None;
+    let consultation = keyed_chat(
+        "chat-gpt-3",
+        "chatgpt",
+        "default",
+        "c-0003",
+        backfilled(),
+        ADA,
+        None,
+        "Consultation about parsers",
+        vec![
+            turn(0, ChatRole::User, "Which parser combinator crate fits?"),
+            turn(1, ChatRole::Assistant, "winnow, these days."),
+        ],
+        21,
+    );
+    let read = |conversation: &str, pre: Option<&str>, page_only: bool| SyncReadWrite {
+        provider: "chatgpt".to_string(),
+        account_key: ada.clone(),
+        conversation_id: conversation.to_string(),
+        pre_read_remote_updated_at: pre.map(str::to_string),
+        read_at: sync_clock(),
+        page_only: page_only.then_some(SyncReadFailure {
+            status: 0,
+            kind: SyncFailureKind::PageOnly,
+        }),
+    };
+    for (req, read) in [
+        (
+            &read_req,
+            read("c-0002", Some("2026-11-02T00:00:00.000Z"), false),
+        ),
+        (&read_req, read("c-0002", None, false)),
+        (&scraped, read("c-0002", None, true)),
+        (
+            &consultation,
+            read("c-0003", Some("2026-11-03T00:00:00.000Z"), false),
+        ),
+    ] {
+        let mut stored = Vec::new();
+        for (name, store) in pair.both() {
+            stored.push(
+                store
+                    .store_sync_read(req, &read)
+                    .await
+                    .unwrap_or_else(|error| panic!("{name}: read {}: {error}", req.session_id)),
+            );
+        }
+        assert_eq!(stored[0], stored[1], "the read of {}", req.session_id);
+        pair.assert_same_state(&format!("after the read of {}", req.session_id)).await;
+    }
+
+    // The rest of the sync state machine through `sync_state()`: a listing
+    // started, an order violation, watermarks, an empty read, failures (one
+    // retryable, one final), a complete listing that marks a conversation
+    // gone, and the throttle and sweep records.
+    let now = sync_clock();
+    let mut gone_outcomes = Vec::new();
+    for (name, store) in pair.both() {
+        let state = store.sync_state().unwrap_or_else(|error| panic!("{name}: {error}"));
+        let fail = |status: u16, kind: SyncFailureKind| SyncReadFailure { status, kind };
+        state
+            .record_sync_listing_started("chatgpt", &ada, "personal", now)
+            .await
+            .expect("listing started");
+        state
+            .record_sync_listing_untrusted("claude", &cy, "personal")
+            .await
+            .expect("untrusted");
+        state
+            .record_sync_watermark(
+                "chatgpt",
+                &ada,
+                "personal",
+                false,
+                "2026-11-03T00:00:00.000Z",
+            )
+            .await
+            .expect("watermark");
+        state
+            .record_sync_watermark(
+                "chatgpt",
+                &ada,
+                "personal",
+                true,
+                "2026-10-01T00:00:00.000Z",
+            )
+            .await
+            .expect("archived watermark");
+        state
+            .record_sync_empty(
+                "claude",
+                &cy,
+                "claude-conv-1",
+                Some("2026-11-04T00:00:00.000Z"),
+                now,
+            )
+            .await
+            .expect("empty read");
+        state
+            .record_sync_failure(
+                "chatgpt",
+                &ada,
+                "c-0001",
+                &fail(503, SyncFailureKind::Server),
+                now,
+            )
+            .await
+            .expect("retryable failure");
+        state
+            .record_sync_failure(
+                "chatgpt",
+                &ada,
+                "c-0003",
+                &fail(404, SyncFailureKind::NotFound),
+                now,
+            )
+            .await
+            .expect("final failure");
+        let gone = state
+            .record_complete_listing(&CompleteListing {
+                provider: "chatgpt",
+                account_key: &ada,
+                account_context: "personal",
+                started_at: now + Duration::seconds(1),
+                completed_at: now + Duration::seconds(2),
+                count: 3,
+                order_held: true,
+                may_mark_gone: true,
+            })
+            .await
+            .expect("complete listing");
+        gone_outcomes.push(gone);
+        state
+            .record_account_throttle(
+                "chatgpt",
+                &ada,
+                &BackfillSweepState {
+                    throttled_until: Some("2026-11-20T13:00:00Z".to_string()),
+                    last_outcome: Some("throttled".to_string()),
+                    deferred_count: 4,
+                },
+                now,
+            )
+            .await
+            .expect("account throttle");
+        state
+            .record_backfill_sweep_outcome(
+                "chatgpt",
+                "default",
+                &BackfillSweepState {
+                    throttled_until: None,
+                    last_outcome: Some("partial".to_string()),
+                    deferred_count: 2,
+                },
+            )
+            .await
+            .expect("sweep outcome");
+        state
+            .record_backfill_sweep_report(
+                "chatgpt",
+                "default",
+                &BackfillOutcomeRecord {
+                    outcome_at: now,
+                    reason: Some(SweepReason::Incomplete),
+                    timeout_secs: None,
+                    error: Some("fixture: the listing stopped early\nsecond line".to_string()),
+                    account_key: Some(ada.clone()),
+                },
+            )
+            .await
+            .expect("sweep report");
+    }
+    assert_eq!(
+        gone_outcomes[0], gone_outcomes[1],
+        "what the complete listing marked gone"
+    );
+    pair.assert_same_state("after the sync-state records").await;
+    let mut read_ids = ids.to_vec();
+    read_ids.push("chat-gpt-2");
+    pair.assert_same_reads("after the sync-state records", &read_ids).await;
+
+    // Bundles: the sessions export selects agree under every filter, and
+    // so do the entries of the bundle each store writes.
+    for filter in bundle_filters() {
+        let mut selected = Vec::new();
+        for (name, store) in pair.both() {
+            selected.push(
+                store
+                    .bundle_session_ids(&filter)
+                    .await
+                    .unwrap_or_else(|error| panic!("{name}: bundle ids {filter:?}: {error}")),
+            );
+        }
+        assert_eq!(selected[0], selected[1], "bundle_session_ids({filter:?})");
+    }
+    let identity = Identity::new();
+    let (bytes, entries) = identity.export(&pair.sqlite, &BundleExportFilter::default()).await;
+    let (_, postgres_entries) =
+        identity.export(&pair.postgres, &BundleExportFilter::default()).await;
+    assert!(
+        entries.len() >= 5,
+        "the bundle carries the chats: {}",
+        entries.len()
+    );
+    assert_eq!(
+        entries, postgres_entries,
+        "both stores export the same entries"
+    );
+
+    // Imported into the stores it came from: unchanged, and idempotent.
+    import_alike(&pair, &identity, &bytes, "into the source stores", (0, 0)).await;
+    pair.assert_same_state("after importing into the source stores").await;
+
+    // A bundle with one entry changed (newer, with new content) updates it
+    // alike.
+    let mut changed = entries.clone();
+    let entry = changed.iter_mut().find(|e| e.session_id == "chat-claude-1").expect("claude");
+    entry.updated_at = "2026-11-21T00:00:00Z".to_string();
+    entry.payload.turns.push(turn(1, ChatRole::Assistant, "Around 75 percent."));
+    let mut builder = BundleBuilder::new(&BundleHeader {
+        session_count: u32::try_from(changed.len()).expect("small"),
+        ..identity.header()
+    })
+    .expect("builder");
+    for entry in &changed {
+        builder.push(entry).expect("push");
+    }
+    let changed_bytes = builder
+        .finish(|digest| Ok(identity.ed25519.sign_chat_history_bundle(digest)))
+        .expect("finish");
+    import_alike(&pair, &identity, &changed_bytes, "a changed bundle", (0, 1)).await;
+    pair.assert_same_state("after importing a changed bundle").await;
+    pair.assert_same_reads("after importing a changed bundle", &read_ids).await;
+    let source_state = pair.assert_same_state("before the other tenant's import").await;
+
+    // Scoping: the content store of another organization (with another
+    // member, and with the same member id, so the tenant alone must
+    // separate them), and of another member of the same one, on the same
+    // database, sees nothing of the first member's history or sync state.
+    for scope in [
+        HistoryScope::new("11111111-1111-4111-8111-111111111111", "fixture-member-b")
+            .expect("a scope"),
+        HistoryScope::new(
+            "22222222-2222-4222-8222-222222222222",
+            ChatSessionStore::scope(&pair.postgres).owner_user_id(),
+        )
+        .expect("a scope"),
+        HistoryScope::new(HistoryScope::single_user().org_id(), "fixture-member-c")
+            .expect("a scope"),
+    ] {
+        let other = SyncPair::open(&db, scope.clone()).await;
+        let what = format!("{}/{}", scope.org_id(), scope.owner_user_id());
+        let store: &dyn ChatSessionStore = &other.postgres;
+        assert_eq!(
+            store.bundle_session_ids(&BundleExportFilter::default()).await.expect("ids"),
+            Vec::<String>::new(),
+            "{what}: no session of the first member is selected"
+        );
+        for id in ids {
+            assert!(
+                store.get_session(id).await.expect("get").is_none(),
+                "{what}: {id}"
+            );
+        }
+        let state = store.sync_state().expect("sync state");
+        assert!(
+            state.sync_status().await.expect("status").is_empty(),
+            "{what}"
+        );
+        assert!(
+            state.list_chat_accounts().await.expect("accounts").is_empty(),
+            "{what}"
+        );
+        assert!(
+            state.list_backfill_cursors().await.expect("cursors").is_empty(),
+            "{what}"
+        );
+        for entry in &entries {
+            assert_eq!(
+                store.import_target(entry).await.expect("target"),
+                ImportTarget::Missing,
+                "{what}: {} has no target",
+                entry.session_id
+            );
+        }
+        // Imported into empty stores of the other scope: inserted alike,
+        // then unchanged.
+        import_alike(
+            &other,
+            &identity,
+            &bytes,
+            &format!("into {what}"),
+            (entries.len(), 0),
+        )
+        .await;
+        other.assert_same_state(&format!("{what}: after the import")).await;
+        other.assert_same_reads(&format!("{what}: after the import"), &ids).await;
+    }
+    assert_eq!(
+        pair.assert_same_state("after the other tenants' imports").await,
+        source_state,
+        "another scope's import changed nothing of the first member's sync state"
+    );
+
+    pair.postgres_pool.close().await;
+    db.pool().close().await;
+    database.drop().await;
+}
+
+/// HSS6's negative control: a PostgreSQL content store that is not a
+/// single-owner hub's (a multi-tenant server's database, opened without the
+/// single-owner mode) keeps refusing bundle import and the backfill's sync
+/// state with `InvalidArgument`, before any statement runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_multi_tenant_postgres_store_still_refuses_import_and_sync_state() {
+    sqlx::any::install_default_drivers();
+    let database = OwnedDatabase::create().await;
+    let db = Database::open(&database.url, &PoolConfig::default())
+        .await
+        .expect("open the PostgreSQL database as a multi-tenant server does");
+    assert!(!db.is_single_owner_postgres());
+    let store = PgContentStore::new(
+        db.clone(),
+        HistoryScope::new("11111111-1111-4111-8111-111111111111", "fixture-member-b")
+            .expect("a scope"),
+    )
+    .expect("the PostgreSQL store");
+    let store: &dyn ChatSessionStore = &store;
+    let refused = |what: &str, error: &ChatHistoryError| {
+        assert!(
+            matches!(error, ChatHistoryError::InvalidArgument(_)),
+            "{what}: {error:?}"
+        );
+    };
+    let ada = format!("id:{ADA}");
+    let items = [envelope("c-0001", "2026-11-01T00:00:00.000Z")];
+    let page = EnvelopePage {
+        provider: "chatgpt",
+        account_key: &ada,
+        profile_name: "default",
+        sighting: None,
+        items: &items,
+        listed_at: sync_clock(),
+    };
+    let req = backfill_corpus().remove(0);
+    let read = SyncReadWrite {
+        provider: "chatgpt".to_string(),
+        account_key: ada.clone(),
+        conversation_id: "c-0001".to_string(),
+        pre_read_remote_updated_at: None,
+        read_at: sync_clock(),
+        page_only: None,
+    };
+    let entry = BundleEntry {
+        session_id: req.session_id.clone(),
+        provider: req.provider.clone(),
+        profile_name: req.profile_name.clone(),
+        provider_conversation_id: req.provider_conversation_id.clone(),
+        origin: req.origin.clone(),
+        cipher: req.cipher,
+        created_at: req.created_at.clone(),
+        updated_at: req.updated_at.clone(),
+        payload: req.payload.clone(),
+        source: req.source.clone(),
+        account_key: Some(ada.clone()),
+        account_email: None,
+        account_archived: false,
+    };
+    match store.sync_state() {
+        Err(error) => refused("sync_state", &error),
+        Ok(_) => panic!("sync_state was served"),
+    }
+    refused(
+        "apply_envelope_page",
+        &store.apply_envelope_page(&page).await.expect_err("refused"),
+    );
+    refused(
+        "store_sync_read",
+        &store.store_sync_read(&req, &read).await.expect_err("refused"),
+    );
+    refused(
+        "import_target",
+        &store.import_target(&entry).await.expect_err("refused"),
+    );
+    refused(
+        "upsert_imported_session",
+        &store.upsert_imported_session(&req).await.expect_err("refused"),
+    );
+    match store.bundle_session_ids(&BundleExportFilter::default()).await {
+        Err(BundleError::Store(error)) => refused("bundle_session_ids", &error),
+        other => panic!("bundle_session_ids: {other:?}"),
+    }
+    db.pool().close().await;
+    database.drop().await;
 }

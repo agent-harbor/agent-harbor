@@ -27,7 +27,7 @@ use axum::{
     extract::{Path, State},
 };
 
-use crate::error::{ServerError, ServerResult};
+use crate::error::ServerResult;
 use crate::handlers::sessions::require_tenant_session_row;
 use crate::state::AppState;
 
@@ -54,9 +54,16 @@ pub async fn list_domain_approvals(
 /// Resolve a pending domain approval by posting a [`DomainDecision`] to the
 /// broker. Requires the caller's tenant to own the session.
 ///
-/// - `404` when no broker is armed for the session.
-/// - `404` when the request id is unknown / already resolved.
-/// - `200` with `resolved: true` when the parked broker invocation was unblocked.
+/// A broker in this server's own process resolves at once. Otherwise the
+/// request is the session's launcher's (`specs/Sandboxing/Sudo-Broker.md`
+/// § Approval transport), and the decision goes down to its recorder
+/// ([`crate::gate_decisions::decide`]), relayed to the session's daemon from
+/// a hub.
+///
+/// - `404` when the request is not parked (unknown, decided, or the session
+///   ended).
+/// - `503` when the session's recorder cannot be reached.
+/// - `200` with `resolved: true` when the decision was handed on.
 ///
 /// [`DomainDecision`]: ah_rest_api_contract::domain::DomainDecision
 pub async fn resolve_domain_approval(
@@ -67,16 +74,26 @@ pub async fn resolve_domain_approval(
 ) -> ServerResult<Json<ResolveDomainApprovalResponse>> {
     require_tenant_session_row(&state, &tenant_ctx, &session_id).await?;
 
-    match state.domain_approvals.resolve(&session_id, request_id, &body) {
-        Ok(true) => Ok(Json(ResolveDomainApprovalResponse {
+    // A request on this server's own bridge (a broker in its process).
+    if let Ok(true) = state.domain_approvals.resolve(&session_id, request_id, &body) {
+        return Ok(Json(ResolveDomainApprovalResponse {
             id: request_id,
             resolved: true,
-        })),
-        Ok(false) => Err(ServerError::NotFound(format!(
-            "no pending domain approval with id {request_id} for session {session_id}"
-        ))),
-        Err(()) => Err(ServerError::NotFound(format!(
-            "no egress broker armed for session {session_id}"
-        ))),
+        }));
     }
+    // A broker in the session's launcher: the decision goes down to it, from
+    // the server that runs the session or relayed there from a hub.
+    crate::gate_decisions::decide(
+        &state,
+        &tenant_ctx,
+        &session_id,
+        ah_rest_api_contract::InboxSecurityGate::Egress,
+        request_id,
+        crate::gate_decisions::domain_decision(request_id, &body),
+    )
+    .await?;
+    Ok(Json(ResolveDomainApprovalResponse {
+        id: request_id,
+        resolved: true,
+    }))
 }

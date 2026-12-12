@@ -124,15 +124,36 @@ pub(crate) fn validate_reviewers(reviewers: &[String]) -> anyhow::Result<()> {
 }
 
 pub(crate) fn uses_remote_review_sandbox(common: &ReviewCommonArgs) -> bool {
-    !common.no_sandbox && matches!(review_launcher_sandbox_type(common), "vm" | "devcontainer")
+    use ah_domain_types::sandbox::SandboxKind;
+    matches!(
+        review_launcher_sandbox_kind(common),
+        Ok(SandboxKind::Vm | SandboxKind::Devcontainer)
+    )
 }
 
-pub(crate) fn review_launcher_sandbox_type(common: &ReviewCommonArgs) -> &str {
-    match common.sandbox_type.as_str() {
+/// The sandbox kind of the review agents' launchers: `disabled` under
+/// `--no-sandbox`, otherwise `--sandbox-type` (a built-in profile's kind
+/// name; `remote-vm` / `remote-devcontainer` are its aliases of `vm` /
+/// `devcontainer`).
+///
+/// # Errors
+///
+/// `--sandbox-type` names no sandbox kind.
+pub(crate) fn review_launcher_sandbox_kind(
+    common: &ReviewCommonArgs,
+) -> anyhow::Result<ah_domain_types::sandbox::SandboxKind> {
+    use ah_domain_types::sandbox::SandboxKind;
+    if common.no_sandbox {
+        return Ok(SandboxKind::Disabled);
+    }
+    let spelled = match common.sandbox_type.as_str() {
         "remote-vm" => "vm",
         "remote-devcontainer" => "devcontainer",
         other => other,
-    }
+    };
+    SandboxKind::parse(spelled).map_err(|error| {
+        anyhow::anyhow!("--sandbox-type {}: {}", common.sandbox_type, error.message)
+    })
 }
 
 /// Refuse an invocation whose flags contradict each other, before anything
@@ -152,7 +173,7 @@ pub(crate) fn validate_review_configuration(common: &ReviewCommonArgs) -> anyhow
 /// The launch envelope (`super::dispatch::launch_envelope`) forwards
 /// `--vm-orchestrator`, `--vm-guest-os`, `--vm-name` and `--starting-point` to
 /// every reviewer regardless of
-/// `review_launcher_sandbox_type`, which defaults to `local`. Without this
+/// `review_launcher_sandbox_kind`, which defaults to `local`. Without this
 /// check a campaign asking for VM-isolated reviewers gets N reviewers running
 /// on the host instead, with nothing reported. This runs from
 /// `validate_review_configuration`, which the dispatcher calls before it
@@ -160,9 +181,11 @@ pub(crate) fn validate_review_configuration(common: &ReviewCommonArgs) -> anyhow
 /// spawns a single reviewer — so the operator gets one clear error instead of
 /// N failing agents.
 pub(crate) fn validate_review_execution_target(common: &ReviewCommonArgs) -> anyhow::Result<()> {
+    let kind = review_launcher_sandbox_kind(common)?;
     crate::agent::start::ensure_execution_target_honors_selectors(
-        !common.no_sandbox,
-        review_launcher_sandbox_type(common),
+        kind,
+        "--sandbox-type",
+        kind.as_str(),
         crate::agent::start::ExecutionTargetSelectors {
             vm_orchestrator: common.vm_orchestrator.as_str(),
             vm_guest_os: common.vm_guest_os.as_str(),
@@ -898,7 +921,10 @@ mod tests {
         common.vm_orchestrator = "qemu".to_string();
         common.vm_guest_os = "linux".to_string();
         common.vm_name = Some("ah-review-vm".to_string());
-        assert_eq!(review_launcher_sandbox_type(&common), "local");
+        assert_eq!(
+            review_launcher_sandbox_kind(&common).expect("a kind"),
+            ah_domain_types::sandbox::SandboxKind::Local
+        );
 
         let error = review_preflight(&common)
             .expect_err("VM selectors with a local reviewer sandbox must be refused");
@@ -969,7 +995,7 @@ mod tests {
         let log = create_review_test_log("vm-selectors-accepted-on-vm-launcher");
         let _failure_log = ReviewFailureLog(log.clone());
 
-        // `remote-vm` is the alias `review_launcher_sandbox_type` normalizes to
+        // `remote-vm` is the alias `review_launcher_sandbox_kind` normalizes to
         // `vm`; both spellings must be accepted.
         for sandbox_type in ["vm", "remote-vm"] {
             let mut common = common_args();

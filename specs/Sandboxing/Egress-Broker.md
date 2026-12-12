@@ -409,9 +409,16 @@ EG0 lands the core vertical (config knob, session modification, `request-domain`
 CLI, the broker + reused approval bus, and the resolver control channel + grant
 application). The concrete human-approval **surfaces** — the TUI approval dialog,
 the WebUI notification inbox, and the session-scoped REST endpoints
-(`GET/POST …/domain-approvals`) — bridge to the broker's in-process
-`PendingRegistry` (`list_pending` / `resolve`) and land in **EG1**, mirroring the
-sudo broker's M4–M6. Threading the resolver control channel into every production
+(`GET/POST …/domain-approvals`) — land in **EG1**, mirroring the sudo broker's
+M4–M6. A parked domain request reaches those surfaces, and the decision reaches
+the broker, along the sudo broker's approval transport
+([Sudo-Broker.md § Approval transport](Sudo-Broker.md#approval-transport),
+_approved 2026-12-05 by ZK_): the broker runs in the agent's launcher on the
+agent's host, the request travels as an `approval_required` session event of
+`category` `egress` (`request` `egress:<id>`, `summary` the domain and port)
+and is listed as a `security_approval` item with `gate: 'egress'`, and a
+person's `POST /api/v1/sessions/{id}/domain-approvals/{requestId}/decision`
+travels back through the session's daemon and recorder to the broker. Threading the resolver control channel into every production
 sandbox launch path (so an approved grant opens egress in the real CLI session,
 not only in the end-to-end proof) is likewise completed in EG1; until then the
 non-test launch path arms the broker and parks requests, and grant application

@@ -113,6 +113,7 @@ pub mod domain_approval_view; // Egress-broker domain approval dialog rendering 
 pub mod draft_card; // Draft card rendering components
 pub mod filter_bar; // Filter bar rendering components
 pub mod fleet_status_view; // Fleet status display for fence and host summaries
+pub mod halts_popup; // The halts popup (SVSB-AREQ19)
 pub mod header; // Header rendering components
 pub mod hit_test;
 pub mod inbox_popup;

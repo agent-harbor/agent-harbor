@@ -933,24 +933,46 @@ pub(crate) async fn bundle_session_ids_in(
         let account_email: Option<String> =
             row.try_get("account_email").map_err(ChatHistoryError::from)?;
         let updated_at: String = row.try_get("updated_at").map_err(ChatHistoryError::from)?;
-        if let Some(providers) = &filter.providers {
-            if !providers.contains(&provider) {
-                continue;
-            }
+        if bundle_selects(
+            filter,
+            &provider,
+            &profile_name,
+            account_email.as_deref(),
+            &updated_at,
+        ) {
+            ids.push(session_id);
         }
-        if let Some(profile) = &filter.profile {
-            if profile_name != *profile && account_email.as_deref() != Some(profile.as_str()) {
-                continue;
-            }
-        }
-        if let Some(since) = filter.since {
-            if parse_chat_timestamp(&updated_at).is_none_or(|t| t < since) {
-                continue;
-            }
-        }
-        ids.push(session_id);
     }
     Ok(ids)
+}
+
+/// Whether export selects a human chat session of `provider` and
+/// `profile_name`, labelled `account_email` and updated at `updated_at`,
+/// under `filter`: every store applies this one rule (a single-owner hub's
+/// PostgreSQL content store to its decoded records, HSS6).
+pub(crate) fn bundle_selects(
+    filter: &BundleExportFilter,
+    provider: &str,
+    profile_name: &str,
+    account_email: Option<&str>,
+    updated_at: &str,
+) -> bool {
+    if let Some(providers) = &filter.providers {
+        if !providers.iter().any(|selected| selected == provider) {
+            return false;
+        }
+    }
+    if let Some(profile) = &filter.profile {
+        if profile_name != profile && account_email != Some(profile.as_str()) {
+            return false;
+        }
+    }
+    if let Some(since) = filter.since {
+        if parse_chat_timestamp(updated_at).is_none_or(|t| t < since) {
+            return false;
+        }
+    }
+    true
 }
 
 /// The stored session an import of `entry` would write over, from the

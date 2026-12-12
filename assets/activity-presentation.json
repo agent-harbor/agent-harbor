@@ -75,6 +75,8 @@
     "session_awaiting_input",
     "session_awaiting_input_kind",
     "session_resumed",
+    "session_resumed_kind",
+    "proxy_rate_limit_absorbed_reason",
     "agent_session_report",
     "status",
     "turn_complete",

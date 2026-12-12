@@ -16,6 +16,7 @@
 import { parseVoiceRingEvent, VOICE_RING_SSE_EVENTS } from '@agent-harbor/rest-client';
 import type { ApiClient } from '@agent-harbor/rest-client';
 
+import { CALL_AUDIO } from './media';
 import type { CallsServices, MicrophoneResult, Surface } from './rings';
 
 /** The REST client's methods the services use. */
@@ -93,14 +94,17 @@ export function surfaceLabel(userAgent: string): string {
   return system ? `${browser} on ${system}` : browser;
 }
 
-/** Asks for the microphone; tells a refusal from a missing device.
+/** Asks for the microphone as the call will use it, and keeps the stream for
+ * the call's capture, so it is opened once; tells a refusal from a missing
+ * device.
  * https://developer.mozilla.org/en-US/docs/Web/API/MediaDevices/getUserMedia#exceptions */
 async function askMicrophone(mediaDevices: MediaDevices | undefined): Promise<MicrophoneResult> {
   if (!mediaDevices?.getUserMedia) return { granted: false, reason: 'unavailable' };
   try {
-    const stream = await mediaDevices.getUserMedia({ audio: true });
+    const stream = await mediaDevices.getUserMedia({ audio: CALL_AUDIO });
     return {
       granted: true,
+      stream,
       release: () => {
         for (const track of stream.getTracks()) track.stop();
       },

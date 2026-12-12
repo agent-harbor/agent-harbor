@@ -48,6 +48,11 @@ export interface CallActivation {
   /** Hold-to-talk: the control is held, then released. */
   holdStart(): void;
   holdEnd(): void;
+  /**
+   * Mutes or unmutes in any mode, leaving the mode as chosen: the compact call
+   * bar's microphone button on a phone with its keyboard up (WCALL-AREQ4).
+   */
+  toggle(): void;
 }
 
 function isMode(value: unknown): value is CallActivationMode {
@@ -97,6 +102,9 @@ export function createCallActivation(
     },
     holdEnd() {
       if (mode() === 'hold') setTalking(false);
+    },
+    toggle() {
+      setTalking(!talking());
     },
   };
 }

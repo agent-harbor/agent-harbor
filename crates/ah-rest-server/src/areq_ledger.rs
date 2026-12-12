@@ -179,6 +179,23 @@ pub struct AreqLedgerService {
     /// (`FM-AREQ43`: a branch a live session works on is active), when the
     /// server has set one.
     session_branches: std::sync::RwLock<Option<SessionBranchSource>>,
+    /// Woken when a recomputation changes which AREQs await approval: each
+    /// is an inbox item (`specs/Inbox-Prioritization.md` § Inbox Items,
+    /// `areq_approval`), so the inbox's readers refresh. Unset until the
+    /// server connects it.
+    wake: std::sync::RwLock<Option<Arc<tokio::sync::Notify>>>,
+}
+
+/// The keys of the AREQs awaiting approval in `ledger`, in order.
+fn proposed_keys(ledger: &AreqListResponse) -> Vec<&str> {
+    let mut keys: Vec<&str> = ledger
+        .items
+        .iter()
+        .filter(|entry| entry.stage == ah_rest_api_contract::areq_ledger::AreqStage::Proposed)
+        .map(|entry| entry.key.as_str())
+        .collect();
+    keys.sort_unstable();
+    keys
 }
 
 /// The branches the server's live sessions work on, read at each
@@ -227,12 +244,20 @@ impl AreqLedgerService {
             latest: RwLock::new(None),
             writes: tokio::sync::Mutex::new(()),
             session_branches: std::sync::RwLock::new(None),
+            wake: std::sync::RwLock::new(None),
         })
     }
 
     /// Read the branches of the server's live sessions from `source` at each
     /// recomputation, so a branch a live session works on is active
     /// (`FM-AREQ43`).
+    /// Wakes `signal` whenever a recomputation (a refresh, or the one after
+    /// a write) changes which AREQs await approval: the inbox tracker's
+    /// change signal, which the inbox's stream waits on.
+    pub fn wake_on_change(&self, signal: Arc<tokio::sync::Notify>) {
+        *self.wake.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(signal);
+    }
+
     pub fn set_session_branch_source(&self, source: SessionBranchSource) {
         *self.session_branches.write().unwrap_or_else(|poisoned| poisoned.into_inner()) =
             Some(source);
@@ -285,11 +310,21 @@ impl AreqLedgerService {
         // Computations run one at a time but may store out of order on a
         // loaded host: keep the newest.
         if latest.as_ref().is_none_or(|l| l.generation < generation) {
+            let changed = latest
+                .as_ref()
+                .is_none_or(|l| proposed_keys(&l.ledger) != proposed_keys(&ledger));
             *latest = Some(Latest {
                 generation,
                 ledger: ledger.clone(),
                 input: Arc::new(input.clone()),
             });
+            if changed {
+                let signal =
+                    self.wake.read().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+                if let Some(signal) = signal {
+                    signal.notify_waiters();
+                }
+            }
         }
         Ok((ledger, input))
     }

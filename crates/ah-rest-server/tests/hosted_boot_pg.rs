@@ -3125,6 +3125,58 @@ async fn real_hosted_bind_failure_structurally_shuts_down_owned_cell() {
     fixture.release().await;
 }
 
+/// The serial sequences of tenant tables no hosted path serves. The platform's
+/// schema-wide pass grants the request role USAGE/SELECT on every sequence, so
+/// product convergence must strip each of these, whatever its column is called
+/// (`cloud_launches.launch_id`, `cloud_session_events.seq`), or the hosted boot
+/// check refuses the server with `sequence_acl=false`.
+#[tokio::test(flavor = "multi_thread")]
+async fn real_hosted_boot_strips_request_authority_from_unserved_serial_sequences() {
+    let admin_url = postgres_url().expect(
+        "DATABASE_URL must name the real ephemeral PostgreSQL from `just \
+         test-hosted-serving-split-pg`; refusing a vacuous pass",
+    );
+    let dbname = format!("hostedunservedseq_{}", uniq());
+    let url = create_test_database(&admin_url, &dbname).await;
+    let admin = admin_pool(&url).await;
+    let names = shared_public_names();
+    // Guard the cluster-global footprint from here on: an abort after this
+    // point must still release it (see `HostedFixture`).
+    let mut fixture = HostedFixture::with_database(&test_log_dir(), &admin_url, &dbname, &names);
+
+    let (_app, cell) = boot_unified_app(&url, &names).await;
+
+    for sequence in [
+        "agents_id_seq",
+        "runtimes_id_seq",
+        "session_handles_id_seq",
+        "cloud_session_events_seq_seq",
+        "cloud_launches_launch_id_seq",
+    ] {
+        for privilege in ["USAGE", "SELECT", "UPDATE"] {
+            let granted: bool =
+                sqlx::query_scalar("SELECT has_sequence_privilege($1, 'public.' || $2, $3)")
+                    .bind(&names.request)
+                    .bind(sequence)
+                    .bind(privilege)
+                    .fetch_one(&admin)
+                    .await
+                    .unwrap_or_else(|error| {
+                        panic!("inspect request {privilege} on {sequence}: {error}")
+                    });
+            assert!(
+                !granted,
+                "request role must hold no {privilege} on unserved sequence {sequence}"
+            );
+        }
+    }
+
+    cell.shutdown().await.expect("hosted cell structured shutdown");
+    teardown(&admin, &names).await;
+    admin.close().await;
+    fixture.release().await;
+}
+
 // ============================================================================
 // (a) forced-RLS bites through the served platform_router over ah_request.
 // ============================================================================

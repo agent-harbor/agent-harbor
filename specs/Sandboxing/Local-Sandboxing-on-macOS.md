@@ -1,6 +1,7 @@
 # Local Sandboxing on macOS
 
 <!-- cspell:ignore MACSB RMODE -->
+<!-- cspell:words runquota runquotad RUNQUOTA -->
 
 ## Implementation Status
 
@@ -215,9 +216,22 @@ Differences from Linux that Seatbelt leaves:
   only).
 - DNS stays denied (the resolver's Mach service is not reachable from the
   profile), where Linux answers allowlisted names in the namespace.
-- The other Linux host-loopback exceptions (the SDS5 session listener, the
-  SDS10 endpoint brokers, the AL2c limit-ingest listener) are not admitted on
-  macOS.
+- The session's necessary services ([Local-Sandboxing-on-Linux.md](Local-Sandboxing-on-Linux.md)
+  §7, "Necessary services") are its upstream LLM and the Agent Harbor REST
+  server, reachable from every sandboxed session, each as exactly that
+  service. The upstream LLM is the model endpoints above, a captured
+  launch's route upstreams and custom backends among them. The REST server
+  is reachable only as the daemon's token-only session listener, which
+  admits nothing but the session's capability token or an SDK token, so
+  every call is authenticated as the session; the main REST port stays
+  denied by the SDS5 carve-out. The profile is to name the listener's
+  loopback port as it names a loopback model endpoint. It does not yet: on
+  macOS the session listener is not admitted, and a sandboxed session does
+  not reach the REST server.
+- The other Linux host-loopback exceptions (the SDS10 endpoint brokers, the
+  AL2c limit-ingest listener) are not admitted on macOS.
+
+  approval: pending (operator decision 2026-12-04, relayed by fm-mgr: the upstream LLM and the REST server are necessary services of a sandboxed session)
 
 ### MACSB-AREQ3: `~/Library/Logs` stays read-write in the sandbox; Agent Harbor's logs are not sensitive `[status:approved]`
 
@@ -628,6 +642,37 @@ To avoid requiring `sudo` for every sandbox invocation, Agent Harbor uses a priv
   - Optional I/O throttling via controlled access to heavy I/O paths (AgentHarborFS policy) and back‑pressure in the supervisor.
 
 - Expose live metrics to the supervisor for observability.
+
+- **Host endpoints carried into a sandbox** `[status:approved]` (approved
+  2026-12-06 by the operator; proposed 2026-12-01, restated 2026-12-04 as a
+  generic mechanism).
+  For each host integration of the launch
+  ([Configuration § Sandbox host integrations](../Configuration.md#sandbox-host-integrations)),
+  every Seatbelt profile admits a connect to **exactly that socket**, by its
+  path as given and as resolved. It is carried read-only by its own path,
+  with its ancestors pinned, as the task-manager sockets are (§5.2). The
+  profile also allows `file-read-metadata` on the socket's directory, because
+  a client may check that directory's owner and mode before it connects.
+  - **Where it appears.** At its host path: macOS has no mount namespace to
+    place it elsewhere, so `directory` and `socket-name` do not apply, and
+    `{socket}` and `{directory}` are the host path and its directory.
+  - **The client's environment.** The launcher sets the integration's `env`.
+    There is no user namespace, so `{uid}` and `{gid}` are the caller's real
+    ids, and the directory's real owner and group are what a client sees.
+  - **What it does not do.** There is no `cpu.max` to split, so
+    `delegate-cgroup` is refused on macOS and reported. A service that sizes
+    work does it by its own client-side means, not through the sandbox.
+  - **The `runquota` preset on macOS** sets only `RUNQUOTA_SOCKET`, and
+    `RUNQUOTA_CLASS` from its `class` key: macOS serves no class sockets yet,
+    so a sandbox job's class (`ci`) is claimed by name over the shared socket.
+    An agent session's sandbox gets no class.
+  - **Tests**, on macOS arm64:
+    `t_ah_sandbox_integration_socket_is_carried_and_templated_macos` against a
+    test-owned socket server, with the negative control
+    `t_ah_sandbox_without_integrations_admits_no_host_socket_macos` (a connect
+    to the same server's socket is denied); and, for the preset,
+    `t_ah_sandbox_runquota_preset_ci_step_holds_host_lease` against a
+    test-owned `runquotad`.
 
 ---
 

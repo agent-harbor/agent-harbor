@@ -268,6 +268,12 @@ async fn run_planned_call(
         // every posture hides and the ungranted data sources above.
         &[],
         cgroup_root,
+        // A connector call has no sandbox spec of its own: every resource key
+        // takes its host-relative default.
+        &ah_config_types::sandbox_defaults::resolve_sandbox_config_for_host(
+            ah_config_types::sandbox::SandboxConfig::default(),
+            &ah_config_types::sandbox_defaults::SandboxHostCapacity::detect(),
+        ),
         mode,
         None,
     )?
@@ -360,6 +366,7 @@ mod tests {
             allowed_egress_hosts: vec!["api.ledger.test".into()],
             sandbox: ApprovedCallSandbox::default(),
             session: ApprovedCallSession::unregistered_on_trusted_server(),
+            upstream_tools: Default::default(),
         }
     }
 

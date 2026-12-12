@@ -16,6 +16,15 @@
 
 **Admin Auth Remediation Update:** 2026-05-26
 
+> **Correction.** Admin operations are audited: every mutation of a tenant, an
+> API key or a quota writes an `audit_events` row naming the admin token's
+> fingerprint, in the transaction of the mutation
+> (`record_admin_audit_event_on`, `platform/crates/ah-admin-api/src/audit.rs`).
+> § 6 and the "Incomplete Audit Logging" items below describe no current code.
+> `list_api_keys` lists a tenant's keys, and the portal's key check refuses a
+> revoked or expired key (`platform/crates/ah-admin-api/src/portal/auth.rs`),
+> so § 10 and recommendation 4 are done.
+
 ## Executive Summary
 
 This security review evaluates the Admin Dashboard Backend API implementation (M14), which provides REST API endpoints for administering multi-tenant Agent Harbor deployments. The implementation includes tenant management, quota configuration, API key generation, usage statistics, and audit log querying.

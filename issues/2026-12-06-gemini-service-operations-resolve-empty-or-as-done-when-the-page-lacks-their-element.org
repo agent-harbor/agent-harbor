@@ -1,0 +1,116 @@
+#+TITLE: Gemini service operations resolve empty or as done when the page lacks the element they need
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-06
+  :observed_in: agent-harbor @ da87d22f39e1
+  :area: electron-app/src/main/browser-automation/adapters/gemini/index.ts (listGems, connectWorkspace)
+  :kind: divergence
+  :severity: low
+  :source: specification review, 2026-12-05 (cluster cov-agent-harbor-misc-s1), checked independently 2026-12-06
+  :END:
+
+* Observed
+
+  In ~GeminiAdapter~ (~electron-app/src/main/browser-automation/adapters/gemini/index.ts~):
+
+  - ~listGems~ returns ~[]~ when the page has no Gems button (comment "Gems
+    might not be available on this account") and when the Gems list does not
+    appear within 5 s.
+  - ~connectWorkspace~ looks each requested service's toggle up with
+    ~frame.$(toggleSelector)~ and clicks it only ~if (toggle)~; a service whose
+    toggle the settings do not show is skipped, and the call resolves. It does
+    not read the toggles back after clicking.
+
+  A caller cannot tell "the account has no Gems" or "connected" from "the
+  adapter did nothing". The test under ~* Confirmation~ shows both resolve on a
+  page without their element ("Received promise resolved instead of
+  rejected").
+
+* Expected
+
+  ~crates/cloud-providers/docs/ChatInterface-Design.md~ § Error Handling: "An
+  operation reports only what it observed or did. ~Ok(())~ means the action took
+  effect, as the page shows afterwards. An empty list or ~None~ means the page
+  was read and shows none. An element the operation needs that the page does
+  not show is ~ElementNotFound~ [...] No operation returns a success it did not
+  observe."
+
+  ~crates/cloud-providers/docs/Gemini-Adapter.md~ § Gemini-Specific Interface:
+  ~list_gems~ returns ~Ok(vec![])~ "only when the panel lists none";
+  ~connect_workspace~ "returns once the settings show each one connected" and
+  fails with ~ElementNotFound~ "when the settings show no toggle for a
+  requested service". ~electron-app/.../adapters/docs/Gemini.status.md~
+  § Gemini-Specific Service Interface holds the TypeScript adapter to the same
+  contract.
+
+* Evidence
+
+  The finding came from a specification review of the cloud-provider adapter
+  designs: the Claude design's service operations returned success without
+  acting, and the Gemini design's were ~todo!()~ with no contract. An
+  independent check (2026-12-06, at ~b4ee65ef8104~) found the Claude half
+  already specified and recorded
+  (~issues/2026-12-06-claude-service-operations-resolve-as-done-when-the-page-lacks-their-element.org~)
+  and upheld the Gemini half. The specification now states the Gemini contract
+  (commit ~da87d22f39e1~). ~selectGem~ already throws ~ElementNotFound~ for an
+  unknown Gem, and ~setQualityMode~ for a missing picker row.
+
+  Run (2026-12-06, Linux 6.18.55 x86_64, Node v24.14.1, Playwright from the
+  repository's lockfile, Chromium revision 1217 from the Nix store), from
+  ~electron-app/~:
+
+  #+begin_example
+  PLAYWRIGHT_CHROMIUM_EXECUTABLE=.../chromium-1217/chrome-linux64/chrome \
+  node ../node_modules/playwright/cli.js test --project=unit --reporter=list \
+    src/main/browser-automation/adapters/__tests__/gemini-service-reports-only-what-it-did.test.ts
+    ✓  1 [unit] › ...:54:1 › control: connecting a service the settings list turns it on (999ms)
+    ✘  2 [unit] › ...:62:1 › listing Gems on a page without the Gems panel does not resolve empty (319ms)
+    ✘  3 [unit] › ...:69:1 › connecting a service the settings do not show fails with ElementNotFound (367ms)
+    3 passed (4.4s)
+  #+end_example
+
+  The two ✘ cases are expected failures (~test.fail()~). With the markers
+  removed, each fails with:
+
+  #+begin_example
+  Error: expect(received).rejects.toMatchObject()
+  Received promise resolved instead of rejected
+  #+end_example
+
+  ~node_modules~ was linked from another checkout whose ~yarn.lock~ and
+  ~electron-app/package.json~ are byte-identical (substitute for
+  ~yarn install~); whoever lands the fix reruns the test after the repository's
+  own install.
+
+* Suggested direction
+
+  Throw ~ChatError.elementNotFound(...)~ (or ~FeatureNotSupported~ for an
+  account without Gems) instead of the early ~return []~ in ~listGems~ and the
+  ~if (toggle)~ guard in ~connectWorkspace~, and have ~connectWorkspace~ read
+  each toggle's state back before it resolves. The Rust ~GeminiService~ of
+  ~crates/cloud-providers~ has no implementation yet; it follows the same
+  contract when written (M-Gemini-6, M-Gemini-8, M-Gemini-9 of
+  ~Gemini-Adapter.md~).
+
+* Related
+
+  ~issues/2026-12-06-claude-service-operations-resolve-as-done-when-the-page-lacks-their-element.org~
+  (the same defect in the Claude adapter);
+  ~issues/2026-11-26-the-chatgpt-and-gemini-adapters-report-a-timed-out-submit-as-a-completed-answer.org~
+  (success reported for an action that did not complete).
+
+* Confirmation
+
+  Confirmed 2026-12-06 by
+  ~electron-app/src/main/browser-automation/adapters/__tests__/gemini-service-reports-only-what-it-did.test.ts~,
+  run on Linux as quoted under ~* Evidence~ (the tree of ~da87d22f39e1~ plus the
+  test). It runs the real adapter on a real Chromium page that shows Workspace
+  settings listing Drive only and no Gems button. The control connects Drive and
+  sees its toggle turn on. The two contract cases are marked ~test.fail()~; the
+  fix flips them, and Playwright then reports the unexpected pass, so the fix
+  removes the markers. Not covered: the read-back of connected toggles, and
+  ~setQualityMode~ against the live mode picker (its TypeScript mode names
+  ~'fast' | 'quality' | 'creative'~ are not the rows the picker shows today),
+  which need a live account.

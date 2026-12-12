@@ -86,10 +86,21 @@ pub(crate) async fn wait_for_port(file: &Path, needle: &str) -> u16 {
 }
 
 pub(crate) fn spawn_logged(program: &Path, args: &[String], log: &Path) -> tokio::process::Child {
+    spawn_logged_with_env(program, args, &[], log)
+}
+
+/// [`spawn_logged`] with `env` added to the process's environment.
+pub(crate) fn spawn_logged_with_env(
+    program: &Path,
+    args: &[String],
+    env: &[(&str, std::ffi::OsString)],
+    log: &Path,
+) -> tokio::process::Child {
     let out = std::fs::File::create(log).expect("create process log");
     let err = out.try_clone().expect("clone process log");
     Command::new(program)
         .args(args)
+        .envs(env.iter().map(|(name, value)| (*name, value)))
         .stdin(Stdio::null())
         .stdout(out)
         .stderr(err)
@@ -365,7 +376,21 @@ pub(crate) async fn record_codex_through_proxy(run: CodexRecordRun) -> CodexReco
                 socket.display().to_string(),
             ];
             args.extend(run.proxy_args.iter().cloned());
-            forwarding_proxy = Some(spawn_logged(&proxy, &args, &proxy_log));
+            // The recorder declares the notification frames it reads to the
+            // command it records, and a capture launched inside that command
+            // inherits the declaration. This proxy is launched by the test,
+            // outside the recorded command, so the test declares for the
+            // recorder what it reads on this socket: the absorbed-hold reason
+            // (`AH_NOTIFICATION_HOLD_REASON`, Session-Analytics M7 D2).
+            forwarding_proxy = Some(spawn_logged_with_env(
+                &proxy,
+                &args,
+                &[(
+                    "AH_NOTIFICATION_HOLD_REASON",
+                    socket.clone().into_os_string(),
+                )],
+                &proxy_log,
+            ));
             let proxy_port = wait_for_port(&proxy_log, "listening on port").await;
             let prepared = reqwest::Client::builder()
                 .no_proxy()

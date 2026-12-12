@@ -118,7 +118,7 @@ Baseline flows (ordered by fidelity):
 Synchronization between terminal time and agent state:
 
 - The recorder emits auto `SessionMoment`s at shell boundaries and important milestones; FsSnapshots are taken at these fences. For agents that emit checkpoint/resume IDs, we capture them as timeline events and cross‑reference them with FsSnapshots.
-- When intervening at an arbitrary timestamp that is not precisely on a fence, we snap to the nearest prior `FsSnapshot` and, if needed, fast‑forward the agent session state to the chosen time by trimming (flow 2) or replaying non‑mutating interactions. We do not attempt to mutate file state beyond the chosen snapshot; instead we choose the previous snapshot to maintain filesystem and transcript coherence.
+- When intervening at an arbitrary timestamp that is not precisely on a fence, we snap to the nearest prior `FsSnapshot`. The filesystem and the transcript always describe one moment: the transcript is cut at that snapshot's anchor, and runs on toward the chosen time (by trimming, flow 2, or by replay) only across events that cannot have changed the workspace — no tool call or command that may write files ran between the anchor and the chosen time. When one did, the fork point is the snapshot's moment. We never mutate file state beyond the chosen snapshot, and the branch reports the moment it resolved to, which can be earlier than the one asked for.
 
 Launch semantics for the new SessionBranch:
 
@@ -250,7 +250,7 @@ See the `ah agent fs` [commands](CLI.md).
 ### Security and Privacy
 
 - **Keystrokes**: If input capture is enabled, redact known password prompts (heuristics based on ECHO off and common prompts). Make input capture opt‑in.
-- **Access Control**: SessionTimeline/seek/SessionBranch require the same permissions as session access; snapshot mounts use least‑privilege read‑only where applicable.
+- **Access Control**: SessionTimeline and seek require the same permissions as session access. SessionBranch starts new agent work with a writable workspace, so it requires, besides access to the source session, the right to start agent work in the session's workspace (`task.create` in [Organizational Context](Organizational-Context.md)); reading a session never confers it, and neither does a share grant ([Session-Sharing § Read-Only Viewer](Session-Sharing.md#read-only-viewer): a follower starts no branch). Snapshot mounts use least‑privilege read‑only where applicable.
 - **Data Retention**: Separate retention for session recordings vs snapshots; defaults minimize data exposure. Encrypt at rest when stored remotely.
 
 ### Performance, Retention, and Limits

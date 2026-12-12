@@ -13,9 +13,12 @@ collection point to the hub"). This script asks a staging hub how it answers
 each, and prints one table row per check: expected, observed, OK.
 
   (a) `POST /api/v1/llm-proxy/usage`, one item carrying `seq`: an older hub
-      refuses it `400` with a ProblemDetails body that has **no** `code`
-      member (its items deny unknown fields). The row shows the status and
-      the body's member names, never the body's text.
+      refuses it `400` or `422` with a body that has **no** `code` member
+      (its items deny unknown fields; production hub hff13 answers `422`
+      with a plain-text body, which has no members at all;
+      `specs/LLM-Request-Capture.md`, "A hub that does not take `seq`
+      yet"). The row shows the status and the body's member names, never
+      the body's text.
   (b) the same item without `seq`: `2xx`.
   (c) `POST /api/v1/account-limits/observations:batch` with a small valid
       batch, then the same batch again (same observation ids and
@@ -246,8 +249,10 @@ class Row:
 
 def check_seq_refused(hub: Hub, ids: Synthetic) -> Row:
     answer = hub.request("POST", USAGE_PATH, {"items": [ids.usage_item(seq=1)]})
-    ok = answer.status == 400 and isinstance(answer.body, dict) and "code" not in answer.body
-    return Row("(a) usage item with seq", "400, body without `code`", answer.shape(), ok)
+    # A body that is not a JSON object (hff13's plain-text 422) has no `code`.
+    codeless = not (isinstance(answer.body, dict) and "code" in answer.body)
+    ok = answer.status in (400, 422) and codeless
+    return Row("(a) usage item with seq", "400 or 422, body without `code`", answer.shape(), ok)
 
 
 def check_no_seq_taken(hub: Hub, ids: Synthetic) -> Row:

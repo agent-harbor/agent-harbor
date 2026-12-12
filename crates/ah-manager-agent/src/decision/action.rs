@@ -5,7 +5,9 @@
 //! Manager's LLM response.
 //!
 //! Per `specs/Manager-Agent.md` §"The decision the Manager is asked to
-//! make", on each invocation the Manager chooses exactly one of four actions.
+//! make", on each invocation the Manager chooses exactly one of four actions;
+//! at a sub-agent's question it may instead reframe the question or pass it on
+//! (§"A sub-agent's question", FM-AREQ55).
 //! The prompt templates instruct the Manager to emit its choice as a single
 //! JSON object (optionally inside a ```` ```json ```` fence) so the framework
 //! can parse it into a [`ManagerAction`] deterministically — no free-text
@@ -18,12 +20,17 @@
 //!   "feedback_question": "Confirm the DB choice?" }
 //! { "action": "answer_blocking_question", "answer": "Use SQLite." }
 //! { "action": "make_product_decision", "decision": "Adopt option B." }
+//! { "action": "reframe", "reason": "The specs leave the cache policy open.",
+//!   "spec_refs": ["specs/Build.md#cache"], "sources": ["https://…"],
+//!   "reframed_request_id": "77" }
+//! { "action": "pass_on", "reason": "A product call only the developer makes." }
 //! ```
 
 use serde::{Deserialize, Serialize};
 
 /// The kind of action the Manager chose. Mirrors the four options in
-/// `specs/Manager-Agent.md`.
+/// `specs/Manager-Agent.md`, and the two FM-AREQ55 adds at a sub-agent's
+/// question, which send nothing into the session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ManagerActionKind {
@@ -40,6 +47,15 @@ pub enum ManagerActionKind {
     /// **Make a product decision.** At sufficient autonomy, decide an open
     /// product question directly, aligned with the authoritative requirements.
     MakeProductDecision,
+    /// **Reframe the question.** The Manager's fork asked the developer a
+    /// reframed question in the item's place, with the feedback tool and
+    /// `reframes` naming the item (`specs/Manager-Agent.md` FM-AREQ55).
+    /// Nothing is sent into the session.
+    Reframe,
+    /// **Pass the question on.** The item is left for the developer as the
+    /// agent's own (`specs/Manager-Agent.md` FM-AREQ55). Nothing is sent into
+    /// the session.
+    PassOn,
 }
 
 impl ManagerActionKind {
@@ -50,6 +66,8 @@ impl ManagerActionKind {
             ManagerActionKind::ContinueWhileAskingAsync => "continue_while_asking_async",
             ManagerActionKind::AnswerBlockingQuestion => "answer_blocking_question",
             ManagerActionKind::MakeProductDecision => "make_product_decision",
+            ManagerActionKind::Reframe => "reframe",
+            ManagerActionKind::PassOn => "pass_on",
         }
     }
 }
@@ -81,6 +99,21 @@ pub struct ManagerAction {
     /// A short rationale for the choice (optional, for the timeline/logs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rationale: Option<String>,
+    /// The one-line reason recorded on the item (`reframe`, `pass_on`; any
+    /// action may give one).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The spec references the decision rests on (`path#heading` or
+    /// `path:line`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spec_refs: Vec<String>,
+    /// The sources (URLs, files) that informed the decision.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<String>,
+    /// The feedback request the fork created as the reframed question
+    /// (`reframe`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reframed_request_id: Option<String>,
 }
 
 impl ManagerAction {
@@ -176,8 +209,27 @@ impl ManagerAction {
                     });
                 }
             }
+            ManagerActionKind::Reframe => {
+                self.require(self.reason.is_some(), "reason")?;
+                self.require(self.reframed_request_id.is_some(), "reframed_request_id")?;
+            }
+            ManagerActionKind::PassOn => self.require(self.reason.is_some(), "reason")?,
         }
         Ok(())
+    }
+}
+
+impl ManagerAction {
+    /// [`ParseActionError::MissingField`] for `field` unless `present`.
+    fn require(&self, present: bool, field: &'static str) -> Result<(), ParseActionError> {
+        if present {
+            Ok(())
+        } else {
+            Err(ParseActionError::MissingField {
+                kind: self.action.as_str(),
+                field,
+            })
+        }
     }
 }
 
@@ -313,6 +365,93 @@ mod tests {
         assert_eq!(
             ManagerAction::parse("no json here").unwrap_err(),
             ParseActionError::NoJsonFound
+        );
+    }
+
+    /// FM-AREQ55: the two actions that send nothing into the session carry
+    /// the audit of the item (`reason`, `spec_refs`, `sources`) and, for a
+    /// reframe, the reframed question's request.
+    #[test]
+    fn parses_reframe_with_its_audit() {
+        let a = ManagerAction::parse(
+            r#"{"action":"reframe","reason":"The specs leave the cache policy open.","spec_refs":["specs/Build.md#cache"],"sources":["https://example.com/caching"],"reframed_request_id":"77"}"#,
+        )
+        .expect("parse");
+        assert_eq!(a.kind(), ManagerActionKind::Reframe);
+        assert_eq!(
+            a.reason.as_deref(),
+            Some("The specs leave the cache policy open.")
+        );
+        assert_eq!(a.spec_refs, ["specs/Build.md#cache"]);
+        assert_eq!(a.sources, ["https://example.com/caching"]);
+        assert_eq!(a.reframed_request_id.as_deref(), Some("77"));
+    }
+
+    #[test]
+    fn parses_pass_on_with_its_audit() {
+        let a = ManagerAction::parse(
+            r#"{"action":"pass_on","reason":"A product call only the developer makes.","spec_refs":["specs/Product.md:12"]}"#,
+        )
+        .expect("parse");
+        assert_eq!(a.kind(), ManagerActionKind::PassOn);
+        assert_eq!(
+            a.reason.as_deref(),
+            Some("A product call only the developer makes.")
+        );
+        assert_eq!(a.spec_refs, ["specs/Product.md:12"]);
+        assert!(a.sources.is_empty());
+        assert!(a.reframed_request_id.is_none());
+    }
+
+    /// The wire tags are `reframe` and `pass_on`, in `as_str` and in serde
+    /// alike, and an action round-trips through its JSON.
+    #[test]
+    fn reframe_and_pass_on_wire_tags() {
+        for (kind, tag) in [
+            (ManagerActionKind::Reframe, "reframe"),
+            (ManagerActionKind::PassOn, "pass_on"),
+        ] {
+            assert_eq!(kind.as_str(), tag);
+            assert_eq!(serde_json::to_value(kind).expect("serialize"), tag);
+            assert_eq!(
+                serde_json::from_value::<ManagerActionKind>(serde_json::json!(tag))
+                    .expect("deserialize"),
+                kind
+            );
+        }
+        let reframe =
+            ManagerAction::parse(r#"{"action":"reframe","reason":"r","reframed_request_id":"9"}"#)
+                .expect("parse");
+        let wire = serde_json::to_string(&reframe).expect("serialize");
+        assert_eq!(ManagerAction::parse(&wire).expect("round trip"), reframe);
+    }
+
+    #[test]
+    fn reframe_without_its_request_or_reason_is_rejected() {
+        assert_eq!(
+            ManagerAction::parse(r#"{"action":"reframe","reason":"r"}"#).unwrap_err(),
+            ParseActionError::MissingField {
+                kind: "reframe",
+                field: "reframed_request_id",
+            }
+        );
+        assert_eq!(
+            ManagerAction::parse(r#"{"action":"reframe","reframed_request_id":"9"}"#).unwrap_err(),
+            ParseActionError::MissingField {
+                kind: "reframe",
+                field: "reason",
+            }
+        );
+    }
+
+    #[test]
+    fn pass_on_without_a_reason_is_rejected() {
+        assert_eq!(
+            ManagerAction::parse(r#"{"action":"pass_on"}"#).unwrap_err(),
+            ParseActionError::MissingField {
+                kind: "pass_on",
+                field: "reason",
+            }
         );
     }
 

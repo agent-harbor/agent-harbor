@@ -32,6 +32,7 @@ use axum::response::{IntoResponse, Response};
 struct Seen {
     requests: Vec<(String, Option<String>, Vec<u8>)>,
     manifest: Option<serde_json::Value>,
+    manifest_hits: usize,
     speech_body: Option<Vec<u8>>,
 }
 
@@ -76,7 +77,9 @@ async fn speech(State(s): State<Shared>, headers: HeaderMap, body: Bytes) -> Res
 }
 
 async fn manifest(State(s): State<Shared>) -> Response {
-    match s.lock().unwrap().manifest.clone() {
+    let mut seen = s.lock().unwrap();
+    seen.manifest_hits += 1;
+    match seen.manifest.clone() {
         Some(m) => axum::Json(m).into_response(),
         None => StatusCode::NOT_FOUND.into_response(),
     }
@@ -217,6 +220,47 @@ async fn discovery_fills_only_what_configuration_leaves_unset() {
     assert!(!asr.discover().await);
 }
 
+/// IN-AREQ5 in use: discovery runs by itself on the first request, once,
+/// and an unset model is filled from the manifest's alias.
+#[tokio::test]
+async fn the_first_request_discovers_once_and_sends_the_manifest_alias() {
+    let manifest = serde_json::json!({
+        "schema": "agent-harbor.inference-node.manifest.v1",
+        "capabilities": [{
+            "capability": "tts",
+            "protocol": "openai-audio-speech",
+            "model": {"id": "kokoro-82m-v1.0", "alias": "kokoro"},
+            "limits": {"voices": ["af_heart"]}
+        }]
+    });
+    let (base, seen) = start(Seen {
+        manifest: Some(manifest),
+        ..Default::default()
+    })
+    .await;
+    let mut def = definition("lazy", &base);
+    def.voice = Some("af_heart".into());
+    let tts = OpenAiAudioTtsBackend::from_backend_definition(&def).unwrap();
+    assert_eq!(
+        seen.lock().unwrap().manifest_hits,
+        0,
+        "nothing is fetched before the first request"
+    );
+    for _ in 0..2 {
+        tts.synthesize("hello", TtsOptions::default()).await.unwrap();
+    }
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.manifest_hits, 1, "discovery runs once");
+    let speech: Vec<_> = seen.requests.iter().filter(|r| r.0 == "/v1/audio/speech").collect();
+    assert_eq!(speech.len(), 2);
+    let body: serde_json::Value = serde_json::from_slice(&speech[0].2).unwrap();
+    assert_eq!(
+        body["model"], "kokoro",
+        "the unset model is the manifest's alias"
+    );
+    assert_eq!(tts.capabilities().voices, vec!["af_heart"]);
+}
+
 #[test]
 fn a_missing_key_makes_the_backend_unavailable_not_keyless() {
     let mut def = definition("e", "http://127.0.0.1:9");
@@ -259,4 +303,81 @@ voice = "af_heart"
         .expect("no url must be refused")
         .to_string();
     assert!(err.contains("needs `url`"), "{err}");
+}
+
+/// IN-AREQ5 (operator, 2026-12-07, (a)): an entry may name the node's control
+/// URL. Discovery reads `/v1/node` there and the requests go to the port the
+/// manifest gives the capability, not to the control port.
+#[tokio::test]
+async fn a_control_url_entry_reaches_the_engine_on_the_manifest_port() {
+    // The engine: answers the audio requests, serves no manifest.
+    let (engine, engine_seen) = start(Seen::default()).await;
+    let engine_port: u16 = engine.rsplit(':').next().unwrap().parse().unwrap();
+    // The control port: serves only the manifest pointing at the engine.
+    let manifest = serde_json::json!({
+        "schema": "agent-harbor.inference-node.manifest.v1",
+        "capabilities": [
+            {"capability": "stt", "protocol": "openai-audio-transcriptions", "port": engine_port, "path": "/v1", "limits": {}},
+            {"capability": "tts", "protocol": "openai-audio-speech", "port": engine_port, "path": "/v1", "limits": {}}
+        ]
+    });
+    let control_state: Shared = Arc::new(Mutex::new(Seen {
+        manifest: Some(manifest),
+        ..Default::default()
+    }));
+    let control_app = axum::Router::new()
+        .route("/v1/node", axum::routing::get(self::manifest))
+        .with_state(control_state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let control = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, control_app).await.unwrap() });
+
+    let asr = OpenAiAudioAsrBackend::from_backend_definition(&definition("via-control", &control))
+        .unwrap();
+    let wav = wav(5, 16_000);
+    asr.transcribe(AudioInput::wav(wav), AsrOptions::default()).await.unwrap();
+    let mut def = definition("tts-via-control", &control);
+    def.voice = Some("af_heart".into());
+    let tts = OpenAiAudioTtsBackend::from_backend_definition(&def).unwrap();
+    tts.synthesize("hello", TtsOptions::default()).await.unwrap();
+
+    let seen = engine_seen.lock().unwrap();
+    let paths: Vec<&str> = seen.requests.iter().map(|r| r.0.as_str()).collect();
+    assert_eq!(
+        paths,
+        vec!["/v1/audio/transcriptions", "/v1/audio/speech"],
+        "both requests reached the engine"
+    );
+    assert!(
+        control_state.lock().unwrap().requests.is_empty(),
+        "nothing but the manifest went to the control port"
+    );
+}
+
+/// A server that streams its WAV (Kokoro-FastAPI does by default) cannot know
+/// the data length when it writes the header, so it writes a placeholder
+/// (0xFFFFFFFF here). The client takes the length from the bytes it received.
+/// Found by IN2's live check against the voice executor on 2026-12-07.
+#[tokio::test]
+async fn a_streamed_wav_with_a_placeholder_length_is_accepted() {
+    let mut streamed = wav(15, 24_000);
+    // RIFF chunk size at 4..8 and the data chunk size at 40..44 (the canonical
+    // 44-byte header hound writes).
+    streamed[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+    streamed[40..44].copy_from_slice(&u32::MAX.to_le_bytes());
+    let (base, _) = start(Seen {
+        speech_body: Some(streamed),
+        ..Default::default()
+    })
+    .await;
+    let mut def = definition("streamed", &base);
+    def.voice = Some("af_heart".into());
+    let tts = OpenAiAudioTtsBackend::from_backend_definition(&def).unwrap();
+    let out = tts.synthesize("Hello.", TtsOptions::default()).await.unwrap();
+    assert_eq!(out.sample_rate_hz, 24_000);
+    assert_eq!(out.channels, 1);
+    assert_eq!(
+        out.duration_ms, 1500,
+        "the length comes from the received bytes"
+    );
 }

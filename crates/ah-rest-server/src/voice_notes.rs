@@ -27,6 +27,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use ah_credentials::traffic_redaction::TrafficRedactor;
+use ah_voice::NoteInboxPriority;
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -63,6 +64,18 @@ pub struct NoteRecord {
     pub status: NoteStatus,
     /// Whether the audio is still kept (it is deleted after the retention).
     pub audio_kept: bool,
+    /// The user who captured it; `None` on a hub with one user, where every
+    /// caller is that user. A note is its capturer's own: only they repeat
+    /// its upload, and only their inbox lists it
+    /// (`specs/Inbox-Prioritization.md` § Inbox Items, "unreviewed note").
+    /// Not part of the listing's wire shape.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    /// The priority of the note's inbox item, `[voice.notes] inbox_priority`
+    /// when the note was stored. A record kept before the setting existed
+    /// reads as `low`, the setting's default.
+    #[serde(default)]
+    pub inbox_priority: NoteInboxPriority,
 }
 
 /// A new note as the upload carries it.
@@ -73,6 +86,10 @@ pub struct NewNote {
     pub surface: String,
     pub context: Option<String>,
     pub wav: Vec<u8>,
+    /// The user uploading it ([`NoteRecord::user`]).
+    pub user: Option<String>,
+    /// `[voice.notes] inbox_priority` at the upload.
+    pub inbox_priority: NoteInboxPriority,
 }
 
 /// What a transcription produced for a new note.
@@ -94,6 +111,10 @@ pub enum NoteStoreError {
     InvalidSurface(String),
     #[error("note {0} not found")]
     NotFound(String),
+    /// Another user's note has this id (`409 Conflict`): a client's UUID is
+    /// the note's key, so one user cannot repeat, or overwrite, another's.
+    #[error("note {0} is another user's")]
+    HeldByAnotherUser(String),
     #[error("voice-notes storage: {0}")]
     Io(#[from] std::io::Error),
     #[error("voice-notes record {path}: {source}")]
@@ -222,9 +243,12 @@ impl NoteStore {
     }
 
     /// Keep a new note. A note whose id the store already has is returned as
-    /// it is, with `false`: the upload is idempotent, so a phone that retries
-    /// after a lost acknowledgement never makes a duplicate. `transcribe` runs
-    /// only for a new note; its text is redacted before anything is written.
+    /// it is, with `false`, when the same user uploads it: the upload is
+    /// idempotent, so a phone that retries after a lost acknowledgement never
+    /// makes a duplicate. Another user's upload with that id is refused
+    /// ([`NoteStoreError::HeldByAnotherUser`]). `transcribe` runs only for a
+    /// new note, before the record is written, so a stored note's transcript
+    /// is final; its text is redacted before anything is written.
     pub fn put(
         &self,
         note: NewNote,
@@ -234,6 +258,9 @@ impl NoteStore {
         validate_id(&note.id)?;
         validate_surface(&note.surface)?;
         if let Some(existing) = self.get(&note.id)? {
+            if existing.user != note.user {
+                return Err(NoteStoreError::HeldByAnotherUser(note.id));
+            }
             return Ok((existing, false));
         }
         create_private_dir(&self.dir)?;
@@ -260,6 +287,8 @@ impl NoteStore {
             redactions,
             status: NoteStatus::Unreviewed,
             audio_kept: true,
+            user: note.user,
+            inbox_priority: note.inbox_priority,
         };
         self.write_record(&record)?;
         Ok((record, true))
@@ -289,6 +318,18 @@ impl NoteStore {
             }
         }
         notes.sort_by(|a, b| a.captured_at.cmp(&b.captured_at).then(a.id.cmp(&b.id)));
+        Ok(notes)
+    }
+
+    /// The notes of `user` ([`NoteRecord::user`]) that match `filter`, oldest
+    /// capture first: what the user's inbox lists.
+    pub fn list_of(
+        &self,
+        filter: NoteFilter,
+        user: Option<&str>,
+    ) -> Result<Vec<NoteRecord>, NoteStoreError> {
+        let mut notes = self.list(filter)?;
+        notes.retain(|note| note.user.as_deref() == user);
         Ok(notes)
     }
 
@@ -366,7 +407,14 @@ mod tests {
             surface: "phone-shortcut".to_string(),
             context: None,
             wav: b"RIFF....WAVE".to_vec(),
+            user: None,
+            inbox_priority: NoteInboxPriority::Low,
         }
+    }
+
+    fn by(user: &str, mut new: NewNote) -> NewNote {
+        new.user = Some(user.to_string());
+        new
     }
 
     fn now() -> DateTime<Utc> {
@@ -419,6 +467,94 @@ mod tests {
         assert!(!created);
         assert_eq!(again, first);
         assert_eq!(store.list(NoteFilter::All).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn the_capturing_user_is_kept_and_their_repeat_is_the_same_note() {
+        let (_root, store) = store();
+        let (first, created) =
+            store.put(by("alice", note(ID_A, 1)), now(), |_| Ok("first".into())).unwrap();
+        assert!(created);
+        assert_eq!(first.user.as_deref(), Some("alice"));
+        let (again, created) = store
+            .put(by("alice", note(ID_A, 1)), now(), |_| {
+                panic!("a known note is not transcribed again")
+            })
+            .unwrap();
+        assert!(!created);
+        assert_eq!(again, first);
+    }
+
+    #[test]
+    fn another_users_upload_with_an_id_the_hub_holds_is_refused() {
+        let (_root, store) = store();
+        store.put(by("alice", note(ID_A, 1)), now(), |_| Ok("hers".into())).unwrap();
+        let refused = store.put(by("bob", note(ID_A, 1)), now(), |_| {
+            panic!("a refused upload is not transcribed")
+        });
+        assert!(
+            matches!(refused, Err(NoteStoreError::HeldByAnotherUser(ref id)) if id == ID_A),
+            "{refused:?}"
+        );
+        // A hub's one user (no user recorded) and a named user are different
+        // users too: neither takes the other's note.
+        assert!(matches!(
+            store.put(note(ID_A, 1), now(), |_| Ok(String::new())),
+            Err(NoteStoreError::HeldByAnotherUser(_))
+        ));
+        let kept = store.get(ID_A).unwrap().unwrap();
+        assert_eq!(kept.user.as_deref(), Some("alice"));
+        assert_eq!(kept.transcript.as_deref(), Some("hers"));
+    }
+
+    #[test]
+    fn the_inbox_priority_is_fixed_when_the_note_is_stored() {
+        let (_root, store) = store();
+        let mut normal = note(ID_A, 1);
+        normal.inbox_priority = NoteInboxPriority::Normal;
+        store.put(normal, now(), |_| Ok("a".into())).unwrap();
+        // A setting changed afterwards reaches only the notes captured after it.
+        let mut retried = note(ID_A, 1);
+        retried.inbox_priority = NoteInboxPriority::High;
+        let (kept, created) = store.put(retried, now(), |_| Ok("a".into())).unwrap();
+        assert!(!created);
+        assert_eq!(kept.inbox_priority, NoteInboxPriority::Normal);
+    }
+
+    #[test]
+    fn a_record_kept_before_users_were_recorded_is_the_hubs_one_users_at_low() {
+        let (_root, store) = store();
+        create_private_dir(&store.dir).unwrap();
+        let legacy = format!(
+            r#"{{"id":"{ID_A}","captured_at":"2026-11-29T10:01:00Z","received_at":"2026-11-29T10:01:05Z","surface":"phone-app","context":null,"transcript":"old","transcription_error":null,"redactions":0,"status":"unreviewed","audio_kept":true}}"#
+        );
+        fs::write(store.record_path(ID_A), legacy).unwrap();
+        let record = store.get(ID_A).unwrap().unwrap();
+        assert_eq!(record.user, None);
+        assert_eq!(record.inbox_priority, NoteInboxPriority::Low);
+        assert_eq!(
+            store.list_of(NoteFilter::Unreviewed, None).unwrap().len(),
+            1
+        );
+    }
+
+    #[test]
+    fn list_of_returns_only_the_users_own_notes() {
+        let (_root, store) = store();
+        store.put(by("alice", note(ID_A, 1)), now(), |_| Ok("a".into())).unwrap();
+        store.put(by("bob", note(ID_B, 2)), now(), |_| Ok("b".into())).unwrap();
+        let ids = |user: Option<&str>| -> Vec<String> {
+            store
+                .list_of(NoteFilter::Unreviewed, user)
+                .unwrap()
+                .into_iter()
+                .map(|n| n.id)
+                .collect()
+        };
+        assert_eq!(ids(Some("alice")), vec![ID_A]);
+        assert_eq!(ids(Some("bob")), vec![ID_B]);
+        assert!(ids(None).is_empty());
+        assert_eq!(store.list(NoteFilter::All).unwrap().len(), 2);
     }
 
     #[test]

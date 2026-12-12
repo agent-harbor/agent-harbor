@@ -241,6 +241,8 @@ mod tests {
             review_passed: false,
             deliverables_done: 0,
             deliverables_total: 0,
+            depends_on: Vec::new(),
+            requires: Vec::new(),
         }
     }
 

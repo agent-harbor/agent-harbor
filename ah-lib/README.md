@@ -13,6 +13,7 @@ ah-lib/
     fragments/      — Optional prompt fragments injected by commands
   skills/           — Skill files (e.g. Desktop-Automation.md)
   extensions/       — Built-in Extensions (e.g. figma-wireframing/: extra.toml + payload)
+  agent-config/     — Shared Agent Configuration defaults (model-tiers.toml: the fast/balanced/strongest models per agent)
   agents/           — System prompts (Implementation-Agent, Manager-Agent)
     manager/        — Overridable Manager decision prompts
       design/       — Per-target design campaign playbooks (logo, website)
@@ -23,7 +24,7 @@ ah-lib/
     design/         — `ah design` step prompts + per-target guardrail fragments
   loops/            — TypeScript loop drivers (compiled to loops/../dist)
   specs/            — Format specifications (Feature-Catalog, Milestones-Files)
-  guides/           — Development guides (spec-driven development, AI development, authoring prose, testing, visual design)
+  guides/           — Development guides (spec-driven development, AI development, authoring prose, testing, visual design, AWS account adoption)
 ```
 
 Loop drivers under `loops/` contain no prompt text. Every prompt they send is loaded from

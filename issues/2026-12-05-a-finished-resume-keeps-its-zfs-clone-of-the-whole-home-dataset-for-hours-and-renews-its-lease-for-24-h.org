@@ -1,0 +1,172 @@
+#+TITLE: A finished resume keeps its ZFS clone of the whole home dataset for hours and renews its lease for 24 h
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-05
+  :blocking: no (the clone below is gone; the next resume of an in_place session repeats it)
+  :observed_in: nixos-ci-bare-003; the resume and its first release ran in the 0.6.19 user daemon; from 07:56 UTC the 0.6.20 daemon (pid 1714547); the Cause below is read from agent-harbor agents 903a495b8a
+  :area: crates/ah-rest-server/src/resume_machinery.rs (=workspace_provider_for_mode=, =build_forker=, =ZfsOwnedRunningAgent=, =spawn_lifetime_monitor=), crates/ah-fs-snapshots/src/zfs.rs (=DEFAULT_LEASE_TTL_SECS=), crates/ah-fs-snapshots/src/reconciler.rs (=decide_zfs_owner_lease=, =decide_reap=)
+  :specs: [[file:../specs/Session-Lifecycle.md][Session-Lifecycle.md § Resume / Continuation]]; [[file:../specs/Task-Resource-Management.md][Task-Resource-Management.md §4, §7, § Processes a session leaves behind]]
+  :END:
+
+* Observed
+
+  On 2026-12-05 bare-003's =/home= (=zfs_root/root/home=) fell to 55 GB
+  free and blocked builds. The space was held by an Agent Harbor resume
+  snapshot, =zfs_root/root/home@ah_snapshot_branch-resume-46f106f14acd5b86acffcb4d834a234c=,
+  which pinned 288 GB of data deleted from =/home= since it was taken.
+  Its clone =zfs_root/root/home-ah_branch_branch-resume-46f106f14acd5b86acffcb4d834a234c=
+  stayed mounted under
+  =/tmp/ah-zfs-clones/zfs_root_root_home-ah_branch_branch-resume-46f106f1…-c3dc95f5…=,
+  though no process used it.
+
+  The snapshot's properties: =ah:lifecycle ephemeral-workspace=,
+  =ah:owner ah-local=, =ah:lease-id zfs-workspace:branch-resume-46f106f1…=,
+  =ah:lease-expires 1796527172= (2026-12-06 03:19:32 UTC).
+
+  From the user daemon's =daemon.sqlite= (read-only) and the privileged
+  snapshots daemon's journal:
+
+  - Session =c8dd585e-e23f-4c31-ad1f-477a6f2c8585= is an =in_place=
+    session (=runtime_config.workspace.snapshotProvider: in_place=) whose
+    workspace is =/home/zahary/spec-review-filing/y001=. It had finished
+    its turn.
+  - The landing queue's notice for spec-review/y001 ("landed on agents in
+    ccb1d310acf0 …", =user_input= recorded at 03:18:39 UTC) resumed it:
+    =zfs_resume_attempt_started= at 03:18:36, then
+    =zfs_resume_attempt_launched=, =session_resumed=, status =running=.
+    The notice was delivered twice (=user_input= at seq 5 and 17, two
+    =session_resumed= events).
+  - The resume snapshotted and cloned the dataset holding the workspace,
+    all of =zfs_root/root/home=: =SnapshotZfsOwned= at 03:18:37,
+    =CloneZfsOwned= at 03:18:38. Its =resource_intents= row,
+    =e08929d4-2f56-495d-bacd-73e83fd1944e= (=workspace-closure=), was
+    created at 03:18:37.
+  - The turn took 50 s. The session went =completed= at 03:19:30.
+  - At 03:19:31 and 03:19:38, after completion, a client (by the code, the
+    user daemon's reconciler) sent =RenewZfsLease= for the clone and snapshot, with expiries 1796527171
+    and 1796527172: 24 h from 03:19:31-32. That is the lease seen on the
+    snapshot.
+  - The privileged daemon restarted at 14:44 UTC (pid 1731541 to 9555).
+  - From 03:19:38 to 20:01:40 UTC the privileged daemon received no
+    =UnmountZfsExact= or =DeleteZfsExact= for this clone or snapshot: no
+    release request reached it for 16 h 42 min.
+  - At about 19:59 UTC the intent was =terminating=, with =last_seen=
+    19:58:12 (read from the database then). Its state before that is not
+    known.
+  - The user daemon's log before 13:07 UTC has rotated away. From 13:07 to
+    20:01 it has no =ah_fs_snapshots::*= line at all.
+  - At 20:01:40-42 a client of the privileged daemon released the closure:
+    =ListZfsSnapshots= for the clone, =UnmountZfsExact=, then
+    =DeleteZfsExact= for the clone and for the snapshot. The journal does
+    not name the client. =ListZfsSnapshots= on the clone first is the
+    sequence of =cleanup_workspace_after_intent= (=zfs.rs=,
+    =cleanup_workspace_retained_children=), not of the reconciler's
+    =destroy_all=.
+  - While it ran, the user daemon's periodic pass logged
+    =M3: full reconcile pass failed; continuing phase="periodic" error=provider zfs destroy closure for e08929d4… failed: Snapshot cleanup failed: refusing to destroy ZFS closure after identity or origin mismatch=
+    (20:01:43). That pass's =destroy_all= found the clone gone and the
+    snapshot still present, the fallback arm in =zfs_identity.rs=; with
+    both gone it would have returned =AlreadyGone=.
+  - At 20:01:46 =ConfirmZfsAbsentExact= confirmed both absent and the
+    intent became =terminated=. =/home= then had 338 GB free.
+  - The 33 earlier =branch-resume-*= intents on this host are all
+    =terminated=.
+
+* Cause (read from agents 903a495b8a; the first release ran in 0.6.19)
+
+  - *The lease is renewed after the session ends.* The reconciler's lease
+    step (=reconciler.rs=, =decide_zfs_owner_lease=) renews every =running=
+    intent whose branch heartbeat is at most
+    =AH_ZFS_OWNER_HEARTBEAT_TIMEOUT_SECS= (30 s) old, by
+    =zfs_lease_renewal_ttl()=, default 24 h (=DEFAULT_LEASE_TTL_SECS=,
+    =zfs.rs=). It does not ask whether the session is still live. The
+    resume's lifetime monitor had refreshed the heartbeat within 5 s of
+    completion, and the intent was not yet =terminating=, so the pass at
+    03:19:31 renewed it for a day. The lease is a constant, not sized to
+    the resume.
+  - *The release in the process is tried once.* =spawn_lifetime_monitor=
+    polls liveness every 5 s and, once the session is no longer active,
+    calls =cleanup()= (=run_zfs_cleanup_state_machine=: mark =terminating=,
+    unmount and destroy the clone and the snapshot, confirm, mark
+    =terminated=). =stop()= and =wait_for_exit()= also call it. None of
+    them retries: on an error the monitor logs "stopped ZFS resume cleanup
+    remains retryable" and stops. Here no unmount reached the privileged
+    daemon, so this was not a busy dataset. If the intent became
+    =terminating= in that call, =cleanup()= failed after
+    =mark_terminating= and before its first daemon request (computing the
+    targets, or connecting); otherwise it never ran. The daemon's restart
+    at 07:56 ended any monitor still running, which left only the
+    reconciler to release the closure.
+  - *The reconciler did not release it for 16 h 42 min.* A =terminating=
+    intent is reclaimable at once (=decide_reap= returns
+    =DesiredTerminated=; =decide_zfs_owner_lease= returns =Reclaimable=),
+    unless the provider is degraded (=!allow_destruction=). Passes run every
+    =AH_FS_RECONCILE_INTERVAL_SECS= (default 300 s). Something wrote the
+    intent's =last_seen= at 19:58:12, most likely a pass reaching the reap
+    step (=mark_terminating=). No destroy followed, so that pass either
+    matched no inventory resource to the intent or failed after the write;
+    none of this was logged. Also, =destroy_all= is
+    called with =?=: one closure that fails ends the whole ZFS pass and
+    leaves the other intents in it unreaped.
+  - =leak_gc= leaves any object a non-terminal intent names, so it does not
+    collect it either; =ah gc= skips an unexpired lease (=gc.rs=).
+  - A latent defect beside these: the resume's provider is
+    =ZfsProvider::new()=, not =.waiting_out_busy_teardown()=, so a clone
+    still busy just after the agent exits (Task-Resource-Management.md
+    § Processes a session leaves behind) would fail its release at once.
+
+  A further defect for the same owner: resuming an =in_place= session
+  snapshots and clones the whole dataset that holds its workspace, here all
+  of =/home=. =workspace_provider_for_mode= maps =in_place= to no provider,
+  so the provider is detected from the path. Inferred, not confirmed: the
+  resumed turn then runs in that clone rather than in the session's own
+  directory, and the release destroys its edits. Session-Lifecycle.md
+  § Resume / Continuation says only that the provider is "detected from the
+  workspace's path"; no spec covers =in_place=.
+
+* Expected
+
+  - A resume whose session has ended releases its clone and snapshot, and
+    marks its intent =terminated=, at once. A release that fails is retried
+    until it succeeds, and each failure is logged with its reason.
+  - A lease is not renewed for a session that has ended. A resume's lease
+    is sized to the resume, not a fixed 24 h.
+  - A reconcile pass logs what it did with each =terminating= intent, and
+    one closure that cannot be destroyed does not stop it from reaping the
+    others.
+  - An =in_place= session resumes in place, without snapshotting the
+    dataset that holds it (needs a Session-Lifecycle.md amendment).
+
+* Tests (failing first)
+
+  - =rest_zfs_resume_cleanup_retries_a_transient_failure_until_terminated=
+    (=resume_machinery.rs= tests): a =FakeResumeSubstrate= whose
+    =cleanup_workspace_exact= fails once and then succeeds, liveness
+    false; wrap the agent and wait for the intent to be =Terminated=. Today
+    it stays =Terminating= after one attempt.
+  - =the_reconciler_does_not_renew_the_lease_of_an_ended_session=
+    (=reconciler.rs=): a =running= intent with a fresh heartbeat whose
+    session has ended is not renewed.
+  - A reconciler test (=FakeProvider=) in which =destroy_all= fails for one
+    =terminating= intent and the others in the same pass are still reaped.
+  - =resume_of_an_in_place_session_does_not_clone_its_dataset=, once the
+    spec says what it does.
+
+  Existing tests cover the release only when it succeeds the first time:
+  =rest_zfs_resume_lifetime_survives_transient_handle_until_session_stops=,
+  =rest_zfs_resume_cleanup_remains_retryable_without_absence_confirmation=,
+  =rest_zfs_resume_terminal_replay_requires_confirmed_absence_without_redelete=,
+  =rest_zfs_resume_wait_failure_still_cleans_confirmed_stopped_runtime=.
+  The e2e =ResumeBranchCleanup::wait_for_server_cleanup=
+  (=tests/e2e-tests/loop-modes/tests/enabled_practices_ep2.rs=) deletes the
+  branch itself in its Drop guard when the server did not.
+
+* Related
+
+  - =issues/2026-11-05-a-failed-quarantine-destroy-fails-every-reconcile-pass-on-a-mac.org=
+    (the same =?= that ends the whole pass)
+  - =issues/2026-10-25-a-surviving-but-unmounted-zfs-clone-makes-dormant-resume-fail.org=
+  - =issues/2026-10-28-dormant-resume-adopts-a-zfs-clone-without-matching-it-to-the-sessions-owning-id.org=
+  - =issues/2026-10-11-expired-retained-zfs-snapshots-are-never-reaped.org=

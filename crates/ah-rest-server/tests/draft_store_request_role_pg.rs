@@ -2316,6 +2316,7 @@ fn timeline_task_request(org_id: &str, workspace: &std::path::Path) -> CreateTas
         priority: None,
         origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     }
 }
 

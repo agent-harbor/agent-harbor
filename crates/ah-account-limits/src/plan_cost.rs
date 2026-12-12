@@ -14,6 +14,12 @@
 //! estimated from increments with no served traffic, subtracted from the
 //! others, and increments it dominates are dropped and counted.
 //!
+//! An increment whose reading did not move is joined to the increments after
+//! it until the reading moves (§ Plan cost, _Background drain_). A window read
+//! in whole percent moves once per point, so most of its increments are still;
+//! dropping them would keep only the increments that happened to cross a
+//! point and read `K` too low, by the number of still readings per point.
+//!
 //! This module is pure: it takes readings and served usage as values and
 //! performs no I/O. The join with the stores, and the loading of the priors,
 //! are the callers'.
@@ -121,8 +127,12 @@ pub struct Exclusions {
     pub reset: usize,
     /// Background drain made up at least half of the movement.
     pub drain_dominated: usize,
-    /// No `used_percent` movement, so nothing to calibrate against.
-    pub no_movement: usize,
+    /// Increments with no `used_percent` movement that were joined to the
+    /// moving increment after them: not left out, but not spans of their own.
+    pub joined: usize,
+    /// Spans of still increments that a reset ended before the reading moved:
+    /// their dollars have no movement to calibrate against.
+    pub still_at_reset: usize,
     /// Two or more classes or modes were served in the same increment, so its
     /// movement cannot be assigned to one series.
     pub mixed: usize,
@@ -194,23 +204,32 @@ pub fn estimate_with(
     served.sort_by_key(|usage| usage.at_ms);
 
     let mut exclusions = Exclusions::default();
-    let increments = increments(&readings, &served, class, mode, &mut exclusions);
+    let steps = increments(&readings, &served, class, mode, &mut exclusions);
 
-    // Background drain: the movement of increments with no served traffic at
-    // all. Its median rate is the drain the other increments carry.
-    let idle: Vec<f64> = increments
+    // Background drain: the movement of the raw increments (not the joined
+    // spans) with no served traffic at all. Its median rate is the drain the
+    // other increments carry.
+    let idle: Vec<f64> = steps
         .iter()
+        .filter_map(|step| match step {
+            Step::Increment(inc) => Some(inc),
+            Step::Reset => None,
+        })
         .filter(|inc| inc.own_usd + inc.other_usd == 0.0)
         .map(|inc| inc.du / inc.dt_hours())
         .collect();
     let drain_pct_per_hour = (idle.len() >= MIN_IDLE_INCREMENTS).then(|| median(&idle));
     let drain_rate = drain_pct_per_hour.unwrap_or(0.0);
 
-    // The usable increments: this series' own traffic, no other series in the
-    // same increment, movement left after drain. Each gives beta = percentage
-    // points per USD.
+    // The spans the fit reads: each still increment joined to the ones after
+    // it until the reading moves.
+    let spans = join_still(steps, &mut exclusions);
+
+    // The usable spans: this series' own traffic, no other series in the same
+    // span, movement left after drain. Each gives beta = percentage points per
+    // USD.
     let mut usable: Vec<UsableIncrement> = Vec::new();
-    for inc in &increments {
+    for inc in &spans {
         if inc.own_usd == 0.0 {
             // Another series' traffic (or none): not this series' calibration.
             continue;
@@ -224,19 +243,13 @@ pub fn estimate_with(
         } else {
             0.0
         };
-        if inc.du <= 0.0 {
-            exclusions.no_movement += 1;
-            continue;
-        }
+        // A span always moved (`join_still`), and drain is never negative, so
+        // a span drain does not dominate keeps a positive net movement.
         if options.exclude_drain && drain >= DRAIN_DOMINANCE * inc.du {
             exclusions.drain_dominated += 1;
             continue;
         }
         let net = inc.du - drain;
-        if net <= 0.0 {
-            exclusions.no_movement += 1;
-            continue;
-        }
         usable.push(UsableIncrement {
             end_ms: inc.end_ms,
             beta: net / inc.own_usd,
@@ -339,7 +352,15 @@ pub fn p10_residual(
     })
 }
 
-/// A window step between two readings, with the rest of the window's record.
+/// The window's record between consecutive readings, in time order: an
+/// increment, or a reset between two readings.
+enum Step {
+    Increment(Increment),
+    Reset,
+}
+
+/// A window step between two readings (or, once joined, a span of them), with
+/// the rest of the window's record.
 struct Increment {
     end_ms: i64,
     dt_ms: i64,
@@ -360,15 +381,16 @@ struct UsableIncrement {
     beta: f64,
 }
 
-/// Builds the increments between consecutive readings. Served usage is summed
-/// over `(start, end]`, so a request belongs to the increment it completed in.
+/// Builds the increments between consecutive readings, with a [`Step::Reset`]
+/// where the window rolled over. Served usage is summed over `(start, end]`,
+/// so a request belongs to the increment it completed in.
 fn increments(
     readings: &[WindowReading],
     served: &[ServedUsage],
     class: &str,
     mode: &str,
     exclusions: &mut Exclusions,
-) -> Vec<Increment> {
+) -> Vec<Step> {
     let mut out = Vec::new();
     for pair in readings.windows(2) {
         let (start, end) = (&pair[0], &pair[1]);
@@ -379,6 +401,7 @@ fn increments(
         let rolled = start.reset_at_ms != end.reset_at_ms || end.used_percent < start.used_percent;
         if rolled {
             exclusions.reset += 1;
+            out.push(Step::Reset);
             continue;
         }
         let from = served.partition_point(|usage| usage.at_ms <= start.at_ms);
@@ -391,15 +414,59 @@ fn increments(
                 other_usd += usage.usd;
             }
         }
-        out.push(Increment {
+        out.push(Step::Increment(Increment {
             end_ms: end.at_ms,
             dt_ms,
             du: end.used_percent - start.used_percent,
             own_usd,
             other_usd,
-        });
+        }));
     }
     out
+}
+
+/// Joins each increment with no movement to the increments after it until the
+/// reading moves (§ Plan cost, _Background drain_): the span keeps the first
+/// increment's start (its `dt_ms` covers them all), ends with the moving one,
+/// and carries the dollars served across it. A run of still increments that a
+/// reset ends is left out and counted in `still_at_reset`; one still open at
+/// the end of the record is left out uncounted, since its movement is yet to
+/// come. Each still increment that becomes part of a span is counted in
+/// `joined`.
+fn join_still(steps: Vec<Step>, exclusions: &mut Exclusions) -> Vec<Increment> {
+    let mut spans = Vec::new();
+    let mut pending: Option<(Increment, usize)> = None;
+    for step in steps {
+        let inc = match step {
+            Step::Increment(inc) => inc,
+            Step::Reset => {
+                if pending.take().is_some() {
+                    exclusions.still_at_reset += 1;
+                }
+                continue;
+            }
+        };
+        let (span, still) = match pending.take() {
+            None => (inc, 0),
+            Some((mut span, still)) => {
+                span.end_ms = inc.end_ms;
+                span.dt_ms += inc.dt_ms;
+                span.du += inc.du;
+                span.own_usd += inc.own_usd;
+                span.other_usd += inc.other_usd;
+                (span, still + 1)
+            }
+        };
+        if span.du > 0.0 {
+            exclusions.joined += still;
+            spans.push(span);
+        } else {
+            // `still` counts the increments added after the run's first; when
+            // the moving one closes the span, that equals its still ones.
+            pending = Some((span, still));
+        }
+    }
+    spans
 }
 
 /// The step test. A step is a full day of increments whose Theil-Sen `K` differs

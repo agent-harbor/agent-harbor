@@ -41,7 +41,7 @@ or a page with no message elements is not that evidence.
 
 ### 2. Adapter Implementation
 
-All four adapters now implement `loadAndExtractMessages()` with scrolling:
+Each of the four adapters implements `loadAndExtractMessages()` with scrolling:
 
 - **ChatGPTAdapter** (`extractors/chatgpt-adapter.ts`)
 - **ClaudeAdapter** (`extractors/claude-adapter.ts`)
@@ -54,9 +54,17 @@ Each adapter:
 2. Scrolls to top to load oldest messages (up to 30 iterations)
 3. Scrolls to bottom to ensure all messages loaded (up to 50 iterations)
 4. Extracts the messages in view after every scroll step, not once at the end,
-   and merges them by stable message identity (the service's message ID, or
-   the turn's position and content hash where it has none), so a virtualized
-   list that keeps only the visible turns in the DOM still yields every turn
+   and merges them by stable message identity, so a virtualized list that
+   keeps only the visible turns in the DOM still yields every turn. The
+   identity is the service's message ID, or where it has none the turn index
+   the service renders on each turn (for example ChatGPT's
+   `data-testid="conversation-turn-N"`). It is never an element's index among
+   the turns currently rendered, which shifts as turns mount and unmount, and
+   never the content hash alone: two identical prompts are two turns. The
+   content hash is stored with each turn and a turn whose identity is seen
+   again with a different hash is a conflict, reported as `partial`. A
+   service whose page shows neither an ID nor a turn index is merged only
+   when one scroll step saw every turn; otherwise its extraction is `partial`
 5. Returns the merged messages with their completeness
 
 ### 3. Chat Sync Integration (`chat-sync.ts`)

@@ -1634,12 +1634,28 @@ mod tests {
                 &events,
                 &mut store,
             );
+            // It lands in the leaf of the stall type the monitor diagnosed
+            // (`specs/Prevented-Halts-Metric.md` § "Leaf counters and their
+            // names"), which is a `stall.*` leaf.
+            let leaf = match &events[0] {
+                RecordedSessionEvent::AntiHaltingResumeConfirmed(event) => {
+                    ah_analytics::prevented_halts::leaf::for_stall_type(&String::from_utf8_lossy(
+                        &event.stall_type,
+                    ))
+                }
+                other => panic!("expected AntiHaltingResumeConfirmed, got {other:?}: {log}"),
+            };
+            assert_eq!(
+                leaf.group,
+                ah_analytics::prevented_halts::leaf::GROUP_STALL,
+                "a diagnosed stall: {log}"
+            );
             let counted = store.counter(
                 &ah_analytics::Scope::Session("ses_resume".to_string()),
                 &ah_analytics::Metric::PreventedHalt,
-                &format!("kind={}", ah_analytics::prevented_halts::kind::ANTI_HALTING),
+                &ah_analytics::prevented_halts::leaf::counter_bucket(leaf.key),
             );
-            assert_eq!(counted, 1, "one prevented halt of kind anti_halting: {log}");
+            assert_eq!(counted, 1, "one prevented halt, in {}: {log}", leaf.key);
 
             bridge.shutdown().await;
         }

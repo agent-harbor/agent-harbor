@@ -607,6 +607,7 @@ pub fn codex_hook_entries(launch: &NotificationHookLaunch) -> Vec<CodexHookEntry
         event,
         label,
         command: command.clone(),
+        timeout_secs: None,
     })
     .collect()
 }

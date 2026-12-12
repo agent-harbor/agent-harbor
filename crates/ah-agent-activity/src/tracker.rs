@@ -140,6 +140,17 @@ pub enum Signal {
     /// then they are unobservable, never empty (OD-19 (c);
     /// Session-Activity-States.md T0).
     ClassesObserved(Observability),
+    /// The runner no longer observes these classes: each one named returns
+    /// to unobservable, its items and their deadlines dropped, and no later
+    /// signal makes it known again, `ClassesObserved` included, until the
+    /// agent exits: none of its tasks survives it (T6), so `AgentExited`
+    /// makes it known and empty, and a withdrawal after it changes nothing.
+    /// The recorder
+    /// sends it for the task ledger's classes when its session watcher stops
+    /// following the agent's main transcript after following it (it failed
+    /// closed): the ledger's last counts would otherwise be reported as if
+    /// still read (Session-Activity-States.md T0).
+    ClassesWithdrawn(Observability),
 }
 
 /// How long an item may stay queued after a turn end before it counts as
@@ -220,6 +231,9 @@ pub struct ActivityTracker {
     ui_before_question: Option<Ui>,
     /// The agent process exited.
     exited: bool,
+    /// The classes [`Signal::ClassesWithdrawn`] has withdrawn: unobservable
+    /// for good, whatever signal reads them later.
+    withdrawn: Observability,
 }
 
 impl ActivityTracker {
@@ -249,6 +263,7 @@ impl ActivityTracker {
             turn_ended_at_ms: None,
             ui_before_question: None,
             exited: false,
+            withdrawn: Observability::none(),
         }
     }
 
@@ -303,6 +318,9 @@ impl ActivityTracker {
 
     /// Applies one observation.
     pub fn apply(&mut self, signal: Signal) {
+        if self.reads_withdrawn(&signal) {
+            return;
+        }
         match signal {
             Signal::TurnStarted => {
                 self.record.turn = Turn::Running;
@@ -435,22 +453,64 @@ impl ActivityTracker {
                 }
             }
             Signal::ClassesObserved(observed) => {
-                for (class, now_observed) in [
-                    (&mut self.record.tool_executions, observed.tool_executions),
-                    (&mut self.record.sub_agents, observed.sub_agents),
-                    (&mut self.record.watchers, observed.watchers),
-                    (&mut self.record.background, observed.background),
-                    (&mut self.record.schedules, observed.schedules),
-                    (&mut self.record.queued_input, observed.queued_input),
+                let withdrawn = self.withdrawn;
+                for (class, now_observed, gone) in [
+                    (
+                        &mut self.record.tool_executions,
+                        observed.tool_executions,
+                        withdrawn.tool_executions,
+                    ),
+                    (
+                        &mut self.record.sub_agents,
+                        observed.sub_agents,
+                        withdrawn.sub_agents,
+                    ),
+                    (
+                        &mut self.record.watchers,
+                        observed.watchers,
+                        withdrawn.watchers,
+                    ),
+                    (
+                        &mut self.record.background,
+                        observed.background,
+                        withdrawn.background,
+                    ),
+                    (
+                        &mut self.record.schedules,
+                        observed.schedules,
+                        withdrawn.schedules,
+                    ),
+                    (
+                        &mut self.record.queued_input,
+                        observed.queued_input,
+                        withdrawn.queued_input,
+                    ),
                 ] {
-                    if now_observed {
+                    if now_observed && !gone {
                         class.items_mut();
                     }
                 }
             }
+            Signal::ClassesWithdrawn(named) => self.withdraw(named),
             Signal::AgentExited => {
                 self.exited = true;
                 self.deadlines.clear();
+                // None of the exited agent's tasks survives it (T6), so a
+                // class withdrawn because the transcript is no longer read
+                // is known again, and empty: nothing is left to miss.
+                let withdrawn = std::mem::replace(&mut self.withdrawn, Observability::none());
+                for (class, gone) in [
+                    (&mut self.record.tool_executions, withdrawn.tool_executions),
+                    (&mut self.record.sub_agents, withdrawn.sub_agents),
+                    (&mut self.record.watchers, withdrawn.watchers),
+                    (&mut self.record.background, withdrawn.background),
+                    (&mut self.record.schedules, withdrawn.schedules),
+                    (&mut self.record.queued_input, withdrawn.queued_input),
+                ] {
+                    if gone {
+                        *class = Observed::Known(Vec::new());
+                    }
+                }
                 for class in [
                     &mut self.record.tool_executions,
                     &mut self.record.sub_agents,
@@ -464,6 +524,85 @@ impl ActivityTracker {
                     }
                 }
             }
+        }
+    }
+
+    /// Whether `signal` reads only a class [`Signal::ClassesWithdrawn`] has
+    /// withdrawn: it is dropped, since applying it would make the class
+    /// known again (a class becomes known with the first signal that reads
+    /// it). The signals that end a task in any class (`TaskEnded`, the
+    /// clock) never make a class known and are applied.
+    fn reads_withdrawn(&self, signal: &Signal) -> bool {
+        let gone = self.withdrawn;
+        match signal {
+            Signal::ToolStarted { .. } | Signal::ToolFinished { .. } => gone.tool_executions,
+            Signal::SubAgentStarted { .. } | Signal::SubAgentFinished { .. } => gone.sub_agents,
+            Signal::BackgroundStarted { .. }
+            | Signal::BackgroundEnded { .. }
+            | Signal::BackgroundReportedEnded { .. }
+            | Signal::BackgroundTaskStarted { .. } => gone.background,
+            Signal::WatcherStarted { .. }
+            | Signal::WatcherEnded { .. }
+            | Signal::WatcherDeadline { .. } => gone.watchers,
+            Signal::ScheduleAdded { .. } => gone.schedules,
+            Signal::QueuedInput { .. }
+            | Signal::QueuedInputTaken { .. }
+            | Signal::QueuedInputTakenNewest => gone.queued_input,
+            _ => false,
+        }
+    }
+
+    /// Returns each class `named` to unobservable for good
+    /// ([`Signal::ClassesWithdrawn`]): its items are dropped with the
+    /// deadlines that would have ended them.
+    fn withdraw(&mut self, named: Observability) {
+        // After the agent exited its tasks are all ended (T6): what the
+        // transcript would still have said cannot change that.
+        if self.exited {
+            return;
+        }
+        let withdrawn = &mut self.withdrawn;
+        let mut dropped = Vec::new();
+        for (class, now_withdrawn, gone) in [
+            (
+                &mut self.record.tool_executions,
+                named.tool_executions,
+                &mut withdrawn.tool_executions,
+            ),
+            (
+                &mut self.record.sub_agents,
+                named.sub_agents,
+                &mut withdrawn.sub_agents,
+            ),
+            (
+                &mut self.record.watchers,
+                named.watchers,
+                &mut withdrawn.watchers,
+            ),
+            (
+                &mut self.record.background,
+                named.background,
+                &mut withdrawn.background,
+            ),
+            (
+                &mut self.record.schedules,
+                named.schedules,
+                &mut withdrawn.schedules,
+            ),
+            (
+                &mut self.record.queued_input,
+                named.queued_input,
+                &mut withdrawn.queued_input,
+            ),
+        ] {
+            if now_withdrawn {
+                dropped.extend(class.items().iter().filter_map(|item| item.id.clone()));
+                *class = Observed::Unobservable;
+                *gone = true;
+            }
+        }
+        for id in dropped {
+            self.deadlines.remove(&id);
         }
     }
 

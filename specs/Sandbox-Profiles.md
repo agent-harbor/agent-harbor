@@ -25,10 +25,10 @@ initiative's authoritative requirements and routes to the detail specs:
 | ------------------------------------------------------------------------------- | ------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Native local sandboxes (Linux, macOS, Windows)                                  | ✓      | [`sandbox-core`](../crates/sandbox-core), [`ah-sandbox-macos`](../crates/ah-sandbox-macos), [`ah-sandbox-windows`](../crates/ah-sandbox-windows)                                                                                                                                                                                                                                                                                                                                                               |
 | `devcontainer` and `vm` kinds for agent launches                                | ✓      | `ah agent start` and the direct launchers only                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| Kind selection consistent across commands                                       | ⚠     | See [Current selection](#current-selection-per-command)                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| Kind selection consistent across commands                                       | ✓      | SBP-M3; see [Selection per command](#selection-per-command)                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | `[[sandbox-profile]]` config entries                                            | ⚠     | Deprecated; read by the catalog as the keyed form with a warning                                                                                                                                                                                                                                                                                                                                                                                                                                               |
-| `SandboxSpec` domain type, profile catalog and resolver                         | ✓      | [`ah-domain-types::sandbox`](../crates/ah-domain-types/src/sandbox.rs), [`ah-config-types::sandbox_profiles`](../crates/ah-config-types/src/sandbox_profiles.rs) (SBP-M1, SBP-M2); no launch path calls the resolver yet                                                                                                                                                                                                                                                                                       |
-| Shared selection flags, launch paths on the resolver                            | ☐      | [Planned Changes](#planned-changes)                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `SandboxSpec` domain type, profile catalog and resolver                         | ✓      | [`ah-domain-types::sandbox`](../crates/ah-domain-types/src/sandbox.rs), [`ah-config-types::sandbox_profiles`](../crates/ah-config-types/src/sandbox_profiles.rs) (SBP-M1, SBP-M2); every launching command calls the resolver (SBP-M3)                                                                                                                                                                                                                                                                         |
+| Shared selection flags, launch paths on the resolver                            | ✓      | SBP-M3: every launching CLI command; backend admission (SBP-M4..M6) and server-routed tasks are open                                                                                                                                                                                                                                                                                                                                                                                                           |
 | `third_party_native_minimal_v1`: artifact, gate, Linux realization              | ✓      | [`conformance.rs`](../crates/ah-sandbox/src/conformance.rs), [`grant_router.rs`](../crates/ah-sandbox/src/grant_router.rs), [`sandbox-third-party-profile`](../crates/sandbox-third-party-profile). Requires **Landlock ABI 4 or later**: below it `CONNECT_TCP` cannot be restricted, so the profile refuses to establish rather than run with a weaker boundary                                                                                                                                              |
 | `third_party_native_minimal_v1`: launcher routing                               | ☐      | No launcher calls `route_third_party_grant` or `establish` yet, so native routing of third-party grants is unreachable (fail-closed)                                                                                                                                                                                                                                                                                                                                                                           |
 | `third_party_native_minimal_v2`: artifact, gate, router rule, Linux realization | ✓      | Department SaaS Connectors M8 slice D: [`ThirdPartyProfile` and the `_v2` constants](../crates/ah-sandbox/src/conformance.rs), `select_third_party_confinement` in [`grant_router.rs`](../crates/ah-sandbox/src/grant_router.rs), `third_party_confinement_profile_floor` in [`policy_floor.rs`](../crates/ah-config-types/src/policy_floor.rs), `ProfileRequest::with_connector_listener_tcp_port` and the `confined-v2` probe role in [`sandbox-third-party-profile`](../crates/sandbox-third-party-profile) |
@@ -151,22 +151,20 @@ Baseline requirements:
 
 No kind wraps an external sandbox tool (SBP-AREQ6).
 
-### Current selection per command
+### Selection per command
 
-⚠ Today each command selects the kind with its own flag, value set and default.
-This is the inconsistency SBP-AREQ4 removes:
-
-| Command                    | Selection                             | Accepted kinds                | Default    |
-| -------------------------- | ------------------------------------- | ----------------------------- | ---------- |
-| `ah sandbox`               | `--type`                              | `local`                       | `local`    |
-| `ah agent start`           | `--sandbox` (bool) + `--sandbox-type` | `local`, `devcontainer`, `vm` | no sandbox |
-| `ah claude`, `ah codex`, … | `--no-sandbox`, `--sandbox-type`      | `local`, `devcontainer`, `vm` | `local`    |
-| `ah task`                  | `--sandbox <TYPE>`                    | passed through as a string    | `none`     |
-| `ah remote`                | `--sandbox <PROFILE>`                 | passed through as a string    | none       |
-
-Per-invocation settings come from the `[sandbox]` section
-([Configuration](Configuration.md#sandbox-configuration)) and override flags,
-whose sets also differ per command.
+✓ (SBP-M3) Every launching command — `ah sandbox`, `ah agent start`, the direct
+launchers (`ah claude`, `ah codex`, …), `ah task create` and the remote-session
+commands `ah ssh` / `ah winrm` — accepts the same selection flags
+(`--sandbox-profile`, `--sandbox[=NAME]`, `--no-sandbox`, the deprecated
+`--sandbox-type`) and the same override group, reads `AH_SANDBOX_PROFILE` and the
+documented `AH_SANDBOX_*` variables, defaults to the built-in `local` profile
+(`ah ssh` / `ah winrm` to `disabled`, as a remote session is in place with no
+sandbox by default), and reduces them through `resolve_sandbox_spec` to one `SandboxSpec`
+([CLI/sandbox.md § Sandbox Profile Selection and Shared Flags](CLI/sandbox.md#sandbox-profile-selection-and-shared-flags)).
+Before SBP-M3 each command had its own flag, value set and default (`ah agent
+start` and `ah task` ran unsandboxed by default), which is the inconsistency
+SBP-AREQ4 removes.
 
 ## Named, versioned confinement profiles
 
@@ -371,14 +369,15 @@ the negative-test coverage (per `test_suite_digest`) as acceptable.
 ## Planned Changes
 
 - 🚧 `SandboxSpec` domain type (✓ SBP-M1), reduction at the edge (✓ SBP-M2;
-  callers SBP-M3), backend admission (☐):
+  every launching command calls it, ✓ SBP-M3), backend admission (☐):
   [Sandbox Spec](Sandboxing/Sandbox-Spec.md).
 - 🚧 Named profile catalog (`[sandbox-profiles.<name>]`) and built-ins (✓
   SBP-M2), database fragment and editing projections (☐):
   [Sandbox Profile Catalog](Sandboxing/Sandbox-Profile-Catalog.md).
-- ☐ One selection flag set across commands, with `local` as the default
-  everywhere:
-  [CLI/sandbox.md § Planned Changes](CLI/sandbox.md#planned-changes-sandbox-profile-selection-and-shared-flags).
+- ✓ One selection flag set across commands, with `local` as the default
+  everywhere but `ah ssh` / `ah winrm` (`disabled`), and for a launch through
+  `ah-core` or REST that names no profile (SBP-M3):
+  [CLI/sandbox.md § Sandbox Profile Selection and Shared Flags](CLI/sandbox.md#sandbox-profile-selection-and-shared-flags).
 - ☐ `ah sandbox` runs on every sandbox kind, with starting-point provisioning:
   [CLI/sandbox.md § Planned Changes](CLI/sandbox.md#planned-changes-ah-sandbox-on-every-sandbox-kind).
 - ☐ Launchers route third-party grant sessions through `route_third_party_grant`

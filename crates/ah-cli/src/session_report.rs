@@ -1443,6 +1443,7 @@ mod tests {
                 prompt: "ah claude: a held session".into(),
                 workspace_path: dir.path(),
                 workspace_provider: None,
+                continuous_snapshots: None,
                 agent: Some(ah_domain_types::AgentSoftware::Claude),
                 workers: &[],
                 priority: Default::default(),

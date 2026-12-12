@@ -612,6 +612,11 @@ mod tests {
                     "secretShielding": { "mode": "strict", "patterns": true },
                     "sudo": { "allow-dynamic": true, "allowed-commands": "apt-get *", "run-as": "root" },
                     "allowedTools": ["Read", "Edit(./report/**)"],
+                    "completionCriteria": {
+                        "requiredPaths": ["report.md"],
+                        "validator": { "argv": ["lint-report", "report.md"], "timeoutSecs": 60 },
+                        "maxAttempts": 2
+                    },
                     "agents": [
                         {
                             "agent": { "software": "claude", "version": "1.2" },

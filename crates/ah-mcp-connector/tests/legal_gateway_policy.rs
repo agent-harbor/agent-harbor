@@ -166,11 +166,8 @@ async fn the_packaged_legal_policy_passes_reads_and_refuses_deletion_drafts_and_
         ),
     };
 
-    let interceptor = Interceptor::new(
-        "docusign-pandadoc-legal",
-        policy.clone(),
-        Some(SESSION.to_string()),
-    );
+    let interceptor =
+        Interceptor::new("docusign-pandadoc-legal", policy.clone(), SESSION).expect("a session");
     let (mut agent_writes, proxy_reads) = tokio::io::duplex(1 << 20);
     let (proxy_writes, agent_reads) = tokio::io::duplex(1 << 20);
     // The connector's command line, as the built-in manifest gives it with
@@ -511,11 +508,8 @@ async fn the_packaged_legal_policies_hold_writes_by_capability() {
             assert_eq!(rule.approval_category(), Some(*bundle), "{tool}");
             assert_eq!(rule.amount_field, None, "{tool}");
         }
-        let interceptor = Interceptor::new(
-            connector.extension,
-            policy.clone(),
-            Some(SESSION.to_string()),
-        );
+        let interceptor =
+            Interceptor::new(connector.extension, policy.clone(), SESSION).expect("a session");
         let arguments = [
             connector.handler.to_string(),
             "--mode".into(),

@@ -14,7 +14,7 @@ use ah_analytics::{AnalyticsView, HeatmapSection};
 use ratatui::{prelude::*, widgets::*};
 
 use crate::theme::Theme;
-use crate::view_model::analytics_model::AnalyticsViewModel;
+use crate::view_model::analytics_model::{AnalyticsViewModel, prevented_halt_rows};
 
 /// The heatmap shading ramp (low → high occupancy).
 const HEATMAP_RAMP: [char; 5] = [' ', '░', '▒', '▓', '█'];
@@ -140,10 +140,10 @@ fn render_sections(frame: &mut Frame<'_>, view: &AnalyticsView, area: Rect, them
         &view.prevented_halts.total.to_string(),
         theme,
     ));
-    for kind in &view.prevented_halts.by_kind {
+    for row in prevented_halt_rows(&view.prevented_halts) {
         lines.push(metric_line(
-            &format!("  {}", kind.label),
-            &kind.value.to_string(),
+            &format!("  {}", row.label),
+            &row.value.to_string(),
             theme,
         ));
     }
@@ -313,8 +313,16 @@ fn section_header(lines: &mut Vec<Line>, title: &str, theme: &Theme) {
 }
 
 fn metric_line<'a>(label: &str, value: &str, theme: &Theme) -> Line<'a> {
+    // Labels share a 20-column field; a longer one (a prevented-halt leaf name
+    // from `ah_analytics::prevented_halts::leaf`) keeps one space before its
+    // value.
+    let label = if label.chars().count() < 20 {
+        format!("{label:<20}")
+    } else {
+        format!("{label} ")
+    };
     Line::from(vec![
-        Span::styled(format!("{label:<20}"), Style::default().fg(theme.muted)),
+        Span::styled(label, Style::default().fg(theme.muted)),
         Span::styled(value.to_string(), Style::default().fg(theme.text)),
     ])
 }

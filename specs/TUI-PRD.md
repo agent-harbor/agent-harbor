@@ -79,7 +79,9 @@ terminal on 2026-11-17, and the switch to the AH TUI moved to leader `Tab`. The
 post-record viewer has no leader and the `.ahr` replay viewer's leader opens only its
 popups (LRK-AREQ9), so both open the tools from their status-bar chips. _Why_: the operator's request above.
 _Observed_: pressing the key twice leaves one tool pane, focused; the tool's working
-directory is the session's workspace.
+directory is the session's workspace. A tool whose pane opens but cannot be marked, so that a
+later press cannot find it again, stays open, and the viewer says so on the status row (the tool
+opened but cannot be refocused) as well as in its log (operator, 2026-12-03).
 
 <a id="twt-areq3"></a>
 
@@ -111,14 +113,18 @@ or VM, on the same remote executor. It runs with the user's own rights, not unde
 agent's sandbox policy: it is the user's tool, opened next to the agent's work. Every
 tool runs through one entry, `ah session run <SESSION_ID> -- <command>`
 ([CLI/session.md → ah session run](CLI/session.md#ah-session-run)), which knows the
-session's runtime: a local session runs the command in its workspace directly (a snapshot
-session — its workspace a clone bound over the source path — in a path-preserving view of
-that workspace, where `sudo` is unavailable), a
+session's runtime: a local session runs the command where its agent sees the workspace
+(a session whose workspace is bound over the source path — a ZFS or Btrfs clone, or on
+Linux an AgentHarborFS branch made through the kernel transport — in the same
+path-preserving view, at the source path, where `sudo` is unavailable; any other
+AgentHarborFS session, interpose or off Linux, in the branch directory its agent works
+in, with no namespace; any other session in its workspace directly), a
 devcontainer or VM session inside the container or VM, and a remote session on its
 executor over the session's existing terminal channel (the attach WebSocket of
 [Self-Hosted-Fleet.md §3.5](Self-Hosted-Fleet.md#35-session-commands-attach-and-multiplexer-placement)),
 so no SSH details are needed. The multiplexer pane is always local; the tool runs where
-the workspace is. `ah session run` is specified but not implemented today; this is its
+the workspace is. `ah session run` runs a command in a local session today, and refuses
+remote, devcontainer and VM sessions as not supported yet; the workspace tools are its
 first required use.
 
 **Where it opens.** `workspace-tools.placement`:

@@ -421,10 +421,16 @@ pub async fn ensure_task_branch(
 
 ### Edge Cases
 
-1. **Branch already exists**: Check first, ask user or auto-resume
-2. **Dirty working directory**: Stash changes or fail with message
+1. **Branch already exists**: The launch resumes the task: it checks out the
+   existing branch without asking.
+2. **Dirty working directory**: The launch fails with a message naming the
+   uncommitted changes; nothing is stashed.
 3. **Remote branch exists**: Handle push conflicts gracefully
-4. **Worktree mode with task_id**: Coordinate with Git provider's existing worktree branch naming
+4. **Branch checked out in another worktree**: The Git provider adds its
+   worktrees detached, so only an earlier task workspace can hold the branch.
+   The launch fails naming that worktree (git's own refusal, passed through)
+   and never attaches a second workspace to the branch; the earlier workspace
+   is removed, or the task resumed there, before relaunching.
 5. **InPlace mode**: No task branch is created, so the user's own checkout never changes branch
 
 ## Testing Strategy

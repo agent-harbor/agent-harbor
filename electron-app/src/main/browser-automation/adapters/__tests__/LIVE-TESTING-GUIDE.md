@@ -180,13 +180,16 @@ The anti-detection configuration is in `live-test-utils.ts`:
 
 ```typescript
 // Anti-detection browser launch args
-const args = [
+const ANTI_DETECTION_ARGS = [
   '--disable-blink-features=AutomationControlled',
-  '--disable-dev-shm-usage',
-  '--no-sandbox',
-  // ... more flags
+  '--disable-features=AutomationControlled',
+  '--no-first-run',
+  '--disable-infobars',
 ];
 ```
+
+None of them weakens Chromium's sandbox: a live run opens a logged-in
+profile, so it never passes `--no-sandbox`.
 
 ## Troubleshooting
 

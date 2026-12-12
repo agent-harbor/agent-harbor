@@ -841,21 +841,52 @@ fn a_silence_of_an_unknown_class_records_nothing() {
 
 #[test]
 fn rate_limit_absorbed_notification_becomes_prevented_halt_event() {
-    let data = ah_core::expected_events_client::RateLimitAbsorbedData {
+    use ah_core::expected_events_client::hold_reasons;
+    let data = |reason| ah_core::expected_events_client::RateLimitAbsorbedData {
         session_id: b"sess".to_vec(),
         upstream_request_id: b"req-7".to_vec(),
         attempts: 2,
         cumulative_wait_ms: 3_000,
         received_at_ns: 42_000_000_000,
+        reason,
     };
-    match session_event_from_rate_limit_absorbed(&data) {
-        SessionEvent::ProxyRateLimitAbsorbed(event) => {
+    let held = |events: &[SessionEvent]| match events.first() {
+        Some(SessionEvent::ProxyRateLimitAbsorbed(event)) => {
             assert_eq!(event.upstream_request_id, b"req-7");
             assert_eq!(event.attempts, 2);
             assert_eq!(event.cumulative_wait_ms, 3_000);
             assert_eq!(event.timestamp, 42);
         }
         other => panic!("expected ProxyRateLimitAbsorbed, got {other:?}"),
+    };
+    // Session-Analytics M7 D2: the hold is followed by its reason.
+    for (code, reason) in [
+        (
+            hold_reasons::OVERLOAD,
+            ah_rest_api_contract::ProxyHoldReason::Overload,
+        ),
+        (
+            hold_reasons::RATE_LIMIT,
+            ah_rest_api_contract::ProxyHoldReason::RateLimit,
+        ),
+    ] {
+        let events = session_events_from_rate_limit_absorbed(&data(code));
+        held(&events);
+        match &events[1..] {
+            [SessionEvent::ProxyRateLimitAbsorbedReason(refined)] => {
+                assert_eq!(refined.upstream_request_id, b"req-7");
+                assert_eq!(refined.reason, reason);
+                assert_eq!(refined.timestamp, 42);
+            }
+            other => panic!("expected the reason after the hold, got {other:?}"),
+        }
+    }
+    // A capture that predates the reason (or sent an unknown code) records
+    // the hold alone.
+    for code in [hold_reasons::UNKNOWN, 9] {
+        let events = session_events_from_rate_limit_absorbed(&data(code));
+        held(&events);
+        assert_eq!(events.len(), 1, "{events:?}");
     }
 }
 
@@ -1124,12 +1155,16 @@ async fn the_passthrough_usage_feed_writes_each_request_once() {
     let (feed_tx, mut feed_rx) = mpsc::channel(16);
     let (sink_tx, mut sink_rx) = mpsc::channel(16);
     let stop = Arc::new(AtomicBool::new(false));
+    // The hub feed's request signal (LRC-AREQ1, "Reconnecting to the hub's
+    // stream"): told of each record the recorder ingests, and of the ending.
+    let requests = crate::live_usage_feed::LocalRequests::new();
     let task = tokio::spawn(run_passthrough_usage_feed(
         input_rx,
         Some(remote_rx),
         PassthroughFeed::new(feed_tx, None),
         Some(sink_tx),
         Arc::clone(&stop),
+        Some(requests.clone()),
     ));
     let local = record("r1", UsageSource::LocalProxy);
     input_tx.send(PassthroughUsageInput::Proxy(local.clone())).expect("send");
@@ -1165,6 +1200,12 @@ async fn the_passthrough_usage_feed_writes_each_request_once() {
     let mut live = sent.clone();
     live.sort();
     assert_eq!(live, vec!["r1 local-proxy", "r2 remote-proxy"]);
+    // The capture's record (passed on above) told the hub's feed of a
+    // request; the session has not ended.
+    tokio::time::timeout(PATIENCE, requests.next())
+        .await
+        .expect("an ingested record signals a request");
+    assert!(!requests.is_ending(), "no ending while the agent runs");
     // The agent exits: the producers close, and the transcript record no
     // proxy reported is passed on.
     stop.store(true, Ordering::SeqCst);
@@ -1174,6 +1215,10 @@ async fn the_passthrough_usage_feed_writes_each_request_once() {
         .await
         .expect("the feed ends after its drain")
         .expect("no panic");
+    assert!(
+        requests.is_ending(),
+        "the drain told the hub's feed of the ending, so that it asks now"
+    );
     while let Some(event) = sink_rx.recv().await {
         sent.push(described(&event));
     }

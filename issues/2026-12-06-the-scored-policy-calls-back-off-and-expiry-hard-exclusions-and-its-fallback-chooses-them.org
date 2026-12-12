@@ -1,0 +1,121 @@
+#+TITLE: The scored policy calls back-off and expiry hard exclusions, and its fallback chooses them
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-06
+  :observed_in: agent-harbor @ 4d38e6a35
+  :area: specs/Credentials-Management.md § Current Policy (subject to change), § Integration into selection (Composition), MAS-INV1; crates/ah-cli/src/agent/credential_selection.rs (select_via_policy)
+  :kind: contradiction
+  :severity: medium
+  :source: spec-review campaign 2026-12 (deep-think review of the account-selection-policy-s2 cluster, batch s34001), checked 2026-12-06
+  :END:
+
+* Observed
+
+  =specs/Credentials-Management.md= § Current Policy (subject to change)
+  lists back-off and expiry as hard exclusions:
+
+  #+begin_quote
+  Hard exclusions remove a candidate from consideration entirely:
+  [...]
+  - inside the health-probe back-off window (`telemetry.next_verify_after > now`)
+  - past `telemetry.expires_at`
+  #+end_quote
+
+  and, in the same section, lets the fallback choose exactly those accounts:
+
+  #+begin_quote
+  When the scored selection places nothing, `Auto` falls back to the most-recently-used account
+  among those it may still bind: below its concurrency bound and not refused by admission
+  ([§ Five-hour admission](#mas-admission), "Every binding path"), so an account in back-off or past
+  `telemetry.expires_at` can be chosen and an account at its bound never is.
+  #+end_quote
+
+  =MAS-INV1= says a later stage "only reorders what the earlier stages
+  left; it never adds a candidate", and § Integration into selection,
+  Composition, stage 1 (which holds "the hard exclusions of `Auto`") says
+  "Nothing after this stage adds a candidate." The fallback adds back
+  accounts that stage 1 removed.
+
+  The code does what the fallback sentence says: =select_via_policy=
+  builds the fallback pool as =active_accounts= filtered by =may_bind=
+  (admission and the concurrency bound only), not by
+  =ah_credentials::selection::passes_hard_exclusions= (status, back-off,
+  expiry). The test =test_auto_falls_back_to_mru_when_policy_excludes_every_candidate=
+  asserts the fallback over accounts that are all in back-off.
+
+  The review's concrete trigger (the fallback binding an account above its
+  concurrency cap) no longer applies: commit =a4d47d8a6= bounded the
+  fallback below each account's bound, and the code and the test
+  =the_most_recently_used_fallback_keeps_the_cap= agree. What remains is
+  the contradiction for back-off and expiry.
+
+* Expected
+
+  One rule. Either back-off and a past =telemetry.expires_at= are hard
+  exclusions and the fallback never reaches them, or they only keep an
+  account out of the scored ranking and the fallback is their last resort.
+  Which one is an operator decision: question =Q-s34001-1= of the
+  spec-review campaign (options, consequences and drafted wording there).
+  The recommended option keeps today's behaviour and moves the two
+  conditions out of the hard-exclusion list.
+
+* Evidence
+
+  Measured by a search of the documents and the code at agent-harbor
+  =4d38e6a35= (=origin/agents=); no program was run.
+
+  #+begin_example
+  $ grep -n 'Hard exclusions remove a candidate\|inside the health-probe back-off window\|^- past `telemetry.expires_at`\|so an account in back-off or past\|`telemetry.expires_at` can be chosen\|Nothing after this stage adds a candidate' specs/Credentials-Management.md
+  1554:Hard exclusions remove a candidate from consideration entirely:
+  1558:- inside the health-probe back-off window (`telemetry.next_verify_after > now`)
+  1559:- past `telemetry.expires_at`
+  1607:([§ Five-hour admission](#mas-admission), "Every binding path"), so an account in back-off or past
+  1608:`telemetry.expires_at` can be chosen and an account at its bound never is. The choice is surfaced
+  4403:   rule 1 below. Nothing after this stage adds a candidate.
+  $ grep -n 'let below\|select_most_recently_used(&best' crates/ah-cli/src/agent/credential_selection.rs
+  1049:    let below: Vec<Account> = active_accounts.iter().filter(|a| may_bind(a)).cloned().collect();
+  1056:        let fallback = select_most_recently_used(&best_preferred_tier(&below, repo_policy))?;
+  #+end_example
+
+  =ScoredRun::may_bind= (same file) is =self.refusal(account).is_none()=,
+  and =refusal= checks only the admission refusal and
+  =within_new_binding_bound=. =passes_hard_exclusions=
+  (=crates/ah-credentials/src/selection.rs=) rejects status other than
+  =Active=, =next_verify_after > now= and =now >= expires_at=; the fallback
+  does not call it.
+
+  An independent reader upheld the finding in part: the concurrency-cap
+  part is already fixed (=a4d47d8a6=); back-off and expiry hold; a
+  non-active =AccountStatus= is removed before selection by
+  =launch_usable_accounts= (=crates/ah-cli/src/agent/account_resolution.rs=);
+  a non-active standing is excluded nowhere yet, which milestone MRP16
+  (=milestones/2026-11-15-Model-Access-And-Reserve-Planning.milestones.org=,
+  "the load fallback never binds it") already plans. The reader rated it
+  medium (a contradiction in the text, with matching code), not the
+  review's high.
+
+  Searched =issues/= (live, and history with =git log -i -S= for "hard
+  exclusion", "most-recently-used", "next_verify_after"): no record of this
+  contradiction. Related, not a duplicate, below.
+
+* Suggested direction
+
+  Option A of =Q-s34001-1= (a spec edit only): hard exclusions are status,
+  standing and the concurrency bound; back-off and a past =expires_at= keep
+  an account out of the scored ranking and leave it to the fallback. Its
+  trade-off: an account in a spurious back-off still serves a launch when
+  nothing else can. Option B makes the fallback filter by
+  =passes_hard_exclusions= and sends such a launch to "When no account
+  passes"; it would stop the host of the related issue from launching
+  until what =expires_at= records is fixed.
+
+* Related
+
+  - =issues/2026-11-13-the-scored-account-policy-excludes-every-claude-candidate-and-falls-back-to-most-recently-used.org=:
+    =telemetry.expires_at= records a refreshable access token's expiry, so
+    the fallback is what kept that host launching.
+  - Milestone MRP16 (standing at stage 1 and in the fallback).
+  - =specs/Credentials-Management.md= § Five-hour admission, "Every
+    binding path" and "When no account passes".

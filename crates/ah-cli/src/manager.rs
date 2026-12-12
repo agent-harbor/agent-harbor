@@ -139,6 +139,21 @@ pub struct ManagerTuiArgs {
     /// nothing.
     #[arg(long)]
     pub print_seed: bool,
+    /// Run the Manager, and every fork of it at events, without a sandbox.
+    /// The default is the workspace's `[manager_agent.seed] sandbox`, else
+    /// the local sandbox with the network allowed.
+    #[arg(long)]
+    pub no_sandbox: bool,
+    /// The stored account the Manager and every fork of it run on, as
+    /// `ah claude --account` takes it. Default: in local mode one account the
+    /// selection policy chooses before the Manager starts; in remote mode the
+    /// fleet proxy's choice.
+    #[arg(long, value_name = "NAME", conflicts_with = "accounts_strategy")]
+    pub account: Option<String>,
+    /// The selection strategy for that choice, as `ah claude
+    /// --accounts-strategy` takes it.
+    #[arg(long = "accounts-strategy", value_name = "STRATEGY")]
+    pub accounts_strategy: Option<ah_credentials::SelectionStrategy>,
 }
 
 /// `ah manager journal`.
@@ -172,7 +187,11 @@ impl ManagerTuiArgs {
             role_prompt: &role_prompt,
             env: &env,
         };
-        let seed = assembly::assemble(&config, &ctx)?;
+        let mut seed = assembly::assemble(&config, &ctx)?;
+        if self.no_sandbox {
+            seed.sandbox = ah_domain_types::manager_feed_launch::ManagerSandbox::Disabled;
+        }
+        seed.account = self.account.clone();
         if self.print_seed {
             // Variable names only: their values may be private.
             print_json_value(serde_json::json!({
@@ -182,11 +201,29 @@ impl ManagerTuiArgs {
                 "watches": seed.watches,
                 "inheritedEnv": seed.env.keys().collect::<Vec<_>>(),
                 "operatorEnv": seed.operator_env.keys().collect::<Vec<_>>(),
+                "sandbox": seed.sandbox.as_str(),
             }))?;
             return Ok(());
         }
         use anyhow::Context as _;
         let cwd = std::env::current_dir().context("the current directory")?;
+        // One account for S and every fork (Manager-Agent.md § The seed
+        // script, "One account"), chosen before S starts unless named.
+        if seed.account.is_none() {
+            use crate::agent::launch_credentials::{
+                SeededLaunchAccount, choose_seeded_launch_account,
+            };
+            match choose_seeded_launch_account(&cwd, self.accounts_strategy).await? {
+                SeededLaunchAccount::Chosen(account) => {
+                    eprintln!("ah manager tui: the Manager runs on the stored account {account}");
+                    seed.account = Some(account);
+                }
+                SeededLaunchAccount::RemoteMode => {}
+                SeededLaunchAccount::NoStoredAccount => eprintln!(
+                    "ah manager tui: no stored Claude account; the Manager keeps Claude Code's own login"
+                ),
+            }
+        }
         let state_root = ah_domain_types::workspace::ah_state_base_dir()
             .ok_or_else(|| anyhow::anyhow!("no Agent Harbor state directory (HOME unset?)"))?;
         let conversation = uuid::Uuid::new_v4().hyphenated().to_string();

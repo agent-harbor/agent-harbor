@@ -88,6 +88,91 @@ pub fn layered_claim_lifetime(provenance: &Provenance) -> Result<Option<std::tim
         .map(|(_, ClaimLifetime(lifetime))| lifetime))
 }
 
+/// The environment variable that sets `manager.acting-lifetime`.
+pub const MANAGER_ACTING_LIFETIME_ENV_VAR: &str = "AH_MANAGER_ACTING_LIFETIME";
+
+const MANAGER_ACTING_LIFETIME_SETTING: LayeredSetting = LayeredSetting {
+    env_var: MANAGER_ACTING_LIFETIME_ENV_VAR,
+    env_key: "manager-acting-lifetime",
+    env_label: "Manager acting lifetime",
+    file_key: "manager.acting-lifetime",
+    file_label: "[manager] acting-lifetime",
+    expected: "a duration above zero such as 1h",
+};
+
+/// A `manager.acting-lifetime` value: a duration in the configuration
+/// syntax, above zero. It is a cache lifetime, the one the evaluation
+/// scheduler's acting point is measured from, and no cache lives for no
+/// time. A lifetime at or below the one-minute fire margin is valid: the
+/// Manager then acts on an item as it enters the inbox.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ActingLifetime(std::time::Duration);
+
+impl std::str::FromStr for ActingLifetime {
+    type Err = String;
+
+    fn from_str(raw: &str) -> std::result::Result<Self, Self::Err> {
+        match ah_config_types::duration::parse_config_duration(raw) {
+            Ok(lifetime) if lifetime.is_zero() => {
+                Err("an acting lifetime must be above zero".to_string())
+            }
+            Ok(lifetime) => Ok(Self(lifetime)),
+            Err(error) => Err(format!("{raw:?} is not a duration such as 1h: {error}")),
+        }
+    }
+}
+
+/// `manager.acting-lifetime` as the precedence chain resolved it (the
+/// `--config` file, `AH_MANAGER_ACTING_LIFETIME`, then the repo-user, repo,
+/// user and system `[manager] acting-lifetime`); `None` when no layer sets
+/// it, and the 1-hour default applies. A value that is not a duration, or is
+/// zero, is an error naming its layer.
+pub fn layered_acting_lifetime(provenance: &Provenance) -> Result<Option<std::time::Duration>> {
+    Ok(MANAGER_ACTING_LIFETIME_SETTING
+        .effective::<ActingLifetime>(provenance)?
+        .map(|(_, ActingLifetime(lifetime))| lifetime))
+}
+
+/// The environment variable that sets `manager.acting-bias`.
+pub const MANAGER_ACTING_BIAS_ENV_VAR: &str = "AH_MANAGER_ACTING_BIAS";
+
+const MANAGER_ACTING_BIAS_SETTING: LayeredSetting = LayeredSetting {
+    env_var: MANAGER_ACTING_BIAS_ENV_VAR,
+    env_key: "manager-acting-bias",
+    env_label: "Manager acting bias",
+    file_key: "manager.acting-bias",
+    file_label: "[manager] acting-bias",
+    expected: "a number from 0.0 to 1.0 such as 0.5",
+};
+
+/// A `manager.acting-bias` value: an autonomy bias, a number from 0.0 to
+/// 1.0 inclusive, the range the autonomy curve takes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ActingBias(f64);
+
+impl std::str::FromStr for ActingBias {
+    type Err = String;
+
+    fn from_str(raw: &str) -> std::result::Result<Self, Self::Err> {
+        match raw.trim().parse::<f64>() {
+            Ok(bias) if (0.0..=1.0).contains(&bias) => Ok(Self(bias)),
+            Ok(_) => Err(format!("an acting bias must be from 0.0 to 1.0, not {raw}")),
+            Err(error) => Err(format!("{raw:?} is not a number such as 0.5: {error}")),
+        }
+    }
+}
+
+/// `manager.acting-bias` as the precedence chain resolved it (the
+/// `--config` file, `AH_MANAGER_ACTING_BIAS`, then the repo-user, repo, user
+/// and system `[manager] acting-bias`, written as a TOML number or a
+/// string); `None` when no layer sets it, and the 0.5 default applies. A
+/// value that is not a number from 0.0 to 1.0 is an error naming its layer.
+pub fn layered_acting_bias(provenance: &Provenance) -> Result<Option<f64>> {
+    Ok(MANAGER_ACTING_BIAS_SETTING
+        .effective_count::<ActingBias>(provenance)?
+        .map(|(_, ActingBias(bias))| bias))
+}
+
 /// The environment variable that sets `manager.account`.
 pub const MANAGER_ACCOUNT_ENV_VAR: &str = "AH_MANAGER_ACCOUNT";
 
@@ -678,6 +763,122 @@ mod tests {
             minutes(20),
             "the environment beats the user file"
         );
+    }
+
+    /// The acting lifetime's and acting bias's layers through the real
+    /// loader: the user file's `[manager]` body, and
+    /// `AH_MANAGER_ACTING_LIFETIME` / `AH_MANAGER_ACTING_BIAS`.
+    fn acting(
+        dir: &Path,
+        user: &str,
+        lifetime_env: Option<&str>,
+        bias_env: Option<&str>,
+    ) -> (Result<Option<std::time::Duration>>, Result<Option<f64>>) {
+        let paths = config_core::paths::Paths {
+            system: write(dir, "system", &body(None, None)),
+            user: write(dir, "user", user),
+            repo: None,
+            repo_user: None,
+            cli_config: None,
+        };
+        let _env = crate::test_env::EnvSnapshot::take();
+        for (var, value) in [
+            (MANAGER_ACTING_LIFETIME_ENV_VAR, lifetime_env),
+            (MANAGER_ACTING_BIAS_ENV_VAR, bias_env),
+        ] {
+            match value {
+                Some(value) => unsafe { std::env::set_var(var, value) },
+                None => unsafe { std::env::remove_var(var) },
+            }
+        }
+        let resolved = config_core::load_all(&paths, None).expect("load layers");
+        assert!(
+            resolved.layer_errors.is_empty(),
+            "every layer must load with [manager] acting keys: {:?}",
+            resolved.layer_errors
+        );
+        (
+            layered_acting_lifetime(&resolved.provenance),
+            layered_acting_bias(&resolved.provenance),
+        )
+    }
+
+    /// `manager.acting-lifetime` and `manager.acting-bias` are read from the
+    /// files and the environment, the environment above the user file; the
+    /// bias as a TOML number or a string. Unset, they are left to the 1-hour
+    /// and 0.5 defaults.
+    ///
+    /// @tag inbox-prioritization
+    /// @spec specs/Configuration.md#manager-section
+    #[test]
+    #[serial_test::serial(env)]
+    fn test_the_acting_keys_follow_the_precedence_chain() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = dir.path();
+        let (lifetime, bias) = acting(dir, &body(None, None), None, None);
+        assert_eq!(lifetime.unwrap(), None);
+        assert_eq!(bias.unwrap(), None);
+        let user = "[manager]\nacting-lifetime = \"5m\"\nacting-bias = 0.75\n";
+        let (lifetime, bias) = acting(dir, user, None, None);
+        assert_eq!(
+            lifetime.unwrap(),
+            Some(std::time::Duration::from_secs(300)),
+            "the user file"
+        );
+        assert_eq!(bias.unwrap(), Some(0.75), "the user file, as a number");
+        let (lifetime, bias) = acting(dir, user, Some("30s"), Some("1"));
+        assert_eq!(
+            lifetime.unwrap(),
+            Some(std::time::Duration::from_secs(30)),
+            "the environment beats the user file"
+        );
+        assert_eq!(
+            bias.unwrap(),
+            Some(1.0),
+            "the environment beats the user file"
+        );
+        let (_, bias) = acting(dir, "[manager]\nacting-bias = \"0\"\n", None, None);
+        assert_eq!(bias.unwrap(), Some(0.0), "a string, at the range's end");
+    }
+
+    /// A zero acting lifetime, one that is not a duration, and an acting
+    /// bias outside 0.0..=1.0 or not a number are refused, naming their
+    /// layer.
+    ///
+    /// @tag inbox-prioritization
+    /// @spec specs/Configuration.md#manager-section
+    #[test]
+    #[serial_test::serial(env)]
+    fn test_a_bad_acting_lifetime_or_bias_names_its_layer() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = dir.path();
+        for (user, env, layer) in [
+            ("[manager]\nacting-lifetime = \"0s\"\n", None, "user"),
+            ("[manager]\nacting-lifetime = \"soon\"\n", None, "user"),
+            ("ui = \"tui\"\n", Some("0"), "AH_MANAGER_ACTING_LIFETIME"),
+        ] {
+            let error = acting(dir, user, env, None).0.expect_err("refused");
+            let message = format!("{error:#}");
+            assert!(
+                message.contains("acting-lifetime") || message.contains("acting lifetime"),
+                "{message}"
+            );
+            assert!(message.contains(layer), "{message}");
+        }
+        for (user, env, layer) in [
+            ("[manager]\nacting-bias = 1.5\n", None, "user"),
+            ("[manager]\nacting-bias = -0.1\n", None, "user"),
+            ("[manager]\nacting-bias = \"half\"\n", None, "user"),
+            ("ui = \"tui\"\n", Some("NaN"), "AH_MANAGER_ACTING_BIAS"),
+        ] {
+            let error = acting(dir, user, None, env).1.expect_err("refused");
+            let message = format!("{error:#}");
+            assert!(
+                message.contains("acting-bias") || message.contains("acting bias"),
+                "{message}"
+            );
+            assert!(message.contains(layer), "{message}");
+        }
     }
 
     /// The account's layers through the real loader: the user file's

@@ -1,0 +1,18 @@
+launch arguments:
+environment:
+  SAC_M7_PROBE=on
+default model: (none)
+files:
+managed-home settings merged key by key:
+report:
+  effort | unsupported | unverified: `defaultModelThinking.effort` is checked only after login
+  env.SAC_M7_PROBE | delivered | SAC_M7_PROBE set in the agent's environment
+  context.ignore /secrets/ | unsupported | MiniMax Code has no ignore file and no path-scoped deny rule
+  context.ignore *.pem | unsupported | MiniMax Code has no ignore file and no path-scoped deny rule
+  context.respect-gitignore | unsupported | unverified: Session-Settings.md records no native form of respect-gitignore for this agent
+  telemetry | unsupported | unverified: only `dataContribution.enabled` and `MCODE_DISABLE_EVAL_CAPTURE` exist
+  auto-memory | unsupported | unverified: `memory.enabled` and `beta.autoMemory` are checked only after login
+  commit-attribution | delivered | holds with no setting: the agent adds no attribution to its commits
+  ui.theme | unsupported | unverified: the bundle has only theme ids `<name>/light` and `<name>/dark`; which name, and whether the value is accepted, is checked only after login
+  ui.notifications | unsupported | unverified: `tui.notifications` is checked only after login
+  ui.status-line | unsupported | unverified: `tui.customStatusLine.command` is checked only after login

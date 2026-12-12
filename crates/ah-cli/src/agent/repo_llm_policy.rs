@@ -261,6 +261,68 @@ impl LaunchRepoPolicy {
     }
 }
 
+/// The workspace facts of a launch whose working directory is `start`
+/// (`specs/Credentials-Management.md`, "History exposure, in general" and
+/// "What the record holds, and how it grows"): the repositories the
+/// workspace includes, parked or not, and whether the session's view is a
+/// subset of it. The launch records them on the session's exposure record
+/// beside the exposure set, whether or not any policy layer restricts the
+/// workspace, so they are read here with no regard to policy.
+///
+/// The repositories are the workspace's members as the policy resolution
+/// identifies them ([`launch_policy_inputs`]: membership-file ids, else
+/// directory names): those present in the view, those parked in
+/// `<root>/.ah-parked/`, and those the membership file lists that are not
+/// in the view at all (a Manager's manifest-only triage root holds the
+/// manifest and no member). The view is a subset when one of them is parked
+/// or absent. The workspace root is `start`'s detected workspace
+/// (`ah_core::workspace::detect_workspace`); a directory holding a
+/// membership file and no repository (the triage root) is its own. A launch
+/// outside any workspace includes no repository and its view is whole.
+///
+/// Reading the workspace never fails the launch: an unreadable membership
+/// file or parking directory is logged and read as absent, which the facts
+/// then describe.
+pub fn launch_workspace_facts(start: &Path) -> ah_domain_types::WorkspaceFacts {
+    let root = match ah_core::workspace::detect_workspace(start) {
+        Some(workspace) => canonical(&workspace.root),
+        None if start.join(DEFAULT_MEMBERSHIP_PATH).is_file() => canonical(start),
+        None => return ah_domain_types::WorkspaceFacts::default(),
+    };
+    let membership = read_membership(&root).unwrap_or_else(|error| {
+        tracing::warn!(
+            root = %root.display(),
+            "The workspace facts are recorded without the membership file: {error:#}"
+        );
+        None
+    });
+    let parked = parked_repositories(&root).unwrap_or_else(|error| {
+        tracing::warn!(
+            root = %root.display(),
+            "The workspace facts are recorded without the parking directory: {error}"
+        );
+        BTreeSet::new()
+    });
+    let members = workspace_members(&root, membership.as_ref(), &parked);
+    let mut view_is_subset = members.iter().any(|member| parked.contains(&member.id));
+    let mut repositories: Vec<String> = Vec::with_capacity(members.len());
+    for member in &members {
+        if !repositories.contains(&member.id) {
+            repositories.push(member.id.clone());
+        }
+    }
+    for id in membership.iter().flat_map(|membership| membership.repositories.keys()) {
+        if !repositories.contains(id) {
+            repositories.push(id.clone());
+            view_is_subset = true;
+        }
+    }
+    ah_domain_types::WorkspaceFacts {
+        repositories,
+        view_is_subset,
+    }
+}
+
 /// The repository LLM policy inputs of a launch whose working directory is
 /// `start`, or `None` when no policy applies: `start` is in no workspace, or
 /// nothing in its configuration or its members' configuration mentions a
@@ -1415,5 +1477,172 @@ mod tests {
             line.contains("WARN") && line.contains("account=lone"),
             "{line}"
         );
+    }
+
+    /// FM2 Spec Changes record 23: a launch's workspace facts are the
+    /// repositories the workspace includes, parked or not, and whether its
+    /// view is a subset of it, read whether or not any policy restricts the
+    /// workspace. Here no layer mentions a policy (so the launch resolves
+    /// none), and the facts are still read: the whole view first, then with
+    /// one member parked (still included, the view now a subset). Outside any
+    /// workspace a launch includes nothing. A Manager's manifest-only triage
+    /// root, which holds the manifest and no member, includes every member
+    /// the manifest lists and its view is a subset.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn test_launch_workspace_facts_are_read_whether_or_not_a_policy_applies() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        let log = ah_credentials::test_utils::TestLog::new(
+            "test_launch_workspace_facts_are_read_whether_or_not_a_policy_applies",
+        );
+        let ah_home = tempfile::tempdir().expect("ah home");
+        std::env::set_var("AH_HOME", ah_home.path());
+        let credentials = CredentialsConfig {
+            ah_home_override: Some(ah_home.path().to_path_buf()),
+            ..CredentialsConfig::default()
+        };
+        let workspace = tempfile::tempdir().expect("workspace");
+        let root = dunce::canonicalize(workspace.path()).expect("canonical root");
+        std::fs::create_dir_all(root.join(".ah-workspace")).expect("marker");
+        for member in ["repo-api", "repo-docs"] {
+            std::fs::create_dir_all(root.join(member).join(".git")).expect("member");
+        }
+        let start = root.join("repo-api");
+        assert!(
+            launch_policy_inputs(
+                &start,
+                &credentials,
+                Vec::new(),
+                SessionRole::Implementation
+            )
+            .await
+            .expect("inputs")
+            .is_none(),
+            "no layer mentions a repository LLM policy"
+        );
+        let whole = launch_workspace_facts(&start);
+        log.append(format!("whole view: {whole:?}"));
+        assert_eq!(
+            whole,
+            ah_domain_types::WorkspaceFacts {
+                repositories: vec!["repo-api".to_string(), "repo-docs".to_string()],
+                view_is_subset: false,
+            }
+        );
+
+        ah_execution_profiles::park_repositories(&root, &["repo-docs"]).expect("park");
+        let reduced = launch_workspace_facts(&start);
+        log.append(format!("with repo-docs parked: {reduced:?}"));
+        assert_eq!(
+            reduced,
+            ah_domain_types::WorkspaceFacts {
+                repositories: vec!["repo-api".to_string(), "repo-docs".to_string()],
+                view_is_subset: true,
+            }
+        );
+
+        let elsewhere = tempfile::tempdir().expect("elsewhere");
+        assert_eq!(
+            launch_workspace_facts(elsewhere.path()),
+            ah_domain_types::WorkspaceFacts::default()
+        );
+
+        let (_membership, membership_root, _) = membership_workspace(ah_home.path()).await;
+        let triage = tempfile::tempdir().expect("triage root");
+        prepare_manifest_only_triage_root(&membership_root, triage.path()).expect("triage root");
+        let triage_facts = launch_workspace_facts(triage.path());
+        log.append(format!("triage root: {triage_facts:?}"));
+        assert_eq!(
+            triage_facts,
+            ah_domain_types::WorkspaceFacts {
+                repositories: vec![
+                    "company-a".to_string(),
+                    "personal".to_string(),
+                    "shared-oss".to_string(),
+                ],
+                view_is_subset: true,
+            }
+        );
+    }
+
+    /// FM2 Spec Changes record 23, through the launch's own recording
+    /// (`LaunchAccountAffinity`): a launch in a workspace with `personal`
+    /// parked records the workspace facts (every member, `personal`
+    /// included, and a view that is a subset) beside the exposure set, which
+    /// holds the governed repositories only, so the parked repository does
+    /// not narrow which accounts may take the session over. No mocks: a real
+    /// SQLite daemon database and the production policy resolution.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn test_a_launch_records_its_workspace_facts_beside_the_exposure_set() {
+        use crate::agent::session_affinity::{LaunchAccountAffinity, provider_of};
+        let _env = crate::test_env::EnvSnapshot::take();
+        let log = ah_credentials::test_utils::TestLog::new(
+            "test_a_launch_records_its_workspace_facts_beside_the_exposure_set",
+        );
+        let ah_home = tempfile::tempdir().expect("ah home");
+        let (_workspace, root, credentials) = membership_workspace(ah_home.path()).await;
+        ah_execution_profiles::park_repository_at(
+            &root,
+            "personal",
+            Path::new("personal-checkout"),
+        )
+        .expect("park");
+        let start = root.join("libs/company-a");
+        let resolved = resolve_launch_repo_policy(&start, &credentials)
+            .await
+            .expect("resolves")
+            .expect("a policy applies");
+
+        let db_dir = tempfile::tempdir().expect("db dir");
+        let db_path = db_dir.path().join("daemon.sqlite");
+        let db =
+            ah_local_db::Database::open_sqlite_path(&db_path, &ah_local_db::PoolConfig::default())
+                .await
+                .expect("daemon database");
+        let tenant = ah_local_db::TenantContext::default();
+        let store = ah_local_db::SessionStore::for_database(&db, &tenant);
+        store
+            .insert(&ah_local_db::SessionRecord::new(
+                "r23b-launch",
+                "provisioning",
+                "2026-12-07T08:00:00Z",
+            ))
+            .await
+            .expect("the session row");
+        let launch =
+            LaunchAccountAffinity::open(Some(db_path.as_path()), Some("r23b-launch")).await;
+        let record = launch.record().await.expect("the launch reads its row");
+        launch.record_workspace_facts(&record, &launch_workspace_facts(&start)).await;
+        let account = ah_credentials::Account::new(
+            "company-a-claude".to_string(),
+            ah_credentials::AgentSoftware::Claude,
+        );
+        assert!(provider_of(&account).is_some());
+        launch
+            .record_launch(&record, &account, Some(resolved.policy()), &[])
+            .await
+            .expect("the launch records its binding");
+
+        let row = store.get("r23b-launch").await.expect("read").expect("row");
+        log.append(format!("row: {row:?}"));
+        assert_eq!(
+            row.workspace_facts,
+            Some(ah_domain_types::WorkspaceFacts {
+                repositories: vec![
+                    "company-a".to_string(),
+                    "personal".to_string(),
+                    "shared-oss".to_string(),
+                ],
+                view_is_subset: true,
+            }),
+            "the facts name the parked repository"
+        );
+        assert_eq!(
+            row.history_exposed_repositories,
+            vec!["company-a".to_string(), "shared-oss".to_string()],
+            "the exposure set is GovernedRepos(S): the parked repository is not in it"
+        );
+        assert_eq!(row.associated_account.as_deref(), Some("company-a-claude"));
     }
 }

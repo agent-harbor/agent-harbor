@@ -379,6 +379,7 @@ async fn retire_if_due(
         state.session_store.as_ref(),
         state.config.recordings_dir.as_deref(),
         &session.id,
+        "budget_pause_retire",
     )
     .await;
     let Some(pause) = WaitFold::of(&history)
@@ -439,6 +440,7 @@ pub async fn handle_trip(state: &AppState, trip: &BudgetTrip) -> anyhow::Result<
         state.session_store.as_ref(),
         state.config.recordings_dir.as_deref(),
         &trip.session_id,
+        "budget_pause_trip",
     )
     .await;
     let Some(pause) = WaitFold::of(&history)

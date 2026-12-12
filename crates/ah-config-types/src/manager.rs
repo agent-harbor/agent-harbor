@@ -208,6 +208,23 @@ pub struct ManagerSeedConfig {
     /// event's fork, which run unwatched.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub operator_env: Vec<String>,
+    /// How the baseline and every fork of it are sandboxed: `local` (the
+    /// default) is the local sandbox with the network allowed, `none` turns
+    /// the sandbox off (operator ruling 2026-12-04). `ah manager tui
+    /// --no-sandbox` overrides it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<ManagerSeedSandbox>,
+}
+
+/// `[manager_agent.seed] sandbox`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum ManagerSeedSandbox {
+    /// The local sandbox with the network allowed.
+    #[default]
+    Local,
+    /// No sandbox.
+    None,
 }
 
 /// One watch: a command the operator's fork runs under its stream-watching

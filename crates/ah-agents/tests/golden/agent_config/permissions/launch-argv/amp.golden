@@ -1,0 +1,8 @@
+== interactive
+program <bin>/amp
+arg --dangerously-allow-all
+== prompt
+program <bin>/amp
+arg --execute
+arg say ok
+arg --dangerously-allow-all

@@ -66,11 +66,16 @@ export function ActiveCall(props: ActiveCallProps): JSX.Element {
       releaseAnswerMicrophone();
     },
   });
-  const media = props.services.startMedia?.(answered.callId, why => {
-    // The media went away: the hub ends the call (`client_closed`) and its
-    // stream says so; a microphone that failed is hung up from here.
-    if (why === 'microphone_failed') void vm.hangUp();
-  });
+  // The call captures from the microphone the answer opened (asked once).
+  const media = props.services.startMedia?.(
+    answered.callId,
+    why => {
+      // The media went away: the hub ends the call (`client_closed`) and its
+      // stream says so; a microphone that failed is hung up from here.
+      if (why === 'microphone_failed') void vm.hangUp();
+    },
+    answered.microphone,
+  );
   held.media = media;
   if (!media) releaseAnswerMicrophone();
   // The activation mode drives which frames go up; it is remembered per browser.
@@ -137,14 +142,24 @@ export function ActiveCall(props: ActiveCallProps): JSX.Element {
           when={props.barMount?.()}
           fallback={
             <div class="fixed inset-x-0 bottom-0 z-40" data-testid="active-call-bar">
-              <CallBar vm={vm} microphone={microphone()} onOpen={() => setCollapsed(false)} />
+              <CallBar
+                vm={vm}
+                microphone={microphone()}
+                onOpen={() => setCollapsed(false)}
+                onToggleMute={activation ? () => activation.toggle() : undefined}
+              />
             </div>
           }
         >
           {mount => (
             <Portal mount={mount()}>
               <div data-testid="active-call-bar">
-                <CallBar vm={vm} microphone={microphone()} onOpen={() => setCollapsed(false)} />
+                <CallBar
+                  vm={vm}
+                  microphone={microphone()}
+                  onOpen={() => setCollapsed(false)}
+                  onToggleMute={activation ? () => activation.toggle() : undefined}
+                />
               </div>
             </Portal>
           )}

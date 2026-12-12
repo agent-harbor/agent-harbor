@@ -15,7 +15,8 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use ah_config_types::manager::{ManagerAgentConfig, ManagerSeedWatch};
+use ah_config_types::manager::{ManagerAgentConfig, ManagerSeedSandbox, ManagerSeedWatch};
+use ah_domain_types::manager_feed_launch::ManagerSandbox;
 use ah_domain_types::manager_seed::{
     SEED_AGENT_CLAUDE, SEED_SCRIPT_VERSION, SeedCall, SeedHandoff, SeedScript, SeedStep,
 };
@@ -57,6 +58,14 @@ pub struct SeedAssembly {
     /// that are set. Never part of the launch configuration the baseline and
     /// the event forks share.
     pub operator_env: BTreeMap<String, String>,
+    /// How the baseline and every fork are sandboxed (`[manager_agent.seed]
+    /// sandbox`; the local sandbox with the network allowed unless it says
+    /// `none`; operator ruling 2026-12-04).
+    pub sandbox: ManagerSandbox,
+    /// The one stored account the baseline and every fork run on
+    /// (`ah manager tui --account`, or the selection policy's choice).
+    /// `None`: no account is pinned.
+    pub account: Option<String>,
 }
 
 /// Where the launch is. Not `Debug`: it borrows the launching environment as
@@ -329,6 +338,11 @@ pub fn assemble(config: &ManagerAgentConfig, ctx: &LaunchContext<'_>) -> Result<
         .filter_map(|name| (ctx.env)(name).map(|value| (name.clone(), value)))
         .collect();
 
+    let sandbox = match config.seed.sandbox.unwrap_or_default() {
+        ManagerSeedSandbox::Local => ManagerSandbox::LocalWithNetwork,
+        ManagerSeedSandbox::None => ManagerSandbox::Disabled,
+    };
+
     Ok(SeedAssembly {
         script,
         system_prompt,
@@ -336,6 +350,8 @@ pub fn assemble(config: &ManagerAgentConfig, ctx: &LaunchContext<'_>) -> Result<
         watches,
         env,
         operator_env,
+        sandbox,
+        account: None,
     })
 }
 

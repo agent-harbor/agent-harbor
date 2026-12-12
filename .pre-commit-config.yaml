@@ -281,6 +281,25 @@ repos:
         pass_filenames: false
         stages: [pre-commit, pre-push, manual]
 
+      - id: windows-path-length
+        name: tracked paths fit the Windows runners' MAX_PATH
+        # Git for Windows on the self-hosted runners cannot check out a path
+        # past MAX_PATH, and a single long issue file name stopped every
+        # Windows job (release dry run 47466000352). The limit and its
+        # arithmetic are in the script.
+        entry: python3 scripts/hooks/check_path_length.py
+        language: system
+        always_run: true
+        pass_filenames: false
+        stages: [pre-commit, pre-push, manual]
+
+      - id: windows-path-length-tests
+        name: verify the Windows path-length check
+        entry: python3 scripts/hooks/test_check_path_length.py
+        language: system
+        files: ^scripts/hooks/(?:check|test_check)_path_length\.py$
+        pass_filenames: false
+
       - id: tpwi-ledger-citations
         name: TPWI ledger citations resolve to their parts
         # M14 residual 10 split the campaign ledger into an index plus six
@@ -615,6 +634,30 @@ repos:
         files: ^(?:Justfile|\.pre-commit-config\.yaml|scripts/(?:test_just_variadic_args\.py|nix-env\.sh))$
         pass_filenames: false
 
+      # The clippy hook sets a variable that works around a toolchain bug
+      # (scripts/hooks/clippy-lint-args.sh). This hook rebuilds a two-crate
+      # probe workspace with the hook's arguments whenever the toolchain pin or
+      # the workaround changes, and prints a WARNING when the toolchain no
+      # longer needs the workaround or the workaround no longer matches. It
+      # never fails: `verbose` is what makes its output visible.
+      - id: clippy-depinfo-workaround-check
+        name: warn when the clippy dep-info workaround is stale
+        entry: bash scripts/hooks/check-clippy-depinfo-workaround.sh
+        language: system
+        files: ^(?:flake\.(?:nix|lock)|nix/package-sets/rust-toolchain\.nix|rust-toolchain(?:\.toml)?|\.pre-commit-config\.yaml|scripts/hooks/(?:clippy-lint-args|check-clippy-depinfo-workaround)\.sh)$
+        pass_filenames: false
+        verbose: true
+
+      - id: verify-clippy-depinfo-workaround
+        name: verify the clippy dep-info workaround detector
+        # Runs the real toolchain on the probe workspace: the detector must
+        # stay quiet with the hook's workaround, and warn for a wrong value
+        # and for a dep-info that records CLIPPY_ARGS.
+        entry: just test-clippy-depinfo-workaround
+        language: system
+        files: ^(?:Justfile|flake\.(?:nix|lock)|nix/package-sets/rust-toolchain\.nix|\.pre-commit-config\.yaml|scripts/(?:hooks/(?:clippy-lint-args|check-clippy-depinfo-workaround)\.sh|test_check_clippy_depinfo_workaround\.py))$
+        pass_filenames: false
+
       # ========================================================================
       # Rust linting
       # ========================================================================
@@ -753,8 +796,19 @@ repos:
           # CARGO_TARGET_DIR is inherited from the dev shell (one per checkout,
           # nix/devshell.nix), so these runs share artefacts with each other and
           # with the clippy runs a developer starts by hand.
+          #
+          # The clippy arguments come from scripts/hooks/clippy-lint-args.sh,
+          # together with a workaround derived from them for toolchain 1.94.1
+          # (e408947bf): under --no-deps it records them in the dep-info of a
+          # non-primary path dependency as the variable `linux`, so every run
+          # re-checks that crate and every crate above it. Setting `linux` to
+          # the recorded value, for this one cargo only, keeps repeated runs
+          # warm. Remove it once the pinned toolchain records CLIPPY_ARGS for
+          # such crates, which the clippy-depinfo-workaround-check hook reports
+          # (issues/2026-12-04-under-no-deps-clippy-records-clippy-args-as-linux-so-every-run-re-checks-path-dependencies.org).
+          . scripts/hooks/clippy-lint-args.sh || exit 1
           STARTED=$SECONDS
-          cargo clippy --locked $SCOPE --tests --all-targets $FEATURES --no-deps -- -D warnings
+          env "$CLIPPY_DEPINFO_WORKAROUND_VAR=$CLIPPY_DEPINFO_WORKAROUND_VALUE" cargo clippy --locked $SCOPE --tests --all-targets $FEATURES "${CLIPPY_HOOK_CARGO_ARGS[@]}" -- "${CLIPPY_HOOK_LINT_ARGS[@]}"
           STATUS=$?
           # The pre-push run adds the result and its duration to the report of
           # the push, which the verbose clippy-push-gate-report hook prints.
@@ -800,6 +854,34 @@ repos:
         pass_filenames: false
         verbose: true
         stages: [pre-push]
+
+      # The sandbox crates for the static musl target the Linux release
+      # builds: a libc call the libc crate defines for glibc only (statx, for
+      # one) otherwise fails only in the release build. The pattern is the
+      # gated crates (sandbox-fs, sandbox-cgroups, sandbox-core, sbx-helper),
+      # the workspace crates they depend on, the lockfile and the Nix build of
+      # the check (`checks.<arch>-linux.sandbox-crates-musl`), the Cargo
+      # configuration and the flake. Linux only. The crate list is checked
+      # against `cargo metadata` by the hook below.
+      - id: sandbox-crates-musl
+        name: sandbox crates compile for the musl release target
+        entry: bash scripts/hooks/check-sandbox-musl.sh
+        language: system
+        files: ^(?:crates/(?:sandbox-(?:cgroups|core|devices|fs|net|proto|seccomp)|sbx-helper|ah-(?:automation-pacing|config-types|domain-types|hub-metrics|logging|proc-contain|process-output|rest-api-contract))/|Cargo\.(?:lock|toml)$|\.cargo/config\.toml$|rust-toolchain(?:\.toml)?$|nix/(?:packages|workspace-rust-platform)\.nix$|flake\.nix$|flake\.lock$|scripts/hooks/check-sandbox-musl\.sh$)
+        pass_filenames: false
+        stages: [pre-push, manual]
+
+      # The pattern above, recomputed: it must cover the whole workspace
+      # dependency closure of the crates the check builds and tests (read
+      # from the check in nix/packages.nix) and the build inputs that are not
+      # crates. Runs when the pattern, a crate manifest, the check or the
+      # test changes.
+      - id: sandbox-crates-musl-trigger
+        name: verify the sandbox-crates-musl trigger covers its crates
+        entry: python3 scripts/hooks/test_sandbox_musl_trigger.py
+        language: system
+        files: ^(?:\.pre-commit-config\.yaml|Cargo\.toml|crates/[^/]+/Cargo\.toml|nix/packages\.nix|scripts/hooks/(?:check-sandbox-musl\.sh|test_sandbox_musl_trigger\.py))$
+        pass_filenames: false
 
       - id: clippy-workspace
         name: clippy (whole workspace)
@@ -848,7 +930,7 @@ repos:
         # blocks the commit, one in an untouched crate does not.
         entry: python3 -m unittest scripts/test_clippy_scope.py
         language: system
-        files: ^(?:\.pre-commit-config\.yaml|scripts/(?:hooks/clippy-scope|hooks/cargo_disk_guard|test_clippy_scope|hook_test_env)\.py)$
+        files: ^(?:\.pre-commit-config\.yaml|scripts/(?:hooks/clippy-scope|hooks/cargo_disk_guard|test_clippy_scope|hook_test_env)\.py|scripts/hooks/clippy-lint-args\.sh)$
         pass_filenames: false
 
       - id: verify-clippy-push-gate
@@ -862,7 +944,7 @@ repos:
         # lints the whole workspace.
         entry: python3 -m unittest scripts/test_clippy_push_gate.py
         language: system
-        files: ^(?:\.pre-commit-config\.yaml|scripts/(?:hooks/clippy-push-gate|hooks/clippy-scope|hooks/cargo_disk_guard|test_clippy_push_gate|hook_test_env)\.py)$
+        files: ^(?:\.pre-commit-config\.yaml|scripts/(?:hooks/clippy-push-gate|hooks/clippy-scope|hooks/cargo_disk_guard|test_clippy_push_gate|hook_test_env)\.py|scripts/hooks/clippy-lint-args\.sh)$
         pass_filenames: false
 
       - id: verify-land-queue
@@ -885,7 +967,7 @@ repos:
         # preloaded libraries kept. Remove with that block.
         entry: python3 -m unittest scripts/test_clippy_hook_preload.py
         language: system
-        files: ^(?:\.pre-commit-config\.yaml|scripts/(?:test_clippy_hook_preload|hook_test_env|hooks/cargo_disk_guard)\.py|scripts/check-cargo-subcommand-toolchain\.sh)$
+        files: ^(?:\.pre-commit-config\.yaml|scripts/(?:test_clippy_hook_preload|hook_test_env|hooks/cargo_disk_guard)\.py|scripts/(?:check-cargo-subcommand-toolchain|hooks/clippy-lint-args)\.sh)$
         pass_filenames: false
 
       # ========================================================================

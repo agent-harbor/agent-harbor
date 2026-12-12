@@ -830,7 +830,7 @@ async fn deliver_approved(
     // Join announcement on first *approved* proposal (Session-Sharing.md
     // §"Roster, presence, and authority": announced only when the first
     // proposal is approved — an un-acted proposal changes nothing to announce).
-    let events = load_session_events(state, session_id).await;
+    let events = load_session_events(state, session_id, "suggestion_delivery").await;
     let roster = SessionRoster::from_events(&events);
     let already = roster
         .get(&rec.suggester_id)

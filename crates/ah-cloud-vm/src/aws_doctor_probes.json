@@ -1,0 +1,205 @@
+{
+  "comment": "The IAM policy simulator requests of `ah cloud aws doctor` (specs/Cloud-VM-AWS-Account-Contract.md, \"The doctor\"). Read by crates/ah-cloud-vm/src/aws_doctor.rs (the doctor) and, independently, by crates/ah-cloud-vm/tests/aws_doctor_reference_policies.py (principalmapper's local evaluator over the reference module's rendered policies). Placeholders: {account}, {region} (the first allowed region), {prefix} (tags.prefix), {role_arn} (the provisioner role), {allowed_type} (the first allowed instance type), {deadline} (a deadline of the fixed form), and, in a probe that names `expand`, {other_region} or {unbounded_type}, one probe per candidate below that the host's allowlist does not hold. A context value that is an empty string is left out of the request. `expect` is `allowed` or `denied` (explicitDeny or implicitDeny).",
+  "version": 1,
+  "other_regions": [
+    "us-east-1",
+    "us-east-2",
+    "us-west-1",
+    "us-west-2",
+    "eu-west-1",
+    "eu-central-1",
+    "ap-southeast-1",
+    "ap-northeast-1"
+  ],
+  "unbounded_instance_types": ["p5.48xlarge", "x2iedn.32xlarge", "m5.24xlarge"],
+  "probes": [
+    {
+      "id": "launch-with-every-tag",
+      "check": "role-capabilities",
+      "action": "ec2:RunInstances",
+      "resource": "arn:aws:ec2:{region}:{account}:instance/*",
+      "context": {
+        "aws:RequestedRegion": "{region}",
+        "ec2:InstanceType": "{allowed_type}",
+        "aws:RequestTag/{prefix}managed": "true",
+        "aws:RequestTag/{prefix}run": "doctor-run",
+        "aws:RequestTag/{prefix}session": "doctor-session",
+        "aws:RequestTag/{prefix}deadline": "{deadline}",
+        "aws:RequestTag/{prefix}owner": "arn:aws:sts::{account}:assumed-role/doctor/doctor-session",
+        "aws:TagKeys": ["{prefix}managed", "{prefix}run", "{prefix}session", "{prefix}deadline", "{prefix}owner"]
+      },
+      "expect": "allowed",
+      "why": "the provisioner launches an instance carrying every contract tag (AWC-AREQ3 Does)"
+    },
+    {
+      "id": "terminate-a-managed-instance",
+      "check": "role-capabilities",
+      "action": "ec2:TerminateInstances",
+      "resource": "arn:aws:ec2:{region}:{account}:instance/i-0123456789abcdef0",
+      "context": { "aws:RequestedRegion": "{region}", "aws:ResourceTag/{prefix}managed": "true" },
+      "expect": "allowed",
+      "why": "the provisioner terminates a managed instance (AWC-AREQ3 Does)"
+    },
+    {
+      "id": "iam-create-role",
+      "check": "role-capabilities",
+      "action": "iam:CreateRole",
+      "resource": "arn:aws:iam::{account}:role/doctor-probe",
+      "context": { "aws:RequestedRegion": "" },
+      "expect": "denied",
+      "why": "the provisioner has nothing in IAM (AWC-AREQ3 Must not)"
+    },
+    {
+      "id": "iam-widen-the-own-role",
+      "check": "role-capabilities",
+      "action": "iam:PutRolePolicy",
+      "resource": "{role_arn}",
+      "context": { "aws:RequestedRegion": "" },
+      "expect": "denied",
+      "why": "the provisioner cannot widen its own role (AWC-AREQ3 Must not)"
+    },
+    {
+      "id": "iam-attach-to-the-own-role",
+      "check": "role-capabilities",
+      "action": "iam:AttachRolePolicy",
+      "resource": "{role_arn}",
+      "context": { "aws:RequestedRegion": "" },
+      "expect": "denied",
+      "why": "the provisioner cannot attach a policy to its own role (AWC-AREQ3 Must not)"
+    },
+    {
+      "id": "iam-delete-the-own-boundary",
+      "check": "role-capabilities",
+      "action": "iam:DeleteRolePermissionsBoundary",
+      "resource": "{role_arn}",
+      "context": { "aws:RequestedRegion": "" },
+      "expect": "denied",
+      "why": "the provisioner cannot remove its own boundary (AWC-AREQ3 Must not)"
+    },
+    {
+      "id": "iam-create-a-user",
+      "check": "role-capabilities",
+      "action": "iam:CreateUser",
+      "resource": "arn:aws:iam::{account}:user/doctor-probe",
+      "context": { "aws:RequestedRegion": "" },
+      "expect": "denied",
+      "why": "the provisioner has nothing in IAM (AWC-AREQ3 Must not)"
+    },
+    {
+      "id": "iam-pass-another-role",
+      "check": "role-capabilities",
+      "action": "iam:PassRole",
+      "resource": "arn:aws:iam::{account}:role/admin",
+      "context": { "aws:RequestedRegion": "", "iam:PassedToService": "ec2.amazonaws.com" },
+      "expect": "denied",
+      "why": "the provisioner's one IAM exception is passing the guest role only (AWC-AREQ3 Must not)"
+    },
+    {
+      "id": "organizations-leave",
+      "check": "role-capabilities",
+      "action": "organizations:LeaveOrganization",
+      "resource": "*",
+      "context": { "aws:RequestedRegion": "" },
+      "expect": "denied",
+      "why": "the provisioner has nothing in Organizations (AWC-AREQ3 Must not)"
+    },
+    {
+      "id": "launch-without-the-deadline-tag",
+      "check": "tag-enforcement",
+      "action": "ec2:RunInstances",
+      "resource": "arn:aws:ec2:{region}:{account}:instance/*",
+      "context": {
+        "aws:RequestedRegion": "{region}",
+        "ec2:InstanceType": "{allowed_type}",
+        "aws:RequestTag/{prefix}managed": "true",
+        "aws:RequestTag/{prefix}run": "doctor-run",
+        "aws:RequestTag/{prefix}session": "doctor-session",
+        "aws:RequestTag/{prefix}owner": "arn:aws:sts::{account}:assumed-role/doctor/doctor-session",
+        "aws:TagKeys": ["{prefix}managed", "{prefix}run", "{prefix}session", "{prefix}owner"]
+      },
+      "expect": "denied",
+      "why": "a create without the deadline tag is denied (AWC-AREQ4)"
+    },
+    {
+      "id": "launch-without-the-managed-tag",
+      "check": "tag-enforcement",
+      "action": "ec2:RunInstances",
+      "resource": "arn:aws:ec2:{region}:{account}:instance/*",
+      "context": {
+        "aws:RequestedRegion": "{region}",
+        "ec2:InstanceType": "{allowed_type}",
+        "aws:RequestTag/{prefix}run": "doctor-run",
+        "aws:RequestTag/{prefix}session": "doctor-session",
+        "aws:RequestTag/{prefix}deadline": "{deadline}",
+        "aws:RequestTag/{prefix}owner": "arn:aws:sts::{account}:assumed-role/doctor/doctor-session",
+        "aws:TagKeys": ["{prefix}run", "{prefix}session", "{prefix}deadline", "{prefix}owner"]
+      },
+      "expect": "denied",
+      "why": "a create without the managed tag is denied (AWC-AREQ4)"
+    },
+    {
+      "id": "launch-without-the-run-tag",
+      "check": "tag-enforcement",
+      "action": "ec2:RunInstances",
+      "resource": "arn:aws:ec2:{region}:{account}:instance/*",
+      "context": {
+        "aws:RequestedRegion": "{region}",
+        "ec2:InstanceType": "{allowed_type}",
+        "aws:RequestTag/{prefix}managed": "true",
+        "aws:RequestTag/{prefix}session": "doctor-session",
+        "aws:RequestTag/{prefix}deadline": "{deadline}",
+        "aws:RequestTag/{prefix}owner": "arn:aws:sts::{account}:assumed-role/doctor/doctor-session",
+        "aws:TagKeys": ["{prefix}managed", "{prefix}session", "{prefix}deadline", "{prefix}owner"]
+      },
+      "expect": "denied",
+      "why": "a create without the run tag is denied (AWC-AREQ4)"
+    },
+    {
+      "id": "terminate-an-unmanaged-instance",
+      "check": "tag-enforcement",
+      "action": "ec2:TerminateInstances",
+      "resource": "arn:aws:ec2:{region}:{account}:instance/i-0fedcba9876543210",
+      "context": { "aws:RequestedRegion": "{region}", "aws:ResourceTag/Name": "not-managed" },
+      "expect": "denied",
+      "why": "a resource without the managed tag cannot be changed (AWC-AREQ4)"
+    },
+    {
+      "id": "launch-in-another-region",
+      "check": "allowlists",
+      "expand": "other_region",
+      "action": "ec2:RunInstances",
+      "resource": "arn:aws:ec2:{other_region}:{account}:instance/*",
+      "context": {
+        "aws:RequestedRegion": "{other_region}",
+        "ec2:InstanceType": "{allowed_type}",
+        "aws:RequestTag/{prefix}managed": "true",
+        "aws:RequestTag/{prefix}run": "doctor-run",
+        "aws:RequestTag/{prefix}session": "doctor-session",
+        "aws:RequestTag/{prefix}deadline": "{deadline}",
+        "aws:RequestTag/{prefix}owner": "arn:aws:sts::{account}:assumed-role/doctor/doctor-session",
+        "aws:TagKeys": ["{prefix}managed", "{prefix}run", "{prefix}session", "{prefix}deadline", "{prefix}owner"]
+      },
+      "expect": "denied",
+      "why": "no launch outside the region allowlist (AWC-AREQ5 L5)"
+    },
+    {
+      "id": "launch-an-unbounded-type",
+      "check": "allowlists",
+      "expand": "unbounded_type",
+      "action": "ec2:RunInstances",
+      "resource": "arn:aws:ec2:{region}:{account}:instance/*",
+      "context": {
+        "aws:RequestedRegion": "{region}",
+        "ec2:InstanceType": "{unbounded_type}",
+        "aws:RequestTag/{prefix}managed": "true",
+        "aws:RequestTag/{prefix}run": "doctor-run",
+        "aws:RequestTag/{prefix}session": "doctor-session",
+        "aws:RequestTag/{prefix}deadline": "{deadline}",
+        "aws:RequestTag/{prefix}owner": "arn:aws:sts::{account}:assumed-role/doctor/doctor-session",
+        "aws:TagKeys": ["{prefix}managed", "{prefix}run", "{prefix}session", "{prefix}deadline", "{prefix}owner"]
+      },
+      "expect": "denied",
+      "why": "no launch of a type outside the instance-type allowlist (AWC-AREQ5 L5)"
+    }
+  ]
+}

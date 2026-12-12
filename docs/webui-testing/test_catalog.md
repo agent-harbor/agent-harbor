@@ -791,7 +791,7 @@ fn test_fuse_mount_success() { }
 /// Verifies authentication token validation rejects expired tokens.
 /// @tag auth
 /// @tag unit
-/// @tag security
+/// @tag critical
 /// @spec specs/Auth/Token-Validation.md#Expiry
 #[test]
 fn test_token_validation_expired() { }
@@ -807,7 +807,8 @@ fn test_concurrent_file_stress() { }
 
 ### Configuring Tag Taxonomy
 
-For strict tag enforcement, configure a taxonomy in `test_catalog.toml`:
+For strict tag enforcement, configure a taxonomy in `test_catalog.toml`. This one
+approves exactly the recommended tags above:
 
 ```toml
 [taxonomy]
@@ -815,17 +816,23 @@ tags = [
     "unit",
     "integration",
     "e2e",
+    "golden",
     "smoke",
     "slow",
+    "flaky",
+    "serial",
     "auth",
     "api",
     "database",
     "fs",
+    "network",
+    "sandbox",
     "fuse",
     "cli",
     "tui",
     "regression",
     "critical",
+    "validation",
 ]
 
 [defaults]

@@ -258,6 +258,8 @@ pub mod command_supervisor;
 #[cfg(unix)]
 pub mod deferral;
 #[cfg(unix)]
+pub mod private_socket;
+#[cfg(unix)]
 pub mod retirement;
 #[cfg(unix)]
 pub mod runner_env;

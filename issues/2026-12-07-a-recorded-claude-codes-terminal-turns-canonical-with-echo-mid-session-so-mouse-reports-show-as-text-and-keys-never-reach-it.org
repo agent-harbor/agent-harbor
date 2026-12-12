@@ -1,0 +1,88 @@
+#+TITLE: A recorded Claude Code's terminal turns canonical with echo mid-session, so mouse reports show as text and keys never reach it
+
+* Issue
+  :PROPERTIES:
+  :status: open (cause not found)
+  :recorded: 2026-12-07
+  :observed_in: ah 0.6.23 on macOS (m4), the Manager's operator fork launched by =ah manager tui=; Claude Code 2.1.322, fullscreen
+  :area: the live recorder's agent PTY (crates/ah-recorder/src/pty.rs, crates/ah-tui/src/record.rs) and every process that shares it
+  :END:
+
+* Observed
+
+  In the operator's fork of the Manager (tmux =management:1= on m4, session
+  =24bea9da-ce13-4b92-ab7e-b51dc2649d89=), about 140 SGR motion reports
+  (=^[[<35;x;yM=) showed in Claude Code's input box. tmux had any-motion SGR
+  tracking on for the pane. Claude Code run directly in another pane was fine.
+
+  The chain on the pane: the 0.6.23 recorder (live viewer) reads the pane, and
+  its PTY carries =__ah-supervise-command-tree=, the inner
+  =ah claude --no-record=, =llm-api-proxy raw-tls-mitm-launch= and =claude=.
+
+  The session's =recording.ahr= (copied off m4, decoded) shows:
+
+  - Claude Code itself enabled full mouse tracking: =?1000h ?1002h ?1003h
+    ?1006h= at 20:03:09, on the alternate screen, and again after each resize
+    (20:48:58, 21:50:05). The recorder's mouse mirror followed it correctly
+    (=specs/ah-agent-record.md= §6.0.5 LRK-AREQ8).
+  - Each =^[[<35;x;yM= is a separate small output record, written as the
+    report arrived, with no styling or cursor movement of Claude Code's
+    around it. That is the terminal's line discipline echoing input with
+    =ECHOCTL=, not Claude Code drawing composer text.
+  - The operator's Backspace presses produced =\b \b= records (=ECHOE=), and
+    bursts of =\a= (=IMAXBEL=: the canonical line buffer was full).
+  - No keystroke of the operator's reached Claude Code during the session:
+    every user turn came from the launcher's argument or from Claude Code's
+    own monitors.
+
+  So the agent's PTY was in canonical mode with echo (=icanon echo echoe
+  echoctl=) while Claude Code's fullscreen UI was on it. Claude Code never
+  read the reports. The echo first shows at 20:48:59, one second after the
+  operator's client resized the pane. The session had been idle since
+  20:33. The PTY may have turned canonical at any time after 20:03:09.
+
+* Expected
+
+  The agent's terminal keeps the modes the agent set
+  (=specs/ah-agent-record.md= §4.1 "Relay guarantees"). Nothing but the agent
+  changes it while the agent runs.
+
+* Not the cause (checked on nixos-ci-bare-003, Linux)
+
+  - The relay and the mouse mirror. 140 motion reports sent as fast as a
+    tmux client takes them, and 1500 sent while the recorder was stopped,
+    reached a tracking stand-in agent whole and in order (ah 0.6.22).
+  - Claude Code's parsing of mouse reports. Real Claude Code 2.1.322 in
+    fullscreen, written to through a minimal PTY relay, took every one of
+    these as mouse events and put no text in its composer: reports one per
+    write; 30, 180 and 1200 in one write; a CR before or after them in the
+    same write; a report split after its =ESC= or mid-way, across two
+    writes; reports inside a bracketed paste; coordinates outside the
+    screen. The same held with its mouse tracking off.
+  - Resizes. Claude Code (fullscreen, and on its onboarding screen) stayed in
+    raw mode through three resizes, plain and under =ah claude= (0.6.22).
+  - The 0.5 s TUI-injection hold of operator input
+    (=specs/Agent-Notification-Channel.md= § "TUI injection"). It glues the
+    held bytes into one write, but Claude Code handles glued reports (above).
+
+* Not established
+
+  What switched the PTY to canonical mode. Candidates are the processes
+  that share it and can call =tcsetattr= on it: the inner
+  =ah claude --no-record=, the =llm-api-proxy= launcher, the =ah= commands
+  Claude Code's Monitor tool ran (their controlling terminal is the agent's
+  PTY, so =/dev/tty= is it), and Claude Code's own children (=ssh=,
+  =security=, =caffeinate=, =zsh=). The session has ended and the m4 log
+  rotated past 20:48 (it writes about 10 MB a minute), so neither can be
+  inspected now. The idle hour, the expired OAuth token (Claude Code asked
+  for =/login= from 20:03:32), and the =--manager-feed= watches are what the
+  session had and an ordinary fleet session does not.
+
+* Next
+
+  - Reproduce with the fork's composition on macOS (=ah manager tui= in an
+    isolated workspace, its watches armed, left idle), sampling the agent
+    PTY's =stty -a= every few seconds to timestamp the switch, and, with the
+    recorder's log at =debug=, see what ran at that moment.
+  - Then fix the process that changes the agent's terminal, and add a test
+    that the agent PTY keeps =-icanon -echo= through it.

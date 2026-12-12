@@ -1,0 +1,47 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: Apache-2.0
+
+# The default meaning of the model tiers `fast`, `balanced` and `strongest`
+# (specs/Shared-Agent-Configuration/Session-Settings.md § Model and reasoning
+# effort: `agent-config.model-tiers.<tier>.<agent>`, "Defaults ship in
+# ah-lib"). Agent Harbor merges this file into its built-in defaults layer,
+# the lowest precedence of all: any configured
+# `agent-config.model-tiers.<tier>.<agent>` replaces a value here.
+#
+# Only `agent-config.model-tiers` may be set in this file (the loader refuses
+# anything else). An agent appears only where its model names are grounded in
+# the agent's own documentation or installed source; an agent left out keeps
+# a tier as a reported `partial` loss (the subagent or command runs on the
+# session's model). Left out, with the reason:
+# - Codex CLI: the 0.167.1 model presets (gpt-5.6-luna/sol/terra, gpt-6-*)
+#   carry no published tier order;
+# - OpenCode: a model is `<provider>/<model>` and the provider is the user's
+#   own choice, so no default names a provider that works everywhere;
+# - Cursor CLI, Qwen Code, Copilot CLI, Antigravity CLI: a subagent's `model`
+#   is not measured in them yet (Subagents.md § Native forms).
+
+# Claude Code: the model aliases `haiku`, `sonnet` and `opus` (Claude Code
+# documentation, "Model configuration" → "Model aliases",
+# https://code.claude.com/docs/en/model-config). Measured on Claude Code
+# 2.1.322: a subagent with `model: haiku` sent its requests to
+# `claude-haiku-5-5` (the plan's SAC-M4 measurements).
+#
+# Gemini CLI: the model constants of the installed Gemini CLI 0.68.0
+# (@google/gemini-cli-core dist/src/config/models.js):
+# BASE_GEMINI_FLASH_LITE_MODEL = 'gemini-3.1-flash-lite',
+# BASE_GEMINI_FLASH_MODEL = 'gemini-3.5-flash' (the stable GA flash tier) and
+# DEFAULT_GEMINI_MODEL = 'gemini-2.5-pro'. A subagent's `model` was measured
+# with a full model name (`gemini-2.5-flash` on 0.68.0), so full names are
+# given rather than the CLI's aliases `flash-lite`, `flash` and `pro`.
+
+[agent-config.model-tiers.fast]
+claude = "haiku"
+gemini = "gemini-3.1-flash-lite"
+
+[agent-config.model-tiers.balanced]
+claude = "sonnet"
+gemini = "gemini-3.5-flash"
+
+[agent-config.model-tiers.strongest]
+claude = "opus"
+gemini = "gemini-2.5-pro"

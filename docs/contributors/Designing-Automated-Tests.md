@@ -295,7 +295,7 @@ Six test suites covering agent integration, delivery mechanisms, and third-party
 
 ### acp-client-runs-scenario (Main E2E Harness)
 
-**Design doc:** [E2E-Test-Design.md](../../tests/e2e-tests/acp-client-runs-scenario/E2E-Test-Design.md)
+**Design doc:** [ACP-Scenario-Test-Design.md](../../tests/e2e-tests/acp-client-runs-scenario/ACP-Scenario-Test-Design.md)
 
 Tests mock **only the LLM** via LLM API Proxy. Everything else runs for real: agent binaries, tool execution, filesystem operations. The same principle extends to chat-platform and issue-tracker adapters: see "Mocking Third-Party External Services" above.
 

@@ -546,7 +546,12 @@ async fn a_refused_upload_ends_at_once() {
     );
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert_eq!(counts.registrations.load(Ordering::SeqCst), 1);
-    assert_eq!(counts.appends.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        counts.appends.load(Ordering::SeqCst),
+        1,
+        "a 403 refusal was retried: {} appends, expected 1",
+        counts.appends.load(Ordering::SeqCst)
+    );
     upstream.shutdown();
     pool.shutdown();
 }
@@ -2497,8 +2502,14 @@ async fn a_session_whose_recorder_never_returns_is_finalized_after_the_adoption_
         .await,
         "the recording is finalized after the window"
     );
+    // The hub counts the finalize when it receives it; the daemon records
+    // it in the outbox once it has read the answer, a moment later
+    // (issues/2026-12-06-the-adoption-window-finalize-test-read-the-outbox-before-the-daemon-wrote-it.org).
     assert!(
-        read_outbox(tmp.path(), "s-gone", "hub").is_some_and(|outbox| outbox.finalized),
+        wait_until(Duration::from_secs(20), || {
+            read_outbox(tmp.path(), "s-gone", "hub").is_some_and(|outbox| outbox.finalized)
+        })
+        .await,
         "nothing more is owed"
     );
     assert_eq!(ledger.last_status().as_deref(), Some("interrupted"));

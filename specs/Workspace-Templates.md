@@ -534,6 +534,14 @@ widens the zero-human rule below. That rule is this campaign's to specify
 and build
 (`issues/2026-11-29-a-capped-workspace-with-no-reachable-spend-approve-chain-is-not-refused.org`).
 
+_Amended 2026-12-04 by Spend Circuit-Breakers M7 (round I):_ carrying out
+the operator's answer of 2026-11-24 (M6-2 (a)), the alert now carries the
+approval of the breaker's window, which a `spend.approve` holder raises
+through Spend Circuit-Breakers' override store
+([same section](Spend-Circuit-Breakers.md#workspace-template-circuit-breaker),
+item 11; how it is built is pending the operator's review). This section's
+rules are unchanged.
+
 Loading is fail-closed: an unknown autonomy or question-automation mode, a
 negative or non-numeric ceiling, a `min_review_vendors` below `1`, a `zero-human`
 workspace whose `question_automation.mode` is not `oracle-consensus`, and a
@@ -837,7 +845,7 @@ is `409` and the picker shows the CLI command instead.
 | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `200`  | Planned (dry run) or planned and applied.                                                                                                              |
 | `400`  | Malformed identity, blank `template`, or an override key that is empty or contains `=`.                                                                |
-| `403`  | The caller lacks `AdministerWorkspaces` (or, with no team, is not an organization owner or operator).                                                  |
+| `403`  | The caller lacks `AdministerWorkspaces` (or, for a workspace in a personal profile, is neither its owner nor an organization operator).                |
 | `404`  | No such workspace in the caller's team or organization.                                                                                                |
 | `409`  | The server does not host this workspace's checkout.                                                                                                    |
 | `422`  | The planner refused: unknown template, refused `--set`/`--with`, pinned key, symlinked managed path, invalid merged organization. Nothing was written. |
@@ -1013,25 +1021,34 @@ the endpoint is listed in [REST API](REST-Service/API.md)._
   is rendered offline. `oracles[].live`, `heartbeats[].live` and the
   circuit-breaker's spend fields are omitted, never zero-filled, when their
   source was not read, and `liveSources` (`scheduledTasks`, `oracleSessions`,
-  `spendLedger`) says which were. Today the endpoint reads the scheduler only:
-  no persistent-session store, trigger-binding store or spend ledger exists
-  yet, so `oracleSessions` and `spendLedger` are `false`, trigger heartbeats
-  have no `live`, and per-role accumulated spend (the "per role/workspace" item
-  above) is not projected. These fill in when those stores land, with no
-  change to the shape. Each has a named owner: the spend ledger is
-  [Spend Circuit-Breakers](Spend-Circuit-Breakers.md) M2, consumed by its M6
-  (enforcement) and M8 (the figures on the chart); the persistent sessions are
-  Enabled Practices EP11 and the trigger bindings Graph Workflows and Triggers
-  GW8, consumed by Workspace Templates M8.
+  `spendLedger`) says which were. The endpoint reads the scheduler, the
+  spend ledger, the persistent sessions (Enabled Practices EP11) and the
+  trigger bindings (Graph Workflows and Triggers GW8); a store it does not
+  read reports its source `false` and leaves its `live` absent, with no
+  change to the shape. Joining the persistent sessions and the trigger
+  bindings is Workspace Templates M8.
+- **Spend comes from the ledger.** The spend ledger is
+  [Spend Circuit-Breakers](Spend-Circuit-Breakers.md) M2. The endpoint reads
+  it through the workspace breaker's measurement of that plan's M6, so the
+  breaker on the chart is the one the dispatch gate weighs
+  ([Spend Circuit-Breakers § "Workspace-Template Circuit Breaker"](Spend-Circuit-Breakers.md),
+  item 12; _pending the operator's review, Spend Circuit-Breakers M8 Spec
+  Changes_). Each role carries `periodSpend`: its spend in the current
+  calendar month (UTC), with the share of its finite `[org.spend]` envelope
+  used and left (the "per role/workspace" item above). A person carries no
+  spend of their own: the ledger records spend by role. When the ledger
+  cannot be read, `spendLedger` is `false`, a configured breaker is
+  `unobserved` and no role carries `periodSpend`; the chart is still drawn.
 - **Circuit-breaker states.** Beyond `unlimited`, `armed` and `tripped`, a fourth
   state `unobserved` means a ceiling is configured but no spend reading was
   available: whether it is armed or tripped cannot be told, so it must not be
   drawn as safe. `armed`, `tripped` and the per-window `spentUsd`,
   `remainingUsd`, `usedPercent` and `exhausted` appear only with a reading
-  (`spentKnown`), from `CircuitBreakerPolicy::evaluate`; an invalid reading
-  trips the breaker fail-closed (`invalidObservation`). The ceilings, the
-  `min_review_vendors` count and the page target (the last role of the
-  `spend.approve` chain, with its people) come from the configuration.
+  (`spentKnown`), from `CircuitBreakerPolicy::evaluate` over the ceilings in
+  force (the configured ceilings plus the window's approved top-ups); an
+  invalid reading trips the breaker fail-closed (`invalidObservation`). The
+  ceilings, the `min_review_vendors` count and the page target (the last role
+  of the `spend.approve` chain, with its people) come from the configuration.
 - **Heartbeat run state.** `last_run_status` is `succeeded`, `running`
   (pending, provisioning or running), `failed`, `misfired` (a skipped run whose
   reason is `Misfire`), plus `skipped` (any other skip) and `cancelled`
@@ -1131,13 +1148,26 @@ above is silent or names state that does not exist yet._
   is `false`); a breaker without a spend reading is `UNOBSERVED`, drawn as a
   warning with an empty meter and the sentence that it is not a safe state, never
   as zero spend; trigger heartbeats say their run state is not available.
+- **Spend is shown as a share, not as money.** The ledger's figures are
+  API-equivalent US dollars, while [WebUI-PRD WUI-AREQ1](WebUI-PRD.md#wui-areq1)
+  shows money as subscription-equivalent dollars and the currency rule of
+  Spend Circuit-Breakers (G1-6) is pending. So the gauge shows each measured
+  window as the share of its ceiling used ("16.5% of the $2,500 ceiling
+  used"), and the drawer shows a role's utilization as the share of its
+  envelope used and left this month with a meter ("16.5% of the envelope used
+  this month, 83.5% left"); neither shows a spent or remaining dollar amount
+  (so the sketch's "$412 / $2,500 monthly" and "$412 used" are not drawn)
+  (_pending the operator's review, Spend Circuit-Breakers M8 Spec Changes_).
+  A role whose spend was read but whose envelope is `unlimited` or absent
+  says there is no share to show.
 - **What the projection does not carry, the drawer says it does not carry.** The
   inspection drawer shows granted categories, bound channels, the spend
   envelope, and the holders of a role from the projection. It cannot show a
-  role's spend _utilization_ (the projection has no per-role spend; only the
-  workspace-level circuit-breaker has spend) or the approval proposals held at
-  an escalation gate (no proposal source is joined into the projection), so
-  those two rows read "Not available" with the reason. Likewise the
+  role's spend utilization when the spend ledger was not read (no
+  `periodSpend`), a person's (the ledger records spend by role, not by
+  person), or the approval proposals held at an escalation gate (no proposal
+  source is joined into the projection), so those rows read "Not available"
+  with the reason, never a number or an empty meter. Likewise the
   `Blocked on Approval` health badge and the link to the textual artifacts of the
   latest tick need data the projection does not have and are not drawn; the
   link to the latest tick's session transcript (`/tasks/{latestSessionId}`) is.

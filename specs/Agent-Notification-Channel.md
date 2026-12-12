@@ -3,7 +3,7 @@ SPDX-FileCopyrightText: 2026 Schelling Point Labs Inc
 SPDX-License-Identifier: AGPL-3.0-only
 -->
 
-# Agent Notification Channel (`ah agent monitor`)
+# Agent Notification Channel (`ah agent notifications`)
 
 [status:proposed]
 
@@ -106,11 +106,19 @@ or published by a token that does not name the kind, is refused; two digests
 leave one entry whose count is 2, `ah notify show` prints both and
 acknowledges neither, `--ack` acknowledges both and the entry is retracted;
 with no monitor attached the entry still reaches the session through its
-other readers, and no human sink receives it
+other readers, and no human sink receives it; when the responsibility moves to
+another session, that session gets the entry with the count and the former
+holder's entry is retracted, without a new digest; acknowledging one of two
+digests, or one expiring, restates the count; an unbind while the holder's
+daemon was away is retracted when it reconnects
 (`anc_areq3_digest_reaches_only_the_responsibility_holder`,
 `anc_areq3_one_standing_entry_counts_unacknowledged_digests`,
 `anc_areq3_show_reads_and_ack_retracts`,
-`anc_areq3_digest_never_falls_through_to_a_person`).
+`anc_areq3_digest_never_falls_through_to_a_person`,
+`anc_areq3_a_new_holder_takes_the_entry_and_the_old_one_is_retracted`,
+`anc_areq3_answering_one_digest_restates_the_count`,
+`anc_areq3_an_expired_digest_leaves_the_count`,
+`anc_areq3_unbinding_retracts_the_entry_after_a_reconnect`).
 
 ### ANC-AREQ4: The system prompt explains the session's own notification channel, and only it `[status:approved]`
 
@@ -161,9 +169,105 @@ Rationale: the line reads as the agent's own short statement of intent.
 Observed when it holds: the synthetic turn carries exactly that text on every
 wire the bootstrap supports.
 
+### ANC-AREQ7: A message to an agent travels on its notification channel, `ah agent notifications` `[status:approved]`
+
+> "the primary inter-agent delivery mechanism should be the notifications
+> delivered by `ah agent monitor`, which btw I really want to rename to
+> `ah agent notifications` which I think will prime the LLM brain to better
+> understand what this channel is for out of our very brief automatically
+> injected start-up sequence. If a session currently running without the
+> notification channel set up, then messages should be delivered in a way that
+> mimics what the old school fleet tooling is doing right now. Once delivery is
+> proven to work reliably, you can build some diagnostic tools to figure out at
+> any given time which sessions don't have active notifications and you can
+> tell them to start the channel."
+
+_Decided 2026-12-08 by ZK (relayed by agent-upgrades)._
+
+On how a message from another session is delivered:
+
+> "I think this message is well authenticated. It's coming from another
+> session and this should be clearly disclosed. I think the text can be
+> delivered inline"
+
+_Approved 2026-12-08 by ZK (notif-routing q15)._
+
+- **The command is `ah agent notifications`.** `ah agent monitor` stays as an
+  alias with the same behaviour. Everything that names the command to an agent
+  names `ah agent notifications`: the system prompt's notification section
+  (ANC-AREQ4), the command the proxy's bootstrap launches (§ "Proxy
+  first-response monitor bootstrap"), the `ah-lib` guides, the CLI reference
+  and the specs. Stored names are not renamed: the reader rows `monitor` and
+  `monitor-delivered` keep their names, and so does the coding agent's own
+  `Monitor` tool, which the bootstrap calls.
+- **A session has an active channel** when its own `ah agent notifications`
+  is attached (a presence heartbeat younger than its TTL, § "Proxy
+  first-response monitor bootstrap"), or when its launch resolved the
+  `native-hook` tier with a verified hook, `inject-mid-turn` or
+  `proxy-inject` (§ "Tiers"). TUI injection (`inject-next-turn`) is not an
+  active channel: it is the fallback below. One function answers this
+  question for every caller.
+- **The channel is the primary route.** A message addressed to a session
+  that has an active channel is delivered on that channel: one from the hub's
+  session prompt route (`ah session prompt`) or from another agent. It
+  travels as the class 3 event `session.messaged` (§ "3. Messages addressed
+  to this agent"). A Manager Agent's correction keeps its own kind,
+  `manager.corrected`.
+- **A message from another session carries its text inline.** This is a
+  narrow exception to the class's rule that a sender's words never ride the
+  channel, and it covers only a message whose sender the hub authenticated as
+  a session. The event's frame names that sending session by its id, its name
+  and its host, as the hub authenticated them, and says that the text below is
+  that session's words, not Agent Harbor's. The text is quoted as data: every
+  line prefixed, every control character other than a newline or a tab
+  replaced, bounded to 4000 characters, and the event is `trust: external`,
+  so the frame cannot be forged from inside the text (§ "Hook-mediated delivery",
+  "The trust label is framed explicitly"). A longer text is cut at the bound
+  and ends with a note naming the `follow_up` command. A message from anyone
+  else (a human through the WebUI, a webhook, a chat source or a sender the
+  hub could not authenticate as a session) is a pointer as before: the
+  summary names the sender as an authenticated identity or a role, and the
+  text is read with `ah session delivery`. Every message, inline or not,
+  stays readable through `ah session delivery`, which is its history.
+- **The fallback mimics the fleet tooling.** A session with no active channel
+  receives the message as a prompt, typed at its next turn boundary into an
+  empty composer as one bracketed paste, with the submit verified (§ "TUI
+  injection", "Delivered prompts share the gate").
+- **The sender sees whether the message arrived.** `accepted` when Agent
+  Harbor has recorded the message. `delivered` when the session's reader has
+  written the pointer into the agent, or the fallback's submit was verified.
+  `processed` when the agent has retrieved the message, or, after the
+  fallback, has started the turn that the prompt began.
+- **Later, once delivery is proven reliable** (not part of this
+  requirement's first delivery): a diagnostic lists the sessions with no
+  active channel, and a command tells such a session to start
+  `ah agent notifications`.
+
+Rationale: the channel's name tells the agent what it is for, from the start-up
+prompt onward. A message that waits for the next turn boundary or is typed into
+the terminal arrives later, and less reliably, than one on a running channel.
+
+Observed when it holds:
+
+- `ah agent notifications` and `ah agent monitor` produce the same stream.
+- The bootstrap's launch and every tier's prompt section name
+  `ah agent notifications`.
+- A hub prompt to a session whose `ah agent notifications` is attached
+  arrives as one `session.messaged` element, with no keystrokes typed into
+  its terminal.
+- A message from another session arrives with its text inline, inside a
+  frame that names the sending session's id, name and host. A text that
+  contains a forged header or end marker stays inside the frame, prefixed.
+- A message from a human or from outside the substrate arrives as a pointer,
+  with no word of its text in the event.
+- The same prompt to a session without a channel is typed and submitted
+  through the gate.
+- The sender's status moves from `accepted` to `delivered` to `processed` on
+  each route.
+
 ## Summary
 
-`ah agent monitor` is a long-running command that streams Agent Harbor
+`ah agent notifications` (alias `ah agent monitor`) is a long-running command that streams Agent Harbor
 notifications to the coding agent running in the current session, as
 newline-delimited events on stdout. It is the substrate's channel for telling an
 agent something it could not have learned by polling: a sibling session stalled, a
@@ -967,14 +1071,34 @@ The three kinds, each with a detector and a retrieval command (M7), and a
 fourth proposed on 2026-11-25 (`operator.edited`, not built: the operator's
 edits through the WebUI of a file the agent owns, whose summary names only the
 targets and enumerated values Agent Harbor checked, never the operator's
-words):
+words), and a fifth proposed on 2026-12-08 (`session.messaged`, ANC-AREQ7, not
+built):
 
-| Kind                     | Published when                                                                                                                                                                              | `follow_up`                                 |
-| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------- |
-| `feedback.responded`     | the durable inbox finalizes an answer to a feedback request the session parked (a human's or the Manager's)                                                                                 | `ah feedback show <id> --task <task>`       |
-| `manager.corrected`      | the durable inbox finalizes a delivery the Manager Agent sent the session (a correction or redirection)                                                                                     | `ah session delivery <session> <operation>` |
-| `notification.responded` | `/respond` records a human's response to a notification the session raised (`ah agent command message` to a person), and no `--await` consumed it                                           | `ah agent command reply <notification>`     |
-| ☐ `operator.edited`      | the session's holder applied the operator's UI actions to a file the session owns (a burst, 2 s after the last; [UI-Actions-On-Session-Files.md](UI-Actions-On-Session-Files.md) UIA-AREQ7) | `ah agent edits show <id>`                  |
+| Kind                     | Published when                                                                                                                                                                                                                                                                                                              | `follow_up`                                 |
+| ------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------- |
+| `feedback.responded`     | the durable inbox finalizes an answer to a feedback request the session parked (a human's or the Manager's)                                                                                                                                                                                                                 | `ah feedback show <id> --task <task>`       |
+| `manager.corrected`      | the durable inbox finalizes a delivery the Manager Agent sent the session (a correction or redirection)                                                                                                                                                                                                                     | `ah session delivery <session> <operation>` |
+| `notification.responded` | `/respond` records a human's response to a notification the session raised (`ah agent command message` to a person), and no `--await` consumed it                                                                                                                                                                           | `ah agent command reply <notification>`     |
+| ☐ `session.messaged`     | the durable inbox finalizes a message addressed to a session that has an active channel (ANC-AREQ7), from the hub's session prompt route or another agent. From another session it quotes the text in a frame naming that session; see below. Otherwise its summary names the sender as an authenticated identity or a role | `ah session delivery <session> <operation>` |
+| ☐ `operator.edited`      | the session's holder applied the operator's UI actions to a file the session owns (a burst, 2 s after the last; [UI-Actions-On-Session-Files.md](UI-Actions-On-Session-Files.md) UIA-AREQ7)                                                                                                                                 | `ah agent edits show <id>`                  |
+| ✓ `completion.unmet`     | the session's task declared completion criteria and an evaluation at a turn end or an exit found them not met ([Task-Completion-Criteria.md](Task-Completion-Criteria.md) TCC-AREQ7, 2026-12-05). The one class 3 kind that quotes outside text: see below                                                                  | none                                        |
+
+`completion.unmet` (2026-12-05) is the first exception to the pointer rule
+below. Its summary quotes the report of the validator that the task's creator
+declared, bounded to one line of 2000 characters with every control character
+replaced, after a prefix AH composes, and the event is `trust: external`
+(TCC-AREQ7). The creator, who is waiting on the work, asked for its validator's
+words to reach the agent, and the report is what the agent must act on; it is
+marked untrusted because a validator commonly quotes the workspace.
+
+`session.messaged` (2026-12-08) is the second exception, and as narrow. A
+message whose sender the hub authenticated as a session carries its text
+inline, quoted as data inside a frame that names the sending session by id,
+name and host, and the event is `trust: external` (ANC-AREQ7). The sender is
+established by Agent Harbor, not claimed by the text, and the frame tells the
+agent that the words are that session's, not Agent Harbor's. No other source's
+words ride the channel: a message from a human, a webhook, a chat source or an
+unauthenticated sender stays a pointer, under the rule below.
 
 The two delivery kinds are published from the one projection step every finalization path
 of the durable inbox converges on, at finalization rather than acceptance — so the pointer
@@ -1123,6 +1247,9 @@ ah agent monitor [--session <id>] [--database <path>] [--since <event-id>] [--fo
   (§ "Keeping the monitor armed: proxy re-arm after expiry"), and the launch's
   allow rule admits the bound command with that argument appended
   (§ "Launching the agent for it").
+  A `--since` id beyond the last id the queue has assigned is refused with
+  `cursor_ahead`, never answered with an empty stream
+  (§ "The session's AHR is the queue's durable log").
 - Exits when the session ends, so a supervising reader sees termination as
   end-of-stream rather than silence.
 - Writes **only** events to stdout. Diagnostics go to the log file per
@@ -1830,6 +1957,37 @@ records the gap (`issues/2026-11-07-a-launch-waits-on-daemon-sqlite-for-the-noti
 They are not covered by this rule and remain direct writers until each has a
 route of its own.
 
+### The session's AHR is the queue's durable log
+
+Every event the queue assigns an id to (an append, a replacement, a retraction)
+and every in-place refresh is also recorded in the session's `events.ahr`
+([ah-agent-record.md § `record`](ah-agent-record.md#record)) as a structured
+session event carrying the line § "Event shape" gives it, queue id,
+`correlation_id`, `retracted`, `supersedes` and `supersession` included. The AHR
+is the queue's durable log. The queue's tables in the daemon database
+(`agent_session_events`) are an index of it, which the daemon rebuilds from the
+AHR, with the recorded ids, whenever they are missing or behind it, as after a
+database restore or re-creation.
+
+- **Retention.** A session's queue keeps its events as long as the session's
+  record exists. Nothing ages an event out.
+- **Recorded before it is read.** An event becomes visible to a reader only once
+  its record is in the AHR, so a rebuilt queue holds every event any reader was
+  handed.
+- **Writer.** While the session's recording is live, the record goes through the
+  recorder's session-event path
+  ([AHR-Event-Fusion.md](AHR-Event-Fusion.md)), the live file's one writer. An
+  event published after the recording ended (a late `session.finished` about a
+  sub-session, published to a parent whose own recording is over) is appended
+  to the session's `events.ahr` by the hub's event writer, which reopens a
+  recording at its tail
+  ([ah-agent-record.md § 5.1.3](ah-agent-record.md#513-tail-hint-recordingtail)).
+- **A cursor past the tail.** A reader whose cursor (`--since`, or a stored
+  reader cursor) is beyond the last id the queue has assigned is refused with
+  `cursor_ahead` rather than served an empty stream. Because the queue is rebuilt
+  from the AHR, such a cursor comes only from another recording. The reader
+  re-reads from the start and acts on each correlation's current condition.
+
 ### Whose queue a producer publishes to
 
 The queue is session-scoped, so a producer has to name a recipient session, and
@@ -1971,10 +2129,11 @@ for the same reason `AH_TENANT_ID` has no flag.
 `AH_SUPERVISOR_SESSION_ID` used to answer two questions, and for a reviewer
 they have different answers:
 
-- _who launched me?_ — the **direct parent**: the session a blocker message is
-  addressed to and the first entry of the sub-session's `parent_session_ids`.
-  For a reviewer that is its review run's node (for example the
-  `m6-supervisor.security` run), not the agent that ran `ah review`.
+- _who launched me?_ — the **direct parent**: the first entry of the
+  sub-session's `parent_session_ids`. For a reviewer that is its review run's
+  node (for example the `m6-supervisor.security` run), not the agent that ran
+  `ah review`. A blocker message goes to the direct parent unless it is such a
+  node ([Sub-Session-Reporting.md § Which launches are sub-session launches](Sub-Session-Reporting.md#which-launches-are-sub-session-launches)).
 - _whose monitor is waiting for my events?_ — the **notification recipient**:
   the outermost session with an `ah agent monitor` attached. For a reviewer
   that is the agent that ran `ah review`, carried in the launch envelope.
@@ -1985,11 +2144,11 @@ monitor reads — and the two `launched_sub_session_notifications` reviewer cell
 failed. Exporting the notification recipient under the shared name instead
 would have broken the other meaning, so the variable is split:
 
-| Variable                   | Meaning                                                                 | Set by                                                                                                                                                  | Inherited by a further launch                                                     |
-| -------------------------- | ----------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------- |
-| `AH_PARENT_SESSION_ID`     | the direct parent: blocker messages, the endpoint's message recipient   | sub-session reporting, per launch, from the resolved `parent_session_ids[0]`, through the agent's command environment so the sandbox allowlist keeps it | no — every sub-session launch sets its own                                        |
-| `AH_NOTIFY_SESSION_ID`     | the notification recipient (paired with `AH_SUPERVISOR_DAEMON_DB_PATH`) | the component that displaces `AH_SESSION_ID` (`supervisor_channel_env_for_children`) or declares it (`ah review`'s envelope)                            | yes, unchanged — the first exporter wins unless a launch explicitly re-targets it |
-| `AH_SUPERVISOR_SESSION_ID` | **deprecated alias of `AH_NOTIFY_SESSION_ID`**                          | exported beside it with the same value, for binaries that predate the split                                                                             | as `AH_NOTIFY_SESSION_ID`                                                         |
+| Variable                   | Meaning                                                                 | Set by                                                                                                                                                | Inherited by a further launch                                                     |
+| -------------------------- | ----------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------- |
+| `AH_PARENT_SESSION_ID`     | the blocker recipient: the endpoint's message recipient                 | sub-session reporting, per launch, by the rule of Sub-Session-Reporting.md, through the agent's command environment so the sandbox allowlist keeps it | no — every sub-session launch sets its own                                        |
+| `AH_NOTIFY_SESSION_ID`     | the notification recipient (paired with `AH_SUPERVISOR_DAEMON_DB_PATH`) | the component that displaces `AH_SESSION_ID` (`supervisor_channel_env_for_children`) or declares it (`ah review`'s envelope)                          | yes, unchanged — the first exporter wins unless a launch explicitly re-targets it |
+| `AH_SUPERVISOR_SESSION_ID` | **deprecated alias of `AH_NOTIFY_SESSION_ID`**                          | exported beside it with the same value, for binaries that predate the split                                                                           | as `AH_NOTIFY_SESSION_ID`                                                         |
 
 Readers resolve the recipient from `AH_NOTIFY_SESSION_ID`, then the alias, then
 `AH_SESSION_ID`, then the run's own registration. Nothing reads the alias as the
@@ -3135,6 +3294,14 @@ these hold:
   also leaves the composer uncertain. Focus reports change nothing. The model
   can therefore hold a notice back while the composer is empty, until the
   operator's next submit. It never types into the operator's text.
+  The screen is read as well (amended 2026-12-08): the composer's input line,
+  read by the agent's live-upgrade declaration the way a safe checkpoint reads
+  it (`ah_agent_activity::read_draft_undimmed`), must not hold text. That
+  catches a draft the model never saw, such as one restored after a resume or
+  typed before the recorder started. A dim suggestion in an empty composer
+  (Claude Code's suggested prompt) is not typed text and reads as empty, so
+  it holds nothing back. A screen the declaration cannot read, or an agent
+  with no declaration, leaves the decision to the model.
 - **The operator has been quiet.** No keystroke for 1.5 s, and the boundary is
   0.5 s old, so the agent has redrawn its prompt. A steering agent is typed into
   at most once every 2 s.
@@ -3213,6 +3380,27 @@ session, such as a resume that gained or lost a proxy or gained a verified
 hook, therefore never repeats an event. A session whose own monitor could
 record nothing is declined, as the note is (§ "Active Proxy delivery").
 
+**Delivered prompts share the gate.** A message a session's live delivery sends over the
+terminal is typed by this same recorder, through this same gate, paste and submit
+([Session-Lifecycle.md § Unified Delivery](Session-Lifecycle.md#unified-delivery)). It is
+the operator's own text, so it is made paste-safe (`paste_safe`) and not inert: an `@path`
+in it keeps its meaning. One gate serves both, and they never type at once:
+
+- A queued prompt goes first. At a boundary where a prompt and a notice batch both wait,
+  the prompt is typed and the batch stays queued for the next boundary, because the
+  prompt's submit starts a turn and closes the boundary. The offer is not made while a
+  prompt waits.
+- A prompt that arrives while a notice's carriage return is pending waits for that
+  carriage return and for the next boundary. It is never pasted into the notice, just as
+  held operator input is not.
+- Prompts are typed in the order they arrived, each as a turn of its own, one boundary
+  each.
+
+For a prompt the gate is the agent's prompt boundary even when the launch declined TUI
+injection for its notices (a session whose agent has a verified hook still takes its
+delivered prompts at the boundary). It is `inject-mid-turn` only for an agent whose
+notices are, since a submitted message steers that agent's running turn.
+
 **Logging** follows [Logging-Guidelines.md](Logging-Guidelines.md), under
 `operation = "tui_inject"`. `ah agent start` logs, under `component = "ah-cli"`:
 
@@ -3268,6 +3456,7 @@ organization was read from the request instead of the authenticated context.
   default) and `ah agent start`'s macOS arm host the endpoints
   (§ "Who hosts it").
 - Class 1 where there is no trace: GitHub Copilot CLI and Cursor CLI do not run with the command-trace shim loaded, so their commands are not monitored (the recorder warns).
+- The queue is not yet recorded in the session's AHR nor rebuilt from it, and a cursor past the tail is not refused (§ "The session's AHR is the queue's durable log"; M15 of [the milestones](../milestones/2026-09-26-Agent-Notification-Channel.milestones.org)).
 
 `SinkKind::AgentSession`, `ah agent monitor` (with own-reader presence), the proxy's first-response monitor bootstrap and its synthesized-turn ledger (`native-stream`, M9), the `native-hook` reader (`ah agent notification-hook`), the Active Proxy's `proxy-inject` response note and its fold and audit record (M5), TUI injection for sessions whose traffic passes no proxy (`inject-next-turn` for Claude Code, and through installed turn-boundary hooks for Gemini CLI, Qwen Code, Goose, Grok, Copilot CLI, Cursor CLI, AntiGravity and opencode; `inject-mid-turn` through Codex's steer path; M6, § "TUI injection"), per-session monotonic event ids with `--since` replay, `session.finished`, `session.slow`, `issue.confirmed` (`ah agent issue confirmed|withdrawn|show`), `workflow.milestone_landed` (the milestone integrity gate), `stall.concluded` (the monitor's conclusion; `ah agent evidence show`), `process.timeout` (its backoff reminders, each replacing the last, naming `ah agent pty-snapshot|send-keys|kill|list-background` for a command the `auto_background` takeover owns), `loop.detected` and `thinking.stall` (the two behavioural detectors' conclusions, published once and retracted when the pattern stops; § "The two behavioural detectors"), `safety.prompt.parked` (a destructive-removal confirmation the acceptance gate would not answer, published the moment the recognizer sees it, with no command in its `follow_up` because a person answers it on the session's own terminal), the `auto_background` delivery itself (the in-band takeover that detaches a hung foreground command and returns `[AH-ANTI-HALT]` with synthetic exit code 119 in its tool result, with the crash-recovery leases that reap what a killed Agent Harbor left running), and the class-3 pointers `feedback.responded`, `manager.corrected` and `notification.responded` (`ah feedback show [--with-request]`, `ah session delivery`, `ah agent command reply [--with-request]`) are shipped and registered — each by its own registrar, because admission follows a detector.
 

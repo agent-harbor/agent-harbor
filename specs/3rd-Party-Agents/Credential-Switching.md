@@ -280,7 +280,10 @@ From the operator's decision Q4 (2026-11-03).
   device's part (2026-11-06, § Configuration flags (ACS-M2)).
 - **ACS-M3: The gaps.** Whatever ACS-M1 finds missing, so that every
   combination the flags allow works: the source studies, the blessings
-  (Q5), stop and resume, and the cloaking opt-in (with its host default and
+  (Q5), the account identity fields a substitution rewrites with the
+  credential (Claude Code's `metadata.user_id`, which today keeps the
+  account the session started on: review Finding 2), stop and resume, and
+  the cloaking opt-in (with its host default and
   per-account override, Q8). When stop and resume works, the default of
   `substitution` becomes `recorded` (Q7). ☐ The designs of stop and resume
   and of the per-account cloaking override are proposed (§ Stop and resume

@@ -147,6 +147,7 @@ async fn answer_prompt(
         id,
         session_id,
         request,
+        ..
     } = request
     else {
         panic!("expected a prompt request, got {request:?}");
@@ -352,4 +353,174 @@ async fn delivering_here_refuses_an_attribution_a_local_caller_may_not_assert() 
     .unwrap_or_else(axum::response::IntoResponse::into_response);
     assert_eq!(refused.status(), StatusCode::FORBIDDEN);
     assert!(opened.requests.try_recv().is_err());
+}
+
+/// FM25 S7 (B35): the origin takes a relayed prompt as the user's send, since
+/// neither the reverse stream nor the fleet connection says who sent it
+/// (`specs/REST-Service/API.md` § Claim an inbox item, "The user's send
+/// wins"). Before it is delivered, the Manager's claim on the session's item
+/// at the origin ends and the session's evaluations there are cancelled,
+/// whatever the delivery then comes to (review of FM25 S7).
+#[tokio::test]
+async fn delivering_here_ends_the_managers_claim_as_the_users_send() {
+    let mut log = TestLog::new("here-user-wins");
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_with_direct_session(dir.path()).await;
+    let claims = state.config.inbox_claims.clone();
+    let item = format!("{SESSION}@1793826000000");
+    let now_ms = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
+    claims
+        .claim(&item, "evaluation-scheduler:hub", now_ms)
+        .expect("the Manager claims the item");
+    let mut cancelled = claims.cancellations();
+
+    let outcome = sessions::prompt_session_here(
+        &TenantContext::default(),
+        &RequestPrincipal(None),
+        &state,
+        SESSION.to_string(),
+        request("the user's answer", Some("here-op-3")),
+    )
+    .await;
+    log.record(format!(
+        "outcome: {:?}",
+        outcome.as_ref().map(|json| &json.0)
+    ));
+    let holder = claims.holder(&item, now_ms).map(|claim| claim.claimant);
+    log.record(format!("holder after the relayed prompt: {holder:?}"));
+    assert_ne!(
+        holder.as_deref(),
+        Some("evaluation-scheduler:hub"),
+        "the relayed prompt ends the Manager's claim at the origin; log: {}",
+        log.path.display()
+    );
+    assert_eq!(
+        cancelled.try_recv().as_deref(),
+        Ok(SESSION),
+        "the session's evaluations at the origin are cancelled"
+    );
+}
+
+/// The value of `ah_hub_direct_prompt_relays_total{outcome}` (G1 f4).
+fn relays_counted(outcome: &str) -> u64 {
+    let wanted = format!("ah_hub_direct_prompt_relays_total{{outcome=\"{outcome}\"}} ");
+    ah_hub_metrics::hub()
+        .render()
+        .lines()
+        .find_map(|line| line.strip_prefix(&wanted).and_then(|value| value.trim().parse().ok()))
+        .unwrap_or(0)
+}
+
+/// G1 f4: an origin's `429 origin_busy` (its cap on relayed prompts in
+/// flight) passes through as `429` with its `Retry-After`, and counts as a
+/// busy origin, not as an error of this hub.
+#[tokio::test]
+async fn an_origins_busy_refusal_passes_through_as_429_with_its_retry_time() {
+    let mut log = TestLog::new("busy");
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_with_direct_session(dir.path()).await;
+    let mut opened = state.daemon_channels.open(&org(), ORIGIN);
+    let (busy_before, error_before) = (relays_counted("busy"), relays_counted("error"));
+
+    let pending = tokio::spawn(prompt(
+        state.clone(),
+        request("while busy", Some("busy-op")),
+    ));
+    let refusal = serde_json::json!({
+        "code": "origin_busy",
+        "message": "the machine running this session is delivering as many relayed prompts as it takes",
+        "retryAfterSeconds": 5,
+        "operationId": "busy-op",
+    });
+    answer_prompt(&state, &mut opened, 429, refusal.clone()).await;
+
+    let response = pending.await.unwrap();
+    assert_eq!(
+        response.status(),
+        StatusCode::TOO_MANY_REQUESTS,
+        "a load-shed, not a 5xx"
+    );
+    assert_eq!(
+        response.headers().get(axum::http::header::RETRY_AFTER),
+        Some(&HeaderValue::from_static("5")),
+        "the origin's retry time is the Retry-After"
+    );
+    let body = body_json(response).await;
+    log.record(format!("answered: {body}"));
+    assert_eq!(body["code"], "origin_busy");
+    assert_eq!(
+        relays_counted("busy"),
+        busy_before + 1,
+        "counted as a busy origin"
+    );
+    assert_eq!(
+        relays_counted("error"),
+        error_before,
+        "not counted as an error"
+    );
+}
+
+/// G1 f4: each way an origin answers a relayed prompt is counted under its
+/// outcome: accepted (`answered`), still being delivered (`queued`), not
+/// accepted (`refused`), and no stream to ask (`error`).
+#[tokio::test]
+async fn each_relayed_prompts_outcome_is_counted() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_with_direct_session(dir.path()).await;
+    let before: Vec<u64> = ["answered", "queued", "refused", "error"]
+        .iter()
+        .map(|outcome| relays_counted(outcome))
+        .collect();
+    {
+        let mut opened = state.daemon_channels.open(&org(), ORIGIN);
+        for (operation, body) in [
+            (
+                "op-a",
+                serde_json::json!({"sessionId": SESSION, "accepted": true, "operationId": "op-a"}),
+            ),
+            (
+                "op-q",
+                serde_json::json!({"sessionId": SESSION, "accepted": false, "operationId": "op-q",
+                    "stopReason": "delivery_uncertain", "originQueued": true}),
+            ),
+            (
+                "op-r",
+                serde_json::json!({"sessionId": SESSION, "accepted": false, "operationId": "op-r",
+                    "stopReason": "delivery_rejected"}),
+            ),
+        ] {
+            let pending = tokio::spawn(prompt(state.clone(), request("p", Some(operation))));
+            answer_prompt(&state, &mut opened, 200, body).await;
+            assert_eq!(pending.await.unwrap().status(), StatusCode::OK);
+        }
+    }
+    // The origin's stream is gone: no answer.
+    let unanswered = prompt(state.clone(), request("p", Some("op-e"))).await;
+    assert_eq!(unanswered.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let after: Vec<u64> = ["answered", "queued", "refused", "error"]
+        .iter()
+        .map(|outcome| relays_counted(outcome))
+        .collect();
+    assert_eq!(
+        after.iter().zip(&before).map(|(a, b)| a - b).collect::<Vec<_>>(),
+        vec![1, 1, 1, 1],
+        "answered, queued, refused, error: one each"
+    );
+}
+
+/// G1 f4: a relayed prompt from a hub that predates the send time
+/// (`sentAtMs`) still reads, without it.
+#[test]
+fn a_relayed_prompt_without_its_send_time_still_reads() {
+    let request: DaemonChannelRequest = serde_json::from_value(serde_json::json!({
+        "kind": "prompt",
+        "id": "r1",
+        "sessionId": SESSION,
+        "request": {"prompt": "p"},
+    }))
+    .expect("a prompt request without sentAtMs reads");
+    let DaemonChannelRequest::Prompt { sent_at_ms, .. } = request else {
+        panic!("expected a prompt request");
+    };
+    assert_eq!(sent_at_ms, None);
 }

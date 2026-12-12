@@ -155,6 +155,9 @@ pub mod containment;
 /// The recorder control endpoint the `ah agent` background commands speak to.
 #[cfg(unix)]
 pub mod control;
+/// Handing a taken-over command to a person and back (`ah agent ask-user`).
+#[cfg(unix)]
+pub mod handover;
 /// Crash-recovery process leases and the orphan-reaping sweep.
 #[cfg(unix)]
 pub mod lease;
@@ -183,6 +186,10 @@ pub use containment::{ContainmentError, TreeContainment};
 pub use control::{
     BackgroundControl, BackgroundEntry, ControlAnswer, ControlClientError, ControlEndpoint,
     ControlOp,
+};
+#[cfg(unix)]
+pub use handover::{
+    HandoverError, HandoverItem, HandoverObserver, HandoverRefusal, HandoverTransition,
 };
 #[cfg(unix)]
 pub use lease::{

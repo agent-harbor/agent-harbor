@@ -92,8 +92,11 @@ pub fn bundle_path(home: &Path) -> PathBuf {
 /// The `ah` the bundle at `contents` (its `Contents` directory) records.
 pub fn recorded_ah(contents: &Path) -> Option<PathBuf> {
     let text = std::fs::read_to_string(contents.join(AH_PATH_FILE)).ok()?;
-    let path = PathBuf::from(text.trim());
-    path.is_absolute().then_some(path)
+    // A macOS absolute path (`/...`), checked as text: `PathBuf::is_absolute`
+    // requires a drive prefix on Windows, which this never has, even though
+    // this helper is pure filesystem work tested on every system.
+    let text = text.trim();
+    text.starts_with('/').then(|| PathBuf::from(text))
 }
 
 /// Write the bundle at `bundle` for the handler at `exe` and the `ah` at

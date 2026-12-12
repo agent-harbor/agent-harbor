@@ -51,6 +51,10 @@ const INTERRUPT_PREFIX: &str = "[Request interrupted by user";
 /// continues the turn the `Stop` had ended.
 const STOP_HOOK_FEEDBACK_PREFIX: &str = "Stop hook feedback";
 
+/// The `system` subtype Claude Code writes in the main transcript when a
+/// turn is over, `Stop` hooks included (§ Turn starts).
+const TURN_END_SUBTYPE: &str = "turn_duration";
+
 /// Interprets Claude Code transcript lines as activity signals.
 #[derive(Clone, Debug, Default)]
 pub struct ClaudeTaskLedger {
@@ -242,9 +246,24 @@ impl ClaudeTaskLedger {
     /// A wakeup firing starts a turn and consumes the oldest pending wakeup
     /// (T3). A cron's fire carries the same subtype; crons are not tracked
     /// (no CronCreate result has been measured), so it only starts the turn.
+    ///
+    /// A `turn_duration` line ends the turn (§ Turn starts): Claude Code
+    /// writes it when a turn is over, after the `Stop` hooks ran. It matters
+    /// where a `Stop` hook blocked the turn until Claude Code's block cap
+    /// overrode it ("Goal paused"): the last block's `Stop hook feedback`
+    /// line is written after the `Stop` hook's arrival and restarts the
+    /// turn, and no `Stop` follows it.
     fn system(&mut self, line: &Value, at_ms: u64, out: &mut Vec<Signal>) {
-        if line.get("subtype").and_then(Value::as_str) != Some("scheduled_task_fire") {
-            return;
+        match line.get("subtype").and_then(Value::as_str) {
+            Some("scheduled_task_fire") => {}
+            Some(TURN_END_SUBTYPE) => {
+                out.push(Signal::ParkedAt {
+                    kind: ParkKind::TurnEnded,
+                    at_ms,
+                });
+                return;
+            }
+            _ => return,
         }
         out.push(Signal::TurnEvidence { at_ms });
         if !self.wakeups.is_empty() {
@@ -582,7 +601,8 @@ pub fn ledger_projection(line: &Value) -> Option<Value> {
             }
         }
         "system" => {
-            if line.get("subtype").and_then(Value::as_str) != Some("scheduled_task_fire") {
+            let subtype = line.get("subtype").and_then(Value::as_str);
+            if !matches!(subtype, Some("scheduled_task_fire" | TURN_END_SUBTYPE)) {
                 return None;
             }
             copy_fields(line, &mut out, &["subtype"]);

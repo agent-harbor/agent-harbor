@@ -273,14 +273,16 @@ pub fn recording_marked_deleted(recordings_dir: &Path, session_id: &str) -> bool
 }
 
 /// Whether `session_id` is a deleted session's on `state`'s server: its
-/// recording directory carries the deletion marker. `false` on a server with
-/// no recordings directory, which keeps no recording-only sessions.
+/// recording directory carries the deletion marker, or the server keeps a
+/// durable record of the deletion (`session_deletions`, a single-user server,
+/// whether or not it keeps recordings).
 pub(crate) fn deleted_on(state: &AppState, session_id: &str) -> bool {
-    state
-        .config
-        .recordings_dir
-        .as_deref()
-        .is_some_and(|recordings_dir| recording_marked_deleted(recordings_dir, session_id))
+    state.session_store.recorded_deleted(session_id)
+        || state
+            .config
+            .recordings_dir
+            .as_deref()
+            .is_some_and(|recordings_dir| recording_marked_deleted(recordings_dir, session_id))
 }
 
 /// The answer to a write that would bring a deleted session back (a direct

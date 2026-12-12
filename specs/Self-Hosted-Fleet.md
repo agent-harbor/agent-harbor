@@ -864,11 +864,15 @@ feature. Placement applies when the hub has BYO executors enabled and the task
 is native (`ah agent start --api-base-url …`) and names an executor or declares
 `requires`; it reuses the hosted placement path (choice among connected,
 owner-admitted executors, durable assignment, dispatch through the command
-queue). Other tasks still run on the hub, and an orchestrated task that names
-an executor is refused. `--requires <feature>[@<semver-req>]` is repeatable; a
+queue). A task that names neither runs on the hub. A task that names an
+executor or declares `requires` and that the hub will not place (BYO executors
+are off, or the task is orchestrated) is refused before the task row is
+created: the server never accepts a placement request and then runs the task
+on its own machine. `--requires <feature>[@<semver-req>]` is repeatable; a
 launch without a server refuses it. The refusal is a `409` problem document
 whose `errors` list `connectedExecutors` (each with its advertised features)
-and `unmet`.
+and `unmet`; when BYO executors are off, `unmet` names the disabled
+placement.
 
 ### 3.5 Session commands, attach, and multiplexer placement
 
@@ -1369,6 +1373,17 @@ As implemented (M14): launching on the fleet.
   `server_access::resolve_server_access` exactly as `ah agent start --server`:
   the launch is one REST call to the server, with nothing recorded, detached or
   provisioned locally.
+  The recorded launch of a session is the exception: a launch with
+  `--no-record` that runs under a recorder reporting its session to a task
+  manager (`AH_TASK_MANAGER_SOCKET` and `AH_SESSION_ID` set, as for the
+  launcher a server's executor records, or a launcher's own re-run under its
+  recorder) runs on this machine and does not take an ambient
+  `AH_API_BASE_URL` as its target; `--server` on its command line is one.
+  The agent's own launches carry no `--no-record` and keep the ambient target
+  (the Manager's `ah claude --label ah.conversation=<id>`,
+  `specs/Manager-Agent.md` FM-AREQ52). _Approved 2026-12-05 by ZK (FM25 S5:
+  pin only the executor's recorded launch)._ The rule identifying that launch
+  (`--no-record` with the two variables) is approved too (_Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._).
 - **The executor summary** of any server with BYO executors enabled counts its
   live enrolled executors (gateway leases), by the OS their `os.*` feature
   advertises, as the inventory lists them.

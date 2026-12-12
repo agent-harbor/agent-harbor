@@ -310,6 +310,55 @@ pub async fn post_account_switch(
     ))
 }
 
+/// Switch `session_id` of `org` at once for an Extension whose grant covers
+/// it (`specs/Intents.md` § Switch a session's account, "From `extension`
+/// with the grant"; `crate::plugin_intents::IntentLine::SwitchAccount`): to
+/// `account` when given, the default strategy otherwise. The grant is the
+/// authorization; the switch is performed where the binding is, as the
+/// operator's is ([`post_account_switch`]), and recorded the same way. The
+/// `Err` is the reason the Extension is told.
+pub(crate) async fn switch_granted(
+    state: &AppState,
+    org: &str,
+    session_id: &str,
+    account: Option<String>,
+) -> Result<(), String> {
+    if let Some(account) = &account {
+        if ah_credentials::validation::validate_account_name(account).is_err() {
+            return Err(format!("`{account}` is not an account name"));
+        }
+    }
+    let Some(capture_session_id) = state.proxy_usage.capture_session_of(org, session_id) else {
+        return Err(
+            "no remote proxy of the organization serves the session, so it cannot be switched              (holder_unreachable)"
+                .to_string(),
+        );
+    };
+    let launcher = crate::handlers::sessions::session_launcher_in_org(state, org, session_id)
+        .await
+        .map_err(|error| format!("the session cannot be read: {error}"))?;
+    let strategy = account.is_none().then(|| AccountStrategy::Balanced.name().to_string());
+    let switched = state
+        .account_switches
+        .ask(SwitchAsk {
+            org_id: org.to_string(),
+            ah_session_id: session_id.to_string(),
+            capture_session_id,
+            owner_key: launcher.clone().flatten().unwrap_or_else(|| "extension".to_string()),
+            target_account: account,
+            strategy,
+        })
+        .await
+        .map_err(|failure| format!("the session's proxy did not switch it: {failure:?}"))?;
+    if launcher.is_some() {
+        let tenant = ah_local_db::TenantId::new(org)
+            .map(TenantContext::new)
+            .map_err(|error| format!("the organization id is not valid: {error}"))?;
+        record_switch(state, &tenant, session_id, &switched).await;
+    }
+    Ok(())
+}
+
 /// Record the switch the proxy performed: the session's durable account
 /// affinity and the session event `SessionAccountSwitched` (reason
 /// `operator`). The switch is already done, so a record that fails is logged,

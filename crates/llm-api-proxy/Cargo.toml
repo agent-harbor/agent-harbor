@@ -50,6 +50,7 @@ ah-context-channel = { workspace = true }
 ah-core = { workspace = true }
 ah-credentials = { workspace = true }
 ah-domain-types = { workspace = true }
+ah-hub-metrics = { workspace = true }
 ah-ipc = { workspace = true }
 # EP14: the shared usage normaliser, cache directives and prefix fingerprints.
 # `tokenizer-data` embeds the vendored legacy Claude BPE vocabulary the

@@ -360,10 +360,66 @@ pub fn is_agent_harbor_hook_command(command: &[u8]) -> bool {
     let words = shell_words::split(&text)
         .unwrap_or_else(|_| text.split_whitespace().map(str::to_owned).collect());
     words.iter().enumerate().any(|(index, word)| {
-        let program = word.rsplit(['/', '\\']).next().unwrap_or_default();
         let rest = &words[index + 1..];
-        matches!(program, "ah" | "ah.exe")
+        is_agent_harbor_program(word)
             && (rest.starts_with(&["agent".to_owned(), "notification-hook".to_owned()])
                 || rest.starts_with(&["agent".to_owned(), "fs".to_owned(), "snapshot".to_owned()]))
     })
+}
+
+/// Whether the program word `word` (a path or a bare name) is Agent Harbor's
+/// `ah`. That covers `ah` itself, `ah.exe`, and `.ah-wrapped`, the binary that
+/// Nix's `makeWrapper` script `bin/ah` executes. A Nix-installed `ah` reports
+/// its `std::env::current_exe()` as `.ah-wrapped`, so the command lines it
+/// builds from it (the monitor bootstrap, the notification hook) name that
+/// file.
+pub fn is_agent_harbor_program(word: &str) -> bool {
+    let program = word.rsplit(['/', '\\']).next().unwrap_or_default();
+    matches!(program, "ah" | "ah.exe" | ".ah-wrapped")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Agent Harbor's program is recognised by every name it runs under, and
+    /// only by those names.
+    #[test]
+    fn agent_harbor_is_recognised_by_every_name_it_runs_under() {
+        for word in [
+            "ah",
+            "/usr/local/bin/ah",
+            "C:\\Tools\\ah.exe",
+            "/nix/store/x-agent-harbor-cli/bin/.ah-wrapped",
+        ] {
+            assert!(is_agent_harbor_program(word), "{word}");
+        }
+        for word in [
+            "/usr/bin/aha",
+            "/nix/store/x/bin/.aha-wrapped",
+            "ah-command-relay",
+            "",
+        ] {
+            assert!(!is_agent_harbor_program(word), "{word}");
+        }
+    }
+
+    /// The hooks Agent Harbor installs are recognised by whichever `ah`
+    /// path they name, including a Nix install's `.ah-wrapped`.
+    #[test]
+    fn agent_harbor_hooks_are_recognised_through_the_nix_wrapper() {
+        for command in [
+            "ah agent fs snapshot --provider auto",
+            "/nix/store/x/bin/.ah-wrapped agent fs snapshot --recorder-socket /r.sock",
+            "/nix/store/x/bin/.ah-wrapped agent notification-hook --event pre-tool-use",
+        ] {
+            assert!(
+                is_agent_harbor_hook_command(command.as_bytes()),
+                "{command}"
+            );
+        }
+        assert!(!is_agent_harbor_hook_command(
+            b"/nix/store/x/bin/.ah-wrapped agent monitor --session=s"
+        ));
+    }
 }

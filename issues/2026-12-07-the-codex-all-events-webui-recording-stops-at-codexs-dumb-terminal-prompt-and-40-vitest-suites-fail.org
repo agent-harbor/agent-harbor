@@ -1,0 +1,49 @@
+#+TITLE: The codex_all_events WebUI recording stops at Codex's dumb-terminal prompt, and 40 vitest suites fail
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-07
+  :observed_in: agent-harbor spend-otel at b36b60f9f48 on gpu-server-002, =just webui-test-unit=, 2026-12-07 (round K of Spend Circuit-Breakers); the files involved are unchanged on agents da56c6be38b and 08521dae63b
+  :area: WebUI recorded fixtures (=just record-webui-fixtures codex_all_events=, the vitest global setup), =tests/e2e-tests/acp-client-runs-scenario= native Codex recorder
+  :owner: the WebUI recorded fixtures (=just record-webui-fixtures=) and the native Codex recorder of =tests/e2e-tests/acp-client-runs-scenario=
+  :spec: [[file:../specs/WebUI-Testing-Architecture.md][WebUI-Testing-Architecture.md]] (recorded fixtures)
+  :END:
+
+* Observed
+
+  In a full =just webui-test-unit= run, the vitest global setup records the
+  =codex_all_events= fixture and the recording fails, so every suite that
+  imports it fails to load: 40 suites (=recorded-pty-replay=,
+  =recorded-wire-events=, the =task-details-*= and =dashboard-*= page tests,
+  the =stories/__tests__= story tests, =inbox-page=, =sign-in-shell=, the
+  =app-shell-*= layout tests and others). The recording's =record.log= ends:
+
+  #+begin_example
+  WARNING: proceeding, even though we could not create PATH aliases: Refusing to create helper binaries under temporary dir "/tmp/nix-shell.fE9lTN" ...
+  WARNING: TERM is set to "dumb". Codex's interactive TUI may not work in this terminal.
+  Continue anyway? [y/N]:
+  Error: the turn of the input at 0 ms
+  Caused by:
+      native Codex recorder composer did not become ready within 44.999990722s
+  test record_interactive_session_for_the_webui ... FAILED
+  #+end_example
+
+  So the Codex TUI waits on its "Continue anyway?" question and the recorder
+  waits for a composer that never appears. The run's log is =~/ah/fixes/spend-otel-g2/scratch/k1/webui-unit-base.log= on gpu-server-002 (the clean base); the same failure is in =webui-unit.log= (the round K tree, whose change touches none of these files).
+
+* Expected
+
+  [[file:../specs/WebUI-Testing-Architecture.md][WebUI-Testing-Architecture.md]]: the
+  recorded fixtures are produced by the real agents under the recorder, and a
+  unit-test run reads them. The recorder gives the agent a terminal its TUI
+  accepts (a =TERM= other than =dumb=, as an interactive session has), or
+  answers the prompt, so the recording completes.
+
+* Related
+
+  - =issues/2026-11-27-a-webui-vitest-run-hangs-in-the-recording-global-setup-on-a-fresh-checkout.org=,
+    =issues/2026-11-28-every-webui-vitest-run-records-cargo-built-fixtures-even-for-one-unrelated-unit-test.org=
+    and =issues/2026-12-01-the-webui-vitest-global-setup-builds-ah-and-records-agent-scenarios-outside-the-heavy-lock-for-any-test-run.org=
+    are about when and how the global setup records; this one is about the
+    Codex recording failing once it runs.

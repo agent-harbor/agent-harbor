@@ -324,6 +324,73 @@ pub struct SessionDeliveryOperation {
     /// Set after every committed history row reaches the configured AHR/index
     /// mirror and in-process projection.
     pub projection_completed_at: Option<String>,
+    /// What confirmed the delivery ([`DELIVERY_EVIDENCE_STRUCTURED`],
+    /// [`DELIVERY_EVIDENCE_BOUNDARY`], [`DELIVERY_EVIDENCE_TERMINAL_UNVERIFIED`]);
+    /// `None` while nothing has.
+    pub delivery_evidence: Option<String>,
+    /// When the session's recorder saw the agent start the turn the message
+    /// submitted.
+    pub processed_at: Option<String>,
+}
+
+/// [`SessionDeliveryOperation::delivery_evidence`]: a structured-prompt
+/// consumer accepted the message as a turn.
+pub const DELIVERY_EVIDENCE_STRUCTURED: &str = "structured";
+/// [`SessionDeliveryOperation::delivery_evidence`]: the session's recorder
+/// submitted the message at the agent's prompt boundary and confirmed the
+/// submit (`specs/Session-Lifecycle.md` § Unified Delivery).
+pub const DELIVERY_EVIDENCE_BOUNDARY: &str = "boundary";
+/// [`SessionDeliveryOperation::delivery_evidence`]: written to the terminal of
+/// a recorder that predates boundary delivery; nothing confirms it reached
+/// the agent.
+pub const DELIVERY_EVIDENCE_TERMINAL_UNVERIFIED: &str = "terminal_unverified";
+
+/// How far a message got into the agent (`specs/REST-Service/API.md`,
+/// `promptStatus`, a proposed amendment).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptStatus {
+    /// Committed, with no evidence yet that the agent received it.
+    Accepted,
+    /// The agent received it as a turn of its own.
+    Delivered,
+    /// The agent started the turn it submitted.
+    Processed,
+}
+
+impl PromptStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Accepted => "accepted",
+            Self::Delivered => "delivered",
+            Self::Processed => "processed",
+        }
+    }
+}
+
+impl SessionDeliveryOperation {
+    /// How far the message got into the agent, by what confirmed it: a raw
+    /// terminal write confirms nothing, so it stays accepted.
+    pub fn prompt_status(&self) -> PromptStatus {
+        if self.processed_at.is_some() {
+            return PromptStatus::Processed;
+        }
+        let transport_confirmed = matches!(
+            self.state,
+            SessionDeliveryState::Acknowledged | SessionDeliveryState::Delivered
+        ) || (self.state == SessionDeliveryState::Reconciled
+            && self.reconciliation_outcome.as_deref() == Some("delivered"));
+        let evidence_confirms = match self.delivery_evidence.as_deref() {
+            Some(DELIVERY_EVIDENCE_TERMINAL_UNVERIFIED) => false,
+            // A row from before the evidence column, or a route that records
+            // none, keeps what its state says.
+            _ => true,
+        };
+        if transport_confirmed && evidence_confirms {
+            PromptStatus::Delivered
+        } else {
+            PromptStatus::Accepted
+        }
+    }
 }
 
 /// Result of trying to claim one stable operation.
@@ -401,7 +468,7 @@ pub struct SessionDeliveryStore<'a> {
 const SELECT_COLUMNS: &str = "operation_id, session_id, org_id, delivery_sequence, \
     source_kind, source_id, message, idempotency_key, enqueued_status, events_json, completion_json, state, \
     claim_owner, claim_deadline, attempt, transport_acked_at, last_error, \
-    reconciliation_outcome, projection_completed_at";
+    reconciliation_outcome, projection_completed_at, delivery_evidence, processed_at";
 
 impl<'a> SessionDeliveryStore<'a> {
     pub fn new(pool: &'a AnyPool) -> Self {
@@ -485,6 +552,8 @@ impl<'a> SessionDeliveryStore<'a> {
             last_error: row.try_get("last_error")?,
             reconciliation_outcome: row.try_get("reconciliation_outcome")?,
             projection_completed_at: row.try_get("projection_completed_at")?,
+            delivery_evidence: row.try_get("delivery_evidence")?,
+            processed_at: row.try_get("processed_at")?,
         })
     }
 
@@ -1357,6 +1426,50 @@ impl<'a> SessionDeliveryStore<'a> {
         Ok(())
     }
 
+    /// Extend the lease of an operation this owner holds in flight, while its
+    /// transport is still answering (a recorder holding a prompt for the
+    /// agent's boundary): without it the lease would lapse and recovery would
+    /// take a live delivery for a lost one.
+    pub async fn renew_in_flight(
+        &self,
+        operation_id: &str,
+        owner: &str,
+        ttl_secs: i64,
+    ) -> SessionDeliveryStoreResult<()> {
+        let mut tx = self.begin_operation().await?;
+        if !Self::lock_operation(&mut tx, operation_id).await? {
+            let _ = tx.rollback().await;
+            return Err(SessionDeliveryStoreError::ClaimLost {
+                operation_id: operation_id.to_string(),
+                owner: owner.to_string(),
+            });
+        }
+        let now = db_now_conn(tx.as_mut()).await?;
+        let deadline = db_now_plus_conn(tx.as_mut(), ttl_secs).await?;
+        let sql = portable_conn(
+            tx.as_mut(),
+            "UPDATE session_delivery_operations \
+             SET claim_deadline = ?, updated_at = ? \
+             WHERE operation_id = ? AND state = 'in_flight' AND claim_owner = ?",
+        );
+        let affected = sqlx::query(&sql)
+            .bind(&deadline)
+            .bind(&now)
+            .bind(operation_id)
+            .bind(owner)
+            .execute(tx.as_mut())
+            .await?
+            .rows_affected();
+        if affected != 1 {
+            return Err(SessionDeliveryStoreError::ClaimLost {
+                operation_id: operation_id.to_string(),
+                owner: owner.to_string(),
+            });
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// Try to enter the transport boundary only when this operation is the
     /// oldest unresolved input for its session. Live requests are preclaimed
     /// atomically at enqueue, so this ordered transition serializes those
@@ -1403,6 +1516,60 @@ impl<'a> SessionDeliveryStore<'a> {
             == 1;
         tx.commit().await?;
         Ok(entered)
+    }
+
+    /// Record what confirmed `operation_id`'s delivery
+    /// ([`SessionDeliveryOperation::delivery_evidence`]), whatever its state.
+    pub async fn record_delivery_evidence(
+        &self,
+        operation_id: &str,
+        evidence: &str,
+    ) -> SessionDeliveryStoreResult<()> {
+        let mut tx = self.begin_operation().await?;
+        let now = db_now_conn(tx.as_mut()).await?;
+        let sql = portable_conn(
+            tx.as_mut(),
+            "UPDATE session_delivery_operations \
+             SET delivery_evidence = ?, updated_at = ? WHERE operation_id = ?",
+        );
+        sqlx::query(&sql)
+            .bind(evidence)
+            .bind(&now)
+            .bind(operation_id)
+            .execute(tx.as_mut())
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Record that the agent started the turn `operation_id` submitted, as
+    /// `session_id`'s recorder saw it: once, and only for an operation of that
+    /// session confirmed at the prompt boundary. Returns whether it recorded.
+    pub async fn mark_processed(
+        &self,
+        session_id: &str,
+        operation_id: &str,
+    ) -> SessionDeliveryStoreResult<bool> {
+        let mut tx = self.begin_operation().await?;
+        let now = db_now_conn(tx.as_mut()).await?;
+        let sql = portable_conn(
+            tx.as_mut(),
+            "UPDATE session_delivery_operations \
+             SET processed_at = ?, updated_at = ? \
+             WHERE operation_id = ? AND session_id = ? AND processed_at IS NULL \
+               AND delivery_evidence = ?",
+        );
+        let affected = sqlx::query(&sql)
+            .bind(&now)
+            .bind(&now)
+            .bind(operation_id)
+            .bind(session_id)
+            .bind(DELIVERY_EVIDENCE_BOUNDARY)
+            .execute(tx.as_mut())
+            .await?
+            .rows_affected();
+        tx.commit().await?;
+        Ok(affected == 1)
     }
 
     /// Persist a positive downstream acknowledgement. Finalization is a

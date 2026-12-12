@@ -346,3 +346,84 @@ async fn config_reload_over_http_sends_plugin_options_only_when_plugins_are_on()
     sup.shutdown().await;
     server.abort();
 }
+
+/// The operator's path for the promotion monitor's campaign map on a running
+/// server, over HTTP only (PMON-M4's field check): enable the plugin for the
+/// caller's org (`POST /api/v1/plugin/enable`), write the `json` option
+/// `campaigns` as JSON text at org scope (`PUT /api/v1/extensions/defaults`,
+/// whose option values are strings; the host parses a `json` option stored as
+/// JSON text), then `POST /api/v1/config/reload`: the running host receives one
+/// `plugin/options` line carrying that text, and the host file holds it for the
+/// next spawn.
+#[tokio::test]
+async fn campaigns_option_written_over_http_reaches_the_running_host() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let file = dir.path().join("enablement.json");
+    let capture = dir.path().join("stdin.ndjson");
+    std::env::set_var("AH_PLUGIN_HOST_ENABLEMENT_FILE", &file);
+    std::env::set_var("AH_EXPERIMENTAL_PLUGINS", "1");
+
+    let (base, server, _state) = spawn_mock_server().await;
+    let org = ah_local_db::TenantContext::default().org_id().as_str().to_string();
+    let sup = Arc::new(stand_in_host(dir.path(), &capture));
+    register_host_supervisor(&sup);
+    wait_for("the host child", || sup.child_pid().is_some()).await;
+    let client = reqwest::Client::new();
+
+    let resp = client
+        .post(format!("{base}/api/v1/plugin/enable"))
+        .json(&json!({ "tenant": org, "plugin": PLUGIN }))
+        .send()
+        .await
+        .expect("enable request");
+    assert!(
+        resp.status().is_success(),
+        "enable status: {}",
+        resp.status()
+    );
+
+    let campaigns = r#"{"promote-gui-assert@promotions":["metacraft-labs/GuiAssert","metacraft-labs/TermAssert"]}"#;
+    let resp = client
+        .put(format!("{base}/api/v1/extensions/defaults"))
+        .json(&json!({
+            "scope": "org",
+            "add": [{ "name": PLUGIN, "options": { "campaigns": campaigns } }]
+        }))
+        .send()
+        .await
+        .expect("options request");
+    let status = resp.status();
+    let body: Value = resp.json().await.unwrap_or(Value::Null);
+    assert!(status.is_success(), "options status: {status} {body}");
+
+    // Enabling restarted the stand-in host; only lines after the reload count.
+    wait_for("the host child after enable", || sup.child_pid().is_some()).await;
+    let before = captured(&capture).len();
+    post_config_reload(&base).await;
+    wait_for("the plugin/options line", || {
+        captured(&capture).iter().skip(before).any(|l| l["method"] == "plugin/options")
+    })
+    .await;
+    let line = captured(&capture)
+        .into_iter()
+        .skip(before)
+        .find(|l| l["method"] == "plugin/options")
+        .expect("plugin/options line");
+    assert_eq!(line["params"]["plugin"], PLUGIN);
+    assert_eq!(line["params"]["tenant"], org.as_str());
+    assert_eq!(line["params"]["options"]["campaigns"], campaigns);
+    assert_eq!(
+        read_json(&file)["options"][&org][PLUGIN]["campaigns"],
+        campaigns
+    );
+    assert!(
+        read_json(&file)["tenants"][&org]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|p| p == PLUGIN)),
+        "still enabled: {}",
+        read_json(&file)
+    );
+
+    sup.shutdown().await;
+    server.abort();
+}

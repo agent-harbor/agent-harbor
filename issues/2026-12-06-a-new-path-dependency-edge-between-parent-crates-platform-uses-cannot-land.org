@@ -1,0 +1,47 @@
+#+TITLE: A new dependency edge between parent crates that platform uses cannot land: platform's lock must fit agents before agents has the edge, and agents needs platform's lock to have it first
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-06
+  :observed_in: agent-harbor branch =badges-launchers= at =d6e20665c2= with platform at its pin =0d4f919=; CKS-M1 working tree adding =ah-local-db -> ah-config-types= (since withdrawn)
+  :area: =platform/scripts/hooks/check-cargo-lock-against-agents.py= (platform hook =cargo-lock-fits-agents=); =scripts/hooks/check-cargo-lock.py= (agent-harbor hook =cargo-lock-is-locked=, =DEFAULT_WORKSPACES=)
+  :END:
+
+* Observed
+
+  CKS-M1 first added a dependency of =crates/ah-local-db= on
+  =crates/ah-config-types=, two agent-harbor crates the platform workspace
+  resolves by path. The commit could not be made in either order:
+
+  - agent-harbor's pre-commit =cargo-lock-is-locked= runs
+    =scripts/hooks/check-cargo-lock.py= over =DEFAULT_WORKSPACES =
+    ("Cargo.toml", "platform/Cargo.toml")=, so =cargo metadata --locked= on
+    =platform/Cargo.toml= fails until =platform/Cargo.lock= records the new
+    edge: the parent commit needs the platform commit first.
+  - platform's =cargo-lock-fits-agents= hook materialises the parent at
+    =origin/agents= and runs that revision's =check-cargo-lock.py= against
+    the staged platform lock (its header: "this repository's staged
+    =Cargo.lock= must satisfy the parent agent-harbor workspace AS IT IS ON
+    =origin/agents="). Against agents without the edge, a lock that records it
+    is not the lock that graph resolves to, so =cargo metadata --locked=
+    refuses it (as reported for the coordinator's commit): the platform commit
+    needs the parent edge on =origin/agents= first.
+
+  The change was restructured to avoid the edge: the check is a pure function,
+  =ah_config_types::key_scopes::refused_fragment_key=, for a writer of a
+  user-supplied fragment to call, and =ah-local-db= keeps its dependencies.
+
+* Expected
+
+  An edge between parent crates platform uses can land, with both locks
+  consistent at every step. For example, the platform gate could accept a
+  lock that fits either =origin/agents= or the parent revision being
+  committed, or the two commits could be checked together as one landing.
+
+* Why it matters
+
+  Any change that adds a dependency between two agent-harbor crates in
+  platform's path graph meets the same refusal, so such changes are either
+  restructured to avoid the edge (as here) or need a hook bypass, which the
+  repository's rules forbid.

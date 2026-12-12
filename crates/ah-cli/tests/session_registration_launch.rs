@@ -14,17 +14,35 @@
 //!   by a person, cannot register, and under a third-party grant it is refused
 //!   before the agent starts". The refusal names its id, the stand-in agent
 //!   never ran, and the same launch without the grant starts it.
-//! - `a_launch_registers_its_record_with_its_token_before_the_agent_starts`:
-//!   a launch handed a token over the launch-secrets descriptor registers its
-//!   record with the server, which already holds it when the launch reaches
-//!   the point where it spawns its agent (the launch waits there until the
-//!   test has looked), the record is the one an approved call reads, and the
-//!   token is spent. Under a grant the record is the third-party one, and that
-//!   launch reaches the spawn point too.
-//! - `a_launch_whose_registration_fails_is_refused_under_a_grant_only`: a
-//!   server that cannot be reached, or that refuses the token, refuses a launch
-//!   under a grant before the agent starts; without a grant the launch is
-//!   unaffected.
+//! - `a_launch_registers_before_its_agent_starts_but_sandbox_admission_refuses_a_grant_launch_first`:
+//!   a launch without a grant handed a token over the launch-secrets
+//!   descriptor registers its record with the server, which already holds it
+//!   when the launch reaches the point where it spawns its agent (the launch
+//!   waits there until the test has looked), the record is the trusted-local
+//!   one an approved call reads, and the token is spent. A launch under a
+//!   grant handed a valid token is refused by the sandbox's backend admission
+//!   before it registers: the refusal names `sandbox_field_not_enforced`, the
+//!   agent never starts, the server holds no record of the session and the
+//!   token still registers.
+//! - `a_failed_registration_stops_no_launch_and_sandbox_admission_refuses_a_grant_launch_first`:
+//!   without a grant, a server that cannot be reached leaves the launch to
+//!   start its agent. Under a grant, a launch whose server cannot be reached,
+//!   or refuses its token, is refused by the sandbox's backend admission,
+//!   naming `sandbox_field_not_enforced` and not
+//!   `session_registration_failed`, before its spawn point.
+//!
+//! Under a third-party grant the policy floor pins the sandbox profile
+//! `third_party_native_minimal_v1`: brokered network, no host view and a
+//! confinement profile. `ah agent start` lowers none of these, so the
+//! sandbox's backend admission refuses the launch, naming
+//! `sandbox_field_not_enforced` (`specs/Sandboxing/Sandbox-Spec.md`
+//! § Backend admission), until third-party grant launches run through the
+//! grant router (Sandbox-Profiles SBP-M10). `ah agent start` admits its
+//! sandbox after the missing-token refusal and before it registers, so a
+//! launch under a grant that holds a token is refused before it presents it.
+//! The registration under a grant that rule 5 requires is recorded as an open
+//! item in
+//! `issues/2026-12-09-a-third-party-grant-launch-is-refused-at-sandbox-admission-before-it-registers.org`.
 //!
 //! What is real: the `ah` binary this crate builds, run as a person or a
 //! server runs it, against an `AH_HOME` and a daemon of the test's own
@@ -49,18 +67,21 @@
 //!
 //! The launches under a grant pass the third-party policy floor with the
 //! configuration `tpwi_m17_policy_floor` uses for its positive control, so the
-//! refusal they meet is this slice's and not the floor's. A launch under a
-//! grant that gets past this slice is refused later today, when its LLM proxy
-//! starts: the proxy takes raw-body capture from `--agent` and refuses it
-//! under a grant (`ahr_raw_body_capture_forbidden`), and no configuration key
-//! reaches that decision. That later refusal stops the agent as well, so
-//! under a grant "the agent never started" alone would not tell this slice's
-//! refusal from it. What tells them apart is the spawn point, which comes
-//! before the proxy: a launch under a grant that registers reaches it (the
-//! positive control in
-//! `a_launch_registers_its_record_with_its_token_before_the_agent_starts`),
-//! and a launch this slice refuses never does, besides naming the refusal by
-//! its id.
+//! refusal they meet is this slice's or the sandbox's, and not the floor's.
+//! Each refusal is told apart by its id, and by whether the launch reached
+//! its spawn point.
+//!
+//! The launches without a grant say `--no-sandbox`. The repository
+//! configuration above selects the floor's sandbox profile, and `ah agent
+//! start` resolves a configured `sandbox.profile` for every launch, with or
+//! without a grant: only an explicit selection flag, which the resolver takes
+//! before the environment and the configuration, runs it unsandboxed
+//! (`specs/Sandboxing/Sandbox-Spec.md` § Reduction at the edge, step 1;
+//! `specs/CLI/sandbox.md` § Sandbox Profile Selection and Shared Flags). Under
+//! that profile a launch without a grant would be refused by the sandbox's
+//! backend admission (`sandbox_field_not_enforced`, Sandbox-Spec § Backend
+//! admission), and the controls without a grant would show nothing about this
+//! slice.
 //!
 //! Each test writes one log under `target/test-logs/session-registration-launch/`
 //! and names it on failure.
@@ -97,6 +118,9 @@ const SUITE: &str = "session-registration-launch";
 /// The refusal ids `ah agent start` prints (`agent::start_session_registration`).
 const TOKEN_MISSING: &str = "session_registration_token_missing";
 const REGISTRATION_FAILED: &str = "session_registration_failed";
+/// The refusal id of the sandbox's backend admission for a field no launch
+/// path enforces (`sandbox_selection::NOT_ENFORCED_ID`).
+const SANDBOX_NOT_ENFORCED: &str = "sandbox_field_not_enforced";
 
 /// How long a launch, or an agent starting, may take on a loaded host.
 const DEADLINE: Duration = Duration::from_secs(180);
@@ -239,7 +263,11 @@ impl Machine {
     /// it when `registration` is handed over the launch-secrets descriptor.
     /// Under `grant` the launch carries the third-party grant marker and keeps
     /// the sandbox and monitoring the floor requires; without it, it runs the
-    /// stand-in agent unsandboxed. While the launch waits at its spawn point,
+    /// stand-in agent unsandboxed and unmonitored, which it must ask for
+    /// explicitly (`--no-sandbox`, `--no-monitoring`): the repository
+    /// configuration selects the floor's profile for every launch, and a
+    /// launch with no selection flag runs under it (module documentation).
+    /// While the launch waits at its spawn point,
     /// before it spawns anything of the agent's, `observe` is asked what it
     /// sees; then the launch is released, and so is the agent once it starts.
     fn launch(
@@ -257,7 +285,7 @@ impl Machine {
         let mut command = Command::new(env!("CARGO_BIN_EXE_ah"));
         command.args(["agent", "start", "--agent", "claude", "--non-interactive"]);
         if !grant {
-            command.arg("--no-monitoring");
+            command.args(["--no-monitoring", "--no-sandbox"]);
         }
         command
             .args(["--working-copy", "in-place", "--prompt", "say something"])
@@ -509,7 +537,7 @@ fn a_direct_launch_under_a_third_party_grant_is_refused_before_the_agent_starts(
 }
 
 #[test]
-fn a_launch_registers_its_record_with_its_token_before_the_agent_starts() {
+fn a_launch_registers_before_its_agent_starts_but_sandbox_admission_refuses_a_grant_launch_first() {
     let mut log = FailureLog::new(SUITE, "registers-before-the-agent-starts");
     let machine = Machine::new();
     let server = Server::start();
@@ -545,46 +573,71 @@ fn a_launch_registers_its_record_with_its_token_before_the_agent_starts() {
         "the launch spent its token"
     );
 
-    // Under a grant: the third-party record, registered by the time the
-    // launch reaches its spawn point. Whether the agent then starts depends
-    // on the host's sandbox and on the proxy's later refusal (module
-    // documentation), so it is not asserted. This launch is also the control
-    // of the refused launches under a grant: getting past this slice, a
-    // launch under a grant reaches its spawn point.
+    // Under a grant, with a valid token: the sandbox's backend admission
+    // refuses the floor's confinement profile before the launch registers
+    // (module documentation), so the server holds no record of the session
+    // and the token is unspent.
     let third_party = server.session_with_token();
-    let launched = machine.launch(
+    let refused = machine.launch(
         true,
         Some(&third_party),
-        || Some(server.seen_by_an_approved_call(&third_party.session_id)),
+        || None,
         &mut log,
         "under a grant, with a token",
     );
+    let text = stderr(&refused);
     assert!(
-        !stderr(&launched).contains(TOKEN_MISSING),
-        "the token was handed over: {}",
-        stderr(&launched)
+        !refused.output.status.success(),
+        "a launch under a grant is refused; {}",
+        logged(&log)
     );
-    assert_eq!(
-        launched.seen_at_spawn_point,
-        Some(registered(SessionTrustClassId::ThirdPartyNoStore, true)),
-        "under a grant the record is registered before the launch's spawn point: {}; {}",
-        stderr(&launched),
+    assert!(
+        text.contains(SANDBOX_NOT_ENFORCED) && !text.contains(TOKEN_MISSING),
+        "the token was handed over and the refusal is the sandbox's: {text}; {}",
+        logged(&log)
+    );
+    assert!(
+        !refused.reached_spawn_point && !refused.agent_started,
+        "the launch reached its spawn point or started the agent; {}",
         logged(&log)
     );
     assert_eq!(
         server.seen_by_an_approved_call(&third_party.session_id),
-        registered(SessionTrustClassId::ThirdPartyNoStore, true),
-        "the launch under a grant registers the third-party record: {}; {}",
-        stderr(&launched),
+        unregistered(),
+        "a launch refused at sandbox admission registers no record: {text}; {}",
+        logged(&log)
+    );
+    // Presenting the token spends it, so this is the last question asked.
+    assert!(
+        server.token_still_registers(&third_party),
+        "a launch refused at sandbox admission leaves its token unspent: {text}; {}",
         logged(&log)
     );
 }
 
 #[test]
-fn a_launch_whose_registration_fails_is_refused_under_a_grant_only() {
+fn a_failed_registration_stops_no_launch_and_sandbox_admission_refuses_a_grant_launch_first() {
     let mut log = FailureLog::new(SUITE, "registration-fails");
     let machine = Machine::new();
     let server = Server::start();
+
+    // Under a grant the sandbox's backend admission refuses the launch before
+    // it presents its token (module documentation), so neither failure below
+    // is what refuses it.
+    let assert_refused_by_sandbox_admission = |refused: &Launched, log: &FailureLog| {
+        let text = stderr(refused);
+        assert!(!refused.output.status.success(), "{}", logged(log));
+        assert!(
+            text.contains(SANDBOX_NOT_ENFORCED) && !text.contains(REGISTRATION_FAILED),
+            "the refusal is the sandbox's, before registration: {text}; {}",
+            logged(log)
+        );
+        assert!(
+            !refused.reached_spawn_point && !refused.agent_started,
+            "the launch reached its spawn point or started the agent; {}",
+            logged(log)
+        );
+    };
 
     // The server cannot be reached.
     let mut unreachable = server.session_with_token();
@@ -596,41 +649,19 @@ fn a_launch_whose_registration_fails_is_refused_under_a_grant_only() {
         &mut log,
         "unreachable, grant",
     );
-    assert!(!refused.output.status.success(), "{}", logged(&log));
-    assert!(
-        stderr(&refused).contains(REGISTRATION_FAILED),
-        "the refusal names its id: {}; {}",
-        stderr(&refused),
-        logged(&log)
-    );
-    assert!(
-        !refused.reached_spawn_point && !refused.agent_started,
-        "the launch reached its spawn point or started the agent; {}",
-        logged(&log)
-    );
+    assert_refused_by_sandbox_admission(&refused, &log);
 
-    // The server refuses: a token it never minted.
+    // The server would refuse: a token it never minted.
     let mut forged = server.session_with_token();
     forged.token = "ahsrt_0000000000000000000000000000000000000000000000000000000000000000".into();
     let refused = machine.launch(true, Some(&forged), || None, &mut log, "refused, grant");
-    assert!(!refused.output.status.success(), "{}", logged(&log));
-    assert!(
-        stderr(&refused).contains(REGISTRATION_FAILED),
-        "the refusal names its id: {}; {}",
-        stderr(&refused),
-        logged(&log)
-    );
-    assert!(
-        !refused.reached_spawn_point && !refused.agent_started,
-        "the launch reached its spawn point or started the agent; {}",
-        logged(&log)
-    );
+    assert_refused_by_sandbox_admission(&refused, &log);
     assert_eq!(
         server.seen_by_an_approved_call(&forged.session_id),
         unregistered()
     );
 
-    // Without a grant the same failure does not stop the launch.
+    // Without a grant a failed registration does not stop the launch.
     let mut unreachable = server.session_with_token();
     unreachable.server_url = unreachable_server_url();
     let launched = machine.launch(

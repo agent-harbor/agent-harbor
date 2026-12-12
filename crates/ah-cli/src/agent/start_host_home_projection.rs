@@ -579,6 +579,32 @@ pub(super) fn is_projected_credential_path(agent: AgentSoftware, path: &Path) ->
         || projections_root().is_ok_and(|root| inside(&root))
 }
 
+/// What a sandboxed host-home launch's sandbox shows of the projections
+/// (operator ruling 2026-12-07, `specs/Credentials-Management.md` § "Stored
+/// accounts with the host HOME"): the projection root is hidden, and only the
+/// homes this process holds are carried through it, writable, so an agent
+/// that reads its login from a directory (Codex, Grok, agy) can read it and
+/// save a refresh, and no other account's home is reachable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SandboxProjectionExposure {
+    /// The projection root, withheld from the sandbox.
+    pub(crate) hidden_root: PathBuf,
+    /// The projection homes this launch holds, writable inside the sandbox.
+    pub(crate) writable_homes: Vec<PathBuf>,
+}
+
+/// The exposure for this process's projections; `None` when it holds none.
+pub(crate) fn sandbox_projection_exposure() -> Option<SandboxProjectionExposure> {
+    let writable_homes = homes_held_by_this_process();
+    if writable_homes.is_empty() {
+        return None;
+    }
+    Some(SandboxProjectionExposure {
+        hidden_root: projections_root().ok()?,
+        writable_homes,
+    })
+}
+
 /// The projection homes this process is still registered in.
 pub(super) fn homes_held_by_this_process() -> Vec<PathBuf> {
     let pid = std::process::id();

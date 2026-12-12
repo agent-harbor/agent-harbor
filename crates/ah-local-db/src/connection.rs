@@ -1129,10 +1129,29 @@ pub mod deferred_migrations {
         Ok(())
     }
 
+    static TEST_HOLD_FILE: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
+
+    /// Test hook: while `path` exists, every open of this process holds back
+    /// the migrations it finds pending, as an image that [`defer`]s does;
+    /// [`apply`] still applies what is owed. A test of the in-place hand-over
+    /// turns it on to stand in for a previous build that does not know a
+    /// newer build's migrations (`ah_server::exec_handover::TEST_HOLD_MIGRATIONS_ENV`).
+    pub fn hold_while_file_exists(path: std::path::PathBuf) {
+        *TEST_HOLD_FILE.lock().unwrap_or_else(|p| p.into_inner()) = Some(path);
+    }
+
+    fn test_hold_active() -> bool {
+        TEST_HOLD_FILE
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .is_some_and(|path| path.exists())
+    }
+
     /// Record the migrations of the SQLite file at `url` as owed when they
     /// are held back; `false` (migrate now) otherwise.
     pub(super) fn defer_sqlite(url: &str, config: &PoolConfig, key: Option<&DatabaseKey>) -> bool {
-        if !deferring() {
+        if !deferring() && !test_hold_active() {
             return false;
         }
         let mut owed = OWED.lock().unwrap_or_else(|p| p.into_inner());

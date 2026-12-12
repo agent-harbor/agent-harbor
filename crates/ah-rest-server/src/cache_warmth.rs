@@ -75,8 +75,38 @@ const MAX_MODEL_SELECTIONS_PER_SESSION: usize = 64;
 /// ones when a provider changes its lifetime.
 pub const MAX_GAP_SAMPLES_PER_ORG: usize = 5_000;
 
-/// How many times a history install that raced live events is retried.
-const MAX_INSTALL_RETRIES: u32 = 3;
+/// How many times a history install that raced live events is retried: once
+/// (production 0.6.18 HF-warmth). A busy session's every load raced a live
+/// event, so up to three more whole-history reads followed each; after the
+/// one reload the install is kept, and the live events from then on are
+/// applied to it as they arrive.
+const MAX_INSTALL_RETRIES: u32 = 1;
+
+/// The longest prompt-cache lifetime the tracker knows (Anthropic's 1 h cache
+/// write): a session with no activity for longer is cold whatever its history
+/// says (production 0.6.18 HF-warmth, the operator's rule for live
+/// sessions). Such a session is installed cold without reading its history,
+/// and marked rebuilt, so no list, inbox or detail read queues it again; a
+/// live event later starts it fresh.
+fn cold_after() -> ChronoDuration {
+    ChronoDuration::hours(1)
+}
+
+/// When `session` was last active, if its record knows: an ended session's
+/// end (or a later update). An open session's persisted record has no
+/// last-activity column (its `updatedAt` falls back to its start), so its
+/// age is unknown and `None`.
+fn last_activity(session: &Session) -> Option<DateTime<Utc>> {
+    let ended_at = session.ended_at?;
+    Some(ended_at.max(session.updated_at))
+}
+
+/// Whether `session` is cold by age at `now`: it ended more than
+/// [`cold_after`] ago, so its history is not read. An open session is
+/// rebuilt from its history as before (its age is unknown).
+fn cold_by_age(session: &Session, now: DateTime<Utc>) -> bool {
+    last_activity(session).is_some_and(|at| now.signed_duration_since(at) > cold_after())
+}
 
 /// How many histories the tracker reads at once for sessions a list asked
 /// about ([`CacheWarmthTracker::attach_held`]). A page of sessions the server
@@ -490,6 +520,7 @@ impl SessionHistorySource for StoreHistory {
             store.as_ref(),
             self.recordings_dir.as_deref(),
             session_id,
+            "cache_warmth",
         )
         .await
     }
@@ -879,6 +910,7 @@ impl CacheWarmthTrackerBuilder {
             commands,
             queued_hydrations: std::sync::atomic::AtomicU64::new(0),
             hydrations_in_flight: std::sync::atomic::AtomicU64::new(0),
+            cold_installs: std::sync::atomic::AtomicU64::new(0),
             pending: Mutex::new(Some(PendingWorker {
                 receiver,
                 plan_changes: self.plan_changes,
@@ -918,6 +950,8 @@ struct Inner {
     /// still being read or whose install is not applied yet:
     /// [`CacheWarmthTracker::settled`] waits for them.
     hydrations_in_flight: std::sync::atomic::AtomicU64,
+    /// Sessions installed cold by age without a history read (HF-warmth).
+    cold_installs: std::sync::atomic::AtomicU64,
     pending: Mutex<Option<PendingWorker>>,
     /// The permits of the background rebuilds a list asked for
     /// ([`LISTED_HYDRATIONS_AT_ONCE`]).
@@ -1128,7 +1162,13 @@ impl CacheWarmthTracker {
             session_id: &session.id,
             armed: true,
         };
-        let history = history().await;
+        // Cold by age: installed without a history read (HF-warmth).
+        let history = if cold_by_age(session, self.inner.now()) {
+            self.inner.cold_installs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Vec::new()
+        } else {
+            history().await
+        };
         mark.armed = false;
         let (reply, answer) = oneshot::channel();
         self.send(Command::Install {
@@ -1187,6 +1227,31 @@ impl CacheWarmthTracker {
         self.inner.queued_hydrations.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    /// Install `session` as rebuilt from no history (cold by age, HF-warmth):
+    /// through the worker's install, as a background hydration, without a
+    /// read. A live event that arrived since `generation` makes the install
+    /// load the history after all (the session is active again).
+    fn install_cold(&self, session: Box<Session>, generation: u64) {
+        self.inner.cold_installs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner
+            .hydrations_in_flight
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.send(Command::Install {
+            session_id: session.id.clone(),
+            session: Some(session),
+            history: Vec::new(),
+            generation,
+            attempt: 0,
+            reply: None,
+        });
+    }
+
+    /// How many sessions were installed cold by age without a history read
+    /// (HF-warmth).
+    pub fn cold_installs(&self) -> u64 {
+        self.inner.cold_installs.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Attach to each of `sessions` the estimate the tracker already holds,
     /// without waiting for any history (`specs/Inbox-Prioritization.md`
     /// § "Where it lives"): the session list's path.
@@ -1209,15 +1274,22 @@ impl CacheWarmthTracker {
         let rebuild_missing = rebuild_missing
             && self.inner.history.read().unwrap_or_else(|p| p.into_inner()).is_some();
         let mut rebuild = Vec::new();
+        let mut cold = Vec::new();
         {
             let mut tracked_sessions =
                 self.inner.sessions.lock().unwrap_or_else(|p| p.into_inner());
+            let now = self.inner.now();
             for session in sessions.iter_mut() {
                 let tracked = tracked_sessions.entry(session.id.clone()).or_default();
                 session.activity.cache_warmth = if tracked.hydrated {
                     self.inner.current(tracked)
                 } else {
-                    if rebuild_missing && !tracked.hydrating {
+                    if !tracked.hydrating && cold_by_age(session, now) {
+                        // Cold by age (HF-warmth): installed without a read,
+                        // outside the list's permits.
+                        tracked.hydrating = true;
+                        cold.push((Box::new(session.clone()), tracked.live_events));
+                    } else if rebuild_missing && !tracked.hydrating {
                         tracked.hydrating = true;
                         tracked.queued_by_list = true;
                         rebuild.push(Box::new(session.clone()));
@@ -1225,6 +1297,9 @@ impl CacheWarmthTracker {
                     None
                 };
             }
+        }
+        for (session, generation) in cold {
+            self.install_cold(session, generation);
         }
         for session in rebuild {
             self.send(Command::Hydrate { session });
@@ -1663,7 +1738,9 @@ impl Worker {
                 generation,
             } => {
                 if let Some(inner) = self.inner.upgrade() {
-                    self.spawn_hydration(&inner, session_id, generation, 0);
+                    // A read's hydration: a session cold by age is installed
+                    // without a history read (HF-warmth).
+                    self.spawn_known_hydration_unless_cold(&inner, session_id, generation);
                 }
             }
             Command::Hydrate { session } => self.hydrate_listed(session),
@@ -1774,13 +1851,69 @@ impl Worker {
                     }
                 }
             };
+            // Cold by age by now (it waited for a permit): no read (HF-warmth).
+            let cold = weak.upgrade().is_some_and(|inner| {
+                let cold = cold_by_age(&session, inner.now());
+                if cold {
+                    inner.cold_installs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                cold
+            });
             let history = match source {
-                Some(source) => source.history(&session.id).await,
-                None => Vec::new(),
+                Some(source) if !cold => source.history(&session.id).await,
+                _ => Vec::new(),
             };
             let _ = commands.send(Command::Install {
                 session_id: session.id.clone(),
                 session: Some(session),
+                history,
+                generation,
+                attempt: 0,
+                reply: None,
+            });
+        });
+    }
+
+    /// [`Self::spawn_hydration`] for a read that is not a live event (the
+    /// inbox's): the session's record is read first, and a session cold by
+    /// age ([`cold_by_age`]) is installed without reading its history.
+    fn spawn_known_hydration_unless_cold(
+        &self,
+        inner: &Arc<Inner>,
+        session_id: String,
+        generation: u64,
+    ) {
+        let source = inner.history.read().unwrap_or_else(|p| p.into_inner()).clone();
+        let commands = self.commands.clone();
+        let weak = self.inner.clone();
+        inner.hydrations_in_flight.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        tokio::spawn(async move {
+            let (session, history) = match source {
+                Some(source) => {
+                    let session = source.session(&session_id).await.map(Box::new);
+                    let cold = session.as_ref().is_some_and(|session| {
+                        weak.upgrade().is_some_and(|inner| {
+                            let cold = cold_by_age(session, inner.now());
+                            if cold {
+                                inner
+                                    .cold_installs
+                                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            }
+                            cold
+                        })
+                    });
+                    let history = if cold {
+                        Vec::new()
+                    } else {
+                        source.history(&session_id).await
+                    };
+                    (session, history)
+                }
+                None => (None, Vec::new()),
+            };
+            let _ = commands.send(Command::Install {
+                session_id,
+                session,
                 history,
                 generation,
                 attempt: 0,
@@ -1913,7 +2046,15 @@ impl Worker {
         for sample in samples {
             self.keep_sample(&inner, sample);
         }
-        self.resolve_account(&inner, &session_id, true).await;
+        // A session installed cold by age (HF-warmth, no history read) has
+        // nothing to estimate: its account is resolved on its first live
+        // event, not here (a list of thousands of ended sessions reads no
+        // plan state for them).
+        let cold = history.is_empty()
+            && session.as_ref().is_some_and(|session| cold_by_age(session, inner.now()));
+        if !cold {
+            self.resolve_account(&inner, &session_id, true).await;
+        }
         let mut sessions = inner.sessions.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(tracked) = sessions.get_mut(&session_id) {
             inner.recompute_and_publish(&session_id, tracked);

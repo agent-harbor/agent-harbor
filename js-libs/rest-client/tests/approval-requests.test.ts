@@ -87,6 +87,16 @@ const FULL_REQUEST: ApprovalRequest = {
     approvedText: 'Hello?',
     edited: false,
     reason: 'fine',
+    kind: 'policy',
+    subject: 'policy:policy-1@3',
+    policy: {
+      scope: 'workspace',
+      workspace: 'ws-1',
+      revision: 3,
+      key: 'message.send',
+      context: 'session',
+      effect: 'unattended',
+    },
   },
   coveredBy: 'grant-1',
   alsoCoveredBy: ['grant-2'],
@@ -96,6 +106,22 @@ const FULL_REQUEST: ApprovalRequest = {
     runsAt: '2026-11-13T10:10:00.000Z',
     alsoGrantIds: ['grant-2'],
   },
+  pendingPolicy: {
+    policyId: 'policy-1',
+    settlement: {
+      scope: 'workspace',
+      workspace: 'ws-1',
+      revision: 3,
+      key: 'message.send',
+      context: 'session',
+      effect: 'unattended',
+    },
+    capabilities: ['message.send'],
+    uses: ['message.send'],
+    runsAt: '2026-11-13T10:10:00.000Z',
+  },
+  settledBy: 'policy:policy-1@3',
+  policyRevision: 3,
   audit: [
     {
       at: '2026-11-13T10:00:00.000Z',
@@ -104,6 +130,24 @@ const FULL_REQUEST: ApprovalRequest = {
       actorKind: 'agent',
       grant: 'publication.approve',
       detail: 'd',
+      policyChange: {
+        credential: 'ui-token',
+        revisionBefore: 2,
+        revisionAfter: 3,
+        presetBefore: 'standard',
+        presetAfter: 'standard',
+        entries: [{ key: 'message.send', before: 'approval', after: 'unattended' }],
+        fields: ['ceiling'],
+        effective: [
+          {
+            capability: 'message.send',
+            tier: 'write_gated',
+            context: 'session',
+            before: 'approval',
+            after: 'unattended',
+          },
+        ],
+      },
     },
   ],
   links: { self: '/a', decision: '/b', withdraw: '/c' },
@@ -184,7 +228,12 @@ describe('test_rest_client_approval_types_match_openapi', () => {
     expectKeysMatch('ApprovalEvidence', FULL_REQUEST.evidence![0]!);
     expectKeysMatch('ApprovalDecisionRecord', FULL_REQUEST.decision!);
     expectKeysMatch('PendingGrant', FULL_REQUEST.pendingGrant!);
+    expectKeysMatch('PendingPolicy', FULL_REQUEST.pendingPolicy!);
+    expectKeysMatch('PolicySettlement', FULL_REQUEST.pendingPolicy!.settlement);
     expectKeysMatch('ApprovalAuditEntry', FULL_REQUEST.audit[0]!);
+    expectKeysMatch('PolicyChangeRecord', FULL_REQUEST.audit[0]!.policyChange!);
+    expectKeysMatch('PolicyEntryChange', FULL_REQUEST.audit[0]!.policyChange!.entries[0]!);
+    expectKeysMatch('EffectChange', FULL_REQUEST.audit[0]!.policyChange!.effective[0]!);
     expectKeysMatch('ApprovalSurface', FULL_REQUEST.surface!);
     expectKeysMatch('ApprovalRequestLinks', FULL_REQUEST.links);
     expectKeysMatch('ApprovalDecisionRequest', FULL_DECISION);

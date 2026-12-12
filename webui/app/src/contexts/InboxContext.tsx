@@ -44,13 +44,19 @@ import {
 } from '@agent-harbor/webui-shared/viewmodel/budget-approval-vm';
 import {
   InboxNavigator,
+  inboxItemKey,
   type InboxDegradedServer,
   type InboxIndexing,
   type NavigatorPlace,
 } from '@agent-harbor/webui-shared/viewmodel/inbox-vm';
 import { getLiveClock } from '@agent-harbor/webui-shared/services/clock';
 import { apiClient } from '../lib/api';
-import { inboxPageHref, requestScopeQuery } from '../lib/inbox-page-path';
+import {
+  inboxItemHref,
+  inboxNoteKeyOfPage,
+  inboxPageHref,
+  requestScopeQuery,
+} from '../lib/inbox-page-path';
 import { createViewingHeartbeat } from '../lib/viewing-heartbeat';
 import { currentRequestScope } from '../state/live-store';
 import { SessionContext } from './SessionContext';
@@ -85,7 +91,10 @@ export interface InboxContextValue {
   prev: () => void;
   /** Open `item` (from the bell's list): it becomes the item on screen. */
   open: (item: InboxItem) => void;
-  /** The task-details page focuses `sessionId`: it is on screen. */
+  /**
+   * The task-details page focuses `sessionId`: it is on screen. (The Notes
+   * page focusing a note is followed from the URL: its item's key.)
+   */
   show: (sessionId: string) => void;
   /** The server's now, ticking once a second (countdowns read it). */
   serverNow: () => number;
@@ -132,8 +141,7 @@ export const InboxContext = createContext<InboxContextValue>();
 /** The page an item opens: its session's task-details page. */
 export function inboxItemPath(item: InboxItem): string {
   // The page keeps the scope it was opened in (`org_id`, `project_id`).
-  const query = new URLSearchParams(requestScopeQuery()).toString();
-  return `/tasks/${encodeURIComponent(item.session.id)}${query ? `?${query}` : ''}`;
+  return inboxItemHref(item, requestScopeQuery());
 }
 
 /** The inbox page (WINBOX-AREQ1), in the scope the current page was opened in. */
@@ -287,14 +295,21 @@ export function InboxProvider(props: { children: JSX.Element }) {
   // would drop the very page about to be shown (TDP-AREQ1).
   createEffect(
     on(
-      () => location.pathname,
-      pathname => {
+      () => [location.pathname, location.search] as const,
+      ([pathname, search]) => {
         const target = opening();
+        const note = inboxNoteKeyOfPage(pathname, search);
         // The operator went somewhere other than the page Prev / Next opened.
-        if (target !== null && !namesItem(pathname, target)) {
+        if (target !== null && !namesItem(pathname, target) && note !== target) {
           setOpening(null);
         }
-        if (!pathname.startsWith('/tasks/') && navigator.currentSessionId() !== null) {
+        // The Notes page focused on a note shows that note's item: it is on
+        // screen (the effect after [`show`]), like the session a task page shows.
+        if (
+          note === null &&
+          !pathname.startsWith('/tasks/') &&
+          navigator.currentSessionId() !== null
+        ) {
           navigator.leave();
           setNavigated(null);
           changed();
@@ -321,10 +336,22 @@ export function InboxProvider(props: { children: JSX.Element }) {
     changed();
   };
 
+  // The note the Notes page focuses is the item on screen, as the session a
+  // task page reports is ([`show`]); a note no item stands for is not.
+  createEffect(
+    on(
+      () => inboxNoteKeyOfPage(location.pathname, location.search),
+      note => {
+        if (note !== null) show(note);
+      },
+    ),
+  );
+
   const go = (item: InboxItem | null) => {
     if (!item) return;
-    setOpening(item.session.id);
-    setNavigated(item.session.id);
+    const key = inboxItemKey(item);
+    setOpening(key);
+    setNavigated(key);
     changed();
     const path = inboxItemPath(item);
     // Always a router navigation (TDP-AREQ14): the task-details page is keyed
@@ -333,7 +360,7 @@ export function InboxProvider(props: { children: JSX.Element }) {
     // list, this navigator) survives. A reload here restarted the sidebar from
     // empty on every press and aborted its list read. The place is still saved
     // so a page load (a refresh, a pasted link) can restore it.
-    savePlace(navigator, item.session.id);
+    savePlace(navigator, key);
     navigate(path);
   };
 
@@ -356,19 +383,19 @@ export function InboxProvider(props: { children: JSX.Element }) {
     degraded: () => read(() => navigator.degraded()),
     completeness: () => read(() => navigator.completeness()),
     itemFor: sessionId =>
-      read(() => navigator.items().find(item => item.session.id === sessionId) ?? null),
+      read(() => navigator.items().find(item => item.session?.id === sessionId) ?? null),
     position: () => read(() => navigator.position()),
     arrivedByNavigation: () =>
       read(() => navigated() !== null && navigated() === navigator.currentSessionId()),
     canNext: () => read(() => navigator.peekNext() !== null),
     openingSessionId: () => opening(),
-    nextSessionId: () => read(() => navigator.peekNext()?.session.id ?? null),
-    prevSessionId: () => read(() => navigator.peekPrev()?.session.id ?? null),
+    nextSessionId: () => read(() => navigator.peekNext()?.session?.id ?? null),
+    prevSessionId: () => read(() => navigator.peekPrev()?.session?.id ?? null),
     canPrev: () => read(() => navigator.canPrev()),
     next: () => go(navigator.next()),
     prev: () => go(navigator.prev()),
     open: item => {
-      navigator.show(item.session.id);
+      navigator.show(inboxItemKey(item));
       go(item);
     },
     show,
@@ -438,7 +465,7 @@ export function InboxProvider(props: { children: JSX.Element }) {
   // item reached from the bell's list are both "the item on screen".
   if (!isServer) {
     const viewing = createViewingHeartbeat(sessionId => apiClient.putSessionViewing(sessionId));
-    createEffect(() => viewing.show(value.current()?.session.id ?? null));
+    createEffect(() => viewing.show(value.current()?.session?.id ?? null));
     onCleanup(() => viewing.stop());
   }
 

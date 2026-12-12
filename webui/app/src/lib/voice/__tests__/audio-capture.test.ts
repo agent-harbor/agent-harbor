@@ -198,6 +198,21 @@ describe('startBrowserVoiceCapture', () => {
     expect(context.close).toHaveBeenCalledTimes(1);
   });
 
+  it('captures from a stream it is given without asking for the microphone again', async () => {
+    let context!: MockAudioContext;
+    const { getUserMedia } = installCaptureMocks(() => {
+      context = new MockAudioContext();
+      return context;
+    });
+    const givenStop = vi.fn();
+    const given = { getTracks: vi.fn(() => [{ stop: givenStop }]) } as unknown as MediaStream;
+    const controller = await startBrowserVoiceCapture({ stream: given, onChunk: vi.fn() });
+    expect(getUserMedia).not.toHaveBeenCalled();
+    expect(context.createMediaStreamSource).toHaveBeenCalledWith(given);
+    await controller.stop();
+    expect(givenStop).toHaveBeenCalledTimes(1);
+  });
+
   it('flushes buffered audio as a final WAV chunk on stop', async () => {
     let context!: MockAudioContext;
     installCaptureMocks(() => {

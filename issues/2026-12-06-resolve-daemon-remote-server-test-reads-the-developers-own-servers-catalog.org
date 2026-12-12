@@ -1,0 +1,42 @@
+#+TITLE: resolve_daemon_remote_server_activates_when_configured_and_logged_in reads the developer's own [servers] catalog, so it fails on a host whose user file declares servers
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-06
+  :observed_in: agent-harbor branch =badges-launchers= at =d6e20665c2= plus the uncommitted CKS-M1 tree; Linux (home-pc); =cargo nextest run -p ah-cli --lib=
+  :area: =ah-cli= =daemon/runtime.rs= test =resolve_daemon_remote_server_activates_when_configured_and_logged_in=; =login/mod.rs= (=resolve_server_entry_with=, =host_catalog=)
+  :END:
+
+* Observed
+
+  #+begin_example
+  FAIL [   0.175s] ( 81/186) ah-cli daemon::runtime::tests::resolve_daemon_remote_server_activates_when_configured_and_logged_in
+  panicked at crates/ah-cli/src/daemon/runtime.rs:6166:9:
+  assertion `left == right` failed
+    left: None
+   right: Some("https://127.0.0.1:39030")
+  #+end_example
+
+  The host's real user configuration (=~/.config/agent-harbor/config.toml=)
+  declares two =[servers.<name>]= tables.
+
+* Cause
+
+  The test writes its own user file with one =[servers.hub]= entry and points
+  =cfg.paths.user= at it, but it builds =cfg= with
+  =load_config_in_workspace(None, None, None, &[], None)= in the process's own
+  environment, with no =TestUserProfile=, so =cfg.effective= holds the
+  developer's real user layer. =resolve_server_entry_with= then extends the
+  test's catalog with =host_catalog(config)=, the =[servers]= entries of the
+  host layers of that resolution, and with three entries and no candidate
+  the server is ambiguous and =resolve_daemon_remote_server= returns
+  =(None, None)=. The result therefore depends on the user file of whoever
+  runs the test. (Read, not bisected: the CKS-M1 change does not touch these
+  functions or the user layer.)
+
+* Expected
+
+  The test isolates the per-user locations (=EnvSnapshot= and
+  =TestUserProfile=, as the other configuration tests of =ah-cli= do) and
+  passes whatever the developer's own configuration declares.

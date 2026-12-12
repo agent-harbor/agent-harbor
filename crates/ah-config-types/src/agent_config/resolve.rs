@@ -44,8 +44,10 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
 use super::schema::{
-    AgentConfigSection, ApprovalMode, CommandEntry, CommitAttribution, Effort, HookEntry,
-    McpServerEntry, RuleEntry, SkillEntry, SubagentEntry, UiTheme,
+    AgentConfigSection, AgentSandboxEntry, ApprovalMode, CommandEntry, CommitAttribution, Effort,
+    HookEntry, KeymapValue, LspServerEntry, McpServerEntry, OutputStyleEntry, RuleEntry,
+    SandboxFilesystem, SandboxNetwork, SkillEntry, SubagentEntry, ToolEnvInherit, TranscriptDetail,
+    UiScreen, UiTheme,
 };
 use super::validate::{analyse_template, section_faults};
 use super::{AGENT_CONFIG_SECTION, NamedEntry};
@@ -322,6 +324,8 @@ pub struct ResolvedContext {
     pub ignore: Vec<Sourced<String>>,
     /// `respect-gitignore`, when a layer set it.
     pub respect_gitignore: Option<Sourced<bool>>,
+    /// `read-other-agents`, when a layer set it.
+    pub read_other_agents: Option<Sourced<bool>>,
 }
 
 /// The effective `agent-config.ui` (user layers only).
@@ -333,6 +337,20 @@ pub struct ResolvedUi {
     pub notifications: Option<Sourced<bool>>,
     /// `status-line`.
     pub status_line: Option<Sourced<Vec<String>>>,
+    /// `vim-mode`.
+    pub vim_mode: Option<Sourced<bool>>,
+    /// `editor`.
+    pub editor: Option<Sourced<Vec<String>>>,
+    /// `screen`.
+    pub screen: Option<Sourced<UiScreen>>,
+    /// `show-thinking`.
+    pub show_thinking: Option<Sourced<bool>>,
+    /// `transcript-detail`.
+    pub transcript_detail: Option<Sourced<TranscriptDetail>>,
+    /// `show-costs`.
+    pub show_costs: Option<Sourced<bool>>,
+    /// `tips`.
+    pub tips: Option<Sourced<bool>>,
 }
 
 /// The effective `agent-config.agents.<agent>`.
@@ -342,6 +360,69 @@ pub struct ResolvedAgentSettings {
     pub model: Option<Sourced<String>>,
     /// `effort`.
     pub effort: Option<Sourced<Effort>>,
+    /// `fallback-models`.
+    pub fallback_models: Option<Sourced<Vec<String>>>,
+    /// `secondary-model`.
+    pub secondary_model: Option<Sourced<String>>,
+    /// `keymap` (user layers only, as the `ui.*` keys are).
+    pub keymap: Option<Sourced<BTreeMap<String, KeymapValue>>>,
+}
+
+/// The effective `agent-config.tool-environment`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ResolvedToolEnvironment {
+    /// `inherit`, when a layer in effect set it.
+    pub inherit: Option<Sourced<ToolEnvInherit>>,
+    /// `exclude`, when a layer in effect set it.
+    pub exclude: Option<Sourced<Vec<String>>>,
+}
+
+/// The effective `agent-config.agent-sandbox`
+/// (`Agent-Sandbox.md` § Merge and trust): each field the strictest value
+/// any layer asked for, or a looser one a trusted (or consented) layer set;
+/// the lists are unions over the layers whose entries are in effect.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ResolvedAgentSandbox {
+    /// `enabled`.
+    pub enabled: Option<Sourced<bool>>,
+    /// `filesystem`.
+    pub filesystem: Option<Sourced<SandboxFilesystem>>,
+    /// `writable-paths`: every trusted layer's, and the consented entries of
+    /// repository and workspace layers.
+    pub writable_paths: Vec<Sourced<String>>,
+    /// `denied-paths`: the union over every layer.
+    pub denied_paths: Vec<Sourced<String>>,
+    /// `network`.
+    pub network: Option<Sourced<SandboxNetwork>>,
+    /// `allowed-domains`, as `writable-paths`.
+    pub allowed_domains: Vec<Sourced<String>>,
+    /// `denied-domains`: the union over every layer.
+    pub denied_domains: Vec<Sourced<String>>,
+    /// `auto-allow-shell`.
+    pub auto_allow_shell: Option<Sourced<bool>>,
+    /// `strict`.
+    pub strict: Option<Sourced<bool>>,
+}
+
+impl ResolvedAgentSandbox {
+    /// Whether no field is in effect.
+    pub fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
+
+    /// `strict` (default `false`).
+    pub fn strict(&self) -> bool {
+        self.strict.as_ref().is_some_and(|value| value.value)
+    }
+}
+
+/// The effective `agent-config.lsp`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ResolvedLsp {
+    /// `enabled`, when a layer set it.
+    pub enabled: Option<Sourced<bool>>,
+    /// Servers in effect, by name.
+    pub servers: BTreeMap<String, ResolvedItem<LspServerEntry>>,
 }
 
 /// The effective `[agent-config]` of a task, with the provenance and the
@@ -382,6 +463,53 @@ pub struct AgentConfigResolution {
     pub commit_attribution: Option<Sourced<CommitAttribution>>,
     /// `ui`.
     pub ui: ResolvedUi,
+    /// `checkpointing`.
+    pub checkpointing: Option<Sourced<bool>>,
+    /// `compaction.auto`.
+    pub compaction_auto: Option<Sourced<bool>>,
+    /// `compaction.threshold`.
+    pub compaction_threshold: Option<Sourced<f64>>,
+    /// `context-window`.
+    pub context_window: Option<Sourced<u64>>,
+    /// `max-turns`.
+    pub max_turns: Option<Sourced<u32>>,
+    /// `headless-timeout`.
+    pub headless_timeout: Option<Sourced<String>>,
+    /// `session-retention-days`.
+    pub session_retention_days: Option<Sourced<u32>>,
+    /// `prompt-history`.
+    pub prompt_history: Option<Sourced<bool>>,
+    /// `session-titles`.
+    pub session_titles: Option<Sourced<bool>>,
+    /// `ask-user`.
+    pub ask_user: Option<Sourced<bool>>,
+    /// `output-style`.
+    pub output_style: Option<Sourced<String>>,
+    /// Output styles in effect, by name.
+    pub output_styles: BTreeMap<String, ResolvedItem<OutputStyleEntry>>,
+    /// `disabled-tools` (the highest layer's list).
+    pub disabled_tools: Option<Sourced<Vec<String>>>,
+    /// `subagent-delegation`.
+    pub subagent_delegation: Option<Sourced<bool>>,
+    /// `web-search`.
+    pub web_search: Option<Sourced<bool>>,
+    /// `web-fetch`.
+    pub web_fetch: Option<Sourced<bool>>,
+    /// `shell`, when a layer in effect set it.
+    pub shell: Option<Sourced<String>>,
+    /// `shell-timeout-secs`.
+    pub shell_timeout_secs: Option<Sourced<u32>>,
+    /// `tool-environment`.
+    pub tool_environment: ResolvedToolEnvironment,
+    /// `additional-directories`: the union over the layers whose entries are
+    /// in effect.
+    pub additional_directories: Vec<Sourced<String>>,
+    /// `dangerous-command-guard`.
+    pub dangerous_command_guard: Option<Sourced<bool>>,
+    /// `agent-sandbox`.
+    pub agent_sandbox: ResolvedAgentSandbox,
+    /// `lsp`.
+    pub lsp: ResolvedLsp,
     /// Items an `enabled = false` removed.
     pub removed: Vec<RemovedItem>,
     /// Values not used, and why.
@@ -449,6 +577,8 @@ pub fn resolve_agent_config(
         skills: BTreeMap::new(),
         mcp_servers: BTreeMap::new(),
         subagents: BTreeMap::new(),
+        output_styles: BTreeMap::new(),
+        lsp_servers: BTreeMap::new(),
         hooks: Vec::new(),
     };
     for view in layers {
@@ -525,6 +655,8 @@ struct Resolver<'a> {
     skills: BTreeMap<String, Slot<SkillEntry>>,
     mcp_servers: BTreeMap<String, Slot<McpServerEntry>>,
     subagents: BTreeMap<String, Slot<SubagentEntry>>,
+    output_styles: BTreeMap<String, Slot<OutputStyleEntry>>,
+    lsp_servers: BTreeMap<String, Slot<LspServerEntry>>,
     hooks: Vec<(String, Slot<HookEntry>)>,
 }
 
@@ -534,7 +666,8 @@ fn canonical<T: serde::Serialize>(entry: &T) -> String {
 }
 
 impl Resolver<'_> {
-    fn apply(&mut self, layer: &LayerRef, section: AgentConfigSection) {
+    fn apply(&mut self, layer: &LayerRef, mut section: AgentConfigSection) {
+        let section_promoted = Promoted::take(&mut section);
         for (name, entry) in section.commands {
             apply_named(self, Kind::Commands, name, entry, layer, command_critical);
         }
@@ -561,8 +694,35 @@ impl Resolver<'_> {
                 layer: layer.clone(),
             });
         }
+        let user_layer = USER_LAYER_TAGS.contains(&layer.scope.tag.as_str());
         for (agent, settings) in section.agents {
+            if let Some(keymap) = settings.keymap {
+                if user_layer {
+                    self.out.agents.entry(agent.clone()).or_default().keymap = Some(Sourced {
+                        value: keymap,
+                        layer: layer.clone(),
+                    });
+                } else {
+                    self.out.ignored.push(IgnoredValue {
+                        key: format!("{AGENT_CONFIG_SECTION}.agents.{agent}.keymap"),
+                        layer: layer.clone(),
+                        reason: "ignored: not a user layer".to_string(),
+                    });
+                }
+            }
             let slot = self.out.agents.entry(agent).or_default();
+            if let Some(models) = settings.fallback_models {
+                slot.fallback_models = Some(Sourced {
+                    value: models,
+                    layer: layer.clone(),
+                });
+            }
+            if let Some(model) = settings.secondary_model {
+                slot.secondary_model = Some(Sourced {
+                    value: model,
+                    layer: layer.clone(),
+                });
+            }
             if let Some(model) = settings.model {
                 slot.model = Some(Sourced {
                     value: model,
@@ -613,6 +773,11 @@ impl Resolver<'_> {
                 layer: layer.clone(),
             });
         }
+        set(
+            &mut self.out.context.read_other_agents,
+            section.context.read_other_agents,
+            layer,
+        );
         if let Some(value) = section.telemetry {
             self.out.telemetry = Some(Sourced {
                 value,
@@ -632,6 +797,7 @@ impl Resolver<'_> {
             });
         }
         self.apply_ui(section.ui, layer);
+        self.apply_promoted(section_promoted, layer);
     }
 
     /// Decide one security-critical value: record it, and say whether it is
@@ -890,6 +1056,13 @@ impl Resolver<'_> {
                 ("theme", ui.theme.is_some()),
                 ("notifications", ui.notifications.is_some()),
                 ("status-line", ui.status_line.is_some()),
+                ("vim-mode", ui.vim_mode.is_some()),
+                ("editor", ui.editor.is_some()),
+                ("screen", ui.screen.is_some()),
+                ("show-thinking", ui.show_thinking.is_some()),
+                ("transcript-detail", ui.transcript_detail.is_some()),
+                ("show-costs", ui.show_costs.is_some()),
+                ("tips", ui.tips.is_some()),
             ] {
                 if set {
                     self.out.ignored.push(IgnoredValue {
@@ -902,23 +1075,251 @@ impl Resolver<'_> {
             return;
         }
         let out = &mut self.out.ui;
-        if let Some(value) = ui.theme {
-            out.theme = Some(Sourced {
-                value,
-                layer: layer.clone(),
-            });
+        set(&mut out.theme, ui.theme, layer);
+        set(&mut out.notifications, ui.notifications, layer);
+        set(&mut out.status_line, ui.status_line, layer);
+        set(&mut out.vim_mode, ui.vim_mode, layer);
+        set(&mut out.editor, ui.editor, layer);
+        set(&mut out.screen, ui.screen, layer);
+        set(&mut out.show_thinking, ui.show_thinking, layer);
+        set(&mut out.transcript_detail, ui.transcript_detail, layer);
+        set(&mut out.show_costs, ui.show_costs, layer);
+        set(&mut out.tips, ui.tips, layer);
+    }
+
+    /// The keys SAC-M11 promoted: ordinary preferences, set by the highest
+    /// layer that sets them; the security-critical ones gated here
+    /// (README § Security: `shell`, `tool-environment`,
+    /// `additional-directories`, `dangerous-command-guard` (monotonic),
+    /// `agent-sandbox` (monotonic) and `lsp.servers.<name>`).
+    fn apply_promoted(&mut self, promoted: Promoted, layer: &LayerRef) {
+        let out = &mut self.out;
+        set(&mut out.checkpointing, promoted.checkpointing, layer);
+        set(&mut out.compaction_auto, promoted.compaction.auto, layer);
+        set(
+            &mut out.compaction_threshold,
+            promoted.compaction.threshold,
+            layer,
+        );
+        set(&mut out.context_window, promoted.context_window, layer);
+        set(&mut out.max_turns, promoted.max_turns, layer);
+        set(&mut out.headless_timeout, promoted.headless_timeout, layer);
+        set(
+            &mut out.session_retention_days,
+            promoted.session_retention_days,
+            layer,
+        );
+        set(&mut out.prompt_history, promoted.prompt_history, layer);
+        set(&mut out.session_titles, promoted.session_titles, layer);
+        set(&mut out.ask_user, promoted.ask_user, layer);
+        set(&mut out.output_style, promoted.output_style, layer);
+        set(&mut out.disabled_tools, promoted.disabled_tools, layer);
+        set(
+            &mut out.subagent_delegation,
+            promoted.subagent_delegation,
+            layer,
+        );
+        set(&mut out.web_search, promoted.web_search, layer);
+        set(&mut out.web_fetch, promoted.web_fetch, layer);
+        set(
+            &mut out.shell_timeout_secs,
+            promoted.shell_timeout_secs,
+            layer,
+        );
+        for (name, entry) in promoted.output_styles {
+            apply_named(self, Kind::OutputStyles, name, entry, layer, never_critical);
         }
-        if let Some(value) = ui.notifications {
-            out.notifications = Some(Sourced {
-                value,
-                layer: layer.clone(),
-            });
+        for (name, entry) in promoted.lsp_servers {
+            apply_named(self, Kind::LspServers, name, entry, layer, lsp_critical);
         }
-        if let Some(value) = ui.status_line {
-            out.status_line = Some(Sourced {
-                value,
-                layer: layer.clone(),
-            });
+        set(&mut self.out.lsp.enabled, promoted.lsp_enabled, layer);
+        if let Some(shell) = promoted.shell {
+            let item = format!("{AGENT_CONFIG_SECTION}.shell");
+            if self.gate(
+                SecurityCriticalKey::AgentConfigShell,
+                item,
+                shell.clone(),
+                layer,
+            ) {
+                set(&mut self.out.shell, Some(shell), layer);
+            }
+        }
+        if !promoted.tool_environment.is_empty() {
+            let item = format!("{AGENT_CONFIG_SECTION}.tool-environment");
+            let text = canonical(&promoted.tool_environment);
+            if self.gate(
+                SecurityCriticalKey::AgentConfigToolEnvironment,
+                item,
+                text,
+                layer,
+            ) {
+                let environment = &mut self.out.tool_environment;
+                set(
+                    &mut environment.inherit,
+                    promoted.tool_environment.inherit,
+                    layer,
+                );
+                set(
+                    &mut environment.exclude,
+                    promoted.tool_environment.exclude,
+                    layer,
+                );
+            }
+        }
+        for path in promoted.additional_directories.into_iter().flatten() {
+            let item = format!("{AGENT_CONFIG_SECTION}.additional-directories");
+            if self.gate(
+                SecurityCriticalKey::AgentConfigAdditionalDirectories,
+                item,
+                path.clone(),
+                layer,
+            ) {
+                push_unique(&mut self.out.additional_directories, path, layer);
+            }
+        }
+        if let Some(guard) = promoted.dangerous_command_guard {
+            // Monotonic, `true` the stricter value: compared with the value
+            // in effect so far, or with `true` when no lower layer set one.
+            let inherited = self.out.dangerous_command_guard.as_ref().is_none_or(|v| v.value);
+            let narrows = guard || !inherited;
+            if self.monotonic(
+                SecurityCriticalKey::AgentConfigDangerousCommandGuard,
+                format!("{AGENT_CONFIG_SECTION}.dangerous-command-guard"),
+                guard.to_string(),
+                narrows,
+                layer,
+            ) {
+                set(&mut self.out.dangerous_command_guard, Some(guard), layer);
+            }
+        }
+        self.apply_agent_sandbox(promoted.agent_sandbox, layer);
+    }
+
+    /// Record a monotonic value: one that only narrows (`narrows`) applies
+    /// from any layer without consent; a looser one is gated as any
+    /// security-critical value is.
+    fn monotonic(
+        &mut self,
+        key: SecurityCriticalKey,
+        item: String,
+        text: String,
+        narrows: bool,
+        layer: &LayerRef,
+    ) -> bool {
+        if narrows {
+            let consent = ConsentQuery {
+                key: item.clone(),
+                text,
+                scope: layer.scope.tag.clone(),
+            };
+            let state = if layer.is_untrusted() {
+                SecurityState::Narrowing
+            } else {
+                SecurityState::Trusted
+            };
+            // Still a candidate: under another layer's value the same value
+            // may loosen.
+            self.record(key, item, layer, consent, state, true)
+        } else {
+            self.gate(key, item, text, layer)
+        }
+    }
+
+    /// `agent-config.agent-sandbox` (`Agent-Sandbox.md` § Merge and trust):
+    /// each field is monotonic, compared with the value in effect so far or,
+    /// when no lower layer set it, with the strictest value; the denied lists
+    /// are unions, and each writable path or allowed domain of a repository
+    /// or workspace layer needs consent.
+    fn apply_agent_sandbox(&mut self, sandbox: AgentSandboxEntry, layer: &LayerRef) {
+        let key = SecurityCriticalKey::AgentConfigAgentSandbox;
+        let item = |field: &str| format!("{AGENT_CONFIG_SECTION}.agent-sandbox.{field}");
+        if let Some(enabled) = sandbox.enabled {
+            let inherited = self.out.agent_sandbox.enabled.as_ref().is_none_or(|v| v.value);
+            let narrows = enabled || !inherited;
+            if self.monotonic(key, item("enabled"), enabled.to_string(), narrows, layer) {
+                set(&mut self.out.agent_sandbox.enabled, Some(enabled), layer);
+            }
+        }
+        if let Some(filesystem) = sandbox.filesystem {
+            let inherited = self
+                .out
+                .agent_sandbox
+                .filesystem
+                .as_ref()
+                .map_or(SandboxFilesystem::ReadOnly, |v| v.value);
+            let text = canonical(&filesystem).trim_matches('"').to_string();
+            if self.monotonic(
+                key,
+                item("filesystem"),
+                text,
+                filesystem <= inherited,
+                layer,
+            ) {
+                set(
+                    &mut self.out.agent_sandbox.filesystem,
+                    Some(filesystem),
+                    layer,
+                );
+            }
+        }
+        if let Some(network) = sandbox.network {
+            let inherited =
+                self.out.agent_sandbox.network.as_ref().map_or(SandboxNetwork::Off, |v| v.value);
+            let text = canonical(&network).trim_matches('"').to_string();
+            if self.monotonic(key, item("network"), text, network <= inherited, layer) {
+                set(&mut self.out.agent_sandbox.network, Some(network), layer);
+            }
+        }
+        if let Some(auto) = sandbox.auto_allow_shell {
+            let inherited =
+                self.out.agent_sandbox.auto_allow_shell.as_ref().is_some_and(|v| v.value);
+            let narrows = !auto || inherited;
+            if self.monotonic(
+                key,
+                item("auto-allow-shell"),
+                auto.to_string(),
+                narrows,
+                layer,
+            ) {
+                set(
+                    &mut self.out.agent_sandbox.auto_allow_shell,
+                    Some(auto),
+                    layer,
+                );
+            }
+        }
+        if let Some(strict) = sandbox.strict {
+            if layer.is_untrusted() && !strict && self.out.agent_sandbox.strict() {
+                self.out.ignored.push(IgnoredValue {
+                    key: item("strict"),
+                    layer: layer.clone(),
+                    reason: "a repository or workspace layer may turn `strict` on, not off"
+                        .to_string(),
+                });
+            } else {
+                set(&mut self.out.agent_sandbox.strict, Some(strict), layer);
+            }
+        }
+        for (field, entries) in [
+            ("writable-paths", sandbox.writable_paths),
+            ("allowed-domains", sandbox.allowed_domains),
+        ] {
+            for entry in entries.into_iter().flatten() {
+                if self.gate(key, item(field), entry.clone(), layer) {
+                    let list = if field == "writable-paths" {
+                        &mut self.out.agent_sandbox.writable_paths
+                    } else {
+                        &mut self.out.agent_sandbox.allowed_domains
+                    };
+                    push_unique(list, entry, layer);
+                }
+            }
+        }
+        for entry in sandbox.denied_paths.into_iter().flatten() {
+            push_unique(&mut self.out.agent_sandbox.denied_paths, entry, layer);
+        }
+        for entry in sandbox.denied_domains.into_iter().flatten() {
+            push_unique(&mut self.out.agent_sandbox.denied_domains, entry, layer);
         }
     }
 
@@ -933,6 +1334,10 @@ impl Resolver<'_> {
         self.out.mcp_servers = finish_named(&mut self.out, Kind::McpServers, servers);
         let subagents = std::mem::take(&mut self.subagents);
         self.out.subagents = finish_named(&mut self.out, Kind::Subagents, subagents);
+        let styles = std::mem::take(&mut self.output_styles);
+        self.out.output_styles = finish_named(&mut self.out, Kind::OutputStyles, styles);
+        let servers = std::mem::take(&mut self.lsp_servers);
+        self.out.lsp.servers = finish_named(&mut self.out, Kind::LspServers, servers);
         let hooks = std::mem::take(&mut self.hooks);
         for (id, slot) in hooks {
             if let Some(item) = finish_slot(&mut self.out, "hooks", id, slot) {
@@ -951,6 +1356,8 @@ enum Kind {
     Skills,
     McpServers,
     Subagents,
+    OutputStyles,
+    LspServers,
 }
 
 impl Kind {
@@ -961,6 +1368,8 @@ impl Kind {
             Self::Skills => "skills",
             Self::McpServers => "mcp-servers",
             Self::Subagents => "subagents",
+            Self::OutputStyles => "output-styles",
+            Self::LspServers => "lsp.servers",
         }
     }
 }
@@ -985,6 +1394,8 @@ slot_table!(RuleEntry, rules);
 slot_table!(SkillEntry, skills);
 slot_table!(McpServerEntry, mcp_servers);
 slot_table!(SubagentEntry, subagents);
+slot_table!(OutputStyleEntry, output_styles);
+slot_table!(LspServerEntry, lsp_servers);
 
 /// Read one layer's definition or toggle of a named item. A definition whose
 /// security-critical value is not in effect is skipped, so the lower layer's
@@ -1143,6 +1554,86 @@ fn mcp_critical(name: &str, entry: &McpServerEntry) -> Option<Critical> {
         format!("{AGENT_CONFIG_SECTION}.mcp-servers.{name}"),
         canonical(&entry.without_enabled()),
     ))
+}
+
+/// A language server is a command the agent runs: every definition is
+/// security-critical, with the whole definition as the consent text
+/// (`LSP.md` § Keys), so a changed argument or variable is a new question.
+fn lsp_critical(name: &str, entry: &LspServerEntry) -> Option<Critical> {
+    Some((
+        SecurityCriticalKey::AgentConfigLspServers,
+        format!("{AGENT_CONFIG_SECTION}.lsp.servers.{name}"),
+        canonical(&entry.without_enabled()),
+    ))
+}
+
+/// Set `slot` to `value` from `layer` when the layer sets it.
+fn set<T>(slot: &mut Option<Sourced<T>>, value: Option<T>, layer: &LayerRef) {
+    if let Some(value) = value {
+        *slot = Some(Sourced {
+            value,
+            layer: layer.clone(),
+        });
+    }
+}
+
+/// The promoted keys of one layer's section (SAC-M11), taken out of it so
+/// [`Resolver::apply_promoted`] reads them in one place.
+struct Promoted {
+    checkpointing: Option<bool>,
+    compaction: super::schema::CompactionEntry,
+    context_window: Option<u64>,
+    max_turns: Option<u32>,
+    headless_timeout: Option<String>,
+    session_retention_days: Option<u32>,
+    prompt_history: Option<bool>,
+    session_titles: Option<bool>,
+    ask_user: Option<bool>,
+    output_style: Option<String>,
+    output_styles: BTreeMap<String, OutputStyleEntry>,
+    disabled_tools: Option<Vec<String>>,
+    subagent_delegation: Option<bool>,
+    web_search: Option<bool>,
+    web_fetch: Option<bool>,
+    shell: Option<String>,
+    shell_timeout_secs: Option<u32>,
+    tool_environment: super::schema::ToolEnvironmentEntry,
+    additional_directories: Option<Vec<String>>,
+    dangerous_command_guard: Option<bool>,
+    agent_sandbox: AgentSandboxEntry,
+    lsp_enabled: Option<bool>,
+    lsp_servers: BTreeMap<String, LspServerEntry>,
+}
+
+impl Promoted {
+    fn take(section: &mut AgentConfigSection) -> Self {
+        let lsp = std::mem::take(&mut section.lsp);
+        Self {
+            checkpointing: section.checkpointing.take(),
+            compaction: std::mem::take(&mut section.compaction),
+            context_window: section.context_window.take(),
+            max_turns: section.max_turns.take(),
+            headless_timeout: section.headless_timeout.take(),
+            session_retention_days: section.session_retention_days.take(),
+            prompt_history: section.prompt_history.take(),
+            session_titles: section.session_titles.take(),
+            ask_user: section.ask_user.take(),
+            output_style: section.output_style.take(),
+            output_styles: std::mem::take(&mut section.output_styles),
+            disabled_tools: section.disabled_tools.take(),
+            subagent_delegation: section.subagent_delegation.take(),
+            web_search: section.web_search.take(),
+            web_fetch: section.web_fetch.take(),
+            shell: section.shell.take(),
+            shell_timeout_secs: section.shell_timeout_secs.take(),
+            tool_environment: std::mem::take(&mut section.tool_environment),
+            additional_directories: section.additional_directories.take(),
+            dangerous_command_guard: section.dangerous_command_guard.take(),
+            agent_sandbox: std::mem::take(&mut section.agent_sandbox),
+            lsp_enabled: lsp.enabled,
+            lsp_servers: lsp.servers,
+        }
+    }
 }
 
 /// Append `value` unless an earlier layer already contributed it.

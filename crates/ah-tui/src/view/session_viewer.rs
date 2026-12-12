@@ -953,7 +953,11 @@ fn native_status_row(
         view_model.footer_model.as_deref().and_then(|model| {
             StatusWidget::model(model, theme, SessionViewerMouseAction::OpenCostPopup)
         }),
-        Some(StatusWidget::halts(indicators, theme)),
+        Some(StatusWidget::halts(
+            indicators,
+            theme,
+            Some(SessionViewerMouseAction::OpenHaltsPopup),
+        )),
         StatusWidget::changes(indicators, theme),
         view_model.footer_cost().map(|segment| {
             StatusWidget::cost(segment, theme, SessionViewerMouseAction::OpenCostPopup)
@@ -1129,7 +1133,7 @@ fn render_exit_confirmation_footer(
             + unicode_width::UnicodeWidthStr::width(prompt.as_str()),
     );
     let left: Vec<StatusWidget<()>> = [
-        Some(StatusWidget::halts(indicators, theme)),
+        Some(StatusWidget::halts(indicators, theme, None)),
         StatusWidget::changes(indicators, theme),
     ]
     .into_iter()

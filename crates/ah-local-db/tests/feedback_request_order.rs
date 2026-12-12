@@ -205,3 +205,108 @@ async fn postgres_newest_answered_first() {
     let db = open_postgres().await;
     newest_answered_first(&mut log, &db, true).await;
 }
+
+/// The requests reframing an item (FM-AREQ55): `reframes_item_id` lists only
+/// the requests whose `reframes` names that inbox item, newest first, and
+/// never a request that reframes another item or none.
+async fn the_reframed_questions_of_an_item(log: &mut TestLog, db: &Database, is_postgres: bool) {
+    let run = uuid::Uuid::new_v4();
+    let tenant = if is_postgres {
+        sqlx::query(
+            "INSERT INTO orgs (id, name, slug, status) \
+             VALUES (CAST($1 AS UUID), 'o', $2, 'active')",
+        )
+        .bind(run.to_string())
+        .bind(format!("feedback-reframes-{}", run.simple()))
+        .execute(db.pool())
+        .await
+        .expect("seed the organization");
+        TenantContext::new(TenantId::new(run.to_string()).expect("tenant id"))
+    } else {
+        TenantContext::default()
+    };
+    let suffix = run.simple().to_string();
+    let task_id = format!("task-{suffix}");
+    TaskStore::new(db.pool(), &tenant)
+        .create(&CreateTaskParams {
+            id: Some(TaskId(task_id.clone())),
+            prompt: "port the cache".to_string(),
+            workspace_path: None,
+            created_by_user_id: None,
+        })
+        .await
+        .expect("create the task");
+    let store = FeedbackRequestStore::for_database(db, &tenant);
+    let params = |question: &str| CreateFeedbackRequestParams {
+        task_id: task_id.clone(),
+        feedback_type: FeedbackType::Question,
+        question: question.to_string(),
+        options: None,
+        attachments: None,
+        context: None,
+        session_id: Some(format!("manager-{suffix}")),
+        content_dir: None,
+        timeout: None,
+        expires_at: None,
+        origin: None,
+        questions: None,
+    };
+    let item = format!("session-{suffix}@1800000000000");
+    let other = format!("session-{suffix}@1800000060000");
+    let reframes = |item: &str| {
+        serde_json::json!({
+            "inboxItemId": item,
+            "sessionId": format!("session-{suffix}"),
+            "requestId": "41",
+        })
+    };
+    store.create(&params("unrelated")).await.expect("a plain request");
+    let first = store
+        .create_reframing(&params("first reframe"), &reframes(&item))
+        .await
+        .expect("a reframing request");
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    store
+        .create_reframing(&params("another item's reframe"), &reframes(&other))
+        .await
+        .expect("another item's reframing request");
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let second = store
+        .create_reframing(&params("second reframe"), &reframes(&item))
+        .await
+        .expect("a second reframing request");
+
+    let listed: Vec<_> = store
+        .list(&FeedbackRequestFilter {
+            reframes_item_id: Some(item.clone()),
+            ..FeedbackRequestFilter::default()
+        })
+        .await
+        .expect("list the item's reframed questions")
+        .into_iter()
+        .map(|record| (record.id, record.question))
+        .collect();
+    log.record(format!("reframing {item}: {listed:?}"));
+    assert_eq!(
+        listed,
+        [
+            (second.id, "second reframe".to_string()),
+            (first.id, "first reframe".to_string()),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn sqlite_lists_the_reframed_questions_of_an_item() {
+    let mut log = TestLog::new("feedback-reframes-lookup-sqlite");
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_sqlite(&dir.path().join("local.sqlite")).await;
+    the_reframed_questions_of_an_item(&mut log, &db, false).await;
+}
+
+#[tokio::test]
+async fn postgres_lists_the_reframed_questions_of_an_item() {
+    let mut log = TestLog::new("feedback-reframes-lookup-postgres");
+    let db = open_postgres().await;
+    the_reframed_questions_of_an_item(&mut log, &db, true).await;
+}

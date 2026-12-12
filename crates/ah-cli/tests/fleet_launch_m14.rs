@@ -783,6 +783,7 @@ async fn test_attach_reaches_session_on_daemon_enrolled_executor() -> Result<()>
             &[
                 "agent",
                 "start",
+                "--no-sandbox",
                 "--server",
                 SERVER_NAME,
                 "--executor",

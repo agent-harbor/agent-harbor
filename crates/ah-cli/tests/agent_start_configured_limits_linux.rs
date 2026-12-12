@@ -4,14 +4,13 @@
 //! Configured sandbox limits reach an `ah agent start` sandbox
 //! (issue `2026-10-13-configured-sandbox-limits-never-reach-an-agent-start-sandbox.org`).
 //!
-//! IGNORED, AND RED WHEN RUN: today they do not. `ah agent start` sizes its
-//! sandbox from host-relative defaults alone (`sandbox::host_default_resources`,
-//! "`ah agent start` does not read `[sandbox]` limits from configuration yet"),
-//! and a REST task's `sandbox.limits` is not passed to it either. The fix is
-//! Sandbox Profiles milestone SBP-M3 (`milestones/2026-09-29-Sandbox-Profiles.milestones.org`,
-//! "`ah-core` passes `--resolved-sandbox-spec` to the agent process"), which
-//! owns this test: it removes the `#[ignore]`. Run it with
-//! `just test-rust-package-focused ah-cli agent_start_takes_its_configured_limits -- --run-ignored only`.
+//! Before Sandbox Profiles SBP-M3 they did not: `ah agent start` sized its
+//! sandbox from host-relative defaults alone, and the test was committed
+//! ignored and red. SBP-M3 (`milestones/2026-09-29-Sandbox-Profiles.milestones.org`)
+//! reduces `ah agent start` through the resolver, so the cgroup and `/tmp`
+//! size are lowered from the resolved `SandboxSpec` (with the host-relative
+//! defaults only for keys nothing sets). Run it with
+//! `just test-rust-package-focused ah-cli agent_start_takes_its_configured_limits`.
 //!
 //! What it measures: a user configuration sets `[sandbox.limits]` `pids-max`
 //! and `memory-max`; a stand-in `claude` (`AH_CLAUDE_BINARY`, a shell script)
@@ -46,9 +45,6 @@ const AGENT: &str = "#!/bin/sh\n\
      touch started\n";
 
 #[test]
-#[ignore = "owned by SBP-M3: ah agent start sizes its sandbox from host defaults \
-            and never reads configured [sandbox] limits; the measured values are in issue \
-            2026-10-13-configured-sandbox-limits-never-reach-an-agent-start-sandbox.org"]
 fn agent_start_takes_its_configured_limits() {
     let mut h = Harness::new("agent_start_takes_its_configured_limits");
     let bin = h.scratch.path().join("bin");

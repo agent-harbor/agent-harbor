@@ -133,6 +133,16 @@ describe('the ring in the app shell (WCALL-AREQ1)', { timeout: 20_000 }, () => {
     await waitFor(() => expect(ringing?.()).toEqual([]));
   });
 
+  it('wcall_areq3_a_blocked_microphone_links_to_the_browsers_help', async () => {
+    const calls = createStandInCalls({ rings: [STORY_URGENT_RING], microphone: 'denied' });
+    renderShell({ calls: calls.services });
+    fireEvent.click(screen.getByRole('button', { name: /^Answer/ }));
+    const notice = await screen.findByTestId('incoming-notice');
+    expect(notice.textContent).toContain('The microphone is blocked');
+    const help = screen.getByTestId('call-ring-toast').querySelector('a');
+    expect(help?.getAttribute('href')).toMatch(/^https:\/\//);
+  });
+
   it('wcall_areq4_an_answered_call_opens_its_panel_in_the_shell', async () => {
     const rings = createStandInCalls({
       rings: [STORY_URGENT_RING],

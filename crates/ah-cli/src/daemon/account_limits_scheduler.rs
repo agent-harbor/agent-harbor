@@ -104,18 +104,24 @@ async fn build(database_path: &Path) -> Result<AccountLimitsScheduler> {
         database: database.clone(),
         org_id: org_id.clone(),
         device_id,
-        settings: Arc::new(|| {
-            let config = crate::config::load_config(None, None, None)
-                // The loader's error can quote a configuration line.
-                .map_err(|_| "the configuration could not be loaded".to_string())?;
-            settings_from_config(&config)
-        }),
+        settings: Arc::new(configured_settings),
         accounts: Arc::new(account_source(&registry)),
         sessions: Arc::new(DatabaseSessionActivity::new(database, org_id)),
         collectors,
         clock: Arc::new(SystemClock),
         jitter: Arc::new(RandomJitter),
     }))
+}
+
+/// The scheduler settings of the daemon's configuration, read at the start
+/// of every tick: the host's ([`crate::config::load_host_config`]), never the
+/// directory the daemon was started in.
+pub(crate) fn configured_settings()
+-> Result<ah_config_types::account_limits::AccountLimitsSettings, String> {
+    let config = crate::config::load_host_config()
+        // The loader's error can quote a configuration line.
+        .map_err(|_| "the configuration could not be loaded".to_string())?;
+    settings_from_config(&config)
 }
 
 /// The scheduler settings of a resolved configuration: every layer's
@@ -249,13 +255,13 @@ fn collectors(
 mod tests {
     use super::*;
 
-    /// Review of milestone AL23: the device daemon's settings source reads
-    /// the fallback exercise keys of every configuration layer the real
-    /// loader resolves through the policy floor. The user's configuration
-    /// makes this a development device; a repository's `.agents/config.toml`
-    /// asking for ratio 1 is ignored and reported, so the class default 0.2
-    /// applies. Control: the merged document alone would read the
-    /// repository's 1.
+    /// Review of milestone AL23, as CKS-M1 amends it: the scheduler's keys
+    /// are `host` scope (`specs/Configuration.md` § "Key scopes"), so the
+    /// real loader refuses a repository's `.agents/config.toml` asking for
+    /// ratio 1 (and its `max-per-day`) before the policy floor and the
+    /// merge, and records the refusal. The user's configuration makes this a
+    /// development device, so the class default 0.2 applies, and the merged
+    /// document holds no repository value either.
     #[test]
     #[serial_test::serial(env)]
     fn the_daemon_settings_ignore_a_repository_exercise_ratio() {
@@ -286,23 +292,37 @@ mod tests {
         let exercise = &settings.fallback_exercise;
         assert_eq!(exercise.device_class, DeviceClass::Development);
         assert_eq!(exercise.ratio, 0.2, "{:?}", exercise.problems);
-        // `max-per-day` is an ordinary key: the repository's value stands.
-        assert_eq!(exercise.max_per_day, 5);
-        assert!(
-            exercise.problems.iter().any(|problem| {
-                problem.starts_with("credentials.account-limits.fallback-exercise.ratio:")
-                    && problem.contains("may not set it")
-            }),
-            "{:?}",
-            exercise.problems
+        assert_eq!(
+            exercise.max_per_day,
+            ah_config_types::account_limits::FallbackExerciseSettings::default().max_per_day,
+            "the repository's max-per-day is refused too"
+        );
+        let refused: Vec<(&str, config_core::Scope)> = config
+            .provenance
+            .scope_refusals
+            .iter()
+            .map(|refusal| (refusal.key.as_str(), refusal.scope))
+            .collect();
+        assert_eq!(
+            refused,
+            vec![
+                (
+                    "credentials.account-limits.fallback-exercise.max-per-day",
+                    config_core::Scope::Repo
+                ),
+                (
+                    "credentials.account-limits.fallback-exercise.ratio",
+                    config_core::Scope::Repo
+                ),
+            ]
         );
         let merged = ah_rest_server::account_limits::settings::settings_from_resolved_json(
             &config.resolved_json,
         )
         .expect("merged settings");
-        assert_eq!(
+        assert_ne!(
             merged.fallback_exercise.ratio, 1.0,
-            "the control reads the repository"
+            "the merged document holds no repository value"
         );
     }
 
@@ -347,11 +367,14 @@ mod tests {
         }
     }
 
-    /// Milestone AL25: through the real configuration loader, a repository's
-    /// `.agents/config.toml` cannot turn the setup-token probe on or loosen
-    /// its bounds on a production device; the user's own exclusion holds and
-    /// the repository may add one. Control: the merged document alone would
-    /// read the repository's values.
+    /// Milestone AL25, as CKS-M1 amends it: through the real configuration
+    /// loader, a repository's `.agents/config.toml` cannot turn the
+    /// setup-token probe on or loosen its bounds on a production device; the
+    /// user's own exclusion holds. The probe's keys are daemon-wide, so the
+    /// loader refuses every value the repository sets, including the
+    /// exclusion it adds (`exclude-accounts` is `host-narrowable`, refused
+    /// until per-task narrowing is resolved), and the merged document holds
+    /// none of them.
     #[test]
     #[serial_test::serial(env)]
     fn the_daemon_settings_ignore_a_repository_probe_raise() {
@@ -385,14 +408,36 @@ mod tests {
         assert_eq!(probe.min_interval, Duration::from_secs(3600));
         assert_eq!(probe.stale_after, Duration::from_secs(6 * 3600));
         assert_eq!(probe.max_per_day, 4);
-        assert!(probe.excludes("claude:ci") && probe.excludes("claude:shared"));
-        assert_eq!(probe.problems.len(), 4, "{:?}", probe.problems);
+        assert!(probe.excludes("claude:ci"));
+        assert!(!probe.excludes("claude:shared"));
+        assert!(probe.problems.is_empty(), "{:?}", probe.problems);
+        let refused: std::collections::BTreeSet<&str> = config
+            .provenance
+            .scope_refusals
+            .iter()
+            .filter(|refusal| refusal.scope == config_core::Scope::Repo)
+            .map(|refusal| refusal.key.as_str())
+            .collect();
+        assert_eq!(
+            refused,
+            [
+                "credentials.account-limits.probe.enabled",
+                "credentials.account-limits.probe.exclude-accounts",
+                "credentials.account-limits.probe.max-per-day",
+                "credentials.account-limits.probe.min-interval",
+                "credentials.account-limits.probe.stale-after",
+            ]
+            .into()
+        );
         let merged = ah_rest_server::account_limits::settings::settings_from_resolved_json(
             &config.resolved_json,
         )
         .expect("merged settings");
-        assert!(merged.probe.enabled, "the control reads the repository");
-        assert_eq!(merged.probe.max_per_day, 999);
+        assert!(
+            !merged.probe.enabled,
+            "the merged document holds no repository value"
+        );
+        assert_eq!(merged.probe.max_per_day, 4);
     }
 
     /// Milestone AL12b: the daemon registers the rank-2 collectors (AL14 adds

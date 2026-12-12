@@ -424,6 +424,24 @@ impl RestTarget {
         self.request_json(Method::POST, path, Some(body)).await
     }
 
+    /// [`Self::post_json`] with `extra` headers beside the credential's: an
+    /// approval front-end's decision proof (APR-AREQ12).
+    pub async fn post_json_with_headers<T: DeserializeOwned, B: Serialize>(
+        &self,
+        path: &str,
+        body: &B,
+        extra: reqwest::header::HeaderMap,
+    ) -> Result<T> {
+        let url = self.url(path)?;
+        let body = serde_json::to_value(body).context("encode the request body")?;
+        let response = self
+            .send_authorized(|headers| {
+                self.http.post(url.clone()).headers(headers).headers(extra.clone()).json(&body)
+            })
+            .await?;
+        self.handle_json_response(response).await
+    }
+
     pub async fn put_json<T: DeserializeOwned, B: Serialize>(
         &self,
         path: &str,

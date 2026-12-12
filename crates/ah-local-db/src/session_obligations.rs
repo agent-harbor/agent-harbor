@@ -19,7 +19,8 @@ use ah_activation_store::{
 };
 use ah_domain_types::session_supervision::{
     CompletionProof, InstructionAttribution, InstructionDeliveryEvidence, InstructionDeliveryState,
-    ProfileAuthority, RecoveryAttemptState, RecoveryInstruction, RunnerReport, TerminalObservation,
+    ProfileAuthority, RecoveryAttemptState, RecoveryEvidenceRecord, RecoveryInstruction,
+    RunnerReport, StaleContinuationTarget, TerminalObservation,
 };
 pub use ah_domain_types::{ActivationPayloadIdentity, ActivationPayloadSource};
 use ah_domain_types::{
@@ -37,6 +38,14 @@ use crate::dialect::{portable, portable_conn};
 use crate::resource_intents::ResourceIntentPlan;
 use crate::tenant::TenantContext;
 use crate::{Database, Error, Result};
+
+// M3 deliverable 1 (Agent Session Supervision §5 "Persistence" and
+// "Transition and fork evidence"): the recovery-evidence ledger and the typed
+// records of the continuation races.
+mod recovery_evidence;
+pub use recovery_evidence::{
+    COMMIT_TERMINAL_EVIDENCE_SOURCE, NewRecoveryEvidence, StoredRecoveryEvidence, TerminalCommit,
+};
 
 // `sqlx::Any` cannot represent PostgreSQL UUID columns, and SQLite exposes
 // BOOLEAN-affinity columns as integers. Project those dialect-specific values
@@ -68,7 +77,7 @@ const RECOVERY_ATTEMPT_SELECT: &str = "recovery_attempt_id, session_id, executio
     attempt_number, cause, state, effect_idempotency_key, instruction_id, request_disposition, \
     provider_response_identity, effect_identity_version, provider_effect_id, instruction_json, \
     instruction_delivery, instruction_delivery_evidence_json, replacement_fence_id, \
-    replacement_fenced_at";
+    replacement_fenced_at, evidence_record_id";
 
 const CONTINUATION_SELECT: &str = "operation_json, approval_json, target_profile_generation, effect_identity_version, \
     root_idempotency_key, claim_owner_id, claim_epoch, claim_lease_deadline, attempt, \
@@ -84,11 +93,13 @@ pub const MAX_RECOVERY_LEASE_SECONDS: i64 = 3_600;
 /// components share this one list: `ah-migrate` converges their forced-RLS
 /// posture, and the real-hosted `ah-rest-server` boot refuses to start when
 /// that posture drifts.
-pub const HOSTED_SESSION_SUPERVISION_LEDGER_TABLES: [&str; 4] = [
+pub const HOSTED_SESSION_SUPERVISION_LEDGER_TABLES: [&str; 5] = [
     "session_obligations",
     "session_continuation_operations",
     "session_recovery_attempts",
     "executor_session_assignments",
+    // M3 deliverable 1: the append-only recovery-evidence ledger (§5).
+    "session_recovery_evidence",
 ];
 
 const MAX_REDACTION_DOCUMENT_BYTES: usize = 1_048_576;
@@ -384,6 +395,25 @@ pub struct NativeSessionIdentities {
     pub remote_thread_id: Option<String>,
     pub conversation_id: Option<String>,
     pub provider_job_id: Option<String>,
+}
+
+/// What [`SessionObligationStore::record_execution_adopted`] records: the
+/// execution the adopting daemon validated, that daemon's boot id, and the
+/// `execution_adopted` record (Agent Session Supervision §10.1) appended in
+/// the same transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExecutionAdoption<'a> {
+    pub session_id: &'a str,
+    /// The obligation's current execution epoch, which adoption keeps.
+    pub execution_epoch: u64,
+    /// The published process id and birth identity of the adopted execution.
+    pub process_id: i64,
+    pub process_birth_identity: &'a str,
+    /// The adopting daemon's boot id, the obligation's new `daemon_boot_id`.
+    pub adopting_daemon_boot_id: &'a str,
+    /// The durable event's kind (`session_supervision`) and JSON payload.
+    pub event_kind: &'a str,
+    pub event_payload: &'a str,
 }
 
 /// Stable process and substrate identity. A PID alone is never authoritative.
@@ -1004,6 +1034,11 @@ pub struct RecoveryAttempt {
     /// launched (SS-14).
     pub replacement_fence_id: Option<String>,
     pub replacement_fenced_at: Option<String>,
+    /// The recovery-evidence record the generation's instruction refers to
+    /// (§5 "Persistence"; [`SessionObligationStore::record_recovery_evidence`]).
+    /// `None` for an attempt without an instruction, and for a row an older
+    /// build wrote.
+    pub evidence_record_id: Option<String>,
 }
 
 /// The earliest recovery generation among `attempts` whose consumed
@@ -1337,6 +1372,7 @@ impl SessionObligationStore {
             ("session_recovery_attempts", "org_id"),
             ("session_continuation_operations", "org_id"),
             ("executor_session_assignments", "org_id"),
+            ("session_recovery_evidence", "org_id"),
         ] {
             let sql = format!(
                 "SELECT DISTINCT {column} AS org_id FROM {table} WHERE lower({column}) IN (?, ?, ?, ?)"
@@ -2183,6 +2219,40 @@ impl SessionObligationStore {
                 "launch-fence absence proof targets a different execution epoch",
             ));
         }
+        self.resolve_fence_absent(&admission.session_id, Some((admission, fence)), proof)
+            .await?
+            .ok_or_else(|| Error::generic("launch fence no longer accepts this absence proof"))
+    }
+
+    /// Resolve the session's own outstanding launch fence as absent, for a
+    /// caller that observed the fenced execution end but does not hold the
+    /// launch's admission record: the REST executor, which reaped the launcher
+    /// it spawned under that fence (Task-Completion-Criteria.md TCC-AREQ6).
+    /// The proof must name the fence's execution epoch. Returns `None` when
+    /// the obligation has no outstanding fence (nothing to resolve).
+    ///
+    /// On hosts where the launch publishes no live identity (macOS and
+    /// Windows until milestones M4m and M4w) a consumed fence stays
+    /// outstanding for the whole execution, and `commit_terminal` refuses
+    /// every terminal record while it does; this is how such an execution's
+    /// observed end clears it.
+    pub async fn resolve_current_launch_fence_absent(
+        &self,
+        session_id: &str,
+        proof: &LaunchFenceAbsenceProof,
+    ) -> Result<Option<SessionObligation>> {
+        self.resolve_fence_absent(session_id, None, proof).await
+    }
+
+    /// The shared body of the two fence resolutions: `expected` is the
+    /// admission and fence the caller holds, or `None` to resolve whatever
+    /// fence the row records. `Ok(None)` when no outstanding fence matches.
+    async fn resolve_fence_absent(
+        &self,
+        session_id: &str,
+        expected: Option<(&NewSessionObligation, &LaunchFence)>,
+        proof: &LaunchFenceAbsenceProof,
+    ) -> Result<Option<SessionObligation>> {
         require_non_empty("launch-fence absence evidence kind", &proof.evidence_kind)?;
         require_non_empty(
             "launch-fence absence evidence identity",
@@ -2190,33 +2260,49 @@ impl SessionObligationStore {
         )?;
         let (org_id, mut tx) = self
             .begin_lifecycle_operation(
-                &admission.session_id,
+                session_id,
                 SessionObligationLifecycleOperation::AuthorizeStart,
             )
             .await?;
         self.lock_payload_lifecycle(
             &org_id,
             &mut tx,
-            &admission.session_id,
+            session_id,
             SessionObligationLifecycleOperation::AuthorizeStart,
         )
         .await?;
-        let current = get_obligation_in_tx(&mut tx, org_id.as_str(), &admission.session_id)
+        let current = get_obligation_in_tx(&mut tx, org_id.as_str(), session_id)
             .await?
             .ok_or_else(|| Error::generic("managed launch obligation does not exist"))?;
-        ensure_admission_matches(admission, &current)?;
-        let persisted = current
-            .launch_fence
-            .as_ref()
-            .ok_or_else(|| Error::generic("managed launch has no durable launch fence"))?;
+        if let Some((admission, _)) = expected {
+            ensure_admission_matches(admission, &current)?;
+        }
+        let Some(persisted) = current.launch_fence.clone() else {
+            return match expected {
+                Some(_) => Err(Error::generic("managed launch has no durable launch fence")),
+                None => Ok(None),
+            };
+        };
+        let fence = match expected {
+            Some((_, fence)) => fence.clone(),
+            None => persisted.clone(),
+        };
         if current.start_phase != StartPhase::Launching
             || persisted.nonce != fence.nonce
             || persisted.execution_epoch != fence.execution_epoch
             || persisted.spawn_effect_id != fence.spawn_effect_id
             || !persisted.is_outstanding()
         {
+            return match expected {
+                Some(_) => Err(Error::generic(
+                    "launch fence no longer accepts this absence proof",
+                )),
+                None => Ok(None),
+            };
+        }
+        if proof.execution_epoch != fence.execution_epoch {
             return Err(Error::generic(
-                "launch fence no longer accepts this absence proof",
+                "launch-fence absence proof targets a different execution epoch",
             ));
         }
 
@@ -2254,7 +2340,7 @@ impl SessionObligationStore {
             .await?
             .ok_or_else(|| Error::generic("obligation vanished after launch-fence resolution"))?;
         tx.commit().await?;
-        Ok(row)
+        Ok(Some(row))
     }
 
     /// Run a third-party spawn only after a one-shot launch fence is durably
@@ -2963,6 +3049,106 @@ impl SessionObligationStore {
         Ok(RunnerReportRecording::Stored)
     }
 
+    /// Record that the daemon whose boot id is `adoption.adopting_daemon_boot_id`
+    /// adopted the surviving execution the obligation published (Agent
+    /// Session Supervision §4, operator decision 2026-12-06, requirement 3):
+    /// the obligation's `daemon_boot_id` becomes the adopting daemon's and
+    /// the `execution_adopted` record (§10.1, `adoption.event_kind` with its
+    /// JSON `adoption.event_payload`) is appended to the session's durable
+    /// events, in one transaction, so both are present or neither is.
+    ///
+    /// The update is conditioned on the execution the caller validated: the
+    /// obligation's current epoch, its published process id and birth
+    /// identity, and an obligation that is not terminal. Neither the epoch
+    /// nor the execution identity changes (§5: the same current-epoch
+    /// execution is adopted, not replaced); `revision` advances, since the
+    /// owning daemon is part of the row's state a compare-and-swap reads.
+    /// Returns the appended event's sequence number.
+    ///
+    /// # Errors
+    ///
+    /// The obligation no longer names that execution (another claim advanced
+    /// it, or it became terminal), or a database error; in both cases nothing
+    /// is written.
+    pub async fn record_execution_adopted(&self, adoption: &ExecutionAdoption<'_>) -> Result<i64> {
+        require_non_empty("adopting_daemon_boot_id", adoption.adopting_daemon_boot_id)?;
+        require_non_empty("event_kind", adoption.event_kind)?;
+        let epoch = as_i64(adoption.execution_epoch, "execution_epoch")?;
+        let (org_id, mut tx) = self.begin_operation().await?;
+        let now = db_now_conn(&mut tx).await?;
+        let org_bind = uuid_bind(tx.as_mut());
+        let update = portable_conn(
+            tx.as_mut(),
+            &format!(
+                "UPDATE session_obligations SET daemon_boot_id = ?, updated_at = ?, \
+                 revision = revision + 1 WHERE org_id = {org_bind} AND session_id = ? \
+                 AND execution_epoch = ? AND process_id = ? AND process_birth_identity = ? \
+                 AND desired_progress <> 'terminal'"
+            ),
+        );
+        let changed = sqlx::query(&update)
+            .bind(adoption.adopting_daemon_boot_id)
+            .bind(&now)
+            .bind(org_id.as_str())
+            .bind(adoption.session_id)
+            .bind(epoch)
+            .bind(adoption.process_id)
+            .bind(adoption.process_birth_identity)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        if changed != 1 {
+            tx.rollback().await?;
+            return Err(Error::generic(format!(
+                "the obligation of session {} no longer names the adopted execution \
+                 (epoch {}, process {} {})",
+                adoption.session_id,
+                adoption.execution_epoch,
+                adoption.process_id,
+                adoption.process_birth_identity
+            )));
+        }
+        // The next number of the session's durable event stream, in this
+        // transaction: on SQLite the update above already holds the write
+        // lock; on PostgreSQL a concurrent append that takes the same number
+        // fails the `(session_id, seq)` key, and this whole adoption with it.
+        let next_sql = portable_conn(
+            tx.as_mut(),
+            "SELECT COALESCE(MAX(seq), 0) + 1 AS next FROM session_events WHERE session_id = ?",
+        );
+        let seq: i64 = sqlx::query(&next_sql)
+            .bind(adoption.session_id)
+            .fetch_one(&mut *tx)
+            .await?
+            .try_get("next")?;
+        let insert = portable_conn(
+            tx.as_mut(),
+            "INSERT INTO session_events (session_id, seq, kind, payload, created_at) \
+             VALUES (?, ?, ?, ?, ?)",
+        );
+        sqlx::query(&insert)
+            .bind(adoption.session_id)
+            .bind(seq)
+            .bind(adoption.event_kind)
+            .bind(adoption.event_payload)
+            .bind(&now)
+            .execute(&mut *tx)
+            .await?;
+        // The workspace feed's session producer, as every durable append
+        // runs it (EP17).
+        crate::workspace_feed::mirror_session_event(
+            &mut tx,
+            adoption.session_id,
+            seq,
+            adoption.event_kind,
+            Some(adoption.event_payload),
+            &now,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(seq)
+    }
+
     /// The latest runner report stored for `session_id`
     /// ([`Self::record_runner_report`]) and when it arrived; `None` when there
     /// is no obligation or no report.
@@ -3166,11 +3352,47 @@ impl SessionObligationStore {
     /// instructions) and the in-place continuation operations that have not
     /// fenced their source are cancelled in the same transaction: the
     /// terminal fact won the durable race before they launched.
+    ///
+    /// A stale continuation proof is refused as [`Error::Conflict`] too, after
+    /// it was recorded; [`Self::commit_terminal_judged`] returns its record.
     pub async fn commit_terminal(
         &self,
         terminal_state: &SessionObligationState,
         expected_claim_epoch: u64,
     ) -> Result<bool> {
+        match self.commit_terminal_judged(terminal_state, expected_claim_epoch).await? {
+            TerminalCommit::Committed => Ok(true),
+            TerminalCommit::LostRace => Ok(false),
+            TerminalCommit::StaleContinuationProof(stored) => Err(Error::Conflict(
+                recovery_evidence::stale_proof_refusal(&stored),
+            )),
+        }
+    }
+
+    /// [`Self::commit_terminal`], with the races of a continuation operation
+    /// decided from their typed evidence (§5 "Transition and fork evidence",
+    /// §7.8, SS-14 "Stale completion"):
+    ///
+    /// - a completion proof presented while an open in-place operation has
+    ///   fenced the source generation (the operation's
+    ///   `ContinuationSourceFenced` record) is a `StaleContinuationProof` of
+    ///   that superseded generation;
+    /// - a completion proof presented to a fork child that names none of the
+    ///   child's identities but one of its parent's is a
+    ///   `StaleContinuationProof` of that child.
+    ///
+    /// Either is refused: no obligation, attempt or operation row changes,
+    /// and the stale proof is appended to the session's evidence ledger (§5:
+    /// "It is refused and recorded"), which this returns as
+    /// [`TerminalCommit::StaleContinuationProof`]. An authorized terminal
+    /// action on a session whose source generation is fenced is no proof and
+    /// stays an untyped [`Error::Conflict`]: terminal control of a
+    /// transitioning session goes through the operation's rollback (§7.8).
+    pub async fn commit_terminal_judged(
+        &self,
+        terminal_state: &SessionObligationState,
+        expected_claim_epoch: u64,
+    ) -> Result<TerminalCommit> {
         terminal_state.validate().map_err(|error| Error::generic(error.to_string()))?;
         if terminal_state.desired_progress() != DesiredProgress::Terminal {
             return Err(Error::generic(
@@ -3200,8 +3422,36 @@ impl SessionObligationStore {
         .await?;
         let Some(current) = get_obligation_in_tx(&mut tx, org_id.as_str(), session_id).await?
         else {
-            return Ok(false);
+            return Ok(TerminalCommit::LostRace);
         };
+        // M3 deliverable 1: a fork child's proof that names its parent's
+        // identity is a typed stale continuation proof, recorded and refused.
+        if let TerminalEvidence::Completion { acceptance } = evidence {
+            let fork_child_target =
+                if proof_names_recorded_identity(&acceptance.proof, &current.native_identities) {
+                    None
+                } else {
+                    recovery_evidence::fork_child_stale_target_in_tx(
+                        &mut tx,
+                        org_id.as_str(),
+                        &current,
+                        &acceptance.proof,
+                    )
+                    .await?
+                };
+            if let Some(target) = fork_child_target {
+                let record =
+                    recovery_evidence::stale_proof_record(session_id, &acceptance.proof, target)?;
+                let stored = recovery_evidence::record_recovery_evidence_in_tx(
+                    &mut tx,
+                    org_id.as_str(),
+                    &record,
+                )
+                .await?;
+                tx.commit().await?;
+                return Ok(TerminalCommit::StaleContinuationProof(Box::new(stored)));
+            }
+        }
         judge_terminal_evidence(&current, evidence)?;
         let swap_may_apply = current.desired_progress() != DesiredProgress::Terminal
             && current.execution_epoch == terminal_state.current_execution_epoch()
@@ -3211,6 +3461,37 @@ impl SessionObligationStore {
             for stored in
                 open_in_place_continuations_in_tx(&mut tx, org_id.as_str(), session_id).await?
             {
+                // M3 deliverable 1: the fenced source is judged from its
+                // typed `ContinuationSourceFenced` record, and a completion
+                // proof of that generation is recorded as a stale proof.
+                if let (Some(fenced), TerminalEvidence::Completion { acceptance }) = (
+                    recovery_evidence::fenced_source_evidence(&stored)?,
+                    evidence,
+                ) {
+                    let RecoveryEvidenceRecord::ContinuationSourceFenced {
+                        operation_id,
+                        fenced_execution_epoch,
+                    } = fenced.record()
+                    else {
+                        return Err(Error::generic("a fenced source record of another class"));
+                    };
+                    let record = recovery_evidence::stale_proof_record(
+                        session_id,
+                        &acceptance.proof,
+                        StaleContinuationTarget::SupersededGeneration {
+                            operation_id: operation_id.clone(),
+                            superseded_execution_epoch: *fenced_execution_epoch,
+                        },
+                    )?;
+                    let stored = recovery_evidence::record_recovery_evidence_in_tx(
+                        &mut tx,
+                        org_id.as_str(),
+                        &record,
+                    )
+                    .await?;
+                    tx.commit().await?;
+                    return Ok(TerminalCommit::StaleContinuationProof(Box::new(stored)));
+                }
                 if stored.operation.evidence().source_epoch_fenced {
                     return Err(Error::Conflict(format!(
                         "continuation operation '{}' fenced the source generation {}; its \
@@ -3278,7 +3559,11 @@ impl SessionObligationStore {
             }
         }
         tx.commit().await?;
-        Ok(changed == 1)
+        Ok(if changed == 1 {
+            TerminalCommit::Committed
+        } else {
+            TerminalCommit::LostRace
+        })
     }
 
     /// Persist a recovery effect, and the generation's recovery instruction
@@ -3297,6 +3582,12 @@ impl SessionObligationStore {
     /// generation's instruction is reconciled as ambiguous: that generation
     /// is blocked until someone resolves the ambiguity (SS-12, operator
     /// decision 2026-11-23; [`ambiguous_instruction_generation`]).
+    ///
+    /// The instruction's evidence must already be a record of the session's
+    /// evidence ledger ([`Self::record_recovery_evidence`], §5
+    /// "Persistence"); the attempt refers to the newest such record
+    /// ([`RecoveryAttempt::evidence_record_id`]), and an instruction whose
+    /// evidence was never recorded is refused with [`Error::Conflict`].
     pub async fn record_recovery_attempt(
         &self,
         session_id: &str,
@@ -3369,6 +3660,40 @@ impl SessionObligationStore {
                 }
             }
         }
+        // M3 deliverable 1 (§5 "Persistence"): the instruction refers to the
+        // evidence record its cause came from, which must have been stored
+        // before (record_recovery_evidence); the instruction is never the
+        // only copy of that evidence. A replay keeps the record the first
+        // call linked, and a row an older build wrote keeps none.
+        let evidence_record_id = match instruction {
+            None => None,
+            Some(instruction) => {
+                match get_recovery_attempt_in_tx(&mut tx, org_id.as_str(), effect_idempotency_key)
+                    .await?
+                {
+                    Some(existing) => existing.evidence_record_id,
+                    None => Some(
+                        recovery_evidence::latest_matching_evidence_in_tx(
+                            &mut tx,
+                            org_id.as_str(),
+                            session_id,
+                            instruction.evidence(),
+                        )
+                        .await?
+                        .ok_or_else(|| {
+                            Error::Conflict(format!(
+                                "the {} evidence of the instruction of recovery generation \
+                                 {attempt_number} is not recorded for session '{session_id}': \
+                                 record it with record_recovery_evidence before persisting the \
+                                 instruction",
+                                instruction.evidence().class().as_str()
+                            ))
+                        })?
+                        .evidence_record_id,
+                    ),
+                }
+            }
+        };
         let namespace = EffectNamespace::new(org_id.as_str())?;
         let attempt_id = namespace.derive(
             2,
@@ -3391,8 +3716,8 @@ impl SessionObligationStore {
                 "INSERT INTO session_recovery_attempts (recovery_attempt_id, org_id, session_id, \
              execution_epoch, attempt_number, cause, state, effect_idempotency_key, instruction_id, \
              created_at, updated_at, effect_identity_version, provider_effect_id, \
-             instruction_json, instruction_delivery) \
-             VALUES (?, {org_bind}, ?, ?, ?, ?, 'planned', ?, ?, ?, ?, 2, ?, ?, ?) \
+             instruction_json, instruction_delivery, evidence_record_id) \
+             VALUES (?, {org_bind}, ?, ?, ?, ?, 'planned', ?, ?, ?, ?, 2, ?, ?, ?, ?) \
              ON CONFLICT (org_id, effect_idempotency_key) DO NOTHING"
             ),
         );
@@ -3410,6 +3735,7 @@ impl SessionObligationStore {
             .bind(&provider_effect_id)
             .bind(&instruction_json)
             .bind(instruction.map(|_| InstructionDeliveryState::Persisted.as_str()))
+            .bind(&evidence_record_id)
             .execute(&mut *tx)
             .await?;
         let stored = get_recovery_attempt_in_tx(&mut tx, org_id.as_str(), effect_idempotency_key)
@@ -5837,6 +6163,7 @@ fn row_to_recovery_attempt(row: &sqlx::any::AnyRow) -> Result<RecoveryAttempt> {
             .transpose()?,
         replacement_fence_id: row.try_get("replacement_fence_id")?,
         replacement_fenced_at: row.try_get("replacement_fenced_at")?,
+        evidence_record_id: row.try_get("evidence_record_id")?,
     })
 }
 

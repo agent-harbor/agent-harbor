@@ -1,6 +1,6 @@
 # Sandbox Spec: the Resolved Sandbox Domain Type
 
-> **Status:** 🚧 In progress (the type: SBP-M1) — designed by the [Sandbox Profiles](../Sandbox-Profiles.md)
+> **Status:** 🚧 In progress (the type: SBP-M1; every command reduces through it: SBP-M3) — designed by the [Sandbox Profiles](../Sandbox-Profiles.md)
 > initiative, tracked in
 > [2026-09-29-Sandbox-Profiles.milestones.org](../../milestones/2026-09-29-Sandbox-Profiles.milestones.org)
 > (SBP-M1, SBP-M3, SBP-M4).
@@ -224,11 +224,24 @@ serialized spec, and the child does not re-resolve it:
 
 - Serialization is JSON with a `schema_version`. The digest is SHA-256 over the
   RFC 8785 canonical form (<https://www.rfc-editor.org/rfc/rfc8785>).
-- The parent writes it to a file inside the session directory and passes the
-  hidden flag `--resolved-sandbox-spec <PATH>`. That flag conflicts with every
-  selection and override flag, so a child cannot receive two descriptions.
-- The session record stores the spec and its digest. Audit and
-  `ah session show` report what a session actually ran under.
+- The parent writes it to a file inside the session directory
+  (`{base}/recordings/{session_id}/sandbox-spec.json`, owner-only) and passes
+  the hidden flag `--resolved-sandbox-spec <PATH>`. That flag conflicts with
+  every selection and override flag, so a child cannot receive two
+  descriptions. The child re-validates the file (`SandboxSpec::from_json_str`)
+  and does not consult its own flags, environment or configuration for the
+  sandbox: an `AH_SANDBOX_*` variable it inherited is the parent's, which the
+  parent already reduced.
+- The session record stores the spec and its digest: the session row's
+  runtime configuration carries `sandboxSpec` (the canonical JSON object) and
+  `sandboxSpecDigest`, written by `ah agent start` once its spec is known, so
+  audit can report what a session actually ran under. ☐ `ah session show` does
+  not display them yet (the REST session projection carries no field for them).
+- A command that re-executes its own argv (a direct launcher's recorder child,
+  a detached run) hands over the argv, not the spec: the child resolves the
+  same flags against the same configuration again. Moving those hand-overs onto
+  `--resolved-sandbox-spec` is open work; `ah-core` (`ah task create`) does
+  pass the spec.
 
 ## Dependency boundary
 
@@ -268,7 +281,8 @@ not fields of `SandboxSpec`:
 
 ## Implementation
 
-🚧 The type is implemented; the reduction and backend admission are not.
+🚧 The type and the reduction at the edge are implemented, and every launching
+command reduces through it (SBP-M3); backend admission is not (SBP-M4..M6).
 
 - [`crates/ah-domain-types/src/sandbox.rs`](../../crates/ah-domain-types/src/sandbox.rs):
   `SandboxSpec` and its parts, the parsing constructors (`ByteSize`,
@@ -279,13 +293,20 @@ not fields of `SandboxSpec`:
 - [`crates/ah-domain-types/tests/dependency_boundary.rs`](../../crates/ah-domain-types/tests/dependency_boundary.rs):
   the dependency-boundary test.
 
-No launch path consumes `SandboxSpec` yet (SBP-M3). Today's sandbox inputs are
-strings and per-command flag structs: `sandbox_type: String` in
-[`common_agent_flags.rs`](../../crates/ah-cli/src/common_agent_flags.rs) and
-[`agent/start.rs`](../../crates/ah-cli/src/agent/start.rs), `SandboxRunArgs` and
-`SandboxArgs` in [`sandbox.rs`](../../crates/ah-cli/src/sandbox.rs), and the
-`sandbox_profile` string forwarded by
-[`agent_executor.rs`](../../crates/ah-core/src/agent_executor.rs).
+- [`crates/ah-cli/src/sandbox_selection.rs`](../../crates/ah-cli/src/sandbox_selection.rs):
+  the shared selection and override clap groups every launching command
+  flattens, the `AH_SANDBOX_*` mapping, `--print-sandbox-spec`, reading and
+  writing `--resolved-sandbox-spec`, and the bridge that lowers a spec onto the
+  `[sandbox]` settings today's launch paths consume
+  (`lower_to_sandbox_config`, which refuses each field none of them enforces
+  with `sandbox_field_not_enforced`) until SBP-M4 moves lowering beside each
+  backend.
+- [`crates/ah-core/src/agent_executor.rs`](../../crates/ah-core/src/agent_executor.rs):
+  `TaskLaunchParams::sandbox_spec` is written to the session directory and
+  handed to the agent process with `--resolved-sandbox-spec`.
+- [`crates/ah-cli/src/run_sessions.rs`](../../crates/ah-cli/src/run_sessions.rs):
+  `RunSessions::record_sandbox_spec` stores the spec and digest on the session
+  row.
 
 ## Key Integration Tests
 
@@ -296,7 +317,13 @@ strings and per-command flag structs: `sandbox_type: String` in
   per-field digest discrimination.
 - `test_sandbox_crates_have_no_configuration_dependency`
   ([`dependency_boundary.rs`](../../crates/ah-domain-types/tests/dependency_boundary.rs)).
-- ☐ Planned: the Verification sections of SBP-M3 and SBP-M4.
+- [`crates/ah-cli/tests/sandbox_selection_parity.rs`](../../crates/ah-cli/tests/sandbox_selection_parity.rs):
+  the same inputs give the same spec digest (or the same error id) on every
+  launching command; a child runs under the parent's spec after the
+  configuration changed.
+- [`crates/ah-cli/tests/agent_start_configured_limits_linux.rs`](../../crates/ah-cli/tests/agent_start_configured_limits_linux.rs):
+  configured `[sandbox.limits]` reach the cgroup of an `ah agent start` sandbox.
+- ☐ Planned: the Verification section of SBP-M4.
 
 ## Workspace write boundary
 

@@ -483,6 +483,7 @@ fn sample_task_request(workspace: &Path) -> Result<CreateTaskRequest> {
         priority: None,
         origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     })
 }
 
@@ -645,6 +646,7 @@ async fn create_feedback(
             timeout: Some("10m".to_string()),
             expires_at: None,
             origin: None,
+            reframes: None,
         })
         .send()
         .await

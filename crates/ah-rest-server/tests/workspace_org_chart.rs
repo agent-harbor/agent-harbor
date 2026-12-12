@@ -10,6 +10,9 @@
 //! configuration fragment built from the REAL embedded `zero-human-company`
 //! manifest, and real scheduled-task rows. The projection under test is
 //! `ah_org_context::org_chart`; the contract is `ah_rest_api_contract::org`.
+//! The spend figures (Spend Circuit-Breakers M8) come from the real spend
+//! ledger (`SpendLedgerStore`) of the same database, written as the proxies'
+//! settlement writes it.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -18,13 +21,16 @@ use ah_domain_types::scheduled_task::{
     ConcurrencyPolicy, HistoryRetention, MisfirePolicy, RunState, ScheduleSpec, ScheduleTrigger,
     ScheduledTask, ScheduledTaskRun, ScheduledTaskSpec, ScheduledTaskStatus,
 };
+use ah_domain_types::spend::{SpendTurnUsage, SpendWindowKind};
 use ah_extensions::builtin::BuiltinCatalog;
 use ah_local_db::{
-    ConfigFragmentsStore, FragmentScope, NewConfigFragment, ScheduledTasksStore, TenantContext,
+    ConfigFragmentsStore, FragmentScope, NewConfigFragment, ScheduledTasksStore, SpendLedgerStore,
+    SpendRecordOutcome, SpendTurn, SpendTurnScopes, TenantContext, WorkspaceBreakerState,
+    WorkspaceBreakerStore,
 };
 use ah_rest_api_contract::org::{
-    CircuitBreakerStateNode, EscalationChainSource, HeartbeatKind, HeartbeatRunStatus,
-    OrgAutonomyMode, WorkspaceOrgChartResponse,
+    BreakerWindowStatus, CircuitBreakerStateNode, EscalationChainSource, HeartbeatKind,
+    HeartbeatRunStatus, OrgAutonomyMode, RoleSpendNode, WorkspaceOrgChartResponse,
 };
 use ah_rest_api_contract::{CreateWorkspaceRequest, Workspace};
 use ah_rest_client::{AuthConfig, RestClient};
@@ -318,10 +324,12 @@ async fn test_get_workspace_org_chart_endpoint_projects_roles_escalation_and_hea
         }
     }
 
-    // Circuit-breaker: ceilings from the options; no ledger, so unobserved.
+    // Circuit-breaker: ceilings from the options; the ledger was read and
+    // holds nothing, so the breaker is armed at zero spend (Spend
+    // Circuit-Breakers M8; the spend figures are tested below).
     let breaker = &chart.circuit_breaker;
-    assert_eq!(breaker.state, CircuitBreakerStateNode::Unobserved);
-    assert!(!breaker.spent_known && breaker.daily.spent_usd.is_none());
+    assert_eq!(breaker.state, CircuitBreakerStateNode::Armed);
+    assert!(breaker.spent_known && breaker.daily.spent_usd == Some(0.0));
     assert_eq!(breaker.daily.ceiling_usd, Some(100.0));
     assert_eq!(breaker.monthly.ceiling_usd, Some(2500.0));
     assert_eq!(
@@ -330,8 +338,8 @@ async fn test_get_workspace_org_chart_endpoint_projects_roles_escalation_and_hea
     );
     // The people holding the roles of the `spend.approve` chain (OrgContext::circuit_breaker_escalation_people).
     assert_eq!(breaker.escalation_people, ["governor-bot", "trustee"]);
-    assert!(chart.live_sources.scheduled_tasks);
-    assert!(!chart.live_sources.oracle_sessions && !chart.live_sources.spend_ledger);
+    assert!(chart.live_sources.scheduled_tasks && chart.live_sources.spend_ledger);
+    assert!(!chart.live_sources.oracle_sessions);
 
     // The typed REST client reads the same document.
     let client = RestClient::from_url(&base, AuthConfig::default()).expect("client");
@@ -411,5 +419,259 @@ async fn test_get_workspace_org_chart_empty_missing_and_invalid_workspaces() {
     assert_eq!(
         get_chart(&base, &bad_schedule.id).await.status(),
         StatusCode::UNPROCESSABLE_ENTITY
+    );
+}
+
+/// The organization every test request runs in (local mode).
+fn org_id() -> String {
+    TenantContext::default().org_id().as_str().to_string()
+}
+
+/// Wait out the last 90 seconds of a UTC day: a turn recorded before midnight
+/// and a chart read after it fall in different daily (and maybe monthly)
+/// windows, and the endpoint reads the wall clock.
+async fn clear_of_a_window_edge() {
+    let now = chrono::Utc::now().timestamp_millis();
+    let next_day = SpendWindowKind::Daily.window_start_ms(now) + 86_400_000;
+    let left = next_day - now;
+    if left < 90_000 {
+        tokio::time::sleep(Duration::from_millis(
+            u64::try_from(left).unwrap_or(0) + 2_000,
+        ))
+        .await;
+    }
+}
+
+/// Record one settled turn of `role`, priced at `cost_microdollars`, now.
+async fn record_turn(state: &AppState, role: &str, cost_microdollars: u64) {
+    record_turn_at(
+        state,
+        role,
+        cost_microdollars,
+        chrono::Utc::now().timestamp_millis(),
+    )
+    .await;
+}
+
+/// Record one settled turn of `role`, priced at `cost_microdollars` and
+/// settled at `recorded_at_ms`, as the proxies' settlement records it (one
+/// session per turn, no task or team). The ledger files a turn under the
+/// windows that contain `recorded_at_ms`.
+async fn record_turn_at(state: &AppState, role: &str, cost_microdollars: u64, recorded_at_ms: i64) {
+    let session = uuid::Uuid::now_v7().to_string();
+    let outcome = SpendLedgerStore::new(state.db.pool())
+        .record_turn(&SpendTurn {
+            scopes: SpendTurnScopes {
+                org_id: org_id(),
+                team_id: None,
+                campaign_id: None,
+                session_id: session.clone(),
+                role: role.to_string(),
+            },
+            request_id: format!("{session}-1"),
+            provider: "anthropic".to_string(),
+            model: "claude-sonnet-4-5".to_string(),
+            credential_account: None,
+            usage: SpendTurnUsage {
+                uncached_input: 1_000,
+                ..SpendTurnUsage::default()
+            },
+            cost_microdollars: Some(cost_microdollars),
+            recorded_at_ms,
+        })
+        .await
+        .expect("record the turn");
+    assert!(
+        matches!(outcome, SpendRecordOutcome::Recorded { .. }),
+        "the turn was recorded: {outcome:?}"
+    );
+}
+
+/// A window's expected status: `spent` against `ceiling`, computed with the
+/// breaker's arithmetic (`spent / ceiling * 100`, remaining floored at zero).
+fn window(ceiling: f64, spent: f64) -> BreakerWindowStatus {
+    BreakerWindowStatus {
+        ceiling_usd: Some(ceiling),
+        spent_usd: Some(spent),
+        remaining_usd: Some((ceiling - spent).max(0.0)),
+        used_percent: Some(spent / ceiling * 100.0),
+        exhausted: Some(spent >= ceiling),
+    }
+}
+
+/// The `periodSpend` of role `id`.
+fn role_spend(chart: &WorkspaceOrgChartResponse, id: &str) -> Option<RoleSpendNode> {
+    chart.roles.iter().find(|r| r.id == id).expect("role").period_spend.clone()
+}
+
+/// The recorded state of the workspace breaker's `window` in its current
+/// epoch (`workspace_breaker_states`).
+async fn recorded(
+    state: &AppState,
+    workspace: &str,
+    window: SpendWindowKind,
+) -> Option<(WorkspaceBreakerState, u64)> {
+    let now = chrono::Utc::now().timestamp_millis();
+    WorkspaceBreakerStore::new(state.db.pool())
+        .get(&org_id(), workspace, window, window.window_start_ms(now))
+        .await
+        .expect("read the recorded state")
+        .map(|record| (record.reading.state, record.reading.spent_microdollars))
+}
+
+/// Spend Circuit-Breakers M8: the endpoint fills the circuit-breaker's spend
+/// fields and each role's spend this month from the real spend ledger, with
+/// `liveSources.spendLedger` true.
+///
+/// - Vacuity guard: before any turn the breaker is `armed` at an exact zero
+///   (not `unobserved`) and each role reports a zero; after turns of two
+///   roles every figure is the ledger's exact total: 19.75 USD for
+///   `autonomous_governor` (two turns) against its 2,500 USD envelope, 30 USD
+///   for the `unlimited` `human_trustee`, and their 49.75 USD sum in the org
+///   windows against the 100 / 2,500 USD ceilings. One more turn reaches the
+///   daily ceiling and the chart reads `tripped`. The chart and the recorded
+///   state (`workspace_breaker_states`) agree, because the chart measures the
+///   breaker as a dispatch does. A turn settled earlier in the month (when
+///   the month has an earlier day) raises the role's figure and the org's
+///   monthly window and leaves the daily window as it was.
+/// - Negative control: with the ledger unreadable (its rollup table gone) the
+///   chart is still drawn, the breaker is `unobserved`, the ledger is reported
+///   unread and no role carries a figure.
+/// - Falsifying mutation: projecting a zero or a constant instead of the
+///   ledger's totals leaves the figures unchanged after the turns, which the
+///   exact-figure assertions refuse; reading the role's `daily` rollup
+///   instead of its `monthly` one misses the earlier day's turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_org_chart_endpoint_reports_ledger_spend_for_breaker_and_roles() {
+    let (base, _handle, state) = spawn_server().await;
+    let workspace = create_workspace(&base, "org-chart-spend").await;
+    put_workspace_layer(&state, &workspace, zero_human_company_config()).await;
+    clear_of_a_window_edge().await;
+
+    // Before any turn: the ledger was read and holds nothing.
+    let before: WorkspaceOrgChartResponse =
+        get_chart(&base, &workspace.id).await.json().await.expect("json");
+    assert!(before.live_sources.spend_ledger);
+    let breaker = &before.circuit_breaker;
+    assert_eq!(breaker.state, CircuitBreakerStateNode::Armed);
+    assert!(breaker.spent_known && breaker.tripped_windows.is_empty());
+    assert_eq!(breaker.daily, window(100.0, 0.0));
+    assert_eq!(breaker.monthly, window(2500.0, 0.0));
+    assert_eq!(
+        role_spend(&before, "autonomous_governor"),
+        Some(RoleSpendNode {
+            spent_usd: 0.0,
+            envelope_used_percent: Some(0.0),
+            envelope_remaining_percent: Some(100.0),
+        })
+    );
+    assert_eq!(
+        role_spend(&before, "human_trustee"),
+        Some(RoleSpendNode {
+            spent_usd: 0.0,
+            envelope_used_percent: None,
+            envelope_remaining_percent: None,
+        })
+    );
+    assert_eq!(
+        recorded(&state, &workspace.id, SpendWindowKind::Daily).await,
+        Some((WorkspaceBreakerState::Armed, 0)),
+        "the chart's measurement records the epoch's state"
+    );
+
+    // Two roles spend.
+    record_turn(&state, "autonomous_governor", 12_500_000).await;
+    record_turn(&state, "autonomous_governor", 7_250_000).await;
+    record_turn(&state, "human_trustee", 30_000_000).await;
+    let after: WorkspaceOrgChartResponse =
+        get_chart(&base, &workspace.id).await.json().await.expect("json");
+    assert!(after.live_sources.spend_ledger);
+    let breaker = &after.circuit_breaker;
+    assert_eq!(breaker.state, CircuitBreakerStateNode::Armed);
+    assert_eq!(breaker.daily, window(100.0, 49.75));
+    assert_eq!(breaker.monthly, window(2500.0, 49.75));
+    assert_eq!(breaker.daily.remaining_usd, Some(50.25));
+    assert!((breaker.daily.used_percent.expect("used") - 49.75).abs() < 1e-9);
+    assert!((breaker.monthly.used_percent.expect("used") - 1.99).abs() < 1e-9);
+    let governor = role_spend(&after, "autonomous_governor").expect("governor spend");
+    assert_eq!(governor.spent_usd, 19.75);
+    let used = 19.75 / 2500.0 * 100.0;
+    assert_eq!(governor.envelope_used_percent, Some(used));
+    assert_eq!(governor.envelope_remaining_percent, Some(100.0 - used));
+    assert!((used - 0.79).abs() < 1e-9);
+    assert_eq!(
+        role_spend(&after, "human_trustee"),
+        Some(RoleSpendNode {
+            spent_usd: 30.0,
+            envelope_used_percent: None,
+            envelope_remaining_percent: None,
+        })
+    );
+
+    // One more turn reaches the daily ceiling: tripped, as recorded.
+    record_turn(&state, "human_trustee", 60_000_000).await;
+    let tripped: WorkspaceOrgChartResponse =
+        get_chart(&base, &workspace.id).await.json().await.expect("json");
+    let breaker = &tripped.circuit_breaker;
+    assert_eq!(breaker.state, CircuitBreakerStateNode::Tripped);
+    assert_eq!(breaker.tripped_windows, ["daily"]);
+    assert_eq!(breaker.daily, window(100.0, 109.75));
+    assert_eq!(breaker.daily.remaining_usd, Some(0.0));
+    assert_eq!(breaker.monthly, window(2500.0, 109.75));
+    assert_eq!(
+        role_spend(&tripped, "human_trustee").map(|spend| spend.spent_usd),
+        Some(90.0)
+    );
+    assert_eq!(
+        recorded(&state, &workspace.id, SpendWindowKind::Daily).await,
+        Some((WorkspaceBreakerState::Tripped, 109_750_000)),
+        "the chart and the recorded state agree"
+    );
+
+    // The role's figure is the month's, not the day's: a turn settled earlier
+    // this month counts toward the role and the org's monthly window, and not
+    // toward the daily one. (On the first day of a month there is no earlier
+    // day to settle it on, and this step is skipped.)
+    let now = chrono::Utc::now().timestamp_millis();
+    let month_start = SpendWindowKind::Monthly.window_start_ms(now);
+    if month_start < SpendWindowKind::Daily.window_start_ms(now) {
+        record_turn_at(
+            &state,
+            "autonomous_governor",
+            5_000_000,
+            month_start + 3_600_000,
+        )
+        .await;
+        let earlier: WorkspaceOrgChartResponse =
+            get_chart(&base, &workspace.id).await.json().await.expect("json");
+        assert_eq!(
+            role_spend(&earlier, "autonomous_governor").map(|spend| spend.spent_usd),
+            Some(24.75),
+            "the month's spend of the role, the earlier day included"
+        );
+        assert_eq!(earlier.circuit_breaker.daily.spent_usd, Some(109.75));
+        assert_eq!(earlier.circuit_breaker.monthly.spent_usd, Some(114.75));
+    }
+
+    // Negative control: the ledger cannot be read.
+    sqlx::query("DROP TABLE spend_window_rollups")
+        .execute(state.db.pool())
+        .await
+        .expect("drop the rollups");
+    let response = get_chart(&base, &workspace.id).await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "the chart is still drawn"
+    );
+    let unread: WorkspaceOrgChartResponse = response.json().await.expect("json");
+    assert!(!unread.live_sources.spend_ledger);
+    let breaker = &unread.circuit_breaker;
+    assert_eq!(breaker.state, CircuitBreakerStateNode::Unobserved);
+    assert!(!breaker.spent_known && breaker.daily.spent_usd.is_none());
+    assert_eq!(breaker.daily.ceiling_usd, Some(100.0));
+    assert!(
+        unread.roles.iter().all(|role| role.period_spend.is_none()),
+        "no per-role figure without the ledger"
     );
 }

@@ -55,7 +55,11 @@ import {
   StatusBarSlotContext,
 } from '@agent-harbor/webui-shared/components/task-details/PageStatusBar';
 import { Tooltip } from '@agent-harbor/webui-shared/components/common/Tooltip/Tooltip';
-import { liveExplanation, type InboxIndexing } from '@agent-harbor/webui-shared/viewmodel/inbox-vm';
+import {
+  inboxItemKey,
+  liveExplanation,
+  type InboxIndexing,
+} from '@agent-harbor/webui-shared/viewmodel/inbox-vm';
 import { inboxPagePath, useInbox, type InboxReadStatus } from '../../contexts/InboxContext';
 import { InboxItemSummary } from '../inbox/InboxItemSummary';
 import { InputRequiredIndicator } from '@agent-harbor/webui-shared/components/common/InputRequiredIndicator';
@@ -360,7 +364,8 @@ export function StatusBarInbox(): JSX.Element {
                             role="menuitem"
                             class="popup-item flex-col items-start gap-0.5"
                             data-testid="inbox-list-item"
-                            data-session-id={item.session.id}
+                            data-session-id={item.session?.id}
+                            data-item-key={inboxItemKey(item)}
                             onClick={() => {
                               setOpen(false);
                               inbox().open(item);
@@ -371,15 +376,23 @@ export function StatusBarInbox(): JSX.Element {
                           {/* A budget pause is approved from the list too: the
                           one-click top-ups beside its item (the actions are
                           not inside the item's button). */}
-                          <Show when={item.kind === 'budget_approval_required' && item.budget}>
-                            <BudgetPauseCard
-                              compact
-                              sessionId={item.session.id}
-                              item={item}
-                              serverNowMs={inbox().serverNow()}
-                              approve={request => inbox().approveBudget(item.session.id, request)}
-                              onStale={() => inbox().refresh()}
-                            />
+                          <Show
+                            when={
+                              item.kind === 'budget_approval_required' &&
+                              item.budget &&
+                              item.session
+                            }
+                          >
+                            {session => (
+                              <BudgetPauseCard
+                                compact
+                                sessionId={session().id}
+                                item={item}
+                                serverNowMs={inbox().serverNow()}
+                                approve={request => inbox().approveBudget(session().id, request)}
+                                onStale={() => inbox().refresh()}
+                              />
+                            )}
                           </Show>
                         </div>
                       )}

@@ -482,7 +482,14 @@ fn real_codex_acp_isolated_home_keeps_the_users_hook_trust() {
     let mut command = Command::new(env!("CARGO_BIN_EXE_ah"));
     command
         .env_clear()
-        .args(["agent", "start", "--agent", "acp", "--acp-agent-cmd"])
+        .args([
+            "agent",
+            "start",
+            "--no-sandbox",
+            "--agent",
+            "acp",
+            "--acp-agent-cmd",
+        ])
         .arg(shell_quote(&bridge.display().to_string()))
         .args([
             "--home-isolation",

@@ -1892,6 +1892,9 @@ let
       activationStore = "/home/test/.local/state/agent-harbor/activation-store";
       gcRootsDir = "/home/test/.local/state/agent-harbor/nix-gcroots";
       nixStoreBin = "/nix/store/hash-nix/bin/nix-store";
+      # The module function is called directly, without the option system,
+      # so every option the module reads is given here.
+      recoveryTimeoutSecs = 180;
     };
   };
   result = module { inherit config lib pkgs; };

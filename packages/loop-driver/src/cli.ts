@@ -64,8 +64,8 @@ program
   )
   .option(
     '--no-sandbox',
-    'Run the agent without a sandbox (task requests omit the sandbox config, ' +
-      'so launcher/ACP agents run with --no-sandbox).',
+    'Run the agent without a sandbox (task requests name the disabled sandbox ' +
+      'profile; without it agents run under the default local profile).',
   )
   .option('--parallel-reviews', 'Enable parallel review execution')
   .option(

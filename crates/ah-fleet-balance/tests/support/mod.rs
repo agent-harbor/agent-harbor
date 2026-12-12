@@ -198,6 +198,7 @@ pub fn inputs(operator: OperatorInput) -> BalanceInputs {
         fleet_footprint: None,
         accounts: Vec::new(),
         work: Vec::new(),
+        ready_work_known: true,
         operator,
     }
 }

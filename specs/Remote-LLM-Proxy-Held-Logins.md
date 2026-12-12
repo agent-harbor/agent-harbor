@@ -490,10 +490,8 @@ directory's SHA-256>` appended when either variable is set), falling back
   operations. Amp's `POST /api/internal?<method>` needs both the query's
   method and the body's `"method"` on a list of the 40 session methods Amp
   0.0.1792022479 calls (of the 117 it calls in all). The Cloud Code API
-  (agy's Google login, not held, Q32) allows its `/v1internal:` namespace
-  less the methods that mint, list or revoke device credentials or write
-  settings, because agy adds methods between releases and no agy 1.4 binary
-  was available to observe. The allowlists, their evidence and the endpoints
+  (agy's Google login, not held, Q32) needs its `/v1internal:<method>` on a
+  list of the methods agy 1.4.5 calls. The allowlists, their evidence and the endpoints
   refused are in
   [LLM-Request-Capture.md § Remote proxy service](LLM-Request-Capture.md#remote-proxy-service-llm-api-proxy-serve-remote)
   ("Path allowlist"). An allowlist was preferred to a denylist of known

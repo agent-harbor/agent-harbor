@@ -1022,6 +1022,7 @@ class ClippyHookTests(unittest.TestCase):
         for relative in (
             "scripts/hooks/clippy-scope.py",
             "scripts/hooks/cargo_disk_guard.py",
+            "scripts/hooks/clippy-lint-args.sh",
             "scripts/check-cargo-subcommand-toolchain.sh",
         ):
             (self.repo / relative).parent.mkdir(parents=True, exist_ok=True)

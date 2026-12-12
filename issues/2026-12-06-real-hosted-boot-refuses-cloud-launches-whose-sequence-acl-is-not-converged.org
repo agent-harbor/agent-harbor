@@ -1,0 +1,78 @@
+#+TITLE: Real-hosted boot refuses cloud_launches, whose sequence ACL is not converged
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-06
+  :observed_in: agent-harbor @ 7a6f04cf3a0
+  :area: crates/ah-rest-server/src/dependencies.rs (real-hosted relation validation); crates/ah-local-db/migrations/postgres/20261130000100_cloud_launcher.up.sql
+  :owner: One-Click-Cloud-Launchers (milestones/2026-10-22-One-Click-Cloud-Launchers.milestones.org, branch cld-launch), whose migration added the tables
+  :spec: specs/Hosted-Tenant-Isolation.md
+  :reported_by: Spend-Circuit-Breakers round J (M9)
+  :END:
+
+* Observed
+  On =7a6f04cf3a0= (=spend-otel=, merged from =origin/agents= =b6bc76f9aad=),
+  =just test-rust-package-focused ah-rest-server --test hosted_boot_pg --no-fail-fast=
+  on gpu-server-002 reports =51 tests run: 15 passed, 36 failed=. Every failure
+  is the hosted server refusing to start (the panic at =hosted_boot_pg.rs:1090=
+  in the log is the deliberate fixture abort of the passing
+  =aborted_hosted_fixture_does_not_poison_the_shared_crypto_executor=):
+
+  #+begin_example
+  real-hosted no-request-access tenant relation `cloud_launches` lacks exact
+  forced-RLS policies/grants (rls=true, forced=true, owner_safe=true,
+  tenant_policy=true, maintenance_policy=true, resolver_policy=true,
+  exact_policy_set=true, grants=true, exact_acl=true, sequence_acl=false,
+  column_acl=true); refusing production startup
+  #+end_example
+
+  The check is =validate_real_hosted_signed_request_tenant_relation=
+  (=crates/ah-rest-server/src/dependencies.rs=, its =sequence_acl= term).
+  Only =sequence_acl= is false.
+  =cloud_launches= is created by
+  =crates/ah-local-db/migrations/postgres/20261130000100_cloud_launcher.up.sql=
+  with =launch_id bigserial=, so it owns a sequence, and nothing in the hosted
+  security layer converges that sequence's ACL the way the other tenant
+  relations' sequences are converged.
+
+  Failing tests (the same 36 on the clean tree and with the round J
+  spend-admission work applied):
+  =hosted_byo_*= (19 tests), =hosted_chat_org_installs_are_org_scoped_and_serve_placement_info=,
+  =hosted_executor_inventory_endpoints_read_in_the_signed_org_context=,
+  =hosted_operation_*= (5), =hosted_operations_*= (2),
+  =hosted_script_nodes_run_only_on_executors_with_their_interpreter=,
+  =hosted_team_member_continues_its_teams_session_and_records_the_continuation=,
+  =hosted_workflow_run_progress_driver_acts_under_rls=,
+  =real_hosted_bind_failure_structurally_shuts_down_owned_cell=,
+  =real_hosted_byo_task_command_roundtrip_uses_restricted_roles=,
+  =real_hosted_project_repository_requests_use_signed_restricted_transactions=,
+  =rest_server_agent_execution_routes_stay_reachable=,
+  =rest_server_executor_share_runs_in_one_signed_org_transaction=,
+  =rest_server_places_work_on_the_orgs_own_executors_in_the_signed_org_context=,
+  =rest_server_selects_hosted_byo_executors_in_the_signed_org_context=,
+  =test_real_hosted_background_worker_is_distinct_fail_closed_and_cross_org=.
+
+* Expected
+  =specs/Hosted-Tenant-Isolation.md= lists every tenant relation of the hosted
+  database with its policies and grants, and says of each table's sequence
+  whether a role holds a grant on it ("no grant on its sequence"). The
+  real-hosted boot refuses any relation whose ACL does not match, which is
+  working as intended. =cloud_launches= (and =cloud_account_records=, created by
+  the same migration) are not in that table, so the hosted security layer
+  neither declares nor converges them. Not specified: which class these
+  relations belong to. Proposed: the cloud launcher's tables get rows in the
+  table, and the hosted security layer converges their policies, grants and
+  sequence ACLs, so a database migrated to the current schema boots.
+
+* Evidence
+  Logs on gpu-server-002: =~/ah/fixes/spend-otel-g2/scratch/j1/base-hosted_boot_pg.log=
+  (clean tree) and =~/ah/fixes/spend-otel-g2/scratch/j1/it-hosted_boot_pg.log=
+  (with round J), failing-test lists =base-hosted-fails.txt= and
+  =wip-hosted-fails.txt= beside them (identical).
+
+* Notes
+  Found during Spend-Circuit-Breakers round J (M9), which does not touch the
+  hosted security layer or the cloud launcher. Not fixed there. No issue on
+  =origin/agents= (=941925d63c8=, 2026-12-05) mentions =cloud_launches=, open or
+  resolved, and =specs/Hosted-Tenant-Isolation.md= there does not list it.

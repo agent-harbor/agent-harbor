@@ -129,8 +129,9 @@ Full end-to-end tests with real agents and the LLM API Proxy:
 
 ## Agent Availability
 
-Tests gracefully skip when agent binaries are not available. To check which
-agents are available in your environment:
+A matrix test fails when the binary of an agent it lists is not available
+(see "Agent Matrix" in `ACP-Scenario-Test-Design.md`). To check which agents
+are available in your environment:
 
 ```bash
 # Check individual agents
@@ -158,7 +159,7 @@ a spec-compliant reference implementation for testing.
 
 ```rust
 use acp_client_runs_scenario::{
-    matrix_runner::run_matrix_test,
+    matrix_runner::{ensure_matrix_results_all_passed, run_matrix_test},
     agent_types::AgentType,
     test_template::run_agent_scenario_test,
 };
@@ -178,9 +179,8 @@ async fn matrix_my_feature() -> anyhow::Result<()> {
         run_agent_scenario_test(agent, path).await
     }).await;
 
-    // No agent may fail; at least one should pass, or all should be skipped
-    anyhow::ensure!(!results.has_failures(), "matrix failed: {}", results.summary());
-    assert!(results.has_passes() || results.skipped.len() == agents.len());
+    // Every listed agent must pass; a skip fails the test (see the design doc's Agent Matrix)
+    ensure_matrix_results_all_passed(&results, &agents)?;
     Ok(())
 }
 ```

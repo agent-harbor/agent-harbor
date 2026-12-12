@@ -40,7 +40,7 @@
 //!   CLI (HSS3)"), with the same binary: a query with a language error or
 //!   an operator the hub does not serve is refused before the hub is asked
 //!   (exit 2; a caret under the operator, or the error objects in JSON and
-//!   JSONL), against a port where nothing listens so that a request that
+//!   JSONL; an exclusion `-word` among them), against a port where nothing listens so that a request that
 //!   was sent would fail with exit 1 instead; `--help-query` lists every
 //!   catalogue key and example; against a real server, `--agent` and its
 //!   operator (`agent:`, `@`, `?agent:`) send the same request and find the
@@ -1881,6 +1881,22 @@ async fn the_cli_refuses_a_bad_query_before_asking_the_hub() {
     assert_eq!(body["errors"][0]["operator"], "sort:", "{body}");
     assert_eq!(body["errors"][0]["position"], 6, "{body}");
 
+    // An exclusion is refused, never sent: today's hub reads `q` as plain
+    // words and would search for the very word `-draft` excludes. Exit 2
+    // against the closed port proves the hub was not asked.
+    let args = search(&["--format", "json", "retry", "-draft"]);
+    let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+    let output = env.ah(&mut log, "refused-exclusion", &argv).await;
+    assert_eq!(exit_code(&output), Some(2), "{}", combined(&output));
+    let body: Value = serde_json::from_slice(&output.stdout).expect("JSON error document");
+    assert_eq!(body["query"], "retry -draft", "{body}");
+    assert_eq!(body["errors"].as_array().map(Vec::len), Some(1), "{body}");
+    assert_eq!(body["errors"][0]["code"], "not_served", "{body}");
+    assert_eq!(body["errors"][0]["operator"], "-", "{body}");
+    assert_eq!(body["errors"][0]["position"], 6, "{body}");
+    assert_eq!(body["errors"][0]["start"], 6, "{body}");
+    assert_eq!(body["errors"][0]["end"], 12, "{body}");
+
     // A valid query is sent: the absent server fails it with exit 1, and
     // JSON reports the failure as an error object without a position.
     let args = search(&["--format", "json", "retry"]);
@@ -2019,6 +2035,11 @@ async fn the_cli_prints_the_query_language_from_the_catalogue() {
     );
     assert!(
         help.contains("SERVED BY THE HUB TODAY") && help.contains("agent: with one value"),
+        "{help}"
+    );
+    assert!(
+        help.contains("-term          excludes")
+            && help.contains("An exclusion (-word) is refused"),
         "{help}"
     );
     assert!(

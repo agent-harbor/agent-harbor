@@ -6,7 +6,8 @@
 //! "Across a restart"; migration `20261112000100_manager_item_evaluations`).
 //!
 //! One row per inbox item the scheduler evaluated or held, keyed by the
-//! item's id, which names the wait. The scheduler
+//! item's id, which names the wait. It also keeps what the Manager did with
+//! the item (migration `20261207000200_manager_item_dispositions`). The scheduler
 //! (`ah_rest_server::evaluation_scheduler`) decides what the record holds and
 //! when it is written; this module only stores it.
 //!
@@ -36,13 +37,17 @@ pub struct ManagerItemEvaluationRecord {
     pub evaluated_deadlines: Vec<u64>,
     /// An evaluation delivered a decision to the wait.
     pub delivered: bool,
+    /// What the Manager did with the item, as the JSON
+    /// `InboxManagerDisposition` the inbox serves as its `managerDisposition`
+    /// (`specs/Manager-Agent.md` FM-AREQ55); `None` until it acted on it.
+    pub disposition: Option<String>,
 }
 
 /// The `manager_item_evaluations` table.
 pub struct ManagerItemEvaluations;
 
 const COLUMNS: &str = "item_id, session_id, held_total_ms, held_since_ms, \
-     evaluated_position_ms, evaluated_deadlines, delivered";
+     evaluated_position_ms, evaluated_deadlines, delivered, disposition";
 
 /// A stored millisecond count: the column is a signed 64-bit integer.
 fn to_db(ms: u64) -> i64 {
@@ -69,6 +74,7 @@ impl ManagerItemEvaluations {
             // again, which is what a build without the table did.
             evaluated_deadlines: serde_json::from_str(&deadlines).unwrap_or_default(),
             delivered: row.try_get::<i64, _>("delivered")? != 0,
+            disposition: row.try_get("disposition")?,
         })
     }
 
@@ -92,7 +98,7 @@ impl ManagerItemEvaluations {
             pool,
             &format!(
                 "INSERT INTO manager_item_evaluations ({COLUMNS}, org_id, updated_at) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
                  ON CONFLICT (item_id) DO UPDATE SET \
                  session_id = excluded.session_id, \
                  held_total_ms = excluded.held_total_ms, \
@@ -100,6 +106,7 @@ impl ManagerItemEvaluations {
                  evaluated_position_ms = excluded.evaluated_position_ms, \
                  evaluated_deadlines = excluded.evaluated_deadlines, \
                  delivered = excluded.delivered, \
+                 disposition = excluded.disposition, \
                  org_id = excluded.org_id, \
                  updated_at = excluded.updated_at"
             ),
@@ -113,11 +120,28 @@ impl ManagerItemEvaluations {
             .bind(record.evaluated_position_ms.map(to_db))
             .bind(deadlines)
             .bind(i64::from(record.delivered))
+            .bind(&record.disposition)
             .bind(org_id)
             .bind(&now)
             .execute(pool)
             .await?;
         Ok(())
+    }
+
+    /// The disposition of every item that has one (the Manager acted on it),
+    /// by item id: what the inbox serves as its items' `managerDisposition`.
+    pub async fn dispositions(
+        pool: &sqlx::AnyPool,
+    ) -> crate::Result<std::collections::HashMap<String, String>> {
+        let rows = sqlx::query(
+            "SELECT item_id, disposition FROM manager_item_evaluations \
+             WHERE disposition IS NOT NULL",
+        )
+        .fetch_all(pool)
+        .await?;
+        rows.iter()
+            .map(|row| Ok((row.try_get("item_id")?, row.try_get("disposition")?)))
+            .collect()
     }
 
     /// Delete the record of `item_id`, if there is one.
@@ -140,8 +164,9 @@ mod tests {
     const ORG: &str = crate::tenant::DEFAULT_TENANT_ID;
 
     /// A record reads back as written, a second write replaces it (the
-    /// position, the deadlines, the time held and delivery all move), and a
-    /// deleted one is gone while the others stay.
+    /// position, the deadlines, the time held, delivery and the Manager's
+    /// disposition all move), and a deleted one is gone while the others
+    /// stay.
     #[tokio::test]
     async fn records_round_trip_replace_and_delete() {
         let db = Database::open_in_memory().await.expect("database");
@@ -154,6 +179,7 @@ mod tests {
             evaluated_position_ms: None,
             evaluated_deadlines: Vec::new(),
             delivered: false,
+            disposition: None,
         };
         let other = ManagerItemEvaluationRecord {
             item_id: "s-2@1".to_string(),
@@ -163,6 +189,7 @@ mod tests {
             evaluated_position_ms: Some(3_300_000),
             evaluated_deadlines: vec![1_800_000_000_000],
             delivered: false,
+            disposition: None,
         };
         ManagerItemEvaluations::upsert(pool, ORG, &first).await.expect("insert");
         ManagerItemEvaluations::upsert(pool, ORG, &other).await.expect("insert");
@@ -172,6 +199,10 @@ mod tests {
             evaluated_position_ms: Some(3_300_000),
             evaluated_deadlines: vec![1_800_000_000_000, 1_800_000_360_000],
             delivered: true,
+            disposition: Some(
+                r#"{"kind":"passed_on","at":"2027-01-15T08:00:00Z","forkSessionId":"mgr-1","reason":"the developer's call","specRefs":[],"sources":[]}"#
+                    .to_string(),
+            ),
             ..first.clone()
         };
         ManagerItemEvaluations::upsert(pool, ORG, &evaluated).await.expect("replace");

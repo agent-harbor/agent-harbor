@@ -1180,6 +1180,12 @@ ah profile verify chatgpt-main
 - [ ] Mock implementations pass all interface/trait bounds
 - [ ] Selector fallback chains work correctly
 - [ ] Stream events serialize/deserialize correctly
+- [ ] A page holds at most one live `ChatSession`, in the Rust traits and in the
+      TypeScript adapters (`electron-app/src/main/browser-automation/adapters/base-adapter.ts`):
+      a second `load_chat`/`new_chat` on a held page, and a `ChatInterface` call on it from
+      outside its session, fail with `PageInUse` and leave the page unchanged
+      ([ChatInterface-Design.md § ChatHistoryProvider](../crates/cloud-providers/docs/ChatInterface-Design.md#3-chathistoryprovider---history-management));
+      the streaming contract suite's two-sessions-on-one-page scenario passes
 
 **Test Command:**
 
