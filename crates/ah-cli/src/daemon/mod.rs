@@ -152,7 +152,9 @@ pub fn payload_version_for_executable(executable: &Path) -> String {
 }
 
 /// The executable a process of this build identifies itself by: `AH_BIN`
-/// when it is set, else the running executable.
+/// when it is set, else the running executable, except in a process that
+/// runs an app bundle's daemon binary, which identifies by that binary
+/// whatever `AH_BIN` says ([`running_app_bundle_daemon_binary`]).
 ///
 /// This is the rule every strict client applies to itself before it compares
 /// identities (`crate::rest_cli::local_daemon_ensure_options`), so a daemon
@@ -161,10 +163,44 @@ pub fn payload_version_for_executable(executable: &Path) -> String {
 /// running executable is the `.ah-wrapped` binary it execs
 /// (`nix/lib/agent-harbor-wrapper.nix`).
 pub fn identity_executable() -> std::io::Result<PathBuf> {
-    match std::env::var_os("AH_BIN").filter(|value| !value.is_empty()) {
-        Some(bin) => Ok(PathBuf::from(bin)),
-        None => std::env::current_exe(),
+    identity_executable_from(std::env::var_os("AH_BIN"), std::env::current_exe())
+}
+
+/// [`identity_executable`] over an explicit `AH_BIN` and running executable,
+/// so the rule is testable without changing the process environment.
+pub fn identity_executable_from(
+    ah_bin: Option<std::ffi::OsString>,
+    current_exe: std::io::Result<PathBuf>,
+) -> std::io::Result<PathBuf> {
+    if let Some(bundle) = current_exe.as_deref().ok().and_then(running_app_bundle_daemon_binary) {
+        return Ok(bundle);
     }
+    match ah_bin.filter(|value| !value.is_empty()) {
+        Some(bin) => Ok(PathBuf::from(bin)),
+        None => current_exe,
+    }
+}
+
+/// The app bundle's daemon binary (`<App>.app/Contents/Resources/cli/ah`,
+/// `ah_core::resident::autostart::is_app_bundle_daemon_binary`) that the
+/// running executable `current_exe` is, if it is one: as named, or as its
+/// canonical path (an `ah` on `PATH` that links into the bundle).
+///
+/// specs/Live-Upgrades.md § Daemon identity (LU-M1), approved 2026-12-12:
+/// such a process identifies by that binary whatever `AH_BIN` says. The
+/// bundle's `ah` is the binary itself, not a launcher of its package, so an
+/// `AH_BIN` naming another file was inherited from another install's
+/// environment, and a bundle daemon that published it would not be
+/// recognised as the bundle's daemon, so clients would replace it.
+fn running_app_bundle_daemon_binary(current_exe: &Path) -> Option<PathBuf> {
+    use ah_core::resident::autostart::is_app_bundle_daemon_binary;
+    if is_app_bundle_daemon_binary(current_exe) {
+        return Some(current_exe.to_path_buf());
+    }
+    current_exe
+        .canonicalize()
+        .ok()
+        .filter(|canonical| is_app_bundle_daemon_binary(canonical))
 }
 
 /// The commit this build embeds, for a PID file's `commit`: `None` for a
@@ -192,7 +228,14 @@ pub fn own_log_file() -> Option<PathBuf> {
 ///
 /// * the CLI's own spawn computes it for the executable it starts and passes
 ///   it in `AH_DAEMON_PAYLOAD_VERSION`, which is used as given (here an empty
-///   value counts as unset);
+///   value counts as unset), except by a process that runs an app bundle's
+///   daemon binary: that one always computes it for the bundle binary
+///   (`specs/Live-Upgrades.md` § Daemon identity (LU-M1)), since a stamp
+///   names whatever its spawner identified by (a wrapper that execs the
+///   bundle stamps the wrapper). The launchd start passes no stamp either
+///   way: the registration never carries one
+///   (`ah_core::resident::autostart::AUTOSTART_ENV_DENYLIST`) and launchd
+///   starts the job with the registration's environment;
 /// * anything else that starts a daemon passes nothing, and the daemon
 ///   computes it for its own [`identity_executable`]. That covers the daemon
 ///   a recorder respawns (its spawn env is the recorder's environment) and
@@ -204,13 +247,31 @@ pub fn own_log_file() -> Option<PathBuf> {
 /// `2026-11-03-first-launch-after-a-hot-upgrade-replaces-the-upgraded-daemon`,
 /// `specs/Live-Upgrades.md` § Daemon identity).
 pub fn own_payload_version() -> String {
-    if let Some(stamped) = std::env::var("AH_DAEMON_PAYLOAD_VERSION")
-        .ok()
-        .filter(|value| !value.is_empty())
-    {
+    own_payload_version_from(
+        std::env::var("AH_DAEMON_PAYLOAD_VERSION").ok(),
+        std::env::var_os("AH_BIN"),
+        std::env::current_exe(),
+    )
+}
+
+/// [`own_payload_version`] over an explicit payload stamp, `AH_BIN` and
+/// running executable, so the rule is testable without changing the process
+/// environment.
+pub fn own_payload_version_from(
+    stamp: Option<String>,
+    ah_bin: Option<std::ffi::OsString>,
+    current_exe: std::io::Result<PathBuf>,
+) -> String {
+    // A bundle process computes its identity for the bundle binary even when
+    // a spawner stamped one: the stamp is the identity of the program the
+    // spawner started as the spawner saw it, and a wrapper that execs the
+    // bundle (or a client predating the bundle rule) stamps its own.
+    let in_bundle =
+        current_exe.as_deref().ok().and_then(running_app_bundle_daemon_binary).is_some();
+    if let Some(stamped) = stamp.filter(|value| !value.is_empty() && !in_bundle) {
         return stamped;
     }
-    match identity_executable() {
+    match identity_executable_from(ah_bin, current_exe) {
         Ok(executable) => payload_version_for_executable(&executable),
         // No way to name our own executable: the bare version is the best
         // remaining identity, as before this function existed.
@@ -423,6 +484,98 @@ pub(crate) fn absolutize(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An app bundle's daemon binary and a wrapper script on the person's
+    /// `PATH`, as real files under `dir` (the identity fingerprints file
+    /// metadata, so both must exist).
+    #[cfg(unix)]
+    fn bundle_and_wrapper(dir: &Path) -> (PathBuf, PathBuf) {
+        let bundle = dir.join("Agent Harbor.app/Contents/Resources/cli/ah");
+        std::fs::create_dir_all(bundle.parent().expect("bundle cli dir")).expect("create bundle");
+        std::fs::write(&bundle, b"the bundle's daemon binary").expect("write bundle binary");
+        let wrapper = dir.join("homebrew/bin/ah");
+        std::fs::create_dir_all(wrapper.parent().expect("wrapper dir"))
+            .expect("create wrapper dir");
+        std::fs::write(&wrapper, b"#!/bin/sh\nexec other-ah \"$@\"\n").expect("write wrapper");
+        (bundle, wrapper)
+    }
+
+    /// specs/Live-Upgrades.md § Daemon identity (LU-M1), approved 2026-12-12:
+    /// a process that runs an app bundle's daemon binary identifies by that
+    /// binary whatever `AH_BIN` says, so the m4 daemon of 2026-12-11 (the
+    /// bundle, started with `AH_BIN` naming a Homebrew wrapper) publishes the
+    /// bundle, and a client running the bundle computes the same identity.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_bundle_process_identifies_by_the_bundle_binary_whatever_ah_bin_says() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let (bundle, wrapper) = bundle_and_wrapper(dir.path());
+
+        let identity =
+            identity_executable_from(Some(wrapper.clone().into_os_string()), Ok(bundle.clone()))
+                .expect("identity executable");
+        assert_eq!(
+            identity, bundle,
+            "a bundle process must not identify by a foreign AH_BIN"
+        );
+
+        // Reached through a symlink (an `ah` on `PATH` linking into the
+        // bundle), the running image is still the bundle's binary.
+        let link = dir.path().join("bin/ah");
+        std::fs::create_dir_all(link.parent().expect("link dir")).expect("create link dir");
+        std::os::unix::fs::symlink(&bundle, &link).expect("symlink into the bundle");
+        let identity = identity_executable_from(Some(wrapper.clone().into_os_string()), Ok(link))
+            .expect("identity executable");
+        assert_eq!(
+            identity,
+            bundle.canonicalize().expect("canonical bundle"),
+            "a symlink into the bundle runs the bundle's binary"
+        );
+
+        // The daemon's published identity: the bundle's, whatever `AH_BIN`
+        // or a spawner's stamp computed for the wrapper says.
+        let wrapper_stamp = payload_version_for_executable(&wrapper);
+        let published = own_payload_version_from(
+            Some(wrapper_stamp),
+            Some(wrapper.clone().into_os_string()),
+            Ok(bundle.clone()),
+        );
+        assert_eq!(published, payload_version_for_executable(&bundle));
+        let published =
+            own_payload_version_from(None, Some(wrapper.into_os_string()), Ok(bundle.clone()));
+        assert_eq!(published, payload_version_for_executable(&bundle));
+    }
+
+    /// The exception is the bundle's only: elsewhere `AH_BIN` stays the
+    /// identity executable (the Nix wrapper exports `AH_BIN=<pkg>/bin/ah`
+    /// and execs `.ah-wrapped`), and a spawner's stamp is used as given.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_process_outside_a_bundle_keeps_identifying_by_ah_bin() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let launcher = dir.path().join("pkg/bin/ah");
+        let wrapped = dir.path().join("pkg/bin/.ah-wrapped");
+        std::fs::create_dir_all(launcher.parent().expect("pkg bin")).expect("create pkg bin");
+        std::fs::write(&launcher, b"#!/bin/sh\nexec .ah-wrapped\n").expect("write launcher");
+        std::fs::write(&wrapped, b"binary").expect("write wrapped");
+
+        let identity =
+            identity_executable_from(Some(launcher.clone().into_os_string()), Ok(wrapped.clone()))
+                .expect("identity executable");
+        assert_eq!(identity, launcher);
+        let identity = identity_executable_from(Some("".into()), Ok(wrapped.clone()))
+            .expect("identity executable");
+        assert_eq!(identity, wrapped, "an empty AH_BIN counts as unset");
+        assert_eq!(
+            own_payload_version_from(
+                Some("stamped".into()),
+                Some(launcher.into_os_string()),
+                Ok(wrapped)
+            ),
+            "stamped"
+        );
+    }
 
     #[test]
     #[serial_test::parallel(env)]

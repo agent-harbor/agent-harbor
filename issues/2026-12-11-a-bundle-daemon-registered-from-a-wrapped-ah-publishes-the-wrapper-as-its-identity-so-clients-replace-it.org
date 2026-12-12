@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: in-progress (registration half fixed; the identity rule for bundle processes and the host-tool half await approval, see Fix)
+  :status: resolved (2026-12-12: registration fixed; the identity rule for bundle processes and the macOS host-tool rule approved and implemented, see Fix)
   :recorded: 2026-12-11
   :observed_in: m4 (macOS), app bundle =ah 0.6.26-dev= at =/Applications/Agent Harbor.app/Contents/Resources/cli/ah=; code path read on agents @ 5e4913019b
   :area: crates/ah-core/src/resident/autostart.rs (AutostartEngine::keep_app_bundle, DAEMON_IDENTITY_ENV), crates/ah-cli/src/daemon/mod.rs (identity_executable, own_payload_version), crates/ah-cli/src/daemon/modes.rs (daemon_autostart_spec), crates/ah-server/src/client.rs (ensure_daemon_running_after_lock, bundle_daemon_keep_reason), crates/ah-server/src/exec_handover.rs (daemon_bundle_program, app_bundle_keep_reason)
@@ -103,16 +103,17 @@
     names the program exec'd", specs/Daemon-Hot-Upgrades.md § In-place
     hand-over (macOS)). So a registration naming the bundle carries no
     =AH_BIN= naming another program. Both specs say so explicitly.
-  - Not specified. Proposed (approval: pending, on branch
-    =daemon-identity-spec=, in specs/Live-Upgrades.md § Daemon identity (LU-M1)): a process that runs
-    an app bundle's daemon binary identifies by that binary whatever
-    =AH_BIN= says, so a bundle daemon is recognised even when a foreign
-    =AH_BIN= reaches it some other way.
-  - Not specified. Proposed (approval: pending, on branch
-    =daemon-identity-spec=, in specs/Live-Upgrades.md § Daemon replacement (LU-M2), "Host tools alone
-    never replace a macOS daemon"): a strict client on macOS keeps a daemon
-    whose identity differs from its own only in the host tools. OD-18
-    decided this only for a daemon of the current activation build.
+  - specs/Live-Upgrades.md § Daemon identity (LU-M1), approved 2026-12-12
+    by the operator (ZK, relayed by fm-mgr): a process that runs an app
+    bundle's daemon binary identifies by that binary whatever =AH_BIN= says,
+    on the daemon's side and on a client's alike, so a bundle daemon is
+    recognised even when a foreign =AH_BIN= reaches it some other way.
+  - specs/Live-Upgrades.md § Daemon replacement (LU-M2), "Host tools alone
+    never replace a macOS daemon", approved 2026-12-12 by the operator (ZK,
+    relayed by fm-mgr): a strict client on macOS keeps a daemon whose
+    identity differs from its own only in the host tools, and logs the
+    difference. OD-18 decided this only for a daemon of the current
+    activation build.
 
 * Fix
 
@@ -127,9 +128,41 @@
     guard is now decided by =bundle_daemon_kept= and tested on Linux too
     (=a_client_through_another_launcher_keeps_the_bundle_daemon=,
     =crates/ah-server/src/client.rs=).
-  - Awaiting approval: the two proposals above. Until they are approved, a
-    bundle daemon is still replaced on m4 by a strict client of the bundle
-    whose =PATH= resolves other host tools than launchd's environment does.
+  - Done (2026-12-12, after approval): the identity rule for bundle
+    processes. =identity_executable= and =own_payload_version=
+    (=crates/ah-cli/src/daemon/mod.rs=, now over
+    =identity_executable_from= / =own_payload_version_from=) take the
+    running executable when it, or its canonical path, is an app bundle's
+    daemon binary (=is_app_bundle_daemon_binary=), whatever =AH_BIN= says.
+    A bundle process also ignores an =AH_DAEMON_PAYLOAD_VERSION= stamp and
+    computes its identity for the bundle binary: a stamp is the spawner's
+    identity for the program it started, which a wrapper that execs the
+    bundle (or a client predating this rule) computes for itself. The
+    launchd start cannot carry one (the registration denylists it, and
+    launchd starts the job with the plist's environment). Every client that
+    computes its own identity goes through =identity_executable=:
+    =local_daemon_ensure_options_for= (=rest_cli.rs=), the TUI's
+    on-demand spawn (=tui.rs=) and the VM-session daemon ensure
+    (=agent/start.rs=), the last two of which read =AH_BIN= themselves
+    before. Tests (=ah-cli= lib, =daemon::tests=):
+    =a_bundle_process_identifies_by_the_bundle_binary_whatever_ah_bin_says=
+    and =a_process_outside_a_bundle_keeps_identifying_by_ah_bin=.
+  - Done (2026-12-12, after approval): "Host tools alone never replace a
+    macOS daemon". =host_tools_drift_kept=
+    (=crates/ah-server/src/client.rs=), called from
+    =ensure_daemon_running_after_lock= with =cfg!(target_os = "macos")=,
+    keeps a live daemon whose identity matches the strict client's but for
+    the =runtime-tools= part and logs which tools resolve differently. Off
+    macOS nothing changes (OD-18, =KeepSamePackage=). Test (=ah-server=
+    lib): =host_tools_alone_never_replace_a_macos_daemon=. That half is
+    also recorded in
+    =2026-11-03-a-launch-whose-path-resolves-other-host-tools-replaces-the-running-daemon-of-the-same-build=.
+  - Not changed: the =AH_BIN= a bundle daemon starts its sessions and
+    helpers with. The approved rule is about the identity; with the
+    registration fix a launchd-started bundle daemon already has
+    =AH_BIN= naming the bundle, so only a daemon reached by a foreign
+    =AH_BIN= some other way (a wrapper that execs the bundle directly)
+    would still start sessions through that =AH_BIN=.
 
 * Evidence
 
