@@ -1049,6 +1049,34 @@ pub async fn redact_manager_response(
 /// ordinary handler behind [`enforce_manager_consent`]. They wrap the ordinary
 /// handlers instead of changing them, so those keep their signatures for their
 /// direct callers; the router mounts these.
+/// Whether the user who created `task_id` lets a Manager answer that task's
+/// feedback requests that name no session: their default auto-answer set
+/// (`manager_default_auto_answer`, or its default when unset) names
+/// `feedback` or `all` (q7, approved 2026-12-10; `specs/REST-Service/API.md`
+/// § A Manager session's own claim and § User Preferences). A task with no
+/// recorded creator reads the deployment owner's document.
+pub async fn task_creator_allows_feedback(
+    state: &AppState,
+    tenant: &TenantContext,
+    task_id: &str,
+) -> ServerResult<bool> {
+    let task = ah_local_db::TaskStore::for_database(state.db.as_ref(), tenant)
+        .get(&ah_local_db::TaskId(task_id.to_string()))
+        .await
+        .map_err(|error| ServerError::Internal(format!("read task {task_id}: {error}")))?;
+    let Some(task) = task else {
+        return Ok(false);
+    };
+    let preferences = crate::handlers::user::read_preferences_of(
+        &state.config,
+        tenant,
+        task.created_by_user_id.as_deref(),
+    )?;
+    Ok(crate::handlers::user::default_set_allows_feedback(
+        &preferences,
+    ))
+}
+
 pub mod guarded {
     use axum::{
         Extension, Json,
@@ -1381,13 +1409,19 @@ pub mod guarded {
                         enforce_manager_consent(&state, &tenant_ctx, caller, session_id, act)
                             .await?;
                     }
+                    // A request with no session is opted in by the default
+                    // auto-answer set of the user who created its task (q7).
                     None => {
-                        return Err(ServerError::Forbidden(
-                            "this feedback request names no session, so no session has given \
-                             the Manager its consent to answer it (a session without an \
-                             auto-answer block takes no Manager act)"
-                                .to_string(),
-                        ));
+                        if !super::task_creator_allows_feedback(&state, &tenant_ctx, &task_id)
+                            .await?
+                        {
+                            return Err(ServerError::Forbidden(
+                                "this feedback request names no session, and the default \
+                                 auto-answer set of its task's creator does not consent to \
+                                 `feedback`, so the Manager may not answer it"
+                                    .to_string(),
+                            ));
+                        }
                     }
                 }
             }

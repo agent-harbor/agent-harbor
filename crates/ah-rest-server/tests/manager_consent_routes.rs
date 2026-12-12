@@ -1552,3 +1552,103 @@ fn a_manager_claim_on_an_async_feedback_item_needs_feedback() {
         f.finish();
     });
 }
+
+/// q7 (approved 2026-12-10). A feedback request that names no session (a
+/// human-response wait's) is opted in by the default auto-answer set of the
+/// user who created its task. Unset, that set is `questions`, `permissions`,
+/// `feedback` and `continue`, so the Manager may answer; once the user
+/// narrows it to `questions`, the Manager's answer is refused `403` naming
+/// consent. The user's `PUT` of a value that is not a category is `400`.
+///
+/// The request is written to the hub's store, as the server's own wait
+/// operation writes one: raising it through a workflow's wait would need a
+/// workflow run, which is not what this test is about.
+///
+/// Mutation: keep the flat `403` for a request with no session and the first
+/// answer goes red; ignore the set and the narrowed one does.
+#[test]
+fn a_request_with_no_session_is_answered_under_the_creators_default_set() {
+    run_large("manager-answer-sessionless", || async {
+        // The user's preferences go to the hub's own directory, not the crate.
+        let hub = Hub::start(HubSpec {
+            recordings: true,
+            ..HubSpec::new(Shape::MultiTenant)
+        })
+        .await;
+        let manager = manager_session_of(&hub, ORG_A).await;
+        let token = manager_token(ORG_A, &manager);
+        let installer = bearer(ORG_A);
+        let mut f = Findings::default();
+        let target = target(&hub, ORG_A, Some(&["all"])).await;
+        let db = hub.harness.as_ref().expect("an in-process hub").db.clone();
+        let raise = |question: &'static str| {
+            let db = db.clone();
+            let task = target.task.clone();
+            async move {
+                ah_local_db::FeedbackRequestStore::for_database(&db, &tenant(ORG_A))
+                    .create(&ah_local_db::CreateFeedbackRequestParams {
+                        task_id: task,
+                        feedback_type: ah_local_db::FeedbackType::Question,
+                        question: question.to_string(),
+                        options: None,
+                        attachments: None,
+                        context: None,
+                        session_id: None,
+                        content_dir: None,
+                        timeout: None,
+                        expires_at: None,
+                        origin: None,
+                        questions: None,
+                    })
+                    .await
+                    .expect("raise a request with no session")
+                    .id
+                    .0
+            }
+        };
+        let answer = |fid: i64| {
+            let path = format!("/tasks/{}/feedback/{fid}/respond", target.task);
+            (path, json!({ "response": { "text": "Approved." } }))
+        };
+
+        // The creator set nothing: the default lets the Manager answer.
+        let (path, body) = answer(raise("Approve the release?").await);
+        let (status, response) = send(&hub, &token, Method::POST, &path, &body).await;
+        f.check(allowed(status), || {
+            format!("unset default set: the Manager's answer is {status}: {response}")
+        });
+
+        // A value that is not a category is refused, naming it.
+        let (status, response) = send(
+            &hub,
+            &installer,
+            Method::PUT,
+            "/user/preferences",
+            &json!({ "manager_default_auto_answer": ["feedbak"] }),
+        )
+        .await;
+        f.check(
+            status == 400 && response.to_string().contains("feedbak"),
+            || format!("a typo in the set is {status}, not a 400 naming it: {response}"),
+        );
+
+        // Narrowed to `questions`: the Manager may not answer.
+        let (status, response) = send(
+            &hub,
+            &installer,
+            Method::PUT,
+            "/user/preferences",
+            &json!({ "manager_default_auto_answer": ["questions"] }),
+        )
+        .await;
+        f.check(allowed(status), || {
+            format!("set the default set: {status}: {response}")
+        });
+        let (path, body) = answer(raise("Approve the hotfix?").await);
+        let (status, response) = send(&hub, &token, Method::POST, &path, &body).await;
+        f.check(status == 403 && response.to_string().contains("consent"), || {
+            format!("narrowed set: the Manager's answer is {status}, not a 403 naming consent: {response}")
+        });
+        f.finish();
+    });
+}
