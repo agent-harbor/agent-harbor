@@ -2974,6 +2974,22 @@ impl SessionStore {
             ));
         }
         let mut tx = self.begin_operation().await?;
+        // A transaction that will write must write first
+        // (`specs/State-Persistence.md`, "Concurrency and Locking"): the
+        // `started_at` read below would otherwise hold a read snapshot that a
+        // concurrent commit invalidates, and the `UPDATE` after it then fails
+        // at once with `SQLITE_BUSY` / `SQLITE_BUSY_SNAPSHOT`, which no busy
+        // timeout waits out. The daemon start's reconciliation lost its
+        // `interrupted` row write that way while the recording aggregator
+        // wrote the same database, leaving the row `running` with its
+        // recording interrupted. This statement matches no row, yet SQLite
+        // takes the writer lock for it, so the publication waits its turn; on
+        // PostgreSQL it locks nothing and the `UPDATE` takes the row lock.
+        let lock_sql = portable_conn(
+            tx.as_mut(),
+            "UPDATE sessions SET status = status WHERE 1 = 0",
+        );
+        sqlx::query(&lock_sql).execute(tx.as_mut()).await?;
         // No execution ends before it starts: an end earlier than the row's
         // start (a caller's clock, or an end decided before the row existed)
         // is written as the start, so `ended_at < started_at` never reaches
@@ -8903,6 +8919,77 @@ mod tests {
             HashMap::from([("team-task".to_string(), "platform-engineering".to_string())]),
             "the team-owned task maps to its team's slug; the org-level task is absent"
         );
+    }
+
+    /// `publish_terminal_status` reads the row's `started_at` before it
+    /// writes, so it must take the SQLite writer first
+    /// (`specs/State-Persistence.md`, "A transaction that will write must
+    /// write first"). A concurrent writer that commits while the publication
+    /// waits must not fail it with `SQLITE_BUSY_SNAPSHOT`.
+    #[tokio::test]
+    async fn publish_terminal_status_waits_for_a_concurrent_sqlite_writer() {
+        let mut log = TestLog::new("publish-terminal-status-sqlite-writer-race");
+        let temp = tempfile::tempdir().expect("create SQLite test directory");
+        let database_url = format!("sqlite:{}", temp.path().join("state.db").display());
+        let db = Database::open(
+            &database_url,
+            &crate::PoolConfig {
+                min_connections: 1,
+                max_connections: 2,
+                ..crate::PoolConfig::default()
+            },
+        )
+        .await
+        .expect("open file-backed SQLite database");
+        let tenant = TenantContext::default();
+        let store = SessionStore::new(db.pool(), &tenant);
+        store
+            .insert(&SessionRecord::new(
+                "session-terminal-writer-race",
+                "running",
+                "2026-12-12T06:00:00Z",
+            ))
+            .await
+            .expect("insert the running session");
+
+        let mut blocker = db.pool().acquire().await.expect("acquire writer connection");
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut *blocker)
+            .await
+            .expect("acquire SQLite writer lock");
+        sqlx::query("UPDATE sessions SET status = status WHERE id = ?")
+            .bind("session-terminal-writer-race")
+            .execute(&mut *blocker)
+            .await
+            .expect("stage a concurrent write");
+        log.record("held a WAL writer transaction while the publication started");
+
+        let publish = store.publish_terminal_status(
+            "session-terminal-writer-race",
+            "interrupted",
+            "2026-12-12T07:00:00Z",
+        );
+        let release_writer = async {
+            // A read-first publication takes its snapshot now and fails at
+            // once when it tries to write after this commit.
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            sqlx::query("COMMIT")
+                .execute(&mut *blocker)
+                .await
+                .expect("commit the concurrent writer");
+        };
+        let (published, ()) = tokio::join!(publish, release_writer);
+        let published = published.expect("a write-first publication waits for the active writer");
+        log.record("publish_terminal_status completed after the concurrent writer committed");
+
+        assert!(published, "the running row is published interrupted");
+        let row = store
+            .get("session-terminal-writer-race")
+            .await
+            .expect("read the row")
+            .expect("the row exists");
+        assert_eq!(row.status, "interrupted");
+        assert_eq!(row.ended_at.as_deref(), Some("2026-12-12T07:00:00Z"));
     }
 
     #[tokio::test]

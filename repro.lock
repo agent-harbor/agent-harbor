@@ -10,5 +10,5 @@ deps = [
   { name = "agent-harbor", self = "true", coord_kind = "vcs", url = "https://github.com/agent-harbor/agent-harbor", revision = "48936b306f5bf27e203df142d374ebed800c2df6", integrity = "git-sha1:48936b306f5bf27e203df142d374ebed800c2df6", version = "", visibility = "public", participation = "", depends = "reprobuild-packages", tags = "" },
   # The entry above is this repository itself; its revision changes on every landing,
   # so it is kept apart from the pins below and a merge that moves one of them never touches it.
-  { name = "reprobuild-packages", coord_kind = "vcs", url = "https://github.com/metacraft-labs/reprobuild-packages", revision = "a448eb521c8fe91f304891815d5ca5c26597f8c8", integrity = "git-sha1:a448eb521c8fe91f304891815d5ca5c26597f8c8", version = "", visibility = "public", participation = "", depends = "", tags = "" }
+  { name = "reprobuild-packages", coord_kind = "vcs", url = "https://github.com/metacraft-labs/reprobuild-packages", revision = "fa2b609faee669f0e8c6dfcd5b65cd9e360ef9cc", integrity = "git-sha1:fa2b609faee669f0e8c6dfcd5b65cd9e360ef9cc", version = "", visibility = "public", participation = "", depends = "", tags = "" }
 ]
