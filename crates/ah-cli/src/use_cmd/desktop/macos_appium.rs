@@ -486,11 +486,17 @@ impl Mac2Client {
             .timeout(Duration::from_secs(10))
             .send()
             .await
-            .with_context(|| format!("connecting to Appium at {}", self.base_url))?;
+            .map_err(reqwest::Error::without_url)
+            .with_context(|| {
+                format!(
+                    "connecting to Appium at {}",
+                    super::appium_server::redacted_endpoint(&self.base_url)
+                )
+            })?;
         if !response.status().is_success() {
             bail!(
                 "Appium at {} returned HTTP {}",
-                self.base_url,
+                super::appium_server::redacted_endpoint(&self.base_url),
                 response.status()
             );
         }
@@ -521,6 +527,7 @@ impl Mac2Client {
             .json(&body)
             .send()
             .await
+            .map_err(reqwest::Error::without_url)
             .context("creating Mac2 session")?;
         let status = response.status();
         let payload: serde_json::Value =
@@ -536,7 +543,12 @@ impl Mac2Client {
     }
 
     pub async fn delete_session(&self, session_id: &str) {
-        let _ = self.http.delete(format!("{}/session/{session_id}", self.base_url)).send().await;
+        let _ = self
+            .http
+            .delete(format!("{}/session/{session_id}", self.base_url))
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url);
     }
 
     /// `GET /session/{id}/source` — the accessibility tree as XML.
@@ -604,6 +616,7 @@ impl Mac2Client {
             ))
             .send()
             .await
+            .map_err(reqwest::Error::without_url)
             .context("querying the Mac2 active element")?;
         if !response.status().is_success() {
             return Ok(None);
@@ -662,6 +675,7 @@ impl Mac2Client {
             .json(&serde_json::json!({ "using": "xpath", "value": xpath }))
             .send()
             .await
+            .map_err(reqwest::Error::without_url)
             .context("resolving a Mac2 element by XPath")?;
         let status = response.status();
         let payload: serde_json::Value =
@@ -760,6 +774,7 @@ impl Mac2Client {
             .get(format!("{}{path}", self.base_url))
             .send()
             .await
+            .map_err(reqwest::Error::without_url)
             .with_context(|| format!("requesting {what}"))?;
         let status = response.status();
         let payload: serde_json::Value =
@@ -778,6 +793,7 @@ impl Mac2Client {
             .json(body)
             .send()
             .await
+            .map_err(reqwest::Error::without_url)
             .with_context(|| what.to_string())?;
         let status = response.status();
         if !status.is_success() {

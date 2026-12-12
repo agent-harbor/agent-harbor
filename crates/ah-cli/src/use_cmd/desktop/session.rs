@@ -454,13 +454,34 @@ pub(crate) fn with_display_liveness(
 
 /// Persist a session's metadata. Creates the metadata dir on demand.
 pub fn save_metadata(session: &DesktopSession) -> Result<()> {
-    let dir = metadata_dir();
-    std::fs::create_dir_all(&dir)
-        .with_context(|| format!("create desktop session metadata dir {}", dir.display()))?;
-    let path = metadata_path(&session.session_id);
+    save_metadata_in(&metadata_dir(), session)
+}
+
+/// [`save_metadata`] into `dir`.
+///
+/// The metadata of a login-session desktop carries the Appium server's secret
+/// endpoint (SEC-498), and `dir` defaults to one under the temporary directory,
+/// which need not be per-user. So `dir` must be this user's alone: it is
+/// created `0700`, an existing one this user owns is closed to others, and one
+/// another user owns or could write into is refused
+/// ([`ah_domain_types::private_dir::ensure_private_dir_tightened`]). The file
+/// is written `0600` and replaces whatever was at its path, a planted link
+/// included, without following it.
+pub(crate) fn save_metadata_in(dir: &Path, session: &DesktopSession) -> Result<()> {
+    if let Some(parent) = dir.parent() {
+        std::fs::create_dir_all(parent).with_context(|| {
+            format!(
+                "create the parent of the desktop session metadata dir {}",
+                dir.display()
+            )
+        })?;
+    }
+    ah_domain_types::private_dir::ensure_private_dir_tightened(dir)
+        .with_context(|| format!("desktop session metadata dir {}", dir.display()))?;
+    let path = dir.join(format!("{}.json", session.session_id));
     let bytes =
         serde_json::to_vec_pretty(session).context("serialize desktop session metadata to JSON")?;
-    std::fs::write(&path, bytes)
+    ah_domain_types::private_dir::replace_private_file(&path, &bytes)
         .with_context(|| format!("write desktop session metadata to {}", path.display()))?;
     Ok(())
 }
@@ -1297,7 +1318,9 @@ impl SessionShowArgs {
         match load_metadata(&self.session)? {
             Some(session) => {
                 if self.json {
-                    let output = serde_json::to_string_pretty(&session)?;
+                    let mut value = serde_json::to_value(&session)?;
+                    redact_appium_secret(&mut value, &session.appium_endpoint);
+                    let output = serde_json::to_string_pretty(&value)?;
                     println!("{output}");
                 } else {
                     println!("Session: {}", session.session_id);
@@ -1413,10 +1436,9 @@ impl InternalSessionHostArgs {
                  automation will move the real cursor and type into the focused window",
                 self.id
             );
-            let artifacts_dir = desktop_session_artifacts_dir(&self.id);
-            std::fs::create_dir_all(&artifacts_dir).with_context(|| {
-                format!("create desktop artifacts dir {}", artifacts_dir.display())
-            })?;
+            // The Appium config and log carry the secret base path: the
+            // artifacts dir and its parent must be this user's alone (SEC-498).
+            let artifacts_dir = private_session_artifacts_dir(&std::env::temp_dir(), &self.id)?;
             // Bounded by this host: if it dies without its teardown, the
             // server stops too (SEC-498).
             let record = super::macos_appium::start_server(
@@ -1665,7 +1687,28 @@ fn wait_for_webdriver_endpoint(endpoint: &str, timeout: Duration) -> Result<()> 
 }
 
 pub(crate) fn desktop_session_artifacts_dir(session_id: &str) -> PathBuf {
-    std::env::temp_dir().join("ah-desktop-artifacts").join(session_id)
+    artifacts_dir_under(&std::env::temp_dir(), session_id)
+}
+
+fn artifacts_dir_under(base: &Path, session_id: &str) -> PathBuf {
+    base.join("ah-desktop-artifacts").join(session_id)
+}
+
+/// The session's artifacts dir under `base` (the temporary directory), with
+/// both it and the shared `ah-desktop-artifacts` above it created `0700` and
+/// owned by this user. An existing one this user owns is closed to others; one
+/// another user owns or could write into is refused, so a `base` shared by
+/// several users (a `TMPDIR` of `/tmp`) cannot be used to plant or swap the
+/// Appium config (SEC-498).
+// Only the macOS login-session path calls it; its tests run on every Unix.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn private_session_artifacts_dir(base: &Path, session_id: &str) -> Result<PathBuf> {
+    let dir = artifacts_dir_under(base, session_id);
+    for level in [dir.parent().unwrap_or(base), dir.as_path()] {
+        ah_domain_types::private_dir::ensure_private_dir_tightened(level)
+            .with_context(|| format!("desktop artifacts dir {}", level.display()))?;
+    }
+    Ok(dir)
 }
 
 #[cfg(target_os = "linux")]
@@ -2275,7 +2318,41 @@ pub(crate) fn entity_json(entity: &Entity) -> Value {
             },
         );
     }
+    redact_appium_secret(
+        &mut value,
+        &endpoint_from_entity(entity, DEFAULT_APPIUM_ENDPOINT),
+    );
     value
+}
+
+/// Hide the secret base path of the Appium endpoint `endpoint` wherever it
+/// appears in `value`'s strings (the `endpoint` and the registry's
+/// `rpcEndpoint` both carry it): anyone who reads the output, or a log it
+/// lands in, must not learn the path that unlocks the server (SEC-498).
+pub(crate) fn redact_appium_secret(value: &mut Value, endpoint: &str) {
+    #[cfg(unix)]
+    {
+        let Some(secret) = super::appium_server::parse_endpoint(endpoint)
+            .ok()
+            .and_then(|address| address.base_path)
+            .filter(|path| path.len() > 1)
+        else {
+            return;
+        };
+        fn walk(value: &mut Value, secret: &str) {
+            match value {
+                Value::String(text) if text.contains(secret) => {
+                    *text = text.replace(secret, "/<secret>");
+                }
+                Value::Array(items) => items.iter_mut().for_each(|item| walk(item, secret)),
+                Value::Object(map) => map.values_mut().for_each(|item| walk(item, secret)),
+                _ => {}
+            }
+        }
+        walk(value, &secret);
+    }
+    #[cfg(not(unix))]
+    let _ = (value, endpoint);
 }
 
 pub(crate) fn should_reap(entity: &Entity) -> bool {
@@ -2796,6 +2873,121 @@ mod tests {
     use super::*;
     #[cfg(unix)]
     use ah_process_output::ReliableOutput;
+
+    fn metadata_fixture(id: &str) -> DesktopSession {
+        DesktopSession {
+            session_id: id.to_string(),
+            host_id: "local".to_string(),
+            execution_mode: ExecutionMode::CurrentUser,
+            owner_account: "tester".to_string(),
+            display_handle: NO_DISPLAY.to_string(),
+            accessibility_handle: "unknown-dbus".to_string(),
+            appium_endpoint: "http://127.0.0.1:4723/ah-secret".to_string(),
+            remote_view: RemoteView {
+                provider: "rustdesk".to_string(),
+                state: RemoteViewState::Stopped,
+            },
+            artifacts_dir: String::new(),
+            state: DesktopSessionState::Ready,
+            platform_account: None,
+            platform_bindings: Vec::new(),
+            fingerprint: None,
+        }
+    }
+
+    /// SEC-498: the metadata holds the Appium server's secret endpoint, so it is
+    /// written `0600` into a `0700` directory, an old `0755` one is closed, and
+    /// a link planted at the file's name is replaced rather than followed.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn session_metadata_is_private_and_never_follows_a_planted_link() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let base = tempfile::tempdir().expect("tempdir");
+        let dir = base.path().join("metadata");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let victim = base.path().join("victim");
+        std::fs::write(&victim, "untouched").unwrap();
+        std::os::unix::fs::symlink(&victim, dir.join("d-meta.json")).unwrap();
+
+        save_metadata_in(&dir, &metadata_fixture("d-meta")).expect("save");
+
+        assert_eq!(std::fs::metadata(&dir).unwrap().mode() & 0o777, 0o700);
+        let file = dir.join("d-meta.json");
+        let meta = std::fs::symlink_metadata(&file).unwrap();
+        assert!(
+            meta.is_file(),
+            "the planted link must be replaced by a file"
+        );
+        assert_eq!(meta.mode() & 0o777, 0o600);
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched");
+        assert!(std::fs::read_to_string(&file).unwrap().contains("ah-secret"));
+    }
+
+    /// SEC-498: the JSON a session's verbs print hides the Appium secret.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn printed_session_json_hides_the_appium_secret() {
+        let mut value = serde_json::json!({
+            "endpoint": "http://127.0.0.1:4723/ah-0123abcd",
+            "rpcEndpoint": "local:http://127.0.0.1:4723/ah-0123abcd",
+            "nested": ["x /ah-0123abcd y"],
+        });
+        redact_appium_secret(&mut value, "http://127.0.0.1:4723/ah-0123abcd");
+        let text = value.to_string();
+        assert!(!text.contains("0123abcd"), "{text}");
+        assert_eq!(value["endpoint"], "http://127.0.0.1:4723/<secret>");
+        assert_eq!(value["rpcEndpoint"], "local:http://127.0.0.1:4723/<secret>");
+
+        // An endpoint without a base path has nothing to hide.
+        let mut plain = serde_json::json!({ "endpoint": "http://127.0.0.1:4723" });
+        redact_appium_secret(&mut plain, "http://127.0.0.1:4723");
+        assert_eq!(plain["endpoint"], "http://127.0.0.1:4723");
+    }
+
+    /// SEC-498: a metadata dir others can write into is refused, not used.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_metadata_dir_others_can_write_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = tempfile::tempdir().expect("tempdir");
+        let dir = base.path().join("metadata");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        save_metadata_in(&dir, &metadata_fixture("d-open")).expect_err("an open dir is refused");
+        assert!(!dir.join("d-open.json").exists());
+    }
+
+    /// SEC-498: the Appium artifacts dir and the shared dir above it are this
+    /// user's alone; a shared parent others can write into is refused.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_appium_artifacts_dir_and_its_parent_are_private() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let base = tempfile::tempdir().expect("tempdir");
+        let dir = private_session_artifacts_dir(base.path(), "d-art").expect("create");
+        assert_eq!(dir, base.path().join("ah-desktop-artifacts").join("d-art"));
+        for level in [dir.parent().unwrap(), dir.as_path()] {
+            assert_eq!(
+                std::fs::metadata(level).unwrap().mode() & 0o777,
+                0o700,
+                "{}",
+                level.display()
+            );
+        }
+
+        let shared = tempfile::tempdir().expect("tempdir");
+        let parent = shared.path().join("ah-desktop-artifacts");
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o1777)).unwrap();
+        private_session_artifacts_dir(shared.path(), "d-art")
+            .expect_err("a parent others can write into is refused");
+        assert!(!parent.join("d-art").exists());
+    }
 
     /// A session handle names a display only when it *is* one, and names the
     /// right kind of one.

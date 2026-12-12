@@ -50,8 +50,12 @@ already exposes:
   (security type 2) using the URL's password, and refuses a server offering only
   security type None (1) unless the caller explicitly opts in
   (`VncClient::allow_unauthenticated` / `VncClient::connect_with`, CLI
-  `--allow-unauthenticated`), so an impostor on the expected port gets no trusted
-  session. Every server-supplied size is capped before allocation: length-prefixed
+  `--allow-unauthenticated`), so a server that accepts anyone is never used by
+  accident. VNC-Auth proves the client to the server, not the server to the
+  client: an impostor on the expected port that offers VNC-Auth and accepts any
+  response still gets a session, and learns the DES response to its own
+  challenge. Only the endpoint's provenance (the Tart VM that owns it) tells the
+  real server apart. Every server-supplied size is capped before allocation: length-prefixed
   strings (desktop name, failure reasons) at 64 KiB and the `ServerInit`
   framebuffer at 8192 × 8192 pixels; anything larger is a `LengthLimit` error.
 - The same client generalizes to any RFB server (QEMU's `-vnc`, wayvnc, …), so
