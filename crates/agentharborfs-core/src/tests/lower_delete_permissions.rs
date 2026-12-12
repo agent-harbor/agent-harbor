@@ -18,10 +18,11 @@
 //! `FsCore::unlink_in_branch` (WinFsp, `/.branches/<id>/`) whited out a
 //! lower-only file with no permission check at all. A process could remove,
 //! from its view and from what the branch hands back, a workspace file in a
-//! directory it may not write.
+//! directory it may not write: in an interpose session, one another user
+//! owns.
 
 use super::*;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 /// Directories of the lower layer, each holding `victim.txt`, with the mode
@@ -199,4 +200,116 @@ fn a_lower_file_in_a_writable_directory_is_removed_from_the_view_only() {
         std::fs::read(w.host("open/victim.txt")).expect("host"),
         b"KEEP"
     );
+}
+
+// ── The interpose session ────────────────────────────────────────────────
+//
+// Workspace paths are host paths, and the interposed copy-up of a directory
+// keeps the host's owner (`FsCore::copy_up_for_move`,
+// `register_lower_copyup_node`), so a directory another user owns stays
+// theirs: the case the interpose daemons' `Unlinkat`/`Remove` reach.
+
+/// An interpose session over a workspace holding `shared/victim.txt`
+/// (`shared` 0755, owned by the runner), with POSIX permissions enforced,
+/// and a process of user `uid`.
+struct Interposed {
+    ws: tempfile::TempDir,
+    _bs: tempfile::TempDir,
+    core: FsCore,
+    pid: PID,
+}
+
+impl Interposed {
+    fn new(uid: u32) -> Self {
+        use crate::config::{
+            MaterializationMode, OutsideWorkspacePolicy, PathPolicyConfig, SecurityPolicy,
+        };
+        let ws = tempfile::tempdir().expect("workspace");
+        let bs = tempfile::tempdir().expect("backstore");
+        std::fs::create_dir_all(ws.path().join("shared")).expect("lower directory");
+        std::fs::write(ws.path().join("shared/victim.txt"), b"KEEP").expect("lower file");
+        set_mode(&ws.path().join("shared"), 0o755);
+        // A temporary directory is 0700: searchable by every user here.
+        set_mode(ws.path(), 0o755);
+        let runner = std::fs::metadata(ws.path()).expect("workspace").uid();
+        let core = FsCore::new(FsConfig {
+            interpose: InterposeConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            overlay: OverlayConfig {
+                enabled: true,
+                lower_root: Some(ws.path().to_path_buf()),
+                copyup_mode: CopyUpMode::Lazy,
+                visible_subdir: None,
+                materialization: MaterializationMode::Lazy,
+                require_reflink: false,
+                path_policy: PathPolicyConfig {
+                    workspace_roots: vec![ws.path().to_path_buf()],
+                    writable_carveouts: vec![],
+                    overlay_paths: vec![],
+                    blacklisted_paths: vec![],
+                    default_outside_policy: OutsideWorkspacePolicy::ReadOnly,
+                },
+            },
+            backstore: BackstoreMode::HostFs {
+                root: bs.path().to_path_buf(),
+                prefer_native_snapshots: false,
+            },
+            security: SecurityPolicy {
+                enforce_posix_permissions: true,
+                default_uid: runner,
+                default_gid: runner,
+                ..Default::default()
+            },
+            case_sensitivity: CaseSensitivity::Sensitive,
+            ..Default::default()
+        })
+        .expect("interpose core");
+        let pid = core.register_process(4242, 0, uid, uid);
+        Interposed {
+            ws,
+            _bs: bs,
+            core,
+            pid,
+        }
+    }
+
+    /// The uid running the tests, which owns the workspace.
+    fn runner() -> u32 {
+        // SAFETY: `getuid(2)` takes no arguments and cannot fail.
+        unsafe { libc::getuid() }
+    }
+
+    /// A uid that is not the runner's.
+    fn other_than_runner() -> u32 {
+        if Self::runner() == 4242 { 4243 } else { 4242 }
+    }
+
+    fn victim(&self) -> PathBuf {
+        self.ws.path().join("shared/victim.txt")
+    }
+}
+
+#[test]
+fn an_interposed_unlink_needs_write_permission_on_a_directory_another_user_owns() {
+    let s = Interposed::new(Interposed::other_than_runner());
+    let result = s.core.unlink(&s.pid, &s.victim());
+    assert!(
+        matches!(result, Err(FsError::AccessDenied)),
+        "unlink in the runner's 0755 directory by another user: {result:?}"
+    );
+    assert!(s.core.getattr(&s.pid, &s.victim()).is_ok(), "left the view");
+    assert_eq!(std::fs::read(s.victim()).expect("host file"), b"KEEP");
+}
+
+#[test]
+fn an_interposed_unlink_by_the_directory_owner_removes_the_file_from_the_view() {
+    let s = Interposed::new(Interposed::runner());
+    s.core.unlink(&s.pid, &s.victim()).expect("the owner may remove names there");
+    assert!(matches!(
+        s.core.getattr(&s.pid, &s.victim()),
+        Err(FsError::NotFound)
+    ));
+    assert_eq!(std::fs::read(s.victim()).expect("host file"), b"KEEP");
 }
