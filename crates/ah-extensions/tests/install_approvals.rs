@@ -14,7 +14,7 @@ use std::io::Write as _;
 
 use ah_extensions::manage::{
     ExtensionsScope, InstallApprovalNeeded, InstallApprovals, TrustPolicy, UnsignedDisposition,
-    add_extra, install_extra, install_extra_with,
+    add_extra, install_extra, install_extra_with, remove_extra,
 };
 use ah_extensions::{PublisherIdentity, key_fingerprint};
 use continuity::{World, strict, write_extension};
@@ -158,7 +158,7 @@ fn a_local_install_is_not_replaced_silently() {
     });
 }
 
-/// #419, the other direction: a local, unsigned `--from` tree does not
+/// SEC-419, the other direction: a local, unsigned `--from` tree does not
 /// silently replace an install a publisher signed (even where the policy lets
 /// unsigned sources in); it installs when the person approves dropping the
 /// signed copy.
@@ -243,7 +243,7 @@ fn installed_version(name: &str) -> String {
         .version
 }
 
-/// #635 on `install --from`: a local tree, like any release, does not move the
+/// SEC-635 on `install --from`: a local tree, like any release, does not move the
 /// installed Extension backwards unless the person approves the downgrade.
 #[test]
 fn a_local_tree_does_not_downgrade_the_installed_extension_silently() {
@@ -294,7 +294,7 @@ fn a_local_tree_does_not_downgrade_the_installed_extension_silently() {
     });
 }
 
-/// #635 on `add --from`, the path `POST /api/v1/extensions` takes: it neither
+/// SEC-635 on `add --from`, the path `POST /api/v1/extensions` takes: it neither
 /// replaces a signed install with an unsigned tree nor moves the installed
 /// Extension backwards. It asks no one, so both are refused, naming what a
 /// person would approve through `install --from`; re-adding the installed
@@ -375,6 +375,75 @@ fn a_registry_install_moves_a_release_candidate_to_its_release() {
         assert_eq!(
             world.installed("ci"),
             (Some("acme".to_string()), Some("1.0.0".to_string()))
+        );
+        Ok(())
+    });
+}
+
+/// SEC-635: `add --from` and `remove --purge` are reached from requests
+/// (`POST /api/v1/extensions`, `DELETE /api/v1/extensions/{name}?purge=true`).
+/// A name that is not an Extension name (an absolute path, or one that climbs
+/// out with `..`) is refused before anything is created for it: no lock file
+/// lands, and no lock is held, outside the store's lock directory, and the
+/// purge leaves the default set alone.
+#[test]
+fn a_crafted_name_creates_nothing_outside_the_store() {
+    logged("crafted-name", |log| {
+        let tmp = tempfile::tempdir()?;
+        let world = World::new(tmp.path());
+        let store = ah_extensions::extensions_store_root();
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside)?;
+        let source = tmp.path().join("crafted-src");
+        write_extension(&source, "ci", "1.0.0");
+        let absolute = outside.join("victim");
+        let crafted = [
+            absolute.to_str().expect("utf-8 path").to_string(),
+            "../escaped".to_string(),
+            "../../escaped-further".to_string(),
+        ];
+        let config_before = std::fs::read(&world.cfg.user).ok();
+        for name in &crafted {
+            let error = add_extra(
+                &world.cfg,
+                name,
+                Some(&source),
+                ExtensionsScope::User,
+                &allow_unsigned(),
+            )
+            .expect_err("a crafted name is not added");
+            writeln!(log, "add {name}: {error:#}")?;
+            assert!(
+                format!("{error:#}").contains("is not an Extension name"),
+                "{error:#}"
+            );
+
+            let error = remove_extra(&world.cfg, name, ExtensionsScope::User, true)
+                .expect_err("a crafted name is not purged");
+            writeln!(log, "remove --purge {name}: {error:#}")?;
+            assert!(
+                format!("{error:#}").contains("is not an Extension name"),
+                "{error:#}"
+            );
+        }
+        // Where each name's lock file would have landed: `<store>/.locks/`
+        // joined with an absolute name is that name; `..` climbs out.
+        for stray in [
+            outside.join("victim.lock"),
+            store.join("escaped.lock"),
+            store.parent().expect("the store has a parent").join("escaped-further.lock"),
+        ] {
+            assert!(!stray.exists(), "{} was created", stray.display());
+        }
+        assert_eq!(
+            std::fs::read_dir(&outside)?.count(),
+            0,
+            "nothing was created outside"
+        );
+        assert_eq!(
+            std::fs::read(&world.cfg.user).ok(),
+            config_before,
+            "a refused purge leaves the default set alone"
         );
         Ok(())
     });

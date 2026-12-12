@@ -41,6 +41,7 @@ use ah_extensions::install::{
     install_verified_extension_with, pending_installs, recover_interrupted_installs,
 };
 use ah_extensions::manage::{InstallApprovalNeeded, InstallApprovals};
+use ah_extensions::provenance::{ExtensionProvenance, PROVENANCE_SIDECAR};
 use ah_extensions::update::{
     InstalledRecordError, PlannedUpdate, UpdateError, apply_update, installed_revision, plan_update,
 };
@@ -1074,7 +1075,7 @@ fn install_into(
     )
 }
 
-/// #419 on the install every server install takes: installing over the copy
+/// SEC-419 on the install every server install takes: installing over the copy
 /// the fragment records keeps it on its publisher and its release line. An
 /// earlier release, or another (pinned) publisher's artifact of the name, is
 /// refused before anything is written, naming exactly what to approve; with
@@ -1188,7 +1189,7 @@ fn records_extension(fragment: &FileFragmentStore) -> R<bool> {
     Ok(fragment.load()?.fragment.document["extensions"].get(EXTRA).is_some())
 }
 
-/// #635 on the install transaction every server install takes. On a host that
+/// SEC-635 on the install transaction every server install takes. On a host that
 /// serves several tenants the installed tree is shared, so a tenant whose own
 /// record names nothing cannot use an install to roll the tree back, or to
 /// swap its publisher, under every other tenant: the tree is held to the
@@ -1259,7 +1260,7 @@ fn an_install_for_another_tenant_cannot_roll_back_or_swap_the_shared_tree() {
     });
 }
 
-/// #635 on the update path. An update is planned against the updating tenant's
+/// SEC-635 on the update path. An update is planned against the updating tenant's
 /// own record, but applying it replaces the shared tree, so the tree is held to
 /// the continuity rule too: a tenant whose record is behind cannot "update"
 /// the tree to a release older than the one another tenant installed.
@@ -1450,7 +1451,7 @@ impl FragmentStore for CoTenant<'_> {
     }
 }
 
-/// #635: the install transaction holds the incoming release to every other
+/// SEC-635: the install transaction holds the incoming release to every other
 /// tenant's record of the shared store too
 /// (`FragmentStore::shared_install_records`), under the same lock as the
 /// tree. A record that names a later release than the tree (whose tree was
@@ -1500,7 +1501,7 @@ fn an_install_is_held_to_every_other_tenants_record_of_the_shared_store() {
 }
 
 /// The install transaction holds the Extension's write lock from its
-/// continuity check to its commit (#635): while another writer holds the
+/// continuity check to its commit (SEC-635): while another writer holds the
 /// lock, an install of that name waits, writing nothing, and it proceeds once
 /// the lock is released.
 #[test]
@@ -1542,5 +1543,288 @@ fn an_install_waits_for_the_extensions_write_lock() {
         })?;
         assert_eq!(version, "2.0.0");
         assert_tree_is(&world.store, &v2_shape)
+    });
+}
+
+/// Remove the publisher key from the installed tree's sidecar, as a sidecar
+/// written before keys were recorded lacks it
+/// (`ExtensionProvenance::known_publisher` without `publisher_key`): it still
+/// names the publisher account and the exact release.
+fn forget_the_trees_key(world: &World) -> R {
+    let dir = world.store.join(EXTRA);
+    let sidecar = dir.join(PROVENANCE_SIDECAR);
+    let text = fs::read_to_string(&sidecar)?;
+    let kept: String = text
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("publisher_key"))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    assert_ne!(kept, text, "the sidecar recorded a key to forget");
+    fs::write(&sidecar, kept)?;
+    let provenance = ExtensionProvenance::load_from_store_dir(&dir).expect("the sidecar reads");
+    assert_eq!(provenance.publisher_key, None);
+    assert!(provenance.publisher_id.is_some() && provenance.version_identity.is_some());
+    Ok(())
+}
+
+/// SEC-635: an Extension installed before keys were recorded keeps installing
+/// from its own publisher. Its tree's sidecar names the publisher but not the
+/// key; an install record of the same release names the key, and the install
+/// transaction reads the tree with it, whichever tenant's record that is.
+/// Another publisher's release is still refused, and a tree that no record
+/// names keeps an unknown key, so a signed release over it asks a person.
+#[test]
+fn a_tree_installed_before_keys_were_recorded_keeps_its_publisher() {
+    logged("pre-key-tree-install", |log| {
+        let world = World::new(
+            UpdatePolicy::AutoUpdateAlways,
+            UpdatePolicy::AutoUpdateAlways,
+        )?;
+        forget_the_trees_key(&world)?;
+        let v2_shape = Shape {
+            version: "2.0.0",
+            skill: "v2 skill",
+            ..V1
+        };
+        let v2 = world.publish(&v2_shape)?;
+
+        let swapped = other_publishers_release(&world, "3.0.0")?;
+        let error = install_owned(&world, &swapped, &InstallApprovals::default())
+            .expect_err("another publisher's release is still a publisher change");
+        writeln!(log, "another publisher: {error}")?;
+        assert!(matches!(
+            question(&error),
+            InstallApprovalNeeded::NeedsPublisherChangeApproval { .. }
+        ));
+
+        // A tenant whose store sees no record of the tree.
+        let alone = second_tenant(&world);
+        let error = install_into(&world, &alone, &v2, &InstallApprovals::default())
+            .expect_err("no record vouches for the tree's key");
+        writeln!(log, "no record names the tree: {error}")?;
+        match question(&error) {
+            InstallApprovalNeeded::NeedsPublisherChangeApproval {
+                old_publisher,
+                old_fingerprint,
+                ..
+            } => {
+                assert_eq!(old_publisher.as_deref(), Some("figma-labs"));
+                assert_eq!(old_fingerprint, &None, "the tree's key is unknown");
+            }
+            other => panic!("expected a publisher question, got {other}"),
+        }
+        assert_tree_is(&world.store, &V1)?;
+        assert!(!records_extension(&alone)?, "nothing was recorded");
+
+        // The same tenant on a server that reads the other tenants' records:
+        // the owner's record of 1.0.0 names the key.
+        let tenant_b = CoTenant {
+            own: &alone,
+            others: vec![&world.fragment],
+        };
+        install_into(&world, &tenant_b, &v2, &InstallApprovals::default())?;
+        assert_tree_is(&world.store, &v2_shape)?;
+        let provenance = ExtensionProvenance::load_from_store_dir(&world.store.join(EXTRA))
+            .expect("the new sidecar");
+        assert!(
+            provenance.publisher_key.is_some(),
+            "the new sidecar records the key"
+        );
+        Ok(())
+    });
+}
+
+/// SEC-635: the update path (`apply_update`, which approves nothing) over a
+/// tree installed before keys were recorded. The caller's own install record
+/// of the same release names the key, so a same-publisher update applies.
+#[test]
+fn an_update_applies_over_a_tree_installed_before_keys_were_recorded() {
+    logged("pre-key-tree-update", |log| {
+        let world = World::new(
+            UpdatePolicy::AutoUpdateAlways,
+            UpdatePolicy::AutoUpdateAlways,
+        )?;
+        forget_the_trees_key(&world)?;
+        let v2_shape = Shape {
+            version: "2.0.0",
+            skill: "v2 skill",
+            ..V1
+        };
+        let v2 = world.publish(&v2_shape)?;
+        let owner = owner_approving_all(&v2, UpdatePolicy::AutoUpdateAlways)?;
+        let admin = administrator(UpdatePolicy::AutoUpdateAlways)?;
+        let planned = plan(&world.fragment, &v2, &owner, &admin, &passing_checks())?;
+        writeln!(log, "plan: {:?}", planned.decision)?;
+        assert!(planned.permits_automatic_update(), "{:?}", planned.decision);
+        let outcome = apply(&planned, &v2, &world.store, &world.fragment, &owner, &admin)?;
+        assert_eq!(outcome.version, "2.0.0");
+        assert_tree_is(&world.store, &v2_shape)?;
+        Ok(())
+    });
+}
+
+/// A fragment store that records, at each call the install transaction makes,
+/// whether the Extension's write lock is held at that moment: a fresh handle on
+/// the lock file cannot take the lock while the transaction holds it.
+struct LockProbe<'a> {
+    inner: &'a FileFragmentStore,
+    lock_path: std::path::PathBuf,
+    calls: std::sync::Mutex<Vec<(&'static str, bool)>>,
+}
+
+impl LockProbe<'_> {
+    fn probe(&self, call: &'static str) {
+        let held = (|| -> std::io::Result<bool> {
+            if let Some(dir) = self.lock_path.parent() {
+                fs::create_dir_all(dir)?;
+            }
+            let handle = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&self.lock_path)?;
+            match fs2::FileExt::try_lock_exclusive(&handle) {
+                Ok(()) => {
+                    fs2::FileExt::unlock(&handle)?;
+                    Ok(false)
+                }
+                Err(error)
+                    if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() =>
+                {
+                    Ok(true)
+                }
+                Err(error) => Err(error),
+            }
+        })()
+        .expect("probe the write lock");
+        self.calls.lock().expect("calls").push((call, held));
+    }
+}
+
+impl FragmentStore for LockProbe<'_> {
+    fn load(&self) -> Result<LoadedFragment, InstallError> {
+        self.probe("load");
+        self.inner.load()
+    }
+
+    fn commit(
+        &self,
+        expected: FragmentGeneration,
+        next: &FragmentDocument,
+    ) -> Result<(), InstallError> {
+        self.probe("commit");
+        self.inner.commit(expected, next)
+    }
+
+    fn shared_install_records(&self, _extension: &str) -> Result<Vec<J>, InstallError> {
+        self.probe("shared_install_records");
+        Ok(Vec::new())
+    }
+}
+
+/// SEC-635: the install transaction reads what is installed, checks it and
+/// commits, all under the Extension's write lock. At every call it makes to the
+/// fragment store (the load, the other tenants' records read just before the
+/// continuity check, and the commit) the lock is held. Unlike a timing test,
+/// this fails whenever any of those calls runs unlocked.
+#[test]
+fn the_install_transaction_checks_and_commits_under_the_write_lock() {
+    logged("install-checks-under-the-write-lock", |log| {
+        let world = World::new(
+            UpdatePolicy::AutoUpdateAlways,
+            UpdatePolicy::AutoUpdateAlways,
+        )?;
+        let v2 = world.publish(&Shape {
+            version: "2.0.0",
+            skill: "v2 skill",
+            ..V1
+        })?;
+        let probe = LockProbe {
+            inner: &world.fragment,
+            lock_path: world.store.join(".locks").join(format!("{EXTRA}.lock")),
+            calls: std::sync::Mutex::new(Vec::new()),
+        };
+        install_into(&world, &probe, &v2, &InstallApprovals::default())?;
+        let calls = probe.calls.into_inner().expect("calls");
+        writeln!(log, "calls: {calls:?}")?;
+        for required in ["load", "shared_install_records", "commit"] {
+            assert!(
+                calls.iter().any(|(call, _)| *call == required),
+                "the transaction made no {required} call: {calls:?}"
+            );
+        }
+        assert!(
+            calls.iter().all(|(_, held)| *held),
+            "a call ran without the write lock: {calls:?}"
+        );
+        Ok(())
+    });
+}
+
+/// SEC-635: an install that waited for the write lock judges the tree the lock
+/// holder left, not the one it saw before waiting. The holder records 3.0.0 in
+/// the tree's sidecar, as an install of 3.0.0 would; once the lock is free,
+/// the waiting install of 2.0.0 is refused as a downgrade and writes nothing.
+#[test]
+fn an_install_that_waited_for_the_lock_judges_what_the_holder_installed() {
+    logged("install-judges-the-holders-tree", |log| {
+        let world = World::new(
+            UpdatePolicy::AutoUpdateAlways,
+            UpdatePolicy::AutoUpdateAlways,
+        )?;
+        let v2 = world.publish(&Shape {
+            version: "2.0.0",
+            skill: "v2 skill",
+            ..V1
+        })?;
+        let locks = world.store.join(".locks");
+        fs::create_dir_all(&locks)?;
+        let holder = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(locks.join(format!("{EXTRA}.lock")))?;
+        fs2::FileExt::lock_exclusive(&holder)?;
+        let (done, finished) = std::sync::mpsc::channel();
+        let refused = std::thread::scope(|scope| -> R<InstallError> {
+            let installing = scope.spawn(|| {
+                let installed = install_owned(&world, &v2, &InstallApprovals::default());
+                let _ = done.send(());
+                installed
+            });
+            let waited = finished.recv_timeout(std::time::Duration::from_millis(500)).is_err();
+            writeln!(log, "waited for the write lock: {waited}")?;
+            assert!(waited, "the install did not wait for the write lock");
+            let sidecar = world.store.join(EXTRA).join(PROVENANCE_SIDECAR);
+            let text = fs::read_to_string(&sidecar)?;
+            let moved = text.replace(&format!("{EXTRA}@1.0.0+"), &format!("{EXTRA}@3.0.0+"));
+            assert_ne!(moved, text, "the sidecar names 1.0.0");
+            fs::write(&sidecar, moved)?;
+            fs2::FileExt::unlock(&holder)?;
+            Ok(installing
+                .join()
+                .expect("the install thread")
+                .expect_err("the tree is at 3.0.0 once the lock is free"))
+        })?;
+        writeln!(log, "after the lock: {refused}")?;
+        match question(&refused) {
+            InstallApprovalNeeded::NeedsDowngradeApproval {
+                installed,
+                candidate,
+                ..
+            } => {
+                assert_eq!(installed.as_deref(), Some("3.0.0"));
+                assert_eq!(candidate, "2.0.0");
+            }
+            other => panic!("expected a downgrade question, got {other}"),
+        }
+        assert_tree_is(&world.store, &V1)?;
+        assert_eq!(
+            installed_revision(&world.document()?, EXTRA)?.version(),
+            "1.0.0"
+        );
+        Ok(())
     });
 }

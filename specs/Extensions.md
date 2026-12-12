@@ -695,8 +695,42 @@ installed copy only when the candidate continues it:
   older than the installed version is refused with `NeedsDowngradeApproval {
   installed, candidate }` unless the person asks for the downgrade
   (`ah extensions install --allow-downgrade`, or the API's equivalent). So is
-  a candidate whose order cannot be established, because either version is not
-  SemVer. Reinstalling the installed version is not a downgrade.
+  a candidate whose order cannot be established: either version is not
+  SemVer, or the two differ only in build metadata (equal precedence).
+  Reinstalling the installed version is not a downgrade, but only with the
+  installed bytes: other bytes under the installed version are refused the
+  same way, since a published version is immutable.
+
+Every writer of an installed tree applies this rule, and there is one
+implementation of it (`ah_extensions::continuity_breaks`):
+
+- `ah extensions install` from a registry or from `--from`, and
+  `ah extensions add --from`. A local `--from` tree is unsigned, so it
+  continues only an unsigned install. Over a signed install it is refused with
+  `NeedsUnsignedReplacementApproval`. `add` asks no one, so it refuses every
+  break, and a person approves one through `install`.
+- The server's install transaction, used by `POST /api/v1/extensions/install`
+  and by the apply step of `POST /api/v1/extensions/update`. It compares the
+  candidate with three things:
+  - the installed tree, whichever organization or tool installed it (a host
+    that serves several organizations runs one tree);
+  - the caller's install record;
+  - every other organization's install record of the same store.
+
+  A record that cannot be read refuses the install. An update's release order
+  is computed from the two versions, and the caller's order can only hold an
+  update back.
+- A tree written before keys were recorded names its publisher but not the
+  key. It is read with the key that the install records of the same release
+  agree on (the same account, version and content hash). With no such record
+  its key is unknown, and a signed candidate is a publisher change.
+
+Each writer takes the Extension's write lock before it reads what is installed,
+and holds it until its write is done. So no other writer replaces the tree
+between the check and the write. The lock is `<store root>/.locks/<name>.lock`,
+an advisory lock that the kernel releases when its holder exits. The recovery
+sweep of interrupted installs takes it for each journal it resolves. A name
+that is not an Extension name is refused before any lock file is created.
 
 "The latest version" a registry offers is its highest SemVer release; versions
 that are not SemVer sort below every SemVer version, among themselves in byte

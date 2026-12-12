@@ -421,7 +421,7 @@ pub enum InstallApprovalNeeded {
         new_fingerprint: String,
     },
     /// A local, unsigned `--from` tree would replace an install a publisher
-    /// signed (#419). "Replace it with this unsigned copy?": a yes is a retry
+    /// signed (SEC-419). "Replace it with this unsigned copy?": a yes is a retry
     /// with [`InstallApprovals::unsigned_replacement`].
     #[error(
         "refusing to install Extension '{name}' from a local directory: it would replace {} \
@@ -524,7 +524,7 @@ fn require_installed_continuity(
 }
 
 /// The continuity rule every install over an existing copy applies, the CLI's
-/// and the server's alike (#419, #635): [`continuity_breaks`], against each
+/// and the server's alike (SEC-419, SEC-635): [`continuity_breaks`], against each
 /// installed copy (the installed tree's provenance, and an install record).
 /// The candidate must come from the publisher the copy records, continuing it
 /// (the same account signing with the same key), and must not be an earlier
@@ -601,6 +601,18 @@ pub(crate) fn require_continuity(
         }
     }
     Ok(())
+}
+
+/// Refuse a name that is not an Extension name ([`crate::store::is_store_name`])
+/// before anything is read, locked or written for it, so a name from a request
+/// (`POST /api/v1/extensions`, `DELETE /api/v1/extensions/{name}?purge=true`)
+/// never reaches a path outside the store (SEC-635).
+fn require_extension_name(name: &str) -> Result<()> {
+    if crate::store::is_store_name(name) {
+        Ok(())
+    } else {
+        bail!("{}", crate::store_lock::not_an_extension_name(name))
+    }
 }
 
 /// Take the write lock of `name` in the writable local store
@@ -716,12 +728,13 @@ fn add_from_file(name: &str, from: &Path) -> Result<Extension> {
     Ok(extra)
 }
 
-/// The `--from` path of `install` and `add` (#419, #635). A local tree is
+/// The `--from` path of `install` and `add` (SEC-419, SEC-635). A local tree is
 /// unsigned: it continues only an unsigned install, and like any release it
 /// must not go backwards ([`require_continuity`]). The check, the copy into
 /// the store and the provenance record happen under `name`'s write lock, so
 /// no other writer replaces the tree between them.
 fn add_local_source(name: &str, from: &Path, approvals: &InstallApprovals) -> Result<Extension> {
+    require_extension_name(name)?;
     let _lock = lock_extension(name)?;
     let extra = load_local_source(name, from)?;
     let incoming = ReleaseFacts {
@@ -911,6 +924,7 @@ pub fn add_extra(
     // BEFORE it lands in the store (fail closed under `refuse`). Adding a name
     // already in the store introduces no new source, so no trust decision.
     let (privileged, trust_warning) = if let Some(from) = from {
+        require_extension_name(name)?;
         let trust_warning = policy.enforce(false, name)?;
         // The continuity rule, with nothing approved: `add` asks no one, so a
         // tree that does not continue the installed copy is refused here and
@@ -951,6 +965,11 @@ pub fn remove_extra(
     scope: ExtensionsScope,
     purge: bool,
 ) -> Result<Vec<String>> {
+    // A purge reaches the store, so its name is checked before anything
+    // changes: the default set, the lock and the store are all left alone.
+    if purge {
+        require_extension_name(name)?;
+    }
     let default = write_extras_default(scope, paths, name, false)?;
     if purge {
         let _lock = lock_extension(name)?;
@@ -1018,7 +1037,7 @@ pub fn install_extra_with(
     let (staged, trust_warning): (Extension, Option<String>) = if let Some(from) = from {
         // A local `--from` directory is an UNSIGNED source: enforce trust first.
         let trust_warning = policy.enforce(false, &name)?;
-        // #419, #635: an unsigned tree does not silently replace an install a
+        // SEC-419, SEC-635: an unsigned tree does not silently replace an install a
         // publisher signed, nor an installed release with an earlier one.
         let staged = add_local_source(&name, from, approvals)?;
         (staged, trust_warning)

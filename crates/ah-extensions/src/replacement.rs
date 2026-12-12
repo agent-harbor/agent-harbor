@@ -5,7 +5,7 @@
 //! writes anything: may this caller write this Extension at all, and does the
 //! incoming release continue every copy already installed under its name?
 //!
-//! [`continuity_breaks`] is the rule (#419, #635). Every writer reaches it:
+//! [`continuity_breaks`] is the rule (SEC-419, SEC-635). Every writer reaches it:
 //!
 //! - an update ([`crate::update_policy::evaluate_update`], through
 //!   [`crate::update::plan_update`]) reports each break as an update blocker;

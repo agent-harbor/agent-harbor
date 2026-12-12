@@ -2581,3 +2581,94 @@ fn an_administrator_ceiling_can_outlive_a_revision_while_an_owner_approval_canno
         Ok(())
     });
 }
+
+/// SEC-635: the sweep resolves each journal under its Extension's write lock,
+/// like every other writer of that name's tree. While another writer holds the
+/// lock, the sweep waits and touches nothing; once the lock is free it rolls
+/// the interrupted transaction back. A journal whose name is not an Extension
+/// name cannot be locked: it is reported unresolved and left for an operator,
+/// and no lock file is created for it.
+#[test]
+fn recovery_resolves_each_journal_under_its_extensions_write_lock() {
+    logged("recovery-under-the-write-lock", |log| {
+        let temp = tempfile::tempdir()?;
+        let store = temp.path().join("store");
+        let work = store.join(".ah-install");
+        fs::create_dir_all(&work)?;
+        let fragment = FileFragmentStore::new(temp.path().join("config/extras.json"));
+        // A first install that crashed after its journal, before its rename.
+        let staging = work.join("held.staging");
+        fs::create_dir_all(&staging)?;
+        let held = journal_for(
+            &store.join(MIXED),
+            &staging,
+            &work.join("held.backup"),
+            false,
+            uncommitted_intent(MIXED, "c"),
+        );
+        fs::write(work.join("held.journal"), serde_json::to_vec(&held)?)?;
+
+        let locks = store.join(".locks");
+        fs::create_dir_all(&locks)?;
+        let holder = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(locks.join(format!("{MIXED}.lock")))?;
+        fs2::FileExt::lock_exclusive(&holder)?;
+        let (done, finished) = std::sync::mpsc::channel();
+        let report = std::thread::scope(|scope| -> R<_> {
+            let sweeping = scope.spawn(|| {
+                let report = recover_interrupted_installs(&store, &fragment);
+                let _ = done.send(());
+                report
+            });
+            let waited = finished.recv_timeout(std::time::Duration::from_millis(500)).is_err();
+            writeln!(log, "the sweep waited for the write lock: {waited}")?;
+            assert!(
+                waited,
+                "the sweep resolved a journal whose write lock another writer held"
+            );
+            assert!(
+                staging.exists(),
+                "nothing was touched while the lock was held"
+            );
+            assert!(work.join("held.journal").exists());
+            fs2::FileExt::unlock(&holder)?;
+            Ok(sweeping.join().expect("the sweep thread")?)
+        })?;
+        writeln!(log, "after the lock: {report:?}")?;
+        assert_eq!(report.recovered, vec![MIXED.to_string()]);
+        assert!(!staging.exists());
+        assert!(pending_installs(&store)?.is_empty());
+
+        let crafted = journal_named(
+            "../escape",
+            &store.join("escape"),
+            &work.join("crafted.staging"),
+            &work.join("crafted.backup"),
+            false,
+            uncommitted_intent("escape", "d"),
+        );
+        fs::write(work.join("crafted.journal"), serde_json::to_vec(&crafted)?)?;
+        let report = recover_interrupted_installs(&store, &fragment)?;
+        writeln!(log, "crafted name: {report:?}")?;
+        assert!(report.recovered.is_empty());
+        assert_eq!(report.unresolved.len(), 1, "{report:?}");
+        assert!(
+            report.unresolved[0].detail.contains("is not an Extension name"),
+            "{:?}",
+            report.unresolved
+        );
+        assert!(
+            work.join("crafted.journal").exists(),
+            "the journal is left for an operator"
+        );
+        assert!(
+            !store.join("escape.lock").exists(),
+            "no lock file outside the lock directory"
+        );
+        Ok(())
+    });
+}

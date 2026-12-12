@@ -9,7 +9,7 @@
   :kind: gap
   :severity: high
   :class: security
-  :source: audit-mgr #635, 2026-12-11
+  :source: audit-mgr SEC-635, 2026-12-11
   :spec: specs/Extensions.md § Per-plugin update authorization
   :END:
 
@@ -64,7 +64,7 @@
     invokes a separately audited rollback."
   - =specs/Extensions.md:629-630=: "A publisher identity/key change is never
     equivalent to an existing grant."
-  - audit-mgr #635 (2026-12-11), decided by the operator:
+  - audit-mgr SEC-635 (2026-12-11), decided by the operator:
     - a REST install or update over an installed Extension refuses a
       publisher change and a downgrade (=409=);
     - a tenant administrator may install or update only an Extension scoped
@@ -80,7 +80,8 @@
     observed.
   - The =ah-extensions= half is on branch
     =claude/rest-extension-security-checks-xhnzg6=, built on
-    =claude/publisher-trust-root-yn86m4=. One rule,
+    =claude/publisher-trust-root-yn86m4= (=1e272d5a38=), which must land
+    first: this branch carries it. One rule,
     =ah_extensions::replacement::continuity_breaks=, decides every install
     and update. It is driven through the real paths by
     =crates/ah-extensions/tests/installed_update.rs= (the install
@@ -115,16 +116,23 @@
 
 * Confirmation
 
-  Not yet confirmed on the REST side. The REST test in the FLEET half below
-  answers =200= where it asserts =403= and =409= today, and passes once the
-  change is in.
+  Not yet confirmed on the REST side.
+  - At =agents=, and with only this branch's leaf commits, the first REST
+    test in the FLEET half below fails at its first assertion: an
+    organization owner's install answers =200= where it asserts =403=.
+  - A platform administrator is refused there today (=require_org_admin=,
+    =403=), so neither test gets further.
+  - With only the leaf commits, an organization owner's install over a
+    newer or another publisher's tree answers =500= (§ 2.4).
+  - Both tests pass once the FLEET half is in.
 
 * FLEET half (ah-rest-server REST install)
 
   This applies on top of the =ah-extensions= commits on this branch. It was
   not compiled here: this container may not build =ah-rest-server=. Line
   numbers are those of =b01557a66b=, where a read-only review checked the
-  earlier draft against the sources.
+  earlier draft against the sources. The files they cite are unchanged at
+  =16d65e9a0e=.
 
 ** What the leaf crate does without a REST change
 
@@ -143,9 +151,9 @@
    write. Without any REST change:
    - =install_verified_extension= (=install=, and =update='s
      =apply_update=) holds the candidate to:
-     - the installed tree's provenance (=<store_root>/<name>/.provenance.toml=,
-       which records the key since the trust-root branch), whichever
-       organization installed it, including a tree that no record names;
+     - the installed tree's provenance (=<store_root>/<name>/.provenance.toml=),
+       whichever organization installed it, including a tree that no record
+       names;
      - the caller's own record (install only; an update's plan judged that
        one);
      - =FragmentStore::shared_install_records=, which is empty until § 1.4.
@@ -154,17 +162,51 @@
      =InstallError::NeedsApproval= (=NeedsPublisherChangeApproval= or
      =NeedsDowngradeApproval=). A REST install approves neither, because it
      calls =install_verified_extension= (=extension_install.rs:559=).
+   - A tree's provenance records the publisher's key only since the
+     trust-root branch. A tree installed before that names the publisher
+     account and the exact release, but not the key, and an unknown key never
+     continues a signed release. Every install record has always recorded the
+     key that verified it (=publisher-key=). So the leaf reads such a tree
+     with the key that the install records of the same release (the same
+     publisher, version and content hash) agree on
+     (=install.rs=, =with_recorded_key=).
+     - On REST those records are the caller's own and, once § 1.4 is in,
+       every other organization's. Until § 1.4, a platform administrator's
+       install for an organization that has no record of the name is refused
+       over a tree that another organization installed before keys were
+       recorded.
+     - A pre-key tree that no record names (installed by the CLI on the
+       host, or left behind when its last record was removed) stays without a
+       key. A signed release over it is =NeedsPublisherChangeApproval= with no
+       old fingerprint. § 2.4 turns that into a =409= that says how to
+       recover.
    - =manage::add_extra= with =from= (=POST /api/v1/extensions=) holds the
      local, unsigned tree to the installed tree: it does not replace a signed
      install, and it does not go backwards. A refusal is an =anyhow::Error=
      wrapping =manage::InstallApprovalNeeded=.
    - =manage::remove_extra= with =purge= takes the lock.
+   - A name that is not an Extension name (one path component of printable
+     ASCII, without =.=; =store::is_store_name=) is refused before any path
+     is built from it:
+     - by the lock itself, before it creates =.locks= or a file;
+     - by =add_extra= with =from= and =remove_extra= with =purge=, first.
+
+     So =POST /api/v1/extensions= with ={"name": "../x", "from": …}= and
+     =DELETE /api/v1/extensions/..%2Fx?purge=true= create and delete nothing
+     outside the store. Their handlers already map every =manage= error to
+     =400= (=handlers/extensions.rs:255=, =:301=). The text reads "is not an
+     Extension name".
+   - The startup sweep that finishes or rolls back an interrupted install
+     (=recover_interrupted_installs=) takes each journal's Extension lock
+     first. It reports a journal it cannot lock, or whose name is not an
+     Extension name, instead of acting on it.
    - =plan_update= computes the release order from the two versions. The
      caller's =ReleaseRelation= can only hold an update back, never let an
      older candidate through.
 
-   That leaves three things for the server: who may write, every other
-   organization's install record, and the HTTP status of a refusal.
+   That leaves four things for the server: who may write, every other
+   organization's install record, the HTTP status of a refusal, and how a
+   caller recovers from one.
 
 ** 0. Every REST write is to a shared Extension
 
@@ -285,11 +327,53 @@
       unordered, so keeping it would hold back a release candidate's update to
       its release.
    7. The =UpdateOutcome::Pending= doc (=:656-657=) says a pending update
-      waits for "an install of it with approvals". For a publisher change or
-      a downgrade that install is now refused with =409=, and on a
-      multi-tenant hub only a platform administrator may make it. Say so
-      there, and in the contract's doc at
+      waits for "an install of it with approvals". After § 1.9 a pending
+      update is only a policy wait (a widened request under
+      =only-manual-update= or =auto-update-only-with-the-same-capabilities=).
+      A publisher change, a reused version or an earlier release is =409=,
+      and on a multi-tenant hub only a platform administrator may install.
+      Say so there, and in the contract's doc at
       =crates/ah-rest-api-contract/src/types.rs:13054=.
+   8. =update=: keep the install transaction's own error when the apply
+      fails. Today every =UpdateError= becomes =Invalid= (=:796-797=), so a
+      refused continuity check answers =400=, and § 2.4 never sees it.
+      Replace
+      =outcome.map_err(|error| ExtensionInstallError::Invalid(error.to_string()))?;=
+      with:
+      #+begin_src rust
+      outcome.map_err(|error| match error {
+          // The install transaction refused (a continuity check included):
+          // `to_server_error` maps it as it maps an install's.
+          ah_extensions::UpdateError::Install(error) => ExtensionInstallError::Install(error),
+          other => ExtensionInstallError::Invalid(other.to_string()),
+      })?;
+      #+end_src
+      Each other =InstallError= then answers as it does for an install. For
+      example, a concurrent write (=FragmentConflict=) is =409= and a
+      database failure is =500=, not =400=.
+   9. =update=: refuse a continuity break against the caller's own record
+      instead of leaving it pending. Today =plan_update= reports a publisher
+      change or a downgrade as a blocker, and =update= answers it with
+      =UpdateOutcome::Pending= (=:720-726=), a =200= that waits for an
+      approval no REST route can give. Right after
+      =if plan.already_installed() { … }= (=:717-719=), before the
+      =permits_automatic_update= branch, add:
+      #+begin_src rust
+      // SEC-635: a release that changes the publisher, reuses the installed
+      // version for other bytes or goes backwards is refused (409), not left
+      // pending: no REST route approves one (§ 2.4). The install transaction
+      // checks again under the store's lock, against the tree and every
+      // organization's record. Authority was decided first (§ 1.5).
+      check_replacement(&ReplacementRequest {
+          role: request.role,
+          scope: InstallScope::Shared,
+          installed: &[ReleaseFacts::of_revision(&plan.installed)],
+          incoming: ReleaseFacts::of_revision(&plan.candidate),
+      })?;
+      #+end_src
+      - =plan.installed= is rebuilt from the caller's install record,
+        =plan.candidate= from the verified artifact.
+      - =ReplacementError::Discontinuous= is =409= through § 2.4.
 
 ** 2. =crates/ah-rest-server/src/handlers/extension_install.rs=
 
@@ -342,21 +426,59 @@
       =let role = installer_role(&state, &principal, tenant.org_id().as_str())?;=.
       Pass =role= in the =ServerInstall= literal (=:179-191=, =:467-479=).
       The grants routes keep =require_org_admin=.
-   4. =to_server_error=: before the =other => Internal= arm (=:60=), map:
+   4. =to_server_error=: before the =other => Internal= arm (=:60=), map the
+      two refusals. Today a refused continuity check falls through to that
+      arm and answers =500= with the leaf's text, which asks for an approval
+      no REST route can give.
       #+begin_src rust
       ExtensionInstallError::Replacement(ReplacementError::Forbidden { .. }) => {
           ServerError::Forbidden(error.to_string())
       }
-      // A refused continuity check: the release changes the publisher, goes
-      // backwards, or reuses the installed version for other bytes.
-      ExtensionInstallError::Replacement(ReplacementError::Discontinuous { .. })
-      | ExtensionInstallError::Install(InstallError::NeedsApproval(_)) => {
+      ExtensionInstallError::Replacement(ReplacementError::Discontinuous { .. }) => {
           ServerError::Conflict(error.to_string())
       }
+      // A refused continuity check: the release changes the publisher, goes
+      // backwards, or reuses the installed version for other bytes.
+      ExtensionInstallError::Install(InstallError::NeedsApproval(ref needed)) => {
+          ServerError::Conflict(format!("{error}. {}", rest_recovery(needed)))
+      }
       #+end_src
-      An update's apply returns the same =InstallError= inside its own
-      error type. Map that one to =409= where the update handler maps its
-      errors.
+      and add, with =use ah_extensions::manage::InstallApprovalNeeded;=:
+      #+begin_src rust
+      /// What a caller can do about a refused continuity check over REST. No
+      /// route approves a publisher change, an unsigned replacement or a
+      /// downgrade (`ah_extensions::manage::InstallApprovals` has no REST
+      /// surface), so the leaf's "approve … to proceed" needs a REST answer.
+      fn rest_recovery(needed: &InstallApprovalNeeded) -> String {
+          match needed {
+              // The installed tree names this same publisher but not its key:
+              // it was installed before keys were recorded, and no
+              // organization's install record of that release vouches for one.
+              InstallApprovalNeeded::NeedsPublisherChangeApproval {
+                  name,
+                  old_publisher: Some(old),
+                  old_fingerprint: None,
+                  new_publisher,
+                  ..
+              } if old == new_publisher => format!(
+                  "The installed copy of '{name}' was installed before publisher keys were \
+                   recorded, and no organization's install record vouches for its key. A \
+                   platform administrator can remove it \
+                   (DELETE /api/v1/extensions/{name}?purge=true) and install it again"
+              ),
+              _ => "The REST API approves no publisher change or downgrade: install a later \
+                    release from the installed publisher"
+                  .to_string(),
+          }
+      }
+      #+end_src
+      - § 1.8 routes an update's apply here too.
+      - After the purge, the reinstall is held to every organization's
+        record (§ 1.4). So it goes through only when no record names a
+        conflicting release. A purge cannot launder a real publisher change
+        past a record.
+      - The purge removes the tree for every organization that runs it, so
+        that is the platform administrator's decision, not a tenant's (§ 2b).
    5. Record a refused authority before answering =403=, as
       =config_reload.rs:200-213= does. In =install=, keep the result of
       =server_install::install(…)= (whose literal gains =role,=) in
@@ -430,7 +552,7 @@
       and =link_of=. =Fixture::install= plans as the same caller, and
       planning is unchanged.
       #+begin_src rust
-      /// #635: every REST write lands in the server's one store, which every
+      /// SEC-635: every REST write lands in the server's one store, which every
       /// organization resolves. So an organization's administrator may not
       /// install or update an Extension at all. A platform administrator
       /// may, but cannot swap its publisher or roll it back over what any
@@ -566,11 +688,98 @@
         there.
       - The grants response carries =publisher=
         (=ExtensionGrantsResponse=, =crates/ah-rest-api-contract/src/types.rs:13003=).
-      - The platform administrator's =409=s are the leaf's tree check, so
-        they hold before § 1.4 too. § 1.4 adds the case where the tree is
-        gone but a record remains. Test it: install as =platform_a=, delete
-        =<store>/<name>=, install =1.0.0= as =platform_b=, and expect =409=.
-   2. The other tests in that file run multi-tenant, so their installs and
+      - The platform administrator's =409=s on install are the leaf's tree
+        check, so they hold before § 1.4 too. On update they are § 1.9's.
+        § 1.4 adds the case where the tree is gone but a record remains.
+        Test it: install as =platform_a=, delete =<store>/<name>=, install
+        =1.0.0= as =platform_b=, and expect =409=.
+   2. New test in the same file: an Extension installed before keys were
+      recorded keeps updating over REST, and one that nothing vouches for
+      answers =409= with the way out, never =500=.
+      #+begin_src rust
+      /// SEC-635: a tree whose provenance sidecar was written before keys were
+      /// recorded names its publisher and release but not the key. An install
+      /// record of that release vouches for the key, so the Extension keeps
+      /// updating from its own publisher. A pre-key tree that no record names
+      /// is refused with a 409 that says how to recover.
+      #[tokio::test]
+      async fn a_tree_installed_before_keys_were_recorded_updates_over_rest() {
+          let mut log = TestLog::new("a_tree_installed_before_keys_were_recorded_updates_over_rest");
+          let fx = Fixture::start().await;
+          for version in ["1.0.0", "2.0.0", "3.0.0"] {
+              fx.publish(version, false);
+          }
+          let (_, _, org_a) = fx.org();
+          let (_, _, org_b) = fx.org();
+          let platform_a = bearer(&fx.secret, "platform-operator", &org_a, "platform_admin");
+          let platform_b = bearer(&fx.secret, "platform-operator", &org_b, "platform_admin");
+          let spec = |version: &str| format!("{EXTENSION}@{version}");
+          let tree = ah_extensions::extensions_store_root().join(EXTENSION);
+          // What every tree installed before keys were recorded looks like.
+          let forget_the_key = || {
+              let sidecar = tree.join(ah_extensions::provenance::PROVENANCE_SIDECAR);
+              let text = std::fs::read_to_string(&sidecar).unwrap();
+              let kept: String = text
+                  .lines()
+                  .filter(|line| !line.trim_start().starts_with("publisher_key"))
+                  .map(|line| format!("{line}\n"))
+                  .collect();
+              assert_ne!(kept, text, "the sidecar recorded a key to forget");
+              std::fs::write(&sidecar, kept).unwrap();
+          };
+
+          let (status, body) = fx.install(&mut log, &platform_a, &spec("1.0.0"), None).await;
+          assert_eq!(status, StatusCode::OK, "{body}");
+          forget_the_key();
+          // A's own record vouches for the key: the update installs.
+          let body = fx.update(&mut log, &platform_a, &spec("2.0.0")).await;
+          assert_eq!(body["outcome"], "installed", "{body}");
+          // B has no record of its own; A's vouches (§ 1.4).
+          forget_the_key();
+          let (status, body) = fx.install(&mut log, &platform_b, &spec("2.0.0"), None).await;
+          assert_eq!(status, StatusCode::OK, "{body}");
+
+          // A pre-key tree that no record names: both organizations
+          // uninstall, which keeps the tree.
+          forget_the_key();
+          for platform in [&platform_a, &platform_b] {
+              let (status, body) = fx
+                  .send(
+                      &mut log,
+                      reqwest::Method::POST,
+                      "/extensions/uninstall",
+                      platform,
+                      Some(json!({ "name": EXTENSION })),
+                  )
+                  .await;
+              assert_eq!(status, StatusCode::OK, "{body}");
+          }
+          assert!(tree.exists(), "an uninstall keeps the tree");
+          let (status, body) = fx.install(&mut log, &platform_a, &spec("3.0.0"), None).await;
+          assert_eq!(status, StatusCode::CONFLICT, "{body}");
+          assert!(body.to_string().contains("installed before publisher keys were recorded"), "{body}");
+          assert!(body.to_string().contains("?purge=true"), "{body}");
+          // The way out it names works.
+          let (status, body) = fx
+              .send(
+                  &mut log,
+                  reqwest::Method::DELETE,
+                  &format!("/extensions/{EXTENSION}?purge=true"),
+                  &platform_a,
+                  None,
+              )
+              .await;
+          assert_eq!(status, StatusCode::OK, "{body}");
+          let (status, body) = fx.install(&mut log, &platform_a, &spec("3.0.0"), None).await;
+          assert_eq!(status, StatusCode::OK, "{body}");
+          fx.harness.shutdown();
+      }
+      #+end_src
+      - Each install and update rewrites the sidecar with the key, so the
+        test forgets the key again before each step.
+      - Without § 1.4, B's install is =409=: no record of B's vouches.
+        Without § 2.4's =NeedsApproval= arm, the =409=s are =500=s.
+   3. The other tests in that file run multi-tenant, so their installs and
       updates now need a platform administrator's token:
       - =an_owners_approval_is_the_owner_layer_within_the_org_ceiling=
         (=:298=):
@@ -585,8 +794,9 @@
         - Across the three organizations its versions only move forward
           (=1.0.0=, =1.0.1=, then =1.1.0=). So no write rolls back the tree
           or any record, and every assertion should hold as written.
-   3. Run:
+   4. Run:
       - =just test-rust-package-focused ah-rest-server a_tenant_admin_cannot_swap_or_roll_back_a_shared_extension=
+      - =just test-rust-package-focused ah-rest-server a_tree_installed_before_keys_were_recorded_updates_over_rest=
       - =just test-rust-package-focused ah-rest-server extension_grants_routes=
       - =just test-rust-package-focused ah-rest-server extension_install_activation=
       - =just test-rust-package-focused ah-rest-server extensions_rest_lifecycle=
@@ -601,11 +811,15 @@
       reinstalls an older release, another publisher's artifact, or an
       unsigned tree over a signed one. Each of those is now =409=, or a
       =manage::InstallApprovalNeeded= in the CLI.
-   4. Proof by revert: with =authorize_write= removed from =install=, the new
-      test fails at its first =FORBIDDEN= assertion (=200= instead). With the
-      leaf's tree check removed
-      (=crates/ah-extensions/src/install.rs=, =require_installed_continuity=),
-      the platform administrator's rollback answers =200=.
+   5. Proof by revert:
+      - With =authorize_write= removed from =install=, the first new test
+        fails at its first =FORBIDDEN= assertion (=200= instead).
+      - With the leaf's tree check removed
+        (=crates/ah-extensions/src/install.rs=, =require_installed_continuity=),
+        the platform administrator's install rollback answers =200=.
+      - With § 1.9 removed, the platform administrator's update rollback
+        answers =200= with =outcome: "pending"=.
+      - With § 1.4 removed, the second test's install for B answers =409=.
 
 ** 4. Not covered here
 

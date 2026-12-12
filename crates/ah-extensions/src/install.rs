@@ -196,7 +196,7 @@ pub trait FragmentStore {
     /// fragments share one store root, every other tenant's record of the
     /// name. The install transaction holds the incoming release to each of
     /// them, together with the installed tree and this store's own record,
-    /// under the Extension's write lock (#635): a write replaces the tree all
+    /// under the Extension's write lock (SEC-635): a write replaces the tree all
     /// of them run.
     ///
     /// A store no other owner shares has none, which is the default. A record
@@ -439,7 +439,7 @@ impl InstallOutcome {
 /// see the module documentation for the exact failure behaviour.
 ///
 /// Installing over a copy the fragment records keeps it on its publisher and
-/// its release line (#419): another publisher's artifact of the name, or an
+/// its release line (SEC-419): another publisher's artifact of the name, or an
 /// earlier release, is refused with [`InstallError::NeedsApproval`]. A caller
 /// holding a person's answer passes it to [`install_verified_extension_with`].
 pub fn install_verified_extension(
@@ -552,7 +552,7 @@ pub(crate) fn install_verified(
     //    The Extension's write lock is taken first and held through the
     //    commit, so the continuity check below and the write it allows see the
     //    same installed tree: no other writer of this name, in this process or
-    //    another, can replace the tree between them (#635).
+    //    another, can replace the tree between them (SEC-635).
     let _lock = crate::store_lock::ExtensionWriteLock::acquire(request.store_root, &name).map_err(
         |source| InstallError::Io {
             context: format!(
@@ -902,6 +902,15 @@ pub fn pending_installs(store_root: &Path) -> Result<Vec<PendingEntry>, InstallE
 /// subtree and pins** onto the fragment as it stands now, under a
 /// compare-and-swap. Replaying the whole captured document would clobber every
 /// unrelated change committed between the crash and the sweep.
+///
+/// Each journal is resolved under its Extension's write lock
+/// ([`crate::store_lock::ExtensionWriteLock`]), like every other writer of
+/// that name's tree. A transaction holds that lock for as long as its journal
+/// exists, so once the sweep holds it, a journal still present was left by an
+/// interrupted transaction, and one that is gone belonged to a transaction
+/// that finished while the sweep waited. A journal whose name cannot be locked
+/// (not an Extension name, or a lock held past the timeout) is reported
+/// unresolved and left in place.
 pub fn recover_interrupted_installs(
     store_root: &Path,
     fragment: &dyn FragmentStore,
@@ -933,6 +942,24 @@ pub fn recover_interrupted_installs(
                 continue;
             }
         };
+        let _lock = match crate::store_lock::ExtensionWriteLock::acquire(store_root, &journal.extra)
+        {
+            Ok(lock) => lock,
+            Err(error) => {
+                report.unresolved.push(UnresolvedJournal {
+                    path: entry.path,
+                    extra: Some(journal.extra),
+                    detail: format!(
+                        "the Extension's write lock could not be taken to recover it: {error}"
+                    ),
+                    quarantined: false,
+                });
+                continue;
+            }
+        };
+        if !entry.path.exists() {
+            continue;
+        }
         match resolve_journal(&entry.path, &journal, fragment) {
             Ok(rolled_forward) => {
                 if rolled_forward {
@@ -1254,7 +1281,7 @@ pub enum InstallError {
         decision: crate::trust_root::NeedsTrustDecision,
     },
     /// Installing over the recorded copy would change its publisher or move
-    /// it to an earlier release, and the request approves neither (#419).
+    /// it to an earlier release, and the request approves neither (SEC-419).
     /// Nothing was installed; the question names exactly what to approve
     /// ([`install_verified_extension_with`]).
     #[error(transparent)]
@@ -1402,7 +1429,7 @@ pub struct RegrantRequest<'a> {
 /// Refuse to replace what is installed for `extra` with another publisher's
 /// artifact or an earlier release, unless `approvals` approves exactly that
 /// ([`crate::manage::require_continuity`], the rule every install path
-/// applies, #419, #635). It compares the candidate with:
+/// applies, SEC-419, SEC-635). It compares the candidate with:
 ///
 /// - the tree installed under `store_root`, always. On a host that serves
 ///   several tenants it is the one copy all of them run, whichever tenant's
@@ -1415,6 +1442,11 @@ pub struct RegrantRequest<'a> {
 ///   this record, and the tree and the other records are then held to the
 ///   rule with nothing approved.
 ///
+/// A tree installed before its sidecar recorded the publisher's key is read
+/// with the key an install record of the same release recorded
+/// ([`with_recorded_key`]), so an Extension installed before keys were
+/// recorded keeps updating from its own publisher.
+///
 /// Nothing installed means a first install, which continues nothing.
 fn require_installed_continuity(
     document: &J,
@@ -1424,19 +1456,20 @@ fn require_installed_continuity(
     artifact: &VerifiedArtifact,
     approvals: Option<&crate::manage::InstallApprovals>,
 ) -> Result<(), InstallError> {
-    let own = approvals.and_then(|_| {
-        document
-            .get("extensions")
-            .and_then(|e| e.get(extra))
-            .and_then(|e| e.get(crate::grants::INSTALLED_KEY))
-    });
+    let own = document
+        .get("extensions")
+        .and_then(|e| e.get(extra))
+        .and_then(|e| e.get(crate::grants::INSTALLED_KEY))
+        .map(|record| recorded_release(extra, record));
+    let others: Vec<ReleaseFacts<'_>> =
+        shared.iter().map(|record| recorded_release(extra, record)).collect();
+    // Every record can vouch for the tree's key, the own record included even
+    // where it is not compared (an update).
+    let records: Vec<ReleaseFacts<'_>> = own.into_iter().chain(others.iter().copied()).collect();
     let tree = InstalledTree::read(extra, &store_root.join(extra));
-    let mut installed: Vec<ReleaseFacts<'_>> = own
-        .into_iter()
-        .chain(shared)
-        .map(|record| recorded_release(extra, record))
-        .collect();
-    installed.extend(tree.iter().map(InstalledTree::facts));
+    let mut installed: Vec<ReleaseFacts<'_>> =
+        approvals.and(own).into_iter().chain(others.iter().copied()).collect();
+    installed.extend(tree.iter().map(|tree| with_recorded_key(tree.facts(), &records)));
     let nothing_approved = crate::manage::InstallApprovals::default();
     crate::manage::require_continuity(
         extra,
@@ -1452,6 +1485,48 @@ fn require_installed_continuity(
             )),
         },
     )
+}
+
+/// The facts of an installed tree, with the publisher key filled in from the
+/// install records when its sidecar names the publisher but not the key.
+///
+/// A sidecar written before keys were recorded
+/// ([`crate::provenance::ExtensionProvenance::known_publisher`] without
+/// `publisher_key`) names the publisher account and the exact release (its
+/// version identity) but not the key, and an unknown key never continues a
+/// signed release. Every install record has recorded the key that verified
+/// its release (`publisher-key`). So when the records that name the tree's
+/// release (the same publisher account, version and content hash) agree on
+/// one key, that is the tree's key. Otherwise, with no such record or with
+/// records that disagree, the key stays unknown and the rule refuses a signed
+/// release over the tree, asking a person to approve the publisher.
+fn with_recorded_key<'a>(tree: ReleaseFacts<'a>, records: &[ReleaseFacts<'a>]) -> ReleaseFacts<'a> {
+    let (Some(publisher), None, Some(version), Some(content)) = (
+        tree.publisher,
+        tree.publisher_key,
+        tree.version,
+        tree.content,
+    ) else {
+        return tree;
+    };
+    let mut keys = records
+        .iter()
+        .filter(|record| {
+            record.publisher == Some(publisher)
+                && record.version == Some(version)
+                && record.content.is_some_and(|recorded| recorded.eq_ignore_ascii_case(content))
+        })
+        .filter_map(|record| record.publisher_key);
+    let Some(key) = keys.next() else {
+        return tree;
+    };
+    if keys.any(|other| !other.eq_ignore_ascii_case(key)) {
+        return tree;
+    }
+    ReleaseFacts {
+        publisher_key: Some(key),
+        ..tree
+    }
 }
 
 /// The release an install record (`extensions.<extra>.installed`) names:

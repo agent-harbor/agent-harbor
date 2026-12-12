@@ -399,7 +399,7 @@ fn replacement_holds_every_installed_copy() {
     });
 }
 
-/// #635: a tenant's administrator may not write a shared Extension (the tree
+/// SEC-635: a tenant's administrator may not write a shared Extension (the tree
 /// every tenant runs), nor another tenant's; a platform administrator may.
 #[test]
 fn replacement_refuses_a_tenant_admin_on_a_shared_extension_and_permits_a_platform_admin() {
