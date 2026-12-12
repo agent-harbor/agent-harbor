@@ -1,0 +1,66 @@
+#+TITLE: The tui-testing guide says mouse coordinates are 1-based, but the runner takes 0-based ones, and it lists shipped primitives as planned
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f0
+  :area: specs/Testing-External-TUI-Programs.md § Mouse Input; crates/tui-testing/src/runner.rs
+  :spec: specs/Testing-External-TUI-Programs.md
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-top-10, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  - =TuiTestRunner::send_mouse_click= (=crates/tui-testing/src/runner.rs:727-743@3ea0520f0=):
+    "Send an SGR left-click press+release at the given **0-based** column and
+    row. Internally converts to 1-based SGR coordinates." It sends =col + 1=
+    and =row + 1=. =send_mouse_scroll_up= and =send_mouse_scroll_down=
+    (=:745-770=) and =send_mouse_move= / =send_mouse_drag= (=:778-800=) work the
+    same way. =find_text= returns 0-based =(col, row)= (=:866-870=), so it can
+    be passed straight to these functions.
+  - The primitives the guide calls planned exist: =send_mouse_move= (=:782=),
+    =send_mouse_drag(from_col, from_row, to_col, to_row)= (=:795=), =find_text=
+    (=:868=), =click_text(substr, occurrence)= (=:875=, 0-based occurrence) and
+    =hover_text= (=:890=). There is no =click_text_occurrence=. =click_text=
+    always takes the occurrence argument, and =send_mouse_drag= takes four
+    integers, not two tuples.
+
+* Expected
+
+  =specs/Testing-External-TUI-Programs.md:97-104@3ea0520f0=:
+  "=runner.send_mouse_click(col, row).await?;   // 1-based coordinates=".
+
+  =:106-121= lists, as "*Planned primitives*",
+  =send_mouse_move(col, row)=, =send_mouse_drag((c0, r0), (c1, r1))=,
+  =find_text(..)=, =click_text("src/main.rs")= ("first occurrence") and
+  =click_text_occurrence("RAN", 2)= ("Nth occurrence").
+
+* Evidence
+
+  Found by reading code at 3ea0520f0; nothing was run.
+
+  - Read from =runner.rs= at the lines cited. Nothing was run.
+  - Impact: a test author who follows the guide passes 1-based coordinates
+    and clicks one cell right of and one row below the target. On a
+    one-character target, or in a dense status bar, that is a different
+    element. The planned-primitive sketch also gives call shapes that do not
+    compile.
+  - Fix direction (not applied): say 0-based in the guide, drop "planned", and
+    use the shipped signatures.
+
+* Related
+
+  - specs/Clickable-Identifiers.md (the session-viewer mouse features these
+    primitives back)
+
+* Confirmation
+
+  Not yet confirmed.
+
+  No program run can demonstrate this: it is documentation text the code has
+  moved past. It is confirmed by an independent reader re-checking the quotes
+  in * Observed against the cited code at the current tip, and closed by the
+  edit to the document.

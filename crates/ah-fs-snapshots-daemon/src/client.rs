@@ -946,6 +946,61 @@ impl DaemonClient {
         }
     }
 
+    /// The daemon's per-user root for this process's effective identity:
+    /// `<base>/<euid>`, the directory every mount point, interpose runtime
+    /// directory and interpose socket this process names must lie strictly
+    /// beneath (`containment`). The daemon makes it when missing; it is the
+    /// daemon's (mode 0755), so the caller creates nothing in it itself and
+    /// names paths there for the daemon to make.
+    pub fn resolve_user_root(&self) -> Result<PathBuf, DaemonError> {
+        // SAFETY: geteuid and getegid have no preconditions and cannot fail.
+        let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        self.resolve_user_root_for(uid, gid)
+    }
+
+    /// The daemon's per-user root for `uid` (see [`Self::resolve_user_root`]):
+    /// the identity a mount request will name. A non-root caller may name
+    /// only itself; a root caller that mounts for a workspace owner names
+    /// that owner.
+    pub fn resolve_user_root_for(&self, uid: u32, gid: u32) -> Result<PathBuf, DaemonError> {
+        match self.send_request(Request::resolve_user_root(uid, gid))? {
+            Response::SuccessWithPath(path) => {
+                Ok(PathBuf::from(String::from_utf8_lossy(&path).into_owned()))
+            }
+            Response::Error(msg) => Err(DaemonError::DaemonError(
+                String::from_utf8_lossy(&msg).to_string(),
+            )),
+            _ => Err(DaemonError::ProtocolError(
+                "Unexpected response to ResolveUserRoot".to_string(),
+            )),
+        }
+    }
+
+    /// [`Self::resolve_user_root_for`], or `None` when the daemon predates the
+    /// request. Such a daemon cannot decode it and closes the connection
+    /// without an answer (a [`DaemonError::CommunicationError`]); it also
+    /// predates path containment, so the caller keeps its pre-containment
+    /// paths. Any other failure (no daemon, a refusal) is returned.
+    pub fn user_root_if_supported(
+        &self,
+        uid: u32,
+        gid: u32,
+    ) -> Result<Option<PathBuf>, DaemonError> {
+        match self.resolve_user_root_for(uid, gid) {
+            Ok(root) => Ok(Some(root)),
+            Err(err @ DaemonError::CommunicationError(_))
+            | Err(err @ DaemonError::ProtocolError(_)) => {
+                warn!(
+                    target: "ah_fs_snapshots_daemon::client",
+                    "daemon does not answer ResolveUserRoot; keeping pre-containment paths: {}",
+                    err
+                );
+                Ok(None)
+            }
+            Err(other) => Err(other),
+        }
+    }
+
     pub fn mount_agentharborfs_fuse(
         &self,
         request: AgentHarborFsFuseMountRequest,
@@ -1557,6 +1612,73 @@ mod tests {
                 Request::confirm_zfs_absent_exact(targets[0].clone(), policy),
             ],
             "public client methods changed the exact wire contract; log={}",
+            log.display()
+        );
+    }
+
+    /// `ResolveUserRoot` names the identity, a daemon that answers gives its
+    /// path, and a daemon that predates the request (it cannot decode it and
+    /// closes the connection unanswered) reads as `None`, so callers keep
+    /// their pre-containment paths for it.
+    #[test]
+    fn user_root_is_the_daemons_answer_or_none_for_an_older_daemon() {
+        use std::io::{Read as _, Write as _};
+        use std::os::unix::net::UnixListener;
+
+        let log = client_test_log("user-root-is-the-daemons-answer-or-none-for-an-older-daemon");
+        let _failure_log = FailureLog(log.clone());
+        let temp = tempfile::tempdir().expect("create client socket tempdir");
+        let socket = temp.path().join("daemon.sock");
+        let listener = UnixListener::bind(&socket).expect("bind fake daemon socket");
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for answer in [
+                None,
+                Some(Response::success_with_path("/run/x/1000".into())),
+            ] {
+                let (mut stream, _) = listener.accept().expect("accept client request");
+                let mut length = [0_u8; 4];
+                stream.read_exact(&mut length).expect("read request length");
+                let mut bytes = vec![0_u8; u32::from_be_bytes(length) as usize];
+                stream.read_exact(&mut bytes).expect("read request body");
+                requests.push(Request::from_ssz_bytes(&bytes).expect("decode client request"));
+                // `None`: an older daemon fails to decode and drops the stream.
+                if let Some(response) = answer {
+                    let response = response.as_ssz_bytes();
+                    stream
+                        .write_all(&(response.len() as u32).to_be_bytes())
+                        .expect("write response length");
+                    stream.write_all(&response).expect("write response body");
+                }
+            }
+            requests
+        });
+
+        let client =
+            DaemonClient::with_socket_path(&socket).with_io_timeout(Duration::from_secs(2));
+        let older = client.user_root_if_supported(1000, 1001);
+        let current = client.user_root_if_supported(1000, 1001);
+        let requests = server.join().expect("join fake daemon");
+        writeln!(
+            std::fs::OpenOptions::new().append(true).open(&log).expect("open client log"),
+            "older={older:?}\ncurrent={current:?}\nrequests={requests:?}"
+        )
+        .expect("append client log");
+        assert!(
+            matches!(older, Ok(None)),
+            "an older daemon reads as None: {older:?}; log={}",
+            log.display()
+        );
+        assert_eq!(
+            current.ok().flatten(),
+            Some(PathBuf::from("/run/x/1000")),
+            "the daemon's answer is the root; log={}",
+            log.display()
+        );
+        assert_eq!(
+            requests,
+            vec![Request::resolve_user_root(1000, 1001); 2],
+            "the request names the identity; log={}",
             log.display()
         );
     }

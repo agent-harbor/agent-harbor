@@ -1,0 +1,67 @@
+#+TITLE: The Settings tabs and the Motion segmented controls have no arrow-key navigation, and the tabs no panel linkage
+# cspell:ignore labelledby tabindex tablist
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =webui/app/src/pages/settings/SettingsPageView.tsx= (=SettingsPageView= tab =nav=, =GeneralSettings= Motion and Motion speed rows)
+  :spec: =specs/Design-System/WebUI/settings.md= SET-34 (Tabs), SET-19 (Segmented control / radio pills)
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  - Tabs (=SettingsPageView.tsx:248-261=): each tab is
+    =<button onClick=... class="tab" aria-selected={...} role="tab">=. There
+    is no =aria-controls=, no =id=, no =tabindex= management (every tab is a
+    Tab stop) and no keydown handler. The panels (=:264-305=) are bare
+    =<Show>= blocks with no =role="tabpanel"= or =aria-labelledby=.
+    =git grep -n "ArrowRight\|onKeyDown\|tabindex\|aria-controls\|tabpanel"=
+    on the file finds nothing.
+  - Motion and Motion speed (=:984-1022=): =<div class="segmented" role="radiogroup" aria-label="Motion">=
+    of =<button role="radio" aria-checked=... onClick=...>=. No roving
+    tabindex and no arrow-key handling: each segment is a Tab stop and
+    ←/→ do not move the choice.
+  - The Theme list on the same tab does it right: =ThemeList=
+    (=webui/app/src/components/common/ThemeList.tsx:111-130=) handles
+    ArrowDown/ArrowRight/Home/End with a roving tabindex.
+
+  Severity: medium. Keyboard and screen-reader users; each tab and segment is
+  its own Tab stop and arrows do nothing.
+
+* Expected
+
+  =settings.md:232-234= SET-34: "A =role="tablist"= container, =role="tab"=
+  items with =aria-selected= and =aria-controls=, roving tabindex with arrow
+  keys."
+
+  =settings.md:161-162= SET-19: "=role="radiogroup"= with =role="radio"=
+  items; arrow keys move the selection". SET-51 (=:281=) applies SET-19 to
+  the General tab's segmented rows.
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - =git show origin/agents:webui/app/src/pages/settings/SettingsPageView.tsx | sed -n 248,261p= and =sed -n 984,1022p=.
+
+* Related
+
+  - The same tab pattern without arrow keys in the Credentials view tabs
+    (=CredentialsManager.tsx:170-197=) is listed in the portal-and-admin
+    small-details issue of 2026-12-10.
+  - Other session's centre view switch issue (=the-centre-view-switch-tablist-has-no-arrow-key-navigation=) is the same defect on another component.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  - Test ideas (inferred from source, not run): render =Settings=, focus the
+    General tab, press ArrowRight; expect Voice focused and selected, and
+    only the selected tab to have =tabindex="0"=; each tab's =aria-controls=
+    names an element with =role="tabpanel"=. Focus Motion "On", press
+    ArrowRight; expect "Off" =aria-checked="true"=.

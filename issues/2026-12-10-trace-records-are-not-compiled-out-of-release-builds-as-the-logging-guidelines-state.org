@@ -1,0 +1,47 @@
+#+TITLE: trace! records are not compiled out of release builds, although Logging-Guidelines says they are
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =Cargo.toml= (=tracing= workspace dependency)
+  :severity: medium
+  :classification: DIFFERS
+  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :END:
+
+* Observed
+
+  The workspace declares =tracing = "0.1"= (Cargo.toml:1007@0abed1535a) with no
+  =release_max_level_*= or =max_level_*= feature. =git grep -n 'release_max_level\|max_level_'
+  origin/agents -- '*Cargo.toml'= finds nothing. Every =trace!= call site therefore stays in a
+  release binary and is filtered only at run time: =RUST_LOG=trace= enables it in a release
+  build. No CI or build check verifies the opposite.
+
+* Expected
+
+  specs/Logging-Guidelines.md@0abed1535a:
+  - :60 (§ TRACE) "compile-time disabled in release";
+  - :81 "TRACE logs are compiled out in release builds";
+  - :224 (§ Release Environment) "`trace` logs are eliminated at compile-time";
+  - :734 (§ Compile-Time Optimizations) "`trace!` macros are compiled out in release builds";
+  - :955 (§ Enforcement / CI Checks) "Build checks verify trace logs are compiled out in release".
+
+* Evidence
+
+  Code reading at 0abed1535a, unchanged at 61eecd26de; re-checked at 61eecd26de, code read,
+  not run. No test or CI check covers this. Fix idea: enable
+  =tracing/release_max_level_debug= on the workspace dependency and add a build check that a
+  release binary emits no TRACE under =RUST_LOG=trace=.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it: a build check (the CI check the spec's
+  § Enforcement asks for) that builds =ah= with the release profile, runs
+  =RUST_LOG=trace ah --version 2>&1 | grep TRACE=, and asserts no TRACE lines appear;
+  today TRACE lines appear. Linux and macOS release builds. Control: the same command on
+  a debug build prints TRACE lines, which passes today.

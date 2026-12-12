@@ -117,6 +117,7 @@ async fn spawn_test_server() -> (String, Arc<dyn SessionStore>, JoinHandle<()>) 
         ahr_event_writers: None,
         tray_metrics: None,
         fleet_balance: None,
+        fleet_remedy_events: Default::default(),
         multi_server_tray: None,
         servers_catalog_observer: None,
         task_context_files: std::sync::Arc::new(
@@ -647,6 +648,8 @@ fn event_type_name(event: &SessionEvent) -> &'static str {
         // The derived prevented-halts level the hub publishes (PHM-AREQ1).
         SessionEvent::PreventedHalts(_) => "PreventedHalts",
         SessionEvent::RunnerReport(_) => "RunnerReport",
+        SessionEvent::ProxyOverloadHold(_) => "ProxyOverloadHold",
+        SessionEvent::OverloadResume(_) => "OverloadResume",
         SessionEvent::SessionAccountHandoff(_) => "SessionAccountHandoff",
         SessionEvent::CommandHandedToPerson(_) => "CommandHandedToPerson",
         SessionEvent::CommandReturned(_) => "CommandReturned",

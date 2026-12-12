@@ -1,0 +1,48 @@
+#+TITLE: =ah voice rebuild-dictionary= only prints the vocabulary and rebuilds nothing
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/voice.rs= (=run_rebuild_dictionary=, =run_correct=)
+  :spec: =specs/CLI/voice.md= § ah voice rebuild-dictionary, lines 41-48 @0abed1535a
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =run_rebuild_dictionary= (=crates/ah-cli/src/voice.rs:1177-1198@0abed1535a=)
+  opens =.ah/semantic-index.db=, reads =vocabulary()=, prints
+  "Domain vocabulary: N terms" and the first 20 terms, and returns. It writes
+  nothing: no acronym expansions, phonetic forms, n-gram index or cached
+  dictionary. =run_correct= (=voice.rs:1147-1175=) builds a fresh
+  =DomainErrorCorrector= from the raw vocabulary on every call, so there is no
+  dictionary for this command to rebuild.
+
+* Expected
+
+  =specs/CLI/voice.md:44-47@0abed1535a=: "Rebuild the domain dictionary from the
+  Semantic Index vocabulary." =specs/Voice-Transcription.md:229-239= § Building
+  the Domain Dictionary: extract terms, add acronyms, generate phonetic
+  representations, build the n-gram index, "Cache the dictionary for fast lookup
+  during correction."
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Inferred from code reading: =git show origin/agents:crates/ah-cli/src/voice.rs | sed -n '1147,1198p'=.
+
+* Related
+
+  - =2026-12-10-ah-voice-transcribe-and-ah-voice-voices-ignore-the-users-voice-configuration.org= (this audit).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Run =ah voice rebuild-dictionary= in a repository with a semantic index and
+  compare the file tree under =.ah/= before and after: nothing changes.

@@ -525,6 +525,7 @@
     - [X] Extend =crates/ah-org-context/src/lib.rs= with =AutonomyMode= and =CircuitBreakerPolicy= (=daily_ceiling_usd=, =monthly_ceiling_usd=, =min_consensus_vendors=, =escalation_target_role=).
     - [X] Wire =autonomy_mode = "zero-human"= through =crates/ah-cli/src/auto_answer.rs= and =crates/ah-rest-server/= so clarifying questions leave the human Inbox: =question_automation.mode= is read from the merged configuration (=auto_answer::question_automation_mode_from_config=), travels on the task request (=manager.questionAutomation=), and =oracle-consensus= widens the auto-answer set to cover =questions= in both the CLI and the server (=QuestionAutomationMode::apply_to=, =ManagerRequest::effective_auto_answer=); when the mode replaces an explicit =--auto-answer= choice that did not cover =questions= (for example =none=), =ah task= logs a warning (=auto_answer::question_mode_override_notice=). =auto_answer::route_blocking_question= is the pure decision (human Inbox, Manager, or oracle consensus with the =min_review_vendors= count). The Manager Agent answers the question the mode has taken out of the Inbox.
     - [X] The circuit-breaker policy evaluation over a caller-supplied spent-so-far amount, with no ledger: =CircuitBreakerPolicy::evaluate= and =admit_spend_proposal= (armed / tripped / unlimited) and =OrgContext::circuit_breaker_status=, =circuit_breaker_escalation_chain= and =circuit_breaker_escalation_people= (the =spend.approve= chain).
+    - [X] Refuse a workspace with a breaker ceiling and nobody reachable on its =spend.approve= (else =default=) chain, whatever its autonomy mode (the operator's decision of 2026-11-29, Spend Circuit-Breakers M7-2 (a); round O, 2026-12-09): =OrgContext::with_governance_from_config= returns =Governance { key: "org.escalation.spend.approve", .. }=, and reachability is =OrgContext::circuit_breaker_first_reachable=, which the trip page also reads.
 
 *** Verification
     - test_name: test_zero_human_template_routes_questions_to_oracle_consensus
@@ -541,6 +542,14 @@
       file: crates/ah-org-context/src/lib.rs
       description: Verifies the fail-closed governance loading rules, the defaults for a zero-human workspace and the monthly ceiling falling back to the first spend.approve approver's envelope
       status: passed
+
+    - test_name: a_capped_workspace_with_nobody_reachable_on_its_spend_approve_chain_is_refused
+      file: crates/ah-org-context/src/lib.rs
+      description: Verifies that a department-owner workspace with a breaker ceiling is refused at org.escalation.spend.approve when its chain is missing, held by nobody, or held only by people bound to no account, and that the monthly option and the [org.spend] envelope count as ceilings (round O)
+      status: passed
+      vacuity_guard: The reachable workspace loads in the department-owner mode with a daily ceiling of 50 and first reachable person fiona/acct-f, and each refusal's reason names its case.
+      negative_control: Each refused workspace loads once its ceiling is removed (no ceiling, nobody reachable), and an unlimited envelope is no ceiling.
+      falsifying_mutation: Restoring the zero-human guard (zero_human && capped && ...) lets the department-owner cases load; reading reachability without the account lets the nobody-bound case load; dropping the ceiling condition refuses the uncapped controls.
 
     - test_name: oracle_consensus_never_routes_to_the_human_inbox
       file: crates/ah-cli/src/auto_answer.rs
@@ -642,7 +651,39 @@
     =ah-domain-types=, =ah-rest-api-contract=, =ah-cli= and =ah-extensions=, and
     =rustfmt= over the changed files, are clean.
 
+    Round O (2026-12-09, carried out by the Spend Circuit-Breakers campaign on
+    the operator's decision M7-2 (a) of 2026-11-29, relayed by fm-mgr;
+    =issues/2026-11-29-a-capped-workspace-with-no-reachable-spend-approve-chain-is-not-refused.org=):
+    after the ceilings are parsed, =with_governance_from_config= refuses a
+    policy with a ceiling (=daily_ceiling_usd= or =monthly_ceiling_usd=
+    =Some=, the =[org.spend]= envelope fallback included) when
+    =circuit_breaker_first_reachable= is =None=; the zero-human "no chain"
+    check stays first and still applies without a ceiling. Reachability has
+    one definition: =OrgContext::paging_account= (the first of a person's
+    =ah-user-ids=) and =circuit_breaker_first_reachable= (the first person of
+    =circuit_breaker_escalation_people= with one); the server's
+    =TripEscalation::of= reads =paging_account= instead of its own lookup. The
+    error reason names the case (no chain; the chain's roles held by nobody;
+    nobody holding them bound to an account). The trip page's no-recipient
+    branch is not reached by a resolving workspace and is reduced to one
+    =warn= line. Fixtures that resolve a template with a ceiling now seat a
+    person bound to an account on its chain (=seat_bound_trustee= in the
+    =ah-org-context= tests, =seat_bound_person= in the =ah-cli= workspace
+    tests, and the =sdk_budget= and =workspace_org_chart= server fixtures).
+
 *** Spec Changes
+    - spec: specs/Workspace-Templates.md, specs/Spend-Circuit-Breakers.md
+      sections: Workspace Templates § "How the Zero-Human Keys Are Consumed" (the 2026-11-29 note's last sentence; the fail-closed paragraph's ceiling rule and what "reachable" means); Spend § "Workspace-Template Circuit Breaker" item 10, "Nobody to page"
+      summary: Round O, the operator's answer M7-2 (a) of 2026-11-29 (relayed by fm-mgr) carried out: a workspace with a breaker ceiling (either option, or the [org.spend] envelope standing in for the monthly one) and no reachable spend.approve (or default) chain is refused when its configuration is resolved, whatever its autonomy mode, so its org-chart answers 422 and every dispatch into it 500. Reachable is the question's own definition ("no chain (or nobody in its chain bound to an account)", operator-questions-2026-11-28.md M7-2): a person who holds a role of the chain and is bound to an account (ah-user-ids).
+      commits: 251dfd6a992
+      approval: approved 2026-11-29 by ZK (relayed by fm-mgr)
+
+    - spec: specs/Workspace-Templates.md, specs/CLI/workspace.md
+      sections: Workspace Templates § "How the Zero-Human Keys Are Consumed" (the "Pending the operator's review" paragraph); CLI § "ah workspace org-chart" (a newly initialized workspace's chart, the refusal list)
+      summary: Round O implementer decisions under M7-2 (a), and the questions it leaves open. Decided by the implementer: the refusal's error is at org.escalation.spend.approve and its reason names one of three cases (no chain; the chain's roles held by nobody; nobody holding them bound to an account); the CLI page states that a workspace newly initialized from a template with a ceiling is refused until a bound person holds a role of its chain. Consequence of the decision, for the operator's attention: a template declares roles and no people, so five of the six shipped templates (solo-full-company, finance-and-legal, engineering-department, zero-human-company, zero-human-maintainer; marketing-and-docs has no ceiling) are refused when applied, and no command seats a person: today the only way is a hand-written [[org.people]] entry with ah-user-ids in .agents/workspace.toml or the workspace's database configuration layer. Open, not decided: (1) seating at init and apply: (a) ah workspace init --template and the template apply take the approver's person and account and seat them, refusing a capped template without one; (b) they ask for the approver interactively (the CLI prompt, the WebUI picker's form) and the workspace stays refused if none is given; (c) nothing is seated, and the org-chart's 422 names what is missing. (2) existing capped workspaces that the rule now refuses: (a) no migration, the next org-chart request or dispatch reports the refusal; (b) the server reports each refused workspace once to the organization's administrators (a log line or a notification) when it first resolves it.
+      commits: 251dfd6a992
+      approval: pending
+
     - spec: specs/Workspace-Templates.md
       sections: How =zero-human= Mode Adapts the Workspace Lifecycle (new subsection "How the Zero-Human Keys Are Consumed")
       summary: Records which configuration keys feed =CircuitBreakerPolicy= and the question-automation mode, the =unlimited= / =armed= / =tripped= states and the trip rule (=spent >= ceiling=, a zero ceiling is exhausted, invalid amounts trip), the fail-closed loading rules, and that the policy is a projection owned apart from the Spend plan's ledger.

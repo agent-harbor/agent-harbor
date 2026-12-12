@@ -529,6 +529,7 @@ fn params() -> CaptureSessionParams {
         associated_account: None,
         llm_policy: None,
         continues_native_session: None,
+        forked_from: None,
         manager_feed: None,
         selection_strategy: None,
         prefix_normalization: None,

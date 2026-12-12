@@ -1,0 +1,71 @@
+#+TITLE: The GUI spec names spawn variables (AH_GUI_PARENT_PID, AH_LOG_FORMAT, AH_CLI_PATH) that the app does not set or read and nothing consumes
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/Agent-Harbor-GUI.md, electron-app/src/main/ah-webui-subprocess.ts
+  :kind: stale
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Agent-Harbor-GUI.md vs electron-app/src/main/ah-webui-subprocess.ts
+  :END:
+
+* Observed
+  specs/Agent-Harbor-GUI.md § "Process Discovery and Spawning" (lines 88-109@0abed1535a):
+
+  - item 3, Binary Resolution: "Bundled ... PATH Fallback ... *Development*: Use
+    =AH_CLI_PATH= environment variable if set";
+  - item 5, Environment Variables: "Set =AH_GUI_PARENT_PID= to allow CLI to detect
+    GUI context"; "Set =AH_LOG_FORMAT=json= for structured log parsing";
+  - item 6, Output Handling: "Parse JSON log lines for status updates"; "Buffer
+    output for crash diagnostics".
+
+  The code does none of it:
+
+  - =getAhBinaryPath= (electron-app/src/main/ah-webui-subprocess.ts:288@0abed1535a)
+    resolves packaged =resources/cli/ah=, then =AH_BINARY= (line 298), then
+    =dist-electron/cli/ah=, then =$CARGO_TARGET_DIR/{release,debug}/ah=, then
+    =ah= on =PATH=. =AH_CLI_PATH= is not read, and the order differs (the
+    development override comes before the PATH fallback and two cargo
+    locations are tried).
+  - =startAhWebui= builds the child environment as ={ ...process.env }= minus
+    =AH_WEBUI_DIR= in packaged builds (line 454) and spawns
+    =ah webui --host 127.0.0.1= (line 460): no =AH_GUI_PARENT_PID=, no
+    =AH_LOG_FORMAT=.
+  - stdout and stderr are only =console.log=ged line by line (lines 466-472); no
+    JSON is parsed and nothing is buffered for diagnostics.
+  - No Rust code reads either variable: =rg -n 'AH_GUI_PARENT_PID|AH_LOG_FORMAT'=
+    over the whole checkout (excluding specs/ and milestones/) finds only
+    ide-plugins/vscode/src/daemon-discovery.ts:337-338 (=autoStartDaemon=),
+    which sets them for its own spawn; =rg AH_CLI_PATH= finds only the spec.
+
+* Expected
+  The spec describes what the app passes to the process it starts and how a
+  developer overrides the binary. A reader following it sets =AH_CLI_PATH= and
+  gets the bundled or cargo binary instead, or expects =ah= to detect a GUI
+  parent through a variable no code reads.
+
+* Evidence
+  Inferred from reading at 0abed1535a; nothing was run. Read
+  =getAhBinaryPath= and =startAhWebui= in ah-webui-subprocess.ts and searched
+  the tree with the =rg= patterns above. Unchanged at origin/agents e7c6710207.
+
+* Suggested direction
+  Rewrite items 3, 5 and 6 to what the app does (=AH_BINARY=, the five-step
+  order, plain logging), or drop them with the rest of the section's
+  =ah webui=-as-server description that the related issue already asks to
+  rewrite. If a GUI-context signal is wanted, specify who reads it first.
+
+* Related
+  - issues/2026-10-22-the-gui-spec-still-describes-ah-webui-as-a-server-the-app-stops-on-quit.org
+    (same section; covers readiness and shutdown, not these variables).
+  - ide-plugins/vscode/src/daemon-discovery.ts (sets both variables, also unread).
+
+* Confirmation
+  Not yet confirmed. Test idea: a unit test in
+  electron-app/src/main/__tests__/ah-webui-subprocess.test.ts that stubs
+  =child_process.spawn=, calls =startAhWebui()= with no PID file, and asserts the
+  env passed to =spawn= (today: no =AH_GUI_PARENT_PID=, no =AH_LOG_FORMAT=); and
+  one that sets =AH_CLI_PATH=/tmp/x= with =app.isPackaged=false= and asserts
+  =getAhBinaryPath()= returns it (today: it does not). Exact comparison; all
+  platforms.

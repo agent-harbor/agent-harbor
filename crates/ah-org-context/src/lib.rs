@@ -1562,10 +1562,13 @@ impl OrgContext {
     /// The escalation target is the last role of that chain.
     ///
     /// **Fail-closed.** An unknown autonomy or question-automation mode, a
-    /// negative or non-numeric ceiling, a `min_review_vendors` below 1, and a
+    /// negative or non-numeric ceiling, a `min_review_vendors` below 1, a
     /// `zero-human` workspace that selects a question mode other than
-    /// `oracle-consensus` or declares no `spend.approve` escalation chain (so
-    /// nobody could be paged on a trip) are all errors.
+    /// `oracle-consensus` or declares no `spend.approve` escalation chain, and
+    /// a workspace of either mode with a ceiling whose `spend.approve` (else
+    /// `default`) chain has nobody reachable
+    /// ([`circuit_breaker_first_reachable`](Self::circuit_breaker_first_reachable)
+    /// is `None`, so a trip would page nobody) are all errors.
     pub fn with_governance_from_config(
         mut self,
         config: &serde_json::Value,
@@ -1643,6 +1646,24 @@ impl OrgContext {
             min_consensus_vendors,
             escalation_target_role,
         };
+        // A breaker that can trip must have someone its trip pages, whatever
+        // the autonomy mode (the operator's decision of 2026-11-29, Spend
+        // Circuit-Breakers M7-2 (a)): a ceiling (either option, or the
+        // `[org.spend]` envelope standing in for the monthly one) with nobody
+        // reachable on the `spend.approve` chain is refused here, so the trip
+        // page always finds a recipient.
+        let capped = circuit_breaker.daily_ceiling_usd.is_some()
+            || circuit_breaker.monthly_ceiling_usd.is_some();
+        if capped && self.circuit_breaker_first_reachable().is_none() {
+            return Err(governance_error(
+                "org.escalation.spend.approve",
+                format!(
+                    "a workspace with a spend ceiling needs a person to page when its breaker \
+                     trips, and {}",
+                    self.circuit_breaker_unreachable_reason()
+                ),
+            ));
+        }
         self.governance = Some(Governance {
             template,
             autonomy_mode,
@@ -1692,6 +1713,57 @@ impl OrgContext {
     /// [`circuit_breaker_escalation_chain`](Self::circuit_breaker_escalation_chain).
     pub fn circuit_breaker_escalation_people(&self) -> Vec<&str> {
         self.escalation_people(RequestCategory::SpendApprove)
+    }
+
+    /// The account a page to `person_id` is delivered to: the first of the
+    /// person's `ah_user_ids` (`ah-user-ids`). `None` when the roster has no
+    /// such person or the person is bound to no account, so a page cannot
+    /// reach them.
+    pub fn paging_account(&self, person_id: &str) -> Option<&str> {
+        self.people
+            .iter()
+            .find(|person| person.id == person_id)?
+            .ah_user_ids
+            .as_ref()?
+            .first()
+            .map(String::as_str)
+    }
+
+    /// The person a breaker trip pages, and the account it is delivered to:
+    /// the first of [`circuit_breaker_escalation_people`](Self::circuit_breaker_escalation_people),
+    /// in chain order, with a [`paging_account`](Self::paging_account) ("first
+    /// reachable wins", `specs/Organizational-Context.md` §"[escalation]").
+    /// `None` when the `spend.approve` (else `default`) chain is empty, when
+    /// nobody holds its roles, or when nobody holding them is bound to an
+    /// account. The trip page (`ah-rest-server`'s `TripEscalation`) and the
+    /// fail-closed rule of [`with_governance_from_config`](Self::with_governance_from_config)
+    /// both read reachability from here.
+    pub fn circuit_breaker_first_reachable(&self) -> Option<(&str, &str)> {
+        self.circuit_breaker_escalation_people()
+            .into_iter()
+            .find_map(|person| Some((person, self.paging_account(person)?)))
+    }
+
+    /// Why nobody can be paged on a trip, when
+    /// [`circuit_breaker_first_reachable`](Self::circuit_breaker_first_reachable)
+    /// is `None`: one of its three cases, named for the configuration error.
+    fn circuit_breaker_unreachable_reason(&self) -> String {
+        let chain = self.circuit_breaker_escalation_chain();
+        if chain.is_empty() {
+            return "there is no spend.approve escalation chain and no default chain".to_string();
+        }
+        let people = self.circuit_breaker_escalation_people();
+        if people.is_empty() {
+            return format!(
+                "no person in [org.people] holds a role of the spend.approve chain ({})",
+                chain.join(", ")
+            );
+        }
+        format!(
+            "no person holding a role of the spend.approve chain ({}) is bound to an account \
+             (ah-user-ids)",
+            people.join(", ")
+        )
     }
 }
 
@@ -2871,6 +2943,29 @@ roles = ["r1"]
         config
     }
 
+    /// Seat a person bound to an account (`acct-trustee`) in the last role of
+    /// `config`'s `spend.approve` (else `default`) chain. A template declares
+    /// roles, not people, so the configuration `template_workspace_config`
+    /// reproduces has nobody a breaker trip could page, and every shipped
+    /// template with a ceiling is refused until someone is seated
+    /// (`OrgContext::with_governance_from_config`, Spend Circuit-Breakers
+    /// M7-2 (a)).
+    pub(crate) fn seat_bound_trustee(config: &mut Value) {
+        let escalation = &config["org"]["escalation"];
+        let chain = escalation
+            .get("spend.approve")
+            .and_then(Value::as_array)
+            .filter(|chain| !chain.is_empty())
+            .or_else(|| escalation.get("default").and_then(Value::as_array))
+            .expect("the configuration has a spend.approve or default chain");
+        let role = chain.last().and_then(Value::as_str).expect("a role id").to_string();
+        let trustee = json!({ "id": "trustee", "roles": [role], "ah-user-ids": ["acct-trustee"] });
+        match config["org"].get_mut("people").and_then(Value::as_array_mut) {
+            Some(people) => people.push(trustee),
+            None => config["org"]["people"] = json!([trustee]),
+        }
+    }
+
     /// Build the governed context from a workspace configuration value.
     fn governed(config: &Value) -> Result<OrgContext, OrgContextError> {
         let org: ah_config_types::org::OrgConfig =
@@ -2880,7 +2975,8 @@ roles = ["r1"]
 
     #[test]
     fn test_zero_human_template_routes_questions_to_oracle_consensus() {
-        let config = template_workspace_config("zero-human-company", &[]);
+        let mut config = template_workspace_config("zero-human-company", &[]);
+        seat_bound_trustee(&mut config);
         let ctx = governed(&config).expect("the shipped zero-human-company template governs");
 
         // The autonomy mode and the question mode the template configures.
@@ -2937,11 +3033,10 @@ roles = ["r1"]
 
         // Vacuity guard: the vendor count is READ from the configuration - a
         // `--set` override of the template option changes it.
-        let five = governed(&template_workspace_config(
-            "zero-human-company",
-            &[("min_review_vendors", "5")],
-        ))
-        .expect("override governs");
+        let mut five =
+            template_workspace_config("zero-human-company", &[("min_review_vendors", "5")]);
+        seat_bound_trustee(&mut five);
+        let five = governed(&five).expect("override governs");
         assert_eq!(
             five.circuit_breaker_policy().expect("policy").min_consensus_vendors,
             5
@@ -2949,8 +3044,9 @@ roles = ["r1"]
 
         // Negative control: a department-owner template is not zero-human, so
         // its questions stay with the Manager / human and nothing is forced.
-        let owner = governed(&template_workspace_config("solo-full-company", &[]))
-            .expect("department-owner governs");
+        let mut owner = template_workspace_config("solo-full-company", &[]);
+        seat_bound_trustee(&mut owner);
+        let owner = governed(&owner).expect("department-owner governs");
         assert_eq!(owner.autonomy_mode(), AutonomyMode::DepartmentOwner);
         assert_eq!(
             owner.question_automation_mode(),
@@ -2993,10 +3089,11 @@ roles = ["r1"]
     #[test]
     fn test_spend_circuit_breaker_trips_and_escalates_on_envelope_exhaustion() {
         let mut config = template_workspace_config("zero-human-company", &[]);
-        // The template declares roles, not people; seat a trustee so the chain
-        // resolves to a person who can be paged.
+        // The template declares roles, not people; seat a trustee bound to an
+        // account so the chain resolves to a person who can be paged.
         config["org"]["people"] = json!([
-            { "id": "dana", "name": "Dana Trustee", "roles": ["human_trustee"] }
+            { "id": "dana", "name": "Dana Trustee", "roles": ["human_trustee"],
+              "ah-user-ids": ["acct-dana"] }
         ]);
         let ctx = governed(&config).expect("governs");
         let policy = ctx.circuit_breaker_policy().expect("policy").clone();
@@ -3191,6 +3288,7 @@ roles = ["r1"]
         let config = json!({
             "org": {
                 "roles": [{ "id": "founder", "grants": ["*"] }],
+                "people": [{ "id": "zed", "roles": ["founder"], "ah-user-ids": ["acct-zed"] }],
                 "escalation": { "spend.approve": ["founder"] },
             },
             "workspace_template": { "name": "solo" },
@@ -3225,6 +3323,7 @@ roles = ["r1"]
         // No governance keys: department-owner, Manager, unlimited breaker.
         let org: ah_config_types::org::OrgConfig = serde_json::from_value(json!({
             "roles": [{ "id": "founder", "grants": ["*"] }],
+            "people": [{ "id": "zed", "roles": ["founder"], "ah-user-ids": ["acct-zed"] }],
             "escalation": { "spend.approve": ["founder"] },
             "spend": { "founder": { "monthly-usd": 500 } },
         }))
@@ -3290,6 +3389,147 @@ roles = ["r1"]
                 "{bad}: {err:?}"
             );
         }
+    }
+
+    /// A `department-owner` workspace configuration with a `finance` role on
+    /// the `spend.approve` chain, the given people, escalation and template
+    /// options (`extensions.t.options`), as the server resolves it.
+    fn owner_workspace(people: Value, escalation: Value, options: Value) -> Value {
+        json!({
+            "org": {
+                "roles": [
+                    { "id": "finance", "grants": ["spend.approve"] },
+                    { "id": "engineer", "grants": ["task.create"] }
+                ],
+                "people": people,
+                "escalation": escalation,
+            },
+            "workspace_template": { "name": "t", "autonomy_mode": "department-owner" },
+            "extensions": { "t": { "options": options } },
+        })
+    }
+
+    /// Spend Circuit-Breakers M7-2 (a), decided 2026-11-29: a workspace with
+    /// a breaker ceiling and nobody reachable on its `spend.approve` (else
+    /// `default`) chain is refused whatever its autonomy mode, in each of the
+    /// three ways the trip page could find nobody: no chain, the chain's roles
+    /// held by nobody, nobody holding them bound to an account.
+    #[test]
+    fn a_capped_workspace_with_nobody_reachable_on_its_spend_approve_chain_is_refused() {
+        let bound = json!([
+            { "id": "fiona", "roles": ["finance"], "ah-user-ids": ["acct-f"] },
+            { "id": "eve", "roles": ["engineer"], "ah-user-ids": ["acct-e"] }
+        ]);
+        let unbound = json!([
+            { "id": "fiona", "roles": ["finance"] },
+            { "id": "frank", "roles": ["finance"], "ah-user-ids": [] },
+            { "id": "eve", "roles": ["engineer"], "ah-user-ids": ["acct-e"] }
+        ]);
+        let only_engineers = json!([
+            { "id": "eve", "roles": ["engineer"], "ah-user-ids": ["acct-e"] }
+        ]);
+        let chain = json!({ "spend.approve": ["finance"] });
+        let daily = json!({ "daily_spend_cap_usd": 50 });
+
+        // Positive control and vacuity guard: the reachable workspace loads,
+        // in the department-owner mode, with a ceiling the rule applies to.
+        let reachable = OrgContext::from_workspace_config(&owner_workspace(
+            bound.clone(),
+            chain.clone(),
+            daily.clone(),
+        ))
+        .expect("a capped workspace with a reachable chain loads");
+        assert_eq!(reachable.autonomy_mode(), AutonomyMode::DepartmentOwner);
+        assert_eq!(
+            reachable.circuit_breaker_policy().expect("policy").daily_ceiling_usd,
+            Some(50.0)
+        );
+        assert_eq!(
+            reachable.circuit_breaker_first_reachable(),
+            Some(("fiona", "acct-f"))
+        );
+        // The `default` chain stands in for a missing `spend.approve` one.
+        let via_default = OrgContext::from_workspace_config(&owner_workspace(
+            bound.clone(),
+            json!({ "default": ["finance"] }),
+            daily.clone(),
+        ))
+        .expect("the default chain reaches fiona");
+        assert_eq!(
+            via_default.circuit_breaker_first_reachable(),
+            Some(("fiona", "acct-f"))
+        );
+
+        let cases = [
+            (
+                "no chain",
+                owner_workspace(bound.clone(), json!({}), daily.clone()),
+                "no spend.approve escalation chain and no default chain",
+            ),
+            (
+                "roles held by nobody",
+                owner_workspace(only_engineers.clone(), chain.clone(), daily.clone()),
+                "no person in [org.people] holds a role of the spend.approve chain (finance)",
+            ),
+            (
+                "nobody bound",
+                owner_workspace(unbound.clone(), chain.clone(), daily.clone()),
+                "no person holding a role of the spend.approve chain (fiona, frank) is bound to \
+                 an account",
+            ),
+        ];
+        for (case, config, reason_part) in cases {
+            let refused = OrgContext::from_workspace_config(&config);
+            match &refused {
+                Err(OrgContextError::Governance { key, reason }) => {
+                    assert_eq!(key, "org.escalation.spend.approve", "{case}");
+                    assert!(reason.contains(reason_part), "{case}: {reason}");
+                }
+                other => panic!("{case}: expected the governance refusal, got {other:?}"),
+            }
+            // Negative control: the same workspace without a ceiling loads,
+            // so the refusal is the ceiling's, not the roster's.
+            let mut uncapped = config.clone();
+            uncapped["extensions"]["t"]["options"] = json!({});
+            let ctx = OrgContext::from_workspace_config(&uncapped)
+                .unwrap_or_else(|error| panic!("{case} without a ceiling loads: {error}"));
+            let policy = ctx.circuit_breaker_policy().expect("policy");
+            assert_eq!(
+                (policy.daily_ceiling_usd, policy.monthly_ceiling_usd),
+                (None, None),
+                "{case}"
+            );
+            assert_eq!(ctx.circuit_breaker_first_reachable(), None, "{case}");
+        }
+
+        // A monthly ceiling counts as well, whether an option or the first
+        // approver's `[org.spend]` envelope standing in for it.
+        let monthly = owner_workspace(
+            unbound.clone(),
+            chain.clone(),
+            json!({ "monthly_spend_cap_usd": 900 }),
+        );
+        assert!(matches!(
+            OrgContext::from_workspace_config(&monthly),
+            Err(OrgContextError::Governance { ref key, .. }) if key == "org.escalation.spend.approve"
+        ));
+        let mut envelope = owner_workspace(unbound, chain.clone(), json!({}));
+        envelope["org"]["spend"] = json!({ "finance": { "monthly-usd": 300 } });
+        assert!(matches!(
+            OrgContext::from_workspace_config(&envelope),
+            Err(OrgContextError::Governance { ref key, .. }) if key == "org.escalation.spend.approve"
+        ));
+        envelope["org"]["people"] = bound;
+        let ctx = OrgContext::from_workspace_config(&envelope).expect("reachable envelope loads");
+        assert_eq!(
+            ctx.circuit_breaker_policy().expect("policy").monthly_ceiling_usd,
+            Some(300.0),
+            "the envelope is the monthly ceiling the rule applies to"
+        );
+        // An unlimited envelope is no ceiling: nothing can trip, so it loads.
+        envelope["org"]["spend"] = json!({ "finance": { "monthly-usd": "unlimited" } });
+        envelope["org"]["people"] = only_engineers;
+        assert!(OrgContext::from_workspace_config(&envelope).is_ok());
     }
 
     // -----------------------------------------------------------------------

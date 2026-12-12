@@ -1,0 +1,95 @@
+#+TITLE: The prevented-halts spec still describes a leafless publication and unrecorded sources
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 421bab188b
+  :area: =specs/Prevented-Halts-Metric.md= (§ "Counting Methodology", § "Implementation Status" / "Per source"), =crates/ah-analytics/src/prevented_halts.rs= (=SessionPreventedHalts::publication=)
+  :spec: =specs/Prevented-Halts-Metric.md= § "Counting Methodology" and § "Implementation Status"
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-top-7, spec-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The spec contradicts itself in two places, and in both the older text is
+  the one the code no longer matches.
+
+  - Wire shape. § "Counting Methodology", "Where the fold runs"
+    (specs/Prevented-Halts-Metric.md:333-335@455b51665) says the count is
+    published as =SessionEvent::PreventedHalts { count, timestamp }=.
+    § "Publication of the leaves" (:296) and the implementation table (:358)
+    say =SessionEvent::PreventedHalts { count, leaves, timestamp }=. The code
+    publishes the leaves: =SessionPreventedHalts::publication= builds
+    =SessionEvent::prevented_halts(leaves, timestamp)= from the non-zero
+    leaves (crates/ah-analytics/src/prevented_halts.rs:911-919@455b51665).
+  - Source status. "Per source" (:444-456) still says credential rotation is
+    "only =warn!=-logged" ("Work: emit it as a typed, recorded event"),
+    rate-limit absorption "only logs it", the dispatcher restart "needs a
+    recorded event", and anti-halting needs a resume-confirmed event. All four
+    are recorded today and are what =PreventedHaltsDerivation::episode_of=
+    reads (prevented_halts.rs:517-610):
+    - =SessionEvent::proxy_credential_rotated= in
+      crates/llm-api-proxy/src/proxy.rs:5971;
+    - =proxy_rate_limit_absorbed= / =_pair= in crates/ah-tui/src/record.rs:3192-3199;
+    - =dispatcher_restarted= in crates/loop-driver-poc/src/loop_driver.rs:176;
+    - =AntiHaltingResumeConfirmed= in crates/ah-agents/src/command_trace_bridge.rs:1611.
+
+* Expected
+
+  One description per fact. The spec's own later text (:296, :358, and the
+  "Recording gaps (M7 D2)" section at :382-440, which treats the absorbed hold
+  and the rotation as recorded events) is the current one. Proposed: change
+  :334 to ={ count, leaves, timestamp }= and rewrite "Per source" as the
+  status of each source (implemented, with the producer named), keeping only
+  the rotation reason gap (:433-440) as open work.
+
+* Evidence
+
+  Inferred from reading the specifications and the code at =agents=
+  455b516656 (line numbers without a commit suffix refer to it); nothing
+  was built or run. =specs/Prevented-Halts-Metric.md=,
+  =crates/ah-analytics/src/prevented_halts.rs=,
+  =crates/llm-api-proxy/src/proxy.rs= and =crates/ah-tui/src/record.rs=
+  changed between 421bab188b and 455b516656; the finding also holds at
+  421bab188b, at other lines: the spec has
+  =SessionEvent::PreventedHalts { count, timestamp }= at :313 beside
+  ={ count, leaves, timestamp }= at :275 and :337, and the same "Per
+  source" text at :421-431; =SessionPreventedHalts::publication= builds the
+  leaves (prevented_halts.rs:843@421bab188b); the producers are at
+  proxy.rs:5741, record.rs:3150-3157, loop_driver.rs:176 and
+  command_trace_bridge.rs:1546 (all @421bab188b).
+
+  =git grep -n 'count, timestamp }' origin/agents -- specs/Prevented-Halts-Metric.md=
+  finds :334; =git grep -n 'proxy_credential_rotated(' origin/agents -- crates/llm-api-proxy=
+  finds the producer the "Per source" list says does not exist.
+
+* Related
+
+  - issues/2026-11-10-credential-rotation-never-reaches-a-rest-sessions-trace.org
+    (open; the rotation event does not reach REST sessions, a separate defect)
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it: this is a contradiction
+  between two passages, so the demonstration asserts the code against the
+  older passage. A unit test in =crates/ah-analytics= (beside the existing
+  =prevented_halts.rs= tests) folds one credential-rotation episode, takes
+  =SessionPreventedHalts::publication= and asserts the wire shape the
+  "Where the fold runs" passage states, ={ count, timestamp }= with no
+  =leaves=: it fails, because the publication carries the non-zero leaves,
+  which is the shape :296 and :358 state. For "Per source", one assertion
+  per source: =PreventedHaltsDerivation::episode_of= returns an episode for
+  =SessionEvent::proxy_credential_rotated=,
+  =proxy_rate_limit_absorbed=, =dispatcher_restarted= and
+  =AntiHaltingResumeConfirmed= events, each of which "Per source" says is
+  not recorded.
+
+  Control: =episode_of= returns =None= for an event that is not a prevented
+  halt (for example a plain tool-call event), and an empty fold publishes a
+  count of zero with no leaves, both as specified. The fix is a text change
+  (one description per fact); a doc check that
+  =git grep -n 'count, timestamp }' -- specs/Prevented-Halts-Metric.md=
+  returns nothing confirms it. Platform-independent.

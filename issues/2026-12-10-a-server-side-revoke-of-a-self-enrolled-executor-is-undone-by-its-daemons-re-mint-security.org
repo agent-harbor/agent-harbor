@@ -1,0 +1,138 @@
+#+TITLE: A server-side revoke of a self-enrolled or declared executor is undone by its daemon's re-mint, under the same id and with its team shares
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ daf6460d2b
+  :area: crates/ah-rest-server/src/handlers/executor_enrollment.rs, crates/ah-local-db/src/enrollment.rs, crates/ah-local-db/src/executor_team_authorizations.rs, crates/ah-cli/src/fleet/mod.rs, crates/ah-cli/src/server/enrollment_pool.rs
+  :kind: divergence
+  :severity: medium
+  :source: tm-ah-relay, threat-model audit, 2026-12-10
+  :class: security
+  :spec: specs/Executor-Enrollment.md §2.4.1
+  :END:
+
+* Observed
+
+  Actor: a revoked device, meaning a self-enrolled (=auto=) or declared
+  executor that an owner or admin revoked because it is lost, compromised or
+  should leave. Gain: within seconds it is back under the same executor id. It
+  is again a placement target for its owner's sessions and for every team it
+  was shared with, and so receives their commands and credential grants.
+
+  Hub side:
+  - Revoke only sets =issued_svids.revoked_at=
+    (=crates/ah-rest-server/src/handlers/executor_enrollment.rs:1374@daf6460d2b=,
+    then =crates/ah-local-db/src/enrollment.rs:519-521@daf6460d2b=).
+    No tombstone or "revoked device" record is written.
+  - =self_enroll= refuses only while a *valid* SVID is outstanding
+    (=executor_enrollment.rs:936-987=, =latest_valid_svid_in_org=, whose query
+    requires =revoked_at IS NULL AND expires_at > ?=,
+    =ah-local-db/src/enrollment.rs:586-594=), so after a revoke the device's
+    next self-enroll mints a new SVID for the same executor id.
+  - Team authorizations are only ever added in production
+    (=executor_enrollment.rs:1304=). =ExecutorTeamAuthorizationStore::revoke_on=
+    (=ah-local-db/src/executor_team_authorizations.rs:130=) has only test
+    callers. Placement joins on the stable executor id, so the shares carry
+    over to the re-minted identity.
+
+  Device side:
+  - The per-user daemon's pool installs revocation recovery
+    (=crates/ah-cli/src/daemon/runtime.rs:3898=; the comment at
+    =crates/ah-cli/src/fleet/mod.rs:1578-1584@daf6460d2b= says only "an
+    operator row whose SVID an administrator revoked stays revoked"). The pool
+    re-mints on the revoked close with no initial delay
+    (=crates/ah-cli/src/server/enrollment_pool.rs:1784-1825=). Declared rows
+    re-exchange their API key first (=fleet/mod.rs:1675-1689=).
+  - The close code is the same for unknown, expired and revoked SVIDs
+    (=specs/Executor-Enrollment.md:1850=), so neither side can tell an admin's
+    revoke from a lost identity.
+
+  This has already happened on the fleet: after a manual revoke "On the next
+  reconcile pass the host enrolled again, under the *same* executor_id"
+  (=issues/2026-11-18-superseded-executor-svids-are-never-retired-and-a-device-that-loses-its-identity-files-is-refused-409-enrollment-already-active-forever.org:34-36=).
+
+  The admin's remaining levers are credential-level: remove the member,
+  revoke the user's session, or remove a per-host named key. There is no lever
+  scoped to the executor. The org self-enroll switch
+  (=OrgExecutorPolicyStore::set_self_enroll_allowed=) has no production writer.
+
+  Severity: medium. Live on OSS and hosted hubs for =auto= and declared rows.
+  It is higher in multi-tenant orgs that share executors with teams. In
+  single-user deployments the device's own owner session is already the larger
+  credential.
+
+* Expected
+
+  - =specs/Executor-Enrollment.md:547-548@daf6460d2b=: "Only =ah logout=, an
+    explicit =ah logout --enrollment <name>=, or a server-side revoke removes
+    the device from the fleet for good."
+  - =specs/Executor-Enrollment.md:431-437=: "revoking the executor ends what a
+    stolen key can do".
+  - The spec also contradicts itself. =:599= and =:611= use an owner's revoke
+    as the way to let a device enroll again, and
+    =specs/Self-Hosted-Fleet.md:165-166= plans a re-mint after revocation for
+    declared rows. The re-mint of §2.4.1 was designed for the presence
+    reaper's revocations. The reaper never revokes in production
+    (=issues/2026-12-10-the-presence-reaper-never-revokes-a-reaped-executors-svid-because-no-production-registry-has-a-database.org=),
+    so every revocation such a daemon sees today is a human's, and the re-mint
+    undoes all of them.
+
+* Evidence
+
+  Found by reading code at daf6460d2b; nothing was run.
+
+  - Read at daf6460d2b: the cited handler, store and pool code, and
+    Executor-Enrollment §2.3.3, §2.4.1-§2.4.5 and §6.7.
+  - Confirmed by a second, independent reader. No revoked-executor
+    tombstone, revoker check or share cascade exists.
+  - The main cites (the revoke's =UPDATE=, the live-SVID query, the pool's
+    re-mint and the fleet comment) were re-read unchanged at origin/agents
+    c6725f1631.
+
+* Suggested direction
+
+  Record a revocation as a durable per-executor state. Have the hub refuse a
+  self-enroll or declared mint for that executor id until an owner re-admits
+  it, and return a distinct close or answer code. The daemon then treats that
+  code as terminal, as it treats the §2.4.5 policy denial. Revoke the
+  executor's team authorizations in the same transaction. Keep the reaper's
+  recoverable revocation as a separate kind. Then fix the spec's
+  revoke-to-re-enroll wording (=:599=, =:611=, Self-Hosted-Fleet =:165-166=)
+  so that it uses that re-admission step.
+
+  Its fix is in a held security change.
+
+* Related
+
+  - =issues/2026-11-18-superseded-executor-svids-are-never-retired-and-a-device-that-loses-its-identity-files-is-refused-409-enrollment-already-active-forever.org=
+    relies on revoke-then-re-enroll as its recovery, so the two fixes must be
+    coordinated.
+  - =issues/2026-12-10-the-presence-reaper-never-revokes-a-reaped-executors-svid-because-no-production-registry-has-a-database.org=
+    (the reaper's revocations, for which the re-mint was designed).
+  - a security record held until its fix lands.
+  - =docs/audits/2026-12-10-threat-audit-tm-ah-relay.md= (finding 3).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Two tests assert the expected behaviour, so they fail today and pass once
+  fixed.
+
+  - Hub, in =crates/ah-rest-server= against SQLite (and PostgreSQL where the
+    suite runs it): self-enroll a device as an =auto= executor, authorize the
+    executor for a team, then revoke it through the executor revoke route. A
+    second self-enroll for the same device is refused with an answer that
+    names the revocation, no new row appears in =issued_svids= for that
+    executor id, and the executor's team authorizations are gone. The same
+    for a declared row's mint. After an owner re-admits the executor, the
+    self-enroll succeeds again.
+  - Daemon, in =crates/ah-cli= with the enrollment pool against a stub hub:
+    when the hub closes the connection with the revocation answer, the pool
+    marks the row terminal and does not call the re-mint hook.
+
+  Controls: an executor whose SVID merely expired, and one revoked by the
+  presence reaper's recoverable kind, still re-mint as today; a device with a
+  live SVID is still refused a second self-enroll as today.

@@ -617,6 +617,8 @@ p256 = { version = "0.13", features = ["ecdsa"] }
 rand = "0.8"
 # `practice_schedules_e2e` renders the TUI Scheduled Tasks view into a buffer.
 ratatui = { workspace = true }
+# `tui_capture`: a key script step's `expect` is a regular expression.
+regex = "1"
 # Additional test dependencies if needed
 serial_test = { workspace = true }
 # `any` + `postgres`: TPWI M29 unit C1

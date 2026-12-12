@@ -6076,4 +6076,225 @@ sleep 100000;
         );
         manager.terminate_all();
     }
+
+    /// The real manager behind a real control endpoint, as the recorder
+    /// serves it: one-line operations through
+    /// [`BackgroundProcessManager::answer_control`], watches through
+    /// [`BackgroundProcessManager::watch_control`].
+    struct ManagedControl(std::sync::Mutex<BackgroundProcessManager>);
+
+    impl ManagedControl {
+        fn manager(&self) -> std::sync::MutexGuard<'_, BackgroundProcessManager> {
+            self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        }
+    }
+
+    impl crate::control::BackgroundControl for ManagedControl {
+        fn answer(&self, op: crate::control::ControlOp) -> crate::control::ControlAnswer {
+            self.manager().answer_control("ses_watches", op)
+        }
+
+        fn watch(
+            &self,
+            id: String,
+        ) -> Result<crate::control::TerminalWatch, Box<crate::control::ControlAnswer>> {
+            self.manager().watch_control(&id)
+        }
+    }
+
+    /// Open a watch of `id` over the endpoint at `socket` and require that it
+    /// began: its first line (`watching`, with the screen) arrived and shows
+    /// the command's prompt. Returns the rest of the watch.
+    fn open_watch(
+        socket: &std::path::Path,
+        id: &str,
+        n: usize,
+        log: &TestLog,
+    ) -> crate::control::WatchFrames {
+        match crate::control::watch(socket, id) {
+            Ok(crate::control::WatchOutcome::Watching { screen, frames, .. }) => {
+                let painted = String::from_utf8_lossy(&screen).into_owned();
+                assert!(
+                    painted.contains("Password:"),
+                    "watch {n} got its first frame, the screen: {painted:?} {log}"
+                );
+                frames
+            }
+            other => panic!("watch {n} did not begin: {other:?} {log}"),
+        }
+    }
+
+    /// ICH1 D6 follow-up: watching a terminal never takes the capacity the
+    /// person's own keys need. With [`crate::control::MAX_CONNECTIONS`] watches
+    /// open on a live command — each one proved open and receiving: its first
+    /// frame, the screen, arrived — the endpoint still answers one-line
+    /// requests, and the person's keys reach the command: every watch then
+    /// follows the output they produce. Real manager, real control socket,
+    /// real process on a real pseudo-terminal; no mocks.
+    ///
+    /// Before the fix a watch held one of the endpoint's
+    /// [`crate::control::MAX_CONNECTIONS`] connections for as long as it
+    /// lasted, so these watches made every later request fail at the door.
+    #[test]
+    fn open_terminal_watches_leave_the_person_their_keys() {
+        use crate::control::{
+            ControlAnswer, ControlEndpoint, ControlOp, MAX_CONNECTIONS, MAX_TERMINAL_WATCHES,
+            WatchFrame,
+        };
+        use crate::keys::PersonKeys;
+        use std::sync::Arc;
+
+        let mut log = TestLog::new("open_terminal_watches_leave_the_person_their_keys");
+        let mut tree = ProcessTree::new("bgproc_watches_keys");
+        let (pid, terminal) = spawn_prompt_on_pty(&mut tree, &mut log);
+        let mut manager = BackgroundProcessManager::default();
+        manager
+            .take_over_as(pid, "sudo true".to_string(), "cmd-watched", Some(terminal))
+            .expect("take over");
+        manager.ask_user("cmd-watched", "ses_watches", None).expect("hand over");
+        let handler = Arc::new(ManagedControl(std::sync::Mutex::new(manager)));
+        let dir = tempfile::tempdir().expect("scratch");
+        let endpoint =
+            ControlEndpoint::bind_in(dir.path(), "ses_watches", handler.clone()).expect("bind");
+        let socket = endpoint.socket_path().to_path_buf();
+
+        // As many watches as the endpoint has one-line slots: before the
+        // fix, exactly enough to fill them.
+        const { assert!(MAX_CONNECTIONS <= MAX_TERMINAL_WATCHES) };
+        let mut watches: Vec<_> = (0..MAX_CONNECTIONS)
+            .map(|n| open_watch(&socket, "cmd-watched", n, &log))
+            .collect();
+        log.line(format!("{} watches open", watches.len()));
+
+        // One-line requests are still answered while every watch is open.
+        let listed = crate::control::request(&socket, ControlOp::ListBackground {});
+        log.line(format!("list_background: {listed:?}"));
+        assert!(
+            matches!(&listed, Ok(ControlAnswer::Background { processes, .. }) if processes.len() == 1),
+            "list_background is answered with {MAX_CONNECTIONS} watches open: {listed:?} {log}"
+        );
+        let typed = crate::control::request(
+            &socket,
+            ControlOp::PersonKeys {
+                id: "cmd-watched".to_string(),
+                keys: PersonKeys::new(b"sesame\r".to_vec()),
+            },
+        );
+        log.line(format!("person_keys: {typed:?}"));
+        assert!(
+            matches!(&typed, Ok(ControlAnswer::KeysSent { id, bytes: 7 }) if id == "cmd-watched"),
+            "the person's keys are answered with {MAX_CONNECTIONS} watches open: {typed:?} {log}"
+        );
+
+        // The keys reached the command: every watch follows its answer, and
+        // ends with its terminal.
+        for (n, frames) in watches.iter_mut().enumerate() {
+            let mut followed = Vec::new();
+            let mut ended = false;
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while Instant::now() < deadline {
+                match frames.next_frame() {
+                    Some(Ok(WatchFrame::Output { data })) => {
+                        use base64::Engine as _;
+                        followed.extend(
+                            base64::engine::general_purpose::STANDARD
+                                .decode(data.as_bytes())
+                                .expect("base64 output"),
+                        );
+                    }
+                    Some(Ok(WatchFrame::KeepAlive {})) => {}
+                    Some(Ok(WatchFrame::Ended {})) => {
+                        ended = true;
+                        break;
+                    }
+                    other => panic!("watch {n} broke off: {other:?} {log}"),
+                }
+            }
+            let followed = String::from_utf8_lossy(&followed).into_owned();
+            assert!(
+                followed.contains("GOT:sesame"),
+                "watch {n} follows the person's keys: {followed:?} {log}"
+            );
+            assert!(ended, "watch {n} ends with the terminal: {log}");
+        }
+        drop(endpoint);
+        let _ = handler.manager().terminate_all();
+    }
+
+    /// ICH1 D6 follow-up: a watch past
+    /// [`crate::control::MAX_TERMINAL_WATCHES`] is refused at once with
+    /// `too_many_watchers`, and a watch that ends gives its slot back —
+    /// exactly one each: after all of them close (and after every refusal on
+    /// the way), the full number opens again and the next is refused again,
+    /// so no path leaks a slot or frees one twice. Real manager, real control
+    /// socket, real process on a real pseudo-terminal; no mocks.
+    #[test]
+    fn a_watch_past_the_watch_limit_is_refused_and_a_closed_watch_frees_its_slot() {
+        use crate::control::{ControlAnswer, ControlEndpoint, MAX_TERMINAL_WATCHES, WatchOutcome};
+        use std::sync::Arc;
+
+        let mut log = TestLog::new(
+            "a_watch_past_the_watch_limit_is_refused_and_a_closed_watch_frees_its_slot",
+        );
+        let mut tree = ProcessTree::new("bgproc_watch_limit");
+        let (pid, terminal) = spawn_prompt_on_pty(&mut tree, &mut log);
+        let mut manager = BackgroundProcessManager::default();
+        manager
+            .take_over_as(pid, "read".to_string(), "cmd-limit", Some(terminal))
+            .expect("take over");
+        let handler = Arc::new(ManagedControl(std::sync::Mutex::new(manager)));
+        let dir = tempfile::tempdir().expect("scratch");
+        let endpoint =
+            ControlEndpoint::bind_in(dir.path(), "ses_watches", handler.clone()).expect("bind");
+        let socket = endpoint.socket_path().to_path_buf();
+
+        // The watch over the limit: refused, at once, with the limit.
+        let over_the_limit = |label: &str, log: &TestLog| {
+            let asked = Instant::now();
+            let outcome = crate::control::watch(&socket, "cmd-limit");
+            let took = asked.elapsed();
+            match outcome {
+                Ok(WatchOutcome::Refused(ControlAnswer::TooManyWatchers { limit, message })) => {
+                    assert_eq!(limit, MAX_TERMINAL_WATCHES, "{label}: {log}");
+                    assert!(!message.is_empty(), "{label}: {log}");
+                }
+                other => panic!("{label}: refused as too_many_watchers, got {other:?} {log}"),
+            }
+            assert!(
+                took < Duration::from_secs(2),
+                "{label}: refused at once, not after {took:?}: {log}"
+            );
+        };
+
+        let watches: Vec<_> = (0..MAX_TERMINAL_WATCHES)
+            .map(|n| open_watch(&socket, "cmd-limit", n, &log))
+            .collect();
+        over_the_limit("one past the limit", &log);
+        over_the_limit("and again", &log);
+
+        // Close every watch: each slot comes back once the recorder notices
+        // (its next keep-alive write fails), and the refusals above took none.
+        drop(watches);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut reopened = Vec::new();
+        while reopened.len() < MAX_TERMINAL_WATCHES && Instant::now() < deadline {
+            match crate::control::watch(&socket, "cmd-limit") {
+                Ok(WatchOutcome::Watching { frames, .. }) => reopened.push(frames),
+                Ok(WatchOutcome::Refused(ControlAnswer::TooManyWatchers { .. })) => {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                other => panic!("reopening a watch: {other:?} {log}"),
+            }
+        }
+        log.line(format!("{} watches reopened", reopened.len()));
+        assert_eq!(
+            reopened.len(),
+            MAX_TERMINAL_WATCHES,
+            "every closed watch gave its slot back: {log}"
+        );
+        over_the_limit("past the limit again, after the slots came back", &log);
+        drop(reopened);
+        drop(endpoint);
+        let _ = handler.manager().terminate_all();
+    }
 }

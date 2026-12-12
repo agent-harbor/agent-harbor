@@ -1,0 +1,66 @@
+#+TITLE: The session card's feedback badge says "Needs Follow-up" in the waiting tone, not the question tokens, and its story is not marked Legacy
+# cspell:ignore feedbackbadge lightbox
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =webui/shared/src/components/task-feed/session/FeedbackBadge.tsx= (=FeedbackBadge=), =webui/shared/src/components/task-feed/session/SessionCardView.tsx= (its use), =webui/app/src/components/task-feed/session/FeedbackBadge.stories.tsx=
+  :spec: =specs/Design-System/WebUI/feedback.md= FB-24 (The older feedback components), FB-54 (question accent), FB-23 (wording)
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  - The dashboard session card renders =<FeedbackBadge pendingCount={props.pendingFeedbackCount!} />=
+    (=SessionCardView.tsx:589-592=), right after the account's waiting
+    count in =text-status-waiting-text= (=:585=).
+  - =FeedbackBadge= (=FeedbackBadge.tsx:41-55=) labels one request
+    "Needs Follow-up" and more "<n> pending", in =class="chip chip-waiting"=:
+    the =--status-waiting= tone, not the =--question-*= tokens the strip
+    and form use (=app.css:334-338=).
+  - Its story is =title: 'Components/FeedbackBadge'=
+    (=FeedbackBadge.stories.tsx:25=), not marked Legacy.
+
+  Severity: low. A card with an open question looks like a card in the waiting
+  state; the wording differs from the question strip.
+
+* Expected
+
+  =feedback.md:224-230= FB-24: "=FeedbackResponse= component stories and
+  =components-feedbackbadge--*= (the dashboard session card's "Needs
+  Follow-up", still specified in Human Feedback System) either use the same
+  tokens, vocabulary and control styles as 2.1–2.3, or their story title
+  says "Legacy" and they are excluded from the review."
+
+  =feedback.md:374-377= FB-54: the question accent is "distinct from (...)
+  the waiting amber (=--status-waiting=)". FB-23 (=:216-219=):
+  user-facing wording says *question*.
+
+  Since the component is live on the session card, the first branch
+  applies: =--question-chip-bg= / =--question-fg= and wording such as
+  "1 question" / "<n> questions". (If WebUI-PRD's "Needs Follow-up" is to
+  stay, the PRD and FB-24 need one decision.)
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - =git show origin/agents:webui/shared/src/components/task-feed/session/FeedbackBadge.tsx | sed -n 41,55p=.
+
+* Related
+
+  - ah-ds-a filed the other feedback.md items (sending state, withdrawn
+    rows, lightbox, strip popup).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  - Test idea (inferred from source, not run): render =FeedbackBadge= with
+    =pendingCount= 1 and assert its text matches =/question/i= and its class
+    is not =chip-waiting=; story capture =components-feedbackbadge--*= in
+    both themes beside a waiting session card.

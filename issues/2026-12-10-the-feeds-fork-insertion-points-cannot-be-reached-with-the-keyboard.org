@@ -1,0 +1,46 @@
+#+TITLE: The feed's fork insertion points cannot be reached with the keyboard: the button exists only while hovered or already focused
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/shared/src/components/task-details/BranchInsertionPoint.tsx= (=BranchInsertionPoint=, =showIndicator=)
+  :spec: =specs/Design-System/WebUI/activity-feed.md= FEED-39, § 2.3 Row kinds
+  :severity: high -- forking from a point in the feed is impossible without a pointer (WCAG 2.1.1)
+  :END:
+
+* Observed
+
+  =BranchInsertionPoint.tsx:68@0abed1535a=:
+
+  #+begin_src ts
+  const showIndicator = () => props.alwaysVisible || isHovered() || isFocused();
+  #+end_src
+
+  The only focusable element, the =<button>= with =onFocus={() => setIsFocused(true)}=,
+  is inside =<Show when={showIndicator()}>= (=:105-122=); the wrapper =div= and
+  the hover zone have no =tabindex=. So without hover the button is not in the
+  DOM and Tab can never reach it. =ActivityFeed.tsx:840@0abed1535a= renders
+  =<BranchInsertionPoint position={position} onBranch={handleBranch} />=
+  without =alwaysVisible=.
+
+* Expected
+
+  =activity-feed.md:349-351@0abed1535a= (FEED-39): "Between top-level rows,
+  hovering (or focusing with the keyboard) reveals a "Fork here" line with the
+  fork glyph".
+
+* Evidence
+
+  Inferred from code reading of the component and its only feed call site.
+
+* Reproduction / test idea
+
+  vitest + user-event: render the feed with two rows; Tab through the feed;
+  assert a =branch-insertion-button= receives focus and Enter calls =onBranch=.
+  Today no such focus stop exists.
+
+* Related
+
+  TDP-AREQ7; FEED-78 (keyboard) draft of this audit.

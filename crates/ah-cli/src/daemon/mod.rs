@@ -65,6 +65,7 @@ pub(crate) mod manifest_reads_log;
 pub mod modes;
 pub(crate) mod nofile;
 pub mod queue_writer;
+pub mod replica;
 pub mod runtime;
 pub mod serve;
 pub mod server_pool;

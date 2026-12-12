@@ -1,0 +1,72 @@
+#+TITLE: =ah branch share --token= does nothing, and the plain output prints only the URL, so a share made against a multi-tenant server never shows its bearer token
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: =crates/ah-cli/src/rest_branch_cmd.rs= (=RestBranchShareArgs=); =crates/ah-rest-server/src/handlers/agentharborfs.rs= (=create_share=)
+  :spec: =specs/AgentHarborFS/Cross-Machine-Branch-Sharing.md= (§"Share This" Gestures, CLI; §URL Scheme token rule; §Trust 2. Capability token)
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-ahfs, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  - The flag is declared as "Include the bearer token in the share URL. Accepted for
+    compatibility; branch shares are tokenized by default"
+    (=crates/ah-cli/src/rest_branch_cmd.rs:261-263@3ea0520f05=).
+  - =run= discards it and prints only the URL unless =--json= is given (=3589-3608=):
+    #+begin_src rust
+    } else {
+        let _ = self.token;
+        write_stdout_line(response.url)
+    }
+    #+end_src
+  - The server puts the token in the URL only in single-user mode:
+    =include_bearer_token_in_url = allow_unscoped_agentharborfs(&state)=
+    (=handlers/agentharborfs.rs:338=; =build_agentharborfs_share_url=,
+    =agentharborfs_snapshots.rs:5241-5257=).
+  - So against a multi-tenant server, =ah branch share <bid>= and
+    =ah branch share <bid> --token= both print =agent-harbor://fs/branch/<bid>?host=...=
+    and no token. A recipient without an account cannot use that URL.
+
+  Severity: the documented CLI gesture produces an unusable share wherever the
+  spec's multi-tenant rule applies. The capability is minted (and stays valid
+  for 24 h) but the user never sees the token, unless they think of passing
+  =--json=.
+
+* Expected
+
+  - Spec line 342: "=ah branch share <bid> [--expires <duration>] [--token]= prints
+    the URL."
+  - Line 312: "The share response returns a URL and a separate short-lived bearer
+    token ... A receiver that has both values can fetch within that scope until
+    expiry by sending the token in the =Authorization= header."
+  - Line 131: tokens are passed "out of band" in multi-tenant deployments.
+
+  The CLI should therefore print the token separately whenever it is not in the URL,
+  at least with =--token=.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  - Default expiry is 24 h (=3591=), as the Risks table asks.
+  - Revocation is not reachable from the CLI. There is no =ah branch share revoke=,
+    although the server has =DELETE /api/v1/agentharborfs/share/<token-id>=
+    (=server.rs:2385-2387=). Not filed separately.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Against a multi-tenant test server, run =ah branch share <bid> --token=. Today
+  stdout has one line, the URL without =token==. Expected: the URL plus the token
+  (and its id and expiry), or an error explaining that an account-linked share was
+  made.

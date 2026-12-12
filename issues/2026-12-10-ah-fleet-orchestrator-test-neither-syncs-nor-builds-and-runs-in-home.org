@@ -1,0 +1,50 @@
+#+TITLE: =ah-fleet-orchestrator test= neither syncs nor builds, and runs the command in $HOME instead of the workspace
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3f2dea326c
+  :area: crates/ah-fleet-orchestrator/src/orchestrator.rs, crates/ah-fleet-orchestrator/src/bin/main.rs
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-top-3, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =run_tests= (=orchestrator.rs:307-396@3f2dea326c=) runs the command over
+  SSH without a sync, build or =cd= into the workspace; the =test=
+  subcommand (=bin/main.rs=, =Command::Test=) calls it directly, so
+  =test --all -- cargo test= fails with "could not find Cargo.toml"
+  (inferred, not run).
+
+* Expected
+
+  =specs/Existing-VM-Fleet-Setup.md= § CLI Subcommands: =test= is "Sync +
+  build + run tests on VMs", in the workspace.
+
+* Evidence
+
+  Found by reading code at 3f2dea326c; nothing was run.
+
+  Read only (the section-8 reviewer's report). Audit item VF-4 of
+  =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  A test in =crates/ah-fleet-orchestrator= that drives the =test=
+  subcommand against a recording executor in place of
+  =SshRemoteExecutor= (=run_tests= constructs it directly, so the test
+  needs that seam), or against a local sshd test host. Assert that for
+  each selected VM a sync and a build run before the test command, and
+  that the test command runs with the configured workspace as its working
+  directory. It fails today: the only command issued is the test command,
+  in the login directory. Control: the =build= subcommand issues the sync
+  and the build.

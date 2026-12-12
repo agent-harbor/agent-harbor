@@ -1,0 +1,42 @@
+#+TITLE: The REST Git-workspace release tests end their stand-in session =interrupted= on =arch=, with the workspace's own =ah=
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor =e2ada56d40= (=sup-recover-m5a=), with and without the uncommitted M5a step 2 change, Linux (host =arch=), debug build; =ah= and =mock-agent= built in the tree's own target directory
+  :area: =ah-rest-server= =tests/rest_session_releases_git_workspace_after_restart.rs=
+  :END:
+
+* Expected
+
+  =specs/REST-Service/API.md= § "Stop / Cancel", the spec the test file
+  cites: a =git_worktree= session whose stand-in agent (=mock-agent= with a
+  one-line scenario) exits at once reaches =completed=, and a later stop or
+  cancel releases its worktree. The binary's four session-running tests
+  pass on a provisioned development host.
+
+* Observed
+
+  On =arch= (2026-12-11), four of the binary's five tests fail before any
+  release, each at "the stand-in agent's session completes: Interrupted"
+  (the session ends =interrupted= about 17 s after it started):
+  =rest_session_releases_its_git_workspace_on_stop_after_a_restart=,
+  =..._on_cancel_after_a_restart=, =..._on_stop_without_a_restart= and
+  =test_session_supervision_rest_workspace_obligation_is_found_by_the_real_allocator=
+  ("the session reaches its agent: Interrupted"). With
+  =crates/ah-rest-server/src/executor/managed_launch.rs= at the base commit,
+  =just test-rust-package-focused ah-rest-server -E 'binary_id(=ah-rest-server::rest_session_releases_git_workspace_after_restart)'=
+  failed the same three restart and allocator tests (exit 100), and
+  =..._on_stop_without_a_restart= passed once and then failed three runs in
+  a row; with the step 2 change it failed all five runs. The agent is an
+  ACP session (=AgentSoftware::Acp=), which the step 2 change does not
+  reach. The failure logs under =crates/ah-rest-server/target/test-logs/=
+  record only the =interrupted= status, not why the session was
+  interrupted.
+
+  This is not
+  =issues/2026-11-16-ah-rest-server-tests-run-whichever-ah-is-on-path-when-the-target-directory-has-no-workspace-ah.org=:
+  there the tests ran a release =ah= from =PATH= and failed on a missing
+  =mock-agent= or =--branch-id=; here the workspace's own =ah= and
+  =mock-agent= run.

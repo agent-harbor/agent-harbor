@@ -5,8 +5,12 @@
 # Verify a YUM/DNF repository works correctly in a Fedora container.
 #
 # This script tests the complete YUM repository workflow:
-#   1. Add the repository configuration
-#   2. Import the GPG key
+#   1. Add the repository configuration, with gpgkey= naming the keyring
+#      package's file, /etc/pki/rpm-gpg/RPM-GPG-KEY-agent-harbor
+#   2. Bootstrap that file from the keyring the repository serves
+#      (agent-harbor-archive-keyring.asc), as the install script does; no
+#      `rpm --import` (specs/Packaging.md § "The release key and its keyring
+#      package")
 #   3. Run dnf makecache
 #   4. Install agent-harbor from the repository
 #   5. Verify the installed package works
@@ -177,37 +181,42 @@ if [[ "${REPO_MODE}" == "local" ]]; then
 
             echo "[2/6] Configuring YUM repository..."
             # Check if we have a GPG key
-            if [[ -f /srv/repo/gpg-key.asc ]]; then
-                GPG_KEY="${REPO_URL}/gpg-key.asc"
+            # A signed repository (it serves agent-harbor-archive-keyring.asc) is installed with
+            # the configuration users get: both the metadata and each package
+            # are checked (specs/Packaging.md, "RPM package signatures"). An
+            # unsigned local test repository can pass neither check.
+            KEYRING=/etc/pki/rpm-gpg/RPM-GPG-KEY-agent-harbor
+            if [[ -f /srv/repo/agent-harbor-archive-keyring.asc ]]; then
+                GPG_KEY="file://${KEYRING}"
+                GPG_CHECK=1
+                KEYRING_PACKAGE=agent-harbor-archive-keyring
             else
-                echo "      WARNING: No GPG key found (repository may be unsigned)"
+                echo "      WARNING: No archive keyring found (repository may be unsigned)"
                 GPG_KEY=""
+                GPG_CHECK=0
+                KEYRING_PACKAGE=""
             fi
 
-            # Create the repo configuration
-            # Note: gpgcheck=0 because individual RPM packages are not signed.
-            # Package integrity is guaranteed by the signed repository metadata
-            # (repomd.xml.asc) and checksum verification during download.
-            # repo_gpgcheck=0 because DNF does not reliably import GPG keys
-            # for repo-level verification via the gpgkey= directive alone.
             cat > /etc/yum.repos.d/agent-harbor.repo <<EOF
 [agent-harbor]
 name=Agent Harbor Repository (Local Test)
 baseurl=${REPO_URL}
 enabled=1
-gpgcheck=0
-repo_gpgcheck=0
+gpgcheck=${GPG_CHECK}
+repo_gpgcheck=${GPG_CHECK}
 gpgkey=${GPG_KEY}
 EOF
             echo "      Repository configured"
             cat /etc/yum.repos.d/agent-harbor.repo
 
-            echo "[3/6] Importing GPG key..."
-            if [[ -f /srv/repo/gpg-key.asc ]]; then
-                rpm --import /srv/repo/gpg-key.asc
-                echo "      GPG key imported"
+            echo "[3/6] Bootstrapping the archive keyring..."
+            if [[ -n "${KEYRING_PACKAGE}" ]]; then
+                # The keyring package'"'"'s file; installing that package takes
+                # it over. DNF imports the key from it when it first needs it.
+                install -D -m 0644 /srv/repo/agent-harbor-archive-keyring.asc "${KEYRING}"
+                echo "      Archive keyring written to ${KEYRING}"
             else
-                echo "      Skipping GPG key import (unsigned repository)"
+                echo "      Skipping the archive keyring (unsigned repository)"
             fi
 
             echo "[4/6] Running dnf makecache..."
@@ -239,7 +248,15 @@ EOF
             fi
 
             echo "[6/8] Installing agent-harbor (complete CLI suite)..."
-            dnf install -y agent-harbor
+            dnf install -y ${KEYRING_PACKAGE} agent-harbor
+            if [[ -n "${KEYRING_PACKAGE}" ]]; then
+                owner="$(rpm -qf --queryformat "%{NAME}" "${KEYRING}")"
+                if [[ "${owner}" != "${KEYRING_PACKAGE}" ]]; then
+                    echo "ERROR: ${KEYRING} belongs to ${owner:-no package}, not ${KEYRING_PACKAGE}" >&2
+                    exit 1
+                fi
+                echo "      ${KEYRING} belongs to ${KEYRING_PACKAGE}"
+            fi
             echo "      agent-harbor installed successfully"
 
             if [[ "${SKIP_GUI}" == "true" ]]; then
@@ -317,26 +334,27 @@ else
             if curl -fsSL "${REPO_URL}/agent-harbor.repo" -o /etc/yum.repos.d/agent-harbor.repo 2>/dev/null; then
                 echo "      Repository configuration downloaded"
             else
-                # Create manually if .repo file is not available
-                # Note: gpgcheck=0 because individual RPM packages are not
-                # signed. repo_gpgcheck=0 because DNF does not reliably import
-                # GPG keys for repo-level verification via gpgkey= alone.
+                # Create manually if .repo file is not available, with the
+                # checks the install script sets: the published repository
+                # signs its metadata and each package.
                 cat > /etc/yum.repos.d/agent-harbor.repo <<EOF
 [agent-harbor]
 name=Agent Harbor Repository
 baseurl=${REPO_URL}
 enabled=1
-gpgcheck=0
-repo_gpgcheck=0
-gpgkey=${REPO_URL}/gpg-key.asc
+gpgcheck=1
+repo_gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-agent-harbor
 EOF
                 echo "      Repository configuration created manually"
             fi
             cat /etc/yum.repos.d/agent-harbor.repo
 
-            echo "[3/6] Importing GPG key..."
-            rpm --import "${REPO_URL}/gpg-key.asc"
-            echo "      GPG key imported"
+            echo "[3/6] Bootstrapping the archive keyring..."
+            KEYRING=/etc/pki/rpm-gpg/RPM-GPG-KEY-agent-harbor
+            curl -fsSL "${REPO_URL}/agent-harbor-archive-keyring.asc" -o /tmp/archive-keyring.asc
+            install -D -m 0644 /tmp/archive-keyring.asc "${KEYRING}"
+            echo "      Archive keyring written to ${KEYRING}"
 
             echo "[4/6] Running dnf makecache..."
             dnf makecache --repo=agent-harbor 2>&1 | grep -E "agent-harbor|Error|Warning" || true
@@ -367,7 +385,11 @@ EOF
             fi
 
             echo "[6/8] Installing agent-harbor (complete CLI suite)..."
-            dnf install -y agent-harbor
+            dnf install -y agent-harbor-archive-keyring agent-harbor
+            if [[ "$(rpm -qf --queryformat "%{NAME}" "${KEYRING}")" != agent-harbor-archive-keyring ]]; then
+                echo "ERROR: ${KEYRING} does not belong to agent-harbor-archive-keyring" >&2
+                exit 1
+            fi
             echo "      agent-harbor installed successfully"
 
             if [[ "${SKIP_GUI}" == "true" ]]; then

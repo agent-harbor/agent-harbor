@@ -1,0 +1,89 @@
+#+TITLE: After the hub answers that it keeps no preferences, the page keeps reading =/api/v1/user/preferences= each time it is shown again
+# cspell:ignore visibilitychange
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =webui/app/src/lib/account-preference-sync.ts= (=createAccountPreferenceSync=: =runSync=, =choose=, =refreshIfStale=); =webui/app/src/contexts/ThemeContext.tsx= (the =visibilitychange= handler)
+  :spec: =specs/Design-System/Themes.md= THM-8d (Writes), THM-8c (When it syncs), THM-8f (No errors)
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  When the read answers 401, 403, 404, 405 or 501, =runSync= sets the state
+  to =unavailable= and also records the time of the read
+  (=account-preference-sync.ts:183-185=):
+
+  #+begin_src ts
+  if (classify(error) === 'unavailable') {
+    lastRead = now();
+    setState('unavailable');
+  }
+  #+end_src
+
+  =choose= stops writing in that state (=:229-236=). But =refreshIfStale=
+  checks only the age of the last read (=:248-251=):
+
+  #+begin_src ts
+  const refreshIfStale = async (): Promise<void> => {
+    if (now() - lastRead < refreshAfterMs) return;
+    await sync();
+  };
+  #+end_src
+
+  =ThemeContext.tsx:201-206= calls =refreshIfStale= on every
+  =visibilitychange= to visible. So on a hub without the endpoint (or for a
+  signed-out page), every return to the tab after 60 s
+  (=refreshAfterMs=, =:104=) sends =GET /api/v1/user/preferences= again and
+  gets the same answer. The generic sync serves the motion settings too
+  (THM-8k), and =ThemeContext.tsx:189-192= refreshes them the same way
+  (=motion-account-sync.ts:127-128=), so those reads repeat as well.
+
+  The code comment in =choose= (=:231-232=) says this is on purpose: "local
+  only until the next sync (a load, a sign-in, the page shown again) asks
+  again". The test =theme-account-sync.test.ts:185= ("asks again at the next
+  sync (a sign-in)") encodes the re-read on sign-in.
+
+  Severity: low. One extra GET per page show after 60 s on hubs without the
+  endpoint; no visible effect.
+
+* Expected
+
+  =specs/Design-System/Themes.md:353-356= (THM-8d Writes): "no account
+  preferences here" (HTTP 401, 403, 404, 405 or 501: not signed in, or a hub
+  without the endpoint) "clears it too and the page stops calling the
+  endpoint until it is loaded again (local only)".
+
+  The code needs a re-read after a sign-in, because a sign-in in the SPA is
+  not a full page load. So one of the two should change:
+  - the spec says the page asks again after a sign-in (and, if wanted, when
+    shown again); or
+  - =refreshIfStale= returns at once while the state is =unavailable=, and only
+    an explicit sync (the sign-in path) asks again.
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - =git show origin/agents:webui/app/src/lib/account-preference-sync.ts | sed -n 164,252p=.
+  - =git show origin/agents:webui/app/src/contexts/ThemeContext.tsx | sed -n 199,207p=.
+  - Inferred from source, not measured.
+
+* Related
+
+  - =issues/2026-12-01-a-theme-or-motion-choice-left-pending-under-one-account-is-written-to-the-next-account-that-signs-in-on-the-browser.org=
+    (same module, a different THM-8 rule).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  - Test idea (=webui/app/src/lib/__tests__/theme-account-sync.test.ts=):
+    a stand-in service that answers =unavailable=; call =sync()=, advance the
+    clock 61 s, call =refreshIfStale()=, and assert =read= was called once.
+    Today it is called twice.

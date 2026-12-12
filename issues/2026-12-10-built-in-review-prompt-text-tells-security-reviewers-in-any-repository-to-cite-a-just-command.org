@@ -1,0 +1,77 @@
+#+TITLE: Built-in review prompt text tells security reviewers in any repository to cite a `just` command
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2ca
+  :area: =ah-lib/loops/review-prompts.ts= (=appendRemotePatchHandoffInstructions=); =ah-lib/loops/review-gates.ts= (=prepareReviewerNudge= context text); =ah-lib/tests/review-prompts.test.ts:485=
+  :spec: specs/CLI/review.md § THE LOOP IS AN AH-LIB WORKFLOW ("Built-in review templates must be project-agnostic")
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-cra, spec-vs-implementation audit of specs/Code-Review-Agents, 2026-12-10
+  :END:
+
+* Observed
+
+  Two pieces of reviewer-facing text are built into the ah-lib loop, not
+  loaded from an overridable template, and both name Agent Harbor's task
+  runner:
+
+  - =appendRemotePatchHandoffInstructions=, appended to every VM/devcontainer
+    reviewer's prompt:
+    "For every security fix, `fixes_applied[].verification` must cite the
+    exact automated regression test or concrete `just ...` command you ran."
+    (ah-lib/loops/review-prompts.ts:519-522@70a2eb2ca)
+  - the nudge context sent after a rejected report:
+    "For security fixes, name the exact regression test or `just ...`
+    command." (ah-lib/loops/review-gates.ts:873-877@70a2eb2ca)
+
+  A test pins the first (ah-lib/tests/review-prompts.test.ts:485:
+  =expect(prompt).toContain('concrete `just ...` command')=). Both were
+  introduced by f0ab6ab218 (2026-10-09). Agent Harbor's own
+  project-specific =just= guidance already lives in the overlay fragment
+  (.ah/ah-lib-overlay/review-agents/fragments/Project-Instructions.md:3-22),
+  where it belongs.
+
+  Severity: low. A VM/devcontainer security reviewer of a repository without a
+  Justfile is told to cite a command that does not exist; the overlay cannot
+  remove the text because it is hard-coded in the loop.
+
+* Expected
+
+  #+begin_quote
+  Built-in review templates must be project-agnostic. They must not mention
+  repository-specific commands, directory names, products, services, or local
+  workflow rules. Project-specific review guidance belongs in an ah-lib
+  overlay, preferably in `review-agents/fragments/Project-Instructions.md`.
+  #+end_quote
+  (specs/CLI/review.md:475-478@70a2eb2ca; also
+  Code-Review-Agents-Overview.md:23-35)
+
+  Proposed: say "concrete test command" in both strings (as
+  =validateSecurityReviewReport='s own error already does,
+  review-gates.ts:222-224), and update the test.
+
+* Evidence
+
+  Found by reading code at 70a2eb2ca; nothing was run.
+
+  #+begin_src sh
+  git grep -n '`just \.\.\.`' 70a2eb2ca -- ah-lib
+  git show 70a2eb2ca:specs/CLI/review.md | sed -n '475,480p'
+  #+end_src
+
+* Related
+
+  - issues/2026-12-10-the-security-verification-gate-is-a-keyword-match-that-accepts-no-automated-test-and-rejects-a-poc.org
+    (the gate's strong-marker list also carries ='just test'=, harmless as an
+    accepted marker)
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test idea: assert that the composed prompt and the nudge text for a
+  =security-*= reviewer contain no =just= token when the overlay fragment is
+  absent.

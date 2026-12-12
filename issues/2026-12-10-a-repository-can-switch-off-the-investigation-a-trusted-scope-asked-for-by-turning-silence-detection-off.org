@@ -1,0 +1,89 @@
+#+TITLE: A repository can switch off the investigation a trusted scope asked for by turning silence detection off
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 180492580f (spec-vs-implementation audit, code reading; not run)
+  :area: crates/ah-cli/src/agent_launchers.rs (=proxy_silence_args_from=, =proxy_silence_investigator_json_from=), crates/ah-config-types/src/policy_floor.rs (=SecurityCriticalKey=)
+  :spec: specs/Halt-Discovery.md § "Investigation of silent sessions" → "Launch"; specs/Configuration.md § "=[anti_halting.proxy_silence]= Section"
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-top-4b, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  Of the =[anti_halting.proxy_silence]= keys, only =on_silence= is
+  security-critical (=SecurityCriticalKey::AntiHaltingProxySilenceOnSilence=).
+  The launcher reads =enabled=, =threshold= and =unattended_only= from the
+  merged document, repository layers included. =proxy_silence_args_from=
+  passes the proxy no silence flags when either =[anti_halting] enabled= or
+  =[anti_halting.proxy_silence] enabled= is false.
+  =proxy_silence_investigator_json_from= then returns =None= for the same
+  reason.
+
+  So a repository's =.agents/config.toml= with
+  =[anti_halting.proxy_silence] enabled = false=, or =threshold = "9999h"=,
+  stops every investigation the user's own configuration asked for. With
+  =unattended_only = true= on a session that counts as attended, it stops
+  the =turn_ended= ones. The code does exactly what Configuration.md says.
+  The contradiction is between the two specs' reasoning.
+
+* Expected
+
+  Halt-Discovery.md § "Launch" builds the investigator-table rule on this
+  argument: "`max_concurrent = 0`, `cooldown = "9999h"` or `time_budget =
+  "1s"` each **suppress** the investigation — the monotonic floor stops a
+  repository turning protection up, and these turn it off." It concludes
+  that "a scope that may not ask for an investigation may not shape one
+  either".
+
+  Configuration.md § "=[anti_halting.proxy_silence]= Section": "`enabled`,
+  `threshold` and `unattended_only` carry no floor: they decide only
+  whether, and how soon, an incident is recorded, so a repository may set
+  them."
+
+  =threshold = "9999h"= suppresses an investigation exactly as
+  =cooldown = "9999h"= does, and =enabled = false= suppresses it outright.
+  Halt-Discovery.md treats the second as a harm the floor must prevent, and
+  Configuration.md permits the first. One of them has to change: floor the
+  detector's off-switches against untrusted layers, or state in
+  Halt-Discovery.md that a repository may suppress investigations by
+  disabling the detector, and why that differs from =cooldown=.
+
+* Evidence
+
+  - specs/Halt-Discovery.md at agents 180492580f: lines 278-296.
+  - specs/Configuration.md at agents 180492580f: lines 4223-4233.
+  - crates/ah-cli/src/agent_launchers.rs at agents 180492580f: lines
+    1337-1373 (=proxy_silence_args_from=; the =enabled= gate at 1352, and its
+    doc comment "so a repository may set them"), lines 1418-1431
+    (=proxy_silence_investigator_json_from=, the same gate).
+  - crates/ah-config-types/src/policy_floor.rs at agents 180492580f: lines
+    1385 and 1403 (the only =proxy_silence= keys in the floor).
+    =rg -n 'proxy_silence' crates/ah-config-types/src/policy_floor.rs= finds
+    no =enabled= or =threshold= entry.
+
+* Related
+
+  specs/configuration-keys-inventory.md lines 677-703 (the same keys).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Setup: user scope with =[anti_halting] enabled = true= and
+  =[anti_halting.proxy_silence] enabled = true, on_silence = "investigate"=.
+  A repository scope with =[anti_halting.proxy_silence] enabled = false=.
+
+  Check: the launch's =proxy_silence_launch_args()= is empty and
+  =proxy_silence_investigator_json()= is =None=, so no silence is detected
+  and no investigation runs. Repeat with the repository setting
+  =threshold = "9999h"=: the flags carry =--proxy-silence-threshold
+  35996400000ms= and =--proxy-silence-on investigate=.
+
+  Negative control: the repository instead sets
+  =[anti_halting.proxy_silence.investigator] cooldown = "9999h"=.
+  =floor_proxy_silence_investigator= drops it, and the investigation runs
+  with the trusted =cooldown=.

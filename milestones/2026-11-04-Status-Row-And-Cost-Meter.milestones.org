@@ -461,6 +461,56 @@
       description: with =usage-retention-days= 1, a row written two days ago (clock-controlled) is deleted by the sweep and a row written today is kept; deleting the session deletes its rows.
       status: passing 2026-12-04 (=llm_proxy_tokens.rs=; the sweep's clock is its parameter). Mutation "no delete with the session" red ("its rows go with it")
 
+** M2h: A session's local capture directory is on disk and bounded (LRC-AREQ8)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2g
+   :executor: the M16 driver
+   :END:
+
+   From =issues/2026-12-09-the-local-request-capture-keeps-two-full-copies-of-every-request-body-in-tmp-and-fills-a-hosts-ram.org= (main-manager, 2026-12-09: arch's RAM-backed =/tmp= 22 of 32 GB full, 17 GB of it capture directories; 2026-12-10: the per-user =/tmp= quota exhausted at 01:13-02:05 and 05:35, writes failed with =EDQUOT= and sessions got =502=s). The capture wrapper kept two full copies of every request body per session, =plaintext/= and the =body= of =requests.jsonl=, in =$TMPDIR=, unbounded and never removed. LLM-Request-Capture.md LRC-AREQ8. The operator decided its choices on 2026-12-10: no request bodies in an ordinary session (only with fixtures asked for), a 2 GiB cap per session with the oldest evicted first and each eviction logged, a 30-day retention removed by the next launch, no delta storage; "Everything could be configurable", so each is an =[llm-proxy]= key beside =persist-usage=. Top priority from 2026-12-10, ahead of M9k. Every heavy build and test of it runs on bare-003.
+
+*** Deliverables
+    - [ ] 1. The capture root is on disk: the user's cache directory (=ah_domain_types::capture_dir::default_capture_root=: =$XDG_CACHE_HOME/agent-harbor/request-capture=, =~/Library/Caches/…= on macOS, the on-disk =%TEMP%= on Windows), never =$TMPDIR= on Linux, and not under the state roots a sandboxed agent cannot see. =llm-proxy.capture-dir= moves it (exported as =AH_REQUEST_CAPTURE_ROOT=, so every reader finds the same directory); =AH_REQUEST_CAPTURE_OUT_DIR= still overrides one launch; the =0700= / =0600= modes and the Q115 checks hold there.
+    - [ ] 2. =requests.jsonl= carries =body= only when fixtures are asked for (=llm-proxy.request-fixtures=, =AH_REQUEST_FIXTURES=1=, =raw-tls-mitm-launch --request-fixtures=); otherwise each line is the metadata record. =Agent-Request-Fixtures.md= says how to ask.
+    - [ ] 3. An ordinary session writes no per-request =plaintext/= files at all (the launcher passes =--plaintext-artifacts= only with fixtures asked for), so its file count is constant (ah-status-row, 2026-12-10: about 190,000 such files exhausted arch's btrfs metadata). When the writer runs, an exchange's files are removed once its events went to a connected recorder; a session without one keeps them for the recorder's fallback.
+    - [ ] 4. A per-session cap (=llm-proxy.capture-max-bytes=, default 2 GiB, =raw-tls-mitm-launch --capture-dir-max-bytes=) evicts the oldest bodies first, each logged in =body-evictions.ndjson= and the wrapper's log; the fallback reports a request it can no longer rebuild by =seq= and rebuilds the rest.
+    - [ ] 5. A closed session's directory is removed 30 days after its last write (=llm-proxy.capture-retention-days=) by the next launch; a live one (held by its launch) never is.
+    - [ ] 6. The four keys apply only from the operator's layers, and each has a configuration test.
+
+*** Verification
+    - test_name: the capture directory is on disk under the cache directory
+      file: crates/ah-domain-types/src/capture_dir.rs (the_capture_root_is_the_users_cache_directory)
+      description: With =XDG_CACHE_HOME=, =HOME= and the temporary directory distinct, the root is under the cache directory (=~/.cache= without =XDG_CACHE_HOME=; =~/Library/Caches= on macOS); only a process with no home falls back to the temporary directory.
+      status: pending
+      allowed_mocks: none
+    - test_name: a default session writes a constant number of files
+      file: crates/llm-api-proxy/tests/capture_dir_bounded.rs (a_default_session_writes_a_constant_number_of_files), crates/ah-cli/src/agent_launchers.rs (request_capture_wrapper_asks_for_bodies_only_with_fixtures)
+      description: Without fixtures the launcher passes neither =--plaintext-artifacts= nor =--request-fixtures=; a session of 10 requests and one of 60 leave the same files (at most two), no =plaintext/=; control: with the writer on, four files per request.
+      status: pending
+      allowed_mocks: the mock LLM provider only
+    - test_name: recorded exchanges leave no body behind
+      file: crates/llm-api-proxy/tests/capture_dir_bounded.rs (recorded_exchanges_leave_no_body_behind)
+      description: With the writer on and a recorder connected no =plaintext/= body is left and a log without fixtures has no =body=; with =--request-fixtures= the log keeps every request body byte for byte; without a connected recorder =plaintext/= keeps its bodies.
+      status: pending
+      allowed_mocks: the mock LLM provider only
+      falsifying_mutation: the plaintext writer not removing a recorded exchange's files fails it.
+    - test_name: a session past its cap keeps its newest bodies
+      file: crates/llm-api-proxy/tests/capture_dir_bounded.rs (a_session_past_its_cap_keeps_its_newest_bodies)
+      description: With the writer on, a small cap and no recorder connected, =plaintext/= stays within the cap plus one measuring step, the newest bodies are kept, each eviction is in =body-evictions.ndjson=.
+      status: pending
+      allowed_mocks: the mock LLM provider only
+    - test_name: a closed session's directory is removed after the retention period
+      file: crates/llm-api-proxy/src/capture_dir.rs (a_closed_session_directory_is_removed_after_the_retention_period)
+      description: A closed session's directory whose last write is older than the period is removed; one inside the period, one with a recent write to a single file, and a live (held) one however old are kept.
+      status: pending
+      allowed_mocks: none
+    - test_name: the local capture keys validate and apply only from the operator's layers
+      file: crates/ah-config-types/src/llm_proxy.rs (llm_proxy_local_capture_keys_validate_and_select_nothing), crates/ah-cli/src/llm_proxy_client.rs (the_local_capture_keys_apply_only_from_the_operators_layers)
+      description: Each key's default (2 GiB, 30 days, no bodies, the platform root) and its refusals (0, a string, a relative directory); a repository that sets them changes nothing.
+      status: pending
+      allowed_mocks: none
+
 ** M3: True and clickable N% ctx, context breakdown overlay (LRC-AREQ3, SVSB-AREQ3)
    :PROPERTIES:
    :status: completed
@@ -1453,6 +1503,39 @@
       status: pending (2026-12-05: blocked; the daemon refuses every viewer registration on Windows, see the issue above)
       vacuity_guard: =url-handler.log= shows =delivered= with a viewer id, and the viewer's screen shows the popup, so the link reached that viewer and not a fallback.
       negative_control: With no viewer of the session the same link yields =no-viewer= and the fallback (AUL-AREQ4), not a popup.
+
+** M9k: A sandboxed peer's access to viewers and dashboards follows its sandbox profile, and Windows registers viewers (SBP-AREQ7)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M9i M17
+   :executor: the M16 driver
+   :END:
+
+   The operator's decision of 2026-12-09, recorded as Sandbox-Profiles.md SBP-AREQ7 and cross-linked from Handling-AH-URL-Scheme.md § The primary dashboard and Intents.md § Open a session popup: whether a sandboxed process may register as a session viewer or a dashboard, and so receive popups and intents, is the =agent-harbor-ui= permission of its named sandbox profile, on every platform; unsandboxed peers of the user are allowed; the built-in profiles keep today's refusal. It also fixes =issues/2026-12-04-on-windows-the-daemon-refuses-every-dashboard-and-viewer-registration-so-no-link-or-intent-reaches-a-viewer.org=, which blocks M9j. Heavy builds and tests run on bare-003 (main-manager, 2026-12-09); the Windows checks run on eli-pc.
+
+*** Deliverables
+    - [ ] 1. =agent-harbor-ui= (=allowed= | =refused=, default =refused=) in the sandbox profile schema and resolution (Sandbox-Profile-Catalog.md), tightening =allowed= → =refused=, =refused= in every built-in and pinned by the policy floor in =third_party_native_minimal_v1=.
+    - [ ] 2. The launcher's claim: the process that starts a sandbox tells the daemon, on its attested connection, the session, the resolved profile's =agent-harbor-ui= and the sandbox's identity (Linux: the PID namespace; macOS: the root pid and its start time; Windows: the job object's name). The daemon keeps the claims in memory, per connection, dropped when the launcher's connection closes.
+    - [ ] 3. The registries (=ah-server/src/dashboards.rs=, the viewer lease) admit a peer that is unsandboxed, or whose sandbox a launcher claimed with =allowed=; they refuse every other sandboxed peer =not-authorized=, as today.
+    - [ ] 4. Windows: =OsProcessTable::start_time= reads the creation time (=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)=, =GetProcessTimes=); =PeerProcess= gets a Windows source for a named-pipe client (=GetNamedPipeClientProcessId=, the client token's user SID against the daemon's, its AppContainer, restricted and integrity marks, membership of a claimed =ah-sandbox-*= job, the interpose DLL), so an unsandboxed same-user peer is attested =Unsandboxed= and a sandboxed one is attributed to its launcher's claim. Unit tests are =cfg=-gated; the crate is checked for =x86_64-pc-windows-msvc= where the toolchain allows. Pushed to =status-bar-m9k= as READY-MOVE for the live check on eli-pc (M9j).
+
+*** Verification
+    - test_name: a profile decides whether its sandboxed viewer registers
+      file: crates/ah-server tests (Linux, a real sandbox via sandbox-core)
+      description: A session viewer started inside a sandbox whose profile has =agent-harbor-ui = "allowed"= registers and receives a delivered popup; the same viewer under a built-in profile is refused =not-authorized=; an unsandboxed viewer registers.
+      status: pending
+      allowed_mocks: none
+      falsifying_mutation: ignoring the claim (today's rule) fails the allowed case.
+    - test_name: an unclaimed sandboxed peer is refused
+      file: crates/ah-server tests
+      description: A peer in a sandbox no launcher claimed is refused, whatever it says about itself.
+      status: pending
+      allowed_mocks: none
+    - test_name: Windows reads a process's start time and attests a same-user pipe peer
+      file: crates/ah-server and crates/ah-ipc, cfg(windows) tests
+      description: The creation time of this process and of a child is read and stays the same across reads; a child connecting to a named pipe is attested =Unsandboxed=, and one in a claimed =ah-sandbox-*= job is attributed to it. Run on eli-pc.
+      status: pending
+      allowed_mocks: none
 
 ** M9h: Granted Extension intents reach the viewer, and M9d's end-to-end popup test
    :PROPERTIES:

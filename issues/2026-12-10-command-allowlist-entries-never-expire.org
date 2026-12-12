@@ -1,0 +1,68 @@
+#+TITLE: Command allowlist entries never expire: there is no gc and no writer sets expires_at
+# cspell:ignore Populator
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 421bab188b
+  :area: =crates/ah-cmdtrace-allowlist/src/lib.rs= (=AllowlistEntry=, =Allowlist=), =crates/ah-command-trace-proto/src/messages.rs= (=AllowlistInsert=), =crates/llm-api-proxy/src/mitm.rs= (=AllowlistPopulator::observe_and_insert=)
+  :spec: =specs/Proxy-Driven-Command-Routing.md= § Shared module (Entry model, Management), § Corner cases
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-top-7, spec-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =AllowlistEntry::expires_at= is an =Option<Instant>= documented "unused in
+  step 1" (crates/ah-cmdtrace-allowlist/src/lib.rs:59-61@455b516656);
+  =AllowlistEntry::new= sets it to =None= (lib.rs:68-74), and =Allowlist= has
+  =insert=, =take_match=, =command_is_allowed= and accessors but no =gc=.
+  The wire message =AllowlistInsert= has no expiry field
+  (crates/ah-command-trace-proto/src/messages.rs:69-78), and the proxy writer
+  inserts =AllowlistEntry::new(command)= (crates/llm-api-proxy/src/mitm.rs:7395).
+  An entry whose command the agent never runs (it changed its mind, the tool
+  ran in-process, or the exec missed the matcher) stays in the session's
+  server-owned set until the session ends, and with the substring matcher
+  any later exec that contains it routes remote.
+
+* Expected
+
+  specs/Proxy-Driven-Command-Routing.md:117@455b516656 (=expires_at: Instant,
+  // bounded lifetime (see GC)=), the Management bullet's =gc(now)= (drop
+  expired), and :227-229: "Entries carry a bounded =expires_at=; =gc= drops
+  unmatched entries after a short window so the set cannot grow."
+
+* Evidence
+
+  Inferred from reading the specifications and the code at =agents=
+  455b516656 (line numbers without a commit suffix refer to it); nothing
+  was built or run. Of the cited files only
+  =crates/llm-api-proxy/src/mitm.rs= changed between 421bab188b and
+  455b516656; at 421bab188b the proxy writer inserts the same
+  =AllowlistEntry::new(command.clone())= (mitm.rs:7023@421bab188b), and
+  =AllowlistEntry::expires_at= is already unused there
+  (crates/ah-cmdtrace-allowlist/src/lib.rs:61,73@421bab188b), so the finding
+  holds at both commits.
+
+  Read =crates/ah-cmdtrace-allowlist/src/lib.rs=: no method removes an entry
+  except =take_match=.
+
+* Related
+
+  - 2026-11-30-the-command-allowlist-dedups-entries-by-command-so-parallel-calls-of-one-command-lose-a-route-and-a-late-corroboration-recreates-a-spent-one.org (its fix also needs consumed ids kept until =expires_at=)
+  - 2026-12-10-the-command-allowlist-matches-any-exec-that-contains-a-pending-command-so-an-unrelated-exec-routes-remote-and-spends-the-entry.org
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it: a unit test in
+  =crates/ah-cmdtrace-allowlist/src/lib.rs= (all platforms) that inserts an
+  entry, advances the clock past any window (an injectable =now= passed to
+  =gc(now)=), runs =gc=, and asserts that a later matching exec is =Local=,
+  as specs/Proxy-Driven-Command-Routing.md:227-229 says; today it routes
+  remote, and there is no =gc= to call. A second assertion: an
+  =AllowlistInsert= from the proxy writer carries an expiry, so the entry
+  the server holds has =expires_at= set rather than =None=. Control: the
+  same matching exec immediately after the insert, inside the window, is
+  routed remote and consumes the entry, before and after the fix.

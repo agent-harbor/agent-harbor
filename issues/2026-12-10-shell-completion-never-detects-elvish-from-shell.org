@@ -1,0 +1,59 @@
+#+TITLE: =ah shell-completion= never detects elvish from =$SHELL=; an elvish user without =--shell= gets a bash script
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/completions.rs= (=detect_shell=)
+  :spec: =specs/CLI/completion.md= § "ah shell-completion install" (=--shell=), § "ah shell-completion script" (=SHELL=)
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-cli-a, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  crates/ah-cli/src/completions.rs:115-126@0abed1535a, =detect_shell=:
+
+  #+begin_src rust
+  let shell = std::env::var("SHELL").unwrap_or_default();
+  if shell.contains("zsh") { Shell::Zsh }
+  else if shell.contains("fish") { Shell::Fish }
+  else if shell.contains("pwsh") || shell.contains("powershell") { Shell::PowerShell }
+  else { Shell::Bash }
+  #+end_src
+
+  With =SHELL=/usr/bin/elvish=, =ah shell-completion install= writes a bash
+  script to =~/.local/share/bash-completion/completions/ah= and
+  =ah shell-completion script= prints bash, with no warning that the shell
+  was not recognised. Any other unrecognised shell is likewise silently bash.
+
+* Expected
+
+  specs/CLI/completion.md:18@0abed1535a: "=--shell <SHELL>= Shell type
+  (bash|zsh|fish|powershell|elvish). Defaults to detection from $SHELL", and
+  completion.md:44@0abed1535a: "SHELL ... (bash|zsh|fish|powershell|elvish).
+  When omitted, detected from $SHELL". Elvish is one of the five documented
+  shells, so detection should recognise it.
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Inferred from code reading, not measured. =grep -n -i elvish
+  crates/ah-cli/src/completions.rs= finds only =default_completion_dir= and
+  =completion_filename=, not =detect_shell=.
+
+* Related
+
+  - 2026-12-10-shell-completion-install-names-the-powershell-script-ah-ps1-with-a-leading-underscore.org
+
+* Confirmation
+
+  Not yet confirmed.
+
+  =SHELL=/usr/bin/elvish ah shell-completion script | head -1= prints a bash
+  header. Test: set =SHELL= to an elvish path and assert
+  =detect_shell() == Shell::Elvish= (fails today); optionally refuse or warn on
+  an unrecognised =$SHELL= rather than defaulting to bash.

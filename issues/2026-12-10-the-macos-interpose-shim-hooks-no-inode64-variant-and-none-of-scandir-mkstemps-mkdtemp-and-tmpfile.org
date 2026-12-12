@@ -1,0 +1,93 @@
+#+TITLE: The macOS interpose shim hooks no $INODE64 variant and none of scandir, mkstemps, mkdtemp and tmpfile, which macOS-FS-Hooks.md lists as must-hook, while AgentHarborFS.status.md records the $INODE64 hooks as done
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: =crates/agentharborfs-interpose-shim/src/unix/mod.rs=; =crates/stackable-hooks/src/dyld_insert_libraries.rs= (=hook!=)
+  :spec: =specs/AgentHarborFS/macOS-FS-Hooks.md= (Strategy: Symbol variants; A. Opens & Creation; B. Directory Enumeration; Cross-cutting 0) and 1))
+  :kind: gap
+  :severity: medium
+  :source: audit-ah-ahfs, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The shim's hooks (=stackable_hooks::hook!= blocks in
+  =crates/agentharborfs-interpose-shim/src/unix/mod.rs@3ea0520f05=) cover
+  sections A-I of the spec except:
+
+  - *No =$INODE64= variant.* =unix/mod.rs:7308-7309=: "Note: _INODE64 variants are
+    not implemented as they require symbol names with '$' which is not valid in
+    Rust function names. The base functions handle the common case." The
+    =hook!= macro binds the plain C name (=extern "C" { fn $real_fn(...) }=,
+    =crates/stackable-hooks/src/dyld_insert_libraries.rs:985-987=). The stated
+    obstacle does not exist: the same file interposes =realpath$DARWIN_EXTSN=
+    (=unix/mod.rs:7171-7203=) and =close$NOCANCEL= (=:11431-11455=) with
+    =#[link_name = "..."]= and a hand-written =__DATA,__interpose= tuple.
+  - *No hook* for =scandir= (B), =mkstemps=, =mkdtemp=, =tmpfile= (A): =rg= finds
+    none of the four names in the shim (=mkstemp= is hooked).
+
+  On x86_64 macOS the SDK maps =stat=, =lstat=, =fstat=, =fstatat=, =statfs=,
+  =fstatfs=, =opendir=, =fdopendir=, =readdir=, =readdir_r=, =scandir= and =glob= to
+  their =$INODE64= symbols, so ordinary binaries (and Rust's =libc= crate) never
+  call the symbols the shim interposes: their stats and listings of workspace
+  paths come from the host file system, not the branch (a file the branch
+  created is missing from =ls=, a deleted one is still listed). The hooks that
+  are bound, =_stat= and friends, are the legacy 32-bit-inode entry points, and
+  the hook body fills a Rust =libc::stat=, the 64-bit-inode layout. On arm64
+  there are no =$INODE64= symbols, so only the four missing hooks apply there:
+  libc's =scandir= calls its own =opendir= / =readdir= inside =libsystem_c=, which
+  dyld interposing does not redirect, and =mkdtemp= / =mkstemps= / =tmpfile=
+  create directly on the host.
+
+  =milestones/AgentHarborFS/AgentHarborFS.status.md:434=: "interposition hooks
+  for =open=, =openat=, =creat=, =fopen=, =freopen= and their =_INODE64= variants";
+  =:1065-1069= (M24.b, "✅ COMPLETED"): "Ensure both base and =_INODE64= symbols
+  are hooked by calling the specific aliases."
+
+  Severity: on Intel Macs every stat-family and directory call of an ordinary
+  binary bypasses the shim (the overlay is invisible to ls/stat there); on every
+  Mac, scandir and the temp-file creators bypass it.
+
+* Expected
+
+  =specs/AgentHarborFS/macOS-FS-Hooks.md:11@3ea0520f05=: "Interpose *both the base
+  symbol and its 64-bit alias* where present (e.g., =stat= and =stat$INODE64=)."
+  =:17-19= (A, Must-hook): "=mkstemp=, =mkstemps=, =mkdtemp=, =tmpfile=";
+  =:23= (B, Must-hook): "... =closedir=, =scandir=". =:91=: "Absolute minimum
+  for correctness: A-D + G". =:77= (§ 0): the shim "must never fall back to real
+  (unhooked) syscalls for operations within its hook scope".
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run. A run needs macOS,
+  x86_64 for the $INODE64 half.
+
+  - Fix: generate =$INODE64= interpose tuples for the stat, statfs and dirent
+    families on x86_64 (=#[link_name]= as for =realpath$DARWIN_EXTSN=), and give
+    the legacy =_stat= family a hook that writes the legacy layout or leave them
+    unhooked; add =scandir= (or route it to the shim's =opendir=/=readdir=),
+    =mkstemps=, =mkdtemp= and =tmpfile=.
+  - The same unhooked libc-internal paths exist on Linux (glibc's =scandir=,
+    =mkdtemp= call internal aliases); the Linux shim is outside this spec.
+  - The Windows hook list in =specs/AgentHarborFS/Windows-FS-Hooks.md= was
+    checked the same way: every must-hook entry (A-D, G) is hooked.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  On an x86_64 Mac (or an x86_64 binary under Rosetta), in an interpose session
+  whose branch has created =new.txt=: =stat new.txt= and =ls= (both call the
+  =$INODE64= symbols) do not see it, while a test binary built with
+  =-D_DARWIN_NO_64_BIT_INODE= does. On any Mac: =python3 -c 'import os;
+  print(os.listdir("."))'= (=opendir=/=readdir=, hooked) versus a C probe
+  calling =scandir(".")=; and =mktemp -d ./t.XXXX= creating its directory on
+  the host workspace instead of in the branch. The M24.b test the milestone
+  describes ("calling the specific aliases") would fail today.

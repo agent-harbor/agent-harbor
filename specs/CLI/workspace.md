@@ -253,11 +253,15 @@ DESCRIPTION
   The projection is deterministic and offline: it is the function the server
   runs for `GET /api/v1/workspaces/{id}/org-chart`, over the configuration this
   machine resolves (workspace file, DB workspace layer when this machine has one,
-  and the layers above). A newly initialized workspace therefore shows its
-  complete structure and declared cadences. No live data is read: the last-run
-  and next-run columns are "-", agent status is "status unknown", and a
-  circuit-breaker with configured ceilings reads "unobserved" (spend is not
-  read, so tripped or not is not known), never "armed". The server endpoint
+  and the layers above). A newly initialized workspace whose template sets no
+  spend ceiling therefore shows its complete structure and declared cadences.
+  A template that sets one declares roles but no people, so the chart of a
+  workspace newly initialized from it is refused (below) until a person bound
+  to an account (ah-user-ids) holds a role of its spend.approve (or default)
+  escalation chain. No live data is read: the last-run and next-run columns
+  are "-", agent status is "status unknown", and a circuit-breaker with
+  configured ceilings reads "unobserved" (spend is not read, so tripped or not
+  is not known), never "armed". The server endpoint
   reports run state from the scheduler where it has it.
 
   A role's department comes from the applied template's manifest
@@ -266,7 +270,8 @@ DESCRIPTION
   note and the roles are listed without departments.
 
   A configuration the authority decisions would refuse (a dangling role, an
-  unknown mode, a schedule without a cron) is an error, not a partial chart.
+  unknown mode, a spend ceiling with nobody reachable on the spend.approve
+  chain, a schedule without a cron) is an error, not a partial chart.
   Chat handles are never printed, only the channel names.
 
 OPTIONS

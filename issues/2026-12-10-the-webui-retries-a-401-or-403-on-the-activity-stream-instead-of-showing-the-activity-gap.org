@@ -1,0 +1,65 @@
+#+TITLE: The WebUI retries a 401 or 403 on the activity stream as a reconnect instead of showing the activity gap, so the strip stays on its loading skeleton
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: webui/app/src/components/fleet-pulse/live-services.ts (=subscribeActivityStream=), webui/app/src/components/fleet-pulse/FleetPulseStrip.tsx (=FleetPulseStrip= state)
+  :spec: specs/Fleet-Balance/Fleet-Summary.md § Data sources and gaps (gap detection), § The top row (States)
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-fb, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =subscribeActivityStream= maps only =404=, =405= and =501= to
+  =sink.unavailable()= (=notServed=). A =401= or =403= on
+  =GET /api/v1/metrics/tokens?scope=fleet= throws "activity stream answered
+  401". The handler then retries with back-off (2, 5, 15 and 30 s, then
+  every 30 s) and calls =sink.disconnected=, so the VM state is
+  =disconnected=, never =unavailable=.
+
+  The strip's state is =live= only after a frame, and =unavailable= only
+  for that VM state. With no frame it renders the =loading= skeleton tiles
+  indefinitely and polls the endpoint every 30 s. Its accessible name says
+  "fleet activity loading".
+
+  The JSON reads (=readJson=) already treat =401=/=403= as the read's gap.
+
+* Expected
+
+  Lines 1069-1070: "A presentation detects a gap by its read answering
+  =404=, =405= or =501=, or a body without the shape above; =401=/=403= is
+  shown the same way for that read."
+
+  The strip's states (lines 1244-1246): "activity unavailable (one tile
+  across the strip: a dashed pulse glyph and 'Fleet activity
+  unavailable'…)". The testing strategy (line 1989): "=501= on the stream
+  is =unavailable= and not retried".
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  At agents 3ea0520f05:
+  - =specs/Fleet-Balance/Fleet-Summary.md=: lines 1069-1070, 1242-1250, 1989
+  - =webui/app/src/components/fleet-pulse/live-services.ts=: lines 70-73 (=notServed=), 84-86 (=readJson= maps 401/403 to the gap), 427-433 (=retry= → =disconnected=), 440-449 (the stream: only =notServed= is unavailable, else throw), 476-479 (catch → retry)
+  - =webui/app/src/components/fleet-pulse/fleet-pulse-vm.ts=: lines 427-433 (=disconnected= unless already =unavailable=)
+  - =webui/app/src/components/fleet-pulse/FleetPulseStrip.tsx=: lines 135-138 (no frame and not =unavailable= is =loading=)
+
+* Related
+
+  None found (searched issues/ for "activity stream", "401"; audit-claim
+  check on =live-services.ts=).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  A =live-services.test.ts= case whose scripted fetch answers the stream
+  with =401=. It fails today: the sink sees =disconnected= and a second
+  fetch is scheduled. It passes when =unavailable= is called once and no
+  retry is scheduled. Negative control: a network error (fetch rejects)
+  still retries as =disconnected=.

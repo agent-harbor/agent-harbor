@@ -1,0 +1,42 @@
+#+TITLE: Inbox cache-warmth source 2 (provider-reported Gemini expireTime) is never fed, so WarmthSource::Provider is dead in production
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-rest-server/src/cache_warmth.rs=, =crates/ah-llm-cost/src/warmth.rs= (=SessionObservations::provider_expiry=)
+  :severity: low
+  :classification: MISSING
+  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :END:
+
+* Observed
+
+  =SessionObservations::provider_expiry= is consumed in warmth.rs:784, :910@0abed1535a
+  but never set outside tests (=rg -n provider_expiry crates= → warmth.rs and
+  warmth_tests.rs only). =cache_warmth.rs:2121-2149= fills context, activity, changes,
+  gap samples and reach margin, never =provider_expiry=; no capture code parses
+  =expireTime=.
+
+* Expected
+
+  specs/Inbox-Prioritization.md § Sources, in order of precedence (:369-403): source 2,
+  provider-reported: an explicit Gemini cache reports its =expireTime=.
+
+* Evidence
+
+  Code reading at 0abed1535a, unchanged at 455b516656 (re-checked at 455b516656; code read,
+  not run).
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it: an integration test in
+  =crates/ah-rest-server/tests= that routes a Gemini explicit-cache session, whose response
+  reports an =expireTime=, through the capture and asserts =cacheWarmth.source == "provider"=
+  with that expiry. It fails today because no capture code parses =expireTime=, so the source
+  falls through to a lower one. Control: the same session without an explicit cache reports
+  the lower source, as it should.

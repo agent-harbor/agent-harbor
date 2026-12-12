@@ -901,6 +901,8 @@ fn render_status_bar(
         template_notice.as_deref(),
         // A focus command's failure (§ External focus commands).
         view_model.navigation_notice.as_deref(),
+        // A launch prompt the recorder did not type.
+        view_model.launch_prompt_notice.as_deref(),
     ]
     .into_iter()
     .flatten()

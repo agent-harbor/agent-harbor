@@ -1,0 +1,58 @@
+#+TITLE: § "ah session list" keeps a branch-name session-id scheme and "repo name and creation time" columns that the rest of the section and the list contradict
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec/implementation audit; not measured)
+  :area: =specs/CLI/session.md= § "ah session list"; =crates/ah-cli/src/session_cmd.rs= (=format_session_list_row=, =listed_session_id=)
+  :spec: =specs/CLI/session.md:318-321= vs =:281-286= and § "Session id prefixes" (=:335-413=) @0abed1535a
+  :severity: low
+  :END:
+
+* Observed
+
+  =format_session_list_row= (=session_cmd.rs:6725@0abed1535a=) prints the
+  short session id (=listed_session_id=, line 7016: the first eight
+  characters of a UUID, extended only to stay unambiguous), the status, and
+  then the optional =reconnecting=, =outcome:=, awaiting-input, upgrade,
+  =unregistered (…)=, =name:=, =host:= and description columns. It prints no
+  repository name and no creation time. Session ids are UUIDs (or
+  =<uuid>.<suffix>= children), resolved by =session_id_resolve.rs=; no code
+  derives an id from a branch name.
+
+* Expected
+
+  Within § "ah session list" two descriptions conflict:
+  - =specs/CLI/session.md:281-286@0abed1535a=: "Each row is the session's
+    short id and status, then, when known, =reconnecting=, the agent's
+    reported outcome, … =host: <name>= … and the session's =--description=."
+  - =specs/CLI/session.md:318-321=: "Primary form: =<branch_name>= … If the
+    same branch exists in multiple repos, we use =<repo>/<branch_name>= as
+    the session ID … numeric suffix =<repo>/<branch_name>.<N>= … =ah session
+    list= includes repo name and creation time".
+
+  Lines 318-320 also contradict § "Session id prefixes" (lines 335-413),
+  which describes UUID ids, child ids =<parent>.<suffix>= and prefix
+  resolution. Lines 318-321 read as leftovers of the legacy local-session
+  model and sit, unmarked, in the current section. The ordering clause
+  ("sorted by creation time (most recent first)") is consistent with the
+  server's order and can stay.
+
+* Evidence
+
+  Inferred from code reading of =format_session_list_row= and
+  =format_session_identity_columns= (=session_cmd.rs:6725-6885=) at
+  =0abed1535a=. The issue
+  =issues/2026-10-29-no-spec-names-the-id-column-of-ah-session-list-so-it-printed-the-full-uuid-nobody-types-back.org=
+  quotes the "repo name and creation time" sentence but does not flag it.
+
+* Reproduction
+
+  =ah session list= on any daemon: rows have no repository or creation-time
+  column, and ids are short UUIDs, never =<repo>/<branch>=.
+
+* Related
+
+  - =issues/2026-10-29-no-spec-names-the-id-column-of-ah-session-list-so-it-printed-the-full-uuid-nobody-types-back.org=
+    (its spec clause is still open; this cleanup belongs with it).

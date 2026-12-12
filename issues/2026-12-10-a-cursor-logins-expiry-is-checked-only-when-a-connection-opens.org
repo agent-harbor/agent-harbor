@@ -1,0 +1,100 @@
+#+TITLE: A Cursor login's expiry is checked only when a connection opens; an open tunnel keeps presenting the expired token
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 56b0a9b1b7
+  :area: =crates/llm-api-proxy/src/remote/injection.rs= (=RemoteAccounts::resolve_cursor=, =UpstreamCredential::for_request=, =ConnectionInjection::current_credential=)
+  :spec: =specs/Remote-LLM-Proxy-Cursor.md= § Login accounts (decision Q46), § Failures (=remote_proxy_cursor_login_expired=)
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-top-8, spec-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+  The 300-second expiry margin of a Cursor login is applied in one place:
+  =RemoteAccounts::resolve_cursor= calls =CursorCredential::login_token_at(now)=
+  (crates/llm-api-proxy/src/remote/injection.rs:2359@56b0a9b1b7;
+  crates/ah-credentials/src/cursor_login.rs:193-205@56b0a9b1b7) and builds an
+  =UpstreamCredential= with =refreshed = None= (unlike an API key, whose
+  =CursorBinding= is re-checked on every request through =Refreshed::Cursor=).
+
+  =resolve_cursor= runs when a connection's injection is built
+  (=connection_injection= -> =credential_for(&session)=,
+  crates/llm-api-proxy/src/remote/server.rs:1821@56b0a9b1b7) and when a capture
+  session is opened. On every later request of that connection,
+  =ConnectionInjection::current_credential= returns the cached credential while
+  the session stays on the same account (injection.rs:3871@56b0a9b1b7), and
+  =UpstreamCredential::for_request= returns it unchanged when =refreshed= is
+  =None= (injection.rs:709@56b0a9b1b7). Nothing compares the login's =exp= with
+  the time of the request. The same applies to the device's own exchange:
+  =answer_cursor_exchange= calls =for_request= "to make sure the account can be
+  served now" (injection.rs:3989@56b0a9b1b7), which for a login on an open
+  connection always succeeds.
+
+  So a tunnel opened before =exp - 300 s= keeps presenting the stored access
+  token past =exp=. Cursor then answers =401=. Because =refreshed= is =None=, the
+  Q21 pass-on (injection.rs:4464@56b0a9b1b7) does not apply, and the 401 goes
+  through the generic Q95 auth-failure path: =record_auth_failure= marks the
+  account suspect or unhealthy and the request is detoured or the session is
+  switched (injection.rs:4444-4600@56b0a9b1b7). The operator never sees
+  =remote_proxy_cursor_login_expired= for that connection.
+
+  Impact: an expired login reaches Cursor and comes back as a 401 that is scored
+  as an account health fault instead of the specified
+  =remote_proxy_cursor_login_expired= diagnosis
+
+* Expected
+  specs/Remote-LLM-Proxy-Cursor.md:120-123@56b0a9b1b7 (§ Login accounts, Q46):
+  "The stored access token is presented as `Authorization: Bearer` until it is
+  within 300 seconds of its `exp` ..., then refused with
+  `remote_proxy_cursor_login_expired`". § Failures (line 186) lists the code for
+  "a login's access token is within 300 seconds of `exp`", with no restriction to
+  new connections. Held and Google logins, the other non-static credentials,
+  are re-checked per request through their =Refreshed= binding.
+
+* Evidence
+  Inferred from reading the specifications and the code at `agents` 56b0a9b1b7; nothing
+  was built or run (code reading during the ah-top-8 spec/implementation audit; not
+  measured in a process).
+
+  - Reading of the path above. =login_token_at= has exactly one caller in
+    =llm-api-proxy= (=resolve_cursor=).
+  - The only test of the expiry,
+    =cursor_refusals_are_diagnosed_and_nothing_is_forwarded=
+    (crates/llm-api-proxy/tests/remote_cursor.rs:583-594@56b0a9b1b7), opens a
+    new capture session for an already-expired login. No test lets a login
+    expire while a connection is open.
+  - Possible fix: give a login a lightweight binding (or check =login_token_at=
+    in =for_request= when the credential is a Cursor login), so the margin is
+    applied per request, as for API keys.
+
+* Related
+  - =specs/Remote-LLM-Proxy-Cursor.md= § Selection and rollover ("a `401` to a
+    login's token is an authentication fault that switches an unnamed session"):
+    that rule is meant for a token Cursor revoked, not for one the proxy should
+    already have refused as expired.
+  - Decision Q95 (auth-failure health) in =specs/Remote-LLM-Proxy-Account-Selection.md=.
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it: an integration test in
+  =crates/llm-api-proxy/tests/remote_cursor.rs=, next to
+  =cursor_refusals_are_diagnosed_and_nothing_is_forwarded=, driving
+  =serve-remote= with the simulated Cursor upstream. Test idea from the audit:
+  store a login whose =exp= is 302 s ahead. Open one keep-alive tunnel and
+  send =GetMe= (served). Wait 3 s and send a second request on the same
+  tunnel. Expect =502 remote_proxy_cursor_login_expired= and nothing
+  forwarded. Today the simulated Cursor receives the token.
+  - Assertion 1 (per-request margin): the second request is refused with
+    =remote_proxy_cursor_login_expired= and the simulator records no request
+    carrying the stored token.
+  - Assertion 2 (health scoring): the account's health is not marked suspect
+    or unhealthy by =record_auth_failure= and the session is not switched;
+    today the simulator's =401= reaches the Q95 path.
+  - Assertion 3 (device exchange): =answer_cursor_exchange= on the same open
+    connection after the margin refuses with the same code.
+  Control: the first =GetMe=, sent while =exp= is more than 300 s away, is
+  served on the same tunnel, and an API-key account in the same test stays
+  served across the same 3 s wait. Platform-independent.

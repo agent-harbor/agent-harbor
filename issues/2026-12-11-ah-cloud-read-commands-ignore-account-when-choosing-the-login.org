@@ -1,0 +1,35 @@
+#+TITLE: ah cloud read commands ignore --account when choosing the login
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor =cld-acp= @ efd851e000, m1-mini, CLD-M13 live check by cloud-accounts@cloud-mgr, 2026-12-10
+  :area: crates/ah-cli/src/cloud/commands.rs (=CloudCommonArgs::account=, =Ctx::client=)
+  :END:
+
+* Observed
+
+  =ah cloud status <SID> --account <label>= and =ah cloud log <SID> --account
+  <label>= read the login of =CLAUDE_CONFIG_DIR=, else =~/.claude=, whatever
+  the label: =--account= only sets the label recorded on the session's
+  registry record (=CloudCommonArgs::account=, =Ctx::client=). With a
+  configured =[cloud.accounts.<label>]= the commands still used the default
+  dir, and the live check had to pass =--claude-config-dir= with the
+  account's dir.
+
+* Expected
+
+  Claude-Code-Web.md § "Accounts and their logins": each account's login
+  lives in its own config dir (=cloud.accounts.<label>.claude-config-dir=,
+  else =<state dir>/cloud-accounts/<label>=), never the default =~/.claude=
+  (CLD-AREQ6). A read command given =--account <label>= for a configured
+  account should read that account's dir, as =launch=, =preflight= and the
+  ACP adapter do, unless =--claude-config-dir= names another.
+
+* Notes
+
+  - Related: =issues/2026-12-10-ah-cloud-watch-refreshes-a-held-login-only-with-an-account-and-no-config-dir.org=
+    (the read commands never materialize a held login). Resolving both
+    together means the read commands take the account's login through
+    =AccountLogins=, refreshed when it is held.

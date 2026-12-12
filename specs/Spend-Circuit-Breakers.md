@@ -1088,27 +1088,23 @@ gate of its own.
         `escalationAfterSecs`, and its text says whose page went
         unacknowledged and for how long. Like the first page, it quotes no
         dollar amount and carries the approval of the window (item 11).
-    - **Nobody to page.** A `zero-human` workspace with no `spend.approve` or
-      `default` chain is refused when its configuration is resolved (the
-      zero-human rule of
+    - **Nobody to page.** A workspace with a breaker ceiling and nobody
+      reachable on its `spend.approve` (or `default`) chain is refused when
+      its configuration is resolved, whatever its autonomy mode (the
+      fail-closed rules of
       [Workspace Templates](Workspace-Templates.md#how-the-zero-human-keys-are-consumed)):
       its org-chart answers `422` and every dispatch into it `500` (item 2),
-      so it never trips with nobody to page. A workspace in another autonomy
-      mode is not held to that rule: with no chain, with nobody holding the
-      chain's roles, or with nobody of the chain bound to an account, its trip
-      pages nobody, and the measurement that recorded the trip logs it with
-      the workspace, the window and the chain. So does a server with no
-      notification store.
+      so a breaker that can trip always has someone to page. A `zero-human`
+      workspace with no chain is refused even without a ceiling. A server
+      with no notification store or notification router pages nobody, and
+      the measurement that recorded the trip logs it with the workspace and
+      the window.
 
-      _Decided 2026-11-29 by ZK (M7-2 (a)):_ any
-      workspace with a breaker ceiling and no reachable `spend.approve` (or
-      `default`) chain is to be refused, whatever its autonomy mode. That
-      rule belongs to Workspace Templates: its configuration check
-      (`OrgContext::with_governance_from_config`, the zero-human rule of
-      Workspace Templates §"How the Zero-Human Keys Are Consumed") is that
-      campaign's, and it is handed to it
-      (`issues/2026-11-29-a-capped-workspace-with-no-reachable-spend-approve-chain-is-not-refused.org`).
-      Until it lands, the trip of such a workspace is logged as above.
+      _Decided 2026-11-29 by ZK (M7-2 (a)):_ any workspace with a breaker
+      ceiling and no reachable `spend.approve` (or `default`) chain is
+      refused, whatever its autonomy mode. Reachable means a person who
+      holds a role of the chain and is bound to an account, the person the
+      page is delivered to.
 
 11. **The trip's approval (M7 part 2).** The trip's escalation item carries
     an approval of the breaker's window, and a `spend.approve` holder raises

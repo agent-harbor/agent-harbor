@@ -1,0 +1,46 @@
+#+TITLE: The Cursor GUI and CLI launchers write each skill as <workspace>/.cursor/rules/<name>.md, a file Cursor ignores, and leave it in the workspace
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading in a spec-vs-implementation audit; not measured)
+  :area: crates/ah-agents/src/cursor.rs (`CursorGuiAgent::prepare_launch` "Rules translation", `CursorAgent::prepare_launch` "Rules translation")
+  :spec: specs/3rd-Party-Agents/Cursor.md § Rules and § Extensions Compatibility
+  :severity: medium -- the GUI launcher's skill delivery (supports_skills() = true) produces nothing Cursor reads, and writes untracked files into the user's workspace
+  :END:
+
+* Observed
+
+  Both launchers loop over `config.skill_files` and write
+  `config.working_dir.join(".cursor/rules").join(format!("{}.md", skill.name))`
+  with the skill's SKILL.md content
+  (GUI: crates/ah-agents/src/cursor.rs:1754-1771@0abed1535a;
+  CLI: cursor.rs:723-741@0abed1535a). Nothing removes them afterwards.
+
+  For the GUI this is the only skill delivery: `supports_skills()` returns
+  `true` (cursor.rs:1719-1721) and no `.cursor/skills/` file is written. The
+  CLI additionally writes `<home>/.cursor/skills/<name>/SKILL.md` (cursor.rs:975-994).
+  Shared Agent Configuration's own rule writer uses `.mdc`
+  (crates/ah-agents/src/agent_config/rules.rs:184-189, :408@0abed1535a).
+
+* Expected
+
+  specs/3rd-Party-Agents/Cursor.md:78-80@0abed1535a: "Project rules live in
+  `.cursor/rules/**/*.mdc` ... The Agents Window **ignores `.md` files** there,
+  so a rule Agent Harbor writes must use the `.mdc` extension."
+  Cursor.md:67-70: "**Rules**: Written to the workspace `.cursor/rules/`
+  directory as `.mdc` files"; "**Skills**: `.cursor/skills/<name>/SKILL.md`".
+
+* Evidence
+
+  Code reading. Reproduction: `ah cursor-gui` (or `ah cursor`) with an
+  Extension that contributes a skill, or `--with-desktop --use-desktop-skill` on
+  Linux; afterwards `<workspace>/.cursor/rules/<name>.md` exists and is an
+  untracked file in the session diff, and Cursor lists no such rule or skill. A
+  correct launcher writes `.cursor/skills/<name>/SKILL.md` (the GUI reads it),
+  or an `.mdc` rule with frontmatter, and removes what it wrote.
+
+* Related
+
+  - issues/2026-10-01-extension-mcp-materialization-overwrites-and-then-deletes-the-workspace-mcp-json.org (workspace pollution by launcher materialization)

@@ -1,0 +1,97 @@
+#+TITLE: A read-only open of a lower-only file through a branch (FSKit, FUSE, WinFsp) copies it up into the branch and re-owns it to the reader, though reads must come from the lower layer without an upper node
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: =crates/agentharborfs-core/src/vfs.rs= (=open_in_branch=, =copy_up_from_lower_in_branch=); =adapters/macos/xcode/AgentHarborFSKitExtension/AgentHarborFSKitExtension/AgentHarborFsVolume.swift= (=obtainHandle=); =crates/agentharborfs-fuse-host/src/adapter.rs= (=branch_open=)
+  :spec: =specs/AgentHarborFS/AgentHarborFS-FsKit-Adapter.md= (FSVolume Read/Write Mapping (KBP behavior); Metadata initialization); =specs/AgentHarborFS/AgentHarborFS-Core.md= (Lower (read-through) path; Copy-up & metadata initialization); =specs/AgentHarborFS/AgentHarborFS.md= (overlay semantics)
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-ahfs, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =FsCore::open_in_branch= — the open every branch-path transport uses (FSKit's
+  =af_open=, the FUSE adapter's =branch_open= at
+  =crates/agentharborfs-fuse-host/src/adapter.rs:973-979@3ea0520f05=, WinFsp) —
+  handles a name that only the lower layer has by copying it up, whatever the
+  open asks for (=crates/agentharborfs-core/src/vfs.rs:9378-9402=):
+
+  #+begin_src rust
+  Err(FsError::NotFound) => {
+      // Lazy copy-up from lower: ... should be materialized on first open.
+      ...
+      let bind_guard = TemporaryBranchBinding::new(self, pid.0, branch);
+      self.copy_up_from_lower(pid, path)?;
+  #+end_src
+
+  There is no read-only branch (=opts.write= is consulted only for the
+  permission check and the eager CoW of an existing node, =:9357=, =:9422=). The
+  FSKit adapter relies on it: =obtainHandle= falls back to the path-based
+  =af_open= for a pass-through item because "Only the path-based =af_open= runs
+  =copy_up_from_lower=, which materializes the lower content into the upper layer
+  and makes subsequent reads return real bytes"
+  (=AgentHarborFsVolume.swift:204-255=, comment at =:222-236=), and opens with
+  ={"read":true,"write":false}= for a read.
+
+  The copy-up re-owns the new node to the caller when the caller's uid differs
+  from the lower owner's (=vfs.rs:2878-2886=: =Some(user) if user.uid != attrs.uid
+  => (user.uid, user.gid)=). So a read of a file the reader does not own
+  changes =stat='s uid/gid in the branch.
+
+  Severity: every file a branch reads is materialized in its store (space, and
+  the file stops following the lower layer), and a read changes the file's owner
+  in the branch.
+
+* Expected
+
+  =specs/AgentHarborFS/AgentHarborFS-FsKit-Adapter.md:68-72@3ea0520f05=: "*Read*:
+  If no upper entry, open *lower RO* handle and service reads; *do not* create
+  upper node. ... *Write*: On first mutation, perform *copy-up*".
+  =AgentHarborFS-Core.md:26-31=: "Else: read via *lower handle* (no upper
+  materialization)"; =:35-38=: copy-up "On first mutation" initializes
+  "mode/uid/gid/acl/xattrs from lower". =AgentHarborFS.md:56,111=: unmodified
+  paths are served "via pass-through reads; on first mutation AgentHarborFS
+  performs copy-up". =AgentHarborFS-FsKit-Adapter.md:77=: "On copy-up, initialize
+  mode/uid/gid/ACL/xattrs from the *lower* entry".
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  - Consequences beyond space: a file that was only read no longer reflects
+    later changes of the lower layer in that branch, unlike its unread
+    neighbours; and branch diffs or exports that enumerate upper nodes see
+    read-only files as branch content (to be checked per consumer).
+  - The comment at =vfs.rs:9379-9387= says the copy-up was added because branch
+    opens of lower-only files failed =NotFound=; the missing piece is a
+    lower-backed read handle in the core (the spec's "open RO *lower* ... handles
+    used by adapters", =AgentHarborFS-Core.md:22=).
+  - The code side is wrong.
+
+* Related
+
+  - Related but distinct (mutations that *skip* copy-up):
+    =issues/2026-11-14-agentharborfs-remaining-branch-explicit-mutating-ops-skip-copy-up-on-a-lower-only-file.org=.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Over a FUSE branch of a workspace that holds =owned-by-other= (uid 0, mode
+  0644) and =big= (1 GiB):
+
+  #+begin_src sh
+  B=<M>/branches/<id>
+  stat -c '%u' $B/owned-by-other    # 0
+  cat $B/owned-by-other >/dev/null
+  stat -c '%u' $B/owned-by-other    # today: the reader's uid
+  du -sh <store>; cat $B/big >/dev/null; du -sh <store>   # today: the store grows by up to 1 GiB (less with reflink)
+  #+end_src
+
+  A core unit test: =open_in_branch= with =read: true, write: false= on a
+  lower-only path must leave =resolve_path_impl(branch, path)= =NotFound= and
+  return a handle that reads the lower bytes.

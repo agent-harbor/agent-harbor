@@ -1,0 +1,48 @@
+#+TITLE: Long-Horizon-Task-Execution.md gives a new task the status queued in its Task Lifecycle, while its Task model and the REST contract call that status pending
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =specs/Long-Horizon-Task-Execution.md= §Task model, §Task Lifecycle; =crates/ah-rest-api-contract/src/types.rs= (=TaskStatus=)
+  :severity: low
+  :classification: CONTRADICTS
+  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :END:
+
+* Observed
+
+  =TaskStatus= (crates/ah-rest-api-contract/src/types.rs:13195-13209@0abed1535a,
+  :13442-13456@455b516656) is =#[serde(rename_all = "lowercase")]= with =Pending=
+  (the default, "Task has been created but not started"), =Running=, =Paused=,
+  =Completed=, =Failed=, =Cancelled=. There is no =queued= task status; =Queued= in
+  crates/ah-cli/src/cloud_coding.rs:4316 belongs to the unrelated cloud-task type.
+
+* Expected
+
+  The spec disagrees with itself:
+
+  - specs/Long-Horizon-Task-Execution.md:121@0abed1535a (§Task model): "=status=:
+    Current state (pending, running, paused, completed, failed, cancelled)" — this
+    matches the code.
+  - :681 (§Task Lifecycle diagram): "Task Created (status: queued)".
+
+  The lifecycle diagram must say =pending=.
+
+* Evidence
+
+  Spec and code reading at 0abed1535a; when re-checked at 455b516656 (code read, not run) the
+  spec is unchanged and =TaskStatus= only moved. A client following the lifecycle diagram and
+  waiting for =status == "queued"= never sees it: =GET /api/v1/tasks/{id}= reports =pending=.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed. By reading: the cited lines at 0abed1535a show the Task model (:121) and
+  =TaskStatus= using =pending= while the Task Lifecycle diagram (:681) says =queued=; expected:
+  the diagram says =pending=. No test is needed for the code side, which matches :121; a
+  cheap lint could check that every status named in the spec's lifecycle is a =TaskStatus=
+  value.

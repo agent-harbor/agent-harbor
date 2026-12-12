@@ -38,7 +38,9 @@
 //! ([`applies_to`]), file references ([`read_file_reference`]) — are here.
 //! The neutral tool vocabulary and its one mapping per agent, which
 //! subagents, permission rules and hook matchers share, is [`tools`]; the
-//! model-tier resolver commands and subagents share is [`model_tiers`].
+//! model-tier resolver commands and subagents share (the operator's
+//! `model-tiers`, else ah-lib's world data limited to the agent version's
+//! built-in model catalog) is [`model_tiers`].
 
 pub mod agent_sandbox;
 pub mod agent_specific;
@@ -367,6 +369,13 @@ pub struct LaunchFacts {
     /// in this launch, which reports it `unsupported`; the value itself
     /// never depends on the mode.
     pub non_interactive: Option<bool>,
+    /// The ah-lib overlay chain the launch's trusted configuration layers
+    /// select, which the model-tier resolver reads world data through
+    /// ([`model_tiers::ModelTiers`];
+    /// `specs/ah-lib/ah-lib-overview.md` § 5 "World Data"). `None` reads the
+    /// world data embedded in this release only (a plan made with no
+    /// configuration, as unit tests make).
+    pub world_data: Option<ah_lib_loader::AhLib>,
 }
 
 impl LaunchFacts {
