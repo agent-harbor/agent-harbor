@@ -1,0 +1,19 @@
+# Copied by tests/build_matrix.rs into a scratch directory, with @AH_L10N@
+# replaced by the absolute path of crates/ah-l10n. Its own workspace, so the
+# feature sets the tests choose are not unified with the main workspace's.
+[package]
+name = "ah-l10n-build-matrix"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata.ah-l10n]
+namespace = "cf"
+
+[workspace]
+
+[dependencies]
+ah-l10n = { path = "@AH_L10N@", default-features = false }
+
+[build-dependencies]
+ah-l10n = { path = "@AH_L10N@", default-features = false, features = ["build"] }

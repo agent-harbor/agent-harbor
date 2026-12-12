@@ -14,6 +14,8 @@
 
 import { For, Show, onCleanup, onMount, type JSX } from 'solid-js';
 
+import { format, t } from '@agent-harbor/webui-shared/l10n';
+
 export interface TerminalLinksMenuItem {
   /** The text the link covers in the terminal. */
   label: string;
@@ -113,7 +115,9 @@ export function TerminalLinksMenu(props: TerminalLinksMenuProps): JSX.Element {
       <Show
         when={props.items.length > 0}
         fallback={
-          <div class="popup-item-meta px-3 py-1.5">{props.emptyText ?? 'Nothing here'}</div>
+          <div class="popup-item-meta px-3 py-1.5">
+            {props.emptyText ?? format(t`Nothing here`)}
+          </div>
         }
       >
         <For each={props.items}>
@@ -131,7 +135,9 @@ export function TerminalLinksMenu(props: TerminalLinksMenuProps): JSX.Element {
                 item.choose();
               }}
             >
-              <span class="block w-full truncate font-mono text-xs text-heading">{item.label}</span>
+              <span class="block w-full truncate font-mono text-xs text-heading" dir="ltr">
+                {item.label}
+              </span>
               <span class="popup-item-meta block w-full truncate">{item.description}</span>
             </button>
           )}

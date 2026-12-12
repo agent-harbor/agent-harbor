@@ -6,7 +6,7 @@
  * (app.css "Native form controls": the input fill, the >= 3:1 interactive
  * boundary, its one themed chevron, the brand edge on focus) at the draft
  * card's selector height (28 px, DASH-4/6, WUI-HF-7), sans 12 px, with an
- * indicator (a status dot or a repository mark) inside its left edge.
+ * indicator (a status dot or a repository mark) inside its start edge.
  *
  * The control stays a native select on purpose: it is keyboard- and screen-
  * reader-operable without extra code, it is server-rendered (the dashboard's
@@ -37,7 +37,7 @@ export function FilterSelect(props: FilterSelectProps) {
     <div class="relative flex items-center">
       <Show when={props.indicator}>
         <span
-          class="pointer-events-none absolute left-2 flex items-center"
+          class="pointer-events-none absolute start-2 flex items-center"
           aria-hidden="true"
           data-testid={`${props.testId}-indicator`}
         >
@@ -49,7 +49,7 @@ export function FilterSelect(props: FilterSelectProps) {
         data-testid={props.testId}
         data-active={props.active ? 'true' : undefined}
         aria-label={props.ariaLabel}
-        class={`h-7 cursor-pointer text-xs font-medium text-primary ${props.indicator ? 'pl-7' : 'pl-2.5'}`}
+        class={`h-7 cursor-pointer text-xs font-medium text-primary ${props.indicator ? 'ps-7' : 'ps-2.5'}`}
         // Inline: the select look is unlayered CSS that utilities cannot override.
         style={
           props.active

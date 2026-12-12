@@ -22,6 +22,7 @@
 
 import { createSignal, Show, type JSX, type ParentComponent } from 'solid-js';
 
+import { format, t } from '../../l10n';
 import { AVATAR_DISC_CLASS, avatarDiscStyle } from './AgentAvatar.js';
 
 // =============================================================================
@@ -132,24 +133,44 @@ const CARD_ICON_PATHS: Record<ActivityCardTypeLabel, string> = {
   started: 'M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1zM4 22v-7',
 };
 
-/** The kind's name in the header, in sentence case (one grammar with the feed's rows). */
-const CARD_KIND_LABELS: Record<ActivityCardTypeLabel, string> = {
-  thought: 'Thought',
-  ran: 'Command',
-  edited: 'Edit',
-  read: 'Read',
-  deleted: 'Deleted',
-  plan: 'Plan',
-  user: 'Message',
-  completed: 'Completed',
-  feedback: 'Feedback',
-  'agent-question': 'Question',
-  'sub-agent': 'Sub-agent',
-  delegation: 'Delegation',
-  orchestration: 'Harbor',
-  'llm-request': 'LLM request',
-  started: 'Started',
-};
+/**
+ * The kind's name in the header, in sentence case (one grammar with the feed's
+ * rows), in the current locale.
+ */
+function cardKindLabel(type: ActivityCardTypeLabel): string {
+  switch (type) {
+    case 'thought':
+      return format(t({ ctx: 'activity card kind' })`Thought`);
+    case 'ran':
+      return format(t({ ctx: 'activity card kind' })`Command`);
+    case 'edited':
+      return format(t({ ctx: 'activity card kind' })`Edit`);
+    case 'read':
+      return format(t({ ctx: 'activity card kind' })`Read`);
+    case 'deleted':
+      return format(t({ ctx: 'activity card kind' })`Deleted`);
+    case 'plan':
+      return format(t({ ctx: 'activity card kind' })`Plan`);
+    case 'user':
+      return format(t({ ctx: 'activity card kind' })`Message`);
+    case 'completed':
+      return format(t({ ctx: 'activity card kind' })`Completed`);
+    case 'feedback':
+      return format(t({ ctx: 'activity card kind' })`Feedback`);
+    case 'agent-question':
+      return format(t({ ctx: 'activity card kind' })`Question`);
+    case 'sub-agent':
+      return format(t({ ctx: 'activity card kind' })`Sub-agent`);
+    case 'delegation':
+      return format(t({ ctx: 'activity card kind' })`Delegation`);
+    case 'orchestration':
+      return format(t({ ctx: 'activity card kind' })`Harbor`);
+    case 'llm-request':
+      return format(t({ ctx: 'activity card kind' })`LLM request`);
+    case 'started':
+      return format(t({ ctx: 'activity card kind' })`Started`);
+  }
+}
 
 /** The kind's line icon (14 px, `currentColor`). */
 export function CardKindIcon(props: { type: ActivityCardTypeLabel; class?: string }): JSX.Element {
@@ -231,6 +252,16 @@ export const ActivityCard: ParentComponent<ActivityCardProps> = props => {
   };
 
   const accentColor = () => getCardAccentColor(props.type);
+  // The card's accessible name. `kind` stays the machine kind key, as before.
+  const cardName = () => {
+    const kind = props.type;
+    const title = String(props.title);
+    return format(
+      t({
+        comment: 'kind: the card kind key (ran, edited, user, ...); title: the card title',
+      })`${kind} activity card: ${title}`,
+    );
+  };
   // A kind card (no sender) is one framed box, its edge >= 3:1 (WUI-HF-5);
   // a speaker's row (a turn, Harbor's note) is a feed row: no frame, the
   // alternating tint for rhythm.
@@ -253,7 +284,7 @@ export const ActivityCard: ParentComponent<ActivityCardProps> = props => {
       `}
       data-testid="activity-card"
       data-card-type={props.type}
-      aria-label={`${props.type} activity card: ${props.title}`}
+      aria-label={cardName()}
     >
       {/* Chat-style header: avatar + sender name + action label left, controls right */}
       <header class="flex items-start justify-between gap-2 px-3 pt-2 pb-1">
@@ -283,7 +314,7 @@ export const ActivityCard: ParentComponent<ActivityCardProps> = props => {
                   data-testid="card-kind"
                 >
                   <CardKindIcon type={props.type} />
-                  {CARD_KIND_LABELS[props.type]}
+                  {cardKindLabel(props.type)}
                 </span>
                 <Show when={props.title && !props.titleInBody}>
                   <span class="text-muted text-xs" aria-hidden="true">
@@ -292,6 +323,7 @@ export const ActivityCard: ParentComponent<ActivityCardProps> = props => {
                   <h4
                     class="min-w-0 text-xs text-secondary truncate"
                     title={props.title}
+                    dir="auto"
                     data-testid="card-title"
                   >
                     {props.title}
@@ -304,6 +336,7 @@ export const ActivityCard: ParentComponent<ActivityCardProps> = props => {
             <span
               class="min-w-0 text-xs font-semibold text-primary break-words"
               data-testid="card-sender"
+              dir="auto"
               title={props.senderTitle}
             >
               {props.senderName}
@@ -335,8 +368,10 @@ export const ActivityCard: ParentComponent<ActivityCardProps> = props => {
                 handleCopy();
               }}
               class="p-0.5 rounded text-muted hover:text-primary transition-colors"
-              title={isCopied() ? 'Copied!' : 'Copy'}
-              aria-label={isCopied() ? 'Activity content copied' : 'Copy activity content'}
+              title={isCopied() ? format(t`Copied!`) : format(t({ ctx: 'verb' })`Copy`)}
+              aria-label={
+                isCopied() ? format(t`Activity content copied`) : format(t`Copy activity content`)
+              }
               data-testid="card-copy-button"
             >
               <svg
@@ -362,8 +397,16 @@ export const ActivityCard: ParentComponent<ActivityCardProps> = props => {
                 handleExpand();
               }}
               class="p-0.5 rounded text-muted hover:text-primary transition-colors"
-              title={isExpanded() ? 'Collapse' : 'Expand'}
-              aria-label={isExpanded() ? 'Collapse activity content' : 'Expand activity content'}
+              title={
+                isExpanded()
+                  ? format(t({ ctx: 'verb' })`Collapse`)
+                  : format(t({ ctx: 'verb' })`Expand`)
+              }
+              aria-label={
+                isExpanded()
+                  ? format(t`Collapse activity content`)
+                  : format(t`Expand activity content`)
+              }
               aria-expanded={isExpanded()}
               data-testid="card-expand-button"
             >
@@ -408,7 +451,7 @@ function DimmedChip(props: { when: boolean | undefined }): JSX.Element {
         class="flex-shrink-0 rounded border border-bdr-interactive px-1.5 text-[11px] leading-4 text-secondary"
         data-testid="dimmed-indicator"
       >
-        Forked
+        {format(t({ ctx: 'fork state' })`Forked`)}
       </span>
     </Show>
   );

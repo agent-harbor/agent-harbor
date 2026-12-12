@@ -30,6 +30,8 @@ import type {
   ResolveDomainApprovalRequest,
 } from '@agent-harbor/rest-client';
 
+import { format, t } from '../l10n';
+
 // =============================================================================
 // Types
 // =============================================================================
@@ -230,7 +232,7 @@ export class DomainApprovalVM {
     if (!this.canSubmit(requestId, action)) return false;
     if (!this._resolver) {
       this._states.set(requestId, 'error');
-      this._errors.set(requestId, 'No domain approval resolver configured');
+      this._errors.set(requestId, format(t`No domain approval resolver configured`));
       return false;
     }
 

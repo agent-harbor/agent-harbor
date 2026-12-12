@@ -31,6 +31,8 @@
  * ```
  */
 
+import { format, t } from '../l10n';
+
 /**
  * Tool categories for grouping related tools.
  */
@@ -153,22 +155,37 @@ export class ToolConfigurationVM {
   // Preset management (PRD line 324)
   private _presets: Map<string, ToolPreset> = new Map();
 
-  // Category display metadata
-  private static readonly CATEGORY_DISPLAY_NAMES: Record<ToolCategory, string> = {
-    file: 'File Operations',
-    search: 'Search',
-    execution: 'Execution',
-    network: 'Network',
-    other: 'Other',
-  };
+  // Category display metadata. The names and descriptions are functions, so
+  // they are formatted in the current locale when read, not at module load.
+  private static categoryDisplayName(category: ToolCategory): string {
+    switch (category) {
+      case 'file':
+        return format(t({ ctx: 'tool category' })`File Operations`);
+      case 'search':
+        return format(t({ ctx: 'tool category' })`Search`);
+      case 'execution':
+        return format(t({ ctx: 'tool category' })`Execution`);
+      case 'network':
+        return format(t({ ctx: 'tool category' })`Network`);
+      case 'other':
+        return format(t({ ctx: 'tool category' })`Other`);
+    }
+  }
 
-  private static readonly CATEGORY_DESCRIPTIONS: Record<ToolCategory, string> = {
-    file: 'Read, write, edit, and delete files in the workspace',
-    search: 'Search for patterns and find files',
-    execution: 'Execute commands and run scripts',
-    network: 'Make HTTP requests and interact with APIs',
-    other: 'Other utility tools',
-  };
+  private static categoryDescription(category: ToolCategory): string {
+    switch (category) {
+      case 'file':
+        return format(t`Read, write, edit, and delete files in the workspace`);
+      case 'search':
+        return format(t`Search for patterns and find files`);
+      case 'execution':
+        return format(t`Execute commands and run scripts`);
+      case 'network':
+        return format(t`Make HTTP requests and interact with APIs`);
+      case 'other':
+        return format(t`Other utility tools`);
+    }
+  }
 
   private static readonly CATEGORY_ICONS: Record<ToolCategory, string> = {
     file: 'document',
@@ -766,12 +783,12 @@ export class ToolConfigurationVM {
     const categories = this.listCategories();
     return categories.map(category => {
       const tools = this.getToolsByCategory(category);
-      const enabledCount = tools.filter(t => this._enabledTools.has(t.name)).length;
+      const enabledCount = tools.filter(tool => this._enabledTools.has(tool.name)).length;
 
       return {
         category,
-        displayName: ToolConfigurationVM.CATEGORY_DISPLAY_NAMES[category],
-        description: ToolConfigurationVM.CATEGORY_DESCRIPTIONS[category],
+        displayName: ToolConfigurationVM.categoryDisplayName(category),
+        description: ToolConfigurationVM.categoryDescription(category),
         icon: ToolConfigurationVM.CATEGORY_ICONS[category],
         toolCount: tools.length,
         enabledCount,
@@ -791,12 +808,12 @@ export class ToolConfigurationVM {
       return undefined;
     }
 
-    const enabledCount = tools.filter(t => this._enabledTools.has(t.name)).length;
+    const enabledCount = tools.filter(tool => this._enabledTools.has(tool.name)).length;
 
     return {
       category,
-      displayName: ToolConfigurationVM.CATEGORY_DISPLAY_NAMES[category],
-      description: ToolConfigurationVM.CATEGORY_DESCRIPTIONS[category],
+      displayName: ToolConfigurationVM.categoryDisplayName(category),
+      description: ToolConfigurationVM.categoryDescription(category),
       icon: ToolConfigurationVM.CATEGORY_ICONS[category],
       toolCount: tools.length,
       enabledCount,
@@ -894,14 +911,16 @@ export class ToolConfigurationVM {
     let onEnable: string[] = [];
     try {
       const toEnable = this.resolveDependencies(toolName);
-      onEnable = Array.from(toEnable).filter(t => t !== toolName && !this._enabledTools.has(t));
+      onEnable = Array.from(toEnable).filter(
+        name => name !== toolName && !this._enabledTools.has(name),
+      );
     } catch {
       // Circular dependency or other error - return empty
     }
 
     // For disable: collect all enabled dependents
     const toDisable = this.collectDependents(toolName);
-    const onDisable = Array.from(toDisable).filter(t => t !== toolName);
+    const onDisable = Array.from(toDisable).filter(name => name !== toolName);
 
     return { onEnable, onDisable };
   }

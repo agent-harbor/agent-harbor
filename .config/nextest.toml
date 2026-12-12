@@ -35,6 +35,17 @@ command = ['bash', '-c', 'echo AH_REST_PORT=0 >>"$NEXTEST_ENV"']
 filter = 'all()'
 setup = 'isolate-rest-port'
 
+# ── English interface locale for every test ───────────────────────────────
+# Any `cargo nextest run`, not only the just recipes, pins AH_LOCALE=en, so a
+# developer's own locale never changes a test's result (specs/Localization.md
+# § Tests, "Pinned test locales").
+[scripts.setup.pin-locale]
+command = ['bash', '-c', 'echo AH_LOCALE=en >>"$NEXTEST_ENV"']
+
+[[profile.default.scripts]]
+filter = 'all()'
+setup = 'pin-locale'
+
 # ── Loop-driver bundle ────────────────────────────────────────────────────
 # The editor/orchestrator e2e tests run the AgentHarbor loop driver via
 # `lib/loop-driver/cli.js` -> `packages/loop-driver/dist/cli.js`. That `dist/`

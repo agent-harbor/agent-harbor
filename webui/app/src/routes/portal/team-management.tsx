@@ -22,6 +22,7 @@
  */
 
 import { Title } from '@solidjs/meta';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 
 import { usePlatform } from '~/contexts/PlatformContext';
 import { TeamManagementPageView } from '~/pages/portal/TeamManagementPageView';
@@ -35,7 +36,7 @@ export default function TeamManagementRoute() {
   });
   return (
     <>
-      <Title>Teams - Agent Harbor</Title>
+      <Title>{format(t`Teams - Agent Harbor`)}</Title>
       <TeamManagementPageView vm={vm} />
     </>
   );

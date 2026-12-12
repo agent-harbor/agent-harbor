@@ -21,6 +21,7 @@
  * ```
  */
 
+import { format, t } from '../l10n';
 import type {
   FsSnapshot,
   FsSnapshotProvider,
@@ -87,9 +88,9 @@ export function getProviderLabel(provider: FsSnapshotProvider): string {
     case 'git':
       return 'Git';
     case 'overlay':
-      return 'Overlay';
+      return format(t({ ctx: 'snapshot provider' })`Overlay`);
     case 'copy':
-      return 'Copy';
+      return format(t({ ctx: 'snapshot provider' })`Copy`);
   }
 }
 
@@ -139,22 +140,39 @@ export function getSnapshotAge(createdAt: string, now?: Date): string {
   const diffMs = current.getTime() - created.getTime();
   const diffSec = Math.floor(diffMs / 1000);
 
-  if (diffSec < 60) return `${diffSec}s ago`;
+  // Compact relative ages; each unit is its own message so a translation can
+  // pick its own abbreviation (and plural form, from the number).
+  if (diffSec < 60) {
+    const seconds = diffSec;
+    return format(t({ comment: 'Snapshot age. seconds: whole seconds' })`${seconds}s ago`);
+  }
 
   const diffMin = Math.floor(diffSec / 60);
-  if (diffMin < 60) return `${diffMin}m ago`;
+  if (diffMin < 60) {
+    const minutes = diffMin;
+    return format(t({ comment: 'Snapshot age. minutes: whole minutes' })`${minutes}m ago`);
+  }
 
   const diffHour = Math.floor(diffMin / 60);
-  if (diffHour < 24) return `${diffHour}h ago`;
+  if (diffHour < 24) {
+    const hours = diffHour;
+    return format(t({ comment: 'Snapshot age. hours: whole hours' })`${hours}h ago`);
+  }
 
   const diffDay = Math.floor(diffHour / 24);
-  if (diffDay < 30) return `${diffDay}d ago`;
+  if (diffDay < 30) {
+    const days = diffDay;
+    return format(t({ comment: 'Snapshot age. days: whole days' })`${days}d ago`);
+  }
 
   const diffMonth = Math.floor(diffDay / 30);
-  if (diffMonth < 12) return `${diffMonth}mo ago`;
+  if (diffMonth < 12) {
+    const months = diffMonth;
+    return format(t({ comment: 'Snapshot age. months: whole months' })`${months}mo ago`);
+  }
 
-  const diffYear = Math.floor(diffDay / 365);
-  return `${diffYear}y ago`;
+  const years = Math.floor(diffDay / 365);
+  return format(t({ comment: 'Snapshot age. years: whole years' })`${years}y ago`);
 }
 
 // =============================================================================
@@ -309,7 +327,7 @@ export function calculateStorageUsage(status: FsProviderStatus): {
   label: string;
 } {
   if (!status.totalSpace || !status.usedSpace) {
-    return { percent: 0, label: 'Unknown' };
+    return { percent: 0, label: format(t({ ctx: 'storage usage' })`Unknown`) };
   }
 
   const percent = Math.round((status.usedSpace / status.totalSpace) * 100);

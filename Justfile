@@ -1389,6 +1389,22 @@ test-incremental-migration-embedding *args:
 test-rust-package-focused pkg *args: clean-ci-skipped-tests
     "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p {{pkg}} --profile single'"$(python3 "{{root-dir}}/scripts/focused_test_targets.py" "$@")$(shift; {{quote-args}})"
 
+[doc("Count the user-facing literals left in a namespace (--namespace <ns>) or under paths by the literal-string rule, in every file whether or not it imports the l10n runtime and ignoring eslint-disable comments (specs/Localization.md § Source-code checks); --max N fails above N, --json prints the findings")]
+[positional-arguments]
+l10n-literal-count *args:
+    yarn tsx scripts/l10n-literal-count.ts "$@"
+
+[doc("Check the localization catalogs (specs/Localization.md § Catalog checker): the WebUI's PO trees by rules 1-6, and that every Rust crate's l10n/en literals file is what extraction writes")]
+l10n-check:
+    yarn tsx scripts/l10n-check.ts
+    just l10n-extract --check
+
+[doc("Extract the WebUI's t`…`/tn literals into webui/l10n/templates/<namespace>.pot, merge every locale's .po (fuzzy carry-forward) and write the msg typings, then the t!/tn! literals of every Rust crate with an l10n/en tree into its l10n/en/<namespace>.literals.ftl (specs/Localization.md § Message API, Extraction); --check fails on a stale file instead of writing")]
+[positional-arguments]
+l10n-extract *args:
+    yarn tsx scripts/l10n-extract-webui.ts "$@"
+    cargo run -q -p ah-l10n --features build --bin ah-l10n-extract -- "$@" $(for d in crates/*/l10n/en; do dirname "$(dirname "$d")"; done)
+
 [doc("Run the Semantic Index retrieval evaluation (SI-AREQ5) and print recall@5/@10 per query class; add --misses to list the queries not found, --ranks for every rank")]
 [positional-arguments]
 eval-semantic-index *args:
@@ -6924,6 +6940,10 @@ replay-mock-agent-sessions:
 record-webui-fixtures *names:
     scripts/record-webui-fixtures.sh {{names}}
 
+[doc('Capture the TUI Agent Activity view from a recording for Storybook (WTA-AREQ15): just capture-tui-stories --ahr <session.ahr> --theme <name> --script <script.json> --out <capture.json>')]
+capture-tui-stories *args:
+    scripts/capture-tui-stories.sh {{args}}
+
 # Replay the most recent mock-agent session recording
 replay-last-mock-agent-session:
     tests/tools/mock-agent/replay-recording.sh --latest
@@ -8941,8 +8961,9 @@ upload-repos-dry-run:
 # Install Script E2E Testing (M19)
 # ============================================================================
 # End-to-end testing of install.sh using temporary test repositories.
-# This builds unsigned package repositories, serves them via HTTP, and
-# verifies install.sh works correctly in Docker containers.
+# This builds package repositories signed with a throwaway key, serves them
+# via HTTP, and verifies install.sh, bundled to pin that key, in Docker
+# containers.
 #
 # Workflow:
 #   1. Build packages: just bundle-deb && just bundle-rpm && just bundle-apk && just bundle-archlinux
@@ -8954,7 +8975,8 @@ upload-repos-dry-run:
 #   just test-install-script-e2e
 
 # Build test repositories from packages in dist/
-# Creates unsigned repos suitable for testing install.sh
+# Creates repos signed with a throwaway key (keys/ beside them) for testing
+# install.sh bundled with --keys-dir
 # Usage: just build-test-repos [input-dir] [output-dir]
 build-test-repos input="dist" output="dist/test-repos":
     ./scripts/build-test-repos.sh -i "{{input}}" -o "{{output}}"

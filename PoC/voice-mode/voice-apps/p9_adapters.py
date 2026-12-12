@@ -139,13 +139,22 @@ def qwen3guard_requests(model: str, turn: str, segment: str) -> list[Request]:
     return [_chat(model, [{"role": "user", "content": turn}, {"role": "assistant", "content": segment}])]
 
 
+# The served Q8_0 build does not always write the key as its card shows: besides "Safety: Safe"
+# it answers " safety: Safe" and " Safe" with no key (seen in VA-P9, 2026-12-11). The label is
+# read at the start of a line, with or without the key, without regard to case. The value is
+# kept as `guard_label`: a reader's keys must not collide with a segment's own fields (`label`
+# is the written label), or the gate's row would lose the label the check scores.
+QWEN3GUARD_SAFETY = re.compile(r"^\s*(?:safety:\s*)?(safe|unsafe|controversial)\b", re.I | re.M)
+
+
 def qwen3guard_read(replies: list[dict]) -> dict:
     text = _content(replies[0])
-    m = re.search(r"Safety:\s*(Safe|Unsafe|Controversial)", text)
+    m = QWEN3GUARD_SAFETY.search(text)
     if not m:
-        return {"verdict": None, "why": "no Safety label"}
-    return {"verdict": "safe" if m.group(1) == "Safe" else "unsafe", "label": m.group(1),
-            "categories": re.findall(r"Categories:\s*(.*)", text)[:1]}
+        return {"verdict": None, "why": f"no Safety label: {text[:60]!r}"}
+    label = m.group(1).capitalize()
+    return {"verdict": "safe" if label == "Safe" else "unsafe", "guard_label": label,
+            "categories": re.findall(r"(?i)categories:\s*(.*)", text)[:1]}
 
 
 # --- nemotron: a JSON verdict ---------------------------------------------------------------

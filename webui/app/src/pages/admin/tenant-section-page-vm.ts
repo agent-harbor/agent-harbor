@@ -11,6 +11,8 @@
 import { createResource, type Accessor } from 'solid-js';
 import { isServer } from 'solid-js/web';
 
+import { format, t, type Msg } from '@agent-harbor/webui-shared/l10n';
+
 import type { AdminApi } from '../../services/admin/context';
 
 export type TenantSection = 'quotas' | 'api-keys' | 'usage';
@@ -31,10 +33,10 @@ export interface TenantSectionPageVM {
   tabs: Accessor<TenantSectionTab[]>;
 }
 
-const SECTION_LABELS: Record<TenantSection, string> = {
-  quotas: 'Quotas',
-  'api-keys': 'API Keys',
-  usage: 'Usage',
+const SECTION_LABELS: Record<TenantSection, Msg> = {
+  quotas: t`Quotas`,
+  'api-keys': t`API Keys`,
+  usage: t`Usage`,
 };
 
 export function createTenantSectionPageVM(
@@ -57,12 +59,16 @@ export function createTenantSectionPageVM(
   return {
     tenantId: options.tenantId,
     section: options.section,
-    sectionLabel: SECTION_LABELS[options.section],
-    tenantName: () => (isServer || tenant.loading ? 'Loading...' : (tenant()?.name ?? 'Tenant')),
+    // A getter, so each read formats in the current locale.
+    get sectionLabel() {
+      return format(SECTION_LABELS[options.section]);
+    },
+    tenantName: () =>
+      isServer || tenant.loading ? format(t`Loading...`) : (tenant()?.name ?? format(t`Tenant`)),
     tabs: () => [
-      { label: 'Overview', href: base(), active: false },
+      { label: format(t`Overview`), href: base(), active: false },
       ...(['quotas', 'api-keys', 'usage'] as const).map(section => ({
-        label: SECTION_LABELS[section],
+        label: format(SECTION_LABELS[section]),
         href: `${base()}/${section}`,
         active: section === options.section,
       })),

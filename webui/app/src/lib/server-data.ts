@@ -6,6 +6,7 @@
 // Server-side data fetching for SSR
 // This file contains server functions that fetch data from the API server during SSR
 
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 import { cache } from '@solidjs/router';
 import { DraftTask, Session, TaskResponse } from './api.js';
 import { resolveServerApiTarget } from './api-target';
@@ -77,7 +78,7 @@ export async function getUserTeams(): Promise<TeamOption[]> {
       .map(team => ({
         orgId: team.org_id as string,
         ...(typeof team.team_id === 'string' ? { teamId: team.team_id } : {}),
-        label: team.label ?? team.name ?? team.team_id ?? 'Team',
+        label: team.label ?? team.name ?? team.team_id ?? format(t({ ctx: 'noun' })`Team`),
       }));
   } catch (error) {
     console.error('[SSR] Error fetching user teams:', error);

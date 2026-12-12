@@ -34,6 +34,7 @@ import {
   type AnchoredPopupPosition,
 } from '@agent-harbor/webui-shared/lib/popup-position';
 import { useLocation } from '@solidjs/router';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 
 import { BLANK_DRAFT, useDrafts } from '../../contexts/DraftContext';
 import { useFocus } from '../../contexts/FocusContext';
@@ -140,7 +141,9 @@ export const Footer = (props: FooterProps = {}) => {
       return `${modAria()}+N`;
     },
     // "New conversation", for consistency (the operator, 2026-11-19); it still drafts a task.
-    label: 'New conversation',
+    get label() {
+      return format(t`New conversation`);
+    },
     run: () => void handleNewDraft(),
   };
   const allShortcuts: StatusBarShortcut = {
@@ -151,7 +154,9 @@ export const Footer = (props: FooterProps = {}) => {
     get ariaKeys() {
       return `${modAria()}+?`;
     },
-    label: 'All shortcuts',
+    get label() {
+      return format(t`All shortcuts`);
+    },
     run: () => (helpOpen() ? closeHelp(true) : setHelpOpen(true)),
   };
 
@@ -249,14 +254,16 @@ export const Footer = (props: FooterProps = {}) => {
     switch (context) {
       case 'draft-task': {
         const agentCount = resolvedAgentCount() ?? 0;
-        return agentCount > 1 ? 'Launch agents' : 'Launch draft';
+        return agentCount > 1 ? format(t`Launch agents`) : format(t`Launch draft`);
       }
       case 'task-feed':
-        return 'View details';
+        return format(t`View details`);
       case 'composer':
-        return focusTarget()?.closest('[data-send-and-stay]') ? 'Send and open' : 'Send';
+        return focusTarget()?.closest('[data-send-and-stay]')
+          ? format(t`Send and open`)
+          : format(t({ ctx: 'verb' })`Send`);
       default:
-        return 'Go';
+        return format(t({ ctx: 'verb' })`Go`);
     }
   };
 
@@ -278,7 +285,9 @@ export const Footer = (props: FooterProps = {}) => {
     id: 'navigate',
     keys: '↑↓',
     ariaKeys: 'ArrowUp ArrowDown',
-    label: 'Navigate',
+    get label() {
+      return format(t({ ctx: 'verb' })`Navigate`);
+    },
     run: press({ key: 'ArrowDown', code: 'ArrowDown' }),
     enabled: hasTarget,
     keepsFocus: true,
@@ -296,7 +305,9 @@ export const Footer = (props: FooterProps = {}) => {
     id: 'newline',
     keys: 'Shift+Enter',
     ariaKeys: 'Shift+Enter',
-    label: 'Insert newline',
+    get label() {
+      return format(t`Insert newline`);
+    },
     run: press({ key: 'Enter', code: 'Enter', shiftKey: true }),
     enabled: targetEdits,
     keepsFocus: true,
@@ -305,7 +316,9 @@ export const Footer = (props: FooterProps = {}) => {
     id: 'next-field',
     keys: 'Tab',
     ariaKeys: 'Tab',
-    label: 'Next field',
+    get label() {
+      return format(t`Next field`);
+    },
     run: press({ key: 'Tab', code: 'Tab' }),
     enabled: hasTarget,
     keepsFocus: true,
@@ -318,7 +331,9 @@ export const Footer = (props: FooterProps = {}) => {
     get ariaKeys() {
       return `${modAria()}+M`;
     },
-    label: 'Message manager',
+    get label() {
+      return format(t`Message manager`);
+    },
     // The page's own Ctrl+M listener, which ignores presses in text fields.
     run: () =>
       pressKey(document.body, { key: 'm', code: 'KeyM', ctrlKey: !isMac(), metaKey: isMac() }),
@@ -333,7 +348,9 @@ export const Footer = (props: FooterProps = {}) => {
     get ariaKeys() {
       return `${modAria()}+Enter`;
     },
-    label: 'Send and stay',
+    get label() {
+      return format(t`Send and stay`);
+    },
     run: () => press({ key: 'Enter', code: 'Enter', ctrlKey: !isMac(), metaKey: isMac() })(),
     enabled: () => !!focusTarget()?.closest('[data-send-and-stay]'),
     keepsFocus: true,
@@ -360,10 +377,10 @@ export const Footer = (props: FooterProps = {}) => {
   // The full list (⌘?): the global keys, then each context's.
   const helpGroups = createMemo(() => [
     {
-      title: 'Everywhere',
+      title: format(t`Everywhere`),
       rows: [
-        { keys: keyLabel(']'), label: 'Next in inbox' },
-        { keys: keyLabel('['), label: 'Previous in inbox' },
+        { keys: keyLabel(']'), label: format(t`Next in inbox`) },
+        { keys: keyLabel('['), label: format(t`Previous in inbox`) },
         { keys: newConversation.keys, label: newConversation.label },
         // The top bar search box's (HSS-AREQ9), from their one registry.
         ...SEARCH_BOX_SHORTCUTS.map(shortcut => ({
@@ -374,36 +391,42 @@ export const Footer = (props: FooterProps = {}) => {
       ],
     },
     {
-      title: 'Task list',
+      title: format(t`Task list`),
       rows: contextHints('task-feed').map(({ keys, label }) => ({ keys, label })),
     },
     {
-      title: 'Draft',
+      title: format(t({ ctx: 'noun' })`Draft`),
       rows: contextHints('draft-task').map(({ keys, label }) => ({ keys, label })),
     },
     {
       // The instructions composer on every page (WebUI-PRD "Task Launch Keyboard Shortcuts").
-      title: 'Composer',
+      title: format(t`Composer`),
       rows: [
-        { keys: 'Enter', label: 'Send (with a completion menu open: insert the row)' },
-        { keys: sendAndStay.keys, label: 'Send and stay (new conversation page)' },
-        { keys: 'Shift+Enter', label: 'Insert newline' },
-        { keys: '↑ ↓', label: 'Choose a completion; in an empty composer, earlier prompts' },
-        { keys: 'Tab', label: 'Complete (shared part, then the shortest)' },
-        { keys: 'Esc', label: 'Close the completion menu' },
-        { keys: '@ / `', label: 'Complete files, workflows or commands, shell commands' },
+        { keys: 'Enter', label: format(t`Send (with a completion menu open: insert the row)`) },
+        { keys: sendAndStay.keys, label: format(t`Send and stay (new conversation page)`) },
+        { keys: 'Shift+Enter', label: format(t`Insert newline`) },
+        {
+          keys: '↑ ↓',
+          label: format(t`Choose a completion; in an empty composer, earlier prompts`),
+        },
+        { keys: 'Tab', label: format(t`Complete (shared part, then the shortest)`) },
+        { keys: 'Esc', label: format(t`Close the completion menu`) },
+        {
+          keys: '@ / `',
+          label: format(t`Complete files, workflows or commands, shell commands`),
+        },
       ],
     },
     {
-      title: 'Task page',
+      title: format(t`Task page`),
       rows: [
         { keys: messageManager.keys, label: messageManager.label },
-        { keys: verbosityKeyLabel(), label: 'Activity verbosity (cycle)' },
+        { keys: verbosityKeyLabel(), label: format(t`Activity verbosity (cycle)`) },
       ],
     },
     {
       // LTV-AREQ6: the keys the LLM view and the terminal view share.
-      title: 'LLM view',
+      title: format(t`LLM view`),
       rows: TRAFFIC_KEYS.map(({ label, help }) => ({ keys: label, label: help })),
     },
   ]);
@@ -439,7 +462,7 @@ export const Footer = (props: FooterProps = {}) => {
         border-t border-bdr-subtle bg-surface-chrome px-3 font-mono text-xs text-muted sm:px-4
       `}
       role="contentinfo"
-      aria-label="Keyboard shortcuts"
+      aria-label={format(t`Keyboard shortcuts`)}
       data-testid="app-footer"
       data-page-bar={props.pageBar ? '' : undefined}
     >
@@ -448,7 +471,7 @@ export const Footer = (props: FooterProps = {}) => {
           the last as the window narrows. */}
       <div
         role="toolbar"
-        aria-label="Global shortcuts"
+        aria-label={format(t`Global shortcuts`)}
         class="flex h-full min-w-0 flex-none items-center gap-3"
         data-testid="app-footer-left"
       >
@@ -502,7 +525,7 @@ export const Footer = (props: FooterProps = {}) => {
             props.pageBar ? 'lg:flex' : 'md:flex'
           }`}
           role="toolbar"
-          aria-label="Keyboard shortcuts"
+          aria-label={format(t`Keyboard shortcuts`)}
           data-testid="app-footer-context"
         >
           <For each={hints()}>{hint => <ShortcutButton shortcut={hint} />}</For>
@@ -512,7 +535,14 @@ export const Footer = (props: FooterProps = {}) => {
             <span
               class={`font-mono font-bold ${tokenUsageColorClass()}`}
               title={usage().tooltipContent}
-              aria-label={`Token usage: ${usage().percentage}% of context window used`}
+              aria-label={(() => {
+                const percentage = usage().percentage;
+                return format(
+                  t({
+                    comment: 'percentage: a number from 0 to 100',
+                  })`Token usage: ${percentage}% of context window used`,
+                );
+              })()}
               data-testid="footer-token-usage"
             >
               {usage().displayText}
@@ -527,7 +557,7 @@ export const Footer = (props: FooterProps = {}) => {
           class="popup-surface fixed z-50 flex flex-col overflow-hidden"
           style={helpPosition() ? anchoredPopupStyle(helpPosition()!) : undefined}
           role="dialog"
-          aria-label="All shortcuts"
+          aria-label={format(t`All shortcuts`)}
           data-testid="shortcut-help"
         >
           {/* One grid for every group (subgrid), so the key column is as wide
@@ -539,7 +569,7 @@ export const Footer = (props: FooterProps = {}) => {
               {group => (
                 <section class="col-span-2 grid grid-cols-subgrid">
                   <h3 class="popup-section-label col-span-2">{group.title}</h3>
-                  <dl class="col-span-2 grid grid-cols-subgrid items-baseline pb-1 pl-2.5 pr-3">
+                  <dl class="col-span-2 grid grid-cols-subgrid items-baseline pb-1 ps-2.5 pe-3">
                     <For each={group.rows}>
                       {row => (
                         <>

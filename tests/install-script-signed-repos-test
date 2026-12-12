@@ -246,6 +246,31 @@ for distro in debian:12 ubuntu:22.04 ubuntu:24.04 rockylinux:9 fedora:41 archlin
   fi
 done
 
+# A host that ran the v0.6.17 installer has an [agent-harbor] section with
+# `SigLevel = Optional TrustAll`. A re-run must leave one section that
+# requires signatures, and install from the signed repository through it.
+old_section="${work}/v0.6.17-pacman-section"
+# shellcheck disable=SC2016 # $arch is pacman's variable, written literally
+printf '\n[agent-harbor]\nSigLevel = Optional TrustAll\nServer = http://127.0.0.1:%s/arch/$arch\n' "$port" >"$old_section"
+bundle_rerun="${work}/bundle-rerun"
+"${root}/scripts/bundle-install-script.sh" --without-windows --keys-dir "${repos}/keys" "$bundle_rerun" >>"$log" 2>&1
+rerun_out="$(docker run --rm --network host -v "${bundle_rerun}/install.sh:/install.sh:ro" -v "${old_section}:/old-section:ro" \
+  -e NO_COLOR=true -e "ARCH_REPO_URL=http://127.0.0.1:${port}/arch" archlinux:latest sh -c '
+cat /old-section >>/etc/pacman.conf
+sh -s -- --yes </install.sh >/dev/null 2>&1; status=$?
+echo "SECTIONS $(grep -c "^\[agent-harbor\]" /etc/pacman.conf)"
+grep -A2 "^\[agent-harbor\]" /etc/pacman.conf
+pacman -Q agent-harbor >/dev/null 2>&1 && echo INSTALLED
+exit $status' 2>&1)"
+rerun_status=$?
+printf '$ re-run over a v0.6.17 pacman section: exit %s\n%s\n' "$rerun_status" "$rerun_out" >>"$log"
+if [[ "$rerun_status" -eq 0 && "$rerun_out" == *"SECTIONS 1"* && "$rerun_out" == *"SigLevel = Required DatabaseRequired"* &&
+  "$rerun_out" != *TrustAll* && "$rerun_out" == *INSTALLED* ]]; then
+  pass "a re-run over a v0.6.17 [agent-harbor] section leaves one section that requires signatures"
+else
+  fail "a re-run over a v0.6.17 [agent-harbor] section: exit ${rerun_status}; $(tr '\n' ' ' <<<"$rerun_out")"
+fi
+
 # --- 3. negative controls ------------------------------------------------------
 bundle_pinned="${work}/bundle-pinned"
 bundle_release="${work}/bundle-release"

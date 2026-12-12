@@ -93,6 +93,7 @@ dependencies = [
  "portable-pty",
  "rand 0.8.6",
  "ratatui 0.29.0",
+ "regex",
  "reqwest 0.12.28",
  "rusqlite",
  "sandbox-core",
@@ -1263,6 +1264,7 @@ version = "0.6.19"
 dependencies = [
  "ah-core",
  "ah-domain-types",
+ "ah-l10n",
  "ah-macos-install-check",
  "ah-mux",
  "ah-mux-core",
@@ -2254,6 +2256,7 @@ dependencies = [
  "ah-authenticator",
  "ah-config-types",
  "ah-cred-test-server",
+ "ah-credential-broker",
  "ah-credentials",
  "ah-domain-types",
  "ah-local-db",
@@ -2596,6 +2599,7 @@ dependencies = [
  "ah-active-proxy",
  "ah-config-types",
  "ah-core",
+ "ah-credentials",
  "ah-domain-types",
  "ah-lib-loader",
  "ah-org-context",
@@ -3189,6 +3193,47 @@ dependencies = [
  "tokio",
  "tss-esapi",
  "zeroize",
+]
+
+[[package]]
+name = "ah-l10n"
+version = "0.6.19"
+dependencies = [
+ "ah-l10n-macros",
+ "fluent-bundle 0.16.0",
+ "fluent-langneg",
+ "fluent-syntax 0.12.0",
+ "proc-macro2",
+ "sha2 0.10.9",
+ "syn 2.0.117",
+ "sys-locale",
+ "thiserror 1.0.69",
+ "toml 0.8.2",
+ "unic-langid",
+ "unicode-normalization",
+]
+
+[[package]]
+name = "ah-l10n-macros"
+version = "0.6.19"
+dependencies = [
+ "fluent-syntax 0.12.0",
+ "proc-macro2",
+ "quote",
+ "sha2 0.10.9",
+ "syn 2.0.117",
+ "toml 0.8.2",
+ "unicode-normalization",
+]
+
+[[package]]
+name = "ah-l10n-tests"
+version = "0.6.19"
+dependencies = [
+ "ah-l10n",
+ "ah-process-output",
+ "tempfile",
+ "toml 0.8.2",
 ]
 
 [[package]]
@@ -5346,6 +5391,7 @@ dependencies = [
  "ah-hang-diag",
  "ah-intents",
  "ah-ipc",
+ "ah-l10n",
  "ah-llm-cost",
  "ah-llm-traffic",
  "ah-llm-usage",

@@ -36,7 +36,7 @@ import * as panelStories from './PromotionPanel.stories';
 import * as inContextStories from './PromotionInContext.stories';
 import * as tuiStories from './PromotionTui.stories';
 import * as inboxStories from './PromotionInbox.stories';
-import { HIDE_CURSOR } from './PromotionTuiBand';
+import { frameData } from '../tui/AnsiScreen';
 import { hostCards } from '~/stand-ins/plugins';
 import type { PanelState } from './fixtures';
 
@@ -49,9 +49,13 @@ const written: string[] = [];
 vi.mock('@xterm/xterm', () => ({
   Terminal: class {
     open(): void {}
-    write(data: string): void {
+    options: Record<string, unknown> = {};
+    write(data: string, done?: () => void): void {
       written.push(data);
+      done?.();
     }
+    reset(): void {}
+    resize(): void {}
     dispose(): void {}
   },
 }));
@@ -211,7 +215,7 @@ describe("promotion-monitor stories render the plugin's own output", () => {
     await waitFor(() => expect(written).toHaveLength(1), { timeout: 20_000 });
     const frame = renderTui(args.state, { cols: args.cols, rows: args.rows });
     log(`${key} (${args.cols}x${args.rows}):\n${frame}`);
-    expect(written[0]).toBe(HIDE_CURSOR + frame);
+    expect(written[0]).toBe(frameData(frame));
     expect(frame.length).toBeGreaterThan(0);
     const band = container.querySelector('[data-testid="tui-band"]')!;
     expect(band.getAttribute('data-cols')).toBe(String(args.cols));
