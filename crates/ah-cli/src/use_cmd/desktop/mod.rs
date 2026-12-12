@@ -22,6 +22,10 @@ pub mod daemon_input;
 pub mod doctor;
 pub mod elements;
 pub mod focus_window;
+// Unix-wide rather than macOS-only so its symlink/ownership refusals run on
+// every Unix CI host; only `macos_isolated` (its caller) is gated.
+#[cfg(unix)]
+pub mod isolated_dispatch_files;
 pub mod lifecycle;
 #[cfg(target_os = "linux")]
 pub mod linux_pointer;
