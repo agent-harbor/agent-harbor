@@ -191,6 +191,10 @@ mod tests {
                 unreachable!("refused parameters never reach the adapter")
             },
         );
+        assert!(
+            !response.to_string().contains("secret"),
+            "the refusal carries the URL's user information: {response}"
+        );
         assert!(!ok);
         let message = response["error"]["message"].as_str().unwrap_or_default();
         assert!(message.starts_with("invalid params: "), "{response}");
@@ -198,6 +202,5 @@ mod tests {
             message.contains("\"https://host/repo\""),
             "the refusal names the URL: {response}"
         );
-        assert!(!response.to_string().contains("secret"), "{response}");
     }
 }

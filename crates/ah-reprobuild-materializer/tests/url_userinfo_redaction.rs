@@ -25,6 +25,7 @@
 
 mod support;
 
+use ah_process_output::ReliableOutput as _;
 use ah_project_materializer::adapter::ProjectMaterializerAdapter;
 use ah_project_materializer::protocol::{
     ErrorCode, ProtocolError, ResolveParams, ResolveResult, SourceSpec,
@@ -64,7 +65,7 @@ fn git(dir: &Path, args: &[&str]) {
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
-        .output()
+        .reliable_output()
         .expect("git runs");
     assert!(
         output.status.success(),
@@ -164,14 +165,14 @@ fn check_refusal(log: &mut TestLog, fixture: &Fixture, code: ErrorCode, named: &
     };
     log.line(format!("{error}"));
     let see = format!("see {}", log.path().display());
-    assert_eq!(error.code, code, "the refusal it is; {see}");
-    for url in named {
-        assert!(error.message.contains(url), "the error names {url}; {see}");
-    }
     assert!(
         !error.message.contains(SECRET),
         "the error carries the user information of a fetch URL; {see}"
     );
+    assert_eq!(error.code, code, "the refusal it is; {see}");
+    for url in named {
+        assert!(error.message.contains(url), "the error names {url}; {see}");
+    }
 }
 
 /// Two projects declare the repository `lib` with different fetch URLs, one

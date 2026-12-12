@@ -168,6 +168,11 @@ fn serve_never_echoes_url_userinfo() {
         let status = serve(&Failing, request.to_string().as_bytes(), &mut output);
         let output = String::from_utf8(output).expect("the response is UTF-8");
         log.line(format!("{case}: exit {status}: {}", output.trim()));
+        assert!(
+            !output.contains(SECRET),
+            "{case}: the response carries the URL's user information; {}",
+            log.see()
+        );
         assert_eq!(status, 1, "{case}: an error response; {}", log.see());
         let response: Value = serde_json::from_str(&output).expect("the response is JSON");
         assert_eq!(
@@ -180,11 +185,6 @@ fn serve_never_echoes_url_userinfo() {
         assert!(
             message.contains(REDACTED),
             "{case}: the error names the URL; {}",
-            log.see()
-        );
-        assert!(
-            !output.contains(SECRET),
-            "{case}: the response carries the URL's user information; {}",
             log.see()
         );
     }
@@ -262,6 +262,11 @@ async fn the_credential_broker_never_logs_url_userinfo() {
 
     let text = String::from_utf8_lossy(&captured.0.lock().expect("the capture")).into_owned();
     log.line(&text);
+    assert!(
+        !text.contains(SECRET),
+        "the log carries a URL's user information; {}",
+        log.see()
+    );
     for named in [
         "ssh://host/repo",
         "git://host/repo",
@@ -273,9 +278,4 @@ async fn the_credential_broker_never_logs_url_userinfo() {
             log.see()
         );
     }
-    assert!(
-        !text.contains(SECRET),
-        "the log carries a URL's user information; {}",
-        log.see()
-    );
 }
