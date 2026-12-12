@@ -16,20 +16,30 @@ msgid ""
 "* {{hide {$count} unchanged messages}}"
 msgstr ""
 
-#: webui/app/src/components/calls/CallPanel.tsx:223
+#: webui/app/src/components/calls/CallPanel.tsx:224
 #: webui/app/src/components/calls/CallRecord.tsx:118
 #: webui/app/src/components/calls/CallRecord.tsx:123
 msgctxt "call heading"
 msgid "Verdict"
 msgstr ""
 
-#: webui/app/src/components/call/CallPanel.tsx:64
+#. time since the first exchange, abbreviated: +3m05s
+#: webui/app/src/viewmodel/llm-traffic-table.ts:127
+msgid "+{$minutes}m{$seconds}s"
+msgstr ""
+
+#: webui/app/src/components/call/CallPanel.tsx:65
 msgid "Cascaded: Whisper → Qwen → Kokoro"
 msgstr ""
 
 #. name is an exchange such as #4
 #: webui/app/src/components/llm-traffic/ExchangeDetail.tsx:93
 msgid "Previous exchange of the thread: {$name} (K)"
+msgstr ""
+
+#. thousands, abbreviated: 92.1k
+#: webui/app/src/viewmodel/llm-traffic-table.ts:81
+msgid "{$thousands}k"
 msgstr ""
 
 #: webui/app/src/components/llm-traffic/ChatBlocks.tsx:518
@@ -54,7 +64,7 @@ msgid ""
 msgstr ""
 
 #. Badge: the response was slow to start
-#: webui/app/src/viewmodel/llm-traffic-table.ts:144
+#: webui/app/src/viewmodel/llm-traffic-table.ts:169
 msgid "slow"
 msgstr ""
 
@@ -64,16 +74,21 @@ msgstr ""
 
 #. n of total inbox items; title is the item title
 #: webui/app/src/components/calls/large-screen/LargeScreenCall.tsx:65
-#: webui/app/src/pages/call-demo/CallDemoPageView.tsx:26
+#: webui/app/src/pages/call-demo/CallDemoPageView.tsx:27
 msgid "Item {$n} of {$total}: {$title}"
 msgstr ""
 
-#: webui/app/src/viewmodel/llm-traffic-table.ts:688
+#: webui/app/src/viewmodel/llm-traffic-table.ts:713
 msgid "HTTP status or class: 529, 5xx"
 msgstr ""
 
 #: webui/app/src/components/calls/VerdictCard.tsx:33
 msgid "Medium confidence"
+msgstr ""
+
+#. a call duration in hours, abbreviated unit
+#: webui/app/src/lib/voice/calls/history.ts:113
+msgid "{$hours} h"
 msgstr ""
 
 #: webui/app/src/components/calls/VerdictCard.tsx:205
@@ -91,7 +106,7 @@ msgstr ""
 msgid "No call requests yet."
 msgstr ""
 
-#: webui/app/src/viewmodel/llm-traffic-table.ts:147
+#: webui/app/src/viewmodel/llm-traffic-table.ts:172
 msgid "Slow first byte (over 5 s waiting)"
 msgstr ""
 
@@ -100,7 +115,7 @@ msgid "Learn More"
 msgstr ""
 
 #. Column header of the LLM traffic list
-#: webui/app/src/viewmodel/llm-traffic-table.ts:339
+#: webui/app/src/viewmodel/llm-traffic-table.ts:364
 msgid "model"
 msgstr ""
 
@@ -112,7 +127,7 @@ msgstr ""
 msgid "Columns"
 msgstr ""
 
-#: webui/app/src/components/llm-traffic/TimingTab.tsx:98
+#: webui/app/src/components/llm-traffic/TimingTab.tsx:107
 msgctxt "timing fact"
 msgid "reasoning"
 msgstr ""
@@ -121,12 +136,12 @@ msgstr ""
 msgid "Show in TUI at this moment"
 msgstr ""
 
-#: webui/app/src/components/call/CallPanel.tsx:81
+#: webui/app/src/components/call/CallPanel.tsx:82
 #: webui/app/src/lib/voice/calls/call.ts:468
 msgid "Speaking"
 msgstr ""
 
-#: webui/app/src/pages/call-demo/CallDemoPageView.tsx:58
+#: webui/app/src/pages/call-demo/CallDemoPageView.tsx:59
 msgid "Its opening could not be made ahead; it opens live."
 msgstr ""
 
@@ -135,7 +150,7 @@ msgstr ""
 msgid "Could not read {$id}: {$message}"
 msgstr ""
 
-#: webui/app/src/viewmodel/llm-traffic-table.ts:154
+#: webui/app/src/viewmodel/llm-traffic-table.ts:179
 msgid "Stopped at the max_tokens limit"
 msgstr ""
 
@@ -144,7 +159,7 @@ msgstr ""
 msgid "{$feature} is available with Agent Harbor Platform. Upgrade to unlock this and other commercial features."
 msgstr ""
 
-#: webui/app/src/pages/call-demo/CallDemoPageView.tsx:46
+#: webui/app/src/pages/call-demo/CallDemoPageView.tsx:47
 msgid "unknown error"
 msgstr ""
 
@@ -153,7 +168,7 @@ msgid "Next exchange (j)"
 msgstr ""
 
 #. secs: seconds the lookup took
-#: webui/app/src/components/calls/CallPanel.tsx:75
+#: webui/app/src/components/calls/CallPanel.tsx:76
 msgid "Dropped: the conversation moved on ({$secs} s)"
 msgstr ""
 
@@ -161,7 +176,7 @@ msgstr ""
 msgid "Previous exchange (k)"
 msgstr ""
 
-#: webui/app/src/components/calls/CallPanel.tsx:396
+#: webui/app/src/components/calls/CallPanel.tsx:397
 msgctxt "call heading"
 msgid "Decisions"
 msgstr ""
@@ -183,7 +198,7 @@ msgstr ""
 msgid "Errors only (!error)"
 msgstr ""
 
-#: webui/app/src/components/call/CallPanel.tsx:154
+#: webui/app/src/components/call/CallPanel.tsx:159
 msgid "Call in progress"
 msgstr ""
 
@@ -197,7 +212,7 @@ msgctxt "transcript speaker"
 msgid "You"
 msgstr ""
 
-#: webui/app/src/pages/call-demo/CallDemoPageView.tsx:128
+#: webui/app/src/pages/call-demo/CallDemoPageView.tsx:129
 msgid "one long call"
 msgstr ""
 
@@ -220,7 +235,7 @@ msgid "{$confidence} · turns {$turns}"
 msgstr ""
 
 #. Footer: time spent in LLM calls, e.g. "3m12s in calls"
-#: webui/app/src/viewmodel/llm-traffic-table.ts:635
+#: webui/app/src/viewmodel/llm-traffic-table.ts:660
 msgid "{$calls} in calls"
 msgstr ""
 
@@ -228,7 +243,7 @@ msgstr ""
 msgid "Sign in"
 msgstr ""
 
-#: webui/app/src/pages/call-demo/CallDemoPageView.tsx:95
+#: webui/app/src/pages/call-demo/CallDemoPageView.tsx:96
 msgid "Talker"
 msgstr ""
 
@@ -245,7 +260,7 @@ msgstr ""
 msgid "(no description)"
 msgstr ""
 
-#: webui/app/src/components/call/CallPanel.tsx:87
+#: webui/app/src/components/call/CallPanel.tsx:88
 msgid "You ended the call."
 msgstr ""
 
@@ -257,12 +272,17 @@ msgstr ""
 msgid "No verdict was written."
 msgstr ""
 
+#. clock is the time of the first byte; ms the wait before it
+#: webui/app/src/components/llm-traffic/TimingTab.tsx:86
+msgid "{$clock} (+{$ms} ms)"
+msgstr ""
+
 #. title is the call title the agent wrote
 #: webui/app/src/components/calls/large-screen/LargeRingBanner.tsx:33
 msgid "Urgent call: {$title}"
 msgstr ""
 
-#: webui/app/src/components/call/CallPanel.tsx:194
+#: webui/app/src/components/call/CallPanel.tsx:199
 msgid "From the thinking assistant"
 msgstr ""
 
@@ -281,7 +301,7 @@ msgid "Only failed calls (e)"
 msgstr ""
 
 #. Column header of the LLM traffic list
-#: webui/app/src/viewmodel/llm-traffic-table.ts:313
+#: webui/app/src/viewmodel/llm-traffic-table.ts:338
 msgid "time"
 msgstr ""
 
@@ -290,7 +310,7 @@ msgstr ""
 msgid "{$id} · epoch {$epoch} · {$status}"
 msgstr ""
 
-#: webui/app/src/components/llm-traffic/TimingTab.tsx:89
+#: webui/app/src/components/llm-traffic/TimingTab.tsx:98
 msgid "seconds (a legacy recording)"
 msgstr ""
 
@@ -321,11 +341,11 @@ msgctxt "verdict state"
 msgid "Discarded"
 msgstr ""
 
-#: webui/app/src/viewmodel/llm-traffic-table.ts:329
+#: webui/app/src/viewmodel/llm-traffic-table.ts:354
 msgid "Thread, when it changes or is not main"
 msgstr ""
 
-#: webui/app/src/components/llm-traffic/TimingTab.tsx:101
+#: webui/app/src/components/llm-traffic/TimingTab.tsx:110
 msgctxt "timing fact"
 msgid "model"
 msgstr ""
@@ -334,7 +354,7 @@ msgstr ""
 msgid "· some redacted"
 msgstr ""
 
-#: webui/app/src/viewmodel/llm-traffic-table.ts:696
+#: webui/app/src/viewmodel/llm-traffic-table.ts:721
 msgid "inference (default) or other"
 msgstr ""
 
@@ -347,7 +367,7 @@ msgstr ""
 msgid "show {$count} more of {$remaining}"
 msgstr ""
 
-#: webui/app/src/components/llm-traffic/TimingTab.tsx:136
+#: webui/app/src/components/llm-traffic/TimingTab.tsx:145
 msgctxt "timing"
 msgid "waiting"
 msgstr ""
@@ -362,29 +382,29 @@ msgid "session's own capture"
 msgstr ""
 
 #. Divider below the messages read from the prompt cache; tokens is e.g. 12.3k
-#: webui/app/src/viewmodel/llm-traffic-cache.ts:267
+#: webui/app/src/viewmodel/llm-traffic-cache.ts:269
 msgid "cached above ({$tokens} tokens)"
 msgstr ""
 
 #. Output tokens, in the cost breakdown
-#: webui/app/src/viewmodel/llm-traffic-cache.ts:129
+#: webui/app/src/viewmodel/llm-traffic-cache.ts:130
 msgid "output"
 msgstr ""
 
-#: webui/app/src/viewmodel/llm-traffic-cache.ts:126
+#: webui/app/src/viewmodel/llm-traffic-cache.ts:127
 msgid "uncached input"
 msgstr ""
 
-#: webui/app/src/components/call/CallPanel.tsx:292
+#: webui/app/src/components/call/CallPanel.tsx:297
 msgid "The call brief"
 msgstr ""
 
-#: webui/app/src/components/calls/CallPanel.tsx:343
+#: webui/app/src/components/calls/CallPanel.tsx:344
 msgctxt "call heading"
 msgid "Conversation"
 msgstr ""
 
-#: webui/app/src/components/calls/CallPanel.tsx:200
+#: webui/app/src/components/calls/CallPanel.tsx:201
 #: webui/app/src/lib/voice/calls/activation.ts:31
 msgid "Hold to talk"
 msgstr ""
@@ -420,7 +440,7 @@ msgstr ""
 msgid "Next error"
 msgstr ""
 
-#: webui/app/src/pages/call-demo/CallDemoPageView.tsx:22
+#: webui/app/src/pages/call-demo/CallDemoPageView.tsx:23
 msgid ""
 ".local $__n = {$count :number}\n"
 ".match $__n\n"
@@ -446,7 +466,7 @@ msgctxt "content block kind"
 msgid "thinking"
 msgstr ""
 
-#: webui/app/src/components/call/CallPanel.tsx:88
+#: webui/app/src/components/call/CallPanel.tsx:89
 #: webui/app/src/lib/voice/calls/call.ts:484
 msgid "You hung up."
 msgstr ""
@@ -454,6 +474,11 @@ msgstr ""
 #: webui/app/src/components/llm-traffic/BodyViewer.tsx:647
 msgctxt "response stream view"
 msgid "Assembled"
+msgstr ""
+
+#. a call duration: hours and minutes, abbreviated units
+#: webui/app/src/lib/voice/calls/history.ts:110
+msgid "{$hours} h {$minutes} min"
 msgstr ""
 
 #: webui/app/src/components/llm-traffic/ExchangeDetail.tsx:195
@@ -474,7 +499,7 @@ msgid "The verdict's text"
 msgstr ""
 
 #. title is the call title the agent wrote
-#: webui/app/src/components/calls/CallPanel.tsx:107
+#: webui/app/src/components/calls/CallPanel.tsx:108
 #: webui/app/src/components/calls/RingToast.tsx:52
 #: webui/app/src/components/calls/large-screen/LargeScreenCall.tsx:56
 msgid "Call: {$title}"
@@ -489,14 +514,14 @@ msgstr ""
 msgid "Third-party access"
 msgstr ""
 
-#: webui/app/src/components/call/CallPanel.tsx:239
-#: webui/app/src/components/calls/CallPanel.tsx:351
+#: webui/app/src/components/call/CallPanel.tsx:244
+#: webui/app/src/components/calls/CallPanel.tsx:352
 msgctxt "transcript speaker"
 msgid "You:"
 msgstr ""
 
-#: webui/app/src/components/call/CallPanel.tsx:165
-#: webui/app/src/components/calls/CallPanel.tsx:45
+#: webui/app/src/components/call/CallPanel.tsx:170
+#: webui/app/src/components/calls/CallPanel.tsx:46
 msgid "Microphone on"
 msgstr ""
 
@@ -505,7 +530,7 @@ msgctxt "live traffic"
 msgid "live"
 msgstr ""
 
-#: webui/app/src/viewmodel/llm-traffic-table.ts:163
+#: webui/app/src/viewmodel/llm-traffic-table.ts:188
 msgid "Cache miss: most of the prompt was not cached"
 msgstr ""
 
@@ -528,7 +553,7 @@ msgctxt "cost table column"
 msgid "tokens"
 msgstr ""
 
-#: webui/app/src/components/llm-traffic/TimingTab.tsx:77
+#: webui/app/src/components/llm-traffic/TimingTab.tsx:78
 msgctxt "timing fact"
 msgid "started"
 msgstr ""
@@ -550,7 +575,7 @@ msgstr ""
 msgid "No transcript: the call was not answered."
 msgstr ""
 
-#: webui/app/src/viewmodel/llm-traffic-table.ts:371
+#: webui/app/src/viewmodel/llm-traffic-table.ts:396
 msgid "Prompt tokens; the bar: cache read, cache write, uncached"
 msgstr ""
 
@@ -576,7 +601,7 @@ msgstr ""
 msgid "The capture stopped at its limit ({$bytes} bytes); later exchanges are not recorded."
 msgstr ""
 
-#: webui/app/src/components/call/CallPanel.tsx:165
+#: webui/app/src/components/call/CallPanel.tsx:170
 msgid "Microphone off"
 msgstr ""
 
@@ -584,7 +609,7 @@ msgstr ""
 msgid "Export, columns, time"
 msgstr ""
 
-#: webui/app/src/components/llm-traffic/TimingTab.tsx:79
+#: webui/app/src/components/llm-traffic/TimingTab.tsx:80
 msgctxt "timing fact"
 msgid "first byte"
 msgstr ""
@@ -593,7 +618,7 @@ msgstr ""
 msgid "Copy response JSON"
 msgstr ""
 
-#: webui/app/src/pages/call-demo/CallDemoPageView.tsx:52
+#: webui/app/src/pages/call-demo/CallDemoPageView.tsx:53
 msgid "Making the opening…"
 msgstr ""
 
@@ -610,11 +635,11 @@ msgid "Back to the list"
 msgstr ""
 
 #. wait is milliseconds or a dash
-#: webui/app/src/components/llm-traffic/TimingTab.tsx:39
+#: webui/app/src/components/llm-traffic/TimingTab.tsx:40
 msgid "waiting {$wait} ms"
 msgstr ""
 
-#: webui/app/src/viewmodel/llm-traffic-table.ts:699
+#: webui/app/src/viewmodel/llm-traffic-table.ts:724
 msgid "Search the request and response bodies (server)"
 msgstr ""
 
@@ -640,7 +665,7 @@ msgctxt "verb"
 msgid "Filter"
 msgstr ""
 
-#: webui/app/src/viewmodel/llm-traffic-table.ts:436
+#: webui/app/src/viewmodel/llm-traffic-table.ts:461
 msgid "Tools called, then the preview"
 msgstr ""
 
@@ -648,16 +673,16 @@ msgstr ""
 msgid "the server did not answer"
 msgstr ""
 
-#: webui/app/src/components/llm-traffic/TimingTab.tsx:108
+#: webui/app/src/components/llm-traffic/TimingTab.tsx:117
 msgctxt "timing fact"
 msgid "account"
 msgstr ""
 
-#: webui/app/src/components/calls/CallPanel.tsx:229
+#: webui/app/src/components/calls/CallPanel.tsx:230
 msgid "Writing the verdict…"
 msgstr ""
 
-#: webui/app/src/viewmodel/llm-traffic-table.ts:685
+#: webui/app/src/viewmodel/llm-traffic-table.ts:710
 msgid "A tool called or answered"
 msgstr ""
 
@@ -666,13 +691,13 @@ msgctxt "verdict"
 msgid "Change"
 msgstr ""
 
-#: webui/app/src/components/llm-traffic/TimingTab.tsx:94
+#: webui/app/src/components/llm-traffic/TimingTab.tsx:103
 msgctxt "timing fact"
 msgid "transport"
 msgstr ""
 
 #. message is the server error
-#: webui/app/src/components/calls/CallPanel.tsx:115
+#: webui/app/src/components/calls/CallPanel.tsx:116
 msgid "Could not hang up: {$message}"
 msgstr ""
 
@@ -681,7 +706,7 @@ msgstr ""
 msgid "Back to Agent Harbor"
 msgstr ""
 
-#: webui/app/src/components/llm-traffic/TimingTab.tsx:107
+#: webui/app/src/components/llm-traffic/TimingTab.tsx:116
 msgctxt "timing fact"
 msgid "redactions"
 msgstr ""
@@ -693,6 +718,11 @@ msgstr ""
 
 #: webui/app/src/components/llm-traffic/TrafficToolbar.tsx:33
 msgid "errors"
+msgstr ""
+
+#. a duration in milliseconds
+#: webui/app/src/components/llm-traffic/TimingTab.tsx:23
+msgid "{$ms} ms"
 msgstr ""
 
 #: webui/app/src/components/call/IncomingCall.tsx:57
@@ -724,7 +754,7 @@ msgid "Audio on {$surface}"
 msgstr ""
 
 #. what is the hub measure name, e.g. first audio
-#: webui/app/src/components/calls/CallPanel.tsx:96
+#: webui/app/src/components/calls/CallPanel.tsx:97
 msgid "Turn {$turn}, {$what}: {$secs} s (prepared)"
 msgstr ""
 
@@ -733,11 +763,11 @@ msgid "Undo"
 msgstr ""
 
 #. Column header of the LLM traffic list: abbreviation of status
-#: webui/app/src/viewmodel/llm-traffic-table.ts:353
+#: webui/app/src/viewmodel/llm-traffic-table.ts:378
 msgid "st"
 msgstr ""
 
-#: webui/app/src/components/call/CallPanel.tsx:68
+#: webui/app/src/components/call/CallPanel.tsx:69
 msgid "Thinking…"
 msgstr ""
 
@@ -750,7 +780,7 @@ msgid "No urgent calls yet."
 msgstr ""
 
 #. secs is a duration such as 1.25 s, or a dash
-#: webui/app/src/components/call/CallPanel.tsx:126
+#: webui/app/src/components/call/CallPanel.tsx:127
 msgid "Median reply: {$secs}"
 msgstr ""
 
@@ -759,7 +789,7 @@ msgstr ""
 msgid "retried as {$name} →"
 msgstr ""
 
-#: webui/app/src/pages/call-demo/CallDemoPageView.tsx:138
+#: webui/app/src/pages/call-demo/CallDemoPageView.tsx:139
 msgid "Stage call"
 msgstr ""
 
@@ -771,11 +801,11 @@ msgid ""
 "* {{{$count} new ↓}}"
 msgstr ""
 
-#: webui/app/src/viewmodel/llm-traffic-table.ts:691
+#: webui/app/src/viewmodel/llm-traffic-table.ts:716
 msgid "Stop reason: max_tokens, tool_use"
 msgstr ""
 
-#: webui/app/src/pages/call-demo/CallDemoPageView.tsx:32
+#: webui/app/src/pages/call-demo/CallDemoPageView.tsx:33
 msgid ""
 ".local $__n = {$count :number}\n"
 ".match $__n\n"
@@ -789,27 +819,27 @@ msgid "Was this urgent?"
 msgstr ""
 
 #. Footer: prompt tokens (e.g. 1.21M) and the percentage read from the cache
-#: webui/app/src/viewmodel/llm-traffic-table.ts:618
+#: webui/app/src/viewmodel/llm-traffic-table.ts:643
 msgid "{$prompt} prompt ({$share}% cached)"
 msgstr ""
 
 #. what is the hub measure name, e.g. first audio
-#: webui/app/src/components/calls/CallPanel.tsx:99
+#: webui/app/src/components/calls/CallPanel.tsx:100
 msgid "Turn {$turn}, {$what}: {$secs} s (not prepared)"
 msgstr ""
 
 #. Badge: the prompt cache was not hit
-#: webui/app/src/viewmodel/llm-traffic-table.ts:160
+#: webui/app/src/viewmodel/llm-traffic-table.ts:185
 msgid "cache miss"
 msgstr ""
 
 #. Prompt bar tooltip: the prompt size, e.g. 12.3k
-#: webui/app/src/viewmodel/llm-traffic-cache.ts:68
+#: webui/app/src/viewmodel/llm-traffic-cache.ts:69
 msgid "Prompt {$total} tokens"
 msgstr ""
 
 #. text is what the talker read back to the user
-#: webui/app/src/components/calls/CallPanel.tsx:119
+#: webui/app/src/components/calls/CallPanel.tsx:120
 msgid "Read back: {$text}"
 msgstr ""
 
@@ -818,12 +848,12 @@ msgid "The microphone is blocked in this browser."
 msgstr ""
 
 #. secs: seconds the lookup took
-#: webui/app/src/components/calls/CallPanel.tsx:71
+#: webui/app/src/components/calls/CallPanel.tsx:72
 msgid "Nothing found ({$secs} s)"
 msgstr ""
 
 #. talker is the speech model that voices the call
-#: webui/app/src/components/call/CallPanel.tsx:122
+#: webui/app/src/components/call/CallPanel.tsx:123
 msgid "Talker: {$talker}"
 msgstr ""
 
@@ -831,15 +861,15 @@ msgstr ""
 msgid "The last exchange of the thread"
 msgstr ""
 
-#: webui/app/src/components/call/CallPanel.tsx:77
+#: webui/app/src/components/call/CallPanel.tsx:78
 msgid "Connected"
 msgstr ""
 
-#: webui/app/src/components/call/CallPanel.tsx:90
+#: webui/app/src/components/call/CallPanel.tsx:91
 msgid "The call reached its maximum duration."
 msgstr ""
 
-#: webui/app/src/pages/call-demo/CallDemoPageView.tsx:69
+#: webui/app/src/pages/call-demo/CallDemoPageView.tsx:70
 msgid "Labs · staged call"
 msgstr ""
 
@@ -866,6 +896,11 @@ msgctxt "cost table column"
 msgid "cost"
 msgstr ""
 
+#. time since the first exchange, abbreviated: +41.2s
+#: webui/app/src/viewmodel/llm-traffic-table.ts:121
+msgid "+{$secs}s"
+msgstr ""
+
 #: webui/app/src/components/calls/CallHistory.tsx:122
 msgid "You marked it urgent"
 msgstr ""
@@ -874,16 +909,16 @@ msgstr ""
 msgid "Yes"
 msgstr ""
 
-#: webui/app/src/components/call/CallPanel.tsx:97
+#: webui/app/src/components/call/CallPanel.tsx:98
 msgctxt "call timing kind"
 msgid "reply"
 msgstr ""
 
-#: webui/app/src/viewmodel/llm-traffic-table.ts:172
+#: webui/app/src/viewmodel/llm-traffic-table.ts:197
 msgid "A retry of the previous call, which failed"
 msgstr ""
 
-#: webui/app/src/components/llm-traffic/TimingTab.tsx:120
+#: webui/app/src/components/llm-traffic/TimingTab.tsx:129
 msgid "Timing bar"
 msgstr ""
 
@@ -907,12 +942,12 @@ msgid "Cost"
 msgstr ""
 
 #. Badge: this call retries a failed one
-#: webui/app/src/viewmodel/llm-traffic-table.ts:169
+#: webui/app/src/viewmodel/llm-traffic-table.ts:194
 msgid "retried"
 msgstr ""
 
 #. secs: seconds it took
-#: webui/app/src/pages/call-demo/CallDemoPageView.tsx:55
+#: webui/app/src/pages/call-demo/CallDemoPageView.tsx:56
 msgid "Its opening is ready (made in {$secs} s)."
 msgstr ""
 
@@ -924,12 +959,12 @@ msgstr ""
 msgid "Compare with"
 msgstr ""
 
-#: webui/app/src/components/call/CallPanel.tsx:69
+#: webui/app/src/components/call/CallPanel.tsx:70
 msgctxt "noun"
 msgid "Finding"
 msgstr ""
 
-#: webui/app/src/viewmodel/llm-traffic-table.ts:303
+#: webui/app/src/viewmodel/llm-traffic-table.ts:328
 msgid "Exchange number"
 msgstr ""
 
@@ -939,12 +974,12 @@ msgid "Call"
 msgstr ""
 
 #: webui/app/src/components/llm-traffic/TrafficTable.tsx:394
-#: webui/app/src/viewmodel/llm-traffic-table.ts:408
+#: webui/app/src/viewmodel/llm-traffic-table.ts:433
 msgid "API-equivalent cost (computed)"
 msgstr ""
 
 #: webui/app/src/components/llm-traffic/CacheBar.tsx:45
-#: webui/app/src/viewmodel/llm-traffic-cache.ts:125
+#: webui/app/src/viewmodel/llm-traffic-cache.ts:126
 msgid "cache write"
 msgstr ""
 
@@ -959,7 +994,7 @@ msgid "Compared with {$number} (the previous request of the thread)"
 msgstr ""
 
 #. Column header of the LLM traffic list
-#: webui/app/src/viewmodel/llm-traffic-table.ts:433
+#: webui/app/src/viewmodel/llm-traffic-table.ts:458
 msgid "summary"
 msgstr ""
 
@@ -971,7 +1006,7 @@ msgstr ""
 msgid "Exchanges"
 msgstr ""
 
-#: webui/app/src/viewmodel/llm-traffic-table.ts:316
+#: webui/app/src/viewmodel/llm-traffic-table.ts:341
 msgid "Since the first exchange (click: absolute)"
 msgstr ""
 
@@ -985,18 +1020,23 @@ msgstr ""
 msgid "Compared with {$number}"
 msgstr ""
 
-#: webui/app/src/components/call/CallPanel.tsx:80
+#: webui/app/src/components/call/CallPanel.tsx:81
 #: webui/app/src/lib/voice/calls/call.ts:467
 msgid "Thinking"
 msgstr ""
 
 #. secs: seconds the lookup took
-#: webui/app/src/components/calls/CallPanel.tsx:81
+#: webui/app/src/components/calls/CallPanel.tsx:82
 msgid "Failed ({$secs} s)"
 msgstr ""
 
-#: webui/app/src/components/calls/CallPanel.tsx:47
+#: webui/app/src/components/calls/CallPanel.tsx:48
 msgid "No microphone"
+msgstr ""
+
+#. a call duration: minutes and seconds, abbreviated units
+#: webui/app/src/lib/voice/calls/history.ts:118
+msgid "{$minutes} min {$seconds} s"
 msgstr ""
 
 #: webui/app/src/pages/call-demo/call-demo-page-vm.ts:54
@@ -1032,7 +1072,7 @@ msgstr ""
 msgid "{$total} prompt ({$share}% cached) {$growth}"
 msgstr ""
 
-#: webui/app/src/components/llm-traffic/TimingTab.tsx:103
+#: webui/app/src/components/llm-traffic/TimingTab.tsx:112
 msgctxt "timing fact"
 msgid "bytes"
 msgstr ""
@@ -1042,7 +1082,7 @@ msgid "Δ prompt growth"
 msgstr ""
 
 #. Column header of the LLM traffic list: output tokens
-#: webui/app/src/viewmodel/llm-traffic-table.ts:392
+#: webui/app/src/viewmodel/llm-traffic-table.ts:417
 msgid "out"
 msgstr ""
 
@@ -1054,11 +1094,11 @@ msgstr ""
 msgid "Incomplete: the exchange broke off."
 msgstr ""
 
-#: webui/app/src/pages/call-demo/CallDemoPageView.tsx:74
+#: webui/app/src/pages/call-demo/CallDemoPageView.tsx:75
 msgid "Staged: what starts the call. Real: everything you say and hear. Use headphones."
 msgstr ""
 
-#: webui/app/src/components/calls/CallPanel.tsx:488
+#: webui/app/src/components/calls/CallPanel.tsx:489
 msgid "Mute the microphone"
 msgstr ""
 
@@ -1080,7 +1120,7 @@ msgstr ""
 msgid "{$label}: {$state} ({$reason})"
 msgstr ""
 
-#: webui/app/src/components/calls/CallPanel.tsx:324
+#: webui/app/src/components/calls/CallPanel.tsx:325
 #: webui/app/src/components/calls/CallRecord.tsx:152
 #: webui/app/src/components/calls/CallRecord.tsx:154
 msgctxt "call heading"
@@ -1088,7 +1128,7 @@ msgid "Brief"
 msgstr ""
 
 #. count is a token count
-#: webui/app/src/components/llm-traffic/TimingTab.tsx:26
+#: webui/app/src/components/llm-traffic/TimingTab.tsx:27
 msgid "{$count} tokens (in the output)"
 msgstr ""
 
@@ -1101,11 +1141,11 @@ msgstr ""
 msgid "Copy ▾"
 msgstr ""
 
-#: webui/app/src/components/calls/CallPanel.tsx:202
+#: webui/app/src/components/calls/CallPanel.tsx:203
 msgid "Stop talking"
 msgstr ""
 
-#: webui/app/src/components/llm-traffic/TimingTab.tsx:93
+#: webui/app/src/components/llm-traffic/TimingTab.tsx:102
 msgctxt "timing fact"
 msgid "route"
 msgstr ""
@@ -1124,11 +1164,11 @@ msgid "Urgent calls"
 msgstr ""
 
 #: webui/app/src/components/llm-traffic/TrafficTable.tsx:371
-#: webui/app/src/viewmodel/llm-traffic-table.ts:382
+#: webui/app/src/viewmodel/llm-traffic-table.ts:407
 msgid "Prompt growth since the previous exchange of the thread (computed)"
 msgstr ""
 
-#: webui/app/src/viewmodel/llm-traffic-table.ts:423
+#: webui/app/src/viewmodel/llm-traffic-table.ts:448
 msgid "Duration; the dark part is the wait for the first byte"
 msgstr ""
 
@@ -1162,7 +1202,7 @@ msgstr ""
 msgid "Metadata only: request and response bodies were not captured for this session."
 msgstr ""
 
-#: webui/app/src/components/call/CallPanel.tsx:83
+#: webui/app/src/components/call/CallPanel.tsx:84
 #: webui/app/src/lib/voice/calls/call.ts:471
 msgid "Call ended"
 msgstr ""
@@ -1171,7 +1211,7 @@ msgstr ""
 msgid "In 1 hour"
 msgstr ""
 
-#: webui/app/src/components/call/CallPanel.tsx:96
+#: webui/app/src/components/call/CallPanel.tsx:97
 msgctxt "call timing kind"
 msgid "opening"
 msgstr ""
@@ -1180,16 +1220,16 @@ msgstr ""
 msgid "LLM Traffic"
 msgstr ""
 
-#: webui/app/src/components/llm-traffic/TimingTab.tsx:115
+#: webui/app/src/components/llm-traffic/TimingTab.tsx:124
 msgctxt "timing"
 msgid "sent"
 msgstr ""
 
-#: webui/app/src/pages/call-demo/CallDemoPageView.tsx:81
+#: webui/app/src/pages/call-demo/CallDemoPageView.tsx:82
 msgid "Stage a call"
 msgstr ""
 
-#: webui/app/src/components/call/CallPanel.tsx:82
+#: webui/app/src/components/call/CallPanel.tsx:83
 #: webui/app/src/lib/voice/calls/call.ts:469
 msgid "Interrupted"
 msgstr ""
@@ -1199,12 +1239,12 @@ msgstr ""
 msgid "System prompt · {$chars} chars, ~{$tokens} tokens"
 msgstr ""
 
-#: webui/app/src/components/calls/CallPanel.tsx:203
+#: webui/app/src/components/calls/CallPanel.tsx:204
 msgctxt "verb"
 msgid "Talk"
 msgstr ""
 
-#: webui/app/src/components/call/CallPanel.tsx:240
+#: webui/app/src/components/call/CallPanel.tsx:245
 msgctxt "transcript speaker"
 msgid "Agent:"
 msgstr ""
@@ -1265,7 +1305,7 @@ msgstr ""
 msgid "Previous exchange of the thread (K)"
 msgstr ""
 
-#: webui/app/src/components/call/CallPanel.tsx:70
+#: webui/app/src/components/call/CallPanel.tsx:71
 msgid "Nothing to add"
 msgstr ""
 
@@ -1274,7 +1314,7 @@ msgctxt "traffic status cell, short"
 msgid "part"
 msgstr ""
 
-#: webui/app/src/viewmodel/llm-traffic-table.ts:714
+#: webui/app/src/viewmodel/llm-traffic-table.ts:739
 msgid "Duration: dur:>10s"
 msgstr ""
 
@@ -1287,16 +1327,16 @@ msgstr ""
 msgid "Made the tool calls the selected exchange answers"
 msgstr ""
 
-#: webui/app/src/components/llm-traffic/TimingTab.tsx:85
+#: webui/app/src/components/llm-traffic/TimingTab.tsx:94
 msgctxt "timing fact"
 msgid "ended"
 msgstr ""
 
-#: webui/app/src/components/calls/CallPanel.tsx:494
+#: webui/app/src/components/calls/CallPanel.tsx:495
 msgid "Muted"
 msgstr ""
 
-#: webui/app/src/components/llm-traffic/TimingTab.tsx:109
+#: webui/app/src/components/llm-traffic/TimingTab.tsx:118
 msgctxt "timing fact"
 msgid "exchange"
 msgstr ""
@@ -1305,21 +1345,21 @@ msgstr ""
 msgid "Exchange detail tabs"
 msgstr ""
 
-#: webui/app/src/pages/call-demo/CallDemoPageView.tsx:113
+#: webui/app/src/pages/call-demo/CallDemoPageView.tsx:114
 msgctxt "ring delay"
 msgid "now"
 msgstr ""
 
 #. what is the hub measure name, e.g. first audio
-#: webui/app/src/components/calls/CallPanel.tsx:92
+#: webui/app/src/components/calls/CallPanel.tsx:93
 msgid "Turn {$turn}, {$what}: {$secs} s"
 msgstr ""
 
-#: webui/app/src/components/calls/CallPanel.tsx:291
+#: webui/app/src/components/calls/CallPanel.tsx:292
 msgid "Collapse"
 msgstr ""
 
-#: webui/app/src/pages/call-demo/CallDemoPageView.tsx:127
+#: webui/app/src/pages/call-demo/CallDemoPageView.tsx:128
 msgid "a fresh voice per item"
 msgstr ""
 
@@ -1337,12 +1377,12 @@ msgctxt "call outcome"
 msgid "Answered"
 msgstr ""
 
-#: webui/app/src/components/call/CallPanel.tsx:232
+#: webui/app/src/components/call/CallPanel.tsx:237
 msgctxt "call transcript heading"
 msgid "Spoken"
 msgstr ""
 
-#: webui/app/src/components/llm-traffic/TimingTab.tsx:90
+#: webui/app/src/components/llm-traffic/TimingTab.tsx:99
 msgid "milliseconds"
 msgstr ""
 
@@ -1392,7 +1432,7 @@ msgstr ""
 msgid "Exchanges (j/k to move)"
 msgstr ""
 
-#: webui/app/src/components/call/CallPanel.tsx:89
+#: webui/app/src/components/call/CallPanel.tsx:90
 msgid "The agent completed the call."
 msgstr ""
 
@@ -1409,12 +1449,17 @@ msgstr ""
 msgid "Maximum audience any member may mint"
 msgstr ""
 
+#. secs is a number of seconds; s is the unit
+#: webui/app/src/components/call/CallPanel.tsx:133
+msgid "{$secs} s"
+msgstr ""
+
 #. error is the server error
-#: webui/app/src/pages/call-demo/CallDemoPageView.tsx:47
+#: webui/app/src/pages/call-demo/CallDemoPageView.tsx:48
 msgid "Preparing the call failed: {$error}"
 msgstr ""
 
-#: webui/app/src/pages/call-demo/CallDemoPageView.tsx:90
+#: webui/app/src/pages/call-demo/CallDemoPageView.tsx:91
 msgid "Urgent call (rings)"
 msgstr ""
 
@@ -1457,7 +1502,7 @@ msgid ""
 "* {{The thread's first request ({$count} messages)}}"
 msgstr ""
 
-#: webui/app/src/components/calls/CallPanel.tsx:66
+#: webui/app/src/components/calls/CallPanel.tsx:67
 msgid "Told the call"
 msgstr ""
 
@@ -1465,7 +1510,7 @@ msgstr ""
 msgid "Filter the exchanges"
 msgstr ""
 
-#: webui/app/src/components/call/CallPanel.tsx:78
+#: webui/app/src/components/call/CallPanel.tsx:79
 #: webui/app/src/lib/voice/calls/call.ts:465
 msgid "Listening"
 msgstr ""
@@ -1480,8 +1525,12 @@ msgid "error · {$error}"
 msgstr ""
 
 #. Column header of the LLM traffic list: prompt tokens
-#: webui/app/src/viewmodel/llm-traffic-table.ts:368
+#: webui/app/src/viewmodel/llm-traffic-table.ts:393
 msgid "prompt"
+msgstr ""
+
+#: webui/app/src/lib/voice/call-demo-client.ts:362
+msgid "the call server sent something that is not JSON"
 msgstr ""
 
 #. by is the device that answered the call
@@ -1490,7 +1539,7 @@ msgid "Answered on {$by}."
 msgstr ""
 
 #: webui/app/src/components/llm-traffic/CacheBar.tsx:44
-#: webui/app/src/viewmodel/llm-traffic-cache.ts:124
+#: webui/app/src/viewmodel/llm-traffic-cache.ts:125
 msgid "cache read"
 msgstr ""
 
@@ -1518,12 +1567,12 @@ msgctxt "call"
 msgid "Later"
 msgstr ""
 
-#: webui/app/src/components/call/CallPanel.tsx:182
+#: webui/app/src/components/call/CallPanel.tsx:187
 msgid "Prototype talker: it may state details the brief does not back. Check its answers against the brief."
 msgstr ""
 
 #. Column header of the LLM traffic list
-#: webui/app/src/viewmodel/llm-traffic-table.ts:405
+#: webui/app/src/viewmodel/llm-traffic-table.ts:430
 msgid "cost"
 msgstr ""
 
@@ -1541,7 +1590,7 @@ msgid "Select an exchange."
 msgstr ""
 
 #. Prompt bar tooltip: tokens billed uncached (e.g. 12.3k) and their share (e.g. 45%)
-#: webui/app/src/viewmodel/llm-traffic-cache.ts:83
+#: webui/app/src/viewmodel/llm-traffic-cache.ts:84
 msgid "Uncached {$uncachedTokens} ({$uncachedShare})"
 msgstr ""
 
@@ -1574,8 +1623,13 @@ msgid ""
 "* {{{$count} events}}"
 msgstr ""
 
-#: webui/app/src/viewmodel/llm-traffic-table.ts:705
+#: webui/app/src/viewmodel/llm-traffic-table.ts:730
 msgid "Prompt tokens: prompt:>100k"
+msgstr ""
+
+#. US dollars per million tokens: $3.00/M
+#: webui/app/src/viewmodel/llm-traffic-cache.ts:141
+msgid "${$rate}/M"
 msgstr ""
 
 #. path is a JSON path such as $.messages[0]
@@ -1583,7 +1637,7 @@ msgstr ""
 msgid "Expand {$path}"
 msgstr ""
 
-#: webui/app/src/components/call/CallPanel.tsx:98
+#: webui/app/src/components/call/CallPanel.tsx:99
 msgctxt "call timing kind"
 msgid "finding"
 msgstr ""
@@ -1601,7 +1655,7 @@ msgstr ""
 msgid "Item {$item}"
 msgstr ""
 
-#: webui/app/src/viewmodel/llm-traffic-table.ts:395
+#: webui/app/src/viewmodel/llm-traffic-table.ts:420
 msgid "Output tokens"
 msgstr ""
 
@@ -1610,8 +1664,8 @@ msgstr ""
 msgid "Retry"
 msgstr ""
 
-#: webui/app/src/components/llm-traffic/TimingTab.tsx:130
-#: webui/app/src/components/llm-traffic/TimingTab.tsx:140
+#: webui/app/src/components/llm-traffic/TimingTab.tsx:139
+#: webui/app/src/components/llm-traffic/TimingTab.tsx:149
 msgctxt "timing"
 msgid "streaming"
 msgstr ""
@@ -1626,11 +1680,11 @@ msgctxt "response stream view"
 msgid "Stream"
 msgstr ""
 
-#: webui/app/src/pages/call-demo/CallDemoPageView.tsx:41
+#: webui/app/src/pages/call-demo/CallDemoPageView.tsx:42
 msgid "Preparing the call: warming the voice…"
 msgstr ""
 
-#: webui/app/src/viewmodel/llm-traffic-table.ts:702
+#: webui/app/src/viewmodel/llm-traffic-table.ts:727
 msgid "Prompt and output tokens: tokens:>50k"
 msgstr ""
 
@@ -1652,7 +1706,7 @@ msgstr ""
 
 #: webui/app/src/components/call/IncomingCall.tsx:46
 #: webui/app/src/components/calls/IncomingCall.tsx:125
-#: webui/app/src/pages/call-demo/CallDemoPageView.tsx:91
+#: webui/app/src/pages/call-demo/CallDemoPageView.tsx:92
 msgid "Call request"
 msgstr ""
 
@@ -1664,7 +1718,7 @@ msgstr ""
 msgid "Revoking…"
 msgstr ""
 
-#: webui/app/src/components/calls/CallPanel.tsx:70
+#: webui/app/src/components/calls/CallPanel.tsx:71
 msgid "Nothing found"
 msgstr ""
 
@@ -1677,7 +1731,7 @@ msgstr ""
 msgid "Show in GUI feed"
 msgstr ""
 
-#: webui/app/src/components/calls/CallPanel.tsx:170
+#: webui/app/src/components/calls/CallPanel.tsx:171
 msgctxt "activation mode label"
 msgid "Microphone:"
 msgstr ""
@@ -1719,7 +1773,7 @@ msgid "The verdict could not be written: {$error}"
 msgstr ""
 
 #. Prompt bar tooltip: tokens read from the cache (e.g. 12.3k) and their share (e.g. 45%)
-#: webui/app/src/viewmodel/llm-traffic-cache.ts:71
+#: webui/app/src/viewmodel/llm-traffic-cache.ts:72
 msgid "Cache read {$readTokens} ({$readShare})"
 msgstr ""
 
@@ -1737,7 +1791,7 @@ msgid "Traffic options"
 msgstr ""
 
 #. Prompt bar tooltip: tokens written to the cache (e.g. 12.3k) and their share (e.g. 45%)
-#: webui/app/src/viewmodel/llm-traffic-cache.ts:77
+#: webui/app/src/viewmodel/llm-traffic-cache.ts:78
 msgid "Cache write {$writeTokens} ({$writeShare})"
 msgstr ""
 
@@ -1746,7 +1800,7 @@ msgctxt "body format"
 msgid "Tree"
 msgstr ""
 
-#: webui/app/src/components/call/CallPanel.tsx:79
+#: webui/app/src/components/call/CallPanel.tsx:80
 msgid "You are speaking"
 msgstr ""
 
@@ -1755,18 +1809,18 @@ msgctxt "response stream view"
 msgid "Events"
 msgstr ""
 
-#: webui/app/src/viewmodel/llm-traffic-table.ts:717
+#: webui/app/src/viewmodel/llm-traffic-table.ts:742
 msgid "Request and response bytes: size:>1mb"
 msgstr ""
 
 #. message is the server error
-#: webui/app/src/components/calls/CallPanel.tsx:111
+#: webui/app/src/components/calls/CallPanel.tsx:112
 #: webui/app/src/components/calls/CallRecord.tsx:51
 msgid "Could not answer the verdict: {$message}"
 msgstr ""
 
 #. Column header of the LLM traffic list
-#: webui/app/src/viewmodel/llm-traffic-table.ts:326
+#: webui/app/src/viewmodel/llm-traffic-table.ts:351
 msgid "thread"
 msgstr ""
 
@@ -1788,7 +1842,7 @@ msgid "Authentication required"
 msgstr ""
 
 #. secs: seconds the lookup took
-#: webui/app/src/components/calls/CallPanel.tsx:67
+#: webui/app/src/components/calls/CallPanel.tsx:68
 msgid "Told the call ({$secs} s)"
 msgstr ""
 
@@ -1825,7 +1879,7 @@ msgstr ""
 msgid "The verdict could not be written."
 msgstr ""
 
-#: webui/app/src/pages/call-demo/CallDemoPageView.tsx:107
+#: webui/app/src/pages/call-demo/CallDemoPageView.tsx:108
 msgid "Ring in"
 msgstr ""
 
@@ -1835,7 +1889,7 @@ msgctxt "call heading"
 msgid "Transcript"
 msgstr ""
 
-#: webui/app/src/components/calls/CallPanel.tsx:80
+#: webui/app/src/components/calls/CallPanel.tsx:81
 msgctxt "call assistant outcome"
 msgid "Failed"
 msgstr ""
@@ -1851,12 +1905,22 @@ msgstr ""
 msgid "Your current account does not have permission to view the admin area."
 msgstr ""
 
+#. a call duration in seconds, abbreviated unit
+#: webui/app/src/lib/voice/calls/history.ts:123
+msgid "{$seconds} s"
+msgstr ""
+
 #: webui/app/src/components/platform/GrantManager.tsx:138
 msgid ""
 ".local $__n = {$count :number}\n"
 ".match $__n\n"
 "one {{Agent Harbor could not load {$count} of the six things this grant covers ({$missing}), so they are not shown. Revoking is still safe; deciding to keep this grant is not, because you would be judging it from a partial list.}}\n"
 "* {{Agent Harbor could not load {$count} of the six things this grant covers ({$missing}), so they are not shown. Revoking is still safe; deciding to keep this grant is not, because you would be judging it from a partial list.}}"
+msgstr ""
+
+#. a duration in seconds, abbreviated: 2.1s
+#: webui/app/src/viewmodel/llm-traffic-table.ts:106
+msgid "{$secs}s"
 msgstr ""
 
 #: webui/app/src/lib/voice/calls/call.ts:470
@@ -1867,19 +1931,19 @@ msgstr ""
 msgid "Missed call. It is in your inbox."
 msgstr ""
 
-#: webui/app/src/components/calls/CallPanel.tsx:511
+#: webui/app/src/components/calls/CallPanel.tsx:512
 msgid "Open call"
 msgstr ""
 
-#: webui/app/src/components/calls/CallPanel.tsx:46
+#: webui/app/src/components/calls/CallPanel.tsx:47
 msgid "Microphone muted"
 msgstr ""
 
-#: webui/app/src/components/call/CallPanel.tsx:264
+#: webui/app/src/components/call/CallPanel.tsx:269
 msgid "End of speech → first audible"
 msgstr ""
 
-#: webui/app/src/components/call/CallPanel.tsx:252
+#: webui/app/src/components/call/CallPanel.tsx:257
 msgid "Decisions (read back and confirmed)"
 msgstr ""
 
@@ -1895,12 +1959,12 @@ msgstr ""
 msgid "Copy menu"
 msgstr ""
 
-#: webui/app/src/components/call/CallPanel.tsx:197
+#: webui/app/src/components/call/CallPanel.tsx:202
 msgid "Not asked yet."
 msgstr ""
 
 #. Footer: prompt tokens (e.g. 1.21M), the percentage read from the cache, and what the cache saved (e.g. $0.12)
-#: webui/app/src/viewmodel/llm-traffic-table.ts:609
+#: webui/app/src/viewmodel/llm-traffic-table.ts:634
 msgid "{$prompt} prompt ({$share}% cached, saved {$saved})"
 msgstr ""
 
@@ -1909,7 +1973,7 @@ msgctxt "call outcome"
 msgid "Unanswered"
 msgstr ""
 
-#: webui/app/src/viewmodel/llm-traffic-table.ts:678
+#: webui/app/src/viewmodel/llm-traffic-table.ts:703
 msgid "Thread: main, sub-agent-1, aux (#)"
 msgstr ""
 
@@ -1928,7 +1992,7 @@ msgctxt "verdict state"
 msgid "To confirm"
 msgstr ""
 
-#: webui/app/src/components/call/CallPanel.tsx:76
+#: webui/app/src/components/call/CallPanel.tsx:77
 #: webui/app/src/lib/voice/calls/call.ts:464
 msgid "Connecting"
 msgstr ""
@@ -1938,11 +2002,11 @@ msgstr ""
 msgid "Could not read the LLM traffic: {$error}"
 msgstr ""
 
-#: webui/app/src/components/call/CallPanel.tsx:91
+#: webui/app/src/components/call/CallPanel.tsx:92
 msgid "The connection was lost."
 msgstr ""
 
-#: webui/app/src/components/llm-traffic/TimingTab.tsx:195
+#: webui/app/src/components/llm-traffic/TimingTab.tsx:204
 msgctxt "traffic heading"
 msgid "Facts"
 msgstr ""
@@ -1952,11 +2016,11 @@ msgstr ""
 msgid "Call request: {$title}"
 msgstr ""
 
-#: webui/app/src/viewmodel/llm-traffic-table.ts:342
+#: webui/app/src/viewmodel/llm-traffic-table.ts:367
 msgid "Model"
 msgstr ""
 
-#: webui/app/src/viewmodel/llm-traffic-table.ts:292
+#: webui/app/src/viewmodel/llm-traffic-table.ts:317
 msgid "Thread lanes"
 msgstr ""
 
@@ -1964,7 +2028,7 @@ msgstr ""
 msgid "Non-inference traffic (kind:other)"
 msgstr ""
 
-#: webui/app/src/components/call/CallPanel.tsx:72
+#: webui/app/src/components/call/CallPanel.tsx:73
 msgid "Failed"
 msgstr ""
 
@@ -1994,9 +2058,14 @@ msgstr ""
 msgid "Text me instead"
 msgstr ""
 
-#: webui/app/src/components/llm-traffic/TimingTab.tsx:87
+#: webui/app/src/components/llm-traffic/TimingTab.tsx:96
 msgctxt "timing fact"
 msgid "precision"
+msgstr ""
+
+#. millions, abbreviated: 1.21M
+#: webui/app/src/viewmodel/llm-traffic-table.ts:77
+msgid "{$millions}M"
 msgstr ""
 
 #: webui/app/src/components/llm-traffic/BodyViewer.tsx:271
@@ -2016,7 +2085,7 @@ msgid ""
 "* {{{$count} earlier messages (#{$first}–{$last}), ~{$tokens} tokens}}"
 msgstr ""
 
-#: webui/app/src/components/calls/CallPanel.tsx:331
+#: webui/app/src/components/calls/CallPanel.tsx:332
 msgid "Facts"
 msgstr ""
 
@@ -2037,11 +2106,11 @@ msgid "In 15 minutes"
 msgstr ""
 
 #. Divider below the messages estimated to be read from the prompt cache; tokens is e.g. 12.3k
-#: webui/app/src/viewmodel/llm-traffic-cache.ts:272
+#: webui/app/src/viewmodel/llm-traffic-cache.ts:274
 msgid "cached above (≈ {$tokens} tokens)"
 msgstr ""
 
-#: webui/app/src/components/calls/CallPanel.tsx:429
+#: webui/app/src/components/calls/CallPanel.tsx:430
 msgctxt "call heading"
 msgid "Timings"
 msgstr ""
@@ -2080,12 +2149,12 @@ msgstr ""
 msgid "Call requests"
 msgstr ""
 
-#: webui/app/src/viewmodel/llm-traffic-table.ts:357
+#: webui/app/src/viewmodel/llm-traffic-table.ts:382
 msgid "HTTP status or state"
 msgstr ""
 
-#: webui/app/src/components/call/CallPanel.tsx:244
-#: webui/app/src/components/calls/CallPanel.tsx:358
+#: webui/app/src/components/call/CallPanel.tsx:249
+#: webui/app/src/components/calls/CallPanel.tsx:359
 msgid "(interrupted)"
 msgstr ""
 
@@ -2095,7 +2164,7 @@ msgid "Tools · {$count}"
 msgstr ""
 
 #. Column header of the LLM traffic list: abbreviation of duration
-#: webui/app/src/viewmodel/llm-traffic-table.ts:419
+#: webui/app/src/viewmodel/llm-traffic-table.ts:444
 msgid "dur"
 msgstr ""
 
@@ -2113,7 +2182,7 @@ msgstr ""
 msgid "messages unchanged"
 msgstr ""
 
-#: webui/app/src/components/calls/CallPanel.tsx:74
+#: webui/app/src/components/calls/CallPanel.tsx:75
 msgid "Dropped: the conversation moved on"
 msgstr ""
 
@@ -2144,7 +2213,7 @@ msgctxt "sse events column"
 msgid "type"
 msgstr ""
 
-#: webui/app/src/components/calls/CallPanel.tsx:59
+#: webui/app/src/components/calls/CallPanel.tsx:60
 msgid "Looking…"
 msgstr ""
 
@@ -2154,7 +2223,7 @@ msgid "data"
 msgstr ""
 
 #. request and response are byte sizes such as 4.2 KB
-#: webui/app/src/components/llm-traffic/TimingTab.tsx:31
+#: webui/app/src/components/llm-traffic/TimingTab.tsx:32
 msgid "request {$request} · response {$response}"
 msgstr ""
 
@@ -2165,13 +2234,13 @@ msgctxt "call"
 msgid "Accept"
 msgstr ""
 
-#: webui/app/src/components/calls/CallPanel.tsx:62
+#: webui/app/src/components/calls/CallPanel.tsx:63
 msgctxt "call assistant outcome"
 msgid "Found"
 msgstr ""
 
 #. code is the server end-reason identifier
-#: webui/app/src/components/call/CallPanel.tsx:107
+#: webui/app/src/components/call/CallPanel.tsx:108
 msgid "The call ended ({$code})."
 msgstr ""
 
@@ -2180,7 +2249,7 @@ msgid "Money is being spent while work is blocked."
 msgstr ""
 
 #. Footer: rows shown of all rows, e.g. "23 of 41"
-#: webui/app/src/viewmodel/llm-traffic-table.ts:600
+#: webui/app/src/viewmodel/llm-traffic-table.ts:625
 msgid "{$shown} of {$of}"
 msgstr ""
 
@@ -2198,6 +2267,11 @@ msgstr ""
 msgid "Open raw"
 msgstr ""
 
+#. an amount in US dollars below the least shown
+#: webui/app/src/viewmodel/llm-traffic-table.ts:92
+msgid "<${$least}"
+msgstr ""
+
 #: webui/app/src/lib/voice/calls/call.ts:488
 msgid "The call could not be connected."
 msgstr ""
@@ -2211,7 +2285,7 @@ msgstr ""
 msgid "The exchange's menu: this moment in the GUI feed or the TUI"
 msgstr ""
 
-#: webui/app/src/pages/call-demo/CallDemoPageView.tsx:210
+#: webui/app/src/pages/call-demo/CallDemoPageView.tsx:211
 msgid "Not available in this build."
 msgstr ""
 
@@ -2225,7 +2299,7 @@ msgstr ""
 msgid "{$tokens} prompt tokens, {$percent}% from the cache"
 msgstr ""
 
-#: webui/app/src/components/llm-traffic/TimingTab.tsx:95
+#: webui/app/src/components/llm-traffic/TimingTab.tsx:104
 msgctxt "timing fact"
 msgid "api"
 msgstr ""
@@ -2237,6 +2311,11 @@ msgstr ""
 #: webui/app/src/components/llm-traffic/ExchangeDetail.tsx:44
 msgctxt "traffic detail tab"
 msgid "Response"
+msgstr ""
+
+#. a duration in minutes and seconds, abbreviated: 1m12s
+#: webui/app/src/viewmodel/llm-traffic-table.ts:111
+msgid "{$minutes}m{$seconds}s"
 msgstr ""
 
 #: webui/app/src/components/llm-traffic/DiffTab.tsx:116
@@ -2277,6 +2356,10 @@ msgstr ""
 msgid "without the cache"
 msgstr ""
 
+#: webui/app/src/lib/voice/call-demo-client.ts:343
+msgid "the call server connection failed"
+msgstr ""
+
 #: webui/app/src/viewmodel/llm-traffic-vm.ts:276
 msgid "Nothing in the records this server holds. It does not report where else this session's traffic could be, so that cannot be ruled out."
 msgstr ""
@@ -2285,11 +2368,11 @@ msgstr ""
 msgid "Checking access..."
 msgstr ""
 
-#: webui/app/src/viewmodel/llm-traffic-table.ts:681
+#: webui/app/src/viewmodel/llm-traffic-table.ts:706
 msgid "Model name (@)"
 msgstr ""
 
-#: webui/app/src/pages/call-demo/CallDemoPageView.tsx:71
+#: webui/app/src/pages/call-demo/CallDemoPageView.tsx:72
 msgid "Agent call demo"
 msgstr ""
 
@@ -2297,8 +2380,8 @@ msgstr ""
 msgid "Next exchange"
 msgstr ""
 
-#: webui/app/src/components/call/CallPanel.tsx:176
-#: webui/app/src/components/calls/CallPanel.tsx:131
+#: webui/app/src/components/call/CallPanel.tsx:181
+#: webui/app/src/components/calls/CallPanel.tsx:132
 msgid "Hang up"
 msgstr ""
 
@@ -2306,24 +2389,39 @@ msgstr ""
 msgid "You asked to be called about this."
 msgstr ""
 
-#: webui/app/src/components/calls/CallPanel.tsx:494
+#. a call duration in minutes, abbreviated unit
+#: webui/app/src/lib/voice/calls/history.ts:121
+msgid "{$minutes} min"
+msgstr ""
+
+#: webui/app/src/components/calls/CallPanel.tsx:495
 msgid "Mic on"
+msgstr ""
+
+#. time since the first exchange, abbreviated: +1h05m
+#: webui/app/src/viewmodel/llm-traffic-table.ts:133
+msgid "+{$hours}h{$minutes}m"
 msgstr ""
 
 #: webui/app/src/components/llm-traffic/ChatBlocks.tsx:552
 msgid "Nothing new: the same messages were sent again."
 msgstr ""
 
-#: webui/app/src/viewmodel/llm-traffic-table.ts:708
+#: webui/app/src/viewmodel/llm-traffic-table.ts:733
 msgid "Output tokens: out:>2k"
 msgstr ""
 
-#: webui/app/src/components/calls/CallPanel.tsx:369
+#: webui/app/src/components/calls/CallPanel.tsx:370
 msgid "Looked up during the call"
 msgstr ""
 
+#. an amount in US dollars: $1.20
+#: webui/app/src/viewmodel/llm-traffic-table.ts:95
+msgid "${$amount}"
+msgstr ""
+
 #. turn is the conversation turn number
-#: webui/app/src/components/call/CallPanel.tsx:118
+#: webui/app/src/components/call/CallPanel.tsx:119
 msgid "turn {$turn}"
 msgstr ""
 
@@ -2336,7 +2434,7 @@ msgstr ""
 msgid "#{$seq} of {$count}"
 msgstr ""
 
-#: webui/app/src/viewmodel/llm-traffic-table.ts:711
+#: webui/app/src/viewmodel/llm-traffic-table.ts:736
 msgid "API-equivalent cost: cost:>0.05"
 msgstr ""
 
@@ -2354,7 +2452,7 @@ msgid "The request has no parsable body; see the Request tab."
 msgstr ""
 
 #. secs: seconds the lookup took
-#: webui/app/src/components/calls/CallPanel.tsx:63
+#: webui/app/src/components/calls/CallPanel.tsx:64
 msgid "Found ({$secs} s)"
 msgstr ""
 
@@ -2369,7 +2467,7 @@ msgid "Writing to the cache cost {$cost} more than an uncached call; later reads
 msgstr ""
 
 #. secs: seconds it took
-#: webui/app/src/pages/call-demo/CallDemoPageView.tsx:44
+#: webui/app/src/pages/call-demo/CallDemoPageView.tsx:45
 msgid "The call is ready (prepared in {$secs} s)."
 msgstr ""
 
@@ -2416,7 +2514,7 @@ msgid "Signed-in users"
 msgstr ""
 
 #. Footer: output tokens, e.g. "18.4k out"
-#: webui/app/src/viewmodel/llm-traffic-table.ts:627
+#: webui/app/src/viewmodel/llm-traffic-table.ts:652
 msgid "{$out} out"
 msgstr ""
 
@@ -2429,16 +2527,16 @@ msgstr ""
 msgid "Next exchange of the thread"
 msgstr ""
 
-#: webui/app/src/components/llm-traffic/TimingTab.tsx:147
+#: webui/app/src/components/llm-traffic/TimingTab.tsx:156
 msgid "Around it"
 msgstr ""
 
-#: webui/app/src/pages/call-demo/CallDemoPageView.tsx:84
+#: webui/app/src/pages/call-demo/CallDemoPageView.tsx:85
 msgctxt "call kind"
 msgid "Kind"
 msgstr ""
 
-#: webui/app/src/components/call/CallPanel.tsx:71
+#: webui/app/src/components/call/CallPanel.tsx:72
 msgid "Dropped (the conversation moved on)"
 msgstr ""
 

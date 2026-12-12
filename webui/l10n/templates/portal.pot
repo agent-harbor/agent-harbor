@@ -330,7 +330,7 @@ msgstr ""
 msgid "Copy this key now. You won't be able to see it again!"
 msgstr ""
 
-#: webui/app/src/components/portal/CredentialsManager.tsx:613
+#: webui/app/src/components/portal/CredentialsManager.tsx:611
 msgid "Migrate"
 msgstr ""
 
@@ -483,7 +483,7 @@ msgstr ""
 msgid "Urgency"
 msgstr ""
 
-#: webui/app/src/components/portal/CredentialsManager.tsx:434
+#: webui/app/src/components/portal/CredentialsManager.tsx:432
 msgid "AH holds the factor material. A seed or one-time code is never displayed here."
 msgstr ""
 
@@ -573,7 +573,7 @@ msgstr ""
 msgid "Marketplace - Agent Harbor"
 msgstr ""
 
-#: webui/app/src/components/portal/CredentialsManager.tsx:629
+#: webui/app/src/components/portal/CredentialsManager.tsx:627
 msgid "No browser session captured."
 msgstr ""
 
@@ -726,7 +726,7 @@ msgstr ""
 msgid "Create Key"
 msgstr ""
 
-#: webui/app/src/components/portal/CredentialsManager.tsx:536
+#: webui/app/src/components/portal/CredentialsManager.tsx:534
 msgid "Factor"
 msgstr ""
 
@@ -822,7 +822,7 @@ msgstr ""
 msgid "Account"
 msgstr ""
 
-#: webui/app/src/components/portal/CredentialsManager.tsx:501
+#: webui/app/src/components/portal/CredentialsManager.tsx:499
 msgid "No factors enrolled."
 msgstr ""
 
@@ -882,7 +882,7 @@ msgid ""
 "* {{{$shown} of {$total} accounts}}"
 msgstr ""
 
-#: webui/app/src/components/portal/CredentialsManager.tsx:604
+#: webui/app/src/components/portal/CredentialsManager.tsx:602
 msgctxt "verb"
 msgid "Capture"
 msgstr ""
@@ -968,7 +968,7 @@ msgstr ""
 msgid "Manage API Keys"
 msgstr ""
 
-#: webui/app/src/components/portal/CredentialsManager.tsx:637
+#: webui/app/src/components/portal/CredentialsManager.tsx:635
 msgid "Origins"
 msgstr ""
 
@@ -1100,7 +1100,7 @@ msgstr ""
 msgid "All providers"
 msgstr ""
 
-#: webui/app/src/components/portal/CredentialsManager.tsx:519
+#: webui/app/src/components/portal/CredentialsManager.tsx:517
 msgid "Remove"
 msgstr ""
 
@@ -1116,7 +1116,7 @@ msgstr ""
 msgid "API Keys page"
 msgstr ""
 
-#: webui/app/src/components/portal/CredentialsManager.tsx:633
+#: webui/app/src/components/portal/CredentialsManager.tsx:631
 msgid "Migratability"
 msgstr ""
 
@@ -1174,7 +1174,7 @@ msgstr ""
 msgid "Creating..."
 msgstr ""
 
-#: webui/app/src/components/portal/CredentialsManager.tsx:566
+#: webui/app/src/components/portal/CredentialsManager.tsx:564
 msgid "Enroll factor"
 msgstr ""
 
@@ -1291,7 +1291,7 @@ msgstr ""
 msgid "Email code"
 msgstr ""
 
-#: webui/app/src/components/portal/CredentialsManager.tsx:415
+#: webui/app/src/components/portal/CredentialsManager.tsx:413
 #: webui/app/src/components/portal/PortalUsageChart.tsx:257
 msgctxt "verb"
 msgid "Refresh"
@@ -1456,7 +1456,7 @@ msgstr ""
 msgid "{$sessionPart}."
 msgstr ""
 
-#: webui/app/src/components/portal/CredentialsManager.tsx:639
+#: webui/app/src/components/portal/CredentialsManager.tsx:637
 msgid "Cookies"
 msgstr ""
 
@@ -1577,7 +1577,7 @@ msgstr ""
 msgid "the access token has expired"
 msgstr ""
 
-#: webui/app/src/components/portal/CredentialsManager.tsx:621
+#: webui/app/src/components/portal/CredentialsManager.tsx:619
 msgid "Re-login"
 msgstr ""
 
@@ -1657,7 +1657,7 @@ msgstr ""
 msgid "your@email.com"
 msgstr ""
 
-#: webui/app/src/components/portal/CredentialsManager.tsx:549
+#: webui/app/src/components/portal/CredentialsManager.tsx:547
 msgid "Autonomy"
 msgstr ""
 

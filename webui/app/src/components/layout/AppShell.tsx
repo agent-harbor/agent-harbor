@@ -31,7 +31,7 @@ import {
 } from 'solid-js';
 
 import {
-  NO_SIDE_PANEL_REASON,
+  noSidePanelReason,
   TaskDetailsShell,
   TaskDetailsSidebarToggleButton,
 } from '@agent-harbor/webui-shared/components/task-details/TaskDetailsShell';
@@ -357,7 +357,7 @@ export function AppShellView(props: AppShellViewProps): JSX.Element {
           ? {}
           : {
               disabledReason:
-                side === 'left' ? format(t`This page has no sidebar`) : NO_SIDE_PANEL_REASON,
+                side === 'left' ? format(t`This page has no sidebar`) : noSidePanelReason(),
             })}
       />
     );

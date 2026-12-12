@@ -404,12 +404,10 @@ export const CredentialsManager = (props: CredentialsManagerProps) => {
                                 onClick={() => {
                                   const c = credById(model.id);
                                   if (c)
-                                    props.onRefresh?.(
-                                      c,
-                                      entry.executor === 'Shared (fleet-wide)'
-                                        ? undefined
-                                        : entry.executor,
-                                    );
+                                    // The row's raw executor id, absent for the
+                                    // shared (fleet-wide) lineage: never its
+                                    // label, which is translated.
+                                    props.onRefresh?.(c, entry.executorId);
                                 }}
                               >
                                 {format(t({ ctx: 'verb' })`Refresh`)}

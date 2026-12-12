@@ -35,7 +35,7 @@ import { format, t } from '@agent-harbor/webui-shared/l10n';
 import { useTheme } from '../../contexts/ThemeContext';
 import {
   resolveTheme,
-  SYSTEM_THEME_LABEL,
+  systemThemeLabel,
   THEMES,
   themeInfo,
   themeLabel,
@@ -64,7 +64,7 @@ interface ThemeChoice {
  */
 export function themeChoices(): readonly ThemeChoice[] {
   return [
-    { value: 'system', label: SYSTEM_THEME_LABEL, name: SYSTEM_THEME_LABEL },
+    { value: 'system', label: systemThemeLabel(), name: systemThemeLabel() },
     ...THEMES.map(theme => ({
       value: theme.id,
       label: themeLabel(theme),

@@ -102,9 +102,25 @@ export function formatDurationWords(ms: number): string {
   const hours = Math.floor(total / 3600);
   const minutes = Math.floor((total % 3600) / 60);
   const seconds = total % 60;
-  if (hours > 0) return minutes > 0 ? `${hours} h ${minutes} min` : `${hours} h`;
-  if (minutes > 0) return seconds > 0 ? `${minutes} min ${seconds} s` : `${minutes} min`;
-  return `${seconds} s`;
+  // Abbreviated units (h, min, s), each duration one message so a
+  // translation can reorder or rename them.
+  if (hours > 0)
+    return format(
+      minutes > 0
+        ? t({
+            comment: 'a call duration: hours and minutes, abbreviated units',
+          })`${hours} h ${minutes} min`
+        : t({ comment: 'a call duration in hours, abbreviated unit' })`${hours} h`,
+    );
+  if (minutes > 0)
+    return format(
+      seconds > 0
+        ? t({
+            comment: 'a call duration: minutes and seconds, abbreviated units',
+          })`${minutes} min ${seconds} s`
+        : t({ comment: 'a call duration in minutes, abbreviated unit' })`${minutes} min`,
+    );
+  return format(t({ comment: 'a call duration in seconds, abbreviated unit' })`${seconds} s`);
 }
 
 function row(record: VoiceCallRecord): HistoryRow {
