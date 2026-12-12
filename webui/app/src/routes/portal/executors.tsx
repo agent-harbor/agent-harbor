@@ -19,6 +19,7 @@
  */
 
 import { Title } from '@solidjs/meta';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 
 import { usePlatform } from '~/contexts/PlatformContext';
 import { ExecutorsPageView } from '~/pages/portal/ExecutorsPageView';
@@ -34,7 +35,7 @@ export default function ExecutorsRoute() {
   });
   return (
     <>
-      <Title>Executors - Agent Harbor</Title>
+      <Title>{format(t`Executors - Agent Harbor`)}</Title>
       <ExecutorsPageView vm={vm} />
     </>
   );
