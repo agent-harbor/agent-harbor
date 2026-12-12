@@ -516,73 +516,127 @@ list|enable|disable|user-only|install|import --from claude|codex|validate`
 
 ### Credentials
 
-Facts (no credential file was opened during M0):
+Facts, measured with Muse Code 1.4.15 (`muse --version`: `1.4.15-R8339.1`) on
+Linux on 2026-12-11 (SAC-M15) in session-private homes with dummy values,
+`TBH_CREDENTIAL_BACKEND=file`, no network (`unshare -rn`) and local stand-ins
+for Meta's endpoints, and from the strings of the unwrapped binary. No
+operator credential file, Keychain or Secret Service was read, and `muse
+login` was never run.
 
-- `META_API_KEY` in the environment always takes priority over the account
-  login [verified `muse login --help`].
+- `META_API_KEY` in the environment always takes priority over the stored
+  credential [verified: with a login file present, `META_API_KEY=x muse usage
+  --json` answers `"reason":"api_key"`]. An **empty** `META_API_KEY` is treated
+  as unset [verified: an API-key file still answers `api_key`, no file answers
+  "not logged in"].
 - `muse auth set [--provider meta] --api-key-stdin` stores a Meta API key read
-  from stdin only [verified help].
-- `muse login` logs in with a Meta account by approving a code in a browser
-  (device-code style) [verified help]; `muse logout` removes the saved Meta
-  credential and leaves `META_API_KEY` alone [verified help]. The binary has
-  `device_code` and `refresh_token` strings and the error "still unauthorized
-  after a token refresh; run `muse login` again" [inferred: OAuth device grant
-  with refresh].
+  from stdin only [verified help, and verified writing the file below].
 - **Credential backend** (`TBH_CREDENTIAL_BACKEND`): values `file`,
   `keychain`, and an automatic `keychain_fallback_file` (keychain failed, file
   used; `keychain_fallback_reason` e.g. `interaction_not_allowed`), recorded in
   every `session.opened.observed` record [verified field names; values from
-  strings]. Off macOS the default is `file` per the string "off-macOS stamps
-  `file`" [inferred]; Linux packages commonly force `file` anyway because
-  headless hosts have no Secret Service.
-  With `TBH_CREDENTIAL_BACKEND=file` in a synthetic HOME the session record
-  shows `credential_backend: "file"` [verified offline].
-- File backend path: `${XDG_CONFIG_HOME:-~/.config}/muse/auth.json` [file
-  name verified from strings and the lock-file name]; mode `0600` [inferred;
-  M10 asserts what AH writes].
+  strings]. The default is the Keychain on macOS and the Secret Service on
+  Linux; the Nix package's wrapper sets `TBH_CREDENTIAL_BACKEND=file` unless
+  the variable is already set [verified in the wrapper script], so on Nix
+  hosts the login is in the file below. Whether the file backend avoids every
+  Keychain access on macOS is Q3 (NEEDS-LIVE).
+- **File backend**: `${XDG_CONFIG_HOME:-$HOME/.config}/muse/auth.json`
+  [verified; with `XDG_CONFIG_HOME` unset the file went to
+  `$HOME/.config/muse/auth.json`], mode `0600` [verified], beside the lock file
+  `.auth.json.lock` (`0644`, empty). Whenever a credential is present Muse
+  also writes a non-secret fingerprint file under
+  `$XDG_DATA_HOME/muse/model-catalog/` [verified]. The document is
+  `{"schema_version": 1, "providers": {"meta": <entry>}}`; `muse logout`
+  leaves `{"schema_version": 1, "providers": {}}`, and a `schema_version`
+  other than 1 reads as not logged in [verified]. The entry is one of:
+  - a **Meta API key**: `{"api_key": "…"}` [verified, written by `muse auth
+    set`];
+  - a **Meta-account login**: the serde struct `OAuthTokens`, `access_token`,
+    `refresh_token`, `expires_at`, `obtained_via`, `api_key`, `api_base_url`,
+    `user_full_name`, `user_email`, `user_avatar_url`, `subs_active`, with
+    `"mechanism": "oauth"` beside them, flat under `meta` [field names from
+    strings; shape verified: Muse recognises a login only with both
+    `mechanism: "oauth"` and `obtained_via`; `refresh_token` and `expires_at`
+    are optional; a nested `{"oauth": {…}}` is not recognised]. The real
+    `obtained_via` value and the unit of `expires_at` are not known (Muse
+    accepted invented values).
+- **The login is two stages** [verified against stand-ins]: an OIDC device
+  grant (`/oidc/device/authorization`, `/oidc/device/token`, base
+  `TBH_AUTH_BASE_URL`), then a **key mint**: `POST <TBH_MINT_BASE_URL,
+default https://api.meta.ai>/muse-code/key` with `Authorization: Bearer
+<access_token>`, `x-api-version: 1.0.0` and body `{"onboard":false}`. Muse
+  stores the minted `api_key` and `api_base_url` in the entry (rewriting the
+  file, keys sorted, still `0600`) and calls the models with the minted key; a
+  later run reuses it without minting again.
+- **Muse 1.4.15 never presents the refresh token** [verified]: with
+  `expires_at` long past, `usage` and `exec` went straight to the mint with the
+  old access token, and on a 401 from the mint Muse made no refresh attempt
+  and printed "your saved login is no longer valid. Log in again or use a
+  different account." The binary's only `grant_type=refresh_token` strings
+  belong to MCP OAuth (`muse mcp login`). The earlier reading of "still
+  unauthorized after a token refresh" as a refresh-token grant was wrong: it
+  is the 401 lane of the mint.
+- **Logged-in check: `muse usage --json`** [verified]; it runs no model turn.
+  No credential: "not logged in: run \`muse login\` first", exit 1. An API key
+  (stored or `META_API_KEY`):
+  `{"allowance":null,"hint":null,"reason":"api_key","schemaVersion":1}`, exit 0,
+  fully offline. A login: it calls the mint, so it answers
+  `"reason":"no_allowance"` (exit 0) when the mint answers 200, "usage refresh
+  failed (transient)" (exit 1) when the mint is unreachable, and "usage
+  refresh failed (credential_rejected)" (exit 1) on a 401.
+- **Stand-in hooks**: `--base-url <URL>` (models at `<URL>/muse-code/models`),
+  `TBH_AUTH_BASE_URL`, `TBH_MINT_BASE_URL`, and after a mint the stored
+  `api_base_url` [verified].
 - `muse exec --api-key-stdin` reads the provider key from stdin for one run
-  [verified help], an alternative to the environment variable that keeps the
-  key out of the environment Muse's tool subprocesses inherit (whether Muse
-  scrubs `META_API_KEY` from tool environments is open question Q12).
-- On macOS the default backend is the Keychain, so the absence of `auth.json`
-  says nothing about whether a user is logged in.
+  [verified help].
 - MCP OAuth tokens (`muse mcp login`) are stored separately; location unknown.
 
 How Agent Harbor supplies credentials without touching the operator's
-logged-in session:
+logged-in session (`specs/Credential-Automation.md` CRED-AREQ14 and § Muse
+Code: an API key and a Meta-account login; SAC-M15):
 
-1. **API key**: `muse exec` gets the key on stdin (`--api-key-stdin`), never
-   in the environment its tool subprocesses and hooks inherit. The TUI and
-   `muse serve` have no such input and get it as `META_API_KEY` in the child
-   environment. Nothing is written to disk and the operator's stored login is
-   masked for that process.
-2. **Account login, managed home**: run every AH launch with
-   `TBH_CREDENTIAL_BACKEND=file` and `XDG_CONFIG_HOME` inside the synthetic
-   HOME, so Muse reads and refreshes only the **projected** `auth.json` and
-   never the operator's Keychain item. `ah credentials add muse` runs `muse
-login` itself inside an AH-owned home with the file backend, so the
-   operator's own login is never read, copied or refreshed.
-3. **Import** (`ah credentials import muse`): from the operator's file-backend
-   `auth.json` only, after an explicit confirmation, because a refresh by AH
-   may rotate the refresh token the operator's own session holds. Importing
-   from the macOS Keychain is out of scope until the Keychain item's
-   service name is confirmed [NEEDS-LIVE, M10, Q5].
-
-Whether a refresh rotates (and invalidates) the refresh token, and the token
-lifetime, are unknown [NEEDS-LIVE, M10]. This is tracked from the
-Agent Harbor side in `issues/2026-10-17-ah-credentials-has-no-provider-for-muse-code.org`.
+1. **Accounts.** `ah credentials add muse NAME` stores a Meta API key read
+   from stdin (or typed without echo), never an argument. `ah credentials
+import muse NAME` reads the file-backend `auth.json` above (or the file
+   `--secret-file` names) and stores its `meta` entry verbatim; it never
+   writes the source. The API key is a static key sealed for every device of
+   the vault. The Meta-account login has a single holder: it stays on the
+   device that imported it until it is measured that a mint on one host does
+   not revoke the key another host minted (each holder mints its own key from
+   the shared access token).
+2. **Keychain and Secret Service.** Not read: the item names are unknown
+   (Q5). An import that finds no file login is refused with the command that
+   signs Muse in once more into a temporary file with
+   `TBH_CREDENTIAL_BACKEND=file` and imports that file, leaving the existing
+   login untouched.
+3. **Launch.** Every AH launch runs Muse with `TBH_CREDENTIAL_BACKEND=file` and
+   `XDG_CONFIG_HOME` inside the launch home. With a stored account, `ah agent
+start` writes the entry as `<launch home>/.config/muse/auth.json` (mode
+   `0600`) before the launch, for both credentials, so the key never reaches
+   the environment Muse's tools inherit (Q12), and blanks an inherited
+   `META_API_KEY` unless the launch configures a key. A login Muse rewrote
+   after a mint is re-imported into the account at the next launch (the
+   managed-home freshness rules). Without an account the adapter passes only
+   `META_API_KEY`; the operator's own login is never read, copied or
+   refreshed.
+4. `ah credentials mint --provider muse` is refused with pointers to `add
+muse` and `import muse`.
 
 ```yaml
 # ah:credentials
-kind: rotating-oauth # Meta-account login; static-key when META_API_KEY is used
-native_paths: ['~/.config/muse/auth.json', 'macOS Keychain (keychain backend)']
+kind: static-key | single-holder-login # Meta API key; Meta-account login (OIDC device grant + per-holder key mint)
+native_paths:
+  [
+    '${XDG_CONFIG_HOME:-~/.config}/muse/auth.json (file backend, 0600)',
+    'macOS Keychain (default; item name unknown, Q5)',
+    'Linux Secret Service (default off Nix)',
+  ]
 auth_modes: ['api_key', 'oauth_device_login']
-rotation: unknown
-reuse_detection: unknown
+rotation: none-observed # Muse 1.4.15 never presents the refresh token
+reuse_detection: unknown # whether a key mint revokes other holders' minted keys (CRED-AREQ14 measurement)
 headless_token: META_API_KEY
-token_lifetime: null
+token_lifetime: null # access-token and minted-key lifetimes not measured
 subscription_backed: unknown # Meta account plans exist ("/cost Show your subscription plan"); whether META_API_KEY draws on them is unknown
-multi_executor: per-executor # until rotation behaviour is known
+multi_executor: api-key shared; login single-holder until the mint-revocation measurement
 ```
 
 ### Agent Harbor Output Options Mapping
@@ -1104,21 +1158,21 @@ offline answer is "unavailable without credentials".
 Items marked NEEDS-LIVE need the operator's account or presence; the others
 can be settled by an implementing agent offline or with the LLM mock.
 
-| #   | Question                                                                                                                                                                                                                      | Kind                      | Milestone                                               | Exact commands                                                                                                                                                                                                                | Success criteria                                                                                                                                                                                                                      |
-| --- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------- | ------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Q1a | `/muse-code/models` catalog schema; inference path and request body of the `meta` provider                                                                                                                                    | **closed (M1, offline)**  | M1                                                      | `python3 scripts/muse_capture_server.py capture --catalog agent-requests/muse/1.4.8/models.json --out <dir>` (real `muse exec --base-url …/v1 --user-input-auto-resolve` with an invented `META_API_KEY` in a synthetic HOME) | Met: the minimal catalog is accepted, one `POST /v1/responses` is sent and the canned Responses stream completes the run; see [§Provider wire shape](#provider-wire-shape-offline-capture-m1)                                         |
-| Q1b | Real response stream (SSE event names, usage fields) and the real catalog body, for the MITM parser                                                                                                                           | NEEDS-LIVE                | M9 (the M1 fallback was not needed: Q1a closed offline) | See the M9 NEEDS-LIVE block in the milestones file (operator, logged in, `mitmdump` + `HTTPS_PROXY`, `--no-foreign-personal-context`)                                                                                         | Flow has the catalog response and one complete streamed inference response with usage; redacted fixtures committed                                                                                                                    |
-| Q2  | Declarations of `request_user_input[_async]` and the full tool list                                                                                                                                                           | **closed (M1, offline)**  | M1                                                      | Request bodies from Q1a, under `exec --user-input-auto-resolve` and under `serve` with `userInputDialogs: true` (and both without)                                                                                            | Met: `tools.json` lists all 27 tools (one `muse` namespace) with `request_user_input` and its schema; `request_user_input_async` is not declared in 1.4.8 main-agent launches; the M8 registry entry claims `request_user_input` only |
-| Q3  | Does `TBH_CREDENTIAL_BACKEND=file` on macOS avoid the Keychain entirely (no read, no prompt)?                                                                                                                                 | NEEDS-LIVE                | M10                                                     | Operator: `HOME=$(mktemp -d) TBH_CREDENTIAL_BACKEND=file muse exec --provider echo x` with Keychain Access open, then inspect `session.opened.observed.credential_backend`                                                    | Record says `file`; no Keychain prompt; `security find-generic-password` shows no new access                                                                                                                                          |
-| Q4  | Device-login flow inside a managed home, token lifetime, refresh rotation                                                                                                                                                     | NEEDS-LIVE                | M10                                                     | Operator: `HOME=<ah-managed-home> XDG_CONFIG_HOME=<…>/.config TBH_CREDENTIAL_BACKEND=file muse login`; later run `muse exec` after expiry; compare `auth.json` refresh fields (hashes only) before/after                      | Login completes headlessly (code printed); refresh behaviour recorded in §Credentials and the Fault-Injection table                                                                                                                   |
-| Q5  | Keychain item service name (for optional import)                                                                                                                                                                              | NEEDS-LIVE                | M10                                                     | Operator: `security dump-keychain 2>/dev/null \| grep '"svce"' \| grep -i -E 'muse\|tbh\|meta'` (service attribute only; never `-d`, never the `acct` attribute)                                                              | Service name recorded; no secret or account name printed                                                                                                                                                                              |
-| Q6  | Does `TBH_DISABLE_TELEMETRY=1` stop `/muse-code/telemetry/*` traffic?                                                                                                                                                         | mock                      | M9                                                      | Run against the capture server with the variable set/unset                                                                                                                                                                    | No telemetry requests when set (M2 probe: no telemetry request from `exec` or `serve` either way; the TUI is still unchecked)                                                                                                         |
-| Q7  | TUI first-launch screens and the question dialog layout                                                                                                                                                                       | offline (mock LLM)        | M3, M8                                                  | `ah muse` in a PTY against the scenario mock                                                                                                                                                                                  | Golden screens captured; no blocking screen with the recipe above                                                                                                                                                                     |
-| Q8  | `/rewind` restores files or only conversation? Is a hand-trimmed `session.jsonl` accepted?                                                                                                                                    | mock                      | M7                                                      | Scenario with a file edit, then `/rewind`; separately truncate a copy of the log and `muse resume` it                                                                                                                         | Behaviour documented; fork strategy confirmed                                                                                                                                                                                         |
-| Q9  | MCP via `-c` (`mcpServers.<name>`, verified M0; `transport` M3); hooks in `settings.json`: **closed (M5)**: Claude-style `hooks` in `settings.json` and `-c 'hooks.<Event>=…'` both run ([§Hooks](#support-for-custom-hooks)) | **closed (M3, M5)**       | M3, M5                                                  | `muse exec … -c 'hooks.PostToolUse=[{"matcher":".*","hooks":[{"type":"command","command":"…"}]}]'` against the mock; `muse plugins validate <invented bundle>`                                                                | Accepted shapes documented                                                                                                                                                                                                            |
-| Q10 | Windows paths and credential backend                                                                                                                                                                                          | NEEDS-LIVE (Windows host) | M14                                                     | `muse.exe exec --provider echo x` in a synthetic `%USERPROFILE%`                                                                                                                                                              | Paths recorded                                                                                                                                                                                                                        |
-| Q11 | Role of `ANTHROPIC_*`/`OPENAI_*`/`OPENROUTER_*` variables                                                                                                                                                                     | **closed (M3, offline)**  | M3                                                      | Set each to an unreachable URL with `--provider echo`/`meta` against the mock                                                                                                                                                 | Met: no effect in 1.4.8 (see the environment table); AH strips them                                                                                                                                                                   |
-| Q12 | Does Muse pass `META_API_KEY` (or a projected credential) through to the environment of its shell tools and hooks?                                                                                                            | mock                      | M10                                                     | Scripted scenario whose tool call runs `env` under `muse exec` with an invented `META_API_KEY`, once with the variable and once with `--api-key-stdin`                                                                        | Documented for the TUI and `serve`, the modes that take the key from the environment (`exec` takes it on stdin, §Credentials)                                                                                                         |
+| #   | Question                                                                                                                                                                                                                                                                                       | Kind                      | Milestone                                               | Exact commands                                                                                                                                                                                                                                                                                                             | Success criteria                                                                                                                                                                                                                      |
+| --- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------- | ------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Q1a | `/muse-code/models` catalog schema; inference path and request body of the `meta` provider                                                                                                                                                                                                     | **closed (M1, offline)**  | M1                                                      | `python3 scripts/muse_capture_server.py capture --catalog agent-requests/muse/1.4.8/models.json --out <dir>` (real `muse exec --base-url …/v1 --user-input-auto-resolve` with an invented `META_API_KEY` in a synthetic HOME)                                                                                              | Met: the minimal catalog is accepted, one `POST /v1/responses` is sent and the canned Responses stream completes the run; see [§Provider wire shape](#provider-wire-shape-offline-capture-m1)                                         |
+| Q1b | Real response stream (SSE event names, usage fields) and the real catalog body, for the MITM parser                                                                                                                                                                                            | NEEDS-LIVE                | M9 (the M1 fallback was not needed: Q1a closed offline) | See the M9 NEEDS-LIVE block in the milestones file (operator, logged in, `mitmdump` + `HTTPS_PROXY`, `--no-foreign-personal-context`)                                                                                                                                                                                      | Flow has the catalog response and one complete streamed inference response with usage; redacted fixtures committed                                                                                                                    |
+| Q2  | Declarations of `request_user_input[_async]` and the full tool list                                                                                                                                                                                                                            | **closed (M1, offline)**  | M1                                                      | Request bodies from Q1a, under `exec --user-input-auto-resolve` and under `serve` with `userInputDialogs: true` (and both without)                                                                                                                                                                                         | Met: `tools.json` lists all 27 tools (one `muse` namespace) with `request_user_input` and its schema; `request_user_input_async` is not declared in 1.4.8 main-agent launches; the M8 registry entry claims `request_user_input` only |
+| Q3  | Does `TBH_CREDENTIAL_BACKEND=file` on macOS avoid the Keychain entirely (no read, no prompt)?                                                                                                                                                                                                  | NEEDS-LIVE                | M10                                                     | Operator: `HOME=$(mktemp -d) TBH_CREDENTIAL_BACKEND=file muse exec --provider echo x` with Keychain Access open, then inspect `session.opened.observed.credential_backend`                                                                                                                                                 | Record says `file`; no Keychain prompt; `security find-generic-password` shows no new access                                                                                                                                          |
+| Q4  | Device-login flow inside a managed home, token lifetime, refresh rotation. **Partly closed (SAC-M15, offline):** Muse 1.4.15 never presents the refresh token and mints a key per holder (§Credentials). Open: whether a mint on one host revokes another host's minted key, and the lifetimes | NEEDS-LIVE                | M10, SAC-M15                                            | Operator: import the login on host A and start `ah muse` there; sign in on host B (`XDG_CONFIG_HOME=<tmp>/config TBH_CREDENTIAL_BACKEND=file muse login`); then `muse usage --json` in A's launch home ([Credential-Automation.md § Muse Code](../Credential-Automation.md#muse-code-an-api-key-and-a-meta-account-login)) | A still logged in: the login becomes reusable (CRED-AREQ14); A logged out: it keeps one holder                                                                                                                                        |
+| Q5  | Keychain item service name (for optional import)                                                                                                                                                                                                                                               | NEEDS-LIVE                | M10                                                     | Operator: `security dump-keychain 2>/dev/null \| grep '"svce"' \| grep -i -E 'muse\|tbh\|meta'` (service attribute only; never `-d`, never the `acct` attribute)                                                                                                                                                           | Service name recorded; no secret or account name printed                                                                                                                                                                              |
+| Q6  | Does `TBH_DISABLE_TELEMETRY=1` stop `/muse-code/telemetry/*` traffic?                                                                                                                                                                                                                          | mock                      | M9                                                      | Run against the capture server with the variable set/unset                                                                                                                                                                                                                                                                 | No telemetry requests when set (M2 probe: no telemetry request from `exec` or `serve` either way; the TUI is still unchecked)                                                                                                         |
+| Q7  | TUI first-launch screens and the question dialog layout                                                                                                                                                                                                                                        | offline (mock LLM)        | M3, M8                                                  | `ah muse` in a PTY against the scenario mock                                                                                                                                                                                                                                                                               | Golden screens captured; no blocking screen with the recipe above                                                                                                                                                                     |
+| Q8  | `/rewind` restores files or only conversation? Is a hand-trimmed `session.jsonl` accepted?                                                                                                                                                                                                     | mock                      | M7                                                      | Scenario with a file edit, then `/rewind`; separately truncate a copy of the log and `muse resume` it                                                                                                                                                                                                                      | Behaviour documented; fork strategy confirmed                                                                                                                                                                                         |
+| Q9  | MCP via `-c` (`mcpServers.<name>`, verified M0; `transport` M3); hooks in `settings.json`: **closed (M5)**: Claude-style `hooks` in `settings.json` and `-c 'hooks.<Event>=…'` both run ([§Hooks](#support-for-custom-hooks))                                                                  | **closed (M3, M5)**       | M3, M5                                                  | `muse exec … -c 'hooks.PostToolUse=[{"matcher":".*","hooks":[{"type":"command","command":"…"}]}]'` against the mock; `muse plugins validate <invented bundle>`                                                                                                                                                             | Accepted shapes documented                                                                                                                                                                                                            |
+| Q10 | Windows paths and credential backend                                                                                                                                                                                                                                                           | NEEDS-LIVE (Windows host) | M14                                                     | `muse.exe exec --provider echo x` in a synthetic `%USERPROFILE%`                                                                                                                                                                                                                                                           | Paths recorded                                                                                                                                                                                                                        |
+| Q11 | Role of `ANTHROPIC_*`/`OPENAI_*`/`OPENROUTER_*` variables                                                                                                                                                                                                                                      | **closed (M3, offline)**  | M3                                                      | Set each to an unreachable URL with `--provider echo`/`meta` against the mock                                                                                                                                                                                                                                              | Met: no effect in 1.4.8 (see the environment table); AH strips them                                                                                                                                                                   |
+| Q12 | Does Muse pass `META_API_KEY` (or a projected credential) through to the environment of its shell tools and hooks?                                                                                                                                                                             | mock                      | M10                                                     | Scripted scenario whose tool call runs `env` under `muse exec` with an invented `META_API_KEY`, once with the variable and once with `--api-key-stdin`                                                                                                                                                                     | Documented for the TUI and `serve`, the modes that take the key from the environment (`exec` takes it on stdin, §Credentials)                                                                                                         |
 
 ## Local run instructions
 
