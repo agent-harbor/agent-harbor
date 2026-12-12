@@ -248,6 +248,9 @@ impl PortableRepoLlmPolicy {
         &self,
         configured: &[ConfiguredAccount],
     ) -> Result<EffectiveRepoLlmPolicy, DisjointRepoPolicyError> {
+        // Q82 rule 5: the proxy host's accounts answer to every name of the
+        // merged account they are part of, as a local launch's do.
+        let configured = &crate::routing::resolve_merged_accounts(configured);
         let normalized: Vec<PortableRepoConstraint> = self
             .repositories
             .iter()

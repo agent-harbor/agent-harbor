@@ -606,7 +606,13 @@ fn carry_vault_aliases(registry: &mut AccountRegistry, snapshot: &VaultSnapshot)
         let Some(entry) = snapshot.account(&account.name, account.agent) else {
             continue;
         };
-        for alias in &entry.account.aliases {
+        let absorbed = absorbed_names(
+            snapshot,
+            account.agent,
+            &account.name,
+            &entry.account.aliases,
+        );
+        for alias in entry.account.aliases.iter().chain(&absorbed) {
             if account.has_alias(alias) || *alias == account.name {
                 continue;
             }
@@ -624,6 +630,68 @@ fn carry_vault_aliases(registry: &mut AccountRegistry, snapshot: &VaultSnapshot)
     for (index, alias) in additions {
         registry.accounts[index].add_alias(alias);
     }
+}
+
+/// The names merged into the vault's account `name` of `agent` along a chain
+/// of merges (Q82 rule 5), and the aliases those absorbed entries carried.
+///
+/// A merge adds only the absorbed name to the target's aliases. After `A`
+/// is merged into `B` and `B` into `C`, `C`'s entry names `B`, and `A` is
+/// recorded only by the tombstones (`A`: `merged_into = B`; `B`:
+/// `merged_into = C`, aliases `[A]`). Policies, `default-accounts` and
+/// affinity records naming `A` must still resolve to `C`, so every removed
+/// entry whose `merged_into` chain ends at `name` (or at one of
+/// `target_aliases`) contributes its name and its aliases. Each chain is
+/// walked with a visited set: a cycle of tombstones (two devices merging
+/// `A` into `B` and `B` into `A` before they synced) ends at no live
+/// account and contributes nothing.
+fn absorbed_names(
+    snapshot: &VaultSnapshot,
+    agent: AgentSoftware,
+    name: &str,
+    target_aliases: &[String],
+) -> Vec<String> {
+    let merged: BTreeMap<&str, &RegistryVaultPayload> = snapshot
+        .accounts
+        .iter()
+        .filter(|payload| {
+            payload.account.agent == agent && payload.lifecycle_state() == EntryState::Removed
+        })
+        .filter(|payload| payload.entry.as_ref().is_some_and(|meta| meta.merged_into.is_some()))
+        .map(|payload| (payload.account.name.as_str(), payload))
+        .collect();
+    let merged_into = |payload: &RegistryVaultPayload| -> Option<String> {
+        payload.entry.as_ref().and_then(|meta| meta.merged_into.clone())
+    };
+    let ends_here =
+        |label: &str| label == name || target_aliases.iter().any(|alias| alias == label);
+
+    let mut absorbed: BTreeSet<String> = BTreeSet::new();
+    for (start, payload) in &merged {
+        let mut visited: BTreeSet<&str> = BTreeSet::new();
+        let mut current: &RegistryVaultPayload = payload;
+        let reaches = loop {
+            if !visited.insert(current.account.name.as_str()) {
+                break false;
+            }
+            let Some(next) = merged_into(current) else {
+                break false;
+            };
+            if ends_here(&next) {
+                break true;
+            }
+            match merged.get(next.as_str()) {
+                Some(further) => current = *further,
+                None => break false,
+            }
+        };
+        if reaches {
+            absorbed.insert((*start).to_string());
+            absorbed.extend(payload.account.aliases.iter().cloned());
+        }
+    }
+    absorbed.remove(name);
+    absorbed.into_iter().collect()
 }
 
 /// After a merge (Q82 rule 5) the credentials of the absorbed account are

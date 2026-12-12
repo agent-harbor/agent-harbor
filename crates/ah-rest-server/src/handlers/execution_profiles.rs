@@ -234,6 +234,10 @@ pub(crate) fn configured_accounts_of(
                     .strip_prefix(ah_config_types::custom_llm_providers::CUSTOM_PROVIDER_PREFIX)
                     .map(str::to_owned)
             }),
+            // The wire account reports no merge record (Q82 rule 5), so it
+            // answers to its own label only.
+            aliases: Vec::new(),
+            merged_into: None,
         })
         .collect()
 }

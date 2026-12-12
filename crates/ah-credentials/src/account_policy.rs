@@ -164,7 +164,11 @@ pub fn denied_accounts(
 
 /// The first denial in `denials` that names `account` (a bare label names that
 /// label under every agent; `agent:label` only that agent's account, the
-/// `allowed-accounts` grammar).
+/// `allowed-accounts` grammar). Any name the account answers to counts
+/// ([`ConfiguredAccount::matches_token`]), so a denial written for an account
+/// that was later merged into another keeps denying the account it became
+/// (Q82 rule 5). A single account's view knows only its own merge record;
+/// [`filter_candidates`] resolves a whole candidate list first.
 pub fn denial_for<'a>(
     denials: &'a [AccountDenial],
     account: &ConfiguredAccount,
@@ -176,6 +180,11 @@ pub fn denial_for<'a>(
 /// pipeline"): split `candidates` into the ones no denial names, in their
 /// original order, and the excluded ones with their denial. Nothing is ever
 /// added, so the admitted list is a subset of `candidates` (INV-1).
+///
+/// The candidates are first resolved across their merges
+/// ([`crate::routing::resolve_merged_accounts`]): on a device that holds a
+/// merged-away account's credential, its entry and the target's are one
+/// account, and a denial of either name excludes both.
 pub fn filter_candidates(
     candidates: Vec<ConfiguredAccount>,
     denials: &[AccountDenial],
@@ -183,6 +192,7 @@ pub fn filter_candidates(
     Vec<ConfiguredAccount>,
     Vec<(ConfiguredAccount, AccountDenial)>,
 ) {
+    let candidates = crate::routing::resolve_merged_accounts(&candidates);
     let mut admitted = Vec::new();
     let mut excluded = Vec::new();
     for account in candidates {

@@ -876,6 +876,14 @@ impl EffectiveRepoLlmPolicy {
     /// *within* the best tier that has an eligible account
     /// (`Credentials-Management.md` §"Declarative routing rules").
     pub fn preference_tier(&self, account: &ConfiguredAccount) -> usize {
+        // The permitted entry carries every name of its merged account
+        // (`resolve_merged_accounts`); a caller's own view of one registry
+        // entry may not (on a holder device the target has no alias).
+        let account = self
+            .permitted_accounts
+            .iter()
+            .find(|permitted| *permitted == account)
+            .unwrap_or(account);
         self.preferred_accounts
             .iter()
             .position(|token| account.matches_token(token))
@@ -1020,6 +1028,10 @@ pub fn resolve_effective_repo_llm_policy(
     routing_config: &[RoutingLayer],
     configured_accounts: &[ConfiguredAccount],
 ) -> Result<EffectiveRepoLlmPolicy, DisjointRepoPolicyError> {
+    // Q82 rule 5: a token naming a merged account's old name names the
+    // account it became, on a device that holds the old credential (where
+    // the old entry stays) and along a chain of merges too.
+    let configured_accounts = &crate::routing::resolve_merged_accounts(configured_accounts);
     let (trusted_routing, ignored_routing): (Vec<&RoutingLayer>, Vec<&RoutingLayer>) =
         routing_config
             .iter()

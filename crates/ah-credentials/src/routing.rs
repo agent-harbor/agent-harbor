@@ -68,7 +68,33 @@ pub fn with_custom_provider_accounts<'a>(
 
 /// A configured credential account, reduced to what repository policy decides
 /// on.
-#[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize)]
+///
+/// # Merged accounts
+///
+/// `ah credentials merge OLD --into TARGET` (`specs/Vault-Account-Credentials.md`
+/// § Account identity, Q82 rule 5) **aliases** the old name; it rewrites no
+/// policy, `default-accounts` entry or affinity record. "Policies,
+/// `default-accounts` and affinity records naming the old name resolve through
+/// the alias", so every token is matched against every name the account
+/// answers to ([`Self::names`]), not its label alone:
+///
+/// * [`Self::aliases`]: the names merged into it (`TARGET` answers to `OLD`);
+/// * [`Self::merged_into`]: on a device that holds a credential of `OLD`,
+///   `OLD`'s registry entry stays and keeps launching under the old name
+///   (phase 2 note 5); it is part of `TARGET`, so it answers to `TARGET` too.
+///
+/// One account's own record does not say everything: on that holder device
+/// `TARGET` carries no alias (`OLD`'s entry keeps the name), and after a chain
+/// `A → B → C` an entry kept as `A` names only `B`. [`resolve_merged_accounts`]
+/// completes the names over a whole account list (chains and cycles
+/// included); every resolver of this crate that is handed a list applies it
+/// before matching.
+///
+/// Equality and hashing compare what the entry **is** (agent, label,
+/// provider), never these derived names, so a view built with
+/// [`Self::new`] still equals the [`Self::from_account`] view of the same
+/// registry entry.
+#[derive(Clone, Debug, Serialize)]
 pub struct ConfiguredAccount {
     /// The agent software spelling (`claude`, `codex`, …) used by
     /// agent-qualified tokens (`claude:company-a`).
@@ -83,6 +109,42 @@ pub struct ConfiguredAccount {
     /// ([`Self::custom`]); `provider` is `None` then.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub custom_provider: Option<String>,
+    /// The other names this account answers to: the names of the accounts
+    /// merged into it (`Account::aliases`), and, once
+    /// [`resolve_merged_accounts`] has run over the account list, every name
+    /// of the merged account this entry is part of.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
+    /// The account this registry entry was merged into (the vault's
+    /// `merged_into`), for an entry kept on a device that holds one of its
+    /// credentials. Agent-local: a merge joins accounts of one agent only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merged_into: Option<String>,
+}
+
+/// The identity of the entry: agent, label and provider. The derived names
+/// ([`ConfiguredAccount::aliases`], [`ConfiguredAccount::merged_into`]) are
+/// left out, so the same registry entry compares equal however its view was
+/// built (`permits`, `rank` and `dedup` look accounts up by equality).
+impl PartialEq for ConfiguredAccount {
+    fn eq(&self, other: &Self) -> bool {
+        self.agent == other.agent
+            && self.name == other.name
+            && self.provider == other.provider
+            && self.custom_provider == other.custom_provider
+    }
+}
+
+impl Eq for ConfiguredAccount {}
+
+/// Consistent with the [`PartialEq`] above: the identity fields only.
+impl std::hash::Hash for ConfiguredAccount {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.agent.hash(state);
+        self.name.hash(state);
+        self.provider.hash(state);
+        self.custom_provider.hash(state);
+    }
 }
 
 impl ConfiguredAccount {
@@ -97,6 +159,8 @@ impl ConfiguredAccount {
             name: name.into(),
             provider,
             custom_provider: None,
+            aliases: Vec::new(),
+            merged_into: None,
         }
     }
 
@@ -111,6 +175,8 @@ impl ConfiguredAccount {
             name: id.clone(),
             provider: None,
             custom_provider: Some(id),
+            aliases: Vec::new(),
+            merged_into: None,
         }
     }
 
@@ -124,13 +190,30 @@ impl ConfiguredAccount {
         }
     }
 
-    /// The policy view of a stored [`crate::types::Account`].
+    /// The policy view of a stored [`crate::types::Account`], with the names
+    /// its merges gave it: its aliases and, for an entry kept after its
+    /// account was merged away, the account it was merged into (Q82 rule 5).
     pub fn from_account(account: &crate::types::Account) -> Self {
-        Self::new(
+        let mut view = Self::new(
             account.agent.cli_arg(),
             account.name.clone(),
             provider_for_agent(account.agent),
-        )
+        );
+        view.aliases = account
+            .aliases
+            .iter()
+            .map(|alias| alias.trim())
+            .filter(|alias| !alias.is_empty() && *alias != account.name)
+            .map(str::to_string)
+            .collect();
+        view.merged_into = account
+            .vault
+            .as_ref()
+            .and_then(|vault| vault.merged_into.as_deref())
+            .map(str::trim)
+            .filter(|target| !target.is_empty() && *target != account.name)
+            .map(str::to_string);
+        view
     }
 
     /// `<agent>:<name>`.
@@ -138,15 +221,33 @@ impl ConfiguredAccount {
         format!("{}:{}", self.agent, self.name)
     }
 
-    /// Whether an `allowed-accounts` / `preferred-accounts` token names this
-    /// account: the bare label under any agent, or the exact
-    /// `<agent>:<label>`.
+    /// Every name this account answers to: its label first, then the names
+    /// merged into it, then the account it was merged into (see the type's
+    /// "Merged accounts").
+    pub fn names(&self) -> impl Iterator<Item = &str> + '_ {
+        std::iter::once(self.name.as_str())
+            .chain(self.aliases.iter().map(String::as_str))
+            .chain(self.merged_into.as_deref())
+    }
+
+    /// Whether `label` is one of [`Self::names`].
+    pub fn answers_to(&self, label: &str) -> bool {
+        self.names().any(|name| name == label)
+    }
+
+    /// Whether an account token (`allowed-accounts`, `preferred-accounts`, an
+    /// account policy's key, `--account`, an affinity record) names this
+    /// account: a bare label under any agent, or `<agent>:<label>` of this
+    /// agent only, where the label is any of [`Self::names`]. A token naming
+    /// a merged account's old name therefore still names it (Q82 rule 5): a
+    /// denial keeps denying, and an allowance keeps allowing, the account the
+    /// old one became.
     pub fn matches_token(&self, token: &str) -> bool {
         let token = token.trim();
-        token == self.name
+        self.answers_to(token)
             || token
                 .split_once(':')
-                .is_some_and(|(agent, name)| agent == self.agent && name == self.name)
+                .is_some_and(|(agent, label)| agent == self.agent && self.answers_to(label))
     }
 
     /// Whether the account's provider is in `providers` (`None` = unrestricted).
@@ -158,6 +259,97 @@ impl ConfiguredAccount {
             Some(allowed) => self.provider_token().is_some_and(|token| allowed.contains(&token)),
         }
     }
+}
+
+/// Complete the names of every account in `accounts` across its merges
+/// (`specs/Vault-Account-Credentials.md` Q82 rule 5: "Policies,
+/// `default-accounts` and affinity records naming the old name resolve
+/// through the alias"), so that matching one account against a token sees
+/// every name of the merged account it is part of.
+///
+/// The alias table is the list itself. An entry kept on a device after its
+/// account was merged away ([`ConfiguredAccount::merged_into`]) is joined to
+/// the entry its `merged_into` names, of the same agent: the entry with that
+/// label, else the one carrying it as an alias (its account was merged on, a
+/// chain). Joined entries form one merged account, whose names (labels,
+/// aliases and `merged_into` targets of all of them) every member answers
+/// to. So:
+///
+/// * on a device that holds `OLD`'s credential, `OLD` (kept, `merged_into =
+///   TARGET`) and `TARGET` (no alias here) answer to both names, and a denial
+///   of either covers both entries;
+/// * a chain `A → B → C` with entries kept for `A` and `B` is one account
+///   answering to `A`, `B` and `C`, also when `B`'s entry is gone and only
+///   `C`'s alias `B` remains;
+/// * a cycle (`A` merged into `B` on one device and `B` into `A` on another,
+///   which the vault can hold) ends: the join is a union-find, so each entry
+///   is visited once and the cycle is one account.
+///
+/// Only a recorded merge joins entries. A live account that merely shares a
+/// name with another account's alias (a name re-created after its merge) is
+/// not joined, so an allowance of one never extends to the other; a token
+/// naming that shared name names both, as before. `merged_into` is a bare
+/// label (the vault records no generation), so an entry merged into a name
+/// that a later account re-uses joins that account: the record cannot tell
+/// them apart.
+///
+/// Idempotent, and it never changes what an entry is (equality is by agent,
+/// label and provider), only the names it answers to.
+pub fn resolve_merged_accounts(accounts: &[ConfiguredAccount]) -> Vec<ConfiguredAccount> {
+    // Union-find over entry indices. `find` halves paths, so a long chain is
+    // cheap and a cycle among `merged_into` records cannot loop: every union
+    // links two roots, and roots only ever point at smaller roots.
+    fn find(parent: &mut [usize], mut index: usize) -> usize {
+        while parent[index] != index {
+            parent[index] = parent[parent[index]];
+            index = parent[index];
+        }
+        index
+    }
+    let mut parent: Vec<usize> = (0..accounts.len()).collect();
+    for (index, account) in accounts.iter().enumerate() {
+        let Some(target) = account.merged_into.as_deref() else {
+            continue;
+        };
+        // A merge joins accounts of one agent only (`merge_requirements`
+        // refuses two agents), so only this agent's entries are candidates:
+        // the entry named `target` first, else the one `target` was merged
+        // into in turn (it carries `target` as an alias).
+        let same_agent = |other: &ConfiguredAccount| other.agent == account.agent;
+        let joined = accounts
+            .iter()
+            .position(|other| same_agent(other) && other.name == target)
+            .or_else(|| {
+                accounts.iter().position(|other| {
+                    same_agent(other) && other.aliases.iter().any(|alias| alias == target)
+                })
+            });
+        if let Some(joined) = joined {
+            let (a, b) = (find(&mut parent, index), find(&mut parent, joined));
+            if a != b {
+                // Link the larger root under the smaller one.
+                parent[a.max(b)] = a.min(b);
+            }
+        }
+    }
+
+    let mut names: Vec<std::collections::BTreeSet<String>> =
+        vec![std::collections::BTreeSet::new(); accounts.len()];
+    for (index, account) in accounts.iter().enumerate() {
+        let root = find(&mut parent, index);
+        names[root].extend(account.names().map(str::to_string));
+    }
+    accounts
+        .iter()
+        .enumerate()
+        .map(|(index, account)| {
+            let root = find(&mut parent, index);
+            let mut resolved = account.clone();
+            resolved.aliases =
+                names[root].iter().filter(|name| **name != account.name).cloned().collect();
+            resolved
+        })
+        .collect()
 }
 
 /// One `[repo.llm-policy]` contribution for a repository, with the scope it came
