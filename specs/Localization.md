@@ -1007,9 +1007,16 @@ prove it.
 Serves: L10N-AREQ1.
 
 - **Literal strings.** An ESLint rule reports text in JSX and string literals in
-  user-facing attributes (`title`, `aria-label`, `placeholder`, `alt`, `label`) of
-  WebUI and Electron source, and a `msg.<namespace>` typed ID outside the file's
-  namespace.
+  user-facing attributes of WebUI and Electron source, and a `msg.<namespace>` typed
+  ID outside the file's namespace. The attributes are `title`, `alt`, `label`,
+  `placeholder` and the ARIA text attributes (`aria-label`, `aria-description`,
+  `aria-placeholder`, `aria-roledescription`, `aria-valuetext`) on any element, plus a
+  component's text props (`text`, `message`, `emptyMessage`, …: a name ending in
+  `Label`, `Text`, `Message`, `Title` and the like). A literal counts wherever the
+  expression can produce it: both branches of a conditional, both sides of `||` and
+  `??`, the right side of `&&`, and a template literal by its fixed text. Strings held
+  in variables or objects and text written to the DOM directly are out of the rule's
+  reach; an extraction task's reviewer reads for them.
 - **Physical direction.** An architecture test beside
   `webui/app/src/architecture/tailwind-colour-classes.test.ts` reports physical-direction
   utilities.
@@ -1017,11 +1024,13 @@ Serves: L10N-AREQ1.
   the localization module, so each extraction task turns them on for its own files by
   extracting them, and no task edits a shared list. L10N.T29 extends both to every file
   in the namespace map once all areas are extracted.
-- **Counting what is left.** `just l10n-literal-count [--max N] <path>...` runs the
-  literal-string rule on every file under the paths, whether or not it imports the
-  runtime, and prints the literals per file and in total, marking a file that renders
-  text without importing the runtime. An extraction task's acceptance is `--max 0` over
-  its area, which the lint rule alone cannot show.
+- **Counting what is left.** `just l10n-literal-count [--max N] (--namespace <ns> |
+<path>)...` runs the literal-string rule on every file of a namespace of the
+  namespace map (or under the paths), whether or not it imports the runtime, with
+  inline `eslint-disable` comments ignored, and prints the literals per file and in
+  total, marking a file that renders text without importing the runtime. An extraction
+  task's acceptance is `--max 0 --namespace <its namespace>`, which the lint rule alone
+  cannot show.
 
 ### Tests
 
