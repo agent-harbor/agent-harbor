@@ -173,11 +173,27 @@ pub struct BumpSegment {
     pub frozen: bool,
 }
 
+/// `size` rounded up to a whole number of blocks (`block_size` is a power of
+/// two), or [`FsError::NoSpace`] when that does not fit in a `u64`: no device
+/// holds it, and wrapped it comes out small, so a check against the space
+/// left passes and the blocks it then claims are ones handed out already.
+fn align_up_to(size: u64, block_size: u64) -> FsResult<u64> {
+    size.checked_add(block_size - 1)
+        .map(|end| end & !(block_size - 1))
+        .ok_or(FsError::NoSpace)
+}
+
 impl BumpSegment {
     /// Reserve `size` bytes (block-aligned) from the bump pointer.
+    ///
+    /// The bound is `aligned > capacity - write_cursor`, which cannot
+    /// overflow (`write_cursor <= capacity` always). Until 2026-12-12 it was
+    /// `write_cursor + aligned > capacity`: for a size near `u64::MAX` the sum
+    /// wrapped, the check passed, and the cursor wrapped back over blocks the
+    /// segment had handed out, so the next reservation was given them again.
     fn reserve(&mut self, size: u64, block_size: u64) -> FsResult<u64> {
-        let aligned = (size + block_size - 1) & !(block_size - 1);
-        if self.write_cursor + aligned > self.capacity {
+        let aligned = align_up_to(size, block_size)?;
+        if aligned > self.capacity - self.write_cursor {
             return Err(FsError::NoSpace);
         }
         let offset = self.base_offset + self.write_cursor;
@@ -196,12 +212,17 @@ impl BumpSegment {
 /// within segments — segments are freed in bulk when a branch/task is
 /// discarded. This implements the `StorageBackend` trait so it can be
 /// used as a drop-in replacement for `BumpAllocatorBackend`.
+///
+/// No two segments share a block: the pool segment ([`POOL_SEGMENT`]) starts
+/// out over the whole device, and every other segment is carved from the
+/// part of it the pool has not handed out ([`DeviceAllocator::create_segment`]).
+/// A block is in one segment, and a segment hands each of its blocks out
+/// once, so no two files — of one branch or of two — are given the same
+/// block.
 pub struct DeviceAllocator {
     segments: Vec<BumpSegment>,
     active_segment: HashMap<BranchId, usize>,
     block_size: u64,
-    device_capacity: u64,
-    next_segment_offset: u64,
     contents: HashMap<ContentId, ContentDescriptor>,
     refcounts: HashMap<ContentId, usize>,
     sealed: HashSet<ContentId>,
@@ -210,6 +231,12 @@ pub struct DeviceAllocator {
     /// that don't take a branch_id parameter.
     default_branch: BranchId,
 }
+
+/// The index in [`DeviceAllocator::segments`] of the pool segment: the default
+/// branch's first segment, which [`DeviceAllocatorBackend::new`] lays over the
+/// whole device. It holds every block no other segment holds; a new segment
+/// is carved from the top of the part it has not handed out.
+const POOL_SEGMENT: usize = 0;
 
 /// Thread-safe wrapper — all methods go through a single Mutex.
 /// This matches the locking strategy of the original BumpAllocatorBackend.
@@ -228,8 +255,6 @@ impl DeviceAllocatorBackend {
             segments: Vec::new(),
             active_segment: HashMap::new(),
             block_size,
-            device_capacity,
-            next_segment_offset: 0,
             contents: HashMap::new(),
             refcounts: HashMap::new(),
             sealed: HashSet::new(),
@@ -237,7 +262,9 @@ impl DeviceAllocatorBackend {
             default_branch,
         };
 
-        // Create initial segment for the default branch using full device.
+        // Create initial segment for the default branch using full device:
+        // the pool segment (`POOL_SEGMENT`), which later segments are carved
+        // from.
         let seg = BumpSegment {
             base_offset: 0,
             write_cursor: 0,
@@ -306,10 +333,12 @@ impl DeviceAllocatorBackend {
     pub fn discard_branch_segments(&self, branch_id: BranchId) {
         let mut alloc = self.inner.lock().unwrap();
         alloc.active_segment.remove(&branch_id);
-        // Mark segments as available (reset their cursors).
+        // Dead: no more writes. Their blocks are not handed out again — a
+        // clone in another branch may still read them through its `Cow`
+        // base — and only the pool's unreserved tail is carved from.
         for seg in &mut alloc.segments {
             if seg.owner == branch_id {
-                seg.frozen = true; // Mark as dead; space can be reused by new segments.
+                seg.frozen = true;
             }
         }
     }
@@ -324,8 +353,8 @@ impl DeviceAllocator {
         id
     }
 
-    fn align_up(&self, value: u64) -> u64 {
-        (value + self.block_size - 1) & !(self.block_size - 1)
+    fn align_up(&self, value: u64) -> FsResult<u64> {
+        align_up_to(value, self.block_size)
     }
 
     fn reserve_in_branch(&mut self, branch_id: BranchId, size: u64) -> FsResult<u64> {
@@ -337,19 +366,35 @@ impl DeviceAllocator {
         seg.reserve(size, self.block_size)
     }
 
+    /// Carve a segment of `capacity` bytes (rounded up to whole blocks) for
+    /// `branch_id` and make it the branch's active segment; `NoSpace` when
+    /// the pool has fewer blocks it has not handed out.
+    ///
+    /// The segment is the top of the pool's unreserved tail: the pool
+    /// ([`POOL_SEGMENT`]) shrinks by `capacity`, never below its write
+    /// cursor, so the new segment holds no block another segment holds or
+    /// handed out, and the default branch keeps every block no other segment
+    /// holds. A frozen or discarded pool still gives up its tail: freezing
+    /// stops writes, and the tail holds no data.
+    ///
+    /// Until 2026-12-12 the segment was placed at a device carve pointer
+    /// that `new` left at 0, although the pool already covered the whole
+    /// device: the new segment lay over the pool, and the default branch and
+    /// the new segment's branch were handed the same blocks.
     fn create_segment(&mut self, branch_id: BranchId, capacity: u64) -> FsResult<()> {
-        let aligned_cap = self.align_up(capacity);
-        if self.next_segment_offset + aligned_cap > self.device_capacity {
+        let aligned_cap = self.align_up(capacity)?;
+        let pool = &mut self.segments[POOL_SEGMENT];
+        if aligned_cap > pool.capacity - pool.write_cursor {
             return Err(FsError::NoSpace);
         }
+        pool.capacity -= aligned_cap;
         let seg = BumpSegment {
-            base_offset: self.next_segment_offset,
+            base_offset: pool.base_offset + pool.capacity,
             write_cursor: 0,
             capacity: aligned_cap,
             owner: branch_id,
             frozen: false,
         };
-        self.next_segment_offset += aligned_cap;
         let idx = self.segments.len();
         self.segments.push(seg);
         self.active_segment.insert(branch_id, idx);
@@ -412,7 +457,7 @@ impl DeviceAllocator {
                     return Ok(resolved.into_iter().map(|e| (e.device_offset, e.length)).collect());
                 }
                 // Need to allocate a new extent for the uncovered portion.
-                let aligned_len = self.align_up(length);
+                let aligned_len = self.align_up(length)?;
                 let dev_offset = self.reserve_in_branch(branch_id, aligned_len)?;
                 let new_extent = DeviceExtent {
                     device_offset: dev_offset,
@@ -435,7 +480,7 @@ impl DeviceAllocator {
                     return Ok(resolved.into_iter().map(|e| (e.device_offset, e.length)).collect());
                 }
                 // Allocate new extent in the branch's segment.
-                let aligned_len = self.align_up(length);
+                let aligned_len = self.align_up(length)?;
                 let dev_offset = self.reserve_in_branch(branch_id, aligned_len)?;
                 let new_extent = DeviceExtent {
                     device_offset: dev_offset,
@@ -471,7 +516,7 @@ impl StorageBackend for DeviceAllocatorBackend {
         // If there's initial data, allocate a device extent for it.
         if !_initial.is_empty() {
             let len = _initial.len() as u64;
-            let aligned = alloc.align_up(len);
+            let aligned = alloc.align_up(len)?;
             let branch = alloc.default_branch;
             let dev_offset = alloc.reserve_in_branch(branch, aligned)?;
             extent_map.insert(DeviceExtent {
@@ -517,7 +562,7 @@ impl StorageBackend for DeviceAllocatorBackend {
         match &desc {
             ContentDescriptor::Owned { extent_map, .. } => {
                 if !extent_map.covers(offset, len) {
-                    let aligned = alloc.align_up(len);
+                    let aligned = alloc.align_up(len)?;
                     let dev_offset = alloc.reserve_in_branch(branch, aligned)?;
                     if let Some(ContentDescriptor::Owned {
                         extent_map,
@@ -542,7 +587,7 @@ impl StorageBackend for DeviceAllocatorBackend {
                 }
             }
             ContentDescriptor::Cow { .. } => {
-                let aligned = alloc.align_up(len);
+                let aligned = alloc.align_up(len)?;
                 let dev_offset = alloc.reserve_in_branch(branch, aligned)?;
                 if let Some(ContentDescriptor::Cow {
                     overrides,
@@ -589,7 +634,7 @@ impl StorageBackend for DeviceAllocatorBackend {
         match &desc {
             ContentDescriptor::Owned { extent_map, .. } => {
                 if !extent_map.covers(grow_offset, grow_len) {
-                    let aligned = alloc.align_up(grow_len);
+                    let aligned = alloc.align_up(grow_len)?;
                     let dev_offset = alloc.reserve_in_branch(branch, aligned)?;
                     if let Some(ContentDescriptor::Owned {
                         extent_map,
@@ -608,7 +653,7 @@ impl StorageBackend for DeviceAllocatorBackend {
                 }
             }
             ContentDescriptor::Cow { .. } => {
-                let aligned = alloc.align_up(grow_len);
+                let aligned = alloc.align_up(grow_len)?;
                 let dev_offset = alloc.reserve_in_branch(branch, aligned)?;
                 if let Some(ContentDescriptor::Cow {
                     overrides,
@@ -878,5 +923,173 @@ mod tests {
         // Second write should fail — device full.
         let result = backend.write(id, 4096, &[0; 4096]);
         assert!(result.is_err());
+    }
+
+    // ── No block is handed out twice ────────────────────────────────────
+
+    const BLOCK: u64 = 4096;
+
+    /// A write of `len` bytes at offset 0 of a new file in `branch`: the
+    /// device ranges it was given, each with the branch.
+    fn write_new_file(
+        backend: &DeviceAllocatorBackend,
+        branch: BranchId,
+        len: u64,
+    ) -> Vec<(BranchId, u64, u64)> {
+        let id = backend.allocate(&[]).expect("allocate");
+        let given = backend.blockmap_file(branch, id, 0, len, true).expect("blockmap write");
+        given.into_iter().map(|(offset, len)| (branch, offset, len)).collect()
+    }
+
+    /// Every range in `given` lies on the device, and no two share a byte.
+    fn assert_disjoint_on_device(given: &[(BranchId, u64, u64)], device_capacity: u64) {
+        let mut sorted = given.to_vec();
+        sorted.sort_by_key(|&(_, offset, _)| offset);
+        for &(branch, offset, len) in &sorted {
+            assert!(
+                offset.checked_add(len).is_some_and(|end| end <= device_capacity),
+                "branch {branch} was given [{offset}, +{len}) beyond the device ({device_capacity})"
+            );
+        }
+        for pair in sorted.windows(2) {
+            let (a_branch, a_offset, a_len) = pair[0];
+            let (b_branch, b_offset, b_len) = pair[1];
+            assert!(
+                a_offset + a_len <= b_offset,
+                "blocks given twice: branch {a_branch} got [{a_offset}, +{a_len}) and branch \
+                 {b_branch} got [{b_offset}, +{b_len})"
+            );
+        }
+    }
+
+    /// The default branch and a branch with a segment of its own write in
+    /// turn: each is given blocks the other was not.
+    ///
+    /// Until 2026-12-12 `DeviceAllocatorBackend::new` gave the default
+    /// branch a segment over the whole device but left the device's carve
+    /// pointer at 0, so `create_segment` placed the next branch's segment at
+    /// offset 0 too, over the default branch's: the first write of each
+    /// branch was given `[0, 4096)`, and the kernel would DMA both files'
+    /// data into the same blocks.
+    #[test]
+    fn interleaved_writes_of_two_branches_are_given_disjoint_blocks() {
+        let device_capacity = 64 * BLOCK;
+        let backend = DeviceAllocatorBackend::new(device_capacity, BLOCK);
+        let main = BranchId::default();
+        let task = BranchId(7);
+        backend.create_segment(task, 16 * BLOCK).expect("segment for the task branch");
+
+        let mut given = Vec::new();
+        for _ in 0..8 {
+            for branch in [main, task] {
+                given.extend(write_new_file(&backend, branch, BLOCK));
+            }
+        }
+        assert_eq!(given.len(), 16);
+        assert_disjoint_on_device(&given, device_capacity);
+    }
+
+    /// Branches writing from several threads at once, each in its own
+    /// segment, beside the default branch: no range is given twice.
+    #[test]
+    fn concurrent_writes_of_many_branches_are_given_disjoint_blocks() {
+        let device_capacity = 256 * BLOCK;
+        let backend = std::sync::Arc::new(DeviceAllocatorBackend::new(device_capacity, BLOCK));
+        let branches: Vec<BranchId> = (1..=4).map(BranchId).collect();
+        // Each writer below takes 36 blocks: 4 x 40 carved, 96 left to the
+        // default branch.
+        for &branch in &branches {
+            backend.create_segment(branch, 40 * BLOCK).expect("segment");
+        }
+        let writers: Vec<_> = std::iter::once(BranchId::default())
+            .chain(branches.iter().copied())
+            .map(|branch| {
+                let backend = std::sync::Arc::clone(&backend);
+                std::thread::spawn(move || {
+                    (0..24)
+                        .flat_map(|i| {
+                            // One and two blocks, so ranges of both sizes interleave.
+                            let len = BLOCK * (1 + (i % 2));
+                            write_new_file(&backend, branch, len)
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let given: Vec<_> =
+            writers.into_iter().flat_map(|writer| writer.join().expect("writer")).collect();
+        assert_eq!(given.len(), 5 * 24);
+        assert_disjoint_on_device(&given, device_capacity);
+    }
+
+    /// A segment is carved only from blocks no branch holds: the default
+    /// branch's segment gives up its unused tail, never a block it handed
+    /// out, and then stops at the new segment's first block.
+    #[test]
+    fn a_segment_is_carved_only_from_blocks_no_branch_holds() {
+        let device_capacity = 8 * BLOCK;
+        let backend = DeviceAllocatorBackend::new(device_capacity, BLOCK);
+        let main = BranchId::default();
+        let task = BranchId(9);
+        let mut given = write_new_file(&backend, main, 3 * BLOCK);
+
+        // Five blocks are left; six are not to be had.
+        assert!(matches!(
+            backend.create_segment(task, 6 * BLOCK),
+            Err(FsError::NoSpace)
+        ));
+        backend.create_segment(task, 4 * BLOCK).expect("four of the five free blocks");
+
+        given.extend(write_new_file(&backend, task, 4 * BLOCK));
+        // The default branch has one block left, and nothing more.
+        given.extend(write_new_file(&backend, main, BLOCK));
+        let id = backend.allocate(&[]).expect("allocate");
+        assert!(matches!(
+            backend.blockmap_file(main, id, 0, BLOCK, true),
+            Err(FsError::NoSpace)
+        ));
+        assert!(matches!(
+            backend.blockmap_file(task, id, 0, BLOCK, true),
+            Err(FsError::NoSpace)
+        ));
+        assert_disjoint_on_device(&given, device_capacity);
+    }
+
+    /// A size so large that aligning it, or adding it to a cursor, would
+    /// overflow `u64` is refused: wrapped, it moved a bump pointer back over
+    /// blocks it had handed out, or carved a segment over others.
+    #[test]
+    fn sizes_that_overflow_are_refused_not_wrapped() {
+        let device_capacity = 16 * BLOCK;
+        let backend = DeviceAllocatorBackend::new(device_capacity, BLOCK);
+        let main = BranchId::default();
+
+        assert!(matches!(
+            backend.create_segment(BranchId(3), u64::MAX),
+            Err(FsError::NoSpace)
+        ));
+        assert!(matches!(
+            backend.create_segment(BranchId(3), u64::MAX - BLOCK),
+            Err(FsError::NoSpace)
+        ));
+
+        let mut given = write_new_file(&backend, main, BLOCK);
+        let id = backend.allocate(&[]).expect("allocate");
+        // Block-aligned already: the cursor plus this wraps to 0.
+        assert!(matches!(
+            backend.blockmap_file(main, id, 0, u64::MAX - (BLOCK - 1), true),
+            Err(FsError::NoSpace)
+        ));
+        assert!(matches!(
+            backend.blockmap_file(main, id, 0, u64::MAX, true),
+            Err(FsError::NoSpace)
+        ));
+        assert!(matches!(
+            backend.truncate(id, u64::MAX),
+            Err(FsError::NoSpace)
+        ));
+        // The cursor did not move back: the next block is a new one.
+        given.extend(write_new_file(&backend, main, BLOCK));
+        assert_disjoint_on_device(&given, device_capacity);
     }
 }
