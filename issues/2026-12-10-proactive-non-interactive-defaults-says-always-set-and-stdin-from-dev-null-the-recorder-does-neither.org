@@ -1,0 +1,43 @@
+#+TITLE: § "Proactive Non-Interactive Defaults" says the variables are "Always Set" and stdin defaults to =/dev/null=; the recorder sets them only in non-interactive sessions and never redirects stdin
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/Agent-Anti-Halting.md, crates/ah-recorder/src/non_interactive.rs
+  :kind: contradiction
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Agent-Anti-Halting.md vs ah-recorder non_interactive
+  :END:
+
+* Observed
+  =specs/Agent-Anti-Halting.md= § "Proactive Non-Interactive Defaults" (line 3797@0abed1535a): "**Environment Variables
+  (Always Set):**", and "Stdin Handling" (lines 3823-3846@0abed1535a): "// Default: pipe stdin from /dev/null unless
+  allowlisted" with =is_stdin_allowed= allowing =python|node|ruby|sh|bash=.
+
+  The same section, "How the recorder applies this" (line 3870@0abed1535a): "**Only in a non-interactive session.**",
+  and says nothing about stdin. Code: =NON_INTERACTIVE_ENV= (=crates/ah-recorder/src/non_interactive.rs:89@0abed1535a=)
+  applied by =apply_non_interactive_env_defaults= only when =recorded_session_is_non_interactive=; the file reads stdin
+  only to test =is_terminal()= (lines 472-505), and no =is_stdin_allowed= / stdin redirection exists
+  (=rg -n 'is_stdin_allowed|Stdio::null' crates/ah-recorder/src/non_interactive.rs= finds nothing).
+
+* Expected
+  One statement of when the defaults apply, and whether stdin is redirected. The recorder starts the agent, not its
+  commands, so a per-command =/dev/null= stdin cannot be applied there; the sketch is either a requirement for another
+  layer (the relay / shim) or obsolete.
+
+* Evidence
+  Inferred from reading at 0abed1535a; nothing was run.
+  Re-checked at f358c1fb7f: still present.
+
+* Suggested direction
+  Retitle the table "Set in non-interactive sessions" and remove or re-home the "Stdin Handling" sketch (it would also
+  break the stand-in harness shapes that need stdin, cf. the =stdinFromAgent= case in ANC M11).
+
+* Related
+  =milestones/Agent-Anti-Halting.status.md= M33 deliverable on =ah_recorder::non_interactive= (line 2188).
+
+* Confirmation
+  Not yet confirmed. Spec text check; behavioural pin in =ah-recorder= tests: an interactive recording (no
+  =--non-interactive=, no CI variable) adds no =NON_INTERACTIVE_ENV= variable (expected per "Always Set": all added).
+  All platforms.

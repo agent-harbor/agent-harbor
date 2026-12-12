@@ -1,0 +1,93 @@
+#+TITLE: The security verification gate is a keyword match that accepts "no automated test" and rejects a PoC
+# cspell:ignore backquoted
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2ca
+  :area: =ah-lib/loops/review-gates.ts= (=securityFixVerificationIsStrong=, =validateSecurityReviewReport=); tests =ah-lib/tests/review-gates.test.ts:238-283=
+  :spec: specs/Code-Review-Agents/Shared-Review-Harness.md § OPERATIONAL PROTOCOL step 2, § SAFETY & LIMITS "Security verification gate"; Security-Injection-Reviewer.md and Security-Execution-Boundaries-Reviewer.md § SEARCH METHOD / ATTACK TEST LIFECYCLE
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-cra, spec-vs-implementation audit of specs/Code-Review-Agents, 2026-12-10
+  :END:
+
+* Observed
+
+  =securityFixVerificationIsStrong= (ah-lib/loops/review-gates.ts:163-205@70a2eb2ca)
+  lowercases the =verification= string, rejects it if it contains one of
+  eleven weak phrases (='manual inspection'=, ='not run'=, ='no test'=, …),
+  and otherwise accepts it if it contains any of sixteen substrings, the first
+  being ='automated'=.
+
+  1. It accepts negations. "No automated test covers this; checked by reading
+     the handler" contains ='automated'= and none of the weak phrases (='no
+     test'= does not match "no automated test"), so a PASSING security report
+     whose fix was never tested is accepted by =validateSecurityReviewReport=
+     (:212-227). Likewise "Automated tests were not added".
+  2. It rejects the PoC the focused prompts allow. Security-Injection-Reviewer.md:31
+     ("Confirm the issue can be exploited with an automated test or PoC") and
+     :39-40 ("add or update an automated test or minimal PoC"), and
+     Security-Execution-Boundaries-Reviewer.md:33 and :42-43, let the reviewer
+     prove the attack with a PoC and "keep the same attack path" after the fix.
+     A verification such as "Re-ran the minimal PoC ./poc.sh; the payload no
+     longer reaches the shell" has no strong marker (no ='poc'=, no
+     ='script'=) and is rejected, costing a nudge round.
+
+  The tests cover only "Manual inspection of the modified file" (rejected)
+  and a ="cargo test …"= string (accepted)
+  (ah-lib/tests/review-gates.test.ts:238-268@70a2eb2ca).
+
+  The gate also runs only on passing reports (:213-215), while the harness
+  says any security report claiming fixes with weak verification is invalid
+  (Shared-Review-Harness.md:60-63); a failing run never auto-lands, so this
+  part matters less.
+
+  Severity: medium. The gate is the only machine check that a security fix was
+  proven; it passes a report that says it was not, while nudging reviewers who
+  followed the focused prompts' PoC wording.
+
+* Expected
+
+  - Shared-Review-Harness.md:22@70a2eb2ca: "For security fixes, manual
+    inspection is not verification. Cite the automated test or exact test
+    command that proves the vulnerable or unauthorized code path is blocked
+    after the fix."
+  - Shared-Review-Harness.md:60-63: "Security reports that claim fixes but
+    cite only manual inspection, non-executed tests, ignored/skipped tests,
+    weakened assertions, or vague review-only verification are invalid."
+
+  The focused prompts and the harness disagree on whether a PoC suffices;
+  the guide sides with the prompts ("Check that the report cites an automated
+  test or PoC", docs/contributors/how-to-confirm-and-fix-security-issues.md:222).
+
+  Proposed: decide whether an automated PoC script counts (and say so in the
+  harness and in both focused prompts), and make the gate check for the
+  citation the spec asks for — a test name or a command — rather than for a
+  word, e.g. require a backquoted command or a test identifier, and treat
+  negated markers ("no automated", "not automated", "were not added") as weak.
+
+* Evidence
+
+  Found by reading code at 70a2eb2ca; nothing was run.
+
+  #+begin_src sh
+  git show 70a2eb2ca:ah-lib/loops/review-gates.ts | sed -n '163,227p'
+  git grep -n 'PoC' 70a2eb2ca -- ah-lib/review-agents/
+  #+end_src
+
+* Related
+
+  - issues/2026-12-10-the-security-reviewers-example-report-shows-a-fix-verification-the-security-gate-rejects.org
+  - issues/2026-12-10-built-in-review-prompt-text-tells-security-reviewers-in-any-repository-to-cite-a-just-command.org
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Reproduction idea (unit test in =ah-lib/tests/review-gates.test.ts=):
+  =securityFixVerificationIsStrong('No automated test covers this')= returns
+  =true=; =securityFixVerificationIsStrong('Re-ran the minimal PoC ./poc.sh;
+  payload no longer reaches the shell')= returns =false=. Inferred from code
+  reading, not run.

@@ -1,0 +1,104 @@
+#+TITLE: The top-level launch policy keys TUI-PRD lists are not read by the launch options modal, and its example's =sandbox = "local"= and =fleet = "default"= make the configuration file fail to load
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 56b0a9b1b
+  :area: specs/TUI-PRD.md, crates/ah-tui/src/view_model/agents_selector_model.rs (=AdvancedLaunchOptions=), crates/config-core/src/schema.rs (=SchemaRoot::sandbox=, =SchemaRoot::fleet=)
+  :spec: specs/TUI-PRD.md § Configuration Policies as Top-Level Options, § Sandbox & Environment, § Agent Configuration, § Task Management
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-top-10, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+
+  - The modal's defaults come from =AdvancedLaunchOptions::from_settings=
+    (=crates/ah-tui/src/view_model/agents_selector_model.rs:4788-4806@56b0a9b1b=),
+    which reads only =output-format=, =agent-ui-style=, =[sandbox]
+    allow-network=, =record-output=, =[agent] arena-non-interactive=,
+    =[agent] working-copy-mode= and =[agent] fs-snapshots-provider= (through
+    =Settings=). Everything else is the constant of =Self::default()=
+    (=:4746-4784=), among them =working_copy_mode: "in-place"=,
+    =fs_snapshots: "disable"=, =allow_containers: false=, =allow_vms: false=,
+    =interactive_mode: true=, =delivery_method: "pr"=,
+    =create_metadata_commits: true=, =notifications: true= and =fleet:
+    "default"=. None of the top-level keys =sandbox=, =working-copy=,
+    =fs-snapshots=, =allow-egress=, =allow-containers=, =allow-vms=,
+    =non-interactive=, =notifications=, =create-metadata-commits=,
+    =delivery=, =push-to-remote=, =workspace= or =fleet= is read
+    (=rg -n '"working-copy"|"fs-snapshots"|"allow-egress"|"delivery"|"create-metadata-commits"' crates/ah-tui/src crates/ah-cli/src/tui.rs=
+    finds none as a configuration read).
+  - Two of the spec's example lines are the wrong type for the configuration
+    schema. =SchemaRoot::sandbox= is the =[sandbox]= table
+    (=crates/config-core/src/schema.rs:73@56b0a9b1b=, =SandboxConfig=, an
+    object with =deny_unknown_fields=), so =sandbox = "local"= is a type fault;
+    =SchemaRoot::fleet= is =Vec<Fleet>= (=schema.rs:390=, the =[[fleet]]= array
+    of tables), so =fleet = "default"= is one too. A schema fault makes
+    =parse_layer= reject the layer (=crates/config-core/src/loader.rs:215-218=),
+    and the default lenient load then leaves the whole file out
+    (=crates/config-core/src/lib.rs:601-619=).
+  - The defaults the code uses also differ from the ones the spec gives:
+    working copy =in-place= and snapshots =disable= where the spec says =auto=
+    and =auto=, and interactive mode on where the spec says =no=.
+
+* Expected
+
+  =specs/TUI-PRD.md:1098-1132@56b0a9b1b=: "To determine its defaults, the
+  advanced launch options modal respects the following configuration policies
+  that can be set as top-level configuration options", followed by a TOML
+  block with =sandbox = "local"=, =working-copy = "auto"=, =fs-snapshots =
+  "auto"=, =allow-egress = false=, =allow-containers = false=, =allow-vms =
+  false=, =non-interactive = false=, =record-output = true=, =notifications =
+  true=, =browser-automation = true=, =create-metadata-commits = true=,
+  =delivery = "pr"=, =push-to-remote = false=, =browser-profile=,
+  =chatgpt-username=, =codex-workspace=, =workspace=, =fleet = "default"=;
+  "These policies serve as defaults in the advanced launch options modal but
+  can be overridden per-task." Defaults in § Sandbox & Environment
+  (=:948-950=): Working Copy Mode =auto=, FS Snapshots =auto=; § Agent
+  Configuration (=:960=): Interactive Mode default =no=.
+
+* Evidence
+
+  Found by reading code at 56b0a9b1b; nothing was run. Inferred from code, not
+  measured.
+
+  - Read =AdvancedLaunchOptions= (=agents_selector_model.rs:4683-4806=) and
+    =Settings::from_config= (=crates/ah-tui/src/settings.rs:3062-3274=).
+  - Read =SchemaRoot::sandbox= and =SchemaRoot::fleet= and the layer load
+    path. That a wrong-typed key drops the file is the same mechanism
+    =crates/config-core/tests/status_bar_template_layer.rs= exercises for
+    =[tui.status-bar]=.
+  - One of the modal's defaults is outside this record: it is
+    tracked as #486.
+
+* Suggested direction
+
+  Rewrite the section to name the keys the modal does read (=[agent]
+  working-copy-mode=, =[agent] fs-snapshots-provider=, =[sandbox]
+  allow-network=, =record-output=, ...) and the defaults the code uses, or
+  teach =from_settings= the listed keys under names the schema admits. Either
+  way the example must not carry =sandbox = "<name>"= (the profile is
+  =sandbox.profile=) or =fleet = "<name>"=.
+
+* Related
+
+  - issues/2026-12-11-a-tui-keymap-table-fails-the-configuration-schema-so-the-whole-file-it-is-in-is-not-loaded.org (another documented key that drops the file)
+  - specs/CLI/sandbox.md § Sandbox Profile Selection and Shared Flags (=sandbox.profile=)
+
+* Confirmation
+
+  Not yet confirmed.
+
+  What would demonstrate it: a =config-core= test beside
+  =crates/config-core/tests/status_bar_template_layer.rs= that loads a user file
+  holding =editor = "vim"= plus the spec's TOML block and asserts that the
+  layer loads; today =layer_errors= names =sandbox= and =fleet= and =editor= is
+  not resolved. An =ah-tui= test that loads a file with =working-copy =
+  "worktree"= and =delivery = "branch"= and asserts
+  =AdvancedLaunchOptions::from_settings= returns them; today it returns
+  =in-place= and =pr=. Control: the same file without the spec's block loads,
+  and =[agent] working-copy-mode = "worktree"= in it makes =from_settings=
+  return =worktree=, so the keys the modal does read reach it. Platform
+  independent.

@@ -1,0 +1,119 @@
+#+TITLE: The right sidebar differs from right-sidebar.md in six small details
+# cspell:ignore taskdetails
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =webui/app/src/components/changes-sidebar/{AreqCard,ChangesSidebar,ChangedFilesPanel}.tsx=, =webui/app/src/components/changes-sidebar/spec-renderers/spec-kinds.ts= (=specDocuments=), =webui/shared/src/components/task-details/FileDiff.tsx=, =webui/app/src/pages/home/HomePageView.tsx=
+  :spec: =specs/Design-System/WebUI/right-sidebar.md= RSB-17, RSB-21, RSB-24, RSB-26, RSB-30, RSB-40, RSB-53, RSB-70
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  Each item can be fixed and ticked off on its own.
+
+  - [ ] *RSB-17: a busy action does not say what it does.* Approve and Reject
+    keep their labels and are only =disabled={busy()}=
+    (=webui/app/src/components/changes-sidebar/AreqCard.tsx:563-580@70a2eb2cae=).
+    The 50 % opacity part is met by =.btn:disabled= (=webui/app/src/app.css:2515-2518@70a2eb2cae=).
+    No "Approving…" or "Rejecting…" text exists in =changes-sidebar/=. Other
+    surfaces do this already (e.g. =webui/app/src/components/marketplace/ConnectorProposalCard.tsx=).
+    Spec =right-sidebar.md:197-200@70a2eb2cae=: "the buttons are disabled at
+    50 % opacity and the clicked one says what it does ("Approving…")".
+
+  - [ ] *RSB-24: wide-blast-radius spec files do not sort first.* The Specs
+    tab keeps the order of =specDocuments=
+    (=ChangesSidebar.tsx:629-643@70a2eb2cae=), which ranks only by renderer
+    kind and then by path order
+    (=webui/app/src/components/changes-sidebar/spec-renderers/spec-kinds.ts:101-108@70a2eb2cae=).
+    =wideBlastRadius= only drives the chip (=ChangesSidebar.tsx:640, 682@70a2eb2cae=).
+    It matters for a wide file under =specs/= such as =specs/AGENTS.md=,
+    which =is_wide_blast_radius= matches at any depth
+    (=crates/ah-rest-server/src/review_record.rs:139@70a2eb2cae=).
+    Spec =right-sidebar.md:240-241@70a2eb2cae=: "Wide-blast-radius files sort
+    first."
+
+  - [ ] *RSB-26: no failure chip in a Tests milestone card's header.* The
+    header =h4= holds only the mono id and the title
+    (=ChangesSidebar.tsx:734-737@70a2eb2cae=). A failing entry shows only on
+    its own row. Spec =right-sidebar.md:259-262@70a2eb2cae=: "the card of a
+    milestone with a failing entry is spotted at a glance by a failure chip
+    (count and icon) in its header".
+
+  - [ ] *RSB-40: per-file loading and error states are text, and the retry
+    button says "Load diff".* =FileDiff.tsx:243-272@70a2eb2cae= shows
+    "Loading diff…", then the error text and a button labelled "Load diff".
+    A 5-line skeleton exists only for the viewer's lazy rendering
+    (=webui/shared/src/components/task-details/DiffViewer.tsx:513@70a2eb2cae=),
+    not for the fetch. Spec =right-sidebar.md:331-334@70a2eb2cae=: "loading
+    (a skeleton of 5 code lines at the diff's line height …), error (the
+    message in error tone with a **Retry** button)".
+
+  - [ ] *RSB-21, RSB-30, RSB-70: three targets are under the stated sizes.*
+    - The Undelivered disclosure is a =text-xs= button with no padding or
+      minimum height, about 16 px tall (=ChangesSidebar.tsx:1024-1033@70a2eb2cae=).
+      RSB-21 (=right-sidebar.md:215-216@70a2eb2cae=): "a button with a ≥ 24 px
+      tall hit area".
+    - The Pin toggle is =p-1= around a 14 px (=h-3.5=) icon, 22 × 22 px
+      (=ChangedFilesPanel.tsx:130-154@70a2eb2cae=). RSB-30
+      (=right-sidebar.md:286@70a2eb2cae=): "≥ 24 × 24 px".
+    - The card footer buttons are =gap-1.5=, 6 px apart
+      (=AreqCard.tsx:560@70a2eb2cae=). RSB-70
+      (=right-sidebar.md:502-504@70a2eb2cae=): "≥ 8 px between adjacent
+      targets".
+
+  - [ ] *RSB-53: the "no changes sidebar" placeholder does not say why.*
+    =webui/app/src/pages/home/HomePageView.tsx:326-331@70a2eb2cae= is a
+    top-aligned =p-4= block with a "Changes" heading and "Nothing to review
+    yet. The AREQs the Manager proposes and its branches' changes appear
+    here." It reads as an empty sidebar, not as "no changes service is
+    supplied". Spec =right-sidebar.md:393-395@70a2eb2cae=: "the right
+    column's placeholder says why in one sentence, centred vertically in the
+    upper third".
+
+  Severity: low. Each is a small visual or labelling delta; none loses data.
+
+* Expected
+
+  The spec lines quoted in each item, all in
+  =specs/Design-System/WebUI/right-sidebar.md@70a2eb2cae=.
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - Reads of the lines cited in each item at =70a2eb2cae=.
+  - =git grep -n 'Approving\|Rejecting' origin/agents -- webui/app/src/components/changes-sidebar/=: no hits in components.
+  - Inferred from source, not measured. The pixel sizes are computed from
+    Tailwind classes (=p-1= = 4 px, =h-3.5= = 14 px, =gap-1.5= = 6 px).
+
+* Related
+
+  - =specs/Design-System/WebUI/spec-audit.md:636-642@70a2eb2cae= (RSB-17
+    spec gap: RS-AREQ11 is silent on busy labels).
+  - =issues/2026-12-10-right-sidebar-md-is-stale-or-inconsistent-in-eight-places.org=
+    (the spec-text side of the same brief).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test ideas, per item:
+  - RSB-17: a pending =approveAreq= promise; assert the clicked button's
+    text is "Approving…" (story =changes-areq-card--approving=, listed
+    missing in §9).
+  - RSB-24: a record whose =spec_files= are =specs/A.md= and
+    =specs/AGENTS.md=; expect the =specs/AGENTS.md= card first.
+  - RSB-26: on =pages-taskdetails--review-tests=, expect a chip with the
+    failing count inside =[data-testid=tests-milestone-<id>] h4=.
+  - RSB-40: a =diffState= with =error=; expect a button named "Retry".
+  - Targets: =getBoundingClientRect= heights of
+    =[data-testid=areqs-undelivered-toggle]= and
+    =[data-testid=changed-files-pin]= ≥ 24.
+  - RSB-53: =pages-home--no-changes-sidebar=; the placeholder text names
+    the missing service.

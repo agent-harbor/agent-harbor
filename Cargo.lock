@@ -1263,6 +1263,7 @@ version = "0.6.19"
 dependencies = [
  "ah-core",
  "ah-domain-types",
+ "ah-l10n",
  "ah-macos-install-check",
  "ah-mux",
  "ah-mux-core",
@@ -1604,6 +1605,7 @@ dependencies = [
  "ah-process-output",
  "ah-project-materializer",
  "ah-prompt-assembly",
+ "ah-provider-acp",
  "ah-proxy-ca-custody",
  "ah-recorder",
  "ah-recovery-capability",
@@ -3191,6 +3193,47 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-l10n"
+version = "0.6.19"
+dependencies = [
+ "ah-l10n-macros",
+ "fluent-bundle 0.16.0",
+ "fluent-langneg",
+ "fluent-syntax 0.12.0",
+ "proc-macro2",
+ "sha2 0.10.9",
+ "syn 2.0.117",
+ "sys-locale",
+ "thiserror 1.0.69",
+ "toml 0.8.2",
+ "unic-langid",
+ "unicode-normalization",
+]
+
+[[package]]
+name = "ah-l10n-macros"
+version = "0.6.19"
+dependencies = [
+ "fluent-syntax 0.12.0",
+ "proc-macro2",
+ "quote",
+ "sha2 0.10.9",
+ "syn 2.0.117",
+ "toml 0.8.2",
+ "unicode-normalization",
+]
+
+[[package]]
+name = "ah-l10n-tests"
+version = "0.6.19"
+dependencies = [
+ "ah-l10n",
+ "ah-process-output",
+ "tempfile",
+ "toml 0.8.2",
+]
+
+[[package]]
 name = "ah-lib-loader"
 version = "0.6.19"
 dependencies = [
@@ -3282,6 +3325,7 @@ dependencies = [
  "ah-credentials",
  "ah-db-migrations",
  "ah-domain-types",
+ "ah-fleet-balance",
  "ah-foreign-sqlite",
  "ah-hub-metrics",
  "ah-llm-cost",
@@ -4032,6 +4076,22 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "ah-provider-acp"
+version = "0.6.19"
+dependencies = [
+ "agent-client-protocol",
+ "agent-client-protocol-schema",
+ "ah-claude-cloud",
+ "async-trait",
+ "futures",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "tracing",
 ]
 
 [[package]]
@@ -5328,6 +5388,7 @@ dependencies = [
  "ah-hang-diag",
  "ah-intents",
  "ah-ipc",
+ "ah-l10n",
  "ah-llm-cost",
  "ah-llm-traffic",
  "ah-llm-usage",

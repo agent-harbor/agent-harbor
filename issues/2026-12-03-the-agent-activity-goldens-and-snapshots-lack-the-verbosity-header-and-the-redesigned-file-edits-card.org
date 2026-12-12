@@ -49,6 +49,19 @@
   - =git blame= of =crates/ah-tui/src/view/agent_session_view.rs= on the
     header's verbosity span: =81e26d3fa60= (2026-11-20).
 
+* Observed again (2026-12-11)
+
+  The L10N.F1 baseline run on nixos-ci-bare-001 (agent-harbor @ 1b6366b311, no ah-tui
+  change; =just test-rust-package-focused ah-tui= over twelve binaries, =AH_LOCALE=en=):
+  1828 tests, 121 failed. 74 are this issue's Agent Activity snapshots, whose header ends
+  in "· Default". The rest: 19 =scenario_tests= (see
+  [[file:2026-11-01-runcmd-fixtures-name-command-which-mock-agent-never-reads-so-119-scenario-commands-run-as-sh-c-empty.org]]),
+  the model and arena default tests (see
+  [[file:2026-11-01-ah-tui-model-and-arena-tests-expect-claude-opus-and-gpt-5-2-codex-but-the-model-defaults-name-claude-fable-and-gpt-6-astra.org]]),
+  10 =snapshot_indicator_integration=, 4 =native_question_answer_followups= and 4
+  =dashboard_integration_tests=, not investigated. The same tests fail with the L10N.F1
+  change, which therefore changed no rendering.
+
 * Related
 
   - Activity-Feed-Presentation.md § AFP-AREQ4 (the GUI style shown in the

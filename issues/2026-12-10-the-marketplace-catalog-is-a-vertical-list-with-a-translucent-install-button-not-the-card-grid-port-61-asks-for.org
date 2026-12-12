@@ -1,0 +1,81 @@
+#+TITLE: The Marketplace catalog is a vertical list with a translucent Install button, not the card grid PORT-61 asks for, and its approval screen is inline, not a modal
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =webui/app/src/components/marketplace/MarketplaceFramework.tsx= (=MarketplaceFramework= catalog list, Install button, =ExtensionGrants= placement)
+  :spec: =specs/Design-System/WebUI/portal-and-admin.md= PORT-61 (Catalog cards), PORT-62 (Capability approval), PORT-64 (States); =specs/Design-System/WebUI/settings.md= SET-20 (buttons)
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  - Layout: =<div class="space-y-3" data-testid="marketplace-catalog">=
+    (=MarketplaceFramework.tsx:332=), one full-width
+    =rounded-xl border border-default bg-surface-overlay p-4= card per row
+    (=:337=). No responsive grid, no equal heights; Install sits at the
+    top-right of each row, not at the card bottom.
+  - Install button (=:400-408=):
+    =class="rounded-lg border border-brand/50 bg-brand/20 px-4 py-1.5 text-sm font-medium text-brand ..."=,
+    a translucent-brand button that is none of the shared =.btn= variants.
+  - Approval: Install fetches the install plan and sets =plan()=
+    (=:95-112=); the approval screen =ExtensionGrants= then renders at the
+    top of the framework (=:207-225=, =<Show when={plan()}>= before the
+    catalog), as an in-flow block
+    (=ExtensionGrants.tsx:169=, =<div class="mx-auto max-w-3xl ...">=), not
+    a modal on the shared popup surface. No focus move to it was found.
+  - Loading is one line, "Loading catalog…" (=:302-305=).
+
+  Severity: medium. The catalog's layout and primary action do not match the
+  brief; the approval screen appears above the catalog, where a user who
+  scrolled down to click Install does not see it open.
+
+* Expected
+
+  =portal-and-admin.md:250-257= PORT-61: "A responsive grid (1 col < 768, 2
+  at ≥ 768, 3 at ≥ 1280, 4 at ≥ 1600 px of content), cards equal height,
+  16 px padding (...), and the primary CTA at the card bottom (Install;
+  "Installed" as a check + word, not a disabled primary button (...))."
+
+  =:258-260= PORT-62: "Installing shows the declared MCP servers, credential
+  scopes and egress hosts in a modal (shared popup surface) before
+  confirming (spec, install + enable); states loading / error fail-closed."
+
+  =:263-265= PORT-64: "Loading (skeleton cards, not one "Loading catalog…"
+  line)".
+
+  =settings.md:166, 178-180= SET-20: "Four kinds, each one look
+  everywhere (...) The "translucent brand" button (=border-brand/50
+  bg-brand/20 text-brand=) used by Extensions and Marketplace is a fifth
+  look: replace with primary or secondary."
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - =git show origin/agents:webui/app/src/components/marketplace/MarketplaceFramework.tsx | sed -n 300,340p= and =sed -n 395,410p=.
+
+* Related
+
+  - =specs/Design-System/WebUI/spec-audit.md:1005-1007= lists PORT-61,
+    PORT-62, PORT-64 (approval modal, skeleton cards) as "not built". The
+    approval screen now exists (inline), so that note is partly stale; see
+    the spec-audit.md stale issue of 2026-12-10. The grid layout and the
+    Install button look are not recorded elsewhere.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  - Reproduction (inferred from source, not run): =/marketplace= at 1600 px
+    shows one card per row; scroll to the last Extension and click Install;
+    the approval screen opens at the top of the page, out of view.
+
+  - Test ideas: a Playwright check that =marketplace-catalog= has
+    =display: grid= with 3 columns at 1280 px; a unit test that Install
+    opens a =role="dialog"= with =aria-modal= holding the plan and moves
+    focus into it.

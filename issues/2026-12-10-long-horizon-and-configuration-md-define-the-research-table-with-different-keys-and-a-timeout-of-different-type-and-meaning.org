@@ -1,0 +1,60 @@
+#+TITLE: Long-Horizon-Task-Execution.md and Configuration.md define the [research] table with different keys, and with a timeout of a different type and meaning
+# cspell:ignore LHTE
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =specs/Long-Horizon-Task-Execution.md= §Full Configuration Schema, =specs/Configuration.md= §=[research]= Section, =crates/ah-config-types/src/research.rs= (=ResearchConfig=)
+  :severity: low
+  :classification: CONTRADICTS
+  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :END:
+
+* Observed
+
+  =ResearchConfig= (crates/ah-config-types/src/research.rs:61-75@0abed1535a) is the
+  =[research]= table =ah ask= / =ah research= read: =#[serde(rename_all = "kebab-case")]=,
+  with =service=, =browser-profile=, =timeout: Option<u64>= ("Default timeout in
+  seconds for research requests") and the other keys Configuration.md lists. It has
+  no =enabled=, =trigger_after_revisions=, =agent_model= or =external_targets=.
+  A =[research]= table copied from LHTE (=timeout = "30m"=, snake_case keys) does not
+  match this type: the string is not a =u64=, and =browser_profile= is not
+  =browser-profile=.
+
+* Expected
+
+  The two specs disagree about one table:
+
+  - specs/Long-Horizon-Task-Execution.md:2799-2817@0abed1535a: =[research]= with
+    =enabled = true=, =trigger_after_revisions = 2=, =agent_model = "sonnet"=,
+    =external_targets = ["web_search", "chatgpt_deep_research"]=,
+    =browser_profile = "research-agent"=, and =timeout = "30m"= ("Maximum research
+    duration" of the long-horizon research agent).
+  - specs/Configuration.md:1924-1940@0abed1535a (§=[research]= Section (Extended)):
+    =timeout = 600= ("Default: 600s for research", an integer of seconds for one
+    =ah research= / =ah ask= request), kebab-case keys (=service-preference=,
+    =agent-preference=, =deep-research=, =output-dir=, ...), none of the LHTE keys.
+
+  One spec must own =[research]=. If the long-horizon research-agent settings are
+  kept, they need their own table name or keys that fit Configuration.md's
+  kebab-case integer-seconds table.
+
+* Evidence
+
+  Spec reading at 0abed1535a; both passages unchanged when re-checked at 455b516656 (code
+  read, not run; the Configuration.md diff to the tip does not touch §=[research]=). No code
+  reads the LHTE keys (see the Configuration Schema issue below).
+
+* Related
+
+  - 2026-12-10-the-long-horizon-ah-toml-configuration-schema-is-not-read-by-anything.org
+
+* Confirmation
+
+  Not yet confirmed. Test idea, as the check that would show the expected behaviour: load an
+  =ah.toml= containing LHTE's =[research]= block; once one spec owns the table, the block is
+  expected to load (or LHTE's example is expected to use Configuration.md's keys). Today
+  =timeout = "30m"= is rejected by =ResearchConfig=. A test of this kind belongs in
+  =crates/ah-config-types=. Control: the same load of Configuration.md's example
+  (=timeout = 600=, kebab-case keys) passes today. Which spec governs is still to be chosen.

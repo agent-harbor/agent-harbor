@@ -1,0 +1,108 @@
+#+TITLE: A new WebUI draft starts with no agent, because the last-used agent selection is never stored or read
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ b7b7b366b
+  :area: webui/app/src/contexts/DraftContext.tsx (=BLANK_DRAFT=, =createFallbackDraft=), crates/ah-rest-server/src/handlers/user.rs (=agent_selection=)
+  :spec: specs/WebUI-PRD.md § Task Entry Card (InstructionsCard), "Persistent Selection" and "Default values"
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-top-10, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+
+  Every new draft starts with an empty agent list: =createFallbackDraft=
+  (=webui/app/src/contexts/DraftContext.tsx:76-85@b7b7b366b=) and
+  =BLANK_DRAFT= ("what \"New conversation\" (Ctrl+N) and the empty
+  dashboard's button create", =:459-465=) both have =agents: []=. A
+  launched draft is removed (=DraftContext.tsx:423-430=, =live-store.ts:532=),
+  so the next one is a blank draft again. Such a draft cannot launch until a
+  model is picked: =canSubmit= needs at least one agent
+  (=DraftContext.tsx:679-685=), and the card lists "Select at least one
+  model" (=webui/shared/src/viewmodel/draft-card-vm.ts:740=).
+
+  Nothing remembers the last choice:
+
+  - No route serves =/api/v1/user/preferences/agent-selection=
+    (=rg -n 'agent-selection' crates/ah-rest-server/src/server.rs
+    js-libs/rest-client/src/client.ts webui/app/src webui/shared/src= finds
+    nothing).
+  - The server's preferences document has an =agent_selection= field
+    (=crates/ah-rest-api-contract/src/types.rs:19466=), merged by
+    =PUT /api/v1/user/preferences=
+    (=crates/ah-rest-server/src/handlers/user.rs:221-222@b7b7b366b=). No
+    client reads or writes it: =rg -n 'agent_selection' webui/app/src
+    webui/shared/src= (tests and stories excluded) finds nothing, and in the
+    TUI the name appears only in test function names (=view/dialogs.rs=,
+    =agent_loading_tests.rs=, =prd_input_tests.rs=), not as a use of the
+    field.
+  - Nothing else pre-fills a new draft's agents: the store's and the
+    server's draft creation pass the agents they are given
+    (=live-store.ts:350-361=, =crates/ah-rest-server/src/handlers/drafts.rs:153-170=),
+    =syncAgentSelectionsFromDraft= returns early on an empty list
+    (=DraftContext.tsx:940-944=), the account preference sync covers theme
+    and motion only, and the TUI's =default-agents= setting is read only by
+    the TUI.
+
+  The home page's Coding task path takes the catalogue's first agent when
+  none is chosen (=webui/app/src/pages/home/home-page-vm.ts:500=), which is a
+  fixed default, not the last-used one.
+
+* Expected
+
+  =specs/WebUI-PRD.md:1403@b7b7b366b=: "*Persistent Selection*: Last-used
+  agent selection is persisted via =GET/PUT
+  /api/v1/user/preferences/agent-selection= so choices made in the TUI are
+  reflected in the WebUI and vice versa. On first load, the selector
+  pre-populates from this endpoint."
+
+  =specs/WebUI-PRD.md:1407@b7b7b366b=: "*Default values* from last used
+  selections". The TUI's task entry says the same
+  (=specs/Task-Entry-TUI-PRD.md:173=, "Default values are populated from last
+  used selections").
+
+* Evidence
+
+  Found by reading code at b7b7b366b; nothing was run. Inferred from code,
+  not measured.
+
+  - Code read: =DraftContext.tsx:70-90=, =:423-470=, =:679-685=,
+    =draft-card-vm.ts:730-745=, =handlers/user.rs:200-240=,
+    =home-page-vm.ts:488-510=, =live-store.ts:519-536=.
+  - An independent reader re-checked the quotes and looked for any other
+    pre-fill at b7b7b366b and upheld the finding; its corrections are applied
+    here.
+  - =specs/REST-Service/API.md= § User preferences lists no
+    =agent_selection= field and no =agent-selection= route.
+
+* Suggested direction
+
+  Either store the selection in the existing =agent_selection= field of
+  =/api/v1/user/preferences= (write it on launch, read it when a draft is
+  created, and document the field in API.md), and correct the route the
+  PRD names; or drop the requirement from both PRDs if a fixed default is
+  the intended behaviour.
+
+* Related
+
+  - specs/Task-Entry-TUI-PRD.md § Defaults (the TUI side of the same rule)
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Reproduction: on =/dashboard=, launch a task with one agent selected, then
+  create a new draft (Ctrl+N or the dashboard's button). Expected from the
+  code: the new draft has no agent and shows "Select at least one model"
+  once edited; =GET /api/v1/user/preferences= has no =agent_selection=.
+
+  Test idea: a DraftContext test that launches a draft with agent A, creates
+  a new draft, and asserts the new draft's agents are A (failing today), with
+  the stand-in API recording the preference write.
+
+  Control: a =PUT /api/v1/user/preferences= carrying =agent_selection= is
+  stored and returned by the next =GET= today, so the test fails only on the
+  missing write and read.

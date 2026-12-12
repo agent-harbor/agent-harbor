@@ -4,13 +4,15 @@
 
 """Check the nFPM packages a release built, before they are published (IS-M9).
 
-The three nFPM configs (packaging/nfpm/*.yaml) each build a .deb, an .rpm, an
-Arch package and an .apk. For the package files in a directory (the release's
+The nFPM configs (packaging/nfpm/*.yaml) each build a .deb, an .rpm, an Arch
+package and an .apk, except agent-harbor-archive-keyring, which is a .deb and
+an .rpm only (FORMATS). For the package files in a directory (the release's
 dist/), this refuses:
 
-- a package missing in one of the four formats, or present twice;
+- a package missing in one of its formats, or present twice;
 - a package file of any other name, such as the retired CLI-only
-  agent-harbor-cli (BPP-M2p, specs/Packaging.md PKG-AREQ10);
+  agent-harbor-cli (BPP-M2p, specs/Packaging.md PKG-AREQ10), or in a format
+  its config is not built in (an Arch or .apk keyring package);
 - a path that two packages install (BPP-M2p: agent-harbor depends on
   agent-harbor-fs and agent-harbor-ai-tools instead of carrying their files);
 - an `agent-harbor` package without the Electron app's launcher
@@ -42,7 +44,12 @@ dist/), this refuses:
   anything but a relative link that resolves to that payload (BPP-M2p size
   follow-up: one copy of each CLI binary, scripts/stage-nfpm-electron-tree.sh);
 - with --stripped-ah, an `ah` payload that still has its symbol table
-  (BPP-M2p size follow-up: nix/packages.nix strips the ah-portable outputs).
+  (BPP-M2p size follow-up: nix/packages.nix strips the ah-portable outputs);
+- an agent-harbor-archive-keyring package whose keyring file is not exactly
+  the keyring scripts/archive_keyring.py builds from <root>/packaging/keys/
+  (binary in the .deb, armoured in the .rpm), or that installs anything else
+  (specs/Packaging.md § "The release key and its keyring package": the
+  package carries exactly the trusted keys).
 
 Packages are read the way each package manager reads them: dpkg-deb for the
 .deb, rpm and rpm2cpio for the .rpm, bsdtar for the Arch package and the
@@ -64,8 +71,18 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-NAMES = ("agent-harbor", "agent-harbor-fs", "agent-harbor-ai-tools")
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import archive_keyring  # noqa: E402
+
+KEYRING = "agent-harbor-archive-keyring"
+NAMES = ("agent-harbor", "agent-harbor-fs", "agent-harbor-ai-tools", KEYRING)
 PACKAGERS = ("apk", "archlinux", "deb", "rpm")
+# The formats each config is built in: the keyring package is a .deb and an
+# .rpm only, because the Arch and Alpine repositories are not signed with it.
+FORMATS = {name: PACKAGERS for name in NAMES} | {KEYRING: ("deb", "rpm")}
+# The file the keyring package installs in each of its formats.
+KEYRING_FILES = {"deb": "usr/share/keyrings/agent-harbor-archive-keyring.pgp",
+                 "rpm": "etc/pki/rpm-gpg/RPM-GPG-KEY-agent-harbor"}
 # The nFPM file names: <name>_<version>-<release>_<arch>.deb,
 # <name>-<version>-<release>.<arch>.rpm, <name>-<version>-<release>-<arch>.pkg.tar.zst
 # and <name>_<version>-r<release>_<arch>.apk. A digit after the separator
@@ -252,7 +269,7 @@ def find_packages(dist: Path) -> tuple[dict[str, dict[str, Path]], list[str]]:
     found: dict[str, dict[str, Path]] = {name: {} for name in NAMES}
     problems = []
     for name in NAMES:
-        for packager in PACKAGERS:
+        for packager in FORMATS[name]:
             pattern = FILE_NAME[packager](name)
             matches = sorted(path for path in dist.iterdir() if pattern.match(path.name))
             if len(matches) != 1:
@@ -265,7 +282,7 @@ def find_packages(dist: Path) -> tuple[dict[str, dict[str, Path]], list[str]]:
         # The Nix bundler's `agent-harbor-fs-nix` files are release assets,
         # never repository input (specs/Packaging.md, 1. Nix Bundler Packages).
         if path.name.endswith(PACKAGE_SUFFIXES) and path not in known and not NIX_BUNDLE.search(path.name) and not any(
-                FILE_NAME[packager](name).match(path.name) for name in NAMES for packager in PACKAGERS):
+                FILE_NAME[packager](name).match(path.name) for name in NAMES for packager in FORMATS[name]):
             problems.append(f"{path.name}: not a package of packaging/nfpm ({', '.join(NAMES)})")
     return found, problems
 
@@ -560,6 +577,23 @@ def electron_library_problems(packager: str, package: Path, listing: dict[str, s
     return problems
 
 
+def keyring_problems(packages: dict[str, Path], listings: dict[str, dict[str, str]], keys_dir: Path) -> list[str]:
+    """Why the keyring packages do not carry exactly the keyring built from `keys_dir`."""
+    try:
+        binary = archive_keyring.binary_keyring(keys_dir)
+    except archive_keyring.KeyringError as error:
+        return [f"{KEYRING}: {error}"]
+    expected = {"deb": binary, "rpm": archive_keyring.armor(binary).encode()}
+    problems = []
+    for packager, package in packages.items():
+        if set(listings[packager]) != {KEYRING_FILES[packager]}:
+            problems.append(f"{package.name}: installs {sorted(listings[packager])}, not only"
+                            f" {KEYRING_FILES[packager]}")
+        elif member(packager, package, KEYRING_FILES[packager]) != expected[packager]:
+            problems.append(f"{package.name}: {KEYRING_FILES[packager]} is not the keyring of {keys_dir}")
+    return problems
+
+
 def check(dist: Path, root: Path = ROOT, ah_channel: str | None = None,
           electron_libraries: bool = False, stripped_ah: bool = False) -> list[str]:
     """Every problem with the nFPM packages in `dist`; empty when they pass."""
@@ -567,11 +601,13 @@ def check(dist: Path, root: Path = ROOT, ah_channel: str | None = None,
     found, problems = find_packages(dist)
     owners: dict[tuple[str, str], list[str]] = {}
     for name, packages in found.items():
-        if len(packages) != len(PACKAGERS):
+        if len(packages) != len(FORMATS[name]):
             continue
         listings = {packager: files(packager, package) for packager, package in packages.items()}
         config = (root / f"packaging/nfpm/{name}.yaml").read_text()
         problems += [f"{name}: {problem}" for problem in parity_problems(listings, packager_only_paths(config))]
+        if name == KEYRING:
+            problems += keyring_problems(packages, listings, root / "packaging/keys")
         for packager, listing in listings.items():
             for path in listing:
                 owners.setdefault((packager, path), []).append(name)
@@ -633,7 +669,7 @@ def main(argv: list[str]) -> int:
         print(f"nFPM package check: {problem}", file=sys.stderr)
     if problems:
         return 1
-    print(f"nFPM packages in {arguments.dist}: four formats each, identical files, no shared path, the Electron app"
+    print(f"nFPM packages in {arguments.dist}: each in its formats, identical files, the keyring of packaging/keys, no shared path, the Electron app"
           " with its CLI linked to the payload, oq on PATH, upgrade hooks"
           + (f", ah channel {arguments.ah_channel}" if arguments.ah_channel else "")
           + (", the Electron libraries declared" if arguments.electron_libraries else "")

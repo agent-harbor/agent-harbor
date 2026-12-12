@@ -1,0 +1,50 @@
+#+TITLE: The exact fork rule matches any tool call's prompt, description, task, message or instructions input, not only a Task or Agent call's prompt or description
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-llm-traffic/src/view.rs= (=launch_texts=, the =launches= collection), =crates/ah-llm-traffic/src/threads.rs= (exact fork)
+  :severity: low
+  :classification: DIFFERS
+  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :END:
+
+* Observed
+
+  The =launches= collection (crates/ah-llm-traffic/src/view.rs:1048-1060@455b516656)
+  takes every =BlockKind::ToolUse= block of a response, whatever the tool's name.
+  =launch_texts= (view.rs:683-693) returns the input values of =prompt=,
+  =description=, =task=, =message= and =instructions=. A later thread whose
+  first user text equals any of them becomes an exact-forked sub-agent of that
+  exchange. Step 5b in threads.rs:316-319 also turns an auxiliary thread into a
+  sub-agent this way. A =SendMessage=-style tool whose =message= repeats a
+  prompt, or any tool with a =description= field, can create a false fork.
+
+* Expected
+
+  specs/LLM-Traffic-Visualizer.md:209-212@0abed1535a (§ Threads and lanes, Fork
+  and join, 1. Exact): "a =Task= or =Agent= tool call whose =prompt= or
+  =description= input equals the thread's first user message text." Either the
+  code filters on the tool name and those two keys, or the spec lists the wider
+  set of tools and keys that agents use to launch sub-agents.
+
+* Evidence
+
+  Code reading at 0abed1535a, unchanged at 455b516656 (re-checked at 455b516656; code read,
+  not run).
+  =exact_fork_follows_the_launching_tool_call_and_its_result=
+  (crates/ah-llm-traffic/src/threads.rs:460) covers a =Task= call only.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it: a unit test beside
+  =exact_fork_follows_the_launching_tool_call_and_its_result= in
+  =crates/ah-llm-traffic/src/threads.rs= with a response holding a =Bash= tool call whose
+  =description= equals a later thread's first user text, asserting that the later thread is
+  not forked from that exchange. It fails today because the thread becomes an exact-forked
+  sub-agent. Control: the existing =Task= case, where the fork is expected and made.

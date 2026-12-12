@@ -1,0 +1,72 @@
+#+TITLE: A dirty VM or devcontainer starting point copies untracked files, which the spec excludes
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/vm/recipe.rs= (=prepare_starting_point_dirty_delta=, =run_vm_starting_point=)
+  :spec: =specs/CLI/vm.md= § ah vm starting-point (SC11), BEHAVIOR, lines 461-466 @0abed1535a; =specs/Session-Starting-Points.md= lines 749-751 @0abed1535a
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =prepare_starting_point_dirty_delta=
+  (=crates/ah-cli/src/vm/recipe.rs:6236@0abed1535a=) computes the dirty
+  payload with =ah_workspace_delta::DeltaConfig { include_untracked: true, … }=
+  (line 6250), with the comment "A dirty starting point must reproduce every
+  non-ignored source file". Only Agent Harbor's generated roots (=AH_HOME=,
+  =XDG_CACHE_HOME= under the workspace, the carrier directory) are dropped from
+  =untracked_files=. The payload is written under the recipe root and copied
+  into the guest or container as a stage host file. The
+  =starting-point.include-untracked= setting is not read. The =--dry-run --json=
+  plan says so too: "including non-ignored untracked files" (line 4630).
+
+  The behaviour looks deliberate: the test
+  =starting_point_dirty_payload_content_keys_exact_cache_identity= (recorded in
+  =milestones/Session-Starting-Points.plan.org:5716-5717@0abed1535a=) covers
+  "non-ignored untracked content". The specs were not updated.
+
+* Expected
+
+  =specs/CLI/vm.md:461-466@0abed1535a= (=ah vm starting-point=, BEHAVIOR): "Dirty
+  VM/container starting points are provisioned by computing an
+  =ah-workspace-delta= on the host, … Only tracked committed, staged, and
+  unstaged source changes are included; untracked host files are not copied
+  into cross-OS VM/container starting points."
+  =specs/Session-Starting-Points.md:749-751@0abed1535a=: "Include untracked files
+  (not ignored by VCS) in cross-environment deltas. Default false — only
+  committed, staged, and unstaged tracked files are transferred.
+  =include-untracked = false=".
+
+  An untracked file that is not ignored (a scratch note, a local credentials
+  file someone forgot to ignore) ends up in a Layer-4 image that may be shared or
+  pushed. Either the code honours =include-untracked= (default false), or both
+  specs say untracked non-ignored files are copied.
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Inferred from code reading: =sed -n 6236,6290p crates/ah-cli/src/vm/recipe.rs=;
+  =grep -n 'include-untracked\|include_untracked' crates/ah-cli/src/vm/recipe.rs=
+  finds only the literal =true=.
+
+* Related
+
+  =milestones/Session-Starting-Points.plan.org= (the identity test above);
+  =specs/Session-Starting-Points.md:428-431= (the checkout carrier excludes all
+  untracked content).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  In a repository with an untracked, non-ignored =notes.txt=, run =ah vm
+  starting-point --dirty= for a devcontainer recipe and list the delta file
+  under the recipe root's carrier directory (or the image): =notes.txt= is in
+  =untracked_files=. Test idea: assert that the dirty payload has no
+  =untracked_files= when =starting-point.include-untracked= is unset.

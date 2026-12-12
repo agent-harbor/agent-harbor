@@ -1,0 +1,50 @@
+#+TITLE: Auto-Daemonization says the 30-minute tray hide "matches" the idleCalm threshold, which Agent-Harbor-GUI and the code set at 10 minutes
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/Auto-Daemonization.md, specs/Agent-Harbor-GUI.md, crates/ah-background/src/tray_activity.rs
+  :kind: contradiction
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Auto-Daemonization.md vs specs/Agent-Harbor-GUI.md
+  :END:
+
+* Observed
+  specs/Auto-Daemonization.md § Regime A, lines 2865–2869@0abed1535a: "The tray icon is visually hidden … after a
+  prolonged calm period (decided: 30 minutes; this matches the `idleCalm` decay threshold already specified in
+  Agent-Harbor-GUI.md §_Activity states_, where `idleCalm` is "user is away — quiet")."
+
+  specs/Agent-Harbor-GUI.md § Activity states, line 410@0abed1535a: "`idleCalm` | 0 agents, idle for ≥ `IDLE_CALM_MS`
+  (≥10 min)". crates/ah-background/src/tray_activity.rs line 127@0abed1535a:
+  =pub const IDLE_CALM: Duration = Duration::from_secs(10 * 60);=.
+
+  The plan reads the rule differently again. milestones/2026-11-18-Slint-Tray-and-Launcher.milestones.org STL-M19
+  (planned): "After 30 minutes in the =idleCalm= state …". That is 30 minutes after reaching idleCalm, so about 40
+  minutes after the last agent stopped, not 30 minutes of calm.
+
+* Expected
+  One threshold, stated once. Either the hide fires 30 minutes after activity ended (and the threshold is not
+  idleCalm's), or it fires 30 minutes after entering idleCalm (as STL-M19 has it). Either way the "matches" clause
+  is false.
+
+* Evidence
+  Read the two spec passages, tray_activity.rs and the STL-M19 entry at 0abed1535a; nothing was run. The hide itself
+  is not implemented. That is planned (STL-M19), so this records only the contradiction in the threshold.
+
+  Re-checked at f358c1fb7f: still present. STL-M19 is at
+  milestones/2026-11-18-Slint-Tray-and-Launcher.milestones.org:879.
+
+* Suggested direction
+  Drop "this matches the `idleCalm` decay threshold" and say which clock the 30 minutes run on, consistent with
+  STL-M19's deliverable (which also makes it a setting).
+
+* Related
+  milestones/2026-11-18-Slint-Tray-and-Launcher.milestones.org STL-M19; specs/Agent-Harbor-GUI.md line 387 ("The
+  tray hides after 30 minutes of calm").
+
+* Confirmation
+  Not yet confirmed. STL-M19's planned test
+  =test_tray_hides_after_thirty_minutes_of_calm_and_returns_on_activity= should assert the exact instant under a
+  test clock. With activity ending at t0, check the icon at t0+30 min and at t0+40 min; one of the two specs is then
+  wrong. crates/ah-background, macOS and Linux.

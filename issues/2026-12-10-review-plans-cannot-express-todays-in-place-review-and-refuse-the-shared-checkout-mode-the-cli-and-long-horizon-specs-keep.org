@@ -1,0 +1,105 @@
+#+TITLE: Review plans cannot express today's in-place review, and refuse the shared-checkout mode that CLI/review.md and Long-Horizon-Task-Execution.md keep
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2ca
+  :area: specs/Code-Review-Agents/Review-Plans.md § Stages; specs/CLI/review-bench.md (--plan); ah-lib/loops/review-fan-out.ts (runDirect, reviewerPhase, planShape); ah-lib/loops/review-isolation.ts (resolveReviewExecution)
+  :spec: specs/Code-Review-Agents/Review-Plans.md § Stages ("Flags are shorthands, not a second system")
+  :kind: contradiction
+  :severity: medium
+  :source: audit-ah-cra, spec-vs-implementation audit of specs/Code-Review-Agents, 2026-12-10
+  :END:
+
+* Observed
+
+  Review-Plans.md defines a stage as concurrent entries "each in its own
+  workspace", with the coordinator merge between stages and the next stage
+  branched from it (specs/Code-Review-Agents/Review-Plans.md:65-73@70a2eb2ca).
+  It then maps flags onto that model: "In-place gives one stage per reviewer,
+  in the current order. `--jobs` caps each stage's concurrency. ... a
+  conflicting combination is refused with the reason. One example is in-place
+  review with a stage of several entries, which would put concurrent writers
+  in one checkout." (Review-Plans.md:110-114). CLI/review-bench.md repeats the
+  refusal for `--plan` (specs/CLI/review-bench.md:22-24).
+
+  What `ah review` does today, which the spec calls "the source of truth"
+  (Review-Plans.md:42):
+
+  1. In-place (the default, `--working-copy` "Defaults to in-place",
+     crates/ah-cli/src/review/mod.rs:552) runs the =direct= shape
+     (=planShape=, ah-lib/loops/review-fan-out.ts:981-982). =runDirect=
+     prepares no workspace and runs no coordinator merge: "Nothing is
+     prepared, so nothing is collected, merged or torn down"
+     (review-fan-out.ts:1184-1187). So "one stage per reviewer" with a merge
+     between stages and workspaces branched from it is not what in-place does.
+  2. The first reviewer that does not pass stops the run; the rest are
+     settled =cancelled= (=runDirect=, review-fan-out.ts:1201-1210; a report
+     with blocking issues returns =ok: false=, "reviewer failed: N blocking
+     issue(s)", review-fan-out.ts:860-868). A plan of one stage per reviewer
+     has no such rule: Review-Plans stops a plan only on a refused merge
+     (Review-Plans.md:73-74, table row =on_refused_merge= at :140), and its
+     conditions example runs later stages precisely because an earlier one
+     blocked (:90, :98).
+  3. `--working-copy in-place --jobs N` (N>1) is a supported, deliberate
+     shared-checkout mode, not an error: =resolveReviewExecution= returns
+     =sharedCheckout: !isolated && concurrency > 1=
+     (ah-lib/loops/review-isolation.ts:185, :211) and the loop only warns
+     ("This is a deliberate shared-checkout mode, not the default",
+     review-fan-out.ts:1001-1006). Under the plan mapping this flag pair is
+     either meaningless (`--jobs` caps a one-entry stage) or must be refused.
+
+  Severity: medium. The spec's central claim that today's two shapes are
+  special cases of a plan, and that the existing flags resolve to a plan, is
+  false for the default shape, and its refusal rule removes a documented,
+  deliberately supported mode.
+
+* Expected
+
+  The other specs keep the shared-checkout mode:
+  - specs/CLI/review.md:110-115@70a2eb2ca: "Values above 1 with
+    --working-copy in-place intentionally launch multiple reviewers in the
+    same checkout." Its own example runs it:
+    "ah review codebase --security-suite --working-copy in-place --jobs 2"
+    (specs/CLI/review.md:575).
+  - specs/Long-Horizon-Task-Execution.md:1560-1563@70a2eb2ca: "A user may
+    explicitly set concurrency above one for in-place review, but the
+    orchestrator must treat that as a deliberate shared-checkout mode".
+
+  Review-Plans.md must either (a) model an in-place stage honestly (no own
+  workspace, no inter-stage merge, a stop-on-first-failing-reviewer rule that
+  the flag-derived plan carries explicitly) and map `--jobs N` in-place to a
+  shared-checkout stage, or (b) state that plans retire the shared-checkout
+  mode and amend CLI/review.md and Long-Horizon-Task-Execution.md to match.
+  Today the three specs disagree and "the same plan written as flags ...
+  resolves to the same recorded plan" (Review-Plans.md:38-40) cannot hold for
+  the default invocation.
+
+* Evidence
+
+  Found by reading code at 70a2eb2ca; nothing was run.
+
+  - =git show origin/agents:specs/Code-Review-Agents/Review-Plans.md | sed -n 61,74p;107,114p=
+  - =git show origin/agents:specs/CLI/review.md | sed -n 108,116p=
+  - =git show origin/agents:specs/Long-Horizon-Task-Execution.md | sed -n 1560,1563p=
+  - =git show origin/agents:ah-lib/loops/review-fan-out.ts | sed -n 981,1006p;1184,1220p=
+  - =git show origin/agents:ah-lib/loops/review-isolation.ts | sed -n 180,212p=
+
+* Related
+
+  - specs/CLI/review-bench.md:20-24 (--plan refusal example)
+  - issues/2026-09-26-review-working-copy-default-documented-three-ways.org (the
+    in-place default this shape depends on)
+  - issues/2026-12-10-reviewer-coordination-promises-every-reviewer-its-own-cow-workspace-but-ah-review-defaults-to-a-shared-in-place-checkout.org
+    (the same in-place baseline, misstated in Reviewer-Coordination.md
+    RVB-AREQ11 and Long-Horizon-Task-Execution.md:755)
+
+* Confirmation
+
+  Not yet confirmed.
+
+  - Test idea (once plans exist): resolve `ah review codebase --working-copy
+    in-place --jobs 2 --dry-run` to its recorded plan; assert it is accepted
+    and records one shared-checkout stage, and that a default in-place run's
+    recorded plan carries the stop-on-failing-reviewer rule.

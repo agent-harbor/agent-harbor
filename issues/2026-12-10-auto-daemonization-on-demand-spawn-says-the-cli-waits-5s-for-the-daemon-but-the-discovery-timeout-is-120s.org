@@ -1,0 +1,48 @@
+#+TITLE: Auto-Daemonization § On-demand spawn says the CLI waits 5 s for a spawned daemon; the code and the same spec's § Discovery say 120 s
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/Auto-Daemonization.md, crates/ah-server/src/client.rs
+  :kind: contradiction
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Auto-Daemonization.md vs ah-server::client
+  :END:
+
+* Observed
+  specs/Auto-Daemonization.md § Daemon lifecycle → On-demand spawn, line 1050@0abed1535a:
+  "The CLI waits up to `wait_secs` (default 5s) for the PID file to appear and the control socket to accept a
+  connection, then proceeds."
+
+  The same spec, § Startup (lines 825 and 843–851@0abed1535a): "... wait for one (up to the discovery timeout,
+  120 s)" and "It defaults to 120 s. ... The environment variable `AH_DAEMON_DISCOVERY_TIMEOUT` overrides the
+  discovery timeout for every one of those waits".
+
+  Code: crates/ah-server/src/client.rs:105@0abed1535a, `DEFAULT_DAEMON_DISCOVERY_TIMEOUT = Duration::from_secs(120)`,
+  whose doc comment (lines 95–101) records that "the previous 5s default" was raised because a client that gave up
+  early failed to reach its own healthy daemon under load. `daemon_discovery_timeout()` (client.rs:163) is the
+  default `overall_timeout` of `DiscoveryOptions` (client.rs:256) used by every production caller
+  (`ah-cli/src/acp.rs:1320`, `rest_cli.rs:1489`, `tui.rs:3034`, `ah-tui/src/record.rs:5444`). There is no
+  `wait_secs` option (`rg -n wait_secs crates/ah-server/src` finds nothing).
+
+* Expected
+  One statement of the spawn readiness budget. The § On-demand spawn bullet should match § Startup and the code:
+  the discovery timeout, 120 s by default, overridable by `AH_DAEMON_DISCOVERY_TIMEOUT`.
+
+* Evidence
+  Inferred from reading at 0abed1535a; nothing was run. Read: specs/Auto-Daemonization.md lines 790–870 and
+  1021–1075; crates/ah-server/src/client.rs lines 95–260.
+
+  Re-checked at f358c1fb7f: still present.
+
+* Suggested direction
+  Fix the spec: replace "`wait_secs` (default 5s)" with a reference to the discovery timeout in § Startup.
+
+* Related
+  specs/Daemon-Hot-Upgrades.md:819 and :917 also state 120 s.
+
+* Confirmation
+  Not yet confirmed. Unit test in crates/ah-server/src/client.rs tests: with `AH_DAEMON_DISCOVERY_TIMEOUT` unset,
+  assert `resolve_daemon_discovery_timeout(|_| None) == Ok(Duration::from_secs(120))` (exact). All platforms. The
+  spec fix needs no test.

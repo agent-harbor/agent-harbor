@@ -12,7 +12,7 @@
 #   - preremove script stops and disables the service
 #   - tmux is declared as a hard dependency (deb: Depends, rpm: Requires)
 #   - zellij is declared as a soft dependency (deb: Recommends, rpm: Recommends)
-#   - zellij optdepends for Arch (SKIPPED - nfpm doesn't support optdepends)
+#   - zellij optdepends for Arch
 #
 # Usage:
 #   ./scripts/verify-m21-systemd-deps.sh --deb <path-to-deb>
@@ -34,7 +34,7 @@
 #   - verify_tmux_hard_dependency_rpm: .rpm declares Requires: tmux
 #   - verify_zellij_soft_dependency_deb: .deb declares Recommends: zellij
 #   - verify_zellij_soft_dependency_rpm: .rpm declares Recommends: zellij
-#   - verify_zellij_optdepends_arch: SKIPPED (nfpm doesn't support optdepends)
+#   - verify_zellij_optdepends_arch: zellij is an Arch optdepend
 
 set -euo pipefail
 
@@ -408,9 +408,13 @@ verify_arch_package() {
     test_fail "verify_tmux_hard_dependency_arch" "tmux not found in depend"
   fi
 
-  # Note: nfpm doesn't support optdepends for Arch packages, so we skip this check
-  # Arch users should install zellij manually if desired
-  test_skip "verify_zellij_optdepends_arch" "nfpm doesn't support optdepends"
+  # zellij is an optional dependency on Arch (optdepend), as every soft
+  # dependency is (specs/Packaging.md § System Dependencies).
+  if echo "${pkginfo}" | grep -q '^optdepend = zellij'; then
+    test_pass "verify_zellij_optdepends_arch"
+  else
+    test_fail "verify_zellij_optdepends_arch" "zellij not found in optdepend"
+  fi
 
   # Check that the systemd service file is in the package
   local contents

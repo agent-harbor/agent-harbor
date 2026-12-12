@@ -355,3 +355,42 @@ async fn a_proposal_no_visible_session_answers_is_not_listed() {
         "no session to list it on"
     );
 }
+
+/// The ledger's first computation is a change for the inbox only when it
+/// finds AREQs awaiting approval (`AreqLedgerService::refresh`): with a
+/// proposal in the workspace, the first computation wakes the inbox's
+/// readers. The order is explicit: the waiter is registered first, then the
+/// computation runs to its end, then the waiter is polled once. (The empty
+/// case, which wakes nobody, is `areq_ledger::wake_tests` in the library.)
+#[tokio::test]
+async fn test_a_first_ledger_with_a_proposal_wakes_the_inbox_readers() {
+    use futures::FutureExt as _;
+    let workspace = workspace();
+    propose(workspace.path(), "Wake the readers", "conv-wake");
+    let service = AreqLedgerService::with_roles(
+        AreqLedgerSettings {
+            workspace_root: Some(workspace.path().to_path_buf()),
+            ..Default::default()
+        },
+        roles(workspace.path()),
+    );
+    let signal = Arc::new(tokio::sync::Notify::new());
+    service.wake_on_change(Arc::clone(&signal));
+    let woken = signal.notified();
+    tokio::pin!(woken);
+    woken.as_mut().enable();
+
+    let ledger = service.refresh().await.expect("the ledger computes");
+    assert!(
+        ledger
+            .items
+            .iter()
+            .any(|item| item.stage == ah_rest_api_contract::areq_ledger::AreqStage::Proposed),
+        "the proposal is in the ledger: {:?}",
+        ledger.items
+    );
+    assert!(
+        woken.as_mut().now_or_never().is_some(),
+        "the first ledger with a proposal wakes the inbox's readers"
+    );
+}

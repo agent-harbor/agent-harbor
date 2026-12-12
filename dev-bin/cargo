@@ -145,6 +145,9 @@ case "$(cargo_subcommand "$@")" in
       # § "Development Mode"). `cargo test` runs no nextest setup script, so
       # this is where a hand-typed `cargo test` selects it.
       export AH_DEV_MODE=1
+      # And pins the interface locale, as scripts/run-test-suite.sh does
+      # (specs/Localization.md § Tests, "Pinned test locales").
+      export AH_LOCALE=en
       # For the same reason this is where a hand-typed `cargo test` is
       # refused while it inherits an installed Agent Harbor's variables, which
       # scripts/run-test-suite.sh unsets, as the nextest guard

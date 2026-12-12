@@ -1,0 +1,84 @@
+#+TITLE: auth.md says there is no Forbidden page, while the code has an admin-only denied panel that names no area and no one who can grant access
+# cspell:ignore invit
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =specs/Design-System/WebUI/auth.md= (page table, AUTH-1, AUTH-64, AUTH-103); =webui/app/src/components/platform/HostedAuthGate.tsx= (=HostedAuthDenied=, =HostedAuthGate=); =webui/app/src/components/platform/HostedOnlyRoute.tsx= (=HostedRouteUnavailable=)
+  :spec: =specs/Design-System/WebUI/auth.md= AUTH-64 (Forbidden (403)), the page table row "Not available / forbidden", AUTH-1 vs AUTH-103 (card surface)
+  :kind: stale
+  :severity: low
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  - A signed-in hosted user without the admin role who opens =/admin/*=
+    (=routes/admin.tsx:44=, =<HostedAuthGate requireAdmin>=) sees
+    =HostedAuthDenied= (=HostedAuthGate.tsx:33-60=, chosen at =:91-98=): a
+    card titled "Administrator access required", the sentence "Your current
+    account does not have permission to view the admin area." and a primary
+    "Back to Agent Harbor" link. So a forbidden page exists.
+  - =HostedRouteUnavailable= ("Not available on this server",
+    =HostedOnlyRoute.tsx:34-53=) is shown only when the deployment is not
+    hosted (=:55-63=), not for a 403.
+  - =HostedAuthDenied= covers the admin area only. Its copy is fixed to
+    "the admin area" and does not say who can grant access. No story
+    renders it (=git grep -n "HostedAuthDenied\|hosted-auth-denied"= over
+    the stories finds nothing).
+  - The sign-in card (=SignInShell.tsx:47-52=) is =SESSION_CARD_SURFACE=
+    (=border-bdr= on =bg-surface-elevated=) plus a shadow.
+
+  Severity: low. The brief misleads a reviewer about what exists; the existing
+  panel is close to AUTH-64 but generic copy is missing and nothing captures
+  it.
+
+* Expected
+
+  The brief contradicts the code in three places and itself in one:
+  - =auth.md:21= (page table): "Not available / forbidden | =HostedOnlyRoute= →
+    =HostedRouteUnavailable= | none".
+  - =auth.md:24-26=: "There is *no Forbidden page*: a =403= on =/admin/*= or
+    =/portal/*= in a non-hosted deployment renders =HostedRouteUnavailable=;
+    a hosted =403= has no dedicated page".
+  - =auth.md:222-225= AUTH-64: "A hosted user who lacks a role sees the same
+    card with heading "You don't have access to <area>", who can grant it
+    (organization admin), and a link back; (...) No page exists: "needs a
+    page and a story" (audit)."
+  - =auth.md:59-60= AUTH-1 says the card is "on =bg-surface-card= with
+    =border-bdr=", while =auth.md:278-280= AUTH-103 says
+    "=SESSION_CARD_SURFACE=: the structural hairline =border-bdr= on
+    =bg-surface-elevated=". The code follows AUTH-103.
+
+  Fix: the brief's table row and the =:24-26= paragraph name
+  =HostedAuthDenied= for a signed-in user without the role; AUTH-64 drops
+  "No page exists" and keeps the gaps (heading naming the area, who can
+  grant it, a story such as =pages-auth-forbidden--admin=); AUTH-1 says
+  =bg-surface-elevated=. The code gains the area name as a prop and the
+  "ask an organization admin" sentence.
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - =git show origin/agents:webui/app/src/components/platform/HostedAuthGate.tsx | sed -n 33,60p=.
+  - =git show origin/agents:specs/Design-System/WebUI/auth.md | sed -n 19,26p= and =sed -n 222,225p=.
+
+* Related
+
+  - ah-ds-a's auth.md stale issue (claim =auth.md:AUTH-1#auth-md-still-describes-the-device-invit=)
+    covers the other stale "today" sentences in auth.md (unmigrated pages,
+    button label colours, dark-only tones).
+  - =specs/Design-System/WebUI/spec-audit.md:365-370= (AUTH-63, AUTH-64)
+    also assumes no forbidden page; filed in the spec-audit.md stale issue
+    of 2026-12-10.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  - Test idea (inferred from source, not run): a story over =HostedAuthGate requireAdmin=
+    with a signed-in non-admin platform stand-in; assert the heading names
+    the area and the text names who can grant access.
