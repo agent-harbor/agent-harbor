@@ -227,6 +227,10 @@ const STRIPPED_ENV: &[(&str, Pinned)] = &[
 /// skipped).
 const DOTENV_FILE: &str = ".env";
 
+/// The most of a file in the launch home the adapter reads back (the
+/// runtime configuration it merges into). A real one is a few kilobytes.
+const HOME_FILE_MAX_BYTES: u64 = 16 * 1024 * 1024;
+
 /// The most of one `.env` file the launch guard reads. A real `.env` is a few
 /// kilobytes; a larger one is refused rather than read whole or checked only
 /// in part.
@@ -593,29 +597,140 @@ impl ZcodeAgent {
         }
     }
 
-    /// Write `contents` to `path` with owner-only permissions (the provider
-    /// file can hold an API key in plain text), creating its parent.
-    async fn write_private(path: &Path, contents: &[u8]) -> AgentResult<()> {
-        if let Some(parent) = path.parent() {
-            tokio::fs::create_dir_all(parent).await.map_err(|e| {
-                AgentError::ConfigCreationFailed(format!("Failed to create {parent:?}: {e}"))
-            })?;
+    /// Refuse `path` unless it lies inside the launch `home` without passing
+    /// through a symbolic link: the location-safety walk Agent Harbor's
+    /// managed-home delivery uses ([`keyed_files::unsafe_location`]).
+    ///
+    /// A launch home can be shared between sessions, and every agent that ran
+    /// in it could write it: a `.zcode` (or any directory below it, or the
+    /// file itself) replaced by a link to a file outside the home would
+    /// otherwise have the launcher, which runs outside the agent's sandbox,
+    /// read that file and overwrite it with the runtime configuration.
+    ///
+    /// [`keyed_files::unsafe_location`]: crate::agent_config::keyed_files::unsafe_location
+    fn refuse_unsafe_home_path(home: &Path, path: &Path) -> AgentResult<()> {
+        match crate::agent_config::keyed_files::unsafe_location(home, path) {
+            None => Ok(()),
+            Some(at) => Err(AgentError::ConfigurationError(format!(
+                "refusing to use {} for the ZCode launch: {} leaves the launch home {} or is a \
+                 symbolic link. Remove the link, or launch with a fresh home",
+                path.display(),
+                at.display(),
+                home.display()
+            ))),
         }
-        tokio::fs::write(path, contents).await.map_err(|e| {
-            AgentError::ConfigCreationFailed(format!("Failed to write {path:?}: {e}"))
+    }
+
+    /// Read the file at `path` inside the launch `home`, `None` when it does
+    /// not exist, after the location-safety walk
+    /// ([`Self::refuse_unsafe_home_path`]) and with `O_NOFOLLOW`, so a link
+    /// put in its place after the walk is not followed either. Only a regular
+    /// file of at most [`HOME_FILE_MAX_BYTES`] is read (a FIFO would block,
+    /// a device or a huge file would never end).
+    fn read_in_home(home: &Path, path: &Path) -> AgentResult<Option<Vec<u8>>> {
+        use std::io::Read as _;
+        Self::refuse_unsafe_home_path(home, path)?;
+        let failed = |e: std::io::Error| {
+            AgentError::ConfigCreationFailed(format!("Failed to read {path:?}: {e}"))
+        };
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let file = match options.open(path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(failed(e)),
+        };
+        if !file.metadata().map_err(failed)?.is_file() {
+            return Err(AgentError::ConfigurationError(format!(
+                "{path:?} is not a regular file"
+            )));
+        }
+        let mut bytes = Vec::new();
+        file.take(HOME_FILE_MAX_BYTES + 1).read_to_end(&mut bytes).map_err(failed)?;
+        if bytes.len() as u64 > HOME_FILE_MAX_BYTES {
+            return Err(AgentError::ConfigurationError(format!(
+                "{path:?} is larger than {HOME_FILE_MAX_BYTES} bytes"
+            )));
+        }
+        Ok(Some(bytes))
+    }
+
+    /// Write `contents` to `path` inside the launch `home` with owner-only
+    /// permissions (the provider file can hold an API key in plain text),
+    /// never through a symbolic link.
+    ///
+    /// The location-safety walk ([`Self::refuse_unsafe_home_path`]) runs
+    /// before and after the missing directories are created (each one by
+    /// one, mode `0700`, refusing a link in its place); the contents go to a
+    /// new file next to `path`, created with `O_CREAT | O_EXCL` (which never
+    /// follows a link) and mode `0600`, synced, and renamed over `path`: the
+    /// rename replaces a link put at `path` instead of writing through it, and
+    /// a reader sees the old file or the new one, never a partial write.
+    fn write_in_home(home: &Path, path: &Path, contents: &[u8]) -> AgentResult<()> {
+        use std::io::Write as _;
+        Self::refuse_unsafe_home_path(home, path)?;
+        let failed = |what: &str, at: &Path, e: std::io::Error| {
+            AgentError::ConfigCreationFailed(format!("Failed to {what} {at:?}: {e}"))
+        };
+        let parent = path.parent().ok_or_else(|| {
+            AgentError::ConfigurationError(format!("{path:?} has no parent directory"))
         })?;
+        let relative = parent.strip_prefix(home).map_err(|_| {
+            AgentError::ConfigurationError(format!("{path:?} is outside {home:?}"))
+        })?;
+        let mut dir = home.to_path_buf();
+        for component in relative.components() {
+            dir.push(component);
+            match std::fs::symlink_metadata(&dir) {
+                Ok(metadata) if metadata.is_dir() => continue,
+                Ok(_) => {
+                    return Err(AgentError::ConfigurationError(format!(
+                        "refusing to use {dir:?} for the ZCode launch: it is not a directory \
+                         (a symbolic link or a file)"
+                    )));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(failed("inspect", &dir, e)),
+            }
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt as _;
+                builder.mode(0o700);
+            }
+            match builder.create(&dir) {
+                Ok(()) => {}
+                // Created meanwhile: the next walk decides whether it is one.
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(failed("create", &dir, e)),
+            }
+        }
+        Self::refuse_unsafe_home_path(home, path)?;
+        let mut builder = tempfile::Builder::new();
+        builder.prefix(".ah-zcode-").suffix(".tmp");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-                .await
-                .map_err(|e| {
-                    AgentError::ConfigCreationFailed(format!(
-                        "Failed to restrict permissions of {path:?}: {e}"
-                    ))
-                })?;
+            builder.permissions(std::fs::Permissions::from_mode(0o600));
         }
+        let mut temp = builder.tempfile_in(parent).map_err(|e| failed("create a file in", parent, e))?;
+        temp.write_all(contents).map_err(|e| failed("write", temp.path(), e))?;
+        temp.as_file().sync_all().map_err(|e| failed("sync", temp.path(), e))?;
+        temp.persist(path).map_err(|e| failed("replace", path, e.error))?;
         Ok(())
+    }
+
+    /// [`Self::write_in_home`] off the async runtime.
+    async fn write_private(home: &Path, path: &Path, contents: &[u8]) -> AgentResult<()> {
+        let (home, path, contents) = (home.to_path_buf(), path.to_path_buf(), contents.to_vec());
+        tokio::task::spawn_blocking(move || Self::write_in_home(&home, &path, &contents))
+            .await
+            .map_err(|e| AgentError::ConfigCreationFailed(format!("The home write failed: {e}")))?
     }
 
     /// Prepare the launch home: the endpoint's `provider_config.json` and the
@@ -667,26 +782,33 @@ impl ZcodeAgent {
                 .filter(|k| !k.is_empty())
                 .unwrap_or(PLACEHOLDER_API_KEY);
             let provider = Self::provider_config_json(url, key, &Self::model(config));
-            Self::write_private(&home.join(PROVIDER_CONFIG), provider.to_string().as_bytes())
-                .await?;
+            Self::write_private(
+                home,
+                &home.join(PROVIDER_CONFIG),
+                provider.to_string().as_bytes(),
+            )
+            .await?;
         }
         let runtime_path = home.join(RUNTIME_CONFIG);
-        let existing = match tokio::fs::read(&runtime_path).await {
-            Ok(bytes) => Some(serde_json::from_slice(&bytes).map_err(|e| {
+        let read = {
+            let (home, runtime_path) = (home.clone(), runtime_path.clone());
+            tokio::task::spawn_blocking(move || Self::read_in_home(&home, &runtime_path))
+                .await
+                .map_err(|e| {
+                    AgentError::ConfigCreationFailed(format!("The home read failed: {e}"))
+                })??
+        };
+        let existing = match read {
+            Some(bytes) => Some(serde_json::from_slice(&bytes).map_err(|e| {
                 AgentError::ConfigurationError(format!("{runtime_path:?} is not valid JSON: {e}"))
             })?),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => {
-                return Err(AgentError::ConfigCreationFailed(format!(
-                    "Failed to read {runtime_path:?}: {e}"
-                )));
-            }
+            None => None,
         };
         let activity = config.activity_cmd.as_deref().map(crate::snapshot::build_snapshot_command);
         let snapshot = config.snapshot_cmd.as_deref().map(crate::snapshot::build_snapshot_command);
         let hooks = Self::hook_events_json(activity.as_deref(), snapshot.as_deref());
         let runtime = Self::runtime_config_json(existing, &config.mcp_servers, hooks)?;
-        Self::write_private(&runtime_path, runtime.to_string().as_bytes()).await
+        Self::write_private(home, &runtime_path, runtime.to_string().as_bytes()).await
     }
 
     /// True when `name` is one of the variables a launch never inherits.
