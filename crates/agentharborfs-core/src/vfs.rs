@@ -455,6 +455,50 @@ pub(crate) struct Handle {
     pub owner: u32,
 }
 
+/// Who owns the entry a directory operation removes or renames, and what it
+/// is: all the sticky rule of [`FsCore::check_dir_permissions_for`] asks of
+/// it. In a directory with `S_ISVTX` set, only the owner of the entry or of
+/// the directory, or a privileged process, may remove or rename an entry
+/// (POSIX `unlink(2)`, `EACCES`/`EPERM`, after XBD "Directory Protection":
+/// <https://pubs.opengroup.org/onlinepubs/9799919799/functions/unlink.html>).
+///
+/// Taken from the branch's node for an object of the branch, and for an
+/// object only the lower layer has from that layer's attributes: the owner
+/// `stat` reports for it, which an interposed copy-up keeps
+/// ([`FsCore::register_lower_copyup_node`]).
+#[derive(Clone, Copy, Debug)]
+struct EntryOwner {
+    uid: u32,
+    /// `dir`, `file` or `symlink`, for the sticky trace.
+    kind: &'static str,
+}
+
+impl EntryOwner {
+    fn of_node(node: &Node) -> Self {
+        EntryOwner {
+            uid: node.uid,
+            kind: match node.kind {
+                NodeKind::Directory { .. } => "dir",
+                NodeKind::File { .. } => "file",
+                NodeKind::Symlink { .. } => "symlink",
+            },
+        }
+    }
+
+    fn of_lower(attrs: &Attributes) -> Self {
+        EntryOwner {
+            uid: attrs.uid,
+            kind: if attrs.is_symlink {
+                "symlink"
+            } else if attrs.is_dir {
+                "dir"
+            } else {
+                "file"
+            },
+        }
+    }
+}
+
 #[cfg(test)]
 impl Node {
     /// A file object with one empty default stream, for tests of the object
@@ -3549,6 +3593,19 @@ impl FsCore {
         dir_id: NodeId,
         child: Option<&Node>,
     ) -> FsResult<()> {
+        self.check_dir_permissions_for(scope, pid, dir_id, child.map(EntryOwner::of_node))
+    }
+
+    /// [`Self::check_dir_permissions`] for an entry known by its owner
+    /// ([`EntryOwner`]): one the branch has no node for, which only the
+    /// lower layer has.
+    fn check_dir_permissions_for(
+        &self,
+        scope: impl Into<crate::node_tables::Scope> + Copy,
+        pid: &PID,
+        dir_id: NodeId,
+        child: Option<EntryOwner>,
+    ) -> FsResult<()> {
         if !self.config.security.enforce_posix_permissions {
             return Ok(());
         }
@@ -3560,23 +3617,15 @@ impl FsCore {
             return Err(FsError::AccessDenied);
         }
 
-        if let Some(child_node) = child {
+        if let Some(child) = child {
             let sticky = (dir_node.mode & platform::S_ISVTX) != 0;
             let should_log = sticky && user.uid != 0;
             let should_deny =
-                sticky && user.uid != 0 && user.uid != dir_node.uid && user.uid != child_node.uid;
+                sticky && user.uid != 0 && user.uid != dir_node.uid && user.uid != child.uid;
 
             if should_log {
                 let action = if should_deny { "deny" } else { "allow" };
-                self.log_sticky_event(
-                    pid,
-                    dir_id,
-                    &dir_node,
-                    Some(child_node),
-                    user.uid,
-                    action,
-                    None,
-                );
+                self.log_sticky_event(pid, dir_id, &dir_node, Some(child), user.uid, action, None);
             }
 
             if should_deny {
@@ -3667,7 +3716,7 @@ impl FsCore {
             pid,
             dir_id,
             &dir_node,
-            Some(child),
+            Some(EntryOwner::of_node(child)),
             user.uid,
             decision,
             None,
@@ -3686,7 +3735,7 @@ impl FsCore {
         pid: &PID,
         dir_id: NodeId,
         dir_node: &Node,
-        child: Option<&Node>,
+        child: Option<EntryOwner>,
         user_uid: u32,
         tag: &str,
         extra: Option<String>,
@@ -3703,12 +3752,8 @@ impl FsCore {
             .path_for_node(pid, dir_id)
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|| format!("inode:{}", dir_id.0));
-        let child_uid = child.map(|node| node.uid);
-        let child_kind = child.map(|node| match node.kind {
-            NodeKind::Directory { .. } => "dir",
-            NodeKind::File { .. } => "file",
-            NodeKind::Symlink { .. } => "symlink",
-        });
+        let child_uid = child.map(|child| child.uid);
+        let child_kind = child.map(|child| child.kind);
         let child_uid_str = child_uid.map(|uid| uid.to_string()).unwrap_or_else(|| "-".to_string());
         let child_kind_str = child_kind.unwrap_or("-");
 
@@ -13086,11 +13131,15 @@ impl FsCore {
     }
 
     /// Decide what [`FsCore::rmdir`] does to remove `path`, or why it
-    /// refuses, without changing anything. Returns the path with the
-    /// branch's links expanded, which is the one the removal acts on.
+    /// refuses, changing nothing the branch shows. Returns the path with
+    /// the branch's links expanded, which is the one the removal acts on.
     ///
     /// Every refusal `rmdir` can give is made here, so [`FsCore::check_rmdir`]
-    /// answers as `rmdir` would.
+    /// answers as `rmdir` would. A directory only the lower layer has is
+    /// judged as `unlink` judges such a file, by the directory that holds
+    /// it, which that copies up when the lower layer alone has it too
+    /// ([`Self::check_lower_object_removal`]; `check_rmdir_in_branch` copies
+    /// up the directory it judges itself).
     fn plan_rmdir(&self, pid: &PID, path: &Path) -> FsResult<(PathBuf, RmdirPlan)> {
         let nscope = self.branch_for_process(pid);
         // Links in the branch are followed before classification (M2).
@@ -13192,17 +13241,22 @@ impl FsCore {
                             // target holds does not count.
                             let is_link = attrs.is_symlink;
                             if is_link && self.lower_link_kind(path).is_directory() {
+                                self.check_lower_object_removal(nscope, pid, path, &attrs)?;
                                 return Ok((expanded.clone(), RmdirPlan::LowerLink));
                             }
                             // A plain directory only the lower layer has is
                             // removed only when empty in the branch's view:
                             // every lower entry whited out, nothing created
-                            // in the branch under it.
+                            // in the branch under it. Then, as a directory
+                            // of the branch is (above), only by a caller
+                            // that may remove its name: until 2026-12-12
+                            // nothing asked.
                             if attrs.is_dir && !is_link {
                                 let branch_id = self.branch_for_process(pid);
                                 if self.branch_directory_has_entries(branch_id, path, None)? {
                                     return Err(FsError::DirectoryNotEmpty);
                                 }
+                                self.check_lower_object_removal(nscope, pid, path, &attrs)?;
                                 return Ok((expanded.clone(), RmdirPlan::LowerDir));
                             }
                         }
@@ -14868,11 +14922,19 @@ impl FsCore {
                 Ok(())
             }
             Err(FsError::NotFound) => {
-                // File not in upper layer — record a whiteout if it exists
-                // in lower, once the caller may remove names from the
-                // directory that holds it, as for a file of the branch.
-                if self.lower_stat_in_branch(nscope, path).is_ok() {
-                    self.check_lower_object_removal(nscope, pid, path)?;
+                // Not in the upper layer: an object only the lower layer has
+                // is removed as one of the branch is. A directory is not
+                // `unlink`'s to remove, as a directory node is not (above;
+                // `unlink_in_branch`): until 2026-12-12 it was whited out
+                // here, and with it everything below it, whatever the
+                // directories there allow and however full they are. A file
+                // is whited out once the caller may remove its name from
+                // the directory that holds it.
+                if let Ok(attrs) = self.lower_stat_in_branch(nscope, path) {
+                    if attrs.is_dir && !attrs.is_symlink {
+                        return Err(FsError::IsADirectory);
+                    }
+                    self.check_lower_object_removal(nscope, pid, path, &attrs)?;
                     self.record_whiteout(pid, path);
                     return Ok(());
                 }
@@ -17082,7 +17144,7 @@ impl FsCore {
                             pid,
                             src_parent_id,
                             &dir_node,
-                            Some(&src_node),
+                            Some(EntryOwner::of_node(&src_node)),
                             user.uid,
                             "cross_parent_probe",
                             extra,
@@ -17936,7 +17998,7 @@ impl FsCore {
                 if attrs.is_dir && !attrs.is_symlink {
                     return Err(FsError::IsADirectory);
                 }
-                self.check_lower_object_removal(branch, pid, path)?;
+                self.check_lower_object_removal(branch, pid, path, &attrs)?;
                 self.branch_object_left(branch, path, None);
                 #[cfg(feature = "events")]
                 self.emit_event(EventKind::Removed {
@@ -17992,32 +18054,42 @@ impl FsCore {
     }
 
     /// May `pid` remove from `branch`'s view the lower layer's object at
-    /// `path`, which the branch has no node for? The check a removal of the
-    /// branch's own object makes ([`Self::check_dir_permissions`]): search on
-    /// every directory above it, and write and search on the one that holds
-    /// its name (POSIX `unlink(2)`, `EACCES`:
-    /// <https://pubs.opengroup.org/onlinepubs/9799919799/functions/unlink.html>).
+    /// `path`, which the branch has no node for and the lower layer
+    /// describes as `attrs`? The check a removal of the branch's own object
+    /// makes ([`Self::check_dir_permissions`]): search on every directory
+    /// above it, write and search on the one that holds its name, and in a
+    /// sticky directory, that the caller owns the object or the directory
+    /// (POSIX `unlink(2)` and `rmdir(2)`, `EACCES`/`EPERM`:
+    /// <https://pubs.opengroup.org/onlinepubs/9799919799/functions/unlink.html>,
+    /// <https://pubs.opengroup.org/onlinepubs/9799919799/functions/rmdir.html>).
     ///
     /// The directory is copied up first when only the lower layer has it,
     /// as a create in it copies it up, so it is judged by the node the
     /// branch serves for it: the lower directory's mode, owned as copy-up
-    /// owns it ([`Self::copy_up_from_lower_in_branch`]). The object itself
-    /// is not copied up, which would copy its bytes only to drop them; the
-    /// sticky rule cannot refuse it either way, since copy-up makes an
-    /// object the caller does not own the caller's.
+    /// owns it ([`Self::copy_up_lower_object_in_branch`]). The object itself
+    /// is not copied up, which would copy its bytes only to drop them: the
+    /// sticky rule takes its owner from `attrs`, the one `stat` reports for
+    /// it and an interposed copy-up keeps ([`EntryOwner::of_lower`]).
     ///
-    /// Until 2026-12-12 [`Self::unlink`] and [`Self::unlink_in_branch`]
-    /// whited such an object out with no check at all: a process could
-    /// remove a workspace file from its view, and from what its branch
-    /// hands back, in a directory it may not write or search.
-    fn check_lower_object_removal(&self, branch: BranchId, pid: &PID, path: &Path) -> FsResult<()> {
+    /// Until 2026-12-12 [`Self::unlink`], [`Self::unlink_in_branch`] and
+    /// [`Self::rmdir`] whited such an object out with no check at all: a
+    /// process could remove a workspace file or directory from its view,
+    /// and from what its branch hands back, in a directory it may not write
+    /// or search, or in a sticky one from another user.
+    fn check_lower_object_removal(
+        &self,
+        branch: BranchId,
+        pid: &PID,
+        path: &Path,
+        attrs: &Attributes,
+    ) -> FsResult<()> {
         if !self.config.security.enforce_posix_permissions {
             return Ok(());
         }
         let parent = path.parent().ok_or(FsError::InvalidArgument)?;
         self.copy_up_lower_object_in_branch(branch, pid, parent)?;
         let (parent_id, _) = self.resolve_path_impl(branch, parent, self.user_for_process(pid))?;
-        self.check_dir_permissions(branch, pid, parent_id, None)
+        self.check_dir_permissions_for(branch, pid, parent_id, Some(EntryOwner::of_lower(attrs)))
     }
 
     /// Give `branch` a node of its own for the lower-layer object at `path`
