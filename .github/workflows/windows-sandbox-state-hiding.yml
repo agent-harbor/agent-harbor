@@ -1,6 +1,6 @@
 # Copyright 2026 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
-# cspell:words LASTEXITCODE vswhere
+# cspell:words bindgen libclang LASTEXITCODE platlib vswhere winfsp
 
 name: Windows sandbox state hiding
 
@@ -64,8 +64,9 @@ jobs:
     name: Windows sandbox | state hiding
     runs-on: [self-hosted, windows, x64]
     # Windows capacity is scarce; bound a hung run instead of holding a runner.
-    # A cold build of the test crates takes about 30 minutes.
-    timeout-minutes: 90
+    # A cold build of the test crates takes 30 to 65 minutes (65 after a
+    # toolchain change, run 48995976085), and the end-to-end suite about 5.
+    timeout-minutes: 150
     steps:
       - name: Generate token for internal submodules
         id: submodule-token
@@ -183,13 +184,15 @@ jobs:
   # exclude ah-cli (ci.yml), so its Windows branch is type-checked here. The
   # Reprobuild dev environment timed out on these runners (runs 48899944890,
   # 48928603218, 48953734173), so this job uses the same plain toolchain as the
-  # state-hiding job plus the one tool ah-cli's build needs that the runner
-  # lacks: a Windows Perl for the vendored OpenSSL (which builds with no-asm
-  # when nasm is absent). Strawberry Perl's portable build, pinned by SHA-256.
+  # state-hiding job plus the two tools ah-cli's build needs that the runner
+  # lacks, each pinned by SHA-256: a Windows Perl for the vendored OpenSSL
+  # (which builds with no-asm when nasm is absent) and libclang for the
+  # winfsp-sys bindings.
   ah-cli-check:
     name: Windows sandbox | ah agent start compiles (ah-cli type check)
     runs-on: [self-hosted, windows, x64]
-    timeout-minutes: 120
+    # A cold type check of ah-cli's dependency tree takes over an hour.
+    timeout-minutes: 200
     steps:
       - name: Generate token for internal submodules
         id: submodule-token
@@ -293,6 +296,24 @@ jobs:
           # Only perl\bin: the bundle's c\bin (a MinGW toolchain) must not
           # shadow MSVC.
           (Join-Path $dir 'perl\bin') | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+      # winfsp-sys generates its bindings with bindgen, which loads libclang.
+      # The libclang wheel on PyPI ships libclang.dll alone; pinned by SHA-256.
+      - name: Install a pinned libclang (winfsp-sys bindings)
+        shell: pwsh
+        env:
+          LIBCLANG_URL: https://files.pythonhosted.org/packages/0b/2d/3f480b1e1d31eb3d6de5e3ef641954e5c67430d5ac93b7fa7e07589576c7/libclang-18.1.1-py2.py3-none-win_amd64.whl
+          LIBCLANG_SHA256: 4dd2d3b82fab35e2bf9ca717d7b63ac990a3519c7e312f19fa8e86dcc712f7fb
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP 'libclang.zip'
+          $dir = Join-Path $env:RUNNER_TEMP 'libclang'
+          Invoke-WebRequest -Uri $env:LIBCLANG_URL -OutFile $zip
+          $got = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLowerInvariant()
+          if ($got -ne $env:LIBCLANG_SHA256) { throw "libclang checksum mismatch: $got" }
+          Expand-Archive -Path $zip -DestinationPath $dir -Force
+          $native = Join-Path $dir 'libclang-18.1.1.data\platlib\clang\native'
+          if (-not (Test-Path (Join-Path $native 'libclang.dll'))) { throw "libclang.dll not in the wheel" }
+          "LIBCLANG_PATH=$native" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: ah agent start's Windows launch compiles (type check)
         shell: pwsh
