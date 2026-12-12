@@ -1,0 +1,138 @@
+#+TITLE: URL user information repeated without its scheme is kept when the operation was never given the URL (security)
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-12
+  :observed_in: agent-harbor @ 4165dcb12a
+  :area: crates/ah-project-materializer/src/redact.rs (=redact_userinfo=, =url_strings=); crates/ah-reprobuild-materializer/src/lib.rs (=resolve_unredacted=: =repro.catalog= and =repro.resolve_set=, whose errors come before a project's report)
+  :spec: specs/Workspace-Repositories.md § Project materializer protocol (the error paragraph)
+  :kind: defect
+  :severity: low
+  :class: security
+  :source: SEC-664, follow-up of claude/redact-url-userinfo-4o1l7r (c145610812, 792316399d, 91cfa4a2bc), 2026-12-12
+  :END:
+
+* Observed
+
+  =redact_userinfo(text, urls)= removes the user information of each URL of
+  =urls= wherever =text= repeats it, and of each URL =text= quotes as
+  =scheme://…= up to the next whitespace. Text that repeats the user
+  information of a URL that is in neither keeps it: written without its
+  scheme, as ssh does (=user:token@host: Permission denied=) and Git does for
+  =git://= (=unable to look up user:token@host=), or cut at a space in its
+  password.
+
+  Since 91cfa4a2bc each site passes the URLs it holds, but a diagnostic can
+  name a URL the site never held. In the Reprobuild adapter, a
+  =repro ws projects resolve <project>= that fails (=status= =error= or
+  =conflict=, or the command failing with stderr) reports none of that
+  project's fetch URLs, so =declared_urls= holds only those of the projects
+  resolved before it; =repro ws projects list= (=catalog=) runs before any is
+  known. The serve path holds only the request's URLs, so an adapter's error
+  about a URL the adapter found itself depends on the adapter's own
+  redaction.
+
+* Expected
+
+  No error carries the user information of a URL in any form a diagnostic
+  writes it, whether or not the operation was given the URL.
+
+* Evidence
+
+  - =redact.rs=: the fragments to remove come from =urls= and from the
+    =scheme://= quotes of =text=, nothing else.
+  - =ah-reprobuild-materializer/src/lib.rs=: =declared_urls= grows only after
+    =repro.resolve_set= returns a report.
+
+* Confirmation
+
+  Confirmed at 4165dcb12a: both tests below fail on the leak. The unit test
+  gets =project b does not resolve (error): user:<secret>@host: Permission
+  denied (publickey).= back unchanged; the Reprobuild test, whose only
+  project does not resolve with that diagnostic, gets it in the
+  =invalid-membership= refusal.
+
+  #+begin_src diff
+  diff --git a/crates/ah-project-materializer/tests/scheme_less_userinfo_redaction.rs b/crates/ah-project-materializer/tests/scheme_less_userinfo_redaction.rs
+  new file mode 100644
+  index 0000000000..eff95c55d9
+  --- /dev/null
+  +++ b/crates/ah-project-materializer/tests/scheme_less_userinfo_redaction.rs
+  @@ -0,0 +1,17 @@
+  +// Copyright 2026 Schelling Point Labs Inc
+  +// SPDX-License-Identifier: AGPL-3.0-only
+  +
+  +//! SEC-664 follow-up: the user information of a URL the operation was never
+  +//! given goes where a message repeats it without its scheme.
+  +
+  +use ah_project_materializer::redact::redact_userinfo;
+  +
+  +/// A URL the operation was never given, repeated without its scheme as ssh
+  +/// does.
+  +#[test]
+  +fn a_scheme_less_echo_of_a_url_never_given_loses_its_userinfo() {
+  +    let message =
+  +        "project b does not resolve (error): user:secret@host: Permission denied (publickey).";
+  +    let redacted = redact_userinfo(message, &[]);
+  +    assert!(!redacted.contains("secret"), "{redacted}");
+  +}
+  #+end_src
+
+  #+begin_src diff
+  diff --git a/crates/ah-reprobuild-materializer/tests/url_userinfo_redaction.rs b/crates/ah-reprobuild-materializer/tests/url_userinfo_redaction.rs
+  index c665ac79b1..e847f6dcc4 100644
+  --- a/crates/ah-reprobuild-materializer/tests/url_userinfo_redaction.rs
+  +++ b/crates/ah-reprobuild-materializer/tests/url_userinfo_redaction.rs
+  @@ -317,3 +317,24 @@ fn a_failed_materialize_never_reports_the_plan_url_userinfo() {
+           ),
+       }
+   }
+  +
+  +/// SEC-664 follow-up: the only project does not resolve, with a diagnostic
+  +/// that repeats the user information of an ssh URL it never reported.
+  +#[test]
+  +fn an_ssh_echo_of_an_unreported_url_never_reports_its_userinfo() {
+  +    let mut log = TestLog::new("an_ssh_echo_of_an_unreported_url_never_reports_its_userinfo");
+  +    let fixture = Fixture::with_reports(&[(
+  +        "a",
+  +        json!({
+  +            "schema": RESOLVE_SCHEMA,
+  +            "status": "error",
+  +            "error": "cannot fetch lib: user:secret@host: Permission denied (publickey).",
+  +        }),
+  +    )]);
+  +    check_refusal(
+  +        &mut log,
+  +        &fixture,
+  +        ErrorCode::InvalidMembership,
+  +        &["cannot fetch lib: host: Permission denied"],
+  +    );
+  +}
+  #+end_src
+
+* Suggested direction
+
+  Each option has a price:
+
+  - Give the adapter every fetch URL before anything can fail: the fetch
+    URLs of every repo fragment of the metadata revision (=repos/=), read
+    through =repro= before the projects are resolved, and passed with the
+    others.
+  - Recognize a scheme-less =user:password@host= in =redact_userinfo=
+    itself (a password of four characters or more before =@= and a host):
+    it would also cut e-mail-like text, the kind of price the helper's
+    documentation names for its other rules.
+  - Have Reprobuild leave the user information out of its own diagnostics
+    (a Reprobuild change, filed there).
+
+* Related
+
+  - SEC-664: =claude/redact-url-userinfo-4o1l7r= (c145610812, 792316399d,
+    91cfa4a2bc) redacts the serve path's error responses, the Reprobuild
+    adapter's errors and the credential broker's log line through
+    =ah_project_materializer::redact::redact_userinfo=, given the URLs each
+    site holds; =specs/Workspace-Repositories.md= states it in the error
+    paragraph of § "Project materializer protocol".
+  - =issues/2026-12-12-the-preparer-surfaces-a-materializers-error-text-and-stderr-with-url-user-information.org=
+  - =issues/2026-12-12-a-password-with-a-space-and-a-quote-or-backslash-is-kept-where-a-message-echoes-its-url-escaped.org=

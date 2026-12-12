@@ -1,0 +1,142 @@
+#+TITLE: The preparer surfaces a materializer's error text and stderr with URL user information (security)
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-12
+  :observed_in: agent-harbor @ 4165dcb12a
+  :area: crates/ah-project-materializer/src/client.rs (=interpret= 492-522: =Error::Refused= 508, the =UnsupportedProtocolVersion= context 501-505, =Error::Exited= 511-515, =MalformedResponse= 518-521; =parse_response= 526-572: =Exited= 537-541, =SchemaViolation= 571; =RawOutput::stderr_excerpt= 216); crates/ah-project-materializer/src/error.rs (45, 75, 85, 93)
+  :spec: specs/Workspace-Repositories.md § Project materializer protocol (the error paragraph)
+  :kind: defect
+  :severity: medium
+  :class: security
+  :source: SEC-664, follow-up of claude/redact-url-userinfo-4o1l7r (c145610812, 792316399d, 91cfa4a2bc), 2026-12-12
+  :END:
+
+* Observed
+
+  The preparer's client turns what a materializer printed into a
+  =ProjectMaterializerError=, and these variants carry text the materializer
+  wrote, as it wrote it:
+
+  - =Refused= (=client.rs= 508, =error.rs= 45): the error response's
+    =message=; =UnsupportedProtocolVersion= (501-505) quotes it in =context=;
+  - =Exited= (511-515 and 537-541, =error.rs= 75): the last 4000 bytes of
+    stderr (=RawOutput::stderr_excerpt=, 216);
+  - =MalformedResponse= (518-521, =error.rs= 85) and =SchemaViolation= (571,
+    =error.rs= 93): serde's and the schema's refusals of the result, which
+    quote its values, a plan's repository URLs among them.
+
+  None of it passes through =redact_userinfo=. An adapter built on
+  =adapter::serve= redacts its error responses since c145610812, but not its
+  stderr (Git's and ssh's own diagnostics, a panic message), and a
+  materializer not built on =serve= (a workspace may name any program)
+  answers with whatever it writes. A repository URL with a credential
+  (=https://user:token@host/…=) in that text reaches the preparer's errors,
+  and from them its logs and the session's records.
+
+* Expected
+
+  Every text the preparer surfaces from a materializer passes through
+  =ah_project_materializer::redact::redact_userinfo=, given the URLs of the
+  request it sent (=redact::url_strings= of the request document, its
+  =config= included), before the error is returned, logged or stored: the
+  refusal's message and the =UnsupportedProtocolVersion= context, the stderr
+  excerpt, and the malformed-response and schema-violation texts. The error
+  paragraph of =specs/Workspace-Repositories.md= § "Project materializer
+  protocol" names the preparer side beside the adapter side.
+
+* Evidence
+
+  - =client.rs= 492-522 (=interpret=) and 526-572 (=parse_response=) at
+    4165dcb12a call no redaction; =error.rs= 45, 75, 85 and 93 write the
+    carried text into the error's =Display=.
+
+* Confirmation
+
+  Confirmed at 4165dcb12a: both tests below fail, each on the leak (the
+  secret replaced by =<secret>= here):
+
+  - =resolve failed (exit status: 128) without a protocol response; stderr:
+    fatal: unable to access 'https://user:<secret>@host/repo/': Could not
+    resolve host: host=
+  - =resolve refused by the materializer: resolve-failed: git fetch --
+    https://user:<secret>@host/repo failed=
+
+  #+begin_src diff
+  diff --git a/crates/ah-project-materializer/tests/preparer_url_userinfo_redaction.rs b/crates/ah-project-materializer/tests/preparer_url_userinfo_redaction.rs
+  new file mode 100644
+  index 0000000000..08b67c7f11
+  --- /dev/null
+  +++ b/crates/ah-project-materializer/tests/preparer_url_userinfo_redaction.rs
+  @@ -0,0 +1,48 @@
+  +// Copyright 2026 Schelling Point Labs Inc
+  +// SPDX-License-Identifier: AGPL-3.0-only
+  +
+  +//! SEC-664 follow-up: the preparer surfaces no URL user information from a
+  +//! materializer's error text or stderr.
+  +
+  +use ah_project_materializer::client::{RawOutput, interpret};
+  +use ah_project_materializer::protocol::Operation;
+  +use serde_json::{Value, json};
+  +
+  +/// A materializer that exits without a response: the preparer's error quotes
+  +/// its stderr, where Git quoted the URL.
+  +#[test]
+  +fn the_preparer_never_surfaces_stderr_userinfo() {
+  +    let raw = RawOutput {
+  +        code: Some(128),
+  +        status: "exit status: 128".to_string(),
+  +        stdout: Vec::new(),
+  +        stderr: b"fatal: unable to access 'https://user:secret@host/repo/': Could not resolve host: host"
+  +            .to_vec(),
+  +        isolation: None,
+  +    };
+  +    let error = interpret::<Value>(Operation::Resolve, &raw).expect_err("no response");
+  +    assert!(!error.to_string().contains("secret"), "{error}");
+  +}
+  +
+  +/// A materializer not built on `serve` refuses with its own text: the
+  +/// preparer's error quotes it as written.
+  +#[test]
+  +fn the_preparer_never_surfaces_refusal_userinfo() {
+  +    let response = json!({
+  +        "protocol_version": 1,
+  +        "operation": "resolve",
+  +        "error": {
+  +            "code": "resolve-failed",
+  +            "message": "git fetch -- https://user:secret@host/repo failed",
+  +        },
+  +    });
+  +    let raw = RawOutput {
+  +        code: Some(1),
+  +        status: "exit status: 1".to_string(),
+  +        stdout: response.to_string().into_bytes(),
+  +        stderr: Vec::new(),
+  +        isolation: None,
+  +    };
+  +    let error = interpret::<Value>(Operation::Resolve, &raw).expect_err("a refusal");
+  +    assert!(!error.to_string().contains("secret"), "{error}");
+  +}
+  #+end_src
+
+* Suggested direction
+
+  One redaction at the client boundary: =invoke= and =invoke_raw= hold the
+  request, so they collect its URLs once and hand them to =interpret= and
+  =parse_response=, which redact each text above before they build the error
+  (or one =ProjectMaterializerError::redacted(self, urls)= over those
+  variants). The stderr is redacted whole before =stderr_excerpt= cuts it: a
+  cut through =https://user:token@…= leaves text that no longer quotes a URL.
+  The tests above become =tests/preparer_url_userinfo_redaction.rs=.
+
+* Related
+
+  - SEC-664: =claude/redact-url-userinfo-4o1l7r= (c145610812, 792316399d,
+    91cfa4a2bc) redacts the serve path's error responses, the Reprobuild
+    adapter's errors and the credential broker's log line through
+    =ah_project_materializer::redact::redact_userinfo=, given the URLs each
+    site holds; =specs/Workspace-Repositories.md= states it in the error
+    paragraph of § "Project materializer protocol".
+  - =issues/2026-12-12-url-user-information-repeated-without-its-scheme-is-kept-when-the-operation-was-never-given-the-url.org=
+  - =issues/2026-12-12-a-password-with-a-space-and-a-quote-or-backslash-is-kept-where-a-message-echoes-its-url-escaped.org=
