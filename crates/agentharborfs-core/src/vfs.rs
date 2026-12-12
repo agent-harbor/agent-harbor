@@ -5116,7 +5116,8 @@ impl FsCore {
     ///   adapter's spec asks of a value the core refuses: the empty name,
     ///   `.` and `..`, and a name that holds `/` or NUL. A filename is made
     ///   of any bytes but those two
-    ///   (<https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/V1_chap03.html#tag_03_170>),
+    ///   (POSIX.1-2024 § 3.146 Filename,
+    ///   <https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/V1_chap03.html#tag_03_146>),
     ///   and a NUL in a UTF-8 name would let it spell the key of another.
     ///
     /// Until 2026-12-12 a name that is not UTF-8 was keyed by its
