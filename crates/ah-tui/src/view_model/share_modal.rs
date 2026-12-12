@@ -27,6 +27,8 @@
 //! on the [`AgentSessionViewModel`](super::AgentSessionViewModel), rendered as a
 //! centered overlay, and takes priority over timeline input while present.
 
+use crate::l10n::tr;
+use ah_l10n::t;
 use ah_rest_api_contract::sharing::{
     MintShareRequest, MintShareResponse, ShareGrant, ShareListResponse, ShareMode, ShareScope,
 };
@@ -100,13 +102,14 @@ impl ShareTtl {
         ShareTtl::NoExpiry,
     ];
 
-    pub fn label(self) -> &'static str {
-        match self {
-            ShareTtl::OneHour => "1 hour",
-            ShareTtl::TwentyFourHours => "24 hours",
-            ShareTtl::SevenDays => "7 days",
-            ShareTtl::NoExpiry => "no expiry",
-        }
+    pub fn label(self) -> String {
+        let msg = match self {
+            ShareTtl::OneHour => t!("1 hour", ctx = "share link expiry"),
+            ShareTtl::TwentyFourHours => t!("24 hours", ctx = "share link expiry"),
+            ShareTtl::SevenDays => t!("7 days", ctx = "share link expiry"),
+            ShareTtl::NoExpiry => t!("no expiry", ctx = "share link expiry"),
+        };
+        tr(&msg)
     }
 
     /// Resolve to an absolute `expires_at` (unix epoch seconds) relative to
@@ -318,7 +321,8 @@ impl ShareModalViewModel {
     /// mint). The grant is inserted at the front of the active-link list.
     pub fn apply_minted(&mut self, response: MintShareResponse) {
         self.last_permalink = Some(response.permalink.clone());
-        self.status = Some(format!("copied {}", response.permalink));
+        let permalink = &response.permalink;
+        self.status = Some(tr(&t!("copied {$permalink}", ctx = "share link status")));
         // Keep the active-link list coherent so the footer badge and Manage page
         // reflect the new grant immediately.
         self.links.retain(|g| g.id != response.grant.id);
@@ -442,10 +446,9 @@ impl ShareModalViewModel {
                 // Picking "Anyone with the link" requires an explicit confirm.
                 if self.scope == ShareScope::AnyoneWithLink && !self.confirm_anyone {
                     self.confirm_anyone = true;
-                    self.status = Some(
+                    self.status = Some(tr(&t!(
                         "Anyone with the link can open this session — press Enter again to confirm"
-                            .to_string(),
-                    );
+                    )));
                     return None;
                 }
                 Some(ShareModalIntent::CopyRequested)
