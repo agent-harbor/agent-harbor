@@ -439,6 +439,10 @@ impl AgentSoftware {
             AgentSoftware::Goose,
             AgentSoftware::Qwen,
             AgentSoftware::Copilot,
+            // SAC-M15 (`specs/Credential-Automation.md` CRED-AREQ14): a Meta
+            // API key (`add`) or Muse's Meta-account login (`import`), which
+            // `ah muse` projects into its launch home's file backend.
+            AgentSoftware::Muse,
         ]
     }
 
@@ -3868,14 +3872,15 @@ mod tests {
         assert!(muse.acp_args().is_empty());
         assert_eq!(muse.to_acp_command_string(), "muse");
 
-        // No ACP endpoint; resume by session id; no session writer/watcher,
-        // hooks or credential flow yet (M5, M7, M10); `ah muse` exists (M4).
+        // No ACP endpoint; resume by session id; no session writer/watcher
+        // or hooks yet (M5, M7); `ah muse` exists (M4); its Meta credentials
+        // are stored and synced since SAC-M15.
         assert!(!muse.supports_acp());
         assert!(!AgentSoftware::acp_capable_variants().contains(&muse));
         assert!(muse.supports_resume());
         assert!(muse.has_direct_launcher());
-        assert!(!muse.supports_credentials());
-        assert!(!AgentSoftware::credential_capable_variants().contains(&muse));
+        assert!(muse.supports_credentials());
+        assert!(AgentSoftware::credential_capable_variants().contains(&muse));
         assert!(!muse.has_session_writer());
         assert!(!muse.has_session_watcher());
         assert!(!muse.has_snapshot_hooks());
