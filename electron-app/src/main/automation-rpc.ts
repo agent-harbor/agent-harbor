@@ -331,6 +331,13 @@ const MAX_AUTOMATION_SESSION_TIMEOUT_MS = 300_000;
 // or the generic script watchdog fires. The RPC client has a larger transport
 // grace around this worker call.
 const SCRIPT_COMPLETION_GRACE_MS = 250;
+// How long a site pack's run may take, past its script, to end what the run
+// left running (`endSitePackRun`) before its windows are destroyed instead.
+// The script watchdog fires at the timeout plus SCRIPT_COMPLETION_GRACE_MS,
+// and the CLI waits 2 s past the timeout (`ELECTRON_WORKER_TIMEOUT_GRACE` in
+// `crates/ah-cli/src/browser.rs`), so the teardown ends inside the run's
+// timeout as the CLI sees it.
+const SITE_PACK_TEARDOWN_BUDGET_MS = 1_500;
 const MAX_SCRIPT_MEMORY_CAP_BYTES = 512 * 1024 * 1024;
 const MAX_LOGIN_TIMEOUT_SECS = 3600;
 const MAX_VERIFY_LOGIN_TIMEOUT_SECS = 300;
@@ -636,6 +643,16 @@ export interface SessionEvalScriptRequest {
      * the script runs.
      */
     sitePack?: SitePackScope;
+    /**
+     * With `sitePack` only: a script of the real-site suite's own (`ah
+     * browser run-script --pack-after`) that judges the page the pack's
+     * script leaves. It runs once the pack's script has ended, however it
+     * ended, unless the run timed out: in a sandbox of its own, with the same
+     * confinement, before the run's end sends the page to `about:blank`
+     * ({@link AutomationRpcServer.endSitePackRun}). Its result or error is the
+     * run's `site_pack_after` event; it never changes the run's own result.
+     */
+    sitePackAfter?: string;
   };
 }
 
@@ -783,6 +800,10 @@ interface BrowserRunEvent {
   reason?: string;
   /** `site_mode_refused` of a site pack's run: the pack. */
   pack?: string;
+  /** `site_pack_after`: what `options.sitePackAfter` returned. */
+  result?: unknown;
+  /** `site_pack_after`: why `options.sitePackAfter` failed. */
+  error?: unknown;
 }
 
 interface BrowserNetworkEntry {
@@ -1061,6 +1082,15 @@ interface BrowserAutomationInstance {
    * when the run ends, however it ends.
    */
   sitePackPolicy?: SitePolicy;
+  /**
+   * Set only while a site pack's script runs: the origins inside the pack's
+   * domains that the run's requests reached, and the scopes of the service
+   * workers that registered or ran in that time. Only a document of one of
+   * these origins can have registered a service worker during the run, so
+   * the run's teardown unregisters the service workers of each
+   * ({@link AutomationRpcServer.endSitePackRun}).
+   */
+  sitePackRunOrigins?: Set<string>;
   /**
    * Set from the start of a `sessionEvalScript` run on this instance to its
    * end, however it ends. One run at a time: a run's per-instance state
@@ -3122,6 +3152,10 @@ export class AutomationRpcServer {
     const memoryBaselineBytes = process.memoryUsage().rss;
     let scriptWatchdog: ReturnType<typeof setTimeout> | undefined;
     let sandbox: ScriptSandboxHandle | undefined;
+    // The sandbox of `options.sitePackAfter`, once the pack's script ended.
+    let afterSandbox: ScriptSandboxHandle | undefined;
+    // Set while a site pack's run watches the session's service workers.
+    let stopWatchingServiceWorkers: (() => void) | undefined;
     // Set when the run ends (its `finally`): a setup step the watchdog
     // outran must not go on to start anything once it resolves.
     let runEnded = false;
@@ -3193,6 +3227,12 @@ export class AutomationRpcServer {
           // a durable instance may have left it there), so the pack's script
           // cannot read it.
           instance.sitePackPolicy = sitePackPolicy(instance.sitePolicy, request.options.sitePack);
+          instance.sitePackRunOrigins = new Set();
+          stopWatchingServiceWorkers = watchServiceWorkerScopes(
+            instance.electronSession,
+            instance.sitePackRunOrigins,
+            scope => withinSitePack(instance, scope),
+          );
           // No tunnel outlives the confinement's start: a host the profile
           // allowed before the run is not one for the pack's pages, and a peer
           // connection of the pack's pages opens none
@@ -3240,7 +3280,42 @@ export class AutomationRpcServer {
             hasHandoff: () => ah.hasHandoff(),
           },
         );
-        return await sandbox.result;
+        const afterScript = request.options.sitePackAfter;
+        if (afterScript === undefined) return await sandbox.result;
+        // The page the pack's script leaves is judged here, inside the run:
+        // its end sends the page to `about:blank` (`endSitePackRun`).
+        const packOutcome = await sandbox.result.then(
+          value => ({ value }),
+          (error: unknown) => ({ error }),
+        );
+        stillRunning();
+        sandbox.dispose();
+        afterSandbox = startSandboxedScript(
+          {
+            script: afterScript,
+            profile: browser.profile as { name: string; root: string },
+            memoryCapBytes: request.options?.memoryCapBytes,
+          },
+          {
+            // The suite's judgement only reads the page: it has no `ah`.
+            call: (namespace, method, args) =>
+              namespace === 'browser'
+                ? callSandboxedBrowserMethod(browser, method, args)
+                : Promise.reject(
+                    browserError('INVALID_ARGUMENT', 'the `ah` global is not available here'),
+                  ),
+            console: () => undefined,
+            hasHandoff: () => false,
+          },
+        );
+        try {
+          pushEvent({ type: 'site_pack_after', result: (await afterSandbox.result) ?? null });
+        } catch (error) {
+          pushEvent({ type: 'site_pack_after', error: mapBrowserError(error) });
+        }
+        stillRunning();
+        if ('error' in packOutcome) throw packOutcome.error;
+        return packOutcome.value;
       };
       const running = run();
       // A setup step the watchdog outran may still reject later.
@@ -3261,10 +3336,10 @@ export class AutomationRpcServer {
       };
     } finally {
       runEnded = true;
-      instance.scriptRunActive = false;
       // The sandbox renderer goes with the run, whether it finished, threw
       // or is still running (watchdog): nothing of the script outlives it.
       sandbox?.dispose();
+      afterSandbox?.dispose();
       // A handoff the script left behind (it timed out or threw while the
       // person worked) ends with the run: its view closes, and its request
       // to the CLI is rejected here (the CLI withdraws the inbox request).
@@ -3275,13 +3350,22 @@ export class AutomationRpcServer {
       );
       // Refusals belong to the run that caused them.
       instance.unreportedSiteModeRefusals = [];
+      if (scriptWatchdog !== undefined) {
+        clearTimeout(scriptWatchdog);
+      }
+      // A site pack's confinement lasts until what its run started has
+      // ended: its pages, their timers and workers, and the service workers
+      // it registered would otherwise go on under the profile's own modes.
+      if (instance.sitePackPolicy !== undefined) {
+        stopWatchingServiceWorkers?.();
+        await this.endSitePackRun(instance);
+      }
       // A sign-in's widening never outlives its run, however the run ended,
       // nor does a site pack's confinement.
       instance.personSignInPolicy = undefined;
       instance.sitePackPolicy = undefined;
-      if (scriptWatchdog !== undefined) {
-        clearTimeout(scriptWatchdog);
-      }
+      instance.sitePackRunOrigins = undefined;
+      instance.scriptRunActive = false;
       if (instance.runEventSink === pushEvent) {
         instance.runEventSink = undefined;
       }
@@ -3377,6 +3461,21 @@ export class AutomationRpcServer {
         `options.${error instanceof Error ? error.message : String(error)}`,
       );
     }
+    const sitePackAfter = options.sitePackAfter;
+    if (sitePackAfter !== undefined) {
+      if (sitePack === undefined) {
+        throw new RpcError(
+          JsonRpcErrorCode.InvalidParams,
+          'options.sitePackAfter is accepted only with options.sitePack',
+        );
+      }
+      if (typeof sitePackAfter !== 'string' || sitePackAfter.trim() === '') {
+        throw new RpcError(
+          JsonRpcErrorCode.InvalidParams,
+          'options.sitePackAfter must be a non-empty string',
+        );
+      }
+    }
 
     return {
       instance_id: instanceId,
@@ -3391,6 +3490,7 @@ export class AutomationRpcServer {
         fileInputs: options.fileInputs === 'refused' ? 'refused' : 'allowed',
         ...(personSignIn !== undefined ? { personSignIn } : {}),
         ...(sitePack !== undefined ? { sitePack } : {}),
+        ...(typeof sitePackAfter === 'string' ? { sitePackAfter } : {}),
       },
     };
   }
@@ -3460,6 +3560,12 @@ export class AutomationRpcServer {
       // Admitted: its connection may be a tunnel through the session's
       // proxy (`browser-automation/side-channels.ts`).
       this.ticketsFor(instance.electronSession).issue(details.url);
+      // A running pack's run remembers where its requests went: a document
+      // it loaded there may register a service worker (`endSitePackRun`).
+      recordSitePackRunOrigin(
+        this.sitePackRunHolding(instance.electronSession)?.sitePackRunOrigins,
+        details.url,
+      );
       if (details.url.startsWith('ws:') || details.url.startsWith('wss:')) {
         // WebSockets are only policed; the network log keeps to HTTP(S).
         callback({});
@@ -3577,6 +3683,71 @@ export class AutomationRpcServer {
     return refusal === null
       ? null
       : { owner: decider, refusal, ownsWebContents: owner !== undefined };
+  }
+
+  /**
+   * End what a site pack's run left running, before its policy is cleared
+   * (`specs/Browser-Automation/Browser-Command.md` § "Site packs",
+   * "Confinement in the host"): the instance's popups are destroyed, its
+   * window is sent to `about:blank`, which ends the page's timers, its
+   * dedicated and shared workers and its pending requests, and the service
+   * workers of every origin the run reached are unregistered.
+   *
+   * The pages get {@link SITE_PACK_TEARDOWN_BUDGET_MS}; a page that does not
+   * reach `about:blank` by then (a hung renderer) has its window destroyed.
+   * The service workers are always unregistered before this returns, so the
+   * policy is never cleared while one of the run's workers can still start.
+   */
+  private async endSitePackRun(instance: BrowserAutomationInstance): Promise<void> {
+    for (const child of instance.childWindows) {
+      // `destroy`, not `close`: a page's `beforeunload` cannot keep it.
+      if (!child.isDestroyed()) child.destroy();
+    }
+    instance.childWindows = [];
+    const window = instance.window;
+    const blankPage = async (): Promise<void> => {
+      if (window.isDestroyed()) return;
+      const contents = window.webContents;
+      // A `beforeunload` handler of the page cannot keep it either.
+      // https://www.electronjs.org/docs/latest/api/web-contents#event-will-prevent-unload
+      const allowUnload = (event: Electron.Event): void => event.preventDefault();
+      contents.on('will-prevent-unload', allowUnload);
+      try {
+        contents.stop();
+        await window.loadURL('about:blank').catch(() => undefined);
+      } finally {
+        if (!contents.isDestroyed()) contents.off('will-prevent-unload', allowUnload);
+      }
+    };
+    let budget: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      blankPage(),
+      new Promise<void>(resolve => {
+        budget = setTimeout(resolve, SITE_PACK_TEARDOWN_BUDGET_MS);
+      }),
+    ]);
+    clearTimeout(budget);
+    if (!window.isDestroyed() && window.webContents.getURL() !== 'about:blank') {
+      writeProtocolSafeDiagnostic(
+        `[ah browser site-pack] instance ${instance.id}: the page did not leave the run's ` +
+          'site in time; its window is destroyed',
+      );
+      window.destroy();
+    }
+    // Electron has no call that unregisters one registration; clearing an
+    // origin's `serviceworkers` storage unregisters and stops all of its
+    // service workers, those still installing included.
+    // https://www.electronjs.org/docs/latest/api/session#sesclearstoragedataoptions
+    for (const origin of instance.sitePackRunOrigins ?? []) {
+      await instance.electronSession
+        .clearStorageData({ origin, storages: ['serviceworkers'] })
+        .catch((error: unknown) =>
+          writeProtocolSafeDiagnostic(
+            `[ah browser site-pack] instance ${instance.id}: unregistering the service ` +
+              `workers of ${origin} failed: ${error instanceof Error ? error.message : String(error)}`,
+          ),
+        );
+    }
   }
 
   /**
@@ -5762,6 +5933,53 @@ function withinSitePack(instance: BrowserAutomationInstance, url: string): boole
   // A declared domain the profile makes operator-only is refused too, but it
   // is inside the pack; only a host no declared domain covers is outside.
   return siteModeRefusal(policy, url, 'GET')?.reason !== 'outside-pack-domains';
+}
+
+/**
+ * Add the origin of an admitted request `url` to a running site pack's
+ * `origins`, when it is a web origin (`endSitePackRun`).
+ */
+function recordSitePackRunOrigin(origins: Set<string> | undefined, url: string): void {
+  if (origins === undefined) return;
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') origins.add(parsed.origin);
+  } catch {
+    // Not a URL this run can have a document at.
+  }
+}
+
+/**
+ * Record in `origins` the origin of every service worker of `session` whose
+ * scope is `inside` (the running pack's domains) and that registers or
+ * starts until the returned function is called. A worker started from the
+ * disk cache sends no request the run's listener sees.
+ * https://www.electronjs.org/docs/latest/api/service-workers
+ */
+function watchServiceWorkerScopes(
+  session: Session,
+  origins: Set<string>,
+  inside: (scope: string) => boolean,
+): () => void {
+  const workers = session.serviceWorkers;
+  const record = (scope: string): void => {
+    if (inside(scope)) recordSitePackRunOrigin(origins, scope);
+  };
+  const onRegistered = (_event: Electron.Event, details: { scope: string }): void =>
+    record(details.scope);
+  const onRunning = (details: Electron.Event<{ versionId: number }>): void => {
+    try {
+      record(workers.getInfoFromVersionID(details.versionId).scope);
+    } catch {
+      // The version is already gone.
+    }
+  };
+  workers.on('registration-completed', onRegistered);
+  workers.on('running-status-changed', onRunning);
+  return () => {
+    workers.off('registration-completed', onRegistered);
+    workers.off('running-status-changed', onRunning);
+  };
 }
 
 /** The `SITE_MODE_REFUSED` error the script sees for a refused request. */
