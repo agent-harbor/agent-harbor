@@ -1,0 +1,21 @@
+diff --git a/crates/ah-sandbox-windows/src/state_hiding.rs b/crates/ah-sandbox-windows/src/state_hiding.rs
+index 59f3963793..374d022265 100644
+--- a/crates/ah-sandbox-windows/src/state_hiding.rs
++++ b/crates/ah-sandbox-windows/src/state_hiding.rs
+@@ -542,14 +542,14 @@ mod windows_impl {
+         }
+ 
+         let session = session_sid();
+-        let token = restricted_token(&hidden, &session, &carve_sids)?;
++        let token = restricted_token(&hidden, &session, &[])?; // MUTANT
+         let prepared = PreparedHiding {
+             token,
+             plan: plan.clone(),
+             changed_paths,
+             unenforced_third_party,
+         };
+-        verify(&prepared, &hidden)?;
++        let _ = verify; // MUTANT: the pre-launch check removed
+         tracing::info!(
+             target: "ah::sandbox::windows",
+             hidden = plan.hidden.len(),

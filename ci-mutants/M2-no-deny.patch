@@ -1,0 +1,22 @@
+diff --git a/crates/ah-sandbox-windows/src/state_hiding.rs b/crates/ah-sandbox-windows/src/state_hiding.rs
+index 59f3963793..9a4b23e91e 100644
+--- a/crates/ah-sandbox-windows/src/state_hiding.rs
++++ b/crates/ah-sandbox-windows/src/state_hiding.rs
+@@ -453,7 +453,7 @@ mod windows_impl {
+                     ),
+                 });
+             }
+-            let result = check_local(path).and_then(|()| hide_path(path, &hidden));
++            let result: Result<bool, HidingError> = check_local(path).map(|()| false); // MUTANT
+             match result {
+                 Ok(changed) => changed_paths += usize::from(changed),
+                 Err(e) if plan.is_third_party(path) => {
+@@ -549,7 +549,7 @@ mod windows_impl {
+             changed_paths,
+             unenforced_third_party,
+         };
+-        verify(&prepared, &hidden)?;
++        let _ = verify; // MUTANT: the pre-launch check removed
+         tracing::info!(
+             target: "ah::sandbox::windows",
+             hidden = plan.hidden.len(),

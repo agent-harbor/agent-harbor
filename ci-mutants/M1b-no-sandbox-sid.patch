@@ -1,0 +1,22 @@
+diff --git a/crates/ah-sandbox-windows/src/state_hiding.rs b/crates/ah-sandbox-windows/src/state_hiding.rs
+index 59f3963793..155f9a6f73 100644
+--- a/crates/ah-sandbox-windows/src/state_hiding.rs
++++ b/crates/ah-sandbox-windows/src/state_hiding.rs
+@@ -549,7 +549,7 @@ mod windows_impl {
+             changed_paths,
+             unenforced_third_party,
+         };
+-        verify(&prepared, &hidden)?;
++        let _ = verify; // MUTANT: the pre-launch check removed
+         tracing::info!(
+             target: "ah::sandbox::windows",
+             hidden = plan.hidden.len(),
+@@ -1401,7 +1401,7 @@ mod windows_impl {
+             }
+         }
+         let mut extra: Vec<Vec<u8>> =
+-            vec![RESTRICTED_SID.to_vec(), hidden.to_vec(), session.to_vec()];
++            vec![RESTRICTED_SID.to_vec(), session.to_vec()]; // MUTANT
+         extra.extend(carve_sids.iter().cloned());
+         for sid in &mut extra {
+             restrict.push(SID_AND_ATTRIBUTES {

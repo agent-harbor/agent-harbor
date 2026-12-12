@@ -1,0 +1,31 @@
+diff --git a/crates/ah-sandbox-windows/src/state_hiding.rs b/crates/ah-sandbox-windows/src/state_hiding.rs
+index 59f3963793..ca46b8e183 100644
+--- a/crates/ah-sandbox-windows/src/state_hiding.rs
++++ b/crates/ah-sandbox-windows/src/state_hiding.rs
+@@ -807,7 +807,7 @@ mod windows_impl {
+             },
+             Ace {
+                 allow: true,
+-                sid: &OWNER_RIGHTS_SID,
++                sid: &[1, 1, 0, 0, 0, 0, 0, 9, 9, 9, 9, 9], // MUTANT
+                 mask: READ_CONTROL,
+                 inheritance: NO_INHERITANCE,
+             },
+@@ -836,7 +836,7 @@ mod windows_impl {
+             },
+             Ace {
+                 allow: true,
+-                sid: &OWNER_RIGHTS_SID,
++                sid: &[1, 1, 0, 0, 0, 0, 0, 9, 9, 9, 9, 9], // MUTANT
+                 mask: READ_CONTROL,
+                 inheritance: NO_INHERITANCE,
+             },
+@@ -1455,7 +1455,7 @@ mod windows_impl {
+                     acl,
+                     ACL_REVISION,
+                     READ_CONTROL,
+-                    OWNER_RIGHTS_SID.as_ptr() as PSID,
++                    [1u8, 1, 0, 0, 0, 0, 0, 9, 9, 9, 9, 9].as_ptr() as PSID, // MUTANT
+                 ) != 0
+                 && AddAccessAllowedAce(acl, ACL_REVISION, GENERIC_ALL, user_sid) != 0
+                 && AddAccessAllowedAce(acl, ACL_REVISION, GENERIC_ALL, SYSTEM_SID.as_ptr() as PSID)
