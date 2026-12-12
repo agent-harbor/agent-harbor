@@ -10,6 +10,7 @@
  */
 
 import type { SearchCompletion } from '@agent-harbor/webui-shared/components/task-details/PageTopBar';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 import {
   createSessionsSearchSource,
   type SearchSource,
@@ -36,7 +37,7 @@ export async function treeSearchCompletions(
       .map(conversation => ({
         id: conversationPath(conversation.id),
         title: conversation.title,
-        detail: 'Manager conversation',
+        detail: format(t`Manager conversation`),
         kind: 'conversation',
       })),
     ...sessions
@@ -63,7 +64,10 @@ export function createConversationsSearchSource(
   return {
     id: 'conversations',
     items: 'conversations',
-    label: 'Conversations',
+    // Read at render time, so the label follows the current locale.
+    get label() {
+      return format(t`Conversations`);
+    },
     search: async request => {
       const completions = await treeSearchCompletions(tree, request.query);
       return completions

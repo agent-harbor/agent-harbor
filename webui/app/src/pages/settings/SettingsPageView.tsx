@@ -28,6 +28,7 @@ import {
   useContext,
 } from 'solid-js';
 import { buildDisabledCard } from '@agent-harbor/rest-client';
+import { format, t, verbatim } from '@agent-harbor/webui-shared/l10n';
 import { ThemeList } from '~/components/common/ThemeList';
 import {
   motionEnabled,
@@ -243,9 +244,9 @@ export function SettingsPageView(props: { vm: SettingsPageVM }): JSX.Element {
             header pattern for the secondary pages in the app frame. */}
         <div class="border-b border-bdr px-gutter-page">
           <h2 class="pt-4 pb-2 text-xs font-semibold uppercase tracking-wide text-secondary">
-            Settings
+            {format(t`Settings`)}
           </h2>
-          <nav class="flex gap-1" aria-label="Settings tabs" role="tablist">
+          <nav class="flex gap-1" aria-label={format(t`Settings tabs`)} role="tablist">
             <For each={TABS}>
               {tab => (
                 <button
@@ -254,7 +255,7 @@ export function SettingsPageView(props: { vm: SettingsPageVM }): JSX.Element {
                   aria-selected={activeTab() === tab.id}
                   role="tab"
                 >
-                  {tab.label}
+                  {format(tab.label)}
                 </button>
               )}
             </For>
@@ -338,7 +339,7 @@ function VoiceSettings() {
   const [callState, setCallState] = createSignal<VoiceCallState>({
     callId: null,
     connectionState: 'idle',
-    sourceLabel: 'WebUI settings',
+    sourceLabel: format(t`WebUI settings`),
     nextSequence: 0,
     completedTurns: 0,
     closed: true,
@@ -370,8 +371,8 @@ function VoiceSettings() {
       settledTtsBackends() ??
         fallbackTtsBackends(
           ttsBackends.error
-            ? 'Configured voice engines could not be loaded'
-            : 'Loading configured voice engines',
+            ? format(t`Configured voice engines could not be loaded`)
+            : format(t`Loading configured voice engines`),
         ),
     ),
   );
@@ -528,7 +529,7 @@ function VoiceSettings() {
       setCallState({
         ...callState(),
         connectionState: 'error',
-        terminalReason: 'chunk upload failed',
+        terminalReason: format(t`chunk upload failed`),
       });
     });
     return upload;
@@ -598,7 +599,7 @@ function VoiceSettings() {
     setCallState({
       callId: null,
       connectionState: 'connecting',
-      sourceLabel: 'WebUI settings',
+      sourceLabel: format(t`WebUI settings`),
       nextSequence: 0,
       completedTurns: 0,
       closed: false,
@@ -633,7 +634,7 @@ function VoiceSettings() {
         setCallState({
           ...callStateFromStartResponse(response, 'error'),
           closed: true,
-          terminalReason: 'microphone capture failed',
+          terminalReason: format(t`microphone capture failed`),
         });
       }
     } catch {
@@ -641,11 +642,11 @@ function VoiceSettings() {
       setCallState({
         callId: null,
         connectionState: 'error',
-        sourceLabel: 'WebUI settings',
+        sourceLabel: format(t`WebUI settings`),
         nextSequence: 0,
         completedTurns: 0,
         closed: true,
-        terminalReason: 'start failed',
+        terminalReason: format(t`start failed`),
       });
     }
   };
@@ -661,7 +662,7 @@ function VoiceSettings() {
       setCallState({
         callId: null,
         connectionState: 'idle',
-        sourceLabel: 'WebUI settings',
+        sourceLabel: format(t`WebUI settings`),
         nextSequence: 0,
         completedTurns: 0,
         closed: true,
@@ -700,7 +701,7 @@ function VoiceSettings() {
         ...callState(),
         connectionState: 'error',
         closed: true,
-        terminalReason: 'finalize failed',
+        terminalReason: format(t`finalize failed`),
       });
     }
   };
@@ -729,10 +730,10 @@ function VoiceSettings() {
       });
       const played = await assistantAudioPlayback.playAudio(preview);
       if (!played) {
-        setTtsPreviewError('Preview playback is unavailable');
+        setTtsPreviewError(format(t`Preview playback is unavailable`));
       }
     } catch {
-      setTtsPreviewError('Preview failed');
+      setTtsPreviewError(format(t`Preview failed`));
     } finally {
       setTtsPreviewLoading(false);
     }
@@ -847,8 +848,10 @@ function VoiceSettings() {
   return (
     <div class="max-w-2xl space-y-6" data-testid="voice-settings-tab">
       <div>
-        <h2 class="text-base font-semibold text-heading">Voice Settings</h2>
-        <p class="mt-1 text-sm text-secondary">Configure manager voice call defaults.</p>
+        <h2 class="text-base font-semibold text-heading">{format(t`Voice Settings`)}</h2>
+        <p class="mt-1 text-sm text-secondary">
+          {format(t`Configure manager voice call defaults.`)}
+        </p>
       </div>
       <VoicePanel
         status={status()}
@@ -954,20 +957,27 @@ function SettingRow(props: { label: string; description: string; children: JSX.E
   );
 }
 
+/** The Default IDE choices: product names, shown as they are in every language. */
+const IDE_NAMES = ['VS Code', 'Cursor', 'Windsurf'] as const;
+
 function GeneralSettings() {
   return (
     <div class="max-w-2xl space-y-6">
       <div>
-        <h2 class="text-base font-semibold text-heading">General Settings</h2>
-        <p class="mt-1 text-sm text-secondary">Configure your Agent Harbor preferences.</p>
+        <h2 class="text-base font-semibold text-heading">{format(t`General Settings`)}</h2>
+        <p class="mt-1 text-sm text-secondary">
+          {format(t`Configure your Agent Harbor preferences.`)}
+        </p>
       </div>
       <div class={SETTING_GROUP}>
         <section class="p-4" aria-labelledby="settings-theme-heading">
           <p id="settings-theme-heading" class="text-sm font-medium text-heading">
-            Theme
+            {format(t`Theme`)}
           </p>
           <p class="text-xs text-secondary">
-            Choose your color theme. It applies at once; the top bar's menu shows the same choice.
+            {format(
+              t`Choose your color theme. It applies at once; the top bar's menu shows the same choice.`,
+            )}
           </p>
           <ThemeList
             layout="page"
@@ -978,10 +988,14 @@ function GeneralSettings() {
           />
         </section>
         <SettingRow
-          label="Motion"
-          description="Animations and smooth scrolling. System follows the OS's reduced-motion setting."
+          label={format(t`Motion`)}
+          description={format(
+            t({
+              comment: 'System is the name of the motion choice that follows the operating system',
+            })`Animations and smooth scrolling. System follows the OS's reduced-motion setting.`,
+          )}
         >
-          <div class="segmented" role="radiogroup" aria-label="Motion">
+          <div class="segmented" role="radiogroup" aria-label={format(t`Motion`)}>
             <For each={MOTION_SETTINGS}>
               {choice => (
                 <button
@@ -999,10 +1013,10 @@ function GeneralSettings() {
           </div>
         </SettingRow>
         <SettingRow
-          label="Motion speed"
-          description="How long every animation takes. No effect while motion is off."
+          label={format(t`Motion speed`)}
+          description={format(t`How long every animation takes. No effect while motion is off.`)}
         >
-          <div class="segmented" role="radiogroup" aria-label="Motion speed">
+          <div class="segmented" role="radiogroup" aria-label={format(t`Motion speed`)}>
             <For each={MOTION_SPEEDS}>
               {speed => (
                 <button
@@ -1021,16 +1035,17 @@ function GeneralSettings() {
             </For>
           </div>
         </SettingRow>
-        <SettingRow label="Default IDE" description="IDE to open when launching workspaces">
+        <SettingRow
+          label={format(t`Default IDE`)}
+          description={format(t`IDE to open when launching workspaces`)}
+        >
           <select>
-            <option>VS Code</option>
-            <option>Cursor</option>
-            <option>Windsurf</option>
+            <For each={IDE_NAMES}>{ide => <option>{ide}</option>}</For>
           </select>
         </SettingRow>
         <SettingRow
-          label="Activity Lines"
-          description="Number of activity lines shown on task cards"
+          label={format(t`Activity Lines`)}
+          description={format(t`Number of activity lines shown on task cards`)}
         >
           <input type="number" value="3" min="1" max="10" class="input w-20" />
         </SettingRow>
@@ -1041,39 +1056,41 @@ function GeneralSettings() {
 
 function KeyboardSettings() {
   const shortcuts = [
-    { action: 'New Draft Task', keys: 'Ctrl+N' },
-    { action: 'Navigate Up', keys: '↑' },
-    { action: 'Navigate Down', keys: '↓' },
-    { action: 'Launch Task', keys: 'Enter' },
-    { action: 'New Line', keys: 'Shift+Enter' },
-    { action: 'Next Field', keys: 'Tab' },
-    { action: 'Previous Field', keys: 'Shift+Tab' },
-    { action: 'Open Settings', keys: '⌘+,' },
-    { action: 'Search', keys: 'Ctrl+F' },
+    { action: format(t`New Draft Task`), keys: 'Ctrl+N' },
+    { action: format(t`Navigate Up`), keys: '↑' },
+    { action: format(t`Navigate Down`), keys: '↓' },
+    { action: format(t`Launch Task`), keys: 'Enter' },
+    { action: format(t`New Line`), keys: 'Shift+Enter' },
+    { action: format(t`Next Field`), keys: 'Tab' },
+    { action: format(t`Previous Field`), keys: 'Shift+Tab' },
+    { action: format(t`Open Settings`), keys: '⌘+,' },
+    { action: format(t({ ctx: 'verb' })`Search`), keys: 'Ctrl+F' },
     // The top bar search box's global shortcuts, from their one registry
     // (specs/Hub-Synced-Session-Search.md, HSS-AREQ9).
     ...SEARCH_BOX_SHORTCUTS.map(shortcut => ({
       action: shortcut.label,
       keys: searchShortcutKeysBothPlatforms(shortcut),
     })),
-    { action: 'Close/Cancel', keys: 'Esc' },
+    { action: format(t`Close/Cancel`), keys: 'Esc' },
   ];
 
   return (
     <div class="max-w-2xl space-y-6">
       <div>
-        <h2 class="text-base font-semibold text-heading">Keyboard Shortcuts</h2>
-        <p class="mt-1 text-sm text-secondary">View and customize keyboard shortcuts.</p>
+        <h2 class="text-base font-semibold text-heading">{format(t`Keyboard Shortcuts`)}</h2>
+        <p class="mt-1 text-sm text-secondary">
+          {format(t`View and customize keyboard shortcuts.`)}
+        </p>
       </div>
       <div class={`overflow-hidden rounded-lg border ${SESSION_CARD_SURFACE}`}>
         <table class="w-full text-sm">
           <thead>
             <tr class="border-b border-bdr">
-              <th class="px-4 py-3 text-left text-xs font-medium uppercase text-secondary">
-                Action
+              <th class="px-4 py-3 text-start text-xs font-medium uppercase text-secondary">
+                {format(t`Action`)}
               </th>
-              <th class="px-4 py-3 text-right text-xs font-medium uppercase text-secondary">
-                Shortcut
+              <th class="px-4 py-3 text-end text-xs font-medium uppercase text-secondary">
+                {format(t`Shortcut`)}
               </th>
             </tr>
           </thead>
@@ -1082,8 +1099,10 @@ function KeyboardSettings() {
               {s => (
                 <tr class="transition-colors hover:bg-surface-hover/50">
                   <td class="px-4 py-3 text-primary">{s.action}</td>
-                  <td class="px-4 py-3 text-right">
-                    <kbd class="kbd">{s.keys}</kbd>
+                  <td class="px-4 py-3 text-end">
+                    <kbd class="kbd" dir="ltr">
+                      {s.keys}
+                    </kbd>
                   </td>
                 </tr>
               )}
@@ -1095,32 +1114,44 @@ function KeyboardSettings() {
   );
 }
 
+/** The Default Agent choices: product names, shown as they are in every language. */
+const DEFAULT_AGENT_NAMES = ['Claude Code', 'Codex', 'Copilot'] as const;
+
 function AgentSettings() {
   return (
     <div class="max-w-2xl space-y-6">
       <div>
-        <h2 class="text-base font-semibold text-heading">Agent Settings</h2>
-        <p class="mt-1 text-sm text-secondary">Configure default agent behavior and preferences.</p>
+        <h2 class="text-base font-semibold text-heading">{format(t`Agent Settings`)}</h2>
+        <p class="mt-1 text-sm text-secondary">
+          {format(t`Configure default agent behavior and preferences.`)}
+        </p>
       </div>
       <div class={SETTING_GROUP}>
-        <SettingRow label="Default Agent" description="Agent used for new tasks when none selected">
+        <SettingRow
+          label={format(t`Default Agent`)}
+          description={format(t`Agent used for new tasks when none selected`)}
+        >
           <select>
-            <option>Claude Code</option>
-            <option>Codex</option>
-            <option>Copilot</option>
+            <For each={DEFAULT_AGENT_NAMES}>{agent => <option>{agent}</option>}</For>
           </select>
         </SettingRow>
-        <SettingRow label="Sandbox Mode" description="Default sandbox configuration for new tasks">
+        <SettingRow
+          label={format(t`Sandbox Mode`)}
+          description={format(t`Default sandbox configuration for new tasks`)}
+        >
           <select>
-            <option>Docker (Recommended)</option>
-            <option>Copy-on-Write</option>
-            <option>None</option>
+            <option>{format(t`Docker (Recommended)`)}</option>
+            <option>{format(t`Copy-on-Write`)}</option>
+            <option>{format(t({ comment: 'No sandbox' })`None`)}</option>
           </select>
         </SettingRow>
-        <SettingRow label="Working Copy Mode" description="How agent workspaces are managed">
+        <SettingRow
+          label={format(t`Working Copy Mode`)}
+          description={format(t`How agent workspaces are managed`)}
+        >
           <select>
-            <option>Isolated Copy</option>
-            <option>In-Place</option>
+            <option>{format(t`Isolated Copy`)}</option>
+            <option>{format(t`In-Place`)}</option>
           </select>
         </SettingRow>
       </div>
@@ -1139,9 +1170,9 @@ function ActiveAgentsSettings() {
   return (
     <div class="max-w-2xl space-y-6">
       <div>
-        <h2 class="text-base font-semibold text-heading">Active Agents</h2>
+        <h2 class="text-base font-semibold text-heading">{format(t`Active Agents`)}</h2>
         <p class="mt-1 text-sm text-secondary">
-          Manage which agents are available for task creation.
+          {format(t`Manage which agents are available for task creation.`)}
         </p>
       </div>
       <div class="space-y-3">
@@ -1203,7 +1234,7 @@ function ExtensionsSettings() {
       setNewExtra('');
       await refetch();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to add Extension');
+      setError(err instanceof Error ? err.message : format(t`Failed to add Extension`));
     } finally {
       setBusy(false);
     }
@@ -1217,7 +1248,7 @@ function ExtensionsSettings() {
       await svc.api.removeExtra(name);
       await refetch();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to remove Extension');
+      setError(err instanceof Error ? err.message : format(t`Failed to remove Extension`));
     } finally {
       setBusy(false);
     }
@@ -1226,10 +1257,14 @@ function ExtensionsSettings() {
   return (
     <div class="max-w-2xl space-y-6">
       <div>
-        <h2 class="text-base font-semibold text-heading">Extensions</h2>
+        <h2 class="text-base font-semibold text-heading">{format(t`Extensions`)}</h2>
         <p class="mt-1 text-sm text-secondary">
-          Manage the default Extensions applied to new tasks. Adds and removes edit the user-scoped{' '}
-          <code>[extensions] default</code> set.
+          {format(
+            t({
+              comment: 'Followed by the configuration key [extensions] default, shown as code',
+            })`Manage the default Extensions applied to new tasks. Adds and removes edit this user-scoped set:`,
+          )}{' '}
+          <code dir="ltr">{format(verbatim('[extensions] default'))}</code>
         </p>
       </div>
 
@@ -1247,8 +1282,13 @@ function ExtensionsSettings() {
           type="text"
           value={newExtra()}
           onInput={event => setNewExtra(event.currentTarget.value)}
-          placeholder="extra-name[@version]"
-          aria-label="Extension name to add"
+          dir="ltr"
+          placeholder={format(
+            t({
+              comment: 'Syntax hint: keep the brackets and the @; the words may be translated',
+            })`extra-name[@version]`,
+          )}
+          aria-label={format(t`Extension name to add`)}
           class="input flex-1"
         />
         <button
@@ -1256,13 +1296,13 @@ function ExtensionsSettings() {
           disabled={busy() || newExtra().trim().length === 0}
           class="btn btn-primary"
         >
-          Add
+          {format(t({ ctx: 'verb' })`Add`)}
         </button>
       </form>
 
       <Show
         when={!extensions.loading}
-        fallback={<p class="text-sm text-secondary">Loading Extensions…</p>}
+        fallback={<p class="text-sm text-secondary">{format(t`Loading Extensions…`)}</p>}
       >
         <Show
           when={!extensions.error}
@@ -1273,13 +1313,20 @@ function ExtensionsSettings() {
               data-testid="extensions-list-error"
             >
               <span>
-                The Extensions could not be read:{' '}
-                {extensions.error instanceof Error
-                  ? extensions.error.message
-                  : String(extensions.error)}
+                {(() => {
+                  const reason =
+                    extensions.error instanceof Error
+                      ? extensions.error.message
+                      : String(extensions.error);
+                  return format(
+                    t({
+                      comment: "reason is the server's or the browser's error text",
+                    })`The Extensions could not be read: ${reason}`,
+                  );
+                })()}
               </span>
               <button type="button" class="btn btn-secondary btn-sm" onClick={() => void refetch()}>
-                Retry
+                {format(t`Retry`)}
               </button>
             </div>
           }
@@ -1287,7 +1334,9 @@ function ExtensionsSettings() {
           <div class="space-y-3">
             <Show
               when={(list()?.default.length ?? 0) > 0}
-              fallback={<p class="text-sm text-secondary">No default Extensions configured.</p>}
+              fallback={
+                <p class="text-sm text-secondary">{format(t`No default Extensions configured.`)}</p>
+              }
             >
               <For each={list()?.default ?? []}>
                 {name => (
@@ -1298,12 +1347,16 @@ function ExtensionsSettings() {
                       <p class="text-sm font-medium text-heading">{name}</p>
                       <Show when={installedSet().has(name)}>
                         <span class="rounded-full bg-brand/20 px-2 py-0.5 text-xs text-brand">
-                          installed
+                          {format(t({ comment: 'An Extension badge' })`installed`)}
                         </span>
                       </Show>
                       <Show when={clampedSet().has(name)}>
                         <span class="rounded-full bg-danger/20 px-2 py-0.5 text-xs text-danger">
-                          clamped
+                          {format(
+                            t({
+                              comment: 'An Extension badge: the policy floor clamped this default',
+                            })`clamped`,
+                          )}
                         </span>
                       </Show>
                     </div>
@@ -1311,10 +1364,12 @@ function ExtensionsSettings() {
                       type="button"
                       disabled={busy()}
                       onClick={() => void handleRemove(name)}
-                      aria-label={`Remove ${name}`}
+                      aria-label={format(
+                        t({ comment: 'name is an Extension name' })`Remove ${name}`,
+                      )}
                       class="rounded-lg border border-bdr px-3 py-1.5 text-sm text-secondary transition-colors hover:border-danger/50 hover:text-danger disabled:cursor-not-allowed disabled:opacity-50"
                     >
-                      Remove
+                      {format(t`Remove`)}
                     </button>
                   </div>
                 )}
@@ -1390,7 +1445,7 @@ export function ExtensionsDefaultEditors(props: { services?: SettingsServices } 
       setNewOptions('');
       await refetch();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to enable Extension');
+      setError(err instanceof Error ? err.message : format(t`Failed to enable Extension`));
     } finally {
       setBusy(false);
     }
@@ -1404,7 +1459,7 @@ export function ExtensionsDefaultEditors(props: { services?: SettingsServices } 
       await svc.api.setExtensionDefaults({ scope: scope(), remove: [name] });
       await refetch();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to disable Extension');
+      setError(err instanceof Error ? err.message : format(t`Failed to disable Extension`));
     } finally {
       setBusy(false);
     }
@@ -1413,21 +1468,25 @@ export function ExtensionsDefaultEditors(props: { services?: SettingsServices } 
   return (
     <div class="max-w-2xl space-y-6" data-testid="extensions-default-editors">
       <div>
-        <h2 class="text-base font-semibold text-heading">Default editors</h2>
+        <h2 class="text-base font-semibold text-heading">{format(t`Default editors`)}</h2>
         <p class="mt-1 text-sm text-secondary">
-          Toggle Extensions into a scope's enabled set with per-scope option overrides. Edits write
-          the <code>extensions.&lt;name&gt;.enabled</code> keys of the <code>extensions</code>{' '}
-          fragment at the chosen scope.
+          {format(
+            t({
+              comment:
+                'extensions is a configuration fragment name; followed by the key extensions.<name>.enabled, shown as code',
+            })`Toggle Extensions into a scope's enabled set with per-scope option overrides. Edits write these keys of the extensions fragment at the chosen scope:`,
+          )}{' '}
+          <code dir="ltr">{format(verbatim('extensions.<name>.enabled'))}</code>
         </p>
       </div>
 
       <div class="flex items-center gap-2">
         <label class="text-xs text-secondary" for="defaults-scope">
-          Scope
+          {format(t`Scope`)}
         </label>
         <select
           id="defaults-scope"
-          aria-label="Default editor scope"
+          aria-label={format(t`Default editor scope`)}
           value={scope()}
           onChange={event => setScope(event.currentTarget.value as ExtensionOptionsScope)}
         >
@@ -1449,16 +1508,26 @@ export function ExtensionsDefaultEditors(props: { services?: SettingsServices } 
           type="text"
           value={newName()}
           onInput={event => setNewName(event.currentTarget.value)}
-          placeholder="extra-name[@version]"
-          aria-label="Extension name to enable"
+          dir="ltr"
+          placeholder={format(
+            t({
+              comment: 'Syntax hint: keep the brackets and the @; the words may be translated',
+            })`extra-name[@version]`,
+          )}
+          aria-label={format(t`Extension name to enable`)}
           class="input flex-1"
         />
         <input
           type="text"
           value={newOptions()}
           onInput={event => setNewOptions(event.currentTarget.value)}
-          placeholder="key=value, key2=value2"
-          aria-label="Option overrides"
+          dir="ltr"
+          placeholder={format(
+            t({
+              comment: 'Syntax hint: keep the = and the commas; the words may be translated',
+            })`key=value, key2=value2`,
+          )}
+          aria-label={format(t`Option overrides`)}
           class="input flex-1"
         />
         <button
@@ -1466,18 +1535,18 @@ export function ExtensionsDefaultEditors(props: { services?: SettingsServices } 
           disabled={busy() || newName().trim().length === 0}
           class="btn btn-primary"
         >
-          Enable
+          {format(t({ ctx: 'verb' })`Enable`)}
         </button>
       </form>
 
       <Show
         when={!defaults.loading}
-        fallback={<p class="text-sm text-secondary">Loading scope defaults…</p>}
+        fallback={<p class="text-sm text-secondary">{format(t`Loading scope defaults…`)}</p>}
       >
         <div class="space-y-3" data-testid="scope-enabled-set">
           <Show
             when={(defaults()?.enabled.length ?? 0) > 0}
-            fallback={<p class="text-sm text-secondary">No defaults at this scope.</p>}
+            fallback={<p class="text-sm text-secondary">{format(t`No defaults at this scope.`)}</p>}
           >
             <For each={defaults()?.enabled ?? []}>
               {(entry: ExtensionEnablementEntry) => {
@@ -1493,9 +1562,14 @@ export function ExtensionsDefaultEditors(props: { services?: SettingsServices } 
                           <p class="text-sm font-medium text-heading">
                             {entry.title ?? entry.name}
                           </p>
-                          <span class="chip chip-brand">enabled</span>
+                          <span class="chip chip-brand">
+                            {format(t({ comment: 'An Extension badge' })`enabled`)}
+                          </span>
                           <Show when={entry.options && Object.keys(entry.options).length > 0}>
-                            <span class="rounded bg-surface-hover px-1.5 py-0.5 text-[11px] text-secondary">
+                            <span
+                              class="rounded bg-surface-hover px-1.5 py-0.5 text-[11px] text-secondary"
+                              dir="ltr"
+                            >
                               {Object.entries(entry.options ?? {})
                                 .map(([k, v]) => `${k}=${v}`)
                                 .join(', ')}
@@ -1506,10 +1580,15 @@ export function ExtensionsDefaultEditors(props: { services?: SettingsServices } 
                           type="button"
                           disabled={busy()}
                           onClick={() => void handleRemove(entry.name)}
-                          aria-label={`Disable ${entry.name}`}
+                          aria-label={(() => {
+                            const name = entry.name;
+                            return format(
+                              t({ comment: 'name is an Extension name' })`Disable ${name}`,
+                            );
+                          })()}
                           class="btn btn-secondary"
                         >
-                          Remove
+                          {format(t`Remove`)}
                         </button>
                       </div>
                     }
@@ -1522,7 +1601,9 @@ export function ExtensionsDefaultEditors(props: { services?: SettingsServices } 
                     >
                       <div class="flex items-center gap-2">
                         <p class="text-sm font-medium text-heading">{card!.title}</p>
-                        <span class="chip chip-error">disabled</span>
+                        <span class="chip chip-error">
+                          {format(t({ comment: 'An Extension badge' })`disabled`)}
+                        </span>
                       </div>
                       <Show when={card!.reason}>
                         <p class="mt-1 text-xs text-secondary">{card!.reason}</p>
@@ -1544,7 +1625,13 @@ export function ExtensionsDefaultEditors(props: { services?: SettingsServices } 
 
       <Show when={(defaults()?.effective?.length ?? 0) > 0}>
         <div class={`rounded-lg border ${SESSION_CARD_SURFACE} p-4`}>
-          <h3 class="text-sm font-semibold text-heading">Effective (union)</h3>
+          <h3 class="text-sm font-semibold text-heading">
+            {format(
+              t({
+                comment: 'The union of the enabled Extensions of every scope',
+              })`Effective (union)`,
+            )}
+          </h3>
           <div class="mt-2 flex flex-wrap gap-1.5" data-testid="effective-union">
             <For each={defaults()?.effective ?? []}>
               {entry => (

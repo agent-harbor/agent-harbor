@@ -25,6 +25,7 @@
  */
 
 import { createSignal, onCleanup, onMount, type Accessor } from 'solid-js';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 import { CSRF_COOKIE_NAME, CSRF_HEADER, readCookie } from '@agent-harbor/rest-client';
 
 import {
@@ -73,9 +74,12 @@ interface UseBrowserHandoffsResult {
 }
 
 /** An `Error` carrying the response's HTTP status, as the VM and poll expect. */
-async function httpError(response: Response, what: string): Promise<Error> {
+async function httpError(
+  response: Response,
+  describe: (status: number, detail: string) => string,
+): Promise<Error> {
   const detail = await response.text().catch(() => '');
-  return Object.assign(new Error(`${what} failed (${response.status}) ${detail}`.trim()), {
+  return Object.assign(new Error(describe(response.status, detail).trim()), {
     status: response.status,
   });
 }
@@ -90,7 +94,14 @@ export function listOperatorNotifications(
       `/api/v1/notifications?recipient_role=operator&${query}&kind=${kinds}`,
       { credentials: 'same-origin', headers: { Accept: 'application/json' } },
     );
-    if (!response.ok) throw await httpError(response, 'Listing the handoffs');
+    if (!response.ok)
+      throw await httpError(response, (status, detail) =>
+        format(
+          t({
+            comment: 'status: the HTTP status code; detail: the server response body, verbatim',
+          })`Listing the handoffs failed (${status}) ${detail}`,
+        ),
+      );
     const rows: unknown = await response.json();
     return Array.isArray(rows) ? (rows as RoutedNotification[]) : [];
   };
@@ -118,7 +129,14 @@ export function respondToNotification(
       headers,
       body: JSON.stringify(body),
     });
-    if (!response.ok) throw await httpError(response, 'Answering the handoff');
+    if (!response.ok)
+      throw await httpError(response, (status, detail) =>
+        format(
+          t({
+            comment: 'status: the HTTP status code; detail: the server response body, verbatim',
+          })`Answering the handoff failed (${status}) ${detail}`,
+        ),
+      );
   };
 }
 

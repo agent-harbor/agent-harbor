@@ -15,6 +15,7 @@ import {
   L10nProvider,
   type Localizer,
   localizerForRequest,
+  t,
   verbatim,
 } from '@agent-harbor/webui-shared/l10n';
 
@@ -72,7 +73,7 @@ export default function App() {
     <MetaProvider>
       {/* The product name is never translated (l10n/glossary.toml). */}
       <Title>{format(verbatim('Agent Harbor'))}</Title>
-      <Meta name="description" content="Create and manage AI agent coding sessions" />
+      <Meta name="description" content={format(t`Create and manage AI agent coding sessions`)} />
       <Meta
         name="viewport"
         content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content"

@@ -15,6 +15,7 @@ import {
   onMount,
 } from 'solid-js';
 import { Effect } from 'effect';
+import { format, t, type Msg } from '@agent-harbor/webui-shared/l10n';
 
 import { useToast } from './ToastContext';
 import { type Session } from '../lib/api.js';
@@ -22,20 +23,31 @@ import { type SessionsResponse } from '../lib/server-data';
 import { getLiveClock } from '@agent-harbor/webui-shared/services/clock';
 import { getLiveStore } from '~/state/live-store';
 
+/**
+ * One status filter option. The label is a getter so it is formatted when it
+ * is read (in the current locale), never at module load.
+ */
+const statusOption = <V extends string>(value: V, label: Msg) => ({
+  value,
+  get label(): string {
+    return format(label);
+  },
+});
+
 const STATUS_OPTIONS = [
-  { value: '', label: 'All Sessions' },
-  { value: 'running', label: 'Running' },
-  { value: 'queued', label: 'Queued' },
-  { value: 'provisioning', label: 'Provisioning' },
-  { value: 'paused', label: 'Paused' },
-  { value: 'pausing', label: 'Pausing' },
-  { value: 'resuming', label: 'Resuming' },
-  { value: 'stopping', label: 'Stopping' },
-  { value: 'stopped', label: 'Stopped' },
-  { value: 'interrupted', label: 'Interrupted' },
-  { value: 'completed', label: 'Completed' },
-  { value: 'failed', label: 'Failed' },
-  { value: 'cancelled', label: 'Cancelled' },
+  statusOption('', t`All Sessions`),
+  statusOption('running', t({ ctx: 'session status' })`Running`),
+  statusOption('queued', t({ ctx: 'session status' })`Queued`),
+  statusOption('provisioning', t({ ctx: 'session status' })`Provisioning`),
+  statusOption('paused', t({ ctx: 'session status' })`Paused`),
+  statusOption('pausing', t({ ctx: 'session status' })`Pausing`),
+  statusOption('resuming', t({ ctx: 'session status' })`Resuming`),
+  statusOption('stopping', t({ ctx: 'session status' })`Stopping`),
+  statusOption('stopped', t({ ctx: 'session status' })`Stopped`),
+  statusOption('interrupted', t({ ctx: 'session status' })`Interrupted`),
+  statusOption('completed', t({ ctx: 'session status' })`Completed`),
+  statusOption('failed', t({ ctx: 'session status' })`Failed`),
+  statusOption('cancelled', t({ ctx: 'session status' })`Cancelled`),
 ] as const;
 
 interface SessionContextValue {
@@ -238,7 +250,7 @@ export const SessionProvider: Component<SessionProviderProps> = props => {
       bumpDataVersion();
     } catch (error) {
       console.error('Failed to refresh sessions:', error);
-      addToast('error', 'Failed to refresh session list. Please try again.');
+      addToast('error', format(t`Failed to refresh session list. Please try again.`));
     }
   };
 
@@ -309,24 +321,24 @@ export const SessionProvider: Component<SessionProviderProps> = props => {
       bumpDataVersion();
     } catch (error) {
       console.error('Failed to stop session:', error);
-      addToast('error', 'Failed to stop session. Please try again.');
+      addToast('error', format(t`Failed to stop session. Please try again.`));
     }
   };
 
   const cancelSession = (sessionId: string) => {
-    addToastWithActions('warning', 'Cancel session?', [
+    addToastWithActions('warning', format(t`Cancel session?`), [
       {
-        label: 'Cancel Session',
+        label: format(t`Cancel Session`),
         onClick: async () => {
           try {
             const s = await resolveStore();
             await Effect.runPromise(s.cancelSession(sessionId));
             // Trigger recomputation of derived state
             bumpDataVersion();
-            addToast('success', 'Session cancelled successfully');
+            addToast('success', format(t`Session cancelled successfully`));
           } catch (error) {
             console.error('Failed to cancel session:', error);
-            addToast('error', 'Failed to cancel session. Please try again.');
+            addToast('error', format(t`Failed to cancel session. Please try again.`));
           }
         },
         variant: 'danger',

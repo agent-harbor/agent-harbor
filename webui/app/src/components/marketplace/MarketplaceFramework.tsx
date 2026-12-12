@@ -23,6 +23,7 @@
  */
 
 import { createResource, createSignal, For, Show } from 'solid-js';
+import { format, t, tn, type Msg } from '@agent-harbor/webui-shared/l10n';
 import {
   apiClient,
   type CapabilityAccessDocument,
@@ -39,17 +40,38 @@ import { ExtensionGrants } from './ExtensionGrants';
 /** The scopes an install can record enablement at (EX11 fragment tiers). */
 const INSTALL_SCOPES: ExtensionOptionsScope[] = ['org', 'team', 'workspace', 'repo'];
 
+/** The install scopes' words. */
+const INSTALL_SCOPE_LABEL: Record<ExtensionOptionsScope, Msg> = {
+  org: t({ comment: 'A scope an Extension is enabled at: the organization.' })`organization`,
+  team: t({ comment: 'A scope an Extension is enabled at.' })`team`,
+  workspace: t({ comment: 'A scope an Extension is enabled at.' })`workspace`,
+  repo: t({ comment: 'A scope an Extension is enabled at: a repository.' })`repository`,
+};
+
+const skillCount = (count: number) => format(tn('{$count} skill', '{$count} skills', { count }));
+const mcpServerCount = (count: number) =>
+  format(tn('{$count} MCP server', '{$count} MCP servers', { count }));
+const pluginCount = (count: number) => format(tn('{$count} plugin', '{$count} plugins', { count }));
+
 /** A one-line summary of the Extension's landed pieces, split agent vs UI. */
 function pieceSummary(extra: MarketplaceExtensionSummary): {
   agent: string[];
   ui: string[];
 } {
   const agent: string[] = [];
-  if ((extra.skills?.length ?? 0) > 0) agent.push(`${extra.skills!.length} skill(s)`);
-  if ((extra.mcpServers?.length ?? 0) > 0) agent.push(`${extra.mcpServers!.length} MCP server(s)`);
-  if ((extra.plugins?.length ?? 0) > 0) agent.push(`${extra.plugins!.length} plugin(s)`);
+  const skills = extra.skills?.length ?? 0;
+  const mcpServers = extra.mcpServers?.length ?? 0;
+  const plugins = extra.plugins?.length ?? 0;
+  if (skills > 0) agent.push(skillCount(skills));
+  if (mcpServers > 0) agent.push(mcpServerCount(mcpServers));
+  if (plugins > 0) agent.push(pluginCount(plugins));
   const ui = extra.uiPlugins ?? [];
   return { agent, ui };
+}
+
+/** A version as the catalog shows it (`v1.2.0`). */
+function versionLabel(version: string): string {
+  return format(t({ comment: 'A version number, e.g. v1.2.0.' })`v${version}`);
 }
 
 /** The calls the framework makes. */
@@ -105,7 +127,8 @@ export function MarketplaceFramework(props: { api?: MarketplaceApi } = {}) {
         }),
       );
     } catch (err) {
-      setError(message(err, `Failed to read what ${extra.name} requests`));
+      const name = extra.name;
+      setError(message(err, format(t`Failed to read what ${name} requests`)));
     } finally {
       setBusy(null);
     }
@@ -131,7 +154,8 @@ export function MarketplaceFramework(props: { api?: MarketplaceApi } = {}) {
       setPlan(null);
       await refetchEffective();
     } catch (err) {
-      setScreenError(message(err, `Failed to install ${pending.extension}`));
+      const name = pending.extension;
+      setScreenError(message(err, format(t`Failed to install ${name}`)));
     } finally {
       setBusy(null);
     }
@@ -145,7 +169,7 @@ export function MarketplaceFramework(props: { api?: MarketplaceApi } = {}) {
       setScreenError(undefined);
       setGrants(await api.getExtensionGrants(name));
     } catch (err) {
-      setError(message(err, `Failed to read ${name}'s grants`));
+      setError(message(err, format(t`Failed to read ${name}'s grants`)));
     } finally {
       setBusy(null);
     }
@@ -159,7 +183,8 @@ export function MarketplaceFramework(props: { api?: MarketplaceApi } = {}) {
     try {
       setGrants(await change());
     } catch (err) {
-      setScreenError(message(err, `Failed to change ${current.extension}'s grants`));
+      const name = current.extension;
+      setScreenError(message(err, format(t`Failed to change ${name}'s grants`)));
     } finally {
       setBusy(null);
     }
@@ -196,7 +221,7 @@ export function MarketplaceFramework(props: { api?: MarketplaceApi } = {}) {
         }));
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Reload failed');
+      setError(err instanceof Error ? err.message : format(t`Reload failed`));
     } finally {
       setReloading(false);
     }
@@ -252,7 +277,7 @@ export function MarketplaceFramework(props: { api?: MarketplaceApi } = {}) {
             />
             <div class="flex justify-end">
               <button type="button" class="btn btn-secondary" onClick={() => setGrants(null)}>
-                Close
+                {format(t({ ctx: 'verb' })`Close`)}
               </button>
             </div>
           </div>
@@ -260,24 +285,31 @@ export function MarketplaceFramework(props: { api?: MarketplaceApi } = {}) {
       </Show>
       <div class="flex items-center justify-between">
         <div>
-          <h1 class="text-xl font-semibold text-heading">Marketplace</h1>
+          <h1 class="text-xl font-semibold text-heading">{format(t`Marketplace`)}</h1>
           <p class="mt-1 text-sm text-secondary">
-            Browse the offered catalog and install an Extension in-product. Installing lands the
-            Extension's agent pieces and its workspace UI surfaces under the one install path.
+            {format(
+              t`Browse the offered catalog and install an Extension in-product. Installing lands the Extension's agent pieces and its workspace UI surfaces under the one install path.`,
+            )}
           </p>
         </div>
         <div class="flex items-center gap-2">
           <label class="text-xs text-secondary" for="mp-scope">
-            Enable at
+            {format(
+              t({
+                comment: 'Followed by the scope an installed Extension is enabled at.',
+              })`Enable at`,
+            )}
           </label>
           <select
             id="mp-scope"
-            aria-label="Install scope"
+            aria-label={format(t`Install scope`)}
             value={scope()}
             onChange={event => setScope(event.currentTarget.value as ExtensionOptionsScope)}
             class="rounded-lg border border-bdr bg-surface-hover px-2 py-1.5 text-sm text-primary"
           >
-            <For each={INSTALL_SCOPES}>{s => <option value={s}>{s}</option>}</For>
+            <For each={INSTALL_SCOPES}>
+              {s => <option value={s}>{format(INSTALL_SCOPE_LABEL[s])}</option>}
+            </For>
           </select>
           <button
             type="button"
@@ -285,7 +317,7 @@ export function MarketplaceFramework(props: { api?: MarketplaceApi } = {}) {
             onClick={() => void handleReload()}
             class="rounded-lg border border-bdr px-3 py-1.5 text-sm text-secondary transition-colors hover:border-brand/50 hover:text-brand disabled:opacity-50"
           >
-            {reloading() ? 'Reloading…' : 'Reload catalog'}
+            {reloading() ? format(t`Reloading…`) : format(t`Reload catalog`)}
           </button>
         </div>
       </div>
@@ -294,6 +326,7 @@ export function MarketplaceFramework(props: { api?: MarketplaceApi } = {}) {
         <div
           role="alert"
           class="rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-sm text-danger"
+          dir="auto"
         >
           {error()}
         </div>
@@ -301,7 +334,7 @@ export function MarketplaceFramework(props: { api?: MarketplaceApi } = {}) {
 
       <Show
         when={!catalog.loading}
-        fallback={<p class="text-sm text-secondary">Loading catalog…</p>}
+        fallback={<p class="text-sm text-secondary">{format(t`Loading catalog…`)}</p>}
       >
         <Show
           when={!catalog.error}
@@ -312,22 +345,25 @@ export function MarketplaceFramework(props: { api?: MarketplaceApi } = {}) {
               data-testid="marketplace-catalog-error"
             >
               <span>
-                The catalog could not be read:{' '}
-                {catalog.error instanceof Error ? catalog.error.message : String(catalog.error)}
+                {(() => {
+                  const reason =
+                    catalog.error instanceof Error ? catalog.error.message : String(catalog.error);
+                  return format(t`The catalog could not be read: ${reason}`);
+                })()}
               </span>
               <button
                 type="button"
                 class="btn btn-secondary btn-sm"
                 onClick={() => void refetchCatalog()}
               >
-                Retry
+                {format(t({ ctx: 'verb' })`Retry`)}
               </button>
             </div>
           }
         >
           <Show
             when={(catalog()?.extensions?.length ?? 0) > 0}
-            fallback={<p class="text-sm text-secondary">No Extensions offered.</p>}
+            fallback={<p class="text-sm text-secondary">{format(t`No Extensions offered.`)}</p>}
           >
             <div class="space-y-3" data-testid="marketplace-catalog">
               <For each={catalog()?.extensions ?? []}>
@@ -338,19 +374,28 @@ export function MarketplaceFramework(props: { api?: MarketplaceApi } = {}) {
                       <div class="flex items-start justify-between gap-4">
                         <div>
                           <div class="flex items-center gap-2">
-                            <p class="text-sm font-medium text-heading">
+                            <p class="text-sm font-medium text-heading" dir="auto">
                               {extra.title ?? extra.name}
                             </p>
-                            <span class="rounded-full bg-surface-hover px-2 py-0.5 text-xs text-secondary">
-                              v{extra.latestVersion}
+                            <span
+                              class="rounded-full bg-surface-hover px-2 py-0.5 text-xs text-secondary"
+                              dir="ltr"
+                            >
+                              {versionLabel(extra.latestVersion)}
                             </span>
                             <Show when={extra.privileged}>
                               <span class="rounded-full bg-warning/20 px-2 py-0.5 text-xs text-warning">
-                                privileged
+                                {format(
+                                  t({
+                                    comment: 'Marks an Extension that needs privileged access.',
+                                  })`privileged`,
+                                )}
                               </span>
                             </Show>
                           </div>
-                          <p class="mt-1 text-xs text-secondary">{extra.description}</p>
+                          <p class="mt-1 text-xs text-secondary" dir="auto">
+                            {extra.description}
+                          </p>
                           <div
                             class="mt-2 flex flex-wrap gap-1.5"
                             data-testid={`pieces-${extra.name}`}
@@ -368,7 +413,12 @@ export function MarketplaceFramework(props: { api?: MarketplaceApi } = {}) {
                                   class="rounded bg-accent/15 px-1.5 py-0.5 text-[11px] text-accent"
                                   data-testid={`ui-plugin-${extra.name}`}
                                 >
-                                  ui: {p}
+                                  {format(
+                                    t({
+                                      comment:
+                                        'A workspace UI plugin the Extension installs; the placeholder is its id.',
+                                    })`ui: ${p}`,
+                                  )}
                                 </span>
                               )}
                             </For>
@@ -383,16 +433,25 @@ export function MarketplaceFramework(props: { api?: MarketplaceApi } = {}) {
                                   class="rounded-full bg-brand/20 px-3 py-1 text-xs text-brand"
                                   data-testid={`installed-${extra.name}`}
                                 >
-                                  installed
+                                  {format(
+                                    t({ comment: 'An Extension that is installed.' })`installed`,
+                                  )}
                                 </span>
                                 <button
                                   type="button"
                                   class="btn btn-secondary btn-sm"
                                   disabled={busy() === extra.name}
-                                  aria-label={`Grants of ${extra.name}`}
+                                  aria-label={(() => {
+                                    const name = extra.name;
+                                    return format(t`Grants of ${name}`);
+                                  })()}
                                   onClick={() => void openGrants(extra.name)}
                                 >
-                                  Grants
+                                  {format(
+                                    t({
+                                      comment: "Opens an installed Extension's grants.",
+                                    })`Grants`,
+                                  )}
                                 </button>
                               </div>
                             }
@@ -401,10 +460,15 @@ export function MarketplaceFramework(props: { api?: MarketplaceApi } = {}) {
                               type="button"
                               disabled={busy() === extra.name}
                               onClick={() => void handleInstall(extra)}
-                              aria-label={`Install ${extra.name}`}
+                              aria-label={(() => {
+                                const name = extra.name;
+                                return format(t`Install ${name}`);
+                              })()}
                               class="rounded-lg border border-brand/50 bg-brand/20 px-4 py-1.5 text-sm font-medium text-brand transition-colors hover:bg-brand/30 disabled:opacity-50"
                             >
-                              {busy() === extra.name ? 'Installing…' : 'Install'}
+                              {busy() === extra.name
+                                ? format(t`Installing…`)
+                                : format(t({ ctx: 'verb' })`Install`)}
                             </button>
                           </Show>
                         </div>
@@ -419,15 +483,26 @@ export function MarketplaceFramework(props: { api?: MarketplaceApi } = {}) {
       </Show>
 
       <div class="rounded-xl border border-default bg-surface-overlay p-4">
-        <h2 class="text-sm font-semibold text-heading">Effective default Extensions</h2>
-        <p class="mt-1 text-xs text-secondary">The layered enabled set installs reflect into.</p>
+        <h2 class="text-sm font-semibold text-heading">
+          {format(t`Effective default Extensions`)}
+        </h2>
+        <p class="mt-1 text-xs text-secondary">
+          {format(t`The layered enabled set installs reflect into.`)}
+        </p>
         <div class="mt-2 flex flex-wrap gap-1.5" data-testid="effective-set">
           <For
             each={effective()?.default ?? []}
-            fallback={<span class="text-xs text-secondary">None</span>}
+            fallback={
+              <span class="text-xs text-secondary">
+                {format(t({ comment: 'No Extension is enabled by default.' })`None`)}
+              </span>
+            }
           >
             {name => (
-              <span class="rounded-full bg-surface-hover px-2 py-0.5 text-xs text-primary">
+              <span
+                class="rounded-full bg-surface-hover px-2 py-0.5 text-xs text-primary"
+                dir="ltr"
+              >
                 {name}
               </span>
             )}

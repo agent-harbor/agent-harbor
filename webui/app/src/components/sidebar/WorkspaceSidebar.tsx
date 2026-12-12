@@ -25,6 +25,8 @@
 
 import { For, Match, Show, Switch, createSignal, onCleanup, onMount, type JSX } from 'solid-js';
 
+import { format, t, tn } from '@agent-harbor/webui-shared/l10n';
+
 import { SessionCardServicesProvider } from '../../contexts/SessionCardServicesContext';
 import { FleetDialog } from '../fleet-pulse/FleetDialog';
 import {
@@ -124,8 +126,8 @@ function Block(props: {
  * The selected row's cue (LSB-20): a brand-tinted fill edged all round by a
  * 1 px brand outline (≥ 3:1), with the heading colour for its title, and a
  * fainter brand tint for a collapsed row whose
- * hidden sub-tree holds the selection (LSB-21); no left-edge bar
- * (Design-System.md, "No left-edge accent bars"). Hover is the plain
+ * hidden sub-tree holds the selection (LSB-21); no edge accent bar
+ * (Design-System.md, "No … accent bars"). Hover is the plain
  * `--surface-hover` fill, focus a 2 px brand ring round the row: the three
  * never look alike. The selected card has the same cue
  * (`SESSION_CARD_SELECTED`), so the sidebar has one selection style.
@@ -195,7 +197,7 @@ function Row(props: {
           type="button"
           class={`min-w-0 flex-1 cursor-pointer ${
             props.wrap ? '[overflow-wrap:anywhere]' : 'truncate'
-          } text-left text-xs after:absolute after:inset-0 after:rounded-lg focus-ring-after ${
+          } text-start text-xs after:absolute after:inset-0 after:rounded-lg focus-ring-after ${
             props.mono ? 'font-mono' : ''
           } ${props.bold ? 'font-semibold' : ''} ${
             props.selected ? `text-heading ${props.bold ? '' : 'font-medium'}` : 'text-secondary'
@@ -203,6 +205,7 @@ function Row(props: {
           title={props.tooltip ?? props.title}
           aria-current={props.selected ? 'page' : undefined}
           aria-describedby={props.description ? `sidebar-row-desc-${props.id}` : undefined}
+          dir="auto"
           data-row-title
           onClick={() => props.onOpen()}
         >
@@ -235,12 +238,22 @@ function ProgressPie(props: {
   onOpen: () => void;
 }): JSX.Element {
   const name = () => progressText(props.progress);
+  const tooltip = () => {
+    const label = props.label;
+    const progress = name();
+    return format(
+      t({
+        comment:
+          "A progress pie's tooltip: label names the row (a session, campaign or branch), progress gives its ratios",
+      })`${label} · ${progress}: show the milestones`,
+    );
+  };
   return (
     <button
       type="button"
       class="relative z-10 -m-1 flex flex-none cursor-pointer items-center justify-center rounded p-1 hover:bg-surface-hover focus-ring"
       aria-label={name()}
-      title={`${props.label} · ${name()}: show the milestones`}
+      title={tooltip()}
       onClick={event => {
         event.stopPropagation();
         props.onOpen();
@@ -262,17 +275,21 @@ function ProgressPie(props: {
  * sub-tree (the operator, 2026-11-19).
  */
 function SubSessionCount(props: { count: number; open: boolean; onToggle: () => void }) {
+  const countLabel = () => {
+    const count = props.count;
+    return format(tn('{$count} sub-session', '{$count} sub-sessions', { count }));
+  };
   // A 24 px target (LSB-15, WUI-HF-7; `-my-1` keeps the row's height) that
   // shows its extent on hover, round a 20 px pill: an 11 px numeral and a
-  // chevron, filled and pointing right while the sub-tree is collapsed, an
-  // outline pointing down while it is shown.
+  // chevron, filled and pointing forward (mirrored in an RTL layout) while
+  // the sub-tree is collapsed, an outline pointing down while it is shown.
   return (
     <button
       type="button"
-      class="group relative z-10 -my-1 -mr-1 flex h-6 min-w-6 flex-none cursor-pointer items-center justify-center rounded-md px-0.5 hover:bg-surface-hover focus-ring"
+      class="group relative z-10 -my-1 -me-1 flex h-6 min-w-6 flex-none cursor-pointer items-center justify-center rounded-md px-0.5 hover:bg-surface-hover focus-ring"
       aria-expanded={props.open}
-      aria-label={`${props.count} sub-session${props.count === 1 ? '' : 's'}`}
-      title={props.open ? 'Collapse the sub-tree' : 'Expand the sub-tree'}
+      aria-label={countLabel()}
+      title={props.open ? format(t`Collapse the sub-tree`) : format(t`Expand the sub-tree`)}
       data-testid="sidebar-subsession-count"
       data-open={props.open ? 'true' : 'false'}
       onClick={event => {
@@ -287,7 +304,7 @@ function SubSessionCount(props: { count: number; open: boolean; onToggle: () => 
       >
         {props.count}
         <svg
-          class={`h-2.5 w-2.5 transition-transform ${props.open ? 'rotate-90' : ''}`}
+          class={`h-2.5 w-2.5 transition-transform ${props.open ? 'rotate-90' : 'rtl:-scale-x-100'}`}
           viewBox="0 0 16 16"
           fill="none"
           stroke="currentColor"
@@ -314,7 +331,7 @@ function LoadingRows() {
   return (
     // At the rows' 32 px rhythm, a ring where the pie goes and a bar where the
     // title goes, so nothing shifts when the rows arrive (LSB-24).
-    <div class="space-y-0.5 px-2" data-testid="home-tree-loading" aria-label="Loading">
+    <div class="space-y-0.5 px-2" data-testid="home-tree-loading" aria-label={format(t`Loading`)}>
       <For each={['w-3/4', 'w-1/2', 'w-2/3']}>
         {width => (
           <div class="flex h-8 items-center gap-2 px-3 motion-safe:animate-pulse">
@@ -381,7 +398,8 @@ function SessionRow(props: {
 }): JSX.Element {
   const vm = props.vm;
   const count = () => countSessions(props.node.children);
-  const label = () => (props.node.kind === 'observed' ? 'Observed sub-agent' : props.node.status);
+  const label = () =>
+    props.node.kind === 'observed' ? format(t`Observed sub-agent`) : props.node.status;
   const named = () => {
     const handle = props.node.handle;
     return handle && !handle.superseded ? handle : undefined;
@@ -391,7 +409,13 @@ function SessionRow(props: {
     const handle = props.node.handle;
     if (!handle) return props.node.title;
     if (!handle.superseded) return `${handle.text}\n${props.node.title}`;
-    return `${props.node.title}\n${handle.text} (this session no longer holds the handle)`;
+    const handleText = handle.text;
+    const superseded = format(
+      t({
+        comment: 'The second line of a session row tooltip; handleText is a session handle',
+      })`${handleText} (this session no longer holds the handle)`,
+    );
+    return `${props.node.title}\n${superseded}`;
   };
   return (
     <>
@@ -503,7 +527,12 @@ function SessionCardBlock(props: { node: SessionNode; vm: WorkspaceSidebarVM }):
                     open={vm.isExpanded(props.node.id)}
                     onToggle={() => vm.toggleExpanded(props.node.id)}
                   />
-                  sub-sessions
+                  {format(
+                    t({
+                      comment:
+                        'Follows the count of sub-sessions under a session card (always more than one)',
+                    })`sub-sessions`,
+                  )}
                 </div>
               </Show>
               <Nested expandKey={props.node.id} sessions={props.node.children} depth={0} vm={vm} />
@@ -549,12 +578,15 @@ function conversationTone(node: ConversationNode): ProgressDotTone {
  * tooltip.
  */
 function ConversationRow(props: { node: ConversationNode; vm: WorkspaceSidebarVM }) {
-  const label = () =>
-    props.node.badge > 0
-      ? `${props.node.badge} waiting on you`
-      : props.node.state === 'settled'
-        ? 'Settled'
-        : 'Active';
+  const label = () => {
+    const count = props.node.badge;
+    if (count > 0) {
+      return format(tn('{$count} waiting on you', '{$count} waiting on you', { count }));
+    }
+    return props.node.state === 'settled'
+      ? format(t({ ctx: 'conversation state' })`Settled`)
+      : format(t({ ctx: 'conversation state' })`Active`);
+  };
   return (
     <Row
       node="conversation"
@@ -637,8 +669,12 @@ function InitiativeBlock(props: { node: InitiativeNode; vm: WorkspaceSidebarVM }
   const branch = () => props.node.branchLabel ?? props.node.branch;
   const planBranch = () => (kind() === 'plan' ? branch() : undefined);
   const title = () => planBranch() ?? props.node.title;
-  const tooltip = () =>
-    planBranch() ? `${planBranch()}\nPlan: ${props.node.title}` : props.node.title;
+  const tooltip = () => {
+    const shownBranch = planBranch();
+    if (!shownBranch) return props.node.title;
+    const plan = props.node.title;
+    return `${shownBranch}\n${format(t({ comment: 'plan is the title of a plan' })`Plan: ${plan}`)}`;
+  };
   // A plan-less branch draws a pie only when a session under it reports progress.
   const branchSessionsProgress = () => (hasPlan() ? null : sessionsProgress(sessions()));
   // Waiting while a session under it waits on the operator, else its own state.
@@ -749,13 +785,17 @@ const TAG_BUTTON = 'relative z-10 cursor-pointer rounded hover:text-brand focus-
  * when the time is unknown.
  */
 function RelativeAge(props: { at: string | null | undefined; vm: WorkspaceSidebarVM }) {
+  const tooltip = () => {
+    const time = new Date(props.at ?? '').toLocaleString();
+    return format(t({ comment: 'time is a date and time' })`Last activity ${time}`);
+  };
   return (
     <Present when={formatRelativeAge(props.at, props.vm.now())}>
       {label => (
         <time
           class="flex-none font-mono text-[10px] text-muted"
           dateTime={props.at ?? undefined}
-          title={`Last activity ${new Date(props.at ?? '').toLocaleString()}`}
+          title={tooltip()}
           data-testid="sidebar-row-age"
         >
           {label()}
@@ -770,6 +810,11 @@ function HistoryEntryRow(props: { item: ChatHistorySessionItemDto; vm: Workspace
   const chat = () => props.item.sessionKind === 'chat';
   // The label shows the account email, else the browser profile, so the filter follows suit.
   const account = () => props.item.accountEmail || props.item.profileName || null;
+  // The filter itself (`provider:claude`) is the filter language's syntax, never translated.
+  const filterTooltip = (filter: string) =>
+    format(
+      t({ comment: 'filter is a search filter such as provider:claude' })`Filter by ${filter}`,
+    );
   const addAccountFilter = () => {
     if (props.item.accountEmail) props.vm.addFilter('account', props.item.accountEmail);
     else if (props.item.profileName) props.vm.addFilter('profile', props.item.profileName);
@@ -783,12 +828,15 @@ function HistoryEntryRow(props: { item: ChatHistorySessionItemDto; vm: Workspace
       selected={props.item.id === props.vm.selectedSessionId()}
       attrs={{ 'data-session-kind': props.item.sessionKind }}
       leading={
-        <Show when={chat()} fallback={<ProgressDot tone="done" title="Finished session" />}>
+        <Show
+          when={chat()}
+          fallback={<ProgressDot tone="done" title={format(t`Finished session`)} />}
+        >
           <span
             class="h-2.5 w-2.5 flex-none rounded-full bg-brand/70"
             role="img"
-            aria-label="Chat session"
-            title="Chat session"
+            aria-label={format(t`Chat session`)}
+            title={format(t`Chat session`)}
           />
         </Show>
       }
@@ -799,7 +847,7 @@ function HistoryEntryRow(props: { item: ChatHistorySessionItemDto; vm: Workspace
               <button
                 type="button"
                 class={`flex-none border border-bdr-subtle bg-surface-hover px-1.5 py-0.5 text-[9px] font-medium tracking-wide text-muted uppercase ${TAG_BUTTON}`}
-                title={`Filter by provider:${provider().toLowerCase()}`}
+                title={filterTooltip(`provider:${provider().toLowerCase()}`)}
                 data-testid={`chat-history-sidebar-provider-${props.item.id}`}
                 onClick={event => {
                   event.stopPropagation();
@@ -817,14 +865,15 @@ function HistoryEntryRow(props: { item: ChatHistorySessionItemDto; vm: Workspace
         <>
           <Show when={account()}>
             {label => (
-              <div class="mt-0.5 ml-4 flex min-w-0">
+              <div class="mt-0.5 ms-4 flex min-w-0">
                 <button
                   type="button"
-                  class={`truncate text-left font-mono text-[10px] text-muted ${TAG_BUTTON}`}
+                  class={`truncate text-start font-mono text-[10px] text-muted ${TAG_BUTTON}`}
+                  dir="auto"
                   title={
                     props.item.accountEmail
-                      ? `Filter by account:${props.item.accountEmail}`
-                      : `Filter by profile:${props.item.profileName ?? ''}`
+                      ? filterTooltip(`account:${props.item.accountEmail}`)
+                      : filterTooltip(`profile:${props.item.profileName ?? ''}`)
                   }
                   data-testid={`chat-history-sidebar-account-${props.item.id}`}
                   onClick={event => {
@@ -839,7 +888,9 @@ function HistoryEntryRow(props: { item: ChatHistorySessionItemDto; vm: Workspace
           </Show>
           {/* A keyword search's match, as the server quotes it. */}
           <Show when={props.item.snippet}>
-            <div class="mt-0.5 ml-4 line-clamp-2 text-[10px] text-muted">{props.item.snippet}</div>
+            <div class="mt-0.5 ms-4 line-clamp-2 text-[10px] text-muted" dir="auto">
+              {props.item.snippet}
+            </div>
           </Show>
         </>
       }
@@ -876,11 +927,15 @@ function HistoryNotices(props: { vm: WorkspaceSidebarVM }) {
           data-testid="history-sign-in-required"
           class={`rounded-lg border ${SESSION_CARD_SURFACE} px-3 py-2 text-xs text-secondary`}
         >
-          <p class="font-medium text-primary">Sign in to see your history</p>
+          <p class="font-medium text-primary">{format(t`Sign in to see your history`)}</p>
           <p class="mt-1">
-            This window is not signed in to the Agent Harbor daemon, so it cannot show past sessions
-            and chats. Run <code class="font-mono">{SIGN_IN_COMMAND}</code> in a terminal to open a
-            signed-in window.
+            {format(
+              t`This window is not signed in to the Agent Harbor daemon, so it cannot show past sessions and chats.`,
+            )}{' '}
+            {format(t`To open a signed-in window, run this command in a terminal:`)}{' '}
+            <code class="font-mono" dir="ltr">
+              {SIGN_IN_COMMAND}
+            </code>
           </p>
         </div>
       </Show>
@@ -898,7 +953,7 @@ function HistoryNotices(props: { vm: WorkspaceSidebarVM }) {
               class="rounded px-2 py-1 font-medium text-brand hover:bg-surface-hover"
               onClick={() => vm.retryHistory()}
             >
-              Retry
+              {format(t`Retry`)}
             </button>
           </div>
         )}
@@ -944,7 +999,7 @@ export function WorkspaceSidebar(props: { vm: WorkspaceSidebarVM }): JSX.Element
     <SessionCardServicesProvider services={vm.cardServices}>
       <nav
         ref={nav}
-        aria-label="Conversations, active branches and history"
+        aria-label={format(t`Conversations, active branches and history`)}
         class="flex h-full min-h-0 flex-col"
         data-testid="left-sidebar"
         data-cards={vm.cards() ? '' : undefined}
@@ -986,7 +1041,7 @@ export function WorkspaceSidebar(props: { vm: WorkspaceSidebarVM }): JSX.Element
             value={vm.query()}
             onChange={value => vm.setQuery(value)}
             facets={vm.facets()}
-            placeholder="Filter branches… Type ? for help"
+            placeholder={format(t`Filter branches… Type ? for help`)}
           />
         </div>
 
@@ -1002,8 +1057,8 @@ export function WorkspaceSidebar(props: { vm: WorkspaceSidebarVM }): JSX.Element
                 <button
                   type="button"
                   class="btn btn-ghost btn-sm -my-0.5 w-6 px-0!"
-                  aria-label="Dismiss"
-                  title="Dismiss"
+                  aria-label={format(t`Dismiss`)}
+                  title={format(t`Dismiss`)}
                   onClick={() => vm.dismissNotice()}
                 >
                   ×
@@ -1028,22 +1083,22 @@ export function WorkspaceSidebar(props: { vm: WorkspaceSidebarVM }): JSX.Element
                   data-testid="sidebar-retry"
                   onClick={() => void vm.refresh()}
                 >
-                  Retry
+                  {format(t`Retry`)}
                 </button>
               </div>
             )}
           </Present>
 
           <section data-group="conversations">
-            <GroupHeading title="Conversations" />
+            <GroupHeading title={format(t`Conversations`)} />
             <Show when={!vm.loaded()}>
               <LoadingRows />
             </Show>
             <Show when={vm.loaded() && conversationCount() === 0}>
               <p class="px-4 text-xs text-muted">
                 {vm.error()?.failed.has('conversations')
-                  ? 'Unavailable.'
-                  : 'No conversations yet. Start one with New above.'}
+                  ? format(t`Unavailable.`)
+                  : format(t`No conversations yet. Start one with New above.`)}
               </p>
             </Show>
             {/* Widened, the conversations are one card of rows (not a card per
@@ -1062,7 +1117,7 @@ export function WorkspaceSidebar(props: { vm: WorkspaceSidebarVM }): JSX.Element
           </section>
 
           <section data-group="initiatives">
-            <GroupHeading title="Active Branches" />
+            <GroupHeading title={format(t`Active Branches`)} />
             <Show
               when={vm.tree().initiatives.length > 0}
               fallback={
@@ -1071,8 +1126,10 @@ export function WorkspaceSidebar(props: { vm: WorkspaceSidebarVM }): JSX.Element
                   fallback={
                     <p class="px-4 text-xs text-muted">
                       {vm.error()?.failed.has('initiatives')
-                        ? 'Unavailable.'
-                        : 'No active branches yet. They appear here once the Manager starts work.'}
+                        ? format(t`Unavailable.`)
+                        : format(
+                            t`No active branches yet. They appear here once the Manager starts work.`,
+                          )}
                     </p>
                   }
                 >
@@ -1090,9 +1147,15 @@ export function WorkspaceSidebar(props: { vm: WorkspaceSidebarVM }): JSX.Element
                   data-testid="home-tree-initiatives-all"
                   onClick={() => vm.toggleAllInitiatives()}
                 >
-                  {vm.allInitiatives()
-                    ? 'Show fewer'
-                    : `Show all ${vm.tree().initiatives.length} active branches`}
+                  {(() => {
+                    if (vm.allInitiatives()) return format(t`Show fewer`);
+                    const count = vm.tree().initiatives.length;
+                    return format(
+                      tn('Show all {$count} active branch', 'Show all {$count} active branches', {
+                        count,
+                      }),
+                    );
+                  })()}
                 </button>
               </Show>
             </Show>
@@ -1101,18 +1164,27 @@ export function WorkspaceSidebar(props: { vm: WorkspaceSidebarVM }): JSX.Element
           <section data-group="history">
             <button
               type="button"
-              class="flex min-h-6 w-full cursor-pointer items-center gap-1.5 px-4 pt-4 pb-1.5 text-left"
+              class="flex min-h-6 w-full cursor-pointer items-center gap-1.5 px-4 pt-4 pb-1.5 text-start"
               aria-expanded={vm.historyOpen()}
               data-testid="sidebar-history-toggle"
               onClick={() => vm.toggleHistory()}
             >
               <span
-                class={`text-[10px] text-secondary transition-transform duration-fast ${vm.historyOpen() ? 'rotate-90' : ''}`}
+                class={`text-[10px] text-secondary transition-transform duration-fast ${vm.historyOpen() ? 'rotate-90' : 'rtl:-scale-x-100'}`}
                 aria-hidden="true"
               >
                 ▶
               </span>
-              <span class={SIDEBAR_HEADING}>History ({vm.historyRows().length})</span>
+              <span class={SIDEBAR_HEADING}>
+                {(() => {
+                  const count = vm.historyRows().length;
+                  return format(
+                    t({
+                      comment: 'The History group heading; count is the number of its rows',
+                    })`History (${count})`,
+                  );
+                })()}
+              </span>
             </button>
             <Show when={vm.historyOpen()}>
               <HistoryNotices vm={vm} />
@@ -1136,7 +1208,9 @@ export function WorkspaceSidebar(props: { vm: WorkspaceSidebarVM }): JSX.Element
               </div>
               <Show when={vm.historyRows().length === 0}>
                 <p class="px-4 text-xs text-muted" data-testid="sidebar-history-empty">
-                  {vm.query() ? 'No session matches the search.' : 'No finished sessions.'}
+                  {vm.query()
+                    ? format(t`No session matches the search.`)
+                    : format(t`No finished sessions.`)}
                 </p>
               </Show>
             </Show>
