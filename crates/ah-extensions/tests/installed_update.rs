@@ -1498,3 +1498,49 @@ fn an_install_is_held_to_every_other_tenants_record_of_the_shared_store() {
         Ok(())
     });
 }
+
+/// The install transaction holds the Extension's write lock from its
+/// continuity check to its commit (#635): while another writer holds the
+/// lock, an install of that name waits, writing nothing, and it proceeds once
+/// the lock is released.
+#[test]
+fn an_install_waits_for_the_extensions_write_lock() {
+    logged("install-waits-for-the-write-lock", |log| {
+        let world = World::new(
+            UpdatePolicy::AutoUpdateAlways,
+            UpdatePolicy::AutoUpdateAlways,
+        )?;
+        let v2_shape = Shape {
+            version: "2.0.0",
+            skill: "v2 skill",
+            ..V1
+        };
+        let v2 = world.publish(&v2_shape)?;
+        let lock_path = world.store.join(".locks").join(format!("{EXTRA}.lock"));
+        fs::create_dir_all(world.store.join(".locks"))?;
+        let holder = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        fs2::FileExt::lock_exclusive(&holder)?;
+        let (done, finished) = std::sync::mpsc::channel();
+        let version = std::thread::scope(|scope| -> R<String> {
+            let installing = scope.spawn(|| {
+                let installed = install_owned(&world, &v2, &InstallApprovals::default())
+                    .map(|outcome| outcome.version);
+                let _ = done.send(());
+                installed
+            });
+            let waited = finished.recv_timeout(std::time::Duration::from_millis(500)).is_err();
+            writeln!(log, "waited for the write lock: {waited}")?;
+            assert!(waited, "the install did not wait for the write lock");
+            assert_tree_is(&world.store, &V1)?;
+            fs2::FileExt::unlock(&holder)?;
+            Ok(installing.join().expect("the install thread")?)
+        })?;
+        assert_eq!(version, "2.0.0");
+        assert_tree_is(&world.store, &v2_shape)
+    });
+}

@@ -1,0 +1,42 @@
+#+TITLE: The site-pack tests set AH_HOME for the whole process, so under plain cargo test one of them fails at random
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-12
+  :observed_in: agent-harbor @ 3b1dc80834
+  :area: crates/ah-extensions/tests/site_packs.rs
+  :kind: defect
+  :severity: low
+  :END:
+
+* Observed
+
+  - The three tests in =crates/ah-extensions/tests/site_packs.rs= each call
+    =std::env::set_var("AH_HOME", …)= and then read the store and the
+    publisher trust root through it.
+  - The module documentation says why that is safe: "each nextest test is a
+    process of its own". Plain =cargo test= runs the tests of one binary on
+    threads of one process, so one test can change =AH_HOME= while another
+    is between its install and its read.
+  - =timeout 3000 cargo test -p ah-extensions --no-fail-fast= at
+    =3b1dc80834= failed =marketplace_pack_is_signed_until_its_bytes_change=
+    ("a verified marketplace install is signed: Unsigned"). An earlier run
+    on the same branch failed =site_pack_descriptor_validated_on_install=
+    instead.
+  - =cargo test -p ah-extensions --test site_packs -- --test-threads=1=
+    passed all three tests twice on the same tree.
+
+* Expected
+
+  - Each test reads only the store and the trust root it set up, under any
+    test runner.
+  - Other suites in this crate do this already. For example,
+    =tests/support/continuity.rs= serializes its tests on a process-wide
+    mutex (=AH_HOME_LOCK=) for exactly this reason.
+
+* Suggested direction
+
+  Hold a process-wide lock for the whole of each test, as
+  =tests/support/continuity.rs= does, or pass the store and the trust root
+  explicitly instead of through =AH_HOME=.
