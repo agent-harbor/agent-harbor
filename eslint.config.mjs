@@ -8,6 +8,8 @@ import storybook from 'eslint-plugin-storybook';
 import { createTypeScriptImportResolver } from 'eslint-import-resolver-typescript';
 import { flatConfigs as importConfigs } from 'eslint-plugin-import-x';
 
+import l10nEslintPlugin from './webui/shared/src/l10n/tooling/eslint-literal-strings.mjs';
+
 export default defineConfig(
   globalIgnores([
     // Transpiled third-party artifacts extracted from the AntiGravity IDE
@@ -88,6 +90,8 @@ export default defineConfig(
             'webui/shared/src/lib/*.test.ts',
             'webui/shared/src/l10n/*.test.ts',
             'webui/shared/src/l10n/tooling/*.test.ts',
+            // The literal-string rule is plain JavaScript so this file can load it.
+            'webui/shared/src/l10n/tooling/*.mjs',
             'webui/shared/src/viewmodel/*.test.ts',
             'apps/*/.storybook/*.{js,jsx,ts,tsx}',
             // PostCSS configs sit outside every tsconfig `include`, so without
@@ -259,6 +263,16 @@ export default defineConfig(
     rules: {
       'import-x/no-unresolved': ['error', { ignore: ['^ah-recording:', '^ah-tui-capture:'] }],
     },
+  },
+  {
+    // User-facing text goes through the localization API
+    // (specs/Localization.md § Source-code checks). The rule reports only in
+    // files that import the runtime, so each extraction task turns it on for
+    // its own files; `just l10n-literal-count` counts what is left in an area.
+    files: ['webui/*/src/**/*.{ts,tsx}', 'electron-app/src/**/*.{ts,tsx}'],
+    ignores: ['**/*.{test,spec,stories,type-test}.{ts,tsx}', '**/__tests__/**'],
+    plugins: { 'ah-l10n': l10nEslintPlugin },
+    rules: { 'ah-l10n/literal-strings': 'error' },
   },
   {
     // Compile-time type tests. These files have no runtime behaviour and are
