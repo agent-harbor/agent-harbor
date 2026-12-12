@@ -497,7 +497,7 @@ Serves SITE-AREQ2, SITE-AREQ4 and SITE-AREQ6.
 
 ** SP5: The run's confinement outlasts what the run started
 :PROPERTIES:
-:status: planned
+:status: completed
 :depends_on: SP1
 :complexity: small
 :END:
