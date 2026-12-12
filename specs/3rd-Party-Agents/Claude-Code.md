@@ -561,6 +561,24 @@ In this mode, Claude Code:
 | non-interactive | stream-json   | native        | ✓         | `--print --output-format stream-json` |
 | \*              | \*            | ah            | ✓         | Normalized by Agent Harbor            |
 
+**Standard input in print mode (measured).** These records serve the rules in
+[direct-launchers.md § One-shot launches fail fast](../CLI/direct-launchers.md#one-shot-launches-fail-fast),
+which speak of an agent's one-shot mode in general:
+
+- **It refuses a terminal on stdin.** Claude Code 2.1.322, measured 2026-12-10:
+  `claude -p --input-format stream-json --output-format stream-json` with its
+  stdin a pseudo-terminal, in raw or canonical mode, exits at once with status 1
+  and `Error: Input must be provided either through stdin or as a prompt argument
+when using --print`, before any request. With stdin a pipe, the same session
+  answered three questions, one of them 20,000 characters, and ended cleanly when
+  the pipe was closed. Measured against a local stub of the Messages API.
+- **It reads its prompt from stdin.** Agent Harbor's adapter gives a
+  `--non-interactive` launch its prompt as a file on stdin
+  (`write_prompt_stdin_file`, crates/ah-agents/src/claude.rs), observed by the
+  end-to-end test `recorded_launch_gives_the_agent_its_piped_stdin` on 2026-12-11.
+
+_Approved 2026-12-11 by ZK (stdin by capability; Claude Code measured records)._
+
 Notes:
 
 - Claude Code supports all output format combinations
