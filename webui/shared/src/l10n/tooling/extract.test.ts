@@ -105,6 +105,13 @@ describe('l10n extraction (TypeScript)', () => {
     // Fuzzy entries are not shown: English renders until a translator confirms.
     expect(Object.values(compilePo(de()))).not.toContain('Entwurf speichern');
 
+    // The msg typings carry the licence block the SPDX hook would add, so the
+    // committed file is what --check regenerates (l10n-web-gb's finding).
+    expect(
+      readFileSync(join(root, MSG_TYPES_PATH), 'utf8').startsWith(
+        '/**\n * Copyright 2026 Schelling Point Labs Inc\n * SPDX-License-Identifier: AGPL-3.0-only\n */\n',
+      ),
+    ).toBe(true);
     // The msg typings: the typed ID with its own argument.
     expect(readFileSync(join(root, MSG_TYPES_PATH), 'utf8')).toContain(
       '"greeting": (args: { readonly "user": unknown }) => Msg;',
