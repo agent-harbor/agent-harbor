@@ -17,7 +17,7 @@
 #![cfg(unix)]
 
 use ah_process_output::ReliableOutput;
-use std::os::unix::fs::PermissionsExt;
+use ah_test_process_tree::write_executable;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -95,8 +95,9 @@ struct Fixture {
 fn fixture() -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let agent = dir.path().join("fake-agent");
-    std::fs::write(&agent, FAKE_AGENT).unwrap();
-    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // Written in a child process, so no process another test thread spawns
+    // can inherit a write descriptor and make its exec fail with ETXTBSY.
+    write_executable(&agent, FAKE_AGENT).unwrap();
     std::fs::create_dir(dir.path().join("work")).unwrap();
     Fixture { dir, agent }
 }
@@ -209,7 +210,7 @@ fn an_executable_in_an_awkward_path_is_started_as_given() {
     let awkward = fixture.dir.path().join("a dir with $HOME");
     std::fs::create_dir(&awkward).unwrap();
     let copy = awkward.join("fake-agent");
-    std::fs::copy(&fixture.agent, &copy).unwrap();
+    write_executable(&copy, FAKE_AGENT).unwrap();
     let session = LabSession {
         launch: vec![copy.display().to_string()],
         executable: copy,

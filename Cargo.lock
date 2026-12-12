@@ -968,6 +968,7 @@ dependencies = [
  "ah-credentials",
  "ah-process-output",
  "ah-scenario-format",
+ "ah-test-process-tree",
  "libc",
  "regex",
  "serde",

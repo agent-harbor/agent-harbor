@@ -17,6 +17,7 @@
 use std::path::Path;
 
 use ah_agent_activity::{PreparedLab, declaration_for, prepare_agent_lab};
+use ah_test_process_tree::retry_while_text_file_busy;
 
 fn prepare(agent: &str, root: &Path) -> PreparedLab {
     let declaration = declaration_for(agent).unwrap();
@@ -42,10 +43,16 @@ fn assert_hook_script(lab: &PreparedLab, root: &Path) {
         std::fs::metadata(&script).unwrap().permissions().mode() & 0o100,
         0
     );
-    let output = std::process::Command::new(&script)
-        .args(["agent", "turn-boundary", "ended"])
-        .status()
-        .unwrap();
+    // The lab wrote the script with `std::fs::write` a moment ago, and the
+    // other tests here spawn processes meanwhile: one spawned while the
+    // script was open for writing holds the descriptor until it executes its
+    // own program, and running the script in that window fails with ETXTBSY.
+    let output = retry_while_text_file_busy(|| {
+        std::process::Command::new(&script)
+            .args(["agent", "turn-boundary", "ended"])
+            .status()
+    })
+    .unwrap();
     assert!(output.success());
     assert!(read(&marker.path).contains("agent turn-boundary ended"));
 }

@@ -23,6 +23,9 @@ serde_json = { workspace = true }
 [dev-dependencies]
 # The session-state scenario files and their Claude Code transcript renderer (NI-M1).
 ah-scenario-format = { workspace = true }
+# `write_executable`: the stand-in agents the probe tests run, written without
+# the ETXTBSY race of a write descriptor another test thread's spawn inherits.
+ah-test-process-tree = { workspace = true }
 tempfile = { workspace = true }
 toml = { workspace = true }
 # Ends the process group a probe started when it times out.

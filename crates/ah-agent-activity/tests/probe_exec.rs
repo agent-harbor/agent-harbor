@@ -17,6 +17,8 @@
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use ah_agent_activity::{
@@ -24,16 +26,24 @@ use ah_agent_activity::{
     ProbeOutcome, ProbeStore, ProbeUnavailable, ScenarioDriver, ScenarioObservation, VersionError,
     declaration_for, run_version,
 };
+use ah_test_process_tree::write_executable;
 
 fn claude() -> &'static LiveUpgradeDeclaration {
     declaration_for("claude-code").expect("claude-code is declared")
 }
 
 /// Writes an executable shell script and returns its path.
+///
+/// `write_executable` writes it in a child process, so this process never
+/// holds it open for writing. The tests here run on parallel threads, and
+/// nearly all of them spawn processes: a process spawned while a script's
+/// write descriptor was open here held a copy of it until it executed its
+/// own program, and running the script in that window failed with ETXTBSY
+/// ("Text file busy"), which the probe reports as a host that could not
+/// start the executable.
 fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
     let path = dir.join(name);
-    std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_executable(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
     path
 }
 
@@ -308,6 +318,47 @@ fn a_version_is_matched_as_a_whole() {
     );
     assert!(!ok("agent dev2.1.4", "2.1.4"));
     assert!(!ok("agent 2.1.4", ""), "an empty version names nothing");
+}
+
+/// The race behind the ETXTBSY flake, forced: while other threads spawn
+/// processes without pause, as the other tests here do now and then, each
+/// stand-in [`script`] writes is run by the probe the moment it is written.
+/// With `std::fs::write` and `chmod` in `script`, about one stand-in in 25
+/// failed to start with "Text file busy" on a 4-CPU host (each of 10 runs
+/// failed, the last at its 99th stand-in), so all of the 250 here running
+/// shows the race gone, not missed.
+#[test]
+fn a_stand_in_runs_the_moment_it_is_written_while_other_threads_spawn() {
+    const SPAWNERS: usize = 8;
+    const STAND_INS: usize = 250;
+    let dir = scratch();
+    let stop = Arc::new(AtomicBool::new(false));
+    let spawners: Vec<_> = (0..SPAWNERS)
+        .map(|_| {
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    // Only the spawns matter here, not how they end.
+                    let _ = std::process::Command::new("/bin/sh").args(["-c", ":"]).status();
+                }
+            })
+        })
+        .collect();
+    let runs = std::panic::catch_unwind(|| {
+        for n in 0..STAND_INS {
+            let agent = script(dir.path(), &format!("agent-{n}"), "echo 'agent 1.0.0'");
+            if let Err(error) = run_version(&agent, "1.0.0", Duration::from_secs(10)) {
+                panic!("stand-in {n} did not run: {error}");
+            }
+        }
+    });
+    stop.store(true, Ordering::Relaxed);
+    for spawner in spawners {
+        spawner.join().expect("a spawner thread");
+    }
+    if let Err(panic) = runs {
+        std::panic::resume_unwind(panic);
+    }
 }
 
 /// Without a scenario driver the probe cannot show the declared signals. That
