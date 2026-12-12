@@ -38,14 +38,18 @@ import type {
   SessionPreventedHaltLeafCount,
 } from '@agent-harbor/rest-client';
 
-/** The popup's accessible name and heading (§ Halts popup). */
-export const HALTS_POPUP_TITLE = 'Halts prevented';
+import { format, t } from '../l10n';
+
+/** The popup's accessible name and heading (§ Halts popup), in the current locale. */
+export function haltsPopupTitle(): string {
+  return format(t`Halts prevented`);
+}
 
 /** The one row of a session with no prevented halts (§ Halts popup). */
-const NOTHING_NEEDED_ROW = 'Nothing has been needed yet';
+const nothingNeededRow = () => format(t`Nothing has been needed yet`);
 
 /** The last row, which opens the Session Analytics session view (§ Halts popup). */
-const OPEN_ANALYTICS_ROW = 'Open analytics';
+const openAnalyticsRow = () => format(t`Open analytics`);
 
 /** One row of the halts popup. */
 export interface HaltsPopupRow {
@@ -107,8 +111,8 @@ export function haltsPopupRows(
     // so the note follows the leaf's row.
     if (!headedGroup && group?.note) rows.push({ kind: 'note', text: group.note });
   }
-  if (rows.length === 0) rows.push({ kind: 'nothing', text: NOTHING_NEEDED_ROW });
-  rows.push({ kind: 'openAnalytics', text: OPEN_ANALYTICS_ROW });
+  if (rows.length === 0) rows.push({ kind: 'nothing', text: nothingNeededRow() });
+  rows.push({ kind: 'openAnalytics', text: openAnalyticsRow() });
   return rows;
 }
 

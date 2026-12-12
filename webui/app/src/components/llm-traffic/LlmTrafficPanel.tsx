@@ -9,6 +9,7 @@
 
 import type { JSX } from 'solid-js';
 
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 import type { LlmTrafficExchangeDetail } from '@agent-harbor/rest-client';
 
 import { copyText, type CopyKind } from './traffic-copy';
@@ -29,7 +30,7 @@ export interface LlmTrafficPanelProps {
 function errorText(error: unknown): string {
   if (error instanceof Error) return error.message;
   if (typeof error === 'string') return error;
-  return 'the server did not answer';
+  return format(t`the server did not answer`);
 }
 
 export function LlmTrafficPanel(props: LlmTrafficPanelProps): JSX.Element {

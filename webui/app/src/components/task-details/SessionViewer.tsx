@@ -17,6 +17,8 @@
 
 import { Show, Suspense, createEffect, type JSX } from 'solid-js';
 
+import { format, t } from '@agent-harbor/webui-shared/l10n';
+
 import type { SessionViewKind } from '../../viewmodel/reframed-question-vm';
 
 /**
@@ -95,7 +97,7 @@ export function SessionViewer(props: SessionViewerProps): JSX.Element {
           <Suspense
             fallback={
               <p class="m-0 px-3 py-2 text-xs text-secondary" role="status">
-                Loading the LLM traffic…
+                {format(t`Loading the LLM traffic…`)}
               </p>
             }
           >

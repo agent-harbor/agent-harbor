@@ -13,6 +13,8 @@ import { A } from '@solidjs/router';
 import { Title } from '@solidjs/meta';
 import { Match, Switch, type JSX } from 'solid-js';
 
+import { format, t } from '@agent-harbor/webui-shared/l10n';
+
 import { CallPanel } from '../../components/calls/CallPanel';
 import { CallRecord } from '../../components/calls/CallRecord';
 import { IncomingCall } from '../../components/calls/IncomingCall';
@@ -31,26 +33,33 @@ export function CallPageView(props: { vm: CallPageVM }): JSX.Element {
       data-testid="call-page"
       data-state={vm.state()}
     >
-      <Title>{`${vm.title()} — Agent Harbor`}</Title>
+      <Title>
+        {(() => {
+          const title = vm.title();
+          return format(
+            t({ comment: 'The browser tab title of a call page.' })`${title} — Agent Harbor`,
+          );
+        })()}
+      </Title>
       <Switch>
         <Match when={vm.state() === 'loading'}>
           <p class="p-6 text-sm text-secondary" role="status">
-            Loading the call…
+            {format(t`Loading the call…`)}
           </p>
         </Match>
         <Match when={vm.state() === 'error'}>
           <div class="space-y-2 p-6" data-testid="call-page-error">
-            <p class="text-sm text-primary">The call could not be loaded.</p>
+            <p class="text-sm text-primary">{format(t`The call could not be loaded.`)}</p>
             <button type="button" class={button} onClick={() => vm.retry()}>
-              Try again
+              {format(t`Try again`)}
             </button>
           </div>
         </Match>
         <Match when={vm.state() === 'missing'}>
           <div class="space-y-2 p-6" data-testid="call-page-missing">
-            <p class="text-sm text-primary">There is no such call.</p>
+            <p class="text-sm text-primary">{format(t`There is no such call.`)}</p>
             <A href="/calls" class="text-sm text-primary underline focus-ring">
-              All calls
+              {format(t`All calls`)}
             </A>
           </div>
         </Match>
@@ -72,7 +81,7 @@ export function CallPageView(props: { vm: CallPageVM }): JSX.Element {
                 notice={shown().notice}
                 busy={shown().busy}
                 answerDisabledReason={
-                  vm.secureContext() ? undefined : 'Calls need HTTPS on this address.'
+                  vm.secureContext() ? undefined : format(t`Calls need HTTPS on this address.`)
                 }
                 laterChoices={LATER_CHOICES}
                 onLaterChoice={choice => vm.later(choice)}
@@ -108,8 +117,16 @@ export function CallPageView(props: { vm: CallPageVM }): JSX.Element {
           {record => (
             <div class="space-y-4 p-6" data-testid="call-page-elsewhere">
               <p class="text-sm font-semibold text-primary" role="status">
-                In progress{record().answeredOn ? ` on ${record().answeredOn}` : ''}. This device
-                has no audio for it.
+                {(() => {
+                  const device = record().answeredOn;
+                  return device
+                    ? format(
+                        t({
+                          comment: 'device is the name of the device that answered the call.',
+                        })`In progress on ${device}. This device has no audio for it.`,
+                      )
+                    : format(t`In progress. This device has no audio for it.`);
+                })()}
               </p>
               <CallRecord record={record()} />
             </div>

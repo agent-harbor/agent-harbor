@@ -32,6 +32,7 @@ import type {
   Candidate,
   FilterCompletionLanguage,
 } from '@agent-harbor/webui-shared/lib/history-completion';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 
 export const CHANGES_FILTER_KEYS = [
   'branch',
@@ -46,13 +47,29 @@ export type ChangesFilterKey = (typeof CHANGES_FILTER_KEYS)[number];
 export const CHANGES_FILTER_SPEC: FilterLanguageSpec = {
   keys: CHANGES_FILTER_KEYS,
   sigils: { '#': 'branch', '@': 'agent', '!': 'status' },
+  // Getters: the help follows the locale, unknown when this module loads. The
+  // keys and sigils themselves are the filter language's, the same in every locale.
   describe: {
-    branch: 'Branch (#)',
-    agent: 'Session working on it (@)',
-    status: 'AREQ stage, milestone or test status (!)',
-    repo: 'Repository',
-    milestone: 'Milestone id or title',
-    path: 'File path',
+    get branch() {
+      return format(t({ comment: '(#) is the filter shorthand for branch' })`Branch (#)`);
+    },
+    get agent() {
+      return format(t({ comment: '(@) is the filter shorthand' })`Session working on it (@)`);
+    },
+    get status() {
+      return format(
+        t({ comment: '(!) is the filter shorthand' })`AREQ stage, milestone or test status (!)`,
+      );
+    },
+    get repo() {
+      return format(t({ ctx: 'filter key' })`Repository`);
+    },
+    get milestone() {
+      return format(t`Milestone id or title`);
+    },
+    get path() {
+      return format(t({ ctx: 'filter key' })`File path`);
+    },
   },
 };
 

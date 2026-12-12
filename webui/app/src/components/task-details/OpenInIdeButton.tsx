@@ -5,6 +5,8 @@
 
 import { For, Show, createMemo, createSignal, onCleanup, onMount } from 'solid-js';
 
+import { format, t, verbatim } from '@agent-harbor/webui-shared/l10n';
+
 import { EditorMark } from './EditorMark';
 import { barIconButtonClass } from '@agent-harbor/webui-shared/components/task-details/bar-icon-button';
 import { apiClient, type Session, type UserPreferences } from '../../lib/api';
@@ -144,7 +146,9 @@ export function OpenInIdeButton(props: OpenInIdeButtonProps) {
         setSelectedIde(normalizeOpenIdePreference(preferences.open_ide_preference ?? preference));
       })
       .catch(error => {
-        setErrorMessage(error instanceof Error ? error.message : 'Failed to save IDE preference');
+        setErrorMessage(
+          error instanceof Error ? error.message : format(t`Failed to save IDE preference`),
+        );
       });
   };
 
@@ -160,7 +164,9 @@ export function OpenInIdeButton(props: OpenInIdeButtonProps) {
       const url = buildOpenIdeTaskUrl(openInput());
       (props.openExternal ?? openExternalUrl)(url);
     } catch (error) {
-      setErrorMessage(error instanceof Error ? error.message : 'Failed to build IDE deep link');
+      setErrorMessage(
+        error instanceof Error ? error.message : format(t`Failed to build IDE deep link`),
+      );
     }
   };
 
@@ -170,7 +176,7 @@ export function OpenInIdeButton(props: OpenInIdeButtonProps) {
       await (props.copyText ?? copyToClipboard)(text);
       setCopyFeedback(key);
     } catch (error) {
-      setErrorMessage(error instanceof Error ? error.message : 'Failed to copy command');
+      setErrorMessage(error instanceof Error ? error.message : format(t`Failed to copy command`));
     }
   };
 
@@ -197,7 +203,14 @@ export function OpenInIdeButton(props: OpenInIdeButtonProps) {
 
   const editorLabel = () =>
     ideChosen() ? (OPEN_IDE_OPTIONS.find(option => option.id === selectedIde())?.label ?? '') : '';
-  const iconTitle = () => (editorLabel() ? `Open in ${editorLabel()}` : 'Open in IDE');
+  const iconTitle = () => {
+    const editor = editorLabel();
+    return editor
+      ? format(
+          t({ comment: 'editor is an editor name, such as VS Code or Cursor.' })`Open in ${editor}`,
+        )
+      : format(t`Open in IDE`);
+  };
 
   return (
     <div
@@ -208,7 +221,7 @@ export function OpenInIdeButton(props: OpenInIdeButtonProps) {
     >
       <Show when={variant() !== 'icon'}>
         <label class="sr-only" for={controlId()}>
-          Preferred IDE
+          {format(t`Preferred IDE`)}
         </label>
         <select
           id={controlId()}
@@ -217,7 +230,11 @@ export function OpenInIdeButton(props: OpenInIdeButtonProps) {
               ? 'h-5 rounded border border-bdr bg-surface-page px-1 text-[11px] text-secondary focus:border-brand/50 focus:outline-none'
               : 'rounded border border-bdr bg-surface-hover px-2 py-1 text-xs text-secondary focus:border-brand/50 focus:outline-none'
           }
-          title="The editor Open IDE opens"
+          title={format(
+            t({
+              comment: 'Open IDE is the name of the button next to this editor choice.',
+            })`The editor Open IDE opens`,
+          )}
           value={ideChosen() ? selectedIde() : ''}
           onInput={event => persistIdePreference(event.currentTarget.value)}
           onChange={event => persistIdePreference(event.currentTarget.value)}
@@ -226,7 +243,11 @@ export function OpenInIdeButton(props: OpenInIdeButtonProps) {
           {/* Until an editor is stored the link says ide=ask and the app asks once (AUL-AREQ3). */}
           <Show when={!ideChosen()}>
             <option value="" disabled>
-              Editor: ask
+              {format(
+                t({
+                  comment: 'Shown while no editor is chosen: the app asks which editor to use.',
+                })`Editor: ask`,
+              )}
             </option>
           </Show>
           <For each={OPEN_IDE_OPTIONS}>
@@ -285,7 +306,7 @@ export function OpenInIdeButton(props: OpenInIdeButtonProps) {
             />
           </Show>
           <Show when={variant() !== 'icon'}>
-            <span>Open IDE</span>
+            <span>{format(t`Open IDE`)}</span>
           </Show>
         </button>
       </Show>
@@ -295,8 +316,16 @@ export function OpenInIdeButton(props: OpenInIdeButtonProps) {
         <button
           type="button"
           class={`${barIconButtonClass({ size: 'none', on: editorMenuOpen() })} h-6 w-3`}
-          title="The editor Open in IDE opens"
-          aria-label="Choose the editor Open in IDE opens"
+          title={format(
+            t({
+              comment: 'Open in IDE is the name of the button next to this control.',
+            })`The editor Open in IDE opens`,
+          )}
+          aria-label={format(
+            t({
+              comment: 'Open in IDE is the name of the button next to this control.',
+            })`Choose the editor Open in IDE opens`,
+          )}
           aria-haspopup="listbox"
           aria-expanded={editorMenuOpen()}
           data-testid="open-ide-editor-toggle"
@@ -319,9 +348,9 @@ export function OpenInIdeButton(props: OpenInIdeButtonProps) {
         </button>
         <Show when={editorMenuOpen()}>
           <div
-            class="popup-surface popup-list absolute left-0 top-full z-50 mt-1 w-44"
+            class="popup-surface popup-list absolute start-0 top-full z-50 mt-1 w-44"
             role="listbox"
-            aria-label="Editor"
+            aria-label={format(t`Editor`)}
             data-testid="open-ide-editor-menu"
           >
             <For each={OPEN_IDE_OPTIONS}>
@@ -353,20 +382,24 @@ export function OpenInIdeButton(props: OpenInIdeButtonProps) {
       <Show when={remoteInstructionsOpen()}>
         <div
           role="dialog"
-          aria-label="Remote IDE instructions"
-          class={`absolute ${props.small ? 'left-0' : 'right-0'} top-full z-50 mt-1 w-96 max-w-[calc(100vw-1rem)] popup-surface p-3`}
+          aria-label={format(t`Remote IDE instructions`)}
+          class={`absolute ${props.small ? 'start-0' : 'end-0'} top-full z-50 mt-1 w-96 max-w-[calc(100vw-1rem)] popup-surface p-3`}
           data-testid="open-ide-remote-instructions"
         >
           <div class="mb-2 flex items-center justify-between gap-3">
             <div>
-              <div class="text-[13px] font-semibold text-heading">Remote workspace</div>
-              <div class="popup-item-meta">{remoteInstructions().host}</div>
+              <div class="text-[13px] font-semibold text-heading">
+                {format(t`Remote workspace`)}
+              </div>
+              <div class="popup-item-meta" dir="ltr">
+                {remoteInstructions().host}
+              </div>
             </div>
             {/* The popups' and modals' close: a 28 px × icon button (POP-21). */}
             <button
               type="button"
               class={barIconButtonClass()}
-              aria-label="Close"
+              aria-label={format(t`Close`)}
               onClick={() => setRemoteInstructionsOpen(false)}
             >
               <svg
@@ -388,10 +421,11 @@ export function OpenInIdeButton(props: OpenInIdeButtonProps) {
 
           <div class="space-y-2 text-[13px]">
             <div>
-              <div class="popup-section-label px-0 pt-0">SSH</div>
+              <div class="popup-section-label px-0 pt-0">{format(verbatim('SSH'))}</div>
               <div class="flex items-center gap-2">
                 <code
                   class="min-w-0 flex-1 overflow-x-auto rounded border border-bdr bg-surface-inset px-2 py-1 font-mono text-xs text-primary"
+                  dir="ltr"
                   data-testid="open-ide-ssh-command"
                 >
                   {remoteInstructions().sshCommand}
@@ -402,7 +436,7 @@ export function OpenInIdeButton(props: OpenInIdeButtonProps) {
                   onClick={() => void handleCopy('ssh', remoteInstructions().sshCommand)}
                   data-testid="copy-ssh-command"
                 >
-                  Copy
+                  {format(t({ ctx: 'verb' })`Copy`)}
                 </button>
               </div>
             </div>
@@ -412,6 +446,7 @@ export function OpenInIdeButton(props: OpenInIdeButtonProps) {
               <div class="flex items-center gap-2">
                 <code
                   class="min-w-0 flex-1 overflow-x-auto rounded border border-bdr bg-surface-inset px-2 py-1 font-mono text-xs text-primary"
+                  dir="ltr"
                   data-testid="open-ide-remote-command"
                 >
                   {remoteInstructions().ideCommand}
@@ -422,20 +457,31 @@ export function OpenInIdeButton(props: OpenInIdeButtonProps) {
                   onClick={() => void handleCopy('ide', remoteInstructions().ideCommand)}
                   data-testid="copy-remote-ide-command"
                 >
-                  Copy
+                  {format(t({ ctx: 'verb' })`Copy`)}
                 </button>
               </div>
             </div>
 
             <Show when={remoteInstructions().devcontainerName}>
-              <p class="popup-item-meta" data-testid="open-ide-devcontainer-note">
-                Reopen the workspace in devcontainer {remoteInstructions().devcontainerName}.
-              </p>
+              {devcontainer => (
+                <p class="popup-item-meta" data-testid="open-ide-devcontainer-note">
+                  {(() => {
+                    const name = devcontainer();
+                    return format(
+                      t({
+                        comment: 'name is the name of a devcontainer configuration.',
+                      })`Reopen the workspace in devcontainer ${name}.`,
+                    );
+                  })()}
+                </p>
+              )}
             </Show>
 
             <Show when={copyFeedback()}>
               <p class="text-xs text-brand" data-testid="open-ide-copy-feedback">
-                Copied {copyFeedback() === 'ssh' ? 'SSH command' : 'IDE command'}.
+                {copyFeedback() === 'ssh'
+                  ? format(t`Copied SSH command.`)
+                  : format(t`Copied IDE command.`)}
               </p>
             </Show>
           </div>

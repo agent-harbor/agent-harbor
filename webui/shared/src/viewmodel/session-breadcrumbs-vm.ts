@@ -37,6 +37,8 @@
  * ```
  */
 
+import { format, t } from '../l10n';
+
 // =============================================================================
 // Types and Interfaces
 // =============================================================================
@@ -161,17 +163,20 @@ export interface SessionBreadcrumbsVMConfig {
 
 export const MAX_SESSION_NAME_LENGTH = 40;
 
-/** Display order and labels for role groups. */
-const ROLE_GROUP_ORDER: Array<{ role: SessionRole | 'unknown'; label: string }> = [
-  { role: 'manager', label: 'Manager' },
-  { role: 'startup', label: 'Start-Up' },
-  { role: 'implementation', label: 'Implementation' },
-  { role: 'coordinator', label: 'Coordination' },
-  { role: 'reviewer', label: 'Reviews' },
-  { role: 'supervisor', label: 'Supervision' },
-  { role: 'research', label: 'Research' },
-  { role: 'planning', label: 'Planning' },
-  { role: 'unknown', label: 'Other' },
+/**
+ * Display order and labels for role groups. Each label is a function, so it
+ * is formatted in the current locale when the graph is built.
+ */
+const ROLE_GROUP_ORDER: Array<{ role: SessionRole | 'unknown'; label: () => string }> = [
+  { role: 'manager', label: () => format(t({ ctx: 'session group' })`Manager`) },
+  { role: 'startup', label: () => format(t({ ctx: 'session group' })`Start-Up`) },
+  { role: 'implementation', label: () => format(t({ ctx: 'session group' })`Implementation`) },
+  { role: 'coordinator', label: () => format(t({ ctx: 'session group' })`Coordination`) },
+  { role: 'reviewer', label: () => format(t({ ctx: 'session group' })`Reviews`) },
+  { role: 'supervisor', label: () => format(t({ ctx: 'session group' })`Supervision`) },
+  { role: 'research', label: () => format(t({ ctx: 'session group' })`Research`) },
+  { role: 'planning', label: () => format(t({ ctx: 'session group' })`Planning`) },
+  { role: 'unknown', label: () => format(t({ ctx: 'session group' })`Other`) },
 ];
 
 // =============================================================================
@@ -203,7 +208,7 @@ export function getPrimaryParentId(session: SessionInfo): string | null {
  * Generates a session name from a branching prompt.
  */
 export function generateSessionNameFromPrompt(prompt: string): string {
-  if (!prompt) return 'Untitled';
+  if (!prompt) return format(t({ ctx: 'session name' })`Untitled`);
 
   const cleaned = prompt.replace(/\s+/g, ' ').trim();
   if (cleaned.length <= MAX_SESSION_NAME_LENGTH) return cleaned;
@@ -474,7 +479,7 @@ export function buildSessionGraph(sessions: SessionInfo[]): SessionGraphData {
         const bTime = b.originSession.createdAt ?? '';
         return aTime.localeCompare(bTime);
       });
-      groups.push({ role, label, sessions: matching });
+      groups.push({ role, label: label(), sessions: matching });
     }
   }
 
@@ -569,7 +574,8 @@ export class SessionBreadcrumbsVM {
     return pathIds.map(id => {
       const session = sessionMap.get(id);
       if (!session) {
-        return { id, name: 'Unknown', isActive: id === this._currentSessionId, depth: 0 };
+        const name = format(t({ ctx: 'session name' })`Unknown`);
+        return { id, name, isActive: id === this._currentSessionId, depth: 0 };
       }
 
       const entry: BreadcrumbEntry = {

@@ -8,7 +8,7 @@ import storybook from 'eslint-plugin-storybook';
 import { createTypeScriptImportResolver } from 'eslint-import-resolver-typescript';
 import { flatConfigs as importConfigs } from 'eslint-plugin-import-x';
 
-import l10nEslintPlugin from './webui/shared/src/l10n/tooling/eslint-literal-strings.mjs';
+import { l10nEslintPlugin } from './webui/shared/src/l10n/tooling/eslint-literal-strings.mjs';
 
 export default defineConfig(
   globalIgnores([

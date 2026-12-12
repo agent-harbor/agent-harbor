@@ -13,7 +13,11 @@
 
 use crate::agent::launch_worktree::GitWorktreeRemovedOnReturn;
 use crate::tui::FsSnapshotsType;
-use ah_config_types::sandbox::{SandboxConfig, SandboxMode};
+use ah_config_types::sandbox::SandboxMode;
+// Only the Linux sandbox takes resolved `[sandbox]` settings; the unit tests
+// build them on every platform.
+#[cfg(any(target_os = "linux", test))]
+use ah_config_types::sandbox::SandboxConfig;
 // Only the Linux sandbox resolves its resource defaults against the host;
 // the unit tests lower settings against a fixed host on every platform.
 #[cfg(any(target_os = "linux", test))]

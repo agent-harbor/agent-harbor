@@ -10,6 +10,7 @@
  */
 
 import { Show, type JSX } from 'solid-js';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 import { BillingPage, type StripeLoader } from '@agent-harbor/platform-contract/billing';
 
 import { PlatformOnly } from '../../components/platform/PlatformOnly';
@@ -25,8 +26,8 @@ export function stripeLoaderProp(
 
 export function BillingPageView(props: { vm: BillingPageVM }): JSX.Element {
   return (
-    <PlatformOnly feature="billing" featureLabel="Billing & Invoices">
-      <Show when={props.vm.orgId()} fallback={<NoOrganization title="Billing & Invoices" />}>
+    <PlatformOnly feature="billing" featureLabel={format(t`Billing & Invoices`)}>
+      <Show when={props.vm.orgId()} fallback={<NoOrganization title={t`Billing & Invoices`} />}>
         {orgId => (
           // The loader prop is optional: absent, the page hides the add-card button.
           <BillingPage

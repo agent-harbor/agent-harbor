@@ -15,6 +15,7 @@
  */
 
 import { For, Show, createSignal, type JSX } from 'solid-js';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 import { Modal } from '@agent-harbor/webui-shared/components/common/Modal';
 
 import {
@@ -26,6 +27,9 @@ import {
   stepUpWithPassphrase,
   stepUpWithPasskey,
 } from '../../lib/data-access';
+
+/** The command that sets a history passphrase (a command: never localized). */
+const SET_PASSPHRASE_COMMAND = 'ah chat-history passphrase set';
 
 export interface StepUpPromptProps {
   requirement: StepUpRequirement;
@@ -62,14 +66,14 @@ export function StepUpPrompt(props: StepUpPromptProps): JSX.Element {
 
   return (
     <Modal
-      title="Confirm it is you to keep reading your history"
+      title={format(t`Confirm it is you to keep reading your history`)}
       onClose={() => props.onDismiss()}
       dismissible={!busy()}
       size="sm"
       backdropTestId="step-up-prompt"
       footerStart={
         <a href="/audit/data-sources" class="text-brand underline" data-testid="step-up-audit-link">
-          Review recent reads
+          {format(t`Review recent reads`)}
         </a>
       }
       footer={
@@ -79,22 +83,25 @@ export function StepUpPrompt(props: StepUpPromptProps): JSX.Element {
           data-testid="step-up-dismiss"
           onClick={() => props.onDismiss()}
         >
-          Not now
+          {format(t`Not now`)}
         </button>
       }
     >
-      <p class="text-sm text-secondary" data-testid="step-up-detail">
+      <p class="text-sm text-secondary" data-testid="step-up-detail" dir="auto">
         {props.requirement.detail}
       </p>
       <p class="mt-2 text-xs text-secondary">
-        Secrets in your history stay masked until you confirm, and every read is recorded in the
-        audit log.
+        {format(
+          t`Secrets in your history stay masked until you confirm, and every read is recorded in the audit log.`,
+        )}
       </p>
 
       <Show when={props.requirement.methods.length === 0}>
         <p class="mt-3 text-sm text-primary" data-testid="step-up-no-method">
-          No way to confirm is set up yet. Set a history passphrase with{' '}
-          <code class="font-mono">ah chat-history passphrase set</code>.
+          {format(t`No way to confirm is set up yet. Set a history passphrase with this command:`)}{' '}
+          <code class="font-mono" dir="ltr">
+            {SET_PASSPHRASE_COMMAND}
+          </code>
         </p>
       </Show>
 
@@ -127,7 +134,7 @@ export function StepUpPrompt(props: StepUpPromptProps): JSX.Element {
               data-testid="step-up-submit"
               disabled={busy() || passphrase().length === 0}
             >
-              Confirm
+              {format(t({ ctx: 'verb' })`Confirm`)}
             </button>
           </div>
         </form>
@@ -154,7 +161,12 @@ export function StepUpPrompt(props: StepUpPromptProps): JSX.Element {
       </div>
 
       <Show when={error()}>
-        <p role="alert" class="mt-3 text-sm text-status-error" data-testid="step-up-error">
+        <p
+          role="alert"
+          class="mt-3 text-sm text-status-error"
+          data-testid="step-up-error"
+          dir="auto"
+        >
           {error()}
         </p>
       </Show>

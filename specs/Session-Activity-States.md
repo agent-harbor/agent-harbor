@@ -1484,6 +1484,12 @@ fleet hub's four async workers spent their time on that alone.
     just past the last complete block folded, the recording's first 256
     bytes and the 256 bytes before that offset, and the recording's
     length and modification time at that point;
+  - `latest_record_at`: when the recording last grew, the time in the
+    header of the newest block the fold has read (RFC 3339). The fold
+    takes it from the block headers it reads anyway and decodes no payload
+    for it, so it is not part of the fold's rules and has no fold version
+    of its own. A row written before this column has none until the
+    backfill gives it one (below);
   - `fold_version`, the version of the fold's rules that wrote it.
 - **Kept as the recording is written.** Every writer of an `events.ahr`
   writes through `AhrEventWriterRegistry`: the recording upload
@@ -1530,7 +1536,20 @@ fleet hub's four async workers spent their time on that alone.
   recording once. The hub's 3,445 recordings take minutes, and requests
   are served throughout.
   A row of an older `fold_version` is listed as it is until its fold is
-  redone. A backfill only deletes a row for a recording it finds missing:
+  redone.
+  A row without `latest_record_at` (folded before the column existed) is
+  given the recording's modification time that the row already keeps, when
+  its file was last written. This is not a refold: no recording is read
+  and no fold runs, it is one row update per recording, so the rule that
+  ended and imported sessions refold lazily does not apply to it. The
+  backfill fills such rows after its folds, newest recording first, one
+  row at a time at its pace, at most 100,000 in a pass and the rest in the
+  next pass, and tells the roster and the recent recordings, as a fold
+  does, so the list shows the value at once. A later fold of that
+  recording replaces the value with its newest block's header time. A
+  session that only waits (on a question, say) appends nothing, so no fold
+  would give it one.
+  A backfill only deletes a row for a recording it finds missing:
   a recordings directory that cannot be listed ends the pass without
   changes, and a recording that cannot be `stat`ed for any reason but not
   existing keeps its row.
@@ -1551,6 +1570,16 @@ fleet hub's four async workers spent their time on that alone.
   and after the upgrade, once the backfill reaches it. The session detail,
   the event streams and the chat history still read the recording itself,
   as before.
+
+- **A session was updated when its recording last grew.** The list and
+  the show report a session's `updatedAt` as the later of its latest
+  event's time and its row's `latest_record_at`
+  ([Session-Analytics.md](Session-Analytics.md): activity advances
+  `updatedAt`). The list's fold reads only the session-info records, so
+  without the column a session whose last records were tool calls, logs
+  or usage would list the time of its last status. The show reads that
+  one column of the row, on a server whose list reads the rows. A
+  session's `endedAt` stays its events'.
 
 - **Deletion.** Deleting a session ([§ Abandoning a session is deleting it](#abandoning-a-session-is-deleting-it))
   deletes its row. A recording carrying `deleted.json` gets no row, and

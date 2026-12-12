@@ -853,7 +853,7 @@ for such an agent and for the script:
 | Driving a browser profile it is not granted                            | `403` unless the configuration offers `browser-profile:<name>` and the launch granted it; no browser starts                                                                          |
 | Another session's browser instance or handoffs                         | Unreachable: instances are named by a digest of the session, the listing filters by the raising session                                                                              |
 | The live page through the daemon's proxy                               | Needs the person's UI credential; a session or SDK token, the cookie on a cross-site request, a foreign `Host` or `Origin` are refused                                               |
-| The host's loopback and local network through the daemon's browser     | Refused by the address actually connected to, unless the profile's site modes name the site; the daemon's ports, DevTools and the views never                                        |
+| The host's loopback and local network through the daemon's browser     | Refused by the address actually connected to, unless an operator entry names that exact host; the daemon's ports, DevTools and the views never                                       |
 | A session without the network asking the daemon to browse              | `403`: a session whose sandbox has no network drives no browser                                                                                                                      |
 | A page of its own put in front of the person through the daemon        | Not proxied: only a handoff a running daemon helper attested is served, and in an opaque origin (CSP `sandbox`)                                                                      |
 | Keeping a browser instance past the session's end                      | Stopped when the session ends; a run is stopped as soon as its session ends                                                                                                          |
@@ -1365,14 +1365,21 @@ no pack check, `--pack` alone none of the file's sites.
   version no person approved is not run: it is reported `error` /
   `unapproved` with the approval request the gate raised or found, and the
   site gets no request.
-- **One attempt** is three `ah browser run-script` children on one fresh
+- **One attempt** is two `ah browser run-script` children on one fresh
   durable instance: the suite's flow loads `health_check.url` and judges it
   as a start page (`browser_real_sites_flow.js`, `CFG.health = "start"`); the
   pack's script runs on it (`run-script --pack <pack> <script> --instance
-<id>`, gate and confinement as in [Site packs](#site-packs)); when the
-  script failed or returned `healthy: false`, the flow judges the page it
-  left without loading anything (`CFG.health = "after"`). The instance is
-  stopped after the attempt, as a site's is.
+<id>`, gate and confinement as in [Site packs](#site-packs)). The page the
+  script leaves is judged in that same run, because the run's end sends it
+  to `about:blank`: the suite passes the flow with `CFG.health = "after"` as
+  `--pack-after <file>` (hidden, refused inside an agent session), and the
+  host runs it on the page once the pack's script has ended, however it
+  ended, unless the run timed out: in a sandbox of its own, still confined to
+  the pack's domains and before the run's teardown. It loads nothing. Its
+  result comes back as the run's `site_pack_after` event (`result`, or
+  `error`), which the suite reads when the script failed or returned
+  `healthy: false`. The instance is stopped after the attempt, as a site's
+  is.
 - **Outcomes.** `pass`, `challenge`, `block` and `error` as in the table
   above, plus **`broken`**: the site answered with ordinary pages and the
   pack's script failed on them, or the check's page answered `404` or `410`.
@@ -1776,8 +1783,13 @@ script }` and an empty `script`).
   running: every page and popup of the session is sent to `about:blank`
   (popups are closed), which stops the page's timers, workers and pending
   requests, and every service worker registered during the run is
-  unregistered. Only then is the policy cleared. The run's timeout covers its
-  setup and this teardown, so a hung page cannot keep the profile held.
+  unregistered (Electron cannot unregister one registration, so the service
+  workers of each origin inside the pack's domains that the run reached are
+  cleared). Only then is the policy cleared. The run's timeout covers its
+  setup and this teardown, so a hung page cannot keep the profile held: a
+  page that has not reached `about:blank` within 1.5 s has its window
+  destroyed instead (a durable instance reopens it blank on the next
+  command), and no unload handler of the page can keep it.
 - **What else the run sees.** Before the script runs, a page or popup an
   earlier command left on a host outside the pack's domains is sent to
   `about:blank` (popups are closed). During the run `browser.cookies()` and

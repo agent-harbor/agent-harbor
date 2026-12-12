@@ -78,6 +78,86 @@ export const A = () => (
     ).toEqual([]);
   });
 
+  it('finds literals in conditionals, logicals, templates and every text attribute', () => {
+    const code = `${IMPORT}
+export const E = (p: { busy: boolean; i: number; name?: string }) => (
+  <section>
+    <button>{p.busy ? 'Saving' : 'Save'}</button>
+    <p>{p.name ?? 'Anonymous'}</p>
+    <p>{p.busy && 'Please wait'}</p>
+    <span aria-label={\`Comment on mark \${p.i + 1}\`} />
+    <img alt="Agent avatar" />
+    <option label="First choice" />
+    <div aria-roledescription="carousel" />
+    <EmptyState emptyMessage="No tasks yet" text="Nothing here" />
+    <div text="not a DOM attribute" data-state={p.busy ? 'busy' : 'idle'} />
+  </section>
+);
+`;
+    const messages = lint(code, AREA).map(f => f.message);
+    const joined = messages.join('\n');
+    for (const text of [
+      '"Saving"',
+      '"Save"',
+      '"Anonymous"',
+      '"Please wait"',
+      'The aria-label attribute "Comment on mark {…}"',
+      'The alt attribute "Agent avatar"',
+      'The label attribute "First choice"',
+      'The aria-roledescription attribute "carousel"',
+      'The emptyMessage attribute "No tasks yet"',
+      'The text attribute "Nothing here"',
+    ]) {
+      expect(joined).toContain(text);
+    }
+    // A DOM element's unknown `text` and a data-* value are not reported.
+    expect(joined).not.toContain('not a DOM attribute');
+    expect(joined).not.toContain('"busy"');
+    expect(messages).toHaveLength(10);
+  });
+
+  it("finds Solid's fallback text, attribute conditionals and the other ARIA text attributes", () => {
+    const code = `${IMPORT}
+export const F = (p: { ready: boolean; label?: string }) => (
+  <section>
+    <Show when={p.ready} fallback="Thinking">ok</Show>
+    <Suspense fallback={'Loading the exchange…'}>{null}</Suspense>
+    <button title={p.ready ? 'Ready' : 'Not ready'} aria-label={p.label ?? 'Go'} />
+    <input aria-placeholder="Search" aria-valuetext={p.ready && 'Done'} />
+    <div aria-description="Results update as you type" />
+    <div fallback="not a component prop" />
+  </section>
+);
+`;
+    const joined = lint(code, AREA)
+      .map(f => f.message)
+      .join('\n');
+    for (const text of [
+      'The fallback attribute "Thinking"',
+      'The fallback attribute "Loading the exchange…"',
+      'The title attribute "Ready"',
+      'The title attribute "Not ready"',
+      'The aria-label attribute "Go"',
+      'The aria-placeholder attribute "Search"',
+      'The aria-valuetext attribute "Done"',
+      'The aria-description attribute "Results update as you type"',
+    ]) {
+      expect(joined).toContain(text);
+    }
+    // On a DOM element `fallback` is not a text attribute.
+    expect(joined).not.toContain('not a component prop');
+  });
+
+  it("recognises webui/shared's relative imports of the runtime", () => {
+    const file = 'webui/shared/src/components/fixture/Card.tsx';
+    const code = (from: string) =>
+      `import { format, t } from '${from}';\nexport const C = () => <h1>Agent activity</h1>;\n`;
+    expect(lint(code('../../l10n'), file)).toHaveLength(1);
+    expect(lint(code('../../l10n/index'), file)).toHaveLength(1);
+    // A relative import of something else does not turn the rule on.
+    expect(lint(code('../../lib/format'), file)).toEqual([]);
+  });
+
   it('passes localized text, code and attributes nobody reads', () => {
     const clean = `${IMPORT}
 export const B = (props: { name: string }) => (

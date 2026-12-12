@@ -13,6 +13,7 @@
 
 import { createMemo, createSignal, For, onCleanup, Show, type JSX } from 'solid-js';
 
+import { format, t, tn, verbatim, type Msg } from '@agent-harbor/webui-shared/l10n';
 import type { LlmTrafficPart, LlmTrafficParsedResponse } from '@agent-harbor/rest-client';
 
 import { collapseSseEvents, isSse, sseEvents } from '~/viewmodel/llm-traffic-turn';
@@ -33,15 +34,15 @@ const segmentClass = (on: boolean) =>
 
 export function Segmented<T extends string>(props: {
   value: T;
-  options: readonly (readonly [T, string])[];
+  options: readonly (readonly [T, Msg])[];
   onChange: (value: T) => void;
-  label: string;
+  label: Msg;
 }): JSX.Element {
   return (
     <span
       class="inline-flex items-center gap-0.5 rounded-md bg-surface-hover/40 p-0.5"
       role="radiogroup"
-      aria-label={props.label}
+      aria-label={format(props.label)}
     >
       <For each={props.options}>
         {([value, label]) => (
@@ -52,12 +53,71 @@ export function Segmented<T extends string>(props: {
             class={segmentClass(props.value === value)}
             onClick={() => props.onChange(value)}
           >
-            {label}
+            {format(label)}
           </button>
         )}
       </For>
     </span>
   );
+}
+
+// ---------------------------------------------------------------------------
+// Words
+// ---------------------------------------------------------------------------
+
+function showSizeText(size: string): string {
+  return format(t({ comment: 'size of a clamped string, such as 4.1 KB' })`show ${size}`);
+}
+
+function toggleNodeLabel(open: boolean, path: string): string {
+  // The JSON path (`$.messages[0]`) is data.
+  return open
+    ? format(t({ comment: 'path is a JSON path such as $.messages[0]' })`Collapse ${path}`)
+    : format(t({ comment: 'path is a JSON path such as $.messages[0]' })`Expand ${path}`);
+}
+
+function showMoreText(count: number, remaining: number): string {
+  return format(
+    t({
+      comment: 'count items of the remaining ones of a JSON array',
+    })`show ${count} more of ${remaining}`,
+  );
+}
+
+function eventCountText(count: number): string {
+  return format(tn('{$count} event', '{$count} events', { count }));
+}
+
+function notCapturedText(what: 'request' | 'response'): string {
+  return what === 'request'
+    ? format(t`No request was captured.`)
+    : format(t`No response was captured.`);
+}
+
+function headersText(count: number): string {
+  return format(t({ comment: 'count is the number of HTTP headers' })`Headers (${count})`);
+}
+
+function missingChunksText(chunks: string): string {
+  return format(
+    t({
+      comment: 'chunks is a list of chunk numbers',
+    })`Missing chunks: ${chunks}; the body below has gaps.`,
+  );
+}
+
+function tooLargeText(size: string): string {
+  return format(t({ comment: 'size such as 6.2 MB' })`The body is ${size}: too large to show.`);
+}
+
+function findLabel(what: 'request' | 'response'): string {
+  return what === 'request'
+    ? format(t`Find in the request body`)
+    : format(t`Find in the response body`);
+}
+
+function matchCountText(count: number): string {
+  return format(tn('{$count} match', '{$count} matches', { count }));
 }
 
 // ---------------------------------------------------------------------------
@@ -89,10 +149,10 @@ function JsonString(props: { value: string; find: string }): JSX.Element {
       <Show when={long() && !all()}>
         <button
           type="button"
-          class="ml-1 text-[11px] text-brand hover:underline"
+          class="ms-1 text-[11px] text-brand hover:underline"
           onClick={() => setAll(true)}
         >
-          show {formatBytes(props.value.length)}
+          {showSizeText(formatBytes(props.value.length))}
         </button>
       </Show>
     </span>
@@ -131,7 +191,7 @@ function JsonNode(props: {
             type="button"
             class="inline-block w-3 text-muted"
             aria-expanded={open()}
-            aria-label={`${open() ? 'Collapse' : 'Expand'} ${props.path}`}
+            aria-label={toggleNodeLabel(open(), props.path)}
             onClick={() => setOpen(value => !value)}
           >
             {open() ? '▾' : '▸'}
@@ -169,10 +229,10 @@ function JsonNode(props: {
           <Show when={total() > shown()}>
             <button
               type="button"
-              class="pl-4 text-[11px] text-brand hover:underline"
+              class="ps-4 text-[11px] text-brand hover:underline"
               onClick={() => setShown(n => n + TREE_PAGE)}
             >
-              show {Math.min(TREE_PAGE, total() - shown())} more of {total() - shown()}
+              {showMoreText(Math.min(TREE_PAGE, total() - shown()), total() - shown())}
             </button>
           </Show>
         </Show>
@@ -205,10 +265,10 @@ export function JsonTree(props: {
       : [['', value]];
   };
   return (
-    <div data-testid="json-tree">
+    <div data-testid="json-tree" dir="ltr">
       <Show when={!props.bare}>
         <div class="mb-1 flex items-center gap-1 text-[11px] text-muted">
-          expand
+          {format(t({ ctx: 'json tree depth' })`expand`)}
           <For each={[1, 2, 99] as const}>
             {to => (
               <button
@@ -216,7 +276,7 @@ export function JsonTree(props: {
                 class="rounded px-1 hover:bg-surface-hover hover:text-primary"
                 onClick={() => expand(to)}
               >
-                {to === 99 ? 'all' : to}
+                {to === 99 ? format(t({ ctx: 'json tree depth' })`all`) : to}
               </button>
             )}
           </For>
@@ -297,6 +357,7 @@ export function LineViewer(props: { text: string; find: string; wrap?: boolean }
         observer?.observe(el);
       }}
       class="max-h-[60vh] min-h-[8rem] overflow-auto font-mono text-[11px]"
+      dir="ltr"
       data-testid="line-viewer"
       onScroll={() => setTop(scroller?.scrollTop ?? 0)}
     >
@@ -305,7 +366,7 @@ export function LineViewer(props: { text: string; find: string; wrap?: boolean }
           <For each={lines().slice(start(), end())}>
             {(line, index) => (
               <div class="flex whitespace-pre" style={{ height: `${LINE_HEIGHT}px` }}>
-                <span class="w-12 flex-none select-none pr-2 text-right text-muted">
+                <span class="w-12 flex-none select-none pe-2 text-end text-muted">
                   {start() + index() + 1}
                 </span>
                 <span>
@@ -327,6 +388,7 @@ function TextBody(props: { text: string; find: string; wrap: boolean }): JSX.Ele
       fallback={<LineViewer text={props.text} find={props.find} />}
     >
       <pre
+        dir="ltr"
         class={`font-mono text-[11px] leading-4 ${props.wrap ? 'whitespace-pre-wrap break-words' : 'overflow-x-auto whitespace-pre'}`}
       >
         <Highlight text={props.text} find={props.find} />
@@ -352,7 +414,7 @@ export function SseEventsTable(props: { body: string; find: string }): JSX.Eleme
   return (
     <div data-testid="sse-events">
       <div class="mb-1 flex items-center gap-3 text-[11px] text-muted">
-        <span>{all().length} events</span>
+        <span>{eventCountText(all().length)}</span>
         <label class="flex cursor-pointer items-center gap-1">
           <button
             type="button"
@@ -361,7 +423,7 @@ export function SseEventsTable(props: { body: string; find: string }): JSX.Eleme
             class={segmentClass(collapse())}
             onClick={() => setCollapse(v => !v)}
           >
-            collapse deltas
+            {format(t`collapse deltas`)}
           </button>
         </label>
         <button
@@ -371,18 +433,19 @@ export function SseEventsTable(props: { body: string; find: string }): JSX.Eleme
           class={segmentClass(showPing())}
           onClick={() => setShowPing(v => !v)}
         >
-          ping
+          {/* The SSE event type it shows or hides, as the provider names it. */}
+          {format(verbatim('ping'))}
         </button>
       </div>
-      <div role="table" class="font-mono text-[11px]">
+      <div role="table" class="font-mono text-[11px]" dir="ltr">
         <div
           role="row"
           class="flex gap-2 border-b border-bdr-subtle py-0.5 text-[11px] uppercase text-muted"
         >
-          <span class="w-8 text-right">#</span>
-          <span class="w-40">type</span>
-          <span class="w-8 text-right">idx</span>
-          <span class="flex-1">data</span>
+          <span class="w-8 text-end">#</span>
+          <span class="w-40">{format(t({ ctx: 'sse events column' })`type`)}</span>
+          <span class="w-8 text-end">{format(t({ ctx: 'sse events column' })`idx`)}</span>
+          <span class="flex-1">{format(t({ ctx: 'sse events column' })`data`)}</span>
         </div>
         <For each={rows()}>
           {event => (
@@ -392,12 +455,12 @@ export function SseEventsTable(props: { body: string; find: string }): JSX.Eleme
                 class="flex cursor-pointer gap-2 py-0.5 hover:bg-surface-hover"
                 onClick={() => setOpen(open() === event.n ? undefined : event.n)}
               >
-                <span class="w-8 text-right text-muted">{event.n}</span>
+                <span class="w-8 text-end text-muted">{event.n}</span>
                 <span class="w-40 truncate text-brand">
                   {event.type}
                   {event.count > 1 ? ` ×${event.count}` : ''}
                 </span>
-                <span class="w-8 text-right text-muted">{event.index ?? ''}</span>
+                <span class="w-8 text-end text-muted">{event.index ?? ''}</span>
                 <span class="min-w-0 flex-1 truncate">
                   <Highlight
                     text={event.count > 1 && event.text !== undefined ? event.text : event.data}
@@ -406,7 +469,7 @@ export function SseEventsTable(props: { body: string; find: string }): JSX.Eleme
                 </span>
               </div>
               <Show when={open() === event.n}>
-                <pre class="ml-10 whitespace-pre-wrap break-words border-l border-bdr-subtle pl-2 text-[11px]">
+                <pre class="ms-10 whitespace-pre-wrap break-words border-s border-bdr-subtle ps-2 text-[11px]">
                   {event.count > 1 && event.text !== undefined
                     ? event.text
                     : prettyJson(event.data)}
@@ -493,9 +556,7 @@ export function BodyViewer(props: BodyViewerProps): JSX.Element {
     <Show
       when={props.part}
       fallback={
-        <p class="p-3 text-xs text-muted">
-          {props.absentReason ?? `No ${props.what} was captured.`}
-        </p>
+        <p class="p-3 text-xs text-muted">{props.absentReason ?? notCapturedText(props.what)}</p>
       }
     >
       {part => (
@@ -503,22 +564,22 @@ export function BodyViewer(props: BodyViewerProps): JSX.Element {
           <section class="rounded border border-bdr-subtle">
             <button
               type="button"
-              class="flex w-full items-center gap-1 px-2 py-1 text-left text-[11px] text-secondary hover:text-primary"
+              class="flex w-full items-center gap-1 px-2 py-1 text-start text-[11px] text-secondary hover:text-primary"
               aria-expanded={headersOpen()}
               onClick={() => setHeadersOpen(v => !v)}
             >
-              {headersOpen() ? '▾' : '▸'} Headers ({part().headers.length})
+              {headersOpen() ? '▾' : '▸'} {headersText(part().headers.length)}
               <Show when={part().headers.some(([, value]) => value.includes('REDACTED'))}>
-                <span class="text-[11px] text-muted">· some redacted</span>
+                <span class="text-[11px] text-muted">{format(t`· some redacted`)}</span>
               </Show>
             </button>
             <Show when={headersOpen()}>
-              <table class="mx-2 mb-1 font-mono text-[11px]">
+              <table class="mx-2 mb-1 font-mono text-[11px]" dir="ltr">
                 <tbody>
                   <For each={part().headers}>
                     {([name, value]) => (
                       <tr>
-                        <td class="pr-3 align-top text-muted">{name}</td>
+                        <td class="pe-3 align-top text-muted">{name}</td>
                         <td
                           class="break-all"
                           classList={{ 'italic text-muted': value.includes('REDACTED') }}
@@ -534,28 +595,30 @@ export function BodyViewer(props: BodyViewerProps): JSX.Element {
           </section>
           <Show when={(part().missingChunks ?? []).length > 0}>
             <p class="text-status-warning-text" role="note">
-              Missing chunks: {(part().missingChunks ?? []).join(', ')}; the body below has gaps.
+              {missingChunksText((part().missingChunks ?? []).join(', '))}
             </p>
           </Show>
           <Show when={part().incomplete}>
             <p class="text-status-warning-text" role="note">
-              Incomplete: the exchange broke off.
+              {format(t`Incomplete: the exchange broke off.`)}
             </p>
           </Show>
           <Show when={part().bodyOmitted}>
-            <p class="text-muted">The body was not recorded (metadata-only capture).</p>
+            <p class="text-muted">
+              {format(t`The body was not recorded (metadata-only capture).`)}
+            </p>
           </Show>
           <Show
             when={!download()}
             fallback={
               <p class="text-secondary" data-testid="body-download">
-                The body is {formatBytes(body().length)}: too large to show.{' '}
+                {tooLargeText(formatBytes(body().length))}{' '}
                 <a class="text-brand" href={download()} download={`${props.what}.txt`}>
-                  Download
+                  {format(t({ ctx: 'verb' })`Download`)}
                 </a>{' '}
                 ·{' '}
                 <a class="text-brand" href={download()} target="_blank" rel="noopener">
-                  Open raw
+                  {format(t`Open raw`)}
                 </a>
               </p>
             }
@@ -565,24 +628,24 @@ export function BodyViewer(props: BodyViewerProps): JSX.Element {
                 when={sse()}
                 fallback={
                   <Segmented
-                    label="Body format"
+                    label={t`Body format`}
                     value={mode()}
                     onChange={setMode}
                     options={[
-                      ['tree', 'Tree'],
-                      ['pretty', 'Pretty'],
-                      ['raw', 'Raw'],
+                      ['tree', t({ ctx: 'body format' })`Tree`],
+                      ['pretty', t({ ctx: 'body format' })`Pretty`],
+                      ['raw', t({ ctx: 'body format' })`Raw`],
                     ]}
                   />
                 }
               >
                 <Segmented
-                  label="Stream"
+                  label={t({ ctx: 'response stream view' })`Stream`}
                   value={stream()}
                   onChange={setStream}
                   options={[
-                    ['assembled', 'Assembled'],
-                    ['events', 'Events'],
+                    ['assembled', t({ ctx: 'response stream view' })`Assembled`],
+                    ['events', t({ ctx: 'response stream view' })`Events`],
                   ]}
                 />
               </Show>
@@ -593,14 +656,14 @@ export function BodyViewer(props: BodyViewerProps): JSX.Element {
                 class={segmentClass(wrap())}
                 onClick={() => setWrap(v => !v)}
               >
-                wrap
+                {format(t({ ctx: 'line wrapping' })`wrap`)}
               </button>
               <span class="text-[11px] text-muted">{formatBytes(body().length)}</span>
               <span class="flex-1" />
               <input
                 type="search"
-                aria-label={`Find in the ${props.what} body`}
-                placeholder="Find in body"
+                aria-label={findLabel(props.what)}
+                placeholder={format(t`Find in body`)}
                 class="w-36 rounded border border-bdr-subtle bg-transparent px-1.5 py-0.5 text-[11px] focus:border-brand focus:outline-none"
                 value={find()}
                 data-testid={`${props.what}-find`}
@@ -608,7 +671,7 @@ export function BodyViewer(props: BodyViewerProps): JSX.Element {
               />
               <Show when={find()}>
                 <span class="text-[11px] text-muted" data-testid={`${props.what}-find-count`}>
-                  {matches()} match{matches() === 1 ? '' : 'es'}
+                  {matchCountText(matches())}
                 </span>
               </Show>
             </div>

@@ -60,8 +60,9 @@ struct Call {
 /// is not part of `!=`, then a delimited group. `syn` keeps the arguments of
 /// any other macro (`format!`, `vec!`, …) as opaque tokens, so a call written
 /// inside one is only visible this way (fleet-review-2, review-l10n-tui-bc).
-/// The arguments of a call are not searched again, and `macro_rules!` bodies
-/// are skipped: their `$` fragments are templates, not calls.
+/// A call's own arguments are searched too. `macro_rules!` bodies are
+/// skipped: their `$` fragments are templates, not calls; a literal call in
+/// one is reported by [`literal_template_calls`].
 fn calls_in(tokens: proc_macro2::TokenStream, out: &mut Vec<Call>) {
     use proc_macro2::{Spacing, TokenTree};
     let trees: Vec<TokenTree> = tokens.into_iter().collect();
@@ -78,6 +79,9 @@ fn calls_in(tokens: proc_macro2::TokenStream, out: &mut Vec<Call>) {
                         tokens: group.stream(),
                         line: ident.span().start().line,
                     });
+                    // A call can sit in another call's arguments:
+                    // t!("…", name = tr(&t!("…"))).
+                    calls_in(group.stream(), out);
                     i += 3;
                     continue;
                 }
@@ -91,6 +95,71 @@ fn calls_in(tokens: proc_macro2::TokenStream, out: &mut Vec<Call>) {
             _ => {}
         }
         i += 1;
+    }
+}
+
+/// The lines of `t!`/`tn!` calls inside `macro_rules!` bodies whose
+/// arguments hold no `$` fragment: a literal message written in a template,
+/// which extraction does not see (each expansion site holds only the macro's
+/// own arguments), so it is an error rather than a silently dropped message.
+fn literal_template_calls(tokens: proc_macro2::TokenStream) -> Vec<usize> {
+    use proc_macro2::TokenTree;
+    fn has_fragment(tokens: proc_macro2::TokenStream) -> bool {
+        tokens.into_iter().any(|tree| match tree {
+            TokenTree::Punct(punct) => punct.as_char() == '$',
+            TokenTree::Group(group) => has_fragment(group.stream()),
+            _ => false,
+        })
+    }
+    let trees: Vec<TokenTree> = tokens.into_iter().collect();
+    let mut lines = Vec::new();
+    for (i, tree) in trees.iter().enumerate() {
+        match (tree, trees.get(i + 1), trees.get(i + 3)) {
+            (
+                TokenTree::Ident(ident),
+                Some(TokenTree::Punct(bang)),
+                Some(TokenTree::Group(body)),
+            ) if ident == "macro_rules" && bang.as_char() == '!' => {
+                let mut calls = Vec::new();
+                calls_in_template(body.stream(), &mut calls);
+                lines.extend(
+                    calls
+                        .into_iter()
+                        .filter(|call| !has_fragment(call.tokens.clone()))
+                        .map(|call| call.line),
+                );
+            }
+            (TokenTree::Group(group), _, _) => lines.extend(literal_template_calls(group.stream())),
+            _ => {}
+        }
+    }
+    lines
+}
+
+/// Like [`calls_in`] but inside a `macro_rules!` body, where no nested body
+/// is skipped: every `t!`/`tn!` token sequence counts.
+fn calls_in_template(tokens: proc_macro2::TokenStream, out: &mut Vec<Call>) {
+    use proc_macro2::{Spacing, TokenTree};
+    let trees: Vec<TokenTree> = tokens.into_iter().collect();
+    for (i, tree) in trees.iter().enumerate() {
+        match (tree, trees.get(i + 1), trees.get(i + 2)) {
+            (
+                TokenTree::Ident(ident),
+                Some(TokenTree::Punct(bang)),
+                Some(TokenTree::Group(group)),
+            ) if (ident == "t" || ident == "tn")
+                && bang.as_char() == '!'
+                && bang.spacing() == Spacing::Alone =>
+            {
+                out.push(Call {
+                    plural: ident == "tn",
+                    tokens: group.stream(),
+                    line: ident.span().start().line,
+                });
+            }
+            (TokenTree::Group(group), _, _) => calls_in_template(group.stream(), out),
+            _ => {}
+        }
     }
 }
 
@@ -122,6 +191,12 @@ impl<'ast> Visit<'ast> for Scanner<'_> {
                 tokens: mac.tokens.clone(),
                 line: last.ident.span().start().line,
             });
+            // Calls in this call's own arguments.
+            let mut calls = Vec::new();
+            calls_in(mac.tokens.clone(), &mut calls);
+            for call in calls {
+                self.record(call);
+            }
         } else if name != "macro_rules" {
             // Any other macro: its arguments are tokens, so search them.
             let mut calls = Vec::new();
@@ -212,9 +287,14 @@ pub fn scan_crate(crate_dir: &Path) -> Result<CrateLiterals, String> {
         // place the scanner cannot reach fails the build and `--check`
         // instead of leaving a message out of the catalog unnoticed.
         if let Ok(tokens) = text.parse::<proc_macro2::TokenStream>() {
-            for line in missed_calls(tokens, &scanner.lines) {
+            for line in missed_calls(tokens.clone(), &scanner.lines) {
                 errors.push(format!(
                     "{relative}:{line}: a t!/tn! call the extractor cannot reach; move it into an expression"
+                ));
+            }
+            for line in literal_template_calls(tokens) {
+                errors.push(format!(
+                    "{relative}:{line}: a literal t!/tn! inside a macro_rules! body is not extracted; pass the message to the macro instead"
                 ));
             }
         }

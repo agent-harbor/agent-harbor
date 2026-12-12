@@ -136,6 +136,16 @@ type Fingerprint = Vec<i64>;
 /// a write's notice is sent just after its commit.
 const NOTICE_GRACE: Duration = Duration::from_millis(250);
 
+/// The longest a read waits for the view to take this process's writes it
+/// saw (production 0.6.18 HF-al-view2): past it, the read serves the view it
+/// has, counted as a stale serve (`ah_hub_account_limits_view_stale_serves_total`).
+/// A saturated pool or a stream of writes cannot hold a read longer.
+pub const VIEW_WAIT_BOUND: Duration = Duration::from_secs(2);
+
+/// The longest a read waits for an organization's first view (there is no
+/// earlier one to serve).
+pub const FIRST_VIEW_WAIT: Duration = Duration::from_secs(30);
+
 /// The written mark of a change notice that names no account: the
 /// organization-wide tables, which every rebuild reads.
 const NO_ACCOUNT: &str = "";
@@ -202,10 +212,11 @@ struct FileIdentity {
 /// One organization's view.
 #[derive(Default)]
 struct Org {
-    /// Held while a read's rebuild runs: one at a time, and the reads that
-    /// wait for one share it. A background rebuild never holds it.
-    build: tokio::sync::Mutex<()>,
     state: Mutex<OrgState>,
+    /// Notified when a rebuild for the reads ends (installed or failed):
+    /// the reads waiting for it check whether it took their marks
+    /// (HF-al-view2).
+    rebuilt: tokio::sync::Notify,
     /// The lists rendered from the current view, by query and second
     /// ([`AccountLimitsView::rendered_list`]).
     rendered: Mutex<Rendered>,
@@ -237,6 +248,19 @@ struct OrgState {
     /// How many views were installed: a background rebuild installs its
     /// reading as is only when none was installed since it started.
     generation: u64,
+    /// How many write marks were made (this process's notices, a lagged
+    /// channel, a changed registry), and how many of them the installed
+    /// view took: a read waits for a view that took every mark it saw
+    /// (HF-al-view2).
+    marks: u64,
+    installed_marks: u64,
+    /// A detached rebuild for the reads is running
+    /// ([`AccountLimitsView::rebuild_for_reads`]).
+    rebuilding: bool,
+    /// The marks the last failed rebuild for the reads took, whether the
+    /// registry was what failed, and the message: the reads that waited for
+    /// those marks are answered with it.
+    failed: Option<(u64, bool, String)>,
 }
 
 /// Why a rebuild failed.
@@ -247,10 +271,33 @@ enum Failed {
     Store(crate::error::ServerError),
 }
 
+/// Clears `rebuilding` if the detached rebuild for the reads ends without
+/// doing so (a panic): the marks it took are lost, so a full rebuild is
+/// called for, and the waiting reads are woken (HF-al-view2).
+struct RebuildingGuard {
+    org: Arc<Org>,
+    done: bool,
+}
+
+impl Drop for RebuildingGuard {
+    fn drop(&mut self) {
+        if self.done {
+            return;
+        }
+        {
+            let mut org_state = lock(&self.org.state);
+            org_state.rebuilding = false;
+            org_state.full_now = true;
+        }
+        self.org.rebuilt.notify_waiters();
+    }
+}
+
 /// Who rebuilds a view ([`AccountLimitsView::rebuild`]).
 #[derive(Clone, Copy)]
 enum Rebuild {
-    /// A read that must see this process's writes, under the build lock.
+    /// The rebuild the reads wait for, detached from them
+    /// ([`AccountLimitsView::rebuild_for_reads`], HF-al-view2).
     Read,
     /// The safety net, in the background, without the lock.
     Background,
@@ -341,32 +388,119 @@ impl AccountLimitsView {
         if registry_changed {
             self.invalidate_registry();
         }
-        loop {
-            match self.due(state, &org) {
-                Due::Serve(stored) => return Ok(stored),
-                Due::Rebuild => {}
-            }
-            let _build = org.build.lock().await;
-            // Another read may have rebuilt it while this one waited.
-            if let Due::Serve(stored) = self.due_without_background(&org) {
-                return Ok(stored);
-            }
-            match self.rebuild(state, org_id, &org, Rebuild::Read).await {
-                Ok(()) => {}
-                // An unreadable registry is the read's answer, as it was
-                // from the store (a 503 with a fixed message): the accounts
-                // it lists are not known.
-                Err(Failed::Registry(error)) => return Err(error),
-                // The previous view, when there is one, rather than no
-                // answer: a later read tries the rebuild again.
-                Err(Failed::Store(error)) => {
-                    return match lock(&org.state).stored.clone() {
-                        Some(stored) => Ok(stored),
-                        None => Err(error),
-                    };
-                }
-            }
+        if let Due::Serve(stored) = self.due(state, &org) {
+            return Ok(stored);
         }
+        // This process's writes (or no view yet): wait for a view that took
+        // every mark this read saw, made by a rebuild no read drives
+        // (HF-al-view2), at most VIEW_WAIT_BOUND when there is a view to
+        // serve. A later write does not send this read back to wait.
+        let need = lock(&org.state).marks;
+        self.rebuild_for_reads(state, org_id, &org);
+        let started = Instant::now();
+        loop {
+            let rebuilt = org.rebuilt.notified();
+            tokio::pin!(rebuilt);
+            rebuilt.as_mut().enable();
+            let bound = {
+                let org_state = lock(&org.state);
+                if org_state.installed_marks >= need {
+                    if let Some(stored) = &org_state.stored {
+                        return Ok(Arc::clone(stored));
+                    }
+                }
+                if let Some((took, registry, message)) = &org_state.failed {
+                    if *took >= need {
+                        // An unreadable registry is the read's answer, as it
+                        // was from the store; a store failure serves the
+                        // previous view, when there is one.
+                        return match (&org_state.stored, registry) {
+                            (Some(stored), false) => Ok(Arc::clone(stored)),
+                            _ => Err(crate::error::ServerError::ServiceUnavailable(
+                                message.clone(),
+                            )),
+                        };
+                    }
+                }
+                if org_state.stored.is_some() {
+                    VIEW_WAIT_BOUND
+                } else {
+                    FIRST_VIEW_WAIT
+                }
+            };
+            let Some(remaining) = bound.checked_sub(started.elapsed()) else {
+                let stored = lock(&org.state).stored.clone();
+                return match stored {
+                    Some(stored) => {
+                        ah_hub_metrics::hub()
+                            .account_limits_view_stale_serves_total
+                            .with(&[])
+                            .inc();
+                        tracing::debug!(
+                            org_id,
+                            "account limits view: served without this process's latest writes \
+                             after {bound:?}"
+                        );
+                        Ok(stored)
+                    }
+                    None => Err(crate::error::ServerError::ServiceUnavailable(
+                        "the account limits are not read yet".to_string(),
+                    )),
+                };
+            };
+            // A rebuild that ends after `enable` wakes this wait.
+            let _ = tokio::time::timeout(remaining, rebuilt).await;
+        }
+    }
+
+    /// Start the detached rebuild for the reads of `org`, unless one runs
+    /// (HF-al-view2). It takes the write marks made so far, reads through the
+    /// read pool (never the main pool, which writes can saturate), installs,
+    /// and goes again while marks were made meanwhile; it ends, clearing
+    /// `rebuilding` under the same lock as its last check, when there are
+    /// none. A read dropped while it waits changes nothing: no read drives it.
+    /// A panic is caught by [`RebuildingGuard`], which clears the flag and
+    /// calls for a full rebuild.
+    fn rebuild_for_reads(self: &Arc<Self>, state: &AppState, org_id: &str, org: &Arc<Org>) {
+        {
+            let mut org_state = lock(&org.state);
+            if org_state.rebuilding {
+                return;
+            }
+            org_state.rebuilding = true;
+        }
+        let (view, state, org, org_id) = (
+            Arc::clone(self),
+            state.clone(),
+            Arc::clone(org),
+            org_id.to_string(),
+        );
+        tokio::spawn(ah_hub_metrics::in_background(
+            ah_hub_metrics::Job::AccountLimitsView,
+            async move {
+                let mut guard = RebuildingGuard {
+                    org: Arc::clone(&org),
+                    done: false,
+                };
+                loop {
+                    let result = view.rebuild(&state, &org_id, &org, Rebuild::Read).await;
+                    let again = {
+                        let mut org_state = lock(&org.state);
+                        let again =
+                            result.is_ok() && (org_state.full_now || !org_state.written.is_empty());
+                        if !again {
+                            org_state.rebuilding = false;
+                        }
+                        again
+                    };
+                    org.rebuilt.notify_waiters();
+                    if !again {
+                        break;
+                    }
+                }
+                guard.done = true;
+            },
+        ));
     }
 
     /// How many rebuilds read every account's history.
@@ -422,7 +556,9 @@ impl AccountLimitsView {
                 (ah_local_db::ChangeOrigin::InProcess, Some(org)) => {
                     let account = change.account_id.unwrap_or_default();
                     let entry = inner.orgs.entry(org).or_default();
-                    lock(&entry.state).written.insert(account);
+                    let mut org_state = lock(&entry.state);
+                    org_state.written.insert(account);
+                    org_state.marks += 1;
                 }
                 // Another process's commit, or a notice naming no
                 // organization: the safety net.
@@ -435,7 +571,9 @@ impl AccountLimitsView {
         }
         if lagged {
             for org in inner.orgs.values() {
-                lock(&org.state).full_now = true;
+                let mut org_state = lock(&org.state);
+                org_state.full_now = true;
+                org_state.marks += 1;
             }
         }
     }
@@ -448,7 +586,9 @@ impl AccountLimitsView {
         let mut inner = lock(&self.inner);
         inner.registry = None;
         for org in inner.orgs.values() {
-            lock(&org.state).written.insert(NO_ACCOUNT.to_string());
+            let mut org_state = lock(&org.state);
+            org_state.written.insert(NO_ACCOUNT.to_string());
+            org_state.marks += 1;
         }
     }
 
@@ -624,18 +764,6 @@ impl AccountLimitsView {
         }
     }
 
-    /// [`Self::due`] without starting anything: for a read that holds the
-    /// build lock.
-    fn due_without_background(&self, org: &Org) -> Due {
-        let org_state = lock(&org.state);
-        match org_state.stored.clone() {
-            Some(stored) if !org_state.full_now && org_state.written.is_empty() => {
-                Due::Serve(stored)
-            }
-            _ => Due::Rebuild,
-        }
-    }
-
     /// Rebuild `org`'s view in a task the read does not wait for.
     fn rebuild_in_background(self: &Arc<Self>, state: &AppState, org: &Arc<Org>) {
         let view = Arc::clone(self);
@@ -677,10 +805,16 @@ impl AccountLimitsView {
 
     /// Rebuild `org`'s view now.
     ///
-    /// A read's rebuild ([`Rebuild::Read`], under the build lock) reads the
-    /// history of the accounts written since the last rebuild only, unless a
-    /// full rebuild is due or there is no view yet, and installs its reading.
-    /// A background rebuild ([`Rebuild::Background`], no lock) reads every
+    /// The reads' rebuild ([`Rebuild::Read`], detached from every read,
+    /// one at a time: [`Self::rebuild_for_reads`]) takes the write marks made
+    /// so far, reads the history of the accounts written since the last
+    /// rebuild only, unless a full rebuild is due or there is no view yet,
+    /// installs its reading and records the marks it took. Both kinds read
+    /// through the read pool, never the main pool (HF-al-view2). Each
+    /// statement is its own autocommit read, so a view can mix tables across a
+    /// concurrent write; harmless, since that write's own mark brings the next
+    /// rebuild.
+    /// A background rebuild ([`Rebuild::Background`]) reads every
     /// account's history, takes none of the read's work (the written marks
     /// stay for the next read), and installs its reading only if no view was
     /// installed since it started; otherwise the newer view takes its history
@@ -696,13 +830,16 @@ impl AccountLimitsView {
         kind: Rebuild,
     ) -> Result<(), Failed> {
         let background = matches!(kind, Rebuild::Background);
-        let (earlier, written, full, generation) = {
+        // `took`: the marks this rebuild takes (HF-al-view2), every one made
+        // before it, read under the same lock that takes their written marks.
+        let (earlier, written, full, generation, took) = {
             let mut org_state = lock(&org.state);
             let generation = org_state.generation;
+            let took = org_state.marks;
             if background {
                 org_state.external = false;
                 org_state.full_at = Some(Instant::now());
-                (None, HashSet::new(), true, generation)
+                (None, HashSet::new(), true, generation, took)
             } else {
                 let full = org_state.full_now || org_state.stored.is_none();
                 let written = std::mem::take(&mut org_state.written);
@@ -711,7 +848,7 @@ impl AccountLimitsView {
                     org_state.external = false;
                     org_state.full_at = Some(Instant::now());
                 }
-                (org_state.stored.clone(), written, full, generation)
+                (org_state.stored.clone(), written, full, generation, took)
             }
         };
         let fingerprint = self.read_fingerprint(&state.db).await;
@@ -719,6 +856,9 @@ impl AccountLimitsView {
             Ok(registered) => registered,
             Err(error) => {
                 self.restore(org, written, full, background);
+                if !background {
+                    lock(&org.state).failed = Some((took, true, error.to_string()));
+                }
                 return Err(Failed::Registry(error));
             }
         };
@@ -727,8 +867,10 @@ impl AccountLimitsView {
             _ => None,
         };
         let now = chrono::Utc::now().timestamp_millis();
+        // The read pool, never the main pool (HF-al-view2): a main pool the
+        // writes saturate must not stall the view.
         let read = crate::handlers::account_limits::read_stored_accounts(
-            state.db.pool(),
+            state.db.read_pool(),
             registered.as_ref().clone(),
             state.config.credential_registry.is_some(),
             org_id,
@@ -741,6 +883,9 @@ impl AccountLimitsView {
             Err(error) => {
                 tracing::warn!(org_id, "account limits view: a rebuild failed: {error:#}");
                 self.restore(org, written, full, background);
+                if !background {
+                    lock(&org.state).failed = Some((took, false, error.to_string()));
+                }
                 return Err(Failed::Store(error));
             }
         };
@@ -753,6 +898,10 @@ impl AccountLimitsView {
             };
             org_state.stored = Some(installed);
             org_state.generation += 1;
+            if !background {
+                org_state.installed_marks = org_state.installed_marks.max(took);
+                org_state.failed = None;
+            }
             overtaken
         };
         if let Some(fingerprint) = fingerprint {

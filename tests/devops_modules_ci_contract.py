@@ -64,7 +64,12 @@ OLD_ACTION_PREFIX = "metacraft-labs/nixos-modules/.github/"
 # `origin/agents` (ad93664c45), measured 2026-11-26. Adding a caller widens the
 # reviewed surface, which is why the input set is recorded here rather than the
 # count alone.
-EXPECTED_SETUP_CALLS = 59
+# 60 since ct-test-kit.yml (the CodeTracer test kit) sets up Nix once. Reviewed
+# as the sibling contract requires: its single call passes only `attic-token`
+# (the PULL-only ATTIC_PULL_TOKEN), `trusted-public-keys`, `substituters` and
+# `devshell` -- no `attic-cache`, no `attic-endpoint`, and no retired Cachix
+# marker.
+EXPECTED_SETUP_CALLS = 60
 
 # The runner housekeeping steps reclaim the store through
 # scripts/ci-reclaim-nix-store.sh, which calls `nix-collect-garbage` only when

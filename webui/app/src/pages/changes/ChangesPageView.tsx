@@ -8,6 +8,8 @@
 
 import type { JSX } from 'solid-js';
 
+import { format, t } from '@agent-harbor/webui-shared/l10n';
+
 import { ChangesSidebar } from '../../components/changes-sidebar/ChangesSidebar';
 import type { ChangesPageVM } from './changes-page-vm';
 
@@ -18,20 +20,20 @@ export function ChangesPageView(props: { vm: ChangesPageVM }): JSX.Element {
       data-testid="changes-page"
     >
       <header class="flex items-center gap-3 text-xs text-secondary">
-        <h1 class="text-sm font-semibold text-heading">Changes</h1>
+        <h1 class="text-sm font-semibold text-heading">{format(t({ ctx: 'noun' })`Changes`)}</h1>
         <a
           class="hover:text-brand"
           href="/changes?scope=manager"
           data-testid="changes-scope-manager"
         >
-          Manager conversation
+          {format(t`Manager conversation`)}
         </a>
         <a
           class="hover:text-brand"
           href="/changes?scope=branch&session=ux-changes"
           data-testid="changes-scope-branch"
         >
-          Branch session
+          {format(t`Branch session`)}
         </a>
       </header>
       <ChangesSidebar
