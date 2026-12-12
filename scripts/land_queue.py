@@ -4106,6 +4106,25 @@ def _lease_fields(store: Store) -> dict[str, str] | None:
     return dict(line.split("=", 1) for line in body.splitlines() if "=" in line)
 
 
+def unbound_review_note(store: Store) -> str:
+    """What an active registration with no binding may land, as the queue's lease says (#492).
+
+    The lease publishes ``review=off`` in the transition; a lease without it
+    requires reviews; without a readable lease the mode is unknown.
+    """
+
+    try:
+        fields = _lease_fields(store)
+    except LandQueueError:
+        fields = None
+    if fields is None:
+        return ("no review bound: lands only once a reviewer binds a sha (`land_queue.py review`) "
+                "while the queue requires reviews (land-status shows the mode)")
+    if fields.get("review") == "off":
+        return f"review not required until {TRANSITION_ENDS}; a binding, if made, restricts landing to its sha"
+    return "nothing lands until a reviewer binds a sha (`land_queue.py review`)"
+
+
 def queue_health(store: Store, now: float, stale_seconds: float = Config.lease_stale_seconds) -> list[str]:
     """The queue's own health, as its lease publishes it in ``store``'s remote (§4).
 
@@ -4164,6 +4183,12 @@ def queue_health(store: Store, now: float, stale_seconds: float = Config.lease_s
     else:
         lines.append("  last landing: none recorded")
     return lines
+
+
+#: When the review transition (``run --no-require-review``) ends (#492;
+#: scripts/land-queue.service, operator Q-118-LANDQ): what ``register`` and
+#: ``status`` tell a branch with no binding while the lease says review=off.
+TRANSITION_ENDS = "2027-01-08"
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -4288,7 +4313,8 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--app-key", type=Path, default=_default_app_key(),
                      help="the landing-queue GitHub App's private key (default: $CREDENTIALS_DIRECTORY/github-app.pem)")
     run.add_argument("--no-require-review", action="store_true",
-                     help="land a registered branch's tip without a review binding it (#492)")
+                     help=f"land a registered branch's tip without a review binding it (#492); the transition "
+                          f"ends {TRANSITION_ENDS}")
     run.add_argument("--managed-hook-sha256", default=None,
                      help="the digest the managed pre-push hook's files (pre-push, pre-push.repro-managed, "
                           "pre-push.repro-local) must have before each gate push: `land_queue.py hook-digest` (#493)")
@@ -4329,8 +4355,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"registered {reg.repo} {reg.branch} -> {reg.session}" + (f" (manager {reg.manager})" if reg.manager else "")
                   + (f", taken over from {reg.taken_over_from}" if args.takeover and reg.taken_over_from else "")
                   + (f"; reviewed {reg.reviewed_sha[:12]} by {reg.reviewed_by}" if reg.reviewed_sha else
-                     "; no review bound: lands only once a reviewer binds a sha (`land_queue.py review`) "
-                     "while the queue requires reviews (land-status shows the mode)"))
+                     f"; {unbound_review_note(store)}"))
             # A warning, not a refusal: a manager may register from its own
             # checkout, not the one the session pushes from.
             for problem in push_setup_problems(Path.cwd()):
@@ -4374,14 +4399,13 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"land-queue: not expired (not active, or no longer stale): {', '.join(missing)}", file=sys.stderr)
         elif args.command == "status":
             store.refresh()
-            lease: list[dict[str, str] | None] = []
+            note: list[str] = []
 
-            def review_off() -> bool:
-                # Whether the running queue says review is off (its lease's
-                # review=off), read once and only for a branch with no binding.
-                if not lease:
-                    lease.append(_lease_fields(store))
-                return (lease[0] or {}).get("review") == "off"
+            def unbound() -> str:
+                # Read from the lease once, and only for a branch with no binding.
+                if not note:
+                    note.append(unbound_review_note(store))
+                return note[0]
 
             if not args.branch:
                 for line in queue_health(store, time.time()):
@@ -4395,9 +4419,7 @@ def main(argv: list[str] | None = None) -> int:
                     expires = _parse_iso(reg.review_expires)
                     print(f"  review: {reg.reviewed_sha[:12]} by {reg.reviewed_by}, "
                           + ("EXPIRED" if expires is None or expires <= time.time() else f"until {reg.review_expires}")
-                          if reg.reviewed_sha else "  review: none; " + (
-                              "lands without a review (transition)" if review_off() else
-                              "nothing of this branch lands until one is bound"))
+                          if reg.reviewed_sha else f"  review: none; {unbound()}")
                 where = store.root / "bounces" / reg.branch
                 bounces = [] if store.through_symlink(where) or not where.is_dir() else sorted(
                     (p for p in where.glob("*.toml") if not p.is_symlink() and p.is_file()), key=lambda p: p.stat().st_mtime)

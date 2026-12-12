@@ -55,7 +55,13 @@ step by someone else; registrations are not silently taken over.
     - the ``landing_problem`` check removed from the re-check before the push.
   test_the_bound_tip_and_an_unbound_tip_land_in_the_transition
     - (control) ``landing_problem`` applies the expiry or requires a binding
-      when review is not required; the register and status wording.
+      when review is not required.
+  test_register_in_the_transition_says_review_is_not_required
+  test_register_with_review_required_says_nothing_lands
+  test_register_without_a_readable_lease_is_mode_neutral
+  test_status_in_the_transition_says_review_is_not_required
+  test_status_with_review_required_says_nothing_lands
+    - ``unbound_review_note`` ignores the lease's ``review=off`` (or its absence).
 
 #492 (Revoke492Tests): a review revoked after the merge or during a retry.
   test_a_review_revoked_after_the_merge_is_not_pushed
@@ -489,10 +495,45 @@ class Transition492Tests(SecurityHarness):
         self.assertTrue(q.step())
         self.assertEqual(sorted(self.landed_snapshots(self.base)), sorted([bound, free]))
         self.assertEqual(q.state["waiting_for_review"], {})
-        self.assertIn("review: none; lands without a review (transition)", self.cli("status", "--branch", "free"))
-        registered = self.cli("register", "--branch", "other", "--session", "host-o:o@mgr", "--unverified")
-        self.assertNotIn("nothing lands until", registered)
-        self.assertIn("while the queue requires reviews", registered)
+
+    # -- what register and status tell an unbound branch, by the lease's mode --
+
+    TRANSITION = f"review not required until {lq.TRANSITION_ENDS}; a binding, if made, restricts landing to its sha"
+    REQUIRED = "nothing lands until a reviewer binds a sha (`land_queue.py review`)"
+    NEUTRAL = ("no review bound: lands only once a reviewer binds a sha (`land_queue.py review`) "
+               "while the queue requires reviews (land-status shows the mode)")
+
+    def lease(self, require_review: bool) -> None:
+        q = self.make_queue(use_lease=True, require_review=require_review)
+        self.assertTrue(q.acquire_lease())
+
+    def register_line(self) -> str:
+        return self.cli("register", "--branch", "other", "--session", "host-o:o@mgr", "--unverified").strip()
+
+    def status_line(self) -> str:
+        self.register_line()
+        lines = self.cli("status", "--branch", "other").splitlines()
+        return next(line for line in lines if line.startswith("  review:"))
+
+    def test_register_in_the_transition_says_review_is_not_required(self) -> None:
+        self.lease(require_review=False)
+        self.assertTrue(self.register_line().endswith("; " + self.TRANSITION), self.register_line())
+        self.assertIn("2027-01-08", self.TRANSITION)
+
+    def test_register_with_review_required_says_nothing_lands(self) -> None:
+        self.lease(require_review=True)
+        self.assertTrue(self.register_line().endswith("; " + self.REQUIRED), self.register_line())
+
+    def test_register_without_a_readable_lease_is_mode_neutral(self) -> None:
+        self.assertTrue(self.register_line().endswith("; " + self.NEUTRAL), self.register_line())
+
+    def test_status_in_the_transition_says_review_is_not_required(self) -> None:
+        self.lease(require_review=False)
+        self.assertEqual(self.status_line(), "  review: none; " + self.TRANSITION)
+
+    def test_status_with_review_required_says_nothing_lands(self) -> None:
+        self.lease(require_review=True)
+        self.assertEqual(self.status_line(), "  review: none; " + self.REQUIRED)
 
     def test_an_expired_binding_still_guards_and_its_sha_still_lands(self) -> None:
         s = self.session("feat")

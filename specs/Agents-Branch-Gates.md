@@ -185,12 +185,14 @@ bounced). A binding guards even after its review expired, and X itself
 still lands then: the expiry matters only when review is required. A
 binding dropped (by a takeover or a re-activation) is no binding. Both the
 round's collection and the re-check before each push apply this rule.
-`register` does not know the queue's mode, so a registration with no
-binding is reported as "no review bound: lands only once a reviewer binds a
-sha while the queue requires reviews (land-status shows the mode)";
-`land-status` prints, for such a branch, "review: none; lands without a
-review (transition)" when the lease says review is off, and "review: none;
-nothing of this branch lands until one is bound" otherwise.
+For a registration with no binding, `register` and `land-status` read the
+mode from the queue's lease: with `review=off` they say "review not required
+until 2027-01-08; a binding, if made, restricts landing to its sha" (the
+date is `TRANSITION_ENDS` in `scripts/land_queue.py`, the day the unit drops
+the flag); with a lease that requires reviews, "nothing lands until a
+reviewer binds a sha"; with no readable lease, "no review bound: lands only
+once a reviewer binds a sha while the queue requires reviews (land-status
+shows the mode)".
 Deploying it: every existing registration has no review, so nothing lands
 until a reviewer binds one per branch (`registrations --stale` lists them).
 A registration of another session's active branch, or one that replaces its
