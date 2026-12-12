@@ -50,6 +50,7 @@ import type {
   SessionAgentQuestionOption,
 } from '@agent-harbor/rest-client';
 import { ActivityCard } from '../ActivityCard.js';
+import { ComposerTextarea } from '../../common/ComposerTextarea.js';
 import { CommandLine } from './CommandLine.js';
 import {
   dangerReason,
@@ -622,9 +623,9 @@ export function AgentQuestionCard(props: AgentQuestionCardProps): JSX.Element {
           {/* free_form → text */}
           <Show when={props.kind === 'free_form'}>
             <div class="mb-1" data-testid="agent-question-free-form">
-              <textarea
+              <ComposerTextarea
                 aria-labelledby={promptId}
-                class="w-full px-3 py-2 rounded-lg text-sm bg-surface-hover border border-bdr text-primary placeholder-muted focus:border-question-edge focus-ring focus:outline-none resize-y min-h-[60px] font-sans"
+                class="block w-full px-3 py-2 rounded-lg text-sm bg-surface-hover border border-bdr text-primary placeholder-muted focus:border-question-edge focus-ring focus:outline-none font-sans"
                 placeholder="Type your answer..."
                 value={text()}
                 onInput={e => setText(e.currentTarget.value)}
@@ -705,9 +706,9 @@ function FreeTextField(props: {
 }): JSX.Element {
   return (
     <Show when={props.when}>
-      <textarea
+      <ComposerTextarea
         aria-label="Your answer"
-        class="w-full px-3 py-2 rounded-lg text-sm bg-surface-hover border border-bdr text-primary placeholder-muted focus:border-question-edge focus-ring focus:outline-none resize-y min-h-[60px] font-sans"
+        class="block w-full px-3 py-2 rounded-lg text-sm bg-surface-hover border border-bdr text-primary placeholder-muted focus:border-question-edge focus-ring focus:outline-none font-sans"
         placeholder="Type your answer..."
         value={props.value}
         onInput={e => props.onInput(e.currentTarget.value)}

@@ -1569,6 +1569,9 @@ struct ItemContext {
     note: Option<ah_rest_api_contract::InboxNote>,
     /// The call of a `call_verdict` item.
     call: Option<ah_rest_api_contract::InboxCallVerdict>,
+    /// The task of an `async_feedback` item whose request names no session,
+    /// and that task's title ([`FeedbackOrigin::Task`]); `None` otherwise.
+    task: Option<(String, Option<String>)>,
 }
 
 /// An item that is not a session's own wait, listed beside it on one of the
@@ -1652,14 +1655,21 @@ pub(crate) async fn caller_inbox_for(
         ),
         None => (Vec::new(), Vec::new()),
     };
+    // Pending feedback requests are the caller's items whichever reader
+    // asks (a claim's check reads them too), but not the sessions' waits:
+    // their agents keep working, so [`ranked_inbox`] leaves them out.
+    let feedback = caller_async_feedback(state, filters, org_id, team, allow_unscoped).await?;
     let ranked = ranked_inbox_with_notes(
         state,
         filters,
         org_id,
         team,
         allow_unscoped,
-        notes,
-        verdicts,
+        CallerItems {
+            notes,
+            verdicts,
+            feedback,
+        },
     )
     .await?;
     let (backfill, unknown) = match ranked.completeness {
@@ -1735,6 +1745,11 @@ pub async fn item_waits(
     if has_parked_gate(state, session_id) || behind_a_proposal(state, org_id, session_id).await {
         return whole_inbox().await;
     }
+    // So is a pending feedback request the session sent: its
+    // `async_feedback` item is listed beside the session's own wait.
+    if asks_for_feedback(state, org_id, session_id).await? {
+        return whole_inbox().await;
+    }
     let (true, Some(topics)) = (crate::wait_state::rows_kept(state), roster) else {
         return whole_inbox().await;
     };
@@ -1777,6 +1792,25 @@ pub async fn item_waits(
     Ok(waiting.item_id(session_id) == item_id)
 }
 
+/// Whether `session_id` has a pending feedback request, whose
+/// `async_feedback` item the session's own wait row does not hold.
+async fn asks_for_feedback(
+    state: &AppState,
+    org_id: &str,
+    session_id: &str,
+) -> anyhow::Result<bool> {
+    let tenant = ah_local_db::TenantContext::new(ah_local_db::TenantId::new(org_id)?);
+    let pending = ah_local_db::FeedbackRequestStore::for_database(state.db.as_ref(), &tenant)
+        .list_as_read(&ah_local_db::FeedbackRequestFilter {
+            status: Some(ah_local_db::FeedbackStatus::Pending),
+            session_id: Some(session_id.to_string()),
+            limit: Some(1),
+            ..ah_local_db::FeedbackRequestFilter::default()
+        })
+        .await?;
+    Ok(!pending.is_empty())
+}
+
 /// One session that waits, with what the ranking needs of it.
 struct WaitingSession {
     session: Session,
@@ -1801,23 +1835,36 @@ async fn ranked_inbox(
         org_id,
         team,
         allow_unscoped,
-        Vec::new(),
-        Vec::new(),
+        CallerItems::default(),
     ))
     .await
 }
 
 /// [`ranked_inbox`], with the caller's unreviewed notes ranked among the
 /// sessions' items ([`note_item`]).
+/// The caller's items that are neither a session's own wait nor a side item
+/// on one: its unreviewed notes, its call verdicts and its pending feedback
+/// requests. A reader that is not the caller's ([`ranked_inbox`]) has none.
+#[derive(Default)]
+struct CallerItems {
+    notes: Vec<crate::voice_notes::NoteRecord>,
+    verdicts: Vec<(InboxCandidate, ItemContext)>,
+    feedback: Vec<FeedbackItem>,
+}
+
 async fn ranked_inbox_with_notes(
     state: &AppState,
     filters: &FilterQuery,
     org_id: &str,
     team: Option<&str>,
     allow_unscoped: bool,
-    notes: Vec<crate::voice_notes::NoteRecord>,
-    verdicts: Vec<(InboxCandidate, ItemContext)>,
+    caller: CallerItems,
 ) -> anyhow::Result<RankedInbox> {
+    let CallerItems {
+        notes,
+        verdicts,
+        feedback,
+    } = caller;
     if crate::wait_state::rows_kept(state) {
         // The completeness count counts every session, which no poll should
         // pay for once every row is complete: the upkeep keeps it off the
@@ -1836,7 +1883,8 @@ async fn ranked_inbox_with_notes(
         let mut side = security_gates(state, filters, org_id, team, allow_unscoped).await?;
         side.extend(side_items_from_rows(state, filters, org_id, team, allow_unscoped).await?);
         side.extend(areq_approvals(state, filters, org_id, team, allow_unscoped).await?);
-        let mut ranked = rank_waiting_sessions(state, waiting, side, notes, verdicts).await;
+        let mut ranked =
+            rank_waiting_sessions(state, waiting, side, notes, verdicts, feedback).await;
         ranked.completeness = progress;
         // The sessions whose cache-warmth estimate is not hydrated are
         // hydrated in the background, queued once the answer is ranked so
@@ -1854,7 +1902,7 @@ async fn ranked_inbox_with_notes(
     let mut side = security_gates(state, filters, org_id, team, allow_unscoped).await?;
     side.extend(gate_items);
     side.extend(areq_approvals(state, filters, org_id, team, allow_unscoped).await?);
-    Ok(rank_waiting_sessions(state, waiting, side, notes, verdicts).await)
+    Ok(rank_waiting_sessions(state, waiting, side, notes, verdicts, feedback).await)
 }
 
 /// The item of one unreviewed rough note (`specs/Inbox-Prioritization.md`
@@ -1897,6 +1945,7 @@ fn note_item(note: crate::voice_notes::NoteRecord) -> (InboxCandidate, ItemConte
             surface: note.surface,
         }),
         call: None,
+        task: None,
         rotation: None,
     };
     (candidate, context)
@@ -1931,6 +1980,14 @@ pub(crate) fn note_excerpt(transcript: &str) -> Option<String> {
 fn sessionless_name(context: &ItemContext) -> Option<String> {
     if let Some(call) = &context.call {
         return Some(format!("Call verdict · {}", call.title));
+    }
+    // A feedback request with no session is named by its task, which is all
+    // the item carries in place of a session.
+    if let Some((task_id, title)) = &context.task {
+        return Some(format!(
+            "Feedback · {}",
+            title.as_deref().unwrap_or(task_id)
+        ));
     }
     let note = context.note.as_ref()?;
     Some(match &note.excerpt {
@@ -2046,6 +2103,7 @@ fn caller_call_verdicts(
                     n: verdict.n,
                     title,
                 }),
+                task: None,
                 rotation: None,
             };
             (candidate, context)
@@ -2056,6 +2114,250 @@ fn caller_call_verdicts(
 /// A call verdict's item id is `verdict:` and the call's id
 /// (Inbox-Prioritization.md, "Its identity is fixed at its origin").
 pub(crate) const CALL_VERDICT_ITEM_PREFIX: &str = "verdict:";
+
+/// Rank-ready items of the caller's pending feedback requests, added after
+/// the sessions' own items so their ids are known
+/// (`specs/Inbox-Prioritization.md` § How the server serves it):
+///
+/// - a request its session is held on (a blocking question that arrived as a
+///   feedback request, parked under the request's id) is already that
+///   session's item, whose `requestId` names it, and is not listed again;
+/// - a request with a session is `<sessionId>@<createdAt ms>`; when another
+///   item of that session already has that id, the milliseconds move forward
+///   until it is free, as for the session's side items, so the id keeps its
+///   form and still names its session;
+/// - a request with no session is `feedback:<requestId>`, at the default
+///   priority, carrying its task.
+///
+/// Its agent keeps working, so no item has a warmth or a cache boost.
+fn place_feedback_items(
+    feedback: Vec<FeedbackItem>,
+    candidates: &mut Vec<InboxCandidate>,
+    contexts: &mut HashMap<String, ItemContext>,
+) {
+    for item in feedback {
+        let (id, session_id, priority, context) = match item.origin {
+            FeedbackOrigin::Session(session) => {
+                let held = contexts.values().any(|context| {
+                    context.request_id.as_deref() == Some(item.request_id.as_str())
+                        && context.session.as_ref().is_some_and(|held| held.id == session.id)
+                });
+                if held {
+                    continue;
+                }
+                let mut ms = item.since.timestamp_millis();
+                while contexts.contains_key(&format!("{}@{ms}", session.id)) {
+                    ms += 1;
+                }
+                let context = ItemContext {
+                    session: Some(summary(&session)),
+                    question: Some(item.question),
+                    cache_warmth: None,
+                    request_id: Some(item.request_id),
+                    status: Some(session.status.clone()),
+                    manager_role: session
+                        .task
+                        .labels
+                        .get(crate::manager_session::MANAGER_ROLE_LABEL)
+                        .cloned(),
+                    manager: None,
+                    budget: None,
+                    security: None,
+                    areq: None,
+                    command: None,
+                    last_message: None,
+                    note: None,
+                    call: None,
+                    task: None,
+                    rotation: None,
+                };
+                (
+                    format!("{}@{ms}", session.id),
+                    Some(session.id.clone()),
+                    session.priority,
+                    context,
+                )
+            }
+            FeedbackOrigin::Task(task_id, title) => {
+                let context = ItemContext {
+                    session: None,
+                    question: Some(item.question),
+                    cache_warmth: None,
+                    request_id: Some(item.request_id.clone()),
+                    status: None,
+                    manager_role: None,
+                    manager: None,
+                    budget: None,
+                    security: None,
+                    areq: None,
+                    command: None,
+                    last_message: None,
+                    note: None,
+                    call: None,
+                    task: Some((task_id, title)),
+                    rotation: None,
+                };
+                (
+                    format!("{FEEDBACK_ITEM_PREFIX}{}", item.request_id),
+                    None,
+                    ah_domain_types::SessionPriority::default(),
+                    context,
+                )
+            }
+        };
+        candidates.push(InboxCandidate {
+            id: id.clone(),
+            session_id,
+            kind: ah_inbox::InboxItemKind::AsyncFeedback,
+            priority,
+            entered_at: item.since,
+            warmth: None,
+        });
+        contexts.insert(id, context);
+    }
+}
+
+/// The id of an `async_feedback` item whose request names no session is
+/// `feedback:` and the request's id: no session can carry it
+/// (`specs/Inbox-Prioritization.md` § How the server serves it). It has no
+/// `@`, so [`crate::inbox_claims::item_session`] reads no session from it.
+pub(crate) const FEEDBACK_ITEM_PREFIX: &str = "feedback:";
+
+/// Where an `async_feedback` item belongs.
+enum FeedbackOrigin {
+    /// The session the request names, as the caller's session list scopes it.
+    Session(Box<Session>),
+    /// A request that names no session: its task's id and title.
+    Task(String, Option<String>),
+}
+
+/// A pending feedback request the caller may see, before it is ranked
+/// (`specs/Inbox-Prioritization.md` § How the server serves it, the
+/// `async_feedback` item).
+struct FeedbackItem {
+    request_id: String,
+    since: chrono::DateTime<chrono::Utc>,
+    question: String,
+    origin: FeedbackOrigin,
+}
+
+/// How many pending requests one read lists. The inbox has no pages, so this
+/// is the store's own ceiling on a listing
+/// ([`ah_local_db::FeedbackRequestFilter::limit`]).
+const FEEDBACK_ITEMS_MAX: i64 = 10_000;
+
+/// The caller's pending feedback requests, each an `async_feedback` item
+/// (`specs/Inbox-Prioritization.md` § How the server serves it):
+///
+/// - a request that names a session is listed when the caller's session list
+///   lists that session (its scoping, as for a gate), and not when the
+///   session was dismissed or is a Manager's feed;
+/// - a request that names none is listed when the caller may read its task,
+///   as `GET /api/v1/tasks` scopes it. A read filtered to a project lists
+///   none of them, since a task records no project, and nor does a read
+///   naming another organization;
+/// - a request past its `expiresAt` is not listed: it has expired, and an
+///   answer to it is refused, before the store marks it `expired`.
+///
+/// A server lists the requests it holds; a fleet's inbox carries them as any
+/// other item.
+async fn caller_async_feedback(
+    state: &AppState,
+    filters: &FilterQuery,
+    org_id: &str,
+    team: Option<&str>,
+    allow_unscoped: bool,
+) -> anyhow::Result<Vec<FeedbackItem>> {
+    if filters.org_id.as_deref().is_some_and(|org| org != org_id) {
+        return Ok(Vec::new());
+    }
+    let tenant = ah_local_db::TenantContext::new(ah_local_db::TenantId::new(org_id)?);
+    let requests = ah_local_db::FeedbackRequestStore::for_database(state.db.as_ref(), &tenant)
+        .list_as_read(&ah_local_db::FeedbackRequestFilter {
+            status: Some(ah_local_db::FeedbackStatus::Pending),
+            task_id: filters.task_id.clone(),
+            limit: Some(FEEDBACK_ITEMS_MAX),
+            ..ah_local_db::FeedbackRequestFilter::default()
+        })
+        .await?
+        .into_iter()
+        .filter(|request| !crate::feedback_channels::is_past_expiry(request))
+        .collect::<Vec<_>>();
+    if requests.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut session_ids: Vec<String> =
+        requests.iter().filter_map(|request| request.session_id.clone()).collect();
+    session_ids.sort();
+    session_ids.dedup();
+    let sessions: HashMap<String, Session> = if session_ids.is_empty() {
+        HashMap::new()
+    } else {
+        state
+            .session_store
+            .sessions_by_ids_for_team(&session_ids, filters, org_id, team, allow_unscoped)
+            .await?
+            .into_iter()
+            .filter(|session| {
+                !dismisses(&session.status)
+                    && !crate::manager_session::is_feed_session(&session.task.labels)
+            })
+            .map(|session| (session.id.clone(), session))
+            .collect()
+    };
+
+    let team_id = team.map(ah_local_db::TeamId::new).transpose()?;
+    let tasks = ah_local_db::TaskStore::for_database(state.db.as_ref(), &tenant).with_team(team_id);
+    let mut task_titles: HashMap<String, Option<Option<String>>> = HashMap::new();
+    let mut items = Vec::new();
+    for request in requests {
+        let Ok(since) = crate::feedback_channels::parse_feedback_timestamp(&request.created_at)
+        else {
+            tracing::warn!(
+                request_id = %request.id,
+                created_at = %request.created_at,
+                "a feedback request with an unreadable creation time is not listed"
+            );
+            continue;
+        };
+        let origin = match request.session_id.as_deref() {
+            Some(session_id) => match sessions.get(session_id) {
+                Some(session) => FeedbackOrigin::Session(Box::new(session.clone())),
+                None => continue,
+            },
+            None => {
+                if filters.project_id.is_some() {
+                    continue;
+                }
+                // `Some(title)` for a task the caller may read, `None` for
+                // one it may not; read once per task.
+                let title = match task_titles.get(&request.task_id) {
+                    Some(title) => title.clone(),
+                    None => {
+                        let title = tasks
+                            .get(&ah_local_db::TaskId(request.task_id.clone()))
+                            .await?
+                            .map(|task| ah_domain_types::agent::session_prompt_title(&task.prompt));
+                        task_titles.insert(request.task_id.clone(), title.clone());
+                        title
+                    }
+                };
+                match title {
+                    Some(title) => FeedbackOrigin::Task(request.task_id.clone(), title),
+                    None => continue,
+                }
+            }
+        };
+        items.push(FeedbackItem {
+            request_id: request.id.to_string(),
+            since,
+            question: request.question,
+            origin,
+        });
+    }
+    Ok(items)
+}
 
 /// A gate a session's broker parked, as a `security_approval` side item.
 fn gate_item(session: Session, gate: GateWait) -> SideItem {
@@ -2614,6 +2916,7 @@ async fn rank_waiting_sessions(
     side: Vec<SideItem>,
     notes: Vec<crate::voice_notes::NoteRecord>,
     verdicts: Vec<(InboxCandidate, ItemContext)>,
+    feedback: Vec<FeedbackItem>,
 ) -> RankedInbox {
     let mut candidates = Vec::new();
     let mut contexts = HashMap::new();
@@ -2685,6 +2988,7 @@ async fn rank_waiting_sessions(
                     .flatten(),
                 note: None,
                 call: None,
+                task: None,
                 rotation,
             },
         );
@@ -2752,10 +3056,12 @@ async fn rank_waiting_sessions(
                 last_message: None,
                 note: None,
                 call: None,
+                task: None,
                 rotation: None,
             },
         );
     }
+    place_feedback_items(feedback, &mut candidates, &mut contexts);
     for note in notes {
         let (candidate, context) = note_item(note);
         contexts.insert(candidate.id.clone(), context);
@@ -2847,6 +3153,7 @@ fn budget_item(
         last_message: None,
         note: None,
         call: None,
+        task: None,
         budget: Some(ah_rest_api_contract::InboxBudgetApproval {
             pause: first.pause,
             campaign_id: first.campaign,
@@ -3002,6 +3309,8 @@ fn wire_item(item: RankedItem, context: ItemContext) -> InboxItem {
         id: item.candidate.id,
         kind: wire_kind(item.candidate.kind),
         session: context.session,
+        task_id: context.task.as_ref().map(|(id, _)| id.clone()),
+        task_title: context.task.and_then(|(_, title)| title),
         priority: item.candidate.priority,
         effective_priority: item.effective_priority,
         boost,

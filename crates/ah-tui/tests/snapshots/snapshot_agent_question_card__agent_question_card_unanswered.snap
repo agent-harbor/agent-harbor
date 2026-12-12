@@ -12,13 +12,13 @@ expression: text
 
 
 
-     ╭────────────────╮                                   ╭───┬───┬───────╮
-   ╭─┤ AGENT QUESTION ├───────────────────────────────────┤ ❐ │ ▼ │ --:-- ├─╮
-   │ ╰────────────────╯                                   ╰───┴───┴───────╯ │
-   │ Which auth method should I use?                                        │
-   │                                                                        │
-   │ > ( ) 1. OAuth                                                         │
-   │   ( ) 2. API key                                                       │
-   │   ( ) 3. Device code                                                   │
-   ╰────────────────────────────────────────────────────────────────────────╯
+
+
+
+
+
+   AGENT QUESTION Which auth method should I use?
+     > ( ) 1. OAuth
+       ( ) 2. API key
+       ( ) 3. Device code
  ? All shortcuts                  0 halts prevented • 0 changes recorded · 0 MB

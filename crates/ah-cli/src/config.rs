@@ -1073,6 +1073,15 @@ impl Config {
         &self.tui
     }
 
+    /// The interface language's configuration, as the TUI's localizer takes
+    /// it (specs/Localization.md § Locale negotiation and fallback): the
+    /// `locale` key and the `l10n.dir` directory of the `files` provider.
+    pub fn interface_locale(&self) -> (Option<String>, Option<PathBuf>) {
+        let tui = self.tui();
+        let dir = tui.l10n.as_ref().and_then(|l10n| l10n.dir.as_ref()).map(PathBuf::from);
+        (tui.locale.clone(), dir)
+    }
+
     /// Get Manager Agent configuration (`[manager]` section), if present.
     pub fn manager(&self) -> Option<&ManagerConfig> {
         self.manager.as_ref()
@@ -1320,6 +1329,24 @@ mod tests {
         assert_eq!(config.browser_automation.enabled, Some(true));
         assert_eq!(config.fs_snapshots.provider.as_deref(), Some("auto"));
         assert_eq!(config.logging.level, Some(CliLogLevel::Info));
+    }
+
+    /// The interface language's configuration reaches the TUI's localizer:
+    /// the `locale` key and `l10n.dir` (specs/Localization.md § TUI), unset
+    /// when the configuration has neither.
+    #[test]
+    fn interface_locale_reads_locale_and_l10n_dir() {
+        let config: Config = serde_json::from_value(serde_json::json!({
+            "locale": "de",
+            "l10n": { "dir": "/srv/ah-l10n" }
+        }))
+        .unwrap();
+        assert_eq!(
+            config.interface_locale(),
+            (Some("de".to_string()), Some(PathBuf::from("/srv/ah-l10n")))
+        );
+        let config: Config = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(config.interface_locale(), (None, None));
     }
 
     /// Tests Config subsystem accessor methods return correct values.

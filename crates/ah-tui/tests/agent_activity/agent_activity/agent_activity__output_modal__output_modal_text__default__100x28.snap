@@ -3,18 +3,18 @@ source: crates/ah-tui/tests/agent_activity/output_modal.rs
 expression: snapshot
 ---
 ╔════════════════════════════════════════════════════════════════════════════════════════════════════╗
-║ Agent Activity  modal-text-snapshot                                                                ║
+║ Agent Activity  modal-text-snapshot  · Default                                                     ║
 ║                                                                                                    ║
 ║                                                                                                    ║
 ║                                                                                                    ║
 ║                OUTPUT────────────────────────────────────────────────────────────┐                 ║
 ║                Build Output                                                      │                 ║
 ║                Compiling ah-tui v0.1.0                                           │                 ║
-║     ╭─────────╮   Finished dev [unoptimized + debuginfo] target(s) in 2.34s      │───┬───────╮     ║
-║   ╭─┤ THOUGHT ├│                                                                 │ ▼ │ --:-- ├─╮   ║
-║   │ ╰─────────╯│                                                                 │───┴───────╯ │   ║
-║   │ test row   │                                                                 │             │   ║
-║   ╰────────────│                                                                 │─────────────╯   ║
+║                   Finished dev [unoptimized + debuginfo] target(s) in 2.34s      │                 ║
+║                │                                                                 │                 ║
+║                │                                                                 │                 ║
+║                │                                                                 │                 ║
+║   THOUGHT test │                                                                 │                 ║
 ║    ╭──────────╮│                                                                 │                 ║
 ║  ╭─┤ New Task ├│                                                                 │──────────────╮  ║
 ║  │ ╰──────────╯│                                                                 │              │  ║
@@ -30,5 +30,5 @@ expression: snapshot
 ║  │ ╭─────────┬───────────╮                                                 ╭──────┬───────────╮ │  ║
 ║  ╰─┤ ⚔ ARENA │ 🤖  AGENTS ├─────────────────────────────────────────────────┤ ⏎ GO │ ≡ OPTIONS ├─╯  ║
 ║    ╰─────────┴───────────╯                                                 ╰──────┴───────────╯    ║
-║ ? All shortcuts                   0 halts prevented • 0 changes recorded · 0 MB                    ║
+║ ? All shortcuts                                      0 halts prevented • 0 changes recorded · 0 MB ║
 ╚════════════════════════════════════════════════════════════════════════════════════════════════════╝
