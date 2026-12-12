@@ -1,0 +1,132 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+# cspell:words LASTEXITCODE vswhere
+
+name: Windows agentharborfs session backstore
+
+# CHECK BRANCH ONLY (cl4sec/639-wincheck): never landed. Compiles
+# agentharborfs-core on a real Windows host and runs its session_backstore
+# tests, including the Windows-only ones that cannot run on Linux.
+# Adapted from ahsec-win's windows-sandbox-state-hiding.yml (job state-hiding).
+# Runs on a branch push, never on `agents` or an `agents-to-dev-*` branch
+# (tests/agents_branch_ci_contract.py).
+
+on:
+  push:
+    branches-ignore:
+      - agents
+      - 'agents-to-dev-*'
+    paths:
+      - crates/agentharborfs-core/**
+      - .github/workflows/windows-agentharborfs-session-backstore.yml
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  session-backstore:
+    name: Windows | agentharborfs-core session backstore
+    runs-on: [self-hosted, windows, x64]
+    timeout-minutes: 90
+    steps:
+      - name: Generate token for internal submodules
+        id: submodule-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: |
+            agent-harbor
+            agent-harbor-public
+            platform
+          permission-contents: read
+
+      # The `platform` submodule is required: cargo will not load the
+      # workspace manifest without it.
+      - name: Checkout code with internal submodules
+        uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          token: ${{ steps.submodule-token.outputs.token }}
+          persist-credentials: false
+
+      - name: Job identity
+        shell: pwsh
+        run: whoami /user /groups
+
+      # MSVC is host-provided (Detours is built from source with it); the
+      # step only checks, as windows-update-tests.yml's does.
+      - name: Check the required Visual Studio components
+        shell: pwsh
+        run: |
+          $vswhere = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFilesX86)) 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $required = @(
+            'Microsoft.VisualStudio.Workload.VCTools',
+            'Microsoft.VisualStudio.Component.VC.Tools.x86.x64',
+            'Microsoft.VisualStudio.Component.Windows11SDK.26100'
+          )
+          if (-not (Test-Path $vswhere)) {
+            Write-Host "::error::No Visual Studio installation on runner '$env:RUNNER_NAME'. This job needs VS Build Tools with $($required -join ', ') preinstalled."
+            exit 1
+          }
+          $requiresArgs = @('-products', '*') + ($required | ForEach-Object { @('-requires', $_) }) + @('-format', 'json')
+          $satisfied = & $vswhere @requiresArgs | ConvertFrom-Json
+          if (-not $satisfied) {
+            Write-Host "::error::Runner '$env:RUNNER_NAME' lacks VS components $($required -join ', '). Provision them in the runner image."
+            exit 1
+          }
+
+      - name: Install the Rust toolchain
+        shell: pwsh
+        run: |
+          if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+            $init = Join-Path $env:RUNNER_TEMP 'rustup-init.exe'
+            Invoke-WebRequest -Uri 'https://win.rustup.rs/x86_64' -OutFile $init
+            & $init -y --profile minimal --default-toolchain stable
+            if ($LASTEXITCODE -ne 0) { throw "rustup-init failed ($LASTEXITCODE)" }
+            "$env:USERPROFILE\.cargo\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          }
+
+      # Detours (detours-rs) builds with nmake and the MSVC tools, which only
+      # the Visual Studio developer environment puts on PATH; load it once
+      # for every later step.
+      - name: Enter the Visual Studio developer environment
+        shell: pwsh
+        run: |
+          $vswhere = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFilesX86)) 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw "no Visual Studio installation with the x64 C++ tools" }
+          $vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
+          $before = @{}
+          Get-ChildItem env: | ForEach-Object { $before[$_.Name] = $_.Value }
+          $lines = cmd /c "`"$vcvars`" >nul && set"
+          if ($LASTEXITCODE -ne 0) { throw "vcvars64.bat failed ($LASTEXITCODE)" }
+          foreach ($line in $lines) {
+            if ($line -match '^([^=]+)=(.*)$' -and $before[$Matches[1]] -ne $Matches[2]) {
+              "$($Matches[1])=$($Matches[2])" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            }
+          }
+          Write-Host "Visual Studio developer environment from $vs"
+
+      - name: agentharborfs-core builds (lib + tests)
+        shell: pwsh
+        run: |
+          cargo test --locked -p agentharborfs-core --no-run
+          if ($LASTEXITCODE -ne 0) { throw "agentharborfs-core test build failed ($LASTEXITCODE)" }
+
+      - name: The four Windows-only session backstore tests
+        shell: pwsh
+        run: |
+          foreach ($t in @('sweep_never_follows_a_junction_session_root','teardown_refuses_a_root_swapped_for_a_junction','a_held_parent_cannot_be_renamed','a_swept_parent_cannot_be_renamed_during_the_sweep')) {
+            cargo test --locked -p agentharborfs-core --lib $t -- --test-threads=1
+            if ($LASTEXITCODE -ne 0) { throw "$t failed ($LASTEXITCODE)" }
+          }
+
+      - name: All session_backstore tests
+        shell: pwsh
+        run: |
+          cargo test --locked -p agentharborfs-core --lib session_backstore:: -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { throw "session_backstore tests failed ($LASTEXITCODE)" }
