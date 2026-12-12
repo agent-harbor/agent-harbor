@@ -11,6 +11,7 @@ import type {
   OrchestrationEvent,
   ContextFilesEvent,
 } from '../../api.js';
+import { format, t } from '../../l10n';
 
 export type DraftSaveStatus = 'unsaved' | 'saving' | 'saved' | 'error';
 
@@ -133,20 +134,43 @@ export const convertEventToActivityRow = (event: any): ActivityRow | null => {
   return null;
 };
 
+/** A row as the live card's lines show it, in the current locale. */
 export const formatActivityRow = (row: ActivityRow): string[] => {
   switch (row.type) {
-    case 'thinking':
-      return [`Thoughts: ${row.text}`];
-    case 'tool':
+    case 'thinking': {
+      const text = row.text;
+      return [format(t({ comment: "text: the agent's thought" })`Thoughts: ${text}`)];
+    }
+    case 'tool': {
+      const tool = row.name;
       if (row.output) {
-        return [`Tool usage: ${row.name}: ${row.output}`];
+        const output = row.output;
+        return [
+          format(
+            t({
+              comment: 'tool: the tool the agent called; output: its output',
+            })`Tool usage: ${tool}: ${output}`,
+          ),
+        ];
       }
+      const usage = format(t({ comment: 'tool: the tool the agent called' })`Tool usage: ${tool}`);
       if (row.lastLine) {
-        return [`Tool usage: ${row.name}`, `  ${row.lastLine}`];
+        return [usage, `  ${row.lastLine}`];
       }
-      return [`Tool usage: ${row.name}`];
-    case 'file':
-      return [`File edits: ${row.path} (+${row.linesAdded} -${row.linesRemoved})`];
+      return [usage];
+    }
+    case 'file': {
+      const path = row.path;
+      const added = String(row.linesAdded);
+      const removed = String(row.linesRemoved);
+      return [
+        format(
+          t({
+            comment: 'path: the edited file; added, removed: the lines added and removed',
+          })`File edits: ${path} (+${added} -${removed})`,
+        ),
+      ];
+    }
   }
 };
 
@@ -246,28 +270,59 @@ export const applyEventToActivity = (
     // Sub-agent lifecycle event: display inner event type with sub-agent context
     const e = event as SubAgentEvent;
     const innerType = e.innerEvent?.type ?? 'unknown';
-    const label = `[Sub-agent ${decodeTextField(e.subAgentId)}] ${innerType}`;
+    const subAgent = decodeTextField(e.subAgentId);
+    const label = format(
+      t({
+        comment: "subAgent: the sub-agent's id; innerType: the type of its event (tool_use)",
+      })`[Sub-agent ${subAgent}] ${innerType}`,
+    );
     next.rows = [...current.rows, { type: 'tool' as const, name: label }].slice(-3);
   } else if (event.type === 'delegation') {
     // Delegation lifecycle event: display as thinking row
     const e = event as DelegationEvent;
     const kind = decodeTextField(e.kind);
     const description = decodeOptionalTextField(e.description);
-    const label = `Delegation ${kind}: ${description ?? `${e.activeSubAgents}/${e.totalSubAgents} agents`}`;
+    const active = String(e.activeSubAgents);
+    const total = String(e.totalSubAgents);
+    const detail =
+      description ??
+      format(
+        t({
+          comment: 'active: the sub-agents working; total: all of them',
+        })`${active}/${total} agents`,
+      );
+    const label = format(
+      t({
+        comment: 'kind: the delegation event kind (started, completed); detail: its description',
+      })`Delegation ${kind}: ${detail}`,
+    );
     next.rows = [...current.rows, { type: 'thinking' as const, text: label }].slice(-3);
   } else if (event.type === 'orchestration') {
     // Orchestration event: display as thinking row
     const e = event as OrchestrationEvent;
     const kind = decodeTextField(e.kind);
     const description = decodeOptionalTextField(e.description);
-    const label = `Orchestration ${kind}: ${description ?? ''}`;
+    const detail = description ?? '';
+    const label = format(
+      t({
+        comment: 'kind: the orchestration event kind (session_metadata); detail: its description',
+      })`Orchestration ${kind}: ${detail}`,
+    );
     next.rows = [...current.rows, { type: 'thinking' as const, text: label }].slice(-3);
   } else if (event.type === 'context_files') {
     // Context files event: display as thinking row summarizing the change
     const e = event as ContextFilesEvent;
     const files = decodeJsonField(e.files);
     const changedFileCount = Array.isArray(files) ? files.length : 0;
-    const label = `Context files ${decodeTextField(e.kind)}: ${changedFileCount} file(s), ${e.totalCount} total`;
+    const kind = decodeTextField(e.kind);
+    const changed = String(changedFileCount);
+    const total = String(e.totalCount);
+    const label = format(
+      t({
+        comment:
+          'kind: the context-files event kind (snapshot); changed: the files it changed; total: all context files',
+      })`Context files ${kind}: ${changed} file(s), ${total} total`,
+    );
     next.rows = [...current.rows, { type: 'thinking' as const, text: label }].slice(-3);
   }
 

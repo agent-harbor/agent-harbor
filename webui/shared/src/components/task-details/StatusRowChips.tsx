@@ -35,6 +35,7 @@ import {
 } from 'solid-js';
 import { Portal } from 'solid-js/web';
 
+import { format, t, tn } from '../../l10n';
 import {
   anchoredPopupPosition,
   anchoredPopupStyle,
@@ -58,7 +59,7 @@ import type {
   StatusChip,
   StatusChipId,
 } from '../../viewmodel/status-chips-vm.js';
-import { SWITCH_BUTTON_LABEL } from '../../viewmodel/account-popup-vm.js';
+import { switchButtonLabel } from '../../viewmodel/account-popup-vm.js';
 import { AccountPickerDialog } from '../common/AccountPickerDialog.js';
 
 /**
@@ -154,12 +155,52 @@ const POPUP_OF_CHIP: Record<ChipId, PopupKind> = {
   context: 'context',
 };
 
-/** The popups' accessible names. */
-const POPUP_LABEL: Record<PopupKind, string> = {
-  cost: 'Session cost',
-  context: 'Context usage',
-  account: 'Account',
-};
+/** A popup's accessible name. */
+function popupLabel(kind: PopupKind): string {
+  switch (kind) {
+    case 'cost':
+      return format(t`Session cost`);
+    case 'context':
+      return format(t`Context usage`);
+    case 'account':
+      return accountLabel();
+  }
+}
+
+/** The account popup's name and the cost popup's `Account` row. */
+const accountLabel = () => format(t({ ctx: 'a subscription account' })`Account`);
+
+/** An empty section of a popup. */
+const noneLabel = () => format(t({ ctx: 'an empty list' })`None`);
+
+/** The cost popup's account button: the account, then what the button opens. */
+function accountButtonLabel(account: string): string {
+  return format(
+    t({
+      comment: 'account: the subscription account name, often an email address',
+    })`Account ${account}. Open the account popup`,
+  );
+}
+
+/** The sparkline's text alternative: how many minutes it draws. */
+function sparklineLabel(count: number): string {
+  return format(
+    tn(
+      'Spending rate of each minute of the session, {$count} minute',
+      'Spending rate of each minute of the session, {$count} minutes',
+      { count },
+    ),
+  );
+}
+
+/** The runway chip's accessible name: the time left before the account rotates. */
+function runwayLabel(time: string): string {
+  return format(
+    t({
+      comment: 'time: the time left before the account rotates, such as 1h40m',
+    })`Runway to rotation: ${time}. Open the account popup`,
+  );
+}
 
 /** The tone of the runway chip: the warning color under 30 minutes, the error color while limited. */
 const TONE_CLASS: Record<RunwaySegment['tone'], string> = {
@@ -200,7 +241,7 @@ function Rows(props: { rows: PopupRow[]; testId?: string }) {
             <dt class="min-w-0 truncate text-secondary" title={row().title}>
               {row().label}
             </dt>
-            <dd class="text-right tabular-nums text-heading">{row().value}</dd>
+            <dd class="text-end tabular-nums text-heading">{row().value}</dd>
           </>
         )}
       </Index>
@@ -216,7 +257,7 @@ function Section(props: { section: PopupSection; testId: string }) {
       </h3>
       <Show
         when={props.section.rows.length > 0}
-        fallback={<p class="text-muted">{props.section.emptyNote ?? 'None'}</p>}
+        fallback={<p class="text-muted">{props.section.emptyNote ?? noneLabel()}</p>}
       >
         <Rows rows={props.section.rows} />
       </Show>
@@ -236,8 +277,8 @@ function CostPopupAccountRows(props: {
 }) {
   return (
     <dl class="mt-1 grid grid-cols-[auto_1fr] gap-x-3 gap-y-0.5" data-testid="cost-popup-account">
-      <dt class="text-secondary">Account</dt>
-      <dd class="min-w-0 text-right text-heading">
+      <dt class="text-secondary">{accountLabel()}</dt>
+      <dd class="min-w-0 text-end text-heading">
         <Show
           when={props.onOpenAccount}
           fallback={<span data-testid="cost-popup-account-name">{props.account.account}</span>}
@@ -245,9 +286,9 @@ function CostPopupAccountRows(props: {
           {open => (
             <button
               type="button"
-              class="max-w-full truncate text-right hover:underline focus-visible:underline"
+              class="max-w-full truncate text-end hover:underline focus-visible:underline"
               data-testid="cost-popup-account-name"
-              aria-label={`Account ${props.account.account}. Open the account popup`}
+              aria-label={accountButtonLabel(props.account.account)}
               onClick={() => open()()}
             >
               {props.account.account}
@@ -258,9 +299,9 @@ function CostPopupAccountRows(props: {
       <Show when={props.account.limits}>
         {limits => (
           <>
-            <dt class="text-secondary">Limits</dt>
+            <dt class="text-secondary">{format(t({ ctx: 'usage limits' })`Limits`)}</dt>
             <dd
-              class={`text-right tabular-nums ${limits().limited ? 'text-status-error' : 'text-heading'}`}
+              class={`text-end tabular-nums ${limits().limited ? 'text-status-error' : 'text-heading'}`}
               data-testid="cost-popup-limits"
               data-limited={limits().limited ? 'true' : 'false'}
             >
@@ -296,7 +337,7 @@ function CostPopupBody(props: {
           checked={props.popup.showRealCost}
           onChange={event => props.onShowRealCostChange(event.currentTarget.checked)}
         />
-        <span>Show real cost</span>
+        <span>{format(t`Show real cost`)}</span>
       </label>
       <Show when={props.preferenceError}>
         <p role="alert" class="text-status-error" data-testid="show-real-cost-error">
@@ -316,7 +357,7 @@ function CostPopupBody(props: {
               <span class="tabular-nums text-heading">{figure().text}</span>
             </div>
             <Index each={figure().basis}>
-              {line => <p class="popup-item-meta pl-3">{line()}</p>}
+              {line => <p class="popup-item-meta ps-3">{line()}</p>}
             </Index>
           </div>
         )}
@@ -335,7 +376,7 @@ function CostPopupBody(props: {
           <div class="mt-2" data-testid="cost-popup-lineage">
             <Rows rows={[lineage()]} />
             <Show when={props.popup.lineageNote}>
-              <p class="popup-item-meta pl-3">{props.popup.lineageNote}</p>
+              <p class="popup-item-meta ps-3">{props.popup.lineageNote}</p>
             </Show>
           </div>
         )}
@@ -346,7 +387,7 @@ function CostPopupBody(props: {
         <Rows rows={props.popup.rate.rows} />
         <svg
           role="img"
-          aria-label={`Spending rate of each minute of the session, ${props.popup.rate.history.length} minute${props.popup.rate.history.length === 1 ? '' : 's'}`}
+          aria-label={sparklineLabel(props.popup.rate.history.length)}
           data-testid="cost-popup-sparkline"
           data-bucket-count={props.popup.rate.history.length}
           viewBox="0 0 200 24"
@@ -385,10 +426,10 @@ function BreakdownRows(props: { rows: BreakdownRow[]; testId: string }) {
       <Index each={props.rows}>
         {row => (
           <>
-            <dt class="min-w-0 break-all text-secondary" classList={{ 'pl-3': row().indent }}>
+            <dt class="min-w-0 break-all text-secondary" classList={{ 'ps-3': row().indent }}>
               {row().label}
             </dt>
-            <dd class="text-right tabular-nums text-heading">{row().value}</dd>
+            <dd class="text-end tabular-nums text-heading">{row().value}</dd>
           </>
         )}
       </Index>
@@ -411,7 +452,7 @@ function BreakdownBody(props: {
 }) {
   return (
     <div data-testid="context-breakdown" data-status={props.view.status}>
-      <BreakdownHeading>Files in context</BreakdownHeading>
+      <BreakdownHeading>{format(t`Files in context`)}</BreakdownHeading>
       <Show when={props.view.loadingNote}>
         <p class="text-muted" role="status" data-testid="context-breakdown-loading">
           {props.view.loadingNote}
@@ -437,13 +478,13 @@ function BreakdownBody(props: {
         <Show when={props.view.filesOmitted}>
           {omitted => <BreakdownRows rows={[omitted()]} testId="context-breakdown-omitted" />}
         </Show>
-        <BreakdownHeading>Prompt parts</BreakdownHeading>
+        <BreakdownHeading>{format(t`Prompt parts`)}</BreakdownHeading>
         <BreakdownRows rows={props.view.parts} testId="context-breakdown-parts" />
         <Show when={props.view.largest.length > 0}>
-          <BreakdownHeading>Largest results</BreakdownHeading>
+          <BreakdownHeading>{format(t`Largest results`)}</BreakdownHeading>
           <BreakdownRows rows={props.view.largest} testId="context-breakdown-largest" />
         </Show>
-        <BreakdownHeading>Cache</BreakdownHeading>
+        <BreakdownHeading>{format(t({ ctx: 'prompt cache' })`Cache`)}</BreakdownHeading>
         <BreakdownRows rows={props.view.cache} testId="context-breakdown-cache" />
         <Show when={props.view.footnote}>
           <p class="popup-item-meta mt-1" data-testid="context-breakdown-footnote">
@@ -459,7 +500,7 @@ function BreakdownBody(props: {
           disabled={!props.view.canRefresh}
           onClick={() => props.onRefresh?.()}
         >
-          Refresh
+          {format(t({ ctx: 'verb' })`Refresh`)}
         </button>
       </Show>
     </div>
@@ -475,16 +516,16 @@ function ContextPopupBody(props: {
     <>
       <Show
         when={props.popup.occupancy}
-        fallback={<p class="text-muted">No main-conversation request yet</p>}
+        fallback={<p class="text-muted">{format(t`No main-conversation request yet`)}</p>}
       >
         <dl class="grid grid-cols-[1fr_auto] gap-x-3 gap-y-0.5" data-testid="context-popup-usage">
-          <dt class="text-secondary">Occupancy</dt>
-          <dd class="text-right tabular-nums text-heading" data-testid="context-popup-occupancy">
+          <dt class="text-secondary">{format(t({ ctx: 'context window' })`Occupancy`)}</dt>
+          <dd class="text-end tabular-nums text-heading" data-testid="context-popup-occupancy">
             {props.popup.occupancy}
           </dd>
-          <dt class="text-secondary">Model</dt>
+          <dt class="text-secondary">{format(t({ ctx: 'AI model' })`Model`)}</dt>
           <dd
-            class="text-right tabular-nums text-heading"
+            class="text-end tabular-nums text-heading"
             title={props.popup.modelId ?? undefined}
             data-testid="context-popup-model"
           >
@@ -494,7 +535,7 @@ function ContextPopupBody(props: {
             {row => (
               <>
                 <dt class="text-secondary">{row().label}</dt>
-                <dd class="text-right tabular-nums text-heading">{row().value}</dd>
+                <dd class="text-end tabular-nums text-heading">{row().value}</dd>
               </>
             )}
           </Index>
@@ -505,8 +546,11 @@ function ContextPopupBody(props: {
         {view => <BreakdownBody view={view()} onRefresh={props.onRefresh} />}
       </Show>
       <section data-testid="context-popup-compactions">
-        <h3 class="popup-section-label px-0 pb-1 mt-2">Compactions</h3>
-        <Show when={props.popup.compactions.length > 0} fallback={<p class="text-muted">None</p>}>
+        <h3 class="popup-section-label px-0 pb-1 mt-2">{format(t`Compactions`)}</h3>
+        <Show
+          when={props.popup.compactions.length > 0}
+          fallback={<p class="text-muted">{noneLabel()}</p>}
+        >
           <Rows rows={props.popup.compactions} />
         </Show>
       </section>
@@ -546,7 +590,7 @@ function AccountPopupBody(props: { account: AccountChipProps; reasonId: string }
                 if (button().state === 'enabled') props.account.onSwitch();
               }}
             >
-              {SWITCH_BUTTON_LABEL}
+              {switchButtonLabel()}
             </button>
             <Show when={button().state === 'disabled' ? button() : null}>
               {disabled => (
@@ -605,11 +649,16 @@ function AccountPopupBody(props: { account: AccountChipProps; reasonId: string }
 
 let instanceCounter = 0;
 
-/** The spend chip shown before a usage source exists, when the cost popup has more to offer. */
+/**
+ * The spend chip shown before a usage source exists, when the cost popup has
+ * more to offer. Its name is a getter, formatted in the current locale.
+ */
 const NO_SPEND_CHIP: StatusChip = {
   id: 'cost',
   text: '$ —',
-  ariaLabel: 'Session cost: none yet. Open the cost popup and the choice of agents',
+  get ariaLabel() {
+    return format(t`Session cost: none yet. Open the cost popup and the choice of agents`);
+  },
 };
 
 /** The context chip's pie: the part used as an arc, the figure in its tooltip. */
@@ -665,7 +714,7 @@ export function StatusRowChips(props: StatusRowChipsProps) {
       id: 'runway',
       text: segment.text,
       tone: segment.tone,
-      ariaLabel: `Runway to rotation: ${segment.text.replace('⟳', '').trim()}. Open the account popup`,
+      ariaLabel: runwayLabel(segment.text.replace('⟳', '').trim()),
     };
   };
   const chips = (): RowChip[] => {
@@ -904,7 +953,7 @@ export function StatusRowChips(props: StatusRowChipsProps) {
                   id={popupId(current.kind)}
                   role="dialog"
                   aria-modal="true"
-                  aria-label={POPUP_LABEL[current.kind]}
+                  aria-label={popupLabel(current.kind)}
                   tabindex="-1"
                   data-testid={`${current.kind}-popup`}
                   class="popup-surface fixed z-50 max-h-[70vh] overflow-y-auto p-3 text-[13px] focus:outline-none"

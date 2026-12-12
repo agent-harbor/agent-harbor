@@ -36,6 +36,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -57,7 +58,7 @@ CACHE = Path(os.environ.get("SPEECH_CACHE", Path.home() / ".cache/agent-harbor/v
 
 STT_CASES = [
     ("short", "Samantha", "Yes, go ahead."),
-    ("name", "Samantha", "Harbor, ask the PA to move my meeting with Zahary to Thursday."),
+    ("name", "Samantha", "Harbor, ask the PA to move my meeting with Radoslav to Thursday."),
     ("long", "Samantha", "I think the build failed because the test runner could not find the "
      "configuration file, so please check the logs and tell me what went wrong."),
     ("male", "Daniel", "Open the pull request for the voice mode branch and summarize the review comments."),
@@ -96,7 +97,9 @@ def make_inputs(out: Path) -> list[tuple[str, Path, str, float]]:
     out.mkdir(parents=True, exist_ok=True)
     cases = []
     for name, voice, text in STT_CASES:
-        p = out / f"in-{name}.wav"
+        # The file name carries the text's hash, so a changed sentence is spoken again
+        # instead of an earlier recording being scored against the new text.
+        p = out / f"in-{name}-{hashlib.sha256(text.encode()).hexdigest()[:12]}.wav"
         if not p.exists():
             subprocess.run(["say", "-v", voice, "-o", str(p), "--data-format=LEI16@16000", text], check=True)
         with wave.open(str(p)) as w:

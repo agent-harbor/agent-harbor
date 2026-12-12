@@ -31,6 +31,8 @@
 
 import type { LoginRequest, LoginStatus, TransitionLoginRequest } from '@agent-harbor/rest-client';
 
+import { format, t } from '../l10n';
+
 // =============================================================================
 // Types
 // =============================================================================
@@ -247,7 +249,8 @@ export class LoginRequestVM {
     if (!this.canCancel(requestId)) return false;
     if (!this._transitioner) {
       this._states.set(requestId, 'error');
-      this._errors.set(requestId, 'No login-request transitioner configured');
+      // Shown on the card as the cancel error, so it is localized.
+      this._errors.set(requestId, format(t`No login-request transitioner configured`));
       return false;
     }
 

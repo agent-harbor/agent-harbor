@@ -7,12 +7,15 @@
  */
 
 import type { JSX } from 'solid-js';
+import { format, t, type Msg } from '@agent-harbor/webui-shared/l10n';
 
-export function NoOrganization(props: { title: string; testId?: string }): JSX.Element {
+export function NoOrganization(props: { title: Msg; testId?: string }): JSX.Element {
   return (
     <div class="max-w-2xl" data-testid={props.testId ?? 'portal-no-organization'}>
-      <h2 class="text-xl font-semibold text-heading">{props.title}</h2>
-      <p class="mt-2 text-sm text-secondary">You are not part of an organization yet.</p>
+      <h2 class="text-xl font-semibold text-heading">{format(props.title)}</h2>
+      <p class="mt-2 text-sm text-secondary">
+        {format(t`You are not part of an organization yet.`)}
+      </p>
     </div>
   );
 }

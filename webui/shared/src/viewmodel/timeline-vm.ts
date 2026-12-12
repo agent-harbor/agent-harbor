@@ -29,6 +29,8 @@
  * ```
  */
 
+import { format, t } from '../l10n';
+
 // =============================================================================
 // Types and Interfaces
 // =============================================================================
@@ -101,7 +103,7 @@ const PHASE_GROUP_THRESHOLD_MS = 5 * 60 * 1000; // 5 minutes
  */
 export function formatDuration(seconds: number): string {
   if (seconds < 0) {
-    return '0s';
+    return format(t({ comment: 'A duration of zero seconds, abbreviated' })`0s`);
   }
 
   const totalSeconds = Math.floor(seconds);
@@ -112,14 +114,30 @@ export function formatDuration(seconds: number): string {
   const mins = totalMinutes % 60;
 
   if (totalMinutes === 0) {
-    return `${totalSeconds}s`;
+    return format(
+      t({
+        comment: 'A short duration; totalSeconds: whole seconds (under 60), abbreviated "s"',
+      })`${totalSeconds}s`,
+    );
   }
 
   if (totalHours === 0) {
-    return `${totalMinutes}m ${secs}s`;
+    return format(
+      t({
+        comment:
+          'A duration; totalMinutes: minutes (under 60), secs: seconds, abbreviated "m" and "s"',
+      })`${totalMinutes}m ${secs}s`,
+    );
   }
 
-  return `${totalHours}h ${mins}m`;
+  // Pre-formatted, so a very long session keeps its ungrouped digits.
+  const hours = String(totalHours);
+  return format(
+    t({
+      comment:
+        'A long duration; hours: whole hours, mins: minutes (under 60), abbreviated "h" and "m"',
+    })`${hours}h ${mins}m`,
+  );
 }
 
 /**
@@ -263,5 +281,10 @@ export function formatMomentTime(timestamp: string, startTime: string): string {
   const startMs = new Date(startTime).getTime();
   const elapsedSeconds = Math.max(0, Math.floor((momentMs - startMs) / 1000));
 
-  return `+${formatDuration(elapsedSeconds)}`;
+  const elapsed = formatDuration(elapsedSeconds);
+  return format(
+    t({
+      comment: 'Time since the session started; elapsed: a short duration such as "12m 34s"',
+    })`+${elapsed}`,
+  );
 }

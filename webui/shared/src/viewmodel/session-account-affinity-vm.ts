@@ -10,6 +10,8 @@
  * response deserialises straight into them.
  */
 
+import { format, t } from '../l10n';
+
 /** One step of a session's account lineage. */
 export interface SessionAccountSwitch {
   account: string;
@@ -59,18 +61,33 @@ export interface SessionAccountBadges {
  * The 5-hour limit means the remainder is routinely hours, so a minutes-only
  * format would print four hours as `252m`.
  */
-export const formatCountdown = (seconds: number): string => {
-  const whole = Math.max(0, Math.floor(seconds));
-  const hours = Math.floor(whole / 3600);
-  const minutes = Math.floor((whole % 3600) / 60);
-  const secs = whole % 60;
-  if (hours > 0) {
-    return `${hours}h ${String(minutes).padStart(2, '0')}m`;
+export const formatCountdown = (totalSeconds: number): string => {
+  const whole = Math.max(0, Math.floor(totalSeconds));
+  const wholeHours = Math.floor(whole / 3600);
+  const wholeMinutes = Math.floor((whole % 3600) / 60);
+  const wholeSeconds = whole % 60;
+  // The numbers are passed as strings, already padded, so the messages show
+  // them as they are rather than through number formatting.
+  if (wholeHours > 0) {
+    const hours = String(wholeHours);
+    const minutes = String(wholeMinutes).padStart(2, '0');
+    return format(
+      t({
+        comment: 'A countdown. hours: whole hours; minutes: two digits',
+      })`${hours}h ${minutes}m`,
+    );
   }
-  if (minutes > 0) {
-    return `${minutes}m ${String(secs).padStart(2, '0')}s`;
+  if (wholeMinutes > 0) {
+    const minutes = String(wholeMinutes);
+    const seconds = String(wholeSeconds).padStart(2, '0');
+    return format(
+      t({
+        comment: 'A countdown. minutes: whole minutes; seconds: two digits',
+      })`${minutes}m ${seconds}s`,
+    );
   }
-  return `${secs}s`;
+  const seconds = String(wholeSeconds);
+  return format(t({ comment: 'A countdown. seconds: whole seconds' })`${seconds}s`);
 };
 
 /**
@@ -102,7 +119,14 @@ export const sessionAccountBadges = (
   if (affinity.rateLimitWait) {
     const wait = affinity.rateLimitWait;
     const remaining = Math.max(0, Math.floor((wait.resetAtMs - nowMs) / 1000));
-    badges.waiting = `waiting on ${wait.account} ${formatCountdown(remaining)}`;
+    const account = wait.account;
+    const countdown = formatCountdown(remaining);
+    badges.waiting = format(
+      t({
+        comment:
+          'A session waiting out a provider rate limit. account: the account name; countdown: time left, e.g. 8m 00s',
+      })`waiting on ${account} ${countdown}`,
+    );
   }
   if (affinity.effectiveAllowedAccounts?.length) {
     badges.permitted = affinity.effectiveAllowedAccounts;

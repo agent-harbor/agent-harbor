@@ -538,7 +538,7 @@ Serves BRW-AREQ1, BRW-AREQ2 and BRW-AREQ3.
   no provider configured by default, and no real provider account in tests.
 - [X] Per-site modes in the profile configuration: agent, read-only,
   operator-only.
-- [ ] A site mode is not network authority (specs/Browser-Automation/Browser-Command.md
+- [X] A site mode is not network authority (specs/Browser-Automation/Browser-Command.md
   "From inside a sandbox", the egress proxy's local-address refusal): the
   egress proxy admits a loopback, private, link-local or own-interface
   address only for an operator-written entry (no =source=) whose =site= is
@@ -552,6 +552,18 @@ Serves BRW-AREQ1, BRW-AREQ2 and BRW-AREQ3.
   address is reached; the rebinding case stays refused.
 
 *** Verification
+- test_name: a site mode is not network authority (four tests)
+  description: An operator entry =corp.example= and a pack-written entry =supplier.example= (=source=), both =agent=, as the automation host builds its egress policy from them (=siteModesAdmitLocalHost=). =decideEgress=: =a.corp.example=, =supplier.example= and =a.supplier.example= on a private, loopback, link-local, =fc00::/7= or own-interface address are refused, =corp.example= on each is admitted; on a public address all three are admitted and =siteModeForUrl= still gives them =agent=. The proxy over real loopback sockets: =a.corp.example= and =supplier.example= resolving to loopback are refused (403, plain and tunnelled, four refusal events, the refusal the RPC reports as =NETWORK_REFUSED=) while =corp.example= reaches the fixture site; =a.corp.example= answering first a public address and then loopback is dialled once at the public address and then refused, nothing more dialled.
+  file: electron-app/src/main/__tests__/egress-proxy.test.ts
+  status: passing 2026-12-12 (independent review); after =yarn install --immutable= (=@playwright/test= 1.59.1), =yarn workspace agent-harbor-gui run test --project=unit src/main/__tests__/egress-proxy.test.ts src/main/__tests__/site-modes.test.ts=: 50 passed, 0 failed; the prek =eslint= hook passes on the five changed TypeScript files. Mutations shown, each restored: the pre-fix allowance (=explicitSiteRuleFor=, any covering entry whoever wrote it) fails 5 (the existing allowance test, three tests of this group, all but the modes-unchanged one, and the site-modes test below); the =source= check removed fails 3 (this group's decision and proxy tests and the site-modes test).
+- test_name: only an operator entry naming the host itself reaches local addresses
+  description: =siteModesAdmitLocalHost=: the host itself in any spelling a request may use (case, a trailing dot, an IPv4 literal, an IPv4-mapped IPv6 literal, an IPv6 literal with or without brackets) is admitted for an operator =agent= or =read-only= entry; subdomains, a pack-written entry and its subdomains, =operator-only=, the default, another address, an empty-label, port-carrying or URL-like host and no site modes are not. The existing allowance test in egress-proxy.test.ts now calls this function instead of re-implementing it, and expects a subdomain of an entry refused.
+  file: electron-app/src/main/__tests__/site-modes.test.ts
+  status: passing 2026-12-12; same run
+- test_name: a_session_browser_reaches_no_local_service_its_profile_does_not_name
+  description: End to end through a real daemon and the real Electron host, a session's =run-script= on a profile whose operator entry is =shop.localhost= and whose pack-written entry (=source=) is =supplier.localhost=, both =agent=: =a.shop.localhost= (on another loopback service and on the named site's own port), =supplier.localhost= and =a.supplier.localhost= are refused by =goto= and by =fetch= with =NETWORK_REFUSED=, as the earlier local targets are, and none reaches its loopback service; =shop.localhost= itself reaches the loopback fixture site. Extended for this deliverable.
+  file: crates/ah-cli/tests/browser_handoff.rs
+  status: passing 2026-12-12; after =yarn workspace agent-harbor-gui run build:dev=, =env CARGO_INCREMENTAL=0 just test-rust-package-focused ah-cli -E 'binary(=browser_handoff) & test(=a_session_browser_reaches_no_local_service_its_profile_does_not_name)'=: 1 passed (18 refusals, all =NETWORK_REFUSED=, 18 =network_refused= events, nothing reached). Mutation shown and restored: with the pre-fix allowance in the rebuilt host it fails, =goto= reaching =a.shop.localhost= on both ports, =supplier.localhost= and =a.supplier.localhost=; passes again after the fix is restored and the host rebuilt.
 - test_name: e2e_login_handoff_via_cdp_screencast
   description: The pending AH-Browser M11 test passes.
   file: crates/ah-cli/tests/browser_handoff.rs

@@ -13,6 +13,7 @@
  *   urgent call that has ended and has no mark yet.
  */
 
+import { format, t, type Msg } from '@agent-harbor/webui-shared/l10n';
 import type { VoiceCallRecord, VoiceUrgentMark } from '@agent-harbor/rest-client';
 
 /** One row of the history. */
@@ -24,13 +25,15 @@ export interface HistoryRow {
   rangAt: Date;
   /** The urgent call's Why now, else its situation. */
   detail: string | undefined;
-  /** The outcome's word; "Ringing" while it rings. */
+  /** The outcome's word, in the current locale; "Ringing" while it rings. */
   outcome: string;
   /** From the answer to the end, as "4:30"; absent for a call never answered or not ended. */
   duration: string | undefined;
   decisions: number;
   /** The last verdict's state, in words. */
   verdict: string | undefined;
+  /** The last verdict's state as the hub names it (`to_confirm`, …). */
+  verdictState: string | undefined;
   /** Whether to ask "Was this urgent?". */
   askMark: boolean;
   mark: VoiceUrgentMark | undefined;
@@ -43,22 +46,38 @@ export interface History {
 }
 
 /** The outcomes' words (WCALL-AREQ7's list). */
-export const OUTCOME_LABEL: Record<string, string> = {
-  answered: 'Answered',
-  declined: 'Declined',
-  later: 'Later',
-  text_me: 'Text',
-  unanswered: 'Unanswered',
+export const OUTCOME_LABEL: Record<string, Msg> = {
+  answered: t({ ctx: 'call outcome' })`Answered`,
+  declined: t({ ctx: 'call outcome' })`Declined`,
+  later: t({ ctx: 'call outcome' })`Later`,
+  text_me: t({ ctx: 'call outcome' })`Text`,
+  unanswered: t({ ctx: 'call outcome' })`Unanswered`,
 };
 
+/** The outcome of a call that is still ringing. */
+export const RINGING_LABEL: Msg = t({ ctx: 'call outcome' })`Ringing`;
+
+/** An outcome's words in the current locale; an unknown outcome as the hub names it. */
+export function outcomeText(outcome: string | undefined): string {
+  if (!outcome) return format(RINGING_LABEL);
+  const known = OUTCOME_LABEL[outcome];
+  return known ? format(known) : outcome;
+}
+
 /** The verdict states' words (WCALL-AREQ5). */
-export const VERDICT_LABEL: Record<string, string> = {
-  to_confirm: 'To confirm',
-  confirmed: 'Confirmed',
-  discarded: 'Discarded',
-  delegated: 'Recorded as decided',
-  failed: 'Failed',
+export const VERDICT_LABEL: Record<string, Msg> = {
+  to_confirm: t({ ctx: 'verdict state' })`To confirm`,
+  confirmed: t({ ctx: 'verdict state' })`Confirmed`,
+  discarded: t({ ctx: 'verdict state' })`Discarded`,
+  delegated: t({ ctx: 'verdict state' })`Recorded as decided`,
+  failed: t({ ctx: 'verdict state' })`Failed`,
 };
+
+/** A verdict state's words in the current locale; an unknown state as the hub names it. */
+function verdictText(state: string): string {
+  const known = VERDICT_LABEL[state];
+  return known ? format(known) : state;
+}
 
 function time(value: string | undefined): number | undefined {
   if (value === undefined) return undefined;
@@ -99,11 +118,12 @@ function row(record: VoiceCallRecord): HistoryRow {
     title: record.title,
     rangAt: new Date(time(record.rangAt) ?? 0),
     detail: (urgent ? record.whyNow : undefined) ?? record.situation,
-    outcome: record.outcome ? (OUTCOME_LABEL[record.outcome] ?? record.outcome) : 'Ringing',
+    outcome: outcomeText(record.outcome),
     duration:
       answered !== undefined && ended !== undefined ? formatDuration(ended - answered) : undefined,
     decisions: record.decisions.length,
-    verdict: last ? (VERDICT_LABEL[last.state] ?? last.state) : undefined,
+    verdict: last ? verdictText(last.state) : undefined,
+    verdictState: last?.state,
     askMark: urgent && record.outcome === 'answered' && ended !== undefined && !record.urgentMark,
     mark: record.urgentMark,
   };

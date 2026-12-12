@@ -23,6 +23,9 @@
 
 import type { ChannelType, ChannelStatus } from '@agent-harbor/rest-client';
 
+import { format, t } from '../l10n';
+import { daysAgoLabel, hoursAgoLabel, minutesAgoLabel, neverLabel } from './credentials-vm.js';
+
 // =============================================================================
 // Type Display Helpers
 // =============================================================================
@@ -72,11 +75,11 @@ export function getChannelStatusColor(status: ChannelStatus): string {
 export function getChannelStatusLabel(status: ChannelStatus): string {
   switch (status) {
     case 'connected':
-      return 'Connected';
+      return format(t({ ctx: 'channel status' })`Connected`);
     case 'disconnected':
-      return 'Disconnected';
+      return format(t({ ctx: 'channel status' })`Disconnected`);
     case 'error':
-      return 'Error';
+      return format(t({ ctx: 'channel status' })`Error`);
   }
 }
 
@@ -99,7 +102,7 @@ export function getChannelStatusLabel(status: ChannelStatus): string {
  */
 export function formatLastUsed(date: string | undefined, now?: Date): string {
   if (!date) {
-    return 'Never';
+    return neverLabel();
   }
 
   const used = new Date(date);
@@ -108,17 +111,17 @@ export function formatLastUsed(date: string | undefined, now?: Date): string {
   const diffMinutes = Math.floor(diffMs / 60000);
 
   if (diffMinutes < 60) {
-    return `${diffMinutes}m ago`;
+    return minutesAgoLabel(diffMinutes);
   }
 
   const diffHours = Math.floor(diffMinutes / 60);
   if (diffHours < 24) {
-    return `${diffHours}h ago`;
+    return hoursAgoLabel(diffHours);
   }
 
   const diffDays = Math.floor(diffHours / 24);
   if (diffDays < 7) {
-    return `${diffDays}d ago`;
+    return daysAgoLabel(diffDays);
   }
 
   return used.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
@@ -143,20 +146,20 @@ export function validateChannelConfig(type: ChannelType, config: Record<string, 
   switch (type) {
     case 'slack':
       if (!config['webhookUrl']?.trim()) {
-        errors.push('Webhook URL is required');
+        errors.push(format(t`Webhook URL is required`));
       }
       if (!config['channel']?.trim()) {
-        errors.push('Channel name is required');
+        errors.push(format(t`Channel name is required`));
       }
       break;
     case 'email':
       if (!config['address']?.trim()) {
-        errors.push('Email address is required');
+        errors.push(format(t`Email address is required`));
       }
       break;
     case 'webhook':
       if (!config['url']?.trim()) {
-        errors.push('URL is required');
+        errors.push(format(t`URL is required`));
       }
       break;
     case 'desktop':

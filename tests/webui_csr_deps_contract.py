@@ -129,6 +129,9 @@ def validate(source: str) -> None:
         raise ContractError("dependency fingerprint, cache staging, or Yarn override reordered")
 
     build_source = section(source, "  webuiBuildSrc =", "  # ---- Offline yarn cache")
+    # The l10n Vite plugin reads webui/l10n at config load, so the hermetic
+    # build source must carry it (fleet-review-2, review-l10n-ah-webui-part4d).
+    require_once(build_source, 'cp -a ${../webui/l10n} "$out/webui/l10n"')
     if "dependencyArchitecturesRc" in build_source:
         raise ContractError(
             "the ordinary CSR build source must not override host architectures"
@@ -228,6 +231,7 @@ def hostile_mutations(source: str) -> int:
         ('cp -r ${webui-csr-deps} ./.yarn-cache', ': # skip cache'),
         ('src = webuiDepsSrc;', 'src = webuiBuildSrc;'),
         ('cp -a ${../.yarn} "$out/.yarn"', ': # skip vendored yarn'),
+        ('cp -a ${../webui/l10n} "$out/webui/l10n"', ': # skip the localization tree'),
     )
     rejected = 0
     for needle, replacement in mutants:

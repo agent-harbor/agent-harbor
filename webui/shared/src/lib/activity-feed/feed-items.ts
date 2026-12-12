@@ -23,8 +23,9 @@ import {
   type ActivityRowState,
   type Verbosity,
 } from '../activity-presentation.js';
+import { format, t, tn } from '../../l10n';
 import { modelDisplayName } from '../model-display-name.js';
-import { exactBytes, formatBytes } from '../pipe-bytes.js';
+import { exactBytes, formatBytes, lineCountLabel } from '../pipe-bytes.js';
 
 // =============================================================================
 // Types
@@ -396,7 +397,7 @@ function sizeLabelOf(output: string, detail: string): string {
   if (!/\d(?:\.\d+)?\s?(?:B|KB|MB)\b/.test(detail)) {
     parts.push(formatBytes(new TextEncoder().encode(output).length));
   }
-  if (!/\d+ lines?\b/.test(detail)) parts.push(`${count} line${count === 1 ? '' : 's'}`);
+  if (!/\d+ lines?\b/.test(detail)) parts.push(lineCountLabel(count));
   return parts.join(' · ');
 }
 
@@ -567,7 +568,13 @@ export function formatMs(ms: number): string {
 function timeTitleOf(startMs: number, durationMs: number): string {
   if (!(startMs > 0)) return '';
   const when = DATE_TIME_FORMAT.format(new Date(startMs));
-  return durationMs > 0 ? `${when} · took ${formatMs(durationMs)}` : when;
+  if (!(durationMs > 0)) return when;
+  const duration = formatMs(durationMs);
+  return format(
+    t({
+      comment: 'when: the full date and time; duration: how long it took (2.400 s)',
+    })`${when} · took ${duration}`,
+  );
 }
 
 /**
@@ -667,13 +674,20 @@ export function splitCommand(command: string): { command: string; op: StageOp }[
 export function stageStatusLabel(stage: Pick<FeedPipelineStage, 'status' | 'exitCode'>): string {
   switch (stage.status) {
     case 'success':
-      return 'ok';
-    case 'failure':
-      return `exit ${stage.exitCode ?? '?'}`;
+      return format(t({ ctx: 'pipeline stage status' })`ok`);
+    case 'failure': {
+      const code = String(stage.exitCode ?? '?');
+      return format(
+        t({
+          ctx: 'pipeline stage status',
+          comment: 'code: the exit code, or ? when unknown',
+        })`exit ${code}`,
+      );
+    }
     case 'skipped':
-      return 'skipped';
+      return format(t({ ctx: 'pipeline stage status' })`skipped`);
     case 'running':
-      return 'running';
+      return format(t({ ctx: 'pipeline stage status' })`running`);
     default:
       return '—';
   }
@@ -794,8 +808,9 @@ const json = (value: unknown): string => {
 
 const byteLength = (text: string) => new TextEncoder().encode(text).length;
 
-const plural = (n: number, word: string) =>
-  `${n.toLocaleString('en-US')} ${word}${n === 1 ? '' : 's'}`;
+/** `3 events`: a count of source events (the Hidden and Source events facts). */
+const eventCountLabel = (count: number) =>
+  format(tn('{$count :number} event', '{$count :number} events', { count }));
 
 function cwdOf(events: AnyEvent[]): string {
   for (const event of events) {
@@ -832,6 +847,14 @@ function llmFacts(events: AnyEvent[], add: (label: string, value: string, mono?:
   }
 }
 
+/** "Exit code": a fact two cases add. */
+const exitCodeLabel = () => format(t({ ctx: 'activity row fact' })`Exit code`);
+
+/**
+ * Every fact of an item, for its details panel: each label (`ctx` "activity
+ * row fact") and the words of each value in the current locale; machine
+ * values (kinds, states, roles, ids, event types, paths) as they are.
+ */
 function factsOf(item: FeedItem, raw: AnyEvent[], own: AnyEvent[]): FeedFact[] {
   const facts: FeedFact[] = [];
   const add = (label: string, value: string, mono = false, title = '') => {
@@ -843,7 +866,7 @@ function factsOf(item: FeedItem, raw: AnyEvent[], own: AnyEvent[]): FeedFact[] {
   };
   const { row, author } = item;
   add(
-    'Entry',
+    format(t({ ctx: 'activity row fact' })`Entry`),
     [
       item.kind,
       item.category !== item.kind && item.category,
@@ -853,39 +876,74 @@ function factsOf(item: FeedItem, raw: AnyEvent[], own: AnyEvent[]): FeedFact[] {
       .filter(Boolean)
       .join(' · '),
   );
-  add('Row id', item.id, true);
-  add('Status', item.failed ? `${item.state} · ${plural(item.failed, 'failed call')}` : item.state);
+  add(format(t({ ctx: 'activity row fact' })`Row id`), item.id, true);
+  if (item.failed) {
+    const count = item.failed;
+    add(
+      format(t({ ctx: 'activity row fact' })`Status`),
+      `${item.state} · ${format(tn('{$count :number} failed call', '{$count :number} failed calls', { count }))}`,
+    );
+  } else add(format(t({ ctx: 'activity row fact' })`Status`), item.state);
   if (author.role === 'subagent') {
-    add('Sub-agent', `${author.name}${author.id ? ` · ${author.id}` : ''}`);
-    if (item.subagentName && item.subagentName !== author.name) add('Task', item.subagentName);
+    add(
+      format(t({ ctx: 'activity row fact' })`Sub-agent`),
+      `${author.name}${author.id ? ` · ${author.id}` : ''}`,
+    );
+    if (item.subagentName && item.subagentName !== author.name)
+      add(format(t({ ctx: 'activity row fact' })`Task`), item.subagentName);
   } else {
-    add('Author', `${author.name}${author.id ? ` · ${author.id}` : ''} (${author.role})`);
+    add(
+      format(t({ ctx: 'activity row fact' })`Author`),
+      `${author.name}${author.id ? ` · ${author.id}` : ''} (${author.role})`,
+    );
   }
   if (item.model) {
     add(
-      'Model',
+      format(t({ ctx: 'activity row fact' })`Model`),
       item.model.friendly !== item.model.id
         ? `${item.model.friendly} · ${item.model.id}`
         : item.model.id,
     );
   }
-  if (row.model && row.model !== item.model?.id) add('Row model', row.model, true);
-  add('Tool', item.tool ?? '', true);
-  add('Command', item.command ?? '', true);
-  add('Working directory', cwdOf(own), true);
-  add('Path', item.fullPath ?? '', true);
-  if (item.exitCode !== undefined) add('Exit code', String(item.exitCode), true);
-  else if (own.some(e => e['exit_code'] === NO_EXIT_CODE)) add('Exit code', 'not reported');
-  add('Started', fullTimeOf(item.startMs));
-  if (item.endMs > item.startMs) add('Ended', fullTimeOf(item.endMs));
-  if (item.durationMs > 0) add('Duration', formatMs(item.durationMs));
+  if (row.model && row.model !== item.model?.id)
+    add(format(t({ ctx: 'activity row fact' })`Row model`), row.model, true);
+  add(format(t({ ctx: 'activity row fact' })`Tool`), item.tool ?? '', true);
+  add(format(t({ ctx: 'activity row fact' })`Command`), item.command ?? '', true);
+  add(format(t({ ctx: 'activity row fact' })`Working directory`), cwdOf(own), true);
+  add(format(t({ ctx: 'activity row fact' })`Path`), item.fullPath ?? '', true);
+  if (item.exitCode !== undefined) add(exitCodeLabel(), String(item.exitCode), true);
+  else if (own.some(e => e['exit_code'] === NO_EXIT_CODE)) {
+    add(exitCodeLabel(), format(t({ ctx: 'an exit code' })`not reported`));
+  }
+  add(format(t({ ctx: 'activity row fact' })`Started`), fullTimeOf(item.startMs));
+  if (item.endMs > item.startMs)
+    add(format(t({ ctx: 'activity row fact' })`Ended`), fullTimeOf(item.endMs));
+  if (item.durationMs > 0)
+    add(format(t({ ctx: 'activity row fact' })`Duration`), formatMs(item.durationMs));
   if (item.output) {
     const lines = linesOf(item.output).length;
     const n = byteLength(item.output);
-    add('Output', `${formatBytes(n)} · ${plural(lines, 'line')}`, false, exactBytes(n));
+    add(
+      format(t({ ctx: 'activity row fact' })`Output`),
+      `${formatBytes(n)} · ${lineCountLabel(lines)}`,
+      false,
+      exactBytes(n),
+    );
   }
   const stderr = item.stderrLines.filter(Boolean).length;
-  if (stderr) add('Stderr', `${plural(stderr, 'line')} (marked: the events carry no stream split)`);
+  if (stderr) {
+    const count = stderr;
+    add(
+      format(t({ ctx: 'activity row fact' })`Stderr`),
+      format(
+        tn(
+          '{$count :number} line (marked: the events carry no stream split)',
+          '{$count :number} lines (marked: the events carry no stream split)',
+          { count },
+        ),
+      ),
+    );
+  }
   for (const event of own) {
     const metrics = event['output_metrics'];
     if (metrics && typeof metrics === 'object') {
@@ -893,8 +951,9 @@ function factsOf(item: FeedItem, raw: AnyEvent[], own: AnyEvent[]): FeedFact[] {
       const keys = ['bytes', 'lines', 'tokens', 'stderr_bytes'].filter(
         key => typeof m[key] === 'number',
       );
+      // The metrics by their wire names (`lines 42`, `stderr 1.2 KB`).
       add(
-        'Output metrics',
+        format(t({ ctx: 'activity row fact' })`Output metrics`),
         keys
           .map(key => {
             const n = m[key] as number;
@@ -914,68 +973,102 @@ function factsOf(item: FeedItem, raw: AnyEvent[], own: AnyEvent[]): FeedFact[] {
     }
   }
   if (item.pipeline) {
+    const count = item.pipeline.stages.length;
+    const stages = format(tn('{$count :number} stage', '{$count :number} stages', { count }));
+    const source =
+      item.pipeline.source === 'wire'
+        ? format(t`stage results reported by the agent`)
+        : format(t`parsed from the command; stage results not reported`);
     add(
-      pipelineKindOf(item.pipeline) === 'pipeline' ? 'Pipeline' : 'Chain',
-      `${plural(item.pipeline.stages.length, 'stage')} · ${
-        item.pipeline.source === 'wire'
-          ? 'stage results reported by the agent'
-          : 'parsed from the command; stage results not reported'
-      }`,
+      pipelineKindOf(item.pipeline) === 'pipeline'
+        ? format(t({ ctx: 'activity row fact' })`Pipeline`)
+        : format(t({ ctx: 'activity row fact' })`Chain`),
+      `${stages} · ${source}`,
     );
   }
   if (item.diff) {
     const change = item.diff.change ? ` · ${item.diff.change}` : '';
-    add('Diff', `${item.diff.path} · +${item.diff.added} −${item.diff.removed}${change}`, true);
+    add(
+      format(t({ ctx: 'activity row fact' })`Diff`),
+      `${item.diff.path} · +${item.diff.added} −${item.diff.removed}${change}`,
+      true,
+    );
   }
   if (item.question) {
     const q = item.question;
-    add('Question', `${q.questionKind} · ${plural(q.choices.length, 'choice')}`);
-    add('Request', str(own[0]?.['request']), true);
+    const count = q.choices.length;
     add(
-      'Answered',
-      q.answered
-        ? [q.answeredBy && `by ${q.answeredBy.name}`, q.answerText && `“${q.answerText}”`]
-            .filter(Boolean)
-            .join(' ') || 'yes'
-        : 'no (open)',
+      format(t({ ctx: 'activity row fact' })`Question`),
+      `${q.questionKind} · ${format(tn('{$count :number} choice', '{$count :number} choices', { count }))}`,
     );
+    add(format(t({ ctx: 'activity row fact' })`Request`), str(own[0]?.['request']), true);
+    add(format(t({ ctx: 'activity row fact' })`Answered`), answeredFact(q));
   }
   if (item.kind === 'user' || item.kind === 'message' || item.kind === 'thought') {
+    const count = item.text.length;
     add(
-      'Text',
-      `${plural(item.allLines.length, 'line')} · ${plural(item.text.length, 'character')}`,
+      format(t({ ctx: 'activity row fact' })`Text`),
+      `${lineCountLabel(item.allLines.length)} · ${format(tn('{$count :number} character', '{$count :number} characters', { count }))}`,
     );
   }
   for (const event of own) {
     if (str(event['type']) !== 'user_input') continue;
-    add('Input type', str(event['input_type']));
-    add('User id', str(event['user_id']), true);
-    add('User name', str(event['user_name']));
+    add(format(t({ ctx: 'activity row fact' })`Input type`), str(event['input_type']));
+    add(format(t({ ctx: 'activity row fact' })`User id`), str(event['user_id']), true);
+    add(format(t({ ctx: 'activity row fact' })`User name`), str(event['user_name']));
   }
   for (const event of own) {
     if (str(event['type']) !== 'orchestration') continue;
     add(
-      'Orchestration',
+      format(t({ ctx: 'activity row fact' })`Orchestration`),
       [str(event['kind']), str(event['description'])].filter(Boolean).join(' · '),
     );
-    if (event['payload'] !== undefined) add('Payload', json(event['payload']), true);
+    if (event['payload'] !== undefined)
+      add(format(t({ ctx: 'activity row fact' })`Payload`), json(event['payload']), true);
   }
-  if (item.children.length) add('Members', plural(item.children.length, 'row'));
-  if (item.kind === 'hidden') add('Hidden', plural(item.hiddenCount ?? 0, 'event'));
+  if (item.children.length) {
+    const count = item.children.length;
+    add(
+      format(t({ ctx: 'activity row fact' })`Members`),
+      format(tn('{$count :number} row', '{$count :number} rows', { count })),
+    );
+  }
+  if (item.kind === 'hidden')
+    add(format(t({ ctx: 'activity row fact' })`Hidden`), eventCountLabel(item.hiddenCount ?? 0));
   llmFacts(item.kind === 'technical' ? raw : own, add);
   const types = raw.map(event => str(event['type']) || '?');
   add(
-    'Source events',
-    `${(item.sources ?? [...new Set(types)]).join(', ')} · ${plural(raw.length, 'event')}`,
+    format(t({ ctx: 'activity row fact' })`Source events`),
+    `${(item.sources ?? [...new Set(types)]).join(', ')} · ${eventCountLabel(raw.length)}`,
     true,
   );
   const call =
     own.find(event => str(event['type']) === 'tool_use') ?? own.find(e => e['tool_args']);
   if (call) {
     const args = call['tool_args'] ?? call['args'];
-    if (args !== undefined) add('Tool input', typeof args === 'string' ? args : json(args), true);
+    if (args !== undefined)
+      add(
+        format(t({ ctx: 'activity row fact' })`Tool input`),
+        typeof args === 'string' ? args : json(args),
+        true,
+      );
   }
   return facts;
+}
+
+/** The Answered fact: by whom and what (`by Ann “Yes”`), `yes`, or `no (open)`. */
+function answeredFact(q: FeedQuestion): string {
+  if (!q.answered) return format(t({ ctx: 'a question is answered' })`no (open)`);
+  const parts: string[] = [];
+  if (q.answeredBy) {
+    const name = q.answeredBy.name;
+    parts.push(format(t({ comment: 'name: who answered the question' })`by ${name}`));
+  }
+  if (q.answerText) {
+    const answer = q.answerText;
+    parts.push(format(t({ comment: 'answer: the answer, as written' })`“${answer}”`));
+  }
+  return parts.join(' ') || format(t({ ctx: 'a question is answered' })`yes`);
 }
 
 // =============================================================================
@@ -998,10 +1091,23 @@ interface Context {
   answerEvents: Map<FeedQuestion, number>;
 }
 
-const SYSTEM: FeedAuthor = { role: 'system', name: 'System', initials: 'S' };
+/** The system as an author, named in the current locale. */
+function systemAuthor(): FeedAuthor {
+  const name = format(t({ ctx: 'an activity author' })`System`);
+  return { role: 'system', name, initials: initialsOf(name) };
+}
 /** Events the system writes: orchestration, a conversation's system note (`conversation_note`). */
 const SYSTEM_TYPES = new Set(['orchestration', 'conversation_note']);
-const AGENT: FeedAuthor = { role: 'agent', name: 'Agent', initials: 'A' };
+/** The session's agent as an author, named in the current locale. */
+function agentAuthor(): FeedAuthor {
+  const name = format(t({ ctx: 'an activity author' })`Agent`);
+  return { role: 'agent', name, initials: initialsOf(name) };
+}
+/** The viewer as an author: "You", with the initials of their own name when known. */
+function selfAuthor(ctx: Context): FeedAuthor {
+  const name = format(t({ ctx: 'an activity author: the viewer' })`You`);
+  return { role: 'self', name, initials: initialsOf(ctx.self.name ?? name) };
+}
 
 function sessionModels(events: readonly AnyEvent[]): string[] {
   const out: string[] = [];
@@ -1036,7 +1142,7 @@ function humanAuthor(event: AnyEvent, ctx: Context): FeedAuthor {
     (ctx.self.name !== undefined && userName === ctx.self.name) ||
     (!userId && SELF_NAMES.has(userName.toLowerCase()));
   if (isSelf) {
-    return { role: 'self', name: 'You', initials: initialsOf(ctx.self.name ?? 'You') };
+    return selfAuthor(ctx);
   }
   const id = userId || userName;
   return operatorAuthor(id, userName || userId, ctx);
@@ -1061,7 +1167,10 @@ function subagentAuthorOf(callId: string, ctx: Context): FeedAuthor {
   const spawn = ctx.events.find(e => str(e['type']) === 'tool_use' && callIdOf(e) === callId);
   const args = spawn ? toolArgs(spawn) : {};
   const name =
-    str(args['subagent_type']) || str(args['task_name']) || str(args['description']) || 'Sub-agent';
+    str(args['subagent_type']) ||
+    str(args['task_name']) ||
+    str(args['description']) ||
+    format(t({ ctx: 'an activity author: an unnamed sub-agent' })`Sub-agent`);
   return { role: 'subagent', name, id: callId, initials: initialsOf(name) };
 }
 
@@ -1159,7 +1268,7 @@ function questionOf(row: ActivityRow, ctx: Context): FeedQuestion {
       if (participant) {
         question.answeredBy =
           participant === ctx.self.id
-            ? { role: 'self', name: 'You', initials: initialsOf(ctx.self.name ?? 'You') }
+            ? selfAuthor(ctx)
             : operatorAuthor(participant, participant, ctx);
       }
       // Keep looking for the human input that carries the answer's text.
@@ -1169,19 +1278,19 @@ function questionOf(row: ActivityRow, ctx: Context): FeedQuestion {
 }
 
 function authorOf(row: ActivityRow, ctx: Context, children: FeedItem[]): FeedAuthor {
-  if (row.kind === 'hidden' || row.kind === 'technical') return SYSTEM;
+  if (row.kind === 'hidden' || row.kind === 'technical') return systemAuthor();
   if (row.kind === 'group' || row.kind === 'summary') {
     const roles = new Set(children.map(child => child.author.role));
     if (roles.size === 1 && roles.has('subagent')) return children[0]!.author;
-    return AGENT;
+    return agentAuthor();
   }
   const event = ctx.events[row.primary]!;
   if (row.category === 'user') return humanAuthor(event, ctx);
   if (row.category === 'subagent') return subagentAuthorOf(callIdOf(event), ctx);
   const call = subagentCallOf(event);
   if (call) return subagentAuthorOf(call, ctx);
-  if (row.category === 'other' && SYSTEM_TYPES.has(str(event['type']))) return SYSTEM;
-  return AGENT;
+  if (row.category === 'other' && SYSTEM_TYPES.has(str(event['type']))) return systemAuthor();
+  return agentAuthor();
 }
 
 function modelOf(row: ActivityRow, author: FeedAuthor, ctx: Context): FeedModel | undefined {
@@ -1317,7 +1426,10 @@ function linkAnswers(items: FeedItem[], ctx: Context): void {
     if (!user || user.text.trim() !== (q.answerText ?? '').trim()) continue;
     q.answerItemId = user.id;
     user.answerOf = item.id;
-    user.facts.push({ label: 'Answers', value: item.question!.prompt || item.id });
+    user.facts.push({
+      label: format(t({ ctx: 'activity row fact' })`Answers`),
+      value: item.question!.prompt || item.id,
+    });
   }
 }
 

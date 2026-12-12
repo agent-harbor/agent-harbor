@@ -1389,7 +1389,7 @@ test-incremental-migration-embedding *args:
 test-rust-package-focused pkg *args: clean-ci-skipped-tests
     "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p {{pkg}} --profile single'"$(python3 "{{root-dir}}/scripts/focused_test_targets.py" "$@")$(shift; {{quote-args}})"
 
-[doc("Count the user-facing literals left under the given paths by the literal-string rule, in every file whether or not it imports the l10n runtime (specs/Localization.md § Source-code checks); --max N fails above N, --json prints the findings")]
+[doc("Count the user-facing literals left in a namespace (--namespace <ns>) or under paths by the literal-string rule, in every file whether or not it imports the l10n runtime and ignoring eslint-disable comments (specs/Localization.md § Source-code checks); --max N fails above N, --json prints the findings")]
 [positional-arguments]
 l10n-literal-count *args:
     yarn tsx scripts/l10n-literal-count.ts "$@"
@@ -1399,9 +1399,10 @@ l10n-check:
     yarn tsx scripts/l10n-check.ts
     just l10n-extract --check
 
-[doc("Extract the t!/tn! literals of every Rust crate with an l10n/en tree into its l10n/en/<namespace>.literals.ftl (specs/Localization.md § Message API, Extraction); --check fails on a stale file instead of writing")]
+[doc("Extract the WebUI's t`…`/tn literals into webui/l10n/templates/<namespace>.pot, merge every locale's .po (fuzzy carry-forward) and write the msg typings, then the t!/tn! literals of every Rust crate with an l10n/en tree into its l10n/en/<namespace>.literals.ftl (specs/Localization.md § Message API, Extraction); --check fails on a stale file instead of writing")]
 [positional-arguments]
 l10n-extract *args:
+    yarn tsx scripts/l10n-extract-webui.ts "$@"
     cargo run -q -p ah-l10n --features build --bin ah-l10n-extract -- "$@" $(for d in crates/*/l10n/en; do dirname "$(dirname "$d")"; done)
 
 [doc("Run the Semantic Index retrieval evaluation (SI-AREQ5) and print recall@5/@10 per query class; add --misses to list the queries not found, --ranks for every rank")]

@@ -35,6 +35,7 @@ import {
   valueDomain,
   type SeriesPoint,
 } from '../../lib/charts/series-geometry.js';
+import { format, t } from '../../l10n';
 
 export interface ChartSeries {
   id: string;
@@ -65,7 +66,7 @@ export interface TimeSeriesChartProps {
   /** Formats a value for the ticks, the readout and the table. */
   format: (value: number) => string;
   /** Formats a time for the axis, the readout and the table. */
-  formatTime: (t: number) => string;
+  formatTime: (time: number) => string;
   /** A reference rule: dashed for a target, solid for an ideal. */
   reference?: { value: number; label: string; dashed?: boolean } | null;
   /** Shaded spans with what they mean (shown in the legend). */
@@ -95,6 +96,9 @@ const PAD = { left: 40, right: 8, top: 6, bottom: 18 };
 const ZERO_LIFT = 3;
 const TABLE_ROWS = 24;
 const SERIES_CLASS = ['text-brand-primary', 'text-secondary'] as const;
+
+/** A sample with no value, in the readout and the hidden table. */
+const noDataLabel = () => format(t`no data`);
 
 export function TimeSeriesChart(props: TimeSeriesChartProps): JSX.Element {
   let host: HTMLDivElement | undefined;
@@ -145,18 +149,18 @@ export function TimeSeriesChart(props: TimeSeriesChartProps): JSX.Element {
     ((v - domain().min) / (domain().max - domain().min || 1)) * valueBox().height;
   /** A tick's rule: 0 on the axis itself, the plot's foot. */
   const tickY = (v: number) => (v === domain().min ? PAD.top + plot().height : yOf(v));
-  const xOf = (t: number) => {
+  const xOf = (time: number) => {
     const s = props.span;
     return (
       PAD.left +
-      (s.to > s.from ? ((t - s.from) / (s.to - s.from)) * plot().width : plot().width / 2)
+      (s.to > s.from ? ((time - s.from) / (s.to - s.from)) * plot().width : plot().width / 2)
     );
   };
   // The crosshair follows the first series' sample times.
   const axis = () => props.series[0]?.points ?? [];
 
-  const valueAt = (series: ChartSeries, t: number): number | null => {
-    const i = nearestIndex(series.points, t);
+  const valueAt = (series: ChartSeries, time: number): number | null => {
+    const i = nearestIndex(series.points, time);
     return i < 0 ? null : series.points[i]!.v;
   };
 
@@ -164,8 +168,9 @@ export function TimeSeriesChart(props: TimeSeriesChartProps): JSX.Element {
     const rect = (event.currentTarget as SVGElement).getBoundingClientRect();
     const px = event.clientX - rect.left - PAD.left;
     const s = props.span;
-    const t = s.from + (Math.min(Math.max(px, 0), plot().width) / plot().width) * (s.to - s.from);
-    const i = nearestIndex(axis(), t);
+    const time =
+      s.from + (Math.min(Math.max(px, 0), plot().width) / plot().width) * (s.to - s.from);
+    const i = nearestIndex(axis(), time);
     setCursor(i < 0 ? null : i);
   };
   const onKey = (event: KeyboardEvent) => {
@@ -315,14 +320,14 @@ export function TimeSeriesChart(props: TimeSeriesChartProps): JSX.Element {
             )}
           </For>
           <For each={[props.span.from, (props.span.from + props.span.to) / 2, props.span.to]}>
-            {(t, i) => (
+            {(time, i) => (
               <text
-                x={xOf(t)}
+                x={xOf(time)}
                 y={height() - 4}
                 text-anchor={i() === 0 ? 'start' : i() === 2 ? 'end' : 'middle'}
                 class="fill-[var(--text-secondary)] text-[10px] tabular-nums"
               >
-                {props.formatTime(t)}
+                {props.formatTime(time)}
               </text>
             )}
           </For>
@@ -422,7 +427,7 @@ export function TimeSeriesChart(props: TimeSeriesChartProps): JSX.Element {
                 return (
                   <div class="flex items-baseline justify-between gap-3">
                     <span class="font-semibold tabular-nums text-heading">
-                      {v() === null ? 'no data' : props.format(v()!)}
+                      {v() === null ? noDataLabel() : props.format(v()!)}
                     </span>
                     <span class="text-secondary">{s.label}</span>
                   </div>
@@ -436,19 +441,19 @@ export function TimeSeriesChart(props: TimeSeriesChartProps): JSX.Element {
         <caption>{props.title}</caption>
         <thead>
           <tr>
-            <th scope="col">Time</th>
+            <th scope="col">{format(t({ ctx: 'column header' })`Time`)}</th>
             <For each={props.series}>{s => <th scope="col">{s.label}</th>}</For>
           </tr>
         </thead>
         <tbody>
           <For each={tableRows()}>
-            {t => (
+            {time => (
               <tr>
-                <th scope="row">{props.formatTime(t)}</th>
+                <th scope="row">{props.formatTime(time)}</th>
                 <For each={props.series}>
                   {s => {
-                    const v = valueAt(s, t);
-                    return <td>{v === null ? 'no data' : props.format(v)}</td>;
+                    const v = valueAt(s, time);
+                    return <td>{v === null ? noDataLabel() : props.format(v)}</td>;
                   }}
                 </For>
               </tr>

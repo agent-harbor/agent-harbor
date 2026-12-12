@@ -7547,6 +7547,8 @@ mod btrfs_containment_tests {
         );
     }
 
+    // The ioctl and its argument struct exist on Linux only.
+    #[cfg(target_os = "linux")]
     #[test]
     fn contain_btrfs_snapshot_ioctl_matches_the_kernel_abi() {
         use super::{BTRFS_IOC_SNAP_CREATE_V2, BtrfsIoctlVolArgsV2};
