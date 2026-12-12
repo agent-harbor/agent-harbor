@@ -20,6 +20,7 @@
 
 import { Show, createEffect, createSignal, onCleanup, onMount, type JSX } from 'solid-js';
 
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 import type { TerminalAtMoment } from '@agent-harbor/webui-shared/lib/terminal-keyframes';
 
 import { disposeTerminal } from '../../lib/terminal-dispose';
@@ -138,6 +139,21 @@ export function TerminalSeekPreview(props: {
       minute: '2-digit',
       second: '2-digit',
     });
+  /** The bar's caption: a committed seek or a preview, at the clock time. */
+  const caption = () => {
+    const time = clock();
+    return props.committed
+      ? format(
+          t({
+            comment: 'time is a clock time (HH:MM:SS) on the session timeline.',
+          })`The terminal at ${time}`,
+        )
+      : format(
+          t({
+            comment: 'time is a clock time (HH:MM:SS) on the session timeline.',
+          })`Preview of the terminal at ${time}`,
+        );
+  };
 
   return (
     <div
@@ -148,24 +164,21 @@ export function TerminalSeekPreview(props: {
     >
       <Show when={!props.bare}>
         <div class="flex min-h-9 flex-none items-center gap-2 border-b border-terminal-frame bg-surface-section px-3 py-1 text-xs">
-          <span class="text-secondary">
-            {props.committed ? 'The terminal at' : 'Preview of the terminal at'}{' '}
-            <span class="tabular-nums text-primary">{clock()}</span>
-          </span>
+          <span class="tabular-nums text-secondary">{caption()}</span>
           <Show when={error()}>
             <span class="truncate text-status-error-text">{error()}</span>
           </Show>
           <button
             type="button"
-            class="btn btn-secondary btn-sm ml-auto h-7"
+            class="btn btn-secondary btn-sm ms-auto h-7"
             data-testid="terminal-back-to-live"
             onClick={() => props.onBackToLive?.()}
           >
-            Back to live
+            {format(t`Back to live`)}
           </button>
         </div>
       </Show>
-      <div ref={host} class="min-h-0 flex-1 overflow-auto p-1.5" />
+      <div ref={host} class="min-h-0 flex-1 overflow-auto p-1.5" dir="ltr" />
     </div>
   );
 }

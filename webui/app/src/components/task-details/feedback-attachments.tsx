@@ -12,6 +12,7 @@
 import { Component, For, Show, createMemo, createSignal, onCleanup, onMount } from 'solid-js';
 import type { Accessor } from 'solid-js';
 import type { AnnotationMark } from '@agent-harbor/rest-client';
+import { format, t, type Msg } from '@agent-harbor/webui-shared/l10n';
 import {
   ANNOTATION_TOOLS,
   FeedbackAnnotationVM,
@@ -52,13 +53,14 @@ export interface AnnotationContext {
   version: Accessor<number>;
 }
 
-export const MARK_LABELS: Record<AnnotationMark['kind'], string> = {
-  pin: 'Comment',
-  freehand: 'Drawing',
-  rectangle: 'Box',
-  ellipse: 'Ellipse',
-  arrow: 'Arrow',
-  strikethrough: 'Strike-through',
+/** Each annotation mark kind's name, as the marks list shows it. */
+export const MARK_LABELS: Record<AnnotationMark['kind'], Msg> = {
+  pin: t({ ctx: 'annotation mark' })`Comment`,
+  freehand: t({ ctx: 'annotation mark' })`Drawing`,
+  rectangle: t({ ctx: 'annotation mark' })`Box`,
+  ellipse: t({ ctx: 'annotation mark' })`Ellipse`,
+  arrow: t({ ctx: 'annotation mark' })`Arrow`,
+  strikethrough: t({ ctx: 'annotation mark' })`Strike-through`,
 };
 
 /**
@@ -186,8 +188,11 @@ export const RenderedHtmlFrame: Component<{
         sandbox="allow-scripts"
         scrolling="no"
         tabIndex={-1}
-        class="pointer-events-none absolute left-0 top-0 block border-0"
+        class="pointer-events-none absolute top-0 block border-0"
+        // Physical `left` on purpose: the scale's origin is the top-left corner
+        // (`0 0`), in either reading direction.
         style={{
+          left: '0',
           width: `${props.reference.width}px`,
           height: `${props.reference.height}px`,
           transform: `scale(${scale()})`,
@@ -215,6 +220,22 @@ export const AnnotatableAttachment: Component<{
   let surface: SVGSVGElement | undefined;
   const key = () => attachmentAnnotationKey(props.attachment);
   const label = () => props.attachment.caption ?? key();
+  const frameTitle = () => {
+    const name = label();
+    return format(
+      t({
+        comment: "The rendered page's frame title; name is the attachment's caption or id",
+      })`Rendered ${name}`,
+    );
+  };
+  const surfaceLabel = () => {
+    const name = label();
+    return format(
+      t({
+        comment: "The drawing surface over an attachment; name is the attachment's caption or id",
+      })`Annotate ${name}`,
+    );
+  };
   const reference = () => annotationReferenceSize(props.attachment);
   const entries = createMemo(() => {
     props.annotation.version();
@@ -264,7 +285,7 @@ export const AnnotatableAttachment: Component<{
         {frame => (
           <RenderedHtmlFrame
             src={props.src}
-            title={`Rendered ${label()}`}
+            title={frameTitle()}
             reference={frame()}
             {...(props.fill ? { fill: true } : {})}
           />
@@ -277,7 +298,7 @@ export const AnnotatableAttachment: Component<{
         class="absolute inset-0 h-full w-full cursor-crosshair touch-none"
         data-testid="feedback-annotation-surface"
         role="img"
-        aria-label={`Annotate ${label()}`}
+        aria-label={surfaceLabel()}
         onPointerDown={event => {
           const measured = measure(event);
           if (!measured || event.button !== 0) return;
@@ -347,11 +368,11 @@ export const AnnotationTools: Component<{
     <div
       class={`flex flex-wrap items-center gap-2 ${props.class ?? ''}`}
       role="toolbar"
-      aria-label="Annotation tools"
+      aria-label={format(t`Annotation tools`)}
     >
       {/* The shared segmented control (one tool at a time); its raw tokens
           follow the lightbox's dark chrome (.overlay-chrome) there. */}
-      <span class="text-xs text-[color:var(--text-muted)]">Mark the design:</span>
+      <span class="text-xs text-[color:var(--text-muted)]">{format(t`Mark the design:`)}</span>
       <div class="segmented">
         <For each={ANNOTATION_TOOLS}>
           {entry => (

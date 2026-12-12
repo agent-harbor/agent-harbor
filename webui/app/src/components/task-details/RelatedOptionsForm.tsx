@@ -46,6 +46,7 @@ import {
   type RelatedSelection,
 } from '@agent-harbor/webui-shared/viewmodel/related-options';
 import type { LinkTarget } from '@agent-harbor/webui-shared/lib/hit-test';
+import { currentLocalizer, format, t, useProvidedLocalizer } from '@agent-harbor/webui-shared/l10n';
 
 import { LinkifiedText } from '@agent-harbor/webui-shared/components/task-details/LinkifiedText';
 
@@ -60,6 +61,16 @@ export interface RelatedOptionsFormProps {
   linkify?: DescriptionLinker | undefined;
   /** Opens a linked file in the files sidebar. */
   onOpenFile?: ((target: LinkTarget) => void) | undefined;
+}
+
+/**
+ * `references` as one alternative ("A or B"), joined the way the interface's
+ * language joins alternatives (`Intl.ListFormat`, type `disjunction`:
+ * https://developer.mozilla.org/docs/Web/JavaScript/Reference/Global_Objects/Intl/ListFormat).
+ */
+function anyOf(references: readonly string[]): string {
+  const locale = (useProvidedLocalizer() ?? currentLocalizer()).locale;
+  return new Intl.ListFormat(locale, { type: 'disjunction' }).format(references);
 }
 
 /** The window's width, followed while the form is open. */
@@ -121,17 +132,22 @@ export function RelatedOptionsForm(props: RelatedOptionsFormProps): JSX.Element 
                 data-header={question().header}
               >
                 <legend class="mb-1 p-0 text-sm text-primary">
-                  <span class="font-semibold">{question().header}</span>
-                  <span class="text-secondary"> — {question().question}</span>
+                  <span class="font-semibold" dir="auto">
+                    {question().header}
+                  </span>
+                  <span class="text-secondary">
+                    {' '}
+                    — <span dir="auto">{question().question}</span>
+                  </span>
                   <Show when={matrixOfRow(q)}>
                     {pair => (
                       <span class="text-secondary">
                         {' '}
                         /{' '}
-                        <span class="font-semibold">
+                        <span class="font-semibold" dir="auto">
                           {props.related.questions[pair().column]!.header}
                         </span>{' '}
-                        — {props.related.questions[pair().column]!.question}
+                        — <span dir="auto">{props.related.questions[pair().column]!.question}</span>
                       </span>
                     )}
                   </Show>
@@ -149,9 +165,27 @@ export function RelatedOptionsForm(props: RelatedOptionsFormProps): JSX.Element 
                       data-testid="related-cleared"
                     >
                       <span
-                        title={`${props.related.questions[cleared.choice.q]!.header}: ${props.related.questions[cleared.choice.q]!.options[cleared.choice.o]!.label} was cleared`}
+                        title={(() => {
+                          const question = props.related.questions[cleared.choice.q]!;
+                          const header = question.header;
+                          const option = question.options[cleared.choice.o]!.label;
+                          return format(
+                            t({
+                              comment:
+                                "A choice cleared because its requirement stopped holding; header is the agent's question header, option the cleared option",
+                            })`${header}: ${option} was cleared`,
+                          );
+                        })()}
                       >
-                        Cleared: needs <em>{cleared.needs}</em>
+                        {(() => {
+                          const requirement = cleared.needs;
+                          return format(
+                            t({
+                              comment:
+                                'A cleared choice; requirement is the choice it needs, as "header: option" (e.g. Scope: Per run)',
+                            })`Cleared: needs ${requirement}`,
+                          );
+                        })()}
                       </span>
                       <button
                         type="button"
@@ -159,7 +193,7 @@ export function RelatedOptionsForm(props: RelatedOptionsFormProps): JSX.Element 
                         data-testid="related-undo"
                         onClick={() => props.onChange(undoLastChange(props.selection))}
                       >
-                        Undo
+                        {format(t`Undo`)}
                       </button>
                     </p>
                   )}
@@ -271,11 +305,11 @@ function OptionList(props: {
                   event.currentTarget.checked = checked();
                 }}
               />
-              {option().label}
+              <span dir="auto">{option().label}</span>
             </label>
             <Show when={option().description}>
               {description => (
-                <p class="mb-0 ml-6 mt-0.5 max-w-[72ch] text-[13px] text-secondary">
+                <p class="mb-0 ms-6 mt-0.5 max-w-[72ch] text-[13px] text-secondary" dir="auto">
                   <Description
                     text={description()}
                     linkify={props.linkify}
@@ -287,11 +321,19 @@ function OptionList(props: {
             <Show when={!available()}>
               <p
                 id={`${id()}-reason`}
-                class="mb-0 ml-6 mt-0.5 flex flex-wrap items-center gap-x-2 text-xs text-secondary"
+                class="mb-0 ms-6 mt-0.5 flex flex-wrap items-center gap-x-2 text-xs text-secondary"
                 data-testid="related-option-reason"
               >
                 <span>
-                  needs <em>{requiresReferences(option().requires).join(' or ')}</em>
+                  {(() => {
+                    const requirement = anyOf(requiresReferences(option().requires));
+                    return format(
+                      t({
+                        comment:
+                          'Why an option is unavailable; requirement is the choice(s) it needs, as "header: option" (e.g. Scope: Fleet-wide)',
+                      })`needs ${requirement}`,
+                    );
+                  })()}
                 </span>
                 <For each={requiresReferences(option().requires)}>
                   {reference => (
@@ -301,7 +343,12 @@ function OptionList(props: {
                       data-testid="related-choose-requirement"
                       onClick={() => props.onChooseRequirement(reference)}
                     >
-                      Choose {reference}
+                      {format(
+                        t({
+                          comment:
+                            'Makes the choice an option needs; reference is "header: option" (e.g. Scope: Fleet-wide)',
+                        })`Choose ${reference}`,
+                      )}
                     </button>
                   )}
                 </For>
@@ -389,12 +436,16 @@ function Matrix(props: {
     >
       <thead>
         <tr>
-          <th scope="col" class="w-40 p-1 text-left text-xs font-medium text-secondary">
+          <th scope="col" class="w-40 p-1 text-start text-xs font-medium text-secondary">
             {rows().header} \ {columns().header}
           </th>
           <Index each={columns().options}>
             {(column, c) => (
-              <th scope="col" class="p-1 text-left align-bottom text-xs font-medium text-secondary">
+              <th
+                scope="col"
+                class="p-1 text-start align-bottom text-xs font-medium text-secondary"
+                dir="auto"
+              >
                 {column().label}
                 <Show when={column().description}>
                   {description => (
@@ -416,7 +467,7 @@ function Matrix(props: {
         <Index each={rows().options}>
           {(row, r) => (
             <tr>
-              <th scope="row" class="p-1 text-left align-top font-normal text-primary">
+              <th scope="row" class="p-1 text-start align-top font-normal text-primary" dir="auto">
                 {row().label}
                 <Show when={row().description}>
                   {description => (

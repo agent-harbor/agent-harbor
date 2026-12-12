@@ -33,6 +33,7 @@ import {
   type JSX,
 } from 'solid-js';
 import { Portal } from 'solid-js/web';
+import { format, t, tn } from '@agent-harbor/webui-shared/l10n';
 
 import {
   SIDE_BY_SIDE_MAX,
@@ -106,8 +107,9 @@ const control = (tone: 'rest' | 'on' | 'primary' = 'rest') =>
         ? 'border-overlay-accent bg-overlay-accent font-semibold text-overlay-accent-text hover:bg-overlay-accent/85'
         : 'border-overlay-border bg-overlay-control text-overlay-text hover:bg-overlay-control-hover hover:text-overlay-heading'
   }`;
+// The ‹ › discs mirror in a locale written right to left (previous at the start edge).
 const navButton =
-  'absolute top-1/2 z-10 flex h-8 w-8 -translate-y-1/2 cursor-pointer items-center justify-center rounded-full border border-overlay-border bg-overlay-nav text-xl leading-none text-overlay-heading transition-colors hover:bg-overlay-control-hover focus-ring';
+  'absolute top-1/2 z-10 rtl:-scale-x-100 flex h-8 w-8 -translate-y-1/2 cursor-pointer items-center justify-center rounded-full border border-overlay-border bg-overlay-nav text-xl leading-none text-overlay-heading transition-colors hover:bg-overlay-control-hover focus-ring';
 
 export function FeedbackFullScreen(props: FeedbackFullScreenProps): JSX.Element {
   const count = () => props.items.length;
@@ -299,7 +301,22 @@ export function FeedbackFullScreen(props: FeedbackFullScreenProps): JSX.Element 
       data-option-id={optionId}
       onClick={() => props.onChoose?.(optionId)}
     >
-      {props.selectedOption === optionId ? `✓ Chosen: ${label}` : `Choose ${label}`}
+      {props.selectedOption === optionId ? (
+        <>
+          ✓{' '}
+          {format(
+            t({
+              comment: "The chosen candidate; label is the option's label, written by the agent",
+            })`Chosen: ${label}`,
+          )}
+        </>
+      ) : (
+        format(
+          t({
+            comment: "Chooses a candidate; label is the option's label, written by the agent",
+          })`Choose ${label}`,
+        )
+      )}
     </button>
   );
 
@@ -311,7 +328,14 @@ export function FeedbackFullScreen(props: FeedbackFullScreenProps): JSX.Element 
         class="fixed inset-0 z-[70] flex flex-col bg-overlay-scrim text-overlay-text outline-none"
         role="dialog"
         aria-modal="true"
-        aria-label={`Full screen: ${props.title}`}
+        aria-label={(() => {
+          const question = props.title;
+          return format(
+            t({
+              comment: "The full-screen viewer's name; question is the agent's question",
+            })`Full screen: ${question}`,
+          );
+        })()}
         data-testid="feedback-fullscreen"
         data-mode={side() ? 'side-by-side' : 'single'}
       >
@@ -320,12 +344,22 @@ export function FeedbackFullScreen(props: FeedbackFullScreenProps): JSX.Element 
             controls at either end, is at least the overlay's height (so its
             row is centred on them) and is the drag area (WUI-SH-9). */}
         <div class="overlay-chrome window-titlebar flex flex-none flex-wrap items-center gap-2 border-b border-overlay-divider bg-overlay-bar px-4 py-2 window-inset:min-h-[var(--window-titlebar-height)] window-inset:pl-[max(var(--window-controls-inset-start),1rem)] window-inset:pr-[max(var(--window-controls-inset-end),1rem)]">
-          <div class="mr-auto flex min-w-0 items-baseline gap-2 text-sm">
+          <div class="me-auto flex min-w-0 items-baseline gap-2 text-sm">
             <Show
               when={!side()}
               fallback={
                 <span data-testid="feedback-fullscreen-position">
-                  Side by side: {shownCandidates().length} of {candidates().length} candidates
+                  {(() => {
+                    const count = candidates().length;
+                    const shown = shownCandidates().length;
+                    return format(
+                      tn(
+                        'Side by side: {$shown} of {$count} candidate',
+                        'Side by side: {$shown} of {$count} candidates',
+                        { count, shown },
+                      ),
+                    );
+                  })()}
                 </span>
               }
             >
@@ -340,6 +374,7 @@ export function FeedbackFullScreen(props: FeedbackFullScreenProps): JSX.Element 
                   <span
                     class="flex-none font-semibold text-overlay-heading"
                     data-testid="feedback-fullscreen-option"
+                    dir="auto"
                   >
                     {label()}
                   </span>
@@ -350,6 +385,7 @@ export function FeedbackFullScreen(props: FeedbackFullScreenProps): JSX.Element 
                   <span
                     class="min-w-0 truncate text-overlay-text"
                     data-testid="feedback-fullscreen-caption"
+                    dir="auto"
                   >
                     {caption()}
                   </span>
@@ -361,7 +397,7 @@ export function FeedbackFullScreen(props: FeedbackFullScreenProps): JSX.Element 
             <AnnotationTools
               annotation={props.annotation!}
               testIdPrefix="feedback-fullscreen-tool"
-              class="mr-2"
+              class="me-2"
             />
           </Show>
           <Show when={candidates().length >= 2}>
@@ -372,18 +408,20 @@ export function FeedbackFullScreen(props: FeedbackFullScreenProps): JSX.Element 
               data-testid="feedback-fullscreen-side-by-side"
               onClick={() => setSide(value => !value)}
             >
-              Side by side
+              {format(t`Side by side`)}
             </button>
           </Show>
           <button
             type="button"
             class={control(actualSize() ? 'on' : 'rest')}
             aria-pressed={actualSize()}
-            title={actualSize() ? 'Fit to the screen' : 'Show at its own size (1:1)'}
+            title={
+              actualSize() ? format(t`Fit to the screen`) : format(t`Show at its own size (1:1)`)
+            }
             data-testid="feedback-fullscreen-scale"
             onClick={() => setActualSize(value => !value)}
           >
-            {actualSize() ? 'Fit' : '1:1'}
+            {actualSize() ? format(t({ ctx: 'scale' })`Fit`) : '1:1'}
           </button>
           <Show when={!side() && current()?.optionId && props.onChoose}>
             {chooseButton(
@@ -399,13 +437,13 @@ export function FeedbackFullScreen(props: FeedbackFullScreenProps): JSX.Element 
               data-testid="feedback-fullscreen-send"
               onClick={() => props.onSendChoice?.()}
             >
-              Submit
+              {format(t`Submit`)}
             </button>
           </Show>
           <button
             type="button"
             class={control()}
-            aria-label="Close full screen"
+            aria-label={format(t`Close full screen`)}
             data-testid="feedback-fullscreen-close"
             onClick={() => props.onClose()}
           >
@@ -438,7 +476,9 @@ export function FeedbackFullScreen(props: FeedbackFullScreenProps): JSX.Element 
                           class="flex items-center gap-2 text-sm"
                           style={{ height: `${CANDIDATE_HEADER_PX}px` }}
                         >
-                          <span class="font-semibold text-overlay-heading">{candidate.label}</span>
+                          <span class="font-semibold text-overlay-heading" dir="auto">
+                            {candidate.label}
+                          </span>
                           <Show when={props.onChoose}>
                             {chooseButton(
                               candidate.optionId,
@@ -474,8 +514,8 @@ export function FeedbackFullScreen(props: FeedbackFullScreenProps): JSX.Element 
           <Show when={side() ? candidates().length > SIDE_BY_SIDE_MAX : count() > 1}>
             <button
               type="button"
-              class={`${navButton} left-3`}
-              aria-label={side() ? 'Earlier candidates' : 'Previous item'}
+              class={`${navButton} start-3`}
+              aria-label={side() ? format(t`Earlier candidates`) : format(t`Previous item`)}
               data-testid="feedback-fullscreen-prev"
               onClick={() => step(-1)}
             >
@@ -483,8 +523,8 @@ export function FeedbackFullScreen(props: FeedbackFullScreenProps): JSX.Element 
             </button>
             <button
               type="button"
-              class={`${navButton} right-3`}
-              aria-label={side() ? 'Later candidates' : 'Next item'}
+              class={`${navButton} end-3`}
+              aria-label={side() ? format(t`Later candidates`) : format(t`Next item`)}
               data-testid="feedback-fullscreen-next"
               onClick={() => step(1)}
             >

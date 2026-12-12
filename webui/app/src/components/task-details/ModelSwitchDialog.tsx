@@ -22,6 +22,7 @@ import { Portal } from 'solid-js/web';
 
 import type { ModelSwitchVM } from '../../pages/task-details/session-models';
 import { modelLabel } from '@agent-harbor/webui-shared/lib/model-display-name';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 import {
   anchoredPopupPosition,
   anchoredPopupStyle,
@@ -59,6 +60,30 @@ export function ModelSwitchDialog(props: {
     const at = position();
     return at ? { ...anchoredPopupStyle(at), 'overflow-y': 'auto' } : undefined;
   };
+  /** The confirmation's lead: the agent software and model the session resumes under. */
+  const confirmLead = () => {
+    const agent = vm.chosenAgent()?.name ?? '';
+    const model = modelLabel(vm.modelId());
+    return format(
+      t({
+        comment:
+          'Confirmation of an agent-software switch; agent is the agent software (e.g. Claude Code), model its model',
+      })`The session will be stopped and resumed under ${agent} (${model}).`,
+    );
+  };
+  const applyLabel = (): string => {
+    if (vm.step() === 'switching') return format(t`Switching…`);
+    if (!vm.changesAgent()) return format(t`Switch model`);
+    if (vm.step() !== 'confirm') return format(t`Switch agent…`);
+    const agent = vm.chosenAgent()?.name;
+    return agent
+      ? format(
+          t({
+            comment: 'Confirms an agent-software switch; agent is the agent software (e.g. Codex)',
+          })`Stop and resume under ${agent}`,
+        )
+      : format(t`Stop and resume`);
+  };
   onMount(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== 'Escape' || !vm.open()) return;
@@ -89,29 +114,33 @@ export function ModelSwitchDialog(props: {
             data-step={vm.step()}
           >
             <h2 id="model-switch-title" class="mb-2 text-[13px] font-semibold text-heading">
-              {vm.step() === 'confirm' ? 'Switch the agent software?' : 'Model of the session'}
+              {vm.step() === 'confirm'
+                ? format(t`Switch the agent software?`)
+                : format(t`Model of the session`)}
             </h2>
             <Show
               when={vm.step() !== 'confirm'}
               fallback={
                 <div data-testid="model-switch-confirm">
                   <p class="text-secondary">
-                    The session will be <strong class="text-heading">stopped</strong> and{' '}
-                    <strong class="text-heading">resumed under {vm.chosenAgent()?.name}</strong> (
-                    {modelLabel(vm.modelId())}). Its history carries over, but some of the tool
-                    history may not be reproduced exactly by the other agent (fidelity).
+                    <strong class="text-heading">{confirmLead()}</strong>{' '}
+                    {format(
+                      t`Its history carries over, but some of the tool history may not be reproduced exactly by the other agent (fidelity).`,
+                    )}
                   </p>
                 </div>
               }
             >
               <Show
                 when={vm.catalog()}
-                fallback={<p class="popup-item-meta">{vm.error() ? '' : 'Reading the models…'}</p>}
+                fallback={
+                  <p class="popup-item-meta">{vm.error() ? '' : format(t`Reading the models…`)}</p>
+                }
               >
                 <div
                   class="segmented mb-2 flex w-full flex-wrap"
                   role="radiogroup"
-                  aria-label="Agent software"
+                  aria-label={format(t`Agent software`)}
                   data-testid="model-switch-agents"
                 >
                   <For each={vm.agents()}>
@@ -126,13 +155,23 @@ export function ModelSwitchDialog(props: {
                       >
                         {agent.name}
                         <Show when={agent.id === vm.catalog()?.current.agentId}>
-                          <span class="text-[11px] font-normal text-muted">(current)</span>
+                          <span class="text-[11px] font-normal text-muted">
+                            {format(
+                              t({
+                                comment: 'Marks the agent software the session runs now',
+                              })`(current)`,
+                            )}
+                          </span>
                         </Show>
                       </button>
                     )}
                   </For>
                 </div>
-                <div role="radiogroup" aria-label="Model" data-testid="model-switch-models">
+                <div
+                  role="radiogroup"
+                  aria-label={format(t`Model`)}
+                  data-testid="model-switch-models"
+                >
                   <For each={vm.chosenAgent()?.models ?? []}>
                     {model => (
                       <label class="popup-item cursor-pointer">
@@ -148,6 +187,7 @@ export function ModelSwitchDialog(props: {
                         </span>
                         <span
                           class="popup-item-meta min-w-0 truncate font-mono"
+                          dir="ltr"
                           data-testid="model-switch-model-id"
                         >
                           {model.id}
@@ -158,7 +198,11 @@ export function ModelSwitchDialog(props: {
                             model.id === vm.catalog()?.current.modelId
                           }
                         >
-                          <span class="popup-item-meta ml-auto">current</span>
+                          <span class="popup-item-meta ms-auto">
+                            {format(
+                              t({ comment: 'Marks the model the session runs now' })`current`,
+                            )}
+                          </span>
                         </Show>
                       </label>
                     )}
@@ -169,7 +213,7 @@ export function ModelSwitchDialog(props: {
                     class="mt-2 text-xs text-status-warning-text"
                     data-testid="model-switch-agent-note"
                   >
-                    Another agent software: the session is stopped and resumed.
+                    {format(t`Another agent software: the session is stopped and resumed.`)}
                   </p>
                 </Show>
               </Show>
@@ -193,7 +237,7 @@ export function ModelSwitchDialog(props: {
                 data-testid="model-switch-cancel"
                 onClick={() => (vm.step() === 'confirm' ? vm.backToChoice() : vm.close())}
               >
-                {vm.step() === 'confirm' ? 'Back' : 'Cancel'}
+                {vm.step() === 'confirm' ? format(t`Back`) : format(t`Cancel`)}
               </button>
               <button
                 type="button"
@@ -203,13 +247,7 @@ export function ModelSwitchDialog(props: {
                 data-testid="model-switch-apply"
                 onClick={() => void vm.apply()}
               >
-                {vm.step() === 'switching'
-                  ? 'Switching…'
-                  : vm.changesAgent()
-                    ? vm.step() === 'confirm'
-                      ? `Stop and resume under ${vm.chosenAgent()?.name ?? 'it'}`
-                      : 'Switch agent…'
-                    : 'Switch model'}
+                {applyLabel()}
               </button>
             </div>
           </div>
