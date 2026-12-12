@@ -47,12 +47,12 @@ use ah_core::observed_events::AgentType;
 use async_trait::async_trait;
 use base64::Engine as _;
 use serde_json::Value;
-use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
 use tokio::sync::mpsc;
 use tracing::{debug, trace, warn};
 use uuid::Uuid;
 
+use super::open_session_file_async;
 use super::{
     DEFAULT_POLL_INTERVAL, EntryParseFailures, IgnoredRecordReason, IncrementalJsonlParser,
     JsonlFramingLimits, SessionEntryType, SessionFileEvent, SessionFileWatcher,
@@ -390,7 +390,7 @@ impl MinimaxCodeSessionWatcher {
                 running.store(false, Ordering::Relaxed);
                 return;
             }
-            match File::open(&session_path).await {
+            match open_session_file_async(&session_path).await {
                 Ok(f) => break f,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     trace!(
@@ -449,7 +449,7 @@ impl MinimaxCodeSessionWatcher {
                             parser.reset(0);
                         }
                         if metadata.len() != current_offset {
-                            if let Ok(f) = File::open(&session_path).await {
+                            if let Ok(f) = open_session_file_async(&session_path).await {
                                 file = f;
                             }
                         }

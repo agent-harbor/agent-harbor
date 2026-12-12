@@ -73,7 +73,7 @@
 //! conversation: which source".
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::io::BufRead;
+use std::io::Read;
 use std::path::Path;
 
 use serde_json::{Map, Value, json};
@@ -81,6 +81,9 @@ use serde_json::{Map, Value, json};
 use super::TOOL_RESULT_TYPES;
 use super::source::{TRANSCRIPT_FULL_FILE_NAME, transcript_beside_store};
 use super::trajectory::{AgyStoreError, AgyStoreRead, AgyStoreRecord, read_store};
+use crate::session_watchers::{
+    IncrementalJsonlParser, JsonlFramingLimits, json_parse_cost, open_session_file,
+};
 
 /// Read the whole trajectory store at `path` ([`read_store`]) with what it
 /// lost filled from the transcript beside it, and the transcript steps it
@@ -141,7 +144,8 @@ impl TranscriptOverlay {
     /// cannot be read (the store is then read alone).
     pub fn beside_store(store: &Path) -> Option<Self> {
         let transcript = transcript_beside_store(store)?;
-        let file = std::fs::File::open(&transcript)
+        // Opened without following a symlink or blocking on a FIFO (#681).
+        let file = open_session_file(&transcript)
             .map_err(|error| {
                 tracing::warn!(
                     "AntiGravity: cannot read {} to fill the store {}: {error}",
@@ -151,7 +155,7 @@ impl TranscriptOverlay {
             })
             .ok()?;
         let file_name = transcript.file_name()?.to_string_lossy().into_owned();
-        Some(Self::from_reader(&file_name, std::io::BufReader::new(file)))
+        Some(Self::from_reader(&file_name, file))
     }
 
     /// Fold a transcript read from `reader`. A step written more than once
@@ -160,17 +164,40 @@ impl TranscriptOverlay {
     /// of a step that was cleared does not erase what an earlier one held.
     /// Lines that are not objects with a `step_index` are skipped; the store
     /// is what is read, and the transcript only fills it.
-    pub fn from_reader(file_name: &str, reader: impl BufRead) -> Self {
+    ///
+    /// The transcript is read as a session watcher reads one (#681): lines
+    /// are framed with the per-line maximum and parse budget of
+    /// [`JsonlFramingLimits::SESSION_WATCHERS`] (a longer or costlier line is
+    /// skipped), at most its per-session read budget is read, and the lines
+    /// folded are held to its parse budget in all
+    /// ([`json_parse_cost`]): the overlay is kept for the watcher's life, so
+    /// what it holds is bounded, and a transcript past that fills only the
+    /// steps before it.
+    pub fn from_reader(file_name: &str, mut reader: impl Read) -> Self {
+        let limits = JsonlFramingLimits::SESSION_WATCHERS;
         let mut steps: BTreeMap<u64, Map<String, Value>> = BTreeMap::new();
-        for line in reader.lines() {
-            let Ok(line) = line else {
-                break;
-            };
+        let mut held = 0_u64;
+        let mut full = false;
+        let mut fold = |line: String| {
+            if full {
+                return;
+            }
+            let cost = json_parse_cost(line.as_bytes(), limits.max_parse_bytes);
+            if held.saturating_add(cost) > limits.max_parse_bytes {
+                tracing::warn!(
+                    "AntiGravity: the transcript {file_name} holds more than its overlay may \
+                     keep ({} bytes parsed); the steps past it are not filled from it",
+                    limits.max_parse_bytes
+                );
+                full = true;
+                return;
+            }
+            held += cost;
             let Ok(Value::Object(record)) = serde_json::from_str::<Value>(line.trim()) else {
-                continue;
+                return;
             };
             let Some(step_index) = record.get("step_index").and_then(Value::as_u64) else {
-                continue;
+                return;
             };
             let folded = steps.entry(step_index).or_default();
             for (key, value) in record {
@@ -179,6 +206,17 @@ impl TranscriptOverlay {
                 }
                 folded.insert(key, value);
             }
+        };
+        let mut parser = IncrementalJsonlParser::with_limits(0, limits);
+        // A read error ends the transcript where it stopped, as it did when
+        // lines were read whole.
+        let _ = parser.read_records_from_blocking(
+            &mut reader,
+            limits.max_session_read_bytes,
+            |_, line| fold(line),
+        );
+        if let Some((_, line)) = parser.take_complete_partial_line() {
+            fold(line);
         }
         Self {
             file_name: file_name.to_string(),

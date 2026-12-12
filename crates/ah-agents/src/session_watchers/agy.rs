@@ -66,20 +66,48 @@ use std::sync::{Arc, Mutex};
 use ah_core::observed_events::AgentType;
 use async_trait::async_trait;
 use serde_json::Value;
-use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
 use tokio::sync::mpsc;
 use tracing::{debug, trace, warn};
 use uuid::Uuid;
 
+use super::open_session_file_async;
 use super::{
-    DEFAULT_POLL_INTERVAL, EntryParseFailures, IncrementalJsonlParser, SessionEntryType,
-    SessionFileEvent, SessionFileWatcher, SessionWatcherError, SessionWatcherResult,
+    DEFAULT_POLL_INTERVAL, EntryParseFailures, IncrementalJsonlParser, JsonlFramingLimits,
+    SessionEntryType, SessionFileEvent, SessionFileWatcher, SessionWatcherError,
+    SessionWatcherResult,
 };
 use crate::agy_session::TOOL_RESULT_TYPES;
 use crate::agy_session::overlay::{OverlayStats, TranscriptOverlay};
 use crate::agy_session::source::database_of_transcript;
 use crate::agy_session::trajectory::{self, AgyStoreKind};
+
+/// What a `.pb` trajectory's metadata says of its content (its length,
+/// modification time and, on Unix, inode): the watcher reads it again only
+/// when this changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ProtobufStamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    inode: u64,
+}
+
+impl ProtobufStamp {
+    /// The stamp of the file at `path`, not following a symlink; `None`
+    /// when it cannot be read (it is then read, and the read says why).
+    fn of(path: &Path) -> Option<Self> {
+        let metadata = std::fs::symlink_metadata(path).ok()?;
+        #[cfg(unix)]
+        let inode = std::os::unix::fs::MetadataExt::ino(&metadata);
+        #[cfg(not(unix))]
+        let inode = 0;
+        Some(Self {
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+            inode,
+        })
+    }
+}
 
 /// Build the positional tool id used to correlate a call with its result.
 ///
@@ -688,7 +716,13 @@ impl AntiGravitySessionWatcher {
         add_missing: bool,
     ) -> Result<Vec<trajectory::AgyStoreRecord>, trajectory::AgyStoreError> {
         let read = match kind {
-            AgyStoreKind::Database => trajectory::read_database(path, next_index)?,
+            // At most a session read budget of step values per poll; the
+            // rest is read on the next one (#681).
+            AgyStoreKind::Database => trajectory::read_database_within(
+                path,
+                next_index,
+                JsonlFramingLimits::SESSION_WATCHERS.max_session_read_bytes,
+            )?,
             AgyStoreKind::Protobuf => trajectory::read_protobuf(path)?,
         };
         let records: Vec<_> = read
@@ -774,6 +808,10 @@ impl AntiGravitySessionWatcher {
         let add_missing = watcher.complete_read;
         // Set once a complete read fell back to the transcript.
         let mut exhausted = false;
+        // A `.pb` is rewritten whole, and read whole: it is read again only
+        // when its stamp changed since the last read, and whether that read
+        // succeeded (#681).
+        let mut last_read: Option<(ProtobufStamp, bool)> = None;
         loop {
             if !running.load(Ordering::Relaxed) {
                 return;
@@ -785,6 +823,17 @@ impl AntiGravitySessionWatcher {
             if exhausted {
                 tokio::time::sleep(DEFAULT_POLL_INTERVAL).await;
                 continue;
+            }
+            let stamp =
+                (kind == AgyStoreKind::Protobuf).then(|| ProtobufStamp::of(&path)).flatten();
+            if let (Some(stamp), Some((read_stamp, succeeded))) = (stamp, last_read) {
+                if stamp == read_stamp {
+                    if succeeded {
+                        watcher.store_read.store(true, Ordering::Release);
+                    }
+                    tokio::time::sleep(DEFAULT_POLL_INTERVAL).await;
+                    continue;
+                }
             }
             let next_index = offset.load(Ordering::Relaxed);
             let path_for_read = path.clone();
@@ -799,6 +848,9 @@ impl AntiGravitySessionWatcher {
                 )
             })
             .await;
+            if let Some(stamp) = stamp {
+                last_read = Some((stamp, matches!(read, Ok(Ok(_)))));
+            }
             match read {
                 Ok(Ok(records)) if records.is_empty() => {
                     watcher.store_read.store(true, Ordering::Release);
@@ -903,7 +955,7 @@ impl AntiGravitySessionWatcher {
                 return;
             }
 
-            match File::open(&session_path).await {
+            match open_session_file_async(&session_path).await {
                 Ok(f) => break f,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     trace!(
@@ -992,7 +1044,7 @@ impl AntiGravitySessionWatcher {
                             offset.store(0, Ordering::Relaxed);
                             parser.reset(0);
 
-                            if let Ok(f) = File::open(&session_path).await {
+                            if let Ok(f) = open_session_file_async(&session_path).await {
                                 file = f;
                             }
                         }

@@ -22,6 +22,22 @@ below is intended. None of them is a bug.
 - **Per session, history: 256 MiB.** The most Agent Harbor reads of a file
   besides following its new lines: the existing part of a file that a watch
   starts at the end of, or a file that it checks whole.
+- **Per record, parsing: 256 MiB.** A rough upper estimate of the memory that
+  parsing one record as JSON would take. It counts each value, object and
+  string the text holds, so a short line of many tiny values (`[0,0,0,…]`)
+  can be costlier than a long line of text.
+- **Per database value: 32 MiB.** The longest value Agent Harbor reads from
+  an agent's SQLite store (Cursor, Goose, OpenCode, ZCode, Zed and
+  AntiGravity): a message, a part, a step, a thread or a blob. Agent Harbor
+  learns a value's length before it reads any of it.
+- **Per session file read whole: 32 MiB.** The longest file that Agent
+  Harbor reads in one piece: an OpenCode 1.1.x message or part file, a VS Code
+  Copilot Chat session document (`.json`), a Zed text thread, or an
+  AntiGravity IDE trajectory (`.pb`). A Copilot Chat session log (`.jsonl`) is
+  read as a session's history, up to 256 MiB.
+- **Special files.** Agent Harbor opens a session file only when it is one
+  regular file. It does not follow a symlink at the file itself, and it does
+  not open a FIFO, a device or a directory.
 
 The live tail has no total. While an agent runs, Agent Harbor follows its
 session file for as long as the agent writes it. The memory that takes depends
@@ -51,10 +67,33 @@ on the longest line, not on the size of the file.
   limit is read as a session of its own, even when the database also holds it.
 - **A MiniMax Code `manifest.json` larger than 32 MiB is not read.** The
   session id then comes from the session directory's name.
+- **A record that would cost more than 256 MiB to parse is skipped
+  unparsed.** It is handled like a line longer than 32 MiB: it is counted as
+  an entry that failed to parse, at its offset.
+- **A database value longer than 32 MiB is not read.** An OpenCode, ZCode or
+  Goose message or part of that size is skipped. It is counted once as an
+  entry that failed to parse. An AntiGravity step whose payload is that large
+  is rendered from the step's plain columns, as a payload that does not
+  decode is. A Cursor blob of that size reads as missing, and the
+  conversation's renderer reports the gap. A Zed thread of that size cannot
+  be read: Agent Harbor reports it as too large, and the store's other
+  threads still read.
+- **A session file read whole that is larger than its limit is not read.**
+  The reader reports it as too large. An OpenCode 1.1.x message or part file
+  of that size, or one that would cost more than 256 MiB to parse, is
+  skipped instead: it is counted once as an entry that failed to parse, and
+  the session's other files still convert. An AntiGravity watch re-reads a
+  `.pb` only when its length, modification time or inode changes.
+- **A symlink, FIFO or device as the session file is not opened.** A live
+  watch keeps waiting for a regular file at that path. A FIFO cannot stall it,
+  because the open does not block.
 
 ## Changing the limits
 
-The limits are fixed in the code (`JsonlFramingLimits::SESSION_WATCHERS` in
-`crates/ah-agents/src/session_watchers/jsonl_framing.rs`), and no setting
-changes them. If real sessions of yours come near them, file an issue with the
+The limits are fixed in the code, and no setting changes them:
+`JsonlFramingLimits::SESSION_WATCHERS` in
+`crates/ah-agents/src/session_watchers/jsonl_framing.rs` for the line, read,
+history and parse limits, and `MAX_RECORD_VALUE_BYTES` in
+`crates/ah-agents/src/session_watchers/store_value_bounds.rs` for database
+values and whole files. If real sessions of yours come near them, file an issue with the
 agent, the size of the file and of its longest line.

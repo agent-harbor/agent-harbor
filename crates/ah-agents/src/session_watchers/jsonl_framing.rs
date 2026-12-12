@@ -66,11 +66,22 @@ pub struct JsonlFramingLimits {
     /// learns the records of only this much of the prefix (the end of it);
     /// a check that has to read a whole file refuses a longer one.
     pub max_session_read_bytes: u64,
+    /// Per record: the most memory parsing one record into a
+    /// `serde_json::Value` may take, as [`json_parse_cost`] estimates it
+    /// before the parse. A record estimated above it is not parsed: it is
+    /// skipped and counted as a failed entry, like a line past
+    /// [`Self::max_line_bytes`] (#681).
+    ///
+    /// The per-line maximum bounds a record's text, not what parsing it
+    /// takes: a valid 32 MiB line of small values (`[0,0,…]`,
+    /// `[{"a":0},…]`) parses into 0.5 GiB to 2.7 GiB of value nodes.
+    pub max_parse_bytes: u64,
 }
 
 impl JsonlFramingLimits {
     /// The limits every session watcher frames and reads with: 32 MiB per
-    /// line, 1 MiB per read, 256 MiB per session outside the live tail.
+    /// line, 1 MiB per read, 256 MiB per session outside the live tail, and
+    /// 256 MiB of estimated memory to parse one record.
     ///
     /// The values are the owner's to confirm (#680/#681): they were chosen
     /// to sit far above any session met in use, not measured against a
@@ -83,10 +94,20 @@ impl JsonlFramingLimits {
     /// records of a few megabytes (see `parse_new_content`'s notes), and a
     /// Claude Code record holds one message, which the Messages API caps at
     /// 32 MB per request. A legacy Gemini CLI document is one such record.
+    ///
+    /// The parse budget (#681) is 256 MiB, eight times the longest line: a
+    /// record of text, which is what agents write (messages, tool output,
+    /// base64 images), is estimated at about its own size and parses well
+    /// within it, and a record dense with small values, which no agent
+    /// writes, is refused instead of taking up to 85 times its size. The
+    /// estimate counts each value at twice the slot it takes, so a record
+    /// is refused only when its parse would really take more than about
+    /// half the budget, 128 MiB: [`json_parse_cost`] has the arithmetic.
     pub const SESSION_WATCHERS: Self = Self {
         max_line_bytes: 32 * 1024 * 1024,
         max_read_bytes: 1024 * 1024,
         max_session_read_bytes: 256 * 1024 * 1024,
+        max_parse_bytes: 256 * 1024 * 1024,
     };
 }
 
@@ -227,6 +248,33 @@ impl std::fmt::Display for OverLongLine {
     }
 }
 
+/// Why a record was not parsed: parsing it would take more memory than
+/// [`JsonlFramingLimits::max_parse_bytes`] allows, as [`json_parse_cost`]
+/// estimates it. It names sizes only, never the record's bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CostlyRecord {
+    /// The record's length.
+    pub record_bytes: usize,
+    /// The estimate, as far as it was counted: the scan stops once it is
+    /// over the budget.
+    pub estimated_parse_bytes: u64,
+    /// The budget ([`JsonlFramingLimits::max_parse_bytes`]).
+    pub max_parse_bytes: u64,
+}
+
+impl std::fmt::Display for CostlyRecord {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "skipping a record of {} bytes whose parse would take more than the {} bytes a \
+             record's parse may take (estimated at {} bytes or more)",
+            self.record_bytes, self.max_parse_bytes, self.estimated_parse_bytes
+        )
+    }
+}
+
+impl std::error::Error for CostlyRecord {}
+
 /// What [`IncrementalJsonlParser::read_records_from`] read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BoundedRead {
@@ -355,7 +403,8 @@ impl IncrementalJsonlParser {
 
     /// How many lines this parser skipped for being longer than
     /// [`JsonlFramingLimits::max_line_bytes`] (a line still being skipped
-    /// included).
+    /// included), or for a parse that would cost more than
+    /// [`JsonlFramingLimits::max_parse_bytes`].
     pub fn skipped_lines(&self) -> u64 {
         self.skipped_lines
     }
@@ -396,14 +445,32 @@ impl IncrementalJsonlParser {
                 }
                 break;
             };
-            if self.line.is_dropped() {
+            let framed = if self.line.is_dropped() {
                 self.end_skipped_line(content_start + newline as u64);
+                Framed::Kept
             } else if self.line.is_empty() && piece.len() <= self.limits.max_line_bytes {
                 // The common case: a whole line within one read, framed
                 // where it lies.
-                push_record(&mut results, self.line_start, piece);
+                push_record(
+                    &mut results,
+                    self.line_start,
+                    piece,
+                    &self.limits,
+                    self.skipped_line_failures.as_ref(),
+                )
             } else if self.keep(piece) {
-                push_record(&mut results, self.line_start, self.line.as_bytes());
+                push_record(
+                    &mut results,
+                    self.line_start,
+                    self.line.as_bytes(),
+                    &self.limits,
+                    self.skipped_line_failures.as_ref(),
+                )
+            } else {
+                Framed::Kept
+            };
+            if framed == Framed::TooCostly {
+                self.skipped_lines += 1;
             }
             self.line.clear();
             self.resyncing = false;
@@ -527,7 +594,14 @@ impl IncrementalJsonlParser {
         let start = self.line_start;
         let line = String::from_utf8_lossy(self.line.as_bytes());
         let trimmed = jsonl_record_text(&line, start);
-        if trimmed.is_empty() || serde_json::from_str::<serde_json::Value>(trimmed).is_err() {
+        // A partial line too costly to parse is not parsed to learn whether
+        // it is complete: it stays buffered, and once its newline comes it is
+        // skipped as too costly ([`push_record`]). Parsing it on every poll
+        // would cost what the parse budget forbids, again and again.
+        if trimmed.is_empty()
+            || check_parse_cost(trimmed.as_bytes(), &self.limits).is_err()
+            || serde_json::from_str::<serde_json::Value>(trimmed).is_err()
+        {
             return None;
         }
         let record = trimmed.to_string();
@@ -641,14 +715,132 @@ fn chunk_len(capacity: usize, remaining: u64) -> usize {
     usize::try_from(remaining).map_or(capacity, |remaining| capacity.min(remaining))
 }
 
+/// What [`push_record`] did with a line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Framed {
+    /// Pushed as a record, or left out as blank.
+    Kept,
+    /// Skipped: parsing it would cost more than the budget.
+    TooCostly,
+}
+
 /// Push the record on `line`, which starts at `line_offset`, unless it is
-/// blank.
-fn push_record(results: &mut Vec<(u64, String)>, line_offset: u64, line: &[u8]) {
+/// blank, or parsing it would take more than `limits` allow
+/// ([`check_parse_cost`]): that line is skipped, and counted as a failed
+/// entry in `failures` when the parser counts its skipped lines (warned
+/// about otherwise), so that the watcher never parses it.
+fn push_record(
+    results: &mut Vec<(u64, String)>,
+    line_offset: u64,
+    line: &[u8],
+    limits: &JsonlFramingLimits,
+    failures: Option<&(Arc<EntryParseFailures>, &'static str)>,
+) -> Framed {
     let line = String::from_utf8_lossy(line);
     let trimmed = jsonl_record_text(&line, line_offset);
-    if !trimmed.is_empty() {
-        results.push((line_offset, trimmed.to_string()));
+    if trimmed.is_empty() {
+        return Framed::Kept;
     }
+    if let Err(error) = check_parse_cost(trimmed.as_bytes(), limits) {
+        match failures {
+            Some((failures, watcher)) => failures.record(watcher, Some(line_offset), &error),
+            None => warn!(line_offset, "session watcher: {error}"),
+        }
+        return Framed::TooCostly;
+    }
+    results.push((line_offset, trimmed.to_string()));
+    Framed::Kept
+}
+
+/// What a `serde_json::Value` slot takes, at most, while a document is
+/// parsed: the 32-byte value itself (`size_of::<serde_json::Value>()` on a
+/// 64-bit target), twice over, since a `Vec<Value>` grows by doubling and
+/// holds its old buffer while it moves to the new one. A map entry takes
+/// about as much: its key's `String` (24 bytes) and its value (32).
+const PARSE_COST_PER_VALUE: u64 = 64;
+
+/// What a JSON object takes, at most, beyond its entries: `serde_json`'s
+/// `Map` is a `BTreeMap<String, Value>` (an `IndexMap` with the
+/// `preserve_order` feature), which allocates a whole node for its first
+/// entry: a leaf of 11 keys and 11 values, 11 × (24 + 32) bytes and a
+/// header, 628 bytes, which the allocator rounds up.
+const PARSE_COST_PER_OBJECT: u64 = 640;
+
+/// What a JSON string takes beyond its bytes: its smallest heap
+/// allocation (glibc's smallest chunk is 32 bytes). Its bytes are counted
+/// with the record's: an unescaped string is never longer than its text.
+const PARSE_COST_PER_STRING: u64 = 32;
+
+/// An upper estimate of the memory parsing `text` into a
+/// `serde_json::Value` takes, counted without parsing it, in one pass: the
+/// text's length (what its strings decode to, at most), and for each value
+/// and object the slots and nodes above. Counting stops once the estimate
+/// passes `stop_above`, so a record far over a budget costs no more to
+/// refuse than one just over it.
+///
+/// It reads the text as JSON's grammar does (RFC 8259,
+/// <https://www.rfc-editor.org/rfc/rfc8259>): a `,`, `:`, `[` or `{` outside
+/// a string starts a value, an entry or a container, and a string runs to
+/// its first unescaped `"`. Text that is not JSON gets an estimate too, and
+/// fails its parse cheaply anyway.
+///
+/// Compared with what parsing takes (`serde_json` 1.x, a 64-bit target):
+/// a 32 MiB line of text (a tool's output, a base64 image) is estimated at
+/// 32 MiB; the same line as `[0,0,…]` (16 Mi values: a 512 MiB `Vec`,
+/// 768 MiB while it last doubles) at about 1 GiB, and as `[{"a":0},…]`
+/// (4 Mi objects of a 640-byte node each: about 2.7 GiB) at about 3.2 GiB.
+pub fn json_parse_cost(text: &[u8], stop_above: u64) -> u64 {
+    let mut cost = text.len() as u64;
+    let mut in_string = false;
+    let mut escaped = false;
+    for &byte in text {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        cost += match byte {
+            b'"' => {
+                in_string = true;
+                PARSE_COST_PER_STRING
+            }
+            b'{' => PARSE_COST_PER_OBJECT,
+            b'[' | b',' | b':' => PARSE_COST_PER_VALUE,
+            _ => continue,
+        };
+        if cost > stop_above {
+            break;
+        }
+    }
+    cost
+}
+
+/// `Ok` when parsing `text` takes no more than `limits` allow
+/// ([`JsonlFramingLimits::max_parse_bytes`], estimated by
+/// [`json_parse_cost`]); the error otherwise, which a watcher counts as a
+/// failed entry. Every reader of an agent's records checks a record with
+/// this before it parses it: the framing does for each JSONL line, and a
+/// watcher does for a document it reads whole or a value it fetches from a
+/// store.
+///
+/// # Errors
+///
+/// [`CostlyRecord`] when the estimate is over the budget.
+pub fn check_parse_cost(text: &[u8], limits: &JsonlFramingLimits) -> Result<(), CostlyRecord> {
+    let estimate = json_parse_cost(text, limits.max_parse_bytes);
+    if estimate <= limits.max_parse_bytes {
+        return Ok(());
+    }
+    Err(CostlyRecord {
+        record_bytes: text.len(),
+        estimated_parse_bytes: estimate,
+        max_parse_bytes: limits.max_parse_bytes,
+    })
 }
 
 /// The first byte a watch that starts at `end` of a file reads the file's
@@ -661,22 +853,61 @@ pub fn prefix_seed_start(end: u64, limits: &JsonlFramingLimits) -> u64 {
     end.saturating_sub(limits.max_session_read_bytes).saturating_sub(1)
 }
 
+/// Open `path`, a file an agent writes, to read it: only when it is one
+/// regular file, never through a symlink, never a FIFO, a device, a
+/// directory or a hard link, and without blocking on a FIFO swapped in
+/// while it is opened (#681). It is the crate's
+/// `open_native_regular_file` (`recorder_ingest.rs`), which the recorder's
+/// discovery opens the same files with.
+///
+/// A watcher runs outside the agent's sandbox: a symlink the agent plants
+/// in its session directory must not make the watcher read a file the
+/// agent cannot (a key, another session), and a FIFO must not hang it.
+///
+/// # Errors
+///
+/// The `lstat` or the `open` failed (`NotFound` for a file not written
+/// yet), or the path is not one regular file (`InvalidInput`).
+pub fn open_session_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    super::recorder_ingest::open_native_regular_file_checked(path).map(|(file, _)| file)
+}
+
+/// [`open_session_file`] for an async reader: the checks and the open run
+/// on the blocking pool, as `tokio::fs::File::open`'s do.
+///
+/// # Errors
+///
+/// As [`open_session_file`]'s.
+pub async fn open_session_file_async(path: &std::path::Path) -> std::io::Result<tokio::fs::File> {
+    let path = path.to_path_buf();
+    let file = tokio::task::spawn_blocking(move || open_session_file(&path))
+        .await
+        .map_err(std::io::Error::other)??;
+    Ok(tokio::fs::File::from_std(file))
+}
+
 /// Read `path` whole when it holds at most `limit` bytes: `Ok(None)` when it
 /// holds more. Never reads more than `limit + 1` bytes, whatever the file's
-/// metadata says, in reads of the file system's choosing.
+/// metadata says, in reads of the file system's choosing. The file is
+/// opened with [`open_session_file_async`].
 ///
 /// # Errors
 ///
 /// The file cannot be opened or read.
 pub async fn read_bounded(path: &std::path::Path, limit: u64) -> std::io::Result<Option<Vec<u8>>> {
-    let file = tokio::fs::File::open(path).await?;
+    let file = open_session_file_async(path).await?;
     let hint = file.metadata().await.map_or(0, |metadata| metadata.len());
+    if hint > limit {
+        // Already longer than the limit: not read at all.
+        return Ok(None);
+    }
     let mut bytes = Vec::with_capacity(bounded_capacity(hint, limit));
     file.take(limit.saturating_add(1)).read_to_end(&mut bytes).await?;
     Ok((bytes.len() as u64 <= limit).then_some(bytes))
 }
 
-/// [`read_bounded`], blocking.
+/// [`read_bounded`], blocking: the file is opened with
+/// [`open_session_file`].
 ///
 /// # Errors
 ///
@@ -685,8 +916,12 @@ pub fn read_bounded_blocking(
     path: &std::path::Path,
     limit: u64,
 ) -> std::io::Result<Option<Vec<u8>>> {
-    let file = std::fs::File::open(path)?;
+    let file = open_session_file(path)?;
     let hint = file.metadata().map_or(0, |metadata| metadata.len());
+    if hint > limit {
+        // Already longer than the limit: not read at all.
+        return Ok(None);
+    }
     let mut bytes = Vec::with_capacity(bounded_capacity(hint, limit));
     file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
     Ok((bytes.len() as u64 <= limit).then_some(bytes))
@@ -740,6 +975,7 @@ mod tests {
             max_line_bytes,
             max_read_bytes: 16,
             max_session_read_bytes: 1024,
+            max_parse_bytes: u64::MAX,
         }
     }
 

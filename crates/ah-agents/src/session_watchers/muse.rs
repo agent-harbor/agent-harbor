@@ -62,12 +62,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use ah_core::observed_events::AgentType;
 use async_trait::async_trait;
 use serde_json::Value;
-use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
 use tokio::sync::mpsc;
 use tracing::{debug, trace, warn};
 use uuid::Uuid;
 
+use super::open_session_file_async;
 use super::{
     DEFAULT_POLL_INTERVAL, EntryParseFailures, IgnoredRecordReason, IncrementalJsonlParser,
     SessionEntryType, SessionFileEvent, SessionFileWatcher, SessionWatcherError,
@@ -601,7 +601,7 @@ impl MuseSessionWatcher {
                 running.store(false, Ordering::Relaxed);
                 return;
             }
-            match File::open(&session_path).await {
+            match open_session_file_async(&session_path).await {
                 Ok(f) => break f,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     trace!(
@@ -653,13 +653,13 @@ impl MuseSessionWatcher {
                             offset.store(0, Ordering::Relaxed);
                             parser.reset(0);
                             records = MuseRecordParser::new();
-                            if let Ok(f) = File::open(&session_path).await {
+                            if let Ok(f) = open_session_file_async(&session_path).await {
                                 file = f;
                             }
                         } else if metadata.len() > current_offset {
                             // The path was replaced while the open handle
                             // sat at its old end; follow the path.
-                            if let Ok(f) = File::open(&session_path).await {
+                            if let Ok(f) = open_session_file_async(&session_path).await {
                                 file = f;
                             }
                         }

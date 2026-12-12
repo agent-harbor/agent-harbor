@@ -25,6 +25,9 @@ use rusqlite::{Connection, OptionalExtension as _};
 
 use super::render::ThreadRow;
 use super::{ZedError, ZedThreadListing, decode_thread, render};
+use crate::session_watchers::store_value_bounds::{
+    CappedValueReader, MAX_RECORD_VALUE_BYTES, StoreValue, limit_value_length,
+};
 
 /// The optional columns, in the order [`row_select`] selects them.
 const OPTIONAL_COLUMNS: [&str; 4] = [
@@ -38,10 +41,15 @@ fn open(path: &Path) -> Result<Connection, ZedError> {
     let options = ah_foreign_sqlite::ForeignOpenOptions::new()
         .checking_tables(&["threads"])
         .without_side_files();
-    ah_foreign_sqlite::open_foreign_sqlite(path, options).map_err(|source| ZedError::Open {
-        path: path.to_path_buf(),
-        source: Box::new(source),
-    })
+    let connection =
+        ah_foreign_sqlite::open_foreign_sqlite(path, options).map_err(|source| ZedError::Open {
+            path: path.to_path_buf(),
+            source: Box::new(source),
+        })?;
+    // No value longer than a record is loaded: `data` is fetched through a
+    // capped reader, and any other value that long fails the query (#681).
+    limit_value_length(&connection);
+    Ok(connection)
 }
 
 fn query_error(path: &Path) -> impl Fn(rusqlite::Error) -> ZedError + '_ {
@@ -72,8 +80,12 @@ fn row_select(connection: &Connection, path: &Path) -> Result<String, ZedError> 
             }
         })
         .collect();
+    // `data` is never selected: its `typeof()` is (answered from the record
+    // header), and the value is fetched by `rowid` through a capped reader
+    // ([`fetch_data`], #681). `rowid` comes last, so that the other columns
+    // keep their places.
     Ok(format!(
-        "id, summary, updated_at, data_type, data, {}",
+        "id, summary, updated_at, data_type, typeof(data), {}, rowid",
         optional.join(", ")
     ))
 }
@@ -119,20 +131,43 @@ fn folder_paths(paths: Option<&str>, order: Option<&str>) -> Vec<String> {
     original
 }
 
-/// One row: its facts, data type and data.
+/// One row: its facts, data type, and where its data is.
 struct Row {
     facts: ThreadRow,
     data_type: String,
-    data: Vec<u8>,
+    /// `typeof(data)`.
+    value_type: String,
+    rowid: i64,
+}
+
+impl Row {
+    /// The row's data, read through `values` (a reader of `threads.data`):
+    /// empty when it is NULL or a number; [`ZedError::TooLarge`] when it is
+    /// longer than a record, which is not read (#681).
+    fn fetch_data(
+        &self,
+        values: &mut CappedValueReader<'_>,
+        path: &Path,
+    ) -> Result<Vec<u8>, ZedError> {
+        match values.read(self.rowid, &self.value_type).map_err(query_error(path))? {
+            StoreValue::Missing => Ok(Vec::new()),
+            StoreValue::Bytes(bytes) => Ok(bytes),
+            StoreValue::OverCap(_) => Err(ZedError::TooLarge {
+                id: self.facts.id.clone(),
+                limit: values.cap(),
+            }),
+        }
+    }
+}
+
+/// A reader of `threads.data`, capped at a record's length.
+fn data_reader(connection: &Connection) -> CappedValueReader<'_> {
+    CappedValueReader::new(connection, "threads", "data", MAX_RECORD_VALUE_BYTES)
 }
 
 fn read_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
     let column =
         |index: usize| -> rusqlite::Result<Option<String>> { Ok(text(row.get_ref(index)?)) };
-    let data = match row.get_ref(4)? {
-        ValueRef::Blob(bytes) | ValueRef::Text(bytes) => bytes.to_vec(),
-        _ => Vec::new(),
-    };
     Ok(Row {
         facts: ThreadRow {
             id: column(0)?.unwrap_or_default(),
@@ -144,7 +179,8 @@ fn read_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
             store: "threads.db",
         },
         data_type: column(3)?.unwrap_or_default(),
-        data,
+        value_type: column(4)?.unwrap_or_default(),
+        rowid: row.get(9)?,
     })
 }
 
@@ -154,6 +190,7 @@ fn read_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
 pub(super) fn list(path: &Path) -> Result<Vec<ZedThreadListing>, ZedError> {
     let connection = open(path)?;
     let select = row_select(&connection, path)?;
+    let mut values = data_reader(&connection);
     let mut statement = connection
         .prepare(&format!("SELECT {select} FROM threads"))
         .map_err(query_error(path))?;
@@ -161,7 +198,10 @@ pub(super) fn list(path: &Path) -> Result<Vec<ZedThreadListing>, ZedError> {
     let mut listings = Vec::new();
     for row in rows {
         let row = row.map_err(query_error(path))?;
-        let (message_count, cwd) = match decode_thread(&row.facts.id, &row.data_type, &row.data) {
+        let decoded = row
+            .fetch_data(&mut values, path)
+            .and_then(|data| decode_thread(&row.facts.id, &row.data_type, &data));
+        let (message_count, cwd) = match decoded {
             Ok(thread) => (
                 render::message_count(&thread),
                 render::thread_cwd(&row.facts, &thread),
@@ -206,7 +246,8 @@ pub(super) fn read(path: &Path, id: &str) -> Result<(ThreadRow, serde_json::Valu
             path: path.to_path_buf(),
             id: id.to_string(),
         })?;
-    let thread = decode_thread(&row.facts.id, &row.data_type, &row.data)?;
+    let data = row.fetch_data(&mut data_reader(&connection), path)?;
+    let thread = decode_thread(&row.facts.id, &row.data_type, &data)?;
     Ok((row.facts, thread))
 }
 

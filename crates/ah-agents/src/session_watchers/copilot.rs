@@ -32,6 +32,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
 use tokio::sync::mpsc;
 use tracing::{debug, trace, warn};
 
+use super::open_session_file_async;
 use super::recorder_ingest::{NativeSessionFileIdentity, native_session_file_identity};
 use super::{
     DEFAULT_POLL_INTERVAL, EntryParseFailures, IgnoredRecordReason, IncrementalJsonlParser,
@@ -491,7 +492,7 @@ impl CopilotSessionWatcher {
         if verify_len == 0 {
             return Ok(true);
         }
-        let mut current_file = File::open(session_path).await?;
+        let mut current_file = open_session_file_async(session_path).await?;
         current_file.seek(SeekFrom::Start(current_offset - verify_len as u64)).await?;
         let mut actual = vec![0_u8; verify_len];
         current_file.read_exact(&mut actual).await?;
@@ -523,7 +524,7 @@ impl CopilotSessionWatcher {
                 running.store(false, Ordering::Relaxed);
                 return;
             }
-            match File::open(&session_path).await {
+            match open_session_file_async(&session_path).await {
                 Ok(file) => break file,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                     trace!(
@@ -605,7 +606,7 @@ impl CopilotSessionWatcher {
                                 }
                             };
                         let resume_offset = if prefix_matches { current_offset } else { 0 };
-                        match File::open(&session_path).await {
+                        match open_session_file_async(&session_path).await {
                             Ok(mut reopened) => {
                                 if let Err(error) =
                                     reopened.seek(SeekFrom::Start(resume_offset)).await

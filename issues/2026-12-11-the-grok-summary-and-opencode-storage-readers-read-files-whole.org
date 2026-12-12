@@ -49,4 +49,8 @@
 * Related
 
   - #680/#681: the session watchers' capped framing, commit afb2355494.
-  - =issues/2026-12-11-the-opencode-watcher-reads-its-json-files-whole.org=.
+  - The OpenCode watcher's own JSON reads: bounded and counted under #681
+    (=session_watchers/opencode.rs=, =read_json_file=), which closed
+    =issues/2026-12-11-the-opencode-watcher-reads-its-json-files-whole.org=.
+  - =issues/2026-12-12-the-session-import-loads-whole-sqlite-rows-of-native-stores.org=
+    (the same import's SQLite rows).

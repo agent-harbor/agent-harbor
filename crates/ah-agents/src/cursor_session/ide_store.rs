@@ -34,11 +34,14 @@
 //! of the same turns. Otherwise its bubbles are, by headers, else inline.
 //! A draft or a composer with no message is an empty session.
 
+use crate::session_watchers::store_value_bounds::{
+    CappedValueReader, MAX_RECORD_VALUE_BYTES, StoreValue, read_capped,
+};
+use crate::session_watchers::{JsonlFramingLimits, check_parse_cost};
 use std::path::{Path, PathBuf};
 
 use ah_foreign_sqlite::ForeignOpenOptions;
 use base64::Engine as _;
-use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OptionalExtension as _};
 use serde_json::{Map, Value, json};
 
@@ -96,28 +99,27 @@ fn query_error(path: &Path) -> impl Fn(rusqlite::Error) -> CursorStoreError + '_
     }
 }
 
-/// A `cursorDiskKV` value as bytes, whether stored as text or as a blob.
-fn value_bytes(value: ValueRef<'_>) -> Option<Vec<u8>> {
-    match value {
-        ValueRef::Text(bytes) | ValueRef::Blob(bytes) => Some(bytes.to_vec()),
-        _ => None,
-    }
-}
-
 /// The value of `key`, if the table holds it.
 fn get(
     connection: &Connection,
     path: &Path,
     key: &str,
 ) -> Result<Option<Vec<u8>>, CursorStoreError> {
+    // The value is fetched through a capped reader, never selected: one
+    // longer than a record is not read, and reads as missing (#681).
     connection
         .query_row(
-            "SELECT value FROM cursorDiskKV WHERE key = ?1",
+            "SELECT rowid, typeof(value) FROM cursorDiskKV WHERE key = ?1",
             [key],
-            |row| Ok(value_bytes(row.get_ref(0)?)),
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
         )
         .optional()
-        .map(Option::flatten)
+        .and_then(|row| match row {
+            Some((rowid, value_type)) => {
+                read_capped(connection, "cursorDiskKV", "value", rowid, &value_type)
+            }
+            None => Ok(None),
+        })
         .map_err(query_error(path))
 }
 
@@ -158,20 +160,33 @@ fn composer_data(
 ) -> Result<Vec<(String, Value)>, CursorStoreError> {
     let mut statement = connection
         .prepare(
-            "SELECT key, value FROM cursorDiskKV WHERE key >= 'composerData:' AND key < \
-             'composerData;' ORDER BY key",
+            "SELECT key, rowid, typeof(value) FROM cursorDiskKV WHERE key >= 'composerData:' \
+             AND key < 'composerData;' ORDER BY key",
         )
         .map_err(query_error(path))?;
     let rows = statement
         .query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, value_bytes(row.get_ref(1)?)))
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+            ))
         })
         .map_err(query_error(path))?;
+    // Each value is fetched through a capped reader, never selected, and
+    // parsed only within the parse budget (#681).
+    let mut values =
+        CappedValueReader::new(connection, "cursorDiskKV", "value", MAX_RECORD_VALUE_BYTES);
     let mut composers = Vec::new();
     for row in rows {
-        let (key, value) = row.map_err(query_error(path))?;
+        let (key, rowid, value_type) = row.map_err(query_error(path))?;
+        let value = match values.read(rowid, &value_type).map_err(query_error(path))? {
+            StoreValue::Bytes(bytes) => Some(bytes),
+            StoreValue::Missing | StoreValue::OverCap(_) => None,
+        };
         let id = key.trim_start_matches(COMPOSER_DATA_PREFIX).to_string();
         let data = value
+            .filter(|bytes| check_parse_cost(bytes, &JsonlFramingLimits::SESSION_WATCHERS).is_ok())
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
             .filter(Value::is_object)
             .unwrap_or(Value::Null);

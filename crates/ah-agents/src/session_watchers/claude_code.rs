@@ -46,12 +46,12 @@ use std::time::{Duration, Instant};
 
 use ah_core::observed_events::AgentType;
 use async_trait::async_trait;
-use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
 use tokio::sync::mpsc;
 use tracing::{debug, trace, warn};
 use uuid::Uuid;
 
+use super::open_session_file_async;
 use super::{
     DEFAULT_POLL_INTERVAL, EntryParseFailures, IgnoredRecordReason, IncrementalJsonlParser,
     ParentChainGate, SessionEntryType, SessionFileEvent, SessionFileWatcher, SessionWatcherError,
@@ -1025,7 +1025,7 @@ impl ClaudeCodeSessionWatcher {
         mut seen: Option<&mut ClaudeRecordsSeen>,
     ) -> std::io::Result<RecordUuidScan> {
         let mut scan = RecordUuidScan::default();
-        let mut file = File::open(session_path).await?;
+        let mut file = open_session_file_async(session_path).await?;
         let mut parser = IncrementalJsonlParser::new(0);
         let mut buffer = vec![0u8; 64 * 1024];
         let mut remaining = end.unwrap_or(u64::MAX);
@@ -1132,7 +1132,7 @@ impl ClaudeCodeSessionWatcher {
                 return;
             }
 
-            match File::open(&session_path).await {
+            match open_session_file_async(&session_path).await {
                 Ok(f) => {
                     break f;
                 }
@@ -1346,7 +1346,7 @@ impl ClaudeCodeSessionWatcher {
                             parser.reset(0);
 
                             // Reopen the file
-                            match File::open(&session_path).await {
+                            match open_session_file_async(&session_path).await {
                                 Ok(f) => file = f,
                                 Err(e) => {
                                     warn!("ClaudeCodeSessionWatcher: Error reopening file: {}", e);

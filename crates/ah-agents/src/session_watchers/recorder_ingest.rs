@@ -2559,13 +2559,43 @@ fn native_session_metadata_is_single_link_regular(metadata: &Metadata) -> bool {
 /// Open one native metadata/source file without following a final-component
 /// symlink and pin the filesystem identity observed through the descriptor.
 fn open_native_regular_file(path: &Path) -> Option<(File, NativeSessionFileIdentity)> {
-    let before = std::fs::symlink_metadata(path).ok()?;
+    open_native_regular_file_checked(path).ok()
+}
+
+/// [`open_native_regular_file`], saying why a path is refused: the error of
+/// the `lstat` or the `open` (`NotFound` for a file not written yet), or
+/// `InvalidInput` for a path that is not one regular file with a single link
+/// (a symlink, a FIFO, a device, a directory, a hard link), or that was
+/// replaced while it was opened.
+///
+/// The session watchers open every file an agent writes through this
+/// (`session_watchers::open_session_file`, #681): a watcher runs outside the
+/// agent's sandbox, so a symlink the agent plants must not make it read a
+/// file the agent cannot, and a FIFO must not block it in `open(2)` or
+/// `read(2)` forever. The open is `O_NONBLOCK` as well as `O_NOFOLLOW`: the
+/// path is checked to be a regular file first, but it can be swapped for a
+/// FIFO before the `open`, which would then wait for a writer; non-blocking,
+/// the `open` returns at once and the descriptor check refuses it. On a
+/// regular file `O_NONBLOCK` changes nothing (`open(2)`: it has no effect on
+/// regular files).
+pub(super) fn open_native_regular_file_checked(
+    path: &Path,
+) -> io::Result<(File, NativeSessionFileIdentity)> {
+    let refused = |what: &str| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is not a session file: {what}", path.display()),
+        )
+    };
+    let before = std::fs::symlink_metadata(path)?;
     if !native_session_metadata_is_single_link_regular(&before) {
-        return None;
+        return Err(refused(
+            "not one regular file (a symlink, a FIFO, a device, a directory or a hard link)",
+        ));
     }
     let expected_identity = native_session_file_identity(path, &before);
     if !expected_identity.is_available() {
-        return None;
+        return Err(refused("its file identity is unavailable"));
     }
 
     let mut options = std::fs::OpenOptions::new();
@@ -2573,22 +2603,22 @@ fn open_native_regular_file(path: &Path) -> Option<(File, NativeSessionFileIdent
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        options.custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
+        options.custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    let file = options.open(path).ok()?;
-    let opened = file.metadata().ok()?;
+    let file = options.open(path)?;
+    let opened = file.metadata()?;
     if !native_session_metadata_is_single_link_regular(&opened)
         || native_session_file_identity(path, &opened) != expected_identity
     {
-        return None;
+        return Err(refused("it was replaced while it was opened"));
     }
-    let after = std::fs::symlink_metadata(path).ok()?;
+    let after = std::fs::symlink_metadata(path)?;
     if !native_session_metadata_is_single_link_regular(&after)
         || native_session_file_identity(path, &after) != expected_identity
     {
-        return None;
+        return Err(refused("it was replaced while it was opened"));
     }
-    Some((file, expected_identity))
+    Ok((file, expected_identity))
 }
 
 fn native_session_root_identity(path: &Path) -> io::Result<NativeSessionFileIdentity> {

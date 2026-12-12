@@ -29,6 +29,15 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use crate::session_watchers::read_bounded_blocking;
+
+/// The longest `workspace.json` read: VS Code writes a single URI there.
+const WORKSPACE_MANIFEST_MAX_BYTES: u64 = 64 * 1024;
+
+/// The longest multi-root workspace file read: a list of folders and
+/// settings.
+const WORKSPACE_FILE_MAX_BYTES: u64 = 1024 * 1024;
+
 /// The VS Code data folders searched: the stable release and Insiders,
 /// which keep separate stores.
 pub const PRODUCTS: &[&str] = &["Code", "Code - Insiders"];
@@ -167,7 +176,9 @@ pub fn workspace_folder(path: &Path) -> WorkspaceFolder {
     else {
         return WorkspaceFolder::default();
     };
-    let Ok(bytes) = std::fs::read(&manifest) else {
+    // A manifest names a folder or a workspace file: a longer one is no
+    // manifest, and is not read (#681).
+    let Ok(Some(bytes)) = read_bounded_blocking(&manifest, WORKSPACE_MANIFEST_MAX_BYTES) else {
         return WorkspaceFolder::default();
     };
     let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
@@ -198,7 +209,11 @@ pub fn workspace_folder(path: &Path) -> WorkspaceFolder {
 /// `None` when the file is gone, is not plain JSON (VS Code also accepts
 /// comments there), or names no local folder.
 fn first_workspace_folder(file: &Path) -> Option<PathBuf> {
-    let workspace: serde_json::Value = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
+    // The file a manifest names can be any path (a device, a FIFO, a huge
+    // file): it is opened as a session file is, and read only when it is no
+    // longer than a workspace file is (#681).
+    let bytes = read_bounded_blocking(file, WORKSPACE_FILE_MAX_BYTES).ok()??;
+    let workspace: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
     let folder = workspace.get("folders")?.as_array()?.first()?;
     if let Some(path) = folder.get("path").and_then(serde_json::Value::as_str) {
         let path = Path::new(path);

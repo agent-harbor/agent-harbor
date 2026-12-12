@@ -111,6 +111,7 @@ pub mod rendered;
 pub mod session_attribution;
 pub mod store_layout;
 pub mod store_records;
+pub mod store_value_bounds;
 pub mod tail_wake;
 pub mod zcode;
 pub mod zed;
@@ -143,8 +144,9 @@ pub use goose::GooseSessionWatcher;
 pub use grok::GrokSessionWatcher;
 pub use ignored::IgnoredRecordReason;
 pub use jsonl_framing::{
-    BoundedRead, CappedLine, IncrementalJsonlParser, JsonlFramingLimits, prefix_seed_start,
-    read_bounded, read_bounded_blocking,
+    BoundedRead, CappedLine, CostlyRecord, IncrementalJsonlParser, JsonlFramingLimits,
+    check_parse_cost, json_parse_cost, open_session_file, open_session_file_async,
+    prefix_seed_start, read_bounded, read_bounded_blocking,
 };
 pub use minimax_code::{MinimaxCodeSessionWatcher, is_minimax_code_session_log};
 pub use muse::{MuseRecordParser, MuseSessionWatcher};
@@ -199,7 +201,7 @@ async fn reopen_session_file_if_size_changed(
     }
 
     let resume_offset = current_offset.min(path_len);
-    let mut reopened = File::open(session_path).await?;
+    let mut reopened = open_session_file_async(session_path).await?;
     reopened.seek(SeekFrom::Start(resume_offset)).await?;
     Ok(Some((reopened, resume_offset)))
 }

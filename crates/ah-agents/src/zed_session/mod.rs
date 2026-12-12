@@ -70,6 +70,8 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use crate::session_watchers::rendered::RenderedRecord;
+use crate::session_watchers::store_value_bounds::MAX_RECORD_VALUE_BYTES;
+use crate::session_watchers::{JsonlFramingLimits, check_parse_cost, read_bounded_blocking};
 pub use render::ThreadRow;
 
 /// A file of Zed's agent stores, by name and place.
@@ -199,8 +201,12 @@ pub enum ZedError {
     DataType { id: String, data_type: String },
     #[error("cannot decompress Zed thread {id}: {source}")]
     Decompress { id: String, source: std::io::Error },
-    #[error("Zed thread {id} decompresses to more than {limit} bytes")]
+    #[error("Zed thread {id} is more than {limit} bytes long")]
     TooLarge { id: String, limit: u64 },
+    /// A thread whose JSON would cost more memory to parse than a session
+    /// watcher allows a record (#681, [`check_parse_cost`]).
+    #[error("Zed thread {id} is too costly to parse: {detail}")]
+    TooCostly { id: String, detail: String },
     #[error("Zed thread {id} is not a JSON object: {detail}")]
     Json { id: String, detail: String },
 }
@@ -219,6 +225,7 @@ impl ZedError {
             Self::DataType { .. } => "unknown-data-type",
             Self::Decompress { .. } => "zstd",
             Self::TooLarge { .. } => "too-large",
+            Self::TooCostly { .. } => "too-costly",
             Self::Json { .. } => "not-json",
         }
     }
@@ -261,6 +268,14 @@ pub(crate) fn decode_thread(id: &str, data_type: &str, data: &[u8]) -> Result<Va
             });
         }
     };
+    // A thread is one JSON document: its parse is bounded as a JSONL
+    // line's is (#681), before it is parsed.
+    check_parse_cost(&json, &JsonlFramingLimits::SESSION_WATCHERS).map_err(|costly| {
+        ZedError::TooCostly {
+            id: id.to_string(),
+            detail: costly.to_string(),
+        }
+    })?;
     let value: Value = serde_json::from_slice(&json).map_err(|error| ZedError::Json {
         id: id.to_string(),
         detail: error.to_string(),
@@ -480,15 +495,22 @@ pub fn read_session(path: &Path, thread_id: Option<&str>) -> Result<ZedRead, Zed
             (lmdb_row(&id, &thread), thread)
         }
         ZedStoreFile::TextThread => {
-            let bytes = std::fs::read(path).map_err(|source| ZedError::Io {
-                path: path.to_path_buf(),
-                source,
-            })?;
             let stem = path
                 .file_name()
                 .and_then(|name| name.to_str())
                 .map(|name| name.trim_end_matches(".zed.json").to_string())
                 .unwrap_or_default();
+            // At most a record's length, opened without following a symlink
+            // or blocking on a FIFO (#681).
+            let bytes = read_bounded_blocking(path, MAX_RECORD_VALUE_BYTES)
+                .map_err(|source| ZedError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                })?
+                .ok_or_else(|| ZedError::TooLarge {
+                    id: stem.clone(),
+                    limit: MAX_RECORD_VALUE_BYTES,
+                })?;
             let document = decode_thread(&stem, "json", &bytes)?;
             let records =
                 render::render_text_thread(&document, &stem, modified_rfc3339(path).as_deref());

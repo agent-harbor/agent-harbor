@@ -255,12 +255,16 @@ pub(crate) fn open_store(
     path: &std::path::Path,
     options: ah_foreign_sqlite::ForeignOpenOptions,
 ) -> Result<rusqlite::Connection, CursorStoreError> {
-    ah_foreign_sqlite::open_foreign_sqlite(path, options.without_side_files()).map_err(|source| {
-        CursorStoreError::Open {
+    let connection = ah_foreign_sqlite::open_foreign_sqlite(path, options.without_side_files())
+        .map_err(|source| CursorStoreError::Open {
             path: path.display().to_string(),
             source: Box::new(source),
-        }
-    })
+        })?;
+    // No value longer than a record is loaded: the stores' values are
+    // fetched through capped readers, and any other value that long fails
+    // the query (#681).
+    crate::session_watchers::store_value_bounds::limit_value_length(&connection);
+    Ok(connection)
 }
 
 /// An RFC 3339 timestamp for `ms` milliseconds since the epoch.

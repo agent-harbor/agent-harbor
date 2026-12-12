@@ -53,12 +53,15 @@ use ah_foreign_sqlite::{ForeignOpenOptions, open_foreign_sqlite};
 use async_trait::async_trait;
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
-use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
 use tokio::sync::mpsc;
 use tracing::{debug, trace, warn};
 use uuid::Uuid;
 
+use super::open_session_file_async;
+use super::store_value_bounds::{
+    CappedValueReader, MAX_RECORD_VALUE_BYTES, OverCapLedger, limit_value_length,
+};
 use super::{
     DEFAULT_POLL_INTERVAL, EntryParseFailures, IncrementalJsonlParser, JsonlFramingLimits,
     SessionEntryType, SessionFileEvent, SessionFileWatcher, SessionWatcherError,
@@ -113,6 +116,9 @@ struct GooseSqliteWatchState {
     /// Nudged by the recording's discovery watch, or polling
     /// (`specs/AHR-Event-Fusion.md` § "Tail wakeups").
     tail_wake: TailWake,
+    /// Where skipped store values are counted
+    /// ([`SessionFileWatcher::entry_parse_failures`]).
+    parse_failures: Arc<EntryParseFailures>,
 }
 
 /// Result envelope used by Goose's serialized tool request/response blocks.
@@ -298,7 +304,7 @@ impl GooseSessionWatcher {
         // (the header line is matched as the header it is), blank lines left
         // out, and never more than a record's worth of one line in memory.
         let limits = JsonlFramingLimits::SESSION_WATCHERS;
-        let mut file = std::fs::File::open(jsonl_path)?;
+        let mut file = super::open_session_file(jsonl_path)?;
         if file.metadata()?.len() > limits.max_session_read_bytes {
             return Ok(false);
         }
@@ -763,6 +769,7 @@ impl GooseSessionWatcher {
         seen_blocks: &mut HashSet<([u8; 32], usize)>,
         start_from_end: bool,
         event_index: &mut u64,
+        over_cap: &mut OverCapLedger,
     ) -> SessionWatcherResult<Vec<SessionFileEvent>> {
         // Goose's store is a foreign file, reopened on every poll: the
         // untrusted-database hardening applies, without the whole-file
@@ -774,6 +781,10 @@ impl GooseSessionWatcher {
             ForeignOpenOptions::new().without_side_files().polling(),
         )
         .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
+        // No value longer than a record is loaded: `content_json` is fetched
+        // through a capped reader, and any other value that long fails the
+        // poll (#681).
+        limit_value_length(&conn);
 
         let session_id = match selected_session_id.as_ref() {
             Some(session_id) => session_id.clone(),
@@ -791,9 +802,15 @@ impl GooseSessionWatcher {
             },
         };
 
+        // `content_json` is never selected: its `typeof()` is (answered from
+        // the record header), and the value is fetched by `rowid` through a
+        // reader that measures it first and skips one longer than a record
+        // (#681, `store_value_bounds`).
+        let mut contents =
+            CappedValueReader::new(&conn, "messages", "content_json", MAX_RECORD_VALUE_BYTES);
         let mut stmt = conn
             .prepare(
-                "SELECT role, content_json, created_timestamp FROM messages \
+                "SELECT role, rowid, typeof(content_json), created_timestamp FROM messages \
                  WHERE session_id = ?1 \
                  ORDER BY created_timestamp, id",
             )
@@ -809,10 +826,25 @@ impl GooseSessionWatcher {
         {
             let role: String =
                 row.get(0).map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
-            let content_json: String =
+            let rowid: i64 =
                 row.get(1).map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
-            let created_timestamp: i64 =
+            let content_type: String =
                 row.get(2).map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
+            let created_timestamp: i64 =
+                row.get(3).map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
+            // A message longer than a record, or too costly to parse, is
+            // skipped and counted once, never read (#681); a NULL one holds
+            // no blocks.
+            let Some(content_bytes) = over_cap
+                .fetch_json(&mut contents, rowid, &content_type, || {
+                    format!("Goose SQLite message {rowid} of session {session_id}")
+                })
+                .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?
+            else {
+                continue;
+            };
+            let content_json = String::from_utf8(content_bytes)
+                .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
             let raw_blocks: Vec<serde_json::Value> = match serde_json::from_str(&content_json) {
                 Ok(blocks) => blocks,
                 Err(error) => {
@@ -898,6 +930,9 @@ impl GooseSessionWatcher {
     ) {
         let mut seen_blocks: HashSet<([u8; 32], usize)> = HashSet::new();
         let mut event_index = state.events_seen.load(Ordering::Relaxed);
+        // The store values skipped as longer than a record, counted once each.
+        let mut over_cap =
+            OverCapLedger::new(Arc::clone(&state.parse_failures), "GooseSessionWatcher");
         let mut first_read = true;
 
         loop {
@@ -932,6 +967,7 @@ impl GooseSessionWatcher {
                 &mut seen_blocks,
                 skip_existing,
                 &mut event_index,
+                &mut over_cap,
             ) {
                 Ok(events) => {
                     first_read = false;
@@ -1011,7 +1047,7 @@ impl GooseSessionWatcher {
                 return;
             }
 
-            match File::open(&session_path).await {
+            match open_session_file_async(&session_path).await {
                 Ok(f) => {
                     break f;
                 }
@@ -1115,7 +1151,7 @@ impl GooseSessionWatcher {
                             parser.reset(0);
                             line_count = 0;
 
-                            if let Ok(f) = File::open(&session_path).await {
+                            if let Ok(f) = open_session_file_async(&session_path).await {
                                 file = f;
                             }
                         }
@@ -1187,6 +1223,7 @@ impl SessionFileWatcher for GooseSessionWatcher {
                         caught_up,
                         complete_read,
                         tail_wake,
+                        parse_failures,
                     },
                     event_tx,
                     shutdown_rx,
@@ -1807,6 +1844,7 @@ mod tests {
                     &mut HashSet::new(),
                     false,
                     &mut 0,
+                    &mut OverCapLedger::new(EntryParseFailures::new(), "GooseSessionWatcher"),
                 )
                 .expect("poll the store");
                 assert_eq!(selected.as_deref(), Some("invented"));

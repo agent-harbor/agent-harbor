@@ -27,6 +27,8 @@ pub mod render;
 
 use std::path::{Path, PathBuf};
 
+use crate::session_watchers::store_value_bounds::MAX_RECORD_VALUE_BYTES;
+use crate::session_watchers::{JsonlFramingLimits, check_parse_cost, read_bounded_blocking};
 use serde_json::Value;
 
 pub use paths::{CopilotChatFormat, CopilotChatSourceKind, CopilotChatStore};
@@ -91,13 +93,29 @@ pub struct CopilotChatRead {
 ///
 /// [`CopilotChatError`] when the file cannot be read or is no session.
 pub fn read_document(path: &Path) -> Result<(Value, u64), CopilotChatError> {
-    let bytes = std::fs::read(path).map_err(|source| CopilotChatError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
     let log = CopilotChatSourceKind::of_path(path)
         .map(|kind| kind.format == CopilotChatFormat::Log)
         .unwrap_or_else(|| path.extension().is_some_and(|extension| extension == "jsonl"));
+    // A flat document is one record; a log is read as a session watcher
+    // reads a session, its lines bounded as [`mutation_log::replay`] says.
+    // Either is opened without following a symlink or blocking on a FIFO,
+    // and a longer one is not read (#681).
+    let limits = JsonlFramingLimits::SESSION_WATCHERS;
+    let limit = if log {
+        limits.max_session_read_bytes
+    } else {
+        MAX_RECORD_VALUE_BYTES
+    };
+    let io_error = |source| CopilotChatError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    let bytes = read_bounded_blocking(path, limit).map_err(io_error)?.ok_or_else(|| {
+        io_error(std::io::Error::new(
+            std::io::ErrorKind::FileTooLarge,
+            format!("longer than the {limit} bytes a Copilot Chat session may be"),
+        ))
+    })?;
     let (document, rejected) = if log {
         let replayed = mutation_log::replay(&bytes).map_err(|source| CopilotChatError::Log {
             path: path.to_path_buf(),
@@ -105,6 +123,12 @@ pub fn read_document(path: &Path) -> Result<(Value, u64), CopilotChatError> {
         })?;
         (replayed.state, replayed.rejected)
     } else {
+        check_parse_cost(&bytes, &limits).map_err(|costly| {
+            io_error(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                costly.to_string(),
+            ))
+        })?;
         let document = serde_json::from_slice(&bytes).map_err(|source| CopilotChatError::Json {
             path: path.to_path_buf(),
             source,

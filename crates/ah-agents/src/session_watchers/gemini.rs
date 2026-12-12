@@ -71,12 +71,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use ah_core::observed_events::AgentType;
 use async_trait::async_trait;
-use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
 use tokio::sync::mpsc;
 use tracing::{debug, trace, warn};
 use uuid::Uuid;
 
+use super::open_session_file_async;
 use super::{
     DEFAULT_POLL_INTERVAL, EntryParseFailures, IncrementalJsonlParser, JsonlFramingLimits,
     SessionEntryType, SessionFileEvent, SessionFileWatcher, SessionWatcherResult, TailWake,
@@ -664,7 +664,7 @@ impl GeminiSessionWatcher {
         let limits = JsonlFramingLimits::SESSION_WATCHERS;
         let start = prefix_seed_start(end, &limits);
         let seeded = async {
-            let mut file = File::open(session_path).await?;
+            let mut file = open_session_file_async(session_path).await?;
             file.seek(SeekFrom::Start(start)).await?;
             let mut seed = IncrementalJsonlParser::with_limits(start, limits);
             if start > 0 {
@@ -721,7 +721,7 @@ impl GeminiSessionWatcher {
                 running.store(false, Ordering::Relaxed);
                 return;
             }
-            match File::open(&session_path).await {
+            match open_session_file_async(&session_path).await {
                 Ok(f) => break f,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     trace!(
@@ -807,7 +807,7 @@ impl GeminiSessionWatcher {
                             offset.store(0, Ordering::Relaxed);
                             parser.reset(0);
                             reader = GeminiRecordReader::default();
-                            if let Ok(f) = File::open(&session_path).await {
+                            if let Ok(f) = open_session_file_async(&session_path).await {
                                 file = f;
                             }
                         }

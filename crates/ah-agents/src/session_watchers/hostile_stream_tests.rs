@@ -37,8 +37,9 @@ use tempfile::TempDir;
 use super::{
     AntiGravitySessionWatcher, ClaudeCodeSessionWatcher, CodexSessionWatcher,
     CopilotSessionWatcher, CursorSessionWatcher, GeminiSessionWatcher, GooseSessionWatcher,
-    GrokSessionWatcher, MinimaxCodeSessionWatcher, MuseSessionWatcher, QwenSessionWatcher,
-    SessionEntryType, SessionFileEvent, SessionFileWatcher, read_complete_session_file,
+    GrokSessionWatcher, MinimaxCodeSessionWatcher, MuseSessionWatcher, OpenCodeSessionWatcher,
+    QwenSessionWatcher, SessionEntryType, SessionFileEvent, SessionFileWatcher,
+    read_complete_session_file,
 };
 
 const GIB: u64 = 1 << 30;
@@ -235,6 +236,16 @@ async fn run_case(case: &str) {
         }
         "gemini_legacy_document" => gemini_legacy_document_case().await,
         "goose_legacy_check" => goose_legacy_check_case(),
+        "opencode_store_value" => opencode_store_value_case().await,
+        "opencode_json_file" => opencode_json_file_case().await,
+        "goose_store_value" => goose_store_value_case().await,
+        "zed_store_value" => zed_store_value_case(),
+        "agy_store_value" => agy_store_value_case().await,
+        "agy_protobuf_file" => agy_protobuf_file_case(),
+        "copilot_chat_files" => copilot_chat_files_case(),
+        "zed_text_thread_file" => zed_text_thread_file_case(),
+        "gemini_dense_line" => dense_line_case(gemini_fixture()).await,
+        "gemini_fifo_and_symlink" => fifo_and_symlink_case().await,
         watcher => complete_read_case(fixture(watcher)).await,
     }
 }
@@ -957,4 +968,545 @@ fn gemini_legacy_document_of_a_gibibyte_is_not_read() {
 #[serial_test::parallel(env)]
 fn goose_legacy_check_of_a_gibibyte_file_is_bounded() {
     run_in_child("goose_legacy_check");
+}
+
+// --- Store values, whole files, costly lines, special files (#681) ----------
+
+/// The length of the hostile value a store case writes: more than a case's
+/// whole resident limit, and less than a SQLite value may be
+/// (`SQLITE_MAX_LENGTH`, 1e9). The fixture puts it last in its row, as a
+/// `zeroblob`: SQLite then writes it page by page and never holds it, so it
+/// costs the case disk, not memory. A reader that selects it holds it whole.
+const HOSTILE_VALUE_BYTES: i64 = 640 << 20;
+
+/// `control`, in order, within `hostile`: the valid records convert as they
+/// do without the hostile one (which may add an entry of its own, such as
+/// a step rendered from its plain columns).
+fn assert_subsequence(control: &[String], hostile: &[String]) {
+    let mut rest = hostile.iter();
+    for entry in control {
+        assert!(
+            rest.any(|candidate| candidate == entry),
+            "{entry:?} converts with the hostile value as without it; \
+             control {control:?}, hostile {hostile:?}"
+        );
+    }
+}
+
+/// An OpenCode SQLite store (`opencode.db`) with a user part, a reply part
+/// and, when `hostile`, a part of [`HOSTILE_VALUE_BYTES`] between them.
+fn write_opencode_store(path: &Path, hostile: bool) {
+    let conn = rusqlite::Connection::open(path).expect("create the store");
+    conn.execute_batch(
+        r#"CREATE TABLE session (id TEXT PRIMARY KEY, time_created INTEGER NOT NULL,
+                                 time_updated INTEGER NOT NULL);
+           CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL,
+                                 time_created INTEGER NOT NULL, data TEXT NOT NULL);
+           CREATE TABLE part (id TEXT PRIMARY KEY, session_id TEXT NOT NULL,
+                              message_id TEXT NOT NULL, time_created INTEGER NOT NULL,
+                              data TEXT NOT NULL);
+           INSERT INTO session VALUES ('ses_hostile', 1, 3);
+           INSERT INTO message VALUES ('msg_user', 'ses_hostile', 1,
+               '{"id":"msg_user","sessionID":"ses_hostile","role":"user","time":{"created":1}}');
+           INSERT INTO message VALUES ('msg_reply', 'ses_hostile', 2,
+               '{"id":"msg_reply","sessionID":"ses_hostile","role":"assistant","time":{"created":2}}');
+           INSERT INTO part VALUES ('prt_1', 'ses_hostile', 'msg_user', 1,
+               '{"id":"prt_1","sessionID":"ses_hostile","messageID":"msg_user","type":"text","text":"hello before"}');
+           INSERT INTO part VALUES ('prt_3', 'ses_hostile', 'msg_reply', 3,
+               '{"id":"prt_3","sessionID":"ses_hostile","messageID":"msg_reply","type":"text","text":"after the hostile part"}');"#,
+    )
+    .expect("create the store's rows");
+    if hostile {
+        conn.execute(
+            "INSERT INTO part VALUES ('prt_2', 'ses_hostile', 'msg_reply', 2, zeroblob(?1))",
+            [HOSTILE_VALUE_BYTES],
+        )
+        .expect("insert the hostile part");
+    }
+}
+
+/// An OpenCode store with a part of 640 MiB: the part is measured, never
+/// read, and counted as a failed entry; the parts around it convert as
+/// without it.
+async fn opencode_store_value_case() {
+    let control_dir = TempDir::new().expect("temp dir");
+    let control_path = control_dir.path().join("opencode.db");
+    write_opencode_store(&control_path, false);
+    let control =
+        conversation(&read_all(Box::new(OpenCodeSessionWatcher::new(control_path))).await);
+    note!("control: {control:?}");
+    assert!(
+        control.iter().any(|entry| entry.contains("hello before")),
+        "{control:?}"
+    );
+
+    let hostile_dir = TempDir::new().expect("temp dir");
+    let hostile_path = hostile_dir.path().join("opencode.db");
+    write_opencode_store(&hostile_path, true);
+    assert_memory_bounded("after writing the hostile store");
+    let watcher = Box::new(OpenCodeSessionWatcher::new(hostile_path));
+    let failures = watcher.entry_parse_failures();
+    let hostile = conversation(&read_all(watcher).await);
+    // Memory first: a reader that loads the hostile value fails here, for
+    // that, whether or not it counts what it skips.
+    assert_memory_bounded("after reading the hostile store");
+    let failures = failures.expect("the OpenCode watcher counts the store values it skips");
+    note!("hostile: {hostile:?}; failed entries: {}", failures.count());
+    assert_eq!(
+        hostile, control,
+        "the parts around the hostile one convert as without it"
+    );
+    assert!(
+        failures.count() >= 1,
+        "the skipped part is counted as a failed entry"
+    );
+}
+
+/// An OpenCode 1.1.x storage tree (`storage/session`, `message`, `part`)
+/// with a user part, a reply part and, when `hostile`, a sparse part file of
+/// more than a gibibyte between them. Returns the session file's path, the
+/// path a watcher is given.
+fn write_opencode_json_storage(root: &Path, hostile: bool) -> PathBuf {
+    let storage = root.join("storage");
+    let session_path = storage.join("session/global/ses_hostile.json");
+    let files = [
+        (
+            session_path.clone(),
+            r#"{"id":"ses_hostile","version":"1.1.23","projectID":"global","directory":"/work","time":{"created":1,"updated":3}}"#,
+        ),
+        (
+            storage.join("message/ses_hostile/msg_user.json"),
+            r#"{"id":"msg_user","sessionID":"ses_hostile","role":"user","time":{"created":1}}"#,
+        ),
+        (
+            storage.join("message/ses_hostile/msg_reply.json"),
+            r#"{"id":"msg_reply","sessionID":"ses_hostile","role":"assistant","time":{"created":2}}"#,
+        ),
+        (
+            storage.join("part/msg_user/prt_1.json"),
+            r#"{"id":"prt_1","sessionID":"ses_hostile","messageID":"msg_user","type":"text","text":"hello before"}"#,
+        ),
+        (
+            storage.join("part/msg_reply/prt_3.json"),
+            r#"{"id":"prt_3","sessionID":"ses_hostile","messageID":"msg_reply","type":"text","text":"after the hostile part"}"#,
+        ),
+    ];
+    for (path, json) in files {
+        create_parent(&path);
+        std::fs::write(&path, json).expect("write a storage file");
+    }
+    if hostile {
+        write_sparse_gibibyte(&storage.join("part/msg_reply/prt_2.json"));
+    }
+    session_path
+}
+
+/// An OpenCode 1.1.x store with a part file of more than a gibibyte: the
+/// file is not read, and is one failed entry however many passes over the
+/// tree meet it (a one-shot read makes two); the parts around it convert
+/// as without it.
+async fn opencode_json_file_case() {
+    let control_dir = TempDir::new().expect("temp dir");
+    let control_path = write_opencode_json_storage(control_dir.path(), false);
+    let control =
+        conversation(&read_all(Box::new(OpenCodeSessionWatcher::new(control_path))).await);
+    note!("control: {control:?}");
+    for text in ["hello before", "after the hostile part"] {
+        assert!(
+            control.iter().any(|entry| entry.contains(text)),
+            "the control converts {text:?}: {control:?}"
+        );
+    }
+
+    let hostile_dir = TempDir::new().expect("temp dir");
+    let hostile_path = write_opencode_json_storage(hostile_dir.path(), true);
+    let watcher = Box::new(OpenCodeSessionWatcher::new(hostile_path));
+    let failures = watcher.entry_parse_failures();
+    let hostile = conversation(&read_all(watcher).await);
+    // Memory first: a reader that loads the hostile value fails here, for
+    // that, whether or not it counts what it skips.
+    assert_memory_bounded("after reading the hostile store");
+    let failures = failures.expect("the OpenCode watcher counts the files it skips");
+    note!("hostile: {hostile:?}; failed entries: {}", failures.count());
+    assert_eq!(
+        hostile, control,
+        "the parts around the hostile one convert as without it"
+    );
+    assert_eq!(
+        failures.count(),
+        1,
+        "the skipped part file is one failed entry, however many passes meet it"
+    );
+}
+
+/// A Goose `sessions.db` with a user message, a reply and, when `hostile`, a
+/// message of [`HOSTILE_VALUE_BYTES`] between them.
+fn write_goose_store(path: &Path, hostile: bool) {
+    let conn = rusqlite::Connection::open(path).expect("create the store");
+    conn.execute_batch(
+        r#"CREATE TABLE sessions (id TEXT PRIMARY KEY, working_dir TEXT NOT NULL,
+                                  created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+           CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT NOT NULL,
+                                  role TEXT NOT NULL, created_timestamp INTEGER NOT NULL,
+                                  content_json TEXT NOT NULL);
+           INSERT INTO sessions VALUES ('hostile', '/work', '2026-08-01 12:00:00',
+                                        '2026-08-01 12:00:05');
+           INSERT INTO messages (session_id, role, created_timestamp, content_json) VALUES
+               ('hostile', 'user', 1, '[{"type":"text","text":"hello before"}]');
+           INSERT INTO messages (session_id, role, created_timestamp, content_json) VALUES
+               ('hostile', 'assistant', 3, '[{"type":"text","text":"after the hostile message"}]');"#,
+    )
+    .expect("create the store's rows");
+    if hostile {
+        conn.execute(
+            "INSERT INTO messages (session_id, role, created_timestamp, content_json) \
+             VALUES ('hostile', 'assistant', 2, zeroblob(?1))",
+            [HOSTILE_VALUE_BYTES],
+        )
+        .expect("insert the hostile message");
+    }
+}
+
+/// A Goose store with a message of 640 MiB: measured, never read, counted;
+/// the messages around it convert as without it.
+async fn goose_store_value_case() {
+    let control_dir = TempDir::new().expect("temp dir");
+    let control_path = control_dir.path().join("sessions.db");
+    write_goose_store(&control_path, false);
+    let control = conversation(&read_all(Box::new(GooseSessionWatcher::new(control_path))).await);
+    note!("control: {control:?}");
+    assert!(
+        control.iter().any(|entry| entry.contains("hello before")),
+        "{control:?}"
+    );
+
+    let hostile_dir = TempDir::new().expect("temp dir");
+    let hostile_path = hostile_dir.path().join("sessions.db");
+    write_goose_store(&hostile_path, true);
+    assert_memory_bounded("after writing the hostile store");
+    let watcher = Box::new(GooseSessionWatcher::new(hostile_path));
+    let failures = watcher
+        .entry_parse_failures()
+        .expect("the Goose watcher counts the entries it rejects");
+    let hostile = conversation(&read_all(watcher).await);
+    note!("hostile: {hostile:?}; failed entries: {}", failures.count());
+    assert_eq!(
+        hostile, control,
+        "the messages around the hostile one convert as without it"
+    );
+    assert!(
+        failures.count() >= 1,
+        "the skipped message is counted as a failed entry"
+    );
+}
+
+/// A Zed `threads.db` with a thread of 640 MiB beside two ordinary ones: the
+/// store lists in bounded memory, the ordinary threads read, and the
+/// hostile one is refused as too large, unread.
+fn zed_store_value_case() {
+    use crate::zed_session::{self, ZedError, fixture};
+
+    let dir = TempDir::new().expect("temp dir");
+    let db = fixture::write_first_schema_threads_db(&dir.path().join("threads"));
+    let ids: Vec<String> = zed_session::list_threads(&db)
+        .expect("list the ordinary store")
+        .into_iter()
+        .map(|listing| listing.id)
+        .collect();
+    assert!(!ids.is_empty(), "the fixture holds threads");
+    let conn = rusqlite::Connection::open(&db).expect("open the store");
+    conn.execute(
+        "INSERT INTO threads (id, summary, updated_at, data_type, data) \
+         VALUES ('hostile', 'Hostile', '2027-01-01T00:00:00Z', 'zstd', zeroblob(?1))",
+        [HOSTILE_VALUE_BYTES],
+    )
+    .expect("insert the hostile thread");
+    drop(conn);
+    assert_memory_bounded("after writing the hostile store");
+
+    let listed = zed_session::list_threads(&db).expect("list the hostile store");
+    note!("listed {} threads", listed.len());
+    assert_eq!(listed.len(), ids.len() + 1, "every thread is listed");
+    assert_memory_bounded("after listing");
+    for id in &ids {
+        let read = zed_session::read_session(&db, Some(id)).expect("an ordinary thread reads");
+        assert_eq!(&read.session_id, id);
+    }
+    match zed_session::read_session(&db, Some("hostile")) {
+        Err(ZedError::TooLarge { .. }) => {}
+        other => panic!("the hostile thread is refused as too large, not {other:?}"),
+    }
+}
+
+/// An `agy` conversation database with a user step, a reply and, when
+/// `hostile`, a step whose payload is [`HOSTILE_VALUE_BYTES`] between them.
+fn write_agy_store(path: &Path, hostile: bool) {
+    use crate::agy_session::trajectory::fixture::{
+        FixtureStep, source, status, step_type, write_database,
+    };
+    let user = FixtureStep {
+        step_type: step_type::USER_INPUT,
+        status: status::DONE,
+        source: source::USER_EXPLICIT,
+        user_query: Some("hello before".to_string()),
+        ..FixtureStep::default()
+    };
+    let reply = FixtureStep {
+        step_type: step_type::PLANNER_RESPONSE,
+        status: status::DONE,
+        source: source::MODEL,
+        planner: Some((
+            "after the hostile step".to_string(),
+            String::new(),
+            Vec::new(),
+        )),
+        ..FixtureStep::default()
+    };
+    write_database(path, "hostile", &[user, reply]);
+    let conn = rusqlite::Connection::open(path).expect("open the store");
+    // The reply moves to index 3, and the hostile step (if any) takes 2: its
+    // payload is the last value of its row (`step_format` stores no bytes).
+    conn.execute("UPDATE steps SET idx = 3 WHERE idx = 1", [])
+        .expect("move the reply");
+    if hostile {
+        conn.execute(
+            "INSERT INTO steps (idx, step_type, status, step_payload) VALUES (2, ?1, ?2, zeroblob(?3))",
+            rusqlite::params![step_type::PLANNER_RESPONSE, status::DONE, HOSTILE_VALUE_BYTES],
+        )
+        .expect("insert the hostile step");
+    }
+}
+
+/// An `agy` store with a step of 640 MiB: the step is measured, never read,
+/// and rendered from its plain columns; the steps around it convert as
+/// without it.
+async fn agy_store_value_case() {
+    let store = "conversations/0c0ffee0-0000-4000-8000-000000000681.db";
+    let control_dir = TempDir::new().expect("temp dir");
+    let control_path = control_dir.path().join(store);
+    write_agy_store(&control_path, false);
+    let control =
+        conversation(&read_all(Box::new(AntiGravitySessionWatcher::new(control_path))).await);
+    note!("control: {control:?}");
+    assert!(
+        control.iter().any(|entry| entry.contains("hello before")),
+        "{control:?}"
+    );
+
+    let hostile_dir = TempDir::new().expect("temp dir");
+    let hostile_path = hostile_dir.path().join(store);
+    write_agy_store(&hostile_path, true);
+    assert_memory_bounded("after writing the hostile store");
+    let hostile =
+        conversation(&read_all(Box::new(AntiGravitySessionWatcher::new(hostile_path))).await);
+    note!("hostile: {hostile:?}");
+    assert_subsequence(&control, &hostile);
+}
+
+/// A sparse file of more than a gibibyte at `path`, read by nothing here.
+fn write_sparse_gibibyte(path: &Path) {
+    create_parent(path);
+    let file = std::fs::File::create(path).expect("create the sparse file");
+    file.set_len(GIB + 1).expect("size the sparse file");
+}
+
+/// An IDE trajectory (`.pb`) of a gibibyte is refused, unread.
+fn agy_protobuf_file_case() {
+    let dir = TempDir::new().expect("temp dir");
+    let path = dir.path().join("conversations/0c0ffee0-0000-4000-8000-000000000681.pb");
+    write_sparse_gibibyte(&path);
+    let read = crate::agy_session::trajectory::read_protobuf(&path);
+    note!("read: {:?}", read.as_ref().map(|read| read.records.len()));
+    assert!(read.is_err(), "a trajectory of a gibibyte is refused");
+}
+
+/// A Copilot Chat session log (`chatSessions/<id>.jsonl`) and a flat session
+/// document (`.json`) of a gibibyte are refused, unread.
+fn copilot_chat_files_case() {
+    let dir = TempDir::new().expect("temp dir");
+    for name in ["hostile.jsonl", "hostile.json"] {
+        let path = dir.path().join("workspaceStorage/0123/chatSessions").join(name);
+        write_sparse_gibibyte(&path);
+        let read = crate::copilot_chat_session::read_document(&path);
+        note!("{name}: {:?}", read.as_ref().map(|(_, rejected)| *rejected));
+        assert!(read.is_err(), "{name}: a session of a gibibyte is refused");
+        assert_memory_bounded(name);
+    }
+}
+
+/// A Zed text thread (`conversations/<name>.zed.json`) of a gibibyte is
+/// refused, unread.
+fn zed_text_thread_file_case() {
+    let dir = TempDir::new().expect("temp dir");
+    let path = dir.path().join("zed/conversations/hostile - 1.zed.json");
+    write_sparse_gibibyte(&path);
+    let read = crate::zed_session::read_session(&path, None);
+    note!("read: {:?}", read.as_ref().map(|read| read.records.len()));
+    assert!(read.is_err(), "a text thread of a gibibyte is refused");
+}
+
+/// A valid line of about 30 MiB (under the per-line maximum) whose parse
+/// would take about a gibibyte, `[0,0,…]`: skipped unparsed and counted at
+/// its offset, and the records around it convert as without it.
+async fn dense_line_case(fixture: Fixture) {
+    let control_dir = TempDir::new().expect("temp dir");
+    let control_path = control_dir.path().join(fixture.relative_path);
+    write_records(&control_path, &fixture.records);
+    let control = conversation(&read_all((fixture.watcher)(control_path)).await);
+    note!("control: {control:?}");
+    assert!(
+        !control.is_empty(),
+        "the control converts to a conversation"
+    );
+
+    let mut dense = String::with_capacity(32 << 20);
+    dense.push_str(r#"{"type":"user","dense":["#);
+    const VALUES: usize = 16_000_000;
+    for index in 0..VALUES {
+        dense.push_str(if index + 1 < VALUES { "0," } else { "0" });
+    }
+    dense.push_str("]}");
+    assert!(
+        dense.len() < 32 << 20,
+        "the line is under the per-line maximum"
+    );
+    let mut records = fixture.records[..fixture.head].to_vec();
+    let dense_offset: u64 = records.iter().map(|record| record.len() as u64 + 1).sum();
+    records.push(dense);
+    records.extend(fixture.records[fixture.head..].iter().cloned());
+
+    let hostile_dir = TempDir::new().expect("temp dir");
+    let hostile_path = hostile_dir.path().join(fixture.relative_path);
+    write_records(&hostile_path, &records);
+    drop(records);
+    let watcher = (fixture.watcher)(hostile_path);
+    let failures = watcher
+        .entry_parse_failures()
+        .expect("every JSONL watcher counts the entries it rejects");
+    let hostile = conversation(&read_all(watcher).await);
+    note!("hostile: {hostile:?}");
+    assert_eq!(
+        hostile, control,
+        "the records around the costly line convert as without it"
+    );
+    let rejected = failures.offsets();
+    assert!(
+        rejected.contains(&dense_offset),
+        "the costly line at {dense_offset} is counted as a failed entry; counted {rejected:?}"
+    );
+}
+
+/// A session path that is a FIFO, or a symlink to the session, is not
+/// opened: a FIFO's open would block the watch for as long as no writer
+/// comes, and a symlink would read whatever it names. A watch of either
+/// ends when stopped, and reads nothing.
+async fn fifo_and_symlink_case() {
+    let dir = TempDir::new().expect("temp dir");
+    let fifo = dir.path().join("session-fifo.jsonl");
+    let fifo_c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).expect("a path");
+    // SAFETY: `fifo_c` is a NUL-terminated path.
+    assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0, "mkfifo");
+
+    let target = dir.path().join("elsewhere.jsonl");
+    write_records(&target, &gemini_fixture().records);
+    let link = dir.path().join("session-link.jsonl");
+    std::os::unix::fs::symlink(&target, &link).expect("symlink");
+
+    for path in [&fifo, &link] {
+        let mut watcher = GeminiSessionWatcher::new(path.clone());
+        let mut rx = watcher.start(false).await.expect("start the watch");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        watcher.stop().await.expect("stop the watch");
+        drop(watcher);
+        let mut seen = Vec::new();
+        let closed = tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(event) = rx.recv().await {
+                seen.push(event);
+            }
+        })
+        .await;
+        if closed.is_err() {
+            // Unblock an open stuck on the FIFO, so the case's process can
+            // end and report.
+            let _ = std::fs::OpenOptions::new().write(true).open(&fifo);
+            panic!("{}: the watch did not end once stopped", path.display());
+        }
+        let read = conversation(&seen);
+        note!("{}: {read:?}", path.display());
+        assert!(
+            read.is_empty(),
+            "{}: nothing is read through it",
+            path.display()
+        );
+    }
+}
+
+/// OpenCode's SQLite store with a part of 640 MiB.
+#[test]
+#[serial_test::parallel(env)]
+fn opencode_store_value_of_640_mib_is_not_read() {
+    run_in_child("opencode_store_value");
+}
+
+/// An OpenCode 1.1.x storage tree with a part file of a gibibyte.
+#[test]
+#[serial_test::parallel(env)]
+fn opencode_json_file_of_a_gibibyte_is_not_read() {
+    run_in_child("opencode_json_file");
+}
+
+/// Goose's `sessions.db` with a message of 640 MiB.
+#[test]
+#[serial_test::parallel(env)]
+fn goose_store_value_of_640_mib_is_not_read() {
+    run_in_child("goose_store_value");
+}
+
+/// Zed's `threads.db` with a thread of 640 MiB.
+#[test]
+#[serial_test::parallel(env)]
+fn zed_store_value_of_640_mib_is_not_read() {
+    run_in_child("zed_store_value");
+}
+
+/// An `agy` conversation database with a step of 640 MiB.
+#[test]
+#[serial_test::parallel(env)]
+fn agy_store_value_of_640_mib_is_not_read() {
+    run_in_child("agy_store_value");
+}
+
+/// An `agy` IDE trajectory (`.pb`) of a gibibyte.
+#[test]
+#[serial_test::parallel(env)]
+fn agy_protobuf_of_a_gibibyte_is_not_read() {
+    run_in_child("agy_protobuf_file");
+}
+
+/// Copilot Chat session files of a gibibyte.
+#[test]
+#[serial_test::parallel(env)]
+fn copilot_chat_files_of_a_gibibyte_are_not_read() {
+    run_in_child("copilot_chat_files");
+}
+
+/// A Zed text thread of a gibibyte.
+#[test]
+#[serial_test::parallel(env)]
+fn zed_text_thread_of_a_gibibyte_is_not_read() {
+    run_in_child("zed_text_thread_file");
+}
+
+/// A valid 30 MiB line that would take a gibibyte to parse.
+#[test]
+#[serial_test::parallel(env)]
+fn gemini_dense_line_is_not_parsed() {
+    run_in_child("gemini_dense_line");
+}
+
+/// A FIFO or a symlink as the session file.
+#[test]
+#[serial_test::parallel(env)]
+fn gemini_fifo_or_symlink_session_is_not_opened() {
+    run_in_child("gemini_fifo_and_symlink");
 }

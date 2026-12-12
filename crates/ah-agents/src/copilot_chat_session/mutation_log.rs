@@ -24,6 +24,13 @@
 
 use serde_json::Value;
 
+use crate::session_watchers::{JsonlFramingLimits, json_parse_cost};
+
+/// How far past an array's end a `set` may assign: the holes it leaves
+/// read back as null. VS Code assigns at or just past the end; a log that
+/// assigns further is damaged or hostile, and the entry is rejected.
+const MAX_ARRAY_GAP: usize = 1024;
+
 /// What [`replay`] made of a log.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReplayedLog {
@@ -57,11 +64,28 @@ pub fn replay(bytes: &[u8]) -> Result<ReplayedLog, ReplayError> {
     let mut state: Option<Value> = None;
     let mut entries = 0u64;
     let mut rejected = 0u64;
+    // The replay is bounded as a session watcher's read is (#681): a line
+    // longer than a record, or costlier to parse than a line may be, is
+    // rejected unparsed, and the lines applied may cost at most one line's
+    // parse budget in all ([`json_parse_cost`]), since the state they build
+    // is held whole; the lines past it are rejected.
+    let limits = JsonlFramingLimits::SESSION_WATCHERS;
+    let mut parsed = 0_u64;
     for line in bytes.split(|byte| *byte == b'\n') {
         if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
         entries += 1;
+        if line.len() > limits.max_line_bytes {
+            rejected += 1;
+            continue;
+        }
+        let cost = json_parse_cost(line, limits.max_parse_bytes);
+        if parsed.saturating_add(cost) > limits.max_parse_bytes {
+            rejected += 1;
+            continue;
+        }
+        parsed += cost;
         let Ok(entry) = serde_json::from_slice::<Value>(line) else {
             rejected += 1;
             continue;
@@ -162,6 +186,11 @@ fn set(state: &mut Value, path: &[Value], value: Option<Value>) -> bool {
             };
             // JavaScript assigns past the end by growing the array; a
             // deleted element reads back as `undefined`, kept here as null.
+            // An index far past the end (which the log, not VS Code, would
+            // hold) is rejected rather than grown to (#681).
+            if index > items.len().saturating_add(MAX_ARRAY_GAP) {
+                return false;
+            }
             if index >= items.len() {
                 items.resize(index + 1, Value::Null);
             }
@@ -263,6 +292,42 @@ mod tests {
         assert_eq!(replayed.state, json!({"requests": []}));
         assert_eq!(replayed.entries, 5);
         assert_eq!(replayed.rejected, 3);
+    }
+
+    /// A `set` far past an array's end (an index the log, not VS Code,
+    /// holds) is rejected, not grown to: growing an array to an index of a
+    /// trillion would ask for terabytes (#681). An assignment just past the
+    /// end still grows the array.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_set_far_past_an_arrays_end_is_rejected() {
+        let bytes = log(&[
+            json!({"kind": 0, "v": {"requests": [1]}}),
+            json!({"kind": 1, "k": ["requests", 1_000_000_000_000_u64], "v": 2}),
+            json!({"kind": 1, "k": ["requests", u64::MAX], "v": 2}),
+            json!({"kind": 1, "k": ["requests", 3], "v": 4}),
+        ]);
+        let replayed = replay(&bytes).expect("replay");
+        assert_eq!(replayed.state, json!({"requests": [1, null, null, 4]}));
+        assert_eq!(replayed.rejected, 2);
+    }
+
+    /// A log line costlier to parse than a session watcher allows a line is
+    /// rejected unparsed (#681), and the lines around it apply.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_costly_log_line_is_rejected_unparsed() {
+        let mut bytes = log(&[json!({"kind": 0, "v": {"requests": []}})]);
+        // About 1 GiB to parse, by the parse-cost estimate: rejected.
+        let dense = format!(
+            "{{\"kind\":1,\"k\":[\"x\"],\"v\":[{}0]}}\n",
+            "0,".repeat(8_000_000)
+        );
+        bytes.extend_from_slice(dense.as_bytes());
+        bytes.extend(log(&[json!({"kind": 1, "k": ["customTitle"], "v": "T"})]));
+        let replayed = replay(&bytes).expect("replay");
+        assert_eq!(replayed.state, json!({"requests": [], "customTitle": "T"}));
+        assert_eq!(replayed.rejected, 1);
     }
 
     #[test]
