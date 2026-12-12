@@ -568,9 +568,12 @@ Nim, Rust and TypeScript in this workspace meets one design three times.
   `<crate>/l10n/en/<namespace>.literals.ftl` and carries reworded translations with the
   `# fuzzy: was <key>` comment. A fuzzy entry is never shown (§ Catalog checker).
   The Rust scanner finds `t!`/`tn!` calls inside other macros' arguments too
-  (`format!`, `vec!`, at any depth), whose tokens `syn` does not parse. A call it cannot
-  reach (one inside an attribute such as `cfg_attr`) is an extraction error, so
-  `--check` never passes with a call missing from the catalog.
+  (`format!`, `vec!`, at any depth, and inside another call's arguments), whose tokens
+  `syn` does not parse. A call it cannot reach (one inside an attribute such as
+  `cfg_attr`) is an extraction error, and so is a literal call written inside a
+  `macro_rules!` body, whose expansions extraction does not see; a templated call there
+  (with `$` fragments) is not a message and is skipped. A message built at run time
+  rather than written as a `t!`/`tn!` literal is outside extraction altogether.
   `just l10n-xliff-export` and `l10n-xliff-import` exchange every catalog, PO and Fluent,
   as XLIFF 2 for translation tools.
 - **Which form where.** Extraction tasks wrap an existing English literal in `t!` or
