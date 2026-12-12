@@ -680,9 +680,9 @@ impl ZcodeAgent {
         let parent = path.parent().ok_or_else(|| {
             AgentError::ConfigurationError(format!("{path:?} has no parent directory"))
         })?;
-        let relative = parent.strip_prefix(home).map_err(|_| {
-            AgentError::ConfigurationError(format!("{path:?} is outside {home:?}"))
-        })?;
+        let relative = parent
+            .strip_prefix(home)
+            .map_err(|_| AgentError::ConfigurationError(format!("{path:?} is outside {home:?}")))?;
         let mut dir = home.to_path_buf();
         for component in relative.components() {
             dir.push(component);
@@ -718,7 +718,8 @@ impl ZcodeAgent {
             use std::os::unix::fs::PermissionsExt as _;
             builder.permissions(std::fs::Permissions::from_mode(0o600));
         }
-        let mut temp = builder.tempfile_in(parent).map_err(|e| failed("create a file in", parent, e))?;
+        let mut temp =
+            builder.tempfile_in(parent).map_err(|e| failed("create a file in", parent, e))?;
         temp.write_all(contents).map_err(|e| failed("write", temp.path(), e))?;
         temp.as_file().sync_all().map_err(|e| failed("sync", temp.path(), e))?;
         temp.persist(path).map_err(|e| failed("replace", path, e.error))?;

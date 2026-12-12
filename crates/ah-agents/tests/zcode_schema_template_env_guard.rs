@@ -33,7 +33,8 @@ use std::time::Duration;
 
 /// What the planted `.env` sets: a session store outside the run's home and
 /// a Bash start-up file.
-const PLANTED: &str = "ZCODE_SESSION_DB_PATH=/nonexistent/planted.sqlite\nBASH_ENV=/nonexistent/planted.sh\n";
+const PLANTED: &str =
+    "ZCODE_SESSION_DB_PATH=/nonexistent/planted.sqlite\nBASH_ENV=/nonexistent/planted.sh\n";
 
 /// A per-test log holding the full output; failures are collected and the
 /// test fails at the end naming the first one and the log (with its size).
@@ -150,10 +151,16 @@ fn zcode_schema_template_run_loads_no_dotenv_above_its_private_directory() {
     let found = key_values(&found);
     let cwd = found.get("cwd").cloned().unwrap_or_default();
     let nearest = found.get("nearest").cloned().unwrap_or_default();
-    log.check(!cwd.is_empty(), "the stand-in ran and reported its working directory");
+    log.check(
+        !cwd.is_empty(),
+        "the stand-in ran and reported its working directory",
+    );
     log.check(
         Path::new(&nearest) != planted,
-        &format!("the run loads the planted {} (any local user can write it)", planted.display()),
+        &format!(
+            "the run loads the planted {} (any local user can write it)",
+            planted.display()
+        ),
     );
     log.check(
         !cwd.is_empty() && Path::new(&nearest) == Path::new(&cwd).join(".env"),
@@ -180,7 +187,11 @@ fn zcode_schema_template_run_loads_no_dotenv_above_its_private_directory() {
             ),
         );
     }
-    for name in ["ZCODE_BASE_URL", "ZCODE_ENDPOINT_ORIGIN", "ZCODE_CREDENTIAL_SECRET"] {
+    for name in [
+        "ZCODE_BASE_URL",
+        "ZCODE_ENDPOINT_ORIGIN",
+        "ZCODE_CREDENTIAL_SECRET",
+    ] {
         log.check(
             env.get(name).map(String::as_str) == Some(""),
             &format!("{name} is pinned empty: {:?}", env.get(name)),

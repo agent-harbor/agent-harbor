@@ -159,8 +159,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let root = TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))
-            .expect("create the temporary root");
+        let root = TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).expect("create the temporary root");
         let home = root.path().join("home");
         let parent = root.path().join("parent");
         let repo = parent.join("repo");
@@ -618,9 +617,8 @@ async fn zcode_dotenv_defining_any_zcode_key_refuses_the_launch() {
 /// `ZCODE_*` keys were refused, and each of these launches was planned.
 #[tokio::test]
 async fn zcode_dotenv_defining_a_key_outside_the_launch_allowlist_refuses_the_launch() {
-    let log = TestLog::new(
-        "zcode_dotenv_defining_a_key_outside_the_launch_allowlist_refuses_the_launch",
-    );
+    let log =
+        TestLog::new("zcode_dotenv_defining_a_key_outside_the_launch_allowlist_refuses_the_launch");
     let layouts = [
         RefusingLayout::repository(
             "a Bash start-up file",

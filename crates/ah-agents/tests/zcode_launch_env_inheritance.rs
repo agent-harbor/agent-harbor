@@ -94,11 +94,8 @@ impl TestLog {
 fn stand_in(dir: &Path, out: &Path) -> PathBuf {
     use std::os::unix::fs::PermissionsExt as _;
     let script = dir.join("zcode");
-    std::fs::write(
-        &script,
-        format!("#!/bin/sh\nenv > '{}'\n", out.display()),
-    )
-    .expect("write the stand-in");
+    std::fs::write(&script, format!("#!/bin/sh\nenv > '{}'\n", out.display()))
+        .expect("write the stand-in");
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
         .expect("make the stand-in executable");
     script
@@ -169,7 +166,10 @@ async fn zcode_launch_inherits_only_the_allowlisted_environment() {
         {
             Ok(cmd) => cmd,
             Err(error) => {
-                log.check(false, &format!("{mode}: the launch must be planned: {error}"));
+                log.check(
+                    false,
+                    &format!("{mode}: the launch must be planned: {error}"),
+                );
                 continue;
             }
         };
@@ -180,7 +180,10 @@ async fn zcode_launch_inherits_only_the_allowlisted_environment() {
             .status()
             .await
             .expect("run the stand-in");
-        log.check(status.success(), &format!("{mode}: the stand-in exits 0 ({status})"));
+        log.check(
+            status.success(),
+            &format!("{mode}: the stand-in exits 0 ({status})"),
+        );
         let listing = std::fs::read_to_string(&out).unwrap_or_default();
         log.record(&format!("{mode}: environment"), &listing);
         let env = parse_env(&listing);
@@ -190,7 +193,10 @@ async fn zcode_launch_inherits_only_the_allowlisted_environment() {
                 &format!("{mode}: ZCode inherits the operator's {name}"),
             );
         }
-        log.check(env.contains_key("PATH"), &format!("{mode}: ZCode keeps PATH"));
+        log.check(
+            env.contains_key("PATH"),
+            &format!("{mode}: ZCode keeps PATH"),
+        );
         log.check(
             env.get("NO_COLOR").map(String::as_str) == Some("1"),
             &format!("{mode}: ZCode keeps the allowlisted NO_COLOR"),

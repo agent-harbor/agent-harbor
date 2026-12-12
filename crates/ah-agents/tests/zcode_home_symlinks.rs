@@ -182,10 +182,16 @@ async fn zcode_launch_never_writes_through_a_symbolic_link_in_its_home() {
         let planned = plan(fx.config()).await;
         log.record(case, &format!("{planned:?}"));
         match &planned {
-            Ok(()) => log.check(false, &format!("{case}: the launch was planned through {}", link.display())),
+            Ok(()) => log.check(
+                false,
+                &format!("{case}: the launch was planned through {}", link.display()),
+            ),
             Err(message) => log.check(
                 message.contains(&link.display().to_string()),
-                &format!("{case}: the refusal names the link {}: {message}", link.display()),
+                &format!(
+                    "{case}: the refusal names the link {}: {message}",
+                    link.display()
+                ),
             ),
         }
         if is_dir {
@@ -211,12 +217,17 @@ async fn zcode_launch_never_writes_through_a_symbolic_link_in_its_home() {
     let fx = Fixture::new();
     let planned = plan(fx.config()).await;
     log.record("clean home", &format!("{planned:?}"));
-    log.check(planned.is_ok(), &format!("a clean home launches: {planned:?}"));
+    log.check(
+        planned.is_ok(),
+        &format!("a clean home launches: {planned:?}"),
+    );
     for relative in [".zcode/cli/config.json", ".zcode/v2/provider_config.json"] {
         let path = fx.home.join(relative);
         let metadata = std::fs::symlink_metadata(&path);
         log.check(
-            metadata.as_ref().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o777 == 0o600),
+            metadata
+                .as_ref()
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o777 == 0o600),
             &format!("{relative} is a private regular file: {metadata:?}"),
         );
     }
@@ -224,6 +235,9 @@ async fn zcode_launch_never_writes_through_a_symbolic_link_in_its_home() {
         .into_iter()
         .filter(|path| path.to_string_lossy().contains(".ah-zcode-"))
         .collect();
-    log.check(leftovers.is_empty(), &format!("no temporary file is left: {leftovers:?}"));
+    log.check(
+        leftovers.is_empty(),
+        &format!("no temporary file is left: {leftovers:?}"),
+    );
     log.finish();
 }
