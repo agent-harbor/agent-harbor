@@ -6,7 +6,7 @@
   :recorded: 2026-12-12
   :observed_in: agent-harbor @ 185c8242c6
   :area: crates/ah-core/src/desktop_input/scope.rs (bind_target), crates/ah-core/src/control_plane_wire.rs (MintDesktopCapabilityRequest)
-  :spec: =specs/Computer-Use/Computer-Use.md= "Application scope enforcement", point 4
+  :spec: =specs/Computer-Use/Computer-Use.md= "Application scope enforcement", point 5
   :kind: gap
   :severity: low
   :source: the #515 session, 2026-12-12; accepted by its manager as failing closed
@@ -32,7 +32,7 @@
 
 * Expected
 
-  Point 4 of the spec section: the capability binds the endpoint. An agent
+  Point 5 of the spec section: the capability binds the endpoint. An agent
   that needs a named session should be able to have that session's endpoint
   bound, at the mint, by the daemon.
 
