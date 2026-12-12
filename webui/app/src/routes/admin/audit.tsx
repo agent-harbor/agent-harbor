@@ -14,13 +14,14 @@
  */
 
 import { Title } from '@solidjs/meta';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 
 import { AuditLogsPageView } from '../../pages/admin/AuditLogsPageView';
 
 export default function AuditLogsPage() {
   return (
     <>
-      <Title>Audit Logs - Agent Harbor Admin</Title>
+      <Title>{format(t`Audit Logs - Agent Harbor Admin`)}</Title>
       <AuditLogsPageView />
     </>
   );

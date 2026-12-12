@@ -30,6 +30,8 @@
 
 import { For, Show, splitProps, type JSX } from 'solid-js';
 
+import { format, t } from '@agent-harbor/webui-shared/l10n';
+
 import { useTheme } from '../../contexts/ThemeContext';
 import {
   resolveTheme,
@@ -55,16 +57,25 @@ interface ThemeChoice {
   inspiredBy?: string;
 }
 
-/** Every choice, in the order both lists show them. */
-export const THEME_CHOICES: readonly ThemeChoice[] = [
-  { value: 'system', label: SYSTEM_THEME_LABEL, name: SYSTEM_THEME_LABEL },
-  ...THEMES.map(theme => ({
-    value: theme.id,
-    label: themeLabel(theme),
-    name: theme.name,
-    ...('inspiredBy' in theme ? { inspiredBy: theme.inspiredBy } : {}),
-  })),
-];
+/**
+ * Every choice, in the order both lists show them. A function, not a module
+ * constant: the labels are read when a list renders, so they follow a locale
+ * change (specs/Localization.md § WebUI).
+ */
+export function themeChoices(): readonly ThemeChoice[] {
+  return [
+    { value: 'system', label: SYSTEM_THEME_LABEL, name: SYSTEM_THEME_LABEL },
+    ...THEMES.map(theme => ({
+      value: theme.id,
+      label: themeLabel(theme),
+      name: theme.name,
+      ...('inspiredBy' in theme ? { inspiredBy: theme.inspiredBy } : {}),
+    })),
+  ];
+}
+
+/** How many choices the lists show (the system choice plus one per theme). */
+export const THEME_CHOICE_COUNT = THEMES.length + 1;
 
 export type ThemeListLayout = 'menu' | 'page';
 
@@ -166,12 +177,20 @@ export function ThemeList(props: ThemeListProps) {
       }
       onKeyDown={onKeyDown}
     >
-      <For each={THEME_CHOICES}>
+      <For each={themeChoices()}>
         {choice => {
           const checked = () => selection() === choice.value;
           /** The meta text: the editor scheme, or for `system` the theme it shows now ("→ Graphite"). */
-          const meta = () =>
-            choice.value === 'system' ? `→ ${themeInfo(systemTheme()).name}` : choice.inspiredBy;
+          const meta = () => {
+            if (choice.value !== 'system') return choice.inspiredBy;
+            const name = themeInfo(systemTheme()).name;
+            return format(
+              t({
+                comment:
+                  'name: the theme the System setting shows now; the arrow reads "currently"',
+              })`→ ${name}`,
+            );
+          };
           return (
             <button
               type="button"
@@ -186,7 +205,7 @@ export function ThemeList(props: ThemeListProps) {
               class={
                 isMenu()
                   ? 'popup-item flex-col items-start gap-1 p-1.5'
-                  : `focus-visible-ring flex flex-col items-stretch overflow-hidden rounded-lg border text-left text-[13px] text-primary transition-colors ${
+                  : `focus-visible-ring flex flex-col items-stretch overflow-hidden rounded-lg border text-start text-[13px] text-primary transition-colors ${
                       checked()
                         ? 'border-brand-primary bg-[color-mix(in_oklab,var(--brand-primary)_12%,transparent)] shadow-[inset_0_0_0_1px_var(--brand-primary)]'
                         : 'border-bdr hover:bg-surface-hover'
@@ -217,7 +236,7 @@ export function ThemeList(props: ThemeListProps) {
                 </span>
                 <span class="truncate">{choice.name}</span>
                 <Show when={meta()}>
-                  <span class="popup-item-meta ml-auto truncate">{meta()}</span>
+                  <span class="popup-item-meta ms-auto truncate">{meta()}</span>
                 </Show>
               </span>
               <ThemePreview

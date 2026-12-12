@@ -19,6 +19,7 @@
  */
 
 import { createSignal } from 'solid-js';
+import { format, t, verbatim, type Msg } from '@agent-harbor/webui-shared/l10n';
 import type {
   InviteAcceptInvitation,
   InviteAcceptViewState,
@@ -71,7 +72,9 @@ export function createInviteAcceptPageVM(
 ): InviteAcceptPageVM {
   const hasToken = () => token() !== '';
   const [state, setState] = createSignal<InviteAcceptViewState>(hasToken() ? 'loading' : 'invalid');
-  const [message, setMessage] = createSignal('');
+  // The status line as a message, formatted when read so a locale change
+  // re-renders it; server-provided text is carried verbatim.
+  const [message, setMessage] = createSignal<Msg>(verbatim(''));
   const [needsAccount, setNeedsAccount] = createSignal(false);
   const [details, setDetails] = createSignal<InvitationDetails | null>(null);
   const [signedInEmail, setSignedInEmail] = createSignal<string | null>(null);
@@ -86,7 +89,7 @@ export function createInviteAcceptPageVM(
 
   return {
     state,
-    message,
+    message: () => format(message()),
     needsAccount,
     hasToken,
     signedInEmail,
@@ -157,12 +160,15 @@ export function createInviteAcceptPageVM(
       // Accept is offered only in `idle` (the View draws no Accept elsewhere).
       if (state() !== 'idle') return;
       setState('submitting');
-      setMessage('');
+      setMessage(verbatim(''));
       setNeedsAccount(false);
       const next = await services.acceptInvitation(token());
       if (next.status === 'success') {
         setState('success');
-        setMessage(next.result?.message || 'Invitation accepted. Welcome to the team!');
+        const serverMessage = next.result?.message;
+        setMessage(
+          serverMessage ? verbatim(serverMessage) : t`Invitation accepted. Welcome to the team!`,
+        );
         // Land on the dashboard once membership is established.
         navigate('/', { replace: true });
         return;
@@ -178,17 +184,17 @@ export function createInviteAcceptPageVM(
           return;
         }
       }
-      const error =
-        next.serverError || next.fieldErrors['token'] || 'Could not accept the invitation.';
+      // The server's reason is data (shown as sent); only the fallback is product text.
+      const serverError = next.serverError || next.fieldErrors['token'];
       setState('error');
-      setMessage(error);
+      setMessage(serverError ? verbatim(serverError) : t`Could not accept the invitation.`);
       // The backend asks unauthenticated/new users to create an account first.
-      setNeedsAccount(/create an account/i.test(error));
+      setNeedsAccount(!!serverError && /create an account/i.test(serverError));
     },
     switchAccount: async () => {
       if (state() !== 'other-account') return;
       setState('switching');
-      setMessage('');
+      setMessage(verbatim(''));
       if (await services.signOut()) {
         leave(switchAccountHref());
         return;
@@ -196,8 +202,13 @@ export function createInviteAcceptPageVM(
       // The session may still be live: stay, and say so, rather than show a
       // sign-in page over it.
       setState('other-account');
+      const email = signedInEmail();
       setMessage(
-        `Could not sign out of ${signedInEmail() ?? 'this account'}. Check your connection and try again.`,
+        email !== null
+          ? t({
+              comment: 'email is the address of the account that is currently signed in.',
+            })`Could not sign out of ${email}. Check your connection and try again.`
+          : t`Could not sign out of this account. Check your connection and try again.`,
       );
     },
   };

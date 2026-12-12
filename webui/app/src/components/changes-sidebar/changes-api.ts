@@ -12,6 +12,7 @@
 
 import { SESSION_CHANGES_PATH } from './changes-config.js';
 import { createHttpUiActionsApi, type UiActionsApi } from './ui-actions.js';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 
 export type AreqStage =
   | 'proposed'
@@ -336,11 +337,17 @@ export function createHttpChangesApi(options?: {
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
     });
     if (!response.ok) {
+      const status = response.status;
       throw new ChangesApiError(
-        response.status,
-        `${method} ${path} failed with ${response.status}`,
+        status,
+        format(
+          t({
+            comment: 'method: an HTTP method; path: a REST route; status: an HTTP status code',
+          })`${method} ${path} failed with ${status}`,
+        ),
       );
     }
+
     return (await response.json()) as T;
   }
 

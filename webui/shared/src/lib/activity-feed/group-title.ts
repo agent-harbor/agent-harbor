@@ -23,6 +23,7 @@
  * Pure: the same members give the same ladder.
  */
 
+import { format, t, tn } from '../../l10n';
 import { workKindOf, type WorkKind } from './gui-styles.js';
 import { splitCommand, type FeedItem } from './feed-items.js';
 
@@ -48,21 +49,25 @@ const MAX_NAMES = 6;
 /** At most this many full command lines are listed (more go straight to names). */
 const MAX_COMMANDS = 3;
 
-const VERB: Record<WorkKind, string> = {
-  read: 'read',
-  edit: 'edited',
-  search: 'searched',
-  command: 'ran',
-  tool: 'used',
-};
-
-const NOUN: Record<WorkKind, [one: string, many: string]> = {
-  read: ['file', 'files'],
-  edit: ['file', 'files'],
-  search: ['pattern', 'patterns'],
-  command: ['command', 'commands'],
-  tool: ['tool', 'tools'],
-};
+/**
+ * Each kind's verb, lower case, in the current locale. A title is the verbs
+ * and their lists joined by `, ` (`Read a.rs, edited b.rs`), its first
+ * letter capitalized.
+ */
+function verbOf(kind: WorkKind): string {
+  switch (kind) {
+    case 'read':
+      return format(t({ ctx: 'run title verb, before the files read' })`read`);
+    case 'edit':
+      return format(t({ ctx: 'run title verb, before the files edited' })`edited`);
+    case 'search':
+      return format(t({ ctx: 'run title verb, before the patterns searched' })`searched`);
+    case 'command':
+      return format(t({ ctx: 'run title verb, before the commands run' })`ran`);
+    case 'tool':
+      return format(t({ ctx: 'run title verb, before the tools used' })`used`);
+  }
+}
 
 const baseName = (path: string) => path.split('/').pop() || path;
 
@@ -109,18 +114,32 @@ function nameLadder(names: string[], kind: WorkKind, calls: number): TitlePart[]
     if (k < n) parts.push({ text: `+${n - k}` });
     out.push(parts);
   }
-  out.push([{ text: count(kind, calls) }]);
+  out.push([{ text: countText(kind, calls) }]);
   return out;
 }
 
-function count(kind: WorkKind, n: number): string {
-  const [one, many] = NOUN[kind];
-  return `${n} ${n === 1 ? one : many}`;
+/** A kind's count, as it follows its verb (`3 files`, `2 commands`). */
+function countText(kind: WorkKind, n: number): string {
+  const count = n;
+  switch (kind) {
+    case 'read':
+      return format(tn('{$count} file', '{$count} files', { count }, { ctx: 'after "read"' }));
+    case 'edit':
+      return format(tn('{$count} file', '{$count} files', { count }, { ctx: 'after "edited"' }));
+    case 'search':
+      return format(
+        tn('{$count} pattern', '{$count} patterns', { count }, { ctx: 'after "searched"' }),
+      );
+    case 'command':
+      return format(tn('{$count} command', '{$count} commands', { count }, { ctx: 'after "ran"' }));
+    case 'tool':
+      return format(tn('{$count} tool', '{$count} tools', { count }, { ctx: 'after "used"' }));
+  }
 }
 
 /** One kind's segments, most detailed first. */
 function kindLadder(kind: WorkKind, calls: FeedItem[]): TitleSegment[] {
-  const verb = VERB[kind];
+  const verb = verbOf(kind);
   const seg = (parts: TitlePart[]): TitleSegment => ({ kind, verb, parts });
   switch (kind) {
     case 'read':

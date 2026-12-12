@@ -37,6 +37,13 @@ import {
 } from '../../lib/history-query-edit.js';
 // The sidebars' one card surface (raised above the section, never sunken).
 import { SESSION_CARD_SURFACE } from '../task-feed/session/SessionCardView.js';
+import { format, t } from '../../l10n';
+
+/** "Advanced search": the panel's name and the search box's toggle (HistorySearch). */
+export const advancedSearchLabel = (): string => format(t`Advanced search`);
+
+/** A list of the panel with no values yet. */
+const noValuesText = (): string => format(t`No values yet`);
 
 export interface HistoryAdvancedSearchPanelProps {
   id?: string;
@@ -109,7 +116,7 @@ export const ADVANCED_PANEL_FRAME = `space-y-2.5 rounded-lg border ${SESSION_CAR
 
 /** A list with no values yet, and a value's count: sans, 12 and 11 px (WUI-HF-2/3). */
 const PANEL_EMPTY = 'text-xs text-muted';
-const PANEL_COUNT = 'ml-auto flex-shrink-0 text-[11px] text-muted tabular-nums';
+const PANEL_COUNT = 'ms-auto flex-shrink-0 text-[11px] text-muted tabular-nums';
 
 export function AdvancedPanelSection(props: { title: string; children: JSX.Element }): JSX.Element {
   return (
@@ -160,7 +167,7 @@ export function AdvancedPanelClear(props: {
       onClick={() => props.onClick()}
       class="btn btn-secondary btn-sm w-full"
     >
-      Clear filters
+      {format(t`Clear filters`)}
     </button>
   );
 }
@@ -172,7 +179,10 @@ function CheckList(props: {
   onToggle: (value: string, selected: boolean) => void;
 }): JSX.Element {
   return (
-    <Show when={props.options.length > 0} fallback={<div class={PANEL_EMPTY}>No values yet</div>}>
+    <Show
+      when={props.options.length > 0}
+      fallback={<div class={PANEL_EMPTY}>{noValuesText()}</div>}
+    >
       <div class="max-h-28 space-y-0.5 overflow-y-auto">
         <For each={props.options}>
           {option => (
@@ -237,8 +247,16 @@ export function HistoryAdvancedSearchPanel(props: HistoryAdvancedSearchPanelProp
       <button
         type="button"
         aria-pressed={active()}
-        aria-label={`${state === 'include' ? 'Include' : 'Exclude'} ${provider}`}
-        title={state === 'include' ? 'Include' : 'Exclude'}
+        aria-label={
+          state === 'include'
+            ? format(t({ comment: 'provider: the agent provider name' })`Include ${provider}`)
+            : format(t({ comment: 'provider: the agent provider name' })`Exclude ${provider}`)
+        }
+        title={
+          state === 'include'
+            ? format(t({ ctx: 'verb' })`Include`)
+            : format(t({ ctx: 'verb' })`Exclude`)
+        }
         data-testid={`history-panel-provider-${state}-${provider}`}
         onClick={() => edit(f => setHistoryProviderState(f, provider, active() ? 'none' : state))}
         class={`flex h-6 w-6 flex-none items-center justify-center rounded-md border text-xs font-semibold transition-colors ${
@@ -283,15 +301,16 @@ export function HistoryAdvancedSearchPanel(props: HistoryAdvancedSearchPanelProp
       class={ADVANCED_PANEL_FRAME}
       data-testid="history-advanced-panel"
       role="region"
-      aria-label="Advanced search"
+      aria-label={advancedSearchLabel()}
     >
-      <AdvancedPanelSection title="Kind">
+      <AdvancedPanelSection title={format(t({ ctx: 'history filter' })`Kind`)}>
         <AdvancedPanelSegmented
-          name="kind"
+          name={format(t({ ctx: 'history filter' })`kind`)}
+          testIdPrefix="history-panel-kind"
           options={[
-            { value: 'any', label: 'Any' },
-            { value: 'coding', label: 'Coding' },
-            { value: 'chat', label: 'Chat' },
+            { value: 'any', label: format(t({ ctx: 'filter value' })`Any`) },
+            { value: 'coding', label: format(t({ ctx: 'history kind' })`Coding`) },
+            { value: 'chat', label: format(t({ ctx: 'history kind' })`Chat`) },
           ]}
           selected={filters().kind.length === 1 ? (filters().kind[0] ?? 'any') : 'any'}
           onSelect={v =>
@@ -301,13 +320,14 @@ export function HistoryAdvancedSearchPanel(props: HistoryAdvancedSearchPanelProp
           }
         />
       </AdvancedPanelSection>
-      <AdvancedPanelSection title="Origin">
+      <AdvancedPanelSection title={format(t({ ctx: 'history filter' })`Origin`)}>
         <AdvancedPanelSegmented
-          name="origin"
+          name={format(t({ ctx: 'history filter' })`origin`)}
+          testIdPrefix="history-panel-origin"
           options={[
-            { value: 'any', label: 'Any' },
-            { value: 'human', label: 'Human' },
-            { value: 'ask', label: 'Ask' },
+            { value: 'any', label: format(t({ ctx: 'filter value' })`Any`) },
+            { value: 'human', label: format(t({ ctx: 'history origin' })`Human`) },
+            { value: 'ask', label: format(t({ ctx: 'history origin' })`Ask`) },
           ]}
           selected={filters().origin.length === 1 ? (filters().origin[0] ?? 'any') : 'any'}
           onSelect={v =>
@@ -317,8 +337,11 @@ export function HistoryAdvancedSearchPanel(props: HistoryAdvancedSearchPanelProp
           }
         />
       </AdvancedPanelSection>
-      <AdvancedPanelSection title="Provider">
-        <Show when={providers().length > 0} fallback={<div class={PANEL_EMPTY}>No values yet</div>}>
+      <AdvancedPanelSection title={format(t({ ctx: 'history filter' })`Provider`)}>
+        <Show
+          when={providers().length > 0}
+          fallback={<div class={PANEL_EMPTY}>{noValuesText()}</div>}
+        >
           <div class="max-h-28 space-y-0.5 overflow-y-auto">
             <For each={providers()}>
               {provider => (
@@ -339,7 +362,7 @@ export function HistoryAdvancedSearchPanel(props: HistoryAdvancedSearchPanelProp
           </div>
         </Show>
       </AdvancedPanelSection>
-      <AdvancedPanelSection title="Account">
+      <AdvancedPanelSection title={format(t({ ctx: 'history filter' })`Account`)}>
         <CheckList
           name="account"
           options={accounts()}
@@ -347,7 +370,7 @@ export function HistoryAdvancedSearchPanel(props: HistoryAdvancedSearchPanelProp
           onToggle={(v, on) => edit(f => toggleHistoryFilterValue(f.account, v, on, true))}
         />
       </AdvancedPanelSection>
-      <AdvancedPanelSection title="Profile">
+      <AdvancedPanelSection title={format(t({ ctx: 'history filter' })`Profile`)}>
         <CheckList
           name="profile"
           options={profiles()}
@@ -355,7 +378,7 @@ export function HistoryAdvancedSearchPanel(props: HistoryAdvancedSearchPanelProp
           onToggle={(v, on) => edit(f => toggleHistoryFilterValue(f.profile, v, on, true))}
         />
       </AdvancedPanelSection>
-      <AdvancedPanelSection title="Model">
+      <AdvancedPanelSection title={format(t({ ctx: 'history filter' })`Model`)}>
         <CheckList
           name="model"
           options={models()}
@@ -363,18 +386,18 @@ export function HistoryAdvancedSearchPanel(props: HistoryAdvancedSearchPanelProp
           onToggle={(v, on) => edit(f => toggleHistoryFilterValue(f.model, v, on))}
         />
       </AdvancedPanelSection>
-      <AdvancedPanelSection title="Updated">
+      <AdvancedPanelSection title={format(t({ ctx: 'history filter' })`Updated`)}>
         <div class="flex gap-2">
-          {dateField('after', 'On or after')}
-          {dateField('before', 'Before')}
+          {dateField('after', format(t`On or after`))}
+          {dateField('before', format(t({ ctx: 'date bound' })`Before`))}
         </div>
       </AdvancedPanelSection>
-      <AdvancedPanelSection title="Has">
+      <AdvancedPanelSection title={format(t({ ctx: 'history filter' })`Has`)}>
         <CheckList
           name="has"
           options={[
-            { value: 'citations', label: 'Citations' },
-            { value: 'attachments', label: 'Attachments' },
+            { value: 'citations', label: format(t`Citations`) },
+            { value: 'attachments', label: format(t`Attachments`) },
           ]}
           isSelected={v => (filters().has as string[]).includes(v)}
           onToggle={(v, on) => edit(f => toggleHistoryFilterValue(f.has as string[], v, on))}
@@ -383,7 +406,9 @@ export function HistoryAdvancedSearchPanel(props: HistoryAdvancedSearchPanelProp
       {/* One rule in both sidebars' panels: Clear is disabled while no filter is set. */}
       <AdvancedPanelClear
         testId="history-panel-clear"
-        disabled={parseHistoryQuery(props.value, options()).terms.every(t => t.type === 'text')}
+        disabled={parseHistoryQuery(props.value, options()).terms.every(
+          term => term.type === 'text',
+        )}
         onClick={() => props.onChange(clearHistoryQueryFilters(props.value, options()))}
       />
     </div>

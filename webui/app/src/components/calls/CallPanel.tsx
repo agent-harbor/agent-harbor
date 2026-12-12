@@ -19,11 +19,14 @@
 
 import { For, Show, type JSX } from 'solid-js';
 
+import { format, t, verbatim, type Msg } from '@agent-harbor/webui-shared/l10n';
+
 import {
   callStateLabel,
   endedReasonText,
   formatElapsed,
   type CallAssistantRow,
+  type CallTiming,
   type CallVM,
 } from '../../lib/voice/calls/call';
 import {
@@ -38,32 +41,82 @@ import { VerdictCard, orderVerdicts } from './VerdictCard';
 /** The microphone as the call panel shows it: always visible (WCALL-AREQ4). */
 export type CallMicrophoneState = 'live' | 'muted' | 'unavailable';
 
-export const MICROPHONE_LABEL: Record<CallMicrophoneState, string> = {
-  live: 'Microphone on',
-  muted: 'Microphone muted',
-  unavailable: 'No microphone',
+export const MICROPHONE_LABEL: Record<CallMicrophoneState, Msg> = {
+  live: t`Microphone on`,
+  muted: t`Microphone muted`,
+  unavailable: t`No microphone`,
 };
 
 const button =
   'inline-flex h-8 items-center gap-1.5 rounded-md px-3 text-[13px] font-semibold focus-ring disabled:cursor-not-allowed disabled:opacity-50';
 
 /** What the assistant's row says about its outcome. */
-function assistantOutcome(row: CallAssistantRow): string {
-  const secs = row.secs === undefined ? '' : ` (${row.secs.toFixed(1)} s)`;
+function assistantOutcome(row: CallAssistantRow): Msg {
+  // The time the assistant took, in seconds with one decimal, when the hub sent it.
+  const secs = row.secs === undefined ? undefined : row.secs.toFixed(1);
   switch (row.state) {
     case 'asked':
-      return 'Looking…';
+      return t`Looking…`;
     case 'finding':
-      return `Found${secs}`;
+      return secs === undefined
+        ? t({ ctx: 'call assistant outcome' })`Found`
+        : t({ comment: 'secs: seconds the lookup took' })`Found (${secs} s)`;
     case 'reported':
-      return `Told the call${secs}`;
+      return secs === undefined
+        ? t`Told the call`
+        : t({ comment: 'secs: seconds the lookup took' })`Told the call (${secs} s)`;
     case 'nothing':
-      return `Nothing found${secs}`;
+      return secs === undefined
+        ? t`Nothing found`
+        : t({ comment: 'secs: seconds the lookup took' })`Nothing found (${secs} s)`;
     case 'dropped':
-      return `Dropped: the conversation moved on${secs}`;
+      return secs === undefined
+        ? t`Dropped: the conversation moved on`
+        : t({
+            comment: 'secs: seconds the lookup took',
+          })`Dropped: the conversation moved on (${secs} s)`;
     case 'failed':
-      return `Failed${secs}`;
+      return secs === undefined
+        ? t({ ctx: 'call assistant outcome' })`Failed`
+        : t({ comment: 'secs: seconds the lookup took' })`Failed (${secs} s)`;
   }
+}
+
+/** One timing row: the turn, the hub's measure name (data), the seconds, and whether prepared. */
+function timingLine(timing: CallTiming): Msg {
+  const turn = timing.turn;
+  // The hub's measure identifier (`first_audio`), shown as data.
+  const what = timing.what.replace('_', ' ');
+  const secs = timing.secs.toFixed(2);
+  if (timing.prepared === undefined)
+    return t({
+      comment: 'what is the hub measure name, e.g. first audio',
+    })`Turn ${turn}, ${what}: ${secs} s`;
+  return timing.prepared
+    ? t({
+        comment: 'what is the hub measure name, e.g. first audio',
+      })`Turn ${turn}, ${what}: ${secs} s (prepared)`
+    : t({
+        comment: 'what is the hub measure name, e.g. first audio',
+      })`Turn ${turn}, ${what}: ${secs} s (not prepared)`;
+}
+
+/** The accessible name of the panel and the bar: the call's title. */
+function callRegionLabel(vm: CallVM): string {
+  const title = vm.title;
+  return format(t({ comment: 'title is the call title the agent wrote' })`Call: ${title}`);
+}
+
+function couldNotAnswerVerdict(message: string): Msg {
+  return t({ comment: 'message is the server error' })`Could not answer the verdict: ${message}`;
+}
+
+function couldNotHangUp(message: string): Msg {
+  return t({ comment: 'message is the server error' })`Could not hang up: ${message}`;
+}
+
+function readBackLine(text: string): Msg {
+  return t({ comment: 'text is what the talker read back to the user' })`Read back: ${text}`;
 }
 
 function HangUpButton(props: { vm: CallVM }): JSX.Element {
@@ -75,7 +128,7 @@ function HangUpButton(props: { vm: CallVM }): JSX.Element {
       onClick={() => void props.vm.hangUp()}
       data-testid="call-hang-up"
     >
-      Hang up
+      {format(t`Hang up`)}
     </button>
   );
 }
@@ -87,7 +140,7 @@ function MicrophoneState(props: { state: CallMicrophoneState }): JSX.Element {
       data-testid="call-microphone"
       data-microphone={props.state}
     >
-      {MICROPHONE_LABEL[props.state]}
+      {format(MICROPHONE_LABEL[props.state])}
     </span>
   );
 }
@@ -114,7 +167,7 @@ function ActivationControls(props: { activation: CallActivation }): JSX.Element 
   return (
     <div class="flex flex-wrap items-center gap-2" data-testid="call-activation">
       <label class="text-xs text-secondary">
-        Microphone:{' '}
+        {format(t({ ctx: 'activation mode label' })`Microphone:`)}{' '}
         <select
           class="rounded-md border border-default bg-surface-page px-1 text-xs text-primary"
           value={a().mode()}
@@ -122,7 +175,7 @@ function ActivationControls(props: { activation: CallActivation }): JSX.Element 
           data-testid="call-activation-mode"
         >
           <For each={CALL_ACTIVATION_MODES}>
-            {choice => <option value={choice.mode}>{choice.label}</option>}
+            {choice => <option value={choice.mode}>{format(choice.label)}</option>}
           </For>
         </select>
       </label>
@@ -143,7 +196,11 @@ function ActivationControls(props: { activation: CallActivation }): JSX.Element 
           }}
           data-testid="call-talk"
         >
-          {a().mode() === 'hold' ? 'Hold to talk' : a().talking() ? 'Stop talking' : 'Talk'}
+          {a().mode() === 'hold'
+            ? format(t`Hold to talk`)
+            : a().talking()
+              ? format(t`Stop talking`)
+              : format(t({ ctx: 'verb' })`Talk`)}
         </button>
       </Show>
     </div>
@@ -162,12 +219,14 @@ function ActivationControls(props: { activation: CallActivation }): JSX.Element 
 function VerdictReview(props: { vm: CallVM }): JSX.Element {
   return (
     <section class="space-y-2" data-testid="call-verdicts">
-      <h3 class="text-[11px] font-semibold uppercase tracking-wide text-secondary">Verdict</h3>
+      <h3 class="text-[11px] font-semibold uppercase tracking-wide text-secondary">
+        {format(t({ ctx: 'call heading' })`Verdict`)}
+      </h3>
       <Show
         when={props.vm.verdicts().length > 0}
         fallback={
           <p class="text-xs text-secondary" aria-live="polite" data-testid="call-verdict-writing">
-            Writing the verdict…
+            {format(t`Writing the verdict…`)}
           </p>
         }
       >
@@ -186,7 +245,7 @@ function VerdictReview(props: { vm: CallVM }): JSX.Element {
       <Show when={props.vm.verdictError()}>
         {message => (
           <p class="text-xs text-status-error" role="alert" data-testid="call-verdict-error">
-            Could not answer the verdict: {message()}
+            {format(couldNotAnswerVerdict(message()))}
           </p>
         )}
       </Show>
@@ -199,7 +258,7 @@ export function CallPanel(props: CallPanelProps): JSX.Element {
   return (
     <section
       class="flex h-full min-h-0 flex-col gap-3 overflow-y-auto bg-surface-page p-3"
-      aria-label={`Call: ${props.vm.title}`}
+      aria-label={callRegionLabel(props.vm)}
       data-testid="call-panel"
       // Back collapses the panel into the call bar; it never hangs up and
       // never confirms (WCALL-AREQ10).
@@ -213,7 +272,9 @@ export function CallPanel(props: CallPanelProps): JSX.Element {
     >
       <header class="flex flex-wrap items-center gap-2">
         <div class="min-w-0 flex-1">
-          <h2 class="truncate text-sm font-semibold text-primary">{props.vm.title}</h2>
+          <h2 class="truncate text-sm font-semibold text-primary" dir="auto">
+            {props.vm.title}
+          </h2>
           <p class="text-xs text-secondary" aria-live="polite" data-testid="call-state">
             {callStateLabel(props.vm.state())} · {formatElapsed(props.vm.elapsedSecs())}
           </p>
@@ -227,7 +288,7 @@ export function CallPanel(props: CallPanelProps): JSX.Element {
               onClick={() => collapse()()}
               data-testid="call-collapse"
             >
-              Collapse
+              {format(t`Collapse`)}
             </button>
           )}
         </Show>
@@ -241,7 +302,7 @@ export function CallPanel(props: CallPanelProps): JSX.Element {
       <Show when={props.vm.hangUpError()}>
         {message => (
           <p class="text-xs text-status-error" role="alert" data-testid="call-hang-up-error">
-            Could not hang up: {message()}
+            {format(couldNotHangUp(message()))}
           </p>
         )}
       </Show>
@@ -259,13 +320,17 @@ export function CallPanel(props: CallPanelProps): JSX.Element {
       <Show when={props.brief}>
         {brief => (
           <section data-testid="call-brief">
-            <h3 class="text-[11px] font-semibold uppercase tracking-wide text-secondary">Brief</h3>
-            <p class="whitespace-pre-line text-[13px] text-primary">{brief()}</p>
+            <h3 class="text-[11px] font-semibold uppercase tracking-wide text-secondary">
+              {format(t({ ctx: 'call heading' })`Brief`)}
+            </h3>
+            <p class="whitespace-pre-line text-[13px] text-primary" dir="auto">
+              {brief()}
+            </p>
             <Show when={(props.facts ?? []).length > 0}>
               <details class="mt-1 text-[13px]" data-testid="call-facts">
-                <summary class="cursor-pointer text-secondary">Facts</summary>
-                <ul class="list-disc pl-5 text-primary">
-                  <For each={props.facts}>{fact => <li>{fact}</li>}</For>
+                <summary class="cursor-pointer text-secondary">{format(t`Facts`)}</summary>
+                <ul class="list-disc ps-5 text-primary">
+                  <For each={props.facts}>{fact => <li dir="auto">{fact}</li>}</For>
                 </ul>
               </details>
             </Show>
@@ -275,18 +340,22 @@ export function CallPanel(props: CallPanelProps): JSX.Element {
 
       <section data-testid="call-transcript">
         <h3 class="text-[11px] font-semibold uppercase tracking-wide text-secondary">
-          Conversation
+          {format(t({ ctx: 'call heading' })`Conversation`)}
         </h3>
         <ol class="space-y-1 text-[13px]">
           <For each={props.vm.transcript()}>
             {line => (
               <li data-role={line.role} data-testid="call-transcript-line">
                 <span class="font-medium text-secondary">
-                  {line.role === 'user' ? 'You' : 'Agent Harbor'}:{' '}
+                  {line.role === 'user'
+                    ? format(t({ ctx: 'transcript speaker' })`You:`)
+                    : `${format(verbatim('Agent Harbor'))}:`}{' '}
                 </span>
-                <span class="text-primary">{line.text}</span>
+                <span class="text-primary" dir="auto">
+                  {line.text}
+                </span>
                 <Show when={line.interrupted}>
-                  <span class="text-xs text-muted"> (interrupted)</span>
+                  <span class="text-xs text-muted"> {format(t`(interrupted)`)}</span>
                 </Show>
               </li>
             )}
@@ -297,18 +366,22 @@ export function CallPanel(props: CallPanelProps): JSX.Element {
       <Show when={props.vm.assistant().length > 0}>
         <section data-testid="call-assistant">
           <h3 class="text-[11px] font-semibold uppercase tracking-wide text-secondary">
-            Looked up during the call
+            {format(t`Looked up during the call`)}
           </h3>
           <ol class="space-y-2 text-[13px]">
             <For each={props.vm.assistant()}>
               {row => (
                 <li data-state={row.state} data-testid="call-assistant-row">
                   <Show when={row.question}>
-                    <p class="text-secondary">{row.question}</p>
+                    <p class="text-secondary" dir="auto">
+                      {row.question}
+                    </p>
                   </Show>
-                  <p class="text-xs text-muted">{assistantOutcome(row)}</p>
+                  <p class="text-xs text-muted">{format(assistantOutcome(row))}</p>
                   <Show when={row.text}>
-                    <p class="text-primary">{row.text}</p>
+                    <p class="text-primary" dir="auto">
+                      {row.text}
+                    </p>
                   </Show>
                 </li>
               )}
@@ -320,7 +393,7 @@ export function CallPanel(props: CallPanelProps): JSX.Element {
       <Show when={props.vm.readbacks().length > 0 || props.vm.decisions().length > 0}>
         <section data-testid="call-decisions">
           <h3 class="text-[11px] font-semibold uppercase tracking-wide text-secondary">
-            Decisions
+            {format(t({ ctx: 'call heading' })`Decisions`)}
           </h3>
           <ul class="space-y-1 text-[13px]">
             <For
@@ -334,14 +407,14 @@ export function CallPanel(props: CallPanelProps): JSX.Element {
                 )}
             >
               {readback => (
-                <li class="text-secondary" data-testid="call-readback">
-                  Read back: {readback.text}
+                <li class="text-secondary" data-testid="call-readback" dir="auto">
+                  {format(readBackLine(readback.text))}
                 </li>
               )}
             </For>
             <For each={props.vm.decisions()}>
               {decision => (
-                <li class="text-primary" data-testid="call-decision">
+                <li class="text-primary" data-testid="call-decision" dir="auto">
                   ✓ {decision.text}
                 </li>
               )}
@@ -352,20 +425,11 @@ export function CallPanel(props: CallPanelProps): JSX.Element {
 
       <Show when={props.showTimings && props.vm.timings().length > 0}>
         <section data-testid="call-timings">
-          <h3 class="text-[11px] font-semibold uppercase tracking-wide text-secondary">Timings</h3>
+          <h3 class="text-[11px] font-semibold uppercase tracking-wide text-secondary">
+            {format(t({ ctx: 'call heading' })`Timings`)}
+          </h3>
           <ul class="text-xs text-muted">
-            <For each={props.vm.timings()}>
-              {timing => (
-                <li>
-                  Turn {timing.turn}, {timing.what.replace('_', ' ')}: {timing.secs.toFixed(2)} s
-                  {timing.prepared === undefined
-                    ? ''
-                    : timing.prepared
-                      ? ' (prepared)'
-                      : ' (not prepared)'}
-                </li>
-              )}
-            </For>
+            <For each={props.vm.timings()}>{timing => <li>{format(timingLine(timing))}</li>}</For>
           </ul>
         </section>
       </Show>
@@ -401,13 +465,13 @@ export function CallBar(props: CallBarProps): JSX.Element {
     <div
       class="flex h-9 items-center gap-3 border-t border-default bg-surface-popup px-3 text-[13px]"
       role="region"
-      aria-label={`Call: ${props.vm.title}`}
+      aria-label={callRegionLabel(props.vm)}
       // The arrows move the focus between the bar's controls (WCALL-AREQ10).
       onKeyDown={event => void moveFocusByArrow(event, event.currentTarget)}
       data-testid="call-bar"
       data-call-live={props.vm.endedReason() === undefined ? '' : undefined}
     >
-      <span class="min-w-0 flex-1 truncate font-medium text-primary" data-call-bar-full>
+      <span class="min-w-0 flex-1 truncate font-medium text-primary" dir="auto" data-call-bar-full>
         {props.vm.title}
       </span>
       <span class="text-xs text-secondary" data-testid="call-bar-state">
@@ -421,13 +485,13 @@ export function CallBar(props: CallBarProps): JSX.Element {
           <button
             type="button"
             class={`${button} hidden h-7 border border-default text-primary`}
-            aria-label="Mute the microphone"
+            aria-label={format(t`Mute the microphone`)}
             aria-pressed={microphone() === 'muted'}
             onClick={() => toggle()()}
             data-testid="call-bar-mute"
             data-call-bar-compact
           >
-            {microphone() === 'muted' ? 'Muted' : 'Mic on'}
+            {microphone() === 'muted' ? format(t`Muted`) : format(t`Mic on`)}
           </button>
         )}
       </Show>
@@ -444,7 +508,7 @@ export function CallBar(props: CallBarProps): JSX.Element {
         onClick={() => props.onOpen()}
         data-testid="call-bar-open"
       >
-        Open call
+        {format(t`Open call`)}
       </button>
       <HangUpButton vm={props.vm} />
     </div>

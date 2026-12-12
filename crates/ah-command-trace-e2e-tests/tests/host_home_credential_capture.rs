@@ -2496,12 +2496,15 @@ async fn overlay_key_reaches_the_agent_when_stdout_is_not_a_terminal() {
     );
 }
 
-/// A recorded launch fed from a pipe gives the agent that pipe itself, and
-/// still records the session (specs/CLI/direct-launchers.md § "One-shot
-/// launches fail fast"): the agent reads each line the caller writes, sees
-/// end-of-file when the caller closes it, and its stdin is not a terminal.
-/// A recorded launch whose stdin is `/dev/null` keeps the terminal as its
-/// agent's input, as before.
+/// A one-shot recorded launch fed from a pipe gives the agent that pipe
+/// itself, and still records the session (specs/CLI/direct-launchers.md
+/// § "One-shot launches fail fast"; the operator approved it for
+/// non-interactive runs only, 2026-12-10): launched as a warm one-shot
+/// session is (`-- -p --input-format stream-json`, no prompt), the agent
+/// reads each line the caller writes, sees end-of-file when the caller closes
+/// it, and its stdin is not a terminal. An **interactive** recorded launch fed
+/// from a pipe keeps the terminal as its agent's input, as does a
+/// `--non-interactive` one and one whose stdin is `/dev/null`.
 #[cfg(unix)]
 #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), ignore)]
 #[tokio::test(flavor = "multi_thread")]
@@ -2512,7 +2515,7 @@ async fn recorded_launch_gives_the_agent_its_piped_stdin() {
                         while IFS= read -r line; do printf 'ans:%s\\n' \"$line\"; done\n\
                         echo eof\n";
     let piped = SilenceRow::new("claude", BODY);
-    let (args, env) = quiet_shim(piped.interactive_launch());
+    let (args, env) = quiet_shim(piped.print_mode_launch(&["-p", "--input-format", "stream-json"]));
     let outcome = run_with_piped_stdin(
         &piped.world,
         &args,
@@ -2549,6 +2552,59 @@ async fn recorded_launch_gives_the_agent_its_piped_stdin() {
     );
 
     // Only says what its stdin is: on a terminal nothing would end its reads.
+    const SAYS_ITS_STDIN: &str =
+        "if [ -t 0 ]; then echo stdin=terminal; else echo stdin=stream; fi\n";
+
+    // An interactive launch fed from a pipe keeps the terminal: the pipe is
+    // never handed over (the operator, 2026-12-10).
+    let interactive = SilenceRow::new("claude", SAYS_ITS_STDIN);
+    let (args, env) = quiet_shim(interactive.interactive_launch());
+    let outcome = run_with_piped_stdin(
+        &interactive.world,
+        &args,
+        env,
+        b"not for the agent\n",
+        LAUNCH_TIMEOUT,
+        "recorded-interactive-piped-stdin",
+    )
+    .await;
+    let stdout = String::from_utf8_lossy(&outcome.stdout).replace("\r\n", "\n");
+    assert!(
+        stdout.lines().any(|line| line == "stdin=terminal"),
+        "an interactive launch fed from a pipe keeps the terminal: {stdout:?}; log={}",
+        outcome.log_path.display()
+    );
+
+    // `--non-interactive` keeps the stdin its adapter gives it (Claude Code's
+    // is a file holding the prompt), and the caller's pipe is not handed
+    // over: the agent never reads the caller's bytes.
+    let prompted = SilenceRow::new(
+        "claude",
+        "if [ -t 0 ]; then echo stdin=terminal; else printf 'stdin-read:'; cat; echo; fi\n",
+    );
+    let (mut args, env) = quiet_shim(prompted.interactive_launch());
+    args.extend(["--non-interactive".to_string(), "hi".to_string()]);
+    let outcome = run_with_piped_stdin(
+        &prompted.world,
+        &args,
+        env,
+        b"not for the agent\n",
+        LAUNCH_TIMEOUT,
+        "recorded-non-interactive-piped-stdin",
+    )
+    .await;
+    let stdout = String::from_utf8_lossy(&outcome.stdout).replace("\r\n", "\n");
+    assert!(
+        stdout.lines().any(|line| line.starts_with("stdin")),
+        "the stand-in ran: {stdout:?}; log={}",
+        outcome.log_path.display()
+    );
+    assert!(
+        !stdout.contains("not for the agent"),
+        "a --non-interactive launch is not handed the caller's pipe: {stdout:?}; log={}",
+        outcome.log_path.display()
+    );
+
     let closed = SilenceRow::new(
         "claude",
         "if [ -t 0 ]; then echo stdin=terminal; else echo stdin=stream; fi\n",
@@ -2632,6 +2688,15 @@ impl SilenceRow {
             .print_args;
         args.push("--".to_string());
         args.extend(print_args.iter().map(|arg| (*arg).to_string()));
+        (args, env)
+    }
+
+    /// The launch of the stand-in in its own one-shot mode with `mode_args`
+    /// after `--` and no prompt, as a warm one-shot session is started.
+    fn print_mode_launch(&self, mode_args: &[&str]) -> (Vec<String>, LaunchEnv) {
+        let (mut args, env) = self.interactive_launch();
+        args.push("--".to_string());
+        args.extend(mode_args.iter().map(|arg| (*arg).to_string()));
         (args, env)
     }
 
