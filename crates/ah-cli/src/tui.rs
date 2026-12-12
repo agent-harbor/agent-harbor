@@ -2993,10 +2993,11 @@ controlling TTY is available for tmux.",
                 }
             };
             let control_sock_path = ah_server::paths::control_socket_path_from_env_or_default();
-            let exe =
-                std::env::var_os("AH_BIN").map(PathBuf::from).map(Ok).unwrap_or_else(|| {
-                    std::env::current_exe().context("locating current executable for daemon spawn")
-                })?;
+            // The rule the daemon identifies itself by, so the two identities
+            // agree (`crate::daemon::identity_executable`: `AH_BIN`, else
+            // this executable, and an app bundle's daemon binary always).
+            let exe = crate::daemon::identity_executable()
+                .context("locating current executable for daemon spawn")?;
             let log_file = ah_logging::daemon_log_path();
             if let Some(parent) = log_file.parent() {
                 let _ = std::fs::create_dir_all(parent);

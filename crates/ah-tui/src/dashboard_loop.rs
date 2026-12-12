@@ -729,6 +729,8 @@ fn refresh_ui(
                 let size = frame.area();
                 view::render(frame, $vm, $vc, $hr, $theme);
                 modals::render_modals(frame, $vm, size, $theme, $hr);
+                // A `terminal` theme's dim roles (TCT-AREQ2).
+                $theme.finish_frame(frame.buffer_mut());
             });
             // Sync cursor style *after* terminal.draw() to avoid writing raw
             // escape sequences to stdout while ratatui builds its back buffer.

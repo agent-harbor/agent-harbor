@@ -21,6 +21,7 @@
 import { createSignal, onCleanup, type Accessor } from 'solid-js';
 
 import type { VoiceCallRecord } from '@agent-harbor/rest-client';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 
 import type { ShellCalls } from '../../components/calls/shell-calls';
 import type { CallVerdictAction, CallVM } from '../../lib/voice/calls/call';
@@ -116,7 +117,8 @@ export function createCallPageVM(services: CallPageServices, opts: CallPageOptio
     record,
     large: () => opts.display() === 'large',
     secureContext: () => rings()?.secureContext ?? false,
-    title: () => ringing()?.ring.title ?? here()?.title ?? record()?.title ?? 'Call',
+    title: () =>
+      ringing()?.ring.title ?? here()?.title ?? record()?.title ?? format(t({ ctx: 'noun' })`Call`),
     answer: () => void rings()?.answer(opts.id()),
     decline: () => void rings()?.decline(opts.id()),
     later: (choice: LaterChoice) => void rings()?.later(opts.id(), choice),

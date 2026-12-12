@@ -28,6 +28,7 @@ tray = ["dep:gtk", "dep:tray-icon", "tray-icon/gtk"]
 [dependencies]
 ah-core = { workspace = true }
 ah-domain-types = { workspace = true }
+ah-l10n = { workspace = true }
 ah-mux = { workspace = true, features = ["tmux"] }
 ah-mux-core = { workspace = true }
 ah-process-output = { workspace = true }
@@ -64,6 +65,7 @@ toml = { workspace = true }
 tray-icon = { workspace = true, default-features = false, optional = true }
 
 [dev-dependencies]
+ah-l10n = { workspace = true, features = ["build"] }
 async-trait = { workspace = true }
 i-slint-backend-testing = { workspace = true }
 tempfile = { workspace = true }
@@ -76,6 +78,7 @@ tokio = { workspace = true, features = [
 ] }
 
 [build-dependencies]
+ah-l10n = { workspace = true, features = ["build"] }
 pkg-config = { workspace = true }
 slint-build = { workspace = true }
 

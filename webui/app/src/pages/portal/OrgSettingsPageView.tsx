@@ -11,6 +11,7 @@
  */
 
 import { Show, type JSX } from 'solid-js';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 import { OrgSettingsPage, type OrgSettingsApi } from '@agent-harbor/platform-contract/settings';
 
 import { PlatformOnly } from '../../components/platform/PlatformOnly';
@@ -19,8 +20,8 @@ import type { OrgPlatformPageVM } from './org-platform-page-vm';
 
 export function OrgSettingsPageView(props: { vm: OrgPlatformPageVM<OrgSettingsApi> }): JSX.Element {
   return (
-    <PlatformOnly feature="teams" featureLabel="Organization Settings">
-      <Show when={props.vm.orgId()} fallback={<NoOrganization title="Organization Settings" />}>
+    <PlatformOnly feature="teams" featureLabel={format(t`Organization Settings`)}>
+      <Show when={props.vm.orgId()} fallback={<NoOrganization title={t`Organization Settings`} />}>
         {orgId => <OrgSettingsPage api={props.vm.api} orgId={orgId()} />}
       </Show>
     </PlatformOnly>

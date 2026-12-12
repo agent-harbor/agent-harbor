@@ -23,9 +23,13 @@
  * - `public`: a destination is admitted only when every address its name
  *   resolves to is a public address ({@link isPublicAddress}) that is not one
  *   of this machine's own interfaces. A host the profile's `siteModes` names
- *   in an explicit `sites` entry whose mode is `agent` or `read-only` (the
- *   operator's own statement that the profile is meant for that intranet or
- *   fixture site) may reach local addresses too. Whatever the entries say,
+ *   itself in an operator-written `sites` entry (no `source`) whose mode is
+ *   `agent` or `read-only` (the operator's own statement that the profile is
+ *   meant for that intranet or fixture host) may reach local addresses too;
+ *   a domain entry's subdomains and an entry a site pack wrote do not: a
+ *   mode is a permission to act on a site, not to reach this host's
+ *   networks (`site-modes.ts` `siteModesAdmitLocalHost`). Whatever the
+ *   entries say,
  *   the daemon's ports, this host's DevTools port, the proxy's own port and
  *   every open remote view are never reached on a local address
  *   ({@link EgressPolicy.forbiddenLocalPorts}).
@@ -242,7 +246,11 @@ export function hostInterfaceAddresses(): Set<string> {
 /** What one Electron session's proxy admits (module docs). */
 export interface EgressPolicy {
   network: EgressNetwork;
-  /** Whether `host` (a hostname or IP literal) may reach local addresses. */
+  /**
+   * Whether `host` (a hostname or IP literal) may reach local addresses. The
+   * host builds it from the profile's site modes (`siteModesAdmitLocalHost`):
+   * only an operator-written entry naming exactly `host` admits it.
+   */
   allowsLocal(host: string): boolean;
   /** Ports never reached on a local address, whatever {@link allowsLocal} says. */
   forbiddenLocalPorts(): ReadonlySet<number>;

@@ -242,6 +242,16 @@ const LAUNCH: &[&str] = &["agent", "start", "--agent", "gemini", "--non-interact
 /// first.
 const PAST_THE_GATE: &str = "--non-interactive with no prompt";
 
+/// The missing-registration-token refusal (Department SaaS Connectors M8
+/// slice E2b-1; platform TPWI connector hosts rule 5, decision 21): the NEXT
+/// gate after the policy floor on a local launch under a grant. `run` reaches
+/// it after the floor and before `validate_args`, so under a grant [`LAUNCH`]
+/// meets it in place of [`PAST_THE_GATE`]; a launch against a server returns
+/// to the decision-18 hand-off refusal before it. Its presence proves the
+/// floor was passed; its absence on a refused launch proves the floor ran
+/// first.
+const TOKEN_MISSING: &str = "session_registration_token_missing";
+
 /// The invocation used by every **artefact**-counting assertion.
 ///
 /// The two controls need different invocations, and finding that out cost a
@@ -635,8 +645,9 @@ fn t_third_party_floor_ignores_hostile_repo_config() {
         "a refused launch dispatched the task to the remote server anyway"
     );
     // (b) the PRECEDENCE control, which needs a DIFFERENT invocation: without a
-    //     prompt the launch also fails the empty-start rule, and that message must
-    //     NOT appear — so the floor ran before `validate_args`.
+    //     server the launch, under a grant and with no registration token, also
+    //     fails M8 E2b-1's token refusal and, without a prompt, the empty-start
+    //     rule. Neither message may appear — so the floor ran before both.
     let precedence = workspace.ah(LAUNCH, Some("1"));
     let precedence_stderr = String::from_utf8_lossy(&precedence.stderr);
     assert!(
@@ -647,6 +658,11 @@ fn t_third_party_floor_ignores_hostile_repo_config() {
     assert!(
         !precedence_stderr.contains(PAST_THE_GATE),
         "the floor must refuse before `validate_args` speaks: {precedence_stderr}"
+    );
+    assert!(
+        !precedence_stderr.contains(TOKEN_MISSING),
+        "the floor must refuse before the registration-token refusal speaks: \
+         {precedence_stderr}"
     );
     assert_eq!(
         non_log_entries(&workspace.ah_home),
@@ -661,7 +677,10 @@ fn t_third_party_floor_ignores_hostile_repo_config() {
     // config's VALUES differ. Two of them, because "it refused" and "it created
     // nothing" are satisfied by different vacuous binaries:
     //
-    //   1. the NEXT check speaks, which rules out "refuses everything";
+    //   1. the NEXT check speaks, which rules out "refuses everything". Under a
+    //      grant and without a server that is M8 E2b-1's registration-token
+    //      refusal (this launch holds no token), which `run` makes after the
+    //      floor and before `validate_args`'s empty-start rule;
     //   2. with a prompt and a server, the next gate after the floor speaks too:
     //      the decision-18 hand-off refusal, which rules out "never gets past the
     //      floor". Until M8 slice B1 this control counted a connection; rule 11
@@ -681,8 +700,9 @@ fn t_third_party_floor_ignores_hostile_repo_config() {
         "a conforming third-party config must pass the floor, got: {stderr}"
     );
     assert!(
-        stderr.contains(PAST_THE_GATE),
-        "with the floor passed, the NEXT check must be the one that speaks: {stderr}"
+        stderr.contains(TOKEN_MISSING) && stderr.contains("AH_THIRD_PARTY_GRANT"),
+        "with the floor passed, the NEXT check (the registration-token refusal) must be \
+         the one that speaks: {stderr}"
     );
 
     // The artefact control proper: the same conforming config, the same grant, the

@@ -11,6 +11,7 @@
 
 import { createEffect, createMemo, createSignal, on, onCleanup, onMount } from 'solid-js';
 import { createStore, reconcile } from 'solid-js/store';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 import {
   createShownSidebars,
   createSidebarPreference,
@@ -47,14 +48,55 @@ import { HomeNotFoundError, HomeProblemError, HomeQuestionsUnavailable } from '.
 import type { Conversation, SendTo, Turn } from './types';
 import type { ConversationTurnLike } from '../../lib/conversation-events';
 
+/**
+ * The Send to choices. The labels are getters that format in the current
+ * locale, so the shared dialog (which takes strings) reads them localized and
+ * a locale change applies on the next read.
+ */
 export const SEND_TO_CHOICES: { value: SendTo; label: string; short?: string }[] = [
-  { value: 'auto', label: 'Auto (the router decides)', short: 'Auto' },
-  { value: 'manager', label: 'Manager conversation', short: 'Manager' },
-  { value: 'web-chat', label: 'Web chat' },
-  { value: 'coding-task', label: 'Coding task' },
+  {
+    value: 'auto',
+    get label() {
+      return format(t`Auto (the router decides)`);
+    },
+    get short() {
+      return format(t({ comment: 'Send to: the router decides where a message goes' })`Auto`);
+    },
+  },
+  {
+    value: 'manager',
+    get label() {
+      return format(t`Manager conversation`);
+    },
+    get short() {
+      return format(t({ comment: 'Send to: the Manager conversation' })`Manager`);
+    },
+  },
+  {
+    value: 'web-chat',
+    get label() {
+      return format(t`Web chat`);
+    },
+  },
+  {
+    value: 'coding-task',
+    get label() {
+      return format(t`Coding task`);
+    },
+  },
 ];
 
 export const sendToLabel = (v: SendTo) => SEND_TO_CHOICES.find(c => c.value === v)?.label ?? v;
+
+/** The notice for a Send to choice this page cannot send to yet. */
+const notWiredNotice = (target: SendTo) => {
+  const destination = sendToLabel(target);
+  return format(
+    t({
+      comment: 'destination: a Send to choice, e.g. Web chat',
+    })`${destination} from this page is not wired yet; choose Manager conversation or Auto in the settings.`,
+  );
+};
 
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
@@ -63,7 +105,13 @@ function settleRefusal(error: unknown): string | undefined {
   if (!(error instanceof HomeProblemError) || error.status !== 409) return undefined;
   const waiting = error.problem?.['proposedAreqs'];
   if (!Array.isArray(waiting) || waiting.length === 0) return undefined;
-  return `Settle refused: proposed AREQs wait in this conversation (${waiting.join(', ')}).`;
+  // The AREQs' ids, as the server lists them.
+  const ids = waiting.join(', ');
+  return format(
+    t({
+      comment: 'ids: the ids of the proposed AREQs, comma-separated',
+    })`Settle refused: proposed AREQs wait in this conversation (${ids}).`,
+  );
 }
 
 /** One message fired from the new-conversation page with Ctrl+Enter (WHOME-AREQ10). */
@@ -99,7 +147,7 @@ function feedTurn(turn: Turn): ConversationTurnLike {
             {
               href: `/tasks/${encodeURIComponent(turn.forkSessionId)}`,
               label: turn.forkSessionId,
-              title: 'The fork that served this turn',
+              title: format(t`The fork that served this turn`),
             },
           ],
         }
@@ -221,8 +269,16 @@ export function createHomePageVM(
       // A missing route is a designed state; a 404 on the record is the
       // conversation's own (shown by the page); anything else is said.
       if (e instanceof HomeQuestionsUnavailable) setQuestionsUnavailable(e.message);
-      else if (!(e instanceof HomeNotFoundError))
-        setQuestionsUnavailable(`The questions could not be read: ${message(e)}`);
+      else if (!(e instanceof HomeNotFoundError)) {
+        const reason = message(e);
+        setQuestionsUnavailable(
+          format(
+            t({
+              comment: 'reason: the error the server or the network reported',
+            })`The questions could not be read: ${reason}`,
+          ),
+        );
+      }
     }
   };
   /** Sends an answer; true once the server recorded it. */
@@ -269,7 +325,9 @@ export function createHomePageVM(
       setMissing(false);
       setConversationError(undefined);
       // A pending turn is shown until the server lists the turn it became.
-      setPending(p => p.filter(x => !x.serverSeq || !d.turns.some(t => t.seq === x.serverSeq)));
+      setPending(p =>
+        p.filter(x => !x.serverSeq || !d.turns.some(turn => turn.seq === x.serverSeq)),
+      );
       // Opening a conversation reads its turns (the tree's unread marker).
       if (d.unread) {
         api.markRead(id, d.turns.at(-1)?.seq).then(
@@ -362,9 +420,7 @@ export function createHomePageVM(
         return;
       }
       if (target === 'web-chat' || target === 'coding-task') {
-        setNotice(
-          `${sendToLabel(target)} from this page is not wired yet; choose Manager conversation or Auto in the settings.`,
-        );
+        setNotice(notWiredNotice(target));
         setDraft({ text });
         return;
       }
@@ -469,9 +525,7 @@ export function createHomePageVM(
     const target = sendTo() ?? DEFAULT_SEND_TO;
     const coding = target === CODING_TASK_SEND_TO && !!launch;
     if (!coding && (target === 'web-chat' || target === 'coding-task')) {
-      setNotice(
-        `${sendToLabel(target)} from this page is not wired yet; choose Manager conversation or Auto in the settings.`,
-      );
+      setNotice(notWiredNotice(target));
       setDraft({ text });
       return;
     }
@@ -500,7 +554,9 @@ export function createHomePageVM(
     const agent = chosen?.agent || catalog?.source.agents[0];
     if (!agent) {
       throw new NoAgentError(
-        "Choose the coding task's agent in the settings (no agent is configured on this server).",
+        format(
+          t`Choose the coding task's agent in the settings (no agent is configured on this server).`,
+        ),
       );
     }
     const repositoryId = chosen?.repository ?? NO_REPOSITORY_ID;
@@ -557,12 +613,25 @@ export function createHomePageVM(
       const { path } = await createCodingTask(text);
       clearSendTo();
       if (path) services.navigate(path);
-      else setNotice('The coding task was created; the server named no session for it yet.');
+      else
+        setNotice(format(t`The coding task was created; the server named no session for it yet.`));
     } catch (e) {
+      // The server's refusal, in its own words.
+      const reason = launchErrorMessage(e);
       setActionError(
         e instanceof NoAgentError
           ? e.message
-          : `The coding task was not ${schedulingVM?.enabled ? 'scheduled' : 'started'}: ${launchErrorMessage(e)}`,
+          : schedulingVM?.enabled
+            ? format(
+                t({
+                  comment: 'reason: the server’s refusal',
+                })`The coding task was not scheduled: ${reason}`,
+              )
+            : format(
+                t({
+                  comment: 'reason: the server’s refusal',
+                })`The coding task was not started: ${reason}`,
+              ),
       );
       setDraft({ text });
     } finally {
@@ -704,8 +773,12 @@ export function createHomePageVM(
     answerQuestion,
     retryQuestion,
     /** Who asks a question: its fork session. */
-    questionAsker: (item: FeedbackResponseItem) =>
-      item.sessionId ? `Manager fork ${item.sessionId}` : 'The Manager',
+    questionAsker: (item: FeedbackResponseItem) => {
+      const id = item.sessionId;
+      return id
+        ? format(t({ comment: 'id: the session id of a fork of the Manager' })`Manager fork ${id}`)
+        : format(t`The Manager`);
+    },
 
     /**
      * The sidebar shown at the full width (WHOME-AREQ3, the operator's design

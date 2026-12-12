@@ -12,6 +12,7 @@
 import { createMemo, createResource, createSignal, type Accessor } from 'solid-js';
 
 import type { AnalyticsQuery, AnalyticsScopeTier } from '@agent-harbor/rest-client';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 import type { AnalyticsScopeOption } from '@agent-harbor/webui-shared/components/analytics/AnalyticsScreen';
 
 import {
@@ -70,9 +71,13 @@ export function createSessionAnalyticsPageVM(
   });
 
   const scopes = (): AnalyticsScopeOption[] => {
-    const list: AnalyticsScopeOption[] = [{ tier: 'session', label: 'Session' }];
-    if (projectId()) list.push({ tier: 'project', label: 'Project' });
-    list.push({ tier: 'global', label: 'Global' });
+    const list: AnalyticsScopeOption[] = [
+      { tier: 'session', label: format(t({ ctx: 'analytics scope' })`Session`) },
+    ];
+    if (projectId()) {
+      list.push({ tier: 'project', label: format(t({ ctx: 'analytics scope' })`Project`) });
+    }
+    list.push({ tier: 'global', label: format(t({ ctx: 'analytics scope' })`Global`) });
     return list;
   };
 

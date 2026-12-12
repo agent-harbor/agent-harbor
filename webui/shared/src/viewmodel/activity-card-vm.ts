@@ -77,6 +77,8 @@
  * @see state/activity-rows.ts for the compact ActivityRow implementation
  */
 
+import { format, t, tn } from '../l10n';
+
 // =============================================================================
 // Types and Interfaces
 // =============================================================================
@@ -578,14 +580,20 @@ export function extractCopyableText(cardType: ActivityCardType, content: CardCon
       if (ranContent.output) {
         lines.push(ranContent.output);
       }
-      lines.push(`Exit code: ${ranContent.exitCode}`);
+      // A string, so a large exit code (a Windows NTSTATUS) keeps its digits ungrouped.
+      const exitCode = String(ranContent.exitCode);
+      lines.push(
+        format(
+          t({ comment: 'exitCode: the exit code of a shell command' })`Exit code: ${exitCode}`,
+        ),
+      );
       return lines.join('\n');
     }
 
     case 'edited': {
       const editedContent = content as EditedContent;
       if (editedContent.files.length === 0) {
-        return 'No files edited';
+        return format(t`No files edited`);
       }
       return editedContent.files.map(f => `${f.path} (+${f.additions} -${f.deletions})`).join('\n');
     }
@@ -593,7 +601,7 @@ export function extractCopyableText(cardType: ActivityCardType, content: CardCon
     case 'read': {
       const readContent = content as ReadContent;
       if (readContent.files.length === 0) {
-        return 'No files read';
+        return format(t`No files read`);
       }
       return readContent.files
         .map(f => {
@@ -608,7 +616,7 @@ export function extractCopyableText(cardType: ActivityCardType, content: CardCon
     case 'deleted': {
       const deletedContent = content as DeletedContent;
       if (deletedContent.files.length === 0) {
-        return 'No files deleted';
+        return format(t`No files deleted`);
       }
       return deletedContent.files.map(f => f.path).join('\n');
     }
@@ -619,7 +627,7 @@ export function extractCopyableText(cardType: ActivityCardType, content: CardCon
       lines.push(completedContent.summary);
       if (completedContent.accomplishments.length > 0) {
         lines.push('');
-        lines.push('Accomplishments:');
+        lines.push(format(t`Accomplishments:`));
         for (const acc of completedContent.accomplishments) {
           lines.push(`- ${acc}`);
         }
@@ -639,17 +647,52 @@ export function extractCopyableText(cardType: ActivityCardType, content: CardCon
 
     case 'sub-agent': {
       const c = content as SubAgentContent;
-      return `Sub-agent ${c.kind}: ${c.task ?? c.message ?? c.subAgentId}`;
+      const kind = c.kind;
+      const detail = c.task ?? c.message ?? c.subAgentId;
+      return format(
+        t({
+          comment:
+            'kind: the lifecycle event key (spawned, progress, completed, failed, report_received); detail: the sub-agent task, message or id',
+        })`Sub-agent ${kind}: ${detail}`,
+      );
     }
 
     case 'delegation': {
       const c = content as DelegationContent;
-      return `Delegation ${c.kind}: ${c.description ?? `${c.activeSubAgents}/${c.totalSubAgents} agents`}`;
+      const kind = c.kind;
+      let detail = c.description;
+      if (detail === undefined) {
+        const active = c.activeSubAgents;
+        const count = c.totalSubAgents;
+        detail = format(
+          tn(
+            '{$active}/{$count} agents',
+            '{$active}/{$count} agents',
+            { count, active },
+            {
+              comment: 'active: sub-agents running now; count: sub-agents in the delegation',
+            },
+          ),
+        );
+      }
+      return format(
+        t({
+          comment:
+            'kind: the delegation event key (started, step, completed); detail: its description or the sub-agent counts',
+        })`Delegation ${kind}: ${detail}`,
+      );
     }
 
     case 'orchestration': {
       const c = content as OrchestrationContent;
-      return `Orchestration ${c.kind}: ${c.description ?? ''}`;
+      const kind = c.kind;
+      const description = c.description ?? '';
+      return format(
+        t({
+          comment:
+            'kind: the orchestration event key (milestone_updated, session_orchestrated, review_requested); description: its description, possibly empty',
+        })`Orchestration ${kind}: ${description}`,
+      );
     }
     default:
       return JSON.stringify(content, null, 2);
@@ -1194,53 +1237,57 @@ export class ActivityCardVM {
   get summary(): string {
     switch (this._cardType) {
       case 'thought':
-        return 'Thinking...';
+        return format(t`Thinking...`);
 
       case 'ran': {
         const ran = this.ranContent;
         if (ran) {
           return ran.command;
         }
-        return 'Running command';
+        return format(t`Running command`);
       }
 
       case 'edited': {
         const count = this.fileCount;
-        return `Edited ${count} file${count === 1 ? '' : 's'}`;
+        return format(tn('Edited {$count} file', 'Edited {$count} files', { count }));
       }
 
       case 'read': {
         const count = this.fileCount;
-        return `Read ${count} file${count === 1 ? '' : 's'}`;
+        return format(
+          tn('Read {$count} file', 'Read {$count} files', { count }, { ctx: 'past tense' }),
+        );
       }
 
       case 'deleted': {
         const count = this.fileCount;
-        return `Deleted ${count} file${count === 1 ? '' : 's'}`;
+        return format(tn('Deleted {$count} file', 'Deleted {$count} files', { count }));
       }
 
       case 'completed': {
         const completed = this.completedContent;
-        return completed?.summary ?? 'Task completed';
+        return completed?.summary ?? format(t`Task completed`);
       }
 
       case 'user':
-        return 'User message';
+        return format(t`User message`);
 
       case 'plan': {
         if (isPlanContent(this._content)) {
           const count = this._content.entries.length;
           const isUpdate = this._content.isUpdate ?? false;
           if (isUpdate) {
-            return `Plan updated (${count} item${count === 1 ? '' : 's'})`;
+            return format(
+              tn('Plan updated ({$count} item)', 'Plan updated ({$count} items)', { count }),
+            );
           }
-          return `Agent plan (${count} item${count === 1 ? '' : 's'})`;
+          return format(tn('Agent plan ({$count} item)', 'Agent plan ({$count} items)', { count }));
         }
-        return 'Agent plan';
+        return format(t`Agent plan`);
       }
 
       default:
-        return 'Activity';
+        return format(t({ ctx: 'activity card' })`Activity`);
     }
   }
 }

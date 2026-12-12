@@ -15,9 +15,10 @@
 
 import { For, Show, type JSX } from 'solid-js';
 
+import { format, t, tn, type Msg } from '@agent-harbor/webui-shared/l10n';
 import type { VoiceUrgentMark } from '@agent-harbor/rest-client';
 
-import { VERDICT_LABEL, type History, type HistoryRow } from '~/lib/voice/calls/history';
+import { type History, type HistoryRow } from '~/lib/voice/calls/history';
 
 export interface CallHistoryProps {
   history: History;
@@ -38,19 +39,24 @@ function Row(props: {
   marking: string | undefined;
   formatTime: (at: Date) => string;
 }): JSX.Element {
-  const facts = () =>
-    [
+  // Independent facts about the call, each its own message, joined as a list.
+  const facts = () => {
+    const duration = props.row.duration;
+    const count = props.row.decisions;
+    const verdict = props.row.verdict;
+    return [
       props.row.outcome,
-      props.row.duration ? `Duration ${props.row.duration}` : undefined,
-      props.row.decisions > 0
-        ? `${props.row.decisions} decision${props.row.decisions === 1 ? '' : 's'}`
-        : undefined,
-      props.row.verdict && props.row.verdict !== VERDICT_LABEL['to_confirm']
-        ? `Verdict: ${props.row.verdict}`
+      duration ? format(t({ comment: 'duration such as 4:30' })`Duration ${duration}`) : undefined,
+      count > 0 ? format(tn('{$count} decision', '{$count} decisions', { count })) : undefined,
+      verdict && props.row.verdictState !== 'to_confirm'
+        ? format(
+            t({ comment: 'verdict is the verdict state, e.g. Confirmed' })`Verdict: ${verdict}`,
+          )
         : undefined,
     ]
       .filter(Boolean)
       .join(' · ');
+  };
   return (
     <li
       class="space-y-1 border-b border-default py-3 last:border-b-0"
@@ -60,36 +66,44 @@ function Row(props: {
       <a
         href={`/calls/${encodeURIComponent(props.row.id)}`}
         class="font-semibold text-primary hover:underline focus-ring"
+        dir="auto"
       >
         {props.row.title}
       </a>
       <p class="text-sm text-secondary">
         <time datetime={props.row.rangAt.toISOString()}>{props.formatTime(props.row.rangAt)}</time>
-        <Show when={props.row.detail}>{detail => <> · {detail()}</>}</Show>
+        <Show when={props.row.detail}>
+          {detail => (
+            <>
+              {' · '}
+              <span dir="auto">{detail()}</span>
+            </>
+          )}
+        </Show>
       </p>
       <p class="text-sm text-primary" data-testid="call-history-facts">
         {facts()}
       </p>
-      <Show when={props.row.verdict === VERDICT_LABEL['to_confirm']}>
+      <Show when={props.row.verdictState === 'to_confirm'}>
         <p class="text-sm font-semibold text-primary" data-testid="call-history-to-confirm">
-          <span aria-hidden="true">⚠</span> Verdict to confirm
+          <span aria-hidden="true">⚠</span> {format(t`Verdict to confirm`)}
         </p>
       </Show>
       <Show when={props.row.askMark}>
         <div
           role="group"
-          aria-label="Was this urgent?"
+          aria-label={format(t`Was this urgent?`)}
           class="flex items-center gap-2 pt-1"
           data-testid="call-history-ask-mark"
         >
-          <span class="text-sm text-primary">Was this urgent?</span>
+          <span class="text-sm text-primary">{format(t`Was this urgent?`)}</span>
           <button
             type="button"
             class={button}
             disabled={props.marking === props.row.id}
             onClick={() => props.onMark(props.row.id, 'yes')}
           >
-            Yes
+            {format(t`Yes`)}
           </button>
           <button
             type="button"
@@ -97,14 +111,16 @@ function Row(props: {
             disabled={props.marking === props.row.id}
             onClick={() => props.onMark(props.row.id, 'no')}
           >
-            No
+            {format(t`No`)}
           </button>
         </div>
       </Show>
       <Show when={props.row.mark}>
         {mark => (
           <p class="text-sm text-secondary" data-testid="call-history-mark">
-            {mark() === 'yes' ? 'You marked it urgent' : 'You marked it not urgent'}
+            {mark() === 'yes'
+              ? format(t`You marked it urgent`)
+              : format(t`You marked it not urgent`)}
           </p>
         )}
       </Show>
@@ -113,8 +129,8 @@ function Row(props: {
 }
 
 function Group(props: {
-  title: string;
-  empty: string;
+  title: Msg;
+  empty: Msg;
   rows: HistoryRow[];
   testId: string;
   onMark: CallHistoryProps['onMark'];
@@ -122,11 +138,11 @@ function Group(props: {
   formatTime: (at: Date) => string;
 }): JSX.Element {
   return (
-    <section aria-label={props.title} class="space-y-2" data-testid={props.testId}>
-      <h2 class="text-lg font-bold text-primary">{props.title}</h2>
+    <section aria-label={format(props.title)} class="space-y-2" data-testid={props.testId}>
+      <h2 class="text-lg font-bold text-primary">{format(props.title)}</h2>
       <Show
         when={props.rows.length > 0}
-        fallback={<p class="text-sm text-secondary">{props.empty}</p>}
+        fallback={<p class="text-sm text-secondary">{format(props.empty)}</p>}
       >
         <ol>
           <For each={props.rows}>
@@ -156,13 +172,13 @@ export function CallHistory(props: CallHistoryProps): JSX.Element {
         when={props.history.urgent.length + props.history.requests.length > 0}
         fallback={
           <p class="text-sm text-secondary" data-testid="call-history-empty">
-            No calls yet.
+            {format(t`No calls yet.`)}
           </p>
         }
       >
         <Group
-          title="Urgent calls"
-          empty="No urgent calls yet."
+          title={t`Urgent calls`}
+          empty={t`No urgent calls yet.`}
           rows={props.history.urgent}
           testId="call-history-urgent"
           onMark={props.onMark}
@@ -170,8 +186,8 @@ export function CallHistory(props: CallHistoryProps): JSX.Element {
           formatTime={formatTime}
         />
         <Group
-          title="Call requests"
-          empty="No call requests yet."
+          title={t`Call requests`}
+          empty={t`No call requests yet.`}
           rows={props.history.requests}
           testId="call-history-requests"
           onMark={props.onMark}

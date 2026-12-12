@@ -27,6 +27,7 @@
 
 import type { Session, SessionPriority } from '@agent-harbor/rest-client';
 
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 import { sessionHandleDisplay } from '@agent-harbor/webui-shared/lib/session-handle';
 
 import type { TaskListItemProps } from '@agent-harbor/webui-shared/components/task-details/TaskListItem';
@@ -179,8 +180,41 @@ export function repoName(repo: string | null | undefined): string {
 
 /** A working directory as the sidebar names it: the home directory as `~`. */
 export function workdirLabel(dir: string | undefined): string {
-  if (!dir) return 'Unknown directory';
+  if (!dir) return format(t`Unknown directory`);
   return dir.replace(/^\/(?:home|Users)\/[^/]+(?=\/|$)/, '~');
+}
+
+/** A row of sessions in a directory with no branch: "~/ah (no branch)". */
+function noBranchTitle(dir: string): string {
+  return format(
+    t({
+      comment: 'dir: a working directory, e.g. ~/ah; its sessions have no branch',
+    })`${dir} (no branch)`,
+  );
+}
+
+/**
+ * A session's title when its prompt is empty: its agent, its host, its short
+ * id ("claude on build-host · 1a2b3c4d").
+ */
+function sessionFallbackTitle(
+  agentType: string | undefined,
+  host: string | undefined,
+  shortId: string,
+): string {
+  const agent = agentType ?? format(t({ comment: 'A session whose agent is unknown' })`session`);
+  return host
+    ? format(
+        t({
+          comment:
+            'agent: the agent’s type, e.g. claude; host: a machine’s name; shortId: a session id',
+        })`${agent} on ${host} · ${shortId}`,
+      )
+    : format(
+        t({
+          comment: 'agent: the agent’s type, e.g. claude; shortId: a session id',
+        })`${agent} · ${shortId}`,
+      );
 }
 
 /** The branch an initiative's campaigns agree on (`null`: none, or they disagree). */
@@ -416,7 +450,7 @@ export function buildHomeTree(input: {
           }
         : {
             id: `workdir:${root.workdir ?? ''}`,
-            title: `${workdirLabel(root.workdir)} (no branch)`,
+            title: noBranchTitle(workdirLabel(root.workdir)),
             state: 'running',
             undeliveredAreqs: 0,
             campaigns: [],
@@ -476,7 +510,7 @@ export function buildHomeTree(input: {
 /** One REST session as a tree node. */
 export function sessionToTreeSession(s: Session): TreeSession {
   const host = s.workspace?.host;
-  const fallback = `${s.agent?.type ?? 'session'}${host ? ` on ${host}` : ''} · ${s.id.slice(0, 8)}`;
+  const fallback = sessionFallbackTitle(s.agent?.type, host, s.id.slice(0, 8));
   const title = (s.prompt ?? '').split('\n')[0]!.trim() || fallback;
   const parent = s.parentSessionIds?.[0];
   const handle = sessionHandleDisplay(s);

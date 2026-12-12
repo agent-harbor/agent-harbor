@@ -7,6 +7,7 @@ mod unix_only {
     use std::env;
     use std::io::{self, Write};
     use std::path::PathBuf;
+    use std::time::Duration;
 
     use ah_fs_snapshots_daemon::client::{
         AgentHarborFsFuseBackstore, AgentHarborFsFuseMountRequest, AgentHarborFsFuseState,
@@ -43,8 +44,15 @@ mod unix_only {
         Ping,
         /// Print the default socket path and exit (useful for scripts)
         PrintSocketPath,
-        /// Print the default mount point and exit (useful for scripts)
+        /// Print the default mount point and exit (useful for scripts): the
+        /// default mount name beneath the daemon's per-user root when the
+        /// daemon names one, else the pre-containment default
+        /// (`AGENTHARBORFS_FUSE_MOUNT_POINT` is printed verbatim)
         PrintMountPoint,
+        /// Print this user's per-user root, the daemon-owned directory every
+        /// mount point, interpose runtime directory and interpose socket must
+        /// lie strictly beneath, and exit (asks the daemon)
+        PrintUserRoot,
         /// Print the default FUSE runtime directory and exit (useful for scripts)
         PrintFuseRuntimeDir,
         /// Print the default log directory and exit (useful for scripts)
@@ -79,9 +87,12 @@ mod unix_only {
 
     #[derive(Parser, Debug)]
     struct MountArgs {
-        /// Target mount point
-        #[arg(long, default_value = "/tmp/agentharborfs")]
-        mount_point: PathBuf,
+        /// Target mount point. The daemon serves one only strictly beneath
+        /// the per-user root of `--uid` (`print-user-root`) and refuses any
+        /// other. Default: the default mount name beneath that root
+        /// (`/tmp/agentharborfs` for a daemon that predates per-user roots).
+        #[arg(long)]
+        mount_point: Option<PathBuf>,
 
         /// UID that should own the mount point
         #[arg(long)]
@@ -177,11 +188,15 @@ mod unix_only {
         #[arg(long, default_value = ".")]
         repo_root: PathBuf,
 
-        /// Optional fully-qualified socket path for daemon-managed sessions
+        /// Optional fully-qualified socket path for daemon-managed sessions.
+        /// It must lie, in a directory of its own, strictly beneath this
+        /// user's per-user root (`print-user-root`); the daemon refuses any
+        /// other.
         #[arg(long)]
         socket_path: Option<PathBuf>,
 
-        /// Runtime directory for pid/log/status metadata
+        /// Runtime directory for pid/log/status metadata; strictly beneath
+        /// the per-user root, like `--socket-path`
         #[arg(long)]
         runtime_dir: Option<PathBuf>,
 
@@ -286,7 +301,16 @@ mod unix_only {
             Command::PrintMountPoint => {
                 // Print the computed mount point and exit (useful for scripts that need
                 // to pass the path to sudo, where git worktree detection won't work)
-                writeln!(io::stdout(), "{}", get_default_mount_point())?;
+                let fallback = PathBuf::from(get_default_mount_point());
+                let mount_point =
+                    default_mount_point(&client, default_uid(), default_gid(), fallback);
+                writeln!(io::stdout(), "{}", mount_point.display())?;
+            }
+            Command::PrintUserRoot => {
+                let root = client
+                    .resolve_user_root_for(default_uid(), default_gid())
+                    .map_err(|e| anyhow::anyhow!("resolving the per-user root failed: {e}"))?;
+                writeln!(io::stdout(), "{}", root.display())?;
             }
             Command::PrintFuseRuntimeDir => {
                 // Print the computed FUSE runtime directory and exit (useful for scripts
@@ -316,7 +340,7 @@ mod unix_only {
     }
 
     fn do_mount(client: &DaemonClient, args: MountArgs) -> Result<()> {
-        let request = to_mount_request(&args)?;
+        let request = to_mount_request(client, &args)?;
         let status = client
             .mount_agentharborfs_fuse(request)
             .map_err(|e| anyhow::anyhow!("daemon mount failed: {e}"))?;
@@ -383,10 +407,50 @@ mod unix_only {
         Ok(())
     }
 
-    fn to_mount_request(args: &MountArgs) -> Result<AgentHarborFsFuseMountRequest> {
-        let mount_point = args.mount_point.to_string_lossy().into_owned().into_bytes();
+    /// The mount point a script or `fuse mount` uses when none is named: the
+    /// default mount's name (`agentharborfs[-<worktree>]`) beneath the per-user
+    /// root of `uid` that the daemon names, as the daemon serves a mount
+    /// point only there. `fallback` when `AGENTHARBORFS_FUSE_MOUNT_POINT`
+    /// names one (it is `fallback`, verbatim) or the daemon does not answer
+    /// (not running, or older than per-user roots).
+    fn default_mount_point(
+        client: &DaemonClient,
+        uid: u32,
+        gid: u32,
+        fallback: PathBuf,
+    ) -> PathBuf {
+        if env::var_os("AGENTHARBORFS_FUSE_MOUNT_POINT").is_some_and(|v| !v.is_empty()) {
+            return PathBuf::from(get_default_mount_point());
+        }
+        let leaf = PathBuf::from(get_default_mount_point())
+            .file_name()
+            .map(|name| name.to_os_string())
+            .unwrap_or_else(|| "agentharborfs".into());
+        match client
+            .clone()
+            .with_io_timeout(Duration::from_secs(5))
+            .resolve_user_root_for(uid, gid)
+        {
+            Ok(root) => root.join(leaf),
+            Err(_) => fallback,
+        }
+    }
+
+    fn to_mount_request(
+        client: &DaemonClient,
+        args: &MountArgs,
+    ) -> Result<AgentHarborFsFuseMountRequest> {
         let uid = args.uid.unwrap_or_else(default_uid);
         let gid = args.gid.unwrap_or_else(default_gid);
+        let mount_point = args
+            .mount_point
+            .clone()
+            .unwrap_or_else(|| {
+                default_mount_point(client, uid, gid, PathBuf::from("/tmp/agentharborfs"))
+            })
+            .to_string_lossy()
+            .into_owned()
+            .into_bytes();
         let backstore = build_backstore(args)?;
 
         Ok(AgentHarborFsFuseMountRequest {

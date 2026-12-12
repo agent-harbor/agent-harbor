@@ -6008,6 +6008,22 @@
         "null"
       ]
     },
+    "l10n": {
+      "additionalProperties": false,
+      "description": "`[l10n]` (specs/Localization.md § Catalog providers).",
+      "properties": {
+        "dir": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": [
+        "object",
+        "null"
+      ]
+    },
     "llm-providers": {
       "additionalProperties": {
         "additionalProperties": false,
@@ -6162,6 +6178,13 @@
       },
       "type": [
         "object",
+        "null"
+      ]
+    },
+    "locale": {
+      "description": "The interface language: a BCP 47 tag or `auto` (specs/Localization.md).",
+      "type": [
+        "string",
         "null"
       ]
     },

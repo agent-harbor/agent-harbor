@@ -13,7 +13,11 @@
 
 use crate::agent::launch_worktree::GitWorktreeRemovedOnReturn;
 use crate::tui::FsSnapshotsType;
-use ah_config_types::sandbox::{SandboxConfig, SandboxMode};
+use ah_config_types::sandbox::SandboxMode;
+// Only the Linux sandbox takes resolved `[sandbox]` settings; the unit tests
+// build them on every platform.
+#[cfg(any(target_os = "linux", test))]
+use ah_config_types::sandbox::SandboxConfig;
 // Only the Linux sandbox resolves its resource defaults against the host;
 // the unit tests lower settings against a fixed host on every platform.
 #[cfg(any(target_os = "linux", test))]
@@ -1790,10 +1794,7 @@ impl SandboxRunArgs {
         let blacklist: Vec<PathBuf> =
             effective_config.blacklist_paths.iter().map(PathBuf::from).collect();
         #[allow(unused_variables)]
-        let tmpfs_size = effective_config
-            .tmpfs_size
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("sandbox tmpfs-size was not resolved for this host"))?;
+        let tmpfs_size = resolved_tmpfs_size(&effective_config)?;
         #[allow(unused_variables)]
         let mmap_exec_policy = effective_config.effective_mmap_exec_policy();
         #[allow(unused_variables)]
@@ -2443,7 +2444,6 @@ impl SandboxRunArgs {
                 mount_rw: &mount_rw,
                 overlay: &overlay,
                 working_dir: Some(sandbox_working_dir.as_path()),
-                tmpfs_size: Some(&tmpfs_size),
                 cgroup: cgroup_config,
                 static_mode: effective_config.effective_mode() == SandboxMode::Static,
                 blacklist: &blacklist,
@@ -5199,11 +5199,9 @@ pub struct SandboxArgs<'a> {
     pub mount_rw: &'a [PathBuf],
     pub overlay: &'a [PathBuf],
     /// The process cwd, bound writable; `mount_rw` also binds the workspace.
+    /// The private `/tmp`'s size is not set here: sandbox-core reads it from
+    /// the process's `ProcessConfig::tmpfs_size` ([`resolved_tmpfs_size`]).
     pub working_dir: Option<&'a Path>,
-    /// Size limit for isolated /tmp tmpfs mount (e.g., "256m", "1G").
-    /// Set to "0" to disable /tmp isolation entirely.
-    /// Default: "256m"
-    pub tmpfs_size: Option<&'a str>,
     /// Writable cgroup-v2 root delegated exclusively to this invocation and
     /// the exact effective resource limits to enforce below it.
     pub cgroup: CgroupConfig,
@@ -5713,21 +5711,32 @@ pub fn create_sandbox_from_args(
     )
 }
 
-/// The cgroup limits and `/tmp` size of an `ah agent start` sandbox, from
-/// `resources`: the `[sandbox]` settings its resolved spec lowers to
+/// The cgroup limits of an `ah agent start` sandbox, from `resources`: the
+/// `[sandbox]` settings its resolved spec lowers to
 /// (`crate::sandbox_selection::lower_to_sandbox_config`), whose resource keys
 /// are already resolved against the host.
 #[cfg(target_os = "linux")]
 fn launch_resources(
     delegated_cgroup_root: PathBuf,
     resources: &SandboxConfig,
-) -> Result<(CgroupConfig, String)> {
-    let cgroup = cgroup_config_for_limits(delegated_cgroup_root, &resources.effective_limits())?;
-    let tmpfs_size = resources
+) -> Result<CgroupConfig> {
+    cgroup_config_for_limits(delegated_cgroup_root, &resources.effective_limits())
+}
+
+/// The size of a sandbox's private `/tmp` (`tmpfs-size`, `"0"` for none),
+/// from `[sandbox]` settings whose resource keys are resolved against the
+/// host. Each Linux launch path hands it to sandbox-core as
+/// `ProcessConfig::tmpfs_size`, which sizes the mount
+/// (`specs/Configuration.md` § Host-relative resource defaults).
+///
+/// # Errors
+///
+/// The settings were not resolved for this host (no `tmpfs-size`).
+pub(crate) fn resolved_tmpfs_size(resources: &SandboxConfig) -> Result<String> {
+    resources
         .tmpfs_size
         .clone()
-        .ok_or_else(|| anyhow::anyhow!("sandbox tmpfs-size was not resolved for this host"))?;
-    Ok((cgroup, tmpfs_size))
+        .ok_or_else(|| anyhow::anyhow!("sandbox tmpfs-size was not resolved for this host"))
 }
 
 /// Build the local namespace sandbox from an already-acquired delegated cgroup.
@@ -5758,7 +5767,7 @@ pub(crate) fn create_sandbox_from_args_with_cgroup_root(
     mode: SandboxMode,
     agent_harbor_daemon_dir: Option<&Path>,
 ) -> Result<sandbox_core::Sandbox> {
-    let (cgroup, tmpfs_size) = launch_resources(delegated_cgroup_root, resources)?;
+    let cgroup = launch_resources(delegated_cgroup_root, resources)?;
     create_sandbox(SandboxArgs {
         allow_network,
         allow_containers,
@@ -5768,7 +5777,6 @@ pub(crate) fn create_sandbox_from_args_with_cgroup_root(
         mount_rw,
         overlay,
         working_dir,
-        tmpfs_size: Some(&tmpfs_size),
         cgroup,
         // The posture `ah agent start` builds. It defaults to DYNAMIC, and
         // for the reason this comment carried before it was a parameter:
@@ -9762,8 +9770,19 @@ mod tests {
         config: &ah_config_types::sandbox_profiles::EffectiveConfig,
         host: SandboxHostCapacity,
     ) -> SandboxConfig {
+        let resolved = resolved_for_test(args, config, host);
+        SandboxRunArgs::admitted_config(&resolved).expect("lowers").settings
+    }
+
+    /// The spec `args` resolves to on `host`, against `config` and no
+    /// environment.
+    fn resolved_for_test(
+        args: &SandboxRunArgs,
+        config: &ah_config_types::sandbox_profiles::EffectiveConfig,
+        host: SandboxHostCapacity,
+    ) -> crate::sandbox_selection::ResolvedSandbox {
         let extra = args.extra_selections();
-        let resolved = crate::sandbox_selection::resolve_invocation_on(
+        crate::sandbox_selection::resolve_invocation_on(
             crate::sandbox_selection::SandboxInvocation {
                 selection: &args.selection,
                 overrides: &args.overrides,
@@ -9775,8 +9794,7 @@ mod tests {
             &|_| None,
             host,
         )
-        .expect("resolves");
-        SandboxRunArgs::admitted_config(&resolved).expect("lowers").settings
+        .expect("resolves")
     }
 
     /// The delegated-scope relaunch passes ah's own argv through
@@ -10345,22 +10363,77 @@ mod tests {
         effective.validate().expect("default sandbox CLI config should validate");
     }
 
+    /// The admission refusal `args` gets from `ah sandbox`
+    /// (`sandbox_field_not_enforced`), which must name `field`.
+    #[cfg(target_os = "linux")]
+    fn assert_refused_naming(args: &SandboxRunArgs, field: &str) {
+        let resolved = resolved_for_test(args, &Default::default(), SandboxHostCapacity::UNKNOWN);
+        let refused = SandboxRunArgs::admitted_config(&resolved)
+            .expect_err("a value no Linux local launcher enforces is refused");
+        assert_eq!(
+            refused.ids(),
+            vec![crate::sandbox_selection::NOT_ENFORCED_ID]
+        );
+        assert!(
+            refused.to_string().contains(&format!("`{field}`")),
+            "{refused}"
+        );
+    }
+
+    /// Explicit `--allow-containers`, `--allow-vms` and `--allow-kvm` values
+    /// reach the lowered settings in place of the profile's defaults
+    /// (`--allow-kvm yes` against its default off). On Linux `local`,
+    /// `--allow-containers no` and `--allow-vms no` are refused before they
+    /// are lowered, since no launcher enforces them (SBP-M4), so there each
+    /// is checked to be refused naming its field; elsewhere they are lowered
+    /// as given.
     #[test]
     #[serial_test::parallel(env)]
     fn sandbox_run_explicit_container_and_kvm_overrides_are_preserved() {
         let mut args = sandbox_run_args_for_test();
-        args.overrides.allow_containers = Some(false);
-        args.overrides.allow_vms = Some(false);
-        args.overrides.allow_kvm = Some(false);
+        args.overrides.allow_containers = Some(true);
+        args.overrides.allow_vms = Some(true);
+        args.overrides.allow_kvm = Some(true);
 
         let effective = lowered_for_test(&args, &Default::default(), SandboxHostCapacity::UNKNOWN);
 
-        assert_eq!(effective.containers, Some(false));
-        assert_eq!(effective.vm, Some(false));
-        assert_eq!(effective.allow_kvm, Some(false));
-        effective.validate().expect("explicit VM disable should validate");
+        assert_eq!(effective.containers, Some(true));
+        assert_eq!(effective.vm, Some(true));
+        assert_eq!(effective.allow_kvm, Some(true));
+        effective.validate().expect("explicit nesting overrides should validate");
+
+        #[cfg(target_os = "linux")]
+        {
+            let mut args = sandbox_run_args_for_test();
+            args.overrides.allow_containers = Some(false);
+            assert_refused_naming(&args, "nesting.containers");
+            let mut args = sandbox_run_args_for_test();
+            args.overrides.allow_vms = Some(false);
+            assert_refused_naming(&args, "nesting.vms");
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let mut args = sandbox_run_args_for_test();
+            args.overrides.allow_containers = Some(false);
+            args.overrides.allow_vms = Some(false);
+            args.overrides.allow_kvm = Some(false);
+
+            let effective =
+                lowered_for_test(&args, &Default::default(), SandboxHostCapacity::UNKNOWN);
+
+            assert_eq!(effective.containers, Some(false));
+            assert_eq!(effective.vm, Some(false));
+            assert_eq!(effective.allow_kvm, Some(false));
+            effective.validate().expect("explicit VM disable should validate");
+        }
     }
 
+    /// `--allow-kvm yes` implies VM workloads even under `--allow-vms no`.
+    /// On Linux `local`, `--allow-vms no` is refused before it is lowered
+    /// (no launcher reads it, SBP-M4), so there the pair is checked to be
+    /// refused naming `nesting.vms`; the implication itself is checked on
+    /// the lowering by `sandbox_selection`'s
+    /// `kvm_implies_vms_in_the_lowered_settings`.
     #[test]
     #[serial_test::parallel(env)]
     fn sandbox_run_allow_kvm_implies_allow_vms() {
@@ -10368,15 +10441,21 @@ mod tests {
         args.overrides.allow_vms = Some(false);
         args.overrides.allow_kvm = Some(true);
 
-        let effective = lowered_for_test(&args, &Default::default(), SandboxHostCapacity::UNKNOWN);
+        #[cfg(target_os = "linux")]
+        assert_refused_naming(&args, "nesting.vms");
+        #[cfg(not(target_os = "linux"))]
+        {
+            let effective =
+                lowered_for_test(&args, &Default::default(), SandboxHostCapacity::UNKNOWN);
 
-        assert_eq!(
-            effective.vm,
-            Some(true),
-            "--allow-kvm yes should imply VM workloads are allowed"
-        );
-        assert_eq!(effective.allow_kvm, Some(true));
-        effective.validate().expect("kvm with implied vm validates");
+            assert_eq!(
+                effective.vm,
+                Some(true),
+                "--allow-kvm yes should imply VM workloads are allowed"
+            );
+            assert_eq!(effective.allow_kvm, Some(true));
+            effective.validate().expect("kvm with implied vm validates");
+        }
     }
 
     #[test]
@@ -10741,8 +10820,9 @@ mod tests {
     fn agent_start_sandbox_gets_host_relative_resource_defaults() {
         let args = sandbox_run_args_for_test();
         let resources = lowered_for_test(&args, &Default::default(), incident_host());
-        let (cgroup, tmpfs_size) = launch_resources(PathBuf::from("/delegated"), &resources)
+        let cgroup = launch_resources(PathBuf::from("/delegated"), &resources)
             .expect("resolve agent sandbox resources");
+        let tmpfs_size = resolved_tmpfs_size(&resources).expect("resolve agent sandbox /tmp");
         let memory_max = (128u64 << 30) * 8 / 10;
         assert_eq!(cgroup.cpu.max, None, "no cpu.max quota by default");
         assert_eq!(cgroup.memory.max, Some(memory_max));
@@ -12117,7 +12197,6 @@ exit 0"#;
             mount_rw: &[],
             overlay: &[],
             working_dir: Some(&workspace),
-            tmpfs_size: None,
             cgroup: CgroupConfig {
                 cgroup_root: cgroup_root.clone(),
                 ..CgroupConfig::default()

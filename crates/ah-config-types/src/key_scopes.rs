@@ -147,6 +147,12 @@ pub struct KeyScopeEntry {
     /// (`specs/Configuration.md` § "Organization-scoped values"). Declared
     /// here; such values are loaded by CKS-M3.
     pub org_scoped: bool,
+    /// Whether the key admits only the host's own layers (built-in defaults,
+    /// system, managed and user files) although its scope admits more: never
+    /// process input, a workspace file, a database or a repository. For a key
+    /// whose value a repository must not choose (`l10n.dir`,
+    /// `specs/Localization.md` § "Catalog providers selected at build time").
+    pub host_files_only: bool,
 }
 
 impl KeyScopeEntry {
@@ -157,6 +163,7 @@ impl KeyScopeEntry {
             process_input: ProcessInput::NotAdmitted,
             narrowing: None,
             org_scoped: false,
+            host_files_only: false,
         }
     }
 
@@ -187,6 +194,13 @@ impl KeyScopeEntry {
         }
     }
 
+    const fn host_files_only(self) -> Self {
+        Self {
+            host_files_only: true,
+            ..self
+        }
+    }
+
     const fn org_scoped(self) -> Self {
         Self {
             org_scoped: true,
@@ -196,6 +210,9 @@ impl KeyScopeEntry {
 
     /// Whether a value of this key is taken from a layer of `class`.
     pub const fn admits(&self, class: LayerClass) -> bool {
+        if self.host_files_only {
+            return matches!(class, LayerClass::Host);
+        }
         if !self.scope.is_daemon_wide() {
             return true;
         }
@@ -235,6 +252,11 @@ impl KeyScopeEntry {
             }
             KeyScope::Task => {
                 "task (resolved for each task in its workspace and repository)".to_string()
+            }
+            KeyScope::Invocation if self.host_files_only => {
+                "invocation (read by the foreground ah process from the system, managed and \
+                 user files only)"
+                    .to_string()
             }
             KeyScope::Invocation => {
                 "invocation (read by the foreground ah process in its working directory)"
@@ -388,6 +410,10 @@ pub const KEY_SCOPES: &[KeyScopeEntry] = &[
     KeyScopeEntry::invocation("fleet-followers"),
     KeyScopeEntry::invocation("fleetctl"),
     KeyScopeEntry::invocation("keymap"),
+    // specs/Localization.md: the interface language, and the `files` provider's
+    // directory, which a repository may not choose.
+    KeyScopeEntry::invocation("l10n").host_files_only(),
+    KeyScopeEntry::invocation("locale"),
     KeyScopeEntry::invocation("multiplexer-navigation"),
     KeyScopeEntry::invocation("session-viewer"),
     KeyScopeEntry::invocation("terminal-multiplexer"),
@@ -573,7 +599,13 @@ mod tests {
         for class in [Host, ProcessInput, WorkspaceOrDatabase] {
             assert!(admits("sandbox.mode", class));
             assert!(admits("editor", class));
+            assert!(admits("locale", class));
         }
+        // specs/Localization.md: only the host's own files choose `l10n.dir`.
+        assert_eq!(scope_of("l10n.dir"), KeyScope::Invocation);
+        assert!(admits("l10n.dir", Host));
+        assert!(!admits("l10n.dir", ProcessInput));
+        assert!(!admits("l10n.dir", WorkspaceOrDatabase));
     }
 
     #[test]

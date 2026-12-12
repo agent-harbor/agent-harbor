@@ -1,0 +1,39 @@
+#+TITLE: The WebUI l10n tooling landed uncommitted, because every build/ directory is ignored
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-12
+  :observed_in: agent-harbor @ 01a69a5a5a (the landing of l10n-ah/webui @ c584541464)
+  :area: .gitignore (`build/` at line 54), webui/shared/.gitignore (`build/` at line 3); webui/shared/src/l10n/
+  :kind: bug
+  :severity: high
+  :source: fleet-review-2's post-landing review of l10n-ah/webui; fixed forward by l10n-ah/webui-fix @ ac8b051239
+  :END:
+
+* Observed
+
+  L10N.T6 put the WebUI localization's Node-side code (the Vite plugin, key
+  derivation, PO tooling, the catalog checker and their tests) in
+  =webui/shared/src/l10n/build/=. Both ignore files match =build/= at any depth,
+  so =git add webui/shared= skipped the directory without a word, the commit hooks
+  saw nothing to check, and the branch landed with tracked files importing it
+  (=scripts/l10n-check.ts=, =src/l10n/l10n-core.test.ts=). On a clean checkout
+  the new pre-commit hook, =just l10n-check= and the webui-shared Vitest run
+  failed. The author's runs were green because the ignored files existed in the
+  author's worktree; ESLint and Prettier ignore =build/= too, so no hook read them.
+
+* Fix
+
+  The code moved to =webui/shared/src/l10n/tooling/=, which nothing ignores
+  (=git check-ignore= clean), verified on a fresh clone of the fix branch
+  (=git status --ignored=, the Vitest run, =just l10n-check=, =prek run
+  l10n-check --all-files=).
+
+* Expected
+
+  A source directory named like a build output cannot silently drop out of a
+  commit. Candidate guards: a pre-commit check that no tracked file imports a path
+  =git check-ignore= matches, or narrowing the two =build/= rules to the build
+  outputs they mean (=/build/=, =webui/*/build/=). Until then: before committing a
+  new directory, run =git status --short --ignored <dir>=.

@@ -1,0 +1,1667 @@
+msgid ""
+msgstr ""
+"Language: \n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"X-L10N-Format: messageformat-2\n"
+
+#: webui/app/src/components/portal/AccountLimitsDashboard.tsx:162
+msgid "No ETA: this window's share, reset or length is not known"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalDashboard.tsx:255
+#: webui/app/src/components/portal/PortalUsageChart.tsx:321
+msgid "Storage"
+msgstr ""
+
+#: webui/app/src/components/portal/SupportTicketForm.tsx:414
+msgid "API documentation"
+msgstr ""
+
+#: webui/app/src/viewmodel/configure-credentials-vm.ts:301
+msgid ""
+".local $__n = {$count :number}\n"
+".match $__n\n"
+"one {{{$count} executor credential: status unavailable}}\n"
+"* {{{$count} executor credentials: status unavailable}}"
+msgstr ""
+
+#: webui/app/src/routes/portal/api-keys.tsx:21
+msgid "API Keys - Agent Harbor Portal"
+msgstr ""
+
+#. age: how long ago, e.g. "5m ago"; source: where the count was read
+#: webui/app/src/components/portal/AccountLimitsDashboard.tsx:292
+msgid "As of {$age} via {$source}, unconfirmed mapping"
+msgstr ""
+
+#: webui/app/src/viewmodel/configure-credentials-vm.ts:333
+msgid "no session credentials"
+msgstr ""
+
+#: webui/app/src/components/portal/SupportTicketForm.tsx:143
+msgid "Failed to submit ticket"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalDocs.tsx:177
+msgid "Quick Start Guide"
+msgstr ""
+
+#: webui/app/src/components/portal/SupportTicketForm.tsx:44
+msgid "Issues affecting functionality"
+msgstr ""
+
+#. title: the connector title
+#: webui/app/src/components/portal/ConfigureCredentialsWizard.tsx:188
+msgid "Configure Credentials: {$title}"
+msgstr ""
+
+#: webui/app/src/components/portal/AccountLimitsDashboard.tsx:196
+msgid "All states"
+msgstr ""
+
+#: webui/app/src/components/portal/AccountLimitsDashboard.tsx:1187
+msgid "Credential expiry not recorded yet."
+msgstr ""
+
+#. age: how long ago, e.g. "5m ago"; source: where the count was read
+#: webui/app/src/components/portal/AccountLimitsDashboard.tsx:284
+msgid "As of {$age} via {$source}, stale, unconfirmed mapping"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalDashboard.tsx:278
+msgid "View Usage"
+msgstr ""
+
+#: webui/app/src/components/portal/CredentialsManager.tsx:213
+msgid "Add an agent account to see its per-executor health here."
+msgstr ""
+
+#. age: how long ago, e.g. "5m ago"; source: where the count was read
+#: webui/app/src/components/portal/AccountLimitsDashboard.tsx:288
+msgid "As of {$age} via {$source}, stale"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalDocs.tsx:255
+msgid "Send Command"
+msgstr ""
+
+#: webui/app/src/pages/portal/OrgSettingsPageView.tsx:23
+#: webui/app/src/pages/portal/OrgSettingsPageView.tsx:24
+msgid "Organization Settings"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalUsageChart.tsx:304
+#: webui/app/src/components/portal/PortalUsageChart.tsx:331
+#: webui/app/src/pages/portal/ExecutorsPageView.tsx:22
+msgid "Executors"
+msgstr ""
+
+#: webui/app/src/components/portal/CredentialsManager.tsx:359
+msgid "Expiry"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalUsageChart.tsx:175
+msgid "Failed to load usage data"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalApiKeyManager.tsx:248
+msgid "Create New API Key"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalUsageChart.tsx:234
+msgid "Your Usage"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalDashboard.tsx:170
+msgid "Welcome to your Agent Harbor tenant portal."
+msgstr ""
+
+#. hosts: the comma-separated hosts the credential is released to
+#: webui/app/src/components/portal/ConfigureCredentialsWizard.tsx:95
+msgid "released to {$hosts}"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalUsageChart.tsx:306
+msgid "Total instances"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalDashboard.tsx:260
+#: webui/app/src/components/portal/PortalUsageChart.tsx:326
+msgid "Concurrent Sessions"
+msgstr ""
+
+#: webui/app/src/components/portal/AccountLimitsDashboard.tsx:204
+msgid "Connecting…"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalApiKeyManager.tsx:356
+msgid "Copied!"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalDashboard.tsx:284
+#: webui/app/src/components/portal/PortalDocs.tsx:145
+msgid "API Documentation"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalDocs.tsx:203
+msgid "Authenticate Your Requests"
+msgstr ""
+
+#. observedAt: when the reading was taken; source: where it was read
+#: webui/app/src/components/portal/AccountLimitsDashboard.tsx:316
+msgid "Newest reading {$observedAt} via {$source}"
+msgstr ""
+
+#: webui/app/src/components/portal/ConfigureCredentialsWizard.tsx:222
+msgid "Run each command in a terminal on the machine whose Agent Harbor vault this server reads. It seals the credential under the service the connector declares; this page never asks for a secret."
+msgstr ""
+
+#: webui/app/src/components/portal/PortalDashboard.tsx:218
+#: webui/app/src/components/portal/PortalUsageChart.tsx:288
+msgid "API calls (UTC day)"
+msgstr ""
+
+#. The hint of a provider button: how the account is added.
+#: webui/app/src/viewmodel/onboarding-vm.ts:45
+msgid "Sign in"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalApiKeyManager.tsx:212
+msgid "Your API keys"
+msgstr ""
+
+#. when: how long ago the credential was last verified, e.g. "2h ago"
+#: webui/app/src/components/portal/AccountLimitsDashboard.tsx:336
+msgid "Verified {$when}"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalApiKeyManager.tsx:283
+msgid "e.g., Production API"
+msgstr ""
+
+#: webui/app/src/components/portal/AccountLimitsDashboard.tsx:648
+msgid "No reset count observed yet"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalDashboard.tsx:239
+msgid "Active keys"
+msgstr ""
+
+#: webui/app/src/viewmodel/configure-credentials-vm.ts:312
+msgid ""
+".local $__n = {$count :number}\n"
+".match $__n\n"
+"one {{{$ready} of {$count} executor credential ready}}\n"
+"* {{{$ready} of {$count} executor credentials ready}}"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalApiKeyManager.tsx:457
+#: webui/app/src/components/portal/PortalDocs.tsx:286
+#: webui/app/src/components/portal/SupportTicketForm.tsx:339
+msgid "Description"
+msgstr ""
+
+#: webui/app/src/components/portal/ConfigureCredentialsWizard.tsx:240
+msgid "Re-checking…"
+msgstr ""
+
+#: webui/app/src/components/portal/AccountLimitsDashboard.tsx:733
+msgid "no data"
+msgstr ""
+
+#: webui/app/src/components/portal/SupportTicketForm.tsx:74
+msgid "Technical Support"
+msgstr ""
+
+#: webui/app/src/components/portal/ApiKeyOnboardingForm.tsx:208
+#: webui/app/src/components/portal/ConfigureCredentialsWizard.tsx:208
+msgid "Close"
+msgstr ""
+
+#: webui/app/src/routes/portal/org-config.tsx:39
+msgid "Organization & People - Agent Harbor"
+msgstr ""
+
+#: webui/app/src/components/portal/AccountLimitsDashboard.tsx:883
+msgid "Enrolled sign-in factors"
+msgstr ""
+
+#: webui/app/src/components/portal/ConfigureCredentialsWizard.tsx:152
+#: webui/app/src/components/portal/PortalApiKeyManager.tsx:368
+msgctxt "verb"
+msgid "Copy"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalApiKeyManager.tsx:562
+msgid "Create API Key"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalUsageChart.tsx:90
+msgid "Near limit!"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalApiKeyManager.tsx:329
+msgid "Your API Key"
+msgstr ""
+
+#: webui/app/src/components/portal/AccountLimitsDashboard.tsx:197
+msgctxt "account state"
+msgid "Available"
+msgstr ""
+
+#: webui/app/src/components/portal/AccountLimitsDashboard.tsx:1022
+msgid "No limit source: this provider exposes no usage limits to read."
+msgstr ""
+
+#: webui/app/src/pages/portal/TeamPageView.tsx:22
+msgid "Team Management"
+msgstr ""
+
+#: webui/app/src/components/portal/AccountLimitsDashboard.tsx:758
+msgid "Not refreshed:"
+msgstr ""
+
+#: webui/app/src/components/portal/AccountLimitsDashboard.tsx:271
+#: webui/app/src/components/portal/AccountLimitsDashboard.tsx:1528
+msgid "5h limit"
+msgstr ""
+
+#. label: "5h limit" or "weekly limit"; the account reports no such window
+#: webui/app/src/components/portal/AccountLimitsDashboard.tsx:434
+msgid "No {$label} window reported"
+msgstr ""
+
+#: webui/app/src/pages/portal/ExecutorsPageView.tsx:23
+msgid "Managed Executors"
+msgstr ""
+
+#: webui/app/src/components/portal/SupportTicketForm.tsx:201
+msgid "Ticket Submitted Successfully"
+msgstr ""
+
+#: webui/app/src/routes/portal/docs.tsx:21
+msgid "Documentation - Agent Harbor Portal"
+msgstr ""
+
+#: webui/app/src/viewmodel/connector-credential-health-vm.ts:95
+msgid "not sealed in the vault"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalDocs.tsx:272
+msgid "Key endpoints available for your integration."
+msgstr ""
+
+#: webui/app/src/components/portal/CredentialsManager.tsx:121
+msgid "Human always (never autonomous)"
+msgstr ""
+
+#. problem is the server's explanation, in its own words.
+#: webui/app/src/viewmodel/connector-credential-health-vm.ts:143
+msgid "The server cannot unlock its vault: {$problem}"
+msgstr ""
+
+#: webui/app/src/components/portal/CredentialsManager.tsx:197
+#: webui/app/src/components/portal/PortalApiKeyManager.tsx:463
+msgid "Status"
+msgstr ""
+
+#: webui/app/src/pages/portal/TeamPageView.tsx:23
+msgid "Organization members"
+msgstr ""
+
+#: webui/app/src/viewmodel/configure-credentials-vm.ts:144
+msgid "The command prompts in the terminal for the secret and the vault passphrase, then seals it. Never paste the secret into this page."
+msgstr ""
+
+#. provider: the provider name (e.g. Kimi); credential: the key kind it declares (e.g. API key)
+#: webui/app/src/components/portal/ApiKeyOnboardingForm.tsx:93
+msgid "Add your {$provider} {$credential}"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalUsageChart.tsx:275
+msgid "Loading usage data..."
+msgstr ""
+
+#: webui/app/src/components/portal/AccountLimitsDashboard.tsx:675
+msgid "(unconfirmed)"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalApiKeyManager.tsx:326
+msgid "Copy this key now. You won't be able to see it again!"
+msgstr ""
+
+#: webui/app/src/components/portal/CredentialsManager.tsx:611
+msgid "Migrate"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalDashboard.tsx:250
+#: webui/app/src/components/portal/PortalUsageChart.tsx:316
+msgid "Daily Requests"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalDocs.tsx:210
+msgid "Authentication Header"
+msgstr ""
+
+#: webui/app/src/viewmodel/connector-credential-health-vm.ts:49
+msgctxt "credential health badge"
+msgid "Token Expired"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalApiKeyManager.tsx:497
+msgid "Revoked"
+msgstr ""
+
+#: webui/app/src/components/portal/AccountLimitsDashboard.tsx:1659
+msgid "State"
+msgstr ""
+
+#. label is the account name; accountId its identifier.
+#: webui/app/src/viewmodel/onboarding-vm.ts:187
+msgid "Added {$label} ({$accountId}); the provider accepted the key. Its limits are not readable yet."
+msgstr ""
+
+#: webui/app/src/components/portal/PortalApiKeyManager.tsx:469
+msgid "Created"
+msgstr ""
+
+#: webui/app/src/routes/portal/credentials.tsx:35
+msgid "Credentials - Agent Harbor Portal"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalDashboard.tsx:296
+msgid "Billing"
+msgstr ""
+
+#. age: how long ago the reset count was read
+#: webui/app/src/components/portal/AccountLimitsDashboard.tsx:303
+msgid "(as of {$age}, stale, unconfirmed)"
+msgstr ""
+
+#: webui/app/src/components/portal/ConfigureCredentialsWizard.tsx:149
+msgid "Copied"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalDashboard.tsx:273
+msgid "Create and manage your API keys"
+msgstr ""
+
+#: webui/app/src/components/portal/SupportTicketForm.tsx:206
+msgid "Ticket Number:"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalApiKeyManager.tsx:420
+msgid "Revoking..."
+msgstr ""
+
+#: webui/app/src/components/portal/AccountLimitsDashboard.tsx:1537
+msgid "Resets in"
+msgstr ""
+
+#: webui/app/src/viewmodel/department-connectors-vm.ts:46
+msgid "Marketing & CRM"
+msgstr ""
+
+#. index: the step number; the credential name follows it in monospace
+#: webui/app/src/components/portal/ConfigureCredentialsWizard.tsx:76
+msgid "Step {$index}:"
+msgstr ""
+
+#: webui/app/src/components/portal/SupportTicketForm.tsx:385
+msgid "Submit Ticket"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalDocs.tsx:270
+msgid "API Endpoints Overview"
+msgstr ""
+
+#: webui/app/src/components/portal/SupportTicketForm.tsx:38
+msgctxt "ticket priority"
+msgid "Low"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalDashboard.tsx:178
+msgid "Loading dashboard..."
+msgstr ""
+
+#: webui/app/src/components/portal/PortalApiKeyManager.tsx:420
+msgid "Revoke Key"
+msgstr ""
+
+#: webui/app/src/viewmodel/configure-credentials-vm.ts:397
+msgid "not in the server’s credential status"
+msgstr ""
+
+#: webui/app/src/pages/portal/BillingPageView.tsx:29
+#: webui/app/src/pages/portal/BillingPageView.tsx:30
+msgid "Billing & Invoices"
+msgstr ""
+
+#: webui/app/src/viewmodel/connector-credential-health-vm.ts:99
+msgid "its vault state is unknown"
+msgstr ""
+
+#: webui/app/src/components/portal/AccountLimitsDashboard.tsx:206
+msgid "Updating every 60 s"
+msgstr ""
+
+#: webui/app/src/pages/portal/UsagePageView.tsx:26
+#: webui/app/src/pages/portal/UsagePageView.tsx:42
+msgid "Usage Statistics"
+msgstr ""
+
+#: webui/app/src/components/portal/AccountLimitsDashboard.tsx:1572
+msgid "All accounts"
+msgstr ""
+
+#. expiry: when the token expires
+#: webui/app/src/components/portal/ConfigureCredentialsWizard.tsx:93
+msgid "token expires {$expiry}"
+msgstr ""
+
+#: webui/app/src/components/portal/SupportTicketForm.tsx:438
+msgid "We typically respond within 24 hours for standard tickets, and within 4 hours for urgent issues."
+msgstr ""
+
+#: webui/app/src/routes/portal.tsx:37
+msgid "Tenant self-service portal for Agent Harbor"
+msgstr ""
+
+#: webui/app/src/viewmodel/configure-credentials-vm.ts:156
+msgid "Executor-only, write-scoped: only the server’s executor of an approved call uses it, never an agent session. Approved calls fail while it is not sealed."
+msgstr ""
+
+#: webui/app/src/components/portal/CredentialsManager.tsx:146
+msgid "Open this account on the Account limits page"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalDocs.tsx:147
+msgid "Learn how to integrate with Agent Harbor using our APIs."
+msgstr ""
+
+#: webui/app/src/components/portal/CredentialsManager.tsx:353
+msgid "Urgency"
+msgstr ""
+
+#: webui/app/src/components/portal/CredentialsManager.tsx:432
+msgid "AH holds the factor material. A seed or one-time code is never displayed here."
+msgstr ""
+
+#: webui/app/src/components/portal/SupportTicketForm.tsx:39
+msgid "General questions, minor issues"
+msgstr ""
+
+#: webui/app/src/components/portal/SupportTicketForm.tsx:77
+msgid "Feature Request"
+msgstr ""
+
+#: webui/app/src/pages/portal/TeamManagementPageView.tsx:26
+msgid "Teams"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalDocs.tsx:280
+msgid "Method"
+msgstr ""
+
+#. service: the vault service name the credential is sealed under
+#: webui/app/src/components/portal/ConfigureCredentialsWizard.tsx:81
+msgid "service {$service}"
+msgstr ""
+
+#: webui/app/src/components/portal/SupportTicketForm.tsx:393
+msgid "Need Immediate Help?"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalUsageChart.tsx:378
+msgid "Storage (Bytes)"
+msgstr ""
+
+#: webui/app/src/pages/portal/NoOrganization.tsx:17
+#: webui/app/src/pages/portal/PortalMarketplacePageView.tsx:34
+msgid "You are not part of an organization yet."
+msgstr ""
+
+#. clock: the clock time of the reset
+#: webui/app/src/components/portal/AccountLimitsDashboard.tsx:322
+msgid "Reset at {$clock}"
+msgstr ""
+
+#: webui/app/src/components/portal/AccountLimitsDashboard.tsx:212
+msgctxt "limit status"
+msgid "warning"
+msgstr ""
+
+#: webui/app/src/viewmodel/configure-credentials-vm.ts:136
+msgid "The command prompts in the terminal for the API key and the vault passphrase, then seals it. Never paste the secret into this page."
+msgstr ""
+
+#: webui/app/src/components/portal/PortalDashboard.tsx:290
+#: webui/app/src/components/portal/SupportTicketForm.tsx:173
+msgid "Contact Support"
+msgstr ""
+
+#: webui/app/src/components/portal/SupportTicketForm.tsx:105
+msgid "Description is required"
+msgstr ""
+
+#: webui/app/src/components/portal/CredentialsManager.tsx:113
+msgid "Authenticator (TOTP)"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalDocs.tsx:300
+msgid "List all sessions"
+msgstr ""
+
+#. age: how long ago the reset count was read
+#: webui/app/src/components/portal/AccountLimitsDashboard.tsx:312
+msgid "(as of {$age})"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalDocs.tsx:226
+msgid "Create a new agent session to start working with agents."
+msgstr ""
+
+#: webui/app/src/viewmodel/configure-credentials-vm.ts:267
+msgid ""
+".local $__n = {$count :number}\n"
+".match $__n\n"
+"one {{{$ready} of {$count} session credential ready}}\n"
+"* {{{$ready} of {$count} session credentials ready}}"
+msgstr ""
+
+#: webui/app/src/routes/portal/marketplace.tsx:49
+msgid "Marketplace - Agent Harbor"
+msgstr ""
+
+#: webui/app/src/components/portal/CredentialsManager.tsx:627
+msgid "No browser session captured."
+msgstr ""
+
+#: webui/app/src/components/portal/PortalDocs.tsx:63
+msgid "Open documentation"
+msgstr ""
+
+#: webui/app/src/routes/portal/team.tsx:44
+msgid "Team Management - Agent Harbor"
+msgstr ""
+
+#: webui/app/src/components/portal/SupportTicketForm.tsx:305
+msgid "Priority"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalUsageChart.tsx:208
+msgid ""
+".local $__n = {$diffMins :number}\n"
+".match $__n\n"
+"one {{{$diffMins} minute ago}}\n"
+"* {{{$diffMins} minutes ago}}"
+msgstr ""
+
+#: webui/app/src/viewmodel/configure-credentials-vm.ts:293
+msgid ""
+".local $__n = {$count :number}\n"
+".match $__n\n"
+"one {{{$count} executor credential (status not reported by this server)}}\n"
+"* {{{$count} executor credentials (status not reported by this server)}}"
+msgstr ""
+
+#: webui/app/src/components/portal/SupportTicketForm.tsx:49
+msgid "Critical issues affecting work"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalDocs.tsx:248
+msgid "Send Commands to the Agent"
+msgstr ""
+
+#: webui/app/src/pages/portal/TeamManagementPageView.tsx:27
+msgid "Your teams"
+msgstr ""
+
+#: webui/app/src/components/portal/AccountLimitsDashboard.tsx:610
+#: webui/app/src/components/portal/AccountLimitsDashboard.tsx:614
+msgid "No reset time reported"
+msgstr ""
+
+#. surfaces: the comma-separated products the subscription covers
+#: webui/app/src/components/portal/AccountLimitsDashboard.tsx:368
+msgid "One subscription for: {$surfaces}"
+msgstr ""
+
+#. docs: a link whose text is the message "API documentation"
+#: webui/app/src/components/portal/SupportTicketForm.tsx:162
+msgid "Check our {$docs} for guides and reference materials."
+msgstr ""
+
+#. label: a limit window, e.g. "5h limit"; names a usage meter
+#: webui/app/src/components/portal/AccountLimitsDashboard.tsx:219
+msgid "{$label} used"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalApiKeyManager.tsx:401
+msgid "Revoke API Key"
+msgstr ""
+
+#: webui/app/src/viewmodel/configure-credentials-vm.ts:330
+msgid "This connector declares no credentials: there is nothing to set up."
+msgstr ""
+
+#: webui/app/src/components/portal/PortalDashboard.tsx:168
+msgid "Tenant overview"
+msgstr ""
+
+#: webui/app/src/components/portal/SupportTicketForm.tsx:53
+msgctxt "ticket priority"
+msgid "Urgent"
+msgstr ""
+
+#. clock: the clock time of the reset, after the time left to it
+#: webui/app/src/components/portal/AccountLimitsDashboard.tsx:326
+msgid "at {$clock}"
+msgstr ""
+
+#: webui/app/src/viewmodel/configure-credentials-vm.ts:153
+msgid "Session credential: a launch with this connector gives the agent's session only a placeholder; the broker releases the secret to the allowed hosts."
+msgstr ""
+
+#: webui/app/src/components/portal/PortalApiKeyManager.tsx:134
+msgid "Failed to copy to clipboard. Please copy manually."
+msgstr ""
+
+#: webui/app/src/components/portal/PortalApiKeyManager.tsx:277
+msgid "Description (optional)"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalDocs.tsx:162
+msgid "Download the OpenAPI 3.0 specification for code generation."
+msgstr ""
+
+#. title: the guidance note being dismissed
+#: webui/app/src/components/portal/AccountLimitsDashboard.tsx:364
+msgid "Dismiss: {$title}"
+msgstr ""
+
+#: webui/app/src/components/portal/ApiKeyOnboardingForm.tsx:125
+msgid "Where do I get my key?"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalDocs.tsx:161
+msgid "OpenAPI Specification"
+msgstr ""
+
+#: webui/app/src/viewmodel/department-connectors-vm.ts:53
+msgid "Other Departments"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalUsageChart.tsx:206
+msgid "Just now"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalApiKeyManager.tsx:311
+msgid "API Key Created"
+msgstr ""
+
+#: webui/app/src/viewmodel/connector-credential-health-vm.ts:146
+msgid "The server cannot unlock its vault"
+msgstr ""
+
+#: webui/app/src/viewmodel/connector-credential-health-vm.ts:48
+msgctxt "credential health badge"
+msgid "Connected"
+msgstr ""
+
+#: webui/app/src/viewmodel/configure-credentials-vm.ts:140
+msgid "The command prompts in the terminal for the token and the vault passphrase, then seals it. Never paste the secret into this page."
+msgstr ""
+
+#: webui/app/src/components/portal/CredentialsManager.tsx:120
+msgid "Human approves each use"
+msgstr ""
+
+#: webui/app/src/components/portal/CredentialsManager.tsx:211
+msgid "No credentials stored"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalApiKeyManager.tsx:228
+#: webui/app/src/components/portal/PortalApiKeyManager.tsx:269
+msgid "Create Key"
+msgstr ""
+
+#: webui/app/src/components/portal/CredentialsManager.tsx:534
+msgid "Factor"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalUsageChart.tsx:360
+msgid "Historical usage data will be available once the backend tracking is implemented."
+msgstr ""
+
+#: webui/app/src/components/portal/AccountLimitsDashboard.tsx:214
+msgctxt "limit status"
+msgid "unknown"
+msgstr ""
+
+#. source: where the reading came from; age: how long ago, e.g. "5m ago"
+#: webui/app/src/components/portal/AccountLimitsDashboard.tsx:348
+msgid "From {$source}, {$age}"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalDocs.tsx:333
+msgid "Send command to agent"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalDocs.tsx:251
+msgid "Use the session to send commands and receive responses."
+msgstr ""
+
+#: webui/app/src/components/portal/AccountLimitsDashboard.tsx:1534
+msgid "Weekly limit"
+msgstr ""
+
+#: webui/app/src/components/portal/CredentialsManager.tsx:192
+msgid "Per-executor health, 2FA factors, and browser sessions for agent authentication."
+msgstr ""
+
+#: webui/app/src/components/portal/CredentialsManager.tsx:189
+msgid "Credentials & Sessions"
+msgstr ""
+
+#: webui/app/src/components/portal/AccountLimitsDashboard.tsx:205
+msgctxt "live updates"
+msgid "Live"
+msgstr ""
+
+#. status: the credential state, e.g. ready
+#: webui/app/src/components/portal/ConfigureCredentialsWizard.tsx:90
+msgid "Status: {$status}"
+msgstr ""
+
+#: webui/app/src/components/portal/SupportTicketForm.tsx:385
+msgid "Submitting..."
+msgstr ""
+
+#: webui/app/src/pages/portal/UsagePageView.tsx:28
+msgid "Monitor your resource usage and quota consumption."
+msgstr ""
+
+#: webui/app/src/viewmodel/configure-credentials-vm.ts:395
+msgid "status not reported by this server"
+msgstr ""
+
+#: webui/app/src/components/portal/AccountLimitsDashboard.tsx:1545
+msgid "Rate-limit resets the provider lets you bank and spend"
+msgstr ""
+
+#: webui/app/src/pages/portal/PortalMarketplacePageView.tsx:28
+msgid "Paid Extensions & multi-tenant admin"
+msgstr ""
+
+#: webui/app/src/components/portal/ConfigureCredentialsWizard.tsx:244
+msgid "The server reuses one vault read for up to 15 seconds, so a credential sealed just now may show on a re-check a little later."
+msgstr ""
+
+#: webui/app/src/components/portal/SupportTicketForm.tsx:253
+msgid "Subject"
+msgstr ""
+
+#: webui/app/src/components/portal/ApiKeyOnboardingForm.tsx:157
+msgid "Account label"
+msgstr ""
+
+#: webui/app/src/components/portal/SupportTicketForm.tsx:410
+msgid "Documentation"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalDocs.tsx:154
+msgid "Interactive API Explorer"
+msgstr ""
+
+#: webui/app/src/components/portal/CredentialsManager.tsx:340
+msgid "Use reset"
+msgstr ""
+
+#: webui/app/src/components/portal/AccountLimitsDashboard.tsx:1522
+msgid "Account"
+msgstr ""
+
+#: webui/app/src/components/portal/CredentialsManager.tsx:499
+msgid "No factors enrolled."
+msgstr ""
+
+#: webui/app/src/components/portal/PortalDocs.tsx:344
+msgid "Terminate session"
+msgstr ""
+
+#: webui/app/src/components/portal/ConfigureCredentialsWizard.tsx:157
+msgid "Scopes the manifest declares:"
+msgstr ""
+
+#: webui/app/src/routes/portal/usage.tsx:44
+msgid "Usage - Agent Harbor Portal"
+msgstr ""
+
+#: webui/app/src/viewmodel/connector-credential-health-vm.ts:102
+msgid "released to no host: its sealed hosts and the connector's share none"
+msgstr ""
+
+#: webui/app/src/components/portal/ApiKeyOnboardingForm.tsx:208
+#: webui/app/src/components/portal/PortalApiKeyManager.tsx:258
+#: webui/app/src/components/portal/PortalApiKeyManager.tsx:409
+msgid "Cancel"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalDashboard.tsx:223
+#: webui/app/src/components/portal/PortalUsageChart.tsx:292
+msgid "Storage Used"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalDocs.tsx:206
+msgid "Include your API key in the Authorization header of all requests."
+msgstr ""
+
+#: webui/app/src/components/portal/CredentialsManager.tsx:318
+msgid "Recommended:"
+msgstr ""
+
+#. The connector summary line: where its session credentials stand; where its executor credentials stand
+#: webui/app/src/viewmodel/configure-credentials-vm.ts:343
+msgid "{$sessionPart}; {$executorPart}."
+msgstr ""
+
+#: webui/app/src/components/portal/PortalApiKeyManager.tsx:391
+msgid "Store this key securely. It provides access to your resources."
+msgstr ""
+
+#: webui/app/src/components/portal/PortalApiKeyManager.tsx:115
+msgid "Failed to create API key"
+msgstr ""
+
+#: webui/app/src/components/portal/AccountLimitsDashboard.tsx:374
+msgid ""
+".local $__n = {$total :number}\n"
+".match $__n\n"
+"one {{{$shown} of {$total} account}}\n"
+"* {{{$shown} of {$total} accounts}}"
+msgstr ""
+
+#: webui/app/src/components/portal/CredentialsManager.tsx:602
+msgctxt "verb"
+msgid "Capture"
+msgstr ""
+
+#: webui/app/src/viewmodel/connector-credential-health-vm.ts:151
+msgid "The server cannot read its vault"
+msgstr ""
+
+#: webui/app/src/viewmodel/department-connectors-vm.ts:45
+msgid "Finance & Billing"
+msgstr ""
+
+#. label: a ticket priority (e.g. High); description: what it is for
+#: webui/app/src/components/portal/SupportTicketForm.tsx:63
+msgid "{$label} - {$description}"
+msgstr ""
+
+#. fields: the comma-separated labels of the empty required fields
+#: webui/app/src/components/portal/ApiKeyOnboardingForm.tsx:67
+msgid "Fill in: {$fields}."
+msgstr ""
+
+#: webui/app/src/components/portal/SupportTicketForm.tsx:346
+msgid "Please provide as much detail as possible about your issue..."
+msgstr ""
+
+#: webui/app/src/components/portal/ApiKeyOnboardingForm.tsx:198
+msgid "Checking…"
+msgstr ""
+
+#: webui/app/src/routes/portal/index.tsx:21
+msgid "Dashboard - Agent Harbor Portal"
+msgstr ""
+
+#: webui/app/src/components/portal/SupportTicketForm.tsx:221
+msgid "Submit another ticket"
+msgstr ""
+
+#. age: how long ago, e.g. "5m ago"; source: where the count was read
+#: webui/app/src/components/portal/AccountLimitsDashboard.tsx:295
+msgid "As of {$age} via {$source}"
+msgstr ""
+
+#: webui/app/src/components/portal/AccountLimitsDashboard.tsx:199
+msgctxt "account state"
+msgid "Signed out"
+msgstr ""
+
+#: webui/app/src/components/portal/SupportTicketForm.tsx:355
+msgid "Include error messages, steps to reproduce, and any other relevant information."
+msgstr ""
+
+#: webui/app/src/components/portal/PortalDashboard.tsx:189
+msgid "Failed to load dashboard data. Please try again later."
+msgstr ""
+
+#: webui/app/src/components/portal/PortalApiKeyManager.tsx:321
+msgid "Done"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalDashboard.tsx:285
+msgid "Explore the API endpoints"
+msgstr ""
+
+#: webui/app/src/components/portal/AccountLimitsDashboard.tsx:198
+msgctxt "account state"
+msgid "Limited"
+msgstr ""
+
+#: webui/app/src/components/portal/SupportTicketForm.tsx:363
+msgid "Contact Email (optional)"
+msgstr ""
+
+#: webui/app/src/routes/portal/team-management.tsx:39
+msgid "Teams - Agent Harbor"
+msgstr ""
+
+#: webui/app/src/components/portal/CredentialsManager.tsx:350
+msgid "Executor"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalDashboard.tsx:272
+msgid "Manage API Keys"
+msgstr ""
+
+#: webui/app/src/components/portal/CredentialsManager.tsx:635
+msgid "Origins"
+msgstr ""
+
+#: webui/app/src/components/portal/CredentialsManager.tsx:356
+msgid "Health"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalDashboard.tsx:291
+msgid "Submit a support ticket"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalApiKeyManager.tsx:215
+msgid "Create and manage API keys for programmatic access. Store keys securely - they are only shown once."
+msgstr ""
+
+#. age: how long ago the reset count was read
+#: webui/app/src/components/portal/AccountLimitsDashboard.tsx:307
+msgid "(as of {$age}, stale)"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalApiKeyManager.tsx:550
+msgid "Create an API key to enable programmatic access."
+msgstr ""
+
+#: webui/app/src/components/portal/PortalDocs.tsx:311
+msgid "Create a new session"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalDashboard.tsx:216
+#: webui/app/src/components/portal/PortalUsageChart.tsx:286
+msgid "Requests Today"
+msgstr ""
+
+#: webui/app/src/components/portal/CredentialsManager.tsx:306
+msgid "Delete"
+msgstr ""
+
+#: webui/app/src/viewmodel/configure-credentials-vm.ts:393
+msgid "status unavailable"
+msgstr ""
+
+#: webui/app/src/routes/portal.tsx:36
+msgid "Agent Harbor Portal"
+msgstr ""
+
+#: webui/app/src/components/portal/AccountLimitsDashboard.tsx:200
+msgctxt "account state"
+msgid "Stale"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalApiKeyManager.tsx:240
+#: webui/app/src/components/portal/SupportTicketForm.tsx:241
+msgid "Dismiss"
+msgstr ""
+
+#: webui/app/src/routes/portal/account-limits.tsx:87
+msgid "Account limits - Agent Harbor Portal"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalUsageChart.tsx:384
+msgid "API Requests (Today)"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalDashboard.tsx:230
+#: webui/app/src/components/portal/PortalUsageChart.tsx:298
+#: webui/app/src/components/portal/PortalUsageChart.tsx:390
+msgid "Active Sessions"
+msgstr ""
+
+#: webui/app/src/components/portal/ApiKeyOnboardingForm.tsx:198
+msgid "Check and add"
+msgstr ""
+
+#: webui/app/src/viewmodel/connector-credential-health-vm.ts:97
+msgid "several vault entries share this name; a launch refuses it"
+msgstr ""
+
+#: webui/app/src/viewmodel/connector-credential-health-vm.ts:50
+msgctxt "credential health badge"
+msgid "Needs Setup"
+msgstr ""
+
+#: webui/app/src/components/portal/SupportTicketForm.tsx:73
+msgid "General Inquiry"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalApiKeyManager.tsx:145
+msgid "You have not copied the API key. Once you dismiss this dialog, you will not be able to see the key again. Are you sure?"
+msgstr ""
+
+#. label is the account name; accountId its identifier.
+#: webui/app/src/viewmodel/onboarding-vm.ts:199
+msgid "{$label} ({$accountId}) already holds this key; nothing changed."
+msgstr ""
+
+#: webui/app/src/components/portal/ConfigureCredentialsWizard.tsx:159
+msgid "none declared"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalApiKeyManager.tsx:520
+msgid "Revoke"
+msgstr ""
+
+#: webui/app/src/viewmodel/configure-credentials-vm.ts:242
+msgid ""
+".local $__n = {$count :number}\n"
+".match $__n\n"
+"one {{{$count} session credential: checking}}\n"
+"* {{{$count} session credentials: checking}}"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalApiKeyManager.tsx:175
+msgid "Failed to revoke API key"
+msgstr ""
+
+#: webui/app/src/routes/portal/settings.tsx:37
+msgid "Organization Settings - Agent Harbor"
+msgstr ""
+
+#: webui/app/src/components/portal/SupportTicketForm.tsx:374
+msgid "Leave empty to use your account email address."
+msgstr ""
+
+#: webui/app/src/components/portal/CredentialsManager.tsx:262
+msgid "Verify"
+msgstr ""
+
+#: webui/app/src/components/portal/AccountLimitsDashboard.tsx:1652
+msgid "All providers"
+msgstr ""
+
+#: webui/app/src/components/portal/CredentialsManager.tsx:517
+msgid "Remove"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalApiKeyManager.tsx:301
+msgid "Leave empty for a non-expiring key."
+msgstr ""
+
+#: webui/app/src/components/portal/ApiKeyOnboardingForm.tsx:137
+msgid "(required)"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalDocs.tsx:130
+msgid "API Keys page"
+msgstr ""
+
+#: webui/app/src/components/portal/CredentialsManager.tsx:631
+msgid "Migratability"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalDocs.tsx:155
+msgid "Try API endpoints directly in your browser with our Swagger UI."
+msgstr ""
+
+#: webui/app/src/components/portal/PortalUsageChart.tsx:341
+msgid "Usage Trend (Last 7 Days)"
+msgstr ""
+
+#: webui/app/src/components/portal/SupportTicketForm.tsx:175
+msgid "Submit a support ticket and we'll get back to you as soon as possible."
+msgstr ""
+
+#: webui/app/src/components/portal/PortalApiKeyManager.tsx:451
+msgid "Key"
+msgstr ""
+
+#: webui/app/src/routes/portal/executors.tsx:38
+msgid "Executors - Agent Harbor"
+msgstr ""
+
+#: webui/app/src/pages/portal/PortalApiKeysPageView.tsx:19
+msgid "API key management"
+msgstr ""
+
+#: webui/app/src/components/portal/AccountLimitsDashboard.tsx:213
+msgctxt "limit status"
+msgid "limited"
+msgstr ""
+
+#. age: how long ago the reset count was read
+#: webui/app/src/components/portal/AccountLimitsDashboard.tsx:309
+msgid "(as of {$age}, unconfirmed)"
+msgstr ""
+
+#: webui/app/src/components/portal/SupportTicketForm.tsx:101
+msgid "Subject is required"
+msgstr ""
+
+#: webui/app/src/components/portal/CredentialsManager.tsx:362
+msgid "Last refresh"
+msgstr ""
+
+#: webui/app/src/components/portal/SupportTicketForm.tsx:75
+msgid "Billing Question"
+msgstr ""
+
+#: webui/app/src/components/portal/ConfigureCredentialsWizard.tsx:240
+msgid "Re-check"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalApiKeyManager.tsx:269
+msgid "Creating..."
+msgstr ""
+
+#: webui/app/src/components/portal/CredentialsManager.tsx:564
+msgid "Enroll factor"
+msgstr ""
+
+#: webui/app/src/components/portal/AccountLimitsDashboard.tsx:1158
+msgid "Credential"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalDocs.tsx:179
+msgid "Get started with the Agent Harbor API in just a few steps."
+msgstr ""
+
+#: webui/app/src/components/portal/PortalDashboard.tsx:297
+msgid "View your billing information"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalDocs.tsx:169
+msgid "Create and manage API keys for authentication."
+msgstr ""
+
+#: webui/app/src/components/portal/AccountLimitsDashboard.tsx:1054
+#: webui/app/src/components/portal/AccountLimitsDashboard.tsx:1548
+msgid "Resets"
+msgstr ""
+
+#: webui/app/src/components/portal/AccountLimitsDashboard.tsx:1643
+msgid "Provider"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalDocs.tsx:224
+msgid "Make Your First Request"
+msgstr ""
+
+#: webui/app/src/components/portal/CredentialsManager.tsx:119
+msgid "Stored factors (autonomous)"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalDashboard.tsx:237
+msgid "API Keys"
+msgstr ""
+
+#: webui/app/src/components/portal/SupportTicketForm.tsx:43
+msgctxt "ticket priority"
+msgid "Medium"
+msgstr ""
+
+#: webui/app/src/viewmodel/connector-credential-health-vm.ts:197
+msgid "Failed to load the credential status"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalUsageChart.tsx:369
+msgid "Raw Statistics"
+msgstr ""
+
+#: webui/app/src/components/portal/CredentialsManager.tsx:199
+msgid "Browser Sessions"
+msgstr ""
+
+#. short for "5-hour window", before the time to its reset
+#: webui/app/src/components/portal/AccountLimitsDashboard.tsx:266
+msgid "5h"
+msgstr ""
+
+#: webui/app/src/routes/portal.tsx:40
+#: webui/app/src/routes/portal.tsx:42
+msgid "Portal"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalApiKeyManager.tsx:427
+msgid "Are you sure you want to revoke this API key? Any applications using this key will immediately lose access."
+msgstr ""
+
+#: webui/app/src/components/portal/CredentialsManager.tsx:198
+msgid "2FA Factors"
+msgstr ""
+
+#: webui/app/src/components/portal/AccountLimitsDashboard.tsx:679
+msgctxt "reading freshness"
+msgid "stale"
+msgstr ""
+
+#: webui/app/src/pages/portal/SubscriptionPageView.tsx:23
+#: webui/app/src/pages/portal/SubscriptionPageView.tsx:26
+msgid "Subscription Management"
+msgstr ""
+
+#: webui/app/src/components/portal/SupportTicketForm.tsx:212
+msgid "Estimated Response:"
+msgstr ""
+
+#. page: a link whose text is the message "API Keys page"
+#: webui/app/src/components/portal/PortalDocs.tsx:120
+msgid "Go to the {$page} and create a new API key. Store it securely."
+msgstr ""
+
+#. soft and hard: the soft and hard expiry of the credential, in words
+#: webui/app/src/components/portal/AccountLimitsDashboard.tsx:354
+msgid "Soft: {$soft} · Hard: {$hard}"
+msgstr ""
+
+#: webui/app/src/pages/portal/PortalSupportPageView.tsx:19
+msgid "Support tickets"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalDashboard.tsx:247
+#: webui/app/src/components/portal/PortalUsageChart.tsx:313
+msgid "Quota Usage"
+msgstr ""
+
+#: webui/app/src/components/portal/AccountLimitsDashboard.tsx:1457
+msgid "weekly limit"
+msgstr ""
+
+#: webui/app/src/components/portal/CredentialsManager.tsx:115
+msgid "Email code"
+msgstr ""
+
+#: webui/app/src/components/portal/CredentialsManager.tsx:413
+#: webui/app/src/components/portal/PortalUsageChart.tsx:257
+msgctxt "verb"
+msgid "Refresh"
+msgstr ""
+
+#: webui/app/src/pages/portal/UsagePageView.tsx:38
+msgid "Usage statistics"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalApiKeyManager.tsx:511
+msgid "Never"
+msgstr ""
+
+#: webui/app/src/routes/portal/subscription.tsx:38
+msgid "Subscription Management - Agent Harbor"
+msgstr ""
+
+#. <ID> is the placeholder in the command shown above it, kept as written; command is the CLI command `ah credentials add`
+#: webui/app/src/viewmodel/configure-credentials-vm.ts:126
+msgid "OAuth: replace <ID> with the client id of the application you registered with the provider; where {$command} has a sign-in for the service it opens the provider's sign-in and seals the token bundle, otherwise it prompts for a token obtained elsewhere. The vault passphrase is asked in the terminal."
+msgstr ""
+
+#. The hint of a provider button: how the account is added.
+#: webui/app/src/viewmodel/onboarding-vm.ts:52
+msgid "Paste an API key"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalDashboard.tsx:279
+msgid "Monitor your resource usage"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalDashboard.tsx:269
+msgid "Quick Actions"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalDocs.tsx:355
+msgid "Client libraries to make integration easier."
+msgstr ""
+
+#: webui/app/src/components/portal/SupportTicketForm.tsx:435
+msgid "Response Time"
+msgstr ""
+
+#. label is the account name; accountId its identifier.
+#: webui/app/src/viewmodel/onboarding-vm.ts:193
+msgid "Added {$label} ({$accountId}) without checking it; it is verified on first use."
+msgstr ""
+
+#: webui/app/src/components/portal/AccountLimitsDashboard.tsx:1551
+msgctxt "column: how fresh the reading is"
+msgid "Data"
+msgstr ""
+
+#: webui/app/src/components/portal/AccountLimitsDashboard.tsx:638
+msgid "This provider reports no reset count"
+msgstr ""
+
+#: webui/app/src/components/portal/CredentialsManager.tsx:365
+#: webui/app/src/components/portal/PortalApiKeyManager.tsx:478
+msgid "Actions"
+msgstr ""
+
+#. A credential is ready to use
+#: webui/app/src/viewmodel/configure-credentials-vm.ts:390
+msgid "ready"
+msgstr ""
+
+#: webui/app/src/components/portal/ConfigureCredentialsWizard.tsx:129
+msgid "executor-only · write-scoped"
+msgstr ""
+
+#: webui/app/src/components/portal/CredentialsManager.tsx:114
+msgid "Passkey"
+msgstr ""
+
+#: webui/app/src/components/portal/SupportTicketForm.tsx:272
+msgid "Category"
+msgstr ""
+
+#: webui/app/src/viewmodel/configure-credentials-vm.ts:287
+msgid ""
+".local $__n = {$count :number}\n"
+".match $__n\n"
+"one {{{$count} executor credential: checking}}\n"
+"* {{{$count} executor credentials: checking}}"
+msgstr ""
+
+#. label is the account name; accountId its identifier.
+#: webui/app/src/viewmodel/onboarding-vm.ts:184
+msgid "Added {$label} ({$accountId}); the provider accepted the key."
+msgstr ""
+
+#: webui/app/src/components/portal/AccountLimitsDashboard.tsx:731
+msgid "Refreshing…"
+msgstr ""
+
+#: webui/app/src/components/portal/SupportTicketForm.tsx:48
+msgctxt "ticket priority"
+msgid "High"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalApiKeyManager.tsx:437
+msgid "Loading API keys..."
+msgstr ""
+
+#: webui/app/src/components/portal/AccountLimitsDashboard.tsx:211
+msgctxt "limit status"
+msgid "ok"
+msgstr ""
+
+#: webui/app/src/components/portal/SupportTicketForm.tsx:54
+msgid "Service outage or security issue"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalDocs.tsx:168
+msgid "API Key Management"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalDocs.tsx:283
+msgid "Endpoint"
+msgstr ""
+
+#: webui/app/src/viewmodel/connector-credential-health-vm.ts:107
+msgid "its vault state is not one this client knows"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalApiKeyManager.tsx:475
+msgid "Last Used"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalDocs.tsx:230
+msgid "Create Session"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalApiKeyManager.tsx:503
+msgid "Active"
+msgstr ""
+
+#. label: a limit window, e.g. "5h limit"; at: the clock time of its reset
+#: webui/app/src/components/portal/AccountLimitsDashboard.tsx:550
+msgid "{$label} resets at {$at}"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalApiKeyManager.tsx:291
+msgid "Expiration Date (optional)"
+msgstr ""
+
+#: webui/app/src/components/portal/AccountLimitsDashboard.tsx:1031
+msgid "No limit observed yet. Limits appear after the account's next request through Agent Harbor."
+msgstr ""
+
+#: webui/app/src/components/portal/PortalDocs.tsx:189
+msgid "Create an API Key"
+msgstr ""
+
+#: webui/app/src/components/portal/CredentialsManager.tsx:284
+msgid "Rotate"
+msgstr ""
+
+#. The connector summary line: where its session credentials stand
+#: webui/app/src/viewmodel/configure-credentials-vm.ts:336
+msgid "{$sessionPart}."
+msgstr ""
+
+#: webui/app/src/components/portal/CredentialsManager.tsx:637
+msgid "Cookies"
+msgstr ""
+
+#. percent: the share of the quota used, e.g. 42.5
+#: webui/app/src/components/portal/PortalUsageChart.tsx:60
+msgid "{$percent}% used"
+msgstr ""
+
+#: webui/app/src/components/portal/AccountLimitsDashboard.tsx:360
+msgid ""
+".local $__n = {$count :number}\n"
+".match $__n\n"
+"one {{{$count} more device}}\n"
+"* {{{$count} more devices}}"
+msgstr ""
+
+#: webui/app/src/components/portal/SupportTicketForm.tsx:260
+msgid "Brief summary of your issue"
+msgstr ""
+
+#: webui/app/src/components/portal/ApiKeyOnboardingForm.tsx:158
+msgid "(optional; defaults to the provider)"
+msgstr ""
+
+#: webui/app/src/components/portal/ConfigureCredentialsWizard.tsx:130
+msgctxt "credential role"
+msgid "session"
+msgstr ""
+
+#: webui/app/src/routes/portal/billing.tsx:40
+msgid "Billing & Invoices - Agent Harbor"
+msgstr ""
+
+#. name: the credential name
+#: webui/app/src/components/portal/ConfigureCredentialsWizard.tsx:86
+msgid "Copy the command for {$name}"
+msgstr ""
+
+#: webui/app/src/pages/portal/OrgConfigPageView.tsx:23
+#: webui/app/src/pages/portal/OrgConfigPageView.tsx:24
+msgid "Organization & People"
+msgstr ""
+
+#: webui/app/src/viewmodel/connector-credential-health-vm.ts:189
+msgid "This server does not report credential status (a multi-tenant server, or one with no device vault)"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalDashboard.tsx:225
+#: webui/app/src/components/portal/PortalUsageChart.tsx:294
+msgid "Total data stored"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalApiKeyManager.tsx:63
+msgid "Failed to load API keys"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalDashboard.tsx:232
+#: webui/app/src/components/portal/PortalUsageChart.tsx:300
+msgid "Currently running"
+msgstr ""
+
+#. pacing: the weekly pacing verdict, e.g. "on pace"
+#: webui/app/src/components/portal/AccountLimitsDashboard.tsx:343
+msgid "Pace: {$pacing}"
+msgstr ""
+
+#: webui/app/src/components/portal/ConfigureCredentialsWizard.tsx:151
+msgid "Copy failed"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalDocs.tsx:353
+msgid "SDKs and Libraries"
+msgstr ""
+
+#. provider: the provider name (e.g. Kimi)
+#: webui/app/src/components/portal/ApiKeyOnboardingForm.tsx:100
+msgid "Agent Harbor checks the key with {$provider} and stores it only if it is accepted. It is never shown again."
+msgstr ""
+
+#: webui/app/src/components/portal/PortalDashboard.tsx:124
+#: webui/app/src/components/portal/PortalUsageChart.tsx:72
+msgid "(Unlimited)"
+msgstr ""
+
+#. tier: the subscription plan, e.g. Max
+#: webui/app/src/components/portal/AccountLimitsDashboard.tsx:332
+msgid "Plan: {$tier}"
+msgstr ""
+
+#. short for "weekly", before the time to the weekly reset
+#: webui/app/src/components/portal/AccountLimitsDashboard.tsx:600
+msgid "wk"
+msgstr ""
+
+#: webui/app/src/routes/portal/support.tsx:21
+msgid "Support - Agent Harbor Portal"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalApiKeyManager.tsx:321
+msgid "Close Anyway"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalDocs.tsx:410
+msgid "More SDKs coming soon. You can also generate clients from the OpenAPI specification."
+msgstr ""
+
+#. pacing: the 5-hour pacing verdict, e.g. "on pace"
+#: webui/app/src/components/portal/AccountLimitsDashboard.tsx:344
+msgid "5h pace: {$pacing}"
+msgstr ""
+
+#: webui/app/src/components/portal/SupportTicketForm.tsx:78
+msgctxt "ticket category"
+msgid "Other"
+msgstr ""
+
+#: webui/app/src/viewmodel/connector-credential-health-vm.ts:104
+msgid "the access token has expired"
+msgstr ""
+
+#: webui/app/src/components/portal/CredentialsManager.tsx:619
+msgid "Re-login"
+msgstr ""
+
+#: webui/app/src/viewmodel/department-connectors-vm.ts:49
+msgid "Legal & Knowledge"
+msgstr ""
+
+#: webui/app/src/components/portal/SupportTicketForm.tsx:76
+msgid "Security Concern"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalApiKeyManager.tsx:501
+msgid "Expired"
+msgstr ""
+
+#: webui/app/src/components/portal/CredentialsManager.tsx:273
+msgid "Refresh now"
+msgstr ""
+
+#. when: e.g. "Just now", "5 minutes ago" or a date
+#: webui/app/src/components/portal/PortalUsageChart.tsx:224
+msgid "Last updated: {$when}"
+msgstr ""
+
+#: webui/app/src/viewmodel/configure-credentials-vm.ts:248
+msgid ""
+".local $__n = {$count :number}\n"
+".match $__n\n"
+"one {{{$count} session credential (status not reported by this server)}}\n"
+"* {{{$count} session credentials (status not reported by this server)}}"
+msgstr ""
+
+#: webui/app/src/viewmodel/configure-credentials-vm.ts:386
+msgid "checking…"
+msgstr ""
+
+#: webui/app/src/components/portal/AccountLimitsDashboard.tsx:528
+msgid "No ETA"
+msgstr ""
+
+#: webui/app/src/components/portal/AccountLimitsDashboard.tsx:1628
+msgctxt "noun"
+msgid "Sort"
+msgstr ""
+
+#: webui/app/src/pages/portal/PortalDashboardPageView.tsx:19
+msgid "The tenant portal dashboard"
+msgstr ""
+
+#: webui/app/src/viewmodel/configure-credentials-vm.ts:256
+msgid ""
+".local $__n = {$count :number}\n"
+".match $__n\n"
+"one {{{$count} session credential: status unavailable}}\n"
+"* {{{$count} session credentials: status unavailable}}"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalApiKeyManager.tsx:548
+msgid "No API keys"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalDocs.tsx:322
+msgid "Get session details"
+msgstr ""
+
+#: webui/app/src/components/portal/CredentialsManager.tsx:295
+msgctxt "verb"
+msgid "Share"
+msgstr ""
+
+#: webui/app/src/components/portal/PortalUsageChart.tsx:372
+msgid "Data Freshness"
+msgstr ""
+
+#. an example email address
+#: webui/app/src/components/portal/SupportTicketForm.tsx:370
+msgid "your@email.com"
+msgstr ""
+
+#: webui/app/src/components/portal/CredentialsManager.tsx:547
+msgid "Autonomy"
+msgstr ""
+
+#. problem is the server's explanation, in its own words.
+#: webui/app/src/viewmodel/connector-credential-health-vm.ts:148
+msgid "The server cannot read its vault: {$problem}"
+msgstr ""

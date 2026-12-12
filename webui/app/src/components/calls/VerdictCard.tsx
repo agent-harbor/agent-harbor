@@ -13,6 +13,7 @@
 
 import { createSignal, Show, type JSX } from 'solid-js';
 
+import { format, t, type Msg } from '@agent-harbor/webui-shared/l10n';
 import { Markdown } from '@agent-harbor/webui-shared/components/markdown/Markdown';
 
 import type { CallVerdict, CallVerdictAction } from '~/lib/voice/calls/call';
@@ -20,11 +21,40 @@ import { isBackKey } from '~/lib/voice/calls/keys';
 import { demoteHeadings } from '~/lib/voice/calls/markdown-headings';
 
 /** A decided verdict's state, in words. */
-export const VERDICT_DECIDED: Record<string, string> = {
-  confirmed: 'Confirmed',
-  discarded: 'Discarded: nothing was relayed',
-  delegated: 'Recorded as decided',
+export const VERDICT_DECIDED: Record<string, Msg> = {
+  confirmed: t({ ctx: 'verdict state' })`Confirmed`,
+  discarded: t`Discarded: nothing was relayed`,
+  delegated: t({ ctx: 'verdict state' })`Recorded as decided`,
 };
+
+/** The assistant's confidence levels, in words. */
+const CONFIDENCE_LABEL: Record<string, Msg> = {
+  high: t`High confidence`,
+  medium: t`Medium confidence`,
+  low: t`Low confidence`,
+};
+
+/**
+ * The confidence line: its level and, when the hub cites them, the turns it
+ * rests on ("Low confidence · turns 2, 4"). Shared with the large-screen card.
+ */
+export function confidenceText(level: string, cited: readonly number[] | undefined): string {
+  const known = CONFIDENCE_LABEL[level];
+  // An unknown level is shown as the hub names it, capitalised, as before.
+  const named = `${level.charAt(0).toUpperCase()}${level.slice(1)}`;
+  const confidence = known
+    ? format(known)
+    : format(
+        t({ comment: 'named is the confidence level as the hub names it' })`${named} confidence`,
+      );
+  if (!cited?.length) return confidence;
+  const turns = cited.join(', ');
+  return format(
+    t({
+      comment: 'confidence is e.g. Low confidence; turns is a list of turn numbers such as 2, 4',
+    })`${confidence} · turns ${turns}`,
+  );
+}
 
 /** Low confidence first (WCALL-AREQ5: "A low confidence is shown first"). */
 export function orderVerdicts(verdicts: readonly CallVerdict[]): CallVerdict[] {
@@ -55,9 +85,25 @@ export function VerdictCard(props: VerdictCardProps): JSX.Element {
     await props.onAnswer?.(n(), action, text);
     setEditing(false);
   };
-  const stateWords = () =>
-    VERDICT_DECIDED[props.verdict.state] ??
-    (props.verdict.state === 'to_confirm' && !props.onAnswer ? 'To confirm' : undefined);
+  const stateWords = () => {
+    const decided = VERDICT_DECIDED[props.verdict.state];
+    if (decided) return format(decided);
+    return props.verdict.state === 'to_confirm' && !props.onAnswer
+      ? format(t({ ctx: 'verdict state' })`To confirm`)
+      : undefined;
+  };
+  const itemLabel = () => {
+    const item = n();
+    return format(t({ comment: 'item is the inbox item number' })`Item ${item}`);
+  };
+  const failedText = () => {
+    const error = props.verdict.error;
+    return error
+      ? format(
+          t({ comment: 'error is the engine error' })`The verdict could not be written: ${error}`,
+        )
+      : format(t`The verdict could not be written.`);
+  };
   return (
     <article
       class="space-y-2 rounded-md border border-default p-2 text-[13px]"
@@ -66,7 +112,7 @@ export function VerdictCard(props: VerdictCardProps): JSX.Element {
     >
       <div class="flex flex-wrap items-center gap-2">
         <Show when={props.many}>
-          <span class="text-xs font-semibold text-primary">Item {n()}</span>
+          <span class="text-xs font-semibold text-primary">{itemLabel()}</span>
         </Show>
         <Show when={props.verdict.confidence}>
           {confidence => (
@@ -74,10 +120,7 @@ export function VerdictCard(props: VerdictCardProps): JSX.Element {
               class={`text-xs font-semibold ${confidence() === 'low' ? 'text-status-error' : 'text-secondary'}`}
               data-testid="call-verdict-confidence"
             >
-              {confidence().charAt(0).toUpperCase() + confidence().slice(1)} confidence
-              {props.verdict.confidenceTurns?.length
-                ? ` · turns ${props.verdict.confidenceTurns.join(', ')}`
-                : ''}
+              {confidenceText(confidence(), props.verdict.confidenceTurns)}
             </span>
           )}
         </Show>
@@ -93,7 +136,7 @@ export function VerdictCard(props: VerdictCardProps): JSX.Element {
         when={props.verdict.state !== 'failed'}
         fallback={
           <p class="text-xs text-status-error" data-testid="call-verdict-failed">
-            The verdict could not be written{props.verdict.error ? `: ${props.verdict.error}` : '.'}
+            {failedText()}
           </p>
         }
       >
@@ -113,7 +156,7 @@ export function VerdictCard(props: VerdictCardProps): JSX.Element {
         >
           <textarea
             class="input min-h-24 w-full"
-            aria-label="The verdict's text"
+            aria-label={format(t`The verdict's text`)}
             value={draft()}
             onInput={event => setDraft(event.currentTarget.value)}
             // Back closes the editor, one level, before the panel (WCALL-AREQ10).
@@ -136,7 +179,7 @@ export function VerdictCard(props: VerdictCardProps): JSX.Element {
             onClick={() => void answer('confirm', editing() ? draft() : undefined)}
             data-testid="call-verdict-confirm"
           >
-            Confirm
+            {format(t({ ctx: 'verdict' })`Confirm`)}
           </button>
           <Show when={!editing()}>
             <button
@@ -149,7 +192,7 @@ export function VerdictCard(props: VerdictCardProps): JSX.Element {
               }}
               data-testid="call-verdict-edit"
             >
-              Edit
+              {format(t({ ctx: 'verdict' })`Edit`)}
             </button>
           </Show>
           <button
@@ -159,7 +202,7 @@ export function VerdictCard(props: VerdictCardProps): JSX.Element {
             onClick={() => void answer('discard')}
             data-testid="call-verdict-discard"
           >
-            Discard
+            {format(t({ ctx: 'verdict' })`Discard`)}
           </button>
         </div>
       </Show>

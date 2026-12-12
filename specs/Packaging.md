@@ -4181,7 +4181,8 @@ Every host that is not NixOS takes this flow ([Installation Method Selection](#i
 3. **Install the prerequisites** that are missing: `ca-certificates`; `curl` when neither `curl`
    nor `wget` is present; and gpg, which checks the repository keyring's fingerprints, when
    it is missing: `gnupg` for APT, `gnupg2` for DNF/YUM. They go through the same
-   confirmation as step 4.
+   confirmation as step 4. _Approved 2026-12-12 by ZK (gnupg2 on DNF, with the keyring
+   implementation)._
 
 4. **Add the repository and its key.** _Approved 2026-12-11 by ZK (delete SKIP_GPG_CHECK)._ The
    script has no way to skip a key, in production or in a test. A test bundle is built by

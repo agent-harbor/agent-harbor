@@ -10,11 +10,17 @@
 
 import { createSignal, onMount } from 'solid-js';
 import type { SignInNotice } from '@agent-harbor/webui-shared/components/sign-in/index';
+import { verbatim } from '@agent-harbor/webui-shared/l10n';
 
 import { createThrottleWait } from '../../lib/countdown';
 import { passkeyMessage, type SignInMethods } from '../../lib/passkey-sign-in';
 import { isInsecureRemoteOrigin, passwordSignInMessage } from '../../lib/password-sign-in';
-import { UNREACHABLE_MESSAGE, type SignInPageServices } from './services';
+import {
+  UNREACHABLE_MESSAGE,
+  formatNotice,
+  type SignInNoticeMsg,
+  type SignInPageServices,
+} from './services';
 
 export function createPasswordSignInPageVM(
   services: SignInPageServices,
@@ -22,7 +28,7 @@ export function createPasswordSignInPageVM(
 ) {
   const [password, setPassword] = createSignal('');
   const [keepSignedIn, setKeepSignedIn] = createSignal(false);
-  const [message, setMessage] = createSignal<SignInNotice | null>(null);
+  const [message, setMessage] = createSignal<SignInNoticeMsg | null>(null);
   const [notSet, setNotSet] = createSignal<{ command: string; user: string } | null>(null);
   const [busy, setBusy] = createSignal(false);
   const [passkeyPending, setPasskeyPending] = createSignal(false);
@@ -60,7 +66,7 @@ export function createPasswordSignInPageVM(
           return;
         }
         if (passkey.kind === 'throttled') wait.start(passkey.retryAfterSeconds);
-        setMessage({ tone: 'error', text: passkeyMessage(passkey) });
+        setMessage({ tone: 'error', text: verbatim(passkeyMessage(passkey)) });
         return;
       }
       if (outcome.kind === 'not-set') {
@@ -70,7 +76,7 @@ export function createPasswordSignInPageVM(
       if (outcome.kind === 'throttled') wait.start(outcome.retryAfterSeconds);
       setMessage({
         tone: 'error',
-        text: passwordSignInMessage(outcome),
+        text: verbatim(passwordSignInMessage(outcome)),
         field: outcome.kind === 'refused',
       });
     } catch {
@@ -89,7 +95,7 @@ export function createPasswordSignInPageVM(
     passkeyPending,
     waitSeconds: () => wait.seconds(),
     // While a throttle wait runs, its message follows the countdown.
-    message: (): SignInNotice | null => wait.notice() ?? message(),
+    message: (): SignInNotice | null => wait.notice() ?? formatNotice(message()),
     notSet,
     insecureOrigin: () => isInsecureRemoteOrigin(services.location.url()),
     // Until the hub has answered, the form is shown; a hub that offers no

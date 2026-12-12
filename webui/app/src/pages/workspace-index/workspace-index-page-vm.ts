@@ -22,6 +22,7 @@ import type {
   WorkspaceIssueList,
 } from '@agent-harbor/rest-client';
 import type { FilterCompletionLanguage } from '@agent-harbor/webui-shared/lib/history-completion';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 
 import { createBrowseShellVM } from '../../components/browse-page/browse-shell-vm';
 import { cardListKey, type KeyOutcome } from '../../components/browse-page/card-list-keys';
@@ -58,7 +59,11 @@ const notHosted = (error: unknown) =>
   typeof error === 'object' && error !== null && (error as { status?: unknown }).status === 409;
 
 const message = (error: unknown) =>
-  error instanceof Error ? error.message : typeof error === 'string' ? error : 'unavailable';
+  error instanceof Error
+    ? error.message
+    : typeof error === 'string'
+      ? error
+      : format(t({ comment: 'Why a read failed when no reason is known' })`unavailable`);
 
 export function createWorkspaceIndexPageVM(
   services: WorkspaceIndexServices,

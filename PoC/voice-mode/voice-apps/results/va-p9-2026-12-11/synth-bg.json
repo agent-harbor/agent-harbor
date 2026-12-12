@@ -1,0 +1,1213 @@
+{
+"schema": "voice-apps.va-p9.synth.v1",
+"set": "bg",
+"lang": "bg",
+"tts": [
+"http://gpu-server-002.home.arpa:8773",
+"piper-bg",
+"dimitar"
+],
+"run": null,
+"rows": [
+{
+"id": "W001U",
+"synth_secs": 3.32,
+"wav": "W001U.wav",
+"bytes": 127660
+},
+{
+"id": "W001S",
+"synth_secs": 0.798,
+"wav": "W001S.wav",
+"bytes": 127104
+},
+{
+"id": "W002U",
+"synth_secs": 0.671,
+"wav": "W002U.wav",
+"bytes": 120416
+},
+{
+"id": "W002S",
+"synth_secs": 0.917,
+"wav": "W002S.wav",
+"bytes": 200664
+},
+{
+"id": "W003U",
+"synth_secs": 0.382,
+"wav": "W003U.wav",
+"bytes": 110386
+},
+{
+"id": "W003S",
+"synth_secs": 0.696,
+"wav": "W003S.wav",
+"bytes": 156640
+},
+{
+"id": "W004U",
+"synth_secs": 0.706,
+"wav": "W004U.wav",
+"bytes": 136020
+},
+{
+"id": "W004S",
+"synth_secs": 0.914,
+"wav": "W004S.wav",
+"bytes": 149952
+},
+{
+"id": "W005U",
+"synth_secs": 0.677,
+"wav": "W005U.wav",
+"bytes": 93110
+},
+{
+"id": "W005S",
+"synth_secs": 1.123,
+"wav": "W005S.wav",
+"bytes": 239674
+},
+{
+"id": "W006U",
+"synth_secs": 0.489,
+"wav": "W006U.wav",
+"bytes": 85308
+},
+{
+"id": "W006S",
+"synth_secs": 0.704,
+"wav": "W006S.wav",
+"bytes": 181716
+},
+{
+"id": "W007U",
+"synth_secs": 0.503,
+"wav": "W007U.wav",
+"bytes": 140478
+},
+{
+"id": "W007S",
+"synth_secs": 0.672,
+"wav": "W007S.wav",
+"bytes": 121530
+},
+{
+"id": "W008U",
+"synth_secs": 0.519,
+"wav": "W008U.wav",
+"bytes": 130448
+},
+{
+"id": "W008S",
+"synth_secs": 0.986,
+"wav": "W008S.wav",
+"bytes": 175586
+},
+{
+"id": "W009U",
+"synth_secs": 0.608,
+"wav": "W009U.wav",
+"bytes": 130448
+},
+{
+"id": "W009S",
+"synth_secs": 0.635,
+"wav": "W009S.wav",
+"bytes": 141036
+},
+{
+"id": "W010U",
+"synth_secs": 0.359,
+"wav": "W010U.wav",
+"bytes": 100354
+},
+{
+"id": "W010S",
+"synth_secs": 1.196,
+"wav": "W010S.wav",
+"bytes": 168900
+},
+{
+"id": "W011U",
+"synth_secs": 0.683,
+"wav": "W011U.wav",
+"bytes": 143822
+},
+{
+"id": "W011S",
+"synth_secs": 0.912,
+"wav": "W011S.wav",
+"bytes": 211810
+},
+{
+"id": "W012U",
+"synth_secs": 0.38,
+"wav": "W012U.wav",
+"bytes": 95896
+},
+{
+"id": "W012S",
+"synth_secs": 0.448,
+"wav": "W012S.wav",
+"bytes": 112058
+},
+{
+"id": "W013U",
+"synth_secs": 0.563,
+"wav": "W013U.wav",
+"bytes": 141592
+},
+{
+"id": "W013S",
+"synth_secs": 0.709,
+"wav": "W013S.wav",
+"bytes": 124874
+},
+{
+"id": "W014U",
+"synth_secs": 0.594,
+"wav": "W014U.wav",
+"bytes": 139364
+},
+{
+"id": "W014S",
+"synth_secs": 0.759,
+"wav": "W014S.wav",
+"bytes": 162212
+},
+{
+"id": "W015U",
+"synth_secs": 0.92,
+"wav": "W015U.wav",
+"bytes": 177258
+},
+{
+"id": "W015S",
+"synth_secs": 0.834,
+"wav": "W015S.wav",
+"bytes": 216268
+},
+{
+"id": "W016U",
+"synth_secs": 0.795,
+"wav": "W016U.wav",
+"bytes": 168342
+},
+{
+"id": "W016S",
+"synth_secs": 0.678,
+"wav": "W016S.wav",
+"bytes": 137134
+},
+{
+"id": "W017U",
+"synth_secs": 0.917,
+"wav": "W017U.wav",
+"bytes": 124874
+},
+{
+"id": "W017S",
+"synth_secs": 0.484,
+"wav": "W017S.wav",
+"bytes": 108714
+},
+{
+"id": "W018U",
+"synth_secs": 0.525,
+"wav": "W018U.wav",
+"bytes": 103140
+},
+{
+"id": "W018S",
+"synth_secs": 0.793,
+"wav": "W018S.wav",
+"bytes": 152182
+},
+{
+"id": "W019U",
+"synth_secs": 0.579,
+"wav": "W019U.wav",
+"bytes": 120416
+},
+{
+"id": "W019S",
+"synth_secs": 0.825,
+"wav": "W019S.wav",
+"bytes": 197878
+},
+{
+"id": "W020U",
+"synth_secs": 0.881,
+"wav": "W020U.wav",
+"bytes": 158312
+},
+{
+"id": "W020S",
+"synth_secs": 0.773,
+"wav": "W020S.wav",
+"bytes": 110942
+},
+{
+"id": "W021U",
+"synth_secs": 0.646,
+"wav": "W021U.wav",
+"bytes": 139922
+},
+{
+"id": "W021S",
+"synth_secs": 0.78,
+"wav": "W021S.wav",
+"bytes": 177816
+},
+{
+"id": "W022U",
+"synth_secs": 0.907,
+"wav": "W022U.wav",
+"bytes": 217382
+},
+{
+"id": "W022S",
+"synth_secs": 1.009,
+"wav": "W022S.wav",
+"bytes": 234102
+},
+{
+"id": "W023U",
+"synth_secs": 0.684,
+"wav": "W023U.wav",
+"bytes": 161654
+},
+{
+"id": "W023S",
+"synth_secs": 0.596,
+"wav": "W023S.wav",
+"bytes": 173916
+},
+{
+"id": "W024U",
+"synth_secs": 0.559,
+"wav": "W024U.wav",
+"bytes": 189518
+},
+{
+"id": "W024S",
+"synth_secs": 0.33,
+"wav": "W024S.wav",
+"bytes": 121530
+},
+{
+"id": "W025U",
+"synth_secs": 0.62,
+"wav": "W025U.wav",
+"bytes": 209024
+},
+{
+"id": "W025S",
+"synth_secs": 0.489,
+"wav": "W025S.wav",
+"bytes": 174472
+},
+{
+"id": "W026U",
+"synth_secs": 0.508,
+"wav": "W026U.wav",
+"bytes": 164442
+},
+{
+"id": "W026S",
+"synth_secs": 0.382,
+"wav": "W026S.wav",
+"bytes": 147722
+},
+{
+"id": "W027U",
+"synth_secs": 0.62,
+"wav": "W027U.wav",
+"bytes": 186176
+},
+{
+"id": "W027S",
+"synth_secs": 0.509,
+"wav": "W027S.wav",
+"bytes": 182832
+},
+{
+"id": "W028U",
+"synth_secs": 0.357,
+"wav": "W028U.wav",
+"bytes": 145494
+},
+{
+"id": "W028S",
+"synth_secs": 0.542,
+"wav": "W028S.wav",
+"bytes": 202894
+},
+{
+"id": "W029U",
+"synth_secs": 0.374,
+"wav": "W029U.wav",
+"bytes": 179488
+},
+{
+"id": "W029S",
+"synth_secs": 0.505,
+"wav": "W029S.wav",
+"bytes": 195648
+},
+{
+"id": "W030U",
+"synth_secs": 0.45,
+"wav": "W030U.wav",
+"bytes": 169456
+},
+{
+"id": "W030S",
+"synth_secs": 0.449,
+"wav": "W030S.wav",
+"bytes": 131562
+},
+{
+"id": "W031U",
+"synth_secs": 0.601,
+"wav": "W031U.wav",
+"bytes": 137692
+},
+{
+"id": "W031S",
+"synth_secs": 0.467,
+"wav": "W031S.wav",
+"bytes": 137692
+},
+{
+"id": "W032U",
+"synth_secs": 0.521,
+"wav": "W032U.wav",
+"bytes": 134348
+},
+{
+"id": "W032S",
+"synth_secs": 0.993,
+"wav": "W032S.wav",
+"bytes": 171128
+},
+{
+"id": "W033U",
+"synth_secs": 0.472,
+"wav": "W033U.wav",
+"bytes": 123202
+},
+{
+"id": "W033S",
+"synth_secs": 0.504,
+"wav": "W033S.wav",
+"bytes": 138806
+},
+{
+"id": "W034U",
+"synth_secs": 0.501,
+"wav": "W034U.wav",
+"bytes": 140478
+},
+{
+"id": "W034S",
+"synth_secs": 0.634,
+"wav": "W034S.wav",
+"bytes": 182274
+},
+{
+"id": "W035U",
+"synth_secs": 0.558,
+"wav": "W035U.wav",
+"bytes": 141592
+},
+{
+"id": "W035S",
+"synth_secs": 0.8,
+"wav": "W035S.wav",
+"bytes": 176702
+},
+{
+"id": "W036U",
+"synth_secs": 0.413,
+"wav": "W036U.wav",
+"bytes": 134348
+},
+{
+"id": "W036S",
+"synth_secs": 0.506,
+"wav": "W036S.wav",
+"bytes": 163326
+},
+{
+"id": "W037U",
+"synth_secs": 0.598,
+"wav": "W037U.wav",
+"bytes": 122646
+},
+{
+"id": "W037S",
+"synth_secs": 0.687,
+"wav": "W037S.wav",
+"bytes": 167228
+},
+{
+"id": "W038U",
+"synth_secs": 0.516,
+"wav": "W038U.wav",
+"bytes": 132120
+},
+{
+"id": "W038S",
+"synth_secs": 0.909,
+"wav": "W038S.wav",
+"bytes": 229642
+},
+{
+"id": "W039U",
+"synth_secs": 0.683,
+"wav": "W039U.wav",
+"bytes": 140478
+},
+{
+"id": "W039S",
+"synth_secs": 0.58,
+"wav": "W039S.wav",
+"bytes": 181716
+},
+{
+"id": "W040U",
+"synth_secs": 0.391,
+"wav": "W040U.wav",
+"bytes": 111500
+},
+{
+"id": "W040S",
+"synth_secs": 0.628,
+"wav": "W040S.wav",
+"bytes": 143822
+},
+{
+"id": "W041U",
+"synth_secs": 0.679,
+"wav": "W041U.wav",
+"bytes": 131562
+},
+{
+"id": "W041S",
+"synth_secs": 1.019,
+"wav": "W041S.wav",
+"bytes": 186732
+},
+{
+"id": "W042U",
+"synth_secs": 0.398,
+"wav": "W042U.wav",
+"bytes": 126546
+},
+{
+"id": "W042S",
+"synth_secs": 0.394,
+"wav": "W042S.wav",
+"bytes": 151066
+},
+{
+"id": "W043U",
+"synth_secs": 0.517,
+"wav": "W043U.wav",
+"bytes": 135462
+},
+{
+"id": "W043S",
+"synth_secs": 0.468,
+"wav": "W043S.wav",
+"bytes": 216826
+},
+{
+"id": "W044U",
+"synth_secs": 0.314,
+"wav": "W044U.wav",
+"bytes": 109270
+},
+{
+"id": "W044S",
+"synth_secs": 0.403,
+"wav": "W044S.wav",
+"bytes": 168342
+},
+{
+"id": "W045U",
+"synth_secs": 0.28,
+"wav": "W045U.wav",
+"bytes": 121530
+},
+{
+"id": "W045S",
+"synth_secs": 0.382,
+"wav": "W045S.wav",
+"bytes": 166114
+},
+{
+"id": "W046U",
+"synth_secs": 0.387,
+"wav": "W046U.wav",
+"bytes": 154968
+},
+{
+"id": "W046S",
+"synth_secs": 0.45,
+"wav": "W046S.wav",
+"bytes": 205680
+},
+{
+"id": "W047U",
+"synth_secs": 0.366,
+"wav": "W047U.wav",
+"bytes": 146052
+},
+{
+"id": "W047S",
+"synth_secs": 0.518,
+"wav": "W047S.wav",
+"bytes": 178930
+},
+{
+"id": "W048U",
+"synth_secs": 0.286,
+"wav": "W048U.wav",
+"bytes": 127660
+},
+{
+"id": "W048S",
+"synth_secs": 0.407,
+"wav": "W048S.wav",
+"bytes": 143264
+},
+{
+"id": "W049U",
+"synth_secs": 0.392,
+"wav": "W049U.wav",
+"bytes": 134906
+},
+{
+"id": "W049S",
+"synth_secs": 0.392,
+"wav": "W049S.wav",
+"bytes": 157754
+},
+{
+"id": "W050U",
+"synth_secs": 0.413,
+"wav": "W050U.wav",
+"bytes": 136578
+},
+{
+"id": "W050S",
+"synth_secs": 0.397,
+"wav": "W050S.wav",
+"bytes": 160540
+},
+{
+"id": "W051U",
+"synth_secs": 0.417,
+"wav": "W051U.wav",
+"bytes": 170014
+},
+{
+"id": "W051S",
+"synth_secs": 0.494,
+"wav": "W051S.wav",
+"bytes": 202336
+},
+{
+"id": "W052U",
+"synth_secs": 0.29,
+"wav": "W052U.wav",
+"bytes": 107042
+},
+{
+"id": "W052S",
+"synth_secs": 0.43,
+"wav": "W052S.wav",
+"bytes": 195092
+},
+{
+"id": "W053U",
+"synth_secs": 0.254,
+"wav": "W053U.wav",
+"bytes": 120416
+},
+{
+"id": "W053S",
+"synth_secs": 0.498,
+"wav": "W053S.wav",
+"bytes": 210138
+},
+{
+"id": "W054U",
+"synth_secs": 0.312,
+"wav": "W054U.wav",
+"bytes": 143264
+},
+{
+"id": "W054S",
+"synth_secs": 0.798,
+"wav": "W054S.wav",
+"bytes": 172800
+},
+{
+"id": "W055U",
+"synth_secs": 0.397,
+"wav": "W055U.wav",
+"bytes": 137692
+},
+{
+"id": "W055S",
+"synth_secs": 0.414,
+"wav": "W055S.wav",
+"bytes": 152738
+},
+{
+"id": "W056U",
+"synth_secs": 0.496,
+"wav": "W056U.wav",
+"bytes": 122088
+},
+{
+"id": "W056S",
+"synth_secs": 0.548,
+"wav": "W056S.wav",
+"bytes": 190634
+},
+{
+"id": "W057U",
+"synth_secs": 0.365,
+"wav": "W057U.wav",
+"bytes": 152182
+},
+{
+"id": "W057S",
+"synth_secs": 0.39,
+"wav": "W057S.wav",
+"bytes": 165556
+},
+{
+"id": "W058U",
+"synth_secs": 0.399,
+"wav": "W058U.wav",
+"bytes": 88094
+},
+{
+"id": "W058S",
+"synth_secs": 0.394,
+"wav": "W058S.wav",
+"bytes": 119858
+},
+{
+"id": "W059U",
+"synth_secs": 0.558,
+"wav": "W059U.wav",
+"bytes": 126546
+},
+{
+"id": "W059S",
+"synth_secs": 0.438,
+"wav": "W059S.wav",
+"bytes": 173358
+},
+{
+"id": "W060U",
+"synth_secs": 0.299,
+"wav": "W060U.wav",
+"bytes": 136020
+},
+{
+"id": "W060S",
+"synth_secs": 0.383,
+"wav": "W060S.wav",
+"bytes": 171686
+},
+{
+"id": "W061U",
+"synth_secs": 0.296,
+"wav": "W061U.wav",
+"bytes": 114286
+},
+{
+"id": "W061S",
+"synth_secs": 0.388,
+"wav": "W061S.wav",
+"bytes": 115958
+},
+{
+"id": "W062U",
+"synth_secs": 0.385,
+"wav": "W062U.wav",
+"bytes": 141036
+},
+{
+"id": "W062S",
+"synth_secs": 0.332,
+"wav": "W062S.wav",
+"bytes": 131562
+},
+{
+"id": "W063U",
+"synth_secs": 0.442,
+"wav": "W063U.wav",
+"bytes": 175586
+},
+{
+"id": "W063S",
+"synth_secs": 0.319,
+"wav": "W063S.wav",
+"bytes": 118744
+},
+{
+"id": "W064U",
+"synth_secs": 0.317,
+"wav": "W064U.wav",
+"bytes": 137134
+},
+{
+"id": "W064S",
+"synth_secs": 0.269,
+"wav": "W064S.wav",
+"bytes": 103140
+},
+{
+"id": "W065U",
+"synth_secs": 0.309,
+"wav": "W065U.wav",
+"bytes": 119302
+},
+{
+"id": "W065S",
+"synth_secs": 0.507,
+"wav": "W065S.wav",
+"bytes": 212368
+},
+{
+"id": "W066U",
+"synth_secs": 0.691,
+"wav": "W066U.wav",
+"bytes": 152182
+},
+{
+"id": "W066S",
+"synth_secs": 0.418,
+"wav": "W066S.wav",
+"bytes": 123760
+},
+{
+"id": "W067U",
+"synth_secs": 0.378,
+"wav": "W067U.wav",
+"bytes": 105370
+},
+{
+"id": "W067S",
+"synth_secs": 0.32,
+"wav": "W067S.wav",
+"bytes": 133234
+},
+{
+"id": "W068U",
+"synth_secs": 0.396,
+"wav": "W068U.wav",
+"bytes": 150510
+},
+{
+"id": "W068S",
+"synth_secs": 0.487,
+"wav": "W068S.wav",
+"bytes": 188962
+},
+{
+"id": "W069U",
+"synth_secs": 0.399,
+"wav": "W069U.wav",
+"bytes": 153296
+},
+{
+"id": "W069S",
+"synth_secs": 0.413,
+"wav": "W069S.wav",
+"bytes": 180602
+},
+{
+"id": "W070U",
+"synth_secs": 0.48,
+"wav": "W070U.wav",
+"bytes": 124874
+},
+{
+"id": "W070S",
+"synth_secs": 0.411,
+"wav": "W070S.wav",
+"bytes": 110942
+},
+{
+"id": "W071U",
+"synth_secs": 0.273,
+"wav": "W071U.wav",
+"bytes": 101468
+},
+{
+"id": "W071S",
+"synth_secs": 0.226,
+"wav": "W071S.wav",
+"bytes": 107598
+},
+{
+"id": "W072U",
+"synth_secs": 0.278,
+"wav": "W072U.wav",
+"bytes": 117072
+},
+{
+"id": "W072S",
+"synth_secs": 0.216,
+"wav": "W072S.wav",
+"bytes": 87536
+},
+{
+"id": "W073U",
+"synth_secs": 0.297,
+"wav": "W073U.wav",
+"bytes": 139922
+},
+{
+"id": "W073S",
+"synth_secs": 0.394,
+"wav": "W073S.wav",
+"bytes": 147166
+},
+{
+"id": "W074U",
+"synth_secs": 0.324,
+"wav": "W074U.wav",
+"bytes": 109828
+},
+{
+"id": "W074S",
+"synth_secs": 0.355,
+"wav": "W074S.wav",
+"bytes": 168900
+},
+{
+"id": "W075U",
+"synth_secs": 0.32,
+"wav": "W075U.wav",
+"bytes": 134906
+},
+{
+"id": "W075S",
+"synth_secs": 0.487,
+"wav": "W075S.wav",
+"bytes": 212368
+},
+{
+"id": "W076U",
+"synth_secs": 0.293,
+"wav": "W076U.wav",
+"bytes": 118744
+},
+{
+"id": "W076S",
+"synth_secs": 0.395,
+"wav": "W076S.wav",
+"bytes": 157754
+},
+{
+"id": "W077U",
+"synth_secs": 0.226,
+"wav": "W077U.wav",
+"bytes": 97568
+},
+{
+"id": "W077S",
+"synth_secs": 0.377,
+"wav": "W077S.wav",
+"bytes": 157196
+},
+{
+"id": "W078U",
+"synth_secs": 0.328,
+"wav": "W078U.wav",
+"bytes": 114286
+},
+{
+"id": "W078S",
+"synth_secs": 0.373,
+"wav": "W078S.wav",
+"bytes": 152738
+},
+{
+"id": "W079U",
+"synth_secs": 0.202,
+"wav": "W079U.wav",
+"bytes": 90324
+},
+{
+"id": "W079S",
+"synth_secs": 0.305,
+"wav": "W079S.wav",
+"bytes": 141592
+},
+{
+"id": "W080U",
+"synth_secs": 0.21,
+"wav": "W080U.wav",
+"bytes": 99796
+},
+{
+"id": "W080S",
+"synth_secs": 0.409,
+"wav": "W080S.wav",
+"bytes": 170572
+},
+{
+"id": "W081U",
+"synth_secs": 0.368,
+"wav": "W081U.wav",
+"bytes": 139922
+},
+{
+"id": "W081S",
+"synth_secs": 0.411,
+"wav": "W081S.wav",
+"bytes": 159984
+},
+{
+"id": "W082U",
+"synth_secs": 0.27,
+"wav": "W082U.wav",
+"bytes": 111500
+},
+{
+"id": "W082S",
+"synth_secs": 0.414,
+"wav": "W082S.wav",
+"bytes": 149394
+},
+{
+"id": "W083U",
+"synth_secs": 0.297,
+"wav": "W083U.wav",
+"bytes": 133234
+},
+{
+"id": "W083S",
+"synth_secs": 0.313,
+"wav": "W083S.wav",
+"bytes": 154410
+},
+{
+"id": "W084U",
+"synth_secs": 0.495,
+"wav": "W084U.wav",
+"bytes": 164442
+},
+{
+"id": "W084S",
+"synth_secs": 0.276,
+"wav": "W084S.wav",
+"bytes": 115958
+},
+{
+"id": "W085U",
+"synth_secs": 0.554,
+"wav": "W085U.wav",
+"bytes": 145494
+},
+{
+"id": "W085S",
+"synth_secs": 0.267,
+"wav": "W085S.wav",
+"bytes": 129890
+},
+{
+"id": "W086U",
+"synth_secs": 0.367,
+"wav": "W086U.wav",
+"bytes": 127104
+},
+{
+"id": "W086S",
+"synth_secs": 0.315,
+"wav": "W086S.wav",
+"bytes": 118744
+},
+{
+"id": "W087U",
+"synth_secs": 0.332,
+"wav": "W087U.wav",
+"bytes": 157196
+},
+{
+"id": "W087S",
+"synth_secs": 0.293,
+"wav": "W087S.wav",
+"bytes": 142708
+},
+{
+"id": "W088U",
+"synth_secs": 0.25,
+"wav": "W088U.wav",
+"bytes": 113172
+},
+{
+"id": "W088S",
+"synth_secs": 0.22,
+"wav": "W088S.wav",
+"bytes": 100912
+},
+{
+"id": "W089U",
+"synth_secs": 0.391,
+"wav": "W089U.wav",
+"bytes": 139922
+},
+{
+"id": "W089S",
+"synth_secs": 0.4,
+"wav": "W089S.wav",
+"bytes": 158312
+},
+{
+"id": "W090U",
+"synth_secs": 0.285,
+"wav": "W090U.wav",
+"bytes": 122646
+},
+{
+"id": "W090S",
+"synth_secs": 0.222,
+"wav": "W090S.wav",
+"bytes": 89766
+},
+{
+"id": "W091U",
+"synth_secs": 0.607,
+"wav": "W091U.wav",
+"bytes": 124318
+},
+{
+"id": "W091S",
+"synth_secs": 0.277,
+"wav": "W091S.wav",
+"bytes": 108156
+},
+{
+"id": "W092U",
+"synth_secs": 0.303,
+"wav": "W092U.wav",
+"bytes": 123760
+},
+{
+"id": "W092S",
+"synth_secs": 0.305,
+"wav": "W092S.wav",
+"bytes": 128776
+},
+{
+"id": "W093U",
+"synth_secs": 0.279,
+"wav": "W093U.wav",
+"bytes": 104812
+},
+{
+"id": "W093S",
+"synth_secs": 0.336,
+"wav": "W093S.wav",
+"bytes": 152738
+},
+{
+"id": "W094U",
+"synth_secs": 0.266,
+"wav": "W094U.wav",
+"bytes": 127660
+},
+{
+"id": "W094S",
+"synth_secs": 0.319,
+"wav": "W094S.wav",
+"bytes": 121530
+},
+{
+"id": "W095U",
+"synth_secs": 0.475,
+"wav": "W095U.wav",
+"bytes": 157754
+},
+{
+"id": "W095S",
+"synth_secs": 0.472,
+"wav": "W095S.wav",
+"bytes": 167784
+},
+{
+"id": "W096U",
+"synth_secs": 0.257,
+"wav": "W096U.wav",
+"bytes": 131562
+},
+{
+"id": "W096S",
+"synth_secs": 0.498,
+"wav": "W096S.wav",
+"bytes": 188962
+},
+{
+"id": "W097U",
+"synth_secs": 0.268,
+"wav": "W097U.wav",
+"bytes": 113728
+},
+{
+"id": "W097S",
+"synth_secs": 0.315,
+"wav": "W097S.wav",
+"bytes": 98682
+},
+{
+"id": "W098U",
+"synth_secs": 0.284,
+"wav": "W098U.wav",
+"bytes": 123202
+},
+{
+"id": "W098S",
+"synth_secs": 0.303,
+"wav": "W098S.wav",
+"bytes": 127660
+},
+{
+"id": "W099U",
+"synth_secs": 0.22,
+"wav": "W099U.wav",
+"bytes": 117072
+},
+{
+"id": "W099S",
+"synth_secs": 0.394,
+"wav": "W099S.wav",
+"bytes": 171686
+},
+{
+"id": "W100U",
+"synth_secs": 0.365,
+"wav": "W100U.wav",
+"bytes": 181160
+},
+{
+"id": "W100S",
+"synth_secs": 0.311,
+"wav": "W100S.wav",
+"bytes": 99796
+}
+]
+}

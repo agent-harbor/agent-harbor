@@ -1,0 +1,58 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-l10n"
+description = "Agent Harbor's localization runtime: locale negotiation, the Msg message API (t!/tn! and typed IDs), Fluent catalogs behind build-time providers, pseudo-locales and direction (specs/Localization.md)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+# A leaf crate: no workspace dependency other than its macro crate
+# (specs/Localization.md § ah-l10n). Every version below is one Cargo.lock
+# already held when the crate was introduced.
+[dependencies]
+ah-l10n-macros = { workspace = true }
+fluent-bundle = "0.16"
+fluent-langneg = "0.13"
+fluent-syntax = "0.12"
+sha2 = { workspace = true }
+sys-locale = "0.3"
+thiserror = { workspace = true }
+# likelysubtags: without it fluent-langneg matches zh-TW to zh-Hans
+# (src/negotiate.rs).
+unic-langid = { version = "0.9", features = ["likelysubtags"] }
+unicode-normalization = { workspace = true }
+
+# The build-time helper and the extractor (feature `build`).
+proc-macro2 = { version = "1", features = ["span-locations"], optional = true }
+syn = { workspace = true, features = [
+  "full",
+  "parsing",
+  "visit",
+], optional = true }
+toml = { workspace = true, optional = true }
+
+[features]
+# Catalog providers (specs/Localization.md § Catalog providers selected at
+# build time). Lookup order is fixed: overrides, files, static; a build
+# without `static` renders English only (the `source` provider).
+default = ["static"]
+static = []
+files = []
+overrides = []
+# Offer the en-XA and ar-XB pseudo-locales in a release build too (debug
+# builds and tests always offer them).
+pseudo = []
+# build.rs helper (typed-ID `msg` module, embedded catalogs) and extractor.
+build = ["dep:syn", "dep:proc-macro2", "dep:toml"]
+
+[[bin]]
+name = "ah-l10n-extract"
+path = "src/bin/ah-l10n-extract.rs"
+required-features = ["build"]
+
+[dev-dependencies]
+toml = { workspace = true }

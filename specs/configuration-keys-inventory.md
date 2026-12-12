@@ -1168,6 +1168,8 @@ and every security-critical key matches a row (tested by `config-core`'s
 | `fleet-followers`                                   | `invocation`      | —                                               | —           | —          |
 | `fleetctl`                                          | `invocation`      | —                                               | —           | —          |
 | `keymap`                                            | `invocation`      | —                                               | —           | —          |
+| `l10n`                                              | `invocation`      | — (host files only)                             | —           | —          |
+| `locale`                                            | `invocation`      | —                                               | —           | —          |
 | `multiplexer-navigation`                            | `invocation`      | —                                               | —           | —          |
 | `session-viewer`                                    | `invocation`      | —                                               | —           | —          |
 | `terminal-multiplexer`                              | `invocation`      | —                                               | —           | —          |
