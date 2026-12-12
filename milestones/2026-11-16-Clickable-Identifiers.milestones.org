@@ -326,7 +326,9 @@ failed the same test.
   =a_mark_reaching_into_a_changed_start_is_not_drawn= and
   =a_mark_reaching_past_the_cut_off_end_is_not_drawn=.
 - The shim crate's own tests cannot be listed under the session's preloaded command-trace shim.
-  They ran in a transient user unit without it, and all 69 passed. The reproduction is added to
+  They ran in a transient user unit without it, and all 69 passed. A clean 427c47d67d tree hangs
+  the same way: =--list= under the session's preload times out at 120 s on both trees and lists
+  at once with =AH_CMDTRACE_DISABLE_AUTO_PROPAGATION=1=. The reproduction is added to
   =issues/2026-11-15-the-shim-crates-own-unit-test-binary-spins-forever-in-its-constructor-under-the-session-shim.org=.
 - Whole-workspace clippy (pre-push gate of 1e1ee6a4cd): passed.
 
