@@ -21,6 +21,7 @@
 import { For, Show, createSignal, onCleanup, onMount } from 'solid-js';
 import type { WorkspaceTemplateExtension } from '@agent-harbor/rest-client';
 import { Modal } from '@agent-harbor/webui-shared/components/common/Modal';
+import { format, t, tn, verbatim, type Msg } from '@agent-harbor/webui-shared/l10n';
 
 import {
   TemplatePickerVM,
@@ -41,7 +42,7 @@ const SummaryCard = (props: {
 }) => (
   <button
     type="button"
-    class="w-full rounded-lg border p-3 text-left transition-colors focus-ring"
+    class="w-full rounded-lg border p-3 text-start transition-colors focus-ring"
     classList={{
       'border-brand bg-brand-primary/10': props.selected,
       'border-bdr-subtle hover:bg-surface-hover/50': !props.selected,
@@ -50,28 +51,44 @@ const SummaryCard = (props: {
     data-testid={`template-card-${props.template.name}`}
     onClick={() => props.onSelect()}
   >
-    <span class="block font-medium text-heading">
+    {/* The template's title, name and description are the server's catalog text. */}
+    <span class="block font-medium text-heading" dir="auto">
       {props.template.title ?? props.template.name}
     </span>
-    <span class="block font-mono text-[11px] text-muted">{props.template.name}</span>
-    <span class="mt-1 block text-xs text-secondary">{props.template.description}</span>
+    <span class="block font-mono text-[11px] text-muted" dir="ltr">
+      {props.template.name}
+    </span>
+    <span class="mt-1 block text-xs text-secondary" dir="auto">
+      {props.template.description}
+    </span>
     <span class="mt-2 flex flex-wrap gap-1 text-[10px] text-secondary">
       <span class="rounded bg-surface-hover px-1.5 py-0.5">
-        {props.template.roles.length} roles
+        {(() => {
+          const count = props.template.roles.length;
+          return format(tn('{$count} role', '{$count} roles', { count }));
+        })()}
       </span>
       <span class="rounded bg-surface-hover px-1.5 py-0.5">
-        {props.template.schedules.length + props.template.triggers.length} heartbeats
+        {(() => {
+          const count = props.template.schedules.length + props.template.triggers.length;
+          return format(tn('{$count} heartbeat', '{$count} heartbeats', { count }));
+        })()}
       </span>
       <span class="rounded bg-surface-hover px-1.5 py-0.5">
-        {props.template.directories.length} directories
+        {(() => {
+          const count = props.template.directories.length;
+          return format(tn('{$count} directory', '{$count} directories', { count }));
+        })()}
       </span>
     </span>
   </button>
 );
 
-const Section = (props: { title: string; testId: string; children: any }) => (
+const Section = (props: { title: Msg; testId: string; children: any }) => (
   <section class="space-y-1" data-testid={props.testId}>
-    <h4 class="text-xs font-semibold uppercase tracking-wider text-secondary">{props.title}</h4>
+    <h4 class="text-xs font-semibold uppercase tracking-wider text-secondary">
+      {format(props.title)}
+    </h4>
     {props.children}
   </section>
 );
@@ -89,14 +106,14 @@ export const WorkspaceTemplatePicker = (props: WorkspaceTemplatePickerProps) => 
     void vm.load();
   });
 
-  const template = () => state().templates.find(t => t.name === state().selected);
+  const template = () => state().templates.find(entry => entry.name === state().selected);
   // `state()` is read first so the view-model getters below re-run on every change.
   const preview = () => (state(), vm.preview());
   const blocked = () => (state(), vm.submitBlockedReason());
 
   return (
     <Modal
-      title="New Workspace"
+      title={format(t`New Workspace`)}
       onClose={() => props.onClose()}
       size="xl"
       testId="template-picker"
@@ -108,35 +125,48 @@ export const WorkspaceTemplatePicker = (props: WorkspaceTemplatePickerProps) => 
         fallback={
           <div class="space-y-3 p-4" data-testid="template-picker-result">
             <p class="text-sm text-heading" role="status">
-              {state().result?.notice ?? 'Request handled.'}
+              {state().result?.notice ?? format(t`Request handled.`)}
             </p>
             <Show when={!state().result?.applied}>
-              <p class="text-xs text-secondary">Apply the template in a checkout with:</p>
-              <pre class="overflow-x-auto rounded bg-surface-hover p-2 font-mono text-xs text-heading">
+              <p class="text-xs text-secondary">
+                {format(t`Apply the template in a checkout with:`)}
+              </p>
+              <pre
+                dir="ltr"
+                class="overflow-x-auto rounded bg-surface-hover p-2 font-mono text-xs text-heading"
+              >
                 {state().result?.request.command}
               </pre>
             </Show>
             <button type="button" class="btn btn-primary" onClick={() => props.onClose()}>
-              Done
+              {format(t`Done`)}
             </button>
           </div>
         }
       >
         <div class="grid min-h-0 flex-1 gap-0 overflow-hidden md:grid-cols-[20rem_1fr]">
-          <div class="space-y-4 overflow-y-auto border-b border-bdr-subtle p-4 md:border-b-0 md:border-r">
+          <div class="space-y-4 overflow-y-auto border-b border-bdr-subtle p-4 md:border-b-0 md:border-e">
             <Show when={state().loading}>
               <p class="text-sm text-secondary" data-testid="templates-loading">
-                Loading templates…
+                {format(t`Loading templates…`)}
               </p>
             </Show>
             <Show when={state().loadError}>
               <p class="text-sm text-status-error-text" role="alert" data-testid="templates-error">
-                Templates could not be loaded: {state().loadError}
+                {(() => {
+                  // The loader's error: the server's or the network's own text.
+                  const error = state().loadError;
+                  return format(
+                    t({
+                      comment: 'error: why the server or the network refused the request',
+                    })`Templates could not be loaded: ${error}`,
+                  );
+                })()}
               </p>
             </Show>
             <Show when={!state().loading && !state().loadError && state().templates.length === 0}>
               <p class="text-sm text-secondary" data-testid="templates-empty">
-                The server offers no workspace templates.
+                {format(t`The server offers no workspace templates.`)}
               </p>
             </Show>
             <Show when={state().problems.length > 0}>
@@ -179,24 +209,28 @@ export const WorkspaceTemplatePicker = (props: WorkspaceTemplatePickerProps) => 
             <Show
               when={template()}
               fallback={
-                <p class="text-sm text-secondary">Choose a template to see what it sets up.</p>
+                <p class="text-sm text-secondary">
+                  {format(t`Choose a template to see what it sets up.`)}
+                </p>
               }
             >
               {selected => (
                 <>
                   <div>
-                    <h3 class="text-base font-semibold text-heading">
+                    <h3 class="text-base font-semibold text-heading" dir="auto">
                       {selected().title ?? selected().name}
                     </h3>
-                    <p class="text-sm text-secondary">{selected().description}</p>
+                    <p class="text-sm text-secondary" dir="auto">
+                      {selected().description}
+                    </p>
                   </div>
 
-                  <div role="tablist" aria-label="Template detail" class="flex gap-1">
+                  <div role="tablist" aria-label={format(t`Template detail`)} class="flex gap-1">
                     <For
                       each={
                         [
-                          ['overview', 'Overview'],
-                          ['preview', 'Dry-run preview'],
+                          ['overview', t`Overview`],
+                          ['preview', t`Dry-run preview`],
                         ] as const
                       }
                     >
@@ -215,7 +249,7 @@ export const WorkspaceTemplatePicker = (props: WorkspaceTemplatePickerProps) => 
                           }}
                           onClick={() => vm.setTab(tab)}
                         >
-                          {label}
+                          {format(label)}
                         </button>
                       )}
                     </For>
@@ -228,12 +262,12 @@ export const WorkspaceTemplatePicker = (props: WorkspaceTemplatePickerProps) => 
                       aria-labelledby="template-tab-overview"
                       class="space-y-4"
                     >
-                      <Section title="Directories" testId="detail-directories">
-                        <ul class="font-mono text-xs text-heading">
+                      <Section title={t`Directories`} testId="detail-directories">
+                        <ul class="font-mono text-xs text-heading" dir="ltr">
                           <For each={selected().directories}>{d => <li>{d.path}/</li>}</For>
                         </ul>
                       </Section>
-                      <Section title="Roles" testId="detail-roles">
+                      <Section title={t`Roles`} testId="detail-roles">
                         <ul class="space-y-0.5 text-xs text-heading">
                           <For each={selected().roles}>
                             {role => (
@@ -248,7 +282,7 @@ export const WorkspaceTemplatePicker = (props: WorkspaceTemplatePickerProps) => 
                           </For>
                         </ul>
                       </Section>
-                      <Section title="Schedules" testId="detail-schedules">
+                      <Section title={t`Schedules`} testId="detail-schedules">
                         <ul class="space-y-0.5 text-xs text-heading">
                           <For each={selected().schedules}>
                             {schedule => (
@@ -269,11 +303,18 @@ export const WorkspaceTemplatePicker = (props: WorkspaceTemplatePickerProps) => 
                           </For>
                         </ul>
                       </Section>
-                      <Section title="Connectors (--with)" testId="detail-connectors">
+                      <Section
+                        title={t({
+                          comment: '--with is a command-line flag; keep it',
+                        })`Connectors (--with)`}
+                        testId="detail-connectors"
+                      >
                         <Show
                           when={selected().recommendedConnectors.length > 0}
                           fallback={
-                            <p class="text-xs text-secondary">This template recommends none.</p>
+                            <p class="text-xs text-secondary">
+                              {format(t`This template recommends none.`)}
+                            </p>
                           }
                         >
                           <ul class="flex flex-wrap gap-1">
@@ -291,9 +332,11 @@ export const WorkspaceTemplatePicker = (props: WorkspaceTemplatePickerProps) => 
                                     }}
                                     aria-pressed={state().connectors.includes(connector)}
                                     data-testid={`connector-chip-${connector}`}
+                                    dir="ltr"
                                     onClick={() => vm.toggleConnector(connector)}
                                   >
-                                    --with {connector}
+                                    {/* The command-line flag: never translated. */}
+                                    {format(verbatim(`--with ${connector}`))}
                                   </button>
                                 </li>
                               )}
@@ -302,7 +345,12 @@ export const WorkspaceTemplatePicker = (props: WorkspaceTemplatePickerProps) => 
                         </Show>
                       </Section>
                       <Show when={selected().options.length > 0}>
-                        <Section title="Options (--set)" testId="detail-options">
+                        <Section
+                          title={t({
+                            comment: '--set is a command-line flag; keep it',
+                          })`Options (--set)`}
+                          testId="detail-options"
+                        >
                           <div class="grid gap-2 sm:grid-cols-2">
                             <For each={selected().options}>
                               {option => (
@@ -337,9 +385,21 @@ export const WorkspaceTemplatePicker = (props: WorkspaceTemplatePickerProps) => 
                                       }
                                     >
                                       <option value="">
-                                        {option.default !== undefined
-                                          ? `default (${option.default})`
-                                          : 'unset'}
+                                        {(() => {
+                                          // The option's default value, as the template declares it.
+                                          const value = option.default;
+                                          return value !== undefined
+                                            ? format(
+                                                t({
+                                                  comment: 'value: the option’s default value',
+                                                })`default (${value})`,
+                                              )
+                                            : format(
+                                                t({
+                                                  comment: 'An option with no value set',
+                                                })`unset`,
+                                              );
+                                        })()}
                                       </option>
                                       <For
                                         each={
@@ -375,10 +435,11 @@ export const WorkspaceTemplatePicker = (props: WorkspaceTemplatePickerProps) => 
                       data-testid="dry-run-preview"
                     >
                       <p class="text-xs text-secondary">
-                        Dry run: nothing is written. This is the template's content with your
-                        options applied; the exact configuration diff against an existing workspace
-                        file is computed by <code class="font-mono">--dry-run</code> in the
-                        checkout.
+                        {format(
+                          t({
+                            comment: '--dry-run is a command-line flag; keep it',
+                          })`Dry run: nothing is written. This is the template's content with your options applied; the exact configuration diff against an existing workspace file is computed by --dry-run in the checkout.`,
+                        )}
                       </p>
                       <Show when={preview()}>
                         {p => (
@@ -392,44 +453,20 @@ export const WorkspaceTemplatePicker = (props: WorkspaceTemplatePickerProps) => 
                                 <For each={p().problems}>{problem => <li>{problem}</li>}</For>
                               </ul>
                             </Show>
-                            <Section title="Settings" testId="preview-settings">
-                              <ul class="font-mono text-xs text-heading">
+                            <Section title={t`Settings`} testId="preview-settings">
+                              <ul class="font-mono text-xs text-heading" dir="ltr">
                                 <For each={p().settings}>
                                   {setting => (
                                     <li>
                                       {setting.key} = {setting.value}
                                       <Show when={setting.overridden}>
-                                        <span class="text-brand"> (overridden)</span>
-                                      </Show>
-                                    </li>
-                                  )}
-                                </For>
-                              </ul>
-                            </Section>
-                            <Section title="Directories to create" testId="preview-directories">
-                              <ul class="font-mono text-xs text-heading">
-                                <For each={p().directories}>
-                                  {d => (
-                                    <li>
-                                      {d.path}/{d.hasReadme ? ' + README.md if absent' : ''}
-                                    </li>
-                                  )}
-                                </For>
-                              </ul>
-                            </Section>
-                            <Section title="Roles" testId="preview-roles">
-                              <ul class="text-xs text-heading">
-                                <For each={p().roles}>
-                                  {role => (
-                                    <li>
-                                      {role.id}: {role.grants.join(', ') || 'no grants'}
-                                      <Show when={role.monthlySpendResolved !== undefined}>
-                                        <span class="text-secondary">
+                                        <span class="text-brand">
                                           {' '}
-                                          • spend {role.monthlySpendResolved}
-                                          {/^\d+$/.test(role.monthlySpendResolved ?? '')
-                                            ? ' USD/mo'
-                                            : ''}
+                                          {format(
+                                            t({
+                                              comment: 'A setting whose value the operator changed',
+                                            })`(overridden)`,
+                                          )}
                                         </span>
                                       </Show>
                                     </li>
@@ -437,8 +474,56 @@ export const WorkspaceTemplatePicker = (props: WorkspaceTemplatePickerProps) => 
                                 </For>
                               </ul>
                             </Section>
-                            <Section title="Escalation" testId="preview-escalation">
-                              <ul class="font-mono text-xs text-heading">
+                            <Section title={t`Directories to create`} testId="preview-directories">
+                              <ul class="font-mono text-xs text-heading" dir="ltr">
+                                <For each={p().directories}>
+                                  {d => (
+                                    <li>
+                                      {d.path}/
+                                      {d.hasReadme
+                                        ? ` ${format(t({ comment: 'Also creates a README.md file in the directory when it has none' })`+ README.md if absent`)}`
+                                        : ''}
+                                    </li>
+                                  )}
+                                </For>
+                              </ul>
+                            </Section>
+                            <Section title={t`Roles`} testId="preview-roles">
+                              <ul class="text-xs text-heading">
+                                <For each={p().roles}>
+                                  {role => (
+                                    <li>
+                                      {role.id}: {role.grants.join(', ') || format(t`no grants`)}
+                                      <Show when={role.monthlySpendResolved !== undefined}>
+                                        <span class="text-secondary">
+                                          {' '}
+                                          {(() => {
+                                            // The role's resolved monthly spend cap; a bare
+                                            // number is in US dollars.
+                                            const amount = role.monthlySpendResolved;
+                                            return /^\d+$/.test(amount ?? '')
+                                              ? format(
+                                                  t({
+                                                    comment:
+                                                      'amount: a monthly spend cap in US dollars',
+                                                  })`• spend ${amount} USD/mo`,
+                                                )
+                                              : format(
+                                                  t({
+                                                    comment:
+                                                      'amount: a monthly spend cap with its own unit',
+                                                  })`• spend ${amount}`,
+                                                );
+                                          })()}
+                                        </span>
+                                      </Show>
+                                    </li>
+                                  )}
+                                </For>
+                              </ul>
+                            </Section>
+                            <Section title={t`Escalation`} testId="preview-escalation">
+                              <ul class="font-mono text-xs text-heading" dir="ltr">
                                 <For each={p().escalation}>
                                   {chain => (
                                     <li>
@@ -448,7 +533,7 @@ export const WorkspaceTemplatePicker = (props: WorkspaceTemplatePickerProps) => 
                                 </For>
                               </ul>
                             </Section>
-                            <Section title="Schedules" testId="preview-schedules">
+                            <Section title={t`Schedules`} testId="preview-schedules">
                               <ul class="text-xs text-heading">
                                 <For each={p().schedules}>
                                   {schedule => (
@@ -468,20 +553,22 @@ export const WorkspaceTemplatePicker = (props: WorkspaceTemplatePickerProps) => 
                                 </For>
                               </ul>
                             </Section>
-                            <Section title="Practices" testId="preview-practices">
+                            <Section title={t`Practices`} testId="preview-practices">
                               <p class="font-mono text-xs text-heading">
-                                {p().enabledPractices.join(', ') || 'none'}
+                                {p().enabledPractices.join(', ') ||
+                                  format(t({ comment: 'No practices are enabled' })`none`)}
                               </p>
                               <p class="text-[11px] text-muted">
-                                A practice whose Extension is not defined yet is recorded as a setup
-                                hint, not enabled.
+                                {format(
+                                  t`A practice whose Extension is not defined yet is recorded as a setup hint, not enabled.`,
+                                )}
                               </p>
                             </Section>
-                            <Section title="Connectors" testId="preview-connectors">
+                            <Section title={t`Connectors`} testId="preview-connectors">
                               <p class="font-mono text-xs text-heading">
                                 {p().connectors.length > 0
                                   ? p().connectors.join(', ')
-                                  : 'none selected'}
+                                  : format(t`none selected`)}
                               </p>
                             </Section>
                           </>
@@ -503,7 +590,7 @@ export const WorkspaceTemplatePicker = (props: WorkspaceTemplatePickerProps) => 
           </Show>
           <div class="flex flex-wrap items-end gap-3">
             <label class="flex-1 text-xs text-secondary">
-              Workspace name
+              {format(t`Workspace name`)}
               <input
                 type="text"
                 class="mt-0.5 block w-full rounded-md border border-bdr-interactive bg-surface-input px-3 py-1.5 text-sm text-heading focus:border-brand-primary focus:outline-none focus-ring"
@@ -513,7 +600,7 @@ export const WorkspaceTemplatePicker = (props: WorkspaceTemplatePickerProps) => 
               />
             </label>
             <button type="button" class="btn btn-secondary" onClick={() => props.onClose()}>
-              Cancel
+              {format(t`Cancel`)}
             </button>
             <button
               type="button"
@@ -523,7 +610,7 @@ export const WorkspaceTemplatePicker = (props: WorkspaceTemplatePickerProps) => 
               data-testid="template-submit"
               onClick={() => void vm.submit()}
             >
-              {state().submitting ? 'Creating…' : 'Create workspace'}
+              {state().submitting ? format(t`Creating…`) : format(t`Create workspace`)}
             </button>
           </div>
           <Show when={blocked()}>

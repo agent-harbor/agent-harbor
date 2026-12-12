@@ -92,15 +92,31 @@ describe('l10n literal count', () => {
     // Both of the area's directories, and nothing else.
     expect(details.some(f => f.startsWith('webui/app/src/components/task-details/'))).toBe(true);
     expect(details.some(f => f.startsWith('webui/app/src/pages/task-details/'))).toBe(true);
-    expect(details.every(f => /^webui\/app\/src\/(components|pages)\/task-details\//.test(f))).toBe(
-      true,
-    );
+    expect(
+      details.every(f =>
+        /^webui\/app\/src\/((components|pages)\/task-details\/|viewmodel\/)/.test(f),
+      ),
+    ).toBe(true);
     // A prefix also covers the file named after it: routes/portal.tsx.
     expect(rel(namespaceSources('portal'))).toContain('webui/app/src/routes/portal.tsx');
     // The default namespace leaves out other namespaces and excluded directories.
     const app = rel(namespaceSources('app'));
     expect(app.length).toBeGreaterThan(0);
     expect(app.some(f => f.includes('/task-details/') || f.includes('/architecture/'))).toBe(false);
+    // View-models belong to the area that renders them (D-L10N-VIEWMODEL).
+    expect(rel(namespaceSources('calls'))).toContain(
+      'webui/app/src/viewmodel/llm-traffic-table.ts',
+    );
+    expect(rel(namespaceSources('portal'))).toContain(
+      'webui/app/src/viewmodel/configure-credentials-vm.ts',
+    );
+    expect(rel(namespaceSources('app-shell'))).toContain('webui/app/src/viewmodel/org-chart-vm.ts');
+    expect(app).toContain('webui/app/src/viewmodel/session-list-state-vm.ts');
+    expect(app.some(f => f.includes('/viewmodel/llm-traffic'))).toBe(false);
+    // The runtime itself is in no namespace.
+    expect(rel(namespaceSources('shared')).some(f => f.startsWith('webui/shared/src/l10n/'))).toBe(
+      false,
+    );
     expect(namespaceSources('no-such-namespace')).toBeUndefined();
     const sink = { write: () => undefined };
     expect(runCli(['--namespace', 'no-such-namespace'], sink)).toBe(2);

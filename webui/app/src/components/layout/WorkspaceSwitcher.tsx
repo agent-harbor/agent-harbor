@@ -28,6 +28,7 @@
 import { createEffect, createSignal, For, on, onCleanup, Show } from 'solid-js';
 import { Portal } from 'solid-js/web';
 import type { Workspace, WorkspaceIndexSummary } from '@agent-harbor/rest-client';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 
 import {
   formatRepoCount,
@@ -181,6 +182,14 @@ export const WorkspaceSwitcher = (props: WorkspaceSwitcherProps) => {
     </svg>
   );
 
+  /** The trigger's name and tooltip: the current workspace's name, which its owner chose. */
+  const triggerLabel = () => {
+    const name = props.currentWorkspace.name;
+    return format(
+      t({ comment: 'name: the workspace’s name, as its owner chose it' })`Workspace: ${name}`,
+    );
+  };
+
   const sorted = () => sortWorkspaces(props.workspaces);
   const canCreate = () => Boolean(props.onCreate || props.templatePicker);
   const hasMultiple = () => props.workspaces.length > 1 || canCreate();
@@ -204,7 +213,7 @@ export const WorkspaceSwitcher = (props: WorkspaceSwitcherProps) => {
 
   return (
     <div
-      class={`relative flex min-w-0 flex-none items-center whitespace-nowrap ${props.compact ? '' : 'ml-4'}`}
+      class={`relative flex min-w-0 flex-none items-center whitespace-nowrap ${props.compact ? '' : 'ms-4'}`}
       data-testid="workspace-switcher"
     >
       {/* Trigger button */}
@@ -217,15 +226,15 @@ export const WorkspaceSwitcher = (props: WorkspaceSwitcherProps) => {
             ? // The ▾ leads with 2 px before it, so the menu's glyph and the ▾
               // are as far apart as the sidebar toggle and the menu (TOP-68);
               // the name at the breadcrumb size, 13 px 500 (TOP-10).
-              `h-7 gap-1.5 pr-1.5 text-[13px] ${hasMultiple() ? 'pl-0.5' : 'pl-1.5'}`
+              `h-7 gap-1.5 pe-1.5 text-[13px] ${hasMultiple() ? 'ps-0.5' : 'ps-1.5'}`
             : 'h-8 gap-2 px-2 text-sm'
         } ${barIconToneClass(isOpen())}`}
         onClick={() => setIsOpen(!isOpen())}
         aria-expanded={isOpen()}
         aria-haspopup="dialog"
-        title={`Workspace: ${props.currentWorkspace.name}`}
+        title={triggerLabel()}
         // The compact crumb hides the name on a phone: the label keeps it named.
-        aria-label={`Workspace: ${props.currentWorkspace.name}`}
+        aria-label={triggerLabel()}
         data-testid="workspace-switcher-trigger"
       >
         {/* The ▾ leads the label (TOP-64, the operator 2026-11-24): only when
@@ -262,6 +271,7 @@ export const WorkspaceSwitcher = (props: WorkspaceSwitcherProps) => {
               : ''
           }
           data-testid="workspace-switcher-name"
+          dir="auto"
         >
           {props.currentWorkspace.name}
         </span>
@@ -271,7 +281,7 @@ export const WorkspaceSwitcher = (props: WorkspaceSwitcherProps) => {
           name. Hidden on a phone with the name. */}
       <Show when={countsShown()}>
         <span
-          class="hidden flex-none items-center gap-1 pl-0.5 sm:flex"
+          class="hidden flex-none items-center gap-1 ps-0.5 sm:flex"
           data-testid="workspace-crumb-counters"
           data-state={currentCounts()?.kind ?? 'none'}
         >
@@ -291,11 +301,11 @@ export const WorkspaceSwitcher = (props: WorkspaceSwitcherProps) => {
         <div
           // TOP-11's 256 px; with the counters (WSIX-AREQ1) the next step of
           // the width scale, 320 px (POP-7), so a name keeps ~140 px.
-          class={`popup-surface absolute left-0 top-full z-50 mt-1 max-w-[calc(100vw-1rem)] overflow-hidden whitespace-normal ${
+          class={`popup-surface absolute start-0 top-full z-50 mt-1 max-w-[calc(100vw-1rem)] overflow-hidden whitespace-normal ${
             props.loadIndexSummary ? 'w-80' : 'w-64'
           }`}
           role="dialog"
-          aria-label="Select workspace"
+          aria-label={format(t`Select workspace`)}
           data-testid="workspace-switcher-popup"
         >
           {/* With the counters, a caption names their columns (WSI-50); its
@@ -303,17 +313,21 @@ export const WorkspaceSwitcher = (props: WorkspaceSwitcherProps) => {
               inset (the list's and the row's 4 px). */}
           <Show when={props.loadIndexSummary}>
             <div
-              class="popup-section-label flex items-end gap-1 pb-0 pr-2"
+              class="popup-section-label flex items-end gap-1 pb-0 pe-2"
               aria-hidden="true"
               data-testid="workspace-switcher-columns"
             >
-              <span class="min-w-0 flex-1 truncate">Workspaces</span>
-              <span class="w-[3.25rem] flex-none px-1 tracking-normal">Issues</span>
-              <span class="w-[3.25rem] flex-none px-1 tracking-normal">AREQs</span>
+              <span class="min-w-0 flex-1 truncate">{format(t`Workspaces`)}</span>
+              <span class="w-[3.25rem] flex-none px-1 tracking-normal">{format(t`Issues`)}</span>
+              <span class="w-[3.25rem] flex-none px-1 tracking-normal">
+                {format(
+                  t({ comment: 'AREQs: acceptance requirements, a column of counts' })`AREQs`,
+                )}
+              </span>
             </div>
           </Show>
           {/* Workspace list */}
-          <ul class="popup-list popup-scroll max-h-80" aria-label="Workspaces">
+          <ul class="popup-list popup-scroll max-h-80" aria-label={format(t`Workspaces`)}>
             <For each={sorted()}>
               {workspace => {
                 const isCurrent = () => workspace.id === props.currentWorkspace.id;
@@ -341,7 +355,9 @@ export const WorkspaceSwitcher = (props: WorkspaceSwitcherProps) => {
 
                       {/* Name and repo count */}
                       <div class="min-w-0 flex-1">
-                        <div class="truncate font-medium">{workspace.name}</div>
+                        <div class="truncate font-medium" dir="auto">
+                          {workspace.name}
+                        </div>
                         {/* One line: the count truncates before it wraps, the
                             default badge beside it keeps its width. */}
                         <div class="popup-item-meta flex min-w-0 items-center gap-1.5">
@@ -349,7 +365,9 @@ export const WorkspaceSwitcher = (props: WorkspaceSwitcherProps) => {
                             {formatRepoCount(workspace.repoCount)}
                           </span>
                           <Show when={workspace.isDefault}>
-                            <span class="chip chip-brand flex-none">default</span>
+                            <span class="chip chip-brand flex-none">
+                              {format(t({ comment: 'A badge on the default workspace' })`default`)}
+                            </span>
                           </Show>
                         </div>
                       </div>
@@ -402,7 +420,7 @@ export const WorkspaceSwitcher = (props: WorkspaceSwitcherProps) => {
                 >
                   <path stroke-linecap="round" stroke-linejoin="round" d="M12 4v16m8-8H4" />
                 </svg>
-                Create Workspace
+                {format(t`Create Workspace`)}
               </button>
             </div>
           </Show>

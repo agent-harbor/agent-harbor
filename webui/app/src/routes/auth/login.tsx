@@ -16,6 +16,7 @@
  */
 
 import { Title } from '@solidjs/meta';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 import { useNavigate, useSearchParams } from '@solidjs/router';
 
 import { resyncAccountTheme } from '~/contexts/ThemeContext';
@@ -49,7 +50,7 @@ export default function LoginRoute() {
   });
   return (
     <>
-      <Title>Sign In - Agent Harbor</Title>
+      <Title>{format(t`Sign In - Agent Harbor`)}</Title>
       <AuthFormPageView vm={vm} />
     </>
   );

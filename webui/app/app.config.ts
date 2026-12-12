@@ -11,6 +11,7 @@ import solidSvg from 'vite-plugin-solid-svg';
 import { checker } from 'vite-plugin-checker';
 import { resolveServerApiTarget } from './src/lib/api-target';
 import { createPlatformContractAliases } from './platform-contract-aliases';
+import { ahL10nPlugin } from '../shared/src/l10n/tooling/plugin';
 
 const configDir = dirname(fileURLToPath(import.meta.url));
 const sharedSourceRoot = resolve(configDir, '../shared/src');
@@ -216,6 +217,9 @@ export default defineConfig({
       ],
     },
     plugins: [
+      // The l10n plugin (specs/Localization.md § WebUI, § Message API): rewrites
+      // t`…` and tn(…) into keys and serves the compiled catalogs and msg typed IDs.
+      ahL10nPlugin({ root: resolve(configDir, '../..') }),
       tailwindcss(),
       solidSvg({ defaultAsComponent: false }),
       // Disable checker for CSR builds (faster builds, linting happens separately)

@@ -10,6 +10,8 @@ import { defineConfig } from 'vite';
 import solid from 'vite-plugin-solid';
 import solidSvg from 'vite-plugin-solid-svg';
 
+import { ahL10nPlugin } from './src/l10n/tooling/plugin';
+
 const packageRoot = fileURLToPath(new URL('.', import.meta.url));
 const sourceRoot = resolve(packageRoot, 'src');
 const buildTarget = process.env['SHARED_BUILD_TARGET'] === 'server' ? 'server' : 'client';
@@ -38,7 +40,9 @@ function collectSourceEntries(directory: string): Record<string, string> {
       continue;
     }
 
-    if (!/\.(?:ts|tsx)$/.test(item) || /\.test\.(?:ts|tsx)$/.test(item)) {
+    // Tests and type tests (`*.type-test.ts`, checked by tsc and never run)
+    // are not part of the library.
+    if (!/\.(?:ts|tsx)$/.test(item) || /\.(?:test|type-test)\.(?:ts|tsx)$/.test(item)) {
       continue;
     }
 
@@ -61,7 +65,18 @@ export default defineConfig({
   // to `document.createElement`, which throws "is not a valid name". The plugin
   // reuses the resolved `solid` plugin's transform, so it inherits the
   // `ssr: true` setting above for the server build.
-  plugins: [solid({ ssr: true }), solidSvg({ defaultAsComponent: false })],
+  plugins: [
+    // The l10n plugin (specs/Localization.md § WebUI): t`…`, tn and msg compile in
+    // this library and its tests. The rewritten calls import the runtime by its
+    // source path, not by this package's own name, which a package cannot
+    // import from itself; vitest.config.ts merges this list.
+    ahL10nPlugin({
+      root: fileURLToPath(new URL('../..', import.meta.url)),
+      runtimeModule: fileURLToPath(new URL('./src/l10n/index.ts', import.meta.url)),
+    }),
+    solid({ ssr: true }),
+    solidSvg({ defaultAsComponent: false }),
+  ],
   build: {
     emptyOutDir: true,
     outDir: `dist/${buildTarget}`,
