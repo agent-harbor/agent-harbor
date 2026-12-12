@@ -1399,9 +1399,10 @@ l10n-check:
     yarn tsx scripts/l10n-check.ts
     just l10n-extract --check
 
-[doc("Extract the t!/tn! literals of every Rust crate with an l10n/en tree into its l10n/en/<namespace>.literals.ftl (specs/Localization.md § Message API, Extraction); --check fails on a stale file instead of writing")]
+[doc("Extract the WebUI's t`…`/tn literals into webui/l10n/templates/<namespace>.pot, merge every locale's .po (fuzzy carry-forward) and write the msg typings, then the t!/tn! literals of every Rust crate with an l10n/en tree into its l10n/en/<namespace>.literals.ftl (specs/Localization.md § Message API, Extraction); --check fails on a stale file instead of writing")]
 [positional-arguments]
 l10n-extract *args:
+    yarn tsx scripts/l10n-extract-webui.ts "$@"
     cargo run -q -p ah-l10n --features build --bin ah-l10n-extract -- "$@" $(for d in crates/*/l10n/en; do dirname "$(dirname "$d")"; done)
 
 [doc("Run the Semantic Index retrieval evaluation (SI-AREQ5) and print recall@5/@10 per query class; add --misses to list the queries not found, --ranks for every rank")]

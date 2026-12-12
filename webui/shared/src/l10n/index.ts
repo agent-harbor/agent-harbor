@@ -18,6 +18,7 @@ import { type Catalogs, Localizer, type Msg } from './localizer';
 import { useProvidedLocalizer } from './provider';
 
 export { L10nContext, L10nProvider, useProvidedLocalizer } from './provider';
+export { T } from './T';
 export {
   acceptLanguages,
   cookieLocale,
