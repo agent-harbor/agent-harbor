@@ -51,7 +51,7 @@ msgstr "Audio beenden"
 
 msgctxt "LauncherWindow"
 msgid "Stop"
-msgstr "Beenden"
+msgstr "Stopp"
 
 msgctxt "LauncherWindow"
 msgid "Stop screen context"
@@ -79,7 +79,7 @@ msgstr "Details"
 
 msgctxt "LauncherWindow"
 msgid "Retry"
-msgstr "Erneut versuchen"
+msgstr "Wiederholen"
 
 msgctxt "LauncherWindow"
 msgid "Task"
