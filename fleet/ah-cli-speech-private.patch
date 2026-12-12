@@ -1,0 +1,2336 @@
+From 57afa00bb6577f895291368a2f929cc099e703bd Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 12 Dec 2026 06:24:03 +0000
+Subject: [PATCH] fix(ah-cli): keep the sr-* speech capture out of the shared
+ /tmp (SEC-518)
+
+This is the ah-cli half of SEC-518. It lands in the same landing as
+claude/speech-tap-security-etpfey, which moves the two speech taps into
+the same private directory. Either half landed alone breaks the capture.
+
+- The new use_cmd/desktop/speech_runtime.rs (std and libc only) decides
+  where the capture lives. On Linux that is $XDG_RUNTIME_DIR/ah-speech/,
+  else /tmp/ah-speech-<uid>/, the Linux module's rule. On macOS it is
+  <per-user temp dir>/dev.agentharbor.computer-use.speech-provider.tap/ah-speech/,
+  the provider extension's sandbox temporary directory. The directory is
+  0700 and belongs to the capture owner.
+- Run as root under sudo, ah captures for SUDO_UID/SUDO_GID. It creates
+  the directory, the provider configuration, the log and the socket for
+  that user and hands them over through the descriptor, and only from a
+  parent that is the owner's or a sticky directory of root's. It never
+  hands over the pid file, and it believes a pid file only when the file
+  is its own single-name regular file.
+- The socket is 0600 (it was 0666). It is removed only when it is a socket
+  of the owner's or of this account's.
+- The provider configuration is written into the private directory with
+  O_EXCL and O_NOFOLLOW, after unlinking whatever was there.
+- Logs are opened with O_NOFOLLOW and O_NONBLOCK and must be single-name
+  regular files of the owner's. They are read only from a private
+  directory.
+- Every sr-* verb's --socket defaults to that directory, resolved at run
+  time. There is no clap default, so parsing a command line never runs
+  getconf.
+- sr-start removes the old /tmp/ah-speech-* entries that the running
+  account owns (LEGACY_SHARED_PATHS), so an old capture does not stay
+  readable.
+- The isolated macOS notification capture forwards --socket only when the
+  operator named one. The dispatched leg runs as the executor account and
+  resolves its own default.
+- The notification-fallback e2e takes its socket from vo_capture_socket
+  and reads the log with sudo. An unreadable log no longer passes for an
+  empty one.
+
+Tests: 17 unit tests in speech_runtime.rs; the CLI re-parse test and one
+new test in macos_isolated.rs; the speech_log_path test in speech.rs no
+longer names /tmp.
+
+Security: Security
+---
+ .../src/use_cmd/desktop/macos_isolated.rs     |   55 +-
+ crates/ah-cli/src/use_cmd/desktop/mod.rs      |    2 +
+ crates/ah-cli/src/use_cmd/desktop/speech.rs   |  399 +++--
+ .../src/use_cmd/desktop/speech_runtime.rs     | 1451 +++++++++++++++++
+ ...er_notification_fallback_on_older_image.sh |   32 +-
+ 5 files changed, 1796 insertions(+), 143 deletions(-)
+ create mode 100644 crates/ah-cli/src/use_cmd/desktop/speech_runtime.rs
+
+diff --git a/crates/ah-cli/src/use_cmd/desktop/macos_isolated.rs b/crates/ah-cli/src/use_cmd/desktop/macos_isolated.rs
+index 09acc25d47..8448aa7b50 100644
+--- a/crates/ah-cli/src/use_cmd/desktop/macos_isolated.rs
++++ b/crates/ah-cli/src/use_cmd/desktop/macos_isolated.rs
+@@ -1152,20 +1152,25 @@ pub(crate) fn tree_argv(app: Option<&str>, max_depth: u32) -> Vec<String> {
+ /// image where the provider path is available `auto` would send the inner leg
+ /// down the M3.b1 path instead — turning a fallback test into a silent retest
+ /// of the thing it is meant to stand in for.
+-pub(crate) fn sr_start_notification_argv(app: &str, seconds: u64, socket: &Path) -> Vec<String> {
+-    vec![
+-        "desktop".to_string(),
+-        "sr-start".to_string(),
+-        "--backend".to_string(),
+-        "notification".to_string(),
+-        "--app".to_string(),
+-        app.to_string(),
+-        "--duration".to_string(),
+-        seconds.to_string(),
+-        "--socket".to_string(),
+-        socket.to_string_lossy().to_string(),
+-        "--json".to_string(),
+-    ]
++///
++/// `--socket` is passed on only when the operator named one. The default
++/// capture directory is per account (`speech_runtime`, SEC-518) and the
++/// dispatched leg runs as the executor account: forwarding this process's
++/// default would point that account at another account's private directory,
++/// which it can neither create nor use, so the dispatched leg resolves its own.
++pub(crate) fn sr_start_notification_argv(
++    app: &str,
++    seconds: u64,
++    socket: Option<&Path>,
++) -> Vec<String> {
++    let mut args = ["desktop", "sr-start", "--backend", "notification"].map(String::from).to_vec();
++    args.extend(["--app".to_string(), app.to_string()]);
++    args.extend(["--duration".to_string(), seconds.to_string()]);
++    if let Some(socket) = socket {
++        args.extend(["--socket".to_string(), socket.to_string_lossy().to_string()]);
++    }
++    args.push("--json".to_string());
++    args
+ }
+ 
+ pub(crate) fn action_argv(path: &str, action: &str, value: Option<&str>) -> Vec<String> {
+@@ -2418,6 +2423,8 @@ gui/502/dev.agentharbor.desktop-isolated.abc = {
+             windows_argv(None, false, None),
+             windows_argv(Some("Fixture"), true, Some("/Users/agent-harbor/work")),
+             list_apps_argv(),
++            sr_start_notification_argv("Fixture", 30, None),
++            sr_start_notification_argv("Fixture", 30, Some(Path::new("/private/var/run/ah.sock"))),
+         ] {
+             let mut command = vec!["ah".to_string()];
+             command.extend(argv.iter().cloned());
+@@ -2426,6 +2433,26 @@ gui/502/dev.agentharbor.desktop-isolated.abc = {
+         }
+     }
+ 
++    /// The dispatched notification capture forwards `--socket` only when the
++    /// operator named one (SEC-518). The default capture directory is per
++    /// account and the dispatched leg runs as the executor account, so this
++    /// process's default would name another account's private directory.
++    #[test]
++    #[serial_test::parallel(env)]
++    fn the_notification_capture_forwards_only_an_explicit_socket() {
++        let default = sr_start_notification_argv("Fixture", 30, None);
++        assert!(!default.iter().any(|arg| arg == "--socket"), "{default:?}");
++        assert_eq!(
++            &default[..4],
++            ["desktop", "sr-start", "--backend", "notification"]
++        );
++
++        let socket = Path::new("/private/var/run/ah.sock");
++        let explicit = sr_start_notification_argv("Fixture", 30, Some(socket));
++        let at = explicit.iter().position(|arg| arg == "--socket").expect("--socket forwarded");
++        assert_eq!(explicit[at + 1], "/private/var/run/ah.sock");
++    }
++
+     /// The dispatched capture must always ask the inner leg for JSON,
+     /// regardless of how the outer leg was invoked. If it ever stopped, the
+     /// outer leg would be parsing "Screenshot saved to ..." as a manifest.
+diff --git a/crates/ah-cli/src/use_cmd/desktop/mod.rs b/crates/ah-cli/src/use_cmd/desktop/mod.rs
+index 1b02f4f92b..c164cea6ad 100644
+--- a/crates/ah-cli/src/use_cmd/desktop/mod.rs
++++ b/crates/ah-cli/src/use_cmd/desktop/mod.rs
+@@ -55,6 +55,8 @@ pub mod session;
+ pub mod session_remote_view;
+ pub mod session_supervisor;
+ pub mod speech;
++#[cfg(unix)]
++pub mod speech_runtime;
+ pub mod substrate;
+ pub mod substrate_pacing;
+ pub mod substrate_runner;
+diff --git a/crates/ah-cli/src/use_cmd/desktop/speech.rs b/crates/ah-cli/src/use_cmd/desktop/speech.rs
+index ab7eee69a0..827f89b581 100644
+--- a/crates/ah-cli/src/use_cmd/desktop/speech.rs
++++ b/crates/ah-cli/src/use_cmd/desktop/speech.rs
+@@ -41,6 +41,8 @@
+ 
+ #![allow(clippy::disallowed_methods)] // CLI command intentionally prints to stdout/stderr
+ 
++#[cfg(unix)]
++use super::speech_runtime;
+ use ah_domain_types::desktop_protocol::DesktopResult;
+ use ah_domain_types::speech_events::{NavigationDirection, SpeechEvent, SpeechEventKind};
+ use anyhow::{Context, Result};
+@@ -124,26 +126,68 @@ impl SpeechEventBuffer {
+ // Speech capture manager
+ // ---------------------------------------------------------------------------
+ 
+-/// Default Unix socket path used by the Linux speech-dispatcher output module.
+-#[cfg(not(target_os = "macos"))]
+-const DEFAULT_SOCKET_PATH: &str = "/tmp/ah-speech-dispatcher.sock";
++// Where the capture lives is [`super::speech_runtime`]'s business (SEC-518): a
++// 0700 directory of the capture owner's, on the paths the taps use, never the
++// shared /tmp. Every verb below takes `--socket` as an override and otherwise
++// resolves the default at run time, for the account it captures for. (A clap
++// default would be computed whenever any `ah` command line is parsed, and on
++// macOS root has to run a process as the owner to find it.)
+ 
+-/// Default Unix socket path used by the macOS speech synthesis provider.
+-///
+-/// Must stay equal to `kAHDefaultSocketPath` in
+-/// `fixtures/computer-use/speech-provider/ah_speech_provider.m`: an app
+-/// extension inherits no environment from whoever started the capture, so a
+-/// compiled-in default is the only thing that lets the tap write somewhere
+-/// useful before `sr-start` has published a configuration.
+-#[cfg(target_os = "macos")]
+-const DEFAULT_SOCKET_PATH: &str = "/tmp/ah-speech-voiceover.sock";
++/// The capture socket a verb works with: `--socket` when given, otherwise the
++/// capture owner's default.
++#[cfg(any(target_os = "linux", target_os = "macos"))]
++fn socket_or_default(explicit: Option<&std::path::Path>) -> Result<PathBuf> {
++    match explicit {
++        Some(path) => Ok(path.to_path_buf()),
++        None => speech_runtime::default_socket_path(speech_runtime::CaptureOwner::current())
++            .context("failed to find the default speech capture socket"),
++    }
++}
+ 
+-/// File the macOS speech provider extension reads its capture configuration
+-/// from (`{"socket": "<path>"}`).
+-///
+-/// Must stay equal to `kAHConfigPath` in `ah_speech_provider.m`.
+-#[cfg(target_os = "macos")]
+-const MACOS_PROVIDER_CONFIG_PATH: &str = "/tmp/ah-speech-provider.json";
++/// The capture socket `sr-start` writes, the account it belongs to, and
++/// whether its directory is the default one `ah` may create and tighten
++/// (`owns_dir`). A directory the operator named with `--socket` is only ever
++/// checked, unless it is the default spelled out.
++#[cfg(unix)]
++#[derive(Debug, Clone)]
++struct CaptureSocket {
++    path: PathBuf,
++    owner: speech_runtime::CaptureOwner,
++    owns_dir: bool,
++}
++
++#[cfg(unix)]
++impl CaptureSocket {
++    /// `explicit` (`--socket`), or the capture owner's default socket.
++    fn resolve(explicit: Option<&std::path::Path>) -> Result<Self> {
++        let owner = speech_runtime::CaptureOwner::current();
++        let default = speech_runtime::default_socket_path(owner);
++        let (path, owns_dir) = match explicit {
++            Some(path) => {
++                let owns_dir = default.as_deref().is_ok_and(|default| default == path);
++                (path.to_path_buf(), owns_dir)
++            }
++            None => (
++                default.context("failed to find the default speech capture socket")?,
++                true,
++            ),
++        };
++        Ok(Self {
++            path,
++            owner,
++            owns_dir,
++        })
++    }
++
++    /// The directory the socket and its log live in.
++    #[cfg(target_os = "macos")]
++    fn dir(&self) -> &std::path::Path {
++        match self.path.parent() {
++            Some(parent) if !parent.as_os_str().is_empty() => parent,
++            _ => std::path::Path::new("."),
++        }
++    }
++}
+ 
+ // ---------------------------------------------------------------------------
+ // Which macOS capture path to use (M3.b2)
+@@ -351,7 +395,8 @@ fn voiceover_is_running() -> bool {
+ #[cfg(unix)]
+ pub struct SpeechCaptureManager {
+     buffer: SpeechEventBuffer,
+-    socket_path: PathBuf,
++    /// Where the capture socket is, and whose it is.
++    socket: CaptureSocket,
+     /// Handle to the background reader task (if running).
+     reader_handle: Option<tokio::task::JoinHandle<()>>,
+     /// Handle to the screen-reader child process, when the platform gives us
+@@ -363,28 +408,43 @@ pub struct SpeechCaptureManager {
+ 
+ #[cfg(unix)]
+ impl SpeechCaptureManager {
+-    pub fn new(socket_path: Option<PathBuf>) -> Self {
+-        Self {
++    /// A manager for the capture at `socket_path`, or at the capture owner's
++    /// default socket when it is `None`.
++    pub fn new(socket_path: Option<PathBuf>) -> Result<Self> {
++        Ok(Self {
+             buffer: SpeechEventBuffer::new(),
+-            socket_path: socket_path.unwrap_or_else(|| PathBuf::from(DEFAULT_SOCKET_PATH)),
++            socket: CaptureSocket::resolve(socket_path.as_deref())?,
+             reader_handle: None,
+             screen_reader_process: None,
+-        }
++        })
++    }
++
++    /// The capture socket this manager binds.
++    pub fn socket_path(&self) -> &std::path::Path {
++        &self.socket.path
+     }
+ 
+     /// Start the platform screen reader against the Agent Harbor tap and
+     /// begin capture.
+     pub async fn start(&mut self) -> Result<()> {
+-        // 1. Ensure the socket file does not already exist.
+-        if self.socket_path.exists() {
+-            std::fs::remove_file(&self.socket_path)
+-                .context("failed to remove stale speech socket")?;
+-        }
++        // 1. Make sure the socket's directory is private to the capture owner,
++        //    and that nothing is left at the socket path but a stale socket.
++        let socket = &self.socket;
++        speech_runtime::prepare_socket_path(&socket.path, socket.owner, socket.owns_dir)
++            .with_context(|| {
++                format!(
++                    "failed to prepare the speech capture socket {}",
++                    socket.path.display()
++                )
++            })?;
+ 
+         // 2. Create the Unix listener *before* starting the screen reader so
+-        //    the tap can connect immediately.
+-        let listener = tokio::net::UnixListener::bind(&self.socket_path)
++        //    the tap can connect immediately. It is the capture owner's and
++        //    0600: the tap runs as the owner, and nobody else may connect.
++        let listener = tokio::net::UnixListener::bind(&socket.path)
+             .context("failed to bind speech capture socket")?;
++        speech_runtime::restrict_socket(&socket.path, socket.owner)
++            .context("failed to restrict the speech capture socket")?;
+ 
+         // 3. Start the screen reader.
+         self.start_screen_reader().await?;
+@@ -419,26 +479,28 @@ impl SpeechCaptureManager {
+     /// passed to it as an argument:
+     ///
+     /// * the provider extension has to know where to write, which it learns
+-    ///   from [`MACOS_PROVIDER_CONFIG_PATH`] because an app extension
+-    ///   inherits no environment; and
+-    /// * both the configuration and the socket have to be reachable by the
+-    ///   extension, which runs as the *session* user under the App Sandbox
+-    ///   while `ah` may be running as root.
++    ///   from the configuration in its private directory
++    ///   ([`speech_runtime::MACOS_PROVIDER_CONFIG_FILE_NAME`]) because an app
++    ///   extension inherits no environment; and
++    /// * both the configuration and the socket have to be the *session*
++    ///   user's, in a 0700 directory of that user's: the extension runs as
++    ///   that user under the App Sandbox, honours only a configuration of its
++    ///   own account's, and connects only to a socket of its own account's,
++    ///   while `ah` may be running as root. [`Self::start`] already handed
++    ///   the socket over.
+     #[cfg(target_os = "macos")]
+     async fn start_screen_reader(&mut self) -> Result<()> {
+-        use std::os::unix::fs::PermissionsExt;
+-
+-        let config = serde_json::json!({ "socket": self.socket_path.display().to_string() });
+-        std::fs::write(
+-            MACOS_PROVIDER_CONFIG_PATH,
+-            serde_json::to_vec_pretty(&config)?,
++        let owner = self.socket.owner;
++        let dir = speech_runtime::ensure_default_private_dir(owner)
++            .context("failed to prepare the speech provider's private directory")?;
++        let config_path = dir.join(speech_runtime::MACOS_PROVIDER_CONFIG_FILE_NAME);
++        let config = serde_json::json!({ "socket": self.socket.path.display().to_string() });
++        speech_runtime::write_private_file(
++            &config_path,
++            &serde_json::to_vec_pretty(&config)?,
++            owner,
+         )
+-        .with_context(|| format!("failed to publish {MACOS_PROVIDER_CONFIG_PATH}"))?;
+-        std::fs::set_permissions(
+-            MACOS_PROVIDER_CONFIG_PATH,
+-            std::fs::Permissions::from_mode(0o644),
+-        )?;
+-        std::fs::set_permissions(&self.socket_path, std::fs::Permissions::from_mode(0o666))?;
++        .with_context(|| format!("failed to publish {}", config_path.display()))?;
+ 
+         // VoiceOverStarter *toggles*, so starting it while VoiceOver is up
+         // would silently turn capture off.
+@@ -521,10 +583,8 @@ impl SpeechCaptureManager {
+                 .await;
+         }
+ 
+-        // Clean up socket.
+-        if self.socket_path.exists() {
+-            let _ = std::fs::remove_file(&self.socket_path);
+-        }
++        // Clean up the socket: only a socket, and only the owner's or ours.
++        let _ = speech_runtime::remove_stale_socket(&self.socket.path, self.socket.owner);
+ 
+         Ok(())
+     }
+@@ -557,10 +617,15 @@ pub struct ConcurrentSpeechCapture {
+ 
+ #[cfg(unix)]
+ impl ConcurrentSpeechCapture {
+-    pub fn new(socket_path: Option<PathBuf>) -> Self {
+-        Self {
+-            manager: SpeechCaptureManager::new(socket_path),
+-        }
++    pub fn new(socket_path: Option<PathBuf>) -> Result<Self> {
++        Ok(Self {
++            manager: SpeechCaptureManager::new(socket_path)?,
++        })
++    }
++
++    /// The capture socket in use.
++    pub fn socket_path(&self) -> &std::path::Path {
++        self.manager.socket_path()
+     }
+ 
+     pub async fn start(&mut self) -> Result<()> {
+@@ -583,9 +648,12 @@ impl ConcurrentSpeechCapture {
+ /// Start speech capture (launch Orca with custom output module).
+ #[derive(Args, Clone, Debug)]
+ pub struct SrStartArgs {
+-    /// Path to the Unix socket for speech-dispatcher NDJSON output.
+-    #[arg(long, default_value = DEFAULT_SOCKET_PATH)]
+-    pub socket: PathBuf,
++    /// Path to the capture's Unix socket (its log is `<socket>.log`).
++    /// Defaults to the capture owner's private directory:
++    /// `$XDG_RUNTIME_DIR/ah-speech/` or `/tmp/ah-speech-<uid>/` on Linux, the
++    /// speech provider's sandbox temporary directory on macOS.
++    #[arg(long)]
++    pub socket: Option<PathBuf>,
+ 
+     /// macOS capture path: `auto` (default), `provider` (M3.b1) or
+     /// `notification` (M3.b2, announcements only). Ignored on Linux, which has
+@@ -612,9 +680,12 @@ pub struct SrStartArgs {
+ /// Stop speech capture.
+ #[derive(Args, Clone, Debug)]
+ pub struct SrStopArgs {
+-    /// Path to the Unix socket for speech-dispatcher NDJSON output.
+-    #[arg(long, default_value = DEFAULT_SOCKET_PATH)]
+-    pub socket: PathBuf,
++    /// Path to the capture's Unix socket (its log is `<socket>.log`).
++    /// Defaults to the capture owner's private directory:
++    /// `$XDG_RUNTIME_DIR/ah-speech/` or `/tmp/ah-speech-<uid>/` on Linux, the
++    /// speech provider's sandbox temporary directory on macOS.
++    #[arg(long)]
++    pub socket: Option<PathBuf>,
+ 
+     /// Output in JSON format.
+     #[arg(long)]
+@@ -624,9 +695,12 @@ pub struct SrStopArgs {
+ /// Get all captured speech events.
+ #[derive(Args, Clone, Debug)]
+ pub struct SrGetSpeechArgs {
+-    /// Path to the Unix socket for speech-dispatcher NDJSON output.
+-    #[arg(long, default_value = DEFAULT_SOCKET_PATH)]
+-    pub socket: PathBuf,
++    /// Path to the capture's Unix socket (its log is `<socket>.log`).
++    /// Defaults to the capture owner's private directory:
++    /// `$XDG_RUNTIME_DIR/ah-speech/` or `/tmp/ah-speech-<uid>/` on Linux, the
++    /// speech provider's sandbox temporary directory on macOS.
++    #[arg(long)]
++    pub socket: Option<PathBuf>,
+ 
+     /// Filter by event kind (navigation, announcement, alert, read_all, label, state).
+     #[arg(long)]
+@@ -640,9 +714,12 @@ pub struct SrGetSpeechArgs {
+ /// Get the most recent utterance.
+ #[derive(Args, Clone, Debug)]
+ pub struct SrLastUtteranceArgs {
+-    /// Path to the Unix socket for speech-dispatcher NDJSON output.
+-    #[arg(long, default_value = DEFAULT_SOCKET_PATH)]
+-    pub socket: PathBuf,
++    /// Path to the capture's Unix socket (its log is `<socket>.log`).
++    /// Defaults to the capture owner's private directory:
++    /// `$XDG_RUNTIME_DIR/ah-speech/` or `/tmp/ah-speech-<uid>/` on Linux, the
++    /// speech provider's sandbox temporary directory on macOS.
++    #[arg(long)]
++    pub socket: Option<PathBuf>,
+ 
+     /// Output in JSON format.
+     #[arg(long)]
+@@ -709,9 +786,12 @@ pub struct SrAssertSpeechArgs {
+     /// Expected text (substring match, case-insensitive).
+     pub expected: String,
+ 
+-    /// Path to the Unix socket for speech-dispatcher NDJSON output.
+-    #[arg(long, default_value = DEFAULT_SOCKET_PATH)]
+-    pub socket: PathBuf,
++    /// Path to the capture's Unix socket (its log is `<socket>.log`).
++    /// Defaults to the capture owner's private directory:
++    /// `$XDG_RUNTIME_DIR/ah-speech/` or `/tmp/ah-speech-<uid>/` on Linux, the
++    /// speech provider's sandbox temporary directory on macOS.
++    #[arg(long)]
++    pub socket: Option<PathBuf>,
+ 
+     /// Timeout in seconds to wait for the expected speech.
+     #[arg(long, default_value = "5")]
+@@ -734,6 +814,21 @@ impl SrStartArgs {
+             anyhow::bail!("desktop sr-start is only supported on Linux and macOS");
+         }
+ 
++        // Earlier releases captured into the shared /tmp. Take this account's
++        // leftovers out of it, so an old capture does not stay readable there.
++        #[cfg(any(target_os = "linux", target_os = "macos"))]
++        {
++            for path in speech_runtime::remove_legacy_shared_entries(
++                speech_runtime::LEGACY_SHARED_PATHS,
++                speech_runtime::effective_uid(),
++            ) {
++                tracing::info!(
++                    path = %path.display(),
++                    "removed a speech capture file left in the shared /tmp"
++                );
++            }
++        }
++
+         // The macOS fallback path (M3.b2) shares nothing with the socket-based
+         // capture above: it is an AX observer, not a tap that a separate
+         // process writes into, so it owns the whole command rather than
+@@ -769,12 +864,14 @@ impl SrStartArgs {
+             #[cfg(not(target_os = "macos"))]
+             let backend = "speech-dispatcher".to_string();
+ 
+-            let mut capture = ConcurrentSpeechCapture::new(Some(self.socket.clone()));
++            let mut capture = ConcurrentSpeechCapture::new(self.socket.clone())?;
+             capture.start().await?;
++            let socket = capture.socket_path().to_path_buf();
+ 
+-            // Write a PID file so sr-stop can find the process.
+-            let pid_path = self.socket.with_extension("pid");
+-            std::fs::write(&pid_path, std::process::id().to_string())
++            // Write a PID file so sr-stop can find the process. It stays this
++            // account's file, because sr-stop signals the pid it reads.
++            let pid_path = socket.with_extension("pid");
++            speech_runtime::write_pid_file(&pid_path, std::process::id())
+                 .context("failed to write speech capture PID file")?;
+ 
+             if self.json {
+@@ -783,7 +880,7 @@ impl SrStartArgs {
+                     command: "desktop_sr_start".into(),
+                     success: true,
+                     data: Some(serde_json::json!({
+-                        "socket": self.socket.display().to_string(),
++                        "socket": socket.display().to_string(),
+                         "backend": backend,
+                         "status": "capturing",
+                     })),
+@@ -793,7 +890,7 @@ impl SrStartArgs {
+             } else {
+                 println!(
+                     "Speech capture started ({backend}). Socket: {}",
+-                    self.socket.display()
++                    socket.display()
+                 );
+             }
+ 
+@@ -846,19 +943,34 @@ impl SrStartArgs {
+         // from an SSH-attributed process gets kAXErrorAPIDisabled.
+         if let Some(isolated) = super::macos_isolated::active()? {
+             if !isolated.running_inside() {
+-                let stdout = isolated.dispatch(
+-                    &super::macos_isolated::sr_start_notification_argv(&app, seconds, &self.socket),
+-                )?;
++                // `--socket` only when the operator gave one: the default is per
++                // account, and the dispatched leg resolves its own.
++                let stdout =
++                    isolated.dispatch(&super::macos_isolated::sr_start_notification_argv(
++                        &app,
++                        seconds,
++                        self.socket.as_deref(),
++                    ))?;
+                 print!("{stdout}");
+                 return Ok(());
+             }
+         }
+ 
+         let pid = announcements::resolve_app_pid(&app)?;
+-        let log_path = speech_log_path(&self.socket);
++        let socket = CaptureSocket::resolve(self.socket.as_deref())?;
++        speech_runtime::ensure_private_dir(socket.dir(), socket.owner, socket.owns_dir)
++            .with_context(|| {
++                format!(
++                    "failed to prepare the speech capture directory {}",
++                    socket.dir().display()
++                )
++            })?;
++        let log_path = speech_log_path(&socket.path);
+         // Seed from the capture already on disk, exactly as the provider tap
+         // does: `seq` orders the capture, not the process.
+-        let mut seq = std::fs::read_to_string(&log_path)
++        let mut seq = read_capture_log(&log_path)
++            .ok()
++            .flatten()
+             .map(|existing| existing.lines().filter(|l| !l.trim().is_empty()).count() as u64)
+             .unwrap_or(0);
+ 
+@@ -901,7 +1013,7 @@ impl SrStartArgs {
+         // hang an in-process buffer off, and `sr-get-speech` reads the log from a
+         // separate process anyway -- so a buffer here would be written and then
+         // dropped unread. Appending to the log is the whole durable step.
+-        append_events_to_log(&log_path, &events)?;
++        append_events_to_log(&log_path, &events, socket.owner)?;
+ 
+         if self.json {
+             let dr = DesktopResult {
+@@ -909,7 +1021,7 @@ impl SrStartArgs {
+                 command: "desktop_sr_start".into(),
+                 success: true,
+                 data: Some(serde_json::json!({
+-                    "socket": self.socket.display().to_string(),
++                    "socket": socket.path.display().to_string(),
+                     "log": log_path.display().to_string(),
+                     "backend": MacosSpeechBackend::Notification.to_string(),
+                     "app": app,
+@@ -932,20 +1044,27 @@ impl SrStartArgs {
+ }
+ 
+ /// Append events to the capture log in the NDJSON spelling both taps use.
++///
++/// The log is opened the way the taps open it
++/// ([`speech_runtime::open_private_append`]): the owner's own 0600 file in
++/// the private directory, never through a symbolic link.
+ #[cfg(target_os = "macos")]
+-fn append_events_to_log(log_path: &std::path::Path, events: &[SpeechEvent]) -> Result<()> {
++fn append_events_to_log(
++    log_path: &std::path::Path,
++    events: &[SpeechEvent],
++    owner: speech_runtime::CaptureOwner,
++) -> Result<()> {
+     use std::io::Write;
+ 
+     if events.is_empty() {
+         return Ok(());
+     }
+-    let mut file = std::fs::OpenOptions::new()
+-        .create(true)
+-        .append(true)
+-        .open(log_path)
++    let mut file = speech_runtime::open_private_append(log_path, owner)
+         .with_context(|| format!("open the speech capture log {}", log_path.display()))?;
+     for event in events {
+-        writeln!(file, "{}", serde_json::to_string(event)?)
++        // One write per line, so a line cannot interleave with the tap's.
++        let line = format!("{}\n", serde_json::to_string(event)?);
++        file.write_all(line.as_bytes())
+             .with_context(|| format!("append to {}", log_path.display()))?;
+     }
+     Ok(())
+@@ -961,18 +1080,23 @@ impl SrStopArgs {
+ 
+         #[cfg(any(target_os = "linux", target_os = "macos"))]
+         {
+-            let pid_path = self.socket.with_extension("pid");
+-            if pid_path.exists() {
+-                let pid_str =
+-                    std::fs::read_to_string(&pid_path).context("failed to read PID file")?;
+-                if let Ok(pid) = pid_str.trim().parse::<i32>() {
++            let socket = socket_or_default(self.socket.as_deref())?;
++            let pid_path = socket.with_extension("pid");
++            // Only a pid file this account wrote is believed: as root, a pid
++            // read from a file the capture owner could have replaced must
++            // never be signalled.
++            match speech_runtime::read_pid_file(&pid_path) {
++                Ok(Some(pid)) => {
+                     // Send SIGTERM to the capture process.
++                    // SAFETY: kill(2) takes plain integers; `pid` is above 1.
+                     unsafe {
+                         libc::kill(pid, libc::SIGTERM);
+                     }
+                 }
+-                let _ = std::fs::remove_file(&pid_path);
++                Ok(None) => {}
++                Err(error) => tracing::warn!("not signalling the speech capture: {error}"),
+             }
++            let _ = std::fs::remove_file(&pid_path);
+ 
+             // And stop the screen reader itself. The capture process above is
+             // killed by signal, so it never reaches its own teardown — which is
+@@ -983,10 +1107,11 @@ impl SrStopArgs {
+                 .status()
+                 .await;
+ 
+-            // Clean up socket.
+-            if self.socket.exists() {
+-                let _ = std::fs::remove_file(&self.socket);
+-            }
++            // Clean up the socket: only a socket, and only the owner's or ours.
++            let _ = speech_runtime::remove_stale_socket(
++                &socket,
++                speech_runtime::CaptureOwner::current(),
++            );
+ 
+             if self.json {
+                 let dr = DesktopResult {
+@@ -1015,7 +1140,8 @@ impl SrGetSpeechArgs {
+ 
+         #[cfg(any(target_os = "linux", target_os = "macos"))]
+         {
+-            let events = read_events_from_log(&self.socket)?;
++            let socket = socket_or_default(self.socket.as_deref())?;
++            let events = read_events_from_log(&socket)?;
+ 
+             let filtered = if let Some(ref kind_str) = self.kind {
+                 let kind: SpeechEventKind = serde_json::from_str(&format!("\"{kind_str}\""))
+@@ -1062,7 +1188,8 @@ impl SrLastUtteranceArgs {
+ 
+         #[cfg(any(target_os = "linux", target_os = "macos"))]
+         {
+-            let events = read_events_from_log(&self.socket)?;
++            let socket = socket_or_default(self.socket.as_deref())?;
++            let events = read_events_from_log(&socket)?;
+             let last = events.last().cloned();
+ 
+             if self.json {
+@@ -1434,9 +1561,10 @@ impl SrAssertSpeechArgs {
+             let deadline =
+                 tokio::time::Instant::now() + tokio::time::Duration::from_secs(self.timeout);
+             let needle = self.expected.to_lowercase();
++            let socket = socket_or_default(self.socket.as_deref())?;
+ 
+             loop {
+-                let events = read_events_from_log(&self.socket)?;
++                let events = read_events_from_log(&socket)?;
+                 let found = events.iter().any(|e| e.text.to_lowercase().contains(&needle));
+ 
+                 if found {
+@@ -1522,12 +1650,9 @@ pub fn speech_log_path(socket_path: &std::path::Path) -> PathBuf {
+ #[cfg(any(target_os = "linux", target_os = "macos"))]
+ fn read_events_from_log(socket_path: &std::path::Path) -> Result<Vec<SpeechEvent>> {
+     let log_path = speech_log_path(socket_path);
+-    if !log_path.exists() {
++    let Some(contents) = read_capture_log(&log_path)? else {
+         return Ok(Vec::new());
+-    }
+-
+-    let contents = std::fs::read_to_string(&log_path)
+-        .with_context(|| format!("failed to read speech log at {}", log_path.display()))?;
++    };
+ 
+     let mut events = Vec::new();
+     for line in contents.lines() {
+@@ -1542,6 +1667,26 @@ fn read_events_from_log(socket_path: &std::path::Path) -> Result<Vec<SpeechEvent
+     Ok(events)
+ }
+ 
++/// The capture log's contents, or `None` when there is no log yet.
++///
++/// Read through [`speech_runtime::open_capture_read`]: only from a private
++/// directory, only the directory owner's own regular file, never through a
++/// symbolic link, and never blocking on a FIFO.
++#[cfg(any(target_os = "linux", target_os = "macos"))]
++fn read_capture_log(log_path: &std::path::Path) -> Result<Option<String>> {
++    use std::io::Read;
++
++    let Some(mut file) = speech_runtime::open_capture_read(log_path)
++        .with_context(|| format!("failed to open speech log at {}", log_path.display()))?
++    else {
++        return Ok(None);
++    };
++    let mut contents = String::new();
++    file.read_to_string(&mut contents)
++        .with_context(|| format!("failed to read speech log at {}", log_path.display()))?;
++    Ok(Some(contents))
++}
++
+ // ---------------------------------------------------------------------------
+ // Tests
+ // ---------------------------------------------------------------------------
+@@ -1648,16 +1793,18 @@ mod tests {
+     #[serial_test::parallel(env)]
+     #[cfg(any(target_os = "linux", target_os = "macos"))]
+     fn speech_log_path_appends_the_suffix_instead_of_replacing_the_extension() {
+-        // The Linux default socket. `with_extension("log")` yields
+-        // `/tmp/ah-speech-dispatcher.log` here, which is the bug.
++        // A Linux default socket. `with_extension("log")` yields
++        // `…/ah-speech-dispatcher.log` here, which is the bug.
+         assert_eq!(
+-            speech_log_path(std::path::Path::new("/tmp/ah-speech-dispatcher.sock")),
+-            PathBuf::from("/tmp/ah-speech-dispatcher.sock.log"),
++            speech_log_path(std::path::Path::new(
++                "/run/user/1000/ah-speech/ah-speech-dispatcher.sock"
++            )),
++            PathBuf::from("/run/user/1000/ah-speech/ah-speech-dispatcher.sock.log"),
+         );
+-        // The macOS default socket, same rule.
++        // A macOS socket in a private directory, same rule.
+         assert_eq!(
+-            speech_log_path(std::path::Path::new("/tmp/ah-speech-voiceover.sock")),
+-            PathBuf::from("/tmp/ah-speech-voiceover.sock.log"),
++            speech_log_path(std::path::Path::new("/var/folders/T/ah-speech/vo.sock")),
++            PathBuf::from("/var/folders/T/ah-speech/vo.sock.log"),
+         );
+         // A socket path with no extension at all: the suffix is still just
+         // appended, which happens to agree with `with_extension` — which is
+@@ -1674,15 +1821,21 @@ mod tests {
+             PathBuf::from("/tmp/ah.run/speech.sock.log"),
+         );
+ 
+-        // The default the manager uses without an explicit `--socket` is
+-        // covered by the constants above, so a change to either default keeps
+-        // the same spelling.
+-        assert_eq!(
+-            speech_log_path(std::path::Path::new(DEFAULT_SOCKET_PATH))
+-                .to_string_lossy()
+-                .strip_suffix(".log"),
+-            Some(DEFAULT_SOCKET_PATH),
+-        );
++        // The defaults the manager uses without an explicit `--socket`, on
++        // both platforms, keep the same spelling.
++        let defaults = [
++            speech_runtime::linux_private_dir(None, 1000, 1000)
++                .join(speech_runtime::LINUX_SOCKET_FILE_NAME),
++            speech_runtime::macos_private_dir(std::path::Path::new("/var/folders/xx/yyy/T/"))
++                .expect("an absolute temporary directory")
++                .join(speech_runtime::MACOS_SOCKET_FILE_NAME),
++        ];
++        for default in defaults {
++            assert_eq!(
++                speech_log_path(&default).to_string_lossy().strip_suffix(".log"),
++                Some(&*default.to_string_lossy()),
++            );
++        }
+     }
+ 
+     /// `sr-navigate` on macOS must speak *VoiceOver's* vocabulary, and every
+diff --git a/crates/ah-cli/src/use_cmd/desktop/speech_runtime.rs b/crates/ah-cli/src/use_cmd/desktop/speech_runtime.rs
+new file mode 100644
+index 0000000000..ed64e4702c
+--- /dev/null
++++ b/crates/ah-cli/src/use_cmd/desktop/speech_runtime.rs
+@@ -0,0 +1,1451 @@
++// Copyright 2026 Schelling Point Labs Inc
++// SPDX-License-Identifier: AGPL-3.0-only
++
++//! Where `ah desktop sr-*` keeps the screen-reader speech capture (SEC-518).
++//!
++//! The capture is everything the screen reader says: every label it reads,
++//! every field it announces, every line of a document read aloud. It used to
++//! live in the shared `/tmp`, as a socket made 0666, a log any account could
++//! read, and a provider configuration any account could plant to send the
++//! capture somewhere else. It now lives in a directory only the capture's
++//! owner can enter, on the same paths the two taps use:
++//!
++//! * **Linux:** `$XDG_RUNTIME_DIR/ah-speech/` when that runtime directory is
++//!   usable, otherwise `/tmp/ah-speech-<uid>/`. This is the rule of
++//!   `default_private_dir` in
++//!   `fixtures/computer-use/speech-dispatcher/ah-agent-harbor.py`.
++//! * **macOS:** `<per-user temp dir>/<extension container id>/ah-speech/`:
++//!   the sandboxed provider extension's own temporary directory, under the
++//!   per-user directory `confstr(_CS_DARWIN_USER_TEMP_DIR)` names
++//!   (`/var/folders/xx/yyy/T/`).
++//!
++//! `ah` is often run as root through `sudo`, while the screen reader and its
++//! tap run as the user who typed `sudo`. The capture then belongs to that
++//! user, the [`CaptureOwner`]: what `ah` creates for the tap is handed to it,
++//! and nothing that user could have replaced is trusted by root.
++//!
++//! Every function here refuses a symbolic link instead of following it, and
++//! checks ownership and mode through the descriptor it then uses, so nothing
++//! can be swapped in between the check and the use.
++//!
++//! The module depends on `std` and `libc` only, so it can be compiled and
++//! tested on its own.
++
++use std::ffi::{CString, OsStr};
++use std::fs::{File, OpenOptions, Permissions};
++use std::io::{self, Read, Write};
++use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
++use std::os::unix::ffi::OsStrExt;
++use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
++use std::path::{Path, PathBuf};
++
++/// The private directory's name: the last component of every default capture
++/// directory. `PRIVATE_DIR_NAME` in the Linux module and
++/// `AH_TAP_PRIVATE_DIR_NAME` in `ah_speech_tap_files.h` spell it the same.
++pub const PRIVATE_DIR_NAME: &str = "ah-speech";
++
++/// The Linux capture socket's file name (`SOCKET_NAME` in the Linux module).
++pub const LINUX_SOCKET_FILE_NAME: &str = "ah-speech-dispatcher.sock";
++
++/// The macOS capture socket's file name (`AH_TAP_SOCKET_FILE_NAME`).
++pub const MACOS_SOCKET_FILE_NAME: &str = "ah-speech-voiceover.sock";
++
++/// The macOS provider configuration's file name (`AH_TAP_CONFIG_FILE_NAME`).
++/// It holds `{"socket": "<path>"}` and sits in the private directory.
++pub const MACOS_PROVIDER_CONFIG_FILE_NAME: &str = "ah-speech-provider.json";
++
++/// The provider extension's bundle identifier, which is also the id of its
++/// App Sandbox container. Inside the sandbox the per-user temporary directory
++/// gains this as one more component, so it is part of the macOS path.
++pub const MACOS_EXTENSION_CONTAINER_ID: &str = "dev.agentharbor.computer-use.speech-provider.tap";
++
++/// This platform's capture socket file name.
++#[cfg(target_os = "macos")]
++pub const SOCKET_FILE_NAME: &str = MACOS_SOCKET_FILE_NAME;
++
++/// This platform's capture socket file name.
++#[cfg(not(target_os = "macos"))]
++pub const SOCKET_FILE_NAME: &str = LINUX_SOCKET_FILE_NAME;
++
++/// The entries earlier releases left in the shared `/tmp`: each platform's
++/// socket, its `.log` and the pid file `sr-start` wrote next to it, and the
++/// macOS provider configuration. `sr-start` removes the ones the running
++/// account owns ([`remove_legacy_shared_entries`]), so an old capture does
++/// not stay readable there.
++pub const LEGACY_SHARED_PATHS: &[&str] = &[
++    "/tmp/ah-speech-dispatcher.sock",
++    "/tmp/ah-speech-dispatcher.sock.log",
++    "/tmp/ah-speech-dispatcher.pid",
++    "/tmp/ah-speech-voiceover.sock",
++    "/tmp/ah-speech-voiceover.sock.log",
++    "/tmp/ah-speech-voiceover.pid",
++    "/tmp/ah-speech-provider.json",
++];
++
++/// Permission bits that let another account into a directory or file.
++const GROUP_OTHER_BITS: u32 = 0o077;
++
++/// Permission bits that let another account create, rename or delete entries.
++const GROUP_OTHER_WRITE: u32 = 0o022;
++
++/// The sticky bit: in a sticky directory only an entry's owner may remove it.
++const STICKY_BIT: u32 = 0o1000;
++
++/// The account a capture belongs to: whose directory it lives in, and whose
++/// files `ah` creates there.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct CaptureOwner {
++    /// The owner's user id.
++    pub uid: u32,
++    /// The owner's primary group id.
++    pub gid: u32,
++}
++
++impl CaptureOwner {
++    /// The owner for this process: the user `sudo` ran it for when it runs as
++    /// root under `sudo`, otherwise the effective user.
++    pub fn current() -> Self {
++        Self::from_ids(
++            effective_uid(),
++            effective_gid(),
++            std::env::var_os("SUDO_UID").as_deref(),
++            std::env::var_os("SUDO_GID").as_deref(),
++        )
++    }
++
++    /// The owner for a process with these effective ids and `sudo` variables.
++    ///
++    /// Only root honours `SUDO_UID` / `SUDO_GID`, and only when both are plain
++    /// decimal ids: the screen reader runs in that user's session, so the
++    /// capture has to be theirs. Any other account keeps its own ids, whatever
++    /// its environment says.
++    pub fn from_ids(
++        euid: u32,
++        egid: u32,
++        sudo_uid: Option<&OsStr>,
++        sudo_gid: Option<&OsStr>,
++    ) -> Self {
++        if euid == 0 {
++            if let (Some(uid), Some(gid)) =
++                (sudo_uid.and_then(parse_id), sudo_gid.and_then(parse_id))
++            {
++                return Self { uid, gid };
++            }
++        }
++        Self {
++            uid: euid,
++            gid: egid,
++        }
++    }
++}
++
++/// A user or group id spelled in plain decimal, as `sudo` exports it.
++fn parse_id(raw: &OsStr) -> Option<u32> {
++    let bytes = raw.as_bytes();
++    if bytes.is_empty() || !bytes.iter().all(u8::is_ascii_digit) {
++        return None;
++    }
++    let id: u32 = std::str::from_utf8(bytes).ok()?.parse().ok()?;
++    // `(uid_t)-1` means "leave unchanged" to chown(2); it never names an account.
++    (id != u32::MAX).then_some(id)
++}
++
++/// This process's effective user id.
++pub fn effective_uid() -> u32 {
++    // SAFETY: geteuid(2) takes no arguments and cannot fail.
++    unsafe { libc::geteuid() }
++}
++
++/// This process's effective group id.
++fn effective_gid() -> u32 {
++    // SAFETY: getegid(2) takes no arguments and cannot fail.
++    unsafe { libc::getegid() }
++}
++
++// ---------------------------------------------------------------------------
++// Where the default capture lives
++// ---------------------------------------------------------------------------
++
++/// Whether `dir` may hold the private directory of account `owner_uid`.
++///
++/// It must be an absolute path to a real directory (not a symbolic link) that
++/// the owner owns and no other account can write to; otherwise another
++/// account could swap the private directory inside it. The same rule as
++/// `_runtime_dir_is_usable` in the Linux module.
++pub fn runtime_dir_is_usable(dir: &Path, owner_uid: u32) -> bool {
++    if !dir.is_absolute() {
++        return false;
++    }
++    match std::fs::symlink_metadata(dir) {
++        Ok(meta) => {
++            meta.is_dir() && meta.uid() == owner_uid && meta.mode() & GROUP_OTHER_WRITE == 0
++        }
++        Err(_) => false,
++    }
++}
++
++/// The Linux private directory of account `owner_uid` (not created here).
++///
++/// When `ah` runs as the owner, the rule is exactly the Linux module's:
++/// `$XDG_RUNTIME_DIR/ah-speech` when [`runtime_dir_is_usable`], else
++/// `/tmp/ah-speech-<uid>`. As root for another account, root's environment
++/// says nothing about that account's runtime directory, so the systemd one,
++/// `/run/user/<uid>`, is used under the same rule.
++pub fn linux_private_dir(xdg_runtime_dir: Option<&OsStr>, owner_uid: u32, euid: u32) -> PathBuf {
++    linux_private_dir_in(xdg_runtime_dir, owner_uid, euid, Path::new("/run/user"))
++}
++
++/// [`linux_private_dir`] with the root of the per-user runtime directories
++/// as a parameter, so the root branch can be tested without root.
++fn linux_private_dir_in(
++    xdg_runtime_dir: Option<&OsStr>,
++    owner_uid: u32,
++    euid: u32,
++    run_user_root: &Path,
++) -> PathBuf {
++    let runtime_dir = if owner_uid == euid {
++        xdg_runtime_dir.map(PathBuf::from)
++    } else {
++        Some(run_user_root.join(owner_uid.to_string()))
++    };
++    match runtime_dir {
++        Some(dir) if runtime_dir_is_usable(&dir, owner_uid) => dir.join(PRIVATE_DIR_NAME),
++        // Per user, like tmux's `/tmp/tmux-<uid>`: a fixed name in the shared
++        // /tmp would belong to whichever account created it first.
++        _ => PathBuf::from(format!("/tmp/{PRIVATE_DIR_NAME}-{owner_uid}")),
++    }
++}
++
++/// The macOS private directory under the per-user temporary directory
++/// `user_temp_dir` (`/var/folders/xx/yyy/T/`): the provider extension's own
++/// sandbox temporary directory, then `ah-speech`. Not created here.
++pub fn macos_private_dir(user_temp_dir: &Path) -> io::Result<PathBuf> {
++    if !user_temp_dir.is_absolute() {
++        return Err(io::Error::new(
++            io::ErrorKind::InvalidData,
++            format!(
++                "the per-user temporary directory {} is not an absolute path",
++                user_temp_dir.display()
++            ),
++        ));
++    }
++    Ok(user_temp_dir.join(MACOS_EXTENSION_CONTAINER_ID).join(PRIVATE_DIR_NAME))
++}
++
++/// The default private capture directory of `owner` (not created here).
++#[cfg(target_os = "macos")]
++pub fn default_private_dir(owner: CaptureOwner) -> io::Result<PathBuf> {
++    macos_private_dir(&darwin_user_temp_dir(owner)?)
++}
++
++/// The default private capture directory of `owner` (not created here).
++#[cfg(not(target_os = "macos"))]
++pub fn default_private_dir(owner: CaptureOwner) -> io::Result<PathBuf> {
++    Ok(linux_private_dir(
++        std::env::var_os("XDG_RUNTIME_DIR").as_deref(),
++        owner.uid,
++        effective_uid(),
++    ))
++}
++
++/// The default capture socket of `owner`: this platform's socket name in
++/// [`default_private_dir`].
++pub fn default_socket_path(owner: CaptureOwner) -> io::Result<PathBuf> {
++    Ok(default_private_dir(owner)?.join(SOCKET_FILE_NAME))
++}
++
++/// Create (0700, handed to `owner`) or tighten the default private directory
++/// of `owner`, and return it.
++pub fn ensure_default_private_dir(owner: CaptureOwner) -> io::Result<PathBuf> {
++    let dir = default_private_dir(owner)?;
++    open_dir_chain(&dir, owner, true)?;
++    Ok(dir)
++}
++
++/// The per-user temporary directory of `owner`, as an unsandboxed process of
++/// that account sees it.
++///
++/// For this process's own account that is `confstr(_CS_DARWIN_USER_TEMP_DIR)`.
++/// Root cannot ask confstr about another account, so it runs
++/// `/usr/bin/getconf DARWIN_USER_TEMP_DIR` as that account.
++#[cfg(target_os = "macos")]
++fn darwin_user_temp_dir(owner: CaptureOwner) -> io::Result<PathBuf> {
++    if owner.uid == effective_uid() {
++        confstr_user_temp_dir()
++    } else {
++        getconf_user_temp_dir(owner)
++    }
++}
++
++/// `confstr(_CS_DARWIN_USER_TEMP_DIR)` for this process.
++#[cfg(target_os = "macos")]
++fn confstr_user_temp_dir() -> io::Result<PathBuf> {
++    use std::os::unix::ffi::OsStringExt as _;
++
++    let unavailable = || {
++        io::Error::new(
++            io::ErrorKind::NotFound,
++            format!(
++                "confstr(_CS_DARWIN_USER_TEMP_DIR) gave no directory: {}",
++                io::Error::last_os_error()
++            ),
++        )
++    };
++    // SAFETY: a null buffer of length 0 only asks for the size the value
++    // needs, terminating NUL included.
++    let needed = unsafe { libc::confstr(libc::_CS_DARWIN_USER_TEMP_DIR, std::ptr::null_mut(), 0) };
++    if needed <= 1 {
++        return Err(unavailable());
++    }
++    let mut buffer = vec![0_u8; needed];
++    // SAFETY: `buffer` is writable for `buffer.len()` bytes.
++    let written = unsafe {
++        libc::confstr(
++            libc::_CS_DARWIN_USER_TEMP_DIR,
++            buffer.as_mut_ptr().cast(),
++            buffer.len(),
++        )
++    };
++    if written <= 1 || written > buffer.len() {
++        return Err(unavailable());
++    }
++    buffer.truncate(written - 1);
++    Ok(PathBuf::from(std::ffi::OsString::from_vec(buffer)))
++}
++
++/// `getconf DARWIN_USER_TEMP_DIR`, run as `owner`.
++///
++/// stdout is read here rather than through `Command::output` (#681), and only
++/// up to a bound: the answer is one path.
++#[cfg(target_os = "macos")]
++fn getconf_user_temp_dir(owner: CaptureOwner) -> io::Result<PathBuf> {
++    use std::os::unix::process::CommandExt as _;
++    use std::process::{Command, Stdio};
++
++    let mut child = Command::new("/usr/bin/getconf")
++        .arg("DARWIN_USER_TEMP_DIR")
++        .uid(owner.uid)
++        .gid(owner.gid)
++        .env_clear()
++        .current_dir("/")
++        .stdin(Stdio::null())
++        .stdout(Stdio::piped())
++        .stderr(Stdio::null())
++        .spawn()?;
++    let mut out = Vec::new();
++    // The pipe is dropped at the end of the closure, so a child that writes
++    // more than the bound gets EPIPE instead of blocking the wait below.
++    let read = child.stdout.take().map(|stdout| stdout.take(4096).read_to_end(&mut out));
++    let status = child.wait()?;
++    read.transpose()?;
++    if !status.success() {
++        return Err(io::Error::other(format!(
++            "getconf DARWIN_USER_TEMP_DIR as uid {} exited with {status}",
++            owner.uid
++        )));
++    }
++    let text = String::from_utf8(out).map_err(|_| {
++        io::Error::new(
++            io::ErrorKind::InvalidData,
++            "getconf printed a non-UTF-8 path",
++        )
++    })?;
++    let dir = text.trim_end_matches('\n');
++    if dir.is_empty() {
++        return Err(io::Error::new(
++            io::ErrorKind::NotFound,
++            format!(
++                "getconf DARWIN_USER_TEMP_DIR printed nothing for uid {}",
++                owner.uid
++            ),
++        ));
++    }
++    Ok(PathBuf::from(dir))
++}
++
++// ---------------------------------------------------------------------------
++// Low-level helpers
++// ---------------------------------------------------------------------------
++
++/// A refusal: `path` is one another account could read, replace or redirect.
++fn unsafe_path(path: &Path, reason: impl std::fmt::Display) -> io::Error {
++    io::Error::new(
++        io::ErrorKind::PermissionDenied,
++        format!("refusing {}: {reason}", path.display()),
++    )
++}
++
++/// `path` as a C string.
++fn c_string(path: &OsStr) -> io::Result<CString> {
++    CString::new(path.as_bytes()).map_err(|_| {
++        io::Error::new(
++            io::ErrorKind::InvalidInput,
++            format!("{} contains a NUL byte", Path::new(path).display()),
++        )
++    })
++}
++
++/// `path`'s directory and last component. A bare name lives in `.`.
++fn split_leaf(path: &Path) -> io::Result<(&Path, &OsStr)> {
++    let name = path.file_name().ok_or_else(|| {
++        io::Error::new(
++            io::ErrorKind::InvalidInput,
++            format!("{} does not name a file", path.display()),
++        )
++    })?;
++    let parent = match path.parent() {
++        Some(parent) if !parent.as_os_str().is_empty() => parent,
++        _ => Path::new("."),
++    };
++    Ok((parent, name))
++}
++
++/// `openat(2)` relative to `dir` (or the working directory), close-on-exec.
++fn open_at(
++    dir: Option<&File>,
++    path: &OsStr,
++    flags: libc::c_int,
++    mode: libc::c_uint,
++) -> io::Result<File> {
++    let c_path = c_string(path)?;
++    let dirfd = dir.map_or(libc::AT_FDCWD, |dir| dir.as_raw_fd());
++    // SAFETY: `c_path` is NUL-terminated and outlives the call; `dirfd` is
++    // AT_FDCWD or a descriptor `dir` keeps open for the call.
++    let fd = unsafe { libc::openat(dirfd, c_path.as_ptr(), flags | libc::O_CLOEXEC, mode) };
++    if fd < 0 {
++        return Err(io::Error::last_os_error());
++    }
++    // SAFETY: openat(2) just returned this descriptor, and nothing else owns it.
++    Ok(File::from(unsafe { OwnedFd::from_raw_fd(fd) }))
++}
++
++/// Whether an open failed because the last component is a symbolic link (or,
++/// for a directory open, not a directory).
++fn is_link_refusal(error: &io::Error) -> bool {
++    matches!(error.raw_os_error(), Some(code) if code == libc::ELOOP || code == libc::ENOTDIR)
++}
++
++/// The type bits and owner of `name` in `dir`, without following a link.
++struct EntryStat {
++    kind: libc::mode_t,
++    uid: u32,
++}
++
++/// `fstatat(2)` of `name` in `dir` with `AT_SYMLINK_NOFOLLOW`; `None` when
++/// there is no such entry.
++fn lstat_at(dir: &File, name: &OsStr) -> io::Result<Option<EntryStat>> {
++    let c_name = c_string(name)?;
++    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
++    // SAFETY: `c_name` is NUL-terminated, `st` is writable for one `stat`,
++    // and `dir` keeps its descriptor open for the call.
++    let rc = unsafe {
++        libc::fstatat(
++            dir.as_raw_fd(),
++            c_name.as_ptr(),
++            st.as_mut_ptr(),
++            libc::AT_SYMLINK_NOFOLLOW,
++        )
++    };
++    if rc != 0 {
++        let error = io::Error::last_os_error();
++        return if error.kind() == io::ErrorKind::NotFound {
++            Ok(None)
++        } else {
++            Err(error)
++        };
++    }
++    // SAFETY: fstatat(2) succeeded, so it filled `st`.
++    let st = unsafe { st.assume_init() };
++    Ok(Some(EntryStat {
++        kind: st.st_mode & libc::S_IFMT,
++        uid: st.st_uid,
++    }))
++}
++
++/// `unlinkat(2)` of the non-directory `name` in `dir`.
++fn unlink_at(dir: &File, name: &OsStr) -> io::Result<()> {
++    let c_name = c_string(name)?;
++    // SAFETY: `c_name` is NUL-terminated and `dir` keeps its descriptor open.
++    if unsafe { libc::unlinkat(dir.as_raw_fd(), c_name.as_ptr(), 0) } != 0 {
++        return Err(io::Error::last_os_error());
++    }
++    Ok(())
++}
++
++// ---------------------------------------------------------------------------
++// The private directory
++// ---------------------------------------------------------------------------
++
++/// Make sure `dir` is a directory only `owner` can enter.
++///
++/// With `create` (the default location, whose last component is ours by
++/// name) a missing directory is made 0700, handed to `owner` when root made
++/// it for another account, and an existing one of the owner's that is open
++/// to others is tightened to 0700. Without it (a directory the operator named
++/// with `--socket`) the directory must already be private. Either way it must
++/// be a real directory owned by `owner`: a symbolic link is refused, never
++/// followed, wherever it points. With `create`, the provider extension's
++/// container directory above the macOS default is made the same way first.
++pub fn ensure_private_dir(dir: &Path, owner: CaptureOwner, create: bool) -> io::Result<()> {
++    open_dir_chain(dir, owner, create).map(drop)
++}
++
++/// [`ensure_private_dir`], returning the checked directory's descriptor so
++/// that what follows happens inside that very directory.
++fn open_private_dir(dir: &Path, owner: CaptureOwner, create: bool) -> io::Result<File> {
++    let euid = effective_uid();
++    let (parent, name) = split_leaf(dir)?;
++    let parent_dir = open_at(
++        None,
++        parent.as_os_str(),
++        libc::O_RDONLY | libc::O_DIRECTORY,
++        0,
++    )?;
++    if create {
++        if euid != owner.uid {
++            // Root creating a directory it then hands to another account must
++            // not be steered into a directory that account does not control:
++            // the parent must be the owner's own, or a sticky directory of
++            // root's such as the shared /tmp.
++            let meta = parent_dir.metadata()?;
++            let owners = meta.uid() == owner.uid;
++            let shared_sticky = meta.uid() == 0 && meta.mode() & STICKY_BIT != 0;
++            if !owners && !shared_sticky {
++                return Err(unsafe_path(
++                    dir,
++                    format!(
++                        "its parent belongs to uid {}, neither to uid {} nor a sticky directory of root's",
++                        meta.uid(),
++                        owner.uid
++                    ),
++                ));
++            }
++        }
++        let c_name = c_string(name)?;
++        // SAFETY: `c_name` is NUL-terminated and `parent_dir` keeps its
++        // descriptor open for the call.
++        let rc = unsafe { libc::mkdirat(parent_dir.as_raw_fd(), c_name.as_ptr(), 0o700) };
++        if rc != 0 {
++            let error = io::Error::last_os_error();
++            if error.kind() != io::ErrorKind::AlreadyExists {
++                return Err(error);
++            }
++        }
++    }
++    let handle = open_at(
++        Some(&parent_dir),
++        name,
++        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
++        0,
++    )
++    .map_err(|error| {
++        if is_link_refusal(&error) {
++            unsafe_path(
++                dir,
++                "it is not a directory (a symbolic link is never followed)",
++            )
++        } else {
++            error
++        }
++    })?;
++    let meta = handle.metadata()?;
++    if !meta.is_dir() {
++        return Err(unsafe_path(dir, "it is not a directory"));
++    }
++    let mut uid = meta.uid();
++    if create && uid == euid && owner.uid != euid {
++        // Root made this directory for the owner (now, or in a run that
++        // stopped before handing it over): the tap runs as the owner and
++        // only uses a directory of its own.
++        std::os::unix::fs::fchown(&handle, Some(owner.uid), Some(owner.gid))?;
++        uid = owner.uid;
++    }
++    if uid != owner.uid {
++        return Err(unsafe_path(
++            dir,
++            format!("it belongs to uid {uid}, not to uid {}", owner.uid),
++        ));
++    }
++    let mode = meta.mode() & 0o7777;
++    if mode & GROUP_OTHER_BITS != 0 {
++        if !create {
++            return Err(unsafe_path(
++                dir,
++                format!("its mode {mode:04o} lets other accounts in; expected 0700"),
++            ));
++        }
++        handle.set_permissions(Permissions::from_mode(0o700))?;
++    }
++    Ok(handle)
++}
++
++/// [`open_private_dir`] for `dir`, first creating the provider extension's
++/// container directory above it when `dir` is the macOS default and `create`
++/// is set: on an account where the extension has not run yet, nothing else
++/// has made it. That is the only level above the private directory `ah`
++/// ever creates.
++fn open_dir_chain(dir: &Path, owner: CaptureOwner, create: bool) -> io::Result<File> {
++    if create {
++        if let Some(container) = dir.parent() {
++            if container.file_name() == Some(OsStr::new(MACOS_EXTENSION_CONTAINER_ID)) {
++                open_private_dir(container, owner, true)?;
++            }
++        }
++    }
++    open_private_dir(dir, owner, create)
++}
++
++// ---------------------------------------------------------------------------
++// Files in the private directory
++// ---------------------------------------------------------------------------
++
++/// Replace `path`, in a private directory of `owner`'s, with a new 0600 file
++/// of `owner`'s holding `bytes`.
++///
++/// Whatever was there (a planted file, a hard link to another file, a
++/// symbolic link to somewhere else) is unlinked and replaced, never written
++/// through. A directory there is refused.
++pub fn write_private_file(path: &Path, bytes: &[u8], owner: CaptureOwner) -> io::Result<()> {
++    let (parent, name) = split_leaf(path)?;
++    let dir = open_private_dir(parent, owner, false)?;
++    match lstat_at(&dir, name)? {
++        Some(entry) if entry.kind == libc::S_IFDIR => {
++            return Err(unsafe_path(path, "it is a directory"));
++        }
++        Some(_) => unlink_at(&dir, name)?,
++        None => {}
++    }
++    let mut file = open_at(
++        Some(&dir),
++        name,
++        libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW,
++        0o600,
++    )?;
++    if effective_uid() != owner.uid {
++        std::os::unix::fs::fchown(&file, Some(owner.uid), Some(owner.gid))?;
++    }
++    file.set_permissions(Permissions::from_mode(0o600))?;
++    file.write_all(bytes)?;
++    Ok(())
++}
++
++/// Open `path`, in a private directory of `owner`'s, for appending, creating
++/// it 0600.
++///
++/// `O_NOFOLLOW`: a symbolic link is refused, never written through.
++/// `O_NONBLOCK`: a FIFO fails instead of blocking. The descriptor must then be
++/// `owner`'s own regular file with a single name; one root created for the
++/// owner is handed over, and a looser one is tightened to 0600.
++pub fn open_private_append(path: &Path, owner: CaptureOwner) -> io::Result<File> {
++    let (parent, name) = split_leaf(path)?;
++    let dir = open_private_dir(parent, owner, false)?;
++    let file = open_at(
++        Some(&dir),
++        name,
++        libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND | libc::O_NOFOLLOW | libc::O_NONBLOCK,
++        0o600,
++    )
++    .map_err(|error| {
++        if error.raw_os_error() == Some(libc::ELOOP) {
++            unsafe_path(path, "it is a symbolic link, which is never followed")
++        } else {
++            error
++        }
++    })?;
++    let meta = file.metadata()?;
++    if !meta.file_type().is_file() {
++        return Err(unsafe_path(path, "it is not a regular file"));
++    }
++    // A second name means a hard link the directory's owner made to a file
++    // somewhere else; root must not append to that file, or hand it over.
++    if meta.nlink() != 1 {
++        return Err(unsafe_path(path, "it has more than one name (a hard link)"));
++    }
++    let euid = effective_uid();
++    let mut uid = meta.uid();
++    if uid == euid && owner.uid != euid {
++        std::os::unix::fs::fchown(&file, Some(owner.uid), Some(owner.gid))?;
++        uid = owner.uid;
++    }
++    if uid != owner.uid {
++        return Err(unsafe_path(
++            path,
++            format!("it belongs to uid {uid}, not to uid {}", owner.uid),
++        ));
++    }
++    if meta.mode() & GROUP_OTHER_BITS != 0 {
++        file.set_permissions(Permissions::from_mode(0o600))?;
++    }
++    Ok(file)
++}
++
++/// Open the capture log `path` for reading; `Ok(None)` when there is none.
++///
++/// Its directory must be a real, private directory (no group or other bits)
++/// of this account's, or of any account's when this process is root, which
++/// reads the capture of the user it runs for. The log must be a regular file
++/// of the directory's owner with a single name; a symbolic link is refused,
++/// never followed, and a FIFO cannot block the reader.
++pub fn open_capture_read(path: &Path) -> io::Result<Option<File>> {
++    let euid = effective_uid();
++    let (parent, name) = split_leaf(path)?;
++    let dir = match open_at(
++        None,
++        parent.as_os_str(),
++        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
++        0,
++    ) {
++        Ok(dir) => dir,
++        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
++        Err(error) if is_link_refusal(&error) => {
++            return Err(unsafe_path(
++                parent,
++                "it is not a directory (a symbolic link is never followed)",
++            ));
++        }
++        Err(error) => return Err(error),
++    };
++    let dir_meta = dir.metadata()?;
++    let dir_mode = dir_meta.mode() & 0o7777;
++    if dir_mode & GROUP_OTHER_BITS != 0 {
++        return Err(unsafe_path(
++            parent,
++            format!("its mode {dir_mode:04o} lets other accounts in; expected 0700"),
++        ));
++    }
++    if dir_meta.uid() != euid && euid != 0 {
++        return Err(unsafe_path(
++            parent,
++            format!("it belongs to uid {}, not to uid {euid}", dir_meta.uid()),
++        ));
++    }
++    let file = match open_at(
++        Some(&dir),
++        name,
++        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
++        0,
++    ) {
++        Ok(file) => file,
++        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
++        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
++            return Err(unsafe_path(
++                path,
++                "it is a symbolic link, which is never followed",
++            ));
++        }
++        Err(error) => return Err(error),
++    };
++    let meta = file.metadata()?;
++    if !meta.file_type().is_file() {
++        return Err(unsafe_path(path, "it is not a regular file"));
++    }
++    if meta.uid() != dir_meta.uid() {
++        return Err(unsafe_path(
++            path,
++            format!(
++                "it belongs to uid {}, not to the directory's owner (uid {})",
++                meta.uid(),
++                dir_meta.uid()
++            ),
++        ));
++    }
++    if meta.nlink() != 1 {
++        return Err(unsafe_path(path, "it has more than one name (a hard link)"));
++    }
++    Ok(Some(file))
++}
++
++// ---------------------------------------------------------------------------
++// The pid file
++// ---------------------------------------------------------------------------
++
++/// Write `pid` to `path` as a new 0600 file of this process's account.
++///
++/// It is never handed to the capture owner: `sr-stop` signals the pid it
++/// reads, so the file must stay one only this account could have written.
++/// Whatever is at `path` is unlinked first; a directory is refused.
++pub fn write_pid_file(path: &Path, pid: u32) -> io::Result<()> {
++    match std::fs::symlink_metadata(path) {
++        Ok(meta) if meta.is_dir() => return Err(unsafe_path(path, "it is a directory")),
++        Ok(_) => std::fs::remove_file(path)?,
++        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
++        Err(error) => return Err(error),
++    }
++    let mut file = OpenOptions::new()
++        .write(true)
++        .create_new(true)
++        .mode(0o600)
++        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
++        .open(path)?;
++    write!(file, "{pid}")
++}
++
++/// Read the pid `sr-start` wrote to `path`; `Ok(None)` when there is none.
++///
++/// Only this account's own regular file with a single name is believed, and
++/// only a pid above 1: root must never signal a pid read from a file a user
++/// could have replaced or linked, and `kill(2)` gives 0 and -1 meanings no
++/// pid file should be able to ask for.
++pub fn read_pid_file(path: &Path) -> io::Result<Option<i32>> {
++    let file = match OpenOptions::new()
++        .read(true)
++        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
++        .open(path)
++    {
++        Ok(file) => file,
++        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
++        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
++            return Err(unsafe_path(
++                path,
++                "it is a symbolic link, which is never followed",
++            ));
++        }
++        Err(error) => return Err(error),
++    };
++    let meta = file.metadata()?;
++    let euid = effective_uid();
++    if !meta.file_type().is_file() || meta.uid() != euid || meta.nlink() != 1 {
++        return Err(unsafe_path(
++            path,
++            format!("it is not a regular file of uid {euid}'s own with a single name"),
++        ));
++    }
++    let mut text = String::new();
++    file.take(64).read_to_string(&mut text)?;
++    match text.trim().parse::<i32>() {
++        Ok(pid) if pid > 1 => Ok(Some(pid)),
++        _ => Err(io::Error::new(
++            io::ErrorKind::InvalidData,
++            format!("{} does not hold a process id", path.display()),
++        )),
++    }
++}
++
++// ---------------------------------------------------------------------------
++// The socket
++// ---------------------------------------------------------------------------
++
++/// Get `path` ready for `bind(2)`.
++///
++/// Its directory is made sure of with [`ensure_private_dir`] (`owns_dir`:
++/// whether it is the default directory, which may be created and
++/// tightened). A stale entry at `path` is removed only when it is a socket
++/// of `owner`'s or of this account's; anything else is refused.
++pub fn prepare_socket_path(path: &Path, owner: CaptureOwner, owns_dir: bool) -> io::Result<()> {
++    let (parent, name) = split_leaf(path)?;
++    let dir = open_dir_chain(parent, owner, owns_dir)?;
++    remove_socket_in(&dir, name, path, owner).map(drop)
++}
++
++/// Remove the socket at `path` if it is one of `owner`'s or of this
++/// account's; `Ok(false)` when nothing is there. Anything else is refused.
++pub fn remove_stale_socket(path: &Path, owner: CaptureOwner) -> io::Result<bool> {
++    let (parent, name) = split_leaf(path)?;
++    let dir = match open_at(
++        None,
++        parent.as_os_str(),
++        libc::O_RDONLY | libc::O_DIRECTORY,
++        0,
++    ) {
++        Ok(dir) => dir,
++        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
++        Err(error) => return Err(error),
++    };
++    remove_socket_in(&dir, name, path, owner)
++}
++
++/// [`remove_stale_socket`] for `name` in the already opened `dir`.
++fn remove_socket_in(
++    dir: &File,
++    name: &OsStr,
++    path: &Path,
++    owner: CaptureOwner,
++) -> io::Result<bool> {
++    let Some(entry) = lstat_at(dir, name)? else {
++        return Ok(false);
++    };
++    if entry.kind != libc::S_IFSOCK {
++        return Err(unsafe_path(path, "something other than a socket is there"));
++    }
++    if entry.uid != owner.uid && entry.uid != effective_uid() {
++        return Err(unsafe_path(
++            path,
++            format!("the socket there belongs to uid {}", entry.uid),
++        ));
++    }
++    unlink_at(dir, name)?;
++    Ok(true)
++}
++
++/// Make the freshly bound socket at `path` `owner`'s and 0600.
++///
++/// The mode change does not follow a symbolic link: in root mode the
++/// directory is the owner's, and the owner could swap the socket for a link
++/// between `bind(2)` and here. Where the C library cannot change a mode
++/// without following (glibc before 2.32), root leaves the mode alone; the
++/// 0700 directory already keeps everyone else out.
++pub fn restrict_socket(path: &Path, owner: CaptureOwner) -> io::Result<()> {
++    let euid = effective_uid();
++    let c_path = c_string(path.as_os_str())?;
++    // SAFETY: `c_path` is NUL-terminated and outlives the call.
++    let rc = unsafe {
++        libc::fchmodat(
++            libc::AT_FDCWD,
++            c_path.as_ptr(),
++            0o600,
++            libc::AT_SYMLINK_NOFOLLOW,
++        )
++    };
++    if rc != 0 {
++        let error = io::Error::last_os_error();
++        let code = error.raw_os_error();
++        let unsupported = code == Some(libc::ENOTSUP) || code == Some(libc::EOPNOTSUPP);
++        if !unsupported {
++            return Err(error);
++        }
++        let meta = std::fs::symlink_metadata(path)?;
++        if !meta.file_type().is_socket() {
++            return Err(unsafe_path(path, "it is not a socket"));
++        }
++        if euid == owner.uid {
++            // No other account can change this account's private directory,
++            // so a following chmod reaches the socket just checked.
++            std::fs::set_permissions(path, Permissions::from_mode(0o600))?;
++        }
++    }
++    if euid != owner.uid {
++        std::os::unix::fs::lchown(path, Some(owner.uid), Some(owner.gid))?;
++    }
++    Ok(())
++}
++
++// ---------------------------------------------------------------------------
++// The old shared /tmp entries
++// ---------------------------------------------------------------------------
++
++/// Remove each of `paths` that is a regular file or a socket of account
++/// `euid`'s, and return the ones removed.
++///
++/// A symbolic link is never followed (nor removed), and nothing belonging to
++/// another account is touched. Failures are skipped: this is cleanup.
++pub fn remove_legacy_shared_entries<P: AsRef<Path>>(paths: &[P], euid: u32) -> Vec<PathBuf> {
++    let mut removed = Vec::new();
++    for path in paths {
++        let path = path.as_ref();
++        let Ok(meta) = std::fs::symlink_metadata(path) else {
++            continue;
++        };
++        let kind = meta.file_type();
++        if (kind.is_file() || kind.is_socket())
++            && meta.uid() == euid
++            && std::fs::remove_file(path).is_ok()
++        {
++            removed.push(path.to_path_buf());
++        }
++    }
++    removed
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::os::unix::fs::{DirBuilderExt, symlink};
++    use std::os::unix::net::UnixListener;
++
++    /// This process as the capture owner.
++    fn me() -> CaptureOwner {
++        CaptureOwner {
++            uid: effective_uid(),
++            gid: effective_gid(),
++        }
++    }
++
++    /// Another account, by id only. Files are handed to it only when the
++    /// test runs as root, and only inside the test's own temporary directory.
++    fn other() -> CaptureOwner {
++        CaptureOwner {
++            uid: effective_uid() + 1,
++            gid: effective_gid() + 1,
++        }
++    }
++
++    fn is_root() -> bool {
++        effective_uid() == 0
++    }
++
++    fn mode_of(path: &Path) -> u32 {
++        std::fs::symlink_metadata(path).unwrap().mode() & 0o7777
++    }
++
++    fn dir_with_mode(path: &Path, mode: u32) {
++        std::fs::DirBuilder::new().mode(mode).create(path).unwrap();
++        std::fs::set_permissions(path, Permissions::from_mode(mode)).unwrap();
++    }
++
++    fn denied(result: io::Result<impl std::fmt::Debug>) -> bool {
++        matches!(result, Err(ref e) if e.kind() == io::ErrorKind::PermissionDenied)
++    }
++
++    #[test]
++    fn capture_owner_is_the_sudo_user_only_for_root_and_only_for_plain_ids() {
++        let os = |s: &'static str| Some(OsStr::new(s));
++        let sudo = CaptureOwner::from_ids(0, 0, os("501"), os("20"));
++        assert_eq!(sudo, CaptureOwner { uid: 501, gid: 20 });
++        let root = CaptureOwner { uid: 0, gid: 0 };
++        for (uid, gid) in [
++            (None, os("20")),
++            (os("501"), None),
++            (os(""), os("20")),
++            (os("-1"), os("20")),
++            (os("+501"), os("20")),
++            (os(" 501"), os("20")),
++            (os("501x"), os("20")),
++            (os("4294967295"), os("20")),
++            (os("99999999999"), os("20")),
++        ] {
++            assert_eq!(
++                CaptureOwner::from_ids(0, 0, uid, gid),
++                root,
++                "{uid:?} {gid:?}"
++            );
++        }
++        // Another account's environment never changes whose capture it is.
++        assert_eq!(
++            CaptureOwner::from_ids(501, 20, os("0"), os("0")),
++            CaptureOwner { uid: 501, gid: 20 }
++        );
++    }
++
++    #[test]
++    fn linux_private_dir_follows_the_modules_rule() {
++        let base = tempfile::tempdir().unwrap();
++        let euid = effective_uid();
++        let fallback = |uid: u32| PathBuf::from("/tmp").join(format!("{PRIVATE_DIR_NAME}-{uid}"));
++
++        let runtime = base.path().join("runtime");
++        dir_with_mode(&runtime, 0o700);
++        let xdg = Some(runtime.as_os_str());
++        assert_eq!(
++            linux_private_dir(xdg, euid, euid),
++            runtime.join("ah-speech")
++        );
++
++        // Unset, relative, missing: the per-user /tmp directory.
++        assert_eq!(linux_private_dir(None, euid, euid), fallback(euid));
++        assert_eq!(
++            linux_private_dir(Some(OsStr::new("run/user/0")), euid, euid),
++            fallback(euid)
++        );
++        let missing = base.path().join("missing");
++        assert_eq!(
++            linux_private_dir(Some(missing.as_os_str()), euid, euid),
++            fallback(euid)
++        );
++
++        // Writable by others, or a symbolic link, or another account's.
++        let open = base.path().join("open");
++        dir_with_mode(&open, 0o777);
++        assert_eq!(
++            linux_private_dir(Some(open.as_os_str()), euid, euid),
++            fallback(euid)
++        );
++        let link = base.path().join("link");
++        symlink(&runtime, &link).unwrap();
++        assert_eq!(
++            linux_private_dir(Some(link.as_os_str()), euid, euid),
++            fallback(euid)
++        );
++        let stranger = euid + 1;
++        assert_eq!(
++            linux_private_dir(xdg, stranger, stranger),
++            fallback(stranger)
++        );
++
++        // Root for another account: that account's /run/user/<uid>, never
++        // root's own XDG_RUNTIME_DIR.
++        let run_user = base.path().join("run-user");
++        dir_with_mode(&run_user, 0o755);
++        dir_with_mode(&run_user.join(euid.to_string()), 0o700);
++        assert_eq!(
++            linux_private_dir_in(xdg, euid, euid + 1, &run_user),
++            run_user.join(euid.to_string()).join("ah-speech")
++        );
++        assert_eq!(
++            linux_private_dir_in(xdg, euid + 7, euid, &run_user),
++            fallback(euid + 7)
++        );
++    }
++
++    #[test]
++    fn macos_private_dir_is_the_extensions_sandbox_temp_dir() {
++        assert_eq!(
++            macos_private_dir(Path::new("/var/folders/xx/yyy/T/")).unwrap(),
++            PathBuf::from(
++                "/var/folders/xx/yyy/T/dev.agentharbor.computer-use.speech-provider.tap/ah-speech"
++            )
++        );
++        assert!(macos_private_dir(Path::new("T/")).is_err());
++        assert!(macos_private_dir(Path::new("")).is_err());
++    }
++
++    #[test]
++    #[serial_test::serial(umask)]
++    fn private_dir_and_files_are_0700_and_0600_under_umask_022() {
++        /// Puts the previous umask back even when an assertion below fails,
++        /// so a failure here cannot change the modes other tests see.
++        struct RestoreUmask(libc::mode_t);
++        impl Drop for RestoreUmask {
++            fn drop(&mut self) {
++                // SAFETY: umask(2) cannot fail.
++                unsafe { libc::umask(self.0) };
++            }
++        }
++        // SAFETY: umask(2) cannot fail.
++        let _restore = RestoreUmask(unsafe { libc::umask(0o022) });
++        let base = tempfile::tempdir().unwrap();
++        let dir = base.path().join("ah-speech");
++        ensure_private_dir(&dir, me(), true).unwrap();
++        assert_eq!(mode_of(&dir), 0o700);
++
++        let config = dir.join(MACOS_PROVIDER_CONFIG_FILE_NAME);
++        write_private_file(&config, b"{\"socket\":\"/x\"}", me()).unwrap();
++        assert_eq!(mode_of(&config), 0o600);
++        assert_eq!(std::fs::read(&config).unwrap(), b"{\"socket\":\"/x\"}");
++
++        let log = dir.join("s.sock.log");
++        writeln!(open_private_append(&log, me()).unwrap(), "one").unwrap();
++        writeln!(open_private_append(&log, me()).unwrap(), "two").unwrap();
++        assert_eq!(mode_of(&log), 0o600);
++        assert_eq!(std::fs::read_to_string(&log).unwrap(), "one\ntwo\n");
++
++        let pid = dir.join("s.pid");
++        write_pid_file(&pid, 4242).unwrap();
++        assert_eq!(mode_of(&pid), 0o600);
++        assert_eq!(read_pid_file(&pid).unwrap(), Some(4242));
++
++        let socket = dir.join("s.sock");
++        prepare_socket_path(&socket, me(), true).unwrap();
++        let _listener = UnixListener::bind(&socket).unwrap();
++        restrict_socket(&socket, me()).unwrap();
++        assert_eq!(mode_of(&socket), 0o600);
++    }
++
++    #[test]
++    fn an_open_default_dir_is_tightened_but_an_explicit_one_is_refused() {
++        let base = tempfile::tempdir().unwrap();
++        let dir = base.path().join("ah-speech");
++        dir_with_mode(&dir, 0o755);
++        assert!(denied(ensure_private_dir(&dir, me(), false)));
++        assert_eq!(mode_of(&dir), 0o755);
++        ensure_private_dir(&dir, me(), true).unwrap();
++        assert_eq!(mode_of(&dir), 0o700);
++        // An explicit directory that does not exist is not created.
++        let missing = base.path().join("missing");
++        assert!(ensure_private_dir(&missing, me(), false).is_err());
++        assert!(!missing.exists());
++    }
++
++    #[test]
++    fn the_macos_container_dir_is_created_with_the_private_dir() {
++        let base = tempfile::tempdir().unwrap();
++        let temp = base.path().join("T");
++        dir_with_mode(&temp, 0o700);
++        let dir = macos_private_dir(&temp).unwrap();
++        let socket = dir.join(MACOS_SOCKET_FILE_NAME);
++        assert!(prepare_socket_path(&socket, me(), false).is_err());
++        prepare_socket_path(&socket, me(), true).unwrap();
++        assert_eq!(mode_of(&temp.join(MACOS_EXTENSION_CONTAINER_ID)), 0o700);
++        assert_eq!(mode_of(&dir), 0o700);
++    }
++
++    #[test]
++    fn a_symbolic_link_is_never_followed() {
++        let base = tempfile::tempdir().unwrap();
++        let target_dir = base.path().join("elsewhere");
++        dir_with_mode(&target_dir, 0o755);
++        let target = target_dir.join("victim");
++        std::fs::write(&target, b"keep").unwrap();
++        std::fs::set_permissions(&target, Permissions::from_mode(0o644)).unwrap();
++
++        // The directory itself.
++        let dir_link = base.path().join("ah-speech-link");
++        symlink(&target_dir, &dir_link).unwrap();
++        assert!(denied(ensure_private_dir(&dir_link, me(), true)));
++        assert!(denied(ensure_private_dir(&dir_link, me(), false)));
++        assert!(denied(open_capture_read(&dir_link.join("victim"))));
++        assert_eq!(mode_of(&target_dir), 0o755);
++
++        let dir = base.path().join("ah-speech");
++        ensure_private_dir(&dir, me(), true).unwrap();
++
++        // The log: refused for appending and for reading.
++        let log = dir.join("s.sock.log");
++        symlink(&target, &log).unwrap();
++        assert!(denied(open_private_append(&log, me())));
++        assert!(denied(open_capture_read(&log)));
++
++        // The configuration: the link is replaced, not written through.
++        let config = dir.join(MACOS_PROVIDER_CONFIG_FILE_NAME);
++        symlink(&target, &config).unwrap();
++        write_private_file(&config, b"new", me()).unwrap();
++        assert!(std::fs::symlink_metadata(&config).unwrap().file_type().is_file());
++        assert_eq!(std::fs::read(&config).unwrap(), b"new");
++
++        // The pid file: refused for reading, replaced for writing.
++        let pid = dir.join("s.pid");
++        symlink(&target, &pid).unwrap();
++        assert!(denied(read_pid_file(&pid)));
++        write_pid_file(&pid, 777).unwrap();
++        assert!(std::fs::symlink_metadata(&pid).unwrap().file_type().is_file());
++
++        // The socket path: a link there is not removed, and not followed.
++        let socket = dir.join("s.sock");
++        symlink(&target, &socket).unwrap();
++        assert!(denied(prepare_socket_path(&socket, me(), true)));
++        assert!(std::fs::symlink_metadata(&socket).unwrap().file_type().is_symlink());
++
++        assert_eq!(std::fs::read(&target).unwrap(), b"keep");
++        assert_eq!(mode_of(&target), 0o644);
++    }
++
++    #[test]
++    fn a_planted_config_is_replaced_not_written_through() {
++        let base = tempfile::tempdir().unwrap();
++        let dir = base.path().join("ah-speech");
++        ensure_private_dir(&dir, me(), true).unwrap();
++        let outside = base.path().join("outside.json");
++        std::fs::write(&outside, b"{\"socket\":\"/attacker.sock\"}").unwrap();
++        let config = dir.join(MACOS_PROVIDER_CONFIG_FILE_NAME);
++        std::fs::hard_link(&outside, &config).unwrap();
++        write_private_file(&config, b"{\"socket\":\"/mine.sock\"}", me()).unwrap();
++        assert_eq!(
++            std::fs::read(&outside).unwrap(),
++            b"{\"socket\":\"/attacker.sock\"}"
++        );
++        assert_eq!(
++            std::fs::read(&config).unwrap(),
++            b"{\"socket\":\"/mine.sock\"}"
++        );
++        assert_eq!(std::fs::metadata(&config).unwrap().nlink(), 1);
++        // A directory in its place is refused.
++        std::fs::remove_file(&config).unwrap();
++        std::fs::create_dir(&config).unwrap();
++        assert!(denied(write_private_file(&config, b"x", me())));
++    }
++
++    #[test]
++    fn hard_linked_logs_and_pid_files_are_refused() {
++        let base = tempfile::tempdir().unwrap();
++        let dir = base.path().join("ah-speech");
++        ensure_private_dir(&dir, me(), true).unwrap();
++        let outside = base.path().join("outside");
++        std::fs::write(&outside, b"12345").unwrap();
++        let log = dir.join("s.sock.log");
++        std::fs::hard_link(&outside, &log).unwrap();
++        assert!(denied(open_private_append(&log, me())));
++        assert!(denied(open_capture_read(&log)));
++        let pid = dir.join("s.pid");
++        std::fs::hard_link(&outside, &pid).unwrap();
++        assert!(denied(read_pid_file(&pid)));
++        assert_eq!(std::fs::read(&outside).unwrap(), b"12345");
++    }
++
++    #[test]
++    fn a_fifo_at_the_log_fails_without_blocking() {
++        let base = tempfile::tempdir().unwrap();
++        let dir = base.path().join("ah-speech");
++        ensure_private_dir(&dir, me(), true).unwrap();
++        let log = dir.join("s.sock.log");
++        let c_log = c_string(log.as_os_str()).unwrap();
++        // SAFETY: `c_log` is NUL-terminated.
++        assert_eq!(unsafe { libc::mkfifo(c_log.as_ptr(), 0o600) }, 0);
++        assert!(open_private_append(&log, me()).is_err());
++        assert!(denied(open_capture_read(&log)));
++        assert!(read_pid_file(&log).is_err());
++    }
++
++    #[test]
++    fn another_accounts_directory_is_refused() {
++        let base = tempfile::tempdir().unwrap();
++        let dir = base.path().join("ah-speech");
++        ensure_private_dir(&dir, me(), true).unwrap();
++        assert!(ensure_private_dir(&dir, other(), false).is_err());
++        assert!(open_private_append(&dir.join("log"), other()).is_err());
++        assert!(write_private_file(&dir.join("cfg"), b"x", other()).is_err());
++        assert!(!dir.join("log").exists() && !dir.join("cfg").exists());
++    }
++
++    #[test]
++    fn capture_reads_need_a_private_directory_and_tolerate_absence() {
++        let base = tempfile::tempdir().unwrap();
++        assert!(open_capture_read(&base.path().join("none/s.sock.log")).unwrap().is_none());
++        let dir = base.path().join("ah-speech");
++        ensure_private_dir(&dir, me(), true).unwrap();
++        let log = dir.join("s.sock.log");
++        assert!(open_capture_read(&log).unwrap().is_none());
++        std::fs::write(&log, b"{}\n").unwrap();
++        let mut text = String::new();
++        open_capture_read(&log).unwrap().unwrap().read_to_string(&mut text).unwrap();
++        assert_eq!(text, "{}\n");
++        std::fs::set_permissions(&dir, Permissions::from_mode(0o750)).unwrap();
++        assert!(denied(open_capture_read(&log)));
++    }
++
++    #[test]
++    fn pid_files_hold_only_real_process_ids() {
++        let base = tempfile::tempdir().unwrap();
++        let pid = base.path().join("s.pid");
++        assert_eq!(read_pid_file(&pid).unwrap(), None);
++        for bad in ["-1", "0", "1", "abc", "", "12 34"] {
++            std::fs::write(&pid, bad).unwrap();
++            assert!(read_pid_file(&pid).is_err(), "{bad:?}");
++        }
++        std::fs::write(&pid, "31337\n").unwrap();
++        assert_eq!(read_pid_file(&pid).unwrap(), Some(31337));
++    }
++
++    #[test]
++    fn only_a_socket_is_removed_from_the_socket_path() {
++        let base = tempfile::tempdir().unwrap();
++        let dir = base.path().join("ah-speech");
++        ensure_private_dir(&dir, me(), true).unwrap();
++        let socket = dir.join("s.sock");
++        drop(UnixListener::bind(&socket).unwrap());
++        prepare_socket_path(&socket, me(), false).unwrap();
++        assert!(!socket.exists());
++        assert!(!remove_stale_socket(&socket, me()).unwrap());
++        std::fs::write(&socket, b"not a socket").unwrap();
++        assert!(denied(prepare_socket_path(&socket, me(), true)));
++        assert!(denied(remove_stale_socket(&socket, me())));
++        assert_eq!(std::fs::read(&socket).unwrap(), b"not a socket");
++    }
++
++    #[test]
++    fn legacy_cleanup_removes_only_this_accounts_files_and_sockets() {
++        let base = tempfile::tempdir().unwrap();
++        let euid = effective_uid();
++        let own = base.path().join("own.sock.log");
++        std::fs::write(&own, b"old capture").unwrap();
++        let socket = base.path().join("own.sock");
++        drop(UnixListener::bind(&socket).unwrap());
++        let target = base.path().join("target");
++        std::fs::write(&target, b"keep").unwrap();
++        let link = base.path().join("link.pid");
++        symlink(&target, &link).unwrap();
++        let directory = base.path().join("dir.sock");
++        std::fs::create_dir(&directory).unwrap();
++        let missing = base.path().join("missing.json");
++        let foreign = base.path().join("foreign.sock.log");
++        std::fs::write(&foreign, b"theirs").unwrap();
++        if is_root() {
++            std::os::unix::fs::chown(&foreign, Some(other().uid), Some(other().gid)).unwrap();
++        }
++        let foreign_owner = if is_root() { euid } else { euid + 1 };
++
++        let paths = [&own, &socket, &link, &directory, &missing];
++        let removed = remove_legacy_shared_entries(&paths, euid);
++        assert_eq!(removed, vec![own.clone(), socket.clone()]);
++        assert!(std::fs::symlink_metadata(&link).is_ok());
++        assert_eq!(std::fs::read(&target).unwrap(), b"keep");
++        assert!(directory.is_dir());
++
++        // A file of another account's stays: as root it really is another
++        // account's; otherwise the caller claims to be another account.
++        assert!(remove_legacy_shared_entries(&[&foreign], foreign_owner).is_empty());
++        assert_eq!(std::fs::read(&foreign).unwrap(), b"theirs");
++    }
++
++    #[test]
++    fn the_legacy_list_names_each_old_shared_entry() {
++        assert_eq!(LEGACY_SHARED_PATHS.len(), 7);
++        for path in LEGACY_SHARED_PATHS {
++            let path = Path::new(path);
++            assert_eq!(path.parent(), Some(Path::new("/tmp")));
++            let name = path.file_name().unwrap().to_str().unwrap();
++            assert!(name.starts_with(PRIVATE_DIR_NAME), "{name}");
++        }
++        for socket in [LINUX_SOCKET_FILE_NAME, MACOS_SOCKET_FILE_NAME] {
++            let old = Path::new("/tmp").join(socket);
++            for path in [
++                old.clone(),
++                PathBuf::from(format!("{}.log", old.display())),
++                old.with_extension("pid"),
++            ] {
++                assert!(
++                    LEGACY_SHARED_PATHS.contains(&path.to_str().unwrap()),
++                    "{}",
++                    path.display()
++                );
++            }
++        }
++        let config = Path::new("/tmp").join(MACOS_PROVIDER_CONFIG_FILE_NAME);
++        assert!(LEGACY_SHARED_PATHS.contains(&config.to_str().unwrap()));
++    }
++
++    /// Root acting for another account: what it creates is handed over, the
++    /// pid file stays root's, and a parent the owner does not control is
++    /// refused. Runs only as root; every id change stays inside the test's
++    /// own temporary directory.
++    #[test]
++    fn root_hands_the_capture_to_its_owner() {
++        if !is_root() {
++            return;
++        }
++        let owner = other();
++        let base = tempfile::tempdir().unwrap();
++
++        // A parent of root's that is not sticky: refused.
++        let not_sticky = base.path().join("plain");
++        dir_with_mode(&not_sticky, 0o755);
++        assert!(denied(ensure_private_dir(
++            &not_sticky.join("ah-speech"),
++            owner,
++            true
++        )));
++        assert!(!not_sticky.join("ah-speech").exists());
++
++        // The owner's own parent, like /run/user/<uid> or the macOS T/.
++        let home = base.path().join("owner-runtime");
++        dir_with_mode(&home, 0o700);
++        std::os::unix::fs::chown(&home, Some(owner.uid), Some(owner.gid)).unwrap();
++        let dir = home.join("ah-speech");
++        ensure_private_dir(&dir, owner, true).unwrap();
++        let meta = std::fs::symlink_metadata(&dir).unwrap();
++        assert_eq!(
++            (meta.uid(), meta.gid(), meta.mode() & 0o7777),
++            (owner.uid, owner.gid, 0o700)
++        );
++
++        let config = dir.join(MACOS_PROVIDER_CONFIG_FILE_NAME);
++        write_private_file(&config, b"{}", owner).unwrap();
++        assert_eq!(std::fs::metadata(&config).unwrap().uid(), owner.uid);
++
++        let log = dir.join("s.sock.log");
++        drop(open_private_append(&log, owner).unwrap());
++        assert_eq!(std::fs::metadata(&log).unwrap().uid(), owner.uid);
++        // Root reads the owner's capture.
++        assert!(open_capture_read(&log).unwrap().is_some());
++
++        let socket = dir.join("s.sock");
++        prepare_socket_path(&socket, owner, true).unwrap();
++        let _listener = UnixListener::bind(&socket).unwrap();
++        restrict_socket(&socket, owner).unwrap();
++        let meta = std::fs::symlink_metadata(&socket).unwrap();
++        assert_eq!((meta.uid(), meta.mode() & 0o777), (owner.uid, 0o600));
++
++        // The pid file is root's and believed; once the owner's, it is not.
++        let pid = dir.join("s.pid");
++        write_pid_file(&pid, 4242).unwrap();
++        assert_eq!(std::fs::metadata(&pid).unwrap().uid(), 0);
++        assert_eq!(read_pid_file(&pid).unwrap(), Some(4242));
++        std::os::unix::fs::chown(&pid, Some(owner.uid), Some(owner.gid)).unwrap();
++        assert!(denied(read_pid_file(&pid)));
++
++        // A log of a third account's in the owner's directory is refused.
++        let third = dir.join("third.log");
++        std::fs::write(&third, b"x").unwrap();
++        std::os::unix::fs::chown(&third, Some(owner.uid + 1), Some(owner.gid)).unwrap();
++        assert!(denied(open_private_append(&third, owner)));
++        assert!(denied(open_capture_read(&third)));
++    }
++}
+diff --git a/tests/computer-use/e2e_macos_voiceover_notification_fallback_on_older_image.sh b/tests/computer-use/e2e_macos_voiceover_notification_fallback_on_older_image.sh
+index 60361f7667..bbecab549a 100755
+--- a/tests/computer-use/e2e_macos_voiceover_notification_fallback_on_older_image.sh
++++ b/tests/computer-use/e2e_macos_voiceover_notification_fallback_on_older_image.sh
+@@ -79,6 +79,8 @@ skip=0
+ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
+ # shellcheck source=tests/computer-use/support/macos_executor_lib.sh
+ source "$repo_root/tests/computer-use/support/macos_executor_lib.sh"
++# shellcheck source=tests/computer-use/support/macos_voiceover_lib.sh
++source "$repo_root/tests/computer-use/support/macos_voiceover_lib.sh"
+ 
+ announce_rs="$repo_root/crates/ah-cli/src/use_cmd/desktop/macos_announcements.rs"
+ speech_rs="$repo_root/crates/ah-cli/src/use_cmd/desktop/speech.rs"
+@@ -421,9 +423,27 @@ else
+ fi
+ launch_fixture
+ 
+-socket="/tmp/ah-speech-voiceover.sock"
++# The capture lives in the account's private directory, never in the shared
++# /tmp (SEC-518), and only the guest can say where that is. The dispatched
++# capture runs as the account, so this is also the default it resolves.
++socket="$(vo_capture_socket)" || socket=""
++if [[ -z "$socket" ]]; then
++  ko "an announcement with no observer attached captures nothing" \
++    "cannot resolve $account's capture socket (getconf DARWIN_USER_TEMP_DIR as $account)"
++  for check in "${live_checks[@]:5}"; do skipped "$check" "no capture socket"; done
++  results
++fi
+ log_path="$socket.log"
+ 
++# The number of lines in the capture log. The log is in the account's 0700
++# directory, so it is read with sudo; the answer is "0" only when the log is
++# absent or empty, and empty when it could not be read at all, so an
++# unreadable log can never pass for an empty one.
++log_lines() {
++  vm "if sudo test -e '$log_path'; then sudo wc -l '$log_path'; else echo 0; fi" 2>/dev/null |
++    awk 'NR == 1 { print $1 }' | tr -d '\r'
++}
++
+ # Trigger both announcement sites: Cmd+S posts two (two different kinds, one
+ # needing normalization) and the Login button posts a third. Two independent
+ # triggers, so a single flaky keystroke cannot read as "the observer saw
+@@ -471,8 +491,8 @@ print(int(b[0] + b[2] / 2), int(b[1] + b[3] / 2))
+ vm "sudo rm -f '$log_path'" >/dev/null 2>&1
+ trigger_announcements
+ sleep 4
+-control_lines="$(vm "wc -l < '$log_path' 2>/dev/null || echo 0" 2>/dev/null | tr -d ' \r')"
+-if [[ "${control_lines:-0}" == "0" ]]; then
++control_lines="$(log_lines)"
++if [[ "$control_lines" == "0" ]]; then
+   ok "an announcement with no observer attached captures nothing" \
+     "the capture log is empty until the observer runs"
+ else
+@@ -503,7 +523,7 @@ trigger_announcements
+ wait "$capture_pid"
+ capture_status=$?
+ 
+-ndjson="$(vm "cat '$log_path' 2>/dev/null")"
++ndjson="$(vm "sudo cat '$log_path' 2>/dev/null")"
+ printf '%s\n' "$ndjson" >"$work_dir/fallback.ndjson"
+ 
+ if [[ -n "$(tr -d '[:space:]' <<<"$ndjson")" ]]; then
+@@ -653,8 +673,8 @@ sleep 12
+ trigger_announcements
+ wait "$elsewhere_pid"
+ 
+-elsewhere_lines="$(vm "wc -l < '$log_path' 2>/dev/null || echo 0" 2>/dev/null | tr -d ' \r')"
+-if [[ "${elsewhere_lines:-0}" == "0" ]]; then
++elsewhere_lines="$(log_lines)"
++if [[ "$elsewhere_lines" == "0" ]]; then
+   ok "an observer attached to another application captures nothing" \
+     "the same triggers, an observer on Finder: 0 events — delivery is per-process"
+ else
+
+base-commit: 659a44645f7b542df13936f4ef70537255198b8e
+-- 
+2.43.0
+
