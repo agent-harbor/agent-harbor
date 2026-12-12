@@ -9,6 +9,7 @@
 use ratatui::{prelude::*, widgets::*};
 
 use super::Theme;
+use crate::l10n::msg::tui;
 use crate::l10n::tr;
 use crate::view_model::settings_dialog::{
     ConfigurationScope, SaveConfirmationSelection, SaveConfirmationState, SettingsDialogState,
@@ -125,9 +126,9 @@ pub fn render_settings_dialog(
 
     // Main modal with title showing unsaved changes indicator
     let title_text = if settings_state.has_unsaved_changes {
-        format!(" {} * ", tr(&t!("Settings", ctx = "dialog title")))
+        format!(" {} * ", tr(&tui::label_settings()))
     } else {
-        format!(" {} ", tr(&t!("Settings", ctx = "dialog title")))
+        format!(" {} ", tr(&tui::label_settings()))
     };
 
     let title_line = Line::from(vec![
@@ -441,7 +442,10 @@ fn render_general_tab(
         format!(
             "  {}",
             tr(&t!(
-                "Use ← → to change values, Space to toggle, ↑ ↓ to navigate"
+                "Use {$change} to change values, {$toggle} to toggle, {$navigate} to navigate",
+                change = "← →",
+                toggle = "Space",
+                navigate = "↑ ↓"
             ))
         ),
         Style::default().fg(theme.muted).italic(),
@@ -476,7 +480,7 @@ fn render_keyboard_shortcuts_tab(
     let mut lines = Vec::new();
     lines.push(Line::from(
         Span::styled(
-            tr(&t!("Keyboard Shortcuts")),
+            tr(&tui::label_keyboard_shortcuts()),
             Style::default().fg(theme.primary),
         )
         .add_modifier(Modifier::BOLD),
@@ -510,7 +514,9 @@ fn render_keyboard_shortcuts_tab(
     } else {
         lines.push(Line::from(vec![Span::styled(
             tr(&t!(
-                "Select an operation and press Enter to edit, Shift+Enter to add binding"
+                "Select an operation and press {$edit} to edit, {$add} to add binding",
+                edit = "Enter",
+                add = "Shift+Enter"
             )),
             Style::default().fg(theme.muted).italic(),
         )]));
@@ -581,12 +587,12 @@ fn render_agent_settings_tab(
     // identifiers, and "Agent Harbor" is the product name: all stay verbatim.
     let fields: [(String, String, String); 8] = [
         (
-            tr(&t!("Sandbox Profile")),
+            tr(&tui::label_sandbox_profile()),
             settings_state.agent.sandbox_profile.clone(),
             tr(&t!("Isolation level for agent execution")),
         ),
         (
-            tr(&t!("Working Copy Mode")),
+            tr(&tui::label_working_copy_mode()),
             settings_state.agent.working_copy_mode.clone(),
             tr(&t!("Filesystem isolation strategy")),
         ),
@@ -596,15 +602,15 @@ fn render_agent_settings_tab(
             tr(&t!("Snapshot backend selection")),
         ),
         (
-            tr(&t!("Output Format")),
+            tr(&tui::label_output_format()),
             settings_state.agent.output_format.clone(),
             tr(&t!("text, basic-text, json, or stream-json")),
         ),
         (
-            tr(&t!("Agent UI Style")),
+            tr(&tui::label_agent_ui_style()),
             match settings_state.agent.agent_ui_style.as_str() {
                 "ah" => "Agent Harbor".to_string(),
-                "native" => tr(&t!("Native", ctx = "agent UI style")),
+                "native" => tr(&tui::label_agent_ui_style_native()),
                 other => other.to_string(),
             },
             tr(&t!("Native: agent TUI, Agent Harbor: unified TUI")),
@@ -624,11 +630,11 @@ fn render_agent_settings_tab(
             tr(&t!("Persist agent session recordings")),
         ),
         (
-            tr(&t!("Arena Mode")),
+            tr(&tui::label_arena_mode()),
             if settings_state.agent.arena_non_interactive {
-                tr(&t!("Non-Interactive", ctx = "arena mode"))
+                tr(&tui::label_arena_mode_non_interactive())
             } else {
-                tr(&t!("Interactive", ctx = "arena mode"))
+                tr(&tui::label_arena_mode_interactive())
             },
             tr(&t!(
                 "Interactive: reprompt & collapse; Non-Interactive: one-shot"
@@ -882,7 +888,8 @@ fn render_active_agents_tab(
         format!(
             "  {}",
             tr(&t!(
-                "Press Space to toggle: top row = all agents; agent rows = all models; model rows = single model"
+                "Press {$toggle} to toggle: top row = all agents; agent rows = all models; model rows = single model",
+                toggle = "Space"
             ))
         ),
         Style::default().fg(theme.muted).italic(),
@@ -963,7 +970,7 @@ fn render_extras_tab(
 
     // Scope picker row (org|team|workspace|repo), highlighting the selection.
     let mut scope_spans = vec![Span::styled(
-        format!("  {} ", tr(&t!("Scope:"))),
+        format!("  {} ", tr(&tui::label_scope())),
         Style::default().fg(theme.muted),
     )];
     for scope in ExtensionDefaultsScope::all() {
@@ -980,7 +987,11 @@ fn render_extras_tab(
     lines.push(Line::from(vec![Span::styled(
         format!(
             "  {}",
-            tr(&t!("←/→ change scope · ↑/↓ select · Space toggle"))
+            key_hints(&[
+                ("←/→", tr(&t!("change scope", ctx = "extensions key hint"))),
+                ("↑/↓", tr(&tui::label_hint_select())),
+                ("Space", tr(&t!("toggle", ctx = "extensions key hint"))),
+            ])
         ),
         Style::default().fg(theme.muted).italic(),
     )]));
@@ -1106,19 +1117,33 @@ fn render_teams_tab(
     }
 
     lines.push(Line::from(vec![Span::styled(
-        format!(
-            "  {}",
-            tr(&t!(
-                "↑/↓ select · Enter expand · c create · e rename · x delete · a add · r role · d remove"
-            ))
-        ),
+        {
+            // The keys are the bindings; only the actions translate.
+            let hints = [
+                ("↑/↓", tr(&tui::label_hint_select())),
+                ("Enter", tr(&t!("expand", ctx = "teams key hint"))),
+                ("c", tr(&t!("create", ctx = "teams key hint"))),
+                ("e", tr(&t!("rename", ctx = "teams key hint"))),
+                ("x", tr(&t!("delete", ctx = "teams key hint"))),
+                ("a", tr(&t!("add", ctx = "teams key hint"))),
+                ("r", tr(&t!("role", ctx = "teams key hint"))),
+                ("d", tr(&t!("remove", ctx = "teams key hint"))),
+            ];
+            format!("  {}", key_hints(&hints))
+        },
         Style::default().fg(theme.muted).italic(),
     )]));
     lines.push(Line::from(""));
 
     if teams.teams.is_empty() {
         lines.push(Line::from(vec![Span::styled(
-            format!("  {}", tr(&t!("No teams yet — press 'c' to create one."))),
+            format!(
+                "  {}",
+                tr(&t!(
+                    "No teams yet — press '{$key}' to create one.",
+                    key = "c"
+                ))
+            ),
             Style::default().fg(theme.muted).italic(),
         )]));
     } else {
@@ -1244,7 +1269,7 @@ fn render_settings_footer(
     let footer_style = Style::default().bg(theme.surface);
 
     let mut spans = vec![Span::styled(
-        format!("{} ", tr(&t!("Scope:"))),
+        format!("{} ", tr(&tui::label_scope())),
         Style::default().fg(theme.muted),
     )];
 
@@ -1288,9 +1313,20 @@ fn render_settings_footer(
     spans.push(Span::styled(
         format!(
             "  {}",
-            tr(&t!(
-                "[Tab: Tabs] [↓: Scope Bar] [Enter: Save to Scope…] [Esc: Cancel]"
-            ))
+            // The keys are the bindings; only the actions translate.
+            [
+                ("Tab", tr(&t!("Tabs", ctx = "settings footer hint"))),
+                ("↓", tr(&t!("Scope Bar", ctx = "settings footer hint"))),
+                (
+                    "Enter",
+                    tr(&t!("Save to Scope…", ctx = "settings footer hint"))
+                ),
+                ("Esc", tr(&t!("Cancel", ctx = "settings footer hint"))),
+            ]
+            .iter()
+            .map(|(key, action)| format!("[{key}: {action}]"))
+            .collect::<Vec<_>>()
+            .join(" ")
         ),
         Style::default().fg(theme.muted).italic(),
     ));
@@ -1321,7 +1357,7 @@ fn render_save_confirmation_popup(
 
     frame.render_widget(Clear, popup_area);
 
-    let scope = confirmation_scope_name(confirm.scope);
+    let scope = confirm.scope.display_name();
     let title = format!(" {} ", tr(&t!("Save to {$scope} scope?")));
 
     let block = Block::default()
@@ -1378,7 +1414,19 @@ fn render_save_confirmation_popup(
         Span::styled(format!(" [ {} ] ", tr(&t!("No", ctx = "button"))), no_style),
         Span::raw("  "),
         Span::styled(
-            tr(&t!("(Enter: Select • Tab/←/→: Switch • Esc: Cancel)")),
+            // The keys are the bindings; only the actions translate.
+            format!(
+                "({})",
+                [
+                    ("Enter", tr(&t!("Select", ctx = "save confirmation hint"))),
+                    ("Tab/←/→", tr(&t!("Switch", ctx = "save confirmation hint"))),
+                    ("Esc", tr(&t!("Cancel", ctx = "save confirmation hint"))),
+                ]
+                .iter()
+                .map(|(key, action)| format!("{key}: {action}"))
+                .collect::<Vec<_>>()
+                .join(" • ")
+            ),
             Style::default().fg(theme.muted).italic(),
         ),
     ];
@@ -1390,14 +1438,14 @@ fn render_save_confirmation_popup(
     frame.render_widget(content, inner);
 }
 
-/// The scope name the save confirmation shows in its title and message.
-fn confirmation_scope_name(scope: ConfigurationScope) -> String {
-    match scope {
-        ConfigurationScope::User => tr(&t!("User", ctx = "configuration scope")),
-        ConfigurationScope::Project => tr(&t!("Project", ctx = "configuration scope")),
-        ConfigurationScope::RepoUser => tr(&t!("Repo-User", ctx = "configuration scope")),
-        ConfigurationScope::System => tr(&t!("System (Read-Only)", ctx = "configuration scope")),
-    }
+/// A key-hint line, `key action · key action`: the keys are the bindings and
+/// stay as they are, the actions are already in the interface language.
+fn key_hints(hints: &[(&str, String)]) -> String {
+    hints
+        .iter()
+        .map(|(key, action)| format!("{key} {action}"))
+        .collect::<Vec<_>>()
+        .join(" \u{b7} ")
 }
 
 /// Render fuzzy search modal
@@ -2179,7 +2227,7 @@ pub fn render_shortcut_help_entries(
 
     let title_line = Line::from(vec![
         Span::raw("┤").fg(theme.primary),
-        Span::raw(format!(" {} ", tr(&t!("Keyboard Shortcuts"))))
+        Span::raw(format!(" {} ", tr(&tui::label_keyboard_shortcuts())))
             .style(Style::default().fg(theme.text).add_modifier(Modifier::BOLD)),
         Span::raw("├").fg(theme.primary),
     ]);
@@ -2220,7 +2268,11 @@ pub fn render_shortcut_help_entries(
         ]));
     }
     lines.push(Line::from(vec![Span::styled(
-        tr(&t!("Press ? or Esc to close")),
+        tr(&t!(
+            "Press {$help} or {$close} to close",
+            help = "?",
+            close = "Esc"
+        )),
         Style::default().fg(theme.muted),
     )]));
 
