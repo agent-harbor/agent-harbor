@@ -711,7 +711,7 @@ impl FuseRuntimePaths {
             && request.uid != daemon_uid
         {
             // A name reserved for the daemon in the per-user root: no path a
-            // request names lies in it (`containment`, audit-mgr #569).
+            // request names lies in it (`containment`, SEC-569).
             let root = user_root.path().join(containment::FUSE_RUNTIME_DIR_NAME);
             let dir = user_root
                 .contain_daemon_dir("FUSE runtime directory", containment::FUSE_RUNTIME_DIR_NAME)
@@ -957,7 +957,7 @@ fn host_keeps_daemon_identity(daemon_euid: u32, uid: u32) -> bool {
 /// enough: a directory there the requester owns (a former mount point, its
 /// interpose runtime directory) can hold the requester's symlinks
 /// (`store.lock`, `blobs`, `snapshots/<id>` to `/etc` or
-/// `/Library/LaunchDaemons`), which root would follow (audit-mgr #565 on
+/// `/Library/LaunchDaemons`), which root would follow (SEC-565 on
 /// macOS, review). An `Overlay` backstore is refused the same way: such a
 /// host would read its lower root as root, past the permissions of every
 /// directory above it. A root requester could act as root anyway and is
@@ -992,7 +992,7 @@ fn backstore_from_request(
         AgentHarborFsFuseBackstore::HostFs(opts) => {
             let root = path_from_bytes(&opts.root)
                 .map_err(|e| FuseError::runtime(format!("invalid HostFs root: {e}")))?;
-            // The daemon never makes the root itself (audit-mgr #565): it
+            // The daemon never makes the root itself (SEC-565): it
             // used to `create_dir_all` it as root, so any peer had root make
             // 0755 directories wherever it named (under `/etc`, say). The
             // host opens the store and makes what is missing of it
@@ -2736,7 +2736,7 @@ while true; do sleep 1; done
         }
     }
 
-    /// Audit review (#565 on macOS): a host that keeps the daemon's
+    /// Audit review (SEC-565 on macOS): a host that keeps the daemon's
     /// identity would open a HostFs store as root, following symlinks the
     /// requester planted in it, so a HostFs backstore is refused for a
     /// non-root requester of such a host; a host that runs as the requester

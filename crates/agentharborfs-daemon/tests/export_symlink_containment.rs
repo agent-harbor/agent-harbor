@@ -1,7 +1,7 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! A snapshot export never follows the symlinks it holds (audit-mgr #361).
+//! A snapshot export never follows the symlinks it holds (SEC-361).
 //!
 //! The interpose daemon runs as root when the snapshots daemon spawns it,
 //! and an export recreates the snapshot's symlinks verbatim. It used to hand

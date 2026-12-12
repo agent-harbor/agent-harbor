@@ -31,7 +31,7 @@
   which is what the e2e test does (=e2e_broker_routes_approved_command_through_daemon=
   runs =echo= as the current user).
 
-  Since the elevation-authority fix (audit #362; Privileged-Daemon.md §
+  Since the elevation-authority fix (SEC-362; Privileged-Daemon.md §
   "Elevation is armed only by the daemon's own user or root"), a root
   daemon refuses =RegisterDecisionToken= and =RunElevated= from every
   non-root peer, so =sudo -u <self>= through a root daemon fails the same

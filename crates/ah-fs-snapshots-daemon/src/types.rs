@@ -278,7 +278,7 @@ pub const ZFS_LIFECYCLE_RETAINED_SNAPSHOT: &str = "retained-snapshot";
 /// ZFS user property recording the uid of the peer an owned request created
 /// a resource for. It is set by the allocating `zfs create`/`clone`/`snapshot`
 /// itself, and the daemon acts on an existing AH resource only for the peer
-/// whose uid it records locally, or for root (audit-mgr #566).
+/// whose uid it records locally, or for root (SEC-566).
 pub const ZFS_OWNER_UID_PROPERTY: &str = "ah:owner-uid";
 
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]

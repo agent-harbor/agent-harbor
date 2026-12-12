@@ -512,7 +512,7 @@ fn a2_daemon_wide_operations_are_refused_on_a_bound_channel() {
 /// scope, and the export is handed to that connection's own uid, in its own
 /// 0700 directory beside the daemon's socket; on an unbound connection an
 /// export, and an export's release, are `unbound_export_refused`
-/// (audit-mgr #361: the root daemon exported into the shared `/tmp` for
+/// (SEC-361: the root daemon exported into the shared `/tmp` for
 /// anyone who could open its socket). Red before: the launcher's unbound
 /// connection exported the session's snapshot, and the bound session's
 /// export of its own snapshot was refused as daemon-wide. The bound

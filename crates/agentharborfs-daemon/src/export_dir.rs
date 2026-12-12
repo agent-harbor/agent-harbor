@@ -10,7 +10,7 @@
 //! shared `/tmp` and then walked *by path* — `is_dir()`, `chown(2)`,
 //! `set_permissions` — which follows symlinks: an export holding a link to
 //! `/etc` had root chown and chmod `/etc` recursively to the requester
-//! (audit-mgr #361). Handing an export over therefore acts on the export's own
+//! (SEC-361). Handing an export over therefore acts on the export's own
 //! inodes only:
 //!
 //! - the tree is walked by file descriptor: each entry is examined with

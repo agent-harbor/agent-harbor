@@ -54,7 +54,7 @@ pub enum BoundRefusal {
     DaemonScope(&'static str),
     /// `snapshot.export` or its release on an *unbound* connection: an export
     /// is served only to a connection bound to the snapshot's scope, and
-    /// handed to that connection's own uid (audit-mgr #361).
+    /// handed to that connection's own uid (SEC-361).
     UnboundExport,
 }
 

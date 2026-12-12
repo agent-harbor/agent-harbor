@@ -1462,7 +1462,7 @@ mod platform {
             .arg(log_config.level());
 
         // A root supervisor runs the daemon as its requester, with no
-        // capability (audit-mgr #361): as root it walked a snapshot export
+        // capability (SEC-361): as root it walked a snapshot export
         // and chowned whatever the export's symlinks named. Its branch view
         // is then mounted through fusermount3 like any user's FUSE mount.
         // SAFETY: geteuid has no preconditions.
@@ -1712,7 +1712,7 @@ if [[ -z "$backstore_root" || ! -d "$backstore_root" ]]; then
   echo "expected --backstore-root to name an existing directory, got '$backstore_root'" >&2
   exit 43
 fi
-# Who the supervisor ran this as (audit-mgr #361: never root for a user).
+# Who the supervisor ran this as (SEC-361: never root for a user).
 id -u > "$backstore_root/spawned-uid" 2>/dev/null || true
 id -G > "$backstore_root/spawned-groups" 2>/dev/null || true
 if [[ -e "$lower_dir/.agentharborfs-never-ready" ]]; then
@@ -2016,7 +2016,7 @@ while true; do sleep 1; done
         }
 
         /// Verifies that interpose manager can mount and unmount a stub daemon.
-        /// audit-mgr #361: a root supervisor runs `agentharborfs-daemon` as
+        /// SEC-361: a root supervisor runs `agentharborfs-daemon` as
         /// the requester, never as root, so the daemon's own file operations
         /// (a snapshot export's ownership walk among them) carry only the
         /// requester's authority. Red before: the daemon kept root.

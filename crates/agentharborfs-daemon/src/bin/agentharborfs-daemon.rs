@@ -364,7 +364,7 @@ fn main() {
         let _ = std::fs::remove_dir_all(&dir);
         daemon.lock().unwrap().set_scoped_endpoint_dir(dir);
         // Exports go beside the socket too, in the session's runtime
-        // directory, never in a shared `/tmp` (audit-mgr #361).
+        // directory, never in a shared `/tmp` (SEC-361).
         daemon
             .lock()
             .unwrap()

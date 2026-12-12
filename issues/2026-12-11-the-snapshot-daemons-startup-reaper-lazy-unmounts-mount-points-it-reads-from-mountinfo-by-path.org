@@ -10,7 +10,7 @@
   :kind: defect
   :severity: medium
   :class: security
-  :source: audit-mgr #567 (H3, held), review of the snapshot daemon's path containment, 2026-12-11
+  :source: SEC-567 (H3, held), review of the snapshot daemon's path containment, 2026-12-11
   :END:
 
 * Observed

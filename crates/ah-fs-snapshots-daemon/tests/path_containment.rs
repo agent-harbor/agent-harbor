@@ -502,7 +502,7 @@ async fn contain_valid_paths_under_the_user_root_are_served() {
     );
 }
 
-/// audit-mgr #565: the root of a `HostFs` backstore is not the daemon's to
+/// SEC-565: the root of a `HostFs` backstore is not the daemon's to
 /// make. Only the mount point was contained, and the daemon then ran
 /// `create_dir_all` as root on whatever root the request named, so any peer
 /// had root make 0755 directories anywhere (here under the stand-in `/etc`).
@@ -804,7 +804,7 @@ async fn contain_fuse_runtime_dir_swapped_for_a_symlink_is_refused() {
     );
 }
 
-/// audit-mgr #569: the daemon keeps its own FUSE runtime directory in the
+/// SEC-569: the daemon keeps its own FUSE runtime directory in the
 /// per-user root (`<uid>/fuse-runtime`), and only the directories above a
 /// requested path were checked. Those are the daemon's in either case, so
 /// a mount point such as `<uid>/fuse-runtime/fs-config.json` was made inside

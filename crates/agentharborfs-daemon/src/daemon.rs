@@ -3995,7 +3995,7 @@ impl AgentHarborFsDaemon {
             // An export is a host directory handed to its requester. It is
             // served only on a connection bound to the snapshot's scope —
             // the session's own processes, which its launcher bound — never
-            // to whoever can open the daemon's socket (audit-mgr #361).
+            // to whoever can open the daemon's socket (SEC-361).
             if matches!(
                 request,
                 Request::SnapshotExport(_) | Request::SnapshotExportRelease(_)
@@ -4426,7 +4426,7 @@ impl AgentHarborFsDaemon {
     /// The export is materialised in the daemon's staging directory, handed
     /// to the requesting process's owner without following any symlink it
     /// holds, and only then renamed into that owner's own 0700 directory
-    /// (`crate::export_dir`; audit-mgr #361). The bound-connection gate has
+    /// (`crate::export_dir`; SEC-361). The bound-connection gate has
     /// already decided that the requester may export this snapshot.
     ///
     /// # Arguments

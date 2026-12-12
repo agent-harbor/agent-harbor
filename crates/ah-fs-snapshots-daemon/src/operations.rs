@@ -864,7 +864,7 @@ async fn handle_zfs_clone_inner(
 /// allocation behind.
 ///
 /// A replay adopts an existing dataset, and gives its mounted root to the
-/// peer, only when the dataset records the peer's uid (audit-mgr #566): its
+/// peer, only when the dataset records the peer's uid (SEC-566): its
 /// AH identity labels are readable by every local user (`zfs get`), so
 /// matching them proves nothing about who is asking.
 pub async fn handle_zfs_create_owned(
@@ -1447,7 +1447,7 @@ fn zfs_allocation_properties(identity: [String; 5], peer: Option<PeerCred>) -> V
     properties
 }
 
-/// The peer an owned or exact ZFS mutation acts for (audit-mgr #566).
+/// The peer an owned or exact ZFS mutation acts for (SEC-566).
 ///
 /// The daemon acts on an existing AH resource only for the uid recorded on
 /// it, and records the caller's uid on every resource it creates. A request
@@ -1535,7 +1535,7 @@ async fn read_zfs_owner_properties(
 
 /// Refuse `peer` acting on the existing ZFS resource `target` unless the
 /// uid recorded on it ([`crate::types::ZFS_OWNER_UID_PROPERTY`]) is the
-/// peer's, or the peer is root (audit-mgr #566).
+/// peer's, or the peer is root (SEC-566).
 ///
 /// The AH identity labels (`ah:owner`, `ah:branch`, `ah:lease-id`, …) are
 /// readable by every local user with `zfs get`, so a request that repeats
@@ -2845,7 +2845,7 @@ fn may_act_on_subvolume(peer: PeerCred, owner: u32) -> bool {
     peer.uid == 0 || peer.uid == owner
 }
 
-/// The peer a btrfs mutation acts for, or its refusal (audit-mgr #568): a
+/// The peer a btrfs mutation acts for, or its refusal (SEC-568): a
 /// request whose peer credentials could not be read may come from anyone, so
 /// it changes no subvolume. (It used to be treated as root's.)
 fn require_btrfs_peer(path: &Path, peer: Option<PeerCred>) -> Result<PeerCred, String> {
@@ -3026,14 +3026,14 @@ fn check_btrfs_subvolume_root(fd: std::os::fd::BorrowedFd<'_>) -> Result<(), Str
     Ok(())
 }
 
-/// Clone the subvolume `source` to `destination` for `peer` (audit-mgr #351).
+/// Clone the subvolume `source` to `destination` for `peer` (SEC-351).
 ///
 /// - `source` and the directory of `destination` are opened with no symlink
 ///   anywhere in their paths (`containment::open_no_symlinks`); the paths are
 ///   the canonical ones the dispatch validated against the allowlist.
 /// - The source must be the caller's (or the caller root): cloning another
 ///   user's subvolume handed the caller that user's files. A request with no
-///   peer credential is refused (audit-mgr #568).
+///   peer credential is refused (SEC-568).
 /// - `snapshot` (the snapshot step, [`create_btrfs_snapshot`]; tests pass a
 ///   fake) is given duplicates of those descriptors and the destination's
 ///   leaf name, never a path: the new entry is made beneath the checked
@@ -3230,8 +3230,8 @@ async fn delete_btrfs_subvolume_by_id(subvolume: String) -> Result<(), String> {
 }
 
 /// Delete the subvolume `target` for `peer`: only the subvolume's owner (or
-/// root) may (audit-mgr #351), and only with a peer credential, and only
-/// the subvolume that was checked (audit-mgr #568).
+/// root) may (SEC-351), and only with a peer credential, and only
+/// the subvolume that was checked (SEC-568).
 ///
 /// The subvolume is opened with no symlink in its path and its owner
 /// checked on that descriptor, which stays open until `delete` (the
@@ -7044,7 +7044,7 @@ mod command_cost_logging_tests {
     }
 }
 
-/// audit-mgr #351, on a temporary tree (this container has no btrfs): the
+/// SEC-351, on a temporary tree (this container has no btrfs): the
 /// `btrfs subvolume snapshot`/`delete` step is a fake the test passes in,
 /// and the swap an attacker races in between the snapshot and the ownership
 /// change is made by that fake.
@@ -7323,7 +7323,7 @@ mod btrfs_containment_tests {
         std::fs::remove_dir_all(&named).map_err(|e| format!("{}: {e}", named.display()))
     }
 
-    /// audit-mgr #568: between the owner check and the delete, a caller who
+    /// SEC-568: between the owner check and the delete, a caller who
     /// may write the parent renames the checked subvolume away and another
     /// user's into its name. The delete used to name the parent and the name,
     /// so it deleted the other user's subvolume; it now names the checked
@@ -7373,7 +7373,7 @@ mod btrfs_containment_tests {
         );
     }
 
-    /// audit-mgr #568: a request whose peer credentials could not be read
+    /// SEC-568: a request whose peer credentials could not be read
     /// changes no subvolume (it used to count as root's), and no btrfs step
     /// runs for it.
     #[tokio::test]
@@ -7411,7 +7411,7 @@ mod btrfs_containment_tests {
         assert!(mine.join("file").exists() && !pool.join("copy").exists());
     }
 
-    /// audit-mgr #568: the delete names the subvolume by id and never
+    /// SEC-568: the delete names the subvolume by id and never
     /// recurses (`-R` deleted nested subvolumes, other users' too).
     #[test]
     fn contain_btrfs_delete_argv_names_the_id_and_never_recurses() {
@@ -7560,7 +7560,7 @@ mod btrfs_containment_tests {
     }
 }
 
-/// audit-mgr #566: the daemon acts on an existing AH ZFS resource only for
+/// SEC-566: the daemon acts on an existing AH ZFS resource only for
 /// the uid recorded on it (`ah:owner-uid`) or for root, never because a
 /// request repeats the resource's AH labels, which every local user can read
 /// with `zfs get`. A fake `zfs` first on `PATH` records every command and

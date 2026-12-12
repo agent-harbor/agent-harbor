@@ -74,7 +74,7 @@ pub(crate) enum RetainedCapabilities {
 ///
 /// A transport that kept root acted on paths its requester controls with
 /// root's authority: the interpose daemon chowned a snapshot export's
-/// symlinked entries to the requester (audit-mgr #361;
+/// symlinked entries to the requester (SEC-361;
 /// `specs/Sandboxing/Privileged-Daemon.md` § "Identity").
 pub(crate) fn drops_privileges(supervisor_euid: u32, uid: u32) -> bool {
     supervisor_euid == 0 && uid != 0

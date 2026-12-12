@@ -2060,7 +2060,7 @@ impl DaemonState {
     /// allowed prefix followed by `/`.
     /// Validate a Btrfs path against the allowlist and return the canonical
     /// path that was checked: the handlers act on exactly that path, opened
-    /// with no symlink in it (audit-mgr #351), never on the request's
+    /// with no symlink in it (SEC-351), never on the request's
     /// literal path resolved again later.
     fn validate_btrfs_path(&self, path: &str) -> Result<PathBuf, String> {
         // SECURITY: the previous lexical `starts_with` check let
@@ -2403,7 +2403,7 @@ impl DaemonState {
                     Err(msg) => return Response::error(msg),
                 };
                 // SECURITY: only the subvolume's owner (or root) may delete
-                // it (audit-mgr #351).
+                // it (SEC-351).
                 handle_btrfs_delete(target_path.to_string_lossy().into_owned(), peer_cred).await
             }
             Request::QgroupShowBtrfs(path) => {

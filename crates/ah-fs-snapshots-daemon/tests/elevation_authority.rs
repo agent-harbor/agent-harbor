@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Who may arm and redeem an elevation, and what the elevated child inherits
-//! (security audit #362: a sandbox escape with no human approval).
+//! (SEC-362: a sandbox escape with no human approval).
 //!
 //! `RegisterDecisionToken` admitted any peer naming its own uid, and
 //! `RunElevated` checked only the token. A root daemon then ran the peer's

@@ -41,7 +41,7 @@
 //!   point, a runtime directory, the directory of a socket) is the caller's;
 //! - nothing that belongs to another uid is changed.
 //!
-//! The per-user root holds two kinds of entries (audit-mgr #569):
+//! The per-user root holds two kinds of entries (SEC-569):
 //!
 //! ```text
 //! <base>/                      the daemon's, 0755, written by no one else
