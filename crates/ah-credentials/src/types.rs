@@ -452,7 +452,15 @@ pub struct Account {
     #[serde(alias = "agent_type")]
     pub agent: AgentSoftware,
 
-    /// Alternative names/identifiers for this account
+    /// Alternative names/identifiers for this account: names it answers to
+    /// besides its label, whatever added them. A merge
+    /// (`specs/Vault-Account-Credentials.md` Q82 rule 5) adds the absorbed
+    /// account's name, and an operator may add any name. A merge joins only
+    /// the account it was made into
+    /// ([`crate::vault_account::VaultSnapshot::merge_is_current`]), but an
+    /// alias joins whatever carries it: an operator who gives an account
+    /// created again under a merge target's name the absorbed name as an
+    /// alias joins the two, as any alias does.
     #[serde(default)]
     pub aliases: Vec<String>,
 

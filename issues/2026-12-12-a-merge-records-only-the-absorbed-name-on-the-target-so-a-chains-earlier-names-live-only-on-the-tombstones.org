@@ -1,0 +1,122 @@
+#+TITLE: A merge records only the absorbed name on the target, so a chain's earlier names live only on the tombstones
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-12
+  :observed_in: agent-harbor @ 783976ce52
+  :area: crates/ah-credentials/src/vault_account/account_merge.rs (plan_merge, write 2), crates/ah-credentials/src/vault_account/view.rs (absorbed_names, carry_vault_aliases), crates/ah-credentials/src/routing.rs (resolve_merged_accounts), crates/ah-cli/src/credentials/vault_accounts.rs (selector_names_entry)
+  :spec: specs/Vault-Account-Credentials.md § Account identity (Q82 rule 5)
+  :kind: gap
+  :severity: low
+  :source: follow-up of the fix of the 2026-12-10 record "after an account merge, policies, default accounts and affinity naming the old name do not resolve through the alias"; on 2026-12-12 its manager decided to file this and not implement it there
+  :END:
+
+* Observed
+
+  Read, not run. The second write of a merge adds the absorbed account's own
+  name to the target's aliases, and nothing else
+  (=crates/ah-credentials/src/vault_account/account_merge.rs:232-240=):
+
+  #+begin_src rust
+  // 2. The target's entry, with the absorbed name as an alias.
+  let mut with_alias = target.clone();
+  if !with_alias.account.aliases.contains(&absorbed.account.name) {
+      with_alias.account.aliases.push(absorbed.account.name.clone());
+  #+end_src
+
+  The aliases the absorbed entry carries stay on its tombstone: the names of
+  accounts merged into it earlier, and any an operator added. After =a= is
+  merged into =b= and =b= into =c=, the vault records:
+
+  | Entry | State   | =merged_into= | Aliases |
+  |-------+---------+---------------+---------|
+  | =a=   | removed | =b=           |         |
+  | =b=   | removed | =c=           | =a=     |
+  | =c=   | active  |               | =b=     |
+
+  =c='s entry names =b= only. =a= reaches =c= only through the tombstones.
+
+  This library resolves the chain when it reads the vault:
+  - =absorbed_names= (=crates/ah-credentials/src/vault_account/view.rs:700=,
+    called from =carry_vault_aliases= at =:646=) walks the tombstones and
+    carries =a= to =c='s registry entry. Each hop is checked by
+    =VaultSnapshot::merge_is_current= (=:325=).
+  - =resolve_merged_accounts= (=crates/ah-credentials/src/routing.rs:309=)
+    joins the entries a holder device keeps.
+
+  A reader of the vault entry alone does not resolve the chain:
+  - =selector_names_entry=
+    (=crates/ah-cli/src/credentials/vault_accounts.rs:2474=), the account
+    lookup of =ah credentials retire= and =remove=, matches an entry's own
+    name and aliases. So =codex:a= names the tombstones of =a= and =b=, never
+    =c=.
+  - A device on a release without the read-side resolution (commits
+    =693232eb9e= and =2a3fe31ef5=, not yet on =agents=) carries only the
+    aliases of =c='s entry, so =a= does not resolve to =c= there.
+
+* Expected
+
+  Not specified. Proposed: the second write of a merge also adds the absorbed
+  entry's aliases to the target's, so the target's entry names every account
+  merged into it along a chain.
+
+  Q82 rule 5 (=specs/Vault-Account-Credentials.md=, § Account identity) says
+  only that the target's entry gets "the absorbed name added to its aliases".
+  It also says "Policies, =default-accounts= and affinity records naming the
+  old name resolve through the alias", which today holds for a chain only
+  where the reader walks the tombstones.
+
+* Evidence
+
+  Read at =783976ce52=:
+  - =crates/ah-credentials/src/vault_account/account_merge.rs:232-240=, the
+    write;
+  - =crates/ah-credentials/src/vault_account/view.rs:646-750=, the read-side
+    walk;
+  - =crates/ah-cli/src/credentials/vault_accounts.rs:2474-2478=, a reader of
+    the entry alone.
+
+  Two tests exercise the read-side walk, both in
+  =crates/ah-credentials/tests/merged_account_routing.rs=:
+  =the_vault_view_carries_a_chains_absorbed_names_to_the_last_account=
+  (=:542=) and =a_chain_through_an_account_created_again_stops_at_it=
+  (=:717=). The consequence for =ah credentials retire codex:a= is inferred,
+  not run.
+
+* Suggested direction
+
+  In =plan_merge=, add the absorbed entry's aliases along with its name, then
+  sort and dedup as today. Skip a name that is another live account's label
+  of the same agent, as =carry_vault_aliases= skips a name another entry
+  uses. The tombstones keep their aliases.
+
+  Keep the read-side resolution. It is still needed for:
+  - vaults written before the change;
+  - merges made concurrently on two devices;
+  - a holder device, where the target's registry entry cannot take a name
+    the kept entry uses.
+
+  The manager decided on 2026-12-12 that resolving chains on read stays.
+
+  Trade-off: the target's alias list grows with every account merged into
+  it, including names an operator added to an absorbed account. A name
+  carried forward joins the target as any alias does.
+
+* Related
+
+  - The deleted 2026-12-10 record "after an account merge, policies, default
+    accounts and affinity naming the old name do not resolve through the
+    alias", and the commits that fixed its ah-credentials part
+    (=693232eb9e=, =2a3fe31ef5=).
+  - =issues/2026-12-12-outside-ah-credentials-the-proxys-hints-and-other-account-name-lookups-do-not-resolve-a-merged-accounts-old-name-through-the-alias.org=,
+    the name lookups outside this library.
+  - =issues/2026-12-12-after-a-chain-of-merges-the-vault-view-reads-the-first-accounts-live-credentials-as-removed-and-their-holder-deletes-the-secret.org=,
+    the credential side of a chain (=current_record= follows one hop).
+
+* Confirmation
+
+  Not yet confirmed. A test in =mod tests= of
+  =crates/ah-credentials/src/vault_account/account_merge.rs= would plan
+  =merge b --into c= with =b='s entry listing the alias =a=, and assert that
+  the aliases of =plan.target= are =["a", "b"]=. Today they would be =["b"]=.

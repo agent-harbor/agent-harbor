@@ -907,7 +907,12 @@ text, not a new decision:
 5. **A merged account on a holder.** The absorbed account's registry entry
    stays on a device that holds one of its credentials (its key file is not
    moved, Q82 rule 5), is listed under the target, and keeps launching under
-   the old name; the target's alias is added on every other device.
+   the old name; the target's alias is added on every other device. A merge
+   joins only the account it was made into (recorded 2026-12-12): once the
+   target is removed and an account is created again under its name, the
+   absorbed name no longer resolves to the new account, and a holder reads
+   the absorbed entry as removed and stops launching under the old name. An
+   alias an operator gives the new account joins the two, as any alias does.
 
 ## Implementation notes (phase 3)
 

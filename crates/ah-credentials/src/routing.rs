@@ -117,9 +117,10 @@ pub struct ConfiguredAccount {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub custom_provider: Option<String>,
     /// The other names this account answers to: the names of the accounts
-    /// merged into it (`Account::aliases`), and, once
-    /// [`resolve_merged_accounts`] has run over the account list, every name
-    /// of the merged account this entry is part of.
+    /// merged into it and any an operator added (`Account::aliases`), and,
+    /// once [`resolve_merged_accounts`] has run over the account list, every
+    /// name of the merged account this entry is part of. An alias counts
+    /// whatever added it, so an operator's alias joins as a merge's does.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub aliases: Vec<String>,
     /// The account this registry entry was merged into (the vault's
