@@ -424,6 +424,22 @@ class Registration:
             return f"it is reviewed by {self.reviewed_by or 'no one'}, who is its session, its manager or its registrant"
         return None
 
+    def landing_problem(self, sha: str, now: float, require_review: bool) -> str | None:
+        """Why the queue may not land ``sha`` for this registration now, or None.
+
+        With review required, ``review_problem``. In the transition
+        (``--no-require-review``) a binding is still a guard: only the bound
+        sha lands, even after its review expired (the expiry matters only when
+        review is required); a registration with no binding lands any tip.
+        """
+
+        if require_review:
+            return self.review_problem(sha, now)
+        if self.reviewed_sha and sha != self.reviewed_sha:
+            return (f"its tip {sha[:12]} is not the bound {self.reviewed_sha[:12]} (reviewed by "
+                    f"{self.reviewed_by or '?'}); a binding guards even while review is not required")
+        return None
+
     def problem(self) -> str | None:
         """What makes this record unusable (#492, #502): a field of the wrong type or form, or None."""
 
@@ -2200,26 +2216,26 @@ class Queue:
                 continue
             # The tip as the queue last saw it, for ``registrations`` (#492).
             self.state.setdefault("tips", {})[reg.branch] = {"sha": sha, "at": now}
-            if self.c.require_review:
-                # Only the reviewed sha lands (#492). Any other tip waits,
-                # neither merged nor bounced, until a review names it.
-                unreviewed = reg.review_problem(sha, now)
-                if unreviewed is not None:
-                    waiting[reg.branch] = sha
-                    if self.state.setdefault("unreviewed_seen", {}).get(reg.branch) != sha:
-                        self.state["unreviewed_seen"][reg.branch] = sha
-                        self.metrics["landing_unreviewed_total"] += 1
-                        self.log(f"{reg.branch}@{sha[:12]} waits for a review: {unreviewed}")
-                    # Once per tip, delivered: the session (and its manager) learn
-                    # why nothing happens; an undelivered notice is sent again.
-                    if self.state.setdefault("unreviewed", {}).get(reg.branch) != sha and self._send(reg.session, _typed(
-                            f"landing queue: {reg.branch} @ {sha[:12]} waits for a review and does not land: "
-                            f"{unreviewed}. A reviewer other than this session and its registrant "
-                            f"({reg.registrant()}) runs: python3 scripts/land_queue.py review --branch {reg.branch} "
-                            f"--sha {sha} --reviewer <their handle>"), f"review wait of {reg.branch}@{sha[:12]}",
-                            "unreviewed", sha, manager=reg.manager):
-                        self.state["unreviewed"][reg.branch] = sha
-                    continue
+            # Only the reviewed sha lands (#492); in the transition only a bound
+            # one, if any is bound. Any other tip waits, neither merged nor
+            # bounced, until a review names it.
+            unreviewed = reg.landing_problem(sha, now, self.c.require_review)
+            if unreviewed is not None:
+                waiting[reg.branch] = sha
+                if self.state.setdefault("unreviewed_seen", {}).get(reg.branch) != sha:
+                    self.state["unreviewed_seen"][reg.branch] = sha
+                    self.metrics["landing_unreviewed_total"] += 1
+                    self.log(f"{reg.branch}@{sha[:12]} waits for a review: {unreviewed}")
+                # Once per tip, delivered: the session (and its manager) learn
+                # why nothing happens; an undelivered notice is sent again.
+                if self.state.setdefault("unreviewed", {}).get(reg.branch) != sha and self._send(reg.session, _typed(
+                        f"landing queue: {reg.branch} @ {sha[:12]} waits for a review and does not land: "
+                        f"{unreviewed}. A reviewer other than this session and its registrant "
+                        f"({reg.registrant()}) runs: python3 scripts/land_queue.py review --branch {reg.branch} "
+                        f"--sha {sha} --reviewer <their handle>"), f"review wait of {reg.branch}@{sha[:12]}",
+                        "unreviewed", sha, manager=reg.manager):
+                    self.state["unreviewed"][reg.branch] = sha
+                continue
             seen = self.state["seen"].get(reg.branch)
             first_seen = seen["first_seen"] if seen and seen["sha"] == sha else now
             self.state["seen"][reg.branch] = {"sha": sha, "first_seen": first_seen}
@@ -2534,7 +2550,7 @@ class Queue:
                 gone.append((cand, "its registration is gone or not active"))
             elif reg.session != cand.session:
                 gone.append((cand, f"its registration is now session {reg.session}'s"))
-            elif self.c.require_review and (why := reg.review_problem(cand.sha, now)) is not None:
+            elif (why := reg.landing_problem(cand.sha, now, self.c.require_review)) is not None:
                 gone.append((cand, why))
         return gone
 
@@ -4078,6 +4094,18 @@ def _utc(epoch: float) -> str:
     return _dt.datetime.fromtimestamp(epoch, _dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _lease_fields(store: Store) -> dict[str, str] | None:
+    """The fields of the queue's lease in ``store``'s remote (§4), or None when no instance holds it."""
+
+    ref = f"refs/landing/{store.repo}/lease"
+    listed = git(store.path, "ls-remote", "--", store.remote, ref).stdout.split()
+    if not listed:
+        return None
+    git(store.path, "fetch", "-q", store.remote, f"+{ref}:{ref}")
+    body = git_out(store.path, "log", "-1", "--format=%B", listed[0])
+    return dict(line.split("=", 1) for line in body.splitlines() if "=" in line)
+
+
 def queue_health(store: Store, now: float, stale_seconds: float = Config.lease_stale_seconds) -> list[str]:
     """The queue's own health, as its lease publishes it in ``store``'s remote (§4).
 
@@ -4087,15 +4115,11 @@ def queue_health(store: Store, now: float, stale_seconds: float = Config.lease_s
     depth it last measured, and the last landing in the registry.
     """
 
-    ref = f"refs/landing/{store.repo}/lease"
-    listed = git(store.path, "ls-remote", "--", store.remote, ref).stdout.split()
+    fields = _lease_fields(store)
     lines: list[str] = []
-    if not listed:
+    if fields is None:
         lines.append("landing queue: no queue instance holds the lease (none is running, or the last one stopped cleanly)")
     else:
-        git(store.path, "fetch", "-q", store.remote, f"+{ref}:{ref}")
-        body = git_out(store.path, "log", "-1", "--format=%B", listed[0])
-        fields = dict(line.split("=", 1) for line in body.splitlines() if "=" in line)
         host, _, pid = fields.get("holder", "unknown").rpartition(":")
         where = f"gate host {host} (pid {pid})" if host else f"holder {fields.get('holder', 'unknown')}"
         unit, level = fields.get("unit"), fields.get("level")
@@ -4305,7 +4329,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"registered {reg.repo} {reg.branch} -> {reg.session}" + (f" (manager {reg.manager})" if reg.manager else "")
                   + (f", taken over from {reg.taken_over_from}" if args.takeover and reg.taken_over_from else "")
                   + (f"; reviewed {reg.reviewed_sha[:12]} by {reg.reviewed_by}" if reg.reviewed_sha else
-                     "; nothing lands until a reviewer binds a sha (`land_queue.py review`)"))
+                     "; no review bound: lands only once a reviewer binds a sha (`land_queue.py review`) "
+                     "while the queue requires reviews (land-status shows the mode)"))
             # A warning, not a refusal: a manager may register from its own
             # checkout, not the one the session pushes from.
             for problem in push_setup_problems(Path.cwd()):
@@ -4349,6 +4374,15 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"land-queue: not expired (not active, or no longer stale): {', '.join(missing)}", file=sys.stderr)
         elif args.command == "status":
             store.refresh()
+            lease: list[dict[str, str] | None] = []
+
+            def review_off() -> bool:
+                # Whether the running queue says review is off (its lease's
+                # review=off), read once and only for a branch with no binding.
+                if not lease:
+                    lease.append(_lease_fields(store))
+                return (lease[0] or {}).get("review") == "off"
+
             if not args.branch:
                 for line in queue_health(store, time.time()):
                     print(line)
@@ -4361,7 +4395,9 @@ def main(argv: list[str] | None = None) -> int:
                     expires = _parse_iso(reg.review_expires)
                     print(f"  review: {reg.reviewed_sha[:12]} by {reg.reviewed_by}, "
                           + ("EXPIRED" if expires is None or expires <= time.time() else f"until {reg.review_expires}")
-                          if reg.reviewed_sha else "  review: none; nothing of this branch lands until one is bound")
+                          if reg.reviewed_sha else "  review: none; " + (
+                              "lands without a review (transition)" if review_off() else
+                              "nothing of this branch lands until one is bound"))
                 where = store.root / "bounces" / reg.branch
                 bounces = [] if store.through_symlink(where) or not where.is_dir() else sorted(
                     (p for p in where.glob("*.toml") if not p.is_symlink() and p.is_file()), key=lambda p: p.stat().st_mtime)

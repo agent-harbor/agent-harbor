@@ -177,6 +177,20 @@ review revoked meanwhile, a takeover, or a closed or expired registration
 takes the candidate out, and the rest land without it. Review is required by
 default; `run --no-require-review` turns it off for the transition, and the
 queue logs it at start and `land-status` shows "REVIEW NOT REQUIRED".
+In that mode a registration with no binding lands its tip as before, but a
+binding is still a guard: where a reviewer bound sha X, only X lands, and
+any other tip waits exactly as an unreviewed tip does when review is
+required (told once, listed as "waiting for a review", neither merged nor
+bounced). A binding guards even after its review expired, and X itself
+still lands then: the expiry matters only when review is required. A
+binding dropped (by a takeover or a re-activation) is no binding. Both the
+round's collection and the re-check before each push apply this rule.
+`register` does not know the queue's mode, so a registration with no
+binding is reported as "no review bound: lands only once a reviewer binds a
+sha while the queue requires reviews (land-status shows the mode)";
+`land-status` prints, for such a branch, "review: none; lands without a
+review (transition)" when the lease says review is off, and "review: none;
+nothing of this branch lands until one is bound" otherwise.
 Deploying it: every existing registration has no review, so nothing lands
 until a reviewer binds one per branch (`registrations --stale` lists them).
 A registration of another session's active branch, or one that replaces its

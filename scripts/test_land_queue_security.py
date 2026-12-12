@@ -47,6 +47,16 @@ step by someone else; registrations are not silently taken over.
   test_expire_rechecks_staleness_inside_the_store_write
     - ``expire_registrations`` ignores ``only``.
 
+#492 (Transition492Tests): with --no-require-review a binding still guards.
+  test_a_tip_off_the_binding_waits_in_the_transition
+  test_an_expired_binding_still_guards_and_its_sha_still_lands
+    - ``landing_problem`` ignores the binding when review is not required.
+  test_a_binding_moved_to_another_sha_before_the_push_drops_the_candidate
+    - the ``landing_problem`` check removed from the re-check before the push.
+  test_the_bound_tip_and_an_unbound_tip_land_in_the_transition
+    - (control) ``landing_problem`` applies the expiry or requires a binding
+      when review is not required; the register and status wording.
+
 #492 (Revoke492Tests): a review revoked after the merge or during a retry.
   test_a_review_revoked_after_the_merge_is_not_pushed
   test_a_review_revoked_during_a_lost_race_leaves_the_retry
@@ -441,6 +451,80 @@ class Review492Tests(SecurityHarness):
         self.assertEqual(expired, ["unreviewed"])
         store.refresh()
         self.assertEqual(store.registration("reviewed").state, "active")
+
+
+class Transition492Tests(SecurityHarness):
+    """#492 in the transition (``--no-require-review``): a binding still guards; an unbound tip lands."""
+
+    def queue(self, **overrides) -> lq.Queue:
+        return self.make_queue(require_review=False, remote_notify=None, **overrides)
+
+    def cli(self, *argv: str) -> str:
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(lq.main([*argv, "--store", str(self.manager_store.path)]), 0)
+        return out.getvalue()
+
+    def test_a_tip_off_the_binding_waits_in_the_transition(self) -> None:
+        s = self.session("feat")
+        self.push(s, ("a.rs", "fn a\n"))  # bound
+        rework = self.push(s, ("b.rs", "fn b\n"), reviewed=False)
+        q = self.queue()
+        self.assertFalse(q.step())
+        q.step()
+        self.assertEqual(self.agents(), self.base, "neither the tip nor the bound ancestor lands")
+        self.assertIsNone(self.bounce("feat", rework), "it waits; it is not bounced")
+        self.assertEqual(self.gate_log(), [])
+        self.assertEqual(q.state["waiting_for_review"], {"feat": rework})
+        told = [m for m in self.sent("host-feat:feat@mgr") if "waits for a review" in m]
+        self.assertEqual(len(told), 1, "once per tip")
+        self.review("feat", rework)
+        self.assertTrue(q.step())
+        self.assertEqual(self.landed_snapshots(self.base), [rework])
+
+    def test_the_bound_tip_and_an_unbound_tip_land_in_the_transition(self) -> None:
+        bound = self.push(self.session("bound"), ("a.rs", "fn a\n"))
+        free = self.push(self.session("free"), ("b.rs", "fn b\n"), reviewed=False)
+        q = self.queue(use_lease=True)
+        self.assertTrue(q.step())
+        self.assertEqual(sorted(self.landed_snapshots(self.base)), sorted([bound, free]))
+        self.assertEqual(q.state["waiting_for_review"], {})
+        self.assertIn("review: none; lands without a review (transition)", self.cli("status", "--branch", "free"))
+        registered = self.cli("register", "--branch", "other", "--session", "host-o:o@mgr", "--unverified")
+        self.assertNotIn("nothing lands until", registered)
+        self.assertIn("while the queue requires reviews", registered)
+
+    def test_an_expired_binding_still_guards_and_its_sha_still_lands(self) -> None:
+        s = self.session("feat")
+        bound = self.push(s, ("a.rs", "fn a\n"), reviewed=False)
+        lq.review(self.manager_store, "feat", bound, "host-boss:reviewer", "reviewer@test", now=time.time() - 7200, ttl=3600)
+        q = self.queue()
+        self.assertTrue(q.step())
+        self.assertEqual(self.landed_snapshots(self.base), [bound], "the bound sha lands after its review expired")
+        later = self.push(s, ("b.rs", "fn b\n"), reviewed=False)
+        q.step()
+        self.assertEqual(self.landed_snapshots(self.base), [bound], "another tip waits")
+        self.assertEqual(q.state["waiting_for_review"], {"feat": later})
+        self.assertIsNone(self.bounce("feat", later))
+
+    def test_a_binding_moved_to_another_sha_before_the_push_drops_the_candidate(self) -> None:
+        keep = self.push(self.session("keep"), ("keep.rs", "fn keep\n"))
+        gone = self.push(self.session("gone"), ("gone.rs", "fn gone\n"))
+        original = lq.Queue.merge_batch
+
+        def merge_batch(queue: lq.Queue, base_: str, candidates):
+            result = original(queue, base_, candidates)
+            if any(c.branch == "gone" for c in candidates):
+                lq.review(self.manager_store, "gone", "a" * 40, "host-boss:reviewer", "reviewer@test")
+            return result
+
+        q = self.queue()
+        with mock.patch.object(lq.Queue, "merge_batch", merge_batch):
+            q.step()
+        self.assertEqual(self.landed_snapshots(self.base), [keep], "the other candidate lands without it")
+        self.assertNotIn(gone, self.landed_snapshots(self.base))
+        self.assertIsNone(self.bounce("gone", gone), "it waits for a review of its tip")
+        self.assertNotIn("queue_error", q.state)
 
 
 class Batch492Tests(SecurityHarness):
@@ -1042,7 +1126,7 @@ class Submodule508Tests(SecurityHarness):
         self.assertEqual(self.landed_snapshots(self.base), [sha])
 
 
-CLASSES = (Review492Tests, Revoke492Tests, MergeTree492Tests, Records492Tests, Batch492Tests, Hook493Tests, Store502Tests,
+CLASSES = (Review492Tests, Transition492Tests, Revoke492Tests, MergeTree492Tests, Records492Tests, Batch492Tests, Hook493Tests, Store502Tests,
            Lease503Tests, Notice505Tests, Protected506Tests, Mode507Tests, Shallow507Tests, Submodule508Tests)
 
 
