@@ -12,6 +12,7 @@
 import { createMemo, createSignal } from 'solid-js';
 
 import type { VoiceCallRecord, VoiceUrgentMark } from '@agent-harbor/rest-client';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 
 import {
   createBrowseShellVM,
@@ -62,7 +63,7 @@ export function createCallsPageVM(services: CallsPageServices, opts: CallsPageOp
       await services.records.mark(id, value);
       setRecords(all => all.map(r => (r.recordId === id ? { ...r, urgentMark: value } : r)));
     } catch {
-      setMarkError('The mark was not saved. Answer again to retry.');
+      setMarkError(format(t`The mark was not saved. Answer again to retry.`));
     } finally {
       setMarking(undefined);
     }

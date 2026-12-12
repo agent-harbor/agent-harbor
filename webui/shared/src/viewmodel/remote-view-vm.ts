@@ -26,6 +26,8 @@
 
 import type { RemoteViewStatusResponse } from '@agent-harbor/rest-client';
 
+import { format, t, tn } from '../l10n';
+
 // =============================================================================
 // Types
 // =============================================================================
@@ -65,12 +67,12 @@ export function isRemoteViewActive(status?: RemoteViewStatusResponse): boolean {
  */
 export function getRemoteViewStatusLabel(status?: RemoteViewStatusResponse): string {
   if (isRemoteViewActive(status)) {
-    return 'Connected';
+    return format(t({ ctx: 'remote view status' })`Connected`);
   }
   if (status?.active) {
-    return 'Starting…';
+    return format(t({ ctx: 'remote view status' })`Starting…`);
   }
-  return 'Inactive';
+  return format(t({ ctx: 'remote view status' })`Inactive`);
 }
 
 /**
@@ -100,7 +102,16 @@ export function getRemoteViewStatusColor(status?: RemoteViewStatusResponse): Rem
 export function getRemoteViewViewerSummary(status?: RemoteViewStatusResponse): string {
   const count = status?.viewerCount ?? 0;
   if (count <= 0) {
-    return 'No viewers';
+    return format(t`No viewers`);
   }
-  return count === 1 ? '1 viewer' : `${count} viewers`;
+  return format(
+    tn(
+      '{$count} viewer',
+      '{$count} viewers',
+      { count },
+      {
+        comment: 'count: people watching the remote desktop view',
+      },
+    ),
+  );
 }

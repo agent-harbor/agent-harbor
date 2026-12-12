@@ -8,6 +8,8 @@
 
 import { Title } from '@solidjs/meta';
 
+import { format, t } from '@agent-harbor/webui-shared/l10n';
+
 import { LlmTrafficPanel } from '../../components/llm-traffic/LlmTrafficPanel';
 import type { LlmTrafficPageVM } from '../../viewmodel/llm-traffic-page-vm';
 
@@ -18,7 +20,7 @@ export function LlmTrafficPageView(props: {
 }) {
   return (
     <>
-      <Title>LLM Traffic</Title>
+      <Title>{format(t`LLM Traffic`)}</Title>
       <LlmTrafficPanel vm={props.vm} onGui={props.onGui} />
     </>
   );

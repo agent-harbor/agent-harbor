@@ -2538,6 +2538,10 @@ pub(crate) struct FeedbackResponseRequest<'a> {
     pub(crate) response_json: String,
     pub(crate) response_comment: Option<String>,
     pub(crate) responder_user_id: Option<String>,
+    /// Who answered: [`SessionDeliverer::Human`] for a person's answer,
+    /// [`SessionDeliverer::Manager`] for the Manager's answer to an async
+    /// request (q7), recorded on the delivery and in the session's history.
+    pub(crate) deliverer: SessionDeliverer,
 }
 
 /// Complete request consumed by the common durable-delivery implementation.
@@ -2740,7 +2744,12 @@ pub(crate) async fn deliver_feedback_response(
         response_json,
         response_comment,
         responder_user_id,
+        deliverer,
     } = request;
+    let history_actor = match deliverer {
+        SessionDeliverer::Manager => "manager",
+        _ => "user",
+    };
     deliver_to_session_as_inner(
         session_store,
         controller,
@@ -2749,7 +2758,7 @@ pub(crate) async fn deliver_feedback_response(
             session_id,
             liveness_status,
             message,
-            deliverer: SessionDeliverer::Human,
+            deliverer,
             from: None,
             context_events: vec![response_event],
             completion: SessionDeliveryCompletion::Feedback {
@@ -2760,7 +2769,7 @@ pub(crate) async fn deliver_feedback_response(
             },
             operation_id_override: None,
             idempotency_key_override: None,
-            history_actor: "user",
+            history_actor,
         },
     )
     .await
@@ -5104,6 +5113,7 @@ mod tests {
                 response_json: r#"{"text":"yes"}"#.to_string(),
                 response_comment: Some("because".to_string()),
                 responder_user_id: Some("user-42".to_string()),
+                deliverer: SessionDeliverer::Human,
             },
         )
         .await;
@@ -5404,6 +5414,7 @@ mod tests {
                 response_json: r#"{"text":"yes"}"#.to_string(),
                 response_comment: None,
                 responder_user_id: None,
+                deliverer: SessionDeliverer::Human,
             },
         )
         .await;
@@ -5506,6 +5517,7 @@ mod tests {
                 response_json: r#"{"text":"yes"}"#.to_string(),
                 response_comment: None,
                 responder_user_id: None,
+                deliverer: SessionDeliverer::Human,
             },
         )
         .await;
@@ -7223,6 +7235,7 @@ mod tests {
                     response_json: r#"{"text":"yes"}"#.to_string(),
                     response_comment: None,
                     responder_user_id: Some("user-42".to_string()),
+                    deliverer: SessionDeliverer::Human,
                 },
             )
             .await;

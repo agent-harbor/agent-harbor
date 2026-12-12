@@ -278,4 +278,77 @@ describe('createStickToBottom', () => {
       t.dispose();
     });
   });
+
+  // ds-composer-grow: the composer under the feed grows upwards, so the feed
+  // gets shorter, and its bottom line stays at its bottom edge.
+  describe('when the feed itself gets shorter or taller', () => {
+    function resizable() {
+      const observers: Array<() => void> = [];
+      const saved = globalThis.ResizeObserver;
+      globalThis.ResizeObserver = class {
+        constructor(private readonly callback: () => void) {}
+        observe() {
+          observers.push(() => this.callback());
+        }
+        unobserve() {}
+        disconnect() {}
+      } as unknown as typeof ResizeObserver;
+      const el = document.createElement('div');
+      let viewport = 400;
+      let top = 600;
+      Object.defineProperty(el, 'scrollHeight', { get: () => 1000 });
+      Object.defineProperty(el, 'clientHeight', { get: () => viewport });
+      Object.defineProperty(el, 'scrollTop', {
+        get: () => top,
+        set: (value: number) => (top = Math.max(0, Math.min(value, 1000 - viewport))),
+      });
+      el.scrollTo = ((opts: ScrollToOptions) =>
+        (el.scrollTop = opts.top ?? top)) as typeof el.scrollTo;
+      document.body.appendChild(el);
+      return {
+        el,
+        resize: (to: number) => {
+          viewport = to;
+          observers.forEach(notify => notify());
+        },
+        restore: () => {
+          globalThis.ResizeObserver = saved;
+          el.remove();
+        },
+      };
+    }
+
+    it('following, the newest line stays in view', () => {
+      const f = resizable();
+      createRoot(dispose => {
+        const stick = createStickToBottom();
+        const detach = stick.attach(f.el);
+        f.resize(340);
+        expect(f.el.scrollTop).toBe(1000 - 340);
+        f.resize(400);
+        expect(f.el.scrollTop).toBe(600);
+        detach();
+        dispose();
+      });
+      f.restore();
+    });
+
+    it('not following, the line at the bottom edge stays there', () => {
+      const f = resizable();
+      createRoot(dispose => {
+        const stick = createStickToBottom();
+        const detach = stick.attach(f.el);
+        stick.pause();
+        f.el.scrollTop = 300;
+        f.resize(340);
+        expect(f.el.scrollTop).toBe(360);
+        f.resize(400);
+        expect(f.el.scrollTop).toBe(300);
+        expect(stick.following()).toBe(false);
+        detach();
+        dispose();
+      });
+      f.restore();
+    });
+  });
 });

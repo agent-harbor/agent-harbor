@@ -3,28 +3,28 @@ source: crates/ah-tui/tests/agent_activity/code_block.rs
 expression: snapshot
 ---
 ╔════════════════════════════════════════════════════════════════════════════════╗
-║ Agent Activity  code-js-snap                                                   ║
+║ Agent Activity  code-js-snap  · Everything                                     ║
+║                                                                                ║
+║                                                                                ║
+║                                                                                ║
+║                                                                                ║
+║                                                                                ║
+║   THOUGHT The JavaScript implementation:                                       ║
+║                                                                                ║
+║       javascript                                               ❐               ║
+║       const add = (a, b) => a + b;                                             ║
+║       console.log(add(2, 3)); // 5                                             ║
+║                                                                                ║
+║     Using arrow function syntax.                                               ║
 ║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║
-║     ╭─────────╮                                          ╭───┬───┬───────╮     ║
-║   ╭─┤ THOUGHT ├──────────────────────────────────────────┤ ❐ │ ▼ │ --:-- ├─╮   ║
-║   │ ╰─────────╯                                          ╰───┴───┴───────╯ │   ║
-║   │ The JavaScript implementation:                                         │   ║
-║   │                                                                        │   ║
-║   │   javascript                                               ❐           │   ║
-║   │   const add = (a, b) => a + b;                                         │   ║
-║   │   console.log(add(2, 3)); // 5                                         │   ║
-║   │                                                                        │   ║
-║   │ Using arrow function syntax.                                           │   ║
-║   ╰────────────────────────────────────────────────────────────────────────╯   ║
 ║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║
-║                                                                                ║
-║ ? All shortcuts         0 halts prevented • 0 changes recorded · 0 MB          ║
+║ ? All shortcuts                  0 halts prevented • 0 changes recorded · 0 MB ║
 ╚════════════════════════════════════════════════════════════════════════════════╝

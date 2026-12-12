@@ -39,3 +39,25 @@
   whose branch leaves both failures unchanged. The first looks like a usage
   sidebar section order that differs between the route and the story; the
   second like the recorded session the test reads lacking a model field.
+
+* Also observed (2026-12-12)
+
+  On =agents= after =8de18c45f7bc= (branch mq3-q11-c-sessionless-task-page with its change stashed),
+  =npx vitest run= of the three files in =webui/app= reports =Tests 6 failed | 42 passed (48)=:
+
+  - =task-details-parity.test.tsx= ›
+    =wta_areq7_task_details_route_and_story_have_equal_structure= still fails; the first
+    difference is now at line 359.
+  - =task-details-top-bar.test.tsx= › "marks the agent's turns with its model by name, the full
+    id in the tooltip" still fails (=expected [] to include 'GPT 5.1 Codex'=).
+  - New: three tests of =task-details-per-session-viewers.test.tsx= fail:
+    - "a hidden terminal is not an active viewer (TSIZE) › stops counting the Manager's kept
+      terminal while it is hidden, and on a hidden page";
+    - "the column's Manager views beside the asker's viewer in the form (TDP-AREQ26) › shows the
+      Manager's own terminal and traffic, one …";
+    - the same block's "takes the Manager's terminal down when its session …".
+  - Flaky: =task-details-top-bar.test.tsx= › "drops the search hits under the box, sessions and
+    the workspace documents, no modal" failed in this run and passed in the run just before it.
+
+  The checkout's =node_modules= first lacked =messageformat=, added to =webui/shared= by the l10n
+  work. Until =yarn install= ran, every page test failed to import =../shared/src/l10n/localizer.ts=.

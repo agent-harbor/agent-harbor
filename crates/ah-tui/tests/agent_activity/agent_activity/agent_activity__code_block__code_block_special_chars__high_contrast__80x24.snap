@@ -3,28 +3,28 @@ source: crates/ah-tui/tests/agent_activity/code_block.rs
 expression: snapshot
 ---
 ╔════════════════════════════════════════════════════════════════════════════════╗
-║ Agent Activity  code-special-snap                                              ║
+║ Agent Activity  code-special-snap  · Everything                                ║
+║                                                                                ║
+║                                                                                ║
+║                                                                                ║
+║                                                                                ║
+║                                                                                ║
+║   THOUGHT Code with special chars:                                             ║
+║                                                                                ║
+║       rust                                               ❐                     ║
+║       fn special() {                                                           ║
+║           let s = "<>&\"'";                                                    ║
+║           let n = 42 < 100 && 50 > 10;                                         ║
+║           println!("{}", s);                                                   ║
+║       }                                                                        ║
+║                                                                                ║
+║     Handles HTML entities.                                                     ║
 ║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║
-║     ╭─────────╮                                          ╭───┬───┬───────╮     ║
-║   ╭─┤ THOUGHT ├──────────────────────────────────────────┤ ❐ │ ▼ │ --:-- ├─╮   ║
-║   │ ╰─────────╯                                          ╰───┴───┴───────╯ │   ║
-║   │ Code with special chars:                                               │   ║
-║   │                                                                        │   ║
-║   │   rust                                               ❐                 │   ║
-║   │   fn special() {                                                       │   ║
-║   │       let s = "<>&\"'";                                                │   ║
-║   │       let n = 42 < 100 && 50 > 10;                                     │   ║
-║   │       println!("{}", s);                                               │   ║
-║   │   }                                                                    │   ║
-║   │                                                                        │   ║
-║   ╰────────────────────────────────────────────────────────────────────────╯   ║
 ║                                                                                ║
-║                                                                                ║
-║                                                                                ║
-║ ? All shortcuts         0 halts prevented • 0 changes recorded · 0 MB          ║
+║ ? All shortcuts                  0 halts prevented • 0 changes recorded · 0 MB ║
 ╚════════════════════════════════════════════════════════════════════════════════╝

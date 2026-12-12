@@ -18,6 +18,8 @@ import {
   type Interval,
 } from '@agent-harbor/webui-shared/viewmodel/activity-strip-vm';
 
+import { format, t } from '@agent-harbor/webui-shared/l10n';
+
 import type { SessionTimelineResponse } from './api';
 
 type SessionMoment = SessionTimelineResponse['moments'][number];
@@ -51,6 +53,16 @@ function orchestrationKind(moment: SessionMoment): string | null {
   return moment.label.match(/^Orchestration\s+(\S+)/i)?.[1]?.toLowerCase() ?? null;
 }
 
+/** A sub-agent's start, with the description the agent gave it when there is one. */
+function subAgentLabel(description: string | null | undefined): string {
+  if (!description) return format(t`Sub-agent started`);
+  return format(
+    t({
+      comment: 'description: what the agent said the sub-agent does, verbatim',
+    })`Sub-agent started: ${description}`,
+  );
+}
+
 const WAIT_KINDS = new Set(['agent_question', 'session_awaiting_input']);
 
 export function buildActivityStripInput(
@@ -66,7 +78,7 @@ export function buildActivityStripInput(
       id: 'session-started',
       kind: 'session_started',
       tMs: source.startMs,
-      label: 'Session started',
+      label: format(t`Session started`),
       ...(sessionId ? { sessionId } : {}),
     },
   ];
@@ -88,7 +100,7 @@ export function buildActivityStripInput(
           id: moment.id,
           kind: 'question',
           tMs,
-          label: moment.description ?? 'The agent asked a question',
+          label: moment.description ?? format(t`The agent asked a question`),
           questionId: moment.id,
         });
       }
@@ -100,19 +112,22 @@ export function buildActivityStripInput(
         id: moment.id,
         kind: 'compaction',
         tMs,
-        label: 'Conversation compacted',
+        label: format(t`Conversation compacted`),
         compactionId: moment.id,
       });
     } else if (kind?.startsWith('commit')) {
-      events.push({ id: moment.id, kind: 'commit', tMs, label: moment.description ?? 'Commit' });
+      events.push({
+        id: moment.id,
+        kind: 'commit',
+        tMs,
+        label: moment.description ?? format(t({ ctx: 'noun' })`Commit`),
+      });
     } else if (kind?.startsWith('sub_agent')) {
       events.push({
         id: moment.id,
         kind: 'sub_agent_started',
         tMs,
-        label: moment.description
-          ? `Sub-agent started: ${moment.description}`
-          : 'Sub-agent started',
+        label: subAgentLabel(moment.description),
       });
     } else if (snapshotId) {
       events.push({
@@ -131,7 +146,7 @@ export function buildActivityStripInput(
       id: 'session-ended',
       kind: 'session_ended',
       tMs: source.endMs,
-      label: 'Session ended',
+      label: format(t`Session ended`),
     });
   }
 

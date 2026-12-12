@@ -232,6 +232,7 @@ __metadata:
     "@agent-harbor/rest-client": "workspace:*"
     "@agent-harbor/sse-client": "workspace:*"
     "@eslint/js": "npm:^9.36.0"
+    "@fluent/langneg": "npm:^0.7"
     "@types/node": "npm:^24.10.1"
     "@typescript-eslint/eslint-plugin": "npm:^8.44.0"
     "@typescript-eslint/parser": "npm:^8.44.0"
@@ -240,6 +241,8 @@ __metadata:
     eslint-config-prettier: "npm:^10.1.8"
     eslint-plugin-prettier: "npm:^5.5.4"
     knip: "npm:^5.64.1"
+    magic-string: "npm:^0.30.21"
+    messageformat: "npm:^4"
     prettier: "npm:3.6.2"
     prettier-plugin-tailwindcss: "npm:^0.6.14"
     shiki: "npm:^3.0.0"
@@ -3657,6 +3660,13 @@ __metadata:
   version: 0.2.10
   resolution: "@floating-ui/utils@npm:0.2.10"
   checksum: 10c0/e9bc2a1730ede1ee25843937e911ab6e846a733a4488623cd353f94721b05ec2c9ec6437613a2ac9379a94c2fd40c797a2ba6fa1df2716f5ce4aa6ddb1cf9ea4
+  languageName: node
+  linkType: hard
+
+"@fluent/langneg@npm:^0.7":
+  version: 0.7.0
+  resolution: "@fluent/langneg@npm:0.7.0"
+  checksum: 10c0/081f8fb3f11cecae91647e8dfd70966fdcd93b1ca531eb4dc36cf867d33f8e4196f5fe2e9d0d3ada163d6cf810aef98c781fbdcff218a1c7fc83106162425ab2
   languageName: node
   linkType: hard
 
@@ -21477,6 +21487,13 @@ __metadata:
     ts-dedent: "npm:^2.2.0"
     uuid: "npm:^11.1.0"
   checksum: 10c0/00969b96171f1f11cf897df205d932237a6303041d9519b82bd727cfca43507b54cbf28dfb951aa7ff5e6129607f2297703a464361fc95942db9364c579da9f3
+  languageName: node
+  linkType: hard
+
+"messageformat@npm:^4":
+  version: 4.1.0
+  resolution: "messageformat@npm:4.1.0"
+  checksum: 10c0/2a80b1f38cef1cb0b6aa678b08ecdc9affbb1e93d60623c4a78c6396f058c9dd318e0ccf2a15965f02244b8f62bacaf0f217631b095da3ea692abd132435ab52
   languageName: node
   linkType: hard
 

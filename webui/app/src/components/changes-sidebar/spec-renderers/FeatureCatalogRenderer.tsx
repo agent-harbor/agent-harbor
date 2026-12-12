@@ -26,6 +26,7 @@ import { createCatalogEditor } from './catalog-edits';
 import { catalogInput } from './catalog-source';
 import type { SpecRenderContext } from './registry';
 import { SpecProse } from './SpecProse';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 
 const PRECISION_KEY = 'ah.feature-catalog.precision:';
 
@@ -49,8 +50,11 @@ function storePrecision(dir: string, p: PriorityPrecision): void {
 /** `specs/Collab/features` → "Collab". */
 export function catalogTitle(dir: string): string {
   const parts = dir.split('/').filter(Boolean);
-  const project = parts.length >= 2 ? parts[parts.length - 2] : undefined;
-  return project && project !== 'specs' ? `${project.replace(/[-_]+/g, ' ')} features` : 'Features';
+  const directory = parts.length >= 2 ? parts[parts.length - 2] : undefined;
+  if (!directory || directory === 'specs') return format(t({ ctx: 'feature catalog' })`Features`);
+  // The project's directory name, as words.
+  const project = directory.replace(/[-_]+/g, ' ');
+  return format(t({ comment: 'project: a project name' })`${project} features`);
 }
 
 export function FeatureCatalogRenderer(props: { ctx: SpecRenderContext }): JSX.Element {

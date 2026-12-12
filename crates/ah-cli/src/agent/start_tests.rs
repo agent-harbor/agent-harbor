@@ -7428,6 +7428,7 @@ fn agent_home_credential_paths_for_agy_and_unchanged_for_other_agents() {
         (AgentSoftware::Grok, ".grok/auth.json"),
         (AgentSoftware::Gemini, ".credentials/gemini.json"),
         (AgentSoftware::Goose, ".credentials/goose.json"),
+        (AgentSoftware::Muse, ".config/muse/auth.json"),
     ] {
         assert_eq!(
             AgentStartArgs::agent_home_credential_relative_path(agent),
@@ -7439,6 +7440,83 @@ fn agent_home_credential_paths_for_agy_and_unchanged_for_other_agents() {
             "{agent:?} must not gain a mirror"
         );
     }
+}
+
+/// SAC-M15 (CRED-AREQ14): Muse's projection target is the adapter's own
+/// credential path, the file wraps the stored Meta entry and unwraps to it,
+/// a logged-out or foreign file is never re-imported, and a launch never
+/// reads the operator's own Muse login.
+#[test]
+#[serial_test::parallel(env)]
+fn muse_projection_wraps_the_stored_entry_in_muses_document() {
+    let _log = create_test_log("muse-projection-document");
+    assert_eq!(
+        vec![AgentStartArgs::agent_home_credential_relative_path(
+            AgentSoftware::Muse
+        )],
+        ah_agents::muse::credential_paths()
+    );
+    let entry = serde_json::json!({"api_key": "k"});
+    let file = AgentStartArgs::agent_home_file_from_stored(AgentSoftware::Muse, &entry)
+        .expect("Muse's file is a document of its own");
+    assert_eq!(
+        file,
+        serde_json::json!({"schema_version": 1, "providers": {"meta": {"api_key": "k"}}})
+    );
+    assert_eq!(
+        AgentStartArgs::stored_from_agent_home_file(
+            AgentSoftware::Muse,
+            file,
+            Path::new("auth.json")
+        ),
+        Some(entry.clone())
+    );
+    for unusable in [
+        serde_json::json!({"schema_version": 1, "providers": {}}),
+        serde_json::json!({"schema_version": 2, "providers": {"meta": {"api_key": "k"}}}),
+        serde_json::json!({"api_key": "k"}),
+    ] {
+        assert_eq!(
+            AgentStartArgs::stored_from_agent_home_file(
+                AgentSoftware::Muse,
+                unusable.clone(),
+                Path::new("auth.json")
+            ),
+            None,
+            "{unusable}"
+        );
+    }
+    // Other agents' files are their stored payloads.
+    assert!(AgentStartArgs::agent_home_file_from_stored(AgentSoftware::Grok, &entry).is_none());
+    assert_eq!(
+        AgentStartArgs::stored_from_agent_home_file(
+            AgentSoftware::Grok,
+            entry.clone(),
+            Path::new("auth.json")
+        ),
+        Some(entry)
+    );
+    assert!(
+        AgentStartArgs::external_host_credential_candidate_paths(AgentSoftware::Muse).is_empty()
+    );
+    // An API-key account never takes a login from its home, nor the reverse.
+    let login = serde_json::json!({"mechanism": "oauth", "obtained_via": "x", "access_token": "a"});
+    let key = serde_json::json!({"api_key": "k"});
+    assert!(!AgentStartArgs::credential_shapes_compatible(
+        AgentSoftware::Muse,
+        &key,
+        &login
+    ));
+    assert!(!AgentStartArgs::credential_shapes_compatible(
+        AgentSoftware::Muse,
+        &login,
+        &key
+    ));
+    assert!(AgentStartArgs::credential_shapes_compatible(
+        AgentSoftware::Muse,
+        &login,
+        &login
+    ));
 }
 
 /// A remote agy launch receives the projected login under both of agy's

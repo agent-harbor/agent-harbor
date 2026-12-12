@@ -1,0 +1,1425 @@
+msgid ""
+msgstr ""
+"Language: \n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"X-L10N-Format: messageformat-2\n"
+
+#: webui/app/src/components/task-details/ModelSwitchDialog.tsx:76
+msgid "Switch model"
+msgstr ""
+
+#: webui/app/src/components/task-details/OpenQuestions.tsx:230
+msgid "Send the Manager's proposed answer"
+msgstr ""
+
+#. session is the name of an agent session shown in full screen.
+#: webui/app/src/components/task-details/EmbeddedSessionView.tsx:241
+msgid "{$session}, full screen"
+msgstr ""
+
+#: webui/app/src/components/task-details/FeedbackResponse.tsx:617
+msgid "Your answer"
+msgstr ""
+
+#. Help for the top-up field; +$25, $150 and +2M-tokens are input syntax and stay as they are
+#: webui/app/src/components/task-details/BudgetPauseCard.tsx:391
+msgid "+$25 adds to the ceiling, $150 sets it, +2M-tokens adds tokens."
+msgstr ""
+
+#: webui/app/src/components/task-details/ManagerDisposition.tsx:59
+msgid "Stopping…"
+msgstr ""
+
+#. Heading over the original question; asker is a session or agent name
+#: webui/app/src/components/task-details/ReframedOriginal.tsx:29
+msgid "{$asker} asked"
+msgstr ""
+
+#: webui/app/src/components/task-details/FeedbackFullScreen.tsx:448
+msgid "Close full screen"
+msgstr ""
+
+#: webui/app/src/components/task-details/EmbeddedSessionView.tsx:338
+msgid "The form's full height"
+msgstr ""
+
+#. The budget pause banner; headline says which budget tripped and how much is used
+#: webui/app/src/components/task-details/BudgetPauseCard.tsx:90
+msgid "Paused by budget: {$headline}"
+msgstr ""
+
+#. Downloads the terminal's text as a .txt file
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:968
+msgid "Text"
+msgstr ""
+
+#: webui/app/src/components/task-details/TerminalPanel.tsx:1484
+msgid "Links on screen (Ctrl+Shift+L)"
+msgstr ""
+
+#. Open IDE is the name of the button next to this editor choice.
+#: webui/app/src/components/task-details/OpenInIdeButton.tsx:234
+msgid "The editor Open IDE opens"
+msgstr ""
+
+#: webui/app/src/components/task-details/BudgetPauseCard.tsx:334
+msgid "Custom Top-Up…"
+msgstr ""
+
+#. model is the model's display name, id its identifier
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:999
+msgid "Model: {$model} ({$id}). Change the session's model"
+msgstr ""
+
+#: webui/app/src/components/task-details/feedback-attachments.tsx:60
+msgctxt "annotation mark"
+msgid "Box"
+msgstr ""
+
+#: webui/app/src/components/task-details/InboxItemStrip.tsx:69
+msgid "Inbox"
+msgstr ""
+
+#: webui/app/src/components/task-details/BudgetPauseCard.tsx:210
+msgid ""
+".local $__n = {$count :number}\n"
+".match $__n\n"
+"one {{{$count} session is paused on this budget; one approval resumes it.}}\n"
+"* {{{$count} sessions are paused on this budget; one approval resumes them all.}}"
+msgstr ""
+
+#: webui/app/src/components/task-details/FeedbackResponse.tsx:563
+msgid "View the candidates side by side full screen"
+msgstr ""
+
+#: webui/app/src/components/task-details/FeedbackFullScreen.tsx:529
+msgid "Next item"
+msgstr ""
+
+#. The priority light's accessible name
+#: webui/app/src/viewmodel/priority-light-vm.ts:38
+msgid "Priority: normal"
+msgstr ""
+
+#: webui/app/src/components/task-details/BudgetPauseCard.tsx:88
+#: webui/app/src/components/task-details/BudgetPauseCard.tsx:196
+msgid "Paused by budget"
+msgstr ""
+
+#. text is the path the terminal shows; several files match it.
+#: webui/app/src/components/task-details/TerminalPanel.tsx:627
+msgid "Choose a file for {$text}"
+msgstr ""
+
+#. The agent is running; duration is how long, such as 2m 5s.
+#: webui/app/src/components/task-details/ActivityFeed.tsx:1061
+msgid "Working · {$duration}"
+msgstr ""
+
+#: webui/app/src/components/task-details/SharedSessionTimeline.tsx:206
+msgid "Session recording timeline"
+msgstr ""
+
+#. A task's session with no role, by its position (1, 2, …)
+#: webui/app/src/pages/task-details/task-details-page-vm.ts:197
+msgid "Session {$number}"
+msgstr ""
+
+#: webui/app/src/components/task-details/feedback-attachments.tsx:58
+msgctxt "annotation mark"
+msgid "Comment"
+msgstr ""
+
+#: webui/app/src/components/task-details/feedback-attachments.tsx:62
+msgctxt "annotation mark"
+msgid "Arrow"
+msgstr ""
+
+#. Removes an attachment; name is its file name
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:1224
+msgid "Remove {$name}"
+msgstr ""
+
+#: webui/app/src/components/task-details/SharedSessionView.tsx:183
+msgid "typing…"
+msgstr ""
+
+#: webui/app/src/components/task-details/SharedSessionView.tsx:225
+msgid "Viewing a shared session"
+msgstr ""
+
+#: webui/app/src/pages/task-details/SessionViewSwitch.tsx:100
+msgid "TUI: the agent's own terminal interface"
+msgstr ""
+
+#: webui/app/src/components/task-details/feedback-attachments.tsx:371
+msgid "Annotation tools"
+msgstr ""
+
+#. session names an agent's session, whose view is in the page's centre column
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:726
+msgid "{$session} is shown in the centre column."
+msgstr ""
+
+#: webui/app/src/components/task-details/BudgetPauseCard.tsx:499
+msgid "Approve with these top-ups & Resume"
+msgstr ""
+
+#. Announced to screen readers; title is the new row’s title.
+#: webui/app/src/components/task-details/ActivityFeed.tsx:939
+msgid "New activity: {$title}"
+msgstr ""
+
+#. A session selector entry for a session with no role; compactId is its shortened id
+#: webui/app/src/viewmodel/task-details-route-breadcrumbs-vm.ts:38
+msgid "session {$compactId}"
+msgstr ""
+
+#. Terminal sizes in columns × rows: the session grid, then the part this view shows.
+#: webui/app/src/components/task-details/TerminalPanel.tsx:848
+msgid "Session is {$gridCols} × {$gridRows}; this view shows {$shownCols} × {$shownRows}. Scroll for the rest."
+msgstr ""
+
+#: webui/app/src/components/task-details/ActivityFeed.tsx:999
+msgid "Agent activity"
+msgstr ""
+
+#. The right sidebar: the changes
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:1565
+msgid "Changes"
+msgstr ""
+
+#: webui/app/src/pages/task-details/task-details-page-vm.ts:2135
+msgid "The answer was not recorded"
+msgstr ""
+
+#: webui/app/src/components/task-details/SharedSessionView.tsx:318
+msgid "Steer the agent as a co-driver…"
+msgstr ""
+
+#: webui/app/src/components/task-details/OpenInIdeButton.tsx:402
+#: webui/app/src/components/task-details/OpenedFileReadonly.tsx:47
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:2112
+msgid "Close"
+msgstr ""
+
+#. Makes the choice an option needs; reference is "header: option" (e.g. Scope: Fleet-wide)
+#: webui/app/src/components/task-details/RelatedOptionsForm.tsx:338
+msgid "Choose {$reference}"
+msgstr ""
+
+#: webui/app/src/components/task-details/OpenInIdeButton.tsx:439
+#: webui/app/src/components/task-details/OpenInIdeButton.tsx:460
+msgctxt "verb"
+msgid "Copy"
+msgstr ""
+
+#: webui/app/src/pages/task-details/task-details-page-vm.ts:188
+msgid "Startup session"
+msgstr ""
+
+#: webui/app/src/components/task-details/FeedbackResponse.tsx:640
+msgid "Reject"
+msgstr ""
+
+#. A budget level's top-up field; level is the level name (e.g. Role), minimum an amount such as +$1.50
+#: webui/app/src/components/task-details/BudgetPauseCard.tsx:469
+msgid "{$level} (at least {$minimum})"
+msgstr ""
+
+#. text is the plan's progress
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:588
+msgid "{$text} — milestones and sessions"
+msgstr ""
+
+#. The label of the fork selector: a session's forks
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:2054
+msgctxt "noun"
+msgid "Fork"
+msgstr ""
+
+#. A choice cleared because its requirement stopped holding; header is the agent's question header, option the cleared option
+#: webui/app/src/components/task-details/RelatedOptionsForm.tsx:164
+msgid "{$header}: {$option} was cleared"
+msgstr ""
+
+#: webui/app/src/pages/task-details/task-details-page-vm.ts:1506
+msgid "Failed to inspect session diff"
+msgstr ""
+
+#: webui/app/src/components/task-details/OpenedFileReadonly.tsx:53
+msgid "Loading file…"
+msgstr ""
+
+#: webui/app/src/pages/task-details/task-details-page-vm.ts:1539
+msgid "Failed to inspect session files"
+msgstr ""
+
+#: webui/app/src/components/task-details/TerminalPanel.tsx:549
+msgid "Disconnected: reconnecting to the terminal…"
+msgstr ""
+
+#. when is a date and time: the history shown starts at it.
+#: webui/app/src/components/task-details/EmbeddedSessionView.tsx:263
+msgid "history from {$when}"
+msgstr ""
+
+#: webui/app/src/components/task-details/FeedbackResponse.tsx:201
+msgid "View the page full screen"
+msgstr ""
+
+#. The priority light's accessible name
+#: webui/app/src/viewmodel/priority-light-vm.ts:36
+msgid "Priority: urgent"
+msgstr ""
+
+#. session is the name of an agent session; expands its view.
+#: webui/app/src/components/task-details/EmbeddedSessionView.tsx:235
+msgid "Show {$session}"
+msgstr ""
+
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:1992
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:2001
+msgid "Session status"
+msgstr ""
+
+#: webui/app/src/components/task-details/SharedSessionView.tsx:374
+msgid "No file changes in this shared session."
+msgstr ""
+
+#: webui/app/src/components/task-details/FeedbackResponse.tsx:566
+msgid "Compare side by side"
+msgstr ""
+
+#. The accessible name of a session's GUI / TUI / LLM view switch; session names it
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:717
+msgid "{$session}: view"
+msgstr ""
+
+#: webui/app/src/components/task-details/QuestionStrip.tsx:565
+msgid "Next questions"
+msgstr ""
+
+#: webui/app/src/components/task-details/FeedbackResponse.tsx:517
+msgid "View the agent's form full screen"
+msgstr ""
+
+#: webui/app/src/components/task-details/OpenedFileReadonly.tsx:40
+#: webui/app/src/components/task-details/SharedSessionView.tsx:256
+msgid "read-only"
+msgstr ""
+
+#. The viewer may steer the agent of the shared session.
+#: webui/app/src/components/task-details/SharedSessionView.tsx:248
+msgid "co-driving"
+msgstr ""
+
+#: webui/app/src/components/task-details/TerminalLinksMenu.tsx:119
+msgid "Nothing here"
+msgstr ""
+
+#. A file size in megabytes, abbreviated
+#: webui/app/src/pages/task-details/composer-attachments.ts:62
+msgid "{$size} MB"
+msgstr ""
+
+#. A participant is steering the agent of the shared session.
+#: webui/app/src/components/task-details/SharedSessionView.tsx:175
+msgid "driving"
+msgstr ""
+
+#: webui/app/src/components/task-details/FeedbackFullScreen.tsx:358
+msgid ""
+".local $__n = {$count :number}\n"
+".match $__n\n"
+"one {{Side by side: {$shown} of {$count} candidate}}\n"
+"* {{Side by side: {$shown} of {$count} candidates}}"
+msgstr ""
+
+#: webui/app/src/components/task-details/GuiStyleControl.tsx:144
+msgid "your default"
+msgstr ""
+
+#: webui/app/src/components/task-details/EmbeddedSessionView.tsx:342
+msgid "Taller"
+msgstr ""
+
+#. Followed by the tag the agent sees before each message, [from: you (guest)], which is not translated.
+#: webui/app/src/components/task-details/SharedSessionView.tsx:326
+msgid "Your messages reach the agent as"
+msgstr ""
+
+#: webui/app/src/components/task-details/ModelSwitchDialog.tsx:240
+msgid "Back"
+msgstr ""
+
+#. Terminal sizes in columns × rows: the session grid, then the part this view shows.
+#: webui/app/src/components/task-details/TerminalPanel.tsx:842
+msgid "{$gridCols} × {$gridRows} · showing {$shownCols} × {$shownRows}"
+msgstr ""
+
+#: webui/app/src/components/task-details/TerminalSeekPreview.tsx:177
+msgid "Back to live"
+msgstr ""
+
+#. ownerName is the display name of the session owner.
+#: webui/app/src/components/task-details/SharedSessionView.tsx:232
+msgid "shared by {$ownerName}"
+msgstr ""
+
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:2065
+msgid "Fork: the session's diff, or one of its forks'"
+msgstr ""
+
+#. The label of the session selector
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:2029
+msgid "Session"
+msgstr ""
+
+#. One annotation in the marks list; number is its position, mark its kind (e.g. Box), attachment the attachment id
+#: webui/app/src/components/task-details/FeedbackResponse.tsx:88
+msgid "{$number}. {$mark} on {$attachment}"
+msgstr ""
+
+#: webui/app/src/components/task-details/ActivityFeed.tsx:701
+msgid "Answer delivery is no longer available."
+msgstr ""
+
+#. Shown while no editor is chosen: the app asks which editor to use.
+#: webui/app/src/components/task-details/OpenInIdeButton.tsx:247
+msgid "Editor: ask"
+msgstr ""
+
+#: webui/app/src/components/task-details/FeedbackFullScreen.tsx:421
+msgid "Show at its own size (1:1)"
+msgstr ""
+
+#. path is a file path in the session workspace.
+#: webui/app/src/components/task-details/TerminalPanel.tsx:636
+msgid "Open {$path} in the sidebar"
+msgstr ""
+
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:237
+msgid "The requested task could not be loaded."
+msgstr ""
+
+#. The viewer may propose messages that the owner approves.
+#: webui/app/src/components/task-details/SharedSessionView.tsx:252
+msgid "suggesting"
+msgstr ""
+
+#: webui/app/src/components/task-details/RelatedOptionsForm.tsx:187
+msgid "Undo"
+msgstr ""
+
+#. Placeholder of the message box to the Manager agent: typing @ names a file, / a command or workflow
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:622
+msgid "Message the Manager: @ a file, / a command or workflow"
+msgstr ""
+
+#. editor is an editor name, such as VS Code or Cursor.
+#: webui/app/src/components/task-details/OpenInIdeButton.tsx:210
+msgid "Open in {$editor}"
+msgstr ""
+
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:905
+msgid "Watch the terminal without typing into it"
+msgstr ""
+
+#: webui/app/src/components/task-details/ActivityFeed.tsx:1087
+msgid "Loading activity…"
+msgstr ""
+
+#: webui/app/src/components/task-details/OpenInIdeButton.tsx:224
+msgid "Preferred IDE"
+msgstr ""
+
+#: webui/app/src/components/task-details/OpenInIdeButton.tsx:483
+msgid "Copied SSH command."
+msgstr ""
+
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:2105
+msgid "Recorded changes"
+msgstr ""
+
+#: webui/app/src/components/task-details/QuestionStrip.tsx:320
+msgid "Sending…"
+msgstr ""
+
+#. A short duration: minutes and seconds, abbreviated.
+#: webui/app/src/components/task-details/ActivityFeed.tsx:961
+msgid "{$minutes}m {$seconds}s"
+msgstr ""
+
+#: webui/app/src/components/task-details/TerminalPanel.tsx:547
+msgid "Session ended: the agent exited"
+msgstr ""
+
+#: webui/app/src/components/task-details/ActivityFeed.tsx:1024
+msgid "No activity yet."
+msgstr ""
+
+#. The Manager agent
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:1640
+#: webui/app/src/pages/task-details/reframed-question-state.ts:248
+msgid "Manager"
+msgstr ""
+
+#: webui/app/src/pages/task-details/task-details-page-vm.ts:2366
+#: webui/app/src/pages/task-details/task-details-page-vm.ts:2382
+msgid "Export failed"
+msgstr ""
+
+#. reason says why the models could not be read
+#: webui/app/src/pages/task-details/session-models.ts:143
+msgid "The models could not be read: {$reason}"
+msgstr ""
+
+#: webui/app/src/components/task-details/ManagerPopupHeader.tsx:72
+msgid "Close (Esc)"
+msgstr ""
+
+#: webui/app/src/components/task-details/OpenInIdeButton.tsx:309
+msgid "Open IDE"
+msgstr ""
+
+#. session is the name of an agent session whose terminal this is.
+#: webui/app/src/components/task-details/EmbeddedSessionView.tsx:250
+msgid "{$session}'s terminal. Press Enter to type in it; click outside it to leave it."
+msgstr ""
+
+#: webui/app/src/components/task-details/OpenInIdeButton.tsx:353
+msgid "Editor"
+msgstr ""
+
+#: webui/app/src/components/task-details/BudgetPauseCard.tsx:361
+msgctxt "noun"
+msgid "Top-up"
+msgstr ""
+
+#. The chosen candidate; label is the option's label, written by the agent
+#: webui/app/src/components/task-details/FeedbackFullScreen.tsx:308
+msgid "Chosen: {$label}"
+msgstr ""
+
+#. A feedback request refused before it is shown; reason says why
+#: webui/app/src/components/task-details/FeedbackResponse.tsx:428
+msgid "This request cannot be shown: {$reason}"
+msgstr ""
+
+#: webui/app/src/components/task-details/ManagerDisposition.tsx:55
+msgid "Stop the Manager composing"
+msgstr ""
+
+#. Name of the GUI style control; name is the current style, e.g. Executive
+#: webui/app/src/components/task-details/GuiStyleControl.tsx:41
+msgid "GUI style: {$name}"
+msgstr ""
+
+#: webui/app/src/components/task-details/PriorityLight.tsx:245
+msgid "Priority"
+msgstr ""
+
+#. A toggle: predictive local echo is off.
+#: webui/app/src/components/task-details/TerminalPanel.tsx:1389
+msgid "Local echo: off"
+msgstr ""
+
+#: webui/app/src/components/task-details/QuestionStrip.tsx:534
+msgid "Questions"
+msgstr ""
+
+#: webui/app/src/components/task-details/FeedbackResponse.tsx:199
+msgid "View the video full screen"
+msgstr ""
+
+#. The full-screen viewer's name; question is the agent's question
+#: webui/app/src/components/task-details/FeedbackFullScreen.tsx:334
+msgid "Full screen: {$question}"
+msgstr ""
+
+#. time is a clock time (HH:MM:SS) on the session timeline.
+#: webui/app/src/components/task-details/TerminalSeekPreview.tsx:152
+msgid "Preview of the terminal at {$time}"
+msgstr ""
+
+#. Open in IDE is the name of the button next to this control.
+#: webui/app/src/components/task-details/OpenInIdeButton.tsx:320
+msgid "The editor Open in IDE opens"
+msgstr ""
+
+#: webui/app/src/components/task-details/ManagerDisposition.tsx:48
+msgid "Manager composing"
+msgstr ""
+
+#. The heading of the spend per model; figure names what the dollars are (API equivalent)
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:1043
+msgid "By model, with the sub-agents ({$figure})"
+msgstr ""
+
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:1167
+msgid "Attach files (sent by name only: uploading is not supported yet)"
+msgstr ""
+
+#: webui/app/src/components/task-details/FeedbackResponse.tsx:643
+msgid "Approve"
+msgstr ""
+
+#. Read by screen readers; time is the fork point, HH:MM
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:814
+msgid "Composing a fork from {$time}"
+msgstr ""
+
+#: webui/app/src/pages/task-details/task-details-page-vm.ts:1901
+msgid "Failed to load diff"
+msgstr ""
+
+#: webui/app/src/components/task-details/OpenInIdeButton.tsx:484
+msgid "Copied IDE command."
+msgstr ""
+
+#: webui/app/src/components/task-details/ModelSwitchDialog.tsx:118
+msgid "Switch the agent software?"
+msgstr ""
+
+#: webui/app/src/components/task-details/GuiStyleControl.tsx:166
+msgid "Use this style for every session (ui.activity.verbosity)"
+msgstr ""
+
+#: webui/app/src/components/task-details/GuiStyleControl.tsx:177
+msgid "Saved as default"
+msgstr ""
+
+#: webui/app/src/components/task-details/BudgetPauseCard.tsx:265
+msgid "Top sessions"
+msgstr ""
+
+#. A message to the Manager was not sent; error says why
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:608
+msgid "Failed to send: {$error}"
+msgstr ""
+
+#. A milestone's deliverable, by its position
+#: webui/app/src/pages/task-details/task-details-page-vm.ts:1342
+msgid "Deliverable {$number} of {$total}"
+msgstr ""
+
+#: webui/app/src/pages/task-details/task-details-page-vm.ts:190
+msgid "Implementation session"
+msgstr ""
+
+#. HEAD is the Git revision
+#: webui/app/src/pages/task-details/task-details-page-vm.ts:1829
+msgid "Compared with HEAD and the current worktree; dirty in-place sessions can include changes that existed before this session."
+msgstr ""
+
+#: webui/app/src/components/task-details/EmbeddedSessionView.tsx:352
+msgid "Leave full screen (Esc)"
+msgstr ""
+
+#. Stands in for the id of a task that is loading
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:193
+msgid "task"
+msgstr ""
+
+#: webui/app/src/components/task-details/feedback-attachments.tsx:63
+msgctxt "annotation mark"
+msgid "Strike-through"
+msgstr ""
+
+#: webui/app/src/components/task-details/EmbeddedSessionView.tsx:357
+msgid "Exit full screen"
+msgstr ""
+
+#. a file format's name, usually kept as is
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:947
+msgid "HTML"
+msgstr ""
+
+#: webui/app/src/components/task-details/ModelSwitchDialog.tsx:128
+msgid "Its history carries over, but some of the tool history may not be reproduced exactly by the other agent (fidelity)."
+msgstr ""
+
+#. name is a session; opens that session's page
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:703
+msgid "Open {$name}"
+msgstr ""
+
+#. model is the model's display name
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:1004
+msgid "Model: {$model}. Change the session's model"
+msgstr ""
+
+#: webui/app/src/components/task-details/feedback-attachments.tsx:375
+msgid "Mark the design:"
+msgstr ""
+
+#. A chip on a question for which the Manager drafted an answer
+#: webui/app/src/viewmodel/reframed-question-vm.ts:59
+msgid "Proposal by the Manager"
+msgstr ""
+
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:823
+msgid "The fork composer is at the bottom"
+msgstr ""
+
+#: webui/app/src/components/task-details/ModelSwitchDialog.tsx:137
+msgid "Reading the models…"
+msgstr ""
+
+#: webui/app/src/pages/task-details/SessionViewSwitch.tsx:83
+msgid "GUI: the conversation and the agent's activity, rendered"
+msgstr ""
+
+#: webui/app/src/components/task-details/FeedbackResponse.tsx:687
+msgid "Acknowledge"
+msgstr ""
+
+#. The view switch's tab of the session's LLM traffic (after GUI and TUI); an abbreviation usually kept as is
+#: webui/app/src/pages/task-details/LlmTrafficTab.tsx:21
+msgid "LLM"
+msgstr ""
+
+#: webui/app/src/components/task-details/FeedbackResponse.tsx:623
+msgid "Type your answer…"
+msgstr ""
+
+#. caption is the attachment's caption, written by the agent
+#: webui/app/src/components/task-details/FeedbackResponse.tsx:191
+msgid "View {$caption} full screen"
+msgstr ""
+
+#: webui/app/src/components/task-details/BudgetPauseCard.tsx:347
+msgid "Cancel Session"
+msgstr ""
+
+#: webui/app/src/components/task-details/ReframedOriginal.tsx:71
+msgid "Ask the agent's question instead"
+msgstr ""
+
+#. The breadcrumb of a workspace with no name
+#: webui/app/src/viewmodel/task-details-route-breadcrumbs-vm.ts:68
+msgctxt "workspace"
+msgid "Unknown"
+msgstr ""
+
+#. Confirmation of an agent-software switch; agent is the agent software (e.g. Claude Code), model its model
+#: webui/app/src/components/task-details/ModelSwitchDialog.tsx:68
+msgid "The session will be stopped and resumed under {$agent} ({$model})."
+msgstr ""
+
+#: webui/app/src/components/task-details/TerminalPanel.tsx:546
+msgid "Session ended: replaying the recording"
+msgstr ""
+
+#: webui/app/src/components/task-details/FeedbackFullScreen.tsx:520
+msgid "Earlier candidates"
+msgstr ""
+
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:1194
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:1196
+msgid "Record a voice message"
+msgstr ""
+
+#. session is the name of an agent session.
+#: webui/app/src/components/task-details/EmbeddedSessionView.tsx:255
+msgid "{$session}. Press Enter to go into it, Escape to leave it."
+msgstr ""
+
+#: webui/app/src/pages/task-details/task-details-page-vm.ts:1250
+msgid "Failed to read the recorded changes"
+msgstr ""
+
+#: webui/app/src/components/task-details/ModelSwitchDialog.tsx:240
+msgid "Cancel"
+msgstr ""
+
+#: webui/app/src/pages/task-details/task-details-page-vm.ts:192
+msgid "Continuation session"
+msgstr ""
+
+#. The Manager popup's strap; name is the Manager agent's label
+#: webui/app/src/components/task-details/ManagerPopupHeader.tsx:35
+msgid "Manager — {$name}"
+msgstr ""
+
+#: webui/app/src/components/task-details/TaskPriorityLight.tsx:70
+msgid "The inbox is not available"
+msgstr ""
+
+#. An answer the server did not record; reason is the server's message
+#: webui/app/src/components/task-details/QuestionStrip.tsx:60
+msgid "Not sent: {$reason}"
+msgstr ""
+
+#: webui/app/src/components/task-details/OpenQuestions.tsx:193
+#: webui/app/src/pages/task-details/task-details-page-vm.ts:2515
+msgid "The agent"
+msgstr ""
+
+#. A priority level in the priority menu
+#: webui/app/src/viewmodel/priority-light-vm.ts:44
+msgctxt "priority"
+msgid "Urgent"
+msgstr ""
+
+#: webui/app/src/components/task-details/ReframedOriginal.tsx:74
+msgid "Not available yet"
+msgstr ""
+
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:890
+msgid "Center panel view"
+msgstr ""
+
+#. Marks the model the session runs now
+#: webui/app/src/components/task-details/ModelSwitchDialog.tsx:203
+msgid "current"
+msgstr ""
+
+#: webui/app/src/components/task-details/SharedSessionView.tsx:321
+msgid "Co-driver message"
+msgstr ""
+
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:682
+msgid "Watching only: what you type is not sent to the session."
+msgstr ""
+
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:948
+msgid "Download the conversation as HTML"
+msgstr ""
+
+#. Tooltip of the GUI style control; name is the current style, key the shortcut (Alt+V)
+#: webui/app/src/components/task-details/GuiStyleControl.tsx:50
+msgid "GUI style: {$name} ({$key} cycles)"
+msgstr ""
+
+#. The priority light's accessible name
+#: webui/app/src/viewmodel/priority-light-vm.ts:39
+msgid "Priority: low"
+msgstr ""
+
+#. Stops the running agent.
+#: webui/app/src/components/task-details/ActivityFeed.tsx:1074
+#: webui/app/src/components/task-details/ManagerDisposition.tsx:59
+msgctxt "verb"
+msgid "Stop"
+msgstr ""
+
+#. Chooses a candidate; label is the option's label, written by the agent
+#: webui/app/src/components/task-details/FeedbackFullScreen.tsx:315
+msgid "Choose {$label}"
+msgstr ""
+
+#: webui/app/src/pages/task-details/task-details-page-vm.ts:2326
+msgid "Failed to load file"
+msgstr ""
+
+#. A priority level in the priority menu
+#: webui/app/src/viewmodel/priority-light-vm.ts:45
+msgctxt "priority"
+msgid "High"
+msgstr ""
+
+#: webui/app/src/components/task-details/TerminalPanel.tsx:1030
+msgid "Links on screen"
+msgstr ""
+
+#. text is the plan's progress
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:591
+msgid "{$text}. Open the milestones and sessions"
+msgstr ""
+
+#: webui/app/src/components/task-details/ManagerPopupHeader.tsx:71
+msgid "Close manager popup"
+msgstr ""
+
+#. a file format's name, usually kept as is
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:956
+msgid "PDF"
+msgstr ""
+
+#. snapshotId is the identifier of a filesystem snapshot.
+#: webui/app/src/components/task-details/SharedSessionTimeline.tsx:259
+msgid "snapshot {$snapshotId}"
+msgstr ""
+
+#: webui/app/src/components/task-details/ModelSwitchDialog.tsx:216
+msgid "Another agent software: the session is stopped and resumed."
+msgstr ""
+
+#. time is a clock time (HH:MM:SS) on the session timeline.
+#: webui/app/src/components/task-details/TerminalSeekPreview.tsx:147
+msgid "The terminal at {$time}"
+msgstr ""
+
+#. A priority level in the priority menu
+#: webui/app/src/viewmodel/priority-light-vm.ts:46
+msgctxt "priority"
+msgid "Normal"
+msgstr ""
+
+#: webui/app/src/components/task-details/FeedbackFullScreen.tsx:442
+#: webui/app/src/components/task-details/FeedbackResponse.tsx:654
+#: webui/app/src/components/task-details/FeedbackResponse.tsx:667
+#: webui/app/src/components/task-details/FeedbackResponse.tsx:678
+msgid "Submit"
+msgstr ""
+
+#. The files show a recorded moment; snapshot is its snapshot id
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:596
+msgid "Read-only snapshot {$snapshot}"
+msgstr ""
+
+#: webui/app/src/components/task-details/TerminalPanel.tsx:554
+msgid "Watching only: what you type is not sent."
+msgstr ""
+
+#. The priority light's accessible name
+#: webui/app/src/viewmodel/priority-light-vm.ts:37
+msgid "Priority: high"
+msgstr ""
+
+#. Why an option is unavailable; requirement is the choice(s) it needs, as "header: option" (e.g. Scope: Fleet-wide)
+#: webui/app/src/components/task-details/RelatedOptionsForm.tsx:322
+msgid "needs {$requirement}"
+msgstr ""
+
+#. The title of a task whose prompt gives none; id is its id
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:124
+msgid "Task {$id}"
+msgstr ""
+
+#. A chip on a question the Manager restated for the operator
+#: webui/app/src/viewmodel/reframed-question-vm.ts:53
+msgid "Reframed by the Manager"
+msgstr ""
+
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:969
+msgid "Download the terminal's text (scrollback and screen) as .txt"
+msgstr ""
+
+#: webui/app/src/components/task-details/SharedSessionView.tsx:302
+msgid "Someone else is composing — coordinate to avoid contradictory instructions."
+msgstr ""
+
+#: webui/app/src/components/task-details/OpenInIdeButton.tsx:212
+msgid "Open in IDE"
+msgstr ""
+
+#. A file size in kilobytes, abbreviated
+#: webui/app/src/pages/task-details/composer-attachments.ts:60
+msgid "{$size} KB"
+msgstr ""
+
+#: webui/app/src/components/task-details/EmbeddedSessionView.tsx:337
+msgid "Back to its own height"
+msgstr ""
+
+#. A top spender's token use; tokens is a formatted figure such as 1.2M
+#: webui/app/src/components/task-details/BudgetPauseCard.tsx:99
+msgid "({$tokens} tokens)"
+msgstr ""
+
+#: webui/app/src/components/task-details/ActivityFeed.tsx:894
+msgid "Jump to latest"
+msgstr ""
+
+#: webui/app/src/components/task-details/QuestionStrip.tsx:320
+msgid "Retry"
+msgstr ""
+
+#. A short duration: hours and minutes, abbreviated.
+#: webui/app/src/components/task-details/ActivityFeed.tsx:969
+msgid "{$hours}h {$minutes}m"
+msgstr ""
+
+#: webui/app/src/components/task-details/BudgetPauseCard.tsx:280
+msgid "Top models"
+msgstr ""
+
+#. Title of the agent's form frame; id is the feedback request id
+#: webui/app/src/components/task-details/FeedbackResponse.tsx:465
+msgid "Feedback form {$id}, full screen"
+msgstr ""
+
+#. The drawing surface over an attachment; name is the attachment's caption or id
+#: webui/app/src/components/task-details/feedback-attachments.tsx:234
+msgid "Annotate {$name}"
+msgstr ""
+
+#: webui/app/src/components/task-details/FeedbackResponse.tsx:128
+msgid "Remove"
+msgstr ""
+
+#. Confirms an agent-software switch; agent is the agent software (e.g. Codex)
+#: webui/app/src/components/task-details/ModelSwitchDialog.tsx:81
+msgid "Stop and resume under {$agent}"
+msgstr ""
+
+#: webui/app/src/components/task-details/QuestionStrip.tsx:583
+msgid ""
+".local $__n = {$count :number}\n"
+".match $__n\n"
+"one {{All {$count}}}\n"
+"* {{All {$count}}}"
+msgstr ""
+
+#: webui/app/src/components/task-details/BudgetPauseCard.tsx:252
+msgid "Tokens by category"
+msgstr ""
+
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:907
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:911
+msgid "Watch only"
+msgstr ""
+
+#: webui/app/src/components/task-details/OpenedFileReadonly.tsx:62
+msgid "Binary file: preview unavailable."
+msgstr ""
+
+#. Follows the shortcut key (Alt+V) shown before it: the key cycles the styles
+#: webui/app/src/components/task-details/GuiStyleControl.tsx:113
+msgid "cycles"
+msgstr ""
+
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:1946
+msgid "Continue from selected timeline moment..."
+msgstr ""
+
+#: webui/app/src/components/task-details/FeedbackFullScreen.tsx:421
+msgid "Fit to the screen"
+msgstr ""
+
+#: webui/app/src/components/task-details/ModelSwitchDialog.tsx:85
+msgid "Stop and resume"
+msgstr ""
+
+#: webui/app/src/pages/task-details/live-services.ts:56
+msgid "This server cannot change a session's model yet"
+msgstr ""
+
+#. A chip on a question the Manager answered
+#: webui/app/src/viewmodel/reframed-question-vm.ts:52
+msgid "Answered by the Manager"
+msgstr ""
+
+#. The view switch's tab of the rendered conversation; an abbreviation usually kept as is
+#: webui/app/src/pages/task-details/SessionViewSwitch.tsx:88
+msgid "GUI"
+msgstr ""
+
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:822
+msgid "Fork cancelled: the composer is back at the bottom"
+msgstr ""
+
+#: webui/app/src/components/task-details/ReframedOriginal.tsx:49
+msgid "Its options"
+msgstr ""
+
+#. Leads the list of the people viewing the shared session.
+#: webui/app/src/components/task-details/SharedSessionView.tsx:143
+msgid "Here:"
+msgstr ""
+
+#: webui/app/src/components/task-details/SharedSessionTimeline.tsx:252
+msgid "Loading filesystem…"
+msgstr ""
+
+#. name is the name of a devcontainer configuration.
+#: webui/app/src/components/task-details/OpenInIdeButton.tsx:471
+msgid "Reopen the workspace in devcontainer {$name}."
+msgstr ""
+
+#. HEAD is the Git revision; target is the snapshot compared with it
+#: webui/app/src/pages/task-details/task-details-page-vm.ts:1824
+msgid "Compared with HEAD and {$target}; dirty in-place sessions can include changes that existed before this session."
+msgstr ""
+
+#. number is the mark's position in the list
+#: webui/app/src/components/task-details/FeedbackResponse.tsx:109
+msgid "Comment on mark {$number}"
+msgstr ""
+
+#: webui/app/src/components/task-details/FeedbackFullScreen.tsx:529
+msgid "Later candidates"
+msgstr ""
+
+#: webui/app/src/pages/task-details/LlmTrafficTab.tsx:64
+msgid "The session's LLM requests and responses"
+msgstr ""
+
+#. message is the error the event stream reported.
+#: webui/app/src/components/task-details/ActivityFeed.tsx:1100
+msgid "Connection error: {$message}"
+msgstr ""
+
+#. An answer the server did not record; message is the server's reason
+#: webui/app/src/components/task-details/OpenQuestions.tsx:170
+msgid "The answer was not sent: {$message}"
+msgstr ""
+
+#: webui/app/src/components/task-details/GuiStyleControl.tsx:177
+msgid "Save as default"
+msgstr ""
+
+#. A voice clip's length in seconds, abbreviated
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:1221
+msgid "{$seconds} s"
+msgstr ""
+
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:957
+msgid "Download the conversation as PDF"
+msgstr ""
+
+#. name is a session (its agent or role); the link to its page follows
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:693
+msgid "This view of {$name} is on its own page."
+msgstr ""
+
+#. The item's place in the inbox navigation, e.g. 2 of 5
+#: webui/app/src/components/task-details/InboxItemStrip.tsx:89
+msgid "{$index} of {$total}"
+msgstr ""
+
+#. Marks the agent software the session runs now
+#: webui/app/src/components/task-details/ModelSwitchDialog.tsx:160
+msgid "(current)"
+msgstr ""
+
+#: webui/app/src/components/task-details/OpenInIdeButton.tsx:168
+msgid "Failed to build IDE deep link"
+msgstr ""
+
+#: webui/app/src/pages/task-details/task-details-page-vm.ts:2359
+msgid "The terminal recorded no text"
+msgstr ""
+
+#: webui/app/src/components/task-details/SharedSessionTimeline.tsx:253
+msgid "Browse filesystem at this moment"
+msgstr ""
+
+#. The search box's kind of hit: the workspace's documents
+#: webui/app/src/pages/task-details/task-details-page-vm.ts:2698
+msgid "Docs"
+msgstr ""
+
+#. A priority level in the priority menu
+#: webui/app/src/viewmodel/priority-light-vm.ts:47
+msgctxt "priority"
+msgid "Low"
+msgstr ""
+
+#: webui/app/src/components/task-details/QuestionStrip.tsx:612
+msgid "In the bar"
+msgstr ""
+
+#. A short duration: seconds, abbreviated.
+#: webui/app/src/components/task-details/ActivityFeed.tsx:954
+msgid "{$seconds}s"
+msgstr ""
+
+#: webui/app/src/pages/task-details/TaskDetailsWarmPageView.tsx:62
+msgid "Try again"
+msgstr ""
+
+#: webui/app/src/components/task-details/ModelSwitchDialog.tsx:172
+msgid "Model"
+msgstr ""
+
+#. A chip on a question the operator answered in the agent's own terminal
+#: webui/app/src/viewmodel/reframed-question-vm.ts:62
+msgid "Answered in the agent's terminal"
+msgstr ""
+
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:190
+msgid "Loading task details"
+msgstr ""
+
+#: webui/app/src/components/task-details/BudgetPauseCard.tsx:387
+msgid "Approve & Resume"
+msgstr ""
+
+#: webui/app/src/components/task-details/OpenQuestions.tsx:233
+msgid "Send draft"
+msgstr ""
+
+#. The view switch's tab of the agent's terminal; an abbreviation usually kept as is
+#: webui/app/src/pages/task-details/SessionViewSwitch.tsx:105
+msgid "TUI"
+msgstr ""
+
+#. Open in IDE is the name of the button next to this control.
+#: webui/app/src/components/task-details/OpenInIdeButton.tsx:325
+msgid "Choose the editor Open in IDE opens"
+msgstr ""
+
+#: webui/app/src/components/task-details/SharedSessionView.tsx:140
+msgid "Session participants"
+msgstr ""
+
+#: webui/app/src/components/task-details/EmbeddedSessionView.tsx:353
+#: webui/app/src/components/task-details/EmbeddedSessionView.tsx:357
+#: webui/app/src/components/task-details/FeedbackResponse.tsx:182
+msgid "Full screen"
+msgstr ""
+
+#. A failed priority change; message is the server's reason
+#: webui/app/src/components/task-details/PriorityLight.tsx:117
+msgid "Could not change the priority: {$message}"
+msgstr ""
+
+#. A task's breadcrumb; compactId is its shortened id
+#: webui/app/src/viewmodel/task-details-route-breadcrumbs-vm.ts:76
+msgid "Task {$compactId}"
+msgstr ""
+
+#: webui/app/src/components/task-details/FeedbackResponse.tsx:107
+msgid "Comment on this mark"
+msgstr ""
+
+#: webui/app/src/components/task-details/FeedbackResponse.tsx:197
+msgid "View the image full screen"
+msgstr ""
+
+#: webui/app/src/components/task-details/ActivityFeed.tsx:1071
+msgid "Stop the agent"
+msgstr ""
+
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:1168
+msgid "Attach files"
+msgstr ""
+
+#: webui/app/src/components/task-details/SharedSessionView.tsx:343
+msgid "Send"
+msgstr ""
+
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:940
+msgid "Download the conversation as Markdown"
+msgstr ""
+
+#. A toggle: predictive local echo is on.
+#: webui/app/src/components/task-details/TerminalPanel.tsx:1387
+msgid "Local echo: on"
+msgstr ""
+
+#. A cleared choice; requirement is the choice it needs, as "header: option" (e.g. Scope: Per run)
+#: webui/app/src/components/task-details/RelatedOptionsForm.tsx:174
+msgid "Cleared: needs {$requirement}"
+msgstr ""
+
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:1052
+msgid "Spend per model"
+msgstr ""
+
+#: webui/app/src/components/task-details/OpenInIdeButton.tsx:392
+msgid "Remote workspace"
+msgstr ""
+
+#: webui/app/src/components/task-details/QuestionStrip.tsx:555
+msgid "Previous questions"
+msgstr ""
+
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:236
+msgid "Task not found"
+msgstr ""
+
+#. Who can approve the top-up instead; approver is a role and user, e.g. product-owner (maria)
+#: webui/app/src/components/task-details/BudgetPauseCard.tsx:445
+msgid "Ask {$approver} to approve it."
+msgstr ""
+
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:2068
+msgid "Session diff"
+msgstr ""
+
+#: webui/app/src/components/task-details/SessionViewer.tsx:100
+msgid "Loading the LLM traffic…"
+msgstr ""
+
+#. Nobody else is viewing the shared session.
+#: webui/app/src/components/task-details/SharedSessionView.tsx:149
+msgid "just you"
+msgstr ""
+
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:1193
+msgid "Stop recording and attach the clip"
+msgstr ""
+
+#. Shift-key hint; followed by the file name .ah/instructions.md, shown as code
+#: webui/app/src/components/task-details/ManagerPopupHeader.tsx:56
+msgid "Appends to"
+msgstr ""
+
+#: webui/app/src/components/task-details/TerminalPanel.tsx:1381
+msgid "Draw typed characters before the agent echoes them, on a slow link. Stored in this browser."
+msgstr ""
+
+#. A link that opens the chat on its provider's site (ChatGPT, Gemini, …)
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:303
+msgid "Open in provider"
+msgstr ""
+
+#: webui/app/src/pages/task-details/live-services.ts:60
+msgid "This server does not list the models yet"
+msgstr ""
+
+#: webui/app/src/components/task-details/feedback-attachments.tsx:61
+msgctxt "annotation mark"
+msgid "Ellipse"
+msgstr ""
+
+#: webui/app/src/components/task-details/ModelSwitchDialog.tsx:77
+msgid "Switch agent…"
+msgstr ""
+
+#: webui/app/src/components/task-details/FeedbackResponse.tsx:154
+msgid "Mockup disclaimer"
+msgstr ""
+
+#: webui/app/src/components/task-details/ModelSwitchDialog.tsx:143
+msgid "Agent software"
+msgstr ""
+
+#: webui/app/src/components/task-details/TerminalPanel.tsx:1491
+msgid "Links…"
+msgstr ""
+
+#. text is the plan's progress, current the milestone being worked on
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:584
+msgid "{$text} · now {$current} — milestones and sessions"
+msgstr ""
+
+#: webui/app/src/components/task-details/feedback-attachments.tsx:59
+msgctxt "annotation mark"
+msgid "Drawing"
+msgstr ""
+
+#: webui/app/src/components/task-details/ModelSwitchDialog.tsx:75
+msgid "Switching…"
+msgstr ""
+
+#: webui/app/src/components/task-details/OpenInIdeButton.tsx:179
+msgid "Failed to copy command"
+msgstr ""
+
+#: webui/app/src/components/task-details/OpenInIdeButton.tsx:150
+msgid "Failed to save IDE preference"
+msgstr ""
+
+#: webui/app/src/components/task-details/BudgetPauseCard.tsx:372
+msgid "Reason (kept in the audit log)"
+msgstr ""
+
+#: webui/app/src/components/task-details/FeedbackFullScreen.tsx:426
+msgctxt "scale"
+msgid "Fit"
+msgstr ""
+
+#: webui/app/src/components/task-details/FeedbackFullScreen.tsx:520
+msgid "Previous item"
+msgstr ""
+
+#. a file format's name, usually kept as is
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:939
+msgid "Markdown"
+msgstr ""
+
+#. A related-options request that does not resolve; reason says why
+#: webui/app/src/components/task-details/FeedbackResponse.tsx:535
+msgid "These questions cannot be shown: {$reason}"
+msgstr ""
+
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:250
+msgid ""
+".local $__n = {$count :number}\n"
+".match $__n\n"
+"one {{{$count} turn}}\n"
+"* {{{$count} turns}}"
+msgstr ""
+
+#: webui/app/src/components/task-details/ActivityFeed.tsx:893
+msgid ""
+".local $__n = {$count :number}\n"
+".match $__n\n"
+"one {{Jump to latest ({$count} new)}}\n"
+"* {{Jump to latest ({$count} new)}}"
+msgstr ""
+
+#: webui/app/src/components/task-details/OpenInIdeButton.tsx:385
+msgid "Remote IDE instructions"
+msgstr ""
+
+#. A file size in bytes, abbreviated
+#: webui/app/src/pages/task-details/composer-attachments.ts:58
+msgid "{$size} B"
+msgstr ""
+
+#: webui/app/src/pages/task-details/TaskDetailsWarmPageView.tsx:52
+msgid "This page could not be shown."
+msgstr ""
+
+#. A chip on a question the Manager handed to the operator
+#: webui/app/src/viewmodel/reframed-question-vm.ts:56
+msgid "Passed on by the Manager"
+msgstr ""
+
+#. number is the mark's position in the list
+#: webui/app/src/components/task-details/FeedbackResponse.tsx:121
+msgid "Remove mark {$number}"
+msgstr ""
+
+#: webui/app/src/components/task-details/GuiStyleControl.tsx:102
+#: webui/app/src/components/task-details/GuiStyleControl.tsx:109
+msgid "GUI style"
+msgstr ""
+
+#: webui/app/src/components/task-details/EmbeddedSessionView.tsx:342
+msgid "Smaller"
+msgstr ""
+
+#: webui/app/src/components/task-details/EmbeddedSessionView.tsx:369
+msgid "Hide"
+msgstr ""
+
+#: webui/app/src/components/task-details/FeedbackFullScreen.tsx:413
+msgid "Side by side"
+msgstr ""
+
+#: webui/app/src/components/task-details/ActivityFeed.tsx:1084
+msgid "Loading activity"
+msgstr ""
+
+#. Title of the agent's form frame; id is the feedback request id
+#: webui/app/src/components/task-details/FeedbackResponse.tsx:507
+msgid "Feedback form {$id}"
+msgstr ""
+
+#. Tooltip of the priority light; label is its whole label, as in "Priority: high"
+#: webui/app/src/components/task-details/PriorityLight.tsx:110
+msgid "{$label} (click to change)"
+msgstr ""
+
+#: webui/app/src/components/task-details/QuestionStrip.tsx:591
+msgid "All questions"
+msgstr ""
+
+#: webui/app/src/components/task-details/TerminalPanel.tsx:1031
+msgid "No links on the screen"
+msgstr ""
+
+#: webui/app/src/components/task-details/ModelSwitchDialog.tsx:119
+msgid "Model of the session"
+msgstr ""
+
+#. The rendered page's frame title; name is the attachment's caption or id
+#: webui/app/src/components/task-details/feedback-attachments.tsx:226
+msgid "Rendered {$name}"
+msgstr ""
+
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:1948
+msgid "Message the Manager"
+msgstr ""
+
+#: webui/app/src/components/task-details/QuestionStrip.tsx:303
+msgid "Not sent"
+msgstr ""

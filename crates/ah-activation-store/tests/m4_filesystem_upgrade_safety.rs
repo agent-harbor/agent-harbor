@@ -554,7 +554,21 @@ fn start_agentharborfs_test_daemon(log: &mut TestLog) -> AgentHarborFsTestDaemon
 
     let temp = TempDir::new().expect("tempdir for AgentHarborFS test daemon");
     let socket = temp.path().join("daemon.sock");
-    let mount_point = temp.path().join("mount");
+    // The daemon serves a mount point only strictly beneath the caller's
+    // per-user root `<base>/<uid>/`, which it makes; the base is the test's
+    // own and writable by no one else.
+    let user_root_base = temp.path().join("run");
+    fs::create_dir_all(&user_root_base).expect("create AgentHarborFS per-user root base");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&user_root_base, fs::Permissions::from_mode(0o755))
+            .expect("chmod AgentHarborFS per-user root base");
+    }
+    let uid = {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(temp.path()).expect("stat tempdir").uid()
+    };
+    let mount_point = user_root_base.join(uid.to_string()).join("mount");
     let runtime_dir = temp.path().join("runtime");
     let log_dir = temp.path().join("logs");
     fs::create_dir_all(&runtime_dir).expect("create AgentHarborFS runtime dir");
@@ -578,6 +592,7 @@ fn start_agentharborfs_test_daemon(log: &mut TestLog) -> AgentHarborFsTestDaemon
         .arg("--log-level")
         .arg("debug")
         .env("AGENTHARBORFS_FUSE_RUNTIME_DIR", &runtime_dir)
+        .env("AGENTHARBORFSD_USER_ROOT", &user_root_base)
         .env("AGENTHARBORFS_FUSE_HOST_BIN", &host)
         .stdin(Stdio::null())
         .stdout(Stdio::null())

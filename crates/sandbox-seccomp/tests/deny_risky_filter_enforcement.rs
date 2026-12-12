@@ -35,6 +35,12 @@
 //! filter) are run the same way, as the runtimes agents and Agent Harbor
 //! itself use.
 //!
+//! The namespace-creation program
+//! ([`sandbox_seccomp::build_deny_namespace_creation_seccomp_program`], which
+//! sandbox-core installs for a sandbox with `containers = false`) is probed
+//! the same way: it denies the same namespace calls, and `ptrace`, which the
+//! deny-risky program denies, stays allowed under it.
+//!
 //! Each test writes its full output to a unique log under
 //! `target/test-logs/sandbox-seccomp/` and prints only the log path on
 //! failure.
@@ -98,6 +104,23 @@ enum Probe {
     /// `clone3(&args, sizeof args)` with `args.flags = flags` and `SIGCHLD`
     /// as the exit signal; the clone child `_exit`s at once.
     Clone3 { flags: u64 },
+    /// `unshare(flags)` through the raw syscall. A success moves the probe
+    /// child into the new namespaces, so it goes after the probes it would
+    /// disturb.
+    Unshare { flags: u64 },
+    /// `ptrace(PTRACE_TRACEME)`: the probe child asks to be traced by the
+    /// test process. Last in a probe list: a traced child stops on every
+    /// signal it is sent, which a later clone's `SIGCHLD` would be.
+    PtraceTraceme,
+}
+
+/// The program a probe child installs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Filter {
+    /// [`sandbox_seccomp::build_deny_risky_seccomp_program`].
+    DenyRisky,
+    /// [`sandbox_seccomp::build_deny_namespace_creation_seccomp_program`].
+    NamespaceCreation,
 }
 
 /// `struct clone_args` up to `CLONE_ARGS_SIZE_VER0` (64 bytes), declared here
@@ -163,10 +186,20 @@ type Outcome = i32;
 
 /// The deny-risky program, compiled to the instructions `prctl` installs.
 fn deny_risky_program() -> Vec<libc::sock_filter> {
-    sandbox_seccomp::build_deny_risky_seccomp_program()
-        .expect("the deny-risky program builds")
-        .instructions()
-        .expect("the program reads back")
+    filter_program(Filter::DenyRisky)
+}
+
+/// `filter`'s program, compiled to the instructions `prctl` installs.
+fn filter_program(filter: Filter) -> Vec<libc::sock_filter> {
+    match filter {
+        Filter::DenyRisky => sandbox_seccomp::build_deny_risky_seccomp_program(),
+        Filter::NamespaceCreation => {
+            sandbox_seccomp::build_deny_namespace_creation_seccomp_program()
+        }
+    }
+    .unwrap_or_else(|e| panic!("the {filter:?} program builds: {e}"))
+    .instructions()
+    .expect("the program reads back")
 }
 
 /// Install `fprog` in the calling (forked) child, `_exit`ing with a setup
@@ -192,12 +225,13 @@ unsafe fn install_filter_or_exit(fprog: &libc::sock_fprog) {
     }
 }
 
-/// Run `probes` in a forked child prepared by `setup`, under the deny-risky
-/// filter when `filtered`, and return their outcomes.
-fn run_probes(filtered: bool, setup: ChildSetup, probes: &[Probe]) -> Vec<Outcome> {
+/// Run `probes` in a forked child prepared by `setup`, under `filter` when
+/// one is given, and return their outcomes.
+fn run_probes(filter: Option<Filter>, setup: ChildSetup, probes: &[Probe]) -> Vec<Outcome> {
     // Everything that allocates happens here, before forking: the child of a
     // multi-threaded test harness may only make async-signal-safe calls.
-    let program = deny_risky_program();
+    let filtered = filter.is_some();
+    let program = filter_program(filter.unwrap_or(Filter::DenyRisky));
     let fprog = libc::sock_fprog {
         len: u16::try_from(program.len()).expect("program length fits"),
         filter: program.as_ptr().cast_mut(),
@@ -302,6 +336,14 @@ fn run_probes(filtered: bool, setup: ChildSetup, probes: &[Probe]) -> Vec<Outcom
                             std::mem::size_of::<CloneArgs>(),
                         ))
                     }
+                    Probe::Unshare { flags } => libc::syscall(libc::SYS_unshare, flags),
+                    Probe::PtraceTraceme => libc::syscall(
+                        libc::SYS_ptrace,
+                        libc::PTRACE_TRACEME as libc::c_long,
+                        0 as libc::c_long,
+                        0 as libc::c_long,
+                        0 as libc::c_long,
+                    ),
                 };
                 *outcome = if ret < 0 {
                     *libc::__errno_location()
@@ -378,9 +420,20 @@ fn assert_filtered_outcomes(
     setup: ChildSetup,
     cases: &[(&str, Probe, Option<Outcome>)],
 ) {
+    assert_outcomes_under(log, Filter::DenyRisky, setup, cases);
+}
+
+/// [`assert_filtered_outcomes`] under `filter`.
+fn assert_outcomes_under(
+    log: &mut TestLog,
+    filter: Filter,
+    setup: ChildSetup,
+    cases: &[(&str, Probe, Option<Outcome>)],
+) {
     let probes: Vec<Probe> = cases.iter().map(|(_, probe, _)| *probe).collect();
-    let unfiltered = run_probes(false, setup, &probes);
-    let filtered = run_probes(true, setup, &probes);
+    let unfiltered = run_probes(None, setup, &probes);
+    let filtered = run_probes(Some(filter), setup, &probes);
+    log.note(format!("under the {filter:?} program"));
     let mut failures = Vec::new();
     for (((name, probe, expected), native), got) in cases.iter().zip(&unfiltered).zip(&filtered) {
         log.note(format!(
@@ -660,6 +713,64 @@ fn deny_risky_filter_blocks_every_namespace_flag_of_clone() {
                 None,
             ),
         ],
+    );
+}
+
+/// The namespace-creation program denies what the deny-risky program denies
+/// of namespace creation (`clone` with `CLONE_NEWUSER`, also with an upper
+/// bit set, `unshare(CLONE_NEWUSER)`, and `clone3` with `ENOSYS`), keeps a
+/// plain fork working, and leaves `ptrace` alone: `PTRACE_TRACEME`
+/// succeeds under it, where the deny-risky program answers `EPERM`.
+#[test]
+fn namespace_creation_filter_denies_namespaces_and_leaves_ptrace() {
+    let mut log = TestLog::new("namespace_creation_filter_denies_namespaces_and_leaves_ptrace");
+    let newuser = flag(libc::CLONE_NEWUSER);
+    let cases = |ptrace: Option<Outcome>| {
+        [
+            (
+                "clone(CLONE_NEWUSER)",
+                Probe::Clone {
+                    flags: newuser | sigchld(),
+                },
+                Some(libc::EPERM),
+            ),
+            (
+                "clone(CLONE_NEWUSER) with an upper bit set",
+                Probe::Clone {
+                    flags: newuser | sigchld() | UPPER_BIT,
+                },
+                Some(libc::EPERM),
+            ),
+            (
+                "clone3(CLONE_NEWUSER)",
+                Probe::Clone3 { flags: newuser },
+                Some(libc::ENOSYS),
+            ),
+            (
+                "clone(SIGCHLD), i.e. fork (allowed)",
+                Probe::Clone { flags: sigchld() },
+                None,
+            ),
+            (
+                "unshare(CLONE_NEWUSER)",
+                Probe::Unshare { flags: newuser },
+                Some(libc::EPERM),
+            ),
+            ("ptrace(PTRACE_TRACEME)", Probe::PtraceTraceme, ptrace),
+        ]
+    };
+    assert_outcomes_under(
+        &mut log,
+        Filter::NamespaceCreation,
+        ChildSetup::Plain,
+        &cases(None),
+    );
+    // Control: the same probe tells the two programs apart.
+    assert_outcomes_under(
+        &mut log,
+        Filter::DenyRisky,
+        ChildSetup::Plain,
+        &cases(Some(libc::EPERM)),
     );
 }
 

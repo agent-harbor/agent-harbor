@@ -22,6 +22,7 @@
 
 import { For, Show, createEffect, createSignal, onCleanup, onMount, type JSX } from 'solid-js';
 import { Portal } from 'solid-js/web';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 
 import {
   anchoredPopupPosition,
@@ -96,7 +97,7 @@ export function ChangesTabBar(props: ChangesTabBarProps): JSX.Element {
     if (focus) tabRefs[id]?.focus();
   };
   const onTabKey = (e: KeyboardEvent) => {
-    const ids = props.tabs.map(t => t.id);
+    const ids = props.tabs.map(tab => tab.id);
     const at = ids.indexOf(props.current);
     let next: number | undefined;
     if (e.key === 'ArrowRight') next = (at + 1) % ids.length;
@@ -121,7 +122,7 @@ export function ChangesTabBar(props: ChangesTabBarProps): JSX.Element {
       <div
         ref={tabList}
         role="tablist"
-        aria-label="Changes"
+        aria-label={format(t({ ctx: 'changes sidebar tabs' })`Changes`)}
         aria-hidden={compact() ? 'true' : undefined}
         inert={compact() || undefined}
         class={`-mb-px flex w-full min-w-0 flex-nowrap gap-x-0.5 overflow-hidden @[560px]:gap-x-1 ${
@@ -130,25 +131,25 @@ export function ChangesTabBar(props: ChangesTabBarProps): JSX.Element {
         onKeyDown={onTabKey}
       >
         <For each={props.tabs}>
-          {t => (
+          {tab => (
             <button
-              ref={el => (tabRefs[t.id] = el)}
+              ref={el => (tabRefs[tab.id] = el)}
               type="button"
               role="tab"
-              id={changesTabId(t.id)}
-              aria-selected={props.current === t.id}
-              tabIndex={props.current === t.id ? 0 : -1}
-              aria-label={t.label}
-              title={t.label}
-              data-testid={`changes-tab-${t.id}`}
+              id={changesTabId(tab.id)}
+              aria-selected={props.current === tab.id}
+              tabIndex={props.current === tab.id ? 0 : -1}
+              aria-label={tab.label}
+              title={tab.label}
+              data-testid={`changes-tab-${tab.id}`}
               class="tab px-1.5 @[560px]:px-2"
-              onClick={() => select(t.id, false)}
+              onClick={() => select(tab.id, false)}
             >
-              <Show when={t.short !== t.label} fallback={t.label}>
-                <span class="hidden @[560px]:inline">{t.label}</span>
-                <span class="@[560px]:hidden">{t.short}</span>
+              <Show when={tab.short !== tab.label} fallback={tab.label}>
+                <span class="hidden @[560px]:inline">{tab.label}</span>
+                <span class="@[560px]:hidden">{tab.short}</span>
               </Show>
-              <TabCount id={t.id} count={props.count(t.id)} />
+              <TabCount id={tab.id} count={props.count(tab.id)} />
             </button>
           )}
         </For>
@@ -167,7 +168,7 @@ function TabSelect(props: ChangesTabBarProps): JSX.Element {
   const [open, setOpen] = createSignal(false);
   const [highlighted, setHighlighted] = createSignal(0);
   const [position, setPosition] = createSignal<AnchoredPopupPosition>();
-  const currentTab = () => props.tabs.find(t => t.id === props.current) ?? props.tabs[0]!;
+  const currentTab = () => props.tabs.find(tab => tab.id === props.current) ?? props.tabs[0]!;
   const place = (height?: number) => {
     if (!button) return;
     setPosition(
@@ -257,7 +258,12 @@ function TabSelect(props: ChangesTabBarProps): JSX.Element {
         class="flex h-7 min-w-0 max-w-full items-center self-center gap-1.5 rounded-md border border-bdr-interactive bg-surface-inset px-2 text-xs font-medium text-heading hover:bg-surface-hover focus-ring"
         aria-haspopup="listbox"
         aria-expanded={open()}
-        aria-label={`Changes category: ${currentTab().label}`}
+        aria-label={(() => {
+          const category = currentTab().label;
+          return format(
+            t({ comment: 'category: a changes tab label' })`Changes category: ${category}`,
+          );
+        })()}
         title={currentTab().label}
         data-testid="changes-tab-select"
         onClick={() => (open() ? close(false) : show())}
@@ -287,7 +293,7 @@ function TabSelect(props: ChangesTabBarProps): JSX.Element {
             role="listbox"
             // Focusable (it takes the focus on open): a scrolling region must be.
             tabIndex={0}
-            aria-label="Changes categories"
+            aria-label={format(t`Changes categories`)}
             aria-activedescendant={optionId(props.tabs[highlighted()]?.id ?? props.current)}
             class="popup-surface popup-list popup-scroll fixed z-50 outline-none"
             style={(() => {
@@ -298,24 +304,24 @@ function TabSelect(props: ChangesTabBarProps): JSX.Element {
             onKeyDown={onListKey}
           >
             <For each={props.tabs}>
-              {(t, i) => (
+              {(tab, i) => (
                 <div
-                  id={optionId(t.id)}
+                  id={optionId(tab.id)}
                   role="option"
-                  aria-selected={props.current === t.id}
+                  aria-selected={props.current === tab.id}
                   class="popup-item cursor-pointer justify-between"
                   data-highlighted={highlighted() === i() ? '' : undefined}
-                  data-testid={`changes-tab-option-${t.id}`}
+                  data-testid={`changes-tab-option-${tab.id}`}
                   onPointerMove={() => setHighlighted(i())}
                   onClick={() => choose(i())}
                 >
                   <span class="flex items-center gap-1.5">
                     <span class="w-3 text-brand" aria-hidden="true">
-                      {props.current === t.id ? '✓' : ''}
+                      {props.current === tab.id ? '✓' : ''}
                     </span>
-                    {t.label}
+                    {tab.label}
                   </span>
-                  <TabCount id={t.id} count={props.count(t.id)} />
+                  <TabCount id={tab.id} count={props.count(tab.id)} />
                 </div>
               )}
             </For>

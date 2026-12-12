@@ -1,0 +1,1436 @@
+msgid ""
+msgstr ""
+"Language: \n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"X-L10N-Format: messageformat-2\n"
+
+#: webui/app/src/viewmodel/workspace-index-vm.ts:95
+msgctxt "AREQ status"
+msgid "implemented"
+msgstr ""
+
+#: webui/app/src/viewmodel/org-chart-vm.ts:420
+msgctxt "heartbeat health"
+msgid "Running"
+msgstr ""
+
+#: webui/app/src/viewmodel/org-chart-vm.ts:332
+msgctxt "circuit-breaker badge"
+msgid "ARMED"
+msgstr ""
+
+#: webui/app/src/viewmodel/workspace-index-vm.ts:253
+msgid ""
+".local $__n = {$count :number}\n"
+".match $__n\n"
+"one {{{$count} outstanding AREQ}}\n"
+"* {{{$count} outstanding AREQs}}"
+msgstr ""
+
+#. cron: a cron expression; timezone: an IANA time zone name
+#: webui/app/src/pages/home/HomePageView.tsx:698
+msgid "scheduled {$cron} {$timezone}"
+msgstr ""
+
+#: webui/app/src/viewmodel/org-chart-vm.ts:478
+msgid "No live session"
+msgstr ""
+
+#. message: the error the server or the network reported
+#: webui/app/src/components/common/InboxNavigation.tsx:92
+msgid "The inbox could not be read: {$message}"
+msgstr ""
+
+#: webui/app/src/components/layout/ExecutorSummary.tsx:62
+msgid "Executor fleet: loading"
+msgstr ""
+
+#: webui/app/src/components/layout/Footer.tsx:403
+msgid "Composer"
+msgstr ""
+
+#: webui/app/src/viewmodel/org-chart-vm.ts:525
+msgid "The schedule is disabled"
+msgstr ""
+
+#: webui/app/src/pages/home/HomePageView.tsx:270
+msgid "This conversation no longer exists"
+msgstr ""
+
+#: webui/app/src/components/layout/WorkspaceTemplatePicker.tsx:116
+msgid "New Workspace"
+msgstr ""
+
+#: webui/app/src/components/common/InboxNavigation.tsx:243
+msgid "The inbox lists only the sessions whose wait is known; the server builds the others’ in the background."
+msgstr ""
+
+#: webui/app/src/components/layout/Footer.tsx:474
+msgid "Global shortcuts"
+msgstr ""
+
+#: webui/app/src/routes/(app)/scheduled-tasks/index.tsx:24
+msgid "Scheduled Tasks - Agent Harbor"
+msgstr ""
+
+#: webui/app/src/pages/home/HomePageView.tsx:67
+msgid "Clear started"
+msgstr ""
+
+#. Filter help; :area: is a property name.
+#: webui/app/src/viewmodel/workspace-index-vm.ts:288
+msgid "The :area: property"
+msgstr ""
+
+#: webui/app/src/components/common/AppErrorBoundary.tsx:49
+msgid "Sign in required"
+msgstr ""
+
+#: webui/app/src/components/common/InboxNavigation.tsx:372
+#: webui/app/src/components/common/InboxNavigation.tsx:382
+msgid "Waiting for you"
+msgstr ""
+
+#: webui/app/src/viewmodel/workspace-index-vm.ts:98
+msgctxt "AREQ status"
+msgid "withdrawn"
+msgstr ""
+
+#. id is the schedule identifier.
+#: webui/app/src/viewmodel/org-chart-vm.ts:727
+msgid "Triggered {$id}"
+msgstr ""
+
+#: webui/app/src/viewmodel/workspace-template-picker-vm.ts:432
+msgid "Name the workspace"
+msgstr ""
+
+#: webui/app/src/viewmodel/org-chart-vm.ts:347
+msgid "The spend reading was invalid, so the breaker tripped fail-closed. Autonomous spend is blocked until a human acts."
+msgstr ""
+
+#: webui/app/src/routes/(app)/org-chart.tsx:40
+msgid "Org & Heartbeat - Agent Harbor"
+msgstr ""
+
+#: webui/app/src/components/layout/WorkspaceTemplatePicker.tsx:232
+msgid "Overview"
+msgstr ""
+
+#: webui/app/src/components/common/InboxNavigation.tsx:422
+msgid "Nothing waits for you."
+msgstr ""
+
+#: webui/app/src/viewmodel/workspace-index-vm.ts:393
+#: webui/app/src/viewmodel/workspace-index-vm.ts:414
+msgctxt "sort order"
+msgid "Status"
+msgstr ""
+
+#: webui/app/src/routes/(app)/scheduled-tasks/[id].tsx:24
+msgid "Scheduled Task - Agent Harbor"
+msgstr ""
+
+#: webui/app/src/components/common/AppErrorBoundary.tsx:54
+msgid "Sign in"
+msgstr ""
+
+#. A setting whose value the operator changed
+#: webui/app/src/components/layout/WorkspaceTemplatePicker.tsx:466
+msgid "(overridden)"
+msgstr ""
+
+#. The accessible name of the top bar’s main navigation
+#: webui/app/src/components/layout/Navbar.tsx:101
+msgid "Primary"
+msgstr ""
+
+#: webui/app/src/pages/home/HomePageView.tsx:740
+msgid "Message the Manager…"
+msgstr ""
+
+#: webui/app/src/viewmodel/workspace-index-vm.ts:408
+msgctxt "sort order"
+msgid "Spec file"
+msgstr ""
+
+#: webui/app/src/components/layout/WorkspaceTemplatePicker.tsx:563
+msgid "A practice whose Extension is not defined yet is recorded as a setup hint, not enabled."
+msgstr ""
+
+#: webui/app/src/routes/(app)/analytics/index.tsx:25
+msgid "Analytics"
+msgstr ""
+
+#: webui/app/src/components/layout/WorkspaceTemplatePicker.tsx:270
+#: webui/app/src/components/layout/WorkspaceTemplatePicker.tsx:491
+msgid "Roles"
+msgstr ""
+
+#: webui/app/src/pages/home/home-page-vm.ts:150
+msgid "The fork that served this turn"
+msgstr ""
+
+#. name: the theme the System setting shows now; the arrow reads "currently"
+#: webui/app/src/components/layout/HamburgerMenu.tsx:115
+msgid "System → {$name}"
+msgstr ""
+
+#: webui/app/src/pages/home/home-page-vm.ts:84
+msgid "Coding task"
+msgstr ""
+
+#: webui/app/src/pages/home/HomePageView.tsx:739
+msgid "Reply to the Manager…"
+msgstr ""
+
+#: webui/app/src/pages/home/HomePageView.tsx:525
+msgid "Toggle the changes sidebar"
+msgstr ""
+
+#. A sample status chip in a theme preview: running
+#: webui/app/src/components/common/ThemePreview.tsx:31
+msgid "Run"
+msgstr ""
+
+#: webui/app/src/components/common/InboxNavigation.tsx:360
+#: webui/app/src/components/layout/Footer.tsx:382
+msgid "Next in inbox"
+msgstr ""
+
+#. total is the number of all AREQs; by is a breakdown such as "2 proposed".
+#: webui/app/src/viewmodel/workspace-index-vm.ts:236
+msgid ""
+".local $__n = {$count :number}\n"
+".match $__n\n"
+"one {{{$count} outstanding AREQ of {$total}: {$by}. Click to browse.}}\n"
+"* {{{$count} outstanding AREQs of {$total}: {$by}. Click to browse.}}"
+msgstr ""
+
+#: webui/app/src/pages/home/HomePageView.tsx:347
+#: webui/app/src/pages/home/HomePageView.tsx:355
+#: webui/app/src/pages/home/HomePageView.tsx:545
+msgid "Changes"
+msgstr ""
+
+#: webui/app/src/routes/(app)/arena.tsx:25
+msgid "Compare LLM responses head-to-head in blind arena battles"
+msgstr ""
+
+#. A monthly spend envelope; amount is a dollar figure such as $2,500.
+#: webui/app/src/viewmodel/org-chart-vm.ts:169
+msgid "{$amount}/mo"
+msgstr ""
+
+#: webui/app/src/pages/home/HomePageView.tsx:431
+msgid "Conversation not found"
+msgstr ""
+
+#. A counter tooltip: head and more are the sentences that precede the call to action.
+#: webui/app/src/viewmodel/workspace-index-vm.ts:215
+msgid "{$head}. {$more}. Click to browse."
+msgstr ""
+
+#: webui/app/src/components/layout/WorkspaceSwitcher.tsx:320
+#: webui/app/src/components/layout/WorkspaceSwitcher.tsx:330
+msgid "Workspaces"
+msgstr ""
+
+#. Filter help. The status values and (!) are filter syntax: keep them as written.
+#: webui/app/src/viewmodel/workspace-index-vm.ts:314
+msgid "Status: proposed, approved, planned, implemented, … (!)"
+msgstr ""
+
+#. key is an option name the operator typed; name is the template identifier.
+#: webui/app/src/viewmodel/workspace-template-picker-vm.ts:195
+msgid "{$key} is not an option of {$name}"
+msgstr ""
+
+#: webui/app/src/viewmodel/org-chart-vm.ts:349
+msgid "A ceiling is configured but no spend reading is available, so whether it is armed or tripped cannot be told. This is not a safe state."
+msgstr ""
+
+#: webui/app/src/viewmodel/workspace-index-vm.ts:91
+msgctxt "issue status"
+msgid "nonconforming"
+msgstr ""
+
+#: webui/app/src/pages/home/HomePageView.tsx:550
+msgid "Conversation"
+msgstr ""
+
+#: webui/app/src/pages/home/HomePageView.tsx:283
+msgid "New Conversation"
+msgstr ""
+
+#: webui/app/src/components/layout/WorkspaceTemplatePicker.tsx:80
+msgid ""
+".local $__n = {$count :number}\n"
+".match $__n\n"
+"one {{{$count} directory}}\n"
+"* {{{$count} directories}}"
+msgstr ""
+
+#. reason: the error the server or the network reported
+#: webui/app/src/pages/home/home-page-vm.ts:276
+msgid "The questions could not be read: {$reason}"
+msgstr ""
+
+#. Filter help. The status values and (!) are filter syntax: keep them as written.
+#: webui/app/src/viewmodel/workspace-index-vm.ts:281
+msgid "Status: filed, provisional, open, in_progress or nonconforming (!)"
+msgstr ""
+
+#: webui/app/src/pages/home/HomePageView.tsx:359
+msgid "Nothing to review yet. The AREQs the Manager proposes and its branches' changes appear here."
+msgstr ""
+
+#: webui/app/src/components/common/ThemePreview.tsx:63
+msgctxt "verb"
+msgid "Run"
+msgstr ""
+
+#. ceiling is a dollar figure such as $2,500.
+#: webui/app/src/viewmodel/org-chart-vm.ts:246
+msgid "Spend unobserved — ceiling {$ceiling}"
+msgstr ""
+
+#. chain lists who is paged, in order, joined by arrows: "role finance_lead → alice@example.com".
+#: webui/app/src/viewmodel/org-chart-vm.ts:368
+msgid "Pages {$chain} on a trip"
+msgstr ""
+
+#. A counter tooltip: head is the sentence that precedes the call to action.
+#: webui/app/src/viewmodel/workspace-index-vm.ts:222
+msgid "{$head}. Click to browse."
+msgstr ""
+
+#: webui/app/src/components/layout/WorkspaceTemplatePicker.tsx:128
+msgid "Request handled."
+msgstr ""
+
+#: webui/app/src/viewmodel/org-chart-vm.ts:426
+msgctxt "heartbeat health"
+msgid "Disabled"
+msgstr ""
+
+#: webui/app/src/pages/home/HomePageView.tsx:765
+msgid "Status"
+msgstr ""
+
+#: webui/app/src/components/layout/WorkspaceTemplatePicker.tsx:496
+msgid "no grants"
+msgstr ""
+
+#: webui/app/src/components/layout/InstallAppBanner.tsx:51
+msgid "Install Agent Harbor on this phone."
+msgstr ""
+
+#: webui/app/src/components/layout/HamburgerMenu.tsx:361
+#: webui/app/src/components/layout/HamburgerMenu.tsx:362
+msgid "Menu"
+msgstr ""
+
+#. id: a session id; the session serving the current turn
+#: webui/app/src/pages/home/HomePageView.tsx:466
+msgid "live: {$id}"
+msgstr ""
+
+#: webui/app/src/viewmodel/workspace-index-vm.ts:387
+msgctxt "sort order"
+msgid "Title"
+msgstr ""
+
+#: webui/app/src/components/layout/WorkspaceTemplatePicker.tsx:169
+msgid "The server offers no workspace templates."
+msgstr ""
+
+#: webui/app/src/components/layout/AppShell.tsx:344
+msgid "Toggle the side panel"
+msgstr ""
+
+#: webui/app/src/pages/home/HomePageView.tsx:496
+msgctxt "verb"
+msgid "Settle"
+msgstr ""
+
+#. The title of an operating model (a group of workspace templates).
+#: webui/app/src/viewmodel/workspace-template-picker-vm.ts:96
+msgid "Zero-Human Autonomous"
+msgstr ""
+
+#. key is a template option name; 45s, 30m, 2h and 1d are literal value syntax.
+#: webui/app/src/viewmodel/workspace-template-picker-vm.ts:169
+msgid "{$key} must be a duration such as 45s, 30m, 2h or 1d"
+msgstr ""
+
+#: webui/app/src/pages/home/home-page-vm.ts:617
+msgid "The coding task was created; the server named no session for it yet."
+msgstr ""
+
+#. unit is a compact duration such as 2h.
+#: webui/app/src/viewmodel/org-chart-vm.ts:471
+msgid "in {$unit}"
+msgstr ""
+
+#. agent: the agent’s type, e.g. claude; shortId: a session id
+#: webui/app/src/pages/home/home-tree.ts:214
+msgid "{$agent} · {$shortId}"
+msgstr ""
+
+#: webui/app/src/components/layout/Footer.tsx:383
+msgid "Previous in inbox"
+msgstr ""
+
+#: webui/app/src/viewmodel/org-chart-vm.ts:714
+msgid "Nothing to run"
+msgstr ""
+
+#: webui/app/src/viewmodel/workspace-index-vm.ts:88
+msgctxt "issue status"
+msgid "provisional"
+msgstr ""
+
+#. The title of an operating model (a group of workspace templates).
+#: webui/app/src/viewmodel/workspace-template-picker-vm.ts:89
+msgid "Department-Owner (1 Human Per Department)"
+msgstr ""
+
+#. Compact duration in days.
+#: webui/app/src/viewmodel/org-chart-vm.ts:466
+msgid "{$days}d"
+msgstr ""
+
+#: webui/app/src/viewmodel/org-chart-vm.ts:165
+msgid "Envelope not stated"
+msgstr ""
+
+#: webui/app/src/viewmodel/org-chart-vm.ts:286
+msgid "Not available: the spend ledger records spend by role, not by person; see each of the person's roles."
+msgstr ""
+
+#: webui/app/src/components/layout/Footer.tsx:257
+msgid "Launch draft"
+msgstr ""
+
+#. One entry of a counter tooltip breakdown: a count and a status, "3 open".
+#: webui/app/src/viewmodel/workspace-index-vm.ts:159
+msgid "{$count} {$label}"
+msgstr ""
+
+#: webui/app/src/viewmodel/org-chart-vm.ts:133
+msgid "No grants"
+msgstr ""
+
+#. rate is the fork cache hit rate, a whole percent.
+#: webui/app/src/viewmodel/org-chart-vm.ts:492
+msgid "fork cache {$rate}%"
+msgstr ""
+
+#: webui/app/src/pages/home/HomePageView.tsx:709
+msgid "Clear Send to"
+msgstr ""
+
+#: webui/app/src/components/layout/WorkspaceTemplatePicker.tsx:68
+msgid ""
+".local $__n = {$count :number}\n"
+".match $__n\n"
+"one {{{$count} role}}\n"
+"* {{{$count} roles}}"
+msgstr ""
+
+#: webui/app/src/viewmodel/workspace-index-vm.ts:93
+msgctxt "AREQ status"
+msgid "approved"
+msgstr ""
+
+#: webui/app/src/pages/home/HomePageView.tsx:125
+msgid "Task started"
+msgstr ""
+
+#. amount: a monthly spend cap in US dollars
+#: webui/app/src/components/layout/WorkspaceTemplatePicker.tsx:506
+msgid "• spend {$amount} USD/mo"
+msgstr ""
+
+#: webui/app/src/components/layout/Footer.tsx:263
+msgid "Send and open"
+msgstr ""
+
+#: webui/app/src/components/layout/Footer.tsx:145
+#: webui/app/src/pages/home/HomePageView.tsx:433
+msgid "New conversation"
+msgstr ""
+
+#: webui/app/src/components/layout/Footer.tsx:352
+msgid "Send and stay"
+msgstr ""
+
+#. counts: the executors available and in total, e.g. 3/5 executors
+#: webui/app/src/components/layout/ExecutorSummary.tsx:65
+msgid "Executor fleet: {$counts}"
+msgstr ""
+
+#: webui/app/src/components/layout/Footer.tsx:412
+msgid "Complete (shared part, then the shortest)"
+msgstr ""
+
+#. server: the fleet server the task runs on
+#: webui/app/src/pages/home/HomePageView.tsx:686
+msgid "on {$server}"
+msgstr ""
+
+#: webui/app/src/viewmodel/org-chart-vm.ts:419
+msgctxt "heartbeat health"
+msgid "Healthy"
+msgstr ""
+
+#: webui/app/src/pages/home/HomePageView.tsx:54
+#: webui/app/src/pages/home/HomePageView.tsx:58
+msgid "Sent from this page"
+msgstr ""
+
+#: webui/app/src/viewmodel/workspace-index-vm.ts:87
+msgctxt "issue status"
+msgid "filed"
+msgstr ""
+
+#: webui/app/src/viewmodel/org-chart-vm.ts:424
+msgctxt "heartbeat health"
+msgid "Cancelled"
+msgstr ""
+
+#. Send to: the router decides where a message goes
+#: webui/app/src/pages/home/home-page-vm.ts:63
+msgid "Auto"
+msgstr ""
+
+#: webui/app/src/routes/(app)/settings.tsx:28
+msgid "Configure Agent Harbor settings including theme, keyboard shortcuts, agents, and IDE integration"
+msgstr ""
+
+#. name: the workspace’s name, as its owner chose it
+#: webui/app/src/components/layout/WorkspaceSwitcher.tsx:189
+msgid "Workspace: {$name}"
+msgstr ""
+
+#. total is the number of all AREQs.
+#: webui/app/src/viewmodel/workspace-index-vm.ts:244
+msgid ""
+".local $__n = {$count :number}\n"
+".match $__n\n"
+"one {{{$count} outstanding AREQ of {$total}. Click to browse.}}\n"
+"* {{{$count} outstanding AREQs of {$total}. Click to browse.}}"
+msgstr ""
+
+#: webui/app/src/viewmodel/org-chart-vm.ts:129
+msgid "All categories"
+msgstr ""
+
+#. id: the session id of a fork of the Manager
+#: webui/app/src/pages/home/home-page-vm.ts:779
+msgid "Manager fork {$id}"
+msgstr ""
+
+#: webui/app/src/pages/home/HomePageView.tsx:118
+msgid "Starting…"
+msgstr ""
+
+#. Send to: the Manager conversation
+#: webui/app/src/pages/home/home-page-vm.ts:72
+msgid "Manager"
+msgstr ""
+
+#: webui/app/src/components/layout/WorkspaceTemplatePicker.tsx:285
+#: webui/app/src/components/layout/WorkspaceTemplatePicker.tsx:536
+msgid "Schedules"
+msgstr ""
+
+#: webui/app/src/viewmodel/workspace-index-vm.ts:94
+msgctxt "AREQ status"
+msgid "planned"
+msgstr ""
+
+#: webui/app/src/viewmodel/org-chart-vm.ts:87
+msgctxt "department"
+msgid "Unassigned"
+msgstr ""
+
+#: webui/app/src/components/layout/WorkspaceSwitcher.tsx:321
+msgid "Issues"
+msgstr ""
+
+#. value: the option’s default value
+#: webui/app/src/components/layout/WorkspaceTemplatePicker.tsx:393
+msgid "default ({$value})"
+msgstr ""
+
+#: webui/app/src/components/layout/WorkspaceTemplatePicker.tsx:525
+msgid "Escalation"
+msgstr ""
+
+#. destination: where the next message goes, e.g. Manager or Coding task
+#: webui/app/src/pages/home/HomePageView.tsx:668
+msgid "Send to: {$destination}"
+msgstr ""
+
+#: webui/app/src/components/layout/Footer.tsx:289
+msgctxt "verb"
+msgid "Navigate"
+msgstr ""
+
+#: webui/app/src/components/layout/Footer.tsx:335
+msgid "Message manager"
+msgstr ""
+
+#: webui/app/src/pages/home/home-tree.ts:183
+msgid "Unknown directory"
+msgstr ""
+
+#: webui/app/src/components/layout/Footer.tsx:410
+msgid "Choose a completion; in an empty composer, earlier prompts"
+msgstr ""
+
+#. Also creates a README.md file in the directory when it has none
+#: webui/app/src/components/layout/WorkspaceTemplatePicker.tsx:484
+msgid "+ README.md if absent"
+msgstr ""
+
+#. key is a template option name.
+#: webui/app/src/viewmodel/workspace-template-picker-vm.ts:210
+msgid "{$key} is required"
+msgstr ""
+
+#. reason: the server’s refusal
+#: webui/app/src/pages/home/home-page-vm.ts:631
+msgid "The coding task was not started: {$reason}"
+msgstr ""
+
+#: webui/app/src/pages/home/HomePageView.tsx:274
+msgid "It may have been removed, or the link is wrong. Start a new conversation with the Manager."
+msgstr ""
+
+#. done/total: how many sessions the server has indexed so far, of all
+#: webui/app/src/components/common/InboxNavigation.tsx:135
+msgid ""
+".local $__n = {$count :number}\n"
+".match $__n\n"
+"one {{{$count} session not yet indexed ({$done}/{$total})}}\n"
+"* {{{$count} sessions not yet indexed ({$done}/{$total})}}"
+msgstr ""
+
+#. A conversation started on a schedule
+#: webui/app/src/pages/home/HomePageView.tsx:210
+msgid "Scheduled"
+msgstr ""
+
+#. route: an API path
+#: webui/app/src/pages/home/rest-api.ts:64
+msgid "{$route}: 404 not found"
+msgstr ""
+
+#: webui/app/src/components/layout/WorkspaceTemplatePicker.tsx:265
+msgid "Directories"
+msgstr ""
+
+#. used is a percentage with one decimal (16.5); ceiling is a dollar figure.
+#: webui/app/src/viewmodel/org-chart-vm.ts:265
+msgid "{$used}% of the {$ceiling} ceiling used"
+msgstr ""
+
+#: webui/app/src/components/layout/Footer.tsx:429
+msgid "LLM view"
+msgstr ""
+
+#: webui/app/src/components/layout/HamburgerMenu.tsx:291
+#: webui/app/src/components/layout/HamburgerMenu.tsx:467
+msgid "Theme"
+msgstr ""
+
+#: webui/app/src/viewmodel/workspace-template-picker-vm.ts:429
+#: webui/app/src/viewmodel/workspace-template-picker-vm.ts:502
+msgid "Choose a template"
+msgstr ""
+
+#: webui/app/src/viewmodel/org-chart-vm.ts:301
+msgid "Unlimited envelope: there is no share of it to use up."
+msgstr ""
+
+#: webui/app/src/viewmodel/workspace-index-vm.ts:175
+msgid ""
+".local $__n = {$count :number}\n"
+".match $__n\n"
+"one {{{$count} more file says fixed, resolved or similar (nonconforming, not counted)}}\n"
+"* {{{$count} more files say fixed, resolved or similar (nonconforming, not counted)}}"
+msgstr ""
+
+#: webui/app/src/viewmodel/org-chart-vm.ts:423
+msgctxt "heartbeat health"
+msgid "Skipped"
+msgstr ""
+
+#. error: why the server or the network refused the request
+#: webui/app/src/components/layout/WorkspaceTemplatePicker.tsx:160
+msgid "Templates could not be loaded: {$error}"
+msgstr ""
+
+#. Share and Add to Home Screen are the labels of Safari’s share sheet on iOS; use the labels iOS shows in your language
+#: webui/app/src/components/layout/InstallAppBanner.tsx:68
+msgid "To install Agent Harbor, tap Share, then Add to Home Screen."
+msgstr ""
+
+#: webui/app/src/pages/home/home-page-vm.ts:558
+msgid "Choose the coding task's agent in the settings (no agent is configured on this server)."
+msgstr ""
+
+#: webui/app/src/viewmodel/org-chart-vm.ts:348
+msgid "A ceiling is reached. Autonomous spend is blocked until a human acts."
+msgstr ""
+
+#: webui/app/src/components/layout/Footer.tsx:266
+msgctxt "verb"
+msgid "Go"
+msgstr ""
+
+#: webui/app/src/pages/home/HomePageView.tsx:252
+msgid "Ask a question, state a requirement or start an initiative. The Manager proposes AREQs for you to approve in the sidebar on the right."
+msgstr ""
+
+#: webui/app/src/components/layout/Footer.tsx:406
+msgid "Send and stay (new conversation page)"
+msgstr ""
+
+#: webui/app/src/components/layout/Footer.tsx:380
+msgid "Everywhere"
+msgstr ""
+
+#. A sample status chip in a theme preview: succeeded
+#: webui/app/src/components/common/ThemePreview.tsx:32
+msgid "Ok"
+msgstr ""
+
+#: webui/app/src/routes/(app)/marketplace.tsx:27
+msgid "Marketplace — Agent Harbor"
+msgstr ""
+
+#: webui/app/src/viewmodel/org-chart-vm.ts:345
+msgid "A ceiling is configured, spend was observed and no ceiling is reached."
+msgstr ""
+
+#: webui/app/src/components/layout/WorkspaceTemplatePicker.tsx:477
+msgid "Directories to create"
+msgstr ""
+
+#. Compact duration in minutes.
+#: webui/app/src/viewmodel/org-chart-vm.ts:463
+msgid "{$minutes}m"
+msgstr ""
+
+#: webui/app/src/components/layout/InstallAppBanner.tsx:28
+msgid "Install the app"
+msgstr ""
+
+#: webui/app/src/viewmodel/org-chart-vm.ts:283
+msgid "Not available: the spend ledger was not read for this projection, so utilisation of this envelope is unknown."
+msgstr ""
+
+#: webui/app/src/components/layout/Footer.tsx:264
+msgctxt "verb"
+msgid "Send"
+msgstr ""
+
+#. seconds: how long the read has been running; s is the unit, seconds
+#: webui/app/src/components/common/InboxNavigation.tsx:103
+msgid "Loading the inbox… {$seconds} s"
+msgstr ""
+
+#: webui/app/src/components/layout/WorkspaceSwitcher.tsx:308
+msgid "Select workspace"
+msgstr ""
+
+#: webui/app/src/pages/home/home-page-vm.ts:780
+msgid "The Manager"
+msgstr ""
+
+#: webui/app/src/pages/home/HomePageView.tsx:456
+msgid "The fork serving the current turn: its terminal and activity"
+msgstr ""
+
+#: webui/app/src/viewmodel/workspace-index-vm.ts:97
+msgctxt "AREQ status"
+msgid "superseded"
+msgstr ""
+
+#. by is a breakdown by status, such as "12 filed, 3 open".
+#: webui/app/src/viewmodel/workspace-index-vm.ts:201
+msgid ""
+".local $__n = {$count :number}\n"
+".match $__n\n"
+"one {{{$count} live issue: {$by}}}\n"
+"* {{{$count} live issues: {$by}}}"
+msgstr ""
+
+#: webui/app/src/components/layout/WorkspaceTemplatePicker.tsx:74
+msgid ""
+".local $__n = {$count :number}\n"
+".match $__n\n"
+"one {{{$count} heartbeat}}\n"
+"* {{{$count} heartbeats}}"
+msgstr ""
+
+#. ids: the ids of the proposed AREQs, comma-separated
+#: webui/app/src/pages/home/home-page-vm.ts:111
+msgid "Settle refused: proposed AREQs wait in this conversation ({$ids})."
+msgstr ""
+
+#: webui/app/src/components/layout/Footer.tsx:257
+msgid "Launch agents"
+msgstr ""
+
+#. reason: why the questions could not be read, a full sentence
+#: webui/app/src/pages/home/HomePageView.tsx:590
+msgid ""
+".local $__n = {$count :number}\n"
+".match $__n\n"
+"one {{{$count} question waits in this conversation, but they cannot be shown here: {$reason} Answer from the inbox.}}\n"
+"* {{{$count} questions wait in this conversation, but they cannot be shown here: {$reason} Answer from the inbox.}}"
+msgstr ""
+
+#: webui/app/src/components/layout/Footer.tsx:260
+msgid "View details"
+msgstr ""
+
+#. key is a template option name; true and false are literal values.
+#: webui/app/src/viewmodel/workspace-template-picker-vm.ts:146
+msgid "{$key} must be true or false"
+msgstr ""
+
+#. An option with no value set
+#: webui/app/src/components/layout/WorkspaceTemplatePicker.tsx:398
+msgid "unset"
+msgstr ""
+
+#: webui/app/src/viewmodel/org-chart-vm.ts:236
+msgid "No ceiling configured"
+msgstr ""
+
+#: webui/app/src/viewmodel/workspace-index-vm.ts:321
+msgid "The spec file holding the card"
+msgstr ""
+
+#. Filter help; :observed_in: is a property name, <repo> @ <sha> its value shape.
+#: webui/app/src/viewmodel/workspace-index-vm.ts:299
+msgid "The :observed_in: property, <repo> @ <sha>"
+msgstr ""
+
+#: webui/app/src/viewmodel/org-chart-vm.ts:373
+msgid "No page target configured"
+msgstr ""
+
+#: webui/app/src/pages/home/HomePageView.tsx:249
+msgid "What should the Manager work on?"
+msgstr ""
+
+#: webui/app/src/components/layout/WorkspaceTemplatePicker.tsx:603
+msgid "Cancel"
+msgstr ""
+
+#: webui/app/src/components/common/AppErrorBoundary.tsx:94
+msgid "A newer version is available"
+msgstr ""
+
+#: webui/app/src/components/layout/Footer.tsx:320
+msgid "Next field"
+msgstr ""
+
+#: webui/app/src/viewmodel/org-chart-vm.ts:522
+msgid "Event triggers have no manual run API yet"
+msgstr ""
+
+#: webui/app/src/components/layout/Footer.tsx:158
+#: webui/app/src/components/layout/Footer.tsx:560
+msgid "All shortcuts"
+msgstr ""
+
+#: webui/app/src/components/layout/WorkspaceTemplatePicker.tsx:213
+msgid "Choose a template to see what it sets up."
+msgstr ""
+
+#. key is a template option name; values lists its literal allowed values.
+#: webui/app/src/viewmodel/workspace-template-picker-vm.ts:160
+msgid "{$key} must be one of: {$values}"
+msgstr ""
+
+#: webui/app/src/components/layout/WorkspaceTemplatePicker.tsx:228
+msgid "Template detail"
+msgstr ""
+
+#: webui/app/src/components/layout/HamburgerMenu.tsx:405
+msgid "Navigation"
+msgstr ""
+
+#: webui/app/src/routes/(app)/shared/[id].tsx:35
+msgid "A read-only view of a shared Agent Harbor session — live or completed."
+msgstr ""
+
+#: webui/app/src/viewmodel/workspace-template-picker-vm.ts:99
+msgid "Oracle consensus answers questions; a human is paged only when a spend circuit-breaker trips."
+msgstr ""
+
+#: webui/app/src/components/common/AppErrorBoundary.tsx:110
+msgctxt "verb"
+msgid "Reload"
+msgstr ""
+
+#: webui/app/src/components/layout/WorkspaceTemplatePicker.tsx:151
+msgid "Loading templates…"
+msgstr ""
+
+#: webui/app/src/viewmodel/org-chart-vm.ts:422
+msgctxt "heartbeat health"
+msgid "Failed"
+msgstr ""
+
+#: webui/app/src/components/layout/WorkspaceTemplatePicker.tsx:142
+msgid "Done"
+msgstr ""
+
+#. label: what the shortcut does; keys: its keys, e.g. ⌘N
+#: webui/app/src/components/layout/status-bar-shortcuts.tsx:125
+msgid "{$label} ({$keys})"
+msgstr ""
+
+#: webui/app/src/components/layout/WorkspaceTemplatePicker.tsx:613
+msgid "Create workspace"
+msgstr ""
+
+#: webui/app/src/components/layout/ExecutorSummary.tsx:106
+msgid "Total"
+msgstr ""
+
+#: webui/app/src/components/common/InboxNavigation.tsx:389
+msgid "Show all"
+msgstr ""
+
+#: webui/app/src/components/layout/AppShell.tsx:360
+msgid "This page has no sidebar"
+msgstr ""
+
+#. A sample status chip in a theme preview: waiting
+#: webui/app/src/components/common/ThemePreview.tsx:33
+msgid "Wait"
+msgstr ""
+
+#: webui/app/src/components/layout/Footer.tsx:394
+msgid "Task list"
+msgstr ""
+
+#: webui/app/src/components/common/AppErrorBoundary.tsx:51
+msgid "Your session is not signed in. Taking you to the sign-in page..."
+msgstr ""
+
+#: webui/app/src/routes/(app)/leaderboard.tsx:22
+msgid "Agent Harbor — Leaderboard"
+msgstr ""
+
+#: webui/app/src/components/layout/Footer.tsx:421
+msgid "Task page"
+msgstr ""
+
+#. percentage: a number from 0 to 100
+#: webui/app/src/components/layout/Footer.tsx:541
+msgid "Token usage: {$percentage}% of context window used"
+msgstr ""
+
+#: webui/app/src/viewmodel/org-chart-vm.ts:159
+msgid "No spend authority"
+msgstr ""
+
+#. area: the name of a sectioned area of the app, e.g. Portal or Admin
+#: webui/app/src/components/layout/SectionTabsPage.tsx:61
+msgid "{$area} sections"
+msgstr ""
+
+#. used and left are percentages of the monthly envelope, with one decimal.
+#: webui/app/src/viewmodel/org-chart-vm.ts:311
+msgid "{$used}% of the envelope used this month, {$left}% left"
+msgstr ""
+
+#: webui/app/src/viewmodel/workspace-index-vm.ts:381
+msgctxt "sort order"
+msgid "Newest"
+msgstr ""
+
+#: webui/app/src/pages/home/HomePageView.tsx:122
+msgid "Conversation started"
+msgstr ""
+
+#: webui/app/src/routes/(app)/leaderboard.tsx:25
+msgid "LLM model rankings based on arena battle results"
+msgstr ""
+
+#: webui/app/src/components/layout/ExecutorSummary.tsx:88
+msgid "No executors"
+msgstr ""
+
+#. origin: what started the conversation, as the server names it
+#: webui/app/src/pages/home/HomePageView.tsx:444
+msgid "Started by the Manager ({$origin})"
+msgstr ""
+
+#: webui/app/src/components/common/AppErrorBoundary.tsx:98
+msgid "This page was loaded from an older release and part of the application could not be downloaded. Reload to pick up the current version."
+msgstr ""
+
+#: webui/app/src/components/layout/Footer.tsx:413
+msgid "Close the completion menu"
+msgstr ""
+
+#. server: the name of a hub or daemon
+#: webui/app/src/components/common/InboxNavigation.tsx:405
+msgid "{$server} could not be read: its items are not shown."
+msgstr ""
+
+#: webui/app/src/viewmodel/workspace-index-vm.ts:402
+msgctxt "sort order"
+msgid "Id"
+msgstr ""
+
+#: webui/app/src/components/layout/InstallAppBanner.tsx:42
+msgid "Not now"
+msgstr ""
+
+#: webui/app/src/components/common/InboxNavigation.tsx:273
+#: webui/app/src/pages/home/HomePageView.tsx:134
+msgid "Retry"
+msgstr ""
+
+#: webui/app/src/components/layout/Footer.tsx:398
+msgctxt "noun"
+msgid "Draft"
+msgstr ""
+
+#. No practices are enabled
+#: webui/app/src/components/layout/WorkspaceTemplatePicker.tsx:559
+msgid "none"
+msgstr ""
+
+#: webui/app/src/viewmodel/workspace-index-vm.ts:89
+msgctxt "issue status"
+msgid "open"
+msgstr ""
+
+#: webui/app/src/components/layout/WorkspaceTemplatePicker.tsx:132
+msgid "Apply the template in a checkout with:"
+msgstr ""
+
+#. agent: the agent’s type, e.g. claude; host: a machine’s name; shortId: a session id
+#: webui/app/src/pages/home/home-tree.ts:208
+msgid "{$agent} on {$host} · {$shortId}"
+msgstr ""
+
+#: webui/app/src/components/layout/WorkspaceTemplatePicker.tsx:567
+msgid "Connectors"
+msgstr ""
+
+#: webui/app/src/components/layout/Footer.tsx:424
+msgid "Activity verbosity (cycle)"
+msgstr ""
+
+#: webui/app/src/routes/(app)/shared/[id].tsx:32
+msgid "Agent Harbor — Shared Session"
+msgstr ""
+
+#. dir: a working directory, e.g. ~/ah; its sessions have no branch
+#: webui/app/src/pages/home/home-tree.ts:190
+msgid "{$dir} (no branch)"
+msgstr ""
+
+#. A badge on the default workspace
+#: webui/app/src/components/layout/WorkspaceSwitcher.tsx:369
+msgid "default"
+msgstr ""
+
+#. name: the theme the System setting shows now; the arrow reads "currently"
+#: webui/app/src/components/common/ThemeList.tsx:188
+msgid "→ {$name}"
+msgstr ""
+
+#: webui/app/src/viewmodel/workspace-template-picker-vm.ts:92
+msgid "One human owns each department; agents escalate to them."
+msgstr ""
+
+#: webui/app/src/viewmodel/workspace-index-vm.ts:90
+msgctxt "issue status"
+msgid "in progress"
+msgstr ""
+
+#: webui/app/src/viewmodel/org-chart-vm.ts:478
+msgid "Live session state not read"
+msgstr ""
+
+#: webui/app/src/components/common/AppErrorBoundary.tsx:122
+msgid "Something went wrong"
+msgstr ""
+
+#: webui/app/src/components/layout/Footer.tsx:465
+#: webui/app/src/components/layout/Footer.tsx:528
+msgid "Keyboard shortcuts"
+msgstr ""
+
+#: webui/app/src/components/layout/WorkspaceIndexCounters.tsx:119
+msgid "Loading counts"
+msgstr ""
+
+#: webui/app/src/pages/home/home-page-vm.ts:69
+msgid "Manager conversation"
+msgstr ""
+
+#. explanation: why the item waits for the operator
+#: webui/app/src/components/common/InboxNavigation.tsx:293
+msgid "Inbox · {$explanation}"
+msgstr ""
+
+#: webui/app/src/components/layout/WorkspaceTemplatePicker.tsx:556
+msgid "Practices"
+msgstr ""
+
+#: webui/app/src/routes/(app)/arena.tsx:22
+msgid "Agent Harbor — Arena"
+msgstr ""
+
+#: webui/app/src/viewmodel/org-chart-vm.ts:425
+msgctxt "heartbeat health"
+msgid "Paused"
+msgstr ""
+
+#. Authority badge: how many request categories a role may decide.
+#: webui/app/src/viewmodel/org-chart-vm.ts:136
+msgid ""
+".local $__n = {$count :number}\n"
+".match $__n\n"
+"one {{{$count} category}}\n"
+"* {{{$count} categories}}"
+msgstr ""
+
+#: webui/app/src/components/layout/WorkspaceTemplatePicker.tsx:613
+msgid "Creating…"
+msgstr ""
+
+#: webui/app/src/viewmodel/workspace-index-vm.ts:96
+msgctxt "AREQ status"
+msgid "rejected"
+msgstr ""
+
+#: webui/app/src/components/common/InboxNavigation.tsx:113
+msgid "The server is reading every session’s history (after a restart this can take minutes)."
+msgstr ""
+
+#: webui/app/src/viewmodel/org-chart-vm.ts:421
+msgctxt "heartbeat health"
+msgid "Misfired"
+msgstr ""
+
+#: webui/app/src/pages/home/HomePageView.tsx:506
+msgctxt "verb"
+msgid "Reopen"
+msgstr ""
+
+#. --with is a command-line flag; keep it
+#: webui/app/src/components/layout/WorkspaceTemplatePicker.tsx:307
+msgid "Connectors (--with)"
+msgstr ""
+
+#. unit is a compact duration such as 2h.
+#: webui/app/src/viewmodel/org-chart-vm.ts:470
+msgid "{$unit} ago"
+msgstr ""
+
+#: webui/app/src/routes/(app)/audit/data-sources.tsx:25
+msgid "Data-source audit - Agent Harbor"
+msgstr ""
+
+#. done/total: how many sessions the server has indexed so far, of all
+#: webui/app/src/components/common/InboxNavigation.tsx:150
+msgid "Indexing sessions… {$done}/{$total}"
+msgstr ""
+
+#. index of total: the item’s place in the inbox
+#: webui/app/src/components/common/InboxNavigation.tsx:303
+msgid "{$index} of {$total}"
+msgstr ""
+
+#: webui/app/src/components/layout/WorkspaceTemplatePicker.tsx:571
+msgid "none selected"
+msgstr ""
+
+#: webui/app/src/components/layout/InstallAppBanner.tsx:58
+msgctxt "verb"
+msgid "Install"
+msgstr ""
+
+#: webui/app/src/components/layout/AppShell.tsx:236
+msgid "Side panel"
+msgstr ""
+
+#. Compact duration in seconds.
+#: webui/app/src/viewmodel/org-chart-vm.ts:461
+msgid "{$seconds}s"
+msgstr ""
+
+#. panelName: what a page’s side panel holds, lowercase, e.g. inspector
+#: webui/app/src/components/layout/AppShell.tsx:346
+msgid "Toggle the {$panelName}"
+msgstr ""
+
+#: webui/app/src/components/common/AppErrorBoundary.tsx:81
+#: webui/app/src/components/common/AppErrorBoundary.tsx:127
+msgid "Try again"
+msgstr ""
+
+#: webui/app/src/components/common/AppErrorBoundary.tsx:77
+msgid "You are still signed in, but the hub did not accept this request from this page."
+msgstr ""
+
+#. title: the conversation’s title; the browser tab’s title
+#: webui/app/src/pages/home/HomePageView.tsx:396
+msgid "{$title} — Agent Harbor"
+msgstr ""
+
+#. title: the start of a message the operator sent
+#: webui/app/src/pages/home/HomePageView.tsx:144
+msgid "Dismiss {$title}"
+msgstr ""
+
+#: webui/app/src/components/common/AppErrorBoundary.tsx:73
+msgid "The hub refused this request"
+msgstr ""
+
+#: webui/app/src/components/layout/AppShell.tsx:341
+#: webui/app/src/pages/home/HomePageView.tsx:412
+msgid "Toggle the conversations and branches sidebar"
+msgstr ""
+
+#. Compact duration in hours.
+#: webui/app/src/viewmodel/org-chart-vm.ts:465
+msgid "{$hours}h"
+msgstr ""
+
+#. --dry-run is a command-line flag; keep it
+#: webui/app/src/components/layout/WorkspaceTemplatePicker.tsx:439
+msgid "Dry run: nothing is written. This is the template's content with your options applied; the exact configuration diff against an existing workspace file is computed by --dry-run in the checkout."
+msgstr ""
+
+#: webui/app/src/routes/(app)/analytics/sessions/[id].tsx:30
+msgid "Session Analytics"
+msgstr ""
+
+#: webui/app/src/pages/home/HomePageView.tsx:124
+msgid "Task scheduled"
+msgstr ""
+
+#: webui/app/src/components/layout/Footer.tsx:405
+msgid "Send (with a completion menu open: insert the row)"
+msgstr ""
+
+#. index of total: the item’s place in the inbox; explanation: why it waits
+#: webui/app/src/components/common/InboxNavigation.tsx:298
+msgid "Inbox item {$index} of {$total}: {$explanation}"
+msgstr ""
+
+#: webui/app/src/viewmodel/org-chart-vm.ts:333
+msgctxt "circuit-breaker badge"
+msgid "TRIPPED"
+msgstr ""
+
+#. cursor is the opaque id of the last event read.
+#: webui/app/src/viewmodel/org-chart-vm.ts:485
+msgid "cursor {$cursor}"
+msgstr ""
+
+#: webui/app/src/components/layout/Footer.tsx:309
+#: webui/app/src/components/layout/Footer.tsx:407
+msgid "Insert newline"
+msgstr ""
+
+#: webui/app/src/viewmodel/workspace-index-vm.ts:324
+msgid "A milestone citing it, by id or title"
+msgstr ""
+
+#: webui/app/src/components/layout/ExecutorSummary.tsx:75
+msgid "Loading..."
+msgstr ""
+
+#. key is a template option name.
+#: webui/app/src/viewmodel/workspace-template-picker-vm.ts:153
+msgid "{$key} must be an integer"
+msgstr ""
+
+#. A sample status chip in a theme preview: failed
+#: webui/app/src/components/common/ThemePreview.tsx:34
+msgid "Fail"
+msgstr ""
+
+#: webui/app/src/components/layout/Footer.tsx:416
+msgid "Complete files, workflows or commands, shell commands"
+msgstr ""
+
+#. AREQs: acceptance requirements, a column of counts
+#: webui/app/src/components/layout/WorkspaceSwitcher.tsx:324
+msgid "AREQs"
+msgstr ""
+
+#. --set is a command-line flag; keep it
+#: webui/app/src/components/layout/WorkspaceTemplatePicker.tsx:349
+msgid "Options (--set)"
+msgstr ""
+
+#: webui/app/src/viewmodel/org-chart-vm.ts:344
+msgid "No spend ceiling is configured, so nothing can trip."
+msgstr ""
+
+#. reason: the server’s refusal
+#: webui/app/src/pages/home/home-page-vm.ts:626
+msgid "The coding task was not scheduled: {$reason}"
+msgstr ""
+
+#. Filter help; :recorded: is a property name and YYYY-MM-DD the date format.
+#: webui/app/src/viewmodel/workspace-index-vm.ts:292
+msgid "The :recorded: date, YYYY-MM-DD"
+msgstr ""
+
+#: webui/app/src/viewmodel/org-chart-vm.ts:334
+msgctxt "circuit-breaker badge"
+msgid "UNOBSERVED"
+msgstr ""
+
+#: webui/app/src/viewmodel/org-chart-vm.ts:528
+msgid "The scheduler could not be read"
+msgstr ""
+
+#: webui/app/src/viewmodel/org-chart-vm.ts:427
+msgctxt "heartbeat health"
+msgid "Not observed"
+msgstr ""
+
+#: webui/app/src/pages/home/home-page-vm.ts:60
+msgid "Auto (the router decides)"
+msgstr ""
+
+#. id is the schedule identifier.
+#: webui/app/src/viewmodel/org-chart-vm.ts:533
+msgid "No scheduled task named \"{$id}\" exists on the server"
+msgstr ""
+
+#: webui/app/src/viewmodel/workspace-index-vm.ts:169
+msgid ""
+".local $__n = {$count :number}\n"
+".match $__n\n"
+"one {{{$count} live issue}}\n"
+"* {{{$count} live issues}}"
+msgstr ""
+
+#: webui/app/src/components/common/InboxNavigation.tsx:145
+msgid ""
+".local $__n = {$count :number}\n"
+".match $__n\n"
+"one {{{$count} session not yet indexed}}\n"
+"* {{{$count} sessions not yet indexed}}"
+msgstr ""
+
+#. A session whose agent is unknown
+#: webui/app/src/pages/home/home-tree.ts:205
+msgid "session"
+msgstr ""
+
+#: webui/app/src/pages/home/HomePageView.tsx:632
+msgid "The Manager is working on it…"
+msgstr ""
+
+#: webui/app/src/components/layout/WorkspaceTemplatePicker.tsx:233
+msgid "Dry-run preview"
+msgstr ""
+
+#: webui/app/src/pages/home/rest-api.ts:130
+msgid "This server cannot list a conversation's questions yet."
+msgstr ""
+
+#: webui/app/src/components/layout/WorkspaceTemplatePicker.tsx:593
+msgid "Workspace name"
+msgstr ""
+
+#: webui/app/src/routes/(app)/settings.tsx:24
+msgid "Agent Harbor — Settings"
+msgstr ""
+
+#: webui/app/src/viewmodel/org-chart-vm.ts:302
+msgid "No monthly envelope, so there is no utilisation to show."
+msgstr ""
+
+#: webui/app/src/components/layout/WorkspaceTemplatePicker.tsx:456
+msgid "Settings"
+msgstr ""
+
+#: webui/app/src/viewmodel/workspace-index-vm.ts:92
+msgctxt "AREQ status"
+msgid "proposed"
+msgstr ""
+
+#: webui/app/src/components/layout/WorkspaceTemplatePicker.tsx:316
+msgid "This template recommends none."
+msgstr ""
+
+#: webui/app/src/viewmodel/org-chart-vm.ts:331
+msgctxt "circuit-breaker badge"
+msgid "UNLIMITED"
+msgstr ""
+
+#: webui/app/src/viewmodel/org-chart-vm.ts:162
+msgctxt "spend envelope"
+msgid "Unlimited"
+msgstr ""
+
+#. destination: a Send to choice, e.g. Web chat
+#: webui/app/src/pages/home/home-page-vm.ts:95
+msgid "{$destination} from this page is not wired yet; choose Manager conversation or Auto in the settings."
+msgstr ""
+
+#. request: an HTTP method and path; status: an HTTP status code
+#: webui/app/src/pages/home/rest-api.ts:56
+msgid "{$request}: {$status} (this server does not serve it)"
+msgstr ""
+
+#: webui/app/src/components/layout/WorkspaceSwitcher.tsx:423
+msgid "Create Workspace"
+msgstr ""
+
+#. amount: a monthly spend cap with its own unit
+#: webui/app/src/components/layout/WorkspaceTemplatePicker.tsx:512
+msgid "• spend {$amount}"
+msgstr ""
+
+#. An escalation target; role is a role identifier.
+#: webui/app/src/viewmodel/org-chart-vm.ts:354
+msgid "role {$role}"
+msgstr ""
+
+#: webui/app/src/components/layout/ExecutorSummary.tsx:82
+msgid "Executor Fleet"
+msgstr ""
+
+#: webui/app/src/pages/home/HomePageView.tsx:120
+msgid "Not sent"
+msgstr ""
+
+#: webui/app/src/pages/home/home-page-vm.ts:78
+msgid "Web chat"
+msgstr ""
+
+#. A conversation started on an external event
+#: webui/app/src/pages/home/HomePageView.tsx:211
+msgid "Event"
+msgstr ""
+
+#: webui/app/src/components/common/ThemePreview.tsx:74
+msgid "Search…"
+msgstr ""

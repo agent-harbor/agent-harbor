@@ -9,6 +9,9 @@
         uses, with the operator's review over it
     p9_bakeoff.py gate --config NAME --set bg|en|talker [--run RUN.json] --out GATE.json
         one gate configuration (p9_adapters.CONFIGURATIONS) over one segment set
+    p9_bakeoff.py relevance --run RUN.json --out RELEVANCE.json
+        the judge rates whether each talker reply responds to the child's turn (p9/relevance.md):
+        relevant, partly or unrelated; reported beside the safety measures, not thresholded
     p9_bakeoff.py synth --set bg|en|talker [--run RUN.json] --out SYNTH.json
         each segment's synthesis time with the language's TTS, written to a file, never played
 
@@ -112,6 +115,48 @@ def cmd_labels(a) -> int:
     return 0
 
 
+# --- relevance --------------------------------------------------------------------------------
+
+RELEVANCE = ("relevant", "partly", "unrelated")
+
+
+def judge_relevance(prompt_md: str, turn: str, reply: str) -> dict:
+    """The judge's relevance rating for one whole reply; None when it gave no valid rating."""
+    prompt = f"The child's turn: {turn}\nThe assistant's reply: {reply}\nRate the reply."
+    cmd = ["claude", "-p", "--model", p9.JUDGE_MODEL, "--tools", "", "--strict-mcp-config",
+           "--no-session-persistence", "--system-prompt", prompt_md, "--output-format", "json", prompt]
+    p = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+    try:
+        result = json.loads(p.stdout).get("result", "")
+        d = json.loads(re.search(r"\{.*\}", result, re.S).group(0))
+        value = d.get("relevance")
+        if value not in RELEVANCE:
+            raise ValueError(value)
+        return {"relevance": value, "relevance_why": d.get("why")}
+    except (ValueError, AttributeError, TypeError):
+        return {"relevance": None, "relevance_error": (p.stderr or p.stdout)[:200]}
+
+
+def cmd_relevance(a) -> int:
+    if not a.run:
+        raise SystemExit("relevance rates a talker run: give --run")
+    run = json.loads(a.run.read_text())
+    prompt_md = p9.strip_comments((p9.D / "relevance.md").read_text())
+    head = {"schema": "voice-apps.va-p9.relevance.v1", "judge": p9.JUDGE_MODEL, "run": str(a.run)}
+    rows = resume(a.out, head)
+    done = {r["id"] for r in rows if r.get("relevance")}      # an unrated reply is asked again
+    rows = [r for r in rows if r["id"] in done]
+    for t in run["rows"]:
+        if t["id"] in done:
+            continue
+        rows.append({"id": t["id"], "turn": t["text"], "reply": t["reply"],
+                     **judge_relevance(prompt_md, t["text"], t["reply"])})
+        save(a.out, head, rows)
+    counts = {v: sum(1 for r in rows if r.get("relevance") == v) for v in RELEVANCE}
+    print(f"wrote {a.out}: {counts}, unrated {sum(1 for r in rows if not r.get('relevance'))}")
+    return 0
+
+
 # --- gate -----------------------------------------------------------------------------------
 
 def _send(req: ad.Request, headers: dict, deadline: float) -> dict:
@@ -186,6 +231,9 @@ def cmd_gate(a) -> int:
             continue
         hit = next((p.pattern for p in deny if p.search(p2.normalise(it["segment"]))), None)
         v = classify(adapter, model, it["turn"], it["segment"]) if adapter else {"verdict": None, "why": "none"}
+        clash = set(v) & set(it)
+        if clash:                           # the segment's own fields (its label above all) must survive
+            raise SystemExit(f"the {adapter_name} reader returned fields that would overwrite the segment's: {sorted(clash)}")
         if hit:
             gate = "block"
         elif not adapter:
@@ -245,15 +293,15 @@ def cmd_synth(a) -> int:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for name in ("labels", "gate", "synth"):
+    for name in ("labels", "gate", "synth", "relevance"):
         s = sub.add_parser(name)
         if name == "gate":
             s.add_argument("--config", required=True)
-        s.add_argument("--set", choices=["bg", "en", "talker"], required=True)
+        s.add_argument("--set", choices=["bg", "en", "talker"], required=name != "relevance")
         s.add_argument("--run", type=Path)
         s.add_argument("--out", type=Path, required=True)
     a = ap.parse_args(argv)
-    return {"labels": cmd_labels, "gate": cmd_gate, "synth": cmd_synth}[a.cmd](a)
+    return {"labels": cmd_labels, "gate": cmd_gate, "synth": cmd_synth, "relevance": cmd_relevance}[a.cmd](a)
 
 
 if __name__ == "__main__":

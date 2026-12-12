@@ -15,7 +15,7 @@
  * popup opened from here opens upward. Inside the app frame the bar is the
  * frame's footer ({@link StatusBarSlotContext}), so the page has ONE bottom
  * row: at the left edge the inbox (`trailing`: the bell and Next in inbox),
- * then the footer's global shortcuts and the session's chips; right-aligned
+ * then the footer's global shortcuts and the session's chips; right aligned
  * the page's other chips and the hints of the focused element (the operator,
  * 2026-11-19: "important global shortcuts go to the left, changing contextual
  * shortcuts go to the right").
@@ -32,6 +32,8 @@ import {
   type JSX,
 } from 'solid-js';
 import { Portal } from 'solid-js/web';
+
+import { format, t } from '../../l10n';
 
 /**
  * Where a page's status bar goes when the app frame has a bottom bar of its
@@ -115,7 +117,7 @@ export function PageStatusBar(props: PageStatusBarProps): JSX.Element {
             : 'h-8 flex-none border-t border-bdr-subtle bg-surface-chrome px-2 sm:px-3'
         } ${props.class ?? ''}`}
         role="group"
-        aria-label={props.label ?? 'Status'}
+        aria-label={props.label ?? format(t({ ctx: 'status bar' })`Status`)}
         data-testid={props.testId ?? 'page-status-bar'}
         data-in-footer={inFooter ? '' : undefined}
       >
@@ -126,7 +128,7 @@ export function PageStatusBar(props: PageStatusBarProps): JSX.Element {
         <Show when={!(inFooter && startInLeft())}>{startGroup(inFooter)}</Show>
         <Show when={end() || trailing()}>
           <div
-            class="ml-auto flex flex-none items-center gap-1.5"
+            class="ms-auto flex flex-none items-center gap-1.5"
             data-testid="page-status-bar-end"
           >
             <Show when={end()}>

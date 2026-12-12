@@ -4546,6 +4546,56 @@ fn recorded_status_row_facts(
 /// process was started in. `ah_recorder::non_interactive` then applies the
 /// prompt-suppressing defaults to the spawn without re-deciding anything
 /// (`specs/Agent-Anti-Halting.md` § "Proactive Non-Interactive Defaults").
+/// Whether a recorded launch hands its own standard input to the agent
+/// (specs/CLI/direct-launchers.md § "One-shot launches fail fast"; the
+/// operator approved it for non-interactive runs only, 2026-12-10).
+///
+/// Only a **one-shot** launch whose stdin is a pipe or a socket does: the
+/// agent's own one-shot mode reading a stream from its caller, as a warm
+/// one-shot session's `claude -p --input-format stream-json` does. An
+/// interactive launch never does, even from a pipe: it keeps the terminal,
+/// which a viewer, `ah attach` and the WebUI type into. A `--non-interactive`
+/// launch keeps the stdin its adapter gives it, closed or a file holding the
+/// prompt (Claude Code's), because its prompt comes with the launch; a pipe its
+/// caller holds open would also stall an agent that reads stdin to its end
+/// (HL11). A terminal, `/dev/null` or a file is never handed over.
+// The handoff exists on Unix only; elsewhere only the tests call this.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn stdin_is_handed_to_the_agent(
+    one_shot: bool,
+    non_interactive: bool,
+    stdin_is_a_stream: bool,
+) -> bool {
+    one_shot && !non_interactive && stdin_is_a_stream
+}
+
+#[cfg(test)]
+mod stdin_handoff_scope_tests {
+    use super::stdin_is_handed_to_the_agent;
+
+    /// Only a one-shot launch by the agent's own arguments, fed from a pipe
+    /// or a socket, hands its stdin over: never an interactive launch (the
+    /// operator, 2026-12-10), never `--non-interactive` (its closed stdin),
+    /// never a stdin that is not a stream.
+    #[test]
+    fn only_a_one_shot_launch_fed_from_a_stream_hands_its_stdin_over() {
+        assert!(stdin_is_handed_to_the_agent(true, false, true));
+        assert!(
+            !stdin_is_handed_to_the_agent(false, false, true),
+            "an interactive launch from a pipe"
+        );
+        assert!(
+            !stdin_is_handed_to_the_agent(true, true, true),
+            "--non-interactive"
+        );
+        assert!(
+            !stdin_is_handed_to_the_agent(true, false, false),
+            "a terminal, /dev/null or a file"
+        );
+        assert!(!stdin_is_handed_to_the_agent(false, false, false));
+    }
+}
+
 fn recorded_session_non_interactive(explicit: bool) -> bool {
     match ah_recorder::non_interactive::recorded_session_is_non_interactive(explicit) {
         Some(reason) => {
@@ -12772,19 +12822,22 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         }
     };
 
-    // A recorded launch fed from a pipe gives the agent that pipe itself
-    // (specs/CLI/direct-launchers.md § "One-shot launches fail fast"): a
-    // caller such as a warm one-shot session writes its questions there.
-    // portable-pty would close it on the way to the PTY child, so it is
-    // offered on a private socket the supervisor takes it from
-    // (`ah_proc_contain::stdin_handoff`). A `--non-interactive` launch keeps
-    // its closed stdin, and a terminal, `/dev/null` or a file is not handed
-    // over: the agent keeps the terminal as its input, as before.
+    // A one-shot recorded launch fed from a pipe gives the agent that pipe
+    // itself (specs/CLI/direct-launchers.md § "One-shot launches fail
+    // fast"): a caller such as a warm one-shot session writes its questions
+    // there. portable-pty would close it on the way to the PTY child, so it
+    // is offered on a private socket the supervisor takes it from
+    // (`ah_proc_contain::stdin_handoff`). Which launches qualify is
+    // [`stdin_is_handed_to_the_agent`].
     #[cfg(unix)]
-    if !args.non_interactive {
+    {
         use std::os::fd::AsFd as _;
         let stdin = std::io::stdin();
-        if ah_proc_contain::stdin_handoff::is_a_stream_from_a_caller(stdin.as_fd()) {
+        if stdin_is_handed_to_the_agent(
+            args.one_shot_agent.is_some(),
+            args.non_interactive,
+            ah_proc_contain::stdin_handoff::is_a_stream_from_a_caller(stdin.as_fd()),
+        ) {
             let address = ah_proc_contain::stdin_handoff::offer(stdin.as_fd())
                 .context("offer the recorded launch's piped standard input to its agent")?;
             match address.to_str() {
@@ -17201,6 +17254,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             },
             shared_view_banner: None,
             has_native_view: true,
+            recorded_replay: None,
         };
         // Best-effort playback; don't fail the recording if the viewer errors.
         if let Err(err) = run_session_viewer(deps).await {

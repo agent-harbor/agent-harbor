@@ -10011,6 +10011,8 @@ impl AgentStartArgs {
         // a third-party session's credentialed connector (decision F3). See
         // `refuse_remote_executor_shield_patterns`.
         self.refuse_remote_executor_shield_patterns()?;
+        // M8 E2b: a launch under a grant needs its token.
+        self.refuse_unregistrable_third_party_launch()?;
 
         // Validate before acquiring an external execution boundary, but enter
         // the delegated scope before credentials, workspace preparation, or
@@ -10107,6 +10109,8 @@ impl AgentStartArgs {
         // (`super::launch_wait::LAUNCH_WORKTREE`). Nothing else would: unlike
         // a ZFS clone, a Git worktree has no owner-liveness reaper.
         let _git_worktree_guard = GitWorktreeRemovedOnReturn::new(prepared_workspace.as_ref());
+        // M8 E2b: before any process of the session.
+        self.register_session_connector_record().await?;
         hold_before_spawn_for_tests().await;
 
         // Invariant: an isolated working-copy request must never silently run in
@@ -12017,7 +12021,7 @@ impl AgentStartArgs {
             #[cfg(target_os = "linux")]
             {
                 // Linux sandbox implementation for real agents
-                use sandbox_core::{ProcessConfig, ProcessEnvironmentPolicy};
+                use sandbox_core::ProcessEnvironmentPolicy;
 
                 tracing::debug!("Linux sandbox: starting sandbox setup");
 
@@ -12757,37 +12761,15 @@ impl AgentStartArgs {
                 // The spec allowlist's address ranges (the hosts are above).
                 let spec_networks = self.spec_egress_networks(&extras_sandbox_posture)?;
 
-                let process_config = ProcessConfig {
-                    command: full_cmd,
-                    working_dir: Some(config.working_dir.to_string_lossy().to_string()),
-                    env: env_vars,
-                    tmpfs_size: None,    // Use default tmpfs size for /tmp isolation
-                    net_isolation: true, // Network isolation enabled by default
-                    // Restricted sessions also use slirp, but only when an
-                    // enforceable deny-by-default LLM/broker policy is present.
-                    allow_internet: egress_plan.allow_internet || !spec_networks.is_empty(),
-                    agentharborfs_overlay: None, // AgentHarborFS bind-mount not configured for agent start
-                    agentharborfs_interpose_runtime_dir: None,
-                    allow_containers: false, // Container workloads not configured for agent start
-                    init_files: vec![],
-                    // IP-literal endpoints cannot populate the DNS-informed
-                    // dynamic sets, so the egress planner routes them through
-                    // the static launch-time allowlist.
-                    egress_allowlist_ips: egress_plan.allowlist_ips,
-                    // EX8b/EG3: deny-by-default DNS-informed dynamic per-host
-                    // egress allowlist. Assembled above from any third-party-Extension
-                    // declared MCP hosts PLUS — whenever the egress firewall is
-                    // active — the agent's own LLM endpoint host (EG3), so the
-                    // sandboxed agent can always reach its model. Empty when the
-                    // firewall is inactive. When set, the sandbox installs the
-                    // dynamic-set nftables `output` chain + an in-netns filtering
-                    // DNS resolver that admits only these hosts' resolved IPs
-                    // (tracking CDN rotation on every re-resolution).
-                    egress_allowlist_hosts: egress_plan.allowlist_hosts,
-                    dns_upstream: None,
-                    dns_min_ttl_secs: None,
-                    resolver_control_fd,
-                };
+                let process_config =
+                    self.sandbox_process_config(sandbox_spec::AgentSandboxProcess {
+                        command: full_cmd,
+                        working_dir: config.working_dir.to_string_lossy().to_string(),
+                        env: env_vars,
+                        egress: egress_plan,
+                        spec_networks: !spec_networks.is_empty(),
+                        resolver_control_fd,
+                    })?;
 
                 // M-S4 (a)+(b): measure this sandbox from inside it, with the
                 // agent's own final environment, before the agent runs in it.
@@ -16059,6 +16041,7 @@ impl AgentStartArgs {
                 config = config.env("XAI_API_KEY", credential.token);
             }
         }
+        config = home_credential_files::mask_inherited_api_key(account.agent, config);
         if account.agent == AgentSoftware::Amp {
             // Amp's access token, which it prefers to any stored login; the
             // adapter applies the launch environment after an inherited
@@ -16638,6 +16621,7 @@ impl AgentStartArgs {
             // on Linux, `~/.local/share/amp` on macOS); the token itself
             // travels as `AMP_API_KEY` (`apply_projected_account_env`).
             AgentSoftware::Amp => PathBuf::from(".local/share/amp/secrets.json"),
+            AgentSoftware::Muse => PathBuf::from(home_credential_files::MUSE_CREDENTIAL_PATH),
             _ => PathBuf::from(format!(".credentials/{}.json", agent.cli_arg())),
         }
     }
@@ -16715,6 +16699,10 @@ impl AgentStartArgs {
                     first_error.get_or_insert(error);
                     continue;
                 }
+            };
+            let Some(credentials) = Self::stored_from_agent_home_file(agent, credentials, &path)
+            else {
+                continue;
             };
             if !Self::agent_home_credential_is_usable(agent, &credentials) {
                 tracing::warn!(
@@ -17037,6 +17025,7 @@ impl AgentStartArgs {
                     paths.extend(locations.cli_token_file);
                     paths.extend(locations.jetski_token_file);
                 }
+                AgentSoftware::Muse => {}
                 _ => {
                     paths.push(real_home.join(Self::agent_home_credential_relative_path(agent)));
                 }
@@ -17206,38 +17195,6 @@ impl AgentStartArgs {
         }
 
         registry.active_accounts_for_agent(&account.agent).await.len() > 1
-    }
-
-    fn credential_shapes_compatible(
-        agent: AgentSoftware,
-        registry_credentials: &serde_json::Value,
-        agent_home_credentials: &serde_json::Value,
-    ) -> bool {
-        match (
-            ah_credentials::provider_headers::credential_info_from_stored(
-                agent,
-                registry_credentials,
-            ),
-            ah_credentials::provider_headers::credential_info_from_stored(
-                agent,
-                agent_home_credentials,
-            ),
-        ) {
-            (
-                Some((registry_provider, registry_credential)),
-                Some((home_provider, home_credential)),
-            ) => Self::proxy_alternate_is_compatible(
-                registry_provider,
-                registry_credential.auth_mode,
-                home_provider,
-                home_credential.auth_mode,
-            ),
-            // For agents whose stored credential shape is not proxy-compatible,
-            // fall back to the projection marker and mtime rules. This preserves
-            // agent-native refreshes without pretending the proxy can use them.
-            (None, None) => true,
-            _ => false,
-        }
     }
 
     fn insert_json_identity(
@@ -17856,6 +17813,10 @@ impl AgentStartArgs {
             ah_agents::opencode::auth_content_from_account(&material.credentials)
                 .map(serde_json::Value::Object)
                 .unwrap_or_else(|| material.credentials.clone())
+        } else if let Some(file) =
+            Self::agent_home_file_from_stored(account.agent, &material.credentials)
+        {
+            file
         } else if account.agent == AgentSoftware::Claude
             && ah_credentials::provider_headers::claude_setup_token(&material.credentials).is_some()
         {
@@ -20056,10 +20017,9 @@ impl AgentStartArgs {
     async fn ensure_vm_session_daemon_endpoints(
         daemon_context: Option<&VmSessionDaemonContext>,
     ) -> anyhow::Result<VmSessionDaemonEndpoints> {
-        let executable = std::env::var_os("AH_BIN")
-            .map(PathBuf::from)
-            .map(Ok)
-            .unwrap_or_else(|| std::env::current_exe().context("locating current ah executable"))?;
+        // The daemon's own identity rule.
+        let executable =
+            crate::daemon::identity_executable().context("locating current ah executable")?;
         let log_file = ah_logging::daemon_log_path();
         if let Some(parent) = log_file.parent() {
             std::fs::create_dir_all(parent)
@@ -22257,6 +22217,10 @@ fn scan_for_shim(dir: &Path) -> Option<PathBuf> {
 #[path = "start_host_home_projection.rs"]
 mod host_home_projection;
 
+// What an AH-managed home's credential file holds, against the stored account.
+#[path = "start_home_credential_files.rs"]
+mod home_credential_files;
+
 // Recording the workspace a direct or ACP launch prepared on its session row.
 #[path = "start_launch_workspace.rs"]
 mod launch_workspace;
@@ -22280,6 +22244,10 @@ mod idle_backstop;
 // The Extension selection a Direct API `agent start` delivers to its server.
 #[path = "start_direct_remote_extensions.rs"]
 mod direct_remote_extensions;
+
+// Registers the session's connector record (M8 E2b).
+#[path = "start_session_registration.rs"]
+mod session_registration;
 
 #[cfg(test)]
 #[path = "start_tests.rs"]
