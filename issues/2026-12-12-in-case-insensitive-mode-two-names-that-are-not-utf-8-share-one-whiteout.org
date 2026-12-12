@@ -1,0 +1,99 @@
+#+TITLE: In case-insensitive mode two names that are not UTF-8 share one whiteout, and a string listing shows a by-id entry by its internal key
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-12
+  :observed_in: agent-harbor @ 2fb1cf44c
+  :area: crates/agentharborfs-core/src/vfs.rs (=whiteout_key=, =raw_name_key=, =readdir=, =readdir_plus=), crates/agentharborfs-ffi/src/c_api.rs (=af_readdir=)
+  :spec: specs/AgentHarborFS/AgentHarborFS-FsKit-Adapter.md § Case Sensitivity and Names
+  :kind: design
+  :severity: low
+  :source: agentharborfs-core three-bug task, follow-up recorded on the manager's decision (2026-12-12)
+  :END:
+
+* Observed
+
+  (read from the code) Two places still handle a name as a =String=.
+
+  *Whiteouts.* Under =InsensitivePreserving=, =whiteout_key= folds
+  =normalized.to_string_lossy()= (=vfs.rs:1984-1997@2fb1cf44c=;
+  =casefold::fold_key= takes a =&str=, =casefold.rs:87@2fb1cf44c=); under
+  =Sensitive= it keeps the path (=:1989=). Recording a whiteout
+  (=:2007-2009=) and asking for one (=:2000-2004=;
+  =lower_visible_in_branch=, =:1504=, which also hides what lies below a
+  whited-out name) go through it. So once =unlink= whites out a
+  lower-only =a\xff= (=:14946=), the lower layer's =a\xfe=, =a\u{FFFD}=
+  and =A\u{FFFD}= are gone from the branch too, though nothing removed
+  them. The fold alone merges them only on a FUSE mount whose =--config=
+  JSON selects =InsensitivePreserving=
+  (=agentharborfs-fuse-host/src/main.rs:131-134@2fb1cf44c=), as that host
+  hands the core the kernel's bytes. The FFI's core is case-insensitive
+  (=c_api.rs:157@2fb1cf44c=) but takes UTF-8 paths only; the WinFsp host
+  converts each name with =to_string_lossy= before the core sees it
+  (=to_virtual_path=, =agentharborfs-winfsp-host/src/main.rs:2311-2312@2fb1cf44c=);
+  and the daemon runs =Sensitive= except on Windows
+  (=default_case_sensitivity_for_host=,
+  =agentharborfs-core/src/config.rs:212-218@2fb1cf44c=, called at
+  =agentharborfs-daemon/src/daemon.rs:1357@2fb1cf44c=). The FSKit test
+  host is case-insensitive too but takes =&str= paths
+  (=agentharborfs-fskit-host/src/fskit.rs:82@2fb1cf44c=).
+
+  *Listings.* A name that is not UTF-8, given by id, is keyed as NUL and
+  its percent-encoding (=raw_name_key=, =vfs.rs:5104-5116@2fb1cf44c=).
+  Only =readdir_plus_raw= decodes keys (=:13559=); =readdir_plus=
+  (=:13307=) and =readdir= (=:13706=) return them. =af_readdir= lists
+  =/branches/<id>= and below through =readdir= (=c_api.rs:2039=, =:2068=),
+  a NUL after each name, and the FSKit extension splits at NUL, skipping
+  empty pieces (=AgentHarborFsVolume.swift:1570-1581@2fb1cf44c=). So a
+  by-id =a\xff= in the default branch lists as =a\xff= at =/=
+  (=c_api.rs:1970=) but as =a%FF= at =/branches/0000000000000000/=, a
+  name that finds no entry, or another. Nothing makes one today:
+  =af_create_child_by_id= (=c_api.rs:1346-1372=), the one caller of
+  =create_child_by_id= (=vfs.rs:5148=), is called by no adapter
+  (§ Evidence). The FUSE host lists through =readdir= too
+  (=adapter.rs:1335=, =:3653=, =:3766=, =:3873@2fb1cf44c=) but cannot
+  create such a name.
+
+  Severity low: the whiteout needs a case-insensitive FUSE mount, which
+  no flow in the repository configures, and the listing needs a by-id
+  create that nothing calls.
+
+* Expected
+
+  The spec makes case-insensitive-preserving the FSKit default and has
+  the adapter pass a name's bytes to the core and back unchanged,
+  directory listings included (=AgentHarborFS-FsKit-Adapter.md:81-82@2fb1cf44c=).
+  For whiteouts it says nothing. Proposed: two names share a whiteout
+  only when one directory entry would serve both, and every listing an
+  adapter returns gives each entry's name, never its key.
+
+* Evidence
+
+  Read at =2fb1cf44c=; nothing was built or run. Every reference to the
+  by-id create outside the core: =.c:39=, =.h:44= and =.swift:86= declare
+  it, =.c:131= and =c_api.rs:1346= define it, =.c:133= and =:1372=
+  forward it, and =lib.rs:55= is in =mod tests= (=:15=).
+
+  #+begin_example
+  $ git grep -n "create_child_by_id(" 2fb1cf44c -- crates/agentharborfs-ffi adapters | cut -d: -f2-3 | sed 's|.*/||' | tr '\n' ' '
+  AgentHarborFSBridge.c:39 AgentHarborFSBridge.c:131 AgentHarborFSBridge.c:133 AgentHarborFSKitFFI.h:44 AgentHarborFsVolume.swift:86 c_api.rs:1346 c_api.rs:1372 lib.rs:55
+  #+end_example
+
+* Suggested direction
+
+  - Build =whiteout_key= component by component from the key a directory
+    keeps each name under (=raw_name_key=), folded by =fold_key=.
+  - Have =readdir= and =readdir_plus= return names (or a key type that
+    cannot pass for one), and have =af_readdir= list =/branches/<id>=
+    through =readdir_plus_raw=, as it lists =/= and the default branch.
+  - Tests: on a case-insensitive core, whiting out =a\xff= leaves =a\xfe=
+    visible; a by-id =a\xff= lists as =a\xff= under =/branches/<id>/=.
+
+* Related
+
+  - =a8e3e0284= fix(agentharborfs-core): key a name that is not UTF-8
+    where no UTF-8 name is (the NUL mark).
+  - =2fb1cf44c= fix(agentharborfs-core): resolve a path component that is
+    not UTF-8 by its bytes (how a FUSE name reaches =whiteout_key=).
+  - =issues/2026-12-12-interpose-converts-request-paths-that-are-not-utf-8-lossily-so-two-names-reach-one-entry.org=
