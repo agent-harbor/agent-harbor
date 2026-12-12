@@ -41,9 +41,14 @@ export function cookieLocale(cookieHeader: string | null | undefined): string | 
 }
 
 /** `Accept-Language`'s tags by descending weight; `*`, q=0 and invalid tags dropped. */
+/** The most Accept-Language entries read: a browser sends a handful. */
+const MAX_ACCEPT_LANGUAGE_ENTRIES = 16;
+
 export function acceptLanguages(header: string | null | undefined): string[] {
   const weighted: { tag: string; q: number; index: number }[] = [];
-  (header ?? '').split(',').forEach((item, index) => {
+  // Bounded work per request, whatever a client sends.
+  const items = (header ?? '').slice(0, 1024).split(',').slice(0, MAX_ACCEPT_LANGUAGE_ENTRIES);
+  items.forEach((item, index) => {
     const [rawTag, ...params] = item.trim().split(';');
     const q = params.map(p => /^\s*q\s*=\s*([0-9.]+)\s*$/i.exec(p)?.[1]).find(v => v !== undefined);
     const weight = q === undefined ? 1 : Number(q);
@@ -62,9 +67,19 @@ export function requestLocales(headers: { get(name: string): string | null }): s
 }
 
 /** The Localizer one server-rendered request renders with. */
+/**
+ * One Localizer per request's headers and catalogs: App and the document
+ * shell both ask for it, and the headers are negotiated once.
+ */
+const perRequest = new WeakMap<object, { catalogs: Catalogs; localizer: Localizer }>();
+
 export function localizerForRequest(
   headers: { get(name: string): string | null },
   catalogs: Catalogs,
 ): Localizer {
-  return new Localizer(requestLocales(headers), catalogs);
+  const cached = perRequest.get(headers);
+  if (cached !== undefined && cached.catalogs === catalogs) return cached.localizer;
+  const localizer = new Localizer(requestLocales(headers), catalogs);
+  perRequest.set(headers, { catalogs, localizer });
+  return localizer;
 }
