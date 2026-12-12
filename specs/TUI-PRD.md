@@ -72,6 +72,8 @@ TCT-AREQ3, TCT-AREQ4).
 
 #### TWK-AREQ1: Two kinds of window
 
+_Approved 2026-12-12 by the operator (relayed by agent-upgrades)._
+
 - A **pinned window** shows one session for its whole life: a title bar, the
   session column, the right sidebar, the status bar. It has no left (sessions)
   sidebar and no left sidebar button.
@@ -87,6 +89,8 @@ TCT-AREQ3, TCT-AREQ4).
 <a id="twk-areq2"></a>
 
 #### TWK-AREQ2: How each kind is started
+
+_Approved 2026-12-12 by the operator (relayed by agent-upgrades)._
 
 | Started by                                                                                                            | Window  |
 | :-------------------------------------------------------------------------------------------------------------------- | :------ |
@@ -108,6 +112,8 @@ TCT-AREQ3, TCT-AREQ4).
 
 #### TWK-AREQ3: The pinned window
 
+_Approved 2026-12-12 by the operator (relayed by agent-upgrades)._
+
 - **Title bar** (row 0, the chrome surface): the session's static state mark
   (AAT-AREQ13), its title, `∙` the workspace, `∙` the agent; at the right the
   working clock, then the right sidebar button `◨` (TWK-AREQ7) at the row's
@@ -126,6 +132,8 @@ TCT-AREQ3, TCT-AREQ4).
 <a id="twk-areq4"></a>
 
 #### TWK-AREQ4: The manager window is the task details page
+
+_Approved 2026-12-12 by the operator (relayed by agent-upgrades)._
 
 - **Top bar** (row 0, the chrome surface): the left sidebar button `◧` at the
   row's start; `agent harbor › workspace › title` (the hamburger menu of
@@ -159,6 +167,8 @@ TCT-AREQ3, TCT-AREQ4).
 <a id="twk-areq5"></a>
 
 #### TWK-AREQ5: Where the specs are silent, the WebUI's task details page decides
+
+_Approved 2026-12-12 by the operator (relayed by agent-upgrades)._
 
 - Where the TUI specs leave a behaviour open, both windows behave as the
   WebUI's task details page does, as its owning specs state:
@@ -226,6 +236,8 @@ TCT-AREQ3, TCT-AREQ4).
 
 #### TWK-AREQ6: Narrow terminals
 
+_Approved 2026-12-12 by the operator (relayed by agent-upgrades)._
+
 The WebUI's widths (WUI-SH-12: both sidebars beside the centre from 808 px,
 one at a time below it, full-screen overlays below 584 px) in columns:
 
@@ -270,6 +282,8 @@ one at a time below it, full-screen overlays below 584 px) in columns:
 <a id="twk-areq7"></a>
 
 #### TWK-AREQ7: Sidebar buttons that behave as the WebUI's toggles
+
+_Approved 2026-12-12 by the operator (relayed by agent-upgrades)._
 
 The WebUI's toggles ([WebUI-PRD.md → WHOME-AREQ3](WebUI-PRD.md#whome-areq3-widening-a-sidebar-reflows-it-a-double-click-on-its-toggle-maximizes-it),
 [top-bar.md TOP-5, TOP-66, TOP-69](Design-System/WebUI/top-bar.md#22-sidebar-toggles),
@@ -323,6 +337,8 @@ TWK-AREQ5:
 
 #### TWK-AREQ8: A window keeps its kind; only the manager changes its session
 
+_Approved 2026-12-12 by the operator (relayed by agent-upgrades)._
+
 - A pinned window keeps its session and its kind until it closes. Inbox Next
   in a pinned window focuses the target's own pane or opens one per the
   launch split mode; it never switches the pinned window's session
@@ -344,6 +360,8 @@ TWK-AREQ5:
 <a id="twk-areq9"></a>
 
 #### TWK-AREQ9: Both windows show the session's TUI, its LLM traffic or the column
+
+_Approved 2026-12-12 by the operator (relayed by agent-upgrades)._
 
 - The status bar's centre (SVSB-AREQ21) switches the centre of both windows
   between the session column (Agent Harbor), the agent's own TUI (the native
