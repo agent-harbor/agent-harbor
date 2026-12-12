@@ -1389,6 +1389,11 @@ test-incremental-migration-embedding *args:
 test-rust-package-focused pkg *args: clean-ci-skipped-tests
     "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p {{pkg}} --profile single'"$(python3 "{{root-dir}}/scripts/focused_test_targets.py" "$@")$(shift; {{quote-args}})"
 
+[doc("Check the localization catalogs (specs/Localization.md § Catalog checker): the WebUI's PO trees by rules 1-6, and that every Rust crate's l10n/en literals file is what extraction writes")]
+l10n-check:
+    yarn tsx scripts/l10n-check.ts
+    just l10n-extract --check
+
 [doc("Extract the t!/tn! literals of every Rust crate with an l10n/en tree into its l10n/en/<namespace>.literals.ftl (specs/Localization.md § Message API, Extraction); --check fails on a stale file instead of writing")]
 [positional-arguments]
 l10n-extract *args:
@@ -6919,6 +6924,10 @@ replay-mock-agent-sessions:
 [doc('Record WebUI scenario recordings (the ah-recording plugin runs it on a cache miss): just record-webui-fixtures [name...]')]
 record-webui-fixtures *names:
     scripts/record-webui-fixtures.sh {{names}}
+
+[doc('Capture the TUI Agent Activity view from a recording for Storybook (WTA-AREQ15): just capture-tui-stories --ahr <session.ahr> --theme <name> --script <script.json> --out <capture.json>')]
+capture-tui-stories *args:
+    scripts/capture-tui-stories.sh {{args}}
 
 # Replay the most recent mock-agent session recording
 replay-last-mock-agent-session:

@@ -1,6 +1,6 @@
 #+TITLE: The remote capture-log test counts three files, but a session now writes last-inference.json
 #+DATE: 2026-12-11
-#+STATUS: open
+#+STATUS: resolved
 
 * Observed
 
@@ -29,3 +29,10 @@ be checked for private permissions like the other three.
 
 needs-input@agent-upgrades, running the remote-injection tests for the
 login_expired slice 3b (NI-AREQ3), which does not touch these files.
+
+* Resolution (2026-12-11)
+
+The test counts four files per session (eight in all), and its credential scan
+reads =last-inference.json= with the others. Whether that file must also be
+private stays open: the test checks the permissions of the three files it
+checked before.
