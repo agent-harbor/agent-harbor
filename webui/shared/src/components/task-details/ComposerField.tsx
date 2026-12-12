@@ -22,6 +22,7 @@ import {
   type TextEdit,
 } from '../../viewmodel/autocomplete-vm.js';
 import { AutocompleteMenu, GhostText } from './AutocompleteMenu.js';
+import { ComposerTextarea } from '../common/ComposerTextarea.js';
 
 export interface ComposerFieldProps {
   value: string;
@@ -36,7 +37,12 @@ export interface ComposerFieldProps {
   ref?: ((element: HTMLTextAreaElement) => void) | undefined;
   placeholder?: string | undefined;
   disabled?: boolean | undefined;
-  rows?: number | undefined;
+  /**
+   * In a scrolling host, the field's bottom edge stays put as it grows
+   * (default true; `ComposerTextarea`). The dashboard's inline draft card
+   * grows downwards, its controls staying under the text.
+   */
+  keepBottom?: boolean | undefined;
   /** The textarea's classes (its font, size, padding). */
   class: string;
   /** The ghost text's font classes: the textarea's, so the two line up. */
@@ -154,7 +160,8 @@ export function ComposerField(props: ComposerFieldProps): JSX.Element {
           />
         )}
       </Show>
-      <textarea
+      {/* Wraps and grows upwards, one line when empty (ds-composer-grow). */}
+      <ComposerTextarea
         ref={element => {
           textarea = element;
           props.ref?.(element);
@@ -179,7 +186,7 @@ export function ComposerField(props: ComposerFieldProps): JSX.Element {
         onScroll={event => setScrollTop(event.currentTarget.scrollTop)}
         placeholder={props.placeholder}
         disabled={props.disabled}
-        rows={props.rows ?? 2}
+        keepBottom={props.keepBottom}
         class={props.class}
         data-testid={props.testId}
         aria-label={props.ariaLabel}

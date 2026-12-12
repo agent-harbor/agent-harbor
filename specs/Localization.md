@@ -154,6 +154,36 @@ writes XLIFF 2 that round-trips; the TUI's and the launcher's Rust catalogs are 
 pass the same checker's Fluent rules; and no Fluent dependency is reachable from the
 WebUI's bundle.
 
+### L10N-AREQ5: Pseudo-locales behave the same in every product `[status:approved]`
+
+_Source: the campaign manager's ruling D-L10N-PSEUDO, 2026-12-11, approved under the
+operator's delegation of this spec's approval to the campaign manager ("You can consider
+the spec approved after your own review")._ ◐ Implemented in `ah-l10n` and the Slint
+launcher.
+
+The `en-XA` and `ar-XB` pseudo-locales produce the same text in every product that
+implements them, so one set of vectors checks all of them byte for byte. `en-XA` replaces
+each ASCII letter by the look-alike of the shared character map and pads the whole
+message (not each text run) with the shared filler, inside `[` and `]`. `ar-XB` wraps
+each run of message text in U+202E … U+202C and isolates each placeholder in U+2068 …
+U+2069, except in a message that is a lone placeholder, which stays bare, as Fluent
+leaves it. The character map, the filler, the expansion rule and the vectors are those
+`l10n/tools/l10n_vectors.py` writes to `l10n/pseudo-vectors.toml`; every product keeps a
+byte-identical copy of that file.
+
+The ruling's words: "pseudo-locales behave the same in every repo so the shared vectors
+match byte for byte. en-XA pads the whole message, ar-XB wraps placeholders in FSI/PDI
+isolates, and l10n_vectors.py's character map applies", and, on a lone placeholder:
+"Keep the exemption: a message that is a lone placeholder stays bare in ar-XB, as Fluent
+does, and the shared vector pins it ({$name} -> World)."
+
+_Why:_ Agent Harbor, IsoNim and GRIP test their pseudo-locales against shared vectors,
+which only works when the transforms are one rule.
+
+_Observed by:_ `ah_l10n_pseudo_vectors` reproduces every vector of
+`l10n/pseudo-vectors.toml` and its character map; `ah_l10n_vector_files_are_current`
+fails when the committed file is not what the script writes.
+
 ## Decisions Needed
 
 D-L10N-4 is decided and records its answer. The four other blocks are open, and each
@@ -359,7 +389,7 @@ TypeScript), never for an ambient default the user did not choose.
 
 ### Pseudo-locales
 
-Serves: L10N-AREQ1, L10N-AREQ4.
+Serves: L10N-AREQ1, L10N-AREQ4, L10N-AREQ5.
 
 Two pseudo-locales, named after Android's, find layout faults before any translation
 exists:
@@ -505,10 +535,11 @@ Nim, Rust and TypeScript in this workspace meets one design three times.
   | typed ID `topic-replies`                                                       | `200b22adb2ed778a` | `t-202s2npsetxwa` |
   | `tn`: no context, count argument `count`, `{$count} reply`, `{$count} replies` | `46d3bd24bec03733` | `t-4dmxx4jzc0dsk` |
 
-  The vectors are isonim's `tests/i18n/fixtures/key-vectors.toml`, computed by a reference
-  script that uses only Python's `hashlib` and `unicodedata`. Agent Harbor copies them to
-  `l10n/key-vectors.toml` with the upstream commit, and both runtimes test against the
-  copy, so neither implementation writes the vectors it is checked against.
+  The vectors are `l10n/key-vectors.toml`, written by the reference script
+  `l10n/tools/l10n_vectors.py`, which uses only Python's `hashlib` and `unicodedata`.
+  Every product that derives keys keeps a byte-identical copy written by the same script
+  (IsoNim's is `tests/i18n/fixtures/key-vectors.toml`), and each runtime tests against it,
+  so no implementation writes the vectors it is checked against.
 
 - **Typed IDs** are generated from the English catalogs at build time: `ah-l10n`'s
   `build.rs` helper generates a `msg` module per namespace from the Fluent catalog (one
@@ -599,7 +630,7 @@ mask per namespace (`webui/l10n/*/task-details.po` against
 | `electron-app/l10n/templates/electron.pot`, `electron-app/l10n/<locale>/electron.po` | PO, MessageFormat 2   | Electron shell                                   |
 | `crates/ah-tui/l10n/<locale>/tui.ftl`, `tui.literals.ftl`                            | Fluent                | TUI                                              |
 | `crates/ah-background/l10n/<locale>/launcher.ftl`, `launcher.literals.ftl`           | Fluent                | Slint launcher's Rust side (tray, notifications) |
-| `crates/ah-background/ui/translations/<locale>/LC_MESSAGES/ah-launcher.po`           | gettext `.po` (Slint) | Slint launcher's `.slint` files                  |
+| `crates/ah-background/ui/translations/<locale>/LC_MESSAGES/ah-background.po`         | gettext `.po` (Slint) | Slint launcher's `.slint` files                  |
 | `ide-plugins/vscode/package.nls.<vscode-locale>.json`                                | VS Code NLS           | extension manifest contributions                 |
 | `ide-plugins/vscode/l10n/bundle.l10n.<vscode-locale>.json`                           | VS Code `l10n`        | extension code and webviews                      |
 | `apps/macos/AgentHarbor/.../Localizable.xcstrings`                                   | String Catalog        | macOS app                                        |
@@ -796,6 +827,19 @@ keyboard-operation descriptions become `tui` messages. The spinner's `Alt` text 
 correctly. Under a right-to-left locale the TUI mirrors its panel order and alignment;
 shaping text inside a cell is left to the terminal.
 
+- **One localizer per process.** `ah_tui::l10n` resolves the interface language once
+  per `ah` process: `main.rs` calls `init` for every command after loading the
+  configuration (`locale` and `l10n.dir`; refusals are logged), so the dashboard, the
+  recorder's palette and an attach all follow the configured locale. It falls back to the
+  environment when nothing called `init` (a test, or a binary that loads no
+  configuration). Views format a
+  `Msg` with `l10n::tr` where ratatui needs text. A test renders another locale with
+  `with_localizer`, which overrides the localizer on its own thread only.
+- **Keyboard operations.** Each `KeyboardOperation` has a `tui-keyboard-<operation>`
+  typed ID; `description()` returns it. `english_description()` formats it with an
+  English localizer for the surfaces that stay English (the CLIs under D-L10N-2 A), so
+  the English catalog is the only copy of the text.
+
 #### Slint launcher
 
 Serves: L10N-AREQ1, L10N-AREQ4 (Slint's own `.po` is platform-mandated).
@@ -805,6 +849,25 @@ at build time; the launcher selects the bundled translation for the locale `ah-l
 resolved. Text the launcher's Rust side produces (tray menu, notifications) uses
 `crates/ah-background/l10n/` (namespace `launcher`). Where a Slint layout does not
 mirror by itself, the `.slint` files read a direction property the Rust side sets.
+
+- **Catalogs.** Slint bundles `<dir>/<locale>/LC_MESSAGES/<crate>.po`
+  (`slint_build::CompilerConfiguration::with_bundled_translations`), so the launcher's
+  catalogs are named after its crate, `ah-background.po`. A `@tr()` call's context is
+  its `"ctx" =>`, else the name of its enclosing component or global, as the Slint
+  compiler assigns it; each catalog entry's `msgctxt` is that context. Text is never
+  built by concatenation: `@tr("Remove {}", name)`, so a translation can move the value.
+- **Pseudo-locales.** Slint has no transform hook, so `build.rs` writes `en-XA` and
+  `ar-XB` catalogs beside the real ones from the `.slint` files' `@tr()` calls
+  (`ah_l10n::slint_tr::bundle`), with the transforms of L10N-AREQ5 applied to the text
+  and Slint's `{}`, `{0}` and `{n}` placeholders left as they are.
+- **Selection.** When the launcher window is created, `ah_background::l10n` (the
+  process localizer of `ah_l10n::process_localizer!`) resolves the locale, the window
+  selects the bundled catalog of that name (`slint::select_bundled_translation`), and a
+  locale with no catalog shows the source text. The exported global `Locale` carries
+  `right-to-left`, set from the resolved locale's direction.
+- **Configuration.** The launcher reads no configuration files today, so its locale
+  comes from `AH_LOCALE` (the `locale` key's environment form) and the OS locale;
+  reading the `locale` key itself waits until the launcher loads configuration.
 
 #### macOS app and Android terminal
 
@@ -998,5 +1061,18 @@ this spec.
 ◐ `crates/ah-l10n`, `crates/ah-l10n-macros` and the fixture consumer `crates/ah-l10n-tests`
 implement [ah-l10n](#ah-l10n-rust) (L10N.T5); `l10n/tools/l10n_vectors.py` writes
 `l10n/key-vectors.toml` and `l10n/pseudo-vectors.toml`; the `locale` and `l10n.dir` keys
-are declared ([Configuration.md](Configuration.md)). Not yet implemented:
-`webui/shared/src/l10n/` and every surface's catalogs ([Catalog layout](#catalog-layout)).
+are declared ([Configuration.md](Configuration.md)).
+
+The TUI (L10N.F1) is in progress: `ah_tui::l10n` and the keyboard-operation descriptions
+are `tui` messages; its other text is not yet, and it neither mirrors under a
+right-to-left locale nor lays out double-width text.
+
+The Slint launcher (L10N.F2) is in progress: its `.slint` text is `@tr()` with a German
+catalog and the generated pseudo-locale catalogs, and the tray menu's fixed items are
+`launcher` messages. Not yet: no `.slint` layout reads `Locale.right-to-left`, so `ar-XB`
+is not mirrored; the tray's changing rows (the shortcut failures, "Needs your input",
+"Fleet"), its tooltips and the notifications are English; the launcher reads no
+configuration file, so the `locale` key reaches it only as `AH_LOCALE`.
+
+Not yet implemented: `webui/shared/src/l10n/` and every surface's catalogs other than the
+launcher's German ([Catalog layout](#catalog-layout)).

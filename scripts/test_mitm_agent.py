@@ -864,8 +864,11 @@ def run_ah(
     elif spec.name == "grok":
         env.setdefault("AH_GROK_MAX_TURNS", "1")
     elif spec.name == "minimax-code":
-        # mcode's region defaults to China when MAVIS_REGION is unset; the
-        # default route is the global API (spec § Measured behaviour).
+        # The smoke runs as a global account. No launch path carries the
+        # account's region to the adapter yet, and without one the adapter
+        # fails closed and sets no MAVIS_REGION (mcode then means China), but
+        # it keeps an inherited one (specs/3rd-Party-Agents/MiniMax-Code.md
+        # § Known issues and quirks).
         env.setdefault("MAVIS_REGION", "en")
     return subprocess.run(
         command, timeout=child_timeout(), env=env, stdin=subprocess.DEVNULL

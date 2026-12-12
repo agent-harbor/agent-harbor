@@ -991,6 +991,9 @@ async fn raise_task_feedback(
         request.surface_needs(),
     )
     .await?;
+    // A pending request is an `async_feedback` item: the inbox's live
+    // readers re-read it now rather than at their next poll.
+    state.inbox.change_signal().notify_waiters();
     Ok((record, origin))
 }
 
@@ -1214,6 +1217,36 @@ pub async fn respond_to_feedback(
     State(state): State<AppState>,
     Path((task_id, feedback_id)): Path<(String, String)>,
     Json(request): Json<RespondToFeedbackRequest>,
+) -> ServerResult<Json<RespondToFeedbackResponse>> {
+    let inbox = state.inbox.change_signal();
+    let answered = Box::pin(respond_and_deliver(
+        tenant_ctx,
+        principal,
+        authenticated,
+        state,
+        task_id,
+        feedback_id,
+        request,
+    ))
+    .await;
+    // An answered request leaves the inbox as its `async_feedback` item
+    // (`specs/Inbox-Prioritization.md` § How the server serves it), so the
+    // inbox's live readers re-read it now rather than at their next poll.
+    if answered.is_ok() {
+        inbox.notify_waiters();
+    }
+    answered
+}
+
+/// [`respond_to_feedback`] short of telling the inbox.
+async fn respond_and_deliver(
+    tenant_ctx: TenantContext,
+    principal: RequestPrincipal,
+    authenticated: AuthenticatedTenantPrincipal,
+    state: AppState,
+    task_id: String,
+    feedback_id: String,
+    request: RespondToFeedbackRequest,
 ) -> ServerResult<Json<RespondToFeedbackResponse>> {
     let fid = parse_feedback_id(&feedback_id)?;
     let store = FeedbackRequestStore::for_database(state.db.as_ref(), &tenant_ctx);
@@ -1518,6 +1551,8 @@ pub async fn withdraw_feedback(
 
     let record = withdraw_task_feedback(&state, &tenant_ctx, existing).await?;
 
+    // A withdrawn request leaves the inbox as its `async_feedback` item.
+    state.inbox.change_signal().notify_waiters();
     Ok(Json(WithdrawFeedbackResponse {
         id: record.id.0.to_string(),
         task_id: record.task_id,
