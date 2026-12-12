@@ -220,7 +220,9 @@ fn tool_input(tool_use: &Value) -> Value {
         }
     }
     match tool_use.get("raw_input").and_then(Value::as_str) {
-        Some(raw) => serde_json::from_str(raw).unwrap_or_else(|_| json!(raw)),
+        Some(raw) => {
+            crate::session_watchers::parse_embedded_json(raw).unwrap_or_else(|| json!(raw))
+        }
         None => json!({}),
     }
 }

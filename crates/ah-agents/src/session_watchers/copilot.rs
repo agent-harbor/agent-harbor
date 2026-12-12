@@ -424,7 +424,7 @@ impl CopilotSessionWatcher {
     ///
     /// The seed reads only the last [`JsonlFramingLimits::max_session_read_bytes`]
     /// of the log, through the capped framing, never the whole log
-    /// (#680/#681): an event before that is not suppressed should the log
+    /// (SEC-680/SEC-681): an event before that is not suppressed should the log
     /// replay it. When those bytes hold no line end at all (they are all one
     /// line, which the framing skips anyway), the tail starts inside that
     /// line, at the first byte read, and `inside_a_line` says so: the tail

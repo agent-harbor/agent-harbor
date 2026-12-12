@@ -262,7 +262,7 @@ pub(crate) fn open_store(
         })?;
     // No value longer than a record is loaded: the stores' values are
     // fetched through capped readers, and any other value that long fails
-    // the query (#681).
+    // the query (SEC-681).
     crate::session_watchers::store_value_bounds::limit_value_length(&connection);
     Ok(connection)
 }
@@ -557,7 +557,9 @@ fn render_message(
         push_problem(renderer, "missing_blob", origin, id, subagent_id, None);
         return Ok(());
     };
-    let Some(message) = serde_json::from_slice::<Value>(&bytes).ok().filter(Value::is_object)
+    // A blob too costly to parse (SEC-681) is reported as undecodable.
+    let Some(message) =
+        crate::session_watchers::parse_json_checked::<Value>(&bytes).filter(Value::is_object)
     else {
         push_problem(
             renderer,
@@ -636,11 +638,12 @@ fn push_problem(
 }
 
 /// Whether `bytes` is a model message: a JSON object with a string `role`.
+/// One too costly to parse (SEC-681) is not.
 pub(crate) fn as_model_message(bytes: &[u8]) -> Option<Value> {
     if bytes.first() != Some(&b'{') {
         return None;
     }
-    let value = serde_json::from_slice::<Value>(bytes).ok()?;
+    let value = crate::session_watchers::parse_json_checked::<Value>(bytes)?;
     value.get("role").and_then(Value::as_str)?;
     Some(value)
 }
@@ -747,5 +750,28 @@ pub(crate) mod fixture {
             }
             bytes
         }
+    }
+}
+
+#[cfg(test)]
+mod parse_cost_tests {
+    use super::*;
+
+    /// A message blob too costly to parse is no model message (SEC-681),
+    /// and a small one still is: a blob is checked before it is parsed, as
+    /// a JSONL line is. These 30 MB would parse into 15 million values,
+    /// about 480 MB.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_costly_message_blob_is_not_parsed() {
+        let dense = format!(
+            "{{\"role\":\"user\",\"content\":[{}0]}}",
+            "0,".repeat(15_000_000)
+        );
+        assert!(
+            as_model_message(dense.as_bytes()).is_none(),
+            "the costly blob was parsed"
+        );
+        assert!(as_model_message(br#"{"role":"user","content":"hi"}"#).is_some());
     }
 }

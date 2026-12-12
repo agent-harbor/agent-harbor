@@ -134,7 +134,10 @@ impl ZedStoreFile {
             return Some(kind);
         }
         let mut head = [0u8; 24];
-        let read = std::fs::File::open(path).and_then(|mut file| file.read(&mut head)).ok()?;
+        // Opened as a session file (SEC-681): a FIFO there cannot block it.
+        let read = crate::session_watchers::open_session_file(path)
+            .and_then(|mut file| file.read(&mut head))
+            .ok()?;
         if read >= 16 && &head[..16] == b"SQLite format 3\0" {
             return Some(Self::ThreadsDatabase);
         }
@@ -204,7 +207,7 @@ pub enum ZedError {
     #[error("Zed thread {id} is more than {limit} bytes long")]
     TooLarge { id: String, limit: u64 },
     /// A thread whose JSON would cost more memory to parse than a session
-    /// watcher allows a record (#681, [`check_parse_cost`]).
+    /// watcher allows a record (SEC-681, [`check_parse_cost`]).
     #[error("Zed thread {id} is too costly to parse: {detail}")]
     TooCostly { id: String, detail: String },
     #[error("Zed thread {id} is not a JSON object: {detail}")]
@@ -231,9 +234,12 @@ impl ZedError {
     }
 }
 
-/// No real thread is this large once decompressed (Zed's whole LMDB store
-/// was capped at 1 GiB); a larger one is a damaged or hostile row.
-const MAX_THREAD_BYTES: u64 = 512 * 1024 * 1024;
+/// The most a thread may decompress to: as long as a record may be
+/// ([`MAX_RECORD_VALUE_BYTES`], the cap on a `json` thread's stored value),
+/// so that a few kilobytes of zstd cannot expand into hundreds of
+/// megabytes before the parse-cost check sees them (SEC-681). A longer
+/// thread is reported as too large, as an over-long JSONL record is.
+const MAX_THREAD_BYTES: u64 = MAX_RECORD_VALUE_BYTES;
 
 /// Parse a thread's stored bytes: zstd-compressed (`data_type` `zstd`) or
 /// plain JSON (`json`, and every LMDB value).
@@ -269,7 +275,7 @@ pub(crate) fn decode_thread(id: &str, data_type: &str, data: &[u8]) -> Result<Va
         }
     };
     // A thread is one JSON document: its parse is bounded as a JSONL
-    // line's is (#681), before it is parsed.
+    // line's is (SEC-681), before it is parsed.
     check_parse_cost(&json, &JsonlFramingLimits::SESSION_WATCHERS).map_err(|costly| {
         ZedError::TooCostly {
             id: id.to_string(),
@@ -501,7 +507,7 @@ pub fn read_session(path: &Path, thread_id: Option<&str>) -> Result<ZedRead, Zed
                 .map(|name| name.trim_end_matches(".zed.json").to_string())
                 .unwrap_or_default();
             // At most a record's length, opened without following a symlink
-            // or blocking on a FIFO (#681).
+            // or blocking on a FIFO (SEC-681).
             let bytes = read_bounded_blocking(path, MAX_RECORD_VALUE_BYTES)
                 .map_err(|source| ZedError::Io {
                     path: path.to_path_buf(),

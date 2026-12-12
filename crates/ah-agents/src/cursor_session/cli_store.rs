@@ -82,7 +82,7 @@ struct Blobs<'a> {
 impl BlobSource for Blobs<'_> {
     fn blob(&self, id: &[u8]) -> Result<Option<Vec<u8>>, CursorStoreError> {
         // The blob is fetched through a capped reader, never selected: one
-        // longer than a record is not read, and reads as missing (#681).
+        // longer than a record is not read, and reads as missing (SEC-681).
         self.connection
             .query_row(
                 "SELECT rowid, typeof(data) FROM blobs WHERE id = ?1",
@@ -110,7 +110,7 @@ fn read_metadata(connection: &Connection, path: &Path) -> Result<Value, CursorSt
         path: path.display().to_string(),
         detail,
     };
-    // Fetched through a capped reader, never selected (#681).
+    // Fetched through a capped reader, never selected (SEC-681).
     let value: Option<Vec<u8>> = connection
         .query_row(
             "SELECT rowid, typeof(value) FROM meta WHERE key = '0'",
@@ -225,7 +225,7 @@ fn render_unreferenced(
         path: path.display().to_string(),
         source,
     };
-    // Each blob is fetched through a capped reader, never selected (#681).
+    // Each blob is fetched through a capped reader, never selected (SEC-681).
     let mut statement = connection
         .prepare("SELECT rowid, id, typeof(data) FROM blobs ORDER BY rowid")
         .map_err(query_error)?;

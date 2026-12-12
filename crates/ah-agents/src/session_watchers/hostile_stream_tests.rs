@@ -1,7 +1,7 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Hostile streams through every session watcher (#680/#681).
+//! Hostile streams through every session watcher (SEC-680/SEC-681).
 //!
 //! A session watcher reads files the agent writes, outside the agent's
 //! sandbox. Each watcher here reads, through the one-shot read that
@@ -235,6 +235,7 @@ async fn run_case(case: &str) {
             .await;
         }
         "gemini_legacy_document" => gemini_legacy_document_case().await,
+        "gemini_dense_legacy_document" => gemini_dense_legacy_document_case().await,
         "goose_legacy_check" => goose_legacy_check_case(),
         "opencode_store_value" => opencode_store_value_case().await,
         "opencode_json_file" => opencode_json_file_case().await,
@@ -453,6 +454,33 @@ async fn start_from_end_case(
 /// A legacy Gemini CLI `session-*.json` document of a gibibyte is not read:
 /// a one-shot read of it ends without its events, and a live watch of it
 /// reads the document it is replaced with.
+/// A legacy Gemini CLI session document within the length cap but too
+/// costly to parse (SEC-681): 30 MB of `0,` in one array, which would parse
+/// into 15 million values, about 480 MB. It is not parsed, so nothing is
+/// read from it.
+async fn gemini_dense_legacy_document_case() {
+    let dir = TempDir::new().expect("temp dir");
+    let path = dir.path().join("chats/session-2026-10-01T10-00-dense.json");
+    create_parent(&path);
+    let document = gemini_legacy_document().to_string();
+    let open = document.strip_suffix('}').expect("an object");
+    let dense = format!("{open},\"pad\":[{}0]}}", "0,".repeat(15_000_000));
+    std::fs::write(&path, &dense).expect("write the dense document");
+    drop(dense);
+
+    let mut watcher = GeminiSessionWatcher::new(path.clone());
+    let read = tokio::time::timeout(READ_GUARD, read_complete_session_file(&mut watcher))
+        .await
+        .expect("a one-shot read of a dense document must return");
+    assert_memory_bounded("after the one-shot read of the dense document");
+    let events = read.map(|events| conversation(&events)).unwrap_or_default();
+    note!("one-shot read of the dense document: {events:?}");
+    assert!(
+        events.is_empty(),
+        "the dense document was parsed: {events:?}"
+    );
+}
+
 async fn gemini_legacy_document_case() {
     let dir = TempDir::new().expect("temp dir");
     let path = dir.path().join("chats/session-2026-10-01T10-00-hostile.json");
@@ -965,6 +993,13 @@ fn gemini_legacy_document_of_a_gibibyte_is_not_read() {
     run_in_child("gemini_legacy_document");
 }
 
+/// A legacy Gemini CLI session document too costly to parse is not parsed.
+#[test]
+#[serial_test::parallel(env)]
+fn gemini_dense_legacy_document_is_not_parsed() {
+    run_in_child("gemini_dense_legacy_document");
+}
+
 /// Goose's legacy-session check does not read a gibibyte file whole.
 #[test]
 #[serial_test::parallel(env)]
@@ -972,7 +1007,7 @@ fn goose_legacy_check_of_a_gibibyte_file_is_bounded() {
     run_in_child("goose_legacy_check");
 }
 
-// --- Store values, whole files, costly lines, special files (#681) ----------
+// --- Store values, whole files, costly lines, special files (SEC-681) ----------
 
 /// The length of the hostile value a store case writes: more than a case's
 /// whole resident limit, and less than a SQLite value may be

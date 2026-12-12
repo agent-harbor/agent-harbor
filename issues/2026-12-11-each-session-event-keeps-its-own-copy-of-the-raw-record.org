@@ -8,12 +8,12 @@
   :area: crates/ah-agents/src/session_watchers/mod.rs
   :kind: security
   :severity: medium
-  :source: landing-mgr security campaign under #680/#681, 2026-12-11 (follow-up of the session watchers' capped framing)
+  :source: landing-mgr security campaign under SEC-680/SEC-681, 2026-12-11 (follow-up of the session watchers' capped framing)
   :END:
 
 * Observed
 
-  The capped framing under #680/#681 bounds the line a watcher buffers at
+  The capped framing under SEC-680/SEC-681 bounds the line a watcher buffers at
   32 MiB. A record within that limit is still copied into each event it
   converts to (=SessionFileEvent::raw_json=, =mod.rs:234=,
   =with_raw_json=). The events wait in the watcher's channel, which holds 100
@@ -44,5 +44,5 @@
 
 * Related
 
-  - #680/#681: the session watchers' capped framing, commit afb2355494.
+  - SEC-680/SEC-681: the session watchers' capped framing, commit afb2355494.
   - =issues/2026-12-11-session-watchers-keep-per-session-state-that-grows-with-the-session.org=.

@@ -64,11 +64,16 @@ pub fn replay(bytes: &[u8]) -> Result<ReplayedLog, ReplayError> {
     let mut state: Option<Value> = None;
     let mut entries = 0u64;
     let mut rejected = 0u64;
-    // The replay is bounded as a session watcher's read is (#681): a line
+    // The replay is bounded as a session watcher's read is (SEC-681): a line
     // longer than a record, or costlier to parse than a line may be, is
     // rejected unparsed, and the lines applied may cost at most one line's
     // parse budget in all ([`json_parse_cost`]), since the state they build
-    // is held whole; the lines past it are rejected.
+    // is held whole; the lines past it are rejected. The elements a `set`
+    // adds to an array to reach an index past its end are charged to the
+    // same budget, one `Value` each (SEC-681): a line of a few bytes may
+    // add up to `MAX_ARRAY_GAP` of them, which its parse cost does not
+    // count, so without the charge small lines could build a state many
+    // times the budget.
     let limits = JsonlFramingLimits::SESSION_WATCHERS;
     let mut parsed = 0_u64;
     for line in bytes.split(|byte| *byte == b'\n') {
@@ -100,13 +105,17 @@ pub fn replay(bytes: &[u8]) -> Result<ReplayedLog, ReplayError> {
             continue;
         };
         let path = entry.get("k").and_then(Value::as_array);
+        let mut growth = GrowthBudget {
+            remaining: limits.max_parse_bytes.saturating_sub(parsed),
+        };
         let applied = match (kind, path) {
             (Some(1), Some(path)) => set(
                 current,
                 path,
                 Some(entry.get("v").cloned().unwrap_or(Value::Null)),
+                &mut growth,
             ),
-            (Some(3), Some(path)) => set(current, path, None),
+            (Some(3), Some(path)) => set(current, path, None, &mut growth),
             (Some(2), Some(path)) => push(
                 current,
                 path,
@@ -115,6 +124,7 @@ pub fn replay(bytes: &[u8]) -> Result<ReplayedLog, ReplayError> {
             ),
             _ => false,
         };
+        parsed = limits.max_parse_bytes.saturating_sub(growth.remaining);
         if !applied {
             rejected += 1;
         }
@@ -154,9 +164,31 @@ fn child<'a>(value: &'a mut Value, segment: &Value) -> Option<&'a mut Value> {
     }
 }
 
+/// What is left of the replay's parse budget for the elements a `set` adds
+/// to an array past its end (SEC-681).
+struct GrowthBudget {
+    remaining: u64,
+}
+
+impl GrowthBudget {
+    /// Take the cost of `added` new array elements from the budget: `false`,
+    /// taking nothing, when they cost more than is left.
+    fn take_elements(&mut self, added: usize) -> bool {
+        let element = std::mem::size_of::<Value>() as u64;
+        let cost = (added as u64).saturating_mul(element);
+        if cost > self.remaining {
+            return false;
+        }
+        self.remaining -= cost;
+        true
+    }
+}
+
 /// Set (`Some`) or delete (`None`) the member at `path`. An empty path
 /// replaces nothing (`_applySet` leaves the root to the initial entry).
-fn set(state: &mut Value, path: &[Value], value: Option<Value>) -> bool {
+/// The elements an assignment past an array's end adds come out of
+/// `growth`; one it cannot pay for is rejected.
+fn set(state: &mut Value, path: &[Value], value: Option<Value>, growth: &mut GrowthBudget) -> bool {
     let Some((last, parents)) = path.split_last() else {
         return true;
     };
@@ -187,11 +219,14 @@ fn set(state: &mut Value, path: &[Value], value: Option<Value>) -> bool {
             // JavaScript assigns past the end by growing the array; a
             // deleted element reads back as `undefined`, kept here as null.
             // An index far past the end (which the log, not VS Code, would
-            // hold) is rejected rather than grown to (#681).
+            // hold) is rejected rather than grown to (SEC-681).
             if index > items.len().saturating_add(MAX_ARRAY_GAP) {
                 return false;
             }
             if index >= items.len() {
+                if !growth.take_elements(index + 1 - items.len()) {
+                    return false;
+                }
                 items.resize(index + 1, Value::Null);
             }
             items[index] = value.unwrap_or(Value::Null);
@@ -296,7 +331,7 @@ mod tests {
 
     /// A `set` far past an array's end (an index the log, not VS Code,
     /// holds) is rejected, not grown to: growing an array to an index of a
-    /// trillion would ask for terabytes (#681). An assignment just past the
+    /// trillion would ask for terabytes (SEC-681). An assignment just past the
     /// end still grows the array.
     #[test]
     #[serial_test::parallel(env)]
@@ -313,7 +348,7 @@ mod tests {
     }
 
     /// A log line costlier to parse than a session watcher allows a line is
-    /// rejected unparsed (#681), and the lines around it apply.
+    /// rejected unparsed (SEC-681), and the lines around it apply.
     #[test]
     #[serial_test::parallel(env)]
     fn a_costly_log_line_is_rejected_unparsed() {
@@ -328,6 +363,47 @@ mod tests {
         let replayed = replay(&bytes).expect("replay");
         assert_eq!(replayed.state, json!({"requests": [], "customTitle": "T"}));
         assert_eq!(replayed.rejected, 1);
+    }
+
+    /// Small lines that each assign far past an array's end cannot build a
+    /// state larger than the replay's parse budget (SEC-681): the elements
+    /// a `set` adds are charged to it, and the assignments past it are
+    /// rejected, as every line past the budget is. Uncharged, these 20,000
+    /// lines of 40-odd bytes (under 1 MB) would grow the array to 20.5
+    /// million elements, 656 MB of state: some 700 times the log.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn array_growth_from_small_lines_is_charged_to_the_budget() {
+        let lines = 20_000_usize;
+        let gap = 1024_usize;
+        let mut bytes = log(&[
+            json!({"kind": 0, "v": {"requests": []}}),
+            json!({"kind": 1, "k": ["customTitle"], "v": "T"}),
+        ]);
+        for step in 0..lines {
+            let index = step * (gap + 1) + gap;
+            bytes.extend_from_slice(
+                format!("{{\"kind\":1,\"k\":[\"requests\",{index}],\"v\":1}}\n").as_bytes(),
+            );
+        }
+        let replayed = replay(&bytes).expect("replay");
+        let held = replayed.state["requests"].as_array().map_or(0, Vec::len);
+        let budget = JsonlFramingLimits::SESSION_WATCHERS.max_parse_bytes;
+        let element = std::mem::size_of::<Value>() as u64;
+        assert!(
+            (held as u64) * element <= budget,
+            "the replay held {held} array elements, over the {budget}-byte budget"
+        );
+        assert!(replayed.rejected > 0, "no assignment was refused");
+        assert!(
+            held > 0,
+            "the assignments within the budget were not applied"
+        );
+        assert_eq!(
+            replayed.state["customTitle"],
+            json!("T"),
+            "the lines before were lost"
+        );
     }
 
     #[test]

@@ -39,6 +39,9 @@ use serde_json::Value;
 
 use super::metadata::{self, step_status};
 use crate::session_live_state::{LiveStateItem, LiveStateKind, LiveStatusSource};
+use crate::session_watchers::{
+    IncrementalJsonlParser, JsonlFramingLimits, json_parse_cost, open_session_file,
+};
 
 /// The result of [`extract_agy_live_state`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -126,7 +129,7 @@ pub fn extract_agy_live_state(
                 source: std::io::Error::other(error.to_string()),
             })?
     } else {
-        std::fs::read_to_string(transcript).map_err(|source| AgyLiveStateError::ReadTranscript {
+        read_transcript_lines(transcript).map_err(|source| AgyLiveStateError::ReadTranscript {
             path: transcript.to_path_buf(),
             source,
         })?
@@ -157,6 +160,36 @@ pub fn extract_agy_live_state(
         used_database: statuses.is_some(),
         warnings,
     })
+}
+
+/// The lines of the transcript at `transcript`, read as a session watcher
+/// reads a session file (SEC-681): opened without following a symlink or
+/// blocking on a FIFO, framed so that a line longer than a record is passed
+/// over unread, and the lines kept costing at most one parse budget in all
+/// ([`json_parse_cost`]); the lines past it are left out, as the transcript
+/// overlay leaves them.
+fn read_transcript_lines(transcript: &Path) -> std::io::Result<String> {
+    let limits = JsonlFramingLimits::SESSION_WATCHERS;
+    let mut file = open_session_file(transcript)?;
+    let mut parser = IncrementalJsonlParser::with_limits(0, limits);
+    let mut text = String::new();
+    let mut held = 0_u64;
+    let mut keep = |line: String| {
+        let cost = json_parse_cost(line.as_bytes(), limits.max_parse_bytes);
+        if held.saturating_add(cost) > limits.max_parse_bytes {
+            return;
+        }
+        held += cost;
+        text.push_str(line.trim_end());
+        text.push('\n');
+    };
+    parser.read_records_from_blocking(&mut file, limits.max_session_read_bytes, |_, line| {
+        keep(line);
+    })?;
+    if let Some((_, line)) = parser.take_complete_partial_line() {
+        keep(line);
+    }
+    Ok(text)
 }
 
 /// Parse transcript lines into steps. Lines that are not JSON objects are
@@ -198,8 +231,10 @@ fn decode_tool_call(call: &Value) -> Option<AgyToolCall> {
             args.iter()
                 .map(|(key, value)| {
                     let decoded = match value {
-                        Value::String(raw) => serde_json::from_str::<Value>(raw)
-                            .unwrap_or_else(|_| Value::String(raw.clone())),
+                        Value::String(raw) => {
+                            crate::session_watchers::parse_embedded_json::<Value>(raw)
+                                .unwrap_or_else(|| Value::String(raw.clone()))
+                        }
                         other => other.clone(),
                     };
                     (key.clone(), decoded)
@@ -868,5 +903,47 @@ mod tests {
         );
 
         assert!(extract_agy_live_state(&dir.path().join("missing.jsonl"), None).is_err());
+    }
+
+    /// The transcript is read as a session watcher reads a session file
+    /// (SEC-681): a line longer than a record (here a kill padded to
+    /// 40 MiB) is passed over unread, so it changes nothing, and a
+    /// transcript reached through a symlink is not read.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_transcript_is_framed_and_not_read_through_a_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let control_path = dir.path().join("control.jsonl");
+        std::fs::write(&control_path, script().text()).unwrap();
+        let control = extract_agy_live_state(&control_path, None).unwrap();
+
+        let mut hostile = script();
+        hostile.call(
+            "manage_task",
+            &[
+                ("Action", json!("kill")),
+                ("TaskId", json!("cron-live")),
+                ("Pad", json!("x".repeat(40 << 20))),
+            ],
+        );
+        let hostile_path = dir.path().join("hostile.jsonl");
+        std::fs::write(&hostile_path, hostile.text()).unwrap();
+        let read = extract_agy_live_state(&hostile_path, None).unwrap();
+        assert!(
+            format!("{:?}", read.items) == format!("{:?}", control.items),
+            "the over-long line was read: {} items, {} without it",
+            read.items.len(),
+            control.items.len()
+        );
+
+        #[cfg(unix)]
+        {
+            let linked = dir.path().join("linked.jsonl");
+            std::os::unix::fs::symlink(&control_path, &linked).unwrap();
+            assert!(
+                extract_agy_live_state(&linked, None).is_err(),
+                "the transcript was read through a symlink"
+            );
+        }
     }
 }

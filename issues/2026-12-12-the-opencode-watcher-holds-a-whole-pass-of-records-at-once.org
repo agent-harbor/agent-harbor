@@ -1,19 +1,19 @@
-#+TITLE: The OpenCode watcher holds a whole pass's parts or events at once, with no bound on their total
+#+TITLE: The OpenCode, Cursor IDE and Goose watchers hold a whole pass's records at once, with no bound on their total
 
 * Issue
   :PROPERTIES:
   :status: open
   :recorded: 2026-12-12
   :observed_in: agent-harbor @ 004de68b05
-  :area: crates/ah-agents/src/session_watchers/opencode.rs
+  :area: crates/ah-agents/src/session_watchers/opencode.rs, crates/ah-agents/src/cursor_session/ide_store.rs, crates/ah-agents/src/session_watchers/goose.rs
   :kind: security
   :severity: medium
-  :source: #681 remainder (session watchers: SQLite blob length cap), 2026-12-12
+  :source: SEC-681 remainder (session watchers: SQLite blob length cap), 2026-12-12
   :END:
 
 * Observed
 
-  Under #681 the OpenCode watcher reads no single record longer than 32 MiB
+  Under SEC-681 the OpenCode watcher reads no single record longer than 32 MiB
   or costlier than 256 MiB to parse. That is true of its JSON storage files
   and of its SQLite =message= and =part= values alike. What one pass holds at
   once is not bounded:
@@ -25,6 +25,16 @@
   - The SQLite scan (=read_dialect_sqlite_events=) collects the events of a
     whole pass into one vector before it sends them. A first pass over a
     store of many large parts holds all of their converted text at once.
+
+  Two more watchers have the same shape (fleet review of 287f306d25):
+
+  - Cursor IDE: =read_ide_composer= (=ide_store.rs:307=) parses every
+    composer's =composerData= (=composer_data=, =ide_store.rs:157-196=) to
+    find the one it wants. Each value is capped at 32 MiB and checked for
+    its parse cost, but all of them are held at once: a store of a hundred
+    large composers holds them all on every poll.
+  - Goose: the SQLite scan collects a whole pass of messages into one vector
+    (=goose.rs:822=) before it sends them.
 
   The JSONL watchers send each event as it is made. The event channel holds
   at most 100, so what they hold is bounded by a line.
@@ -45,9 +55,11 @@
   Write a hostile case with a message of forty part files of 30 MiB each, for
   each storage form, and measure the peak resident memory. Then stream the
   parts. The SQLite scan defers some parts until their message is known, so
-  that queue needs a bound of its own.
+  that queue needs a bound of its own. For Cursor IDE, select only the
+  wanted composer's =composerData= key rather than every composer's; for
+  Goose, send each message as it is converted.
 
 * Related
 
-  - #681: the session watchers' SQLite value cap.
+  - SEC-681: the session watchers' SQLite value cap.
   - =issues/2026-12-11-session-watchers-keep-per-session-state-that-grows-with-the-session.org=.

@@ -106,7 +106,7 @@ fn get(
     key: &str,
 ) -> Result<Option<Vec<u8>>, CursorStoreError> {
     // The value is fetched through a capped reader, never selected: one
-    // longer than a record is not read, and reads as missing (#681).
+    // longer than a record is not read, and reads as missing (SEC-681).
     connection
         .query_row(
             "SELECT rowid, typeof(value) FROM cursorDiskKV WHERE key = ?1",
@@ -174,7 +174,7 @@ fn composer_data(
         })
         .map_err(query_error(path))?;
     // Each value is fetched through a capped reader, never selected, and
-    // parsed only within the parse budget (#681).
+    // parsed only within the parse budget (SEC-681).
     let mut values =
         CappedValueReader::new(connection, "cursorDiskKV", "value", MAX_RECORD_VALUE_BYTES);
     let mut composers = Vec::new();
@@ -248,6 +248,10 @@ fn message_count(data: &Value) -> u64 {
     count as u64
 }
 
+/// The most of a workspace's `workspace.json` read: VS Code writes one
+/// `folder` (or `workspace`) URI in it.
+const WORKSPACE_MANIFEST_LIMIT: u64 = 64 * 1024;
+
 /// The workspace directory a composer's `workspaceIdentifier.id` names: the
 /// `folder` URI of `<User>/workspaceStorage/<id>/workspace.json`.
 fn composer_cwd(store: &Path, data: &Value) -> Option<String> {
@@ -257,8 +261,12 @@ fn composer_cwd(store: &Path, data: &Value) -> Option<String> {
     }
     let user_dir: PathBuf = store.parent()?.parent()?.to_path_buf();
     let manifest = user_dir.join("workspaceStorage").join(id).join("workspace.json");
-    let text = std::fs::read_to_string(manifest).ok()?;
-    let manifest: Value = serde_json::from_str(&text).ok()?;
+    // A few hundred bytes in practice: read through the session-file open
+    // (no symlink, no FIFO) and never past `WORKSPACE_MANIFEST_LIMIT`
+    // (SEC-681).
+    let bytes = crate::session_watchers::read_bounded_blocking(&manifest, WORKSPACE_MANIFEST_LIMIT)
+        .ok()??;
+    let manifest: Value = crate::session_watchers::parse_json_checked(&bytes)?;
     let folder = manifest.get("folder")?.as_str()?;
     paths::file_uri_path(folder).map(|path| path.to_string_lossy().into_owned())
 }
@@ -381,8 +389,9 @@ fn render_bubbles(
     }
     for bubble_id in headers {
         let key = format!("bubbleId:{composer_id}:{bubble_id}");
+        // A bubble too costly to parse (SEC-681) reads as missing.
         let bubble = get(connection, path, &key)?
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .and_then(|bytes| crate::session_watchers::parse_json_checked::<Value>(&bytes))
             .filter(Value::is_object);
         match bubble {
             Some(bubble) => renderer.push(
@@ -594,6 +603,54 @@ mod tests {
                     assert_eq!(kinds(&read), vec!["session", "bubble"]);
                 }
             },
+        );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod workspace_manifest_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// A workspace's `workspace.json` is read as a session file is
+    /// (SEC-681): not through a symlink, and not when it is larger than a
+    /// manifest may be; a regular one still gives its folder.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_workspace_manifest_is_read_bounded_and_not_through_a_symlink() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let user = dir.path().join("Cursor").join("User");
+        let store = user.join("globalStorage").join("state.vscdb");
+        let data = |id: &str| json!({"workspaceIdentifier": {"id": id}});
+        let manifest = |id: &str| {
+            let workspace = user.join("workspaceStorage").join(id);
+            std::fs::create_dir_all(&workspace).expect("workspace dir");
+            workspace.join("workspace.json")
+        };
+        std::fs::write(manifest("plain"), r#"{"folder":"file:///work/plain"}"#).expect("write");
+        assert_eq!(
+            composer_cwd(&store, &data("plain")).as_deref(),
+            Some("/work/plain")
+        );
+
+        let elsewhere = dir.path().join("elsewhere.json");
+        std::fs::write(&elsewhere, r#"{"folder":"file:///work/linked"}"#).expect("write");
+        std::os::unix::fs::symlink(&elsewhere, manifest("linked")).expect("symlink");
+        assert_eq!(
+            composer_cwd(&store, &data("linked")),
+            None,
+            "the manifest was read through a symlink"
+        );
+
+        let padded = format!(
+            "{{\"folder\":\"file:///work/padded\"{}}}",
+            " ".repeat(128 * 1024)
+        );
+        std::fs::write(manifest("padded"), padded).expect("write");
+        assert_eq!(
+            composer_cwd(&store, &data("padded")),
+            None,
+            "a manifest larger than the limit was read"
         );
     }
 }

@@ -8,12 +8,12 @@
   :area: crates/ah-agents/src/session_watchers/jsonl_framing.rs
   :kind: design
   :severity: low
-  :source: landing-mgr security campaign under #680/#681, 2026-12-11 (owner's answer: a total cap on the live tail, or a follow-up)
+  :source: landing-mgr security campaign under SEC-680/SEC-681, 2026-12-11 (owner's answer: a total cap on the live tail, or a follow-up)
   :END:
 
 * Observed
 
-  The capped framing under #680/#681 bounds a line (32 MiB), a read (1 MiB),
+  The capped framing under SEC-680/SEC-681 bounds a line (32 MiB), a read (1 MiB),
   and what a watcher reads outside its live tail (256 MiB per session). The
   live tail itself has no total: a watch follows the session file for as long
   as the agent appends to it. The framing's memory is bounded by the per-line
@@ -31,7 +31,7 @@
 * Evidence
 
   By design at 400b91c2a8: =JsonlFramingLimits= has no total for the tail.
-  The cap was not added under #680/#681 because it is not small. It needs a
+  The cap was not added under SEC-680/SEC-681 because it is not small. It needs a
   policy for what follows the cap, and a place to report it (the recording's
   own record, and =ah session-file audit=).
 
@@ -44,5 +44,5 @@
 
 * Related
 
-  - #680/#681: the session watchers' capped framing, commit afb2355494.
+  - SEC-680/SEC-681: the session watchers' capped framing, commit afb2355494.
   - =docs/guides/session-watcher-limits.md=.

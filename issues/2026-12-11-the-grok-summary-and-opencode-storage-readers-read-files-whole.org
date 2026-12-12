@@ -8,7 +8,7 @@
   :area: crates/ah-agents/src/session_watchers/store_layout.rs, crates/ah-agents/src/session_watchers/store_records.rs
   :kind: security
   :severity: high
-  :source: landing-mgr security campaign under #680/#681, 2026-12-11 (follow-up of the session watchers' capped framing)
+  :source: landing-mgr security campaign under SEC-680/SEC-681, 2026-12-11 (follow-up of the session watchers' capped framing)
   :END:
 
 * Observed
@@ -48,8 +48,8 @@
 
 * Related
 
-  - #680/#681: the session watchers' capped framing, commit afb2355494.
-  - The OpenCode watcher's own JSON reads: bounded and counted under #681
+  - SEC-680/SEC-681: the session watchers' capped framing, commit afb2355494.
+  - The OpenCode watcher's own JSON reads: bounded and counted under SEC-681
     (=session_watchers/opencode.rs=, =read_json_file=), which closed
     =issues/2026-12-11-the-opencode-watcher-reads-its-json-files-whole.org=.
   - =issues/2026-12-12-the-session-import-loads-whole-sqlite-rows-of-native-stores.org=

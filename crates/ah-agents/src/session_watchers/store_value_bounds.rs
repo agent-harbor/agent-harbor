@@ -1,7 +1,7 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Bounded fetches from the SQLite stores an agent writes (#681).
+//! Bounded fetches from the SQLite stores an agent writes (SEC-681).
 //!
 //! Cursor, Goose, OpenCode, ZCode, Zed and AntiGravity (`agy`) keep their
 //! sessions in SQLite databases the agent writes, and their watchers read
@@ -71,6 +71,27 @@ pub const MAX_LOADED_VALUE_BYTES: u64 = MAX_RECORD_VALUE_BYTES;
 pub fn limit_value_length(conn: &Connection) {
     let limit = i32::try_from(MAX_LOADED_VALUE_BYTES).unwrap_or(i32::MAX);
     conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, limit);
+}
+
+/// Open `path`, an agent's SQLite store, as
+/// [`ah_foreign_sqlite::open_foreign_sqlite`] opens it, and
+/// [`limit_value_length`] the connection, so that no query on it can load a
+/// value longer than [`MAX_LOADED_VALUE_BYTES`] (SEC-681). The watchers'
+/// and discovery's reads of a native store open it here: a query that
+/// selects a column whole (a session's directory or title, a part's data)
+/// then fails with `SQLITE_TOOBIG` on a hostile value rather than loading
+/// it.
+///
+/// # Errors
+///
+/// The open's [`ah_foreign_sqlite::ForeignSqliteError`].
+pub fn open_watched_store(
+    path: &std::path::Path,
+    options: ah_foreign_sqlite::ForeignOpenOptions,
+) -> Result<Connection, ah_foreign_sqlite::ForeignSqliteError> {
+    let conn = ah_foreign_sqlite::open_foreign_sqlite(path, options)?;
+    limit_value_length(&conn);
+    Ok(conn)
 }
 
 /// A store value fetched through a [`CappedValueReader`].

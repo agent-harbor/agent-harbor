@@ -1,19 +1,19 @@
-#+TITLE: An AntiGravity protobuf record within the length cap can decode into far more memory than its length
+#+TITLE: An AntiGravity or Cursor protobuf record within the length cap can decode into far more memory than its length
 
 * Issue
   :PROPERTIES:
   :status: open
   :recorded: 2026-12-12
   :observed_in: agent-harbor @ 004de68b05
-  :area: crates/ah-agents/src/agy_session/trajectory.rs, crates/ah-agents/src/agy_session/metadata.rs
+  :area: crates/ah-agents/src/agy_session/trajectory.rs, crates/ah-agents/src/agy_session/metadata.rs, crates/ah-agents/src/cursor_session/wire.rs
   :kind: security
-  :severity: medium
-  :source: #681 remainder (session watchers: SQLite blob length cap), 2026-12-12
+  :severity: high
+  :source: SEC-681 remainder (session watchers: SQLite blob length cap), 2026-12-12
   :END:
 
 * Observed
 
-  Under #681 the AntiGravity readers bound the length of what they decode: a
+  Under SEC-681 the AntiGravity readers bound the length of what they decode: a
   step's =step_payload=, =metadata= and =error_details= values, the
   =trajectory_metadata_blob=, and the IDE trajectory file (=.pb=) are at most
   32 MiB each (=store_value_bounds::MAX_RECORD_VALUE_BYTES=). They then decode
@@ -28,6 +28,21 @@
   structs, which can take gigabytes. The JSON readers bound this with a
   parse-cost estimate (=check_parse_cost=); the protobuf readers have no
   equivalent.
+
+  The sites (fleet review of 287f306d25): =trajectory.rs:920=, =:931-932=,
+  =:983=, =:1071-1073=, and =metadata.rs:233=.
+
+  Cursor's conversation state has the same shape. =cursor_session/wire.rs=
+  =fields= (lines 73-106) pushes one entry of about 32 bytes for each field
+  it reads, and a field can be 2 bytes on the wire. A 32 MiB blob read from
+  the CLI store (=cli_store.rs:184=) or from a composer's
+  =conversationState= in the IDE store (=ide_store.rs:215=) is therefore
+  split into up to 16 million entries, about 512 MiB, before any of it is
+  used.
+
+  Severity is high (fleet review): a store value or file of the agent's own
+  is enough, and the decode's memory is many times what the length cap
+  admits.
 
 * Expected
 
@@ -47,9 +62,12 @@
   few million empty =Step= elements, under 32 MiB, and measure the decode's
   peak resident memory. Then bound the decode: count the elements of each
   repeated field in one wire-format pass before decoding, or decode the steps
-  of a =Trajectory= one at a time.
+  of a =Trajectory= one at a time. For Cursor, count the fields in a first
+  pass of =wire::fields= and refuse a blob whose count times the entry size
+  is over the parse budget (=JsonlFramingLimits::max_parse_bytes=), as
+  =check_parse_cost= refuses a JSON record.
 
 * Related
 
-  - #681: the session watchers' SQLite value cap.
+  - SEC-681: the session watchers' SQLite value cap.
   - =docs/guides/session-watcher-limits.md=.

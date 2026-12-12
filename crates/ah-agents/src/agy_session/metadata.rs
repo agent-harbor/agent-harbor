@@ -132,7 +132,7 @@ pub fn read_conversation_metadata(
 
     // The blob is fetched through a capped reader, never selected: a value
     // longer than a record is not read, and the store's workspaces are then
-    // unknown (#681).
+    // unknown (SEC-681).
     let blob: Option<Vec<u8>> = conn
         .query_row(
             "SELECT rowid, typeof(data) FROM trajectory_metadata_blob WHERE id = 'main'",
@@ -252,7 +252,7 @@ fn open_read_only(database: &Path) -> Result<rusqlite::Connection, AgyMetadataEr
             path: database.to_path_buf(),
             source: Box::new(source),
         })?;
-    // No value longer than a record is loaded (#681).
+    // No value longer than a record is loaded (SEC-681).
     limit_value_length(&conn);
     Ok(conn)
 }

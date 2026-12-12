@@ -8,7 +8,7 @@
   :area: crates/ah-cli/src/session_file_cmd.rs
   :kind: security
   :severity: high
-  :source: landing-mgr security campaign under #680/#681, 2026-12-11 (found while wiring the session watchers' skipped lines into the audit)
+  :source: landing-mgr security campaign under SEC-680/SEC-681, 2026-12-11 (found while wiring the session watchers' skipped lines into the audit)
   :END:
 
 * Observed
@@ -20,11 +20,11 @@
   source through the same code (=prepare_native_conversion=). A file with a
   line of a gibibyte, and no newline, therefore makes the command allocate
   the whole line before the capped watcher sees a byte. The watcher's framing
-  has been capped since afb2355494 (#680/#681). This scan is outside that
+  has been capped since afb2355494 (SEC-680/SEC-681). This scan is outside that
   task's scope (=ah-cli=).
 
   The scan also reads an over-long line of valid JSON as a good line. Since
-  the follow-up commit of #680/#681, the watcher counts that line as a failed
+  the follow-up commit of SEC-680/SEC-681, the watcher counts that line as a failed
   entry at its offset. The CLI merges the two counts with
   =scan.bad_lines.max(watcher_failures)=, so the larger count hides the
   smaller one.
@@ -53,6 +53,6 @@
 
 * Related
 
-  - #680/#681: the session watchers' capped framing, commits afb2355494 and
+  - SEC-680/SEC-681: the session watchers' capped framing, commits afb2355494 and
     its follow-up (skipped lines counted as failed entries).
   - =docs/guides/session-watcher-limits.md=.

@@ -146,7 +146,8 @@ pub use ignored::IgnoredRecordReason;
 pub use jsonl_framing::{
     BoundedRead, CappedLine, CostlyRecord, IncrementalJsonlParser, JsonlFramingLimits,
     check_parse_cost, json_parse_cost, open_session_file, open_session_file_async,
-    prefix_seed_start, read_bounded, read_bounded_blocking,
+    parse_embedded_json, parse_json_checked, prefix_seed_start, read_bounded,
+    read_bounded_blocking,
 };
 pub use minimax_code::{MinimaxCodeSessionWatcher, is_minimax_code_session_log};
 pub use muse::{MuseRecordParser, MuseSessionWatcher};

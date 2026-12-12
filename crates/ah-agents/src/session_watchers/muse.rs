@@ -136,9 +136,8 @@ fn run_event(record: &Value) -> Option<&Value> {
 /// Parse a tool call's `args`, which Muse stores as a JSON string.
 fn parse_tool_arguments(arguments: Option<&Value>) -> Value {
     match arguments {
-        Some(Value::String(raw)) => {
-            serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.clone()))
-        }
+        Some(Value::String(raw)) => crate::session_watchers::parse_embedded_json(raw)
+            .unwrap_or_else(|| Value::String(raw.clone())),
         Some(other) => other.clone(),
         None => Value::Object(serde_json::Map::new()),
     }

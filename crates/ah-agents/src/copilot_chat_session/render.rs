@@ -240,7 +240,8 @@ fn view_result(details: Option<&Value>) -> Option<(String, bool)> {
 /// input; else the message the view showed.
 fn view_args(part: &Value) -> Value {
     if let Some(input) = part.pointer("/resultDetails/input").and_then(Value::as_str) {
-        return serde_json::from_str(input).unwrap_or_else(|_| json!({"input": input}));
+        return crate::session_watchers::parse_embedded_json(input)
+            .unwrap_or_else(|| json!({"input": input}));
     }
     if let Some(data) = part.get("toolSpecificData").filter(|data| data.is_object()) {
         match data.get("kind").and_then(Value::as_str) {
@@ -317,9 +318,8 @@ fn model_calls(request: &Value) -> Vec<(String, String, Value, Option<String>)> 
             let id = call.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
             let name = call.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
             let args = match call.get("arguments") {
-                Some(Value::String(text)) => {
-                    serde_json::from_str(text).unwrap_or_else(|_| Value::String(text.clone()))
-                }
+                Some(Value::String(text)) => crate::session_watchers::parse_embedded_json(text)
+                    .unwrap_or_else(|| Value::String(text.clone())),
                 Some(other) => other.clone(),
                 None => json!({}),
             };

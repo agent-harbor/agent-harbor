@@ -906,8 +906,9 @@ impl GeminiSessionWatcher {
                 tail_wake.wait().await;
                 continue;
             }
-            let records = serde_json::from_slice::<serde_json::Value>(&bytes)
-                .ok()
+            // A document too costly to parse (SEC-681) is treated as one
+            // that does not parse.
+            let records = crate::session_watchers::parse_json_checked::<serde_json::Value>(&bytes)
                 .and_then(|document| legacy_session_document_records(&document));
             let Some(records) = records else {
                 if complete_read {

@@ -8,12 +8,12 @@
   :area: crates/ah-agents/src/session_watchers/
   :kind: security
   :severity: medium
-  :source: landing-mgr security campaign under #680/#681, 2026-12-11 (follow-up of the session watchers' capped framing)
+  :source: landing-mgr security campaign under SEC-680/SEC-681, 2026-12-11 (follow-up of the session watchers' capped framing)
   :END:
 
 * Observed
 
-  The capped framing under #680/#681 bounds what a watcher buffers of one
+  The capped framing under SEC-680/SEC-681 bounds what a watcher buffers of one
   line. Some watchers also remember something of every record they have read,
   for as long as the session lasts (@400b91c2a8):
 
@@ -25,6 +25,13 @@
     back to it.
   - Copilot CLI: the set of event ids seen, which the start-from-end seed fills
     from up to 256 MiB of the prefix.
+
+  The fleet review of the SQLite value cap (287f306d25) adds:
+
+  - OpenCode: the map of the parts seen per message (SQLite scan), and the
+    1.1.x loop's =seen_parts= (=opencode.rs:1084=).
+  - Goose: =seen_blocks= (=goose.rs:769=).
+  - Gemini CLI: =messages= (=gemini.rs:264=), the texts above.
 
   An agent that writes many small records makes this state grow without
   bound. It grows by tens of bytes per record for digests and ids, and by the
@@ -49,5 +56,5 @@
 
 * Related
 
-  - #680/#681: the session watchers' capped framing, commit afb2355494.
+  - SEC-680/SEC-681: the session watchers' capped framing, commit afb2355494.
   - =issues/2026-12-11-each-session-event-keeps-its-own-copy-of-the-raw-record.org=.

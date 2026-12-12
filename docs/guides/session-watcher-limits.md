@@ -25,11 +25,19 @@ below is intended. None of them is a bug.
 - **Per record, parsing: 256 MiB.** A rough upper estimate of the memory that
   parsing one record as JSON would take. It counts each value, object and
   string the text holds, so a short line of many tiny values (`[0,0,0,…]`)
-  can be costlier than a long line of text.
+  can be costlier than a long line of text. A JSON document written inside a
+  string of a record (tool arguments, a tool's input or result) is checked
+  against it too before it is parsed, as is a document read whole: a Cursor
+  message blob or bubble, a legacy Gemini CLI session document or a MiniMax
+  Code manifest. A VS Code Copilot Chat session log's replay may hold at
+  most this much in all, counting the array elements an assignment past an
+  array's end adds.
 - **Per database value: 32 MiB.** The longest value Agent Harbor reads from
   an agent's SQLite store (Cursor, Goose, OpenCode, ZCode, Zed and
   AntiGravity): a message, a part, a step, a thread or a blob. Agent Harbor
-  learns a value's length before it reads any of it.
+  learns a value's length before it reads any of it, and every connection
+  it opens to such a store refuses to load a longer value. A compressed Zed
+  thread may decompress to at most this length.
 - **Per session file read whole: 32 MiB.** The longest file that Agent
   Harbor reads in one piece: an OpenCode 1.1.x message or part file, a VS Code
   Copilot Chat session document (`.json`), a Zed text thread, or an
@@ -67,6 +75,11 @@ on the longest line, not on the size of the file.
   limit is read as a session of its own, even when the database also holds it.
 - **A MiniMax Code `manifest.json` larger than 32 MiB is not read.** The
   session id then comes from the session directory's name.
+- **A Cursor `workspace.json` larger than 64 KiB is not read.** The
+  composer's working directory is then unknown.
+- **A JSON document inside a string that would cost more than 256 MiB to
+  parse is kept as text.** The tool call shows its arguments as the string
+  they were written as, unparsed, as it shows arguments that are not JSON.
 - **A record that would cost more than 256 MiB to parse is skipped
   unparsed.** It is handled like a line longer than 32 MiB: it is counted as
   an entry that failed to parse, at its offset.

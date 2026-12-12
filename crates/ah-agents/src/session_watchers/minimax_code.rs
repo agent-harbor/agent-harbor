@@ -112,7 +112,8 @@ fn session_id_for_log(session_path: &Path) -> Option<String> {
     let from_manifest = read_bounded_blocking(&dir.join(MANIFEST_FILE), manifest_limit)
         .ok()
         .flatten()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        // A manifest too costly to parse (SEC-681) is not read either.
+        .and_then(|bytes| crate::session_watchers::parse_json_checked::<Value>(&bytes))
         .and_then(|manifest| manifest.get("sessionId")?.as_str().map(str::to_string))
         .filter(|id| !id.trim().is_empty());
     from_manifest.or_else(|| session_id_from_dir_name(dir.file_name()?.to_str()?))

@@ -155,7 +155,8 @@ fn decode_tool_args(args: Option<&Value>) -> Value {
         .iter()
         .map(|(key, value)| {
             let decoded = match value.as_str() {
-                Some(raw) => serde_json::from_str::<Value>(raw).unwrap_or_else(|_| value.clone()),
+                Some(raw) => crate::session_watchers::parse_embedded_json::<Value>(raw)
+                    .unwrap_or_else(|| value.clone()),
                 None => value.clone(),
             };
             (key.clone(), decoded)
@@ -717,7 +718,7 @@ impl AntiGravitySessionWatcher {
     ) -> Result<Vec<trajectory::AgyStoreRecord>, trajectory::AgyStoreError> {
         let read = match kind {
             // At most a session read budget of step values per poll; the
-            // rest is read on the next one (#681).
+            // rest is read on the next one (SEC-681).
             AgyStoreKind::Database => trajectory::read_database_within(
                 path,
                 next_index,
@@ -810,7 +811,7 @@ impl AntiGravitySessionWatcher {
         let mut exhausted = false;
         // A `.pb` is rewritten whole, and read whole: it is read again only
         // when its stamp changed since the last read, and whether that read
-        // succeeded (#681).
+        // succeeded (SEC-681).
         let mut last_read: Option<(ProtobufStamp, bool)> = None;
         loop {
             if !running.load(Ordering::Relaxed) {

@@ -116,7 +116,8 @@ pub enum PresenceLockState {
 /// Probe `<path>` without creating it and without taking a lock (see the
 /// module docs).
 pub fn presence_lock_state(path: &Path) -> PresenceLockState {
-    let file = match std::fs::File::open(path) {
+    // Opened as a session file (SEC-681): a FIFO there cannot block the probe.
+    let file = match crate::session_watchers::open_session_file(path) {
         Ok(file) => file,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return PresenceLockState::Absent,
         Err(err) => return PresenceLockState::Unknown(format!("cannot open it: {err}")),
@@ -535,5 +536,27 @@ mod tests {
         assert!(ready.exists(), "the fake agy started its threads");
         let pids: Vec<u32> = found.iter().map(|(pid, _)| *pid).collect();
         assert_eq!(pids, vec![child.id()], "{found:?}");
+    }
+
+    /// A FIFO where the lock file is expected cannot block the probe
+    /// (SEC-681): it is opened without blocking and refused.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_fifo_at_the_lock_path_does_not_block_the_probe() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("presence.lock");
+        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c_path` is a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0, "mkfifo");
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(presence_lock_state(&path));
+        });
+        let state = receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the probe blocked on a FIFO");
+        assert!(matches!(state, PresenceLockState::Unknown(_)), "{state:?}");
     }
 }

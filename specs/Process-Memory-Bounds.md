@@ -242,6 +242,36 @@ every call's whole input for the recorder's life, the content of every file
 a `Write` or `Edit` wrote among them
 (`issues/2026-12-10-the-claude-task-ledger-keeps-every-tool-calls-whole-input-for-the-recorders-life.org`).
 
+The session watchers, which read the agents' session files and stores into
+the recorder and the daemon, bound what one record can cost
+([docs/guides/session-watcher-limits.md](../docs/guides/session-watcher-limits.md),
+SEC-680/SEC-681). The bounds are those of
+`JsonlFramingLimits::SESSION_WATCHERS` and
+`store_value_bounds::MAX_RECORD_VALUE_BYTES` (`crates/ah-agents`):
+
+| Bound                                                   | Cap                            |
+| ------------------------------------------------------- | ------------------------------ |
+| one JSONL line, one file or document read whole         | 32 MiB                         |
+| one read of a session file                              | 1 MiB                          |
+| a file's history read at once (start from the end)      | 256 MiB                        |
+| one record's parse, by estimate, nested documents too   | 256 MiB                        |
+| one SQLite value read, and any value a connection loads | 32 MiB                         |
+| a Zed thread decompressed                               | 32 MiB                         |
+| a Copilot Chat log's replayed state                     | 256 MiB, by the parse estimate |
+| a Cursor `workspace.json`                               | 64 KiB                         |
+
+What they hold beyond one record is not yet bounded:
+
+- ☐ a protobuf record's decode (AntiGravity, Cursor), which can take many
+  times its length
+  (`issues/2026-12-12-an-antigravity-protobuf-record-decodes-into-far-more-memory-than-its-length.org`);
+- ☐ a whole pass of records at once (OpenCode, Cursor IDE, Goose)
+  (`issues/2026-12-12-the-opencode-watcher-holds-a-whole-pass-of-records-at-once.org`);
+- ☐ per-session state that grows with the session
+  (`issues/2026-12-11-session-watchers-keep-per-session-state-that-grows-with-the-session.org`);
+- ☐ the session import's whole SQLite rows
+  (`issues/2026-12-12-the-session-import-loads-whole-sqlite-rows-of-native-stores.org`).
+
 The recorder's structures are shed through the guard's process-wide
 shedders (`ah_memory_guard::add_shedder`, registered by the recorder once
 it runs, since the guard starts before it): what it sheds so far is in

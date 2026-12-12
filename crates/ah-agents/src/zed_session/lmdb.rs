@@ -218,7 +218,9 @@ impl LmdbFile {
             path: path.to_path_buf(),
             source,
         };
-        let file = File::open(path).map_err(io)?;
+        // Opened as a session file (SEC-681): one regular file, not through
+        // a symlink, and without blocking on a FIFO.
+        let file = crate::session_watchers::open_session_file(path).map_err(io)?;
         let len = file.metadata().map_err(io)?.len();
         let mut reader = Self {
             path: path.to_path_buf(),

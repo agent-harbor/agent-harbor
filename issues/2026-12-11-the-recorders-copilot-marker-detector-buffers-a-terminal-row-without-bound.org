@@ -8,7 +8,7 @@
   :area: crates/ah-tui/src/record.rs
   :kind: security
   :severity: high
-  :source: landing-mgr security campaign under #680/#681, 2026-12-11
+  :source: landing-mgr security campaign under SEC-680/SEC-681, 2026-12-11
   :END:
 
 * Observed
@@ -67,7 +67,7 @@ From 055c800eafffe0e82bbfcaf927c6baf82e199fa6 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Fri, 11 Dec 2026 21:54:27 +0000
 Subject: [PATCH] fix(ah-tui): cap the Copilot marker detector's row buffer
- (#680/#681)
+ (SEC-680/SEC-681)
 
 Security: the recorder's Copilot marker detector buffered a terminal row
 without bound.
@@ -108,7 +108,7 @@ index d03736deb6..27af7f728c 100644
 +/// marker row is one terminal row (`● Create|Edit|Delete <path> +n -m`, or
 +/// its `└` detail row); a longer row is no marker, so the detector drops it
 +/// and resynchronises at the row's end instead of buffering the agent's PTY
-+/// output without bound (#680/#681).
++/// output without bound (SEC-680/SEC-681).
 +const COPILOT_MARKER_MAX_ROW_BYTES: usize = 64 * 1024;
 +
 +#[derive(Debug)]
@@ -166,7 +166,7 @@ index d03736deb6..27af7f728c 100644
 +    /// visible bytes in 64 KiB chunks, one chunk reused, so the test never
 +    /// allocates the row) leaves the detector holding at most its cap
 +    /// (`COPILOT_MARKER_MAX_ROW_BYTES`, 64 KiB) after every chunk, and the
-+    /// marker row after it is still found (#680/#681).
++    /// marker row after it is still found (SEC-680/SEC-681).
 +    #[test]
 +    fn copilot_native_file_tool_marker_detector_caps_a_row_that_never_ends() {
 +        let mut log =
@@ -206,6 +206,6 @@ base-commit: afb2355494cba82c81c80980cc592a89f985d20a
 * Related
 
   - =afb2355494= fix(ah-agents): frame every session watcher's JSONL through
-    capped framing (#680/#681): the same bound for the session watchers.
+    capped framing (SEC-680/SEC-681): the same bound for the session watchers.
   - The detector's existing tests, =copilot_native_file_tool_markers_*= in
     =crates/ah-tui/src/record.rs= (=shim_snapshot_gate_tests=).

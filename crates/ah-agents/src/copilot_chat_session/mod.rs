@@ -99,7 +99,7 @@ pub fn read_document(path: &Path) -> Result<(Value, u64), CopilotChatError> {
     // A flat document is one record; a log is read as a session watcher
     // reads a session, its lines bounded as [`mutation_log::replay`] says.
     // Either is opened without following a symlink or blocking on a FIFO,
-    // and a longer one is not read (#681).
+    // and a longer one is not read (SEC-681).
     let limits = JsonlFramingLimits::SESSION_WATCHERS;
     let limit = if log {
         limits.max_session_read_bytes

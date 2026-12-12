@@ -144,7 +144,7 @@ impl TranscriptOverlay {
     /// cannot be read (the store is then read alone).
     pub fn beside_store(store: &Path) -> Option<Self> {
         let transcript = transcript_beside_store(store)?;
-        // Opened without following a symlink or blocking on a FIFO (#681).
+        // Opened without following a symlink or blocking on a FIFO (SEC-681).
         let file = open_session_file(&transcript)
             .map_err(|error| {
                 tracing::warn!(
@@ -165,7 +165,7 @@ impl TranscriptOverlay {
     /// Lines that are not objects with a `step_index` are skipped; the store
     /// is what is read, and the transcript only fills it.
     ///
-    /// The transcript is read as a session watcher reads one (#681): lines
+    /// The transcript is read as a session watcher reads one (SEC-681): lines
     /// are framed with the per-line maximum and parse budget of
     /// [`JsonlFramingLimits::SESSION_WATCHERS`] (a longer or costlier line is
     /// skipped), at most its per-session read budget is read, and the lines

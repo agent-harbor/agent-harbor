@@ -90,9 +90,8 @@ fn text_of<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
 /// results are both, depending on the release).
 fn json_or_text(value: Option<&Value>) -> Value {
     match value {
-        Some(Value::String(text)) => {
-            serde_json::from_str::<Value>(text).unwrap_or_else(|_| Value::String(text.clone()))
-        }
+        Some(Value::String(text)) => crate::session_watchers::parse_embedded_json::<Value>(text)
+            .unwrap_or_else(|| Value::String(text.clone())),
         Some(other) => other.clone(),
         None => json!({}),
     }

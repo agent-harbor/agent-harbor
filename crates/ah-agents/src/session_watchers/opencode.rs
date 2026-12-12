@@ -104,7 +104,8 @@ use tracing::{debug, trace, warn};
 use uuid::Uuid;
 
 use super::store_value_bounds::{
-    CappedValueReader, MAX_RECORD_VALUE_BYTES, OverCapLedger, limit_value_length, short_key,
+    CappedValueReader, MAX_RECORD_VALUE_BYTES, OverCapLedger, limit_value_length,
+    open_watched_store, short_key,
 };
 use super::{
     DEFAULT_POLL_INTERVAL, EntryParseFailures, JsonlFramingLimits, SessionEntryType,
@@ -744,7 +745,7 @@ enum SqlitePartIdentity {
 struct SeenSqlitePart {
     /// The SHA-256 of the part's `data` as last seen: what tells a changed
     /// row from an unchanged one, at 32 bytes a part instead of the part's
-    /// JSON (a live session's parts hold every tool output, #681).
+    /// JSON (a live session's parts hold every tool output, SEC-681).
     digest: [u8; 32],
     tool_lifecycle: Option<ToolLifecycle>,
     tool_use_emitted: bool,
@@ -754,7 +755,7 @@ struct SeenSqlitePart {
 /// the 1.1.x storage, or a legacy session document), read for parsing: at
 /// most a record's length ([`MAX_RECORD_VALUE_BYTES`]) and a record's parse
 /// cost ([`check_parse_cost`]), opened without following a symlink or
-/// blocking on a FIFO ([`read_bounded`], #681). `None` when it cannot be
+/// blocking on a FIFO ([`read_bounded`], SEC-681). `None` when it cannot be
 /// read or is longer or costlier than that: the watcher skips it, as it
 /// skips a file it cannot parse. A file skipped for its length or cost is
 /// counted as a failed entry in `over_cap`, when given, once for as long as
@@ -1713,7 +1714,7 @@ impl OpenCodeSessionWatcher {
         // every session of one store, and a whole-file scan per session made
         // an import of a 72 MB store of 8,781 sessions take a day (m4,
         // 2026-12-01).
-        let conn = open_foreign_sqlite(
+        let conn = open_watched_store(
             db_path,
             ForeignOpenOptions::new().without_side_files().checked_once_while_unchanged(),
         )
@@ -1777,7 +1778,7 @@ impl OpenCodeSessionWatcher {
         // every session of one store, and a whole-file scan per session made
         // an import of a 72 MB store of 8,781 sessions take a day (m4,
         // 2026-12-01).
-        let conn = open_foreign_sqlite(
+        let conn = open_watched_store(
             db_path,
             ForeignOpenOptions::new().without_side_files().checked_once_while_unchanged(),
         )
@@ -1862,7 +1863,7 @@ impl OpenCodeSessionWatcher {
         .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
         // No value longer than a record is loaded: the record columns
         // (`message.data`, `part.data`) are fetched through capped readers,
-        // and any other value that long fails the scan (#681).
+        // and any other value that long fails the scan (SEC-681).
         limit_value_length(&conn);
 
         let session_id = match pinned_session_id {
@@ -1930,7 +1931,7 @@ impl OpenCodeSessionWatcher {
         // A row's `data` is never selected: its `typeof()` is (answered from
         // the record header), and the value is fetched by `rowid` through a
         // reader that measures it first and skips one longer than a record
-        // (#681, `store_value_bounds`).
+        // (SEC-681, `store_value_bounds`).
         let mut message_values =
             CappedValueReader::new(&conn, "message", "data", MAX_RECORD_VALUE_BYTES);
         let mut part_values = CappedValueReader::new(&conn, "part", "data", MAX_RECORD_VALUE_BYTES);
@@ -2013,7 +2014,7 @@ impl OpenCodeSessionWatcher {
                     .get(2)
                     .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
                 // A part longer than a record, or too costly to parse, is
-                // skipped and counted once, never read (#681).
+                // skipped and counted once, never read (SEC-681).
                 let Some(part_bytes) = over_cap
                     .fetch_json(&mut part_values, part_rowid, &part_type, || {
                         format!("OpenCode SQLite part {}", short_key(&part_id))
@@ -2488,9 +2489,10 @@ impl OpenCodeSessionWatcher {
             "assistant" => {
                 if let Some(tool_calls) = &message.tool_calls {
                     if let Some(first_call) = tool_calls.first() {
-                        let args: serde_json::Value =
-                            serde_json::from_str(&first_call.function.arguments)
-                                .unwrap_or(serde_json::Value::Null);
+                        let args: serde_json::Value = crate::session_watchers::parse_embedded_json(
+                            &first_call.function.arguments,
+                        )
+                        .unwrap_or(serde_json::Value::Null);
 
                         return SessionEntryType::ToolUse {
                             tool_name: first_call.function.name.clone(),

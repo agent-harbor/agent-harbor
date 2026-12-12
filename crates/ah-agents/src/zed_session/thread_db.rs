@@ -47,7 +47,7 @@ fn open(path: &Path) -> Result<Connection, ZedError> {
             source: Box::new(source),
         })?;
     // No value longer than a record is loaded: `data` is fetched through a
-    // capped reader, and any other value that long fails the query (#681).
+    // capped reader, and any other value that long fails the query (SEC-681).
     limit_value_length(&connection);
     Ok(connection)
 }
@@ -82,7 +82,7 @@ fn row_select(connection: &Connection, path: &Path) -> Result<String, ZedError> 
         .collect();
     // `data` is never selected: its `typeof()` is (answered from the record
     // header), and the value is fetched by `rowid` through a capped reader
-    // ([`fetch_data`], #681). `rowid` comes last, so that the other columns
+    // ([`fetch_data`], SEC-681). `rowid` comes last, so that the other columns
     // keep their places.
     Ok(format!(
         "id, summary, updated_at, data_type, typeof(data), {}, rowid",
@@ -143,7 +143,7 @@ struct Row {
 impl Row {
     /// The row's data, read through `values` (a reader of `threads.data`):
     /// empty when it is NULL or a number; [`ZedError::TooLarge`] when it is
-    /// longer than a record, which is not read (#681).
+    /// longer than a record, which is not read (SEC-681).
     fn fetch_data(
         &self,
         values: &mut CappedValueReader<'_>,

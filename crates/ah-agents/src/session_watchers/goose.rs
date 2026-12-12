@@ -61,6 +61,7 @@ use uuid::Uuid;
 use super::open_session_file_async;
 use super::store_value_bounds::{
     CappedValueReader, MAX_RECORD_VALUE_BYTES, OverCapLedger, limit_value_length,
+    open_watched_store,
 };
 use super::{
     DEFAULT_POLL_INTERVAL, EntryParseFailures, IncrementalJsonlParser, JsonlFramingLimits,
@@ -209,7 +210,7 @@ impl GooseSessionWatcher {
         // A one-shot read of a foreign file: full untrusted-database
         // hardening, `quick_check` included, and no file is created or written beside the store
         // (`ah_foreign_sqlite::ForeignOpenMode::NoSideFiles`).
-        let conn = open_foreign_sqlite(db_path, ForeignOpenOptions::new().without_side_files())
+        let conn = open_watched_store(db_path, ForeignOpenOptions::new().without_side_files())
             .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
         let has_working_dir = conn
             .prepare("SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'working_dir'")
@@ -339,7 +340,7 @@ impl GooseSessionWatcher {
             return Ok(false);
         }
         let io_error = |e: rusqlite::Error| SessionWatcherError::Io(std::io::Error::other(e));
-        let conn = open_foreign_sqlite(&db_path, ForeignOpenOptions::new().without_side_files())
+        let conn = open_watched_store(&db_path, ForeignOpenOptions::new().without_side_files())
             .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
         let in_store = conn
             .prepare("SELECT 1 FROM sessions WHERE id = ?1")
@@ -783,7 +784,7 @@ impl GooseSessionWatcher {
         .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
         // No value longer than a record is loaded: `content_json` is fetched
         // through a capped reader, and any other value that long fails the
-        // poll (#681).
+        // poll (SEC-681).
         limit_value_length(&conn);
 
         let session_id = match selected_session_id.as_ref() {
@@ -805,7 +806,7 @@ impl GooseSessionWatcher {
         // `content_json` is never selected: its `typeof()` is (answered from
         // the record header), and the value is fetched by `rowid` through a
         // reader that measures it first and skips one longer than a record
-        // (#681, `store_value_bounds`).
+        // (SEC-681, `store_value_bounds`).
         let mut contents =
             CappedValueReader::new(&conn, "messages", "content_json", MAX_RECORD_VALUE_BYTES);
         let mut stmt = conn
@@ -833,7 +834,7 @@ impl GooseSessionWatcher {
             let created_timestamp: i64 =
                 row.get(3).map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
             // A message longer than a record, or too costly to parse, is
-            // skipped and counted once, never read (#681); a NULL one holds
+            // skipped and counted once, never read (SEC-681); a NULL one holds
             // no blocks.
             let Some(content_bytes) = over_cap
                 .fetch_json(&mut contents, rowid, &content_type, || {

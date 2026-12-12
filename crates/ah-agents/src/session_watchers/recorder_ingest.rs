@@ -2569,7 +2569,7 @@ fn open_native_regular_file(path: &Path) -> Option<(File, NativeSessionFileIdent
 /// replaced while it was opened.
 ///
 /// The session watchers open every file an agent writes through this
-/// (`session_watchers::open_session_file`, #681): a watcher runs outside the
+/// (`session_watchers::open_session_file`, SEC-681): a watcher runs outside the
 /// agent's sandbox, so a symlink the agent plants must not make it read a
 /// file the agent cannot, and a FIFO must not block it in `open(2)` or
 /// `read(2)` forever. The open is `O_NONBLOCK` as well as `O_NOFOLLOW`: the
@@ -3420,8 +3420,9 @@ fn codex_rollout_source(path: &Path) -> Option<CodexSessionSource> {
 /// The top-level sessions of the OpenCode store `path` that declare
 /// `expected_cwd`, with their `time_updated`.
 fn opencode_rows_by_update(path: &Path, expected_cwd: &Path) -> Vec<(SystemTime, String)> {
-    use ah_foreign_sqlite::{ForeignOpenOptions, open_foreign_sqlite};
-    let Ok(conn) = open_foreign_sqlite(
+    use crate::session_watchers::store_value_bounds::open_watched_store;
+    use ah_foreign_sqlite::ForeignOpenOptions;
+    let Ok(conn) = open_watched_store(
         path,
         ForeignOpenOptions::new().without_side_files().polling(),
     ) else {
@@ -3707,7 +3708,8 @@ fn opencode_json_session_written_since(path: &Path, session_id: &str, since: Sys
 /// `time_updated`, or a `message` row created since (OpenCode 1.14.31's
 /// `session` and `message` tables).
 fn opencode_rows_written_since(path: &Path, expected_cwd: &Path, since: SystemTime) -> Vec<String> {
-    use ah_foreign_sqlite::{ForeignOpenOptions, open_foreign_sqlite};
+    use crate::session_watchers::store_value_bounds::open_watched_store;
+    use ah_foreign_sqlite::ForeignOpenOptions;
     let Some(since_ms) = since
         .duration_since(SystemTime::UNIX_EPOCH)
         .ok()
@@ -3715,7 +3717,7 @@ fn opencode_rows_written_since(path: &Path, expected_cwd: &Path, since: SystemTi
     else {
         return Vec::new();
     };
-    let Ok(conn) = open_foreign_sqlite(
+    let Ok(conn) = open_watched_store(
         path,
         ForeignOpenOptions::new().without_side_files().polling(),
     ) else {
@@ -4923,14 +4925,15 @@ fn declared_shared_sqlite_sessions(
 }
 
 fn declared_opencode_sqlite_sessions(path: &Path) -> Option<Vec<NativeSessionFileMetadata>> {
-    use ah_foreign_sqlite::{ForeignOpenOptions, open_foreign_sqlite};
+    use crate::session_watchers::store_value_bounds::open_watched_store;
+    use ah_foreign_sqlite::ForeignOpenOptions;
 
     // A third-party agent's store is a foreign file. Discovery may re-read it
     // while it waits for a new session, so the whole-file `quick_check` is
     // skipped; every other untrusted-database setting applies, and no file
     // is created or written beside the store
     // (`ah_foreign_sqlite::ForeignOpenMode::NoSideFiles`).
-    let conn = open_foreign_sqlite(
+    let conn = open_watched_store(
         path,
         ForeignOpenOptions::new().without_side_files().polling(),
     )
@@ -4959,14 +4962,15 @@ fn declared_opencode_sqlite_sessions(path: &Path) -> Option<Vec<NativeSessionFil
 }
 
 fn declared_goose_sqlite_sessions(path: &Path) -> Option<Vec<NativeSessionFileMetadata>> {
-    use ah_foreign_sqlite::{ForeignOpenOptions, open_foreign_sqlite};
+    use crate::session_watchers::store_value_bounds::open_watched_store;
+    use ah_foreign_sqlite::ForeignOpenOptions;
 
     // A third-party agent's store is a foreign file. Discovery may re-read it
     // while it waits for a new session, so the whole-file `quick_check` is
     // skipped; every other untrusted-database setting applies, and no file
     // is created or written beside the store
     // (`ah_foreign_sqlite::ForeignOpenMode::NoSideFiles`).
-    let conn = open_foreign_sqlite(
+    let conn = open_watched_store(
         path,
         ForeignOpenOptions::new().without_side_files().polling(),
     )
@@ -5912,7 +5916,8 @@ impl SharedStoreCursors {
 /// it; a message does not. `None` when the store cannot be read, or holds
 /// more rows than discovery reads.
 fn shared_store_cursor(path: &Path, agent: &AgentType) -> Option<[u8; 32]> {
-    use ah_foreign_sqlite::{ForeignOpenOptions, open_foreign_sqlite};
+    use crate::session_watchers::store_value_bounds::open_watched_store;
+    use ah_foreign_sqlite::ForeignOpenOptions;
     use rusqlite::types::ValueRef;
 
     let metadata = std::fs::symlink_metadata(path).ok()?;
@@ -5921,7 +5926,7 @@ fn shared_store_cursor(path: &Path, agent: &AgentType) -> Option<[u8; 32]> {
     }
     let identity = native_session_file_identity(path, &metadata);
     // Opened as discovery's other reads of a foreign store are.
-    let conn = open_foreign_sqlite(
+    let conn = open_watched_store(
         path,
         ForeignOpenOptions::new().without_side_files().polling(),
     )
@@ -17962,6 +17967,48 @@ mod tests {
                 origin_session_id: None,
             }),
             "a continue names no origin"
+        );
+    }
+}
+
+#[cfg(test)]
+mod store_length_limit_tests {
+    use super::*;
+    use crate::session_watchers::store_value_bounds::MAX_RECORD_VALUE_BYTES;
+
+    /// Discovery's read of an OpenCode store loads no value longer than a
+    /// record (SEC-681): the store is opened with the length limit, so the
+    /// query over a session whose `directory` is 64 MiB fails with
+    /// `SQLITE_TOOBIG` rather than loading it, and no declared session
+    /// carries it. (Without the limit SQLite loads values up to 1 GB.)
+    #[test]
+    #[serial_test::parallel(env)]
+    fn declared_opencode_sessions_load_no_value_longer_than_a_record() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("opencode.db");
+        let conn = rusqlite::Connection::open(&path).expect("store");
+        conn.execute_batch(
+            "CREATE TABLE session (id TEXT PRIMARY KEY, time_created INTEGER NOT NULL,
+                                   directory TEXT NOT NULL);
+             INSERT INTO session VALUES ('ses_normal', 1700000000000, '/work/normal');",
+        )
+        .expect("schema");
+        conn.execute(
+            "INSERT INTO session VALUES ('ses_hostile', 1700000000001, CAST(zeroblob(?1) AS TEXT))",
+            [64_i64 << 20],
+        )
+        .expect("hostile row");
+        drop(conn);
+        let declared = declared_opencode_sqlite_sessions(&path).unwrap_or_default();
+        let longest = declared
+            .iter()
+            .filter_map(|session| session.cwd.as_ref())
+            .map(|cwd| cwd.as_os_str().len())
+            .max()
+            .unwrap_or(0);
+        assert!(
+            longest as u64 <= MAX_RECORD_VALUE_BYTES,
+            "a declared session carries a {longest}-byte directory"
         );
     }
 }

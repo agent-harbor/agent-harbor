@@ -867,7 +867,7 @@ pub fn read_database(database: &Path, from_index: u64) -> Result<AgyStoreRead, A
 
 /// [`read_database`], ending after the step whose values take the bytes
 /// read past `budget`: a watcher reads the rest from the next step on its
-/// next poll, so one poll's memory is bounded (#681). Each value is fetched
+/// next poll, so one poll's memory is bounded (SEC-681). Each value is fetched
 /// only when it is at most a record's length ([`MAX_RECORD_VALUE_BYTES`]):
 /// a longer payload renders the step from its plain columns, as a payload
 /// that does not decode does, and is never read.
@@ -883,7 +883,7 @@ pub fn read_database_within(
     };
     // The blob columns are never selected: their `typeof()` is (answered
     // from the record header), and each value is fetched by `rowid` through
-    // a reader that measures it first (#681, `store_value_bounds`).
+    // a reader that measures it first (SEC-681, `store_value_bounds`).
     let mut stmt = conn
         .prepare(
             "SELECT idx, step_type, status, rowid, typeof(metadata), typeof(error_details), \
@@ -964,7 +964,7 @@ fn value_bytes(value: &StoreValue) -> Option<&[u8]> {
 /// Read and decrypt the IDE trajectory at `path`.
 pub fn read_protobuf(path: &Path) -> Result<AgyStoreRead, AgyStoreError> {
     // At most a record's length, opened without following a symlink or
-    // blocking on a FIFO (#681): a longer one is not read.
+    // blocking on a FIFO (SEC-681): a longer one is not read.
     let io_error = |source| AgyStoreError::Io {
         path: path.to_path_buf(),
         source,
@@ -1043,7 +1043,7 @@ pub fn recorded_tool_call(
         return Ok(None);
     };
     // The step's `rowid` and its blobs' types; the blobs are fetched through
-    // capped readers, never selected (#681).
+    // capped readers, never selected (SEC-681).
     let row: Option<(i64, String, String)> = conn
         .query_row(
             "SELECT rowid, typeof(step_payload), typeof(metadata) FROM steps WHERE idx = ?1",
@@ -1091,7 +1091,7 @@ pub fn open_database(database: &Path) -> Result<rusqlite::Connection, AgyStoreEr
         })?;
     // No value longer than a record is loaded: the step blobs are fetched
     // through capped readers, and any other value that long fails the query
-    // (#681).
+    // (SEC-681).
     limit_value_length(&conn);
     Ok(conn)
 }
@@ -1122,8 +1122,8 @@ impl Step {
 /// JSON encoding (the mirror double-encodes argument values), plus the
 /// call's `id`.
 fn tool_call_record(call: &ChatToolCall) -> Value {
-    let args = match serde_json::from_str::<Value>(&call.arguments_json) {
-        Ok(Value::Object(map)) => Value::Object(
+    let args = match crate::session_watchers::parse_embedded_json::<Value>(&call.arguments_json) {
+        Some(Value::Object(map)) => Value::Object(
             map.into_iter()
                 .map(|(key, value)| (key, Value::String(value.to_string())))
                 .collect(),

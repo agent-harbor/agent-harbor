@@ -1324,8 +1324,8 @@ impl CodexSessionWatcher {
             "function_call" => {
                 let tool_name = text("name").unwrap_or("unknown");
                 let arguments = text("arguments").unwrap_or("{}");
-                let args = serde_json::from_str(arguments)
-                    .unwrap_or_else(|_| serde_json::json!({ "raw": arguments }));
+                let args = crate::session_watchers::parse_embedded_json(arguments)
+                    .unwrap_or_else(|| serde_json::json!({ "raw": arguments }));
 
                 SessionEntryType::ToolUse {
                     tool_name: tool_name.to_string(),
@@ -1772,8 +1772,9 @@ impl CodexSessionWatcher {
 
             CodexRolloutItem::FunctionCall { payload } => {
                 // Parse the arguments JSON string
-                let args: serde_json::Value = serde_json::from_str(&payload.arguments)
-                    .unwrap_or_else(|_| serde_json::json!({"raw": payload.arguments}));
+                let args: serde_json::Value =
+                    crate::session_watchers::parse_embedded_json(&payload.arguments)
+                        .unwrap_or_else(|| serde_json::json!({"raw": payload.arguments}));
 
                 // TODO: Codex sub-agent detection. Codex sub-agents operate at the API
                 // level — the CLI spawns parallel agents that make separate API calls.
@@ -4624,5 +4625,52 @@ mod tests {
             log.hint()
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod embedded_json_cost_tests {
+    use super::*;
+
+    /// A tool call whose `arguments` string holds a JSON document too
+    /// costly to parse keeps the text, unparsed (SEC-681). The line's own
+    /// cost check counts a string as its length, so the document inside it
+    /// is checked where it is parsed: these 30 MB of `0,` would parse into
+    /// 15 million values, about 480 MB. A small document still parses.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn costly_tool_call_arguments_are_kept_as_text() {
+        let dense = format!("[{}0]", "0,".repeat(15_000_000));
+        let payload = serde_json::json!({
+            "type": "function_call",
+            "name": "shell",
+            "arguments": dense,
+            "call_id": "call-1",
+        });
+        let Ok(entries) = CodexSessionWatcher::response_item_entries(0, &payload) else {
+            panic!("the costly call gave no entry");
+        };
+        let Some(SessionEntryType::ToolUse { args, .. }) = entries.first() else {
+            panic!("the costly call gave no tool use");
+        };
+        assert_eq!(
+            args.get("raw").and_then(serde_json::Value::as_str).map(str::len),
+            Some(dense.len()),
+            "the costly arguments were parsed rather than kept as text"
+        );
+
+        let small = serde_json::json!({
+            "type": "function_call",
+            "name": "shell",
+            "arguments": "{\"cmd\":\"ls\"}",
+            "call_id": "call-2",
+        });
+        let Ok(entries) = CodexSessionWatcher::response_item_entries(0, &small) else {
+            panic!("the small call gave no entry");
+        };
+        assert!(
+            matches!(entries.first(), Some(SessionEntryType::ToolUse { args, .. }) if args["cmd"] == "ls"),
+            "the small arguments were not parsed"
+        );
     }
 }

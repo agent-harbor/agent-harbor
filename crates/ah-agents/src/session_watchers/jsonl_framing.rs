@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! The session watchers' JSONL framing, capped, and their bounded reads of
-//! the files an agent writes (#680/#681).
+//! the files an agent writes (SEC-680/SEC-681).
 //!
 //! Every session watcher reads files the agent controls, outside the agent's
 //! sandbox, in the process that records the session. Neither a hostile agent
@@ -70,7 +70,7 @@ pub struct JsonlFramingLimits {
     /// `serde_json::Value` may take, as [`json_parse_cost`] estimates it
     /// before the parse. A record estimated above it is not parsed: it is
     /// skipped and counted as a failed entry, like a line past
-    /// [`Self::max_line_bytes`] (#681).
+    /// [`Self::max_line_bytes`] (SEC-681).
     ///
     /// The per-line maximum bounds a record's text, not what parsing it
     /// takes: a valid 32 MiB line of small values (`[0,0,…]`,
@@ -83,7 +83,7 @@ impl JsonlFramingLimits {
     /// line, 1 MiB per read, 256 MiB per session outside the live tail, and
     /// 256 MiB of estimated memory to parse one record.
     ///
-    /// The values are the owner's to confirm (#680/#681): they were chosen
+    /// The values are the owner's to confirm (SEC-680/SEC-681): they were chosen
     /// to sit far above any session met in use, not measured against a
     /// fleet's sessions. The live tail itself has no total: a watch reads
     /// an append-only file for as long as the agent writes it, and frames
@@ -95,7 +95,7 @@ impl JsonlFramingLimits {
     /// Claude Code record holds one message, which the Messages API caps at
     /// 32 MB per request. A legacy Gemini CLI document is one such record.
     ///
-    /// The parse budget (#681) is 256 MiB, eight times the longest line: a
+    /// The parse budget (SEC-681) is 256 MiB, eight times the longest line: a
     /// record of text, which is what agents write (messages, tool output,
     /// base64 images), is estimated at about its own size and parses well
     /// within it, and a record dense with small values, which no agent
@@ -843,6 +843,32 @@ pub fn check_parse_cost(text: &[u8], limits: &JsonlFramingLimits) -> Result<(), 
     })
 }
 
+/// Parse `text`, a JSON document an agent wrote inside a string of one of
+/// its records (tool arguments, a tool's input or result), as `T`: `None`
+/// when it is not JSON of that shape, or when parsing it would cost more
+/// than a record's parse may ([`check_parse_cost`] with
+/// [`JsonlFramingLimits::SESSION_WATCHERS`], SEC-681).
+///
+/// The cost check of the record that carries the string counts the string
+/// as its length, since a string decodes into no more than its bytes; the
+/// document inside it is parsed only here, so it is checked here. Callers
+/// keep the text as it is when this gives `None`, as they keep text that is
+/// not JSON.
+pub fn parse_embedded_json<T: serde::de::DeserializeOwned>(text: &str) -> Option<T> {
+    parse_json_checked(text.as_bytes())
+}
+
+/// Parse `bytes`, a JSON document a watcher read whole (a store value, a
+/// file, a document nested in a record), as `T`: `None` when it is not JSON
+/// of that shape, or when parsing it would cost more than a record's parse
+/// may ([`check_parse_cost`] with [`JsonlFramingLimits::SESSION_WATCHERS`],
+/// SEC-681). A caller treats `None` as it treats a document it cannot
+/// decode.
+pub fn parse_json_checked<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Option<T> {
+    check_parse_cost(bytes, &JsonlFramingLimits::SESSION_WATCHERS).ok()?;
+    serde_json::from_slice(bytes).ok()
+}
+
 /// The first byte a watch that starts at `end` of a file reads the file's
 /// records from, to learn them without forwarding them: the last
 /// [`JsonlFramingLimits::max_session_read_bytes`] of the prefix, and one byte
@@ -856,7 +882,7 @@ pub fn prefix_seed_start(end: u64, limits: &JsonlFramingLimits) -> u64 {
 /// Open `path`, a file an agent writes, to read it: only when it is one
 /// regular file, never through a symlink, never a FIFO, a device, a
 /// directory or a hard link, and without blocking on a FIFO swapped in
-/// while it is opened (#681). It is the crate's
+/// while it is opened (SEC-681). It is the crate's
 /// `open_native_regular_file` (`recorder_ingest.rs`), which the recorder's
 /// discovery opens the same files with.
 ///

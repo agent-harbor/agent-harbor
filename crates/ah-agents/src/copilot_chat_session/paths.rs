@@ -177,7 +177,7 @@ pub fn workspace_folder(path: &Path) -> WorkspaceFolder {
         return WorkspaceFolder::default();
     };
     // A manifest names a folder or a workspace file: a longer one is no
-    // manifest, and is not read (#681).
+    // manifest, and is not read (SEC-681).
     let Ok(Some(bytes)) = read_bounded_blocking(&manifest, WORKSPACE_MANIFEST_MAX_BYTES) else {
         return WorkspaceFolder::default();
     };
@@ -211,7 +211,7 @@ pub fn workspace_folder(path: &Path) -> WorkspaceFolder {
 fn first_workspace_folder(file: &Path) -> Option<PathBuf> {
     // The file a manifest names can be any path (a device, a FIFO, a huge
     // file): it is opened as a session file is, and read only when it is no
-    // longer than a workspace file is (#681).
+    // longer than a workspace file is (SEC-681).
     let bytes = read_bounded_blocking(file, WORKSPACE_FILE_MAX_BYTES).ok()??;
     let workspace: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
     let folder = workspace.get("folders")?.as_array()?.first()?;
