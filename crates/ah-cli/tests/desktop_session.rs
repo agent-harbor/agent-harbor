@@ -301,7 +301,7 @@ impl Drop for TestEnv {
     }
 }
 
-/// #498: a verb that finds no desktop session must not start one implicitly
+/// SEC-498: a verb that finds no desktop session must not start one implicitly
 /// when it would drive the operator's own login session (`local` backend,
 /// the only backend on macOS). At the base `ah desktop tree` spawned a
 /// lifecycle host for one — on macOS an unauthenticated Appium in the real

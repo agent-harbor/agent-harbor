@@ -3,7 +3,7 @@
 
 //! How a desktop session's Appium server is launched so that only Agent
 //! Harbor can drive it (`specs/Computer-Use/Computer-Use.md` § "Appium
-//! Topology", issue #498).
+//! Topology", issue SEC-498).
 //!
 //! An Appium server is an unauthenticated WebDriver endpoint: whoever can send
 //! it `POST /session` drives every application in the login session it runs in,
@@ -342,7 +342,7 @@ mod tests {
         }
     }
 
-    /// #498: a server whose lifecycle host dies without running its teardown
+    /// SEC-498: a server whose lifecycle host dies without running its teardown
     /// (SIGKILL) must not keep serving the operator's login session. At the
     /// base the server was detached with nothing watching the host, and lived
     /// on indefinitely.
@@ -449,7 +449,7 @@ mod tests {
             .unwrap_or(0)
     }
 
-    /// #498 against the real server: Appium launched the way a session launches
+    /// SEC-498 against the real server: Appium launched the way a session launches
     /// it answers WebDriver only under the secret base path. Without the path,
     /// `/status` and `POST /session` are 404 — at the base the same server
     /// answered both on the bare origin, to any local process.

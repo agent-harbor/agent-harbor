@@ -1231,7 +1231,7 @@ impl RestartAppiumArgs {
             let previous = super::macos_appium::load_record(&session_id);
             let log_path = macos_appium_log_path(&session_id);
             // The replacement is bounded by the session's lifecycle host, like
-            // the server it replaces (#498).
+            // the server it replaces (SEC-498).
             let record = super::macos_appium::restart_server(
                 &session_id,
                 &endpoint,
@@ -1287,7 +1287,7 @@ impl RestartAppiumArgs {
 #[cfg(target_os = "macos")]
 ///
 /// It is in a directory of its own that only the operator can enter, beside
-/// the server's config file: both carry the server's secret base path (#498).
+/// the server's config file: both carry the server's secret base path (SEC-498).
 pub(crate) fn macos_appium_log_path(session_id: &str) -> PathBuf {
     desktop_session_artifacts_dir(session_id).join("appium").join("appium.log")
 }
@@ -1385,7 +1385,7 @@ impl InternalSessionHostArgs {
             substrate = Some(super::linux_substrate::LinuxSubstrate::attach_local()?);
         }
         // The endpoint this session is registered with. On macOS it gains the
-        // Appium server's secret base path once the server is up (#498).
+        // Appium server's secret base path once the server is up (SEC-498).
         #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
         let mut session_endpoint = self.endpoint.clone();
 
@@ -1418,7 +1418,7 @@ impl InternalSessionHostArgs {
                 format!("create desktop artifacts dir {}", artifacts_dir.display())
             })?;
             // Bounded by this host: if it dies without its teardown, the
-            // server stops too (#498).
+            // server stops too (SEC-498).
             let record = super::macos_appium::start_server(
                 &self.id,
                 &self.endpoint,
@@ -1612,7 +1612,7 @@ fn resolve_session_endpoint(requested: &str) -> Result<String> {
         return Ok(requested.to_string());
     }
     // A macOS server drives the operator's login session: it takes a port from
-    // the range the sandbox denies to agents (#498).
+    // the range the sandbox denies to agents (SEC-498).
     #[cfg(target_os = "macos")]
     if backend.is_local() {
         return super::appium_server::allocate_reserved_endpoint();
@@ -1790,7 +1790,7 @@ pub(crate) async fn create_desktop_session(options: CreateDesktopSessionOptions)
 /// the GuiAssert session's `--name`, so the two ids coincide.
 ///
 /// The digits used to be the first 12 of a v7 UUID, which are its creation
-/// millisecond and nothing else (#522): an id could be guessed from the time
+/// millisecond and nothing else (SEC-522): an id could be guessed from the time
 /// a session was created, and two sessions created in the same millisecond
 /// got the same one. The length is unchanged, so every place that names a
 /// file or socket after the id keeps its length.
@@ -1948,7 +1948,7 @@ pub(crate) async fn resolve_or_create_target_session(
 
 /// Refuse to create a desktop session implicitly — as a side effect of a
 /// verb that found none — when it would drive the operator's own login session
-/// (#498).
+/// (SEC-498).
 ///
 /// Such a session starts an automation server that types into and reads the
 /// operator's real desktop, Terminal included, for as long as the session
@@ -2458,7 +2458,7 @@ pub(crate) fn teardown_session_remote_view(session_id: &str) {
     }
 }
 
-/// The kill switch's local half (`ah desktop stop-all`, #498): end every
+/// The kill switch's local half (`ah desktop stop-all`, SEC-498): end every
 /// desktop session that drives the operator's own login session, returning
 /// their ids.
 ///
@@ -2761,7 +2761,7 @@ fn terminate_lifecycle_host_process_group(pid: u32) {
 fn terminate_lifecycle_host_process_group(_pid: u32) {}
 
 /// A desktop session a command named (or the environment named) does not
-/// exist (#520).
+/// exist (SEC-520).
 ///
 /// Session resolution used to `std::process::exit` here. That is right for the
 /// `ah` process a user typed, but the same resolution runs inside the daemon
@@ -3671,7 +3671,7 @@ mod tests {
         );
     }
 
-    /// #522: ids carry randomness, not the creation time. At the base two ids
+    /// SEC-522: ids carry randomness, not the creation time. At the base two ids
     /// minted in the same millisecond were equal, and consecutive ids shared
     /// their leading digits (the timestamp's high bits).
     #[test]
@@ -3692,7 +3692,7 @@ mod tests {
         );
     }
 
-    /// #520: a session that does not exist is an error the caller handles, not
+    /// SEC-520: a session that does not exist is an error the caller handles, not
     /// a process exit. The same resolution runs inside the macOS daemon, where
     /// the exit ended the daemon for every client. (At the base this test's
     /// own process exited with status 69 at the first call.)

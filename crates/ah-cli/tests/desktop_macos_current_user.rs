@@ -903,7 +903,7 @@ fn e2e_macos_current_user_driver_restart_recovers_cleanly() {
     }))
     .expect("the Appium server record is valid JSON");
     let original_pid = record["pid"].as_u64().expect("the record carries a pid") as u32;
-    // #498: the endpoint carries the server's secret base path; without it the
+    // SEC-498: the endpoint carries the server's secret base path; without it the
     // server answers nothing a client could drive.
     let original_endpoint =
         record["endpoint"].as_str().expect("the record carries an endpoint").to_string();

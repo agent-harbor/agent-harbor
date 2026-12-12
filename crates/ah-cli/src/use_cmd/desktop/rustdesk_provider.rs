@@ -114,7 +114,7 @@
 //!   (`config.rs:190`, `:974`-`:995`) into this file.
 //!
 //! Both files are written **fresh on every start**, into a state dir made
-//! afresh under a private base ([`default_state_base`]; issue #497). An
+//! afresh under a private base ([`default_state_base`]; issue SEC-497). An
 //! earlier design kept an existing `RustDesk.toml` to preserve that id and key
 //! pair, with the state dir in the shared temp dir: a `RustDesk.toml` another
 //! local user planted there set the host's permanent password and id, and
@@ -903,7 +903,7 @@ pub(crate) fn rustdesk_identity_config(config: &RemoteViewConfig) -> Option<Stri
 
 /// Create `path` exclusively with mode `0600` and write `contents`: never
 /// through a link or over a file already in its place, and a password never
-/// has a window at a wider mode (#497).
+/// has a window at a wider mode (SEC-497).
 fn create_private(path: &Path, contents: &str) -> Result<(), String> {
     use std::io::Write;
 
@@ -925,7 +925,7 @@ fn create_private(path: &Path, contents: &str) -> Result<(), String> {
 /// dir that must not exist yet.
 ///
 /// Both files are written fresh on every start, and nothing that was there
-/// before is kept (#497). `RustDesk.toml` used to be kept when present, to
+/// before is kept (SEC-497). `RustDesk.toml` used to be kept when present, to
 /// preserve the id and signing key pair a host writes into it after its first
 /// run (`hbb_common/src/config.rs:590`-`:601`, `:190`, `:974`-`:995`). That is
 /// what let a file planted in a shared temp dir decide the host's permanent
@@ -952,7 +952,7 @@ fn seed_rustdesk_config(state_dir: &Path, config: &RemoteViewConfig) -> Result<(
 }
 
 /// Create `dir` with mode `0700`, failing if anything is already in its
-/// place (#497).
+/// place (SEC-497).
 fn create_private_dir(dir: &Path) -> Result<(), String> {
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
@@ -971,7 +971,7 @@ fn create_private_dir(dir: &Path) -> Result<(), String> {
 /// Refuse `base` unless it is a real directory owned by this user that nobody
 /// else can enter (checked with `lstat`, so a link in its place is refused, not
 /// followed), creating it `0700` when it is missing; its parent must exist
-/// (#497).
+/// (SEC-497).
 fn ensure_private_base(base: &Path) -> Result<(), String> {
     ah_domain_types::private_dir::ensure_private_dir(base).map_err(|e| {
         format!(
@@ -984,7 +984,7 @@ fn ensure_private_base(base: &Path) -> Result<(), String> {
 /// Make this start's state dir under the (private) `base`: whatever an earlier
 /// start of the same session left there is removed — only the operator can
 /// have put it there, because the base is private — and the dir is created
-/// afresh, `0700` (#497).
+/// afresh, `0700` (SEC-497).
 fn fresh_state_dir(base: &Path, host_id: &str) -> Result<PathBuf, String> {
     ensure_private_base(base)?;
     let state_dir = rustdesk_state_dir(base, host_id);
@@ -1009,7 +1009,7 @@ fn fresh_state_dir(base: &Path, host_id: &str) -> Result<PathBuf, String> {
 /// ([`ah_domain_types::private_dir::private_runtime_subdir`]:
 /// `$XDG_RUNTIME_DIR`, else `<temp>/ah-runtime-<uid>`, each refused unless it
 /// is the user's own `0700` directory), never the shared temp dir itself
-/// (#497).
+/// (SEC-497).
 pub(crate) fn default_state_base() -> Result<PathBuf, String> {
     ah_domain_types::private_dir::private_runtime_subdir(&["rustdesk"])
         .map_err(|e| format!("no private directory for the RustDesk host state: {e}"))
@@ -1235,7 +1235,7 @@ impl RemoteViewOperations for RustdeskProvider {
         }
 
         // A private base, and a state dir made fresh for this start: no config
-        // anybody else could have placed survives into the host (#497).
+        // anybody else could have placed survives into the host (SEC-497).
         let state_base = match &self.state_base {
             Some(base) => base.clone(),
             None => default_state_base()?,
@@ -1354,7 +1354,7 @@ mod tests {
 
     /// A temp dir only this user can enter. `tempfile` creates directories with
     /// the default mode (the umask's, typically `0755`), and a RustDesk state
-    /// base must be private (#497), so a test that uses one as a base — or as
+    /// base must be private (SEC-497), so a test that uses one as a base — or as
     /// `XDG_RUNTIME_DIR` — makes it `0700` first.
     pub(super) fn private_tempdir() -> tempfile::TempDir {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1735,7 +1735,7 @@ mod tests {
     }
 
     /// Seeding refuses a config dir that already exists, so nothing found in
-    /// its place is ever reused or written through (#497); a restart gets its
+    /// its place is ever reused or written through (SEC-497); a restart gets its
     /// fresh dir from `fresh_state_dir`.
     #[test]
     #[serial_test::parallel(env)]
@@ -1761,7 +1761,7 @@ mod tests {
         );
     }
 
-    /// #497: by default the state lives in the user's private runtime dir,
+    /// SEC-497: by default the state lives in the user's private runtime dir,
     /// never directly in the shared temp dir, and a runtime dir open to others
     /// is not used.
     #[cfg(unix)]
@@ -1957,7 +1957,7 @@ mod tests {
             provider.stop().unwrap();
         }
 
-        /// #497: config somebody else planted in the session's state dir never
+        /// SEC-497: config somebody else planted in the session's state dir never
         /// reaches the host. Planted here is what a local attacker could leave
         /// in the shared temp dir the state dir lived in at the base: an
         /// identity file with their permanent password, and a link where the
@@ -2009,7 +2009,7 @@ mod tests {
             assert!(server_is_file, "RustDesk2.toml is not a fresh regular file");
         }
 
-        /// #497: a state base another user can enter (a shared temp dir) or a
+        /// SEC-497: a state base another user can enter (a shared temp dir) or a
         /// link in the base's place is refused before anything is written or
         /// spawned. At the base the state dir went under the shared temp dir
         /// with no owner or mode check.
@@ -2052,7 +2052,7 @@ mod tests {
         }
 
         /// A restart takes a new password, or none, from its own config: an
-        /// earlier start's password never lingers in the host (#497). Stopping
+        /// earlier start's password never lingers in the host (SEC-497). Stopping
         /// removes the state dir, which holds the password.
         #[test]
         #[serial_test::parallel(env)]

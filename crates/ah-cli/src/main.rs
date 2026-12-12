@@ -440,7 +440,7 @@ fn main() -> Result<()> {
         }
         // A desktop session that does not exist ends the command with
         // `EX_UNAVAILABLE`, its message alone on stderr, as it did when the
-        // resolution exited the process itself (#520).
+        // resolution exited the process itself (SEC-520).
         if let Some(missing) =
             error.downcast_ref::<ah_cli::use_cmd::desktop::session::DesktopSessionUnavailable>()
         {

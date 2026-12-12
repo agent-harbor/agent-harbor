@@ -5951,7 +5951,7 @@ pub fn configure_macos_launcher(
         // agent cannot set raw mode, and its terminal echoes what is typed.
         .allow_inherited_terminal();
 
-    // #498: a desktop session's Appium server, and the WebDriverAgent the Mac2
+    // SEC-498: a desktop session's Appium server, and the WebDriverAgent the Mac2
     // driver starts, drive the operator's login session. Appium admits only
     // callers that know its secret base path, but a workload of the same uid
     // may be able to read that from the session registry, and WebDriverAgent
@@ -11377,7 +11377,7 @@ mod tests {
         /// its command: a `SIGHUP` this process receives afterwards no
         /// longer reaches the command.
         ///
-        /// #498: with the network allowed, the profile denies every port a
+        /// SEC-498: with the network allowed, the profile denies every port a
         /// desktop session's Appium server can listen on and the Mac2
         /// WebDriverAgent port; with the network denied nothing is added
         /// (nothing on loopback is reachable anyway).

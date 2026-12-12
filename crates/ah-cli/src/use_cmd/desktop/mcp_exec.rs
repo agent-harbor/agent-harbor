@@ -133,7 +133,7 @@ fn tool_name(request: &DesktopToolRequest) -> &'static str {
 /// The key comes from the request, and the request cannot carry a blank one —
 /// `mcp_tools`' `remote_view_session` refuses it at the boundary. It is not
 /// defaulted to the MCP server's own `--session` either; it is *checked*
-/// against it (#514). The server is the agent's: it was started for one desktop
+/// against it (SEC-514). The server is the agent's: it was started for one desktop
 /// session (`ah desktop mcp-server --session <id>`), and its verbs act on that
 /// session only. Without the check an agent could start, stop or read the
 /// remote view of any session in the registry — another agent's, or one on the
@@ -176,7 +176,7 @@ fn execute_remote_view(
             let session_id = bound(session)?;
             let provider = provider.clone().unwrap_or(RemoteViewProvider::Rustdesk);
             // wayvnc binds where `server_endpoint` says: an agent must not
-            // publish its desktop on every interface (#514).
+            // publish its desktop on every interface (SEC-514).
             if provider == RemoteViewProvider::Wayvnc {
                 verb::require_loopback_bind(server_endpoint)?;
             }
@@ -621,7 +621,7 @@ mod tests {
         );
     }
 
-    /// #514: the MCP server acts on the remote view of its OWN session only.
+    /// SEC-514: the MCP server acts on the remote view of its OWN session only.
     ///
     /// At the base the request's session was resolved against the whole
     /// registry, so an agent's server could read, start or stop the remote view
@@ -721,7 +721,7 @@ mod tests {
         );
     }
 
-    /// #514: no `start` or `status` answer carries the access token — at the
+    /// SEC-514: no `start` or `status` answer carries the access token — at the
     /// base `status_payload` serialized the whole entry, `config.accessToken`
     /// included, so anyone who could ask for the status read the password.
     #[cfg(unix)]
@@ -781,7 +781,7 @@ mod tests {
         assert_eq!(status["provider"], serde_json::json!("rustdesk"));
     }
 
-    /// #514: an agent's wayvnc binds loopback only; `0.0.0.0` or a routable
+    /// SEC-514: an agent's wayvnc binds loopback only; `0.0.0.0` or a routable
     /// address would publish its desktop on the network.
     #[test]
     fn an_agents_remote_view_binds_loopback_only() {

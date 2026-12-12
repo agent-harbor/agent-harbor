@@ -156,7 +156,7 @@ fn ah(home: &Path, args: &[&str]) -> std::process::Output {
         .env("AH_HOME", home)
         .env("HOME", &scratch)
         // `stop-all` also ends the desktop sessions that drive the login
-        // session (#498): never the developer's own registry.
+        // session (SEC-498): never the developer's own registry.
         .env(
             "AH_AUTOMATION_SESSIONS_DIR",
             home.join("automation-sessions"),
@@ -441,7 +441,7 @@ fn register_stand_in_session(home: &Path, id: &str, backend: &str, pid: u32) {
         .expect("register the stand-in session");
 }
 
-/// #498: the kill switch also ends every desktop session that drives the
+/// SEC-498: the kill switch also ends every desktop session that drives the
 /// operator's own login session. At the base `stop-all` only revoked input at
 /// the daemon, and such a session's automation server (on macOS an
 /// unauthenticated Appium in the operator's login session) kept serving.

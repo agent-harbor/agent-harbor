@@ -164,7 +164,7 @@ impl KillSwitchArgs {
     /// until `ah desktop resume`.
     ///
     /// It first ends every desktop session that drives the operator's own
-    /// login session (#498): their automation servers would otherwise keep
+    /// login session (SEC-498): their automation servers would otherwise keep
     /// accepting input that the daemon no longer performs. That half needs no
     /// daemon, so it happens even when the daemon cannot be reached.
     pub async fn stop(self) -> Result<()> {

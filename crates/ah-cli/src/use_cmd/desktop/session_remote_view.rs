@@ -432,7 +432,7 @@ pub(crate) fn start_payload(entry: &SessionSurfaceEntry) -> Result<serde_json::V
     Ok(shown(serde_json::to_value(entry)?))
 }
 
-/// A surface entry as a payload shows it: without `config.accessToken` (#514).
+/// A surface entry as a payload shows it: without `config.accessToken` (SEC-514).
 /// The token is the credential a viewer connects with. Whoever started the
 /// surface supplied it and has it already; a `start` or `status` answer — to an
 /// MCP client in particular — must not hand it to whoever asks.
@@ -443,7 +443,7 @@ fn shown(mut entry: serde_json::Value) -> serde_json::Value {
     entry
 }
 
-/// Refuse a `host:port` bind endpoint that is not on loopback (#514).
+/// Refuse a `host:port` bind endpoint that is not on loopback (SEC-514).
 ///
 /// wayvnc listens where its endpoint says, so an endpoint of `0.0.0.0:5900` or
 /// a routable address publishes the desktop on the network. A verb started by

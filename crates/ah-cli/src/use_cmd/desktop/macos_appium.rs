@@ -865,7 +865,7 @@ pub struct AppiumServerRecord {
     /// Process id of the running `appium server`.
     pub pid: u32,
     /// Where it listens, including the secret base path; the same value as
-    /// `DesktopSession::appium_endpoint` (#498).
+    /// `DesktopSession::appium_endpoint` (SEC-498).
     pub endpoint: String,
     /// How many times this session's server has been restarted. Preserved
     /// across restarts, which is how a caller can tell recovery apart from a
@@ -890,7 +890,7 @@ fn save_record(session_id: &str, record: &AppiumServerRecord) -> Result<()> {
             .with_context(|| format!("create desktop session metadata dir {}", parent.display()))?;
     }
     let bytes = serde_json::to_vec_pretty(record).context("serialize Appium server record")?;
-    // The record carries the endpoint's secret base path (#498): replace it
+    // The record carries the endpoint's secret base path (SEC-498): replace it
     // with a fresh `0600` file, never writing through whatever is in its place.
     match std::fs::remove_file(&path) {
         Ok(()) => {}
@@ -926,7 +926,7 @@ fn process_is_alive(pid: u32) -> bool {
 /// server: it is given a fresh secret base path) or the endpoint the session
 /// already records (a restart: its base path is kept, so clients that resolved
 /// the session keep working). The returned record's `endpoint` is the one to
-/// record and use, base path included (#498; see [`super::appium_server`]).
+/// record and use, base path included (SEC-498; see [`super::appium_server`]).
 ///
 /// The server is *fully detached*, via the classic double fork: `ah` spawns a
 /// `/bin/sh` that backgrounds Appium and exits immediately, so the server is
