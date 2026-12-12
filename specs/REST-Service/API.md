@@ -4258,6 +4258,23 @@ rejection needs a non-empty note (`400`). Both answer the updated `Proposal`.
   send time; an approval whose claim lapsed and was taken over cannot record its
   outcome over the newer claim's, and answers `409`. Every claim and its outcome
   is kept in the proposal's effect log.
+- **A session under a third-party grant: not sent.** A call run against the
+  connector's own stdio server is planned with what the server's own record of
+  the requesting session says: the trust class, grant marker and frozen
+  connector binding list its launcher registered, kept once per session and
+  never changed
+  ([Department-SaaS-Connectors.md → The out-of-uid broker for connector hosts (M8)](../Department-SaaS-Connectors.md#the-out-of-uid-broker-for-connector-hosts-m8),
+  items 3 and 6, decisions D6 and D7). When that record puts the session under a
+  third-party grant, the call is not sent: the approval answers the `Proposal`
+  with `execution.state: "failed"`, `retryable: true` and a `dispatch_failed`
+  receipt whose `response` names the refusal `third_party_approved_call_not_sent`
+  and rule 9, and no connector server is started, as long as no connector
+  broker service binds the call: such a call binds only through that service,
+  never through the launcher broker. A session with no record is refused the same
+  way (`unregistered_session_approved_call_not_sent`) only when the server's
+  own process carries the third-party grant marker (`AH_THIRD_PARTY_GRANT`);
+  on any other server it runs as a trusted-local session's call. A record that cannot be read back
+  refuses the approval with `422`, claiming nothing.
 - **The artifact.** `departments/<dept>/outbox/…/prop_<ULID>.md` is the
   human-readable view. The decision and the execution receipt are appended to
   it after the effect has run and its outcome is in the proposal store, through
@@ -4320,6 +4337,74 @@ rejection needs a non-empty note (`400`). Both answer the updated `Proposal`.
   is the tool capability, for its tool, of the capability its rule selects,
   and `capability_selection.candidates` lists tool capabilities. See
   [Department-SaaS-Connectors.md → Capabilities and Grant Bundles for Connector Tool Calls](../Department-SaaS-Connectors.md#capabilities-and-grant-bundles-for-connector-tool-calls).
+
+#### Register a session's connector record
+
+`POST /api/v1/sessions/{id}/connector-record` is how a session's launcher
+registers the session's connector record with the server that placed the
+session, before the agent starts: the trust class, the third-party grant marker
+and the frozen connector binding list that every approved call of the session is
+planned from
+([Department-SaaS-Connectors.md → The out-of-uid broker for connector hosts (M8)](../Department-SaaS-Connectors.md#the-out-of-uid-broker-for-connector-hosts-m8),
+item 3, decision D6).
+
+- **The registration token is the only credential.** When the server places a
+  session, it mints one random registration token for that session, in the
+  organization the session runs in, and hands it to the session's launcher over
+  the launch secrets (an inherited descriptor, never the environment, the
+  command line or a file). It keeps only the token's SHA-256. The request
+  carries the token in its body, and nothing else authenticates it: the route
+  reads no principal, so a REST credential, a UI credential or none is worth
+  nothing here, and a session capability token (`AhSessionToken`) is refused
+  with `403`, as on every route that is not a session route. The route is
+  tenant-exempt; the record is written in the organization the token was
+  minted for, and for the token's session only.
+- **Body.**
+
+  ```json
+  {
+    "registration_token": "ahsrt_…",
+    "record": {
+      "trust_class": "third-party-no-store",
+      "third_party_grant": true,
+      "frozen_bindings": [
+        {
+          "connector": "ledger",
+          "service": "ledger",
+          "credential": "ledger-write-key",
+          "manifest_hosts": ["api.ledger.test"],
+          "kind": "executor_credential"
+        }
+      ]
+    }
+  }
+  ```
+
+  `trust_class` is `trusted-local` or `third-party-no-store`; each binding's
+  `kind` is `session_credential` or `executor_credential`. Unknown fields are
+  refused.
+
+- **Once, and never changed.** The token is spent by the request that presents
+  it, whatever the outcome, and erased in the transaction that writes the
+  record. A session has one record per organization, which nothing updates or
+  deletes.
+- **Answers.** `201` with an empty body: registered. `401`
+  `invalid_registration_token`: the token is unknown, already spent, or was
+  minted for another session; nothing is written. `409`
+  `session_already_registered`: the session already has a record, which is
+  unchanged. `400` `invalid_registration`: the body does not parse; nothing is
+  spent. `404` on a multi-tenant server, which runs no approved connector
+  calls. `500` `registration_failed`: the server could not record the
+  registration. Every error body is `{"error": "<code>", "message": "…"}`.
+- **The launcher.** `ah agent start` registers when it was handed a token,
+  after any re-run of itself and before it starts any process of the session.
+  Under a third-party grant (`AH_THIRD_PARTY_GRANT`) a launch that holds no
+  token, which includes an `ah agent start` a person runs directly, is refused
+  (`session_registration_token_missing`) before any side effect, and a launch
+  whose registration fails, because the server is unreachable or refuses it,
+  is refused (`session_registration_failed`) before the agent starts. Without a
+  grant a launch without a token registers nothing, and a failed registration
+  is logged and does not stop the launch.
 
 #### Capability policy (APR-AREQ7 to APR-AREQ11)
 
