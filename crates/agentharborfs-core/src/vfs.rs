@@ -14831,8 +14831,11 @@ impl FsCore {
                 Ok(())
             }
             Err(FsError::NotFound) => {
-                // File not in upper layer — record a whiteout if it exists in lower
-                if self.lower_stat_in_branch(self.branch_for_process(pid), path).is_ok() {
+                // File not in upper layer — record a whiteout if it exists
+                // in lower, once the caller may remove names from the
+                // directory that holds it, as for a file of the branch.
+                if self.lower_stat_in_branch(nscope, path).is_ok() {
+                    self.check_lower_object_removal(nscope, pid, path)?;
                     self.record_whiteout(pid, path);
                     return Ok(());
                 }
@@ -17896,6 +17899,7 @@ impl FsCore {
                 if attrs.is_dir && !attrs.is_symlink {
                     return Err(FsError::IsADirectory);
                 }
+                self.check_lower_object_removal(branch, pid, path)?;
                 self.branch_object_left(branch, path, None);
                 #[cfg(feature = "events")]
                 self.emit_event(EventKind::Removed {
@@ -17948,6 +17952,35 @@ impl FsCore {
         });
 
         Ok(())
+    }
+
+    /// May `pid` remove from `branch`'s view the lower layer's object at
+    /// `path`, which the branch has no node for? The check a removal of the
+    /// branch's own object makes ([`Self::check_dir_permissions`]): search on
+    /// every directory above it, and write and search on the one that holds
+    /// its name (POSIX `unlink(2)`, `EACCES`:
+    /// <https://pubs.opengroup.org/onlinepubs/9799919799/functions/unlink.html>).
+    ///
+    /// The directory is copied up first when only the lower layer has it,
+    /// as a create in it copies it up, so it is judged by the node the
+    /// branch serves for it: the lower directory's mode, owned as copy-up
+    /// owns it ([`Self::copy_up_from_lower_in_branch`]). The object itself
+    /// is not copied up, which would copy its bytes only to drop them; the
+    /// sticky rule cannot refuse it either way, since copy-up makes an
+    /// object the caller does not own the caller's.
+    ///
+    /// Until 2026-12-12 [`Self::unlink`] and [`Self::unlink_in_branch`]
+    /// whited such an object out with no check at all: a process could
+    /// remove a workspace file from its view, and from what its branch
+    /// hands back, in a directory it may not write or search.
+    fn check_lower_object_removal(&self, branch: BranchId, pid: &PID, path: &Path) -> FsResult<()> {
+        if !self.config.security.enforce_posix_permissions {
+            return Ok(());
+        }
+        let parent = path.parent().ok_or(FsError::InvalidArgument)?;
+        self.copy_up_lower_object_in_branch(branch, pid, parent)?;
+        let (parent_id, _) = self.resolve_path_impl(branch, parent, self.user_for_process(pid))?;
+        self.check_dir_permissions(branch, pid, parent_id, None)
     }
 
     /// Give `branch` a node of its own for the lower-layer object at `path`

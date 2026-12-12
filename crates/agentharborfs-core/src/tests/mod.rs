@@ -37,6 +37,11 @@ mod windows_overlay_cache_open;
 /// branch's merged view (lower entries minus whiteouts plus branch entries).
 mod overlay_rmdir;
 
+/// Deleting a file only the lower layer has needs write and search
+/// permission on the directory that holds it, as for a file of the branch.
+#[cfg(unix)]
+mod lower_delete_permissions;
+
 /// Making a new name in a lower-only directory through the branch-explicit
 /// entry points copies the directory up, as the plain entry points do.
 mod branch_create_in_lower_dir;
