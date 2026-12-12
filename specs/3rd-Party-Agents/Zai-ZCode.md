@@ -271,8 +271,62 @@ For a synthetic HOME _(measure in M1/M2)_:
 - Write `$SYNTH/.zcode/v2/provider_config.json` (schemaVersion 1) with one
   `api-key` provider and `defaultModelSelection` — no login needed.
 - Write `$SYNTH/.zcode/cli/config.json` with the features AH wants and `ui.locale`.
-- Make sure no stray `.env` exists up the tree from the cwd (the CLI loads
-  `.env` files walking upward without overriding existing vars).
+  A synthetic HOME can be shared between sessions, and an agent that ran in
+  it could have replaced a file or directory with a symbolic link to one
+  outside it: the adapter never reads or writes through one. Each location
+  passes the managed-home safety walk (`agent_config::keyed_files::unsafe_location`:
+  inside the home, no component a link), is read with `O_NOFOLLOW`, and is
+  written as a new `0600` file (`O_CREAT | O_EXCL`) renamed into place; a
+  launch whose home holds such a link is refused, naming it (_Hardened
+  2026-12-12, fleet-review-1 finding 4_).
+- Keep a `.env` up the tree from the cwd from reconfiguring the launch
+  (_measured 2026-12-12 from the CLI source at tag `v4.0.0`; the npm package
+  `zcode-app-cli` is a third-party wrapper, not ZCode, so no binary ran_).
+  The CLI loads the nearest regular file named `.env` walking upward from its
+  `--cwd` (`findDotenv`, `loadCliDotenv` in
+  `apps/zcode-cli/packages/cli/src/env.ts`: `dotenv` with `override: false`)
+  into its own environment, which its Bash, MCP and WebFetch children
+  inherit. No flag, variable or setting keeps a TUI or `--prompt` run from
+  loading it (only `zcode app-server` skips it outside development). A
+  headless run loads it once, at start; the TUI loads it again when it
+  creates its first app (at the first prompt), on `/new`, `/resume` and a
+  fork (`prepareTuiAppRuntime`), and on `/login` and `/logout`
+  (`loginForTui`, `logoutForTui`), each time adding every key its
+  environment lacks. ZCode removes only proxy, CA and telemetry keys from
+  its own environment, after capturing them for its tools and telemetry
+  (`sanitizeZCodeRuntimeEnv`), so a `BASH_ENV`, `NODE_OPTIONS`,
+  `LD_PRELOAD` or `GIT_CONFIG_*` there runs code past every approval. So a
+  launch (_fleet-review-1 findings 1–3, 2026-12-12_):
+  1. is refused while any `.env` up the tree defines a key outside the
+     shared launch-environment allowlist (`crate::launch_env::LAUNCH_ENV_ALLOWLIST`,
+     formatting, locale and limits only;
+     [Session-Settings.md](../Shared-Agent-Configuration/Session-Settings.md)
+     § Launch-environment allowlist); the refusal names files and keys;
+  2. sets every variable it must not inherit explicitly, which no later
+     `.env` load replaces: the credential, provider, storage and
+     session-store locations to their in-home defaults (the store's alias
+     `ZCODE_SESSION_DB` too: ZCode takes the last of the two names, empty
+     included), and to the empty string ZCode reads as unset the
+     credential secret, the legacy key and model, and the product and
+     login endpoints with every alias (`ZCODE_BASE_URL`,
+     `ZCODE_ENDPOINT_ORIGIN`, `ZCODE_PRODUCTION_BASE_URL`,
+     `ZCODE_TEST_BASE_URL`, `ZCODE_ENV`, `BIGMODEL_*_API_BASE_URL`,
+     `ZAI_*_OAUTH_ORIGIN`, `ZAI_*_BUSINESS_BASE_URL`,
+     `ZAI_*_OAUTH_CLIENT_ID`, `ZAI_OAUTH_APP_ID`);
+  3. refuses the TUI while a directory on the `.env` search path is one
+     another user can write (owned by another user, writable by everyone —
+     a sticky `/tmp` included — or by another group), where they could plant
+     a `.env` for a reload; a headless turn is not refused;
+  4. starts ZCode from a cleared environment plus the shared base
+     allowlist and what the launch sets, on and off the Linux sandbox
+     (`crate::launch_env::clear_inherited_env`).
+
+  Not covered: a `.env` the agent itself (or the operator) writes into the
+  working tree during a TUI session is loaded unchecked at the next reload
+  (only the pinned variables are safe from it). The schema-template run
+  starts in a private directory holding an empty `.env` of its own, the
+  nearest one, and gets the same pinned variables, so no `.env` above it
+  (`/tmp/.env`, which any local user can create) is read.
 - For OAuth projection, set `ZCODE_CREDENTIAL_SECRET` (see Credentials) so a
   headless host without Secret Service can decrypt `credentials.json`.
 - TUI first-run screens (locale, login, trust): enumerate in M2.

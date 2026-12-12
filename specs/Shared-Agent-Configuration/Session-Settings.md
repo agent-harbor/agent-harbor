@@ -250,6 +250,16 @@ agent's environment or into a process the agent starts:
   home's `.claude` directory and the user's own (`$HOME/.claude`, which
   Claude Code also reads as project settings when the working directory is
   the home) are the user's settings, not a repository's, and are not checked.
+- **A repository's `.env` for ZCode.** ZCode loads the nearest `.env` up the
+  tree from its working directory into its own environment, which its Bash,
+  MCP and WebFetch children inherit, and its TUI loads it again on its first
+  prompt, `/new`, `/resume`, a fork, `/login` and `/logout`. The ZCode launch
+  is refused, naming each file and key, while any `.env` up the tree defines a
+  key the allowlist refuses (`ah_agents::launch_env::is_allowlisted`; no
+  `ZCODE_*` key is on it), and a TUI launch also while another user can write
+  a directory on that search path
+  ([Zai-ZCode.md](../3rd-Party-Agents/Zai-ZCode.md) § "How to skip the
+  initial onboarding screens on first launch of the agent?").
 - **An MCP server's `env`** from an Extension's `[[mcp_servers]]`, or from an
   operator's `--mcp-config` file read with
   `ah_agents::mcp_config::load_operator_mcp_config_file`. The translation or

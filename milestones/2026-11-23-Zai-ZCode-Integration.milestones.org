@@ -134,7 +134,7 @@
 
 *** Deliverables
     - [X] Enumerate first-run TUI screens (locale, login, trust) and their bypass — there are none: with only =provider_config.json= in the synthetic home the TUI opens at the prompt box (spec § Measured behaviour)
-    - [X] Synthetic HOME recipe: HOME/USERPROFILE/ZCODE_DATA_BASE_DIR, provider_config.json, cli/config.json — implemented by the M5 adapter (=crates/ah-agents/src/zcode.rs=). No stray =.env= — implemented only on 2026-12-10, by 88576bd6e5: until then no launch had a =.env= guard, and the adapter removed the variables it strips, which a =.env= up the tree could then set (=issues/2026-12-10-zcode-launches-have-no-stray-env-guard-though-m2-marks-it-implemented.org=). A launch now sets each of those variables explicitly and is refused while any =.env= up the tree defines a =ZCODE_*= key (=crates/ah-agents/tests/zcode_stray_env_guard.rs=)
+    - [X] Synthetic HOME recipe: HOME/USERPROFILE/ZCODE_DATA_BASE_DIR, provider_config.json, cli/config.json — implemented by the M5 adapter (=crates/ah-agents/src/zcode.rs=). No stray =.env= — implemented only on 2026-12-10, by 88576bd6e5: until then no launch had a =.env= guard, and the adapter removed the variables it strips, which a =.env= up the tree could then set (=issues/2026-12-10-zcode-launches-have-no-stray-env-guard-though-m2-marks-it-implemented.org=). A launch now sets each of those variables explicitly and is refused while any =.env= up the tree defines a =ZCODE_*= key (=crates/ah-agents/tests/zcode_stray_env_guard.rs=). Hardened on 2026-12-12 after fleet-review-1 (☐ held for the operator; measured from the CLI source at tag =v4.0.0=, which has no switch that keeps a TUI or =--prompt= run from loading the =.env=): a launch is refused while any =.env= up the tree defines a key outside the shared launch-environment allowlist (=crate::launch_env::LAUNCH_ENV_ALLOWLIST=, fdd5b5ac64); the session-store, product-endpoint and login-endpoint aliases are pinned too, and a TUI launch, which reloads the =.env= on its first prompt, =/new=, =/resume=, a fork, =/login= and =/logout=, is refused while another user can write a directory on the =.env= search path (be965b9f8f); ZCode starts from a cleared environment plus the base allowlist (=clear_inherited_env=, pinned by 7490c252d4); the home's files are never read or written through a symbolic link (location-safety walk, =O_NOFOLLOW=, a new =0600= file renamed into place; 6d5d6343a3); the schema-template run gets the pinned variables and an empty =.env= of its own in its private working directory (e647cc3631). Not covered: a =.env= the agent or the operator writes into the working tree during a TUI session is loaded unchecked at the next reload (spec § "How to skip the initial onboarding screens")
     - The two verification names below are covered by the real-binary tests that already run ZCode in a synthetic home; the TUI start is measured (spec) and gets its automated check with the native TUI harness (M12).
 
 *** Verification
@@ -146,6 +146,26 @@
       description: zcode routes model calls to the configured proxy base URL; covered by launcher_zcode_basic_scenario (M6)
       status: passing
       file: tests/e2e-tests/launcher-commands/tests/launcher_recording.rs
+    - test_name: zcode_dotenv_defining_a_key_outside_the_launch_allowlist_refuses_the_launch
+      description: a .env up the tree with BASH_ENV, NODE_OPTIONS, LD_PRELOAD, GIT_CONFIG_*, a proxy and CA, an OTLP endpoint or any other key outside the launch-environment allowlist refuses the headless and the TUI launch (fleet-review-1 finding 1)
+      status: passing (out-of-tree harness against ah-agents at e647cc3631; cargo test -p ah-agents zcode is still to run on a fleet host)
+      file: crates/ah-agents/tests/zcode_stray_env_guard.rs
+    - test_name: zcode_tui_refuses_a_dotenv_search_path_another_user_can_write
+      description: the TUI, which reloads the .env after the launch's check, is refused while a directory on the .env search path is writable by every user (sticky or not); the session-store and endpoint aliases are pinned (zcode_launch_sets_every_inherited_variable_to_its_in_home_value) (finding 2)
+      status: passing (out-of-tree harness at e647cc3631)
+      file: crates/ah-agents/tests/zcode_stray_env_guard.rs
+    - test_name: zcode_launch_inherits_only_the_allowlisted_environment
+      description: canary credentials, the SSH agent and code-loading variables of the operator's environment do not reach a stand-in ZCode, headless or TUI; PATH, NO_COLOR and the launch HOME do (finding 3)
+      status: passing (out-of-tree harness at e647cc3631)
+      file: crates/ah-agents/tests/zcode_launch_env_inheritance.rs
+    - test_name: zcode_launch_never_writes_through_a_symbolic_link_in_its_home
+      description: a link at .zcode, .zcode/cli or either configuration file to a location outside the home refuses the launch and leaves the target alone; a clean home gets 0600 regular files (finding 4)
+      status: passing (out-of-tree harness at e647cc3631)
+      file: crates/ah-agents/tests/zcode_home_symlinks.rs
+    - test_name: zcode_schema_template_run_loads_no_dotenv_above_its_private_directory
+      description: with TMPDIR a world-writable directory holding a planted .env, the template run's nearest .env is its own empty one and its store and endpoint variables are pinned (finding 5)
+      status: passing (out-of-tree harness at e647cc3631)
+      file: crates/ah-agents/tests/zcode_schema_template_env_guard.rs
 
 ** M3: Credential Discovery and Adapter Plumbing
    :PROPERTIES:

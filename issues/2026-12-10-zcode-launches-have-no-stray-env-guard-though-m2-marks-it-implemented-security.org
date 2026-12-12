@@ -106,6 +106,9 @@
     every =ZCODE_*= variable of that run. Its home is empty and the run
     ends at "session not found", so less is exposed, but it is a ZCode
     launch the guard does not cover.
+    Done 2026-12-12 (e647cc3631, fleet-review-1 finding 5): the run gets
+    the pinned variables and an empty =.env= of its own in its private
+    working directory, the nearest one, so no =.env= above it is read.
   - The spec's recipe says no stray =.env= may exist up the tree; the guard
     refuses only =ZCODE_*= keys. ZCode also takes variables under other
     names from a =.env=: it captures the =OTEL_EXPORTER_OTLP_*= keys for
@@ -113,6 +116,12 @@
     =NODE_TLS_REJECT_UNAUTHORIZED=, which Node reads at each TLS
     connection. Either the spec narrows to "no =ZCODE_*= key", or the guard
     widens to those keys, which many projects' own =.env= files set.
+    Done 2026-12-12 (fdd5b5ac64, fleet-review-1 finding 1): the guard
+    widened to every key outside the shared launch-environment allowlist,
+    so a project's own =.env= with other keys now refuses the launch too.
+    The aliases (=ZCODE_SESSION_DB=, =ZCODE_ENDPOINT_ORIGIN= and the rest),
+    the TUI's reloads, the inherited environment and symbolic links in the
+    home followed (be965b9f8f, 7490c252d4, 6d5d6343a3).
   - OAuth projection (the recipe's "set =ZCODE_CREDENTIAL_SECRET=") will
     have to replace the empty pin of =ZCODE_CREDENTIAL_SECRET[_FILE]= with
     the projected secret; until then no launch carries one, as before.
