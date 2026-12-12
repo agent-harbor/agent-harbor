@@ -45,6 +45,8 @@ tui-keyboard-indent-or-complete = Launch task
 tui-keyboard-move-to-next-field = Next field
 tui-keyboard-move-to-previous-field = Previous field
 tui-keyboard-delete-to-beginning-of-line = Delete to beginning of line
+# Closes the open overlay (a dialog, the help, the palette) and returns to the
+# view under it; it does not quit Agent Harbor. Translate as "close", not "exit".
 tui-keyboard-dismiss-overlay = Quit
 tui-keyboard-toggle-insert-mode = Toggle insert/overwrite mode
 tui-keyboard-increment-value = Increment value
@@ -90,6 +92,7 @@ tui-keyboard-activate-current-item = Launch task
 tui-keyboard-delete-current-task = Delete current task
 tui-keyboard-share-session = Share session
 tui-keyboard-open-account-limits = Account limits
+# Moves the focus to the dashboard; shown as the name of the place it goes to.
 tui-keyboard-focus-dashboard = Dashboard
 tui-keyboard-close-session-to-dashboard = Close session, return to dashboard
 tui-keyboard-open-repository-switcher = Open repository switcher
