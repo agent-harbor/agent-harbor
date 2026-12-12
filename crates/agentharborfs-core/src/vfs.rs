@@ -285,6 +285,11 @@ pub(crate) enum NodeKind {
     },
 }
 
+/// The first character of the key a directory keeps an entry under when
+/// its name is not UTF-8 ([`FsCore::raw_name_key`]): NUL, which no file
+/// name holds, so no UTF-8 name's key starts with it.
+const NON_UTF8_NAME_KEY_MARK: char = '\0';
+
 /// Filesystem node
 #[derive(Clone, Debug)]
 pub(crate) struct Node {
@@ -5001,7 +5006,9 @@ impl FsCore {
         Ok(())
     }
 
-    /// Percent-encode arbitrary bytes to a safe internal string name
+    /// Percent-encode arbitrary bytes: `[A-Za-z0-9._-]` as they are, every
+    /// other byte as `%XX` (uppercase hex), `%` itself included, so no two
+    /// byte strings have one encoding ([`Self::raw_name_of_key`] decodes it).
     fn percent_encode_name(bytes: &[u8]) -> String {
         let mut s = String::with_capacity(bytes.len() * 3);
         for &b in bytes {
@@ -5019,6 +5026,70 @@ impl FsCore {
         s
     }
 
+    /// The key in a directory's `children` of the entry named `bytes`, as
+    /// the by-id entry points are given names (FSKit's `FSFileName`, a byte
+    /// string: `AgentHarborFS-FsKit-Adapter.md`). One key per name, and one
+    /// name per key:
+    ///
+    /// - a UTF-8 name is its own key, as the path entry points key it, so
+    ///   both reach one entry by one name;
+    /// - any other name is [`NON_UTF8_NAME_KEY_MARK`] (NUL) and then its
+    ///   percent-encoding ([`Self::percent_encode_name`]). No UTF-8 name's
+    ///   key holds a NUL, so none is the key of a name that is not UTF-8;
+    /// - a name no directory entry can have is refused with
+    ///   `InvalidArgument`, which the adapters answer `EINVAL`, as the FSKit
+    ///   adapter's spec asks of a value the core refuses: the empty name,
+    ///   `.` and `..`, and a name that holds `/` or NUL. A filename is made
+    ///   of any bytes but those two
+    ///   (<https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/V1_chap03.html#tag_03_170>),
+    ///   and a NUL in a UTF-8 name would let it spell the key of another.
+    ///
+    /// Until 2026-12-12 a name that is not UTF-8 was keyed by its
+    /// percent-encoding alone, which is itself a UTF-8 name: `b"\xff"` and
+    /// `"%FF"` were one entry. Whichever was made first refused the other,
+    /// and a lookup of `%FF`, by id or by path, found the `\xff` file.
+    fn raw_name_key(bytes: &[u8]) -> FsResult<String> {
+        if matches!(bytes, b"" | b"." | b"..") || bytes.iter().any(|&b| b == b'/' || b == 0) {
+            return Err(FsError::InvalidArgument);
+        }
+        Ok(match std::str::from_utf8(bytes) {
+            Ok(name) => name.to_string(),
+            Err(_) => {
+                let mut key = String::from(NON_UTF8_NAME_KEY_MARK);
+                key.push_str(&Self::percent_encode_name(bytes));
+                key
+            }
+        })
+    }
+
+    /// The name of the entry keyed `key`: the inverse of
+    /// [`Self::raw_name_key`]. A key without the mark (every name the path
+    /// entry points make, and every name the lower layer lists) is the
+    /// name's UTF-8 bytes.
+    fn raw_name_of_key(key: &str) -> Vec<u8> {
+        let Some(encoded) = key.strip_prefix(NON_UTF8_NAME_KEY_MARK) else {
+            return key.as_bytes().to_vec();
+        };
+        let hex = |b: Option<&u8>| b.and_then(|&b| (b as char).to_digit(16));
+        let encoded = encoded.as_bytes();
+        let mut name = Vec::with_capacity(encoded.len());
+        let mut i = 0;
+        while i < encoded.len() {
+            match (encoded[i], hex(encoded.get(i + 1)), hex(encoded.get(i + 2))) {
+                (b'%', Some(high), Some(low)) => {
+                    // Two hex digits: at most 0xFF.
+                    name.push((high * 16 + low) as u8);
+                    i += 3;
+                }
+                (byte, _, _) => {
+                    name.push(byte);
+                    i += 1;
+                }
+            }
+        }
+        name
+    }
+
     /// Create a child under a parent directory by parent node id and raw name bytes.
     /// Returns created node id.
     pub fn create_child_by_id(
@@ -5034,10 +5105,7 @@ impl FsCore {
         let parent_node = nodes.get_mut(nscope, &parent_id).ok_or(FsError::NotFound)?;
 
         // Determine internal name used for map lookup
-        let internal_name = match std::str::from_utf8(name_bytes) {
-            Ok(s) => s.to_string(),
-            Err(_) => Self::percent_encode_name(name_bytes),
-        };
+        let internal_name = Self::raw_name_key(name_bytes)?;
 
         // Ensure parent is a directory and the child doesn't exist
         match &mut parent_node.kind {
@@ -5065,16 +5133,13 @@ impl FsCore {
             _ => return Err(FsError::InvalidArgument),
         };
 
-        // Apply mode
+        // Apply mode. The name is not kept anywhere else: its key decodes
+        // to it (`raw_name_of_key`), so a listing reports the name the entry
+        // has, after a rename too.
         {
             let mut nodes = self.nodes.lock().unwrap();
             if let Some(n) = nodes.get_mut(nscope, &new_node_id) {
                 n.mode = mode;
-                // Preserve original raw name in xattr for later round-trip
-                n.xattrs.insert(
-                    "user.agentharborfs.rawname".to_string(),
-                    name_bytes.to_vec(),
-                );
             }
         }
 
@@ -5092,10 +5157,7 @@ impl FsCore {
         name_bytes: &[u8],
     ) -> FsResult<Attributes> {
         let parent_id = NodeId(parent_id_u64);
-        let internal_name = match std::str::from_utf8(name_bytes) {
-            Ok(s) => s.to_string(),
-            Err(_) => Self::percent_encode_name(name_bytes),
-        };
+        let internal_name = Self::raw_name_key(name_bytes)?;
 
         let nodes = self.nodes.lock().unwrap();
         let parent = nodes.get(nscope, &parent_id).ok_or(FsError::NotFound)?;
@@ -5119,10 +5181,7 @@ impl FsCore {
         name_bytes: &[u8],
     ) -> FsResult<u64> {
         let parent_id = NodeId(parent_id_u64);
-        let internal_name = match std::str::from_utf8(name_bytes) {
-            Ok(s) => s.to_string(),
-            Err(_) => Self::percent_encode_name(name_bytes),
-        };
+        let internal_name = Self::raw_name_key(name_bytes)?;
 
         let nodes = self.nodes.lock().unwrap();
         let parent = nodes.get(nscope, &parent_id).ok_or(FsError::NotFound)?;
@@ -13423,41 +13482,19 @@ impl FsCore {
     /// merge, upper-shadows-lower — now exists in exactly one place, so the two
     /// entry points cannot disagree again.
     pub fn readdir_plus_raw(&self, pid: &PID, path: &Path) -> FsResult<Vec<(Vec<u8>, Attributes)>> {
-        let nscope = self.branch_for_process(pid);
-        let merged = self.readdir_plus(pid, path)?;
-
-        // Upper nodes may have preserved their original name bytes at create
-        // time; prefer those. Lower-layer entries only ever carry `String`
-        // names, so they pass through unchanged.
-        let raw_names: HashMap<String, Vec<u8>> = match self.resolve_path(pid, path) {
-            Ok((node_id, _)) => {
-                let nodes = self.nodes.lock().unwrap();
-                match nodes.get(nscope, &node_id).map(|node| &node.kind) {
-                    Some(NodeKind::Directory { children }) => children
-                        .iter()
-                        .filter_map(|(name, child_id)| {
-                            let raw = nodes
-                                .get(nscope, child_id)?
-                                .xattrs
-                                .get("user.agentharborfs.rawname")?;
-                            Some((name.clone(), raw.clone()))
-                        })
-                        .collect(),
-                    _ => HashMap::new(),
-                }
-            }
-            // A directory that exists only in the lower layer has no upper node
-            // and therefore no preserved raw names — not an error.
-            Err(_) => HashMap::new(),
-        };
-
-        Ok(merged
+        // Each entry by the name its key decodes to (`raw_name_of_key`): the
+        // bytes a by-id create was given, or the UTF-8 name every other
+        // entry, the lower layer's included, has.
+        //
+        // Until 2026-12-12 an entry was listed by its node's
+        // `user.agentharborfs.rawname` extended attribute when it had one:
+        // a rename left the old name there, so the renamed entry was listed
+        // by it, beside a new entry made with it; and any process could set
+        // it on any entry.
+        Ok(self
+            .readdir_plus(pid, path)?
             .into_iter()
-            .map(|(entry, attrs)| {
-                let bytes =
-                    raw_names.get(&entry.name).cloned().unwrap_or_else(|| entry.name.into_bytes());
-                (bytes, attrs)
-            })
+            .map(|(entry, attrs)| (Self::raw_name_of_key(&entry.name), attrs))
             .collect())
     }
 

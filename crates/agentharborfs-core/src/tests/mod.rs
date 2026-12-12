@@ -42,6 +42,10 @@ mod overlay_rmdir;
 #[cfg(unix)]
 mod lower_delete_permissions;
 
+/// A name given as bytes names one entry — one that is not UTF-8 included —
+/// and a listing names each entry by its own name.
+mod raw_names;
+
 /// Making a new name in a lower-only directory through the branch-explicit
 /// entry points copies the directory up, as the plain entry points do.
 mod branch_create_in_lower_dir;
