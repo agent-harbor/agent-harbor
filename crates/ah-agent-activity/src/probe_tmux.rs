@@ -137,25 +137,60 @@ impl PrivateTmux {
 
     /// `None` while the program runs; its exit status once it has ended (`-1`
     /// when a signal ended it).
+    ///
+    /// tmux marks the pane dead (`#{pane_dead}`) as soon as the program's
+    /// terminal closes, and learns how the program ended only when it reaps
+    /// it, on the `SIGCHLD` that follows: until then `#{pane_dead_status}`
+    /// and `#{pane_dead_signal}` (tmux 3.3 and later) are both empty. Such a
+    /// pane is still `None` here, so a program's status is never read too
+    /// soon: read as ended, a clean exit would show as a signal's `-1`. On a
+    /// tmux older than 3.3, which has no `#{pane_dead_signal}`, a program a
+    /// signal ended stays `None`.
+    ///
+    /// A tmux before 3.6 built with utempter (Debian's and Ubuntu's are) can
+    /// lose that `SIGCHLD` for good. Closing the pane removes its utmp record
+    /// through libutempter, which runs a helper with `SIGCHLD` reset to its
+    /// default action, ignoring it, so a program whose `SIGCHLD` comes
+    /// meanwhile is never reaped, and its end never known. tmux 3.6 sends
+    /// itself a `SIGCHLD` after the removal; this sends the server one each
+    /// time it finds a dead pane whose end tmux does not know, the same
+    /// remedy for any version. A server with nothing to reap ignores it.
+    ///
+    /// The sources: the terminal's end closes the pane
+    /// ([`window_pane_error_callback`], [`server_destroy_pane`]), reaping
+    /// records the status ([`server_child_exited`]), and the formats read
+    /// both ([`format_cb_pane_dead`]), in tmux 3.4; libutempter's
+    /// [`execute_helper`]; tmux 3.6's [re-sent `SIGCHLD`].
+    ///
+    /// [`window_pane_error_callback`]: https://github.com/tmux/tmux/blob/3.4/window.c#L1033-L1043
+    /// [`server_destroy_pane`]: https://github.com/tmux/tmux/blob/3.4/server-fn.c#L306-L330
+    /// [`server_child_exited`]: https://github.com/tmux/tmux/blob/3.4/server.c#L483-L499
+    /// [`format_cb_pane_dead`]: https://github.com/tmux/tmux/blob/3.4/format.c#L1846-L1887
+    /// [`execute_helper`]: https://github.com/altlinux/libutempter/blob/717116b93d496a19f7f8abf8702517de0053f66e/libutempter/iface.c#L84-L113
+    /// [re-sent `SIGCHLD`]: https://github.com/tmux/tmux/blob/3.6/server-fn.c#L320-L324
     pub fn exit_status(&self) -> io::Result<Option<i32>> {
         let output = self.output(&[
             "list-panes",
             "-t",
             "probe",
             "-F",
-            "#{pane_dead} #{pane_dead_status}",
+            "#{pane_dead}:#{pane_dead_status}:#{pane_dead_signal}:#{pid}",
         ])?;
         let text = String::from_utf8_lossy(&output.stdout);
-        let mut fields = text.split_whitespace();
-        match fields.next() {
-            Some("1") => Ok(Some(
-                fields.next().and_then(|s| s.parse().ok()).unwrap_or(-1),
-            )),
-            Some("0") => Ok(None),
-            _ => Err(io::Error::other(format!(
-                "unexpected pane state: {:?}",
-                text.trim()
-            ))),
+        let text = text.trim();
+        let unexpected = || io::Error::other(format!("unexpected pane state: {text:?}"));
+        match text.split(':').collect::<Vec<_>>()[..] {
+            ["0", _, _, _] => Ok(None),
+            // Dead, but not reaped yet, or its `SIGCHLD` lost.
+            ["1", "", "", server] => {
+                remind_to_reap(server.parse().map_err(|_| unexpected())?);
+                Ok(None)
+            }
+            // The signal is a number, or its name where the C library has
+            // `sys_signame` (macOS, the BSDs): tmux prints it with `sig2name`.
+            ["1", "", _signal, _] => Ok(Some(-1)),
+            ["1", status, _, _] => status.parse().map(Some).map_err(|_| unexpected()),
+            _ => Err(unexpected()),
         }
     }
 
@@ -199,6 +234,20 @@ impl Drop for PrivateTmux {
         // The server is this terminal's own (a socket made for it), so ending
         // it ends the program and nothing else.
         let _ = self.command().arg("kill-server").reliable_output();
+    }
+}
+
+/// Sends the tmux server `pid` a `SIGCHLD`, so that it reaps whatever has
+/// ended: tmux handles one by reaping every child that has exited, and a
+/// spurious one finds none (see [`PrivateTmux::exit_status`]).
+fn remind_to_reap(server: i32) {
+    if server > 1 {
+        // SAFETY: `kill(2)` only sends a signal, to the pid this terminal's
+        // own tmux server just reported as its own; the server's `SIGCHLD`
+        // handler only reaps exited children.
+        unsafe {
+            libc::kill(server, libc::SIGCHLD);
+        }
     }
 }
 

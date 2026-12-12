@@ -305,6 +305,92 @@ fn a_program_ended_by_a_signal_reports_minus_one() {
     assert_eq!(terminal.exit_status().unwrap(), Some(-1));
 }
 
+/// The terminal's exit status once it is known, or `None` after `timeout`.
+fn exit_status_within(terminal: &PrivateTmux, timeout: Duration) -> Option<i32> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let status = terminal.exit_status().unwrap();
+        if status.is_some() || std::time::Instant::now() >= deadline {
+            return status;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// tmux marks a pane dead when the program's terminal closes, which can be
+/// before the server has reaped the program and learned how it ended. Read
+/// in that window, a clean exit showed as a signal's `-1`. A program that
+/// closes its terminal (ignoring the hangup that follows) two seconds before
+/// it exits holds the window open: its own status is read, once tmux knows
+/// it.
+#[test]
+fn an_exit_status_is_not_read_before_tmux_knows_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = vec![(
+        "PATH".to_string(),
+        std::env::var("PATH").unwrap_or_default(),
+    )];
+    let terminal = PrivateTmux::start(
+        dir.path(),
+        &env,
+        &[
+            "sh".into(),
+            "-c".into(),
+            "trap '' HUP; exec 0<&- 1>&- 2>&-; sleep 2; exit 3".into(),
+        ],
+    )
+    .expect("tmux starts");
+    assert_eq!(
+        exit_status_within(&terminal, Duration::from_secs(10)),
+        Some(3)
+    );
+}
+
+/// A tmux that lost the `SIGCHLD` of its pane's program, as one before 3.6
+/// built with utempter can: the pane is dead, and how the program ended is
+/// known only once the server reaps it on a later `SIGCHLD`. This stand-in's
+/// server learns the program's status (0) on the first `SIGCHLD` it gets, and
+/// never otherwise; it fills in each `-F` format it is given.
+const LOST_SIGCHLD_TMUX: &str = r##"#!/bin/sh
+state=$(dirname "$0")
+case " $* " in
+*" new-session "*)
+  sh -c 'trap "kill \$! 2>/dev/null; exit 0" TERM
+trap "kill \$! 2>/dev/null; echo 0 > \"\$0\"; exit 0" CHLD
+sleep 60 & wait' "$state/status" </dev/null >/dev/null 2>&1 &
+  echo $! > "$state/server" ;;
+*" list-panes "*)
+  for format; do :; done
+  status=$(cat "$state/status" 2>/dev/null)
+  printf '%s\n' "$format" | sed -e 's/#{pane_dead}/1/g' \
+    -e "s/#{pane_dead_status}/$status/g" -e 's/#{pane_dead_signal}//g' \
+    -e "s/#{pid}/$(cat "$state/server")/g" ;;
+*" kill-server "*)
+  kill "$(cat "$state/server")" 2>/dev/null ;;
+esac
+"##;
+
+/// The probe's quits failed now and then because tmux lost the `SIGCHLD` of
+/// the agent that quit: the agent stayed an unreaped zombie, its pane dead
+/// with no status, and `quit_exits` waited out the whole timeout. While the
+/// end is unknown the server is sent a `SIGCHLD`, so it reaps.
+#[test]
+fn a_program_whose_sigchld_tmux_lost_is_reaped_and_its_status_read() {
+    let dir = tempfile::tempdir().unwrap();
+    write_executable(dir.path().join("tmux"), LOST_SIGCHLD_TMUX).unwrap();
+    let path = std::env::var("PATH").unwrap_or_default();
+    let env = vec![(
+        "PATH".to_string(),
+        format!("{}:{path}", dir.path().display()),
+    )];
+    let terminal =
+        PrivateTmux::start(dir.path(), &env, &["agent".into()]).expect("the stand-in starts");
+    assert_eq!(
+        exit_status_within(&terminal, Duration::from_secs(5)),
+        Some(0)
+    );
+}
+
 #[test]
 fn dropping_the_terminal_ends_its_server_and_what_it_ran() {
     let dir = tempfile::tempdir().unwrap();
