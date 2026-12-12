@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use ah_agent_activity::{
     ExecutableIdentity, ExecutableProbeRunner, LiveUpgradeDeclaration, ProbeCache, ProbeCheck,
-    ProbeOutcome, ProbeStore, ProbeUnavailable, ScenarioDriver, ScenarioObservation,
+    ProbeOutcome, ProbeStore, ProbeUnavailable, ScenarioDriver, ScenarioObservation, VersionError,
     declaration_for, run_version,
 };
 
@@ -123,6 +123,60 @@ fn run_version_reads_the_real_executable() {
         "a non-zero exit is not an answer"
     );
     assert!(run_version(&dir.path().join("missing"), "1", Duration::from_secs(1)).is_err());
+}
+
+/// The executable writes the answer a wrong-version error repeats, and the
+/// error is shown on terminals and in logs: its control characters are
+/// shown as `\xNN`, never sent to the terminal, and its printable text is
+/// kept.
+#[test]
+fn a_wrong_answer_is_repeated_with_its_control_characters_escaped() {
+    let dir = scratch();
+    // A title change (OSC 0 … BEL) and a clear screen (CSI 2 J).
+    let agent = script(
+        dir.path(),
+        "agent",
+        r"printf 'agent \033]0;evil\007 1.0.0 \033[2J\n'",
+    );
+    let error = run_version(&agent, "9.9.9", Duration::from_secs(10)).unwrap_err();
+    let message = error.to_string();
+    assert!(!message.chars().any(char::is_control), "{message:?}");
+    assert_eq!(
+        message,
+        r"did not report version 9.9.9 (said: agent \x1b]0;evil\x07 1.0.0 \x1b[2J)"
+    );
+}
+
+/// C1 controls (the 8-bit CSI among them) and DEL are escaped as well, so
+/// is the version asked for, and the echo stays within 200 characters
+/// however many escapes it takes, without cutting one in two.
+#[test]
+fn the_echo_of_a_wrong_answer_escapes_c1_and_del_and_stays_bounded() {
+    let wrong = |expected: &str, output: String| {
+        VersionError::WrongVersion {
+            expected: expected.to_string(),
+            output,
+        }
+        .to_string()
+    };
+    assert_eq!(
+        wrong("1.0\x1b[0m", "a\u{9b}31mb\u{85}c\u{7f}d".to_string()),
+        r"did not report version 1.0\x1b[0m (said: a\x9b31mb\x85c\x7fd)"
+    );
+    let said = |message: String| {
+        message
+            .strip_prefix("did not report version 1.0 (said: ")
+            .and_then(|rest| rest.strip_suffix(')'))
+            .map(str::to_string)
+            .unwrap_or_else(|| panic!("{message:?}"))
+    };
+    assert_eq!(said(wrong("1.0", "x".repeat(1_000))), "x".repeat(200));
+    assert_eq!(said(wrong("1.0", "\x07".repeat(1_000))), r"\x07".repeat(50));
+    assert_eq!(
+        said(wrong("1.0", format!("{}\x1b[2J", "x".repeat(198)))),
+        "x".repeat(198),
+        "an escape that does not fit whole is left out"
+    );
 }
 
 /// The probe must never touch the real home or read the host's secrets: the

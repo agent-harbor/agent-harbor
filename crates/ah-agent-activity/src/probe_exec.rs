@@ -85,11 +85,45 @@ impl std::fmt::Display for VersionError {
             VersionError::Exited(code) => write!(f, "exited with status {code:?}"),
             VersionError::WrongVersion { expected, output } => write!(
                 f,
-                "did not report version {expected} (said: {})",
-                output.trim().chars().take(200).collect::<String>()
+                "did not report version {} (said: {})",
+                echoed(expected),
+                echoed(output.trim())
             ),
         }
     }
+}
+
+/// The most of a text a [`VersionError`] repeats, in characters of the
+/// escaped text.
+const ECHOED_CHARS: usize = 200;
+
+/// `text` as an error message may repeat it: printable characters as they
+/// are, and each control character (C0, ESC among them, DEL and C1) written
+/// as `\xNN`, at most [`ECHOED_CHARS`] characters in all, never cutting an
+/// escape in two.
+///
+/// The executable under probe wrote the text, and the message reaches
+/// terminals and logs: a raw `ESC ] 0 ; … BEL` there would retitle the
+/// terminal that shows it, and `ESC [ 2 J` would clear it.
+fn echoed(text: &str) -> String {
+    use std::fmt::Write as _;
+    let mut echoed = String::new();
+    let mut length = 0;
+    for c in text.chars() {
+        let width = if c.is_control() { 4 } else { 1 };
+        if length + width > ECHOED_CHARS {
+            break;
+        }
+        length += width;
+        if c.is_control() {
+            // Every control character is below U+00A0, so two hex digits name
+            // it; writing to a `String` cannot fail.
+            let _ = write!(echoed, "\\x{:02x}", u32::from(c));
+        } else {
+            echoed.push(c);
+        }
+    }
+    echoed
 }
 
 impl std::error::Error for VersionError {}
