@@ -16,6 +16,7 @@ import type {
   WorkspaceIssue,
   WorkspaceIssueStatus,
 } from '@agent-harbor/rest-client';
+import { format, t, tn, verbatim, type Msg } from '@agent-harbor/webui-shared/l10n';
 import type { FilterLanguageSpec } from '@agent-harbor/webui-shared/lib/filter-language';
 import type { FilterCompletionLanguage } from '@agent-harbor/webui-shared/lib/history-completion';
 
@@ -82,23 +83,24 @@ export const OUTSTANDING_AREQS: readonly WorkspaceAreqStatus[] = [
   'planned',
 ];
 
-const STATUS_LABELS: Record<WorkspaceIssueStatus | WorkspaceAreqStatus, string> = {
-  filed: 'filed',
-  provisional: 'provisional',
-  open: 'open',
-  in_progress: 'in progress',
-  nonconforming: 'nonconforming',
-  proposed: 'proposed',
-  approved: 'approved',
-  planned: 'planned',
-  implemented: 'implemented',
-  rejected: 'rejected',
-  superseded: 'superseded',
-  withdrawn: 'withdrawn',
+const STATUS_LABELS: Record<WorkspaceIssueStatus | WorkspaceAreqStatus, Msg> = {
+  filed: t({ ctx: 'issue status' })`filed`,
+  provisional: t({ ctx: 'issue status' })`provisional`,
+  open: t({ ctx: 'issue status' })`open`,
+  in_progress: t({ ctx: 'issue status' })`in progress`,
+  nonconforming: t({ ctx: 'issue status' })`nonconforming`,
+  proposed: t({ ctx: 'AREQ status' })`proposed`,
+  approved: t({ ctx: 'AREQ status' })`approved`,
+  planned: t({ ctx: 'AREQ status' })`planned`,
+  implemented: t({ ctx: 'AREQ status' })`implemented`,
+  rejected: t({ ctx: 'AREQ status' })`rejected`,
+  superseded: t({ ctx: 'AREQ status' })`superseded`,
+  withdrawn: t({ ctx: 'AREQ status' })`withdrawn`,
 };
 
 export function statusLabel(status: WorkspaceIssueStatus | WorkspaceAreqStatus): string {
-  return STATUS_LABELS[status];
+  // A status this client does not know is shown as the server wrote it.
+  return format(STATUS_LABELS[status] ?? verbatim(status));
 }
 
 /**
@@ -147,13 +149,35 @@ export type WorkspaceCountsState =
   | { kind: 'unavailable' }
   | { kind: 'ready'; summary: WorkspaceIndexSummary };
 
-const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
-
 function breakdown<T extends string>(order: readonly T[], counts: Record<T, number>): string {
   return order
     .filter(status => (counts[status] ?? 0) > 0)
-    .map(status => `${counts[status]} ${statusLabel(status as WorkspaceIssueStatus)}`)
+    .map(status => {
+      const count = counts[status];
+      const label = statusLabel(status as WorkspaceIssueStatus);
+      return format(
+        t({
+          comment: 'One entry of a counter tooltip breakdown: a count and a status, "3 open".',
+        })`${count} ${label}`,
+      );
+    })
     .join(', ');
+}
+
+/** `809 live issues`. */
+function liveIssuesLabel(count: number): string {
+  return format(tn('{$count} live issue', '{$count} live issues', { count }));
+}
+
+/** The remainder sentence of the issue counter's tooltip. */
+function notCountedSentence(count: number): string {
+  return format(
+    tn(
+      '{$count} more file says fixed, resolved or similar (nonconforming, not counted)',
+      '{$count} more files say fixed, resolved or similar (nonconforming, not counted)',
+      { count },
+    ),
+  );
 }
 
 export interface CounterText {
@@ -168,28 +192,66 @@ export interface CounterText {
 export function issueCounter(summary: WorkspaceIndexSummary): CounterText {
   const { live, byStatus, total } = summary.issues;
   const rest = total - live;
-  const parts = [`${plural(live, 'live issue', 'live issues')}`];
+  const label = liveIssuesLabel(live);
   const by = breakdown(LIVE_ISSUES, byStatus);
-  if (by) parts[0] += `: ${by}`;
+  const count = live;
+  // The first sentence: the count, with its breakdown by status when there is one.
+  const head = by
+    ? format(
+        tn(
+          '{$count} live issue: {$by}',
+          '{$count} live issues: {$by}',
+          { count, by },
+          {
+            comment: 'by is a breakdown by status, such as "12 filed, 3 open".',
+          },
+        ),
+      )
+    : label;
+  let title: string;
   if (rest > 0) {
-    parts.push(
-      `${plural(rest, 'more file says', 'more files say')} fixed, resolved or similar (nonconforming, not counted)`,
+    const more = notCountedSentence(rest);
+    title = format(
+      t({
+        comment:
+          'A counter tooltip: head and more are the sentences that precede the call to action.',
+      })`${head}. ${more}. Click to browse.`,
+    );
+  } else {
+    title = format(
+      t({
+        comment: 'A counter tooltip: head is the sentence that precedes the call to action.',
+      })`${head}. Click to browse.`,
     );
   }
-  return {
-    value: live,
-    label: plural(live, 'live issue', 'live issues'),
-    title: `${parts.join('. ')}. Click to browse.`,
-  };
+  return { value: live, label, title };
 }
 
 export function areqCounter(summary: WorkspaceIndexSummary): CounterText {
   const { outstanding, byStatus, total } = summary.areqs;
   const by = breakdown(OUTSTANDING_AREQS, byStatus);
+  const count = outstanding;
+  const title = by
+    ? format(
+        tn(
+          '{$count} outstanding AREQ of {$total}: {$by}. Click to browse.',
+          '{$count} outstanding AREQs of {$total}: {$by}. Click to browse.',
+          { count, total, by },
+          { comment: 'total is the number of all AREQs; by is a breakdown such as "2 proposed".' },
+        ),
+      )
+    : format(
+        tn(
+          '{$count} outstanding AREQ of {$total}. Click to browse.',
+          '{$count} outstanding AREQs of {$total}. Click to browse.',
+          { count, total },
+          { comment: 'total is the number of all AREQs.' },
+        ),
+      );
   return {
     value: outstanding,
-    label: plural(outstanding, 'outstanding AREQ', 'outstanding AREQs'),
-    title: `${plural(outstanding, 'outstanding AREQ', 'outstanding AREQs')} of ${total}${by ? `: ${by}` : ''}. Click to browse.`,
+    label: format(tn('{$count} outstanding AREQ', '{$count} outstanding AREQs', { count })),
+    title,
   };
 }
 
@@ -211,11 +273,34 @@ export function compactCount(n: number): string {
 export const ISSUE_FILTER_SPEC: FilterLanguageSpec = {
   keys: ['status', 'area', 'recorded', 'observed'],
   sigils: { '!': 'status' },
+  // Getters: the descriptions are read when the `?` menu renders, in the
+  // locale current then. Status values and property names are filter syntax.
   describe: {
-    status: 'Status: filed, provisional, open, in_progress or nonconforming (!)',
-    area: 'The :area: property',
-    recorded: 'The :recorded: date, YYYY-MM-DD',
-    observed: 'The :observed_in: property, <repo> @ <sha>',
+    get status() {
+      return format(
+        t({
+          comment:
+            'Filter help. The status values and (!) are filter syntax: keep them as written.',
+        })`Status: filed, provisional, open, in_progress or nonconforming (!)`,
+      );
+    },
+    get area() {
+      return format(t({ comment: 'Filter help; :area: is a property name.' })`The :area: property`);
+    },
+    get recorded() {
+      return format(
+        t({
+          comment: 'Filter help; :recorded: is a property name and YYYY-MM-DD the date format.',
+        })`The :recorded: date, YYYY-MM-DD`,
+      );
+    },
+    get observed() {
+      return format(
+        t({
+          comment: 'Filter help; :observed_in: is a property name, <repo> @ <sha> its value shape.',
+        })`The :observed_in: property, <repo> @ <sha>`,
+      );
+    },
   },
 };
 
@@ -224,9 +309,20 @@ export const AREQ_FILTER_SPEC: FilterLanguageSpec = {
   keys: ['status', 'spec', 'milestone'],
   sigils: { '!': 'status' },
   describe: {
-    status: 'Status: proposed, approved, planned, implemented, … (!)',
-    spec: 'The spec file holding the card',
-    milestone: 'A milestone citing it, by id or title',
+    get status() {
+      return format(
+        t({
+          comment:
+            'Filter help. The status values and (!) are filter syntax: keep them as written.',
+        })`Status: proposed, approved, planned, implemented, … (!)`,
+      );
+    },
+    get spec() {
+      return format(t`The spec file holding the card`);
+    },
+    get milestone() {
+      return format(t`A milestone citing it, by id or title`);
+    },
   },
 };
 
@@ -277,16 +373,47 @@ export function areqFilterLanguage(items: readonly WorkspaceAreq[]): FilterCompl
 export type IssueSort = 'recorded' | 'title' | 'status';
 export type AreqSort = 'id' | 'spec' | 'status';
 
+// The labels are getters, formatted in the locale current when the menu renders.
 export const ISSUE_SORTS: ReadonlyArray<{ value: IssueSort; label: string }> = [
-  { value: 'recorded', label: 'Newest' },
-  { value: 'title', label: 'Title' },
-  { value: 'status', label: 'Status' },
+  {
+    value: 'recorded',
+    get label() {
+      return format(t({ ctx: 'sort order' })`Newest`);
+    },
+  },
+  {
+    value: 'title',
+    get label() {
+      return format(t({ ctx: 'sort order' })`Title`);
+    },
+  },
+  {
+    value: 'status',
+    get label() {
+      return format(t({ ctx: 'sort order' })`Status`);
+    },
+  },
 ];
 
 export const AREQ_SORTS: ReadonlyArray<{ value: AreqSort; label: string }> = [
-  { value: 'id', label: 'Id' },
-  { value: 'spec', label: 'Spec file' },
-  { value: 'status', label: 'Status' },
+  {
+    value: 'id',
+    get label() {
+      return format(t({ ctx: 'sort order' })`Id`);
+    },
+  },
+  {
+    value: 'spec',
+    get label() {
+      return format(t({ ctx: 'sort order' })`Spec file`);
+    },
+  },
+  {
+    value: 'status',
+    get label() {
+      return format(t({ ctx: 'sort order' })`Status`);
+    },
+  },
 ];
 
 const byText = (a: string, b: string) => a.localeCompare(b, undefined, { sensitivity: 'base' });
