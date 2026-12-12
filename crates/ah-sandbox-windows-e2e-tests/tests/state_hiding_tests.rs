@@ -495,18 +495,20 @@ mod windows_tests {
     }
 
     /// Agent Harbor's own entry directories outside the roots exist before
-    /// the workload starts and cannot be moved away; a missing hidden file
-    /// cannot be created first by the workload.
+    /// the workload starts and cannot be moved away, and Agent Harbor's own
+    /// directories above them refuse new entries, so a workload cannot put
+    /// a directory of its own where Agent Harbor will store a secret.
+    /// (A missing directory named by an override is a residual, SEC-699 N5.)
+    ///
+    /// Falsified by dropping the create-deny of `create_guarded` (the
+    /// planted directory and file are then created).
     #[test]
     #[serial]
     fn an_entry_outside_the_roots_cannot_be_moved_away_or_created_first() {
         let f = Fixture::new();
-        let keys_dir = f.profile().join("history-keys");
-        std::fs::create_dir_all(&keys_dir).expect("key dir");
-        let missing_key = keys_dir.join("master.key");
-        std::env::set_var("AH_CHAT_HISTORY_KEY_FILE", &missing_key);
         let hiding = f.prepare(&[f.work()]);
-        let vault = f.profile().join(r".config\agent-harbor\credentials\vault");
+        let config = f.profile().join(r".config\agent-harbor");
+        let vault = config.join(r"credentials\vault");
         assert!(
             vault.is_dir(),
             "the vault directory was not created before the launch"
@@ -516,8 +518,12 @@ mod windows_tests {
             f.probe(&hiding, "write", &vault.join("planted.bin")),
             DENIED
         );
-        assert_eq!(f.probe(&hiding, "write", &missing_key), DENIED);
-        assert!(!missing_key.exists());
+        let planted_dir = config.join(r"credentials\planted");
+        assert_eq!(f.probe(&hiding, "mkdir", &planted_dir), DENIED);
+        assert!(!planted_dir.exists());
+        let planted_file = config.join("planted.toml");
+        assert_eq!(f.probe(&hiding, "write", &planted_file), DENIED);
+        assert!(!planted_file.exists());
     }
 
     /// A hidden entry that is a junction hides its target and everything in
