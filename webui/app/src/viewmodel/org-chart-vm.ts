@@ -286,25 +286,6 @@ export const UTILISATION_NOT_READ_MSG: Msg = t`Not available: the spend ledger w
 export const UTILISATION_NOT_PER_PERSON_MSG: Msg = t`Not available: the spend ledger records spend by role, not by person; see each of the person's roles.`;
 
 /**
- * The English text of {@link UTILISATION_NOT_READ_MSG}.
- *
- * @deprecated A string constant cannot follow the locale: render
- * `format(UTILISATION_NOT_READ_MSG)` instead. Kept until its readers switch.
- */
-export const UTILISATION_NOT_READ =
-  'Not available: the spend ledger was not read for this projection, so utilisation of this envelope is unknown.';
-
-/**
- * The English text of {@link UTILISATION_NOT_PER_PERSON_MSG}.
- *
- * @deprecated A string constant cannot follow the locale: render
- * `format(UTILISATION_NOT_PER_PERSON_MSG)` instead. Kept until its readers
- * (`OrgInspectionDrawer`) switch.
- */
-export const UTILISATION_NOT_PER_PERSON =
-  "Not available: the spend ledger records spend by role, not by person; see each of the person's roles.";
-
-/**
  * A role's spend utilisation this month. Only a reading the projection
  * carries becomes a number: no `periodSpend` is "not read", never 0%.
  */

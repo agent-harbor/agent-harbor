@@ -86,7 +86,6 @@ import { SETTINGS_TABS as TABS, type SettingsPageVM } from './settings-page-vm';
 import { CallsSettings } from '../../components/settings/CallsSettings';
 import type { SettingsServices } from './services';
 
-/** The page's services, for the panels below the View (one page, one set). */
 /**
  * The motion choices' labels. The shared tables carry English labels for
  * other readers; the page names each choice by its id in the interface
@@ -114,6 +113,7 @@ function motionSpeedTitle(speed: (typeof MOTION_SPEEDS)[number]): string {
   );
 }
 
+/** The page's services, for the panels below the View (one page, one set). */
 const SettingsServicesContext = createContext<SettingsServices>();
 
 function services(): SettingsServices {

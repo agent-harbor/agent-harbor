@@ -356,7 +356,7 @@ export function MarketplaceFramework(props: { api?: MarketplaceApi } = {}) {
                 class="btn btn-secondary btn-sm"
                 onClick={() => void refetchCatalog()}
               >
-                {format(t({ ctx: 'verb' })`Retry`)}
+                {format(t`Retry`)}
               </button>
             </div>
           }

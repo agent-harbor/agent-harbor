@@ -25,7 +25,7 @@
 
 import { For, Match, Show, Switch, createSignal, onCleanup, onMount, type JSX } from 'solid-js';
 
-import { sessionStatusLabel } from '~/lib/session-status-label';
+import { planStateLabel, sessionStatusLabel } from '~/lib/session-status-label';
 import { format, t, tn } from '@agent-harbor/webui-shared/l10n';
 
 import { SessionCardServicesProvider } from '../../contexts/SessionCardServicesContext';
@@ -223,6 +223,17 @@ function Row(props: {
       </div>
       {props.second}
     </div>
+  );
+}
+
+/** A campaign's or initiative's pie label: its title and its state. */
+function campaignPieLabel(title: string, rawState: string): string {
+  const state = planStateLabel(rawState);
+  return format(
+    t({
+      comment:
+        "A plan row's pie: title is the campaign or initiative, state its state such as Running",
+    })`${title} (${state})`,
   );
 }
 
@@ -627,7 +638,7 @@ function CampaignRow(props: {
           <ProgressPie
             tone={progressDotTone(props.campaign.state)}
             progress={campaignProgress(props.campaign)}
-            label={`${props.campaign.title} (${props.campaign.state})`}
+            label={campaignPieLabel(props.campaign.title, props.campaign.state)}
             testId="campaign-progress-dot"
             onOpen={() => vm.openProgress({ kind: 'campaign', campaign: props.campaign })}
           />
@@ -692,7 +703,7 @@ function InitiativeBlock(props: { node: InitiativeNode; vm: WorkspaceSidebarVM }
     <ProgressPie
       tone={progressDotTone(state())}
       progress={p}
-      label={`${title()} (${state()})`}
+      label={campaignPieLabel(title(), state())}
       testId="initiative-progress-dot"
       onOpen={() => vm.openProgress({ kind: 'initiative', initiative: props.node })}
     />
