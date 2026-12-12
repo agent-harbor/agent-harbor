@@ -1,0 +1,105 @@
+#+TITLE: Interpose converts request paths that are not UTF-8 lossily, so two names reach one entry
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-12
+  :observed_in: agent-harbor @ 2fb1cf44c
+  :area: crates/agentharborfs-interpose-shim/src/unix/mod.rs (=absolutize_path_for_daemon=), crates/agentharborfs-proto/src/messages.rs (=Request= constructors), crates/agentharborfs-daemon/src/daemon.rs (=handle_client_connection_with_options=), crates/agentharborfs-core/src/vfs.rs (=expand_branch_links_counted=)
+  :kind: design
+  :severity: medium
+  :source: agentharborfs-core three-bug task, follow-up recorded on the manager's decision (2026-12-12)
+  :END:
+
+* Observed
+
+  (read from the code) An interpose session turns a request path into a
+  =String= with =U+FFFD= in place of each sequence that is not UTF-8, at
+  three layers:
+
+  - the shim, before it builds the request: =absolutize_path_for_daemon=
+    starts from =path.to_string_lossy()=
+    (=unix/mod.rs:7334-7345@2fb1cf44c=), and =send_unlinkat_request= does
+    the same with the path it resolves against the dirfd (=:9680-9682=);
+  - the protocol: the path constructors take a =String= (=fd_open=,
+    =stat=, =rename=, =mkdir=, =unlink=, ...; =Request::unlink= at
+    =messages.rs:3522-3529@2fb1cf44c=), though the wire field is bytes
+    (=UnlinkRequest { path: Vec<u8> }=, =:1980-1982=);
+  - the daemon, which converts the wire bytes with
+    =String::from_utf8_lossy= before it calls the core. Of its 57 calls
+    (=daemon.rs@2fb1cf44c=), 47 are request paths in the handler arms of
+    =handle_client_connection_with_options= (=:5336= to =:7357=; =Unlink=
+    at =:6148=, =Rename= at =:6604= and =:6606=), 3 are request paths in
+    Windows-only helpers (=:1939=, =:1992=, =:8036=), 3 are link targets
+    (=:6124=, =:6792=, =:6821=) and 4 are no path (=:1954=, =:4975=,
+    =:5628=, =:7382=).
+
+  So =/ws/a\xff=, =/ws/a\xfe= and the UTF-8 name =/ws/a\u{FFFD}= reach
+  the core as one path. A file created under the first is found, renamed
+  and unlinked under either of the others, and a listing shows it under
+  the third, a name its creator never used. The core also asks the lower
+  layer for the converted name (=lower_stat_in_branch=,
+  =vfs.rs:1468-1473@2fb1cf44c=), so a host file named =a\xff= is not
+  found under its own name.
+
+  The core converts again in the walk that only interpose takes:
+  =expand_branch_links_counted= (=vfs.rs:4572-4675@2fb1cf44c=; it returns
+  at once outside interpose, =:4579=, and until a link node exists or the
+  lower layer's links are followed, =:4582-4585=) splits the path into
+  =to_string_lossy= names (=:4607=), looks each one up (=:4625=), and
+  after it follows a link rebuilds the path from those names
+  (=:4662-4668=). A path through a link would lose its bytes there even
+  if every layer above kept them. =branch_path_crosses_link= converts the
+  same way (=:18556=), but its caller is the WinFsp host
+  (=agentharborfs-winfsp-host/src/main.rs:1812@2fb1cf44c=), not interpose.
+
+  Severity medium: an unlink or a rename of the wrong entry loses data,
+  but only a name that is not UTF-8, in an interpose session, reaches it.
+
+* Expected
+
+  Not specified. The spec has the Linux glue pass names through ("Linux
+  just passes through assuming UTF-8") and lets the core store an
+  =OsString= (=AgentHarborFS-Snapshots-and-Branching.md:222@2fb1cf44c=,
+  § File and Directory Operations), and says nothing of a name that is
+  not UTF-8. Proposed: a POSIX file name is any bytes but =/= and NUL
+  (<https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/V1_chap03.html#tag_03_146>),
+  so one name reaches one entry, and a name the core cannot hold is
+  refused (=EINVAL=), never replaced. The FUSE host already hands the
+  core the kernel's bytes, and since =2fb1cf44c= the core resolves such a
+  component by its bytes.
+
+* Evidence
+
+  Read at =2fb1cf44c=; nothing was built or run.
+
+  #+begin_example
+  $ git show 2fb1cf44c:crates/agentharborfs-daemon/src/daemon.rs | grep -c "String::from_utf8_lossy"
+  57
+  $ git show 2fb1cf44c:crates/agentharborfs-interpose-shim/src/unix/mod.rs | sed -n 7335p
+          let raw = path.to_string_lossy().into_owned();
+  #+end_example
+
+* Suggested direction
+
+  Bytes end to end: the shim sends =CStr::to_bytes()= (made absolute as
+  an =OsStr=), the path constructors take bytes, the daemon makes a
+  =Path= with =OsStr::from_bytes=, and the link walk keeps
+  =Component::Normal= names as =OsStr=. All four change together: a
+  daemon that keeps the bytes still receives the ones the shim has
+  replaced. A test under interpose: with =a\u{FFFD}= present,
+  =unlink("a\xfe")= fails and =a\u{FFFD}= survives.
+
+* Related
+
+  - =2fb1cf44c= fix(agentharborfs-core): resolve a path component that is
+    not UTF-8 by its bytes (the FUSE side of the same question).
+  - =issues/2026-12-12-the-ffi-and-the-fuse-host-report-a-name-the-core-refuses-as-too-long.org=
+    (the errno a refused name gets).
+  - =issues/2026-12-12-in-case-insensitive-mode-two-names-that-are-not-utf-8-share-one-whiteout.org=
+    (the whiteout key converts the same way).
+  - Seen while reading, not recorded: the lower layer names host entries
+    with =to_string_lossy= (=overlay.rs:227@2fb1cf44c=), and a merged
+    listing keeps a lower entry only when its converted name stats
+    (=vfs.rs:13360-13363=, =:13464-13467@2fb1cf44c=), so a host file whose
+    name is not UTF-8 is missing from every listing, in every mode.

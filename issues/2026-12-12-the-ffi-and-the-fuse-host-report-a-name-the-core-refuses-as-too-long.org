@@ -1,0 +1,94 @@
+#+TITLE: The FFI and the FUSE host report a name the core refuses as too long
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-12
+  :observed_in: agent-harbor @ 2fb1cf44c
+  :area: crates/agentharborfs-ffi/src/c_api.rs (=fs_error_to_af_result=), crates/agentharborfs-fuse-host/src/adapter.rs (=errno_from_fs_error=), crates/agentharborfs-daemon/src/daemon.rs (=fs_error_to_errno=), crates/agentharborfs-core/src/vfs.rs
+  :spec: specs/AgentHarborFS/AgentHarborFS-FsKit-Adapter.md § Case Sensitivity and Names
+  :kind: divergence
+  :severity: low
+  :source: agentharborfs-core three-bug task, follow-up recorded on the manager's decision (2026-12-12)
+  :END:
+
+* Observed
+
+  (read from the code) The core answers =FsError::InvalidName= ("name not
+  allowed") when the last component of a path has no UTF-8 form, or is no
+  name (=file_name()= is =None= for a path ending in =..=):
+  =path.file_name().and_then(|n| n.to_str()).ok_or(FsError::InvalidName)=
+  in =copy_up_from_lower_in_branch=, =create_special_at_path=, =create=,
+  =create_in_branch=, =mknod_in_branch=, =mkdir=, =mkdir_in_branch=,
+  =copyfile=, =rename_with=, =link=, =rename_in_branch_with=,
+  =create_link_in_branch= and =link_in_branch= (=vfs.rs:2924=, =8965=,
+  =9031=, =9115=, =9246=, =12621=, =12952=, =14540=, =17059=, =17632=,
+  =18233=, =18367=, =18792@2fb1cf44c=); =symlink_in_branch= refuses a
+  target that is not UTF-8 the same way (=:18343=). A name or a path that
+  is too long is another error, =NameTooLong= (=vfs.rs:4222-4223=,
+  =:4260-4261=, =:12624-12625=, =:17027=).
+
+  The adapters translate the two differently:
+
+  #+begin_example
+  FFI        c_api.rs:552-572     InvalidName => ENAMETOOLONG (565)  NameTooLong => EINVAL (catch-all, 570)
+  FUSE host  adapter.rs:505-525   InvalidName => ENAMETOOLONG (518)  NameTooLong => EIO (catch-all, 523)
+  daemon     daemon.rs:514-576    InvalidName => EINVAL (522, 557)   NameTooLong => ENAMETOOLONG (535, 570)
+  #+end_example
+
+  The FUSE host builds a path from the name's bytes as the kernel gives
+  them (=adapter.rs:3966-3972=; =path_from_bytes=, =:1640-1642=), so on
+  Linux creating a file whose name is not UTF-8 fails "File name too
+  long" for a name of a few bytes (=create=, =:4085=; =mknod=, =:3434=);
+  =mkdir=, =rename=, =symlink= and =link= keep maps of their own and
+  answer =EIO= (=:4182=, =:4348=, =:4420=, =:4510=). The FFI refuses a
+  path that is not UTF-8 itself, with =EINVAL=, before the core sees it
+  (every C string goes through =CStr::to_str=, e.g. =af_mkdir=,
+  =c_api.rs:1249-1252=); there =InvalidName= comes only from a path that
+  ends in =..=, as =af_mkdir("/a/..")=, which answers =ENAMETOOLONG=. And
+  in the FFI the two errors are swapped: a component over NAME_MAX or a
+  path over PATH_MAX answers =EINVAL=.
+
+* Expected
+
+  "A value the core refuses (its C API takes a symlink target only as
+  UTF-8) fails with the core's error (=EINVAL=), never with an empty or
+  substituted value." (=AgentHarborFS-FsKit-Adapter.md:82@2fb1cf44c=.) The
+  by-id entry points refuse a name no entry can have with
+  =InvalidArgument= (=EINVAL=) for that reason (=a8e3e0284=; =raw_name_key=,
+  =vfs.rs:5104-5107@2fb1cf44c=), and the daemon answers =EINVAL= already.
+  =ENAMETOOLONG= is for a component over NAME_MAX or a path over PATH_MAX
+  (<https://pubs.opengroup.org/onlinepubs/9799919799/functions/open.html>).
+
+  Manager's decision (2026-12-12): the FFI keeps =ENAMETOOLONG= for
+  =InvalidName= in the agentharborfs-core three-bug task; this record
+  keeps the question for later.
+
+* Evidence
+
+  Read at =2fb1cf44c=; nothing was built or run. Neither the FFI nor the
+  FUSE host names =NameTooLong=:
+
+  #+begin_example
+  $ git grep -n "InvalidName\|NameTooLong" 2fb1cf44c -- crates/agentharborfs-ffi/src crates/agentharborfs-fuse-host/src/adapter.rs
+  2fb1cf44c:crates/agentharborfs-ffi/src/c_api.rs:82:    AfErrNameTooLong = 63, // ENAMETOOLONG
+  2fb1cf44c:crates/agentharborfs-ffi/src/c_api.rs:565:        agentharborfs_core::FsError::InvalidName => AfResult::AfErrNameTooLong,
+  2fb1cf44c:crates/agentharborfs-fuse-host/src/adapter.rs:518:        FsError::InvalidName => ENAMETOOLONG,
+  #+end_example
+
+* Suggested direction
+
+  One mapping from =FsError= to errno, in the core, used by the FFI, the
+  FUSE host and the daemon, with =InvalidName= to =EINVAL= and
+  =NameTooLong= to =ENAMETOOLONG=; the FUSE operations that keep a map of
+  their own fall back to it instead of =EIO=. A test per adapter: a name
+  that is not UTF-8 answers =EINVAL=, a name of 256 bytes =ENAMETOOLONG=.
+
+* Related
+
+  - =a8e3e0284= fix(agentharborfs-core): key a name that is not UTF-8
+    where no UTF-8 name is (its refusals answer =InvalidArgument=).
+  - =2fb1cf44c= fix(agentharborfs-core): resolve a path component that is
+    not UTF-8 by its bytes (a FUSE lookup reaches such a name).
+  - =issues/2026-12-12-interpose-converts-request-paths-that-are-not-utf-8-lossily-so-two-names-reach-one-entry.org=
+    (under interpose such a name is converted before the core sees it).

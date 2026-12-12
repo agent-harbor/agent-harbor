@@ -1,0 +1,91 @@
+#+TITLE: Discarding a branch never gives its device blocks back, though the spec says discard frees them
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-12
+  :observed_in: agent-harbor @ 2fb1cf44c
+  :area: crates/agentharborfs-core/src/device_allocator.rs (=DeviceAllocatorBackend::discard_branch_segments=, =DeviceAllocator::create_segment=, =clone_cow=, =refcounts=)
+  :spec: specs/AgentHarborFS/AgentHarborFS-Backing-Storage-Lifecycle.md § FSKit (macOS) — NILFS-Inspired Device Allocator (DeviceAllocator — unified allocator; Snapshot / Branch Lifecycle)
+  :kind: divergence
+  :severity: low
+  :source: agentharborfs-core three-bug task, follow-up recorded on the manager's decision (2026-12-12)
+  :END:
+
+* Observed
+
+  (read from the code) =discard_branch_segments= drops the branch's active
+  segment and marks every segment the branch owns =frozen=, and does
+  nothing else (=device_allocator.rs:333-344@2fb1cf44c=). A new segment is
+  carved only from the unreserved tail of the pool segment (=POOL_SEGMENT=,
+  index 0; =device_allocator.rs:384-402@2fb1cf44c=), so the blocks of a
+  discarded branch are never handed out again. The base =f195b080e= was
+  no different: discard marked the segments frozen under the comment "Mark
+  as dead; space can be reused by new segments", while =create_segment=
+  carved at =next_segment_offset=, which only grew
+  (=device_allocator.rs:306-315@f195b080e=, =:340-357@f195b080e=).
+
+  The blocks cannot simply be reused, because another branch may still
+  read them: =clone_cow= makes a =ContentDescriptor::Cow { base, .. }= over
+  the old content (=device_allocator.rs:676-700@2fb1cf44c=), and
+  =resolve_extents_recursive= reads a range the clone has not overridden
+  from the base's extents (=:436-437=). Nothing records whether a base is
+  still read. =refcounts= is set to 1 by =allocate= and =clone_cow= and
+  raised for a clone's base, but never lowered, and nothing decides
+  anything by it (§ Evidence); no entry of =contents= is ever removed; and
+  =StorageBackend= has no method that releases content
+  (=storage.rs:55-186@2fb1cf44c=).
+
+  So once branches have segments of their own (nothing creates one today,
+  see Related), every segment leaves the pool for good, and branch churn on
+  a long-lived device ends in =NoSpace= from =create_segment=, though the
+  discarded branches hold no live data. Severity low: no production code
+  calls =discard_branch_segments= or =create_segment=, and no flow in the
+  repository leaves the device allocator behind a mounted volume, so
+  nothing in use depends on it today.
+
+* Expected
+
+  The spec lists "=discard_branch_segments(branch_id)= → bulk reclaim
+  (branch delete)" (=AgentHarborFS-Backing-Storage-Lifecycle.md:183@2fb1cf44c=)
+  and "*Branch discard* = =discard_branch_segments= frees all segments
+  owned by the branch" (=:212=), and omits the segment usage file because
+  "bulk discard eliminates per-segment liveness tracking" (=:76=).
+
+  The spec stays as written until its owner decides between reclaim that
+  knows which discarded blocks a surviving =Cow= base still reads, and
+  amending the spec to say that discard frees nothing.
+
+* Evidence
+
+  Read at =2fb1cf44c= and =f195b080e=; nothing was built or run.
+
+  #+begin_example
+  $ git show 2fb1cf44c:crates/agentharborfs-core/src/device_allocator.rs | grep -n "refcounts\|rc += 1\|rc -= 1"
+  227:    refcounts: HashMap<ContentId, usize>,
+  259:            refcounts: HashMap::new(),
+  539:        alloc.refcounts.insert(id, 1);
+  692:        alloc.refcounts.insert(new_id, 1);
+  695:        if let Some(rc) = alloc.refcounts.get_mut(&base) {
+  696:            *rc += 1;
+  #+end_example
+
+* Suggested direction
+
+  - Reclaim by liveness: count, per segment, the live contents whose
+    extents lie in it, a =Cow= base counting while a clone reads it. That
+    needs a release path (=StorageBackend= gains one, and the core calls it
+    when a stream's last reference goes); a discarded segment whose count
+    reaches zero goes to a free list that =create_segment= carves from
+    before the pool.
+  - Or amend the spec: discard only stops writes, and the space comes back
+    when the device is recreated.
+
+* Related
+
+  - =cd23586c6= fix(agentharborfs-core): never hand two branches the same
+    device blocks (made =create_segment= carve from the pool's tail, and
+    took the reuse promise out of the discard comment).
+  - =issues/2026-12-12-nothing-creates-a-branchs-device-segment-so-an-offloaded-fskit-write-in-any-branch-but-the-default-fails-einval.org=
+    (the same component: no production code creates, freezes or discards
+    a segment).

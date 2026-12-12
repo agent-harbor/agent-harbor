@@ -1,0 +1,96 @@
+#+TITLE: Nothing creates a branch's device segment, so an offloaded FSKit write in any branch but the default fails EINVAL
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-12
+  :observed_in: agent-harbor @ 2fb1cf44c
+  :area: crates/agentharborfs-core/src/device_allocator.rs (=create_segment=, =freeze_segment=, =reserve_in_branch=, =blockmap_write=, the =StorageBackend= impl), crates/agentharborfs-core/src/vfs.rs (=FsCore::blockmap_file=), crates/agentharborfs-ffi/src/c_api.rs (=af_blockmap_file=, =af_init_device_allocator=), adapters/macos/xcode/AgentHarborFSKitExtension/AgentHarborFSKitExtension/AgentHarborFsVolume.swift (=AgentHarborFsVolumeOffloaded.blockmapFile=)
+  :spec: specs/AgentHarborFS/AgentHarborFS-Backing-Storage-Lifecycle.md § FSKit (macOS) — NILFS-Inspired Device Allocator (Write Path; Snapshot / Branch Lifecycle)
+  :kind: divergence
+  :severity: low
+  :source: agentharborfs-core three-bug task, follow-up recorded on the manager's decision (2026-12-12)
+  :END:
+
+* Observed
+
+  (read from the code) Only the default branch has a device segment: the
+  pool, which =DeviceAllocatorBackend::new= lays over the whole device
+  (=device_allocator.rs:265-276@2fb1cf44c=). No production code calls
+  =create_segment=, =freeze_segment= or =discard_branch_segments=; their
+  only callers are the module's tests (§ Evidence).
+
+  The offloaded FSKit volume takes the branch from the item's path
+  (=/branches/<16 hex>/...=, =parseBranchPath=,
+  =AgentHarborFsVolume.swift:2394-2410@2fb1cf44c=) and passes it to
+  =af_blockmap_file= (=:2438=; =c_api.rs:2575-2635@2fb1cf44c=).
+  =FsCore::blockmap_file= clones a clean stream for a write (=clone_cow=,
+  =vfs.rs:15054-15058@2fb1cf44c=) and hands the branch to the device
+  allocator (=:15069-15075=), whose =blockmap_write= reserves any range no
+  extent of the file covers in that branch's segment, for an owned file
+  as for a clone (=device_allocator.rs:460-461=, =:483-484=).
+  =reserve_in_branch= answers =InvalidArgument= for a branch with no
+  segment (=:360-361=), which the FFI and the extension report as =EINVAL=
+  (=c_api.rs:558=, =AgentHarborFsVolume.swift:283-284=). So the first
+  write to a new range of a file under =/branches/<id>/=, for any branch
+  but the default, fails =EINVAL=: a file made in the branch as well as a
+  file the branch shares with a snapshot.
+
+  Two more parts of the spec's lifecycle are missing. Nothing freezes a
+  segment on a snapshot. And =allocate=, =write= and =truncate= reserve in
+  the default branch's segment whatever branch the file is in
+  (=device_allocator.rs:520=, =:555=, =:618=), so a copy-up or a truncate
+  in a branch takes pool blocks that the branch's segments never hold.
+
+  Severity low. =af_init_device_allocator= runs whenever the extension
+  loads a block device without the InMemory marker
+  (=AgentHarborFsUnary.swift:134-147@2fb1cf44c=), which a comment calls
+  "the production path" (=:98-101=), but no flow in the repository keeps
+  it: =ah='s FSKit mounts write the marker unless =use_bump_allocator= is
+  set (=crates/agentharborfs/src/modes/fskit.rs:946-953@2fb1cf44c=, default
+  =false= at =crates/agentharborfs/src/config.rs:104=), and a mount that
+  sets it is switched to the BumpAllocator by the =user.afs.backstore=
+  xattr (=modes/fskit.rs:1002-1018=), as is the BumpAllocator test mount
+  (=scripts/create-test-filesystems.sh:431-447@2fb1cf44c=); =blockmap_file=
+  then takes its non-device path. Only an unmarked image mounted without
+  =ah system configure-fskit-backstore= keeps the device allocator.
+
+* Expected
+
+  The spec's write path ends "else: allocate_extent in branch's
+  BumpSegment" (=AgentHarborFS-Backing-Storage-Lifecycle.md:201@2fb1cf44c=).
+  Its lifecycle: "*Snapshot* = freeze active =BumpSegment=" and "*First
+  write in branch* = create =Cow= override with new extent at the branch's
+  bump pointer" (=:209=, =:211=); its device diagram has "seg1: branch A
+  active" beside "seg2: branch B active" (=:106-107=).
+
+* Evidence
+
+  Read at =2fb1cf44c=; nothing was built or run.
+
+  #+begin_example
+  $ git grep -n "create_segment\|freeze_segment\|discard_branch_segments" 2fb1cf44c -- . ':!crates/agentharborfs-core/src/device_allocator.rs'
+  2fb1cf44c:specs/AgentHarborFS/AgentHarborFS-Backing-Storage-Lifecycle.md:182:- `freeze_segment(branch_id)` → marks segment read-only (snapshot)
+  2fb1cf44c:specs/AgentHarborFS/AgentHarborFS-Backing-Storage-Lifecycle.md:183:- `discard_branch_segments(branch_id)` → bulk reclaim (branch delete)
+  2fb1cf44c:specs/AgentHarborFS/AgentHarborFS-Backing-Storage-Lifecycle.md:212:4. **Branch discard** = `discard_branch_segments` frees all segments owned by the branch.
+  #+end_example
+
+  Inside =device_allocator.rs= they are called only from =mod tests=
+  (which starts at line 780): lines 980, 1002, 1038, 1041, 1068 and 1072.
+
+* Suggested direction
+
+  Give a branch a segment when the core creates the branch (or on its
+  first reservation), freeze the active segment on a snapshot and open a
+  new one for the writes after it, and pass the file's branch to the
+  =StorageBackend= calls that reserve. Each needs the core to tell the
+  storage backend about branch and snapshot events, which it does not do
+  today. While no flow keeps the device allocator, the comments that call
+  it the production path could say so instead.
+
+* Related
+
+  - =issues/2026-12-12-discarding-a-branch-never-gives-its-device-blocks-back-though-the-spec-says-discard-frees-them.org=
+    (the same component: a discarded segment is never reclaimed).
+  - =cd23586c6= fix(agentharborfs-core): never hand two branches the same
+    device blocks; its tests create the branches' segments by hand.
