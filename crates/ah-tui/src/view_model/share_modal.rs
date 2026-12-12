@@ -447,7 +447,8 @@ impl ShareModalViewModel {
                 if self.scope == ShareScope::AnyoneWithLink && !self.confirm_anyone {
                     self.confirm_anyone = true;
                     self.status = Some(tr(&t!(
-                        "Anyone with the link can open this session — press Enter again to confirm"
+                        "Anyone with the link can open this session — press {$key} again to confirm",
+                        key = "Enter"
                     )));
                     return None;
                 }
