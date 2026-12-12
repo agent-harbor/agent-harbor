@@ -11,6 +11,7 @@
 import { For, Show } from 'solid-js';
 
 import { format, t, tn, verbatim, type Msg } from '@agent-harbor/webui-shared/l10n';
+import { formatDecimal } from '~/lib/voice/number-format';
 import { CallPanel } from '~/components/call/CallPanel';
 import { IncomingCall } from '~/components/call/IncomingCall';
 import type { CallDemoWarming } from '~/lib/voice/call-demo-client';
@@ -40,7 +41,7 @@ function pagesOpenText(count: number): Msg {
 function warmingText(warming: CallDemoWarming): Msg {
   if (warming.state === 'preparing') return t`Preparing the call: warming the voice…`;
   if (warming.state === 'ready') {
-    const secs = (warming.secs ?? 0).toFixed(1);
+    const secs = formatDecimal(warming.secs ?? 0, 1);
     return t({ comment: 'secs: seconds it took' })`The call is ready (prepared in ${secs} s).`;
   }
   const error = warming.error ?? format(t`unknown error`);
@@ -51,7 +52,7 @@ function warmingText(warming: CallDemoWarming): Msg {
 function openingText(warming: CallDemoWarming): string {
   if (warming.opening === 'preparing') return ` ${format(t`Making the opening…`)}`;
   if (warming.opening === 'ready') {
-    const secs = (warming.opening_secs ?? 0).toFixed(1);
+    const secs = formatDecimal(warming.opening_secs ?? 0, 1);
     return ` ${format(t({ comment: 'secs: seconds it took' })`Its opening is ready (made in ${secs} s).`)}`;
   }
   if (warming.opening === 'failed')
