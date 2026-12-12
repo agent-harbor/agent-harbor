@@ -241,6 +241,8 @@ async fn run_case(case: &str) {
         "goose_store_value" => goose_store_value_case().await,
         "zed_store_value" => zed_store_value_case(),
         "agy_store_value" => agy_store_value_case().await,
+        "agy_overlay_line" => agy_overlay_line_case(),
+        "cursor_store_value" => cursor_store_value_case(),
         "agy_protobuf_file" => agy_protobuf_file_case(),
         "copilot_chat_files" => copilot_chat_files_case(),
         "zed_text_thread_file" => zed_text_thread_file_case(),
@@ -1303,6 +1305,115 @@ async fn agy_store_value_case() {
     assert_subsequence(&control, &hostile);
 }
 
+/// An AntiGravity transcript (`transcript_full.jsonl`) whose second line is
+/// a gibibyte of NULs, sparse, between two steps: the overlay frames it as a
+/// session watcher frames a session, so the line is skipped past the
+/// per-line maximum, unheld, and the read stops at the per-session budget,
+/// before the step after it. The step before it is filled.
+fn agy_overlay_line_case() {
+    use std::io::{Seek as _, SeekFrom};
+
+    use crate::agy_session::overlay::TranscriptOverlay;
+
+    let dir = TempDir::new().expect("temp dir");
+    let path = dir.path().join("transcript_full.jsonl");
+    let mut file = std::fs::File::create(&path).expect("create the transcript");
+    let before = json!({"step_index": 1, "type": "USER_INPUT", "content": "hello before"});
+    writeln!(file, "{before}").expect("write the first step");
+    let end = file.metadata().expect("the transcript's metadata").len();
+    file.set_len(end + GIB).expect("extend the transcript by a sparse gibibyte");
+    file.seek(SeekFrom::End(0)).expect("seek to the transcript's end");
+    let after = json!({"step_index": 2, "type": "USER_INPUT", "content": "after the hostile line"});
+    writeln!(file, "\n{after}").expect("write the last step");
+    drop(file);
+
+    let reader = std::io::BufReader::new(std::fs::File::open(&path).expect("open the transcript"));
+    let overlay = TranscriptOverlay::from_reader("transcript_full.jsonl", reader);
+    assert_memory_bounded("after folding the transcript");
+    let steps: Vec<u64> = overlay.records_from(0).iter().map(|record| record.step_index).collect();
+    note!("steps filled from the transcript: {steps:?}");
+    assert_eq!(
+        steps,
+        vec![1],
+        "the step before the hostile line is filled; the one past the read budget is not"
+    );
+}
+
+/// A Cursor `cursor-agent` store (`store.db`) under `root` holding a
+/// one-message conversation and, when `hostile`, a blob of
+/// [`HOSTILE_VALUE_BYTES`] that no checkpoint references, which a complete
+/// read scans for unreferenced messages.
+fn write_cursor_store(root: &Path, hostile: bool) -> PathBuf {
+    use crate::cursor_session::cli_store::fixture::write_store;
+    use crate::cursor_session::conversation::fixture::{State, blob, json_blob};
+
+    let message = json_blob(&json!({"role": "user", "content": "hello before"}));
+    let state = blob(
+        State {
+            prompt: vec![&message],
+            ..State::default()
+        }
+        .encode(),
+    );
+    let path = write_store(
+        &root.join("chats"),
+        "/work",
+        "conv",
+        &[&message, &state],
+        Some(&state),
+        json!({}),
+    );
+    if hostile {
+        let conn = rusqlite::Connection::open(&path).expect("open the store");
+        // The fixture leaves the store in WAL mode, folded; a rollback
+        // journal writes the hostile value into the main file, page by page.
+        conn.query_row("PRAGMA journal_mode=DELETE", [], |_| Ok(()))
+            .expect("leave WAL mode");
+        conn.execute(
+            "INSERT INTO blobs (id, data) VALUES ('ff681ff681ff681f', zeroblob(?1))",
+            [HOSTILE_VALUE_BYTES],
+        )
+        .expect("insert the hostile blob");
+    }
+    path
+}
+
+/// A Cursor store with an unreferenced blob of 640 MiB: a complete read
+/// measures it and does not render it, and the conversation renders as
+/// without it.
+fn cursor_store_value_case() {
+    use crate::cursor_session::cli_store::{CliReadMode, CliStoreRead, read_cli_store};
+
+    let messages = |read: &CliStoreRead| -> Vec<serde_json::Value> {
+        read.records
+            .iter()
+            .map(|record| serde_json::from_str(&record.json).expect("a record is JSON"))
+            .filter(|record: &serde_json::Value| record["type"] == "message")
+            .collect()
+    };
+    let dir = TempDir::new().expect("temp dir");
+    let control = read_cli_store(
+        &write_cursor_store(&dir.path().join("control"), false),
+        CliReadMode::Complete,
+    )
+    .expect("the control store reads");
+    let control = messages(&control);
+    note!("control: {control:?}");
+    assert!(!control.is_empty(), "the control renders its message");
+
+    let hostile_path = write_cursor_store(&dir.path().join("hostile"), true);
+    assert_memory_bounded("after writing the hostile store");
+    let hostile = read_cli_store(&hostile_path, CliReadMode::Complete);
+    // Memory first: a reader that loads the hostile blob fails here.
+    assert_memory_bounded("after reading the hostile store");
+    let hostile = messages(&hostile.expect("the hostile store reads"));
+    note!("hostile: {hostile:?}");
+    assert_eq!(
+        hostile, control,
+        "the conversation renders as without the hostile blob"
+    );
+}
+
 /// A sparse file of more than a gibibyte at `path`, read by nothing here.
 fn write_sparse_gibibyte(path: &Path) {
     create_parent(path);
@@ -1446,6 +1557,20 @@ async fn fifo_and_symlink_case() {
 #[serial_test::parallel(env)]
 fn opencode_store_value_of_640_mib_is_not_read() {
     run_in_child("opencode_store_value");
+}
+
+/// An AntiGravity transcript with a line of a gibibyte.
+#[test]
+#[serial_test::parallel(env)]
+fn agy_overlay_line_of_a_gibibyte_is_not_held() {
+    run_in_child("agy_overlay_line");
+}
+
+/// A Cursor store with an unreferenced blob of 640 MiB.
+#[test]
+#[serial_test::parallel(env)]
+fn cursor_store_value_of_640_mib_is_not_read() {
+    run_in_child("cursor_store_value");
 }
 
 /// An OpenCode 1.1.x storage tree with a part file of a gibibyte.
