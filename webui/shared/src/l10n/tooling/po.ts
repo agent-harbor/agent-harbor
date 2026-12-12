@@ -15,7 +15,7 @@
  * Build-time only (the Vite plugin, the extractor and the checker).
  */
 
-import { idKey, literalKey, spell } from './keys';
+import { idKey, literalKey, pluralKey, spell } from './keys';
 
 /** One PO entry. */
 export type PoEntry = {
@@ -129,15 +129,38 @@ export function parsePo(text: string, name = 'catalog'): PoEntry[] {
   return entries;
 }
 
-/** The catalog ID of an entry: the typed ID after `id:`, else the literal's `t-` spelling. */
-export function catalogId(entry: Pick<PoEntry, 'ctx' | 'id'>): string {
-  if (entry.ctx?.startsWith('id:')) return entry.ctx.slice(3);
-  return spell(literalKey(entry.ctx, entry.id));
+/**
+ * The `tn(…)` message the transform writes (transform.ts), read back: a
+ * plural literal is keyed by its count name, singular and plural (spec
+ * § Message API, Keys), not by its whole text, so its PO entry's `msgid` is
+ * parsed to recover them.
+ */
+const PLURAL_SOURCE =
+  /^\.local \$__n = \{\$([A-Za-z_][\w-]*) :number\}\n\.match \$__n\none \{\{([\s\S]*?)\}\}\n\* \{\{([\s\S]*)\}\}$/;
+
+/** A plural literal's key inputs, or undefined for any other message. */
+export function pluralParts(
+  source: string,
+): { count: string; singular: string; plural: string } | undefined {
+  const match = PLURAL_SOURCE.exec(source);
+  if (!match) return undefined;
+  const [, count = '', singular = '', plural = ''] = match;
+  return { count, singular, plural };
 }
 
 /** The key of an entry (spec § Message API, Keys). */
 export function entryKey(entry: Pick<PoEntry, 'ctx' | 'id'>): bigint {
-  return entry.ctx?.startsWith('id:') ? idKey(entry.ctx.slice(3)) : literalKey(entry.ctx, entry.id);
+  if (entry.ctx?.startsWith('id:')) return idKey(entry.ctx.slice(3));
+  const plural = pluralParts(entry.id);
+  return plural
+    ? pluralKey(entry.ctx, plural.count, plural.singular, plural.plural)
+    : literalKey(entry.ctx, entry.id);
+}
+
+/** The catalog ID of an entry: the typed ID after `id:`, else the literal's `t-` spelling. */
+export function catalogId(entry: Pick<PoEntry, 'ctx' | 'id'>): string {
+  if (entry.ctx?.startsWith('id:')) return entry.ctx.slice(3);
+  return spell(entryKey(entry));
 }
 
 /**
@@ -152,6 +175,22 @@ export function compilePo(entries: readonly PoEntry[]): Record<string, string> {
     out[catalogId(entry)] = entry.str;
   }
   return out;
+}
+
+/**
+ * An entry whose message is gone from the template, kept as PO's obsolete
+ * `#~` lines so its translation is not lost (gettext's msgmerge does the same).
+ */
+export function obsoleteEntry(entry: PoEntry): PoEntry {
+  const lines: string[] = [];
+  const add = (keyword: string, value: string) =>
+    quote(value)
+      .split('\n')
+      .forEach((line, i) => lines.push(i === 0 ? `#~ ${keyword} ${line}` : `#~ ${line}`));
+  if (entry.ctx !== undefined) add('msgctxt', entry.ctx);
+  add('msgid', entry.id);
+  add('msgstr', entry.str);
+  return { id: entry.id, str: entry.str, flags: [], comments: [], references: [], obsolete: lines };
 }
 
 function quote(value: string): string {
