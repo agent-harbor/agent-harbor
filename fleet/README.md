@@ -130,6 +130,9 @@ slirp4netns.
 
 ### How to land it
 
+The patch lands together with the branch that carries it, which also
+carries SEC-464: that alone already turns the row red.
+
 1. `git apply fleet/ah-sandbox-brokered-row.patch`
 2. On a host with slirp4netns, run, in the dev shell:
    `just test-rust-package ah-sandbox e2e_linux_local_spec_fields_enforced_inside_sandbox`

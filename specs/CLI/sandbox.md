@@ -1,4 +1,4 @@
-<!-- cspell:words nsdelegate -->
+<!-- cspell:words nsdelegate libslirp -->
 
 # AH CLI: Sandbox Execution
 
