@@ -487,9 +487,9 @@ impl RequestShieldRuntime {
     /// closed on a body it cannot fully scan whatever its mode: a body over
     /// [`MAX_SHIELD_INPUT_BYTES`], one that is not JSON, or one nested deeper
     /// than the walk's bound is blocked, never forwarded unscanned. The
-    /// runtime's [`Self::mode`] becomes `strict` too, so the MITM's own
-    /// strict-only gates (an undecompressible or unrecompressible body) also
-    /// block, whichever caller built the runtime.
+    /// runtime's [`Self::mode`] becomes `strict` too, whichever caller built
+    /// the runtime. (A content-coded body the MITM cannot decode is blocked
+    /// in every mode, by the MITM before it reaches this runtime.)
     pub fn with_department_patterns(mut self, patterns: Vec<ShieldPattern>) -> Self {
         if !patterns.is_empty() {
             self.mode = SecretShieldMode::Strict;
