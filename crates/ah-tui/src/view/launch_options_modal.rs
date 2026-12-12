@@ -231,7 +231,12 @@ fn get_renderable_options(config: &AdvancedLaunchOptions) -> Vec<RenderableOptio
     });
     options.push(RenderableOption {
         label: "Sandbox Profile",
-        value: config.sandbox_profile.clone(),
+        // An empty profile defers to the configured profile (audit #486).
+        value: if config.sandbox_profile.is_empty() {
+            "default".to_string()
+        } else {
+            config.sandbox_profile.clone()
+        },
         is_header: false,
         indent: 1,
     });

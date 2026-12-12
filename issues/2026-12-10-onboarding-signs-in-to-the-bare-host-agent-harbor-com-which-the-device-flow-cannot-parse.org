@@ -1,0 +1,116 @@
+#+TITLE: With no =remote-server= configured, both onboarding wizards sign in to the bare host =agent-harbor.com=, which the device flow cannot parse, so the default sign-in fails
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f0
+  :area: crates/ah-cli/src/onboard/backend.rs (=DEFAULT_SERVER=, =resolved_server=, =start_sign_in=), crates/ah-cli/src/onboard/wizard.rs (=spawn_sign_in=), crates/ah-cli/src/login/device_flow.rs (=run_device_flow=), electron-app/src/main/onboarding-wizard/fleet-steps.ts (=DEFAULT_SERVER=)
+  :spec: specs/User-Onboarding.md § Step 1 Behavior, § Data Structures (=PlatformConnectionStatus.server=), § GUI Step 2
+  :kind: divergence
+  :severity: high
+  :source: audit-ah-top-10, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The onboarding backend's default platform server is a bare host name
+  (=crates/ah-cli/src/onboard/backend.rs:41@3ea0520f0=):
+
+  #+begin_example
+  const DEFAULT_SERVER: &str = "agent-harbor.com";
+  #+end_example
+
+  =resolved_server= returns it whenever the configuration has no
+  =remote-server= (=backend.rs:116-124@3ea0520f0=); the configuration schema
+  gives =remote-server= no default. =detect_platform_connection= puts it in
+  =PlatformConnectionStatus.server= (=backend.rs:564-573=), and both wizards
+  sign in to that string as it is:
+
+  - TUI: the connect step's "Sign in" calls =spawn_sign_in= with
+    =state.connection.server= (=crates/ah-cli/src/onboard/wizard.rs:1744-1753@3ea0520f0=),
+    which calls =crate::login::sign_in(&server, ...)= (=wizard.rs:1639-1640=).
+  - REST: =POST /api/onboard/sign-in= without a =server=, or with the GUI's
+    default (=connection()?.server ?? DEFAULT_SERVER=, both ="agent-harbor.com"=,
+    =electron-app/src/renderer/onboarding/connect-account-screen.tsx:50=,
+    =electron-app/src/main/onboarding-wizard/fleet-steps.ts:19@3ea0520f0=),
+    reaches =start_sign_in=, which spawns the same =sign_in=
+    (=backend.rs:495-530=).
+
+  =sign_in= finds no stored session for that string and runs the device grant,
+  whose first line is =RestClient::from_url(base_url, ...)=
+  (=crates/ah-cli/src/login/device_flow.rs:151@3ea0520f0=), i.e.
+  =Url::parse("agent-harbor.com")= (=crates/ah-rest-client/src/client.rs:636=).
+  A string without a scheme does not parse ("relative URL without a base").
+  Nothing between the wizard and the parse adds a scheme or resolves the
+  string the way =ah login= does (=resolve_server_entry_from=,
+  =crates/ah-cli/src/login/mod.rs:660-700=, which also treats a non-URL as a
+  =[servers]= catalog name).
+
+  Result on a fresh install, which has no =remote-server=:
+  - TUI: "Sign-in did not complete: device authorization flow failed: relative
+    URL without a base", immediately. Only "Use a different server" with a typed
+    =https://...= URL can sign in.
+  - GUI: the spawned task returns on the error without reporting it
+    (=backend.rs:523-534=), the handler waits 30 s for a prompt and then fails
+    with "the server did not issue a device code within 30s", which
+    =sign_in= turns into HTTP 500
+    (=crates/ah-rest-server/src/handlers/onboard.rs:644-647=). The wizard shows
+    "Failed to start sign-in: Internal Server Error".
+
+  Every sign-in test sets =AH_REMOTE_SERVER= to the test server
+  (=crates/ah-cli/tests/onboard_wizard_e2e.rs:532,649,1030=,
+  =electron-app/tests/e2e/onboarding-fleet-connect.spec.ts:146=,
+  =electron-app/tests/e2e/onboarding-login-first.spec.ts:423=), so the default
+  is never exercised.
+
+* Expected
+
+  =specs/User-Onboarding.md:751-754@3ea0520f0= (Step 1 Behavior): "Defaults to the
+  hosted control plane at =https://agent-harbor.com= (or the configured
+  =remote-server= if one is already set). "Use a different server…" prompts for
+  a URL or =[servers.<name>]= catalog entry".
+
+  =specs/User-Onboarding.md:755-759@3ea0520f0=: ""Sign in / create an account"
+  runs the shared =ah login= flow ... the OAuth 2.0 Device Authorization Grant
+  ... or API-key session exchange when targeting an OSS single-user server with
+  a configured API key." The wizard calls =login::sign_in= directly, past
+  =ah login='s =resolve_login_target= (=crates/ah-cli/src/login/mod.rs:711-718=),
+  so it neither resolves a catalog name nor exchanges a catalog entry's API key
+  (=login/api_key.rs=, =exchange_api_key_for_session=); it only ever runs the
+  device grant on the raw string.
+
+  =specs/User-Onboarding.md:299@3ea0520f0=: =server: String, // Resolved server
+  URL (default: agent-harbor.com)=, and the status example
+  =specs/User-Onboarding.md:409@3ea0520f0=: ="server": "https://agent-harbor.com"=.
+
+  =specs/User-Onboarding.md:495@3ea0520f0= (=POST /api/onboard/sign-in=):
+  ="server": "https://agent-harbor.com", // optional; defaults to the hosted platform=.
+
+* Evidence
+
+  Found by reading code at 3ea0520f0; nothing was run.
+
+  - Code read: the call chain above. =rg -n '"remote-server"' crates/config-core/src=
+    shows no schema default.
+  - Inferred from code, not measured.
+
+* Related
+
+  - issues/2026-12-10-the-onboarding-sign-in-and-modes-rest-examples-describe-bodies-the-server-does-not-take-or-send.org (the sign-in endpoint's contract)
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Reproduction: in a fresh home with no =remote-server= and no =AH_REMOTE_SERVER=, run =ah onboard= and
+  choose "Sign in": the step fails at once with the parse error. For the GUI: =curl -X POST -H
+  'Content-Type: application/json' -d '{}' http://127.0.0.1:<port>/api/onboard/sign-in= answers 500
+  after about 30 s.
+
+  Test idea: an onboarding test with no server configured that asserts the
+  sign-in reaches =https://agent-harbor.com= (a stub resolver or a recorded
+  first request), or at least that the default server string is an absolute
+  =https= URL. The same resolution should accept a =[servers.<name>]= name, as
+  the spec's "Use a different server…" promises; today a typed name fails the
+  same way.

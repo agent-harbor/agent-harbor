@@ -1,0 +1,25 @@
+#+TITLE: The pty route's 503 too_many_watchers carries no Retry-After, which API.md's backpressure rule asks for
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 84784f626da0 (ICH1, ask-user lane)
+  :area: =crates/ah-rest-server/src/handlers/session_commands.rs=; =specs/REST-Service/API.md= (Commands Handed to a Person; the general backpressure rule)
+  :END:
+
+* Observed
+
+  =GET /api/v1/sessions/{id}/commands/{commandId}/pty= over the per-session watch
+  limit (=MAX_TERMINAL_WATCHES=, 16) answers =503= with ={code: too_many_watchers,
+  message}= and no =Retry-After= header. API.md's general rule says backpressure
+  "answers =503= with =Retry-After=".
+
+* Expected
+
+  Either a =Retry-After= (a watch slot opens within one keep-alive, 5 s, of another
+  stream ending), or a spec note that this =503= deliberately has none.
+
+* Evidence
+
+  - =grep -n 'too_many_watchers' crates/ah-rest-server/src/handlers/session_commands.rs=
+  - =grep -n 'Retry-After' specs/REST-Service/API.md= (line ~245).

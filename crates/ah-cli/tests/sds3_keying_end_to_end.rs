@@ -26,7 +26,7 @@
 //!    endpoint from it, and settles the session there when the agent exits.
 //! 3. **A sandboxed agent's hooks.** The stand-in agent runs in that sandbox
 //!    and, marked as sandboxed by it (`AH_AGENT_SANDBOX=1`), runs the real
-//!    `ah agent monitor` (which reads the event the test queued for its
+//!    `ah agent notifications` (which reads the event the test queued for its
 //!    session through the launch's monitor endpoint, outside the sandbox) and
 //!    the real `ah agent notification-hook` (which has no endpoint and no
 //!    daemon route there, and does nothing rather than open the file). It

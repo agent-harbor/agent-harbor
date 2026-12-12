@@ -2,7 +2,8 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
+  :resolved: 2026-12-08
   :recorded: 2026-12-07
   :observed_in: agent-harbor sup-core-m4-rehydrate (cut from agents e3d7f3c605), test_session_supervision_adopted_runner_pauses_and_resumes (crates/ah-cli/tests/session_supervision_daemon_loss.rs, ignored)
   :area: crates/ah-rest-server/src/executor.rs (TaskExecutor::pause_task, pause_session_core, resume), crates/ah-tui/src/passthrough_control_bridge.rs
@@ -39,3 +40,43 @@
   pause for sessions whose recorder cannot take it. Then
   =test_session_supervision_adopted_runner_pauses_and_resumes= is un-ignored
   and passes, and the M4 deliverable can be checked.
+
+* Resolution (2026-12-08, M4 pause; proposed, pending review)
+
+  The operator decided the mechanism on 2026-12-08:
+  =specs/Agent-Session-Supervision.md= §4, "Pausing and resuming a
+  daemon-launched session". A pause freezes the session's own cgroup (§3.4,
+  cgroup v2 =cgroup.freeze=) and is answered =paused= only once the kernel
+  reports =frozen 1=; a resume thaws it and is answered =running= once it
+  reports =frozen 0=; nothing outside the session cgroup is touched; a
+  session without a session cgroup is refused, its state unchanged.
+
+  Implemented:
+
+  - =SessionContainer::freeze_session= / =thaw_session= / =session_frozen=
+    (=crates/ah-proc-contain/src/linux/session.rs=): the freeze waits for
+    =frozen 1= with a bound and undoes a freeze the kernel did not confirm.
+  - =ah_session_supervision::session_pause= (Linux): =pausable_execution=
+    reads the runner manifest the obligation names (owner-only, same session
+    and current epoch) and takes its recorded execution, or refuses with the
+    runner's own reason for having no session cgroup;
+    =ExecutionContainmentRecord::freeze_session= / =thaw_session= require the
+    recorded root running in its session cgroup in this boot, and write only
+    through =SessionContainer::reattach_cgroup= (the fence's path checks).
+  - =crates/ah-rest-server/src/executor/session_freeze.rs=: a session with an
+    open, managed obligation is paused (=pause_session_core=, so also the
+    spool-pressure pause hook) and resumed (=TaskExecutor::resume_task=) by
+    the freeze; otherwise =SessionControlRefused= ("session <id> cannot be
+    paused: ..."). Other sessions keep the runtime-controller path. The task
+    lifecycle fan-out restores the status its transitional write replaced
+    when a session refuses, and answers 409 when every session refused.
+
+  Tests: =test_session_supervision_adopted_runner_pauses_and_resumes=
+  (un-ignored), =test_session_supervision_pause_without_session_cgroup_is_refused=,
+  =test_session_supervision_adopted_runner_stops_while_paused= and
+  =test_session_supervision_adopted_runner_cancels_while_paused= (a stop or
+  cancel of a frozen session ends its exact tree without a thaw)
+  (=crates/ah-cli/tests/session_supervision_daemon_loss.rs=);
+  =linux::session::tests::a_session_is_frozen_and_thawed_whole= (ah-proc-contain);
+  =session_pause::tests::*= (ah-session-supervision). Results are in the
+  milestone's Verification entries.

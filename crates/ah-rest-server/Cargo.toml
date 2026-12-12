@@ -73,6 +73,10 @@ ah-approval-surface = { workspace = true }
 # Database
 ah-areq-ledger = { workspace = true }
 ah-auth = { path = "../../platform/crates/ah-auth" }
+# ICH1 D6: the inbox card's actions on a command with a person reach the
+# session's recorder through its background control endpoint
+# (`handlers::session_commands`).
+ah-background-proc = { workspace = true }
 ah-badge-attribution = { workspace = true }
 # Multi-tenant bot/channel manager (M1 of Telegram-Chat initiative)
 ah-bot-manager = { workspace = true }
@@ -365,6 +369,8 @@ reqwest = { version = "0.12", default-features = false, features = [
   "rustls-tls",
   "json",
   "blocking",
+  # FHA-M9 (G2): a forwarded attachment streams both ways between replicas.
+  "stream",
 ] }
 rusqlite = { workspace = true }
 rust-embed = { workspace = true }

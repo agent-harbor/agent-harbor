@@ -92,6 +92,8 @@ HOOK_SCRIPTS = (
     "dev-bin/cargo",
     # Rule 0 reads the landing-queue registry through it.
     "scripts/land_queue.py",
+    # Rules 0 and 3 read the registry and the push's own change through it.
+    "scripts/hooks/push_scope.py",
 )
 
 
@@ -1042,6 +1044,30 @@ class PushGateTests(PushGateFixture, unittest.TestCase):
         # report, which this fixture has no hook to print, is not a pass).
         cache = self.cache_dir()
         self.assertEqual(sorted(cache.glob("*.json")) if cache.exists() else [], [], output)
+
+    def test_a_push_carrying_only_merged_agents_changes_lints_nothing(self) -> None:
+        # specs/Agents-Branch-Gates.md AGG-AREQ2: after a landing a branch
+        # merges `origin/agents` (rule R2), so its next push's range holds
+        # every change that landed meanwhile. Those were linted when they
+        # landed; a push whose own change is docs lints nothing.
+        self.git(self.us, "checkout", "-q", "-b", "topic")
+        self.commit(self.us, {"docs/notes.md": "first\n"}, "docs")
+        status, output, linted = self.push(args=("origin", "HEAD:refs/heads/topic"))
+        self.assertEqual(status, 0, output)
+        self.assertEqual(linted, set(), output)
+        self.other_pushes({"crates/alpha/src/lib.rs": "pub fn value() -> i32 {\n    3\n}\n"})
+        self.git(self.us, "fetch", "-q", "origin")
+        self.git(self.us, "merge", "-q", "--no-edit", "origin/agents")
+        self.commit(self.us, {"docs/notes.md": "second\n"}, "more docs")
+        status, output, linted = self.push(args=("origin", "HEAD:refs/heads/topic"))
+        self.assertEqual(status, 0, output)
+        self.assertEqual(linted, set(), output)
+        self.assertIn("nothing to lint", output)
+        # Negative control: our own change to a crate after the merge is linted.
+        self.commit(self.us, {"crates/beta/src/body.in": self.BODY}, "body")
+        status, output, linted = self.push(args=("origin", "HEAD:refs/heads/topic"))
+        self.assertEqual(status, 0, output)
+        self.assertEqual(linted, ALL, output)
 
     def test_a_push_of_a_ref_other_than_head_is_not_read_as_reaching_nothing(self) -> None:
         # The pushed `beta` includes shared/extra.in; the checked-out one does

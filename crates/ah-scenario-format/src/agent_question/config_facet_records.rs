@@ -1682,7 +1682,7 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
     r(
         A::Cursor,
         CURSOR_GUI,
-        "agents.cursor-gui.effort",
+        "agents.cursor.effort",
         Unverified(CURSOR_GUI_UNMEASURED),
         GUI_UNMEASURED_BASIS,
     ),
@@ -1706,7 +1706,7 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
     r(
         A::Cursor,
         CURSOR_GUI,
-        "agents.cursor-gui.model",
+        "agents.cursor.model",
         Unverified(CURSOR_GUI_UNMEASURED),
         GUI_UNMEASURED_BASIS,
     ),

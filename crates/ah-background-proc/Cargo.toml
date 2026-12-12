@@ -23,6 +23,9 @@ ah-domain-types = { workspace = true }
 # read-only boundary).
 ah-ipc = { workspace = true }
 ah-process-output = { workspace = true }
+# A person's keys and a watched terminal's bytes travel the control socket as
+# base64 strings.
+base64 = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

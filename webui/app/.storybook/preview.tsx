@@ -44,6 +44,9 @@ import {
 import { WINDOW_CONTROLS_GLOBAL_TYPE, withWindowControls } from './window-controls';
 import { applyTheme, isThemeId, THEMES, themeLabel } from '@agent-harbor/webui-shared/lib/themes';
 import { startMotion } from '@agent-harbor/webui-shared/lib/motion';
+import { TUI_THEMES } from '../src/stories/tui/types';
+import { SESSION_UIS } from '../src/stories/tui/session-uis';
+import { TERMINAL_PALETTES } from '../src/stories/tui/terminal-palettes';
 
 // The motion setting (`ui.motion`, Design-System.md "Motion") marks the root
 // as in the app: `data-motion` and `--motion-scale`, following the OS's
@@ -233,6 +236,50 @@ export const globalTypes = {
       })),
     },
   },
+  // The TUI stories (WTA-AREQ15): the card style and TUI theme a capture is
+  // drawn in, and the terminal palette the screen is shown with (it repaints only what the TUI
+  // paints with ANSI colours: the `terminal` themes). Other stories ignore both.
+  tuiUi: {
+    name: 'UI',
+    description:
+      "What the TUI/Sessions stories play: the agent's own TUI or the Agent Harbor TUI (WebUI-Testing-Architecture.md WTA-AREQ16)",
+    defaultValue: 'native',
+    toolbar: {
+      title: 'UI',
+      icon: 'browser',
+      dynamicTitle: true,
+      items: SESSION_UIS.map(ui => ({ value: ui.value, title: ui.title })),
+    },
+  },
+  tuiTheme: {
+    name: 'TUI theme',
+    description: 'The TUI theme the TUI stories are captured in (TUI-Color-Theme.md TCT-AREQ1)',
+    defaultValue: 'catppuccin-mocha',
+    toolbar: {
+      title: 'TUI theme',
+      icon: 'contrast',
+      dynamicTitle: true,
+      items: TUI_THEMES.map(theme => ({ value: theme, title: theme })),
+    },
+  },
+  terminalPalette: {
+    name: 'Terminal palette',
+    description: 'The terminal palette the TUI stories are shown with (TCT-AREQ2)',
+    defaultValue: 'auto',
+    toolbar: {
+      title: 'Palette',
+      icon: 'grid',
+      dynamicTitle: true,
+      items: [
+        { value: 'auto', title: 'Auto', right: 'by the TUI theme' },
+        ...Object.entries(TERMINAL_PALETTES).map(([value, palette]) => ({
+          value,
+          title: palette.label,
+          right: palette.light ? 'light' : 'dark',
+        })),
+      ],
+    },
+  },
 };
 
 const preview: Preview = {
@@ -263,6 +310,13 @@ const preview: Preview = {
         },
         // A small Android, for keyboard-up phone stories only, where the small
         // height is the point (WUI-PHONE-AREQ1); the rest use iphone13/pixel7.
+        // A TV or a monitor seen across a room: large-screen mode's stories
+        // (WebUI-PRD.md WCALL-AREQ9), which size their type for 1920 × 1080.
+        tv1080: {
+          name: 'TV (1920 × 1080)',
+          styles: { width: '1920px', height: '1080px' },
+          type: 'desktop',
+        },
         phone360: {
           name: 'Small Android (360 × 640)',
           styles: { width: '360px', height: '640px' },

@@ -102,7 +102,7 @@ Each topic of driving `ah` from an agent lives in exactly one page; the entry fi
 | `Phase-Workflows.md`            | `ah research` / `spec` / `plan` / `implement` versus raw sessions; artifacts, gates, `--loop` modes                             |
 | `Sessions.md`                   | Workspaces; launching a session (empty start, `--non-interactive`, `--detach`, `--role`, launcher choice); the driving commands |
 | `Forking-And-Fan-Out.md`        | Forking from outside (`ah session moment`/`branch`) and from inside (`ah agent command fork`); `ah session children`/`tree`     |
-| `Notifications.md`              | `ah agent monitor`: starting it, event kinds, end of stream, `--since`, trust, slow threshold, answers after compaction         |
+| `Notifications.md`              | `ah agent notifications`: starting it, event kinds, end of stream, `--since`, trust, slow threshold, answers after compaction   |
 | `Confirmed-Issues.md`           | `ah agent issue confirmed`/`withdrawn`/`show`, from inside a session                                                            |
 | `Observing-Runs.md`             | `ah session report` and its signals, logs, `ah review` panes, recordings                                                        |
 | `Liveness-And-Failure-Modes.md` | Progress versus liveness signals; rate-limit, credential and network faults                                                     |

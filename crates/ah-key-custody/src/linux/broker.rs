@@ -32,6 +32,7 @@ use std::path::{Path, PathBuf};
 
 use super::policy::{PeerPolicy, decide};
 use super::{process, sys, yama_ptrace_scope};
+use crate::decision::DecisionService;
 use crate::key::ReadKey;
 use crate::protocol::{GREETING, MAX_LINE, Refusal, RefusalCode, Request, Response};
 use crate::service::CustodyService;
@@ -74,6 +75,9 @@ pub struct Broker {
     path: PathBuf,
     policy: PeerPolicy,
     service: CustodyService,
+    /// The decision service (APR-AREQ14), when this broker holds decision
+    /// keys.
+    decisions: Option<DecisionService>,
 }
 
 /// What one exchange ended with.
@@ -134,7 +138,16 @@ impl Broker {
             path: path.to_path_buf(),
             policy,
             service,
+            decisions: None,
         })
+    }
+
+    /// Hold approval front-ends' decision keys too: a verified peer's
+    /// `DECISION-*` request goes to `decisions`, with the peer's pid as the
+    /// subject polkit authenticates the person for (APR-AREQ14).
+    pub fn with_decisions(mut self, decisions: DecisionService) -> Self {
+        self.decisions = Some(decisions);
+        self
     }
 
     /// The socket path.
@@ -172,6 +185,20 @@ impl Broker {
             }
         }
         Ok(outcomes)
+    }
+
+    /// Serve until the process ends, keeping no outcome: the long-running
+    /// form `ah server key-custody` uses, where [`Broker::serve`]'s record
+    /// of every outcome would grow without bound. Connections are served one
+    /// at a time, so a decision signature waiting for the person's polkit
+    /// prompt holds the others until it is answered.
+    pub fn serve_forever(&self) -> ! {
+        loop {
+            let Ok(mut connection) = self.accept() else {
+                continue;
+            };
+            while let Ok(Some(_outcome)) = connection.serve_one() {}
+        }
     }
 }
 
@@ -234,7 +261,16 @@ impl Connection<'_> {
         // A verified peer's request is answered by the custody service, which
         // masks and budgets it and never returns key bytes; an unverified peer
         // is refused before the request is ever answered.
+        // A verified peer's decision request goes to the decision service,
+        // with the peer's pid as the subject polkit authenticates the person
+        // for (APR-AREQ14); a broker without one refuses it.
         let response = match verdict {
+            Ok(()) if crate::decision::is_decision_request(&request) => {
+                match &self.broker.decisions {
+                    Some(decisions) => decisions.handle(pid, &request),
+                    None => crate::decision::no_decision_service(),
+                }
+            }
             Ok(()) => self.broker.service.handle(&request),
             Err(refusal) => Response::Refused(refusal),
         };

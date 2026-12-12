@@ -8,7 +8,7 @@
 //! connector hosts through the out-of-uid broker", rules 5 and 9, decisions 21
 //! and 22; `specs/Department-SaaS-Connectors.md` § "The out-of-uid broker for
 //! connector hosts (M8)", items 3 and 6; migration
-//! `20261208150000_session_connector_records`).
+//! `20261212090000_session_connector_records`).
 //!
 //! This store owns the one guarantee the database can give: **the record is
 //! immutable**. [`SessionConnectorRecordStore::insert`] writes a session's
@@ -16,7 +16,7 @@
 //! whatever it carries, changes nothing and answers
 //! [`RecordInsert::AlreadyRegistered`]. The store has no update and no delete.
 //! The primary key, `(org_id, session_id)` since migration
-//! `20261208150100_session_registration_tokens`, decides a race between two
+//! `20261212090100_session_registration_tokens`, decides a race between two
 //! concurrent inserts, so exactly one of them is written. Another
 //! organization's record for the same session id is its own row: it neither
 //! replaces nor blocks the owning organization's.

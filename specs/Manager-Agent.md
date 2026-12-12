@@ -185,7 +185,7 @@ automate this.
 
 **The Manager's watches live on the Agent Harbor side** (approved by the operator,
 2026-11-24). The watches a Manager session arms are Agent Harbor monitors
-(`ah agent monitor`), not background processes inside the agent's process, so every
+(`ah agent notifications`), not background processes inside the agent's process, so every
 fork of the Manager session and every restart of it sees them. A fork is a new
 process, and a monitor armed inside the forked session's process would not carry
 over.
@@ -201,7 +201,7 @@ Other tools can build on the inbox instead of re-implementing it: they can follo
 inbox items as a stream (added, updated, resolved, with their priority) and ask which
 session to show next and previous by the inbox priority order. Managers receive
 streaming notifications when the sessions they manage need input. The stream is
-`ah agent monitor` over the sessions the manager launched, on every executor
+`ah agent notifications` over the sessions the manager launched, on every executor
 ([Fleet-Monitoring.md](Fleet-Monitoring.md), draft, awaiting operator approval).
 
 ### FM-AREQ17: The session window is the task-details page of the terminal
@@ -285,7 +285,7 @@ entries relevant to their campaign or repositories instead of a workspace-wide
 firehose.
 
 _Superseded (operator decision, 2026-11-13): this requirement delivered the deltas
-live, by an `ah agent monitor` command in the canonical Manager session. There is no
+live, by an `ah agent notifications` command in the canonical Manager session. There is no
 long-lived Manager session to deliver them to._
 
 ### FM-AREQ24: Zero-compaction rolling restart: when to start the cached prefix over
@@ -404,7 +404,7 @@ Setting manager-event-forking-ttl to 0 produces the design where each event gets
 a fresh fork."
 
 _Superseded: until 2026-11-13 each of these forked the latest state of the canonical
-Manager session that received `ah agent monitor` updates (operator decision of
+Manager session that received `ah agent notifications` updates (operator decision of
 2026-11-11, "one long-lived canonical session"). Until 2026-11-18 this
 requirement read "Each event spawns a Manager session from the journal" and
 stated a fresh session per event as the design; it is now the
@@ -1025,9 +1025,17 @@ conversation with `ah agent conversation reply`
   subjects, the Manager may move one into a conversation of its own, which
   names the conversation it split from, and say so in both.
 
-The new conversation opens with the Manager's message and appears at the top of
-the conversations group, marked unread. Starting a conversation is an ordinary
-action of the Manager, recorded in a journal entry; it needs no approval.
+The new conversation opens with the Manager's message and appears in the
+sidebar, at the top of the conversations group, marked unread. It gets no inbox
+item for being started. A conversation is a session (§ Manager Conversations),
+so when its Manager turn ends waiting for the operator, it enters the inbox by
+the ordinary ended-turn rule
+([Fleet-Monitoring.md → Attention](Fleet-Monitoring.md#attention), "An ended
+turn is an inbox item"), like any session waiting for input. The conversation
+carries no `manager` consent block, so the Manager never drafts or answers in
+its own conversation. Starting a conversation is an ordinary action of the
+Manager, recorded in a journal entry, and needs no approval. It is announced in
+the [main conversation](#the-main-conversation) with a message that links it. _Approved 2026-12-11 by ZK (FM27 Manager conversations)._
 
 ### FM-AREQ46: Conversations can be settled, and settled ones sink and hide
 
@@ -1184,8 +1192,9 @@ call only an explicit allowlist of routes and every other route answers `403` (p
 driver and told to fm-mgr, **approval pending**: B38 is "A now, C later", and this is the interim,
 Manager-only application of C, keyed on the signed claim): the reads `ah session list`,
 `ah agent status`, `ah task list` and `ah inbox` use, `POST /tasks` and `POST /sessions`, the
-Manager's own conversation routes, the consent-guarded acts above, and `POST /sessions/{id}/messages`
-to any session of its tenant; every feedback route (`/tasks/{id}/feedback…`), as for any
+Manager's own conversation routes, the consent-guarded acts above, `POST /sessions/{id}/messages`
+to any session of its tenant, its own claim on an inbox item (_Approved 2026-12-06 by ZK (Manager session's own claim)._; [REST-Service/API.md → A Manager session's own
+claim](REST-Service/API.md#a-manager-sessions-own-claim)); every feedback route (`/tasks/{id}/feedback…`), as for any
 session token (§ A sub-agent's question; approved 2026-11-27 by ZK (ah-manager-questions q2):
 "The manager should be able to create feedback requests", FM-AREQ55;
 _Approved 2026-12-02 by ZK (FM-AREQ55 simplified: Manager sends reframes, full feedback
@@ -1314,7 +1323,7 @@ _Serves: D2. Plan: FM23 in [Fleet-and-Campaign-Manager](../milestones/2026-10-28
 
 ☒ **Withdrawn** (decided 2026-11-26 by operator, relayed by fm-mgr: B31). The number stays so that
 references to it still resolve; nothing is specified here. The deliverable it proposed, "a worker's
-ended turn becomes a turn in its conversation", is not needed: `ah agent monitor` already covers a
+ended turn becomes a turn in its conversation", is not needed: `ah agent notifications` already covers a
 worker's progress, its final report and stall detection
 ([Agent-Notification-Channel.md](Agent-Notification-Channel.md), "spawned session finished or became
 blocked"; [Sub-Session-Reporting.md](Sub-Session-Reporting.md), how the result reaches the parent).
@@ -1348,7 +1357,8 @@ These are the same actions the operator has in the inbox, and the consent bounda
 (`--auto-answer`, [the consent boundary](#the-consent-boundary-and-the---auto-answer-knob))
 still decides what a Manager may answer without the operator: both routes are on the Manager
 token's allowlist and enforce the target session's consent on a Manager's token (`questions` for
-`answer`, `permissions` for `approve`; a session without auto-answer takes no Manager act at all). The
+`answer`, `permissions` for `approve`; a session without auto-answer takes no Manager act at all). ☐ Not built. _Approved 2026-12-10 by ZK (q7: Manager auto-answer of async feedback; user default set)._ (ah-manager-questions q7, amending the 2026-12-09 Manager claim kinds ruling; the operator, 2026-12-10: "Yes, when opted in"):
+`answer` on an `async_feedback` item needs `feedback`. The
 question-answer route asks for `permissions` whenever the request is a held permission gate, so
 answering a gate "Allow once" needs it too.
 
@@ -1623,7 +1633,7 @@ retired. The **Manager visualizer** (planned; [Fleet and Campaign Manager plan, 
 shows every active spawned session at once.
 
 _Superseded (operator decision, 2026-11-13): a long-lived manager session bounded by a
-rolling restart, whose canonical session stayed warm on `ah agent monitor` deltas and
+rolling restart, whose canonical session stayed warm on `ah agent notifications` deltas and
 was forked by every conversation, wake evaluation and investigation, with a cold
 stateless session per decision only as the fallback. Spawning a session per decision
 from the journal is now the model itself, and `--loop smart` spawns one at each
@@ -1923,7 +1933,10 @@ without executor selection: a resume or a fork finds the baseline's transcript o
 on the host and in the directory that wrote it), `sandbox` (`"local"`, the
 default, or `"none"`; § The seed script, "The sandbox") and `account` (the stored
 account every process runs on, as `--account` names it: the event forks' task
-requests carry it as `settings.account`; § The seed script, "One account"). Each part is optional. A malformed
+requests carry it as `settings.account`; § The seed script, "One account") and `model` (the
+model every process runs, as `--model` names it: the event forks' task requests carry it
+as `agents[].model`, ahead of the host's own `manager.model`; § The seed script, "One
+model"). Each part is optional. A malformed
 one fails the launch, naming the part
 (`ah_domain_types::manager_feed_launch::ManagerLaunchConfig`). Every launch that
 carries a launch configuration runs in the launching user's own home
@@ -2019,7 +2032,9 @@ form:
     }
   ],
   "handoff": { "text": "Seeded. …" },
-  "watches": [{ "name": "Monitor", "input": { "command": "ah agent monitor", "description": "…" } }]
+  "watches": [
+    { "name": "Monitor", "input": { "command": "ah agent notifications", "description": "…" } }
+  ]
 }
 ```
 
@@ -2041,7 +2056,7 @@ description?, timeout?}`. The calls of one step run in parallel and their result
   thinking block, which a scripted turn can't carry. The text tells the Manager that
   the calls up to here were made by Agent Harbor's launcher on its behalf, so it
   doesn't take them for its own judgement.
-- **`watches`**: the Manager's `ah agent monitor` readers (`FM-AREQ14`). They are not
+- **`watches`**: the Manager's `ah agent notifications` readers (`FM-AREQ14`). They are not
   played in S. A watch armed inside S's process would end with that process while
   S's transcript still said it was running, and every fork would believe it. They
   are armed in the **operator's conversation fork**, the long-lived one whose
@@ -2130,7 +2145,7 @@ and a `[manager_agent.seed]` table:
 ```toml
 [manager_agent.seed]
 system-prompt-path = ".ah/manager/system-prompt.md"   # optional
-watches = [ { name = "fleet-events", command = "ah agent monitor" } ]  # description optional
+watches = [ { name = "fleet-events", command = "ah agent notifications" } ]  # description optional
 inherit-env = []   # beyond PATH and SSH_AUTH_SOCK, which are always inherited
 operator-env = ["TMUX", "TMUX_PANE"]   # the operator's fork only
 sandbox = "local"   # the default; "none" turns the sandbox off
@@ -2188,6 +2203,28 @@ served the conversation it continues (decision Q119 of
 so the launcher pins an account only when `--account` names one.
 
 _Approved 2026-12-07 by ZK (sandboxed host-home accounts, v2)._
+
+**One model** (operator ruling, 2026-12-10: "Pin Opus only"). S, the operator's
+fork and every event fork run the model `manager.model` names, resolved as `ah
+config show manager.model` resolves it in the workspace (the standard precedence
+chain, the workspace's `.agents/config.toml` included). The launcher passes
+`--model` to S and the operator's fork and registers the model in the launch
+configuration (`launchConfig.model`), so the host starts each event fork on it
+rather than on the host's own Manager model. `ah manager tui --print-seed` shows
+it (`model`). With `manager.model` unset, no process names a model and each runs
+the agent's default.
+
+**When the model is refused.** Claude Code substitutes an allowed model when the one it was
+given is refused. It checks the model alone, whether `--model` or its settings named it, and
+the conversation does not say so. The Manager keeps that behaviour by default. With
+`manager.model-fallback = false` in the workspace, the launcher adds
+`CLAUDE_CODE_NO_MODEL_FALLBACK=1` to the environment S and every fork share (the launch
+configuration's `env`), so S, the operator's fork and every event fork fail the turn rather
+than change model. `ah manager tui --print-seed` shows the setting (`modelFallback`). The
+daemon's own Manager sessions follow the host's value of the same key
+([Configuration.md → `[manager]` Section](Configuration.md#manager-section)).
+
+_Approved 2026-12-10 by ZK (manager.model-fallback), relayed by fm-mgr._
 
 <a id="the-seeded-launch-sandbox"></a>
 
@@ -2580,7 +2617,7 @@ of the previous spawn plus the entries and deltas written since.
 **Scoped seeds** (`FM-AREQ23`). The fleet manager's seed holds every entry. A focused
 campaign manager's (`@<plan-slug>`) holds only the entries matching its campaign, its
 governed repositories, or fleet-wide announcements (`:SCOPE: fleet`), the filter that
-`ah agent monitor --scope campaign:<plan-slug>,repo:<governed-repos>,fleet` applied
+`ah agent notifications --scope campaign:<plan-slug>,repo:<governed-repos>,fleet` applied
 before. Spawns of the same scope share a prefix; spawns of different scopes do not.
 
 **What a focused scope admits** (approved by the operator 2026-11-27, relayed by fm-mgr;
@@ -2597,7 +2634,7 @@ only" above: a scope filter never hides an entry it cannot read, and `ah lint`
 reports the entry.
 
 _Superseded (operator decision, 2026-11-13): live delta delivery into the canonical
-Manager session by an automatically started `ah agent monitor` command
+Manager session by an automatically started `ah agent notifications` command
 (`[MANAGER-JOURNAL-ENTRY]` turns, index and behavior diff hunks). The deltas now reach
 the next spawn's seed._
 
@@ -2721,7 +2758,7 @@ prefix.
 
 _Superseded (operator decision, 2026-11-13): this section was "Fork-From-Main-Manager
 Execution". The canonical Manager session was a warm-cache receiver holding the three
-file groups and the `ah agent monitor` deltas, and each conversation, wake and
+file groups and the `ah agent notifications` deltas, and each conversation, wake and
 investigation ran in an ephemeral fork of it._
 
 <a id="event-forks-and-their-lifetime"></a>
@@ -2967,7 +3004,7 @@ When a live session's workspace holds the card, the action is routed to that
 session's executor, which edits the card in place in the session's spec file
 with optimistic concurrency (a card the agent changed since the operator read
 it is a conflict the operator sees), and tells the session's agent through
-`ah agent monitor`; the card lands with the session's branch. An unreachable
+`ah agent notifications`; the card lands with the session's branch. An unreachable
 session refuses the action, and nothing is recorded. When no live session holds
 the card, the server prepares the edit itself, and it lands the way any change
 to that repository lands: through the landing queue for a repository with an
@@ -3013,6 +3050,102 @@ section owns the conversations' behaviour; the REST surface is owned by
 The server keeps the registry (`GET /api/v1/manager/conversations`),
 and the WebUI and TUI list the active conversations at the top of the left tree
 ([WebUI-PRD.md → Home](WebUI-PRD.md#home-the-conversation-page)).
+
+<a id="a-conversation-is-a-session"></a>
+
+**A conversation is a session.** _Approved 2026-12-11 by ZK (FM27 Manager conversations)._
+
+- **Identity.** Each conversation has a session id (`sessionId` on its summary).
+  Every surface shows it as one session with one event stream: the session list,
+  the inbox, the WebUI and TUI chat, and ACP
+  ([ACP.md → The Manager's conversations as ACP sessions](ACP.md#the-managers-conversations-as-acp-sessions)).
+- **The stream.** Its event stream is the conversation's **fused stream**, made of:
+  - each operator turn, as the session's user message;
+  - every event of each session that served a Manager turn, in the order it was
+    recorded, except the prompts the server gave that session (the seed and the
+    FM-AREQ47 kick-off);
+  - each FM-AREQ28 distillation session started by one of its operator turns, as
+    a child.
+
+  Each routing decision appears as a **lineage** frame naming the session that
+  serves the turn, the turn, and whether that session was kept or is new. A
+  session's first lineage frame comes before its first event, like a sub-agent's
+  lineage in
+  [AHR-Event-Fusion.md](AHR-Event-Fusion.md#native-session-ownership-invariant).
+
+- **The client does not choose.** Mechanically, the turn router below forks on
+  incoming messages. The client never chooses a fork and never sees the choice,
+  except as lineage in the stream.
+- **Resuming.** A frame's id resumes the stream after it. A reconnect gets every
+  frame not yet delivered, and none twice.
+
+<a id="the-main-conversation"></a>
+
+**The main conversation.** _Approved 2026-12-11 by ZK (FM27 Manager conversations)._
+
+- **One per Manager.** Each Manager has exactly one main conversation. It is made with the
+  Manager, titled with the Manager's name, and pinned at the top of the sidebar, above the
+  conversations group.
+- **It is never settled or hidden.** Settling it is refused.
+- **External channels reach it.** A thread-style channel's thread (an issue, an email thread)
+  is a conversation of its own
+  ([External-Conversation-Routing.md → ConversationUnit](External-Conversation-Routing.md#conversationunit--sliding-window-vs-bounded-thread)).
+  An external channel binding that names no conversation delivers to the main conversation:
+  - a chat-network binding;
+  - the Manager's voice app
+    ([Voice-Apps.md → Managers are voice apps](Voice-Apps.md#managers-are-voice-apps));
+  - mail to the Manager's mailbox.
+- **It announces new conversations.** A conversation the Manager starts (FM-AREQ45) is announced
+  there with a message that links it.
+- **The operator's own conversations are separate.** A conversation the operator starts, from the
+  WebUI, the TUI, an ACP client's `session/new`, or a message the conversation router sends to the
+  Manager ([External-Conversation-Routing.md → CKR-AREQ1](External-Conversation-Routing.md#ckr-areq1-one-routing-call-sends-a-new-conversation-to-the-manager-or-to-web-chat)),
+  is a separate conversation.
+- **Routing still applies.** The main conversation's turns go through the turn router like any
+  conversation's.
+
+<a id="the-conversation-model-is-a-context-management-strategy"></a>
+
+**The conversation model is a context-management strategy, not the Manager.** _Approved 2026-12-11 by ZK (FM27 Manager conversations)._
+
+- **What the strategy is.** The way the Manager is operated is a context-management strategy that
+  any agent session can be operated by, not a role
+  ([Voice-Apps.md → Operating modes](Voice-Apps.md#operating-modes), `journal`;
+  [Persistent-Agents.md → Two Ways to Hold Context](Persistent-Agents.md#two-ways-to-hold-context),
+  "Three-Group Rolling"). It is made of:
+  - a seed with a journal;
+  - a fork to answer each input;
+  - a sticky session for a live back-and-forth.
+- **What it carries.** Conversations as sessions, the fused stream, the turn router, the main
+  conversation and the ACP facade
+  ([ACP.md → Journal-mode agents as ACP sessions](ACP.md#the-managers-conversations-as-acp-sessions))
+  belong to that strategy. Every agent operated in `journal` mode has them, each with its own main
+  conversation and its own channel bindings.
+- **What stays Manager-only.** The Manager is one configuration of the strategy. Only the Manager
+  has:
+  - the Manager claim and token (FM-AREQ52);
+  - the consent-guarded acts on other sessions;
+  - the evaluation scheduler.
+
+  An app in `journal` mode has none of them, as Voice-Apps.md says.
+
+<a id="the-turn-router"></a>
+
+**The turn router.** _Approved 2026-12-11 by ZK (FM27 Manager conversations)._ One function of
+the server decides where every operator turn goes. Every entry point calls it:
+the REST turn route, the ACP facade and the TUI.
+
+- **Within the window.** Inside `conversation-stickiness-secs` of the
+  conversation's last Manager turn, a turn goes to the session that served that
+  turn, provided it is still alive and the journal has not moved on since its
+  seed (FM-AREQ27).
+- **Otherwise.** The turn goes to a fresh fork from the latest journal seed,
+  whose kick-off prompt names the conversation (FM-AREQ47).
+- **Distillation.** Every operator turn also starts the FM-AREQ28 distillation
+  session.
+- **What it records.** The router records each decision on the turn: the serving
+  session, and whether that session is new or reused. The fused stream shows
+  those records as lineage.
 
 The operator's words: "we shoudl grant the manager the ability to start new
 conversations. The manager can do this reacting to an external event of some
@@ -3594,7 +3727,7 @@ terminal".
 reason, the spec references, the sources and, for `reframed`, the reframed request's id;
 [REST-Service/API.md → Inbox](REST-Service/API.md#inbox)). The Manager may also record it in
 the journal, as the journal's guidelines say; the flow requires no entry. Progress and stalls
-stay with `ah agent monitor`.
+stay with `ah agent notifications`.
 
 ### Autonomy bias
 
@@ -4044,7 +4177,12 @@ was given, and so it does not schedule evaluations.
     neither an agent nor a page acts as a Manager's scheduler
     ([REST-Service/API.md → Claim an inbox item](REST-Service/API.md#claim-an-inbox-item),
     "Who may claim"). A campaign manager's claim under its own session id
-    ("No double decisions" above) is not one of these calls. A hub that relays a claim or a decision to a direct
+    ("No double decisions" above) is not one of these calls, and neither is a
+    Manager session's own claim: with its own Manager token, a Manager session
+    claims, renews and releases an item of a session that consented to the
+    item's act, under its session id, on the server its token is for
+    ([REST-Service/API.md → A Manager session's own claim](REST-Service/API.md#a-manager-sessions-own-claim);
+    _Approved 2026-12-06 by ZK (Manager session's own claim)._). A hub that relays a claim or a decision to a direct
     session's origin is the origin's caller: the origin trusts the hub's
     reverse stream and the claimant the hub relays, as it does for a relayed
     prompt, and never sees the original caller's credential.
@@ -4126,11 +4264,18 @@ was given, and so it does not schedule evaluations.
     Default: the model of that same `default-agents` entry, and when the entry
     names none, the agent's own default.
     Both take part in the standard precedence chain and are read by the server
-    and the daemon from the host's layers. With neither key set and no
+    and the daemon from the host's layers; `ah manager tui` reads
+    `manager.model` from the workspace's (§ The seed script, "One model"). With neither key set and no
     installed `default-agents` entry, there is no Manager and nothing is
     scheduled; the server logs why. The proposed `[fleet_manager] agent` and
     `model` keys are these two keys: the fleet manager is the Manager session
     the scheduler uses when one runs.
+  - `manager.model-fallback` (`AH_MANAGER_MODEL_FALLBACK`): whether Claude Code may
+    substitute another model when a Manager session's model is refused. Default `true`.
+    `false` holds every Manager session, seeded or not, to its model: each process runs with
+    `CLAUDE_CODE_NO_MODEL_FALLBACK=1`, and a refused model fails the turn
+    ([Configuration.md → `[manager]` Section](Configuration.md#manager-section)).
+    _Approved 2026-12-10 by ZK (manager.model-fallback), relayed by fm-mgr._
   - **`manager.agent` names an agent that is not installed** (operator
     decision, 2026-11-12). It is the case above: there is no Manager and
     nothing is scheduled. The server neither refuses to start nor falls back
@@ -4412,7 +4557,15 @@ These points the decisions above leave to the implementation:
     `questions`, a permission gate (and a pending question no question event
     explains) by `permissions`, and an ended turn by any category of the
     boundary, under which it may take any action the boundary allows,
-    `continue` among them. An item no permitted category covers is not
+    `continue` among them. ☐ Not built. _Approved 2026-12-10 by ZK (q7: Manager auto-answer of async feedback; user default set)._ (ah-manager-questions q7, amending the 2026-12-09 Manager claim kinds ruling; the operator, 2026-12-10: "Yes, when opted in"): an async
+    feedback request is covered by `feedback`, and the Manager answers it
+    through the respond route the operator uses, under FM-AREQ55's
+    auto-answer row. A request that names no session is read against its
+    task creator's default auto-answer set instead
+    ([REST-Service/API.md → User Preferences](REST-Service/API.md#user-preferences),
+    `manager_default_auto_answer`), at the default `--auto-answer-timing`;
+    a request that names a session is read against that session's consent
+    only. An item no permitted category covers is not
     evaluated: nothing claims it, the Manager is not asked, and it is left
     to the operator. Its point on the schedule is used up as a deferral's
     (the item is planned at its next point, not retried a minute later), and
@@ -4874,14 +5027,14 @@ This is the operator's proposal. A **real agent instance stays running as the
 baseline**, and its LLM requests go through Agent Harbor's
 [LLM API Proxy](Active-Proxy.md).
 
-- **Feeding the journal.** The proxy starts `ah agent monitor` on the journal
+- **Feeding the journal.** The proxy starts `ah agent notifications` on the journal
   in the baseline session. A new entry reaches the agent as a monitor
   notification, the agent asks the model to act on it, and **the proxy answers
   that request itself with a fixed reply that takes no action**, without
   calling the provider. The baseline's in-memory conversation is thus only the
   journal, the notification events and fixed replies. No model reasoning or
   tool use ever enters it, and feeding costs no tokens. An agent without a
-  stream tool for `ah agent monitor` is fed each entry as a prompt instead
+  stream tool for `ah agent notifications` is fed each entry as a prompt instead
   ([Active Proxy → Journal-feed turns](Active-Proxy.md#journal-feed-turns-manager-proxy-fed-baseline)).
 - **Forking.** For an event, the running baseline is asked to fork **in
   process**: ACP `session/fork`, the app-server's `thread/fork`, or agy's

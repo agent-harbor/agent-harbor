@@ -298,6 +298,7 @@ pub fn channel_participant_from_inbound(
             channel: Some(msg.channel_type.clone()),
             platform_handle: Some(msg.sender.clone()),
             peer_session_id: None,
+            peer_host: None,
         },
     }
 }

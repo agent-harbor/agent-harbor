@@ -1,0 +1,36 @@
+#+TITLE: Gemini's output-mode mapping says a non-interactive launch passes the prompt as an argument; the launcher pipes it on stdin
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (spec-vs-implementation audit ah-3p-b, code reading)
+  :area: =crates/ah-agents/src/gemini.rs= (=GeminiAgent::prepare_launch=, =write_prompt_stdin_file=, =wrap_command_with_prompt_stdin=)
+  :spec: =specs/3rd-Party-Agents/Gemini-CLI.md= § Agent Harbor Output Options Mapping
+  :severity: low -- stale mapping table; integrators reading it expect the prompt in argv
+  :classification: DIFFERS
+  :END:
+
+* Observed
+  gemini.rs:1322-1331@0abed1535a: interactive launches pass =--prompt-interactive=<prompt>=. Otherwise
+  =prompt_file = Some(write_prompt_stdin_file(&config.home_dir, prompt).await?)=, and
+  =wrap_command_with_prompt_stdin= (gemini.rs:926) feeds the file on the agent's stdin through
+  =sh -c= (Unix) or a =Stdio::from(File)= redirect (Windows). No =-p=/=--prompt= or positional prompt is
+  ever passed. The prompt file is written under =<home>/.gemini/agent-harbor-prompts/= (gemini.rs:888).
+
+* Expected
+  Gemini-CLI.md:337@0abed1535a: "| `--non-interactive` | - | `-p` / `--prompt` (deprecated) | Non-interactive mode, exits after response |".
+  Gemini-CLI.md:366: "| non-interactive | text | native | ✓ | `"prompt"` (positional) | - |". Line 369 has the
+  same for json (`"prompt" -o json`). The spec never mentions stdin delivery.
+
+* Evidence
+  Inferred from code reading, not executed.
+  : rg -n 'prompt-interactive=|write_prompt_stdin_file|wrap_command_with_prompt_stdin' crates/ah-agents/src/gemini.rs
+  : rg -n -i stdin specs/3rd-Party-Agents/Gemini-CLI.md
+
+* Reproduction / test idea
+  Fix the doc, either way. A unit test in gemini.rs could assert the non-interactive argv has no prompt and that
+  the command is the stdin wrapper. That pins the behaviour the spec should then describe.
+
+* Related
+  issues/2026-10-16-host-home-launches-and-tests-still-write-into-the-users-real-agent-homes.org (the prompt dir under a host home).

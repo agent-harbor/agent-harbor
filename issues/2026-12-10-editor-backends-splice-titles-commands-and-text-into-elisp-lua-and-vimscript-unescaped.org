@@ -1,0 +1,63 @@
+#+TITLE: The editor backends splice titles, commands and text into Elisp, Lua and Vimscript unescaped
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 6f500b6726
+  :area: crates/ah-mux/src/emacs.rs, crates/ah-mux/src/neovim.rs, crates/ah-mux/src/vim.rs
+  :spec: =specs/Terminal-Multiplexers/TUI-Multiplexers-Overview.md= § Low-Level Trait (=send_text=); =specs/Terminal-Multiplexers/Emacs.md= § Scripting Interactive Answers
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-tmux, spec-vs-implementation audit, 2026-12-10
+  :class: security
+  :END:
+
+* Observed
+  Each backend builds source code with =format!= and puts the caller's string between double
+  quotes, with no escaping:
+  - Emacs (evaluated by =emacsclient -e=): the window title in =(make-frame '((name . "{}")))= and
+    =(rename-buffer "{}")= (=crates/ah-mux/src/emacs.rs:117-118@6f500b6726=); the command in
+    =(vterm-send-string "{}")= (:161); the text in =send_text= (:176); the title filter of
+    =list_windows= as a regular expression in =(string-match-p "{}" ...)= (:212).
+  - Neovim (=nvim -c 'lua ...'=): the title in =vim.cmd("file {}")=
+    (=crates/ah-mux/src/neovim.rs:125@6f500b6726=), the command in =vim.cmd("terminal {}")= (:167),
+    the text in =vim.fn.chansend(..., "{}")= (:180).
+  - Vim: the title in =file {}= and the command in =terminal {}= (=crates/ah-mux/src/vim.rs:179,226@6f500b6726=),
+    where Ex parses spaces, =|= and =%=; =send_text= escapes with Rust's =str::escape_default=
+    (:240), whose =\u{...}= form Vimscript does not read.
+  So a title such as =fix "login"= ends the Elisp or Lua string early. Text such as
+  =") (shell-command "...") ("= is evaluated as code in the user's Emacs. A =list_windows=
+  filter containing =.= or =[= matches as a pattern, not literally.
+
+  Impact: A task title or command with a double quote or backslash fails the call or changes its
+  meaning. The values are evaluated as Elisp, Lua or Vimscript, so text that reaches these calls can
+  run code in the user's editor; today only Agent Harbor's own titles and the user's own =--title=
+  reach them, and no production caller passes another party's text.
+
+* Expected
+  =specs/Terminal-Multiplexers/TUI-Multiplexers-Overview.md:69@6f500b6726= (and
+  =crates/ah-mux-core/src/lib.rs= =send_text=): "Send literal text to a pane". Titles and commands
+  are data: =specs/Terminal-Multiplexers/Multiplexer-Description-Template.md:52@6f500b6726= asks
+  every page to state its "Quoting/escaping details", and =Emacs.md= / =Vim.md= give none.
+  Proposed: pass values through =prin1-to-string= / =regexp-quote= (Elisp), =vim.json.encode= or
+  RPC arguments (Lua), =fnameescape()= / =string()= (Vimscript), or as RPC call parameters, never as
+  spliced source.
+
+* Evidence
+  Nothing was run: the finding is inferred from reading the code and the specifications at
+  agent-harbor 6f500b6726.
+  - =rg -n '\{\}' crates/ah-mux/src/emacs.rs crates/ah-mux/src/neovim.rs crates/ah-mux/src/vim.rs=
+  - Callers: =rg -n '\.(run_command|send_text)\(' crates --glob '!crates/ah-mux/**'= (no production
+    caller passes third-party text today); =open_window= receives the user's =--title=.
+
+* Related
+  - =issues/2026-12-10-inside-a-vim-or-neovim-terminal-or-emacs-vterm-ah-task-picks-an-editor-backend-that-never-starts-the-agent-and-reports-success.org=
+  - =issues/2026-12-10-tmux-send-text-is-not-literal-key-names-and-leading-dashes-in-the-text-are-parsed-by-send-keys.org= (the same contract on tmux)
+
+* Confirmation
+  Not yet confirmed.
+
+  Unit test with a fake =emacsclient= / =nvim= on =PATH= that records its argv: call =open_window=
+  with title =a"b= and =send_text= with =x") (message "pwned") ("=, then parse the recorded
+  Elisp/Lua and assert that it holds one string literal equal to the input.

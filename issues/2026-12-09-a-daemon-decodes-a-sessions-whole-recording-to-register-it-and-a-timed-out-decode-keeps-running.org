@@ -1,0 +1,80 @@
+#+TITLE: A daemon decodes a session's whole recording to register it, and a timed-out decode keeps running
+
+* Issue
+  :PROPERTIES:
+  :status: resolved -- the registration view takes the session's row and its recording's folded summary, and a history load whose caller is gone stops decoding (crates/ah-rest-server/src/handlers/sessions.rs: require_tenant_session_without_history; handlers/session_history.rs: AwaitedLoad; ahr_events.rs: reconstruct_session_events_while)
+  :recorded: 2026-12-09
+  :observed_in: agent-harbor-cli 0.6.22 on arch and 0.6.25 on gpu-server-002 (daemons stopped by the memory guard every 13-25 min; capture on gpu-server-002: ~/.local/state/daemon-growth/gpu-server-002-burst-20261209T1411Z)
+  :area: =crates/ah-server/src/direct_upstream.rs= (=LocalSessions::describe=), =crates/ah-rest-server/src/handlers/sessions.rs= (=session_view=, =require_tenant_session=), =crates/ah-rest-server/src/handlers/session_history.rs= (=load_ahr_session_events=)
+  :spec: =specs/Auto-Daemonization.md= § AHR streaming upstream, item 0
+  :END:
+
+* Observed
+
+  Each daemon grew at about 300 MB/min, from a few hundred MB to its 6 GB
+  cap, and the memory guard stopped it; the next daemon did the same
+  (gpu-server-002: 12:42, 13:28, 13:52Z and on; arch: nine stops between
+  11:25 and 13:40Z). One anonymous mapping held most of it, its address
+  span doubling (0.25, 0.5, 1, 2, 4 GiB): one vector grown by appending.
+
+  Every burst began right after the server pool came back from an outage
+  (=upstream_server_online recovered=true=), when the upload catch-up
+  resumed, and 4-15 s later the step =describe= of one session stalled
+  (=upstream_local_step_stalled=, session 46922c71 on gpu-server-002, whose
+  =events.ahr= is 6.06 GB; 65cee368, 1.86 GB, once). arch holds recordings
+  of 6.58 and 2.0 GB. The hub's log showed no response to those devices
+  that could explain it.
+
+* Cause
+
+  =describe= builds the registration from =session_view(SessionDetail::Registration)=,
+  which skipped only the prompt-cache estimate: it still went through
+  =require_tenant_session=, which loads the session's whole history
+  (=load_session_events=, caller =tenant_session_check=) and so decodes the
+  whole =events.ahr= into one =Vec<SessionEvent>=.
+
+  The decode runs on the blocking pool. When the upload step's 30 s
+  timeout dropped the =describe= future, the blocking task went on
+  decoding, so the daemon kept growing after the step had been given up.
+  The next pass and the next reconnect started it again.
+
+* Expected
+
+  =specs/Auto-Daemonization.md= § AHR streaming upstream, item 0: a
+  registration shows what the session list shows, built from the
+  session's row and its recording's folded summary, never from its
+  decoded history; a history read whose reader stops awaiting it stops
+  decoding.
+
+* Fix
+
+  - =require_tenant_session_without_history= (used by the Registration
+    view): the stored session reconciled with its recording's folded
+    summary (=recording_summaries::listed_summaries=), by the same rule
+    as a history (=reconcile_internal_session_with_summary=, now shared
+    with =reconcile_internal_session_with_events=). A session without a
+    stored row is looked up as before.
+  - =load_ahr_session_events= and the batch loader hold an =AwaitedLoad=,
+    which is cleared when their future is dropped; the decode
+    (=reconstruct_session_events_while=) asks it before each block and
+    stops once it is cleared.
+
+* Test
+
+  - =handlers::sessions::tests::a_registration_view_reads_no_history_and_agrees_with_the_full_view=:
+    a stored session whose recording says it completed. Red: the
+    registration view read the history once. Green: none, its status,
+    start and end equal the full view's, and the full view (control)
+    still reads the history.
+  - =session_history::abandoned_load_tests::a_history_load_its_caller_dropped_stops_decoding=:
+    a 40-block recording, the decode paused after its first block while
+    the load is aborted. Red: all 40 blocks decoded. Green: at most 2.
+
+* Not covered here
+
+  Other request paths read a session's whole history to answer a check:
+  the roster of =sharing_join=, =sharing_drive=, =suggestion_delivery=
+  and the participant routes, =fs_snapshots=, =event_anchor=,
+  =session_logs=. They run on a request, not on every pass; an abandoned
+  request now stops its decode, a served one still decodes the whole
+  recording. A size-capped or streaming loader is proposed separately.

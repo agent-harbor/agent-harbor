@@ -1,0 +1,95 @@
+#+TITLE: A Windows sandboxed process gives its children full network and no process hooks by editing their environment
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: crates/ah-sandbox-interpose-shim/src/config.rs (=SandboxConfig::from_env=); crates/ah-sandbox-interpose-shim/src/lib.rs (=initialize_sandbox_shim=); crates/ah-cli/src/sandbox.rs and crates/ah-cli/src/agent/start.rs (the Windows arms)
+  :spec: specs/Sandboxing/Local-Sandboxing-on-Windows.md § 2.1 "Shim policy comes from the launcher", § 7.1
+  :kind: divergence
+  :severity: high
+  :class: security
+  :source: audit-ah-sandboxing, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The sandbox interpose DLL (=ah_sandbox_interpose_shim.dll=, the one that
+  carries the network and process hooks) reads its whole configuration from
+  the environment of the process it is loaded into, at DLL attach
+  (=SandboxConfig::from_env=):
+
+  - =AH_SANDBOX_NET_POLICY= selects the network policy. =allow_all= admits
+    every outbound connect.
+  - =AH_SANDBOX_OVERLAY_DRIVE= is the on/off switch. When it is absent,
+    =from_env= returns =None= and =initialize_sandbox_shim= calls
+    =stackable_hooks::disable_hooks()=: no network hook, no process hook, and
+    no re-injection into that process's own children.
+  - =AH_SANDBOX_COHORT_PIDS=, =AH_SANDBOX_PORT_BASE= and the blacklist come
+    from the same place.
+
+  Both production Windows launch paths (=ah sandbox= and the =ah <agent>=
+  sandbox) hand the policy to the first process only through these variables
+  (=AH_SANDBOX_OVERLAY_DRIVE= empty, =AH_SANDBOX_NET_POLICY= =loopback_only=
+  or =allow_all=). The shim's =CreateProcessW= hook re-injects the DLL into
+  each child, but the child's shim again reads the child's own environment,
+  which the sandboxed parent chose. So inside a session started with
+  =--allow-network no=, ~AH_SANDBOX_NET_POLICY=allow_all curl https://example.com~
+  (or ~env -u AH_SANDBOX_OVERLAY_DRIVE curl ...~) reaches the network. WFP,
+  the kernel backstop the spec names, is not installed
+  (=WfpRuleSet::install= returns =NotImplemented=), so nothing else stops it.
+
+  The e2e tests pin propagation through the environment rather than against
+  it: =e2e_policy_propagates_to_child_processes= and
+  =e2e_allow_all_propagates_permission_to_child_processes=
+  (crates/ah-sandbox-windows-e2e-tests/tests/network_tests.rs) pass the
+  policy as an environment variable.
+
+* Expected
+
+  Local-Sandboxing-on-Windows.md § 2.1: "Every environment variable is
+  controlled by the sandboxed process itself ... so a policy read from the
+  environment is a one-line escape. Every setting that bounds a shimmed
+  process ... therefore reaches each shim from the launcher's trusted
+  configuration for the session, written at injection time where sandboxed
+  code cannot rewrite it. A child's shim reads that session configuration,
+  never its parent's environment, so a process cannot weaken the policy of
+  its children. A shim that finds no configuration for its session refuses
+  to run the process." § 7.1: "Default: no egress, no inbound."
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  At agents 3ea0520f05:
+  - crates/ah-sandbox-interpose-shim/src/config.rs:65-84 (=from_env=:
+    =AH_SANDBOX_OVERLAY_DRIVE= gate, =AH_SANDBOX_NET_POLICY= parse).
+  - crates/ah-sandbox-interpose-shim/src/lib.rs:154-163 (=None= →
+    =disable_hooks()=), 222 (=enable_auto_propagation= only when configured).
+  - crates/ah-sandbox-interpose-shim/src/hooks_proc.rs:351-447 (the
+    =CreateProcessW= hook injects the DLL; it writes no policy for the child).
+  - crates/ah-cli/src/sandbox.rs:3613-3626 and
+    crates/ah-cli/src/agent/start.rs:13039-13056 (the launchers push the
+    policy as environment variables).
+  - crates/ah-sandbox-windows/src/wfp.rs:109 (=install= not implemented).
+  - specs/Sandboxing/Local-Sandboxing-on-Windows.md:403, 1615.
+
+* Related
+
+  - issues/2026-11-30-a-windows-sandboxed-process-can-clear-the-blacklist-or-widen-the-carve-outs-of-its-children-through-its-environment.org:
+    the same rule broken by the AgentHarborFS shim's blacklist and carve-out
+    variables. This one is the other DLL, and the network and process policy.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  On Windows x64, with the shim built: ~ah sandbox --allow-network no --
+  bash -c 'AH_SANDBOX_NET_POLICY=allow_all curl -sS -o /dev/null -w "%{http_code}" https://example.com'~
+  and the same with ~env -u AH_SANDBOX_OVERLAY_DRIVE~ in place of the
+  assignment. Check: both are refused (curl exits 7 with a connect error).
+  Today, by the code, both print =200=. Negative control: the same command
+  without the variable change is refused (=WSAEACCES=). A regression test
+  beside =e2e_policy_propagates_to_child_processes= should have the helper
+  set the variable for its child and assert the child is still refused.

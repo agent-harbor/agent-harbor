@@ -71,7 +71,7 @@ impl NoticeTrust {
 ///   with updated detail (a stalled command's periodic `process.timeout`
 ///   reminder) — the earlier event is stale, the condition is not.
 ///
-/// One type for both the queue's event (`ah agent monitor`'s JSON) and the
+/// One type for both the queue's event (`ah agent notifications`'s JSON) and the
 /// rendered notice, so the two cannot disagree on the spelling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -335,6 +335,23 @@ pub fn render_harness_elements(notices: &[AgentNotice]) -> Option<String> {
 /// <https://www.w3.org/TR/xml/#syntax>), so no event text can end its element
 /// early, open another or start a line: the only `<` and `>` on the line are
 /// the element's own tags.
+/// [`harness_element`] with the event's id on its opening tag:
+/// `<harness-info id="42">…</harness-info>`, the idle backstop's element
+/// (ANC-AREQ5). The element's own tag is the line's first `>`, since the kind
+/// and summary are escaped.
+pub fn harness_element_with_id(notice: &AgentNotice) -> String {
+    let element = harness_element(notice);
+    match element.find('>') {
+        Some(end) => format!(
+            "{} id=\"{}\"{}",
+            &element[..end],
+            notice.id,
+            &element[end..]
+        ),
+        None => element,
+    }
+}
+
 pub fn harness_element(notice: &AgentNotice) -> String {
     let kind = escape_markup(&one_line(&notice.kind));
     let withdrawal = matches!(notice.superseded(), Some((_, SupersessionKind::Retraction)));
@@ -651,7 +668,7 @@ mod tests {
         let stall = AgentNotice {
             kind: "thinking.stall".into(),
             severity: "warning".into(),
-            follow_up: Some("ah agent monitor".into()),
+            follow_up: Some("ah agent notifications".into()),
             ..notice(3, NoticeTrust::Substrate, "no workspace change for 10m")
         };
         assert_eq!(

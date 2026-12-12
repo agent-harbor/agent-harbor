@@ -907,7 +907,7 @@ fn task_status_is_terminal(status: &str) -> bool {
 /// Reads the COLUMN rather than a projection of it, which is deliberate: the
 /// task status this derives must not depend on a parse that could default. It
 /// delegates to the notification channel's classifier, which is the same
-/// vocabulary `ah agent monitor` exits on, so a session that is terminal for a
+/// vocabulary `ah agent notifications` exits on, so a session that is terminal for a
 /// reader is terminal for the task that owns it. A status this binary has
 /// never heard of is NOT terminal, and a task over it stays open.
 fn session_record_status_is_terminal(status: &str) -> bool {
@@ -1144,6 +1144,7 @@ fn session_event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::SpendWarning(_) => "spend_warning",
         SessionEvent::BudgetCircuitBreakerTripped(_) => "budget_circuit_breaker_tripped",
         SessionEvent::BudgetOverrideApproved(_) => "budget_override_approved",
+        SessionEvent::BudgetConstraintExpired(_) => "budget_constraint_expired",
         SessionEvent::DispatcherRestarted(_) => "dispatcher_restarted",
         SessionEvent::AntiHaltingResumeConfirmed(_) => "anti_halting_resume_confirmed",
         SessionEvent::SessionLeadershipMigrated(_) => "session_leadership_migrated",
@@ -1179,6 +1180,8 @@ fn session_event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::LlmUsageTiming(_) => "llm_usage_timing",
         SessionEvent::PreventedHalts(_) => "prevented_halts",
         SessionEvent::RunnerReport(_) => "runner_report",
+        SessionEvent::ProxyOverloadHold(_) => "proxy_overload_hold",
+        SessionEvent::OverloadResume(_) => "overload_resume",
         SessionEvent::SessionAccountHandoff(_) => "session_account_handoff",
         SessionEvent::CommandHandedToPerson(_) => "command_handed_to_person",
         SessionEvent::CommandReturned(_) => "command_returned",
@@ -1467,6 +1470,32 @@ fn manager_feed_launch_env(session: &Session) -> anyhow::Result<Vec<(String, Str
         .launch_env()
         .map(|(name, value)| (name.to_string(), value.to_string()))
         .collect())
+}
+
+/// The variable an unseeded Manager session's `settings.modelFallback =
+/// false` stands for (`manager.model-fallback`): Claude Code fails a turn
+/// whose model is refused rather than continue on another. Honoured only on
+/// the Manager's own launches, as `managerFeed` is; empty for every other
+/// launch.
+fn manager_model_fallback_env(
+    session: &Session,
+    launched_by_manager: bool,
+) -> anyhow::Result<Vec<(String, String)>> {
+    use ah_domain_types::manager_feed_launch::{MODEL_FALLBACK_SETTING, NO_MODEL_FALLBACK_ENV};
+    match session.agent.settings.get(MODEL_FALLBACK_SETTING) {
+        None | Some(serde_json::Value::Null) | Some(serde_json::Value::Bool(true)) => {
+            Ok(Vec::new())
+        }
+        Some(serde_json::Value::Bool(false)) => {
+            if !launched_by_manager {
+                anyhow::bail!(
+                    "settings.modelFallback is honoured only on the Manager's own launches"
+                );
+            }
+            Ok(vec![(NO_MODEL_FALLBACK_ENV.to_string(), "1".to_string())])
+        }
+        Some(_) => anyhow::bail!("settings.modelFallback must be a boolean"),
+    }
 }
 
 /// The words that resume Claude Code conversation `conversation`, as an
@@ -2825,7 +2854,7 @@ pub struct TaskExecutor {
     /// `ah agent record` as `AH_DAEMON_DB_PATH`, beside the session's
     /// organization as `AH_TENANT_ID`: the recorder runs the session's live
     /// Anti-Halting Monitor and publishes its conclusions to the session's
-    /// queue, resolving it exactly as `ah agent monitor` does — so the two
+    /// queue, resolving it exactly as `ah agent notifications` does — so the two
     /// have to name this file, not whatever the recorder's environment would
     /// otherwise default to.
     session_database_path: Option<PathBuf>,
@@ -2833,7 +2862,7 @@ pub struct TaskExecutor {
     /// campaign this executor runs is emitted through
     /// ([`Self::emit_campaign_span_if_root`]).
     campaign_telemetry: Arc<crate::campaign_telemetry::CampaignTelemetry>,
-    /// The notification store whose queues the sessions' `ah agent monitor`
+    /// The notification store whose queues the sessions' `ah agent notifications`
     /// reads, for `completion.unmet` (`specs/Task-Completion-Criteria.md`
     /// TCC-AREQ7; [`Self::with_notification_store`]).
     notification_store: Option<ah_notification_routing::NotificationStore>,
@@ -3157,6 +3186,26 @@ impl TaskExecutor {
         }
         if !self.campaign_telemetry.claim(&session.id) {
             return;
+        }
+        // FHA-M8 (G5): once per campaign across hub replicas, not only in
+        // this process. One replica may stop the root while another observes
+        // its end; the shared claim decides which one emits. A claim that
+        // cannot be written emits nothing, since a missing span is better
+        // than a duplicate root.
+        match ah_local_db::EffectClaimStore::new(self.db.pool())
+            .claim(ah_local_db::EffectClaimStore::CAMPAIGN_SPAN, &session.id)
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(error) => {
+                warn!(
+                    session_id = %session.id,
+                    %error,
+                    "could not claim the campaign span; emitting none"
+                );
+                return;
+            }
         }
         let span = crate::campaign_telemetry::campaign_span(
             &session,
@@ -4091,6 +4140,7 @@ impl TaskExecutor {
         // it. Counters are surfaced for metrics. A per-connection gate is built
         // inside `handle_recorder_connection`.
         let pause_hook: Arc<dyn RecorderPauseHook> = Arc::new(ExecutorPauseHook {
+            db: Arc::clone(&self.db),
             session_store: Arc::clone(&self.session_store) as Arc<dyn SessionStore>,
             recorder_senders: Arc::clone(&self.recorder_senders),
             running_tasks: Arc::clone(&self.running_tasks),
@@ -4923,6 +4973,7 @@ impl TaskExecutor {
     /// Pause a running task through the runtime controller boundary.
     pub async fn pause_task(&self, session_id: &str) -> anyhow::Result<()> {
         pause_session_core(
+            Arc::clone(&self.db),
             Arc::clone(&self.session_store) as Arc<dyn SessionStore>,
             Arc::clone(&self.recorder_senders),
             Arc::clone(&self.running_tasks),
@@ -4947,6 +4998,30 @@ impl TaskExecutor {
             return Ok(());
         }
 
+        // A supervised session this daemon launched or adopted resumes by
+        // undoing the mechanism its pause used (thawing its session cgroup,
+        // or `SIGCONT` to its process tree), and is `running` only once the
+        // controller observed the tree running again (`session_freeze`). The
+        // check comes first so a refusal leaves the session's state as it
+        // was.
+        if session_freeze::control_session_tree(
+            &self.db,
+            &session.session,
+            session_freeze::SessionTreeControl::Resume,
+        )
+        .await?
+        .is_some()
+        {
+            self.transition_session_status(session_id, SessionStatus::Running, None).await?;
+            return Ok(());
+        }
+
+        // FHA-M8 (G1): the replica that relaunches a session owns it, as the
+        // one that claims a queued session does. (A supervised session thawed
+        // above is this daemon's own already.) Taken before the status
+        // moves, so no replica starting meanwhile sees the session resuming
+        // without an owner and adopts it.
+        self.session_store.take_ownership(session_id).await?;
         self.transition_session_status(session_id, SessionStatus::Resuming, None)
             .await?;
 
@@ -7666,7 +7741,7 @@ impl TaskExecutor {
         // Monitor (on the bridge the shim in the agent's commands reports to;
         // see `CommandTraceBridgeConfig::anti_halting`) and publishes each
         // concluded stall to this session's notification queue. It resolves
-        // that queue the way `ah agent monitor` does — the daemon database
+        // that queue the way `ah agent notifications` does — the daemon database
         // `AH_DAEMON_DB_PATH` names, in the organization `AH_TENANT_ID`
         // names — so it is told this server's database and the session's
         // organization. The evidence directory follows `--repo` (the
@@ -7997,6 +8072,10 @@ impl TaskExecutor {
         // The Manager's baseline conversation (`manager_feed_cli_args`):
         // after every other launcher argument, since it ends them with `--`.
         let launched_by_manager = contract_is_manager_launch(launch_context.contract.as_ref());
+        env_vars.extend(
+            manager_model_fallback_env(&internal_session.session, launched_by_manager)
+                .with_context(|| format!("refusing to launch session {session_id}"))?,
+        );
         extra_cli_args.extend(
             manager_feed_cli_args(
                 &internal_session.session,
@@ -8045,6 +8124,15 @@ impl TaskExecutor {
         // committed and the one-shot launch fence consumed before the process
         // exists (`managed_launch`, Agent Session Supervision SS-1).
         let task_id = self.session_task_id(&internal_session.session).await.ok().flatten();
+        // The vault entry of the task's one-off provider key, which the
+        // capsule names instead of the value (Agent Session Supervision §3.1
+        // rule 3).
+        let credential_references = self
+            .session_store
+            .session_llm_credential_reference(&internal_session.session.id)
+            .await
+            .into_iter()
+            .collect();
         let managed = managed_launch::ManagedSpawn {
             session: internal_session.session.clone(),
             task_id,
@@ -8060,6 +8148,7 @@ impl TaskExecutor {
             extra_cli_args, // Pass sandbox and ACP configuration as CLI args
             headless: true, // REST API execution has no terminal
             secrets: launch_secrets,
+            credential_references,
         };
         // From the spawn until the process is registered in `running_tasks` the
         // launch is not cancellable: it runs in a task of its own, which
@@ -8463,6 +8552,7 @@ impl TaskExecutor {
                 dispatcher,
                 &tenant,
                 &task_id,
+                source_session_id,
                 target_rest_url,
                 remote_task_id,
             )
@@ -10990,6 +11080,13 @@ impl TaskExecutor {
                             | Ok(ExpectedEventRequest::TrafficSourceRecords(_))
                             | Ok(ExpectedEventRequest::LlmUsageTiming(_))
                             | Ok(ExpectedEventRequest::SpendSignal(_))
+                            | Ok(ExpectedEventRequest::OverloadHold(_))
+                            // Never returned: `recv_request` hands a probe's
+                            // answer to the probe that asked.
+                            | Ok(ExpectedEventRequest::OverloadProbeResult(_))
+                            // Applied to the session's activity by the
+                            // recorder (NI-AREQ3).
+                            | Ok(ExpectedEventRequest::LoginRejected(_))
                             // Folded into the episode it precedes by the
                             // client; never returned (Session-Analytics M7 D2).
                             | Ok(ExpectedEventRequest::RateLimitAbsorbedReason(_))
@@ -11456,11 +11553,15 @@ fn non_empty_json_string(payload: &serde_json::Value, key: &str) -> Option<Strin
 }
 
 /// Pause a session through the runtime controller boundary — the shared core of
-/// [`TaskExecutor::pause_task`] and the M8c recorder pause hook. Transitions the
-/// session to Pausing, SIGSTOPs the runtime (when connected), then marks it
+/// [`TaskExecutor::pause_task`] and the M8c recorder pause hook. A supervised
+/// session this daemon launched or adopted is paused by its containment
+/// controller (its session cgroup frozen, or its process tree stopped with
+/// signals), or refused ([`session_freeze`]); any other session is transitioned
+/// to Pausing, its runtime SIGSTOPped (when connected), and then marked
 /// Paused. Factored out so both the REST `/pause` path and the spool-pressure
 /// pause use the exact same mechanism (DRY).
 async fn pause_session_core(
+    db: Arc<Database>,
     session_store: Arc<dyn SessionStore>,
     recorder_senders: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<TaskManagerMessage>>>>,
     running_tasks: Arc<RwLock<HashMap<String, AgentProcessHandle>>>,
@@ -11484,6 +11585,24 @@ async fn pause_session_core(
     if session.session.status.is_terminal()
         || matches!(session.session.status, SessionStatus::Paused)
     {
+        return Ok(());
+    }
+
+    // A supervised session this daemon launched or adopted is paused by its
+    // containment controller, and is `paused` only once the controller
+    // observed its whole tree stopped and the mechanism is recorded; one no
+    // mechanism can pause is refused with its state unchanged (Agent Session
+    // Supervision §4, "Pausing and resuming a daemon-launched session";
+    // `session_freeze`).
+    if session_freeze::control_session_tree(
+        &db,
+        &session.session,
+        session_freeze::SessionTreeControl::Pause,
+    )
+    .await?
+    .is_some()
+    {
+        transition(SessionStatus::Paused).await?;
         return Ok(());
     }
 
@@ -11543,6 +11662,7 @@ pub trait RecorderPauseHook: Send + Sync {
 /// runtime-controller boundary as the REST `/pause` path, reusing
 /// [`pause_session_core`].
 pub struct ExecutorPauseHook {
+    pub db: Arc<Database>,
     pub session_store: Arc<dyn SessionStore>,
     pub recorder_senders: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<TaskManagerMessage>>>>,
     pub running_tasks: Arc<RwLock<HashMap<String, AgentProcessHandle>>>,
@@ -11552,6 +11672,7 @@ pub struct ExecutorPauseHook {
 impl RecorderPauseHook for ExecutorPauseHook {
     async fn pause_for_spool_pressure(&self, session_id: &str) -> anyhow::Result<()> {
         pause_session_core(
+            Arc::clone(&self.db),
             Arc::clone(&self.session_store),
             Arc::clone(&self.recorder_senders),
             Arc::clone(&self.running_tasks),
@@ -11743,11 +11864,19 @@ fn boundary_prompts_recording_to(
                 marked = store.mark_processed(&processed.session_id, &processed.operation_id).await;
             }
             match marked {
-                Ok(true) => info!(
-                    session_id = %processed.session_id,
-                    operation_id = %processed.operation_id,
-                    "the agent started the turn a delivered prompt submitted"
-                ),
+                Ok(true) => {
+                    info!(
+                        session_id = %processed.session_id,
+                        operation_id = %processed.operation_id,
+                        "the agent started the turn a delivered prompt submitted"
+                    );
+                    session_store.notify_prompt_status(crate::models::PromptStatusChange {
+                        org_id: processed.org_id.clone(),
+                        session_id: processed.session_id.clone(),
+                        operation_id: processed.operation_id.clone(),
+                        prompt_status: ah_local_db::PromptStatus::Processed,
+                    });
+                }
                 Ok(false) => debug!(
                     session_id = %processed.session_id,
                     operation_id = %processed.operation_id,
@@ -14563,6 +14692,8 @@ fn starting_point_filesystem_snapshot_reference(
 mod adopted_runner;
 mod completion_gate;
 mod managed_launch;
+mod session_freeze;
+pub use session_freeze::SessionControlRefused;
 
 #[cfg(test)]
 mod tests;

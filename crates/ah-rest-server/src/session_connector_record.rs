@@ -10,8 +10,8 @@
 //!
 //! The record is kept in its own insert-only table
 //! (`ah_local_db::SessionConnectorRecordStore`, migrations
-//! `20261208150000_session_connector_records` and
-//! `20261208150100_session_registration_tokens`) rather than in the session's
+//! `20261212090000_session_connector_records` and
+//! `20261212090100_session_registration_tokens`) rather than in the session's
 //! runtime document: every read-modify-write of a session
 //! (`SessionStore::update_session`) rewrites that document from the copy it
 //! read, so a record registered between the read and the write would be lost.

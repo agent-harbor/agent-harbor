@@ -156,6 +156,7 @@ impl AgentStartArgs {
             self.sandbox_settings = crate::sandbox_selection::lower_to_sandbox_config(
                 &resolved.spec,
                 &crate::sandbox_selection::sensitive_data_paths(),
+                crate::sandbox_selection::LinuxLocalLaunchPath::AgentStart,
             )?;
         }
         Ok(())
@@ -190,5 +191,177 @@ impl AgentStartArgs {
         }
         self.resolved_sandbox = Some(resolved);
         Ok(())
+    }
+}
+
+/// The Linux `local` lowering's part of the launch: the spec's host view and
+/// egress policy (`ah_sandbox::linux_local`), combined with what the launch
+/// itself needs and the Extensions' egress posture.
+#[cfg(target_os = "linux")]
+impl AgentStartArgs {
+    /// The Linux `local` lowering of this launch's spec, as its backend
+    /// admitted it (`None` unless the launch runs in the local sandbox).
+    ///
+    /// # Errors
+    ///
+    /// The backend refuses the spec (already refused when the spec was
+    /// lowered, so this does not happen after [`Self::resolve_sandbox`]).
+    fn sandbox_lowering(
+        &self,
+    ) -> anyhow::Result<Option<ah_sandbox::linux_local::LinuxLocalLowering>> {
+        match self.resolved_sandbox.as_ref().filter(|r| r.sandboxed()) {
+            Some(resolved) => Ok(crate::sandbox_selection::admit_sandbox(
+                &resolved.spec,
+                &crate::sandbox_selection::sensitive_data_paths(),
+                crate::sandbox_selection::LinuxLocalLaunchPath::AgentStart,
+            )?
+            .linux_local),
+            None => Ok(None),
+        }
+    }
+
+    /// The paths hidden in every posture: the directory data sources the
+    /// launch does not grant (SDS7), and what the spec's host view leaves out
+    /// besides `keep` (the working directory, the writable and read-only
+    /// binds, the endpoint directories).
+    ///
+    /// # Errors
+    ///
+    /// A directory on the way to a kept path cannot be listed.
+    pub(super) fn sandbox_hidden_paths(&self, keep: &[&[PathBuf]]) -> anyhow::Result<Vec<PathBuf>> {
+        let mut hidden = self.directory_exposure.hidden.clone();
+        if let Some(lowering) = self.sandbox_lowering()? {
+            let keep: Vec<PathBuf> = keep.iter().flat_map(|paths| paths.iter().cloned()).collect();
+            hidden.extend(lowering.host_view_hidden_paths(&keep).map_err(anyhow::Error::msg)?);
+        }
+        Ok(hidden)
+    }
+
+    /// The address ranges of the spec's egress allowlist. An Extension set
+    /// that restricts egress (a clamp or its declared hosts) admits no range,
+    /// so none is added then: the two restrictions intersect.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::sandbox_lowering`].
+    pub(super) fn spec_egress_networks(
+        &self,
+        posture: &crate::agent::extensions_launch::ExtensionsSandboxPosture,
+    ) -> anyhow::Result<Vec<sandbox_core::EgressNetwork>> {
+        if posture.clamp_network || !posture.egress_hosts.is_empty() {
+            return Ok(Vec::new());
+        }
+        match self.sandbox_lowering()? {
+            Some(lowering) => Ok(lowering.egress(false).map_err(anyhow::Error::msg)?.networks),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// EX8b and the spec's allowlist: the effective `allow_network` and the
+    /// per-host egress **host allowlist** of a Linux launch.
+    ///
+    /// - The spec's `network` is `allowlist`: the uplink is restricted
+    ///   (`false`) and its hosts are the allowlist's, intersected with a
+    ///   third-party Extension set's declared hosts when the set restricts
+    ///   egress (a host stays only when a spec pattern covers it; a clamp
+    ///   leaves none). The egress planner adds the necessary services.
+    /// - Otherwise, no per-host allowlist ⇒
+    ///   `(posture.effective_allow_network(requested), [])` (first-party
+    ///   unrestricted; a hostless third-party set keeps the coarse clamp
+    ///   inside the posture).
+    /// - A per-host allowlist ⇒ keep network on and pass the declared HOSTS
+    ///   through. Unlike EX8, the launch does **not** pre-resolve them to
+    ///   static IPs: the in-netns filtering DNS resolver resolves them
+    ///   dynamically at session time and tracks CDN rotation on every
+    ///   re-resolution. Deny-by-default still holds — a host that never
+    ///   resolves is simply never reachable (no launch-time clamp needed).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::sandbox_lowering`].
+    pub(super) fn resolve_extras_egress(
+        &self,
+        posture: &crate::agent::extensions_launch::ExtensionsSandboxPosture,
+    ) -> anyhow::Result<(bool, Vec<String>)> {
+        if let Some(lowering) = self.sandbox_lowering()? {
+            let spec_hosts = lowering.allowlist_hosts();
+            if matches!(
+                lowering.network,
+                ah_sandbox::linux_local::LinuxNetwork::Allowlist { .. }
+            ) {
+                let hosts = if posture.clamp_network {
+                    Vec::new()
+                } else if posture.egress_hosts.is_empty() {
+                    spec_hosts.to_vec()
+                } else {
+                    posture
+                        .egress_hosts
+                        .iter()
+                        .filter(|host| spec_hosts.iter().any(|p| host_pattern_covers(p, host)))
+                        .cloned()
+                        .collect()
+                };
+                tracing::info!(
+                    target: "ah::agent::extensions",
+                    hosts = ?hosts,
+                    "restricting session egress to the sandbox spec's allowlist"
+                );
+                return Ok((false, hosts));
+            }
+        }
+        let requested = self.sandbox_settings.effective_allow_network();
+        let effective = posture.effective_allow_network(requested);
+        if !effective || posture.egress_hosts.is_empty() {
+            return Ok((effective, Vec::new()));
+        }
+        tracing::info!(
+            target: "ah::agent::extensions",
+            hosts = ?posture.egress_hosts,
+            "EX8b: restricting session egress to the declared MCP host(s) via the \
+             in-netns filtering DNS resolver (dynamic allowlist, CDN-rotation aware)"
+        );
+        Ok((true, posture.egress_hosts.clone()))
+    }
+}
+
+/// Whether the allowlist pattern `pattern` (an exact host or `*.suffix`)
+/// admits every name `host` (an exact host or `*.suffix`) admits, matching as
+/// the filtering resolver does: case-insensitively, a wildcard covering the
+/// names below its suffix but not the suffix itself.
+#[cfg(target_os = "linux")]
+fn host_pattern_covers(pattern: &str, host: &str) -> bool {
+    let pattern = pattern.to_ascii_lowercase();
+    let host = host.to_ascii_lowercase();
+    if pattern == "*" || pattern == host {
+        return true;
+    }
+    match pattern.strip_prefix("*.") {
+        // `*.x` covers `*.x`, `*.a.x` and `a.x`, never `x` itself.
+        Some(suffix) => match host.strip_prefix("*.") {
+            Some(host_suffix) => {
+                host_suffix == suffix || host_suffix.ends_with(&format!(".{suffix}"))
+            }
+            None => host.ends_with(&format!(".{suffix}")),
+        },
+        None => false,
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod host_pattern_tests {
+    use super::host_pattern_covers;
+
+    /// The intersection of the spec's allowlist with an Extension's declared
+    /// hosts keeps exactly the hosts a spec pattern covers.
+    #[test]
+    fn a_spec_pattern_covers_only_the_names_below_it() {
+        assert!(host_pattern_covers("api.example.com", "API.example.com"));
+        assert!(host_pattern_covers("*.example.com", "api.example.com"));
+        assert!(host_pattern_covers("*.example.com", "*.cdn.example.com"));
+        assert!(host_pattern_covers("*.example.com", "*.example.com"));
+        assert!(!host_pattern_covers("*.example.com", "example.com"));
+        assert!(!host_pattern_covers("*.example.com", "badexample.com"));
+        assert!(!host_pattern_covers("api.example.com", "*.example.com"));
+        assert!(!host_pattern_covers("api.example.com", "www.example.com"));
     }
 }

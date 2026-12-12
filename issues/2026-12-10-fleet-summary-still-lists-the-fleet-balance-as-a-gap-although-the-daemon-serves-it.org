@@ -1,0 +1,73 @@
+#+TITLE: Fleet-Summary.md still lists the fleet balance as a gap that no server computes, although the daemon serves it, and its "server of today" fixture answers it 404
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: specs/Fleet-Balance/Fleet-Summary.md, specs/Fleet-Balance/fixtures/today/gaps.json; crates/ah-rest-server/src/handlers/fleet_balance.rs (=get_balance=, =fleet_events=), crates/ah-cli/src/daemon/runtime.rs
+  :spec: specs/Fleet-Balance/Fleet-Summary.md status note, § Design status for implementers (Unavailable states), § Data sources and gaps (G2)
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-fb, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  FBAL-M2 and FBAL-M3 landed. The daemon installs a computed
+  =FleetBalanceSource=. It serves =GET /api/v1/fleet/balance= (the
+  snapshot, or =501= before the first one) and =GET /api/v1/fleet/events=
+  (=balance= events). The WebUI reads the snapshot with its session cookie,
+  so production now shows a served balance (today an =unknown= one, see
+  the related draft), not G2's designed unavailable state.
+
+  The spec and its fixtures still describe the earlier server:
+  - the status note says "No server computes the balance or the operator
+    supply yet (G2, G3, G7, G8), so production shows their designed
+    unavailable states";
+  - the design status says "today's servers serve A1 to A5 only";
+  - the G2 row is "Gap (FBAL-M1/M3). Needs the Fleet-Capacity signals, none
+    of which is implemented.";
+  - the =today/= scenario ("the =busy= fleet on a server of today") lists
+    =GET /api/v1/fleet/balance= as =404= in =gaps.json=. Its stories
+    (=dialog-simulated-today=, =sidebar-today=) therefore review a state
+    production no longer shows.
+
+* Expected
+
+  The spec is kept current. Its design-status table is "kept current: every
+  operator decision about the fleet summary updates this table the same
+  day" (lines 31-32). G2's status, and the "server of today" scenario,
+  should match the daemon: the snapshot served, compute and the operator
+  =unknown= until their signals exist.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  At agents 3ea0520f05:
+  - =specs/Fleet-Balance/Fleet-Summary.md=: lines 21-24 (status note), 55 (design status), 930 (G2 row)
+  - =specs/Fleet-Balance/fixtures/README.md=: the =today/= row; =specs/Fleet-Balance/fixtures/today/gaps.json= (="GET /api/v1/fleet/balance": 404=)
+  - =crates/ah-rest-server/src/server.rs=: lines 3991-3992 (routes)
+  - =crates/ah-rest-server/src/handlers/fleet_balance.rs=: lines 182-208 (=get_balance=), 215-231 (=fleet_events=)
+  - =crates/ah-cli/src/daemon/runtime.rs=: lines 2620-2633 (the daemon installs the computed source)
+  - =specs/Fleet-Balance/Balance-Model.md=: lines 504-515 (the event stream; 501 before FBAL-M1/M2)
+
+* Related
+
+  Cross-session claim (ah-ds-a, 2026-12-10):
+  =issues/2026-12-10-fleet-summary-and-fleet-popup-still-call-the-dialog-under-redesign-after-it-was-settled.org=
+  is a different stale passage (the dialog "under redesign").
+  =2026-12-10-the-fleet-summary-draws-an-unmeasured-compute-supply-as-a-zero-capacity-bar.org=
+  (same audit) is what production shows instead.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  =just lint-specs= cannot catch this. A check that would: the
+  fixtures' exporter test (=fleet-fixtures.test.ts=) asserts that every
+  =today/gaps.json= entry is a route the server does not register. Taken
+  from the OpenAPI dump, it fails today on =GET /api/v1/fleet/balance= and
+  passes once the =today= scenario serves the balance. Negative control:
+  =GET /api/v1/fleet/balance/history= stays listed and passes.

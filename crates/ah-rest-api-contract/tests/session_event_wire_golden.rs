@@ -833,6 +833,46 @@ fn samples() -> Vec<(&'static str, SessionEvent)> {
                 timestamp: 1032,
             }),
         ),
+        (
+            "BudgetConstraintExpired",
+            SessionEvent::BudgetConstraintExpired(SessionBudgetConstraintExpiredEvent {
+                scope: b"scope".to_vec(),
+                window: b"window".to_vec(),
+                unit: b"unit".to_vec(),
+                timestamp: 1033,
+            }),
+        ),
+        (
+            "ProxyOverloadHold",
+            SessionEvent::ProxyOverloadHold(SessionProxyOverloadHoldEvent {
+                sequence_id: b"sequence_id".to_vec(),
+                phase: b"phase".to_vec(),
+                outcome: b"outcome".to_vec(),
+                transport: b"transport".to_vec(),
+                attempts: 1025,
+                waited_ms: 1026,
+                retry_after_secs: 1027,
+                handoffs: 1028,
+                held_ms: 1029,
+                timestamp: 1030,
+            }),
+        ),
+        (
+            "OverloadResume",
+            SessionEvent::OverloadResume(SessionOverloadResumeEvent {
+                episode_id: b"episode_id".to_vec(),
+                state: b"state".to_vec(),
+                reason: b"reason".to_vec(),
+                sequence_id: b"sequence_id".to_vec(),
+                handoffs: 1031,
+                held_ms: 1032,
+                timestamp: 1033,
+                attempt: 1034,
+                probe: b"probe".to_vec(),
+                prompted: true,
+                attempts: 1035,
+            }),
+        ),
     ]
 }
 

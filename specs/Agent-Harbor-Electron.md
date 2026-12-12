@@ -342,15 +342,14 @@ peer ([Sensitive-Store-Key-Custody.md § Tier 1](Sensitive-Store-Key-Custody.md#
   pins the identifier, so peer verification refuses it, and it carries no Keychain
   access group. This holds only while peer verification stays keyed on the designated
   requirement, not on the team alone (Sensitive-Data-Sources owner, 2026-12-06).
-- **Windows and Linux.** As Sensitive-Store-Key-Custody.md stands, the service accepts
-  a Windows peer by its image's Authenticode signature and a Linux peer by any
-  executable of a known Agent Harbor build. `ah-node` is signed by the same publisher
-  and ships in the same build, so it would pass both. Before `ah-node` ships on these
-  platforms, the service must accept only the app's named executables: on Windows, the
-  `OriginalFilename` in the signed version resource; on Linux, the executable's name
-  within the known build. That is a change to Sensitive-Store-Key-Custody.md, which
-  its owner has written and which goes to the operator for approval
-  (Sensitive-Data-Sources owner, 2026-12-07). On Linux it applies to the root-owned
+- **Windows and Linux.** `ah-node` is signed by the same publisher and ships in the
+  same build as the app, so a valid signature or build membership alone would accept
+  it. The service therefore accepts only the custody-client executables it names
+  ([Sensitive-Store-Key-Custody.md § Tier 1](Sensitive-Store-Key-Custody.md#tier-1-no-kernel-code),
+  peer verification by signed binary): on Windows by the `OriginalFilename` in the
+  signed version resource, never `ah-node.exe`; on Linux by the executable's name
+  within the known build, never `ah-node`. Its owner made that change, approved by the
+  operator on 2026-12-07 (agents `5033771d3a`). On Linux it applies to the root-owned
   package form only. An AppImage is outside the trust boundary (above).
 - **Every platform.** A test connects to the service from `ah-node` and expects the
   refusal ([Testing](#testing)).

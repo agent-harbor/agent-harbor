@@ -46,7 +46,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "lib"))
-from nfpm_packages import (CONFIGS, PACKAGERS, ROOT, VERSION, build, config_text, files, member,  # noqa: E402
+from nfpm_packages import (CONFIGS, FORMATS, PACKAGERS, ROOT, VERSION, build, config_text, files, member,  # noqa: E402
                            packager_only_paths, require_tools, stage)
 from nfpm_packages import parity_problems as compare  # noqa: E402
 
@@ -58,6 +58,8 @@ USR_BIN = {
     "agent-harbor": {"ah", "ah-fs-snapshots-daemon", "llm-api-proxy", "oq", "agent-harbor-gui"},
     "agent-harbor-fs": {"agentharborfs-fuse", "agentharborfs-daemon"},
     "agent-harbor-ai-tools": {"codex", "codex-acp", "claude-code-acp"},
+    # A .deb and an .rpm of keys only, each with its own file (`packager:`).
+    "agent-harbor-archive-keyring": set(),
 }
 # One `contents:` entry of a config (the negative control drops one).
 ENTRY = re.compile(r"^  - src: .*\n(?P<body>(?:    .*\n)+)", re.M)
@@ -75,7 +77,9 @@ class FormatParityTest(unittest.TestCase):
         shutil.rmtree(cls.work, ignore_errors=True)
 
     def packages(self, name: str, text: str) -> dict[str, Path]:
-        return {packager: build(text, packager, self.work / name / packager) for packager in PACKAGERS}
+        """The config's packages in each of its formats (FORMATS; the keyring has two)."""
+        return {packager: build(text, packager, self.work / name / packager)
+                for packager in FORMATS.get(name, PACKAGERS)}
 
     def test_every_format_installs_the_same_files(self) -> None:
         for name in CONFIGS:

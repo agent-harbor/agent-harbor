@@ -1,0 +1,68 @@
+#+TITLE: A team spend policy written and read by team slug is never enforced, because the gates read the team layer by team id
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-rest-server/src/budget.rs (put_spend_policies, get_spend_policies); crates/ah-rest-server/src/spend_dispatch.rs (scope_caps)
+  :spec: =specs/Spend-Circuit-Breakers.md= "REST Endpoints (=crates/ah-rest-server=)" (M1 status of the policy routes)
+  :severity: medium
+  :kind: divergence
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+  - =PUT /api/v1/spend/policies= stores a team policy under whatever
+    =team_key= the body carries, unchecked:
+    =(SpendPolicyScope::Team, Some(team)) if !team.trim().is_empty() => (FragmentScope::Team, team.to_string())=
+    (=crates/ah-rest-server/src/budget.rs:1603-1605@56b0a9b1b7=).
+  - =GET /api/v1/spend/policies?team=<x>= reads the team fragment stored
+    under =x= (=get_spend_policies= → =load_spend_policy(&state, &org_id, query.team.as_deref())=,
+    =budget.rs:1550-1560=, selectors at 1505-1510).
+  - =assemble_db_injected_layers= looks a team fragment up by the selector's
+    key verbatim (=crates/ah-rest-server/src/config.rs:2284-2290@56b0a9b1b7=).
+  - The gates select the team layer by the owning team's id:
+    =team_key: target.team_id.as_deref()= in =scope_caps=
+    (=crates/ah-rest-server/src/spend_dispatch.rs:465-470@56b0a9b1b7=), where
+    =team_id= is =TeamId= (=spend_dispatch.rs:144=). =TeamId::new= accepts
+    only a UUID (=crates/ah-local-db/src/tenant.rs:207-212@56b0a9b1b7=).
+    The task-creation check uses =team_ctx.team()= too (=budget.rs:1720=).
+  - The route test writes and reads the team layer as ="platform"=
+    (=crates/ah-rest-server/tests/spend_policy_routes.rs:203-219@56b0a9b1b7=),
+    a slug that can never be a =TeamId=.
+
+* Expected
+  =specs/Spend-Circuit-Breakers.md:2415-2422@56b0a9b1b7= (M1 status of the
+  policy routes): =GET= reads "the org and team database layers (the team
+  layer when =?team=<slug>= is given)", and =PUT= "writes the =spend= named
+  fragment of the org or team database layer". Department caps are keyed by
+  the team slug too (line 230, =[spend.departments.<slug>]=).
+
+  A team layer written through the documented route, and shown back by the
+  documented =?team=<slug>= read, should be the layer the dispatch and turn
+  gates weigh. With the slug it is stored under a key no gate reads: the
+  route reports the team cap and its =pinned_by=, and admission ignores it.
+  With the team's UUID it is enforced, but =?team=<slug>= does not show it.
+
+* Evidence
+  Read at agents 56b0a9b1b7; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading.
+
+* Related
+  - None found. Searched =issues/= for spend issues naming =team_key=, the
+    team slug or the team layer; the audit claim ledger for =budget.rs= and
+    =spend_dispatch.rs=.
+
+* Confirmation
+  Not yet confirmed. Integration test idea in
+  =spend_policy_routes.rs=: create team =platform= (id =U=) owning a task;
+  =PUT= ={ "scope": "team", "team_key": "platform", "policy": { "per_campaign_usd": 0.01 } }=;
+  record $0.02 of spend on the task's campaign; =spawnSession= into it.
+  Expected =429 budget_exhausted=; actual (from the code) admitted, because
+  =scope_caps= reads the team fragment under =U=. Writing with
+  ="team_key": "U"= instead makes =GET ?team=platform= omit the cap.
+  Control: that =U=-keyed write is refused with =429= at the same
+  =spawnSession= today, so the spend setup is sound and the test fails only on
+  the slug key.

@@ -26,6 +26,7 @@ pub mod claude;
 pub mod claude_email_login;
 pub mod claude_full_login;
 pub mod claude_full_relogin;
+pub mod claude_reset_claim;
 pub mod claude_rotation;
 pub mod config;
 // The binding specs and vault load of a connector egress broker's binding

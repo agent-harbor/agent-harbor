@@ -1,0 +1,58 @@
+#+TITLE: ETS-AREQ1 ("searched N times") and FST-B-18 ("searched N patterns") word the search count differently
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3f2dea326c
+  :area: specs/Executive-Turn-Summary.md, specs/Design-System/WebUI/activity-feed-gui.md, webui/shared/src/lib/activity-feed/gui-styles.ts, assets/activity-presentation.json
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-top-3, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  ETS-AREQ1 (=specs/Executive-Turn-Summary.md:93-94@3f2dea326c=) says
+  =searched 2 times=; FST-B-18
+  (=specs/Design-System/WebUI/activity-feed-gui.md:301@3f2dea326c=) says
+  "searched N patterns". The code follows FST-B-18 with a hard-coded
+  =PHRASES= table (=gui-styles.ts:76=) instead of reading =summary.parts=
+  from =assets/activity-presentation.json= as ETS-AREQ1 says.
+
+  Severity: low. The two specs contradict each other.
+
+* Expected
+
+  One wording, read from =summary.parts=.
+
+* Evidence
+
+  Found by reading code at 3f2dea326c; nothing was run.
+
+  Read only (the section-7 reviewer's report).
+
+* Related
+
+  - =issues/2026-12-10-executive-turn-summary-and-fst-b-43-give-the-style-box-different-tints.org= (the same two specs disagree on the style box).
+  - =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=, finding ETS-7.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  No program run can demonstrate this: two statements in the project's
+  documents disagree. It is confirmed by an independent reader re-checking
+  the quotes in * Observed against both documents at the current tip, and
+  closed by the edit that makes them agree. Once the wording is chosen, a
+  unit test in
+  =webui/app/src/components/activity-feed/__tests__/gui-styles.test.ts=
+  can assert that a Compact group of two searches is titled with the
+  =summary.parts.search= phrase of =assets/activity-presentation.json=.
+
+* Decision needed
+
+  Which wording does the search count use: "searched N times"
+  (ETS-AREQ1, and =summary.parts= today) or "searched N patterns"
+  (FST-B-18, and the code today)? The answer edits the other spec, and
+  either =PHRASES= or =summary.parts=, so that the code reads one table.

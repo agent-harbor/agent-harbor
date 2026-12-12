@@ -1,0 +1,85 @@
+#+TITLE: =ah browser-profiles list --json= (and =show=, =discover=) as documented is a usage error: =--json= only parses before the subcommand
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (spec-vs-implementation audit, code reading)
+  :area: =crates/ah-cli/src/browser_profiles/commands.rs= (=BrowserProfilesArgs=)
+  :spec: =specs/CLI/browser.md= § "ah browser-profiles", "list", "show", "discover"
+  :severity: medium
+  :END:
+
+* Observed
+
+  =--json= is a plain (non-global) flag of the =browser-profiles= group
+  itself, not of its subcommands
+  (crates/ah-cli/src/browser_profiles/commands.rs:62-71@0abed1535a,
+  =BrowserProfilesArgs=):
+
+  #+begin_example
+  pub struct BrowserProfilesArgs {
+      /// Emit JSON instead of human output
+      #[arg(long)]
+      pub json: bool,
+      #[command(subcommand)]
+      pub command: BrowserProfileCommands,
+  }
+  #+end_example
+
+  The subcommands (=List=, =Show { name }=, =Discover=, lines 73-189)
+  declare no =--json=. =ah='s own =--json= is global
+  (crates/ah-cli/src/lib.rs:406-408@0abed1535a, =Cli::json=), but clap
+  4.6 does not push a parent's global arg into a subcommand that already
+  has an arg of the same id (clap_builder 4.6.0
+  =Command::_propagate_global_args=: "skipping ... already exists"), so
+  the root =--json= stops at =browser-profiles= and never reaches =list=,
+  =show= or =discover=. Hence:
+
+  - =ah browser-profiles --json list= works (the form the e2e test uses,
+    crates/ah-cli/tests/browser_profile_email_names_e2e.rs:299,366);
+  - =ah --json browser-profiles list= works (clap copies the global value
+    down by id);
+  - =ah browser-profiles list --json=, =ah browser-profiles show NAME
+    --json= and =ah browser-profiles discover --json=, the forms the spec
+    prints, fail with "unexpected argument '--json'" (exit 2).
+
+* Expected
+
+  specs/CLI/browser.md@0abed1535a:
+
+  - line 152: =ah browser-profiles [--json] <SUBCOMMAND>= with "GLOBAL
+    OPTIONS --json Emit machine-readable JSON for any subcommand output"
+    (line 160);
+  - line 166: =ah browser-profiles list [--json]=;
+  - line 175: =ah browser-profiles show <NAME> [--json]=;
+  - line 303: =ah browser-profiles discover [--json]=.
+
+  "GLOBAL" and the per-subcommand synopses say the flag is accepted after
+  the subcommand too, as it is for every other =ah= command whose
+  =--json= is the global one.
+
+* Evidence
+
+  Inferred from code reading, not measured: =BrowserProfilesArgs= and
+  =BrowserProfileCommands= read in full; clap's propagation read in
+  =~/.cargo/registry/src/*/clap_builder-4.6.0/src/builder/command.rs=
+  (=_propagate_global_args=, lines 4739-4771) and
+  =src/parser/arg_matcher.rs= (=fill_in_global_values=). Cargo.lock pins
+  clap_builder 4.6.0. =grep -rn 'browser-profiles.*list.*--json'
+  crates/= finds no test of the documented form.
+
+* Reproduction or test idea
+
+  =ah browser-profiles list --json= exits 2 today. Test: in
+  =crates/ah-cli/tests/browser_profile_email_names_e2e.rs=, also run
+  =["browser-profiles", "list", "--json"]= and =["browser-profiles",
+  "show", NAME, "--json"]= and parse the JSON. Fix: drop the local field
+  and pass =cli.json= into =BrowserProfilesArgs::run= (as
+  =Commands::Browser(args) => args.run(cli.json)= does,
+  crates/ah-cli/src/main.rs:1409), or make the local flag =global = true=.
+
+* Related
+
+  - crates/ah-cli/src/main.rs:1408@0abed1535a: =BrowserProfiles(args) =>
+    args.run()= does not receive =cli.json=.

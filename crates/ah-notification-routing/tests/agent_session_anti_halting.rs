@@ -13,7 +13,7 @@
 //! `ah-command-trace-server`) through its own escalation ladder, with the
 //! production `LadderEventForwarder` installed as its event emitter, into the
 //! production `AntiHaltingChannel`, into a real migrated SQLite queue — and
-//! reads the result back with `read_from`, the call `ah agent monitor` makes.
+//! reads the result back with `read_from`, the call `ah agent notifications` makes.
 //!
 //! "Only the conclusion is published" is a property of that whole path: of
 //! which events the monitor emits at which step, of how the forwarder maps
@@ -614,7 +614,7 @@ async fn test_stall_is_not_published_during_a_rate_limit_wait_out() {
     assert_eq!(drain(&harness).await.len(), 1);
 }
 
-/// Everything `reader` has not read yet, the way `ah agent monitor` reads:
+/// Everything `reader` has not read yet, the way `ah agent notifications` reads:
 /// past its cursor, which then moves to the newest line it was handed.
 async fn read_on(harness: &QueueHarness, cursor: &mut u64) -> Vec<NotificationEvent> {
     let lines = harness
@@ -637,7 +637,7 @@ async fn read_on(harness: &QueueHarness, cursor: &mut u64) -> Vec<NotificationEv
 /// The real `AntiHaltingMonitor` runs its thinking-stall detector with a
 /// short `stall_timeout`, the production `BehaviourEventForwarder` carries
 /// what it emits to the production `AntiHaltingChannel`, and the reader reads
-/// the real queue past its cursor, as `ah agent monitor` does. The observed
+/// the real queue past its cursor, as `ah agent notifications` does. The observed
 /// session went research loop → progress → research loop → progress; before
 /// the fix the second conclusion re-armed the withdrawn entry where it sat,
 /// behind the reader's cursor, so the reader was not told the stall was back

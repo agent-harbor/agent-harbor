@@ -962,7 +962,9 @@ pub(crate) fn boundary_covers(
         InboxItemKind::BlockedQuestion | InboxItemKind::PermissionGate => {
             boundary.for_gate(Some(gate)).allows(ManagerActionKind::AnswerBlockingQuestion)
         }
+        // An expired login goes to credential rotation, not to an answer.
         InboxItemKind::LoginRequest
+        | InboxItemKind::LoginExpired
         | InboxItemKind::ApprovalRequest
         | InboxItemKind::BudgetApprovalRequired
         | InboxItemKind::AsyncFeedback
@@ -1567,6 +1569,7 @@ impl ManagerItemEvaluator {
             // A budget approval needs a person's `spend.approve` authority
             // (`specs/Spend-Circuit-Breakers.md` § "Authority Check").
             InboxItemKind::LoginRequest
+            | InboxItemKind::LoginExpired
             | InboxItemKind::ApprovalRequest
             | InboxItemKind::BudgetApprovalRequired
             | InboxItemKind::AsyncFeedback
@@ -1915,8 +1918,15 @@ pub(crate) fn disposition_for(
 /// answering it needs the `permissions` category
 /// (`specs/Agent-Question-Automation.md` § "Answering a permission gate").
 fn question_gate(item: &WaitingItem) -> QuestionGate {
-    match item.kind {
-        InboxItemKind::BlockedQuestion if item.question.is_some() => QuestionGate::Question,
+    question_gate_of(item.kind, item.question.is_some())
+}
+
+/// [`question_gate`] of an item of `kind` that does (`has_question`) or does
+/// not carry its question's text; shared with a Manager session's own claim
+/// ([`crate::manager_consent::act_for_item`]), so the two read an item alike.
+pub(crate) fn question_gate_of(kind: InboxItemKind, has_question: bool) -> QuestionGate {
+    match kind {
+        InboxItemKind::BlockedQuestion if has_question => QuestionGate::Question,
         _ => QuestionGate::Permission,
     }
 }
@@ -2757,6 +2767,7 @@ async fn sync(
         if matches!(
             item.kind,
             InboxItemKind::LoginRequest
+                | InboxItemKind::LoginExpired
                 | InboxItemKind::ApprovalRequest
                 | InboxItemKind::AsyncFeedback
                 // A person's decisions, which the Manager never makes.

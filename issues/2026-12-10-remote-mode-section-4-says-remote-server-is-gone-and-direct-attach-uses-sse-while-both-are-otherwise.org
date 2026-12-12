@@ -1,0 +1,102 @@
+#+TITLE: Remote-Mode §4 says --remote-server is not retained and a direct attach renders from SSE /events with keys sent to /prompt, but §3.5, Configuration.md and the CLI keep --remote-server and attach over the terminal WebSocket
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 56b0a9b1b7
+  :area: =crates/ah-cli/src/rest_cli.rs= (=RestTargetArgs::remote_server=, =configured_base_url=), =crates/ah-cli/src/session_cmd.rs= (=attach_server_choice=), =crates/ah-cli/src/session_attach.rs= (terminal URL)
+  :spec: =specs/Remote-Mode.md= § 4 Direct API Server Mode (note on flags), § 4.1 item 3; § 3.5 Fallback
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-top-8, spec-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+  - =--remote-server <NAME|URL>= is a live flag on every REST-backed
+    command: =RestTargetArgs::remote_server=
+    (crates/ah-cli/src/rest_cli.rs:69@56b0a9b1b7). The resolver uses it
+    after =--server= (=configured_base_url=, line 797), together
+    with =AH_REMOTE_SERVER= (line 803) and the =remote-server= configuration
+    key (=StartupConfig::remote_server=,
+    crates/ah-cli/src/config.rs:316@56b0a9b1b7). The same flag is also
+    declared in =acp.rs:164=, =daemon/serve.rs:122= and
+    =agent/access_point.rs:2477= (hidden). The error text at
+    rest_cli.rs:240 lists it as a valid target.
+  - A direct =ah --api-base-url <url> session attach <id>= picks its server
+    in =attach_server_choice= (crates/ah-cli/src/session_cmd.rs:3259-3273@56b0a9b1b7).
+    That function's doc says it "routes the terminal WebSocket straight at
+    the named server". The attach opens
+    =GET /api/v1/sessions/{id}/terminal?...= as a WebSocket
+    (crates/ah-cli/src/session_attach.rs:237-240@56b0a9b1b7). It does not
+    render from =GET /api/v1/sessions/{id}/events=, and it does not send
+    keys through =POST /api/v1/sessions/{id}/prompt=.
+
+  Impact: the spec contradicts itself and the code on a user-visible flag and on
+  the transport, which misleads anyone who builds a client or removes the flag
+
+* Expected
+  specs/Remote-Mode.md@56b0a9b1b7 gives conflicting answers.
+  - Line 366 (§ 4, note): "=--api-base-url <url>= is the canonical flag for
+    this mode ... No legacy flags (=--remote-server=) are retained."
+  - Lines 375-378 (§ 4.1 item 3): "For interactive sessions (=ah session
+    attach= or interactive start), the client opens an SSE connection
+    (=GET /api/v1/sessions/{id}/events=) and renders the interactive TUI
+    directly from the incoming remote =SessionEvent= stream. Key inputs
+    typed in the local terminal are relayed to the remote server via
+    =POST /api/v1/sessions/{id}/prompt=."
+  - Line 266 (§ 3.5 Fallback), in the same spec, lists =--remote-server=
+    and "a configured =remote-server=" as live targets. Line 265 (§ 3.5
+    Attach) says the attach uses the terminal WebSocket
+    (=/terminal?framing=binary=) "=ah session attach --server= uses".
+  - specs/Configuration.md (lines 192, 417, 1178-1180) defines
+    =remote-server= as a configuration key that resolution depends on.
+
+* Evidence
+  Inferred from reading the specifications and the code at `agents` 56b0a9b1b7; nothing
+  was built or run (code reading during the ah-top-8 spec/implementation audit; not
+  measured in a process).
+
+  - =rg -n 'long = "remote-server"' crates/ah-cli/src= finds four
+    declarations. =rg -n 'AH_REMOTE_SERVER' crates/ah-cli/src/rest_cli.rs=
+    finds the environment fallback.
+  - =rg -n '/terminal|/events|/prompt' crates/ah-cli/src/session_attach.rs=
+    finds only the =/terminal= WebSocket URL.
+  - Other issues opened on 2026-12-10 (=ah manager rooms=, =ah task create=,
+    =ah snapshot=, =ah agent command message=) treat =--remote-server= and
+    =AH_REMOTE_SERVER= as current. Under § 4 as written, none of them would
+    exist.
+  - Fix direction: rewrite the § 4 note to say that =--remote-server= /
+    =AH_REMOTE_SERVER= / =remote-server= remain as a named-target form,
+    explain how they differ from =--api-base-url= (only the latter makes
+    =TargetEndpoint::DirectRemote= and skips the daemon), and rewrite
+    § 4.1 item 3 to describe the terminal WebSocket attach. If the flag is
+    meant to go, a milestone should carry its removal across the four
+    declarations and the configuration key.
+
+* Related
+  - specs/Remote-Mode.md § 3.5 (Fallback, Attach)
+  - specs/Configuration.md (=remote-server=)
+  - milestones/2026-09-24-Remote-Mode.milestones.org (M1, =--api-base-url=)
+
+* Confirmation
+
+  Not yet confirmed. This is a contradiction inside specs/Remote-Mode.md;
+  the code follows § 3.5 and Configuration.md. What would demonstrate which
+  passage the code contradicts:
+  - Assertion 1 (§ 4 note, flag): a unit test in the =tests= module of
+    =crates/ah-cli/src/rest_cli.rs= that parses
+    =ah task create --remote-server https://hub.example ...= and, per § 4,
+    expects a parse error naming an unknown flag; it fails today because
+    =configured_base_url= resolves the URL from =--remote-server=. The same
+    test with =AH_REMOTE_SERVER= set and with a =remote-server= configuration
+    key expects no remote target to be resolved; today one is.
+  - Assertion 2 (§ 4.1 item 3, transport): a test in the =tests= module of
+    =crates/ah-cli/src/session_cmd.rs= (or an attach test against a mock
+    REST server) that runs =ah --api-base-url <mock> session attach <id>=
+    and, per § 4.1, expects a =GET /api/v1/sessions/{id}/events= SSE request
+    and a =POST /api/v1/sessions/{id}/prompt= for a typed key; today the mock
+    sees only a =GET /api/v1/sessions/{id}/terminal= WebSocket upgrade.
+  Control: =--api-base-url <url>= resolves to =TargetEndpoint::DirectRemote=
+  under both passages, and =ah session attach --server <url>= uses the
+  terminal WebSocket as § 3.5 says; both pass today. Platform-independent.

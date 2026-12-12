@@ -113,7 +113,7 @@ Hosts were chosen on 2026-11-25 from =fleet-campaign load=: =xps-nixos= has room
 
 ** AWP2: Tags, deadlines, the ledger and the guest dead-man
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: AWP1
    :complexity: large
    :requires: os.linux
@@ -350,7 +350,7 @@ Hosts were chosen on 2026-11-25 from =fleet-campaign load=: =xps-nixos= has room
 
 ** AWP3: The doctor, the audit and the reap commands
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: AWP2
    :complexity: large
    :requires: os.linux

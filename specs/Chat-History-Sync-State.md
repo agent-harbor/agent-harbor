@@ -1720,7 +1720,7 @@ four on real accounts and records the result here. The read-only live
 check of 2026-10-22 (§5.6 "Live checks"; its scrubbed per-run results are
 retained in `specs/evidence/chat-history-sync-state/hbr6-live-checks-2026-10-22/`)
 answered questions 2 and 3; questions 1 and 4 are still open. The operator
-decided question 5 on 2026-10-23 and question 13 on 2026-12-08. The account-id decision of 2026-10-25
+decided question 5 on 2026-10-23 and questions 12 to 14 on 2026-12-08. The account-id decision of 2026-10-25
 (§4.1) resolves questions 5, 6 and 8 to 11 by design, and raised questions
 12 to 14.
 
@@ -1833,6 +1833,16 @@ decided question 5 on 2026-10-23 and question 13 on 2026-12-08. The account-id d
     (implementation):** HBR8 repeats the read-only probe on at least two
     accounts of each, and on a Gemini multi-login profile, before the
     operator's migration.
+    **Decided 2026-12-08 (operator), relayed by session-search-mgr.** On
+    the device that holds the store, the operator signs in two Claude
+    accounts, two Gemini accounts and the Claude account at the `.dev`
+    address (question 14). One profile holds both Google accounts, as its
+    first and second account; the second is also signed in alone on
+    another profile, which the probe reads (Chat-History-Account-Key-Migration.md
+    §4 "Multi-login"). The operator also signs in again the ChatGPT account
+    that holds most of the store's conversations. The probe then runs
+    again, read-only.
+    _Approved 2026-12-08 by ZK (§10 question 12: sign-ins for the repeat probe)._
 13. **Accounts that cannot be resolved.** 8 of the operator's 12
     email-keyed accounts had no reachable session on 2026-10-25.
     **Decided 2026-12-08 (operator): archive them.** Each account that
@@ -1850,6 +1860,19 @@ decided question 5 on 2026-10-23 and question 13 on 2026-12-08. The account-id d
     migration's checks D1 to D5 (Chat-History-Account-Key-Migration.md §5,
     §6) before its map is approved; the milestone records the decisions by
     class only.
+    **Decided 2026-12-08 (operator), relayed by session-search-mgr:**
+    - **P3.** The stored Grok email is the profile's own Google address,
+      which HBR6's fallback copied into the Grok entry (D3). The
+      conversations belong to the operator's work Grok account, the one the
+      profile reports now (D4, D5). They are mapped `repair` to that
+      account's id, and their sync rows are read once again.
+    - **P5.** It stores no conversation, and it reports the same account as
+      P3. It gets no map rule.
+    - **The `.dev` attribution.** The operator holds a Claude account at
+      that address. The profile signs in to it and is probed again: if the
+      probe reports that address, its rule is `id:` (`own`); otherwise
+      `repair` to the account it reports.
+      _Approved 2026-12-08 by ZK (§10 question 14: P3, P5 and `.dev`)._
 15. **How long a continuation lives.** A capped full listing resumes from
     Grok's page token or ChatGPT's offset in a later run (§5.4). Whether
     Grok accepts a page token hours or days after it was issued is not

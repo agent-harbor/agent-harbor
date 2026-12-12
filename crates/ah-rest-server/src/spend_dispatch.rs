@@ -1198,10 +1198,11 @@ pub(crate) fn task_ceiling_limit(
 /// stamped it (`handlers::sdk::task_budget_ceiling`); an unreadable ceiling
 /// fails the gate's construction rather than leaving the task uncapped.
 ///
-/// No proxy installs this gate for a production session yet
+/// The release of a budget pause weighs a paused session's current caps
+/// with it (`crate::budget_release`). No proxy installs this gate for a
+/// production session yet
 /// (issues/2026-12-07-no-production-session-has-a-spend-gate-installed-in-its-proxy.org);
 /// the test-support harness hands it to tests that run a real proxy.
-#[cfg_attr(not(feature = "test-support"), allow(dead_code))]
 pub(crate) async fn session_turn_gate(
     state: &AppState,
     session: &Session,
@@ -1211,17 +1212,40 @@ pub(crate) async fn session_turn_gate(
     let caps = scope_caps(state, &target, std::slice::from_ref(&role)).await?;
     let mut limits = caps.limits.clone();
     limits.extend(caps.branch_limits(&role, &session.id));
-    if let Some(task_id) = &target.campaign {
-        let tenant_ctx = session_tenant(session)?;
-        let sessions = crate::handlers::sdk::task_sessions(state, &tenant_ctx, task_id).await?;
-        let ceiling = crate::handlers::sdk::task_budget_ceiling(&sessions)?;
-        limits.extend(task_ceiling_limit(
-            task_id,
-            &ceiling,
-            caps.soft_warn_percent,
-        ));
-    }
+    limits.extend(task_ceiling_of(state, session, &target, caps.soft_warn_percent).await?);
     gate_for(&caps, limits, state, &target, &role, &session.id)
+}
+
+/// The limit the own ceiling of `session`'s task sets ([`task_ceiling_limit`]),
+/// read off the task's sessions; `None` for a session of no task or of an
+/// uncapped task.
+async fn task_ceiling_of(
+    state: &AppState,
+    session: &Session,
+    target: &DispatchTarget,
+    soft_warn_percent: u8,
+) -> ServerResult<Option<SpendLimit>> {
+    let Some(task_id) = &target.campaign else {
+        return Ok(None);
+    };
+    let tenant_ctx = session_tenant(session)?;
+    let sessions = crate::handlers::sdk::task_sessions(state, &tenant_ctx, task_id).await?;
+    let ceiling = crate::handlers::sdk::task_budget_ceiling(&sessions)?;
+    Ok(task_ceiling_limit(task_id, &ceiling, soft_warn_percent))
+}
+
+/// The cap the own ceiling of `session`'s task sets on the task's `campaign`
+/// `per_campaign` window, as the session's turn gate weighs it
+/// ([`session_turn_gate`]); `None` for a session of no task or of an
+/// uncapped task. A budget approval of that window reads it when the policy
+/// does not cap the window (`crate::budget_approval::ceiling_now`).
+pub(crate) async fn task_ceiling_cap(
+    state: &AppState,
+    session: &Session,
+    target: &DispatchTarget,
+) -> ServerResult<Option<SpendLimit>> {
+    // The soft threshold is not part of the cap.
+    task_ceiling_of(state, session, target, DEFAULT_HARD_PERCENT).await
 }
 
 /// The role a session runs as (its SDK role label), `unknown` without one,

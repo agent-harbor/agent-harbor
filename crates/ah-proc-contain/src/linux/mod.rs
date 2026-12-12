@@ -68,8 +68,9 @@ pub use cgroup::{
 
 pub use session::{
     AbsenceProof, RecordedCgroupRemoval, RecordedExecutionReading, RecordedRoot, RootTermination,
-    SessionContainedProcess, SessionContainer, SessionContainmentKind, read_recorded_execution,
-    recorded_cgroup_holds_processes, remove_recorded_cgroup_if_empty,
+    SessionContainedProcess, SessionContainer, SessionContainmentKind, TreeRoot,
+    read_recorded_execution, read_tree_root, recorded_cgroup_holds_processes,
+    remove_recorded_cgroup_if_empty,
 };
 
 // Re-export pidfd types for convenience

@@ -648,9 +648,10 @@ pub fn resolve_await_timeout(autonomy: AutonomyLevel) -> AutonomyFallback {
 
 /// Build the [`Participant`] a cross-agent message is delivered *as* to an agent
 /// recipient — a [`ParticipantKind::PeerAgent`] carrying the requester's session
-/// id as `origin.peer_session_id`, so the recipient sees `[from: <sender>
-/// (agent)]` (or an untrusted `<participant_message>` envelope across a trust
-/// boundary). This realizes the `deliver_as(from: kind:"agent")` seam M2 flagged.
+/// id as `origin.peer_session_id`, so the recipient's typed turn opens with the
+/// agent message tag (`[agent message from <sender> (host not reported) via Agent
+/// Harbor, not typed by the operator]`, ANC-AREQ7), or an untrusted
+/// `<participant_message>` envelope across a trust boundary. This realizes the `deliver_as(from: kind:"agent")` seam M2 flagged.
 pub fn peer_agent_sender(
     from_session_id: impl Into<String>,
     display_name: impl Into<String>,
@@ -667,6 +668,7 @@ pub fn peer_agent_sender(
             channel: None,
             platform_handle: None,
             peer_session_id: Some(session_id),
+            peer_host: None,
         },
     }
 }
@@ -692,6 +694,7 @@ pub fn human_reply_sender(
             channel,
             platform_handle: None,
             peer_session_id: None,
+            peer_host: None,
         },
     }
 }

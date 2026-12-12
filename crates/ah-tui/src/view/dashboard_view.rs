@@ -1911,7 +1911,7 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, view_model: &ViewModel, them
         spans.push(Span::styled(key_display, theme.primary_style()));
         spans.push(Span::raw(" "));
         spans.push(Span::styled(
-            shortcut.operation.english_description().to_string(),
+            crate::l10n::tr(&shortcut.operation.description()),
             style,
         ));
     }

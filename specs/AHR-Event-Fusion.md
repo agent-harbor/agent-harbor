@@ -1478,7 +1478,7 @@ agent's command, and its exit takes no snapshot, when it is:
 
 What the monitor later stops watching because of what a command does — a
 command whose output turns out to be JSON-RPC (an MCP or language server the
-agent launched through a shell), one running `ah agent monitor` — is about
+agent launched through a shell), one running `ah agent notifications` — is about
 stall detection, not about what a command is: such a command still takes its
 snapshot and has its span when it ends.
 

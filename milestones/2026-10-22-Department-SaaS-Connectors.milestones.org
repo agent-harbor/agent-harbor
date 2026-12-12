@@ -5239,7 +5239,7 @@
         operator. Until decided, no HTTP route and no launch point registers a
         record, so every session is unregistered.
       - *Storage: an insert-only table, not the session's runtime document.*
-        Migration `20261208150000_session_connector_records` (SQLite and
+        Migration `20261212090000_session_connector_records` (SQLite and
         PostgreSQL): `session_id` primary key, `org_id`, `trust_class`
         (checked against `trusted-local`/`third-party-no-store`),
         `third_party_grant` (0/1), `bindings` (the frozen list as JSON),
@@ -5301,7 +5301,7 @@
         and 256 bits from the OS random source, hex-encoded; the server keeps
         only its SHA-256, with the organization and the session it was minted
         for, in `session_registration_tokens` (migration
-        `20261208150100_session_registration_tokens`, both backends; primary
+        `20261212090100_session_registration_tokens`, both backends; primary
         key `(org_id, session_id)`, the hash unique; minting again replaces an
         unspent token; class U in `ah-migrate` and the boot check). The same
         migration re-keys `session_connector_records` to `(org_id,
@@ -5370,6 +5370,17 @@
       asserts that the hostile config's refusal names neither, and the second
       control is unchanged: against a server, `run` still meets the
       decision-18 hand-off refusal first, with nothing sent.
+
+    - Merge of `agents` (2026-12-12, `origin/agents` ff26680e87 into
+      `saas-m8` 5c75049ab1). The landing queue bounced 5c75049ab1 as
+      `migration-order`: `agents` had gained migrations up to
+      `20261211140000_fleet_remedies`, after M8's two. They are renamed
+      `20261212090000_session_connector_records` and
+      `20261212090100_session_registration_tokens` in both directories (their
+      contents are unchanged apart from the version each `.down.sql` names), and
+      their manifest lines move to the end of
+      `crates/ah-local-db/tests/fixtures/migration_checksums.sha384`. The two
+      unserved-tenant-table lists hold upstream's new table and M8's two (61).
 
 *** Outstanding Tasks
     - [X] Slice A: the F3 launch refusal counts `[[executor_credentials]]`, so an executor-only connector (`quickbooks-accounting`) is refused under a third-party grant on every launch path (Implementation Details). Done 2026-11-29. This fixes `issues/2026-11-27-a-third-party-session-launches-a-connector-that-declares-only-executor-credentials.org`, whose file is deleted with the fix (metacraft-dev-guidelines recording-issues policy: closing an issue is deleting its file); the regression test it asked for beside `a_third_party_no_store_session_follows_the_decided_broker_rule` is `an_executor_only_connector_is_refused_in_a_third_party_no_store_session` (Verification).

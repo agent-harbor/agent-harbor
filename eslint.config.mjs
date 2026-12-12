@@ -251,10 +251,11 @@ export default defineConfig(
   },
   {
     // `ah-recording:<scenario>` is a virtual module of the WebUI's Vite plugin
-    // (webui/app/vite/ah-recording-plugin.ts), typed by its ambient declaration.
+    // (webui/app/vite/ah-recording-plugin.ts), typed by its ambient declaration;
+    // `ah-tui-capture:…` likewise (vite/ah-tui-capture-plugin.ts, WTA-AREQ15).
     files: ['webui/app/src/**/*.{ts,tsx}'],
     rules: {
-      'import-x/no-unresolved': ['error', { ignore: ['^ah-recording:'] }],
+      'import-x/no-unresolved': ['error', { ignore: ['^ah-recording:', '^ah-tui-capture:'] }],
     },
   },
   {

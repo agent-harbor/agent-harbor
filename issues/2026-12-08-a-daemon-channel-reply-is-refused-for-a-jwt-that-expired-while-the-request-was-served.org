@@ -1,0 +1,39 @@
+#+TITLE: A daemon-channel reply is refused for a JWT that expired while the request was served
+
+* Issue
+  :PROPERTIES:
+  :status: resolved -- the client renews a bearer JWT that has expired, or will within 30 s, before presenting it (crates/ah-rest-client/src/client.rs)
+  :recorded: 2026-12-08
+  :observed_in: high-mem-server, the "build B" window of 2026-12-08; reported by agent-upgrades
+  :area: =crates/ah-rest-client/src/client.rs= (=RestClient::ensure_fresh_credential=), used by =crates/ah-server/src/direct_upstream.rs= (=answer_json=, =serve_attach=)
+  :spec: =specs/Self-Hosted-Fleet.md= "Session renewal"
+  :END:
+
+* Observed
+
+  A daemon replying on the hub's daemon channel had its reply refused for an
+  expired JWT. The daemon's client renewed a token before a request only when
+  it was marked due (at its first use) or after the server answered =401=. A
+  long-lived daemon presents the same token for hours, so a token that
+  expired between the hub's request and the daemon's reply was presented as
+  it was. A JSON reply then cost a refusal and a retry; a streamed reply (an
+  attachment's) cannot be sent again, so it failed.
+
+* Expected
+
+  A daemon whose token expires mid-request refreshes it before it sends the
+  reply. The token says when it expires (its =exp= claim).
+
+* Fix
+
+  =ensure_fresh_credential=, which every request path calls first, also
+  renews a bearer JWT whose =exp= is past or within 30 s. Spec amended.
+
+* Test
+
+  =client::tests::an_expired_bearer_jwt_is_renewed_before_a_reply_is_sent=:
+  a stand-in hub refuses anything but the renewed token on
+  =POST /api/v1/daemon-channel/{id}=; with an expired JWT, the JSON reply and
+  the streamed reply each present only the renewed token. Red before the
+  fix: the JSON reply presented the expired token first. Control: a JWT valid
+  for an hour is presented as it is.

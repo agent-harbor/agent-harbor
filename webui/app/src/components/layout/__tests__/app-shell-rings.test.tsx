@@ -54,6 +54,7 @@ function renderShell(options: {
   calls?: CallsServices;
   answeredCalls?: AnsweredCallServices;
   onCallAnswered?: (call: AnsweredCall) => void;
+  onCallDisplay?: (callId: string) => void;
   page?: () => JSX.Element;
   ringAlert?: (rings: Accessor<Ring[]>) => void;
 }) {
@@ -68,6 +69,7 @@ function renderShell(options: {
         sidebar={createStandInWorkspaceSidebarServices({ fleet: false })}
         {...(options.calls ? { calls: options.calls } : {})}
         {...(options.onCallAnswered ? { onCallAnswered: options.onCallAnswered } : {})}
+        {...(options.onCallDisplay ? { onCallDisplay: options.onCallDisplay } : {})}
         {...(options.answeredCalls ? { answeredCalls: options.answeredCalls } : {})}
         {...(options.ringAlert ? { ringAlert: options.ringAlert } : {})}
       >
@@ -119,6 +121,20 @@ describe('the ring in the app shell (WCALL-AREQ1)', { timeout: 20_000 }, () => {
     expect(answered[0]?.callId).toBe('call-42');
     expect(answered[0]?.ring.ringId).toBe(STORY_URGENT_RING.ringId);
     await waitFor(() => expect(screen.queryByTestId('call-ring-toast')).toBeNull());
+  });
+
+  it('wcall_areq9_a_call_shown_on_this_tab_is_handed_to_the_shell_owner', () => {
+    const shown: string[] = [];
+    const calls = createStandInCalls({ rings: [] });
+    renderShell({ calls: calls.services, onCallDisplay: callId => shown.push(callId) });
+    calls.emit({
+      event: 'display',
+      callId: 'call-42',
+      title: STORY_URGENT_RING.title,
+      surface: calls.services.surface.id,
+    });
+    calls.emit({ event: 'display', callId: 'call-43', title: 'Elsewhere', surface: 'tv-1' });
+    expect(shown).toEqual(['call-42']);
   });
 
   it('wcall_areq2_the_ring_alert_follows_the_rings_that_still_ring', async () => {

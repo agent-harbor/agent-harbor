@@ -1576,9 +1576,11 @@ pub struct InboundAgentMessageResponse {
 /// The two shapes are disjoint (`recipient` + `from_session` is present only on
 /// the M3 body), so the discriminator is unambiguous. Both branches forward the
 /// same authenticated [`RequestPrincipal`]; neither reads an authorization header.
+#[allow(clippy::too_many_arguments)]
 pub async fn post_session_message(
     axum::Extension(tenant_ctx): axum::Extension<TenantContext>,
     axum::Extension(principal): axum::Extension<RequestPrincipal>,
+    data_principal: Option<axum::Extension<crate::data_auth::DataPrincipal>>,
     State(state): State<AppState>,
     Path(session_id): Path<String>,
     headers: HeaderMap,
@@ -1586,12 +1588,47 @@ pub async fn post_session_message(
 ) -> ServerResult<axum::response::Response> {
     use axum::response::IntoResponse;
 
+    // A session sending as itself, by its own capability token (ANC-AREQ7).
+    let token_session = match data_principal {
+        Some(axum::Extension(crate::data_auth::DataPrincipal::AgentSession {
+            session_id: sender,
+            ..
+        })) => Some(sender),
+        _ => None,
+    };
     let is_cross_agent = raw.get("recipient").is_some() && raw.get("from_session").is_some();
     if is_cross_agent {
         let request: ah_rest_api_contract::cross_agent_messaging::CrossAgentRequest =
             serde_json::from_value(raw).map_err(|e| {
                 ServerError::BadRequest(format!("invalid CrossAgentRequest body: {e}"))
             })?;
+        // The token names the sender: the path and the body must name the
+        // same session, which the server records from its own record.
+        let sender = match token_session {
+            Some(sender_id) => {
+                if session_id != sender_id || request.from_session != sender_id {
+                    return Err(ServerError::BadRequest(
+                        "a session's capability token names the sender; the path and \
+                         `from_session` must name that session"
+                            .to_string(),
+                    ));
+                }
+                let record = state
+                    .session_store
+                    .get_session(&sender_id)
+                    .await
+                    .map_err(|error| {
+                        ServerError::Internal(format!("look up the sending session: {error}"))
+                    })?
+                    .ok_or_else(|| {
+                        ServerError::DataAuthRequired(
+                            "the session capability token's session does not exist".to_string(),
+                        )
+                    })?;
+                Some(crate::session_sender::SenderIdentity::of(&record.session))
+            }
+            None => None,
+        };
         let (status, json) = crate::cross_agent_human::handle_cross_agent_request(
             &state,
             &tenant_ctx,
@@ -1599,10 +1636,21 @@ pub async fn post_session_message(
             &session_id,
             &headers,
             request,
+            sender.as_ref(),
         )
         .await?;
         Ok((status, json).into_response())
     } else {
+        if token_session.is_some() {
+            // This shape names its sender in its body (`from`); a session
+            // sending as itself sends the cross-agent shape, which its token
+            // alone names the sender of.
+            return Err(ServerError::BadRequest(
+                "a session's capability token names the sender; send the cross-agent shape \
+                 (`recipient`, `from_session`), which takes no `from`"
+                    .to_string(),
+            ));
+        }
         let request: InboundAgentMessageRequest = serde_json::from_value(raw)
             .map_err(|e| ServerError::BadRequest(format!("invalid agent message body: {e}")))?;
         let (status, json) = post_agent_message(
@@ -1621,7 +1669,7 @@ pub async fn post_session_message(
 /// peer/advisor agent message. An **advisor** edge (`advisory` / under-granted
 /// category) is a `HoldForApproval` policy outcome (M3) and routes into the
 /// moderated-driving approval queue **instead of** reaching the agent directly; a
-/// granted, non-advisory peer message delivers directly as `[from: <peer> (agent)]`.
+/// granted, non-advisory peer message delivers directly as the agent message tag (`[agent message from … via Agent Harbor, not typed by the operator]`).
 pub async fn post_agent_message(
     axum::Extension(tenant_ctx): axum::Extension<TenantContext>,
     axum::Extension(principal): axum::Extension<RequestPrincipal>,

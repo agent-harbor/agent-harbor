@@ -1,0 +1,86 @@
+#+TITLE: The TUI dashboard has no keyboard help dialog: neither =?= nor =Ctrl+?= opens one, and the help in the session views does not scroll
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 56b0a9b1b
+  :area: crates/ah-tui/src/view_model/agents_selector_model.rs (dashboard keys), crates/ah-tui/src/view_model/mod.rs (=ModalState=), crates/ah-tui/src/view/dialogs.rs (=render_shortcut_help_entries=, =render_shortcut_help_modal=), crates/ah-tui/src/view_model/agent_session_model.rs
+  :spec: specs/TUI-PRD.md § Global Help Dialog; specs/TUI-Keyboard-Shortcuts.md § Configuration Variable Mapping (=show-help=)
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-top-10, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+
+  - The dashboard's modal states have no help state. =ModalState=
+    (=crates/ah-tui/src/view_model/mod.rs:180-197@56b0a9b1b=) lists =None=,
+    =RepositorySearch=, =BranchSearch=, =BranchCreation=, =ModelSearch=,
+    =TaskSearch=, =Settings=, =LaunchOptions=, =TaskInfo= and =ScheduledTasks=.
+  - Nothing in the dashboard reacts to =?=: =rg "Char\('\?'\)"= over
+    =agents_selector_model.rs=, =dashboard_model.rs=, =dashboard_loop.rs= and
+    =view/dashboard_view.rs= finds nothing. =FooterAction::OpenShortcutHelp=
+    (=agents_selector_model.rs:4470=) is declared and never constructed or
+    handled.
+  - The older help modal is dead code: =view::dialogs::ModalState::ShortcutHelp=
+    and =ShortcutHelpModal= (=crates/ah-tui/src/view/dialogs.rs:19-29=, =:48=)
+    and =render_shortcut_help_modal= (=dialogs.rs:2123=) have no caller.
+  - =KeyboardOperation= (=crates/ah-tui/src/settings.rs:79-359=) has no
+    =ShowHelp= operation, so =keys:show-help= cannot be bound. The Agent
+    Activity view and the session viewer open their help on a hard-coded bare
+    =?= (=agent_session_model.rs:1973-1978=,
+    =session_viewer_model.rs:1317=). No code handles =Ctrl+?=.
+  - Where the help exists it does not scroll: =render_shortcut_help_entries=
+    (=dialogs.rs:2035=) takes no scroll offset and clamps the height to the
+    screen, and the Agent Activity view closes it on any key
+    (=agent_session_model.rs:1965-1971=, "While open, any key dismisses it").
+
+* Expected
+
+  =specs/TUI-PRD.md:854-863@56b0a9b1b= (§ Global Help Dialog): "A global help
+  dialog is available in all TUI contexts (Dashboard, Agent Activity, Session
+  Viewer) to provide quick access to keyboard shortcuts." Activation:
+  "=keys:show-help= (Default: =?= or =Ctrl+?=)", "=?=: Active whenever input is
+  not being consumed by a focused text editing component", "=Ctrl+?=: Active
+  globally, even within text areas." Interaction: "=keys:dismiss-overlay= (Esc)
+  or =keys:show-help= (?) closes the dialog. Arrow keys or Page Up/Down scroll
+  the list."
+
+  =specs/TUI-Keyboard-Shortcuts.md:117@56b0a9b1b=: =show-help= with the
+  defaults =?=, =Ctrl+?=.
+
+* Evidence
+
+  Found by reading code at 56b0a9b1b; nothing was run. Inferred from code, not
+  measured.
+
+  - Searches: =rg -n 'ShortcutHelp|OpenShortcutHelp|render_shortcut_help'
+    crates/ah-tui/src= (only the declarations above, the session-viewer and
+    Agent Activity renderers, and the dead modal); =rg -n "'\?'"= over the
+    dashboard files (no hit).
+  - Read the dashboard's =ModalState= and the help renderers in
+    =view/dialogs.rs=.
+  - Note for the fix: =Ctrl+?= is the byte 0x7F in a legacy terminal, the same
+    byte as Backspace, so it can only be told apart under the kitty keyboard
+    protocol or modifyOtherKeys; the spec may need a different global key.
+
+* Related
+
+  - issues/2026-11-01-the-live-recorder-takes-the-wheel-question-mark-and-f4-from-the-agent.org (the live recorder's bare =?= was moved behind the leader)
+  - issues/2026-12-11-key-binding-overrides-from-configuration-never-reach-the-tui.org
+
+* Confirmation
+
+  Not yet confirmed.
+
+  What would demonstrate it: an =ah-tui= view-model test beside the dashboard
+  key tests in =crates/ah-tui/tests/= (=prd_input_tests.rs= style) that builds
+  the dashboard view model with the focus on a task card, sends =?=, and
+  asserts that a help dialog is open and its rendered buffer (TestBackend, 80x24)
+  lists the dashboard's shortcuts; today the modal state stays =None= and
+  nothing is drawn. A second case sends =?= with the draft text area focused
+  and expects a typed =?=, and a third, with more entries than rows, sends
+  =PageDown= and expects the list to scroll. Control: the same =?= sent to the
+  Agent Activity view, which opens its help on a bare =?=, finds a help dialog
+  open. Platform independent.

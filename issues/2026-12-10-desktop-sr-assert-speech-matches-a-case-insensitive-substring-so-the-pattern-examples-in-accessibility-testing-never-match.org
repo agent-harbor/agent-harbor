@@ -1,0 +1,63 @@
+#+TITLE: desktop_sr_assert_speech matches a case-insensitive substring, so the pattern examples in Accessibility-Testing never match
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f
+  :area: crates/ah-cli/src/use_cmd/desktop/speech.rs (=SrAssertSpeech= run, =SpeechEventBuffer::contains_text=), crates/ah-cli/src/use_cmd/desktop/mcp_tools.rs, specs/Computer-Use/Accessibility-Testing.md
+  :spec: specs/Computer-Use/Accessibility-Testing.md § Assertions, § Example: Testing a Form's Accessibility, § Example: Testing Reading Order
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-sac, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =ah desktop sr-assert-speech= (and the =desktop_sr_assert_speech= MCP tool) lowercases =expected=
+  and checks =e.text.to_lowercase().contains(&needle)= over the captured events. The MCP schema
+  documents =expected= as "Expected text (substring match, case-insensitive)". A =*= in
+  =expected= is a literal character. The spec's examples use =*= as a wildcard:
+  =expected: "Email*edit*required"= against the utterance "Email address, edit, required", and
+  =expected: "*heading*Hello*"= against a read-all transcript. Neither is a substring of the
+  speech, so both assertions time out and fail on exactly the speech the spec says should pass.
+  Matching is also per event: a pattern that spans two utterances (the reading-order example
+  checks that a heading comes before content) cannot match even with wildcards.
+
+* Expected
+
+  Accessibility-Testing.md § Assertions: =desktop_sr_assert_speech= "Wait for the screen reader to
+  announce text matching the expected **pattern**. Fails if the timeout is reached. Used for
+  accessibility regression testing". The examples at lines 158-159 and 206-208 define the pattern
+  language by use: =*= matches any run of characters, and the reading-order example matches across
+  a read-all transcript. Case-insensitivity is not stated.
+
+* Evidence
+
+  Found by reading code at 3ea0520f; nothing was run.
+
+  At agents 3ea0520f:
+  - =specs/Computer-Use/Accessibility-Testing.md=: lines 142-144, 155-159, 189-208.
+  - =crates/ah-cli/src/use_cmd/desktop/speech.rs=: lines 96-105 (=contains_text=), 1425-1441
+    (assert loop).
+  - =crates/ah-cli/src/use_cmd/desktop/mcp_tools.rs=: lines 476-487 (schema description).
+
+* Suggested direction
+
+  Specify the pattern language (glob with =*= and =?=, case-sensitivity stated) and implement it,
+  keeping a plain-substring mode for expectations without metacharacters. Or change the spec to
+  substring semantics and rewrite its examples (="Email address, edit, required"=), losing
+  the ability to skip variable parts of an announcement.
+
+* Related
+
+  - =issues/2026-12-10-the-desktop-sr-mcp-tools-take-different-parameters-and-a-smaller-navigation-vocabulary-than-accessibility-testing-specifies.org=
+
+* Confirmation
+
+  Not yet confirmed.
+
+  A unit test that writes a =<socket>.log= with one event, text "Email address, edit, required",
+  and runs the assert with =expected = "Email*edit*required"= and a 1 s timeout. Per the spec it
+  passes; today it fails with a timeout. Negative control: =expected = "edit, required"= passes
+  today, and =expected = "Password*edit"= fails under both semantics.

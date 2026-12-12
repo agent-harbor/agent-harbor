@@ -1,0 +1,114 @@
+#+TITLE: A persistent store can commit half an unlink, leaving a directory entry that names a missing object after a crash, and recovery never sweeps unreachable objects
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: =crates/agentharborfs-core/src/persistence.rs= (=commit_locked=, =committer_loop=), =crates/agentharborfs-core/src/vfs.rs= (=unlink=, =create=, =close=, =recover=), =crates/agentharborfs-core/src/persist.rs= (=tidy_on_open=, =load=)
+  :spec: =specs/AgentHarborFS/AgentHarborFS-Persistence.md= (§ Transactions and durability; § Recovery step 4; § Testing 2); =specs/AgentHarborFS/AgentHarborFS-Core.md= (§ Invariants, crash safety)
+  :kind: divergence
+  :severity: high
+  :source: audit-ah-ahfs, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  1. *A commit can capture half an operation.* The background committer
+     wakes every =COMMIT_INTERVAL= (1 s) and takes every branch's pending
+     changes in one =nodes= lock acquisition
+     (=crates/agentharborfs-core/src/persistence.rs:115-140=, =:162-182@3ea0520f05=:
+     =nodes.drain_changes(None)=). Operations never take the store lock
+     (only snapshot and branch operations do), and many of them change
+     =nodes= in several separate acquisitions. =FsCore::unlink= of a file
+     with no open handle removes the object in one acquisition and the
+     parent's entry in the next:
+
+     #+begin_example
+     vfs.rs:14812-14815   if remaining_links == 0 && !has_open_handles {
+                              nodes.remove(nscope, &node_id);      // lock released at 14816
+                          }
+     vfs.rs:14818         self.unlink_child_from_parent(nscope, parent_id, &name); // locks again
+     #+end_example
+
+     A drain between those two lines commits the object's removal (a =NULL=
+     version) and the parent's old version, which still names it. If the
+     host dies before the next commit (≤ 1 s later), the store reopens with
+     a directory entry for an object that does not exist.
+     =resolve_path_impl= then returns the dangling id for the last component
+     and =NotFound= for anything that dereferences it. =Store::load= and
+     =FsCore::recover= neither detect nor repair this
+     (=persist.rs:571-690=, =vfs.rs:993-1045=). =create= has the mirror
+     window: =create_file_node= (=vfs.rs:8945=) and =link_child_into_parent=
+     (=:8947=) are separate acquisitions, so a commit between them stores
+     an object no directory names.
+  2. *Recovery keeps every object a table holds, reachable or not.*
+     =Store::tidy_on_open= deletes only rows of scopes that no longer exist
+     (=persist.rs:535-549=). =FsCore::recover= removes only blobs that no
+     =blob_refs= row names (=vfs.rs:993-1005=). No pass walks the tables
+     from their roots. A file unlinked while open stays in its table with
+     =nlink == 0= until =close= removes it (=vfs.rs:14812-14815=,
+     =:12426-12433=). The committer stores that version, so a crash while
+     it is open leaves the object and its blob in the store for good. So
+     does the orphan from the create window above. Each snapshot taken
+     meanwhile carries them too (=NodeTables::fork= copies the table).
+
+  Severity: persistent-store metadata corruption after a crash. A name no
+  operation can stat, open or remove can be left behind, and objects and blobs
+  that nothing can reach are kept forever. The window is small but is crossed on
+  every unlink and create.
+
+* Expected
+
+  - =specs/AgentHarborFS/AgentHarborFS-Persistence.md:301-303@3ea0520f05=:
+    "After a crash the store reopens at the last committed transaction.
+    Changes after it are lost; nothing before it is."
+  - =specs/AgentHarborFS/AgentHarborFS-Core.md:705=: "operations are
+    linearizable at API boundaries. With a persistent store, a restart after
+    any termination reopens the state of the last committed transaction". A
+    transaction boundary inside one =unlink= is no API boundary.
+  - =Persistence.md:320-323=, Recovery step 4: "Mark and sweep: nodes
+    reachable from a branch or snapshot, and blobs reachable from those
+    nodes, are kept; everything else (nodes of deleted branches, *files
+    unlinked while open*, blobs of an interrupted transaction) is deleted."
+  - =Persistence.md:399-401=, Testing 2: "Kill the host during sustained
+    writes ... After restart the store opens, *the tree invariants hold*,
+    and state equals some committed transaction."
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  - Fix directions: make each operation's =nodes= changes one acquisition,
+    or have the committer exclude operations in flight (an operation-level
+    read lock the committer takes for write, analogous to the store lock
+    snapshot operations take). Add a reachability pass to =recover= that
+    drops objects no root reaches (and repairs or drops entries naming
+    missing objects), as Recovery step 4 says.
+  - The same structure also allows a commit to pair a branch record's
+    whiteouts and opaque directories (taken under =branches= after the
+    drain) with node changes from a different moment. That case was not
+    traced in detail.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  - Deterministic core test (=agentharborfs-core=, =tests/persistence.rs=):
+    add a test-only hook (or a =#[cfg(test)]= pause point) between
+    =nodes.remove= and =unlink_child_from_parent= in =unlink=. Commit from
+    another thread at that point (=FsCore::commit=), drop the core without
+    a final commit (simulate the kill, e.g. =std::mem::forget= after
+    stopping the committer), reopen, and =readdir= the parent: the name is
+    listed and =getattr= of it fails =NotFound=.
+  - Sweep: open a persistent core, create and write =/f=, open a handle,
+    =unlink("/f")=, =commit()=, then drop the core without closing the
+    handle. Reopen: the blob for =/f= is still under =blobs/=, and the
+    branch table still holds the object (=nlink 0=).
+  - Stress: run the § Testing 2 kill test against =unlink=-heavy workloads
+    (=rm -rf= of a large tree) and check after each restart that every
+    directory entry resolves.

@@ -178,8 +178,8 @@ export interface MockChangesFixture {
 export function createMockFixture(now: number = Date.now()): MockChangesFixture {
   const areqs: Areq[] = [
     {
-      key: 'proposal:operator-notified-on-stuck-plans',
-      id: null,
+      key: 'agent-harbor:FM-AREQ901@areq/add-fm-areq901',
+      id: 'FM-AREQ901',
       repo: 'agent-harbor',
       specPath: 'specs/Manager-Agent.md',
       title: 'A plan waiting on an approval is raised to the operator',
@@ -199,8 +199,8 @@ not ask again.`,
       origin: '"quite often the plan gets stuck in a session somewhere waiting for approval"',
     },
     {
-      key: 'proposal:sidebar-follows-page-scope',
-      id: null,
+      key: 'agent-harbor:FM-AREQ902@areq/add-fm-areq902',
+      id: 'FM-AREQ902',
       repo: 'agent-harbor',
       specPath: 'specs/Task-Details-Review-Sidebar.md',
       title: 'The changes sidebar follows the page scope',
@@ -214,8 +214,8 @@ Manager conversation, and per milestone (or per commit) on a branch session.`,
       conversationId: 'conv-home',
     },
     {
-      key: 'proposal:managers-visible',
-      id: null,
+      key: 'agent-harbor:FM-AREQ903@areq/add-fm-areq903',
+      id: 'FM-AREQ903',
       repo: 'agent-harbor',
       specPath: 'specs/Manager-Agent.md',
       title: 'Managers are visible and can be talked to',
@@ -707,8 +707,8 @@ export function createBranchSessionFixture(input: {
   };
   const areqs: Areq[] = [
     {
-      key: 'proposal:refresh-reuse-revokes-family',
-      id: null,
+      key: 'agent-harbor:OA-AREQ904@areq/add-oa-areq904',
+      id: 'OA-AREQ904',
       repo: 'agent-harbor',
       specPath: 'specs/OAuth2.md',
       title: 'A reused refresh token revokes its whole family',

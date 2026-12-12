@@ -1,0 +1,86 @@
+#+TITLE: The API spec's terminal WebSocket section has no viewer frame, and still offers a client resize for the removed Fit agent to window
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ b7b7b366b
+  :area: specs/REST-Service/API.md, specs/WebUI-Terminal-Size.md, crates/ah-rest-server/src/handlers/sessions.rs (=parse_terminal_ws_text=), crates/ah-rest-server/src/executor.rs (=inject_resize= doc comment)
+  :spec: specs/WebUI-Terminal-Size.md § Design (the =viewer= frame row), TSIZE-AREQ1, TSIZE-AREQ2
+  :kind: stale
+  :severity: low
+  :source: audit-ah-top-10, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+
+  =specs/REST-Service/API.md:1844-1849@b7b7b366b= (§ Attach Session
+  Terminal, JSON framing) lists the client's frames as:
+
+  #+begin_quote
+  Client→server: ={"type":"input","encoding":"base64","data"}= (keystrokes
+  or a paste, verbatim) and ={"type":"resize","cols","rows"}= (the explicit
+  "Fit agent to window" only).
+  #+end_quote
+
+  The section has no =viewer= frame: =rg -n 'viewer' specs/REST-Service/API.md=
+  finds none in it. The browser panel sends one on connect and on every
+  change (=webui/shared/src/lib/terminal-viewer.ts:16-22,87-105@b7b7b366b=;
+  =webui/app/src/components/task-details/TerminalPanel.tsx:1040-1054=), and
+  the server parses it with bounds (=crates/ah-rest-server/src/handlers/sessions.rs:17375-17388=)
+  and sizes the PTY from it (=crate::terminal_viewers=).
+
+  The code's own comments repeat the old contract:
+  =stream_session_terminal='s doc says an explicit resize is "the opt-in
+  "resize agent to fit"" (=sessions.rs:15981-15985=), and
+  =TaskExecutor::inject_resize='s says "Only the WebUI live-terminal "resize
+  agent to fit" opt-in reaches here; the terminal WS never calls it
+  automatically" (=crates/ah-rest-server/src/executor.rs:5744-5747=), while
+  the viewer registry's resize orders now call it
+  (=sessions.rs:17223-17230=).
+
+* Expected
+
+  =specs/WebUI-Terminal-Size.md:152@b7b7b366b= (§ Design) places the frame in
+  the API spec: "WebSocket client frame ={"type":"viewer","cols","rows","active"}=
+  — =crates/ah-rest-server/src/handlers/sessions.rs= (REST-Service/API.md §
+  "Attach Session Terminal")".
+
+  =specs/WebUI-Terminal-Size.md:10-11= and =:60-61=: the spec supersedes "the
+  panel's font fit-scaling, "Resize is not sent by default" and the *Fit
+  agent to window* action", which "are removed"; =:68-69= (TSIZE-AREQ2): "A
+  report is all a viewer sends about size: no viewer resizes the PTY
+  directly."
+
+  API.md documents the =viewer= frame (fields, bounds, that a read-only
+  viewer sends one too and when it counts) and says what an explicit
+  =resize= is for now that the action is gone, or that it is kept only for
+  older clients.
+
+* Evidence
+
+  Found by reading the two specs and the code at b7b7b366b; nothing was run.
+
+  - =rg -n 'Fit agent to window' specs/= finds API.md:1849 and the
+    Terminal-Size spec that removes the action.
+  - =rg -n -i 'fit agent|resize agent to fit' webui/app/src webui/shared/src=
+    finds no such control in the WebUI.
+  - A client written from API.md would send explicit resizes, which bypass
+    the viewer rule, and no reports, so the server would never count it.
+
+* Related
+
+  - issues/2026-12-11-an-explicit-or-follower-terminal-resize-has-no-upper-bound-so-a-huge-grid-reaches-the-recorders-terminal-models-security.org
+  - issues/2026-12-11-a-read-only-terminal-attachment-resizes-the-sessions-pty-security.org
+
+* Confirmation
+
+  Not yet confirmed.
+
+  What would demonstrate it: a spec-lint check that every client frame
+  =parse_terminal_ws_text= accepts (=input=, =resize=, =viewer=) is named in
+  API.md § Attach Session Terminal; today =viewer= is missing. Reading the
+  section against =TerminalWsInput= is enough to see it.
+
+  Control: the same check finds =input= and =resize= in the section today,
+  so it reads the section correctly.

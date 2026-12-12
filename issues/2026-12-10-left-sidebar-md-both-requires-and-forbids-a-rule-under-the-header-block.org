@@ -1,0 +1,40 @@
+#+TITLE: left-sidebar.md asks for a 1 px rule under the left header block in LSB-1 and LSB-55 and forbids it in LSB-52
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =specs/Design-System/WebUI/left-sidebar.md= (LSB-1, LSB-52, LSB-55)
+  :spec: =specs/Design-System/WebUI/left-sidebar.md= LSB-1 § 2.1 Header block; LSB-52, LSB-55 § 9 The `sidebars` group requirements
+  :severity: low -- spec self-contradiction; the code follows LSB-52, so a reviewer applying LSB-1 or LSB-55 files a false failure
+  :END:
+
+* Observed
+
+  The code has no rule under the header: WorkspaceSidebar.tsx:952-957@0abed1535a ("No rule under the header:
+  the filter box's own edge ends it ... (LSB-52, RSB-1)"), the filter box sits in =<div class="p-inset-panel">=
+  and the scroll area follows with no border.
+
+* Expected
+
+  The spec says both:
+  - left-sidebar.md:102-103@0abed1535a, LSB-1: "The header block holds, top to bottom, the **top row** and the
+    filter box, separated from the scroll area by one subtle 1 px rule."
+  - left-sidebar.md:464-466@0abed1535a, LSB-55: "both sidebars inset content 8 px, use the same 1 px separator
+    token between header and list".
+  - left-sidebar.md:449-451@0abed1535a, LSB-52: "neither header block has a rule under it: each ends at its
+    filter box's bottom edge (one boundary per separation, Design-System.md "Borders")".
+  Proposed: drop the rule from LSB-1 and LSB-55 (LSB-52 is the later operator-aligned decision the code follows).
+
+* Evidence
+
+  Read of the three paragraphs and the header markup. Inferred from code reading.
+
+* Reproduction / test idea
+
+  Spec edit; then =components-workspacesidebar--default= keeps asserting no =border-b= between the filter box and the list.
+
+* Related
+
+  LSB-49 ("the header rule and group spacing are the only separators", left-sidebar.md:403-404) also assumes the rule.

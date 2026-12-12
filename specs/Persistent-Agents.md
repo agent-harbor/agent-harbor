@@ -43,7 +43,7 @@ Index (`workspace-index-path`, default `.ah/workspace-index.md`), Manager Behavi
 (`AGENTS.md`, `.ah/manager/*.md`, `.ah/autonomy.md`), and timestamped Org-mode Manager
 Journal files under the configurable `manager-journal-dir` (default `.ah/manager-journal`
 at `<manager-journal-dir>/<YYYY>/<MM>/<YYYY-MM-DDTHH-MM-SSZ>-<slug>.org` plus
-`<manager-journal-dir>/standing-state.org`). While running, `ah agent monitor`
+`<manager-journal-dir>/standing-state.org`). While running, `ah agent notifications`
 delivers delta updates for all three file groups in-context; when `context-token-budget` is
 reached, the server never runs lossy LLM `/compact` — it simply starts a fresh session loaded
 with the latest Workspace Index, Manager Behavior Files, and the trimmed tail of the Manager

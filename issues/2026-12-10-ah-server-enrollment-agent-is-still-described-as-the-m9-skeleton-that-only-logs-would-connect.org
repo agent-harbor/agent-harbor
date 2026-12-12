@@ -1,0 +1,58 @@
+#+TITLE: =ah server enrollment-agent= is still described, in the spec and in its =--help=, as the M9 skeleton that only logs "would connect"
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =crates/ah-cli/src/server/mod.rs= (=ServerCommands::EnrollmentAgent= doc comment), =crates/ah-cli/src/server/enrollment_pool.rs=
+  :spec: =specs/CLI/server.md= § ah server enrollment-agent, BEHAVIOR (M9 skeleton), lines 1291-1301 @0abed1535a
+  :kind: stale
+  :severity: low
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The enrollment daemon runs a real per-enrollment QUIC pool: =EnrollmentPool=
+  in crates/ah-cli/src/server/enrollment_pool.rs@0abed1535a ("M10: per-enrollment
+  QUIC connection pool": identity load, =quinn::Endpoint::connect=, =Hello=,
+  heartbeats). Nothing in =crates/ah-cli/src= logs "would connect to" any more.
+  The control socket gets the M11 group ownership (=perm_setup.rs=, mode 0660,
+  =ah-enroll:ah-enroll-admin=) unless the hidden =--dev-mode-allow-missing-groups=
+  is passed.
+
+  The clap help still says otherwise: =ServerCommands::EnrollmentAgent=
+  (crates/ah-cli/src/server/mod.rs:149-155@0abed1535a) is documented as "Run
+  the per-host enrollment-daemon (M9 skeleton). ... The actual QUIC connection
+  pool lands in M10; M9 ships the CLI surface and hot-reload plumbing." The first
+  line shows in =ah server --help=, the rest in =ah server enrollment-agent --help=.
+
+* Expected
+
+  The spec section heads its behaviour "BEHAVIOR (M9 skeleton)" and says
+  "M9 logs =\"would connect to <url>\"= per entry; the real per-enrollment QUIC
+  multiplexer lands in M10" and "M9 uses mode =0600= (daemon-only); M11 widens
+  this" (specs/CLI/server.md:1291-1301@0abed1535a). M10 and M11 have landed, so
+  both the spec and the help should describe the daemon as it runs now.
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run. First seen at
+  0abed1535a; the cited paths are unchanged since.
+
+  Inferred from code reading: =grep -rn "would connect" crates/ah-cli/src= is
+  empty; enrollment_pool.rs:1-31 describes the M10 pool; perm_setup.rs:51-88
+  sets the M11 modes.
+
+* Related
+
+  - milestones/Executor-Enrollment.plan.org (M9/M10 entries that replaced the "would connect" line)
+
+* Confirmation
+
+  Not yet confirmed.
+
+  =ah server --help= and =ah server enrollment-agent --help= print "M9
+  skeleton" and "lands in M10"; running the daemon against an enrollment
+  connects over QUIC rather than logging "would connect".

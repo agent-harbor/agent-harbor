@@ -93,6 +93,7 @@ dependencies = [
  "portable-pty",
  "rand 0.8.6",
  "ratatui 0.29.0",
+ "regex",
  "reqwest 0.12.28",
  "rusqlite",
  "sandbox-core",
@@ -1016,6 +1017,7 @@ dependencies = [
  "ah-static-inject",
  "ah-test-paths",
  "ah-test-process-tree",
+ "ah-world-data",
  "anyhow",
  "async-trait",
  "axum 0.7.9",
@@ -1262,6 +1264,7 @@ version = "0.6.19"
 dependencies = [
  "ah-core",
  "ah-domain-types",
+ "ah-l10n",
  "ah-macos-install-check",
  "ah-mux",
  "ah-mux-core",
@@ -1315,6 +1318,7 @@ dependencies = [
  "ah-proc-inspect",
  "ah-process-output",
  "ah-test-process-tree",
+ "base64 0.22.1",
  "ci-skip-tracker",
  "libc",
  "nix 0.30.1",
@@ -1602,6 +1606,7 @@ dependencies = [
  "ah-process-output",
  "ah-project-materializer",
  "ah-prompt-assembly",
+ "ah-provider-acp",
  "ah-proxy-ca-custody",
  "ah-recorder",
  "ah-recovery-capability",
@@ -1641,6 +1646,7 @@ dependencies = [
  "ah-tui",
  "ah-tui-multiplexer",
  "ah-unix-image",
+ "ah-user-presence",
  "ah-vault",
  "ah-vault-crypto",
  "ah-vault-sync-client",
@@ -1780,6 +1786,7 @@ dependencies = [
  "x509-parser 0.16.0",
  "zbus 3.15.2",
  "zeroize",
+ "zstd",
 ]
 
 [[package]]
@@ -1924,6 +1931,7 @@ dependencies = [
  "ah-ipc",
  "ah-llm-cost",
  "ah-local-db",
+ "ah-notification-routing",
  "ah-process-output",
  "ah-recorder",
  "ah-rest-api-contract",
@@ -3167,16 +3175,65 @@ name = "ah-key-custody"
 version = "0.6.19"
 dependencies = [
  "ah-process-output",
+ "core-foundation 0.10.1",
+ "core-foundation-sys",
  "getrandom 0.3.4",
  "hex",
  "hmac",
  "libc",
+ "objc2 0.6.4",
+ "objc2-foundation 0.3.2",
+ "p256",
  "secret-service",
+ "security-framework 3.7.0",
+ "security-framework-sys",
  "sha2 0.10.9",
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
+ "tss-esapi",
  "zeroize",
+]
+
+[[package]]
+name = "ah-l10n"
+version = "0.6.19"
+dependencies = [
+ "ah-l10n-macros",
+ "fluent-bundle 0.16.0",
+ "fluent-langneg",
+ "fluent-syntax 0.12.0",
+ "proc-macro2",
+ "sha2 0.10.9",
+ "syn 2.0.117",
+ "sys-locale",
+ "thiserror 1.0.69",
+ "toml 0.8.2",
+ "unic-langid",
+ "unicode-normalization",
+]
+
+[[package]]
+name = "ah-l10n-macros"
+version = "0.6.19"
+dependencies = [
+ "fluent-syntax 0.12.0",
+ "proc-macro2",
+ "quote",
+ "sha2 0.10.9",
+ "syn 2.0.117",
+ "toml 0.8.2",
+ "unicode-normalization",
+]
+
+[[package]]
+name = "ah-l10n-tests"
+version = "0.6.19"
+dependencies = [
+ "ah-l10n",
+ "ah-process-output",
+ "tempfile",
+ "toml 0.8.2",
 ]
 
 [[package]]
@@ -3216,6 +3273,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-llm-oneshot"
+version = "0.6.19"
+dependencies = [
+ "ah-agents",
+ "ah-domain-types",
+ "ah-lib-loader",
+ "ah-test-paths",
+ "jsonschema 0.29.1",
+ "launcher-commands-e2e",
+ "nix 0.30.1",
+ "serde",
+ "serde_json",
+ "serial_test",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "toml 0.8.2",
+ "tracing",
+ "which 7.0.3",
+]
+
+[[package]]
 name = "ah-llm-traffic"
 version = "0.6.19"
 dependencies = [
@@ -3249,8 +3328,12 @@ dependencies = [
  "ah-credentials",
  "ah-db-migrations",
  "ah-domain-types",
+ "ah-fleet-balance",
  "ah-foreign-sqlite",
+ "ah-hub-metrics",
  "ah-llm-cost",
+ "ah-logging",
+ "ah-notification-routing",
  "ah-proc-contain",
  "ah-process-output",
  "ah-recorder",
@@ -3999,6 +4082,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-provider-acp"
+version = "0.6.19"
+dependencies = [
+ "agent-client-protocol",
+ "agent-client-protocol-schema",
+ "ah-claude-cloud",
+ "async-trait",
+ "futures",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
 name = "ah-proxy-ca-custody"
 version = "0.6.19"
 dependencies = [
@@ -4427,6 +4526,7 @@ dependencies = [
  "ah-areq-ledger",
  "ah-auth",
  "ah-authenticator",
+ "ah-background-proc",
  "ah-badge-attribution",
  "ah-bot-manager",
  "ah-breakage-report",
@@ -4658,12 +4758,17 @@ version = "0.6.19"
 dependencies = [
  "agentharborfs-core",
  "ah-domain-types",
+ "ah-egress-broker",
+ "ah-process-output",
  "anyhow",
  "async-trait",
  "chrono",
  "ed25519-dalek",
+ "libc",
+ "sandbox-core",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 1.0.69",
  "tokio",
  "tracing",
@@ -4746,6 +4851,7 @@ version = "0.6.19"
 dependencies = [
  "ah-domain-types",
  "pretty_assertions",
+ "regex",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -5285,6 +5391,7 @@ dependencies = [
  "ah-hang-diag",
  "ah-intents",
  "ah-ipc",
+ "ah-l10n",
  "ah-llm-cost",
  "ah-llm-traffic",
  "ah-llm-usage",
@@ -5776,6 +5883,16 @@ dependencies = [
  "tempfile",
  "toml 0.8.2",
  "toml_edit 0.20.2",
+]
+
+[[package]]
+name = "ah-world-data"
+version = "0.6.19"
+dependencies = [
+ "ah-lib-loader",
+ "serde",
+ "tempfile",
+ "toml 0.8.2",
 ]
 
 [[package]]

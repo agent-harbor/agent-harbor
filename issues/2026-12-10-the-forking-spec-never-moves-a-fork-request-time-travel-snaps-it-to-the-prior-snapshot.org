@@ -1,0 +1,56 @@
+#+TITLE: The forking spec refuses a fork request at a non-fork-point; Agent-Time-Travel snaps it to the nearest prior snapshot
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 0abed1535a29 (spec-vs-implementation audit, code reading; not run)
+  :area: =specs/3rd-Party-Agents/Session-Forking-Implementation-Details.md= (§ Fork points); =specs/Agent-Time-Travel.md= (synchronization between terminal time and agent state)
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-3p-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  - Forking spec, § Fork points: "A moment that is not a fork point is
+    shown as unavailable, and a fork request at it is refused; the forker
+    never moves it to a nearby moment."
+  - =specs/Agent-Time-Travel.md=: "When intervening at an arbitrary
+    timestamp that is not precisely on a fence, we snap to the nearest
+    prior =FsSnapshot= … the branch reports the moment it resolved to, which
+    can be earlier than the one asked for."
+
+  The two specs give opposite answers to the same request. No code decides
+  it yet: =SessionForker::validate_fork_request= checks only that a writer
+  exists and the index is in range (fork-point validation is planned in
+  =AFG-M5=).
+
+* Expected
+
+  One rule before =AFG-M5= implements fork-point refusal; otherwise the
+  implementation will satisfy one spec and break the other. The likely
+  reconciliation: the forker refuses (as the forking spec says) and the UI
+  or REST layer resolves a free timestamp to the prior fork point before
+  asking — but a spec has to say so.
+
+* Evidence
+
+  Inferred from reading at 0abed1535a29 (re-checked at 70a2eb2caeb7); nothing was run.
+
+  - =grep -n 'never moves it' specs/3rd-Party-Agents/Session-Forking-Implementation-Details.md=
+  - =grep -n 'snap to the nearest prior' specs/Agent-Time-Travel.md=
+
+  Severity: low today (no code), medium once =AFG-M5= starts.
+
+* Related
+
+  - =milestones/2026-11-30-Fault-Injection-and-Forking-Gaps.milestones.org= (=AFG-M5=, fork-point validation).
+  - Audit ledger =docs/audits/2026-12-10-spec-impl-audit-ah-3p-c.md= (area 3p-c).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Two documents disagree and no program checks either statement. It is
+  confirmed by an independent reader re-checking both quotes at the current
+  tip, and resolved by the owner choosing which statement governs.

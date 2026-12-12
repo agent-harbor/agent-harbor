@@ -1859,3 +1859,44 @@ async fn raw_tls_mitm_closes_a_stalled_client_hello() {
     );
     mitm_task.abort();
 }
+
+/// A client that connects and sends nothing, or stops inside the `CONNECT `
+/// prefix, does not hold a listener task forever either: the deadline that
+/// bounds the ClientHello covers the first bytes (10 s from accept), and the
+/// connection is then closed without being relayed or intercepted.
+#[tokio::test]
+async fn raw_tls_mitm_closes_a_connection_that_sends_no_prefix() {
+    let temp = tempdir().expect("tempdir");
+    let mitm_ca = generate_ca("agent-harbor-mitm-test-ca").expect("generate mitm ca");
+    let (mitm_ca_cert_path, mitm_ca_key_path) =
+        write_ca_to_dir(&mitm_ca, temp.path()).expect("write mitm ca");
+    let other = TcpListener::bind("127.0.0.1:0").await.expect("bind the other host");
+    let other_port = other.local_addr().expect("other addr").port();
+    let mitm = bind_shared_address_mitm(mitm_ca_cert_path, mitm_ca_key_path, None)
+        .await
+        .with_unrouted_tls_port(other_port);
+    let mitm_addr = mitm.local_addr().expect("mitm addr");
+    let mitm_task = tokio::spawn(mitm.run());
+
+    // One client sends nothing at all (the first `peek` blocks); the other
+    // sends the start of a `CONNECT` request and stops (every `peek` returns
+    // the same short read at once). Both run against the same bound.
+    let mut silent = TcpStream::connect(mitm_addr).await.expect("connect silent");
+    let mut partial = TcpStream::connect(mitm_addr).await.expect("connect partial");
+    partial.write_all(b"CONN").await.expect("write a partial prefix");
+    for (name, client) in [("silent", &mut silent), ("partial prefix", &mut partial)] {
+        let mut buffer = [0_u8; 64];
+        let read = timeout(Duration::from_secs(20), client.read(&mut buffer))
+            .await
+            .unwrap_or_else(|_| panic!("the listener closes the {name} client within its bound"));
+        assert!(
+            matches!(read, Ok(0) | Err(_)),
+            "the {name} connection is closed, not answered: {read:?}"
+        );
+    }
+    assert!(
+        timeout(Duration::from_millis(200), other.accept()).await.is_err(),
+        "a connection without a prefix is not relayed"
+    );
+    mitm_task.abort();
+}

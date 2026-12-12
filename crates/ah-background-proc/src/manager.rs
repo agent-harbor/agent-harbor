@@ -242,6 +242,11 @@ pub struct BackgroundProcessManager {
     #[cfg(unix)]
     last_handover_ms: Option<u64>,
 
+    /// Whether the owner reports each taken-over command's exit
+    /// ([`Self::with_exit_reports`], [`Self::record_exit`]).
+    #[cfg(unix)]
+    exit_reports: bool,
+
     /// The session this manager belongs to ([`Self::with_session_id`]), which
     /// an item the watchdog opens itself names (the fallback routing).
     #[cfg_attr(not(unix), allow(dead_code))]
@@ -401,6 +406,8 @@ impl BackgroundProcessManager {
             handover_observer: ObserverSlot::default(),
             #[cfg(unix)]
             last_handover_ms: None,
+            #[cfg(unix)]
+            exit_reports: false,
             session_id: String::new(),
             config,
         }
@@ -1086,6 +1093,51 @@ impl BackgroundProcessManager {
         self.handover_observer = ObserverSlot(Some(observer));
     }
 
+    /// The owner reports how each taken-over command's root ends
+    /// ([`Self::record_exit`]): the live recorder does, from the wait status
+    /// the command's keeper reaps (`ah-command-relay`).
+    ///
+    /// The watchdog then keeps a command **with a person** whose tree it
+    /// found gone open until that exit arrives, for at most
+    /// [`EXIT_REPORT_GRACE`](crate::EXIT_REPORT_GRACE) from the tick that
+    /// first found it gone, so its [`HandoverTransition::Ended`] carries the
+    /// real status (`specs/Agent-Anti-Halting.md` § "Handing a command to a
+    /// person").
+    #[cfg(unix)]
+    #[must_use]
+    pub fn with_exit_reports(mut self) -> Self {
+        self.exit_reports = true;
+        self
+    }
+
+    /// Record how the taken-over command whose root is `root_pid` ended.
+    /// Returns `false` when no taken-over tree has that root.
+    ///
+    /// It does not change the command's lifecycle while it is the agent's:
+    /// an exited command stays listed until its deadline, as before, and is
+    /// refused a hand-over as ended. A command **with a person** closes its
+    /// item on the next watchdog pass, with this exit.
+    #[cfg(unix)]
+    pub fn record_exit(&mut self, root_pid: u32, exit: crate::handover::CommandExit) -> bool {
+        let Some((key, entry)) = self
+            .taken_over
+            .iter_mut()
+            .find(|(_, entry)| entry.containment.root_pid() == root_pid)
+        else {
+            return false;
+        };
+        entry.exit = Some(exit);
+        tracing::debug!(
+            component = "ah-background-proc",
+            operation = "record_exit",
+            background_id = %key,
+            pid = root_pid,
+            ?exit,
+            "a taken-over command's root ended"
+        );
+        true
+    }
+
     /// [`Self::set_handover_observer`], builder style.
     #[cfg(unix)]
     #[must_use]
@@ -1161,8 +1213,8 @@ impl BackgroundProcessManager {
         let Some(entry) = self.taken_over.get(&key) else {
             return Err(HandoverError::NoTerminal(command_id));
         };
-        let exit_recorded =
-            self.processes.get(&key).is_some_and(|process| process.status.is_terminated());
+        let exit_recorded = entry.exit.is_some()
+            || self.processes.get(&key).is_some_and(|process| process.status.is_terminated());
         if exit_recorded || entry.has_ended() {
             return Err(HandoverError::Ended(command_id));
         }
@@ -1270,6 +1322,123 @@ impl BackgroundProcessManager {
         Ok((item, remaining))
     }
 
+    /// Type a **person's** keys into a command that is with a person (the
+    /// inbox card's terminal, `person_keys`). Returns the command id.
+    ///
+    /// The check and the write are one step, so keys never reach a command
+    /// that was handed back, or one that is the agent's. The keys are the
+    /// person's: the command's deadline stays suspended and no agent action
+    /// is counted. They are written to the command's terminal and nowhere
+    /// else; nothing here logs them.
+    ///
+    /// # Errors
+    ///
+    /// [`HandoverError::Unknown`] / [`HandoverError::Ambiguous`] as for
+    /// [`Self::ask_user`]; [`HandoverError::NotWithPerson`] for a command that
+    /// is the agent's; [`HandoverError::Ended`] for one that has ended (or
+    /// whose terminal no longer takes input).
+    #[cfg(unix)]
+    pub fn person_keys(
+        &self,
+        id: &str,
+        keys: &crate::keys::PersonKeys,
+    ) -> Result<String, HandoverError> {
+        let key = self.resolve_for_handover(id)?;
+        let command_id = self.command_id_of(key);
+        let entry = self
+            .taken_over
+            .get(&key)
+            .filter(|entry| entry.with_person.is_some())
+            .ok_or_else(|| HandoverError::NotWithPerson(command_id.clone()))?;
+        let exit_recorded = entry.exit.is_some()
+            || self.processes.get(&key).is_some_and(|process| process.status.is_terminated());
+        if exit_recorded || entry.has_ended() {
+            return Err(HandoverError::Ended(command_id));
+        }
+        // A command with a person is on a pseudo-terminal (a hand-over
+        // refuses any other), whose line discipline does what a terminal
+        // does with the bytes.
+        let terminal = entry
+            .terminal
+            .as_ref()
+            .ok_or_else(|| HandoverError::NoTerminal(command_id.clone()))?;
+        terminal
+            .send(keys.as_bytes())
+            .map_err(|_| HandoverError::Ended(command_id.clone()))?;
+        Ok(command_id)
+    }
+
+    /// Terminate a command that is with a person (the inbox card's kill,
+    /// `person_kill`), as `kill` does: its item closes as `Ended` with
+    /// `terminated`. Returns the command id and the pids still alive after
+    /// the termination sequence (empty on success).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::person_keys`], except that a command that has ended but is
+    /// still held is terminated (its item closes as it would at the next
+    /// tick).
+    #[cfg(unix)]
+    pub fn person_kill(&mut self, id: &str) -> Result<(String, Vec<u32>), HandoverError> {
+        let key = self.resolve_for_handover(id)?;
+        let command_id = self.command_id_of(key);
+        if self.with_person(key).is_none() {
+            return Err(HandoverError::NotWithPerson(command_id));
+        }
+        let survivors = self
+            .kill_taken_over(key)
+            .map_err(|_| HandoverError::NotWithPerson(command_id.clone()))?;
+        self.release_lease_if_clean(&survivors);
+        Ok((command_id, survivors))
+    }
+
+    /// Follow the terminal of a taken-over command on a pseudo-terminal (the
+    /// inbox card's PTY stream, `watch_terminal`): its screen now and its
+    /// output from here on ([`TerminalSession::watch`]). Any such command,
+    /// with a person or not: it only reads, as [`Self::pty_snapshot`] does.
+    ///
+    /// # Errors
+    ///
+    /// [`HandoverError::Unknown`] / [`HandoverError::Ambiguous`];
+    /// [`HandoverError::NoTerminal`] for a command without a pseudo-terminal;
+    /// [`HandoverError::Ended`] for one whose terminal has closed.
+    #[cfg(unix)]
+    pub fn watch_terminal(&self, id: &str) -> Result<crate::control::TerminalWatch, HandoverError> {
+        let key = self.resolve_for_handover(id)?;
+        let command_id = self.command_id_of(key);
+        let terminal = self
+            .taken_over
+            .get(&key)
+            .and_then(|entry| entry.terminal.as_ref())
+            .filter(|terminal| terminal.is_terminal())
+            .ok_or_else(|| HandoverError::NoTerminal(command_id.clone()))?;
+        let screen = terminal.watch().ok_or_else(|| HandoverError::Ended(command_id.clone()))?;
+        Ok(crate::control::TerminalWatch {
+            id: command_id,
+            screen,
+        })
+    }
+
+    /// [`Self::watch_terminal`], with its refusal as the control endpoint's
+    /// answer (the body of the endpoint's `watch_terminal`).
+    ///
+    /// # Errors
+    ///
+    /// [`crate::control::ControlAnswer::HandoverRefused`], with the code
+    /// (boxed: an answer is large beside the watch).
+    #[cfg(unix)]
+    pub fn watch_control(
+        &self,
+        id: &str,
+    ) -> Result<crate::control::TerminalWatch, Box<crate::control::ControlAnswer>> {
+        self.watch_terminal(id).map_err(|error| {
+            Box::new(crate::control::ControlAnswer::HandoverRefused {
+                refusal: error.refusal(),
+                message: error.to_string(),
+            })
+        })
+    }
+
     /// The hand-over of `id`, while it is with a person.
     #[cfg(unix)]
     #[must_use]
@@ -1304,11 +1473,18 @@ impl BackgroundProcessManager {
             return;
         };
         let last_output = entry.last_output(LAST_OUTPUT_LINES);
-        let exit_code = self.processes.get(&key).and_then(|process| process.status.exit_code());
-        let terminated = !entry.has_ended();
+        let exit = entry.exit.or_else(|| {
+            self.processes
+                .get(&key)
+                .and_then(|process| process.status.exit_code())
+                .map(crate::handover::CommandExit::Code)
+        });
+        // A root whose exit was reported ended by itself, even if a member it
+        // left behind is still running (and is terminated with the tree).
+        let terminated = exit.is_none() && !entry.has_ended();
         self.notify(HandoverTransition::Ended {
             item,
-            exit_code,
+            exit,
             terminated,
             last_output,
             at_ms: crate::handover::now_ms(),
@@ -1325,18 +1501,27 @@ impl BackgroundProcessManager {
     /// up).
     #[cfg(unix)]
     fn close_ended_with_person(&mut self) {
+        let now = std::time::Instant::now();
+        let exit_reports = self.exit_reports;
+        let processes = &self.processes;
         let ended: Vec<Uuid> = self
             .taken_over
-            .iter()
-            .filter(|(key, entry)| {
-                entry.with_person.is_some()
-                    && (self
-                        .processes
-                        .get(*key)
-                        .is_some_and(|process| process.status.is_terminated())
-                        || entry.has_ended())
+            .iter_mut()
+            .filter_map(|(key, entry)| {
+                entry.with_person.as_ref()?;
+                if entry.exit.is_some()
+                    || processes.get(key).is_some_and(|process| process.status.is_terminated())
+                {
+                    return Some(*key);
+                }
+                if !entry.has_ended() {
+                    return None;
+                }
+                // The tree is gone. Its keeper reports the root's exit a
+                // moment later; wait for it, within the grace.
+                let waited = now.duration_since(*entry.gone_since.get_or_insert(now));
+                (!exit_reports || waited >= crate::handover::EXIT_REPORT_GRACE).then_some(*key)
             })
-            .map(|(key, _)| *key)
             .collect();
         if ended.is_empty() {
             return;
@@ -1548,6 +1733,30 @@ impl BackgroundProcessManager {
                     refusal: error.refusal(),
                     message: error.to_string(),
                 },
+            },
+            ControlOp::PersonKeys { id, keys } => match self.person_keys(&id, &keys) {
+                Ok(id) => ControlAnswer::KeysSent {
+                    id,
+                    bytes: keys.len(),
+                },
+                Err(error) => ControlAnswer::HandoverRefused {
+                    refusal: error.refusal(),
+                    message: error.to_string(),
+                },
+            },
+            ControlOp::PersonKill { id } => match self.person_kill(&id) {
+                Ok((id, survivors)) => ControlAnswer::Killed { id, survivors },
+                Err(error) => ControlAnswer::HandoverRefused {
+                    refusal: error.refusal(),
+                    message: error.to_string(),
+                },
+            },
+            // A watch is a stream, served on its own connection through
+            // `watch_control`; it has no one-line answer.
+            ControlOp::WatchTerminal { id } => ControlAnswer::Refused {
+                message: format!(
+                    "the terminal of {id} is watched on a connection of its own, not answered"
+                ),
             },
         }
     }
@@ -5472,6 +5681,115 @@ sleep 100000;
         }
     }
 
+    /// ICH1 D5: the end of a command with a person carries the exit its owner
+    /// reported (`record_exit`, by the root's pid). An owner that reports
+    /// exits gets a grace for the report to arrive after the tree is gone:
+    /// the item stays open until the exit is recorded, and closes without one
+    /// only once [`EXIT_REPORT_GRACE`] has passed. Real processes on real
+    /// pseudo-terminals.
+    #[test]
+    fn a_reported_exit_closes_a_command_with_a_person_with_it() {
+        use crate::handover::{CommandExit, EXIT_REPORT_GRACE};
+        let mut log = TestLog::new("a_reported_exit_closes_a_command_with_a_person_with_it");
+        let mut tree = ProcessTree::new("bgproc_record_exit");
+        let (manager, transitions) = observed_manager(Duration::from_secs(300));
+        let mut manager = manager.with_exit_reports();
+
+        fn answered_command(
+            manager: &mut BackgroundProcessManager,
+            tree: &mut ProcessTree,
+            log: &mut TestLog,
+            id: &str,
+        ) -> u32 {
+            let (pid, terminal) = spawn_prompt_on_pty(tree, log);
+            let key = manager
+                .take_over_as(pid, "sudo true".to_string(), id, Some(terminal))
+                .expect("take over");
+            manager.ask_user(id, "ses_exit", None).expect("hand over");
+            manager
+                .send_keys(key, &KeySequence::from_text("hunter2").enter())
+                .expect("the person types");
+            assert!(
+                poll_until(Instant::now() + Duration::from_secs(5), || terminated(pid)),
+                "{id} exits once answered: {log}"
+            );
+            pid
+        }
+
+        // Reported: the item waits for the exit, then closes with it.
+        let pid = answered_command(&mut manager, &mut tree, &mut log, "cmd-reported");
+        assert!(manager.cleanup_expired().is_empty());
+        let seen: Vec<HandoverTransition> = transitions.try_iter().collect();
+        assert!(
+            matches!(seen.as_slice(), [HandoverTransition::HandedOver { .. }]),
+            "the tree is gone but no exit is recorded yet: the item stays open: {seen:?} {log}"
+        );
+        assert!(
+            !manager.record_exit(pid + 1_000_000, CommandExit::Code(9)),
+            "{log}"
+        );
+        assert!(manager.record_exit(pid, CommandExit::Code(3)), "{log}");
+        assert!(manager.cleanup_expired().is_empty());
+        let seen: Vec<HandoverTransition> = transitions.try_iter().collect();
+        match seen.as_slice() {
+            [
+                HandoverTransition::Ended {
+                    exit, terminated, ..
+                },
+            ] => {
+                assert_eq!(*exit, Some(CommandExit::Code(3)), "{log}");
+                assert!(!terminated, "it ended by itself: {log}");
+            }
+            other => panic!("the end, with the reported exit: {other:?} {log}"),
+        }
+
+        // Never reported: closed without an exit once the grace has passed,
+        // and not before.
+        let _ = answered_command(&mut manager, &mut tree, &mut log, "cmd-unreported");
+        let gone = Instant::now();
+        let mut ended = Vec::new();
+        while ended.is_empty() && gone.elapsed() < EXIT_REPORT_GRACE * 3 {
+            assert!(manager.cleanup_expired().is_empty());
+            ended = transitions
+                .try_iter()
+                .filter(|transition| matches!(transition, HandoverTransition::Ended { .. }))
+                .collect();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let waited = gone.elapsed();
+        match ended.as_slice() {
+            [
+                HandoverTransition::Ended {
+                    exit, terminated, ..
+                },
+            ] => {
+                assert_eq!(*exit, None, "{log}");
+                assert!(!terminated, "{log}");
+                assert!(
+                    waited >= EXIT_REPORT_GRACE,
+                    "closed only after the grace ({waited:?}): {log}"
+                );
+            }
+            other => panic!("the unreported end after the grace: {other:?} {log}"),
+        }
+    }
+
+    /// A wait status reads as an exit code or a signal, never both.
+    #[test]
+    fn a_wait_status_is_an_exit_code_or_a_signal() {
+        use crate::handover::CommandExit;
+        assert_eq!(
+            CommandExit::from_wait_status(3 << 8),
+            Some(CommandExit::Code(3))
+        );
+        assert_eq!(CommandExit::from_wait_status(0), Some(CommandExit::Code(0)));
+        let killed = CommandExit::from_wait_status(libc::SIGTERM);
+        assert_eq!(killed, Some(CommandExit::Signal(libc::SIGTERM)));
+        assert_eq!(killed.and_then(CommandExit::signal_name), Some("SIGTERM"));
+        assert_eq!(killed.and_then(CommandExit::code), None);
+        assert_eq!(CommandExit::Code(3).signal_name(), None);
+    }
+
     /// `ask-user` and `hand-back` over the real control socket, against a
     /// real manager: one request each, answered at once (the hand-over does
     /// not wait for the person), with the item id in the answer.
@@ -5557,5 +5875,426 @@ sleep 100000;
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .terminate_all();
+    }
+
+    /// ICH1 D6: the person's operations (the inbox card's keys, kill and PTY
+    /// stream, through the control endpoint's `person_keys`, `person_kill`
+    /// and `watch_terminal`). Keys and kill act only on a command with a
+    /// person: on the agent's command they are refused `not_with_person` and
+    /// nothing reaches it. A watch paints the screen and then follows the
+    /// output the person's keys produce, and ends when the command's
+    /// terminal closes; the person's kill closes the item as `terminated`.
+    /// Real processes on real pseudo-terminals.
+    #[test]
+    fn person_operations_need_a_command_with_a_person() {
+        use crate::control::{ControlAnswer, ControlOp};
+        use crate::handover::HandoverRefusal;
+        use crate::keys::PersonKeys;
+
+        let mut log = TestLog::new("person_operations_need_a_command_with_a_person");
+        let mut tree = ProcessTree::new("bgproc_person_operations");
+        let (mut manager, transitions) = observed_manager(Duration::from_secs(300));
+        let refusal = |answer: &ControlAnswer| match answer {
+            ControlAnswer::HandoverRefused { refusal, .. } => Some(*refusal),
+            _ => None,
+        };
+        let keys = |text: &str| PersonKeys::new(text.as_bytes().to_vec());
+
+        // An id the session does not have.
+        let answer = manager.answer_control(
+            "ses_person",
+            ControlOp::PersonKeys {
+                id: "cmd-nope".to_string(),
+                keys: keys("x\r"),
+            },
+        );
+        assert_eq!(
+            refusal(&answer),
+            Some(HandoverRefusal::Unknown),
+            "{answer:?} {log}"
+        );
+        let watched = manager
+            .watch_control("cmd-nope")
+            .map(|watch| watch.id)
+            .map_err(|answer| *answer);
+        assert!(
+            matches!(
+                watched,
+                Err(ControlAnswer::HandoverRefused {
+                    refusal: HandoverRefusal::Unknown,
+                    ..
+                })
+            ),
+            "{watched:?} {log}"
+        );
+
+        // The agent's command: the person's keys and kill are refused, and
+        // nothing reaches it.
+        let (agent_pid, agent_terminal) = spawn_prompt_on_pty(&mut tree, &mut log);
+        manager
+            .take_over_as(
+                agent_pid,
+                "read".to_string(),
+                "cmd-agents",
+                Some(agent_terminal),
+            )
+            .expect("take over");
+        for op in [
+            ControlOp::PersonKeys {
+                id: "cmd-agents".to_string(),
+                keys: keys("not-for-the-agent\r"),
+            },
+            ControlOp::PersonKill {
+                id: "cmd-agents".to_string(),
+            },
+        ] {
+            let answer = manager.answer_control("ses_person", op);
+            assert_eq!(
+                refusal(&answer),
+                Some(HandoverRefusal::NotWithPerson),
+                "{answer:?} {log}"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        let agents_screen = manager.answer_control(
+            "ses_person",
+            ControlOp::PtySnapshot {
+                id: "cmd-agents".to_string(),
+                max_lines: 10,
+            },
+        );
+        let ControlAnswer::Snapshot { lines, .. } = &agents_screen else {
+            panic!("the agent's command still has its screen: {agents_screen:?} {log}");
+        };
+        assert!(
+            lines.iter().any(|line| line.contains("Password:"))
+                && !lines
+                    .iter()
+                    .any(|line| line.contains("not-for-the-agent") || line.contains("GOT:")),
+            "refused keys never reach the agent's command: {lines:?} {log}"
+        );
+        assert!(
+            !terminated(agent_pid),
+            "a refused kill kills nothing: {log}"
+        );
+
+        // A command with a person: watched, then typed into.
+        let (pid, terminal) = spawn_prompt_on_pty(&mut tree, &mut log);
+        manager
+            .take_over_as(pid, "sudo true".to_string(), "cmd-person", Some(terminal))
+            .expect("take over");
+        manager.ask_user("cmd-person", "ses_person", None).expect("hand over");
+        let watch = manager.watch_control("cmd-person").expect("watch the command");
+        assert_eq!(watch.id, "cmd-person", "{log}");
+        let painted = String::from_utf8_lossy(&watch.screen.screen).into_owned();
+        assert!(
+            painted.contains("Password:"),
+            "the watch paints the screen: {painted:?} {log}"
+        );
+        let answer = manager.answer_control(
+            "ses_person",
+            ControlOp::PersonKeys {
+                id: "cmd-person".to_string(),
+                keys: keys("sesame\r"),
+            },
+        );
+        assert!(
+            matches!(&answer, ControlAnswer::KeysSent { id, bytes: 7 } if id == "cmd-person"),
+            "{answer:?} {log}"
+        );
+        // The output follows the screen, and the watch ends with the
+        // terminal (the command exits once answered).
+        let mut followed = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut closed = false;
+        while Instant::now() < deadline {
+            match watch.screen.output.recv_timeout(Duration::from_millis(100)) {
+                Ok(chunk) => followed.extend(chunk),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    closed = true;
+                    break;
+                }
+            }
+        }
+        let followed = String::from_utf8_lossy(&followed).into_owned();
+        assert!(
+            followed.contains("GOT:sesame"),
+            "the watch follows the output: {followed:?} {log}"
+        );
+        assert!(
+            closed && !watch.screen.lagged(),
+            "the watch ends with the terminal: {log}"
+        );
+        assert!(
+            manager.watch_control("cmd-person").is_err(),
+            "a closed terminal is not watched: {log}"
+        );
+
+        // Another command with a person, killed by the person.
+        let (kill_pid, kill_terminal) = spawn_prompt_on_pty(&mut tree, &mut log);
+        manager
+            .take_over_as(
+                kill_pid,
+                "passwd".to_string(),
+                "cmd-kill",
+                Some(kill_terminal),
+            )
+            .expect("take over");
+        let item = manager.ask_user("cmd-kill", "ses_person", None).expect("hand over");
+        let answer = manager.answer_control(
+            "ses_person",
+            ControlOp::PersonKill {
+                id: "cmd-kill".to_string(),
+            },
+        );
+        assert!(
+            matches!(&answer, ControlAnswer::Killed { id, survivors } if id == "cmd-kill" && survivors.is_empty()),
+            "{answer:?} {log}"
+        );
+        assert!(
+            poll_until(Instant::now() + Duration::from_secs(5), || terminated(
+                kill_pid
+            )),
+            "{log}"
+        );
+        let ended: Vec<HandoverTransition> = transitions
+            .try_iter()
+            .filter(|transition| {
+                matches!(transition, HandoverTransition::Ended { item: ended, .. } if *ended == item)
+            })
+            .collect();
+        assert!(
+            matches!(
+                ended.as_slice(),
+                [HandoverTransition::Ended {
+                    terminated: true,
+                    ..
+                }]
+            ),
+            "the person's kill closes the item as terminated: {ended:?} {log}"
+        );
+        manager.terminate_all();
+    }
+
+    /// The real manager behind a real control endpoint, as the recorder
+    /// serves it: one-line operations through
+    /// [`BackgroundProcessManager::answer_control`], watches through
+    /// [`BackgroundProcessManager::watch_control`].
+    struct ManagedControl(std::sync::Mutex<BackgroundProcessManager>);
+
+    impl ManagedControl {
+        fn manager(&self) -> std::sync::MutexGuard<'_, BackgroundProcessManager> {
+            self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        }
+    }
+
+    impl crate::control::BackgroundControl for ManagedControl {
+        fn answer(&self, op: crate::control::ControlOp) -> crate::control::ControlAnswer {
+            self.manager().answer_control("ses_watches", op)
+        }
+
+        fn watch(
+            &self,
+            id: String,
+        ) -> Result<crate::control::TerminalWatch, Box<crate::control::ControlAnswer>> {
+            self.manager().watch_control(&id)
+        }
+    }
+
+    /// Open a watch of `id` over the endpoint at `socket` and require that it
+    /// began: its first line (`watching`, with the screen) arrived and shows
+    /// the command's prompt. Returns the rest of the watch.
+    fn open_watch(
+        socket: &std::path::Path,
+        id: &str,
+        n: usize,
+        log: &TestLog,
+    ) -> crate::control::WatchFrames {
+        match crate::control::watch(socket, id) {
+            Ok(crate::control::WatchOutcome::Watching { screen, frames, .. }) => {
+                let painted = String::from_utf8_lossy(&screen).into_owned();
+                assert!(
+                    painted.contains("Password:"),
+                    "watch {n} got its first frame, the screen: {painted:?} {log}"
+                );
+                frames
+            }
+            other => panic!("watch {n} did not begin: {other:?} {log}"),
+        }
+    }
+
+    /// ICH1 D6 follow-up: watching a terminal never takes the capacity the
+    /// person's own keys need. With [`crate::control::MAX_CONNECTIONS`] watches
+    /// open on a live command — each one proved open and receiving: its first
+    /// frame, the screen, arrived — the endpoint still answers one-line
+    /// requests, and the person's keys reach the command: every watch then
+    /// follows the output they produce. Real manager, real control socket,
+    /// real process on a real pseudo-terminal; no mocks.
+    ///
+    /// Before the fix a watch held one of the endpoint's
+    /// [`crate::control::MAX_CONNECTIONS`] connections for as long as it
+    /// lasted, so these watches made every later request fail at the door.
+    #[test]
+    fn open_terminal_watches_leave_the_person_their_keys() {
+        use crate::control::{
+            ControlAnswer, ControlEndpoint, ControlOp, MAX_CONNECTIONS, MAX_TERMINAL_WATCHES,
+            WatchFrame,
+        };
+        use crate::keys::PersonKeys;
+        use std::sync::Arc;
+
+        let mut log = TestLog::new("open_terminal_watches_leave_the_person_their_keys");
+        let mut tree = ProcessTree::new("bgproc_watches_keys");
+        let (pid, terminal) = spawn_prompt_on_pty(&mut tree, &mut log);
+        let mut manager = BackgroundProcessManager::default();
+        manager
+            .take_over_as(pid, "sudo true".to_string(), "cmd-watched", Some(terminal))
+            .expect("take over");
+        manager.ask_user("cmd-watched", "ses_watches", None).expect("hand over");
+        let handler = Arc::new(ManagedControl(std::sync::Mutex::new(manager)));
+        let dir = tempfile::tempdir().expect("scratch");
+        let endpoint =
+            ControlEndpoint::bind_in(dir.path(), "ses_watches", handler.clone()).expect("bind");
+        let socket = endpoint.socket_path().to_path_buf();
+
+        // As many watches as the endpoint has one-line slots: before the
+        // fix, exactly enough to fill them.
+        const { assert!(MAX_CONNECTIONS <= MAX_TERMINAL_WATCHES) };
+        let mut watches: Vec<_> = (0..MAX_CONNECTIONS)
+            .map(|n| open_watch(&socket, "cmd-watched", n, &log))
+            .collect();
+        log.line(format!("{} watches open", watches.len()));
+
+        // One-line requests are still answered while every watch is open.
+        let listed = crate::control::request(&socket, ControlOp::ListBackground {});
+        log.line(format!("list_background: {listed:?}"));
+        assert!(
+            matches!(&listed, Ok(ControlAnswer::Background { processes, .. }) if processes.len() == 1),
+            "list_background is answered with {MAX_CONNECTIONS} watches open: {listed:?} {log}"
+        );
+        let typed = crate::control::request(
+            &socket,
+            ControlOp::PersonKeys {
+                id: "cmd-watched".to_string(),
+                keys: PersonKeys::new(b"sesame\r".to_vec()),
+            },
+        );
+        log.line(format!("person_keys: {typed:?}"));
+        assert!(
+            matches!(&typed, Ok(ControlAnswer::KeysSent { id, bytes: 7 }) if id == "cmd-watched"),
+            "the person's keys are answered with {MAX_CONNECTIONS} watches open: {typed:?} {log}"
+        );
+
+        // The keys reached the command: every watch follows its answer, and
+        // ends with its terminal.
+        for (n, frames) in watches.iter_mut().enumerate() {
+            let mut followed = Vec::new();
+            let mut ended = false;
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while Instant::now() < deadline {
+                match frames.next_frame() {
+                    Some(Ok(WatchFrame::Output { data })) => {
+                        use base64::Engine as _;
+                        followed.extend(
+                            base64::engine::general_purpose::STANDARD
+                                .decode(data.as_bytes())
+                                .expect("base64 output"),
+                        );
+                    }
+                    Some(Ok(WatchFrame::KeepAlive {})) => {}
+                    Some(Ok(WatchFrame::Ended {})) => {
+                        ended = true;
+                        break;
+                    }
+                    other => panic!("watch {n} broke off: {other:?} {log}"),
+                }
+            }
+            let followed = String::from_utf8_lossy(&followed).into_owned();
+            assert!(
+                followed.contains("GOT:sesame"),
+                "watch {n} follows the person's keys: {followed:?} {log}"
+            );
+            assert!(ended, "watch {n} ends with the terminal: {log}");
+        }
+        drop(endpoint);
+        let _ = handler.manager().terminate_all();
+    }
+
+    /// ICH1 D6 follow-up: a watch past
+    /// [`crate::control::MAX_TERMINAL_WATCHES`] is refused at once with
+    /// `too_many_watchers`, and a watch that ends gives its slot back —
+    /// exactly one each: after all of them close (and after every refusal on
+    /// the way), the full number opens again and the next is refused again,
+    /// so no path leaks a slot or frees one twice. Real manager, real control
+    /// socket, real process on a real pseudo-terminal; no mocks.
+    #[test]
+    fn a_watch_past_the_watch_limit_is_refused_and_a_closed_watch_frees_its_slot() {
+        use crate::control::{ControlAnswer, ControlEndpoint, MAX_TERMINAL_WATCHES, WatchOutcome};
+        use std::sync::Arc;
+
+        let mut log = TestLog::new(
+            "a_watch_past_the_watch_limit_is_refused_and_a_closed_watch_frees_its_slot",
+        );
+        let mut tree = ProcessTree::new("bgproc_watch_limit");
+        let (pid, terminal) = spawn_prompt_on_pty(&mut tree, &mut log);
+        let mut manager = BackgroundProcessManager::default();
+        manager
+            .take_over_as(pid, "read".to_string(), "cmd-limit", Some(terminal))
+            .expect("take over");
+        let handler = Arc::new(ManagedControl(std::sync::Mutex::new(manager)));
+        let dir = tempfile::tempdir().expect("scratch");
+        let endpoint =
+            ControlEndpoint::bind_in(dir.path(), "ses_watches", handler.clone()).expect("bind");
+        let socket = endpoint.socket_path().to_path_buf();
+
+        // The watch over the limit: refused, at once, with the limit.
+        let over_the_limit = |label: &str, log: &TestLog| {
+            let asked = Instant::now();
+            let outcome = crate::control::watch(&socket, "cmd-limit");
+            let took = asked.elapsed();
+            match outcome {
+                Ok(WatchOutcome::Refused(ControlAnswer::TooManyWatchers { limit, message })) => {
+                    assert_eq!(limit, MAX_TERMINAL_WATCHES, "{label}: {log}");
+                    assert!(!message.is_empty(), "{label}: {log}");
+                }
+                other => panic!("{label}: refused as too_many_watchers, got {other:?} {log}"),
+            }
+            assert!(
+                took < Duration::from_secs(2),
+                "{label}: refused at once, not after {took:?}: {log}"
+            );
+        };
+
+        let watches: Vec<_> = (0..MAX_TERMINAL_WATCHES)
+            .map(|n| open_watch(&socket, "cmd-limit", n, &log))
+            .collect();
+        over_the_limit("one past the limit", &log);
+        over_the_limit("and again", &log);
+
+        // Close every watch: each slot comes back once the recorder notices
+        // (its next keep-alive write fails), and the refusals above took none.
+        drop(watches);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut reopened = Vec::new();
+        while reopened.len() < MAX_TERMINAL_WATCHES && Instant::now() < deadline {
+            match crate::control::watch(&socket, "cmd-limit") {
+                Ok(WatchOutcome::Watching { frames, .. }) => reopened.push(frames),
+                Ok(WatchOutcome::Refused(ControlAnswer::TooManyWatchers { .. })) => {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                other => panic!("reopening a watch: {other:?} {log}"),
+            }
+        }
+        log.line(format!("{} watches reopened", reopened.len()));
+        assert_eq!(
+            reopened.len(),
+            MAX_TERMINAL_WATCHES,
+            "every closed watch gave its slot back: {log}"
+        );
+        over_the_limit("past the limit again, after the slots came back", &log);
+        drop(reopened);
+        drop(endpoint);
+        let _ = handler.manager().terminate_all();
     }
 }

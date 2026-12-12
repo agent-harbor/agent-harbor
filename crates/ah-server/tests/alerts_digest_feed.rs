@@ -14,7 +14,7 @@
 //! reverse stream the hub reaches it by. The daemon's sessions are a fixed
 //! [`LocalSessions`] whose queue writes go through the production
 //! [`standing_digest_answer`] into the daemon's own notification store, the
-//! file the session's readers (`ah agent monitor`, the hooks, the proxy note)
+//! file the session's readers (`ah agent notifications`, the hooks, the proxy note)
 //! drain; no monitor is attached in any test. A producer outside every session
 //! publishes with an operator-issued source token over HTTP, as the alert
 //! digest timer does.

@@ -1,0 +1,213 @@
+#+TITLE: No Linux local launcher reads `nesting.vms`, `process.mmap_exec` or `escape`, so `--allow-vms`, `--mmap-exec-policy` and `--no-escape` have no effect there
+# cspell:words mmap seccomp
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-09
+  :observed_in: agent-harbor agents @ 23337bfa5e (code); the measurement ran on the `sbp` branch (working tree on d24a162d0a, which carries the same code), 2026-12-08, Linux
+  :area: crates/ah-cli/src/sandbox_selection.rs (=lower_to_sandbox_config=), crates/ah-cli/src/sandbox.rs (=ah sandbox='s Linux path, =create_sandbox=), crates/ah-cli/src/agent/start.rs (the Linux local sandbox), crates/sandbox-core, crates/sandbox-proto/src/supervisor_service.rs
+  :spec: specs/Sandboxing/Sandbox-Spec.md § Backend admission and § The type (=NestingPolicy=, =ProcessPolicy=, =EscapePolicy=); specs/CLI/sandbox.md § Execution Mode & Security (=--allow-vms=, =--no-escape=), § Memory & Executable Protection (=--mmap-exec-policy=); specs/Sandboxing/Local-Sandboxing-on-Linux.md §9, §23
+  :kind: defect
+  :severity: medium (=--mmap-exec-policy deny= is accepted and denies nothing; =vms= and =escape= change nothing either way)
+  :source: Sandbox Profiles SBP-M4, the in-sandbox measurement of Linux =local='s unmeasured fields
+  :END:
+
+* Observed
+
+  Three spec fields are parsed, resolved and lowered onto the =[sandbox]=
+  settings, and then no Linux =local= launcher (=ah sandbox='s Linux path,
+  or =ah agent start='s Linux sandbox) reads them.
+
+  *The trail, read in this checkout.*
+
+  - All three are parsed into =SandboxSpec= (=NestingPolicy::vms=,
+    =ProcessPolicy::mmap_exec=, =EscapePolicy=) and resolved from the
+    =[sandbox]= keys =vm=, =mmap-exec-policy= / =mmap-exec-allowlist= and
+    =allow-escape=. See =crates/ah-config-types/src/sandbox.rs=:
+    =effective_vm= (452), =effective_allow_escape= (472),
+    =effective_mmap_exec_policy= (477); and
+    =crates/ah-config-types/src/sandbox_profiles.rs= (766–769).
+  - =lower_to_sandbox_config= (=crates/ah-cli/src/sandbox_selection.rs=, 921)
+    lowers them to =vm: Some(spec.nesting.vms || spec.nesting.kvm)= (1010),
+    =mmap_exec_policy= / =mmap_exec_allowlist= (1016–1027) and
+    =allow_escape: Some(spec.escape == EscapePolicy::Allowed)= (1028). Unlike
+    =network=, =host_view=, =confinement= and =io_max=, nothing there refuses
+    them.
+  - *=vms=, where the trail ends.* =SandboxArgs= and =create_sandbox= have no
+    VM input. The only nesting inputs are =allow_containers=, =allow_kvm= and
+    =allow_nested_sandbox=. In =ah-cli='s non-test code the setting is read
+    by =ah agent start='s ACP terminal sandbox (=start.rs= 18443, copied into
+    a =SandboxConfig=) and by =ah sandbox='s defaults test (=sandbox.rs=
+    10316). Upstream callers turn =vm = true= into =allow-kvm = true= before
+    the launcher: =ah-core='s =rest_task_manager.rs= (1113),
+    =ah-rest-server='s =sandbox_defaults.rs= (=allow_kvm.get_or_insert(vm_enabled)=,
+    48–50) and =ah-agents='s =terminal_executor.rs= (711). So =vms= changes
+    a launch only through =allow-kvm=, and only where one of those callers
+    runs.
+  - *=mmap_exec=, where the trail ends.* =ah sandbox= reads
+    =effective_mmap_exec_policy()= and the allowlist (=sandbox.rs= 1791,
+    1793). The Seatbelt launcher consumes them on macOS only
+    (=configure_macos_launcher=, =#[cfg(target_os = "macos")]=). On Linux the
+    policy is only logged ("Sandbox effective configuration", 1816).
+    =ah agent start= does not read it. No crate under =crates/sandbox-*=
+    mentions an executable-mapping policy (=grep -i 'mmap_exec\|PROT_EXEC\|mmap-exec'=
+    finds nothing). The seccomp filter in =sandbox-seccomp= allows =mmap=
+    unconditionally (=filter.rs=, =allow_basic_operations=), and in =ah-cli=
+    that filter is not compiled anyway (first related issue).
+  - *=escape=, where the trail ends.* No non-test code in the workspace calls
+    =effective_allow_escape()= except the profile projection
+    (=sandbox_profiles.rs= 768). Beyond the configuration's own merging and
+    projection, nothing reads the lowered =allow_escape=, and no launcher
+    does. The supervisor that would answer an escape request,
+    =sandbox_proto::SupervisorService= (=supervisor_service.rs=), takes
+    =allow_escape= from its builder. Only its own unit tests construct it.
+    Even with =allow_escape = true=, =handle_escape_request= denies every
+    request ("PAM authentication not yet implemented"). So no Linux sandbox
+    offers an escape hatch, whatever the setting. =--no-escape='s guarantee
+    holds only because nothing was ever granted, and =escape = allowed=
+    grants nothing.
+
+  *Measured.* An in-sandbox probe ran through the real =ah= binary on Linux:
+  =CARGO_BIN_EXE_ah=, built by the test harness from the agent-harbor =sbp=
+  branch (working tree on d24a162d0a), 2026-12-08. The test was
+  =e2e_linux_local_unmeasured_fields_through_ah=, which is not in the tree.
+  The probe's lines for these fields (Python, inside the sandbox):
+
+  #+begin_src python
+  path = os.path.join(os.path.dirname(sys.argv[1]), "mmap-probe.bin")
+  with open(path, "wb") as f:
+      f.write(b"\xc3" * 4096)
+  with open(path, "r+b") as f:
+      try:
+          m = mmap.mmap(f.fileno(), 4096, flags=mmap.MAP_SHARED, prot=mmap.PROT_READ | mmap.PROT_EXEC)
+          m.close()
+          out.write("mmap_exec=ok\n")
+      except OSError as e:
+          out.write("mmap_exec=errno%d\n" % e.errno)
+  nnp = [l.split()[1] for l in open("/proc/self/status") if l.startswith("NoNewPrivs:")]
+  out.write("nnp=%s\n" % (nnp[0] if nnp else "unknown"))
+  names = sorted(k for k in os.environ if k.startswith("AH_") and "ESCAPE" in k)
+  out.write("escape_env=%s\n" % (",".join(names) or "none"))
+  #+end_src
+
+  The =tight= launches set =--tmpfs-size 8M --allow-containers no
+  --allow-vms no --allow-kvm no --debug no --no-escape --mmap-exec-policy deny=.
+  The =wide= launches set =--allow-containers yes --allow-vms yes
+  --allow-kvm yes --debug yes= and leave the rest at the =local= profile's
+  defaults: escape allowed, executable mappings allowed. =vms-only= is
+  =tight= with =--allow-vms yes=. Observed:
+
+  #+begin_example
+  host control:                    mmap_exec=ok  nnp=0  escape_env=none
+  ah sandbox (tight):              mmap_exec=ok  nnp=1  escape_env=none
+  ah sandbox (wide):               mmap_exec=ok  nnp=1  escape_env=none
+  ah agent start (tight):          mmap_exec=ok  nnp=1  escape_env=none
+  ah agent start (wide):           mmap_exec=ok  nnp=1  escape_env=none
+
+  ah sandbox: nesting.vms: RED: --allow-vms yes and --allow-vms no (with --allow-kvm no) observe the same sandbox: {"dev_fuse": "1:3,open", "dev_kvm": "a:e8,open", "escape_env": "none", "fill": "failed", "mmap_exec": "ok", "nnp": "1", "proc_mem": "ok", "ptrace_child": "ok", "userns": "ok"}
+  ah sandbox: process.mmap_exec: RED: --mmap-exec-policy deny: a writable file was mapped PROT_EXEC
+  ah agent start: process.mmap_exec: RED: --mmap-exec-policy deny: a writable file was mapped PROT_EXEC
+  ah sandbox: escape: RED: escape allowed and --no-escape observe the same sandbox: NoNewPrivs 1, escape variables none
+  ah agent start: escape: RED: escape allowed and --no-escape observe the same sandbox: NoNewPrivs 1, escape variables none
+  #+end_example
+
+  The =vms= row compares two launches that differ only in =--allow-vms=. They
+  observe the same sandbox in every probed respect. (=dev_kvm= is open in
+  both. That is the host-=/dev= issue, below.)
+
+* =tmpfs_size= on the =ah agent start= path
+
+  =ah agent start= also drops =filesystem.tmpfs_size=. That belongs to the
+  existing record of configured sandbox settings not reaching an
+  =ah agent start= sandbox
+  ([[file:2026-10-13-configured-sandbox-limits-never-reach-an-agent-start-sandbox.org]]),
+  and the measurement is added there. In short: the agent's =ProcessConfig= sets
+  =tmpfs_size: None, // Use default tmpfs size for /tmp isolation=
+  (=crates/ah-cli/src/agent/start.rs= 12767). The resolved size goes only
+  into =SandboxArgs::tmpfs_size=, which =create_sandbox= never reads.
+  sandbox-core's =mount_isolated_tmp= then uses ="256m"=. Measured: with
+  =--tmpfs-size 8M=, =ah agent start='s =/tmp= is 262144 KiB and a 16 MiB
+  write succeeds. =ah sandbox='s =/tmp= is 8192 KiB and the write fails.
+
+* Expected
+
+  Sandbox-Spec § Backend admission: "A backend that cannot enforce a field
+  the spec sets refuses and names the field. It never ignores the field."
+  § The type gives =SandboxSpec= its =nesting= (=containers, vms, kvm=),
+  =process= (=debug (ptrace), mmap-exec policy and allowlist=) and =escape=
+  (=Allowed | Denied=) fields.
+
+  specs/CLI/sandbox.md: =--allow-vms= permits "nested virtual machine
+  workloads inside the sandbox", and § Sandbox Profile Selection and Shared
+  Flags says the launch paths enforce nesting before backend admission.
+  =--mmap-exec-policy= is the "policy governing executable memory mappings",
+  so =deny= makes an executable mapping of a writable file fail.
+  =--no-escape= "guarantees no interactive privilege escalation can be
+  requested". That is the one value whose guarantee holds today, but only
+  because no launcher offers escalation at all.
+
+  What =vms = true= grants beyond =kvm= on Linux (Local-Sandboxing-on-Linux §9
+  and §23 "VM mode": QEMU with user-mode networking, the =/dev/kvm=
+  pass-through only with =--allow-kvm=) is not stated as something a
+  launcher sets up. Not specified. Proposed: either =vms= names an
+  observable grant (or denial) of its own, or the spec states that on Linux
+  =local= it has none apart from implying =kvm='s prerequisites, and the
+  admission matrix records that.
+
+  The operator's decision on whether Linux =local= enforces or refuses the
+  =nesting=, =process= and =escape= fields is pending (SBP-M4). Until it is
+  made, the =sbp= branch's admission matrix admits them as "☐ measure".
+
+* Where
+
+  - =crates/ah-cli/src/sandbox_selection.rs=: =lower_to_sandbox_config= (921;
+    =vm= 1010, =mmap_exec_*= 1016–1027, =allow_escape= 1028).
+  - =crates/ah-cli/src/sandbox.rs=: =ah sandbox='s reads (1791, 1793) and the
+    log line (1816); =SandboxArgs= (5171) and =create_sandbox= (5470), which
+    have no VM, mmap or escape input; =configure_macos_launcher= (macOS
+    only).
+  - =crates/ah-cli/src/agent/start.rs=: =ProcessConfig= (12763–12793,
+    =tmpfs_size: None= at 12767).
+  - =crates/sandbox-proto/src/supervisor_service.rs=: =handle_escape_request=
+    (449), the builder's =allow_escape= (589).
+  - =crates/ah-core/src/rest_task_manager.rs= (1113),
+    =crates/ah-rest-server/src/sandbox_defaults.rs= (48–51),
+    =crates/ah-agents/src/terminal_executor.rs= (711): =vm= becomes
+    =allow-kvm=.
+
+* Impact
+
+  - CLI, on =ah sandbox=, =ah agent start= and the direct launchers:
+    =--allow-vms=, =--mmap-exec-policy= / =--mmap-exec-allow=, =--no-escape=,
+    and on =ah agent start= =--tmpfs-size=.
+  - Configuration: =sandbox.vm=, =sandbox.mmap-exec-policy=,
+    =sandbox.mmap-exec-allowlist=, =sandbox.allow-escape= (and
+    =AH_SANDBOX_*= equivalents). The built-in =default-tight= profile is
+    defined by =allow-escape = false= among its settings.
+  - CI postures: specs/CLI/sandbox.md recommends =--no-escape= "for CI
+    pipelines and automated test runs". There it is satisfied vacuously.
+  - REST =local-sandbox= jobs: these run "with the escape hatch disabled"
+    (Direct-Sandbox-Launch) and refuse =--allow-vms= and =--mmap-exec-*=.
+    Their escape posture holds for the same vacuous reason. A REST task's
+    =vm= reaches its sandbox only as =allow-kvm=.
+  - Refusing these fields on Linux =local= would refuse each of the settings
+    above wherever it is set to a non-default value.
+
+* Notes
+
+  specs/CLI/sandbox.md lists the =--mmap-exec-policy= values as
+  =deny-all|deny-with-allowlist|allow-all=. =MmapExecPolicyArg=
+  (=sandbox.rs= 1455) accepts =allow=, =deny-with-allowlist= and =deny=.
+
+* Related
+
+  - [[file:2026-12-09-ah-cli-never-compiles-its-seccomp-setup-so-debug-no-and-dynamic-mode-install-no-filter.org]]
+  - [[file:2026-12-09-containers-false-does-not-deny-user-namespace-creation-in-a-linux-local-sandbox.org]]
+  - [[file:2026-12-09-ah-agent-start-ignores-containers-true-and-always-hides-dev-fuse.org]]
+  - [[file:2026-10-13-configured-sandbox-limits-never-reach-an-agent-start-sandbox.org]]
+    (=tmpfs_size= on =ah agent start=).
+  - [[file:2026-12-01-ah-sandbox-keeps-the-hosts-dev-so-kvm-tun-vsock-gpu-and-the-callers-terminals-are-reachable.org]]
+    (=--allow-kvm no= does not hide =/dev/kvm=; the same probe measured it).
+  - [[file:../milestones/2026-09-29-Sandbox-Profiles.milestones.org][Sandbox Profiles milestones]],
+    SBP-M4 (Linux =local= admission and its measurement).

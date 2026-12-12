@@ -1,0 +1,58 @@
+{
+  "session_id": "a68a9ef2-b5e7-46c1-b4de-1c3a8e373912",
+  "response": "{\"kind\":\"manager\",\"reason\":\"stub\"}",
+  "stats": {
+    "models": {
+      "gemini-3.5-flash-lite": {
+        "api": {
+          "totalRequests": 1,
+          "totalErrors": 0,
+          "totalLatencyMs": 21,
+          "errorsByType": {}
+        },
+        "tokens": {
+          "input": 1,
+          "prompt": 1,
+          "candidates": 1,
+          "total": 2,
+          "cached": 0,
+          "thoughts": 0,
+          "tool": 0
+        },
+        "roles": {
+          "main": {
+            "totalRequests": 1,
+            "totalErrors": 0,
+            "totalLatencyMs": 21,
+            "tokens": {
+              "input": 1,
+              "prompt": 1,
+              "candidates": 1,
+              "total": 2,
+              "cached": 0,
+              "thoughts": 0,
+              "tool": 0
+            }
+          }
+        }
+      }
+    },
+    "tools": {
+      "totalCalls": 0,
+      "totalSuccess": 0,
+      "totalFail": 0,
+      "totalDurationMs": 0,
+      "totalDecisions": {
+        "accept": 0,
+        "reject": 0,
+        "modify": 0,
+        "auto_accept": 0
+      },
+      "byName": {}
+    },
+    "files": {
+      "totalLinesAdded": 0,
+      "totalLinesRemoved": 0
+    }
+  }
+}

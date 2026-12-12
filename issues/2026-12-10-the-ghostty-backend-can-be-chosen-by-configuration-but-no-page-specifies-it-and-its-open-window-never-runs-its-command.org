@@ -1,0 +1,61 @@
+#+TITLE: The Ghostty backend can be chosen by configuration, but no page specifies it and its =open_window= never runs the command it is given
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 6f500b6726
+  :area: crates/ah-mux/src/ghostty.rs, specs/Terminal-Multiplexers/Ghostty.md
+  :spec: =specs/Terminal-Multiplexers/Ghostty.md= (draft)
+  :kind: gap
+  :severity: low
+  :source: audit-ah-tmux, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+  - =specs/Terminal-Multiplexers/Ghostty.md@6f500b6726= is an 11-line draft, "Fill out per the
+    Multiplexer-Description-Template" (:3), with no commands, detection or behaviour; its title calls
+    Ghostty macOS-only (:1), and it advises tmux, WezTerm or kitty "for robust automation today" (:11).
+  - The backend is in the default feature set (=crates/ah-mux/Cargo.toml=, =ghostty=), parses from
+    =ghostty= (=crates/ah-domain-types/src/task.rs:416@6f500b6726=), and =build_multiplexer= builds it
+    (=crates/ah-tui-multiplexer/src/task_manager_init.rs:226-229@6f500b6726=). Its =new()= checks
+    nothing (=crates/ah-mux/src/ghostty.rs:22-28@6f500b6726=).
+  - =open_window= runs =ghostty --new-window [--title T] [--working-directory D] [--command <profile>]=
+    and waits for that process to exit (:107-141). It never reads =init_command= or =env=, puts
+    =WindowOptions::profile= into =--command=, and returns =ghostty:<title>= or =ghostty:<pid of ah>=.
+    Every other method answers =NotAvailable= (:143-205).
+  - With =ghostty= configured, =ah task= with the default split mode =none= passes the agent's
+    command as =init_command= (=crates/ah-tui-multiplexer/src/lib.rs:547-564@6f500b6726=) and
+    registers the session as launched (=crates/ah-tui-multiplexer/src/session_launcher.rs:565-592@6f500b6726=).
+  - Auto-detection treats Ghostty as unsupported and falls back to tmux
+    (=task_manager_init.rs:125-127=), as the page advises.
+
+  Impact: Only an explicit =ghostty= multiplexer setting or option reaches it (auto-detection skips
+  Ghostty); then =ah task= registers a session whose agent never starts.
+
+* Expected
+  Not specified. Proposed: either fill =Ghostty.md= from the template (which commands open a window or
+  tab with a command and an environment, on which platforms, how a window is found again) and make
+  =open_window= run =init_command= with =env=, failing when it cannot; or stop offering =ghostty= as a
+  multiplexer value until then, as
+  =issues/2026-12-10-inside-a-vim-or-neovim-terminal-or-emacs-vterm-ah-task-picks-an-editor-backend-that-never-starts-the-agent-and-reports-success.org=
+  proposes for backends that cannot place the agent.
+
+* Evidence
+  Nothing was run: the finding is inferred from reading the code and the specifications at
+  agent-harbor 6f500b6726.
+  - =cat specs/Terminal-Multiplexers/Ghostty.md=
+  - =sed -n 20,141p crates/ah-mux/src/ghostty.rs=
+
+* Related
+  - =issues/2026-12-10-wezterm-tilix-windows-terminal-ghostty-and-the-editor-backends-run-their-commands-with-no-timeout.org=
+    (the wait in =open_window= has no deadline)
+  - =issues/2026-12-10-six-backend-pages-omit-the-respawn-section-the-multiplexers-overview-requires-of-every-backend.org=
+
+* Confirmation
+  Not yet confirmed.
+
+  With a fake =ghostty= on =PATH= that logs its argv and exits 0,
+  =build_multiplexer(MultiplexerType::Ghostty)= succeeds and =open_window(init_command: Some("echo
+  hi"), ..)= logs =--new-window --title ...= with no command, and returns =Ok=. Expected: the
+  command in the argv, or an error.

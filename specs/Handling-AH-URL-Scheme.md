@@ -494,7 +494,9 @@ ITERM_SESSION_ID), titleBeacon, primary }`. The daemon keeps it in memory
   closing it removes the dashboard at once. The dashboard keeps that
   connection open for as long as it runs; the lease covers a dashboard whose
   connection is somehow left open after it stopped. On a platform where the
-  daemon cannot read a process's start time (Windows, until a reader exists)
+  daemon cannot read a process's start time (Windows until M9k adds its
+  reader, the creation time `GetProcessTimes` gives for a handle opened with
+  `PROCESS_QUERY_LIMITED_INFORMATION`)
   registration is refused with `process-unknown` rather than admitting a
   dashboard whose liveness cannot be checked.
 - **Who is primary.** The earliest-registered live dashboard whose
@@ -520,8 +522,12 @@ ITERM_SESSION_ID), titleBeacon, primary }`. The daemon keeps it in memory
   is out of scope).
 - **Who may claim or register.** Only an attested Agent Harbor client of the same
   uid on the control socket (the attestation of
-  `crates/ah-server/src/rpc/server.rs:575-640`); a sandboxed process cannot
-  register a window for the handler to raise.
+  `crates/ah-server/src/rpc/server.rs:575-640`). A sandboxed process registers
+  only when its sandbox profile allows it
+  ([Sandbox-Profiles.md SBP-AREQ7](Sandbox-Profiles.md#sbp-areq7-whether-a-sandboxed-process-may-use-agent-harbors-own-surfaces-is-a-permission-of-its-profile),
+  operator 2026-12-09); the built-in profiles refuse it, so by default a
+  sandboxed process cannot register a window for the handler to raise. The
+  same rule decides whether a session viewer may register.
 
 ### Intent delivery to session viewers `(proposed)`
 

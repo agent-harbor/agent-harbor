@@ -223,6 +223,12 @@ unset "${AH_INSTALLED_AH_VARS[@]}" "${AH_SESSION_AH_VARS[@]}"
 # so the cleanup and leak checks this script performs see the same daemon.
 export AH_DEV_MODE=1
 
+# Tests see Agent Harbor's interface in English whatever the developer's own
+# locale, so golden output never depends on the host (specs/Localization.md
+# § Tests, "Pinned test locales"). A test about negotiation injects its own
+# environment view instead of reading this.
+export AH_LOCALE=en
+
 # ── Worktree-specific tmux test socket ────────────────────────────────────
 # Derive a unique TMUX_TEST_SOCKET per git worktree to prevent cross-fire
 # between parallel test runs.  The Rust code in ah-mux/src/tmux.rs already

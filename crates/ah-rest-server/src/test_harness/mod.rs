@@ -79,6 +79,21 @@ pub async fn retire_paused_processes_at(
     Box::pin(crate::budget_pause::retire_paused_processes(state, now_ms)).await
 }
 
+/// One pass of the release of budget pauses no cap blocks, at `now_ms`: the
+/// sessions it released (`crate::budget_release::release_unblocked_pauses`).
+/// The server's budget-pause worker runs it at the wall clock; a test weighs
+/// the caps in the window instances of the time it gives, so a window rolls
+/// over without waiting for it.
+pub async fn release_unblocked_budget_pauses_at(
+    state: &crate::state::AppState,
+    now_ms: i64,
+) -> anyhow::Result<Vec<String>> {
+    Box::pin(crate::budget_release::release_unblocked_pauses(
+        state, now_ms,
+    ))
+    .await
+}
+
 /// One pass of the trip escalation at `now_ms`: the escalation pages it
 /// published (`crate::workspace_breaker_escalation::escalate_unacknowledged_pages`).
 /// The server's trip escalator runs it at the wall clock; a test reaches the

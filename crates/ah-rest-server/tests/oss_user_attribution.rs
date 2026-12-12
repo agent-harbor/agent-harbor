@@ -16,7 +16,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use ah_local_db::{
-    CreateTaskParams, FeedbackRequestId, FeedbackRequestStore, TaskId, TaskStore, TenantContext,
+    CreateFeedbackRequestParams, CreateTaskParams, FeedbackRequestId, FeedbackRequestStore,
+    FeedbackType, TaskId, TaskStore, TenantContext,
 };
 use ah_rest_server::test_harness::rest_harness::RestHarness;
 use ah_rest_server::test_harness::test_controller::TestTaskController;
@@ -88,27 +89,31 @@ async fn test_oss_question_response_attributes_responder_user_id() {
         .await
         .expect("record task origin");
 
-    // Create a task-scoped (session-less) user question. A session-less feedback
+    // Seed a task-scoped (session-less) user question. A session-less feedback
     // request takes the durable `store.respond` path, which is the branch that
-    // persists `responder_user_id` directly.
-    let create = http
-        .post(format!(
-            "{}/api/v1/tasks/{task_id}/feedback",
-            harness.rest_url
-        ))
-        .json(&json!({
-            "type": "custom_form",
-            "question": "Approve the deployment?",
-            "context": { "source": "oss-attribution-test" },
-        }))
-        .send()
+    // persists `responder_user_id` directly. It is written to the store rather
+    // than created over REST because `POST .../feedback` refuses a request
+    // that names no session; session-less rows are the ones the server raises
+    // itself (a human-response wait, a hand-off mirror).
+    let seeded = FeedbackRequestStore::for_database(harness.db.as_ref(), &tenant)
+        .create(&CreateFeedbackRequestParams {
+            task_id: task_id.to_string(),
+            feedback_type: FeedbackType::CustomForm,
+            question: "Approve the deployment?".to_string(),
+            options: None,
+            questions: None,
+            attachments: None,
+            context: Some(json!({ "source": "oss-attribution-test" })),
+            session_id: None,
+            content_dir: None,
+            timeout: None,
+            expires_at: None,
+            origin: Some(json!({ "channel": "rest_api" })),
+        })
         .await
-        .expect("create feedback request");
-    let status = create.status();
-    let body: serde_json::Value = create.json().await.expect("feedback create json");
-    log.record(format!("create status={status} body={body}"));
-    assert_eq!(status, StatusCode::OK, "create feedback body={body}");
-    let feedback_id = body["id"].as_str().expect("feedback id").to_string();
+        .expect("seed the session-less feedback request");
+    log.record(format!("seeded feedback id={}", seeded.id.0));
+    let feedback_id = seeded.id.0.to_string();
 
     // Respond WITH the cooperative attribution header.
     let respond = http

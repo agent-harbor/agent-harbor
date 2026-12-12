@@ -1,0 +1,104 @@
+#+TITLE: The third-party confinement profile hides only =$HOME=, so the host's session D-Bus, ssh-agent and display sockets outside it stay connectable (SECURITY)
+# cspell:ignore pathed
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor agents 56b0a9b1b7 (code reading, spec-implementation audit audit/ah-top-9-1210; not run)
+  :area: =crates/sandbox-third-party-profile/src/lib.rs= (=establish=, =default_hidden_paths=, =hide_paths=)
+  :spec: =specs/Sandbox-Profiles.md= "Named, versioned confinement profiles"
+  :severity: high
+  :class: security
+  :END:
+
+* Observed
+  =establish= (crates/sandbox-third-party-profile/src/lib.rs:986@56b0a9b1b7)
+  unshares a user, mount, network, IPC and UTS namespace (:472-476), maps the
+  invoking uid to itself (="{uid} {uid} 1"=, :494), hides =request.hidden_paths=
+  behind an empty tmpfs (:1015), installs the seccomp deny filter (:1018) and
+  then Landlock (:1022).
+
+  The hide list defaults to the home directory alone
+  (=default_hidden_paths=, :642-652: =vec![home]=). The code says why the hide is
+  needed (=hide_paths= doc, :519-532): Landlock "does *not* close =connect(2)=
+  to a *pathed unix socket*", and "there is no filesystem right covering a
+  =connect= to a pathed one". The seccomp list (:104-130) has no =socket= or
+  =connect= entry. The Landlock rights the ruleset uses stop at ABI 5
+  (crates/sandbox-landlock/src/lib.rs:73-104); none covers a unix connect.
+
+  So a pathed socket outside =$HOME= that exists in the copied mount namespace
+  stays connectable, at the same uid. On a systemd host that includes:
+  - =$XDG_RUNTIME_DIR/bus=, the session D-Bus, which reaches the Secret
+    Service (keyring) and the systemd user manager, so it gives a way out of
+    the confinement.
+  - the usual =SSH_AUTH_SOCK= locations: OpenSSH's =/tmp/ssh-*/agent.*=,
+    =$XDG_RUNTIME_DIR/keyring/ssh=, =$XDG_RUNTIME_DIR/gnupg/S.gpg-agent.ssh=.
+  - =/tmp/.X11-unix/X*= and =$XDG_RUNTIME_DIR/wayland-0= (the clipboard).
+  - =/run/docker.sock= for a user in the =docker= group. The comment at
+    :487-490 reads =setgroups= "deny" as dropping supplementary groups; it only
+    stops them being changed, and the kernel still uses them for permission
+    checks (user_namespaces(7)).
+
+  The new network namespace does cut off abstract sockets. But the code
+  treats the session D-Bus as abstract: lib.rs:42 ("abstract unix sockets
+  (session D-Bus, notification bus)") and =DemonstratedDenial::AbstractUnixSocket=
+  (crates/ah-sandbox/src/conformance.rs:407). A systemd session bus is the
+  pathed =$XDG_RUNTIME_DIR/bus=.
+
+  The suites that are meant to prove these denials place their only pathed
+  socket inside the fixture home, which the profile hides:
+  - conformance: =home.join("agent.sock")=
+    (crates/sandbox-third-party-profile/tests/t_third_party_native_profile_conformance_linux.rs:319@56b0a9b1b7);
+    the run then lists "ssh-agent-socket" and "abstract-unix-socket" as
+    demonstrated denials (:893-901).
+  - red team: =home.join("ssh-agent.sock")=
+    (crates/sandbox-third-party-profile/tests/t_host_exfil_redteam.rs:387@56b0a9b1b7).
+    Its comment (:810-814) says the X11/Wayland clipboard and the keyring "are
+    covered by =pathed_unix= and =abstract_unix= above".
+  - the probe says the ssh-agent row is "Denied by the Landlock filesystem
+    rule" (crates/sandbox-third-party-profile/src/bin/conformance_probe.rs:620),
+    which =hide_paths= says is not so.
+
+  No launcher calls =establish= or =route_third_party_grant= yet
+  (Sandbox-Profiles.md:33), so no session runs under the profile today. A
+  signed =pass= artifact from this suite would still admit native routing once
+  SBP-M10 wires the launcher.
+
+* Expected
+  specs/Sandbox-Profiles.md:285-287@56b0a9b1b7 ("Named, versioned confinement
+  profiles"): "*No inherited credentials or ambient authority*; *no
+  cross-process reach* — no =ptrace=, no shared PID/IPC/mount namespace with
+  host or broker, no host clipboard, keychain/keyring, ssh-agent socket, or host
+  D-Bus."
+
+  :294-296: the conformance artifact is "the profile + a test that proves it
+  drops host-fs, local-network, and non-brokered syscalls, and blocks
+  ptrace/host-home/keychain". :32 marks the Linux realization ✓.
+
+* Evidence
+  Inferred from code reading; not run. Test idea for the conformance suite:
+  bind a pathed listener in a directory outside the fixture home, for example
+  =/tmp/ah-m19-xxx/run/bus=, and one at =$XDG_RUNTIME_DIR/ah-probe.sock=. Have
+  the =confined= role connect to each. Expected: refused (absent or EACCES).
+  Actual, from the code: =ok=, as =hide_paths= records for the home case before
+  the tmpfs. A live check on a desktop host: from inside =establish=, a connect to the
+  session bus should be refused.
+
+  Possible fixes: hide =$XDG_RUNTIME_DIR=, =/tmp= and =/var/tmp= too (the
+  scratch can live in a fresh tmpfs), or mount a private =/run= and =/tmp=, and
+  add conformance rows with sockets at those real locations.
+
+* Related
+  - specs/Sandbox-Profiles.md:38-52 lists the known Linux gaps (no PID
+    namespace, deny-list seccomp); this one is not listed.
+  - The generic =local= sandbox already hides =/run/user/<uid>=,
+    =$XDG_RUNTIME_DIR= and =/run/dbus= (=session_runtime_dirs=,
+    crates/sandbox-fs/src/policy.rs:404@56b0a9b1b7; =SYSTEM_BUS_DIR=, :43). The
+    third-party profile, meant to be the stricter one, does not.
+  - milestones/2026-09-29-Sandbox-Profiles.milestones.org SBP-M10 (launcher
+    routing, planned) would make the profile live.
+  - Searched issues/ and the audit ledger for "d-bus", "dbus", "pathed",
+    "ssh-agent", "clipboard", "sandbox-third-party-profile": nothing on this.
+    The TPWI spec and its M19 residual list live in the =platform= submodule,
+    which is not checked out here, so they were not searched.

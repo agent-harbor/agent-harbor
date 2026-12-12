@@ -144,7 +144,7 @@ pub(super) fn plan(
             );
             continue;
         }
-        let facet_key = format!("agents.{}.{KEYMAP}", facets.agent().cli_arg());
+        let facet_key = format!("agents.{}.{KEYMAP}", facets.config_name());
         let table = serde_json::to_value(&keymap.value).unwrap_or(Value::Null);
         plan_table(facets, &facet_key, &name, table, &keymap.layer, out);
     }

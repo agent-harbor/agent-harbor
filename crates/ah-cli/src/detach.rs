@@ -1962,7 +1962,7 @@ fn launch_prompt(unit: &str, summary: &str) -> String {
 /// things (`specs/CLI/session.md` § `ah session report`): a stored report that
 /// answers from the moment the run starts, one `session.finished`, and a
 /// terminal session row. A foreground launch's caller holds the terminal, but
-/// that caller may itself be an agent waiting on `ah agent monitor`, and the
+/// that caller may itself be an agent waiting on `ah agent notifications`, and the
 /// report is the one place the outcome is kept after the terminal is gone.
 pub struct LaunchSettlement {
     session_id: String,

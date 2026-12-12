@@ -1911,16 +1911,17 @@ const SQLITE_READ_POOL_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(10);
 /// connected, each connection under the runtime pragmas and `query_only`.
 fn sqlite_read_only_pool(connect_options: AnyConnectOptions, key: Option<DatabaseKey>) -> AnyPool {
     use sqlx::Executor;
-    AnyPoolOptions::new()
+    let options = AnyPoolOptions::new()
         .min_connections(0)
         .max_connections(SQLITE_READ_POOL_CONNECTIONS)
         .acquire_timeout(SQLITE_READ_POOL_ACQUIRE_TIMEOUT)
-        // HHP-M1: acquisitions reported at DEBUG, and slow ones (over 1 s) at
-        // WARN with that threshold, mark this pool's acquisitions as the read
-        // pool's (`ah_logging::hub_perf::pool_of_acquire`).
+        // HHP-M1: acquisitions reported at DEBUG, and slow ones (over the
+        // read pool's 1 s, `crate::db_status::Pool::slow_acquire_threshold`)
+        // at WARN with that threshold, mark this pool's acquisitions as the
+        // read pool's (`ah_logging::hub_perf::pool_of_acquire`).
         .acquire_time_level(sqlx_level("debug"))
-        .acquire_slow_threshold(Duration::from_secs(1))
-        .idle_timeout(Duration::from_secs(600))
+        .idle_timeout(Duration::from_secs(600));
+    crate::db_status::observed(options, crate::db_status::Pool::Read)
         .after_connect(move |conn, _meta| {
             let key = key.clone();
             Box::pin(async move {
@@ -2516,6 +2517,10 @@ impl Database {
                         Ok(())
                     })
                 });
+                // The page-cache readings of the main pool's connections, and
+                // its slow-acquire threshold (`crate::db_status`).
+                pool_options =
+                    crate::db_status::observed(pool_options, crate::db_status::Pool::Main);
             }
 
             // The read pool of a SQLite file database (see `Database::read_pool`),
@@ -2705,13 +2710,14 @@ impl Database {
         use sqlx::ConnectOptions as _;
         use sqlx::Executor as _;
         let (options, key) = *self.sqlite_side.clone()?;
+        let pool_options = AnyPoolOptions::new()
+            .min_connections(0)
+            .max_connections(1)
+            .acquire_timeout(SQLITE_READ_POOL_ACQUIRE_TIMEOUT)
+            .idle_timeout(None)
+            .max_lifetime(None);
         Some(
-            AnyPoolOptions::new()
-                .min_connections(0)
-                .max_connections(1)
-                .acquire_timeout(SQLITE_READ_POOL_ACQUIRE_TIMEOUT)
-                .idle_timeout(None)
-                .max_lifetime(None)
+            crate::db_status::observed(pool_options, crate::db_status::Pool::Side)
                 .after_connect(move |conn, _meta| {
                     let key = key.clone();
                     Box::pin(async move {

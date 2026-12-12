@@ -295,7 +295,7 @@ async fn test_session_state_persisted_and_exposed() {
 ///     notification channel's `TERMINAL_STATUSES` doc names as the set it
 ///     mirrors;
 ///   * `ah_notification_routing::lifecycle_of_status` — the raw-column
-///     classifier `ah agent monitor` exits on, reached from a different crate
+///     classifier `ah agent notifications` exits on, reached from a different crate
 ///     and a different type.
 ///
 /// ## Why the REST round trip is here too
@@ -335,7 +335,7 @@ async fn test_existing_terminal_checks_accept_both_states() {
         assert_eq!(
             lifecycle_of_status(&status.to_string()),
             SessionLifecycle::Ended,
-            "{status} must end the notification stream, or `ah agent monitor` \
+            "{status} must end the notification stream, or `ah agent notifications` \
              polls a session that will never change again"
         );
     }

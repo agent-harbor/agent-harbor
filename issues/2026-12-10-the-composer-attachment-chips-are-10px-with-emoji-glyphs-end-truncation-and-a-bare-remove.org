@@ -1,0 +1,41 @@
+#+TITLE: The composer's attachment chips and error are 10 px, use emoji glyphs, truncate at the end and have a bare × under 24 px
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/app/src/pages/task-details/TaskDetailsPageView.tsx= (=attachmentChips=)
+  :spec: =specs/Design-System/WebUI/instruction-card.md= CARD-26, CARD-47, § 2.5 The composer controls and Go; § 4 Typography
+  :severity: medium -- text below the 11 px floor and a remove target below 24 px
+  :END:
+
+* Observed
+
+  =attachmentChips= (webui/app/src/pages/task-details/TaskDetailsPageView.tsx:1112-1150@0abed1535a): chip =... px-1.5 py-0.5 text-[10px] text-secondary=
+  (:1117), glyph =<span aria-hidden="true">{attachment.kind === 'voice' ? '🎙' : '📎'}</span>=
+  (:1121), name =min-w-0 truncate= (end ellipsis), remove =<button ... class="flex-none
+  text-muted hover:text-status-error-text">×</button>= with no size (:1129-1136), error
+  =class="text-[10px] text-status-error-text"= (:1143). No "+N more" after two rows. The
+  Manager popup's send error is also =text-[10px]= (:586).
+
+* Expected
+
+  specs/Design-System/WebUI/instruction-card.md:258-262@0abed1535a (CARD-26): "**Attachments** above the bottom row are chips (file or
+  voice glyph, name truncated in the middle, size or duration, a remove `×` with a ≥ 24 px
+  target), wrapping to at most two rows, then "+N more". Errors ("too large", "type not
+  allowed") are inline in `--status-error` text ≥ 12 px (today 10 px `text-red-400`)."
+  specs/Design-System/WebUI/instruction-card.md:438-440 (CARD-47): "nothing in the card or its popups below 11 px."
+
+* Evidence
+
+  Code reading; the brief's "today 10 px" note is half fixed (token yes, size no).
+
+* Reproduction / test idea
+
+  Story =pages-taskdetails--composer-with-attachments= (missing, brief §9): two files,
+  a voice clip and an error; assert font sizes ≥ 11/12 px and remove buttons ≥ 24 × 24.
+
+* Related
+
+  —

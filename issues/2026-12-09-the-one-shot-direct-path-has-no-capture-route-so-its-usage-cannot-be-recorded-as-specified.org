@@ -1,0 +1,102 @@
+#+TITLE: The one-shot direct path has no capture route, so its usage cannot be recorded as specified
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :resolved: 2026-12-09
+  :recorded: 2026-12-09
+  :observed_in: agent-harbor =agents= at =bcaddb5b5a1b=
+  :area: specs/One-Shot-LLM-Calls.md § A direct path for a configured provider; crates/llm-api-proxy (raw-tls-mitm-launch, remote/capture.rs); crates/ah-llm-usage; crates/ah-rest-server/src/handlers/llm_proxy.rs (POST /api/v1/llm-proxy/usage)
+  :END:
+
+* Observed
+
+  [[file:../specs/One-Shot-LLM-Calls.md][One-Shot-LLM-Calls.md]] § A direct path for a configured provider (approved
+  2026-12-08), "Capture and usage":
+
+  #+begin_quote
+  The request goes through the LLM API proxy's explicit route, the same one a
+  launch pinned to an =[[llm-provider]]= uses (LLM-Request-Capture.md → Explicit
+  proxy/configuration override path). The usage record, the role =auxiliary=
+  and the Auxiliary calls list are therefore the same as on the harness path.
+  #+end_quote
+
+  The direct path's request is made by a library in the user's local daemon or
+  desktop app, with no agent launch around it. No capture route can carry it
+  there:
+
+  1. *The local capture belongs to a launch.* =llm-api-proxy raw-tls-mitm-launch=
+     runs the agent as its child (crates/ah-cli/src/agent_launchers.rs,
+     crates/ah-cli/src/agent/start.rs). It has a per-session output directory
+     and no address another process can send a request to. The in-VM capture
+     is per session too (=spawn_session_mitm_proxy=,
+     crates/ah-cli/src/server/in_vm_local_services.rs). The daemon starts no
+     proxy (crates/ah-cli/src/daemon/runtime.rs).
+  2. *The "explicit route" is the agent's base-URL override.* A launch pinned to
+     an =[[llm-provider]]= only rewrites =--llm-api=, =--model= and
+     =--llm-api-key= (crates/ah-cli/src/common_agent_flags.rs
+     =resolve_llm_api_alias=). Its capture is the launch's own wrapper. The
+     managed proxy's =POST /prepare-session= needs a proxy someone else started
+     (=LlmProxyMode::PrepareSession=, crates/ah-config-types/src/llm_proxy.rs).
+  3. *The remote proxy does not reach a user's own endpoint.* It can open a
+     capture session outside a launch (=RemoteProxyClient::prepare=,
+     crates/ah-cli/src/llm_proxy_client.rs). But it terminates and forwards
+     only to its fixed host table (=remote_proxy_provider_hosts()=,
+     crates/ah-domain-types/src/agent.rs), with its own credentials, so an
+     =[[llm-provider]]= URL is not among its routes.
+  4. *Only the proxy can post a usage record.* =ah_llm_usage::usage_event= builds
+     one with the role =auxiliary= by default. The hub's
+     =POST /api/v1/llm-proxy/usage= takes only a proxy service token
+     (=llm-usage:write=), a capture session and a device token hash, and puts
+     each record on its session's event stream
+     (crates/ah-rest-server/src/handlers/llm_proxy.rs). A one-shot call has no
+     session. =SessionLlmUsageEvent= has no =purpose= or =context= field either.
+
+  The Agent Harbor code that calls a provider itself today records no usage
+  for those calls either:
+  - the Manager's =HttpManagerLlm= (crates/ah-manager-agent/src/decision/llm.rs);
+  - the credential setup agent (crates/ah-cli/src/credentials/setup_agent_llm.rs);
+  - the account-limit probes (crates/ah-account-limits).
+
+* Expected
+
+  The spec's direct path is captured and counted like the harness path: one
+  usage record with the role =auxiliary=, the principal, the account (the
+  =[[llm-provider]]= entry), the model, the =purpose= and the =context=. It is
+  listed in the LLM Request Viewer's Auxiliary calls list.
+
+* What has to be decided
+
+  Which path carries a direct call's record. That is a design decision for the
+  spec's owner, so VUC-T7b holds the direct path until it is made. These are
+  the options found:
+  - a local capture endpoint, which the daemon hosts and a library sends one
+    request through;
+  - a hub route for session-less auxiliary usage records, posted by the
+    device. The harness path needs the same tag (the 2026-12-09 issue "a
+    one-shot ah launch … cannot be tagged as an auxiliary call");
+  - the remote proxy learning to forward to a user's own endpoint.
+
+  Until then the direct path cannot be built as specified. It is the only
+  part of One-Shot-LLM-Calls.md that VUC-T7b holds for this.
+
+* Resolution (2026-12-09, the operator's decision)
+
+  The operator, 2026-12-09 (relayed by voice-mgr): "When the user wants a
+  specific provider URL to be used, it must also name the provider type
+  (OpenAI or Anthropic). We pass this information to the proxy, so the proxy
+  can reach this provider. The 3rd-party agent is told to use the proxy."
+
+  There is no direct path: Agent Harbor never sends the request itself. A
+  configured provider is the LLM API proxy's upstream for an ordinary
+  one-shot launch, so the agent's requests pass through the proxy and are
+  captured and counted as any launch's are. The capture gap this issue
+  describes does not arise. The question of a shared client module
+  (=anthropic-ai-sdk=, =async-openai=) is moot.
+
+  A rewrite of [[file:../specs/One-Shot-LLM-Calls.md][One-Shot-LLM-Calls.md]] § A direct path as § A configured provider
+  as the proxy's upstream is proposed to the operator (VUC-T7b, branch
+  =vuc-oneshot-direct-upstream=). One gap remains, and has its own
+  issue: a launch pinned to an =[[llm-provider]]= does not pass the
+  provider's type to the proxy, which therefore cannot convert for it
+  (2026-12-09 "a launch pinned to an llm-provider drops its api-style").

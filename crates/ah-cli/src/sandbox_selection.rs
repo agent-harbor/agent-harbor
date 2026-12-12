@@ -17,12 +17,14 @@
 //! spec on every command (SBP-AREQ4): there is one parser, one environment
 //! mapping, one default and one resolver.
 //!
-//! The lowering of a spec onto today's launchers ([`lower_to_sandbox_config`])
-//! is a bridge: it turns the spec back into the `[sandbox]` settings the
-//! existing Linux, macOS and Windows launch paths consume. Backend admission
-//! and per-backend lowering crates are Sandbox Profiles SBP-M4..M6; until then
-//! the bridge refuses, naming the field, every spec value no launch path
-//! enforces, rather than ignore it.
+//! Before a launch, [`admit_sandbox`] has the spec's backend admit it
+//! (`Sandbox-Spec.md` § Backend admission): on a Linux host through
+//! `ah_sandbox::spec_admission`, whose Linux `local` lowering
+//! (`ah_sandbox::linux_local`) the Linux launch paths apply. What remains here
+//! is the translation of an admitted spec into the `[sandbox]` settings those
+//! launch paths read; macOS and Windows admission is SBP-M5/M6, and until
+//! then their launch paths refuse, naming the field, every spec value they do
+//! not enforce.
 
 use std::path::{Path, PathBuf};
 
@@ -35,9 +37,14 @@ use ah_config_types::sandbox_profiles::{
     resolve_sandbox_spec,
 };
 use ah_domain_types::sandbox::{
-    EscapePolicy, FsAccessMode, HostView, NetworkPolicy, SandboxKind, SandboxSpec,
+    EscapePolicy, FsAccessMode, NetworkPolicy, SandboxKind, SandboxSpec,
 };
 use serde_json::Value;
+
+/// The Linux `local` launch path a spec is admitted for
+/// ([`admit_sandbox`]): `ah sandbox` and `ah agent start` apply different
+/// fields of a spec.
+pub use ah_sandbox::spec_admission::LinuxLocalLaunchPath;
 
 use crate::sandbox::{MmapExecPolicyArg, SandboxModeArg};
 
@@ -560,8 +567,9 @@ impl std::fmt::Display for SandboxSelectionRefused {
 
 impl std::error::Error for SandboxSelectionRefused {}
 
-/// The id of a spec field no launch path enforces yet (backend admission,
-/// SBP-M4..M6, replaces this with each backend's own refusal).
+/// The id of a spec field the selected backend cannot enforce
+/// (`Sandbox-Spec.md` § Backend admission), or that a launch path cannot
+/// host (`refuse_other_kinds`).
 pub const NOT_ENFORCED_ID: &str = "sandbox_field_not_enforced";
 const NOT_ENFORCED_PREFIX: &str = "\u{0}not-enforced:";
 
@@ -903,9 +911,35 @@ fn write_owner_only(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     std::fs::write(path, bytes)
 }
 
-/// Lower `spec` onto the `[sandbox]` settings today's launch paths consume
-/// (`ah sandbox`'s launchers and `ah agent start`'s local sandbox), with every
-/// resource key resolved.
+/// A spec its backend admitted, as the launch paths consume it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AdmittedSandbox {
+    /// The `[sandbox]` settings the launch paths read (mode, path classes,
+    /// nesting, `tmpfs-size`, limits), every resource key resolved. Its
+    /// `allow-network` is `true` only for `network = host`: an allowlist or a
+    /// broker is a restricted network, which the launch path realizes from
+    /// [`Self::linux_local`].
+    pub settings: SandboxConfig,
+    /// The Linux `local` lowering (`ah_sandbox::linux_local`), for a `local`
+    /// spec admitted on a Linux host: the host view, the egress policy and
+    /// the cgroup limits every Linux launch path applies.
+    pub linux_local: Option<ah_sandbox::linux_local::LinuxLocalLowering>,
+}
+
+/// Admit `spec` on the backend it names, before anything is launched
+/// (`Sandbox-Spec.md` § Backend admission), and lower it for the launch
+/// paths.
+///
+/// On a Linux host the backend decides through
+/// `ah_sandbox::spec_admission::admit_on_linux_host`, against the defaults of
+/// the spec's kind ([`kind_defaults`]): `local` admits what its end-to-end
+/// tests measured, refuses each value of `tmpfs-size`, nesting and `process`
+/// that `launch_path` was measured not to enforce, and lowers the spec
+/// (`ah_sandbox::linux_local`); `devcontainer` and `vm` admit only their
+/// kind's defaults in every matrix row. macOS and Windows have no admission
+/// yet (SBP-M5, SBP-M6): there the launch paths enforce
+/// `network = none | host`, `host-view = full` and no `io-max` or
+/// confinement, and refuse the rest; `launch_path` is not consulted.
 ///
 /// `sensitive` is the Agent Harbor state the resolver appended to
 /// `filesystem.hidden_paths` (the request's `sensitive_data_paths`): the
@@ -914,55 +948,167 @@ fn write_owner_only(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 ///
 /// # Errors
 ///
-/// A spec value no launch path enforces yet: a `network` allowlist or broker,
-/// a `host_view` other than `full`, a `confinement` profile or a
-/// `limits.io_max` throttle. The refusal names the field
-/// (`Sandbox-Spec.md` § Backend admission: never ignore a field).
+/// The backend refuses a field it cannot enforce; the refusal names it
+/// (`sandbox_field_not_enforced`).
+pub fn admit_sandbox(
+    spec: &SandboxSpec,
+    sensitive: &[PathBuf],
+    launch_path: LinuxLocalLaunchPath,
+) -> Result<AdmittedSandbox, SandboxSelectionRefused> {
+    let linux_local = admit_on_this_host(spec, sensitive, launch_path)?;
+    Ok(AdmittedSandbox {
+        settings: sandbox_settings(spec, sensitive),
+        linux_local,
+    })
+}
+
+/// The `[sandbox]` settings an admitted spec lowers to (see
+/// [`admit_sandbox`]).
+///
+/// # Errors
+///
+/// As [`admit_sandbox`].
 pub fn lower_to_sandbox_config(
     spec: &SandboxSpec,
     sensitive: &[PathBuf],
+    launch_path: LinuxLocalLaunchPath,
 ) -> Result<SandboxConfig, SandboxSelectionRefused> {
-    let not_enforced = |field: &str, why: String| {
-        SandboxSelectionRefused::one(SandboxResolutionError {
-            kind: ResolutionErrorKind::InvalidValue { rule: None },
-            key: Some(field.to_string()),
-            origin: None,
-            profile: Some(spec.origin.profile.as_str().to_string()),
-            message: format!("{NOT_ENFORCED_PREFIX}{why}"),
-        })
+    admit_sandbox(spec, sensitive, launch_path).map(|admitted| admitted.settings)
+}
+
+/// A backend's refusal as the command's exit-2 error.
+fn not_enforced(spec: &SandboxSpec, field: &str, why: String) -> SandboxSelectionRefused {
+    SandboxSelectionRefused::one(SandboxResolutionError {
+        kind: ResolutionErrorKind::InvalidValue { rule: None },
+        key: Some(field.to_string()),
+        origin: None,
+        profile: Some(spec.origin.profile.as_str().to_string()),
+        message: format!("{NOT_ENFORCED_PREFIX}{why}"),
+    })
+}
+
+/// Linux: the backend's admission; the Linux `local` lowering when it is
+/// `local`.
+#[cfg(target_os = "linux")]
+fn admit_on_this_host(
+    spec: &SandboxSpec,
+    sensitive: &[PathBuf],
+    launch_path: LinuxLocalLaunchPath,
+) -> Result<Option<ah_sandbox::linux_local::LinuxLocalLowering>, SandboxSelectionRefused> {
+    use ah_sandbox::spec_admission::{Admitted, LinuxHostAdmission, admit_on_linux_host};
+    let defaults = match spec.backend.kind() {
+        SandboxKind::Disabled => None,
+        SandboxKind::Local | SandboxKind::Devcontainer | SandboxKind::Vm => {
+            Some(kind_defaults(spec)?)
+        }
     };
-    let allow_network = match &spec.network {
-        NetworkPolicy::None => false,
-        NetworkPolicy::Host => true,
+    let admission = LinuxHostAdmission {
+        sensitive_paths: sensitive.to_vec(),
+        defaults,
+        launch_path: Some(launch_path),
+        // No launch path goes through the grant router yet (SBP-M10), so a
+        // confinement spec is refused here.
+        witness: None,
+    };
+    match admit_on_linux_host(spec, &admission) {
+        Ok(Admitted::LinuxLocal(lowering)) => Ok(Some(*lowering)),
+        Ok(Admitted::Host | Admitted::Guest(_)) => Ok(None),
+        Err(refusal) => Err(not_enforced(
+            spec,
+            &refusal.field,
+            format!(
+                "the {} backend cannot enforce it: {}",
+                refusal.backend, refusal.reason
+            ),
+        )),
+    }
+}
+
+/// The defaults backend admission compares `spec` with: the spec the
+/// built-in profile of its kind resolves to on this host with nothing set
+/// (`Sandbox-Spec.md` § Backend admission). Its `tmpfs_size` is the default
+/// for `spec`'s own memory limits, since an unset `tmpfs-size` resolves to
+/// half of the resolved `memory-max` (`Configuration.md` § Host-relative
+/// resource defaults): a launch that sets only `--memory-max` has not set
+/// `tmpfs-size`.
+#[cfg(target_os = "linux")]
+fn kind_defaults(spec: &SandboxSpec) -> Result<SandboxSpec, SandboxSelectionRefused> {
+    use ah_config_types::sandbox_defaults::{ConfiguredResources, resolve_host_resources};
+    let config = EffectiveConfig::default();
+    let host = SandboxHostCapacity::detect();
+    let request = SandboxRequest {
+        profile: Some(FlagValue {
+            value: spec.backend.kind().as_str().to_string(),
+            flag: "--sandbox-profile".into(),
+        }),
+        host,
+        ..SandboxRequest::default()
+    };
+    let mut defaults = resolve_sandbox_spec(
+        &request,
+        &config,
+        &SandboxProfileCatalog::from_config(&config),
+    )
+    .map_err(|errors| SandboxSelectionRefused { errors })?;
+    let resources = resolve_host_resources(
+        ConfiguredResources {
+            memory_max: spec.limits.memory_max().map(|size| size.bytes()),
+            memory_high: spec.limits.memory_high().map(|size| size.bytes()),
+            ..ConfiguredResources::default()
+        },
+        &host,
+    );
+    defaults.filesystem.tmpfs_size =
+        ah_domain_types::sandbox::ByteSize::from_bytes(resources.tmpfs_size).map_err(|error| {
+            not_enforced(
+                spec,
+                "filesystem.tmpfs_size",
+                format!("its default cannot be computed: {error}"),
+            )
+        })?;
+    Ok(defaults)
+}
+
+/// macOS and Windows: no backend admission yet (SBP-M5, SBP-M6). Their
+/// launch paths enforce `network = none | host`, `host-view = full`, no
+/// `io-max` and no confinement; anything else is refused, naming the field.
+#[cfg(not(target_os = "linux"))]
+fn admit_on_this_host(
+    spec: &SandboxSpec,
+    _sensitive: &[PathBuf],
+    _launch_path: LinuxLocalLaunchPath,
+) -> Result<Option<ah_sandbox::linux_local::LinuxLocalLowering>, SandboxSelectionRefused> {
+    let pending = "(Sandbox-Spec § Backend admission; this platform's admission is SBP-M5/M6)";
+    match &spec.network {
+        NetworkPolicy::None | NetworkPolicy::Host => {}
         NetworkPolicy::Allowlist(_) => {
             return Err(not_enforced(
+                spec,
                 "network",
-                "an egress allowlist is not enforced by this launch path yet \
-                 (Sandbox-Spec § Backend admission, SBP-M4)"
-                    .into(),
+                format!("an egress allowlist is not enforced on this platform yet {pending}"),
             ));
         }
         NetworkPolicy::Brokered => {
             return Err(not_enforced(
+                spec,
                 "network",
-                "brokered egress is not enforced by this launch path yet \
-                 (Sandbox-Spec § Backend admission, SBP-M4)"
-                    .into(),
+                format!("brokered egress is not enforced on this platform yet {pending}"),
             ));
         }
-    };
-    if spec.filesystem.host_view != HostView::Full {
+    }
+    if spec.filesystem.host_view != ah_domain_types::sandbox::HostView::Full {
         return Err(not_enforced(
+            spec,
             "filesystem.host_view",
             format!(
-                "host-view = {:?} is not enforced by this launch path yet (Sandbox-Spec § \
-                 Backend admission, SBP-M4)",
+                "host-view = {:?} is not enforced on this platform yet {pending}",
                 spec.filesystem.host_view.as_str()
             ),
         ));
     }
     if spec.confinement.is_some() {
         return Err(not_enforced(
+            spec,
             "confinement",
             "a confinement profile runs only through the third-party grant router, which no \
              launcher calls yet"
@@ -971,10 +1117,16 @@ pub fn lower_to_sandbox_config(
     }
     if !spec.limits.io_max().is_empty() {
         return Err(not_enforced(
+            spec,
             "limits.io_max",
-            "io.max throttling is not enforced by this launch path yet".into(),
+            format!("io.max throttling is not enforced on this platform {pending}"),
         ));
     }
+    Ok(None)
+}
+
+/// The `[sandbox]` settings of an admitted spec, every resource key resolved.
+fn sandbox_settings(spec: &SandboxSpec, sensitive: &[PathBuf]) -> SandboxConfig {
     let path_strings = |paths: &[ah_domain_types::sandbox::HostPath]| -> Vec<String> {
         paths.iter().map(|p| expand_home(p.as_str())).collect()
     };
@@ -997,13 +1149,15 @@ pub fn lower_to_sandbox_config(
             .map(|quota| format!("{} {}", quota.quota_us(), quota.period_us())),
         io_max: None,
     };
-    Ok(SandboxConfig {
+    SandboxConfig {
         mode: Some(match spec.filesystem.access {
             FsAccessMode::Dynamic => SandboxMode::Dynamic,
             FsAccessMode::Static => SandboxMode::Static,
         }),
         debug: Some(spec.process.debug),
-        allow_network: Some(allow_network),
+        // Only `host` is an unrestricted uplink; an allowlist or a broker is
+        // a restricted network, realized from the Linux lowering.
+        allow_network: Some(spec.network == NetworkPolicy::Host),
         containers: Some(spec.nesting.containers),
         // Exposing /dev/kvm is for VM workloads: it implies them, as the
         // `[sandbox]` validation (`allow-kvm` requires `vm`) expects.
@@ -1028,7 +1182,7 @@ pub fn lower_to_sandbox_config(
         allow_escape: Some(spec.escape == EscapePolicy::Allowed),
         limits: Some(limits),
         ..SandboxConfig::default()
-    })
+    }
 }
 
 /// Refuse a spec whose backend kind is not one of `supported`, naming the

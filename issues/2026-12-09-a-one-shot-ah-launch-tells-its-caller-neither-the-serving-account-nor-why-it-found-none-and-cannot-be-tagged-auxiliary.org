@@ -1,0 +1,80 @@
+#+TITLE: A one-shot =ah <agent>= launch tells its caller neither the serving account nor why it found none, and cannot be tagged as an auxiliary call
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-09
+  :observed_in: agent-harbor =agents= at =bcaddb5b5a1b=; =ah= 0.6.22 on xps-nixos (remote capture through a remote LLM proxy, =launcher.json= =mode: remote-relay=)
+  :area: crates/ah-cli/src/agent/start.rs (resolve_credentials_with_notice), crates/ah-cli/src/agent/account_resolution.rs, crates/ah-cli/src/agent/credential_selection.rs, crates/llm-api-proxy/src/remote/capture.rs (CaptureSessionRequest), crates/ah-llm-usage/src/lib.rs (CapturedUsage)
+  :END:
+
+* Observed
+
+  [[file:../specs/One-Shot-LLM-Calls.md][One-Shot-LLM-Calls.md]] makes a one-shot LLM call a launch of =ah <agent> --non-interactive=
+  (§ The launch), and VUC-T7b's =ah-llm-oneshot= crate builds it that way. A process that
+  makes such a launch cannot learn three things the spec needs from it.
+
+  1. *Which account served the launch.* Nothing machine-readable names it.
+     - The global =--json= is used only by the detach path (=detach_coordinates_json=,
+       crates/ah-cli/src/common_agent_flags.rs).
+     - The capture directory's =launcher.json= has no account.
+     - =capture-session-request.json= holds the account *requested*. On xps-nixos, in
+       remote-relay mode, it was =account: null= and =associated_account: null=, because the remote
+       proxy chooses the serving account.
+     - Only the per-request usage records know it (=CapturedUsage.account=, "The serving
+       credentials account", crates/ah-llm-usage/src/lib.rs). They reach the hub, not the caller.
+     - The terminal =AccountNotice= is human-readable, and it is printed only when the choice is
+       not routine (account_resolution.rs).
+  2. *Why no account could serve.* With no usable stored account, the launch does not fail. It
+     falls back to the agent's own login (=ResolvedCredentials::EnvironmentFallback=,
+     account_resolution.rs). The launch fails only in a few cases, each reported as text and a
+     non-zero exit, with no code that says which:
+     - an explicit =--account= that is missing;
+     - a restrictive repository LLM policy (=no_permitted_account=);
+     - admission deferred ("no <agent> account can take another session now", credential_selection.rs);
+     - the recorder stopping an agent at its login prompt ("ah: <agent> has no login on this
+       host; …", crates/ah-agents/src/one_shot.rs =no_login_message=).
+  3. *That the launch is an auxiliary call, and for what.* Nothing tags it. A launch can carry
+     neither the role =auxiliary=, nor a =purpose= such as =voice.contextual_pass=, nor a
+     =context=, to the capture's usage record.
+
+* Expected
+
+  [[file:../specs/One-Shot-LLM-Calls.md][One-Shot-LLM-Calls.md]], approved 2026-12-08:
+
+  - § Outputs: on success the call returns "the account, as its registry id and never a
+    secret". On failure it returns typed failures, including =no_account= ("The launch found no
+    account for the principal (none stored, all refused or limited)").
+  - § Usage and the auxiliary calls view: "Each call is captured as its launch is …, with the
+    role =auxiliary=. The record also carries the principal, the account, the agent, the model,
+    the =purpose= and the =context=". The LLM Request Viewer's Auxiliary calls list is
+    filterable by purpose.
+
+  The spec builds the call on =ah='s own launch, so each of these has to come from it:
+  - the serving account's registry id, given back to the caller;
+  - the reason an account could not be found, as a typed outcome;
+  - the role, purpose and context, accepted by the launch and carried into its capture.
+
+* Why it matters
+
+  Without the account, the one-shot result cannot say which account answered. The library
+  returns =None= for it until the launch reports it. Without a typed outcome, =no_account= can
+  be told from any other failure only by reading =ah='s message text. Without the tag, a
+  one-shot call's usage looks like any other launch's, and the Auxiliary calls list has
+  nothing to list.
+
+* Reproduce
+
+  #+begin_src sh
+  cd "$(mktemp -d)"
+  ah claude --non-interactive --model haiku --output-format json 'Reply with {"kind":"manager"}.' < /dev/null
+  d=$(ls -td "${TMPDIR:-/tmp}"/agent-harbor/request-capture/claude/*/ | head -1)
+  cat "$d/capture-session-request.json"   # "account": null in remote-relay mode
+  #+end_src
+
+* Notes
+
+  A launch report is one way to give the caller (1) and (2), for example a file named by an
+  option with the session id, the agent and its version, the serving account and a typed
+  outcome. Another is a JSON line on standard error. Which one is the launcher's owner's
+  decision. (3) needs the capture and the hub's usage record to carry the role and purpose.

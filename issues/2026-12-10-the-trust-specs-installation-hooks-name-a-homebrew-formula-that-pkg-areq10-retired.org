@@ -1,0 +1,66 @@
+#+TITLE: Remote-LLM-Proxy-Trust § Installation hooks lists a Homebrew formula whose caveats name fix-proxy-trust, but PKG-AREQ10 retired the formula
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 56b0a9b1b7
+  :area: =packaging/homebrew/agent-harbor.rb.cask= (=postflight=), no formula exists
+  :spec: =specs/Remote-LLM-Proxy-Trust.md= § Installation hooks
+  :kind: stale
+  :severity: low
+  :source: audit-ah-top-8, spec-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+  The only Homebrew package in the tree is the cask. Its =postflight= runs
+  =ah-launcher health fix-proxy-trust --yes= with =must_succeed: false=
+  (packaging/homebrew/agent-harbor.rb.cask:40-52@56b0a9b1b7). The tree has no formula and
+  no =caveats=. CI asserts the formula is retired: =just test-homebrew-formula-retired=,
+  =.github/workflows/ci.yml:224-225=, and =Justfile:5368-5371@56b0a9b1b7= ("only the cask is
+  packaged and staged, and nothing maintains a formula (BPP-M2p)").
+
+  Impact: stale installation-path table: it promises a hook (formula caveats) on
+  a channel that no longer exists
+
+* Expected
+  specs/Remote-LLM-Proxy-Trust.md:1651@56b0a9b1b7, the table row "Homebrew formula (CLI)":
+  #+begin_quote
+  ⚠ A formula cannot make a privileged change (its `post_install` runs sandboxed), so the
+  formula's `caveats` name `ah health fix-proxy-trust`
+  #+end_quote
+
+  This contradicts =specs/Packaging.md= PKG-AREQ10 and the channel table
+  (=specs/Packaging.md:995@56b0a9b1b7=: "the CLI-only formula is retired (PKG-AREQ10)",
+  "=Formula/agent-harbor.rb= is absent"). The Trust spec should drop the row, or say that
+  the cask is the only Homebrew path.
+
+* Evidence
+  Inferred from reading the specifications and the code at `agents` 56b0a9b1b7; nothing
+  was built or run (code reading during the ah-top-8 spec/implementation audit; not
+  measured in a process).
+
+  - =git grep -n caveats origin/agents -- ':!specs' ':!docs'= finds no packaging hit.
+  - =git ls-tree origin/agents packaging/homebrew= lists only =agent-harbor.rb.cask=.
+
+* Related
+  - =specs/Packaging.md= PKG-AREQ10, milestone BPP-M2p.
+  - The cask's =postflight= comment still says "Administrator rights come from the macOS
+    authorization prompt". After Q107 the right wording is "macOS's own trust-settings
+    dialog for `security` run as the user". This is cosmetic.
+
+* Confirmation
+
+  Not yet confirmed. This is stale text against a retired channel; no code
+  path can be driven. What would demonstrate it: the existing recipe
+  =just test-homebrew-formula-retired= (=Justfile:5368-5371@56b0a9b1b7=, run
+  by =.github/workflows/ci.yml:224-225=) passes at the commit, showing no
+  formula exists, while specs/Remote-LLM-Proxy-Trust.md:1651 still carries
+  the "Homebrew formula (CLI)" row whose =caveats= name
+  =ah health fix-proxy-trust=.
+  - Assertion: per the Trust row, a Homebrew formula with =caveats= naming
+    =fix-proxy-trust= is packaged; =git ls-tree 56b0a9b1b7 packaging/homebrew=
+    lists no formula, so it fails.
+  Control: the cask row's =postflight= hook (=ah-launcher health
+  fix-proxy-trust --yes=) is present in =packaging/homebrew/agent-harbor.rb.cask=
+  as the table says. macOS packaging only.

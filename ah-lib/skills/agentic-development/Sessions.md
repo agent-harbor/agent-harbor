@@ -137,7 +137,7 @@ candidates ([session id prefixes](../../../specs/CLI/session.md#session-id-prefi
 Prefer `ah session report` over logs: the report is written for a reader, logs for
 a debugger ([Observing Runs](Observing-Runs.md)).
 
-**The monitor reports a session's end, not a turn.** `ah agent monitor --session
+**The monitor reports a session's end, not a turn.** `ah agent notifications --session
 <id>` ends when the session does; nothing detects a launched session going slow
 ([Notifications § What it gives you](Notifications.md#what-it-gives-you)). A
 conversation started empty does not end after a turn; it waits for its next

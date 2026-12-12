@@ -1,0 +1,117 @@
+#+TITLE: The subscription window cap and the subscription accounting mode never reach a spend gate
+# cspell:ignore microdollar
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-rest-server/src/spend_dispatch.rs (scope_caps); crates/llm-api-proxy/src/spend_gate.rs (admit, settle); crates/ah-llm-cost/src/spend.rs (SpendEnforcer::check_turn_admission)
+  :spec: =specs/Spend-Circuit-Breakers.md= "Precision and Accounting Rules" (item 3 "Subscription quota equivalents", item 5 "Order of the pre-turn checks")
+  :severity: medium
+  :kind: gap
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+  The enforcer can apply the window cap and the quota-only exemption, but no
+  caller ever gives it what it needs:
+
+  - The server builds every gate's policy with no window cap.
+    =scope_caps= (=crates/ah-rest-server/src/spend_dispatch.rs:573-585@56b0a9b1b7=)
+    sets =subscription_window_max_percent: None= (line 584). The resolved
+    =[spend] subscription_window_max_percent= (=crates/ah-org-context/src/spend_policy.rs:312@56b0a9b1b7=)
+    is read by nothing else. =session_turn_gate= (line 1206) and the
+    dispatch gate both use this policy.
+  - No turn is ever marked as served by a subscription. The proxy's =admit=
+    and =settle= (=crates/llm-api-proxy/src/spend_gate.rs:120-125= and
+    =179-184@56b0a9b1b7=) build =TurnRequest { ..., subscription: None }=.
+    Every other non-test =TurnRequest= does the same
+    (=crates/ah-rest-server/src/budget_release.rs:93-98@56b0a9b1b7=, on
+    purpose).
+  - =AccountLimitStore::subscription_window_used_percent=
+    (=crates/ah-local-db/src/account_limits.rs:1950@56b0a9b1b7=) has no
+    caller outside the =#[cfg(test)]= module of
+    =crates/ah-llm-cost/src/prices.rs= (lines 831 and 892; the module starts
+    at line 541).
+
+  In =check_turn_admission= (=crates/ah-llm-cost/src/spend.rs:408-410= and
+  =453-473@56b0a9b1b7=) a =None= subscription makes =usd_applies= true and
+  skips the window check:
+
+  #+begin_example
+  let usd_applies = request
+      .subscription
+      .is_none_or(|_| self.policy.subscription_accounting.enforces_usd());
+  ...
+  if let (Some(reading), Some(max_percent)) = (request.subscription, window_cap) {
+  #+end_example
+
+  So =subscription_accounting= changes nothing at the turn gate, and the
+  window cap never trips. Under ="quota_only"= a subscription-served turn is
+  held to every USD cap, and settlement arms USD breakers on its
+  API-equivalent cost, the same as a metered turn. The
+  =subscription_window_unknown= notice is never produced.
+
+* Expected
+  =specs/Spend-Circuit-Breakers.md:417-425@56b0a9b1b7= (§ "Precision and
+  Accounting Rules", item 3): "When a request is served by a subscription
+  credential (=AuthMode::Subscription= or OAuth account in
+  =SessionAccountBinding=), the enforcer records: the API-equivalent
+  microdollar cost ... (enforced against USD caps when
+  =subscription_accounting= is ="api_equivalent"= or ="both"=), and the
+  latest live window utilization (=used_percent=) from
+  =ah_local_db::AccountLimitStore= (enforced against
+  =subscription_window_max_percent= when =subscription_accounting= is
+  ="quota_only"= or ="both"=)."
+
+  Lines 456-458: "Under ="quota_only"= a subscription-backed turn is not held
+  to any USD cap". Lines 469-475 (item 5): the check is a pure function over
+  the scopes' spend "and the live reading the caller passes in".
+
+  The Status line (lines 12-15) marks M2, "subscription quota equivalence and
+  the pre-turn admission decision", as done. Milestone M2 deliverable 4 is
+  checked: "Integrate =AccountLimitStore= so subscription-backed turns
+  evaluate both API-equivalent microdollar spend and live provider window
+  utilization".
+
+* Evidence
+  Read at agents 56b0a9b1b7; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading.
+
+  This is latent today, because no production proxy has a gate installed
+  (see Related). It applies as soon as one does.
+
+* Related
+  - =issues/2026-12-07-no-production-session-has-a-spend-gate-installed-in-its-proxy.org=
+    (open): no production session is gated, so every turn-gate defect is
+    latent.
+  - =issues/2026-12-05-under-quota-only-a-metered-turn-is-weighed-against-spend-that-includes-subscription-equivalents.org=
+    (provisional): the metered half of =quota_only= (no =funding= column). It
+    assumes the subscription turn is identified, which no caller does.
+  - =issues/2026-12-05-the-spend-breakers-primary-window-reads-the-superseded-five-hour-row-of-an-account-with-no-five-hour-limit.org=
+    (open): a defect in the reading that no gate calls.
+  - =milestones/2026-10-22-Spend-Circuit-Breakers.milestones.org= M12
+    (planned): its pending admit route carries "the account", but the round N
+    text does not say the server reads the window or applies the mode.
+  - Searched =issues/= for =subscription_window=, =SubscriptionWindowReading=,
+    =subscription-backed= and =quota_only=. Searched the audit claim ledger
+    for =subscription_window|subscription_accounting=.
+
+* Confirmation
+  Not yet confirmed. Test idea, with the server's real gate
+  (=ah_rest_server::test_harness::session_turn_gate=): set
+  =[spend] subscription_accounting = "quota_only"=,
+  =subscription_window_max_percent = 90= and =daily_usd = 1.00=. Record an
+  account-limits row at 95 % for the session's subscription account. Settle
+  a subscription-served turn worth $1.50 at API rates, then admit the next
+  turn on that account.
+  - Expected: refused with =budget_exhausted=, unit
+    =subscription_window_percent=, and no USD refusal.
+  - Actual: refused on the organization's =daily= USD cap. Below the USD
+    cap it is admitted, even with the window at 95 %.
+
+  Control: =check_turn_admission= called directly with that policy and a
+  95 % window reading in the =TurnRequest= refuses on the window, so the
+  enforcer works and the gap is the wiring.

@@ -1,0 +1,57 @@
+#+TITLE: ah agent monitor exits on a transient SQLite "locking protocol" error while its session runs
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-11
+  :observed_in: a fleet host's =agent-harbor-cli-0.6.22= release pin; code read on agents @ 95ced71ca9
+  :area: crates/ah-cli/src/agent/monitor.rs (=QueueSource::poll=, the session-record re-read)
+  :spec: specs/Agent-Notification-Channel.md § =ah agent monitor= ("Exits when the session ends, so a supervising reader sees termination as end-of-stream rather than silence")
+  :owner: the agent notification channel (=ah agent monitor=)
+  :END:
+
+* Observed
+
+  A Claude Code session's own monitor, armed with the bootstrap command
+  (=ah agent monitor --session=<id> --database=<home>/.local/share/agent-harbor/daemon.sqlite --since <n>=),
+  exited with status 1 twice in two days while its session was still running.
+  Both times its stderr was:
+
+  #+begin_example
+  Error: could not re-read the session record
+
+  Caused by:
+      0: could not read the session record: error returned from database: (code: 15) locking protocol
+      1: error returned from database: (code: 15) locking protocol
+      2: (code: 15) locking protocol
+  #+end_example
+
+  The daemon database is about 0.9 GB and shared by every session on the
+  host. A monitor re-armed with the same command at once ran normally, so
+  the condition was transient.
+
+* Expected
+
+  The monitor exits when the session ends. While the session runs, a
+  transient database condition is not an end: the reader cannot tell an
+  exit with status 1 from a monitor that will never come back, and has to
+  notice and re-arm it by hand. Until it does, the session's events are not
+  delivered.
+
+* Cause
+
+  =QueueSource::poll= re-reads the session record on every poll
+  (=records.resolve_within_org=) and propagates any error with =?=, which
+  ends the stream. The connection's =busy_timeout= (5 s) covers
+  =SQLITE_BUSY=, but not =SQLITE_PROTOCOL= (code 15). SQLite returns that
+  when a WAL-mode lock handshake loses a race repeatedly. It is documented
+  as transient: retrying the statement succeeds
+  (https://www.sqlite.org/rescode.html#protocol).
+
+* Suggested fix
+
+  Retry a poll that fails with =SQLITE_PROTOCOL= (and =SQLITE_BUSY= past
+  the timeout) a bounded number of times, with backoff, logging each retry
+  to the log file, not stdout. Exit only when the retries are exhausted,
+  naming the error. Add a test that injects code 15 on the record re-read
+  and checks that the stream continues.

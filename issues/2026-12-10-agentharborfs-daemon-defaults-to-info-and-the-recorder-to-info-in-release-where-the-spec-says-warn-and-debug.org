@@ -1,0 +1,48 @@
+#+TITLE: agentharborfs-daemon defaults to INFO and the recorder to INFO in release builds, where Logging-Guidelines specifies warn and debug
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/agentharborfs-daemon/src/bin/agentharborfs-daemon.rs= (=main=), =crates/ah-cli/src/main.rs= (=default_level=)
+  :severity: low
+  :classification: DIFFERS
+  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :END:
+
+* Observed
+
+  - =agentharborfs-daemon= calls =init_with_default_level("agentharborfs-daemon", false, CliLogLevel::Info)=
+    (crates/agentharborfs-daemon/src/bin/agentharborfs-daemon.rs:229-233@0abed1535a).
+  - The recorder runs inside =ah= (=ah agent record=), whose default is =Debug= in debug builds
+    and =Info= in release (crates/ah-cli/src/main.rs:761-765@0abed1535a). Nothing raises it to
+    =debug= for the recorder.
+
+* Expected
+
+  specs/Logging-Guidelines.md@0abed1535a, § Binary-Specific Defaults:
+  - :232 "**AgentHarborFS daemons**: `warn` - Only log issues, not normal operation";
+  - :233 "**Recorder**: `debug` - Recording operations need detailed logging".
+
+  :269 (§ `--log-level` Default Values by Binary Type) gives "Servers/daemons (`ah-rest-server`,
+  `fs-snapshots-daemon`): `info`" without naming the AgentHarborFS daemon, so the more specific
+  :232 applies to it. If INFO is the intended default, :232-233 should say so.
+
+* Evidence
+
+  Code reading at 0abed1535a, re-checked at 61eecd26de, unchanged (code read, not run). No test pins
+  these defaults.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it: start =agentharborfs-daemon= with no
+  logging flags and no =RUST_LOG= and assert that no INFO records appear (only WARN and
+  above), and run a release =ah agent record= and assert that it logs DEBUG records. Both
+  fail today: INFO records appear, and a release =ah agent record= logs no DEBUG records.
+  The tests belong with each binary (=crates/agentharborfs-daemon/tests=,
+  =crates/ah-cli/tests=). Control: the same daemon started with =--log-level warn=
+  emits no INFO records.

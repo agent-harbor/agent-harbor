@@ -1,0 +1,33 @@
+#+TITLE: ACP session/pause records paused before the controller pauses anything
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-08
+  :observed_in: agent-harbor sup-core-m4-pause (e3caf9e0bb + the M4 pause change, uncommitted), by reading the code
+  :area: crates/ah-rest-server/src/acp/transport.rs (handle_session_pause, handle_session_pause_stdio)
+  :found_by: M4 deliverable 7 (pause of a daemon-launched session)
+  :END:
+
+* Observed
+
+  Both ACP =session/pause= handlers write the session =paused= (and a
+  =paused= status event) and only then call =TaskController::pause_task=.
+  =pause_session_core= returns at once for a session already =paused=, so
+  the controller pauses nothing: for a daemon-launched session the session
+  cgroup is never frozen, and for any other session no =SIGSTOP= is sent.
+  When the controller does fail, the session is left =paused=.
+
+* Expected
+
+  =specs/Agent-Session-Supervision.md= §4, "Pausing and resuming a
+  daemon-launched session" (operator decisions 2026-12-08): a pause is
+  answered as paused only once the controller observed every process of the
+  containment stopped (the session cgroup frozen, or, without a usable session
+  cgroup, every member of the process tree stopped by signals), a pause no
+  mechanism can perform is refused with the state unchanged, and the daemon
+  never answers that a session is paused while its processes keep
+  running. The ACP handlers should call the controller first and record
+  =paused= only on its success. Not changed in the M4 pause work: the order
+  also decides what an interactive ACP session's pause does today, which
+  that work was told to keep.

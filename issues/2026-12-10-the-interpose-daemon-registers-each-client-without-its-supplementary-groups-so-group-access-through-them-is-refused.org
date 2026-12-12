@@ -1,0 +1,85 @@
+#+TITLE: The interpose daemon registers each client without its supplementary groups, so access granted through one of them is refused
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: =crates/agentharborfs-daemon/src/daemon.rs= (=register_process=, connection registration), =crates/agentharborfs-core/src/vfs.rs= (=FsCore::register_process=)
+  :spec: =specs/AgentHarborFS/AgentHarborFS-Permissions.md= (§ Terminology "Process identity"; § Permission Bits)
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-ahfs, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  - The interpose daemon builds its core with
+    =enforce_posix_permissions: true=
+    (=crates/agentharborfs-daemon/src/daemon.rs:1497-1498=, =:1538-1539@3ea0520f05=).
+  - On each connection it registers the client with
+    =daemon.register_process(client_pid, client_ppid, client_uid, client_gid)=
+    (=daemon.rs:4915=). That calls =FsCore::register_process=
+    (=daemon.rs:1630-1631=), which passes =&[gid]= as the group list
+    (=crates/agentharborfs-core/src/vfs.rs:3190-3192@3ea0520f05=:
+    =self.register_process_with_groups(pid, parent_pid, uid, gid, &[gid])=).
+  - Nothing in =agentharborfs-daemon= reads a client's supplementary
+    groups: no =/proc/<pid>/status=, no =SO_PEERGROUPS=, no =getgroups=
+    (searched =src/handshake.rs=, =src/peer_credentials.rs=,
+    =src/daemon.rs=). The handshake carries no group list.
+  - The class decision (=FsCore::mode_access_decisions=, =vfs.rs:3460-3484=; =has_group=, =:3376-3378=)
+    picks the group class only when =has_group(user, owner_gid)=, which
+    checks =user.gid= and =user.groups=. For an interposed process that is
+    its primary gid alone, so an object whose group the user holds only as
+    a supplementary group is judged in the *other* class. Lower-layer
+    objects carry the host's owner, group and mode, so this decides access
+    to the user's own workspace too.
+
+  The FUSE adapter does read the groups (=load_process_groups= from
+  =/proc/<pid>/status=, =crates/agentharborfs-fuse-host/src/adapter.rs:1108=).
+  Its caching of them is a separate recorded issue.
+
+  Severity: with permissions enforced (the interpose daemon always enforces
+  them), a workspace object the user can reach only through a supplementary
+  group is refused (EACCES) under interpose although the host allows it.
+
+* Expected
+
+  =specs/AgentHarborFS/AgentHarborFS-Permissions.md:8@3ea0520f05=: "Each
+  operation is performed by a registered process =PID= with identity
+  =(uid, gid, supplementary_groups[])=. The identity is the caller's at the
+  time of the operation, as the kernel would use it. ... When it cannot read
+  a process's groups, the identity carries the primary =gid= only".
+  =:22=: "The effective access class is chosen in order: owner → group
+  (primary gid or any supplementary group) → other." On Linux the daemon
+  can read the groups (=/proc/<pid>/status=, or =SO_PEERGROUPS= on the
+  connection), so the primary-gid fallback does not apply.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  - Fix: on Linux read the groups at registration (=SO_PEERGROUPS= on the
+    accepted socket, as =ah-fs-snapshots-daemon= now does for its peers, or
+    =/proc/<pid>/status=) and call =register_process_with_groups=. Re-read
+    them when they may have changed (Permissions.md:8). On macOS use
+    =getgrouplist=/=LOCAL_PEERCRED= (=cr_groups=).
+
+* Related
+
+  - Issues/2026-11-30-the-fuse-adapter-reuses-a-processs-supplementary-groups-forever-so-a-dropped-group-or-a-reused-pid-keeps-authorizing.org
+    (FUSE: groups read once and cached forever).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  On Linux: user =u= (primary group =u=, supplementary group =devs=). A
+  workspace =/srv/ws= owned =root:devs= with mode =2775=. =u= can create
+  =/srv/ws/new.txt= on the host. In an interpose session over =/srv/ws=
+  (=--fs-snapshots agentharborfs-interpose=), =touch /srv/ws/new.txt=
+  fails with =Permission denied=. Core-level test: register a pid with
+  =register_process(pid, 1, 1000, 1000)= and a node =root:2000 0o070=.
+  =open= for read is refused. With
+  =register_process_with_groups(pid, 1, 1000, 1000, &[1000, 2000])= it
+  succeeds. The daemon must do the latter.

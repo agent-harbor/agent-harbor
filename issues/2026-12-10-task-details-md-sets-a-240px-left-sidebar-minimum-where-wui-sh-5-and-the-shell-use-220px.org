@@ -1,0 +1,64 @@
+#+TITLE: task-details.md sets a 240 px left-sidebar minimum where WUI-SH-5 and the shell use 220 px
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =webui/shared/src/lib/shell-layout.ts= (=SIDEBAR_MIN_WIDTH_PX=), =webui/shared/src/components/task-details/TaskDetailsShell.tsx= (=fitSidebarWidths=, =ResizeHandle= min)
+  :spec: =specs/Design-System/WebUI/task-details.md= TDP-18 (§ 3.1 Proportions per size)
+  :kind: contradiction
+  :severity: medium
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  The code uses one minimum for both sidebars:
+  =export const SIDEBAR_MIN_WIDTH_PX = 220;= (=webui/shared/src/lib/shell-layout.ts:20@70a2eb2cae=,
+  commented "A sidebar's least width beside the centre (WUI-SH-5)"). The left resize handle
+  takes it as its minimum (=webui/shared/src/components/task-details/TaskDetailsShell.tsx:714@70a2eb2cae=,
+  =min={MIN_SIDEBAR}=), and =fitSidebarWidths= narrows the left sidebar down to it
+  (=:346-368=). So the left sidebar can be dragged or squeezed to 220 px.
+
+  The 808 px and 584 px breakpoints are derived from 220 (=shell-layout.ts:26-31=).
+
+  Severity: medium. Three documents give three different minimums; the
+  breakpoints are derived from them.
+
+* Expected
+
+  The specs disagree:
+  - =specs/Design-System/WebUI/task-details.md:170-173@70a2eb2cae= (TDP-18): "No region is
+    narrower than its own minimum: left 240 px, centre 360 px, right 220 px".
+  - =specs/Design-System/WebUI-Design-Brief.md:135@70a2eb2cae= (WUI-SH-5): "Minimum widths:
+    sidebar 220 px, centre 360 px." WUI-SH-12 (=:192-202=) derives the 808 px and 584 px
+    breakpoints from these minimums.
+  - =specs/Design-System/WebUI/spec-audit.md:127-128@70a2eb2cae= proposes "minimums left 240,
+    centre 360, right 320 px".
+
+  The code follows WUI-SH-5, the master brief. task-details.md TDP-18 should say 220 px for
+  the left sidebar (or WUI-SH-5 should change, and the breakpoints with it). The stale
+  spec-audit.md proposal should be marked superseded either way.
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - =git show origin/agents:webui/shared/src/lib/shell-layout.ts= lines 15-31;
+    =git show origin/agents:specs/Design-System/WebUI-Design-Brief.md= lines 131-137, 192-204.
+  - Inferred from source, not measured.
+
+* Related
+
+  - =issues/2026-12-10-task-details-md-opens-the-right-sidebar-collapsed-at-900px-where-wui-sh-12-shows-both-sidebars-from-808px.org=
+    (the same three documents disagree on the 900 px row).
+  - =issues/2026-12-10-task-details-md-is-stale-or-inconsistent-in-three-places.org=
+    (the 16 px vs 24 px keyboard step of TDP-40 vs WUI-SH-4).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  - Test idea: once the specs agree, a unit test on =fitSidebarWidths= at 808 px asserting the
+    left width never goes below the agreed minimum.

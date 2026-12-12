@@ -1,0 +1,151 @@
+#+TITLE: No launch path expands workflow commands or applies @agents-setup, though the TUI and WebUI menus offer them
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ b7b7b366b
+  :area: crates/ah-workflows/src/lib.rs (=WorkflowProcessor::process_workflows=, =enumerate_workflow_commands=, =WorkflowConfig::default=), crates/ah-cli/src/task.rs (=TaskGetArgs::run=), bin/get-task, legacy/ruby/lib/agent_tasks.rb, crates/ah-composer-complete/src/workflows.rs, crates/ah-tui/src/view_model/autocomplete/mod.rs, codex-setup, jules-setup, copilot-setup, goose-setup, claude-code-setup, open-hands-setup
+  :spec: specs/Workflows.md § Overview, § Architecture, § Syntax (Workflow Commands), § Resolution Rules, § Processing Flow
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-top-10, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+
+  Found by reading code; nothing was run.
+
+  The expander exists and nothing calls it.
+  =WorkflowProcessor::process_workflows= (=crates/ah-workflows/src/lib.rs:131@b7b7b366b=)
+  replaces =/command= lines and collects =@agents-setup= variables. Outside
+  that crate's own tests no code calls it (=rg -n process_workflows crates=).
+  The crate's other users take only what is beside it: the TUI's =/= menu
+  (=WorkspaceWorkflowsEnumerator=), the TUI plan modal's =/plan= resolver,
+  and the Extensions' prompt programs.
+
+  The commands that used to call it are gone or never existed:
+
+  - =ah task get= without =--task-id= refuses: "ah task get needs
+    --task-id. The local task files it used to read have been retired"
+    (=crates/ah-cli/src/task.rs:3994-4002@b7b7b366b=). With an id it prints
+    the task's id and status and expands nothing. =--get-setup-env= is
+    accepted and has no effect on either path.
+  - Commit 328e73b25d (2026-10-09, "feat(cli)!: name a task's executor, and
+    retire task files") removed the =.agents/tasks/= files "and the reader
+    that expanded them".
+  - =ah agent get-task= and =ah agent get-setup-env= are "not implemented"
+    (=specs/CLI/server.md:1687=, =:1701@b7b7b366b=).
+  - The Ruby =bin/get-task= still exists, and the cloud setup scripts still
+    call it (=codex-setup:39@b7b7b366b=:
+    =SETUP_ENV="$("$AH_DIR/bin/get-task" --get-setup-env 2>/dev/null)"=; the
+    same in =jules-setup=, =copilot-setup=, =goose-setup=,
+    =claude-code-setup=, =open-hands-setup=). It reads only those retired
+    task files (=agent_prompt_with_env=, =legacy/ruby/lib/agent_tasks.rb:185-190=),
+    so for every task created since, it finds none, and its error is
+    discarded by =2>/dev/null=.
+
+  So a task description line =/front-end-task= reaches the agent as that
+  literal line, and an =@agents-setup DEV_SHELL=csharp= line reaches it as
+  text and sets nothing.
+
+  The composers still offer these commands, and the two disagree on which:
+
+  - The WebUI's new-task =/= menu lists every script, =.txt= and
+    =.yaml= file of =.agents/workflows/= (=list_workflow_files=,
+    =crates/ah-composer-complete/src/workflows.rs:23=; WebUI-PRD.md:1629,
+    "the repository's workflows (=.agents/workflows/=)").
+  - The TUI menu (=WorkflowProcessor::enumerate_workflow_commands= under
+    =WorkflowConfig::default()=, =crates/ah-tui/src/view_model/autocomplete/mod.rs:110-112=)
+    lists a repository workflow only when its name is on the built-in list
+    =git=, =cargo=, =npm=, =node=, =python=, =python3=, =ruby=, =make=,
+    =docker=, =kubectl= (=lib.rs:89-104=, =:404=). It then adds those ten
+    tools again when they are found on =PATH= (=:505-517=). A repository's
+    =.agents/workflows/front-end-task.txt= is never offered in the TUI.
+    =/git= and =/make= are offered, and either reaches the agent as text.
+
+  The allowlist is described as "the =extra_workflow_executables=
+  configuration variable" (Workflows.md:44). No configuration key carries
+  it: no schema, configuration reader or =Configuration.md= entry names it.
+  The list is the hard-coded =WorkflowConfig::default()=.
+
+* Expected
+
+  =specs/Workflows.md:3@b7b7b366b=: "This specification describes the
+  workflow commands feature implemented in the agent-harbor project."
+
+  =:36=: "Task descriptions may include lines beginning with =/= [...] When
+  =get-task= is executed, these lines are replaced with the output of
+  matching programs or text files in the =.agents/workflows= folder."
+
+  =:183=: "Lines starting with =@agents-setup= in a workflow output are
+  interpreted as environment variable assignments".
+
+  =:274-282= (Processing Flow): "Read the task prompt: take the prompt as
+  given, or load it from the session's AHR record for an existing task
+  [...] Call =process_workflows(task_text)= [...] Return Results: Processed
+  text and merged environment variables".
+
+  Either a launch path does this (and the menus offer what it will
+  expand), or the spec says the feature has no current implementation and
+  the menus stop offering it.
+
+* Evidence
+
+  Inferred from code at b7b7b366b, not measured.
+
+  - Searches: =rg -n 'process_workflows' crates= (only =crates/ah-workflows=);
+    =rg -n 'ah_workflows::' crates= (enumerator, =plan_resolver=,
+    =prompt_program=); =rg -n -i 'extra.workflow.executables' crates specs=
+    (only =ah-workflows= and Workflows.md); =git grep -n get-setup-env
+    b7b7b366b= (the setup scripts, =bin/get-task= via the Ruby CLI,
+    =task.rs=, the docs site page);
+    =rg -il 'get-task|get-setup-env|agents/workflows|agents-setup' issues/=
+    (no record of this).
+  - Read: =TaskGetArgs::run= (=task.rs:3980-4004=), =crates/ah-core/src/agent_tasks.rs:13-21=
+    (the retirement note), =bin/get-task=, =legacy/ruby/lib/agent_task/cli.rb=
+    (=run_get_task=), =legacy/ruby/lib/agent_tasks.rb= (=process_workflows=,
+    =agent_prompt_with_env=).
+  - The public docs still show =ah task get= and =ah task get
+    --get-setup-env= without an id
+    (=apps/docs.agent-harbor.com/app/cli/commands/task-get/page.mdx@b7b7b366b=).
+
+* Suggested direction
+
+  Decide where expansion belongs now that a task's prompt lives in the AHR
+  record. It could happen in the launch path, before the prompt is
+  composed, with =@agents-setup= feeding the session's environment.
+  Workflows.md's Rust plan (=ah agent get-task=) is the other candidate.
+  Implement it with GW16's author-only rule. Until it exists, drop the
+  workflow entries from both =/= menus, mark Workflows.md's feature
+  "not wired", and point the setup scripts' =--get-setup-env= at nothing or
+  remove it. Make the allowlist a real configuration key, or drop it from
+  the spec.
+
+* Related
+
+  - milestones/2026-10-06-Graph-Workflows-and-Triggers.milestones.org GW16
+    (planned: external text never expanded, name and containment checks),
+    which assumes an expansion path exists.
+  - specs/Iterative-Planning.md § Workflow-command integration (=/plan=,
+    resolved by the TUI plan modal only)
+  - issues/2026-12-10-extras-installer-fails-for-every-component-because-the-install-scripts-were-deleted.org
+    (another dead step of the same cloud setup scripts)
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Integration test in =crates/ah-cli/tests/=: a repository with
+  =.agents/workflows/front-end-task.txt= containing "Focus on the UI" and
+  =@agents-setup DEV_SHELL=typescript=. Launch a task (mock agent) whose
+  prompt is "Do X\n/front-end-task", then assert that the prompt the mock
+  agent receives contains "Focus on the UI" and no =/front-end-task= line,
+  and that its environment has =DEV_SHELL=typescript=. Today the prompt
+  carries =/front-end-task= verbatim and no variable is set.
+
+  TUI test: with that repository, the =/= menu lists =front-end-task=.
+  Today it lists only allowlisted names and the =PATH= tools.
+
+  Control: a prompt with no =/= line and no =@agents-setup= line reaches the
+  mock agent unchanged, today and after the fix.

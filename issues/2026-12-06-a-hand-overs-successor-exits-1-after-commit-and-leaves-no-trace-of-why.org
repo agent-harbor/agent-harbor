@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved -- root cause found with strace -f (the successor's REST bind raced the draining predecessor's listener); the successor now waits for the port while the predecessor lives
   :recorded: 2026-12-06
   :observed_in: out-of-band rollouts with =ah daemon activate-installed-version= (=--storage-mode external-immutable --runtime-channel nix=), Linux per-user daemons: home-pc 0.6.17 → 0.6.20 (2026-12-06 01:50); nixos-ci-bare-003, gpu-server-002 and nixos-ci-bare-002 0.6.20 → 0.6.22 (=ee80ab75f9eb=, 05:07–05:18)
   :area: =crates/ah-cli/src/daemon/upgrade_overlap.rs= (the successor's spawn, =Stdio::null()= for stdout and stderr), the successor's start after commit (=crates/ah-cli/src/daemon/runtime.rs=)
@@ -127,7 +127,99 @@
     A start-up step that holds the PID file for four minutes is a cost of
     its own, apart from the exit.
 
+** The 0.6.24 rollout, 2026-12-08 15:16-15:22Z (0.6.22 -> 0.6.24, three hosts)
+
+  =activate-installed-version= of
+  =/nix/store/9skkrigr2g0amgyj8xm4cji7zh7sxgnd-agent-harbor-cli-0.6.24=
+  (pin/0.6.24, fe3e163b5ee4) through =reapply024.sh=, one host at a time:
+
+  | host              | predecessor (0.6.22) | successor, exit 1 | daemon that took over |
+  |-------------------+----------------------+-------------------+-----------------------|
+  | nixos-ci-bare-003 | 3844045              | 1179446           | 1181159, 15:16:21Z    |
+  | gpu-server-002    | 3790744              | 4042053           | 4081683               |
+  | high-mem-server   | 2327091              | 2347251           | 2375410               |
+
+  - Every hand-over failed the same way: "last phase failed-after-commit
+    (the successor stopped after commit before publishing its PID file)",
+    and a fresh 0.6.24 daemon took over within seconds. The successor now
+    runs 0.6.24, which carries the activation fix (881f70d7c5), and none of
+    these hosts' user units was active, so a unit start racing the
+    successor is not the cause, or not the only one.
+  - On bare-003 the predecessor logged "received shutdown signal; exiting
+    daemon signal=SIGTERM" at 15:16:08.54 and ran its full shutdown,
+    including "announced Goodbye on this host's automatic fleet
+    enrollments" (it is 0.6.22, before the hand-over fix 1368bedcab). Its
+    runtime teardown began at 15:16:10.95; the daemon that took over took
+    the instance lock at 15:16:11.71 and published its PID file at
+    15:16:21.21.
+  - The successor wrote no line to =daemon.log= or to =agent-harbor.log=,
+    though the error says "its log is
+    /home/zahary/.local/share/agent-harbor/agent-harbor.log". So the
+    report names a log the successor does not write, and the exit is still
+    without a trace.
+
+** Root cause, 2026-12-09 (the 0.6.25 rollout under =strace -f=)
+
+  The successor's stderr is =/dev/null= (=spawn_activation_successor=), so
+  its error was lost. Running each activation under
+  =strace -f -e trace=execve,exit_group,write,...= recorded it, identically
+  on all three hosts (successors 1599187 on bare-003, 2539651 on gpu-002,
+  2200028 on high-mem):
+
+  #+begin_example
+  Error: binding REST listener for daemon-hosted server
+
+  Caused by:
+      Address already in use (os error 98)
+  #+end_example
+
+  The coordinator starts the successor with =--rest-port= set to the
+  predecessor's port. The predecessor drains on =SIGTERM=: on bare-003 its
+  shutdown phases ran 11:54:15.75-16.24Z, ending with =rest-stop= and
+  =release-pid-file=, and then it tore its runtime down. Its REST listener
+  stays bound through that teardown (a graceful server keeps the listener
+  while long-lived streams finish), up to the 15 s deadline. The successor
+  took over as soon as the lock was free and bound the port at 11:54:19.50Z:
+  =EADDRINUSE=, exit 1. A client then started a fresh daemon once the port
+  was free, which is why each rollout ended on the new build after the
+  failure. The circumstances noted in earlier cases (a unit start racing
+  the successor, a downgrade onto a migrated database) are not needed for
+  it: none of these three runs had either. Whether an earlier case had a
+  second cause is not known; their successors' output was not recorded.
+
+  An isolated hand-over (an empty =HOME=, a 0.6.22 daemon with no
+  connections) did not reproduce it: with no long-lived streams, the
+  predecessor's listener closed at once.
+
 * Fix
+
+  The successor retries its REST bind while it fails with =EADDRINUSE= and
+  the predecessor's process still runs (not a zombie), for at most 30 s
+  (=serve::bind_successor_rest_listener=, used by =runtime.rs= once a
+  hand-over committed). A port in use with no live predecessor fails at
+  once, as before. That fixes hand-overs from every older build.
+
+  Why the port was still held: the predecessor's =rest-stop= phase aborts
+  its REST server, which closes the server's own descriptor, but the daemon
+  keeps a close-on-exec duplicate of every listening socket for an in-place
+  exec (=exec_handover::register_listener=), for its whole life. That
+  duplicate kept the REST port listening until the process exited, after the
+  PID file and the lock were released. A daemon that stops without an
+  in-place exec now releases those duplicates in =rest-stop=
+  (=exec_handover::release_listeners=), so a fixed predecessor frees its port
+  before its successor can take over, and the successor's retry only covers
+  older predecessors. Spec: =specs/Daemon-Hot-Upgrades.md= step 4. Test:
+  =exec_handover::tests::releasing_the_listeners_frees_a_port_whose_server_stopped=
+  (red: the port stayed in use after the server's own listener closed). Tests: =daemon::serve::successor_rest_port_tests= (red: the port
+  held by a "draining predecessor" for 1.5 s failed the bind at once with
+  os error 98; control: a port held without a live predecessor fails at
+  once).
+
+  The successor's stderr still goes to =/dev/null=; keeping it (a file next
+  to =server.pid.handover=) would have found this in one run. Left as a
+  follow-up.
+
+* Earlier notes on the fix
 
   Not decided. Keep the successor's =stderr=: for example, a file next to
   =server.pid.handover= that the report names. Then find the exit.

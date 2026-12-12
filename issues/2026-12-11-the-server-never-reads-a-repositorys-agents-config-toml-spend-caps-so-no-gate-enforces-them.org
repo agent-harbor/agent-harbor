@@ -1,0 +1,80 @@
+#+TITLE: The server never reads a repository's .agents/config.toml spend caps, so no gate enforces them
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-rest-server/src/spend_dispatch.rs (scope_caps); crates/ah-rest-server/src/budget.rs (load_spend_policy, refuse_misspelled_spend_policy)
+  :spec: =specs/Spend-Circuit-Breakers.md= "Declarative Budget Configuration"; "Layered Precedence and Monotonic Tightening" (item 2); "REST Endpoints" (M1 status of the policy routes)
+  :severity: medium
+  :kind: divergence
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+  - Every server-side resolution of spend caps starts from
+    =config_core::paths::discover_paths(None)=: =scope_caps=
+    (=crates/ah-rest-server/src/spend_dispatch.rs:463@56b0a9b1b7=), the
+    =GET=/=PUT /api/v1/spend/policies= projection =load_spend_policy=
+    (=crates/ah-rest-server/src/budget.rs:1502@56b0a9b1b7=) and the
+    task-creation check =refuse_misspelled_spend_policy= (=budget.rs:1736=).
+  - =discover_paths(None)= (=crates/config-core/src/paths.rs:19-38@56b0a9b1b7=)
+    returns =repo: None=, =repo_user: None= and =cli_config: None=, so
+    =spend_file_documents= (=budget.rs:1412-1425=) finds only the system and
+    user files. The database selectors pass =workspace_key: None= and
+    =repo_key: None= (=spend_dispatch.rs:468-469=, =budget.rs:1508-1509=), so
+    database workspace and repo fragments are not read either.
+  - =scope_caps= feeds the dispatch gate (=admit_dispatch=), the session's
+    turn gate (=session_turn_gate=), the release of paused sessions and the
+    approval's policy ceiling. None of them sees a repository's =[spend]=,
+    =[spend.departments.*]= or =[[org.roles]]= budgets.
+  - =ah config --explain spend= does read the repository layer and
+    =--config= (=crates/ah-cli/src/config_commands.rs:670-672=, =717-724=), and
+    prints their values as the effective policy, =set by repo=.
+  - The server can resolve a session's repository layers for other
+    decisions: =resolve_org_context_in_workspace= calls
+    =discover_paths(workspace_root)= (=crates/ah-rest-server/src/config.rs:2361-2375=).
+
+* Expected
+  - =specs/Spend-Circuit-Breakers.md:173-175@56b0a9b1b7=: "Spend policies are
+    authored in =.agents/config.toml= (or the user/system config layers) and
+    in the org/team database configuration layers". The example that follows
+    is headed "Schema in =.agents/config.toml=" (line 177) and puts the role
+    budgets there too (lines 243-281).
+  - Lines 307-314: layers "System -> Org DB -> Team DB -> Repo
+    =.agents/config.toml= -> User -> CLI flags"; a Repo value tightens a cap.
+  - Lines 2415-2418 (M1 status of the policy routes): "=GET /api/v1/spend/policies=
+    is implemented over the file layers (system, user, repo, =--config=) and
+    the org and team database layers".
+
+  A cap written in the repository's =.agents/config.toml= should bound the
+  work of that repository's sessions. Today it is shown by the CLI as in
+  force and enforced by nothing, and the REST route does not read the repo
+  or =--config= layer it is said to read.
+
+* Evidence
+  Read at agents 56b0a9b1b7; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading.
+
+* Related
+  - =issues/2026-12-11-a-system-or-user-config-file-that-fails-to-load-silently-drops-its-spend-caps-from-every-server-gate.org=
+    (same resolution function, different defect).
+  - =milestones/2026-10-22-Spend-Circuit-Breakers.milestones.org= M1
+    implementation details: "The repo layer is not checked [at task
+    creation], because the repository is not known until admission". No
+    milestone plans reading it at admission.
+  - None found. Searched =issues/= for spend issues naming the repo layer,
+    =.agents/config.toml= or =discover_paths=; the audit claim ledger.
+
+* Confirmation
+  Not yet confirmed. Reproduction idea on a single-user daemon:
+  put =[spend]\nper_campaign_usd = 0.01= in a repository's
+  =.agents/config.toml= with no spend keys in the user or system file.
+  =ah config --explain spend= in that repository shows
+  =per_campaign_usd $0.01 set by repo=. =GET /api/v1/spend/policies= shows
+  no =per_campaign_usd=. Create a task in that repository and spend past one
+  cent: a later =spawnSession= into it is admitted (expected: refused with
+  =429 budget_exhausted=). Control: the same key in the user config file is
+  listed by =GET /api/v1/spend/policies= and refuses the spawn.

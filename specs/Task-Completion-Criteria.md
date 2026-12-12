@@ -308,7 +308,7 @@ holds, so this arises only after a server restart.
 ✓ Implemented.
 
 AH appends a `completion.unmet` event to the session's **own** notification
-queue, the one its `ah agent monitor` streams
+queue, the one its `ah agent notifications` streams
 ([Agent-Notification-Channel.md](Agent-Notification-Channel.md) § "3.
 Messages addressed to this agent"):
 
