@@ -47,15 +47,21 @@ pub(crate) enum WireError {
     TooManyFields,
 }
 
-/// The most fields [`fields`] decodes from one message. Each takes a
-/// `(u32, WireValue)` entry of 32 bytes, and a field can be 2 bytes on the
-/// wire, so the entries of a message of empty fields would take sixteen
-/// times its length. They may take at most one record's parse budget
-/// (`JsonlFramingLimits::max_parse_bytes`, SEC-681), as the values of a
-/// JSON record may: about 8.4 million fields.
+/// The most a field of a message can cost a decode, in bytes: its
+/// `(u32, WireValue)` entry (32), and what `ConversationState::decode`
+/// builds from it while the entries are alive: a `bytes_of` slice (16), a
+/// `map_entries` pair (40) and the owned pair it is copied into (48).
+const FIELD_DECODE_COST: usize = 32 + 16 + 40 + 48;
+
+/// The most fields [`fields`] decodes from one message. A field can be 2
+/// to 4 bytes on the wire, so a decode of a message of empty fields would
+/// take some 30 times its length. It may take at most one record's parse
+/// budget (`JsonlFramingLimits::max_parse_bytes`, SEC-681), as the values
+/// of a JSON record may: about 2 million fields, far more than a real
+/// conversation state holds.
 pub(crate) const MAX_FIELDS: usize = crate::session_watchers::JsonlFramingLimits::SESSION_WATCHERS
     .max_parse_bytes as usize
-    / std::mem::size_of::<(u32, WireValue<'static>)>();
+    / FIELD_DECODE_COST;
 
 /// Read one varint at `*pos`, advancing it.
 fn read_varint(bytes: &[u8], pos: &mut usize) -> Result<u64, WireError> {
@@ -287,15 +293,20 @@ mod tests {
         assert_eq!(fields(&[]), Ok(Vec::new()));
     }
 
-    /// A message of more fields than its decoded entries may cost is
-    /// refused before any is held (SEC-681): its 2-byte empty fields would
-    /// decode into sixteen times its length. One field fewer decodes.
+    /// A message of more fields than its decode may cost is refused before
+    /// any is held (SEC-681): its 2-byte empty fields would decode into some
+    /// 30 times its length. The limit itself decodes.
     #[test]
     #[serial_test::parallel(env)]
     fn a_message_of_more_fields_than_the_budget_is_refused() {
         let budget = crate::session_watchers::JsonlFramingLimits::SESSION_WATCHERS.max_parse_bytes;
         let entry = std::mem::size_of::<(u32, WireValue<'static>)>() as u64;
-        let limit = usize::try_from(budget / entry).expect("the limit fits");
+        let entries_only = usize::try_from(budget / entry).expect("the limit fits");
+        assert!(
+            MAX_FIELDS < entries_only,
+            "the cap leaves room for what the decode builds from the entries"
+        );
+        let limit = MAX_FIELDS;
         // Field 1, wire type 2, length 0: two bytes each.
         let mut message = [0x0a_u8, 0x00].repeat(limit + 1);
         assert!(

@@ -35,9 +35,10 @@ below is intended. None of them is a bug.
 - **Per database value: 32 MiB.** The longest value Agent Harbor reads from
   an agent's SQLite store (Cursor, Goose, OpenCode, ZCode, Zed and
   AntiGravity): a message, a part, a step, a thread or a blob. Agent Harbor
-  learns a value's length before it reads any of it, and every connection
-  it opens to such a store refuses to load a longer value. A compressed Zed
-  thread may decompress to at most this length.
+  learns a value's length before it reads any of it, and the connections
+  its session watchers and its session discovery open to such a store
+  refuse to load a longer value (those of a session import do not yet). A
+  compressed Zed thread may decompress to at most this length.
 - **Per session file read whole: 32 MiB.** The longest file that Agent
   Harbor reads in one piece: an OpenCode 1.1.x message or part file, a VS Code
   Copilot Chat session document (`.json`), a Zed text thread, or an
@@ -77,9 +78,9 @@ on the longest line, not on the size of the file.
   session id then comes from the session directory's name.
 - **A Cursor `workspace.json` larger than 64 KiB is not read.** The
   composer's working directory is then unknown.
-- **A Cursor protobuf message of more than about 8.4 million fields is not
-  decoded.** Its fields would take more than 256 MiB once decoded. It reads
-  as a message that does not decode.
+- **A Cursor protobuf message of more than about 2 million fields is not
+  decoded.** Its decode would take more than 256 MiB. It reads as a message
+  that does not decode.
 - **A JSON document inside a string that would cost more than 256 MiB to
   parse is kept as text.** The tool call shows its arguments as the string
   they were written as, unparsed, as it shows arguments that are not JSON.

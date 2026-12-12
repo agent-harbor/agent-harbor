@@ -553,7 +553,9 @@ impl InjectedFragment {
             "<subagent_notification>".len()
                 ..text.len().saturating_sub("</subagent_notification>".len()),
         )?;
-        let body: serde_json::Value = serde_json::from_str(body.trim()).ok()?;
+        // The body is a JSON document inside the message's text, which the
+        // line's own cost check counted as a string (SEC-681).
+        let body: serde_json::Value = crate::session_watchers::parse_embedded_json(body.trim())?;
         let agent = ["agent_path", "agent_id"]
             .iter()
             .find_map(|key| body.get(*key).and_then(serde_json::Value::as_str))
@@ -4631,6 +4633,30 @@ mod tests {
 #[cfg(test)]
 mod embedded_json_cost_tests {
     use super::*;
+
+    /// A `<subagent_notification>` whose JSON body is too costly to parse
+    /// stands for no notification (SEC-681), and a small one still does.
+    /// The dense pad (30 MB of `0,`) would parse into 15 million values,
+    /// about 480 MB, before the agent and status are read.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_costly_subagent_notification_body_is_not_parsed() {
+        let notification = |pad: &str| {
+            format!(
+                "<subagent_notification>{{\"agent_path\":\"worker\",\"status\":\"running\"{pad}}}</subagent_notification>"
+            )
+        };
+        let dense = format!(",\"pad\":[{}0]", "0,".repeat(15_000_000));
+        assert_eq!(
+            InjectedFragment::subagent_notification(&notification(&dense)),
+            None,
+            "the costly body was parsed"
+        );
+        assert_eq!(
+            InjectedFragment::subagent_notification(&notification("")).as_deref(),
+            Some("Sub-agent worker running.")
+        );
+    }
 
     /// A tool call whose `arguments` string holds a JSON document too
     /// costly to parse keeps the text, unparsed (SEC-681). The line's own

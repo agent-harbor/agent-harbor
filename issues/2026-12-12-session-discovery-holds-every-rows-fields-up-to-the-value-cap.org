@@ -1,0 +1,56 @@
+#+TITLE: Session discovery and the session lists hold every row's fields, each up to the 32 MiB value cap
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-12
+  :observed_in: agent-harbor @ 3dffa1247b
+  :area: crates/ah-agents/src/session_watchers/recorder_ingest.rs, crates/ah-agents/src/session_watchers/opencode.rs, crates/ah-agents/src/session_watchers/goose.rs
+  :kind: security
+  :severity: medium
+  :source: SEC-681 remainder (session watchers: SQLite blob length cap), review of 3dffa1247b, 2026-12-12
+  :END:
+
+* Observed
+
+  The recorder's session discovery and the OpenCode and Goose session lists
+  open the agent's store with =store_value_bounds::open_watched_store=. Each
+  connection refuses to load a value longer than 32 MiB. What they read is
+  still bounded only by the number of rows:
+
+  - =declared_opencode_sqlite_sessions= and =declared_goose_sqlite_sessions=
+    (=recorder_ingest.rs=) hold every row's =directory= or =working_dir=;
+  - so do =opencode_rows_by_update=, =opencode_rows_written_since= and the
+    OpenCode and Goose lists (=opencode.rs=, =goose.rs=).
+
+  The only bound on rows is =NATIVE_SESSION_SHARED_STORE_ROW_LIMIT= (100,000).
+  So 16 rows whose =directory= is just under 32 MiB already hold more than
+  512 MiB, and 100 such rows about 3 GB. Overflow pages of zeros can be
+  mostly sparse on disk, so the agent pays little for them.
+
+* Expected
+
+  These connections select only short fields: ids, paths, titles and times.
+  They hold at most a small multiple of what a real store needs.
+
+* Evidence
+
+  The review of 3dffa1247b (finding 3), by reading the code. Not measured.
+
+* Suggested direction
+
+  Open these connections with a small length limit, for example 64 KiB: an
+  =open_watched_store= variant for connections that select only short
+  fields. Check each query's selected columns first. A column a real store
+  fills with more (an OpenCode session's summary or revert JSON, a Goose
+  session's extension data) must not be selected through such a connection,
+  or the whole query fails with =SQLITE_TOOBIG=.
+
+  Extend =declared_opencode_sessions_load_no_value_longer_than_a_record= to
+  twenty rows whose =directory= is 30 MiB, and run it in a child process
+  under the hostile tests' 512 MiB limit.
+
+* Related
+
+  - SEC-681: the session watchers' SQLite value cap.
+  - =issues/2026-12-12-the-session-import-loads-whole-sqlite-rows-of-native-stores.org=.

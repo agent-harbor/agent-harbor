@@ -249,17 +249,17 @@ SEC-680/SEC-681). The bounds are those of
 `JsonlFramingLimits::SESSION_WATCHERS` and
 `store_value_bounds::MAX_RECORD_VALUE_BYTES` (`crates/ah-agents`):
 
-| Bound                                                   | Cap                            |
-| ------------------------------------------------------- | ------------------------------ |
-| one JSONL line, one file or document read whole         | 32 MiB                         |
-| one read of a session file                              | 1 MiB                          |
-| a file's history read at once (start from the end)      | 256 MiB                        |
-| one record's parse, by estimate, nested documents too   | 256 MiB                        |
-| one SQLite value read, and any value a connection loads | 32 MiB                         |
-| a Zed thread decompressed                               | 32 MiB                         |
-| a Copilot Chat log's replayed state                     | 256 MiB, by the parse estimate |
-| a Cursor `workspace.json`                               | 64 KiB                         |
-| a Cursor protobuf message's decoded fields              | 256 MiB, about 8.4 million     |
+| Bound                                                   | Cap                             |
+| ------------------------------------------------------- | ------------------------------- |
+| one JSONL line, one file or document read whole         | 32 MiB                          |
+| one read of a session file                              | 1 MiB                           |
+| a file's history read at once (start from the end)      | 256 MiB                         |
+| one record's parse, by estimate, nested documents too   | 256 MiB                         |
+| one SQLite value read, and any value a connection loads | 32 MiB                          |
+| a Zed thread decompressed                               | 32 MiB                          |
+| a Copilot Chat log's replayed state                     | 256 MiB, by the parse estimate  |
+| a Cursor `workspace.json`                               | 64 KiB                          |
+| a Cursor protobuf message's decode                      | 256 MiB, about 2 million fields |
 
 What they hold beyond one record is not yet bounded:
 

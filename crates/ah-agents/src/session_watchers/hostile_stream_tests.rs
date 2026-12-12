@@ -268,6 +268,7 @@ async fn run_case(case: &str) {
         "agy_store_value" => agy_store_value_case().await,
         "agy_overlay_line" => agy_overlay_line_case(),
         "cursor_store_value" => cursor_store_value_case(),
+        "cursor_state_map_entries" => cursor_state_map_entries_case(),
         "agy_protobuf_file" => agy_protobuf_file_case(),
         "copilot_chat_files" => copilot_chat_files_case(),
         "zed_text_thread_file" => zed_text_thread_file_case(),
@@ -475,9 +476,6 @@ async fn start_from_end_case(
     watcher.stop().await.expect("stop");
 }
 
-/// A legacy Gemini CLI `session-*.json` document of a gibibyte is not read:
-/// a one-shot read of it ends without its events, and a live watch of it
-/// reads the document it is replaced with.
 /// A legacy Gemini CLI session document within the length cap but too
 /// costly to parse (SEC-681): 30 MB of `0,` in one array, which would parse
 /// into 15 million values, about 480 MB. It is not parsed, so nothing is
@@ -505,6 +503,9 @@ async fn gemini_dense_legacy_document_case() {
     );
 }
 
+/// A legacy Gemini CLI `session-*.json` document of a gibibyte is not read:
+/// a one-shot read of it ends without its events, and a live watch of it
+/// reads the document it is replaced with.
 async fn gemini_legacy_document_case() {
     let dir = TempDir::new().expect("temp dir");
     let path = dir.path().join("chats/session-2026-10-01T10-00-hostile.json");
@@ -1015,6 +1016,27 @@ fn copilot_watch_from_the_end_of_a_huge_log_is_bounded() {
 #[serial_test::parallel(env)]
 fn gemini_legacy_document_of_a_gibibyte_is_not_read() {
     run_in_child("gemini_legacy_document");
+}
+
+/// A Cursor conversation state of 8,388,608 empty field-16 map entries
+/// (`subagent_states`, 3 bytes each: 24 MiB) is refused before it is
+/// decoded (SEC-681). Decoded, its fields, their `map_entries` pairs and
+/// the owned copies would hold about 1 GB at once.
+fn cursor_state_map_entries_case() {
+    let blob = [0x82_u8, 0x01, 0x00].repeat(8_388_608);
+    assert_memory_bounded("after building the state");
+    let decoded = crate::cursor_session::conversation::decode_state_for_tests(&blob);
+    assert_memory_bounded("after decoding the state");
+    note!("decoded: {decoded}");
+    assert!(!decoded, "the state of 8,388,608 map entries was decoded");
+}
+
+/// A Cursor conversation state of millions of empty map entries is
+/// refused before its decode holds them.
+#[test]
+#[serial_test::parallel(env)]
+fn cursor_state_of_many_map_entries_is_not_decoded() {
+    run_in_child("cursor_state_map_entries");
 }
 
 /// A legacy Gemini CLI session document too costly to parse is not parsed.

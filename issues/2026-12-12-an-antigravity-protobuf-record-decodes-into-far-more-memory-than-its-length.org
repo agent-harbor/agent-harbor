@@ -38,11 +38,20 @@
   the CLI store (=cli_store.rs:184=) or from a composer's
   =conversationState= in the IDE store (=ide_store.rs:215=) is therefore
   split into up to 16 million entries, about 512 MiB, before any of it is
-  used. This half is now bounded: =wire::fields= counts a message's fields
-  in a pass that holds none of them, and refuses one of more than
-  =MAX_FIELDS= (the parse budget over the 32-byte entry, about 8.4 million)
-  before it holds any. The AntiGravity half below stays open: =prost=
-  decodes a repeated field itself, so it needs a counting pass of its own.
+  used, and =ConversationState::decode= then builds more vectors from them
+  while they are alive (=bytes_of=, =map_entries= and the owned copies):
+  about 30 times the blob's length in all (review of 3dffa1247b).
+
+  =wire::fields= now counts a message's fields in a pass that holds none of
+  them, and refuses one of more than =MAX_FIELDS= before it holds any.
+  =MAX_FIELDS= is the parse budget over the most a field costs the whole
+  decode (136 bytes: its entry, a =bytes_of= slice, a =map_entries= pair and
+  the owned pair), about 2 million fields. The hostile case
+  =cursor_state_of_many_map_entries_is_not_decoded= checks it in a child
+  process under the 512 MiB limit, with 8,388,608 empty map entries. A
+  nested message is decoded with its own count, so its decode is bounded
+  the same way. The AntiGravity half below stays open: =prost= decodes a
+  repeated field itself, so it needs a counting pass of its own.
 
   Severity is high (fleet review): a store value or file of the agent's own
   is enough, and the decode's memory is many times what the length cap

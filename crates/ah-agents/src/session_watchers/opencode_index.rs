@@ -59,7 +59,6 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashSet};
-use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use super::SessionWatcherError;
@@ -357,12 +356,10 @@ fn read_json_copy(path: &Path, storage: &Path) -> Option<(String, FoundCopy)> {
 /// `path` parsed as JSON, or `None` when it cannot be read, is larger than
 /// [`SESSION_JSON_BYTE_LIMIT`], or is not JSON.
 fn read_bounded_json(path: &Path) -> Option<serde_json::Value> {
-    let file = std::fs::File::open(path).ok()?;
-    let mut contents = Vec::new();
-    file.take(SESSION_JSON_BYTE_LIMIT + 1).read_to_end(&mut contents).ok()?;
-    if contents.len() as u64 > SESSION_JSON_BYTE_LIMIT {
-        return None;
-    }
+    // Opened as a session file (SEC-681): one regular file, not through a
+    // symlink, and without blocking on a FIFO.
+    let contents =
+        crate::session_watchers::read_bounded_blocking(path, SESSION_JSON_BYTE_LIMIT).ok()??;
     serde_json::from_slice(&contents).ok()
 }
 
@@ -744,6 +741,28 @@ mod tests {
         assert_eq!(
             json_session_storage_dir(Path::new("/h/sessions/a.json")),
             None
+        );
+    }
+
+    /// A session's JSON is read as a session file (SEC-681): through a
+    /// symlink it is not read, and a regular one still is.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn session_json_is_not_read_through_a_symlink() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let plain = dir.path().join("ses_plain.json");
+        std::fs::write(&plain, r#"{"id":"ses_plain"}"#).expect("write");
+        assert_eq!(
+            read_bounded_json(&plain).and_then(|value| value["id"].as_str().map(str::to_string)),
+            Some("ses_plain".to_string())
+        );
+        let linked = dir.path().join("ses_linked.json");
+        std::os::unix::fs::symlink(&plain, &linked).expect("symlink");
+        assert_eq!(
+            read_bounded_json(&linked),
+            None,
+            "the JSON was read through a symlink"
         );
     }
 }

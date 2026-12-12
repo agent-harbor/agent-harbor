@@ -753,6 +753,13 @@ pub(crate) mod fixture {
     }
 }
 
+/// Whether `bytes` decodes as a `ConversationStateStructure`, for the
+/// hostile-stream tests, which reach the decoder from another module.
+#[cfg(test)]
+pub(crate) fn decode_state_for_tests(bytes: &[u8]) -> bool {
+    ConversationState::decode(bytes).is_ok()
+}
+
 #[cfg(test)]
 mod parse_cost_tests {
     use super::*;
