@@ -5010,6 +5010,7 @@ dependencies = [
  "ah-foreign-sqlite",
  "dirs 5.0.1",
  "fastembed",
+ "libc",
  "libloading 0.9.0",
  "ort",
  "rusqlite",
