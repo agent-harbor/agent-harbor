@@ -153,6 +153,14 @@ export function mergeCatalog(
 const camel = (kebab: string) =>
   kebab.replace(/[-.]([a-z0-9])/g, (_, c: string) => c.toUpperCase());
 
+/**
+ * The licence block the pre-commit SPDX hook would add, written by the
+ * generator itself so the committed file is exactly what --check regenerates
+ * (l10n-web-gb's finding). The hook leaves a file with this block unchanged.
+ */
+const GENERATED_HEADER =
+  '/**\n * Copyright 2026 Schelling Point Labs Inc\n * SPDX-License-Identifier: AGPL-3.0-only\n */\n\n';
+
 /** The declarations of `virtual:ah-l10n/msg` for the en typed IDs. */
 export function msgTypes(root = repoRoot): string {
   const lines = [
@@ -185,9 +193,12 @@ export function msgTypes(root = repoRoot): string {
   lines.push('  };', '}', '');
   if (!lines.some(line => line.startsWith('    readonly '))) {
     // No typed IDs yet: an empty table, and no import left unused.
-    return [...lines.slice(0, 5), '  export const msg: Record<string, never>;', '}', ''].join('\n');
+    return (
+      GENERATED_HEADER +
+      [...lines.slice(0, 5), '  export const msg: Record<string, never>;', '}', ''].join('\n')
+    );
   }
-  return lines.join('\n');
+  return GENERATED_HEADER + lines.join('\n');
 }
 
 /** The translated locales: every catalog directory but `en` and `templates`. */

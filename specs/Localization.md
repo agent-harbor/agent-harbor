@@ -94,6 +94,14 @@ location ([Message API](#message-api-source-text-and-typed-ids)).
 "An ID derived from the system" is read as derived from the source text plus its optional
 context, as in isonim-pm `spec/isonim-i18n.md` §1.2.
 
+Reusing a literal at several call sites does not make it a typed ID: the source-text
+key already makes it one message, which is what "the string literal just produces an
+ID" asks for. A typed ID is for meaning kept in sync independently of the English
+wording, long or structured text, and key letters; different meanings of one English
+text get different contexts ([Which form where](#message-api-source-text-and-typed-ids)).
+_Source: the campaign manager's ruling D-L10N-REUSE, 2026-12-12, under the operator's
+delegation of this spec's approval._
+
 Platform-format surfaces keep their platforms' own APIs, several of which are already
 source-text keyed (`vscode.l10n.t("…")`, Slint's `@tr("…")`, SwiftUI's
 `LocalizedStringKey`); this requirement covers the code Agent Harbor's own runtimes
@@ -514,8 +522,8 @@ Nim, Rust and TypeScript in this workspace meets one design three times.
     does not render, and a Fluent translation selects on it (`{ $gender -> … }`), as
     IsoNim's declared variables do.
 - **Plurals.** `tn` and `tn!` are for a source-text message whose only variation is
-  plural; a message with more than one selector, a select shared by several call sites,
-  or one used from several call sites is a typed ID instead (§ Which form where).
+  plural; a message with more than one selector, or a select shared by several call
+  sites, is a typed ID instead (§ Which form where).
 - **Keys.** A message's key is 64 bits, the same derivation in Nim, Rust and TypeScript
   (isonim-pm `spec/isonim-i18n.md` §7.4):
   - the first eight bytes of SHA-256, read as a big-endian unsigned integer, over the
@@ -582,9 +590,13 @@ Nim, Rust and TypeScript in this workspace meets one design three times.
   as XLIFF 2 for translation tools.
 - **Which form where.** Extraction tasks wrap an existing English literal in `t!` or
   `` t`…` `` when it is a whole sentence or label, including one whose only variation is
-  a plural (`tn`) or a declared gender (`vars`). A message with more than one selector,
-  or used from more than one call site, becomes a typed ID in the namespace's English
-  catalog. Both are reviewed the same way.
+  a plural (`tn`) or a declared gender (`vars`). The same literal written at several call
+  sites is one message: its key is its text and context, so it is translated once. A
+  typed ID in the namespace's English catalog is for a message whose meaning must stay
+  the same across components whatever its English wording, for long or structured text
+  (a message with more than one selector), and for key letters, as in the TUI. Where the
+  same English text means different things, each meaning gets its own context, not an
+  ID. Both forms are reviewed the same way. _Ruling D-L10N-REUSE._
 
 ### Catalog providers selected at build time
 
