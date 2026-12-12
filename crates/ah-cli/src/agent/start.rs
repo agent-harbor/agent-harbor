@@ -20055,8 +20055,7 @@ impl AgentStartArgs {
     async fn ensure_vm_session_daemon_endpoints(
         daemon_context: Option<&VmSessionDaemonContext>,
     ) -> anyhow::Result<VmSessionDaemonEndpoints> {
-        // The rule the daemon identifies itself by, so the two identities
-        // agree (`crate::daemon::identity_executable`).
+        // The daemon's own identity rule.
         let executable =
             crate::daemon::identity_executable().context("locating current ah executable")?;
         let log_file = ah_logging::daemon_log_path();
