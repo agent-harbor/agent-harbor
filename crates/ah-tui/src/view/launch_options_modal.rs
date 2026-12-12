@@ -1,6 +1,8 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: Apache-2.0
 
+use std::borrow::Cow;
+
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Margin, Rect};
 use ratatui::prelude::Stylize;
@@ -10,10 +12,12 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph};
 use unicode_width::UnicodeWidthStr;
 
 use super::Theme;
+use crate::l10n::tr;
 use crate::view::HitTestRegistry;
 use crate::view_model::agents_selector_model::{
     AdvancedLaunchOptions, FilteredOption, LaunchOptionsColumn, LaunchOptionsViewModel, MouseAction,
 };
+use ah_l10n::{t, tn};
 
 pub fn render_advanced_launch_options_modal(
     frame: &mut Frame,
@@ -44,7 +48,7 @@ pub fn render_advanced_launch_options_modal(
     // Main Block
     let title_line = Line::from(vec![
         Span::raw("┤").fg(theme.primary),
-        Span::raw(" Advanced Launch Options ")
+        Span::raw(tr(&t!(" Advanced Launch Options ")))
             .style(Style::default().fg(theme.text).add_modifier(Modifier::BOLD)),
         Span::raw("├").fg(theme.primary),
     ]);
@@ -119,7 +123,7 @@ pub fn render_advanced_launch_options_modal(
 
     // ENTER Apply button (with emoji icon)
     let apply_key = "ENTER";
-    let apply_label = " Apply";
+    let apply_label = tr(&t!(" Apply"));
     let apply_text_width = apply_key.width() + apply_label.width();
 
     spans.push(Span::styled(
@@ -133,7 +137,7 @@ pub fn render_advanced_launch_options_modal(
 
     // Esc Cancel button
     let cancel_key = "Esc";
-    let cancel_label = " Cancel";
+    let cancel_label = tr(&t!(" Cancel"));
     let cancel_text_width = cancel_key.width() + cancel_label.width();
 
     spans.push(Span::styled(
@@ -147,7 +151,7 @@ pub fn render_advanced_launch_options_modal(
 
     // SPACE Edit Value button
     let space_key = "SPACE";
-    let space_label = " Edit Value";
+    let space_label = tr(&t!(" Edit Value"));
     let _space_text_width = space_key.width() + space_label.width();
 
     spans.push(Span::styled(
@@ -184,7 +188,7 @@ pub fn render_advanced_launch_options_modal(
     );
 
     // Render "Advanced Settings" button on the bottom right
-    let settings_text = "⚙ Advanced Settings";
+    let settings_text = format!("⚙ {}", tr(&t!("Advanced Settings")));
     let settings_width = settings_text.width() as u16;
     let settings_area = Rect {
         x: hint_area.x + hint_area.width - settings_width,
@@ -212,7 +216,7 @@ pub fn render_advanced_launch_options_modal(
 }
 
 struct RenderableOption<'a> {
-    label: &'a str,
+    label: Cow<'a, str>,
     value: String,
     is_header: bool,
     indent: u16,
@@ -224,61 +228,66 @@ fn get_renderable_options(config: &AdvancedLaunchOptions) -> Vec<RenderableOptio
 
     // Sandbox & Environment
     options.push(RenderableOption {
-        label: "Sandbox & Environment",
+        label: Cow::Owned(tr(&t!("Sandbox & Environment"))),
         value: "".to_string(),
         is_header: true,
         indent: 0,
     });
     options.push(RenderableOption {
-        label: "Sandbox Profile",
-        value: config.sandbox_profile.clone(),
+        label: Cow::Owned(tr(&t!("Sandbox Profile"))),
+        // An empty profile defers to the configured profile (audit #486).
+        value: if config.sandbox_profile.is_empty() {
+            "default".to_string()
+        } else {
+            config.sandbox_profile.clone()
+        },
         is_header: false,
         indent: 1,
     });
     options.push(RenderableOption {
-        label: "Working Copy Mode",
+        label: Cow::Owned(tr(&t!("Working Copy Mode"))),
         value: config.working_copy_mode.clone(),
         is_header: false,
         indent: 1,
     });
     options.push(RenderableOption {
-        label: "FS Snapshots",
+        label: Cow::Owned(tr(&t!("FS Snapshots"))),
         value: config.fs_snapshots.clone(),
         is_header: false,
         indent: 1,
     });
     options.push(RenderableOption {
-        label: "Starting Point",
+        label: Cow::Owned(tr(&t!("Starting Point"))),
         value: config.starting_point.clone(),
         is_header: false,
         indent: 1,
     });
     options.push(RenderableOption {
-        label: "Devcontainer Path/Tag",
+        label: Cow::Owned(tr(&t!("Devcontainer Path/Tag"))),
         value: config.devcontainer_path.clone(),
         is_header: false,
         indent: 1,
     });
     options.push(RenderableOption {
-        label: "Allow Egress",
+        label: Cow::Owned(tr(&t!("Allow Egress"))),
         value: bool_to_yes_no(config.allow_egress),
         is_header: false,
         indent: 1,
     });
     options.push(RenderableOption {
-        label: "Allow Containers",
+        label: Cow::Owned(tr(&t!("Allow Containers"))),
         value: bool_to_yes_no(config.allow_containers),
         is_header: false,
         indent: 1,
     });
     options.push(RenderableOption {
-        label: "Allow VMs",
+        label: Cow::Owned(tr(&t!("Allow VMs"))),
         value: bool_to_yes_no(config.allow_vms),
         is_header: false,
         indent: 1,
     });
     options.push(RenderableOption {
-        label: "Allow Web Search",
+        label: Cow::Owned(tr(&t!("Allow Web Search"))),
         value: bool_to_yes_no(config.allow_web_search),
         is_header: false,
         indent: 1,
@@ -286,80 +295,80 @@ fn get_renderable_options(config: &AdvancedLaunchOptions) -> Vec<RenderableOptio
 
     // Agent Configuration
     options.push(RenderableOption {
-        label: "Agent Configuration",
+        label: Cow::Owned(tr(&t!("Agent Configuration"))),
         value: "".to_string(),
         is_header: true,
         indent: 0,
     });
     options.push(RenderableOption {
-        label: "Interactive Mode",
+        label: Cow::Owned(tr(&t!("Interactive Mode"))),
         value: bool_to_yes_no(config.interactive_mode),
         is_header: false,
         indent: 1,
     });
     options.push(RenderableOption {
-        label: "Output Format",
+        label: Cow::Owned(tr(&t!("Output Format"))),
         value: config.output_format.clone(),
         is_header: false,
         indent: 1,
     });
     options.push(RenderableOption {
-        label: "Agent UI Style",
+        label: Cow::Owned(tr(&t!("Agent UI Style"))),
         // Display "Agent Harbor" for "ah" value, "Native" for "native"
         value: match config.agent_ui_style.as_str() {
             "ah" => "Agent Harbor".to_string(),
-            "native" => "Native".to_string(),
+            "native" => tr(&t!("Native")),
             other => other.to_string(),
         },
         is_header: false,
         indent: 1,
     });
     options.push(RenderableOption {
-        label: "Task Executor",
+        label: Cow::Owned(tr(&t!("Task Executor"))),
         // Display the human-readable name for the task executor engine
         value: config.task_executor.display_name().to_string(),
         is_header: false,
         indent: 1,
     });
     options.push(RenderableOption {
-        label: "Node.js Interpreter",
+        label: Cow::Owned(tr(&t!("Node.js Interpreter"))),
         // Display the interpreter setting; only relevant when task_executor is AgentHarbor
         value: format_nodejs_interpreter(&config.nodejs_interpreter),
         is_header: false,
         indent: 1,
     });
     options.push(RenderableOption {
-        label: "Record Session",
+        label: Cow::Owned(tr(&t!("Record Session"))),
         value: bool_to_yes_no(config.record_output),
         is_header: false,
         indent: 1,
     });
     options.push(RenderableOption {
-        label: "Arena Mode",
+        label: Cow::Owned(tr(&t!("Arena Mode"))),
         value: if config.arena_non_interactive {
-            "Non-Interactive".to_string()
+            tr(&t!("Non-Interactive"))
         } else {
-            "Interactive".to_string()
+            tr(&t!("Interactive"))
         },
         is_header: false,
         indent: 1,
     });
     options.push(RenderableOption {
-        label: "Timeout",
+        label: Cow::Owned(tr(&t!("Timeout"))),
         value: config.timeout.clone(),
         is_header: false,
         indent: 1,
     });
     // LLM Provider preset selection - show formatted display value
     let llm_display = if config.llm_provider.is_empty() {
-        "None".to_string()
+        tr(&t!("None", ctx = "no LLM provider preset"))
     } else if config.llm_provider == "new" {
-        "New...".to_string()
+        tr(&t!("New..."))
     } else {
         config.llm_provider.clone()
     };
     options.push(RenderableOption {
-        label: "LLM Provider",
+        label: Cow::Owned(tr(&t!("LLM Provider"))),
         value: llm_display,
         is_header: false,
         indent: 1,
@@ -367,9 +376,9 @@ fn get_renderable_options(config: &AdvancedLaunchOptions) -> Vec<RenderableOptio
     // Show additional fields when "new" preset is selected
     if config.llm_provider == "new" {
         options.push(RenderableOption {
-            label: "  URL",
+            label: Cow::Owned(tr(&t!("  URL"))),
             value: if config.llm_provider_custom_url.is_empty() {
-                "(required)".to_string()
+                tr(&t!("(required)"))
             } else {
                 config.llm_provider_custom_url.clone()
             },
@@ -377,9 +386,9 @@ fn get_renderable_options(config: &AdvancedLaunchOptions) -> Vec<RenderableOptio
             indent: 2,
         });
         options.push(RenderableOption {
-            label: "  API Key File",
+            label: Cow::Owned(tr(&t!("  API Key File"))),
             value: if config.llm_provider_custom_api_key_file.is_empty() {
-                "(optional)".to_string()
+                tr(&t!("(optional)"))
             } else {
                 config.llm_provider_custom_api_key_file.clone()
             },
@@ -387,9 +396,9 @@ fn get_renderable_options(config: &AdvancedLaunchOptions) -> Vec<RenderableOptio
             indent: 2,
         });
         options.push(RenderableOption {
-            label: "  Save As",
+            label: Cow::Owned(tr(&t!("  Save As"))),
             value: if config.llm_provider_save_as.is_empty() {
-                "(optional - preset name)".to_string()
+                tr(&t!("(optional - preset name)"))
             } else {
                 config.llm_provider_save_as.clone()
             },
@@ -400,8 +409,8 @@ fn get_renderable_options(config: &AdvancedLaunchOptions) -> Vec<RenderableOptio
     // Environment Variables - simplified for display
     let env_count = config.environment_variables.len();
     options.push(RenderableOption {
-        label: "Environment Variables",
-        value: format!("{} items", env_count),
+        label: Cow::Owned(tr(&t!("Environment Variables"))),
+        value: tr(&tn!("{$count} item", "{$count} items", count = env_count)),
         is_header: false,
         indent: 1,
     });
@@ -411,7 +420,7 @@ fn get_renderable_options(config: &AdvancedLaunchOptions) -> Vec<RenderableOptio
     // `launch_options_account_rows_start` says they are.
     for row in &config.account_choices {
         options.push(RenderableOption {
-            label: &row.label,
+            label: Cow::Borrowed(row.label.as_str()),
             value: row.display(),
             is_header: false,
             indent: 1,
@@ -420,39 +429,39 @@ fn get_renderable_options(config: &AdvancedLaunchOptions) -> Vec<RenderableOptio
 
     // Task Management
     options.push(RenderableOption {
-        label: "Task Management",
+        label: Cow::Owned(tr(&t!("Task Management"))),
         value: "".to_string(),
         is_header: true,
         indent: 0,
     });
     options.push(RenderableOption {
-        label: "Delivery Method",
+        label: Cow::Owned(tr(&t!("Delivery Method"))),
         value: config.delivery_method.clone(),
         is_header: false,
         indent: 1,
     });
     options.push(RenderableOption {
-        label: "Target Branch",
+        label: Cow::Owned(tr(&t!("Target Branch"))),
         value: config.target_branch.clone(),
         is_header: false,
         indent: 1,
     });
     options.push(RenderableOption {
-        label: "Create Metadata Commits",
+        label: Cow::Owned(tr(&t!("Create Metadata Commits"))),
         value: bool_to_yes_no(config.create_metadata_commits),
         is_header: false,
         indent: 1,
     });
     options.push(RenderableOption {
-        label: "Notifications",
+        label: Cow::Owned(tr(&t!("Notifications"))),
         value: bool_to_yes_no(config.notifications),
         is_header: false,
         indent: 1,
     });
     let label_count = config.labels.len();
     options.push(RenderableOption {
-        label: "Labels",
-        value: format!("{} items", label_count),
+        label: Cow::Owned(tr(&t!("Labels"))),
+        value: tr(&tn!("{$count} item", "{$count} items", count = label_count)),
         is_header: false,
         indent: 1,
     });
@@ -461,7 +470,7 @@ fn get_renderable_options(config: &AdvancedLaunchOptions) -> Vec<RenderableOptio
     // The commit lists "Push to Remote ... (PLANNED - DON'T IMPLEMENT YET)".
     // I will include it but maybe mark it or just skip to be safe. I'll skip it to follow "DON'T IMPLEMENT YET" strictly.
     options.push(RenderableOption {
-        label: "Fleet",
+        label: Cow::Owned(tr(&t!("Fleet"))),
         value: config.fleet.clone(),
         is_header: false,
         indent: 1,
@@ -471,18 +480,14 @@ fn get_renderable_options(config: &AdvancedLaunchOptions) -> Vec<RenderableOptio
 }
 
 fn bool_to_yes_no(v: bool) -> String {
-    if v {
-        "yes".to_string()
-    } else {
-        "no".to_string()
-    }
+    if v { tr(&t!("yes")) } else { tr(&t!("no")) }
 }
 
 /// Format the Node.js interpreter for display in the options list.
 /// Returns "Auto", "Electron", or the path string for custom paths.
 fn format_nodejs_interpreter(interpreter: &ah_domain_types::NodejsInterpreter) -> String {
     match interpreter {
-        ah_domain_types::NodejsInterpreter::Auto => "Auto".to_string(),
+        ah_domain_types::NodejsInterpreter::Auto => tr(&t!("Auto", ctx = "Node.js interpreter")),
         ah_domain_types::NodejsInterpreter::Electron => "Electron".to_string(),
         ah_domain_types::NodejsInterpreter::Path(path) => path.display().to_string(),
     }
@@ -544,7 +549,7 @@ fn render_options_column(
 
         if option.is_header {
             let style = Style::default().fg(theme.primary).add_modifier(Modifier::BOLD);
-            frame.render_widget(Paragraph::new(option.label).style(style), row_area);
+            frame.render_widget(Paragraph::new(option.label.as_ref()).style(style), row_area);
             current_y += 2; // Header + empty line
             processed_count += 2;
             headers_rendered += 1;
@@ -676,52 +681,52 @@ fn render_actions_column(
         height: 1,
     };
     frame.render_widget(
-        Paragraph::new("Keyboard Shortcuts").style(title_style),
+        Paragraph::new(tr(&t!("Keyboard Shortcuts"))).style(title_style),
         title_area,
     );
 
     // Actions as FilteredOptions like the old implementation
     let actions = vec![
         FilteredOption::Option {
-            text: "Launch in new tab (t)".to_string(),
+            text: tr(&t!("Launch in new tab (t)")),
             selected: false,
             original_index: None,
         },
         FilteredOption::Option {
-            text: "Launch in split view (s)".to_string(),
+            text: tr(&t!("Launch in split view (s)")),
             selected: false,
             original_index: None,
         },
         FilteredOption::Option {
-            text: "Launch in horizontal split (h)".to_string(),
+            text: tr(&t!("Launch in horizontal split (h)")),
             selected: false,
             original_index: None,
         },
         FilteredOption::Option {
-            text: "Launch in vertical split (v)".to_string(),
+            text: tr(&t!("Launch in vertical split (v)")),
             selected: false,
             original_index: None,
         },
         FilteredOption::Separator {
-            label: Some("Focus variants".to_string()),
+            label: Some(tr(&t!("Focus variants"))),
         },
         FilteredOption::Option {
-            text: "Launch in new tab and focus (T)".to_string(),
+            text: tr(&t!("Launch in new tab and focus (T)")),
             selected: false,
             original_index: None,
         },
         FilteredOption::Option {
-            text: "Launch in split view and focus (S)".to_string(),
+            text: tr(&t!("Launch in split view and focus (S)")),
             selected: false,
             original_index: None,
         },
         FilteredOption::Option {
-            text: "Launch in horizontal split and focus (H)".to_string(),
+            text: tr(&t!("Launch in horizontal split and focus (H)")),
             selected: false,
             original_index: None,
         },
         FilteredOption::Option {
-            text: "Launch in vertical split and focus (V)".to_string(),
+            text: tr(&t!("Launch in vertical split and focus (V)")),
             selected: false,
             original_index: None,
         },

@@ -86,6 +86,8 @@ export default defineConfig(
             'webui/shared/vitest.config.ts',
             'webui/shared/src/__tests__/*.ts',
             'webui/shared/src/lib/*.test.ts',
+            'webui/shared/src/l10n/*.test.ts',
+            'webui/shared/src/l10n/tooling/*.test.ts',
             'webui/shared/src/viewmodel/*.test.ts',
             'apps/*/.storybook/*.{js,jsx,ts,tsx}',
             // PostCSS configs sit outside every tsconfig `include`, so without
@@ -251,10 +253,11 @@ export default defineConfig(
   },
   {
     // `ah-recording:<scenario>` is a virtual module of the WebUI's Vite plugin
-    // (webui/app/vite/ah-recording-plugin.ts), typed by its ambient declaration.
+    // (webui/app/vite/ah-recording-plugin.ts), typed by its ambient declaration;
+    // `ah-tui-capture:…` likewise (vite/ah-tui-capture-plugin.ts, WTA-AREQ15).
     files: ['webui/app/src/**/*.{ts,tsx}'],
     rules: {
-      'import-x/no-unresolved': ['error', { ignore: ['^ah-recording:'] }],
+      'import-x/no-unresolved': ['error', { ignore: ['^ah-recording:', '^ah-tui-capture:'] }],
     },
   },
   {

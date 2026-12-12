@@ -35,6 +35,13 @@
       "import": "./dist/client/hooks/*.js",
       "default": "./dist/client/hooks/*.js"
     },
+    "./l10n": {
+      "types": "./dist/types/l10n/index.d.ts",
+      "browser": "./dist/client/l10n/index.js",
+      "node": "./dist/server/l10n/index.js",
+      "import": "./dist/client/l10n/index.js",
+      "default": "./dist/client/l10n/index.js"
+    },
     "./lib/*": {
       "types": "./dist/types/lib/*.d.ts",
       "browser": "./dist/client/lib/*.js",
@@ -112,7 +119,9 @@
   "dependencies": {
     "@agent-harbor/rest-client": "workspace:*",
     "@agent-harbor/sse-client": "workspace:*",
+    "@fluent/langneg": "^0.7",
     "effect": "^3.21.0",
+    "messageformat": "^4",
     "shiki": "^3.0.0",
     "solid-js": "^1.9.9",
     "tom-select": "^2.4.3"

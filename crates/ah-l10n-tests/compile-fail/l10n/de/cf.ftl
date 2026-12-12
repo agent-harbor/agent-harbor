@@ -1,0 +1,1 @@
+cf-greeting = Hallo, { $user }!

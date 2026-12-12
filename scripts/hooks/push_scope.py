@@ -44,8 +44,18 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 #: The integration branch every landing targets.
 TARGET = "agents"
-#: Always gated, registered or not: the landing queue's own push lands here.
-GATED_DESTINATIONS = frozenset({f"refs/heads/{TARGET}"})
+#: Always gated, registered or not: the landing queue's own push lands here,
+#: and the other protected branches no registration may name
+#: (land_queue.PROTECTED_BRANCHES and PROTECTED_PREFIXES, #506).
+GATED_DESTINATIONS = frozenset(f"refs/heads/{b}" for b in (TARGET, "dev", "main", "master", "stable", "live"))
+GATED_PREFIXES = ("refs/heads/release/",)
+
+
+def gated(destination: str) -> bool:
+    """Whether a push to ``destination`` is gated whatever the record store says (#506)."""
+
+    folded = "refs/heads/" + destination.removeprefix("refs/heads/").lower()  # Dev is dev on a case-folding remote
+    return folded in GATED_DESTINATIONS or folded.startswith(GATED_PREFIXES)
 _ZERO_OID = re.compile(r"^0+$")
 
 
@@ -84,7 +94,7 @@ def registered_with_the_queue(destination: str) -> bool:
     unreadable answers False, so the push is gated.
     """
 
-    if not destination.startswith("refs/heads/") or destination in GATED_DESTINATIONS:
+    if not destination.startswith("refs/heads/") or gated(destination):
         return False
     try:
         land_queue = _land_queue()

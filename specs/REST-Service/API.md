@@ -3158,7 +3158,9 @@ the WebUI, the TUI and the CLI render one order instead of computing their own.
 The sessions are scoped as on `GET /api/v1/sessions`, including its `org_id`
 and `project_id` query filters. ☐ An `async_feedback` item whose request names
 no session (q6, operator 2026-12-04) has no `session`; it carries `taskId` and
-the task's title instead, its id is `feedback:<requestId>`, and its task is
+the task's title instead (✓ (ah-manager-questions q8, built with the item; _Approved 2026-12-11 by ZK (q8: async feedback inbox listing)._): the fields are
+`taskId` and `taskTitle`, and an item with a session carries neither), its id is
+`feedback:<requestId>`, and its task is
 scoped as on `GET /api/v1/tasks`
 ([Inbox-Prioritization.md → How the server serves it](../Inbox-Prioritization.md#how-the-server-serves-it)).
 _Approved 2026-12-10 by ZK (ah-manager-questions q6: sessionless inbox requests)._
@@ -11456,6 +11458,38 @@ M6b's: a client reads a server that predates them with `""`, `""`, `""`, `standa
   - The tray tags its requests on these routes as tray traffic, so they do not
     hold the daemon awake
     ([Auto-Daemonization.md](../Auto-Daemonization.md)).
+
+- **Fleet remedies** (☐ proposed with FBAL-M4 of
+  `milestones/2026-11-18-Fleet-Balance-Feed.milestones.org`;
+  [Remedies.md → REST](../Fleet-Balance/Remedies.md#rest); contract in
+  `ah_rest_api_contract::fleet_remedies`).
+  `GET /api/v1/fleet/remedies[?status=&kind=]` returns the caller's
+  organization's remedies in rank order as `{"items": [...]}`, filtered by
+  `status` and `kind`; an unknown, empty or repeated value is `400`
+  (`.../errors/fleet-remedies/invalid-request`). With `status=offered` each
+  item is the popup's projection, `{id, kind, action, pool, summary,
+runs_inline, href}`, with no options and so never a price
+  ([Remedies.md → Prices](../Fleet-Balance/Remedies.md#prices)); `href` is
+  `null` until the remedy page is specified. Otherwise the items are the
+  full records ([Remedies.md → The remedy record](../Fleet-Balance/Remedies.md#the-remedy-record)).
+  `GET /api/v1/fleet/remedies/{id}` returns one record with its options,
+  prices and evidence. `POST /api/v1/fleet/remedies/{id}/dismiss` with
+  `{"snooze": "24h"}`, `{"rule": true}` or an empty body dismisses an
+  offered remedy, or declines one in progress or waiting on a person, and
+  snoozes the action for the pool (`fleet.balance.remedies.snooze`, default
+  24 hours; a whole number of `s`, `m`, `h` or `d`, at most 365 days) or
+  records the standing rule; it returns the record. An unknown id is `404`
+  (`.../not-found`) and a step the lifecycle refuses is `409`
+  (`.../conflict`). Accepting a remedy (`POST …/accept`) is FBAL-M5's and
+  not served yet. Each stored change is a `remedy` event on the fleet event
+  stream, its data the record after the change.
+  - Visibility and authentication are the fleet balance's: a caller who may
+    not see the organization's fleet gets the balance's `403`
+    (`.../errors/fleet-balance/forbidden`), another organization's remedy
+    reads as `404`, and the tree is a **data endpoint** of the
+    `account-limits` source for every method.
+  - Only the popup's read, `GET /api/v1/fleet/remedies?status=offered`, is
+    tray traffic; one record (with prices) and the dismissal are not.
 
 - Tracing: provision → run → delivery spans with session id.
 

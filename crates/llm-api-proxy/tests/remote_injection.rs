@@ -1021,8 +1021,9 @@ async fn remote_capture_log_attributes_requests_to_capture_session() {
 
     // Negative control: no credential or token is in any log.
     let tree = read_tree(&root);
-    // session.json, requests.jsonl and events.jsonl (the account events).
-    log.check(tree.len() == 6, "two sessions, three files each");
+    // session.json, requests.jsonl, events.jsonl (the account events) and
+    // last-inference.json (each session served an inference).
+    log.check(tree.len() == 8, "two sessions, four files each");
     for (path, text) in &tree {
         assert_absent(
             &mut log,

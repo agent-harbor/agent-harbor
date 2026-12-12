@@ -1,5 +1,7 @@
 # WebUI Testing Architecture
 
+<!-- cspell:words pallete throught asciicast -->
+
 <!-- cspell:words lightbox -->
 
 ## Overview
@@ -220,7 +222,7 @@ import type { SaveStatusType } from '~/viewmodel/types';
 import { msg, type Msg } from '@agent-harbor/webui-shared/l10n'; // Localization.md § Message API
 
 export interface SaveStatusDisplay {
-  text: Msg; // Message value; the component renders it with format() or <T>
+  text: Msg; // A message, rendered by format() or <T>
   icon: string; // Icon character or component
   colorClass: string; // Tailwind CSS class
   bgClass: string; // Tailwind CSS class
@@ -617,6 +619,180 @@ the replay.
     specific thing keep a fixed scenario.
   - _Observed:_ a test that a second resolution of the same scenario runs
     nothing, and that editing the scenario changes the cache key.
+
+<a id="wta-areq15-the-tuis-own-views-are-captured-into-storybook-from-recorded-sessions-by-key-scripts"></a>
+
+#### WTA-AREQ15: The TUI's own views are captured into Storybook from recorded sessions by key scripts
+
+☐ Proposed (operator, 2026-12-05): "Is it possible to bring our Terminal
+designs in StoryBook? One way for this to work is the same way we used to
+bring the third-party agent views. Our own agent activity TUIs can be
+powered by real third-party session driven by scenarios served by the LLM
+proxy. We'll get the terminal output from them and visualize it in
+StoryBook. The existing scenarios that showcase all possible event types are
+well suited for this. We can add a theme selector for the terminal pallete
+as well." The operator chose recorded key scripts over a live terminal, and
+both kinds of theme (our TUI themes and the terminal's palette).
+
+- **Source.** A TUI story names a scenario, as the WTA-AREQ13 stories do. Its
+  session is the scenario's recording: the same run of the real agent
+  against the scenario's mock LLM, through the proxy and `ah agent record`.
+  The recording's `.ahr` file is kept in its cache directory, so capturing
+  the TUI records nothing again.
+- **Capture.** The real `ah` replays the `.ahr` in its viewer, in a PTY of a
+  fixed size (120×36 by default, a story may set its own), in the Agent
+  Activity UI, with the theme the capture names
+  ([TUI-Color-Theme.md → TCT-AREQ1](TUI-Color-Theme.md#tct-areq1-themes-are-chosen-by-name-or-by-file)).
+  The replay opens at the recording's end, with a fixed clock (the
+  recording's end time) and with animations frozen, so a capture is
+  deterministic.
+- **Key scripts.** A story's states are the steps of a key script, data
+  beside the stories (`webui/app/src/stories/tui/scripts/<name>.json`): each
+  step has a name, the keys it sends, and the text its screen must contain.
+  A capture whose screen lacks a step's expected text fails with the step
+  and the screen, so a script cannot silently capture the wrong card. The
+  default script captures `rest` (the recording's end as the viewer opens
+  it: the default style, every card closed, no key sent), `open-one` (a
+  tool card with a body opened: a file read or written, or a command's
+  output), `full` (the Full style) and `top` (scrolled to the first card).
+  A step whose path to its card differs by recording names the keys and
+  the expected text per scenario in `keysFor` and `expectFor`
+  (`{"<scenario>":…}`, the recording's directory name), which replace its
+  `keys` and `expect` for that recording.
+- **What is kept.** Each step's screen as ANSI text (one row per line, SGR
+  colours and attributes, no cursor motion) and as plain text. The cache key
+  adds to WTA-AREQ13's the `ah` binary, the key script and the theme files,
+  so a TUI change, a script change or a theme change captures again; as in
+  WTA-AREQ13, nothing falls back to stale data.
+- **Stories.** `TUI/Agent Activity` renders each step's ANSI screen in
+  xterm.js at the capture's size. Two toolbar pickers:
+  - **TUI theme**: catppuccin-mocha, solarized-dark, solarized-light,
+    high-contrast, terminal-dark, terminal-light (one capture each, made on
+    first use);
+  - **Terminal palette**: the xterm.js palette the screen is drawn with
+    (Catppuccin Mocha and Latte, Solarized dark and light, xterm's default).
+    It changes only what the TUI paints with ANSI colours: the `terminal`
+    captures as a whole, and nothing of an RGB theme. The same picker
+    applies to the third-party agent terminals of the TUI view
+    (WTA-AREQ13).
+- **Scenarios.** The default is the session-format parity scenarios that
+  show every event type (`claude_code_all_events`, `codex_all_events`), with
+  the scenario picker of WTA-AREQ13 for the others.
+- **Where it runs.** Capturing needs an `ah` that contains the TUI under
+  review: the installed one, or the one `AH` names (a worktree's build). The
+  capture never builds `ah` itself.
+- **Interface.** `scripts/capture-tui-stories.sh --ahr <session.ahr> --theme
+<name|file> --script <script.json> --out <capture.json>` (also `just
+capture-tui-stories …`; env `AH`). It runs the test `tui_capture` of
+  `tests/e2e-tests/acp-client-runs-scenario`, which replays the recording
+  with `ah agent replay --viewer --ui activity --frozen --theme <name>` in a
+  PTY with an empty configuration directory. The key script is
+  `{"size":{"cols":120,"rows":36},"steps":[{"name":"rest","keys":[],
+"keysFor":{"<scenario>":[…]},"expect":"<regex>","expectFor":{"<scenario>":"<regex>"}}]}`,
+  the keys named `Enter`, `Escape`, `Space`, `Tab`,
+  `BackTab`, `Up`, `Down`, `Left`, `Right`, `Home`, `End`, `PageUp`,
+  `PageDown`, `F1`–`F12`, `C-<char>`, `A-<char>` and `text:<literal>`. The
+  capture starts once the viewer has drawn a screen with text (a fresh `ah`
+  home is migrated first, up to 3 minutes on a loaded host); after each key
+  it waits for the screen to change (up to 3 s; a key that changes nothing
+  settles then), and then until no output came for 300 ms.
+  The capture is `{"theme","ui":"activity","cols","rows","ah":"<ah
+--version>","script":"<sha256 of the script file>","steps":[{"name",
+"keys","ansi","text"}]}`, `ansi` the screen's rows joined by `\n` with SGR
+  sequences only (each change sets every attribute from defaults; a row
+  that sets any ends in a reset) and `text` the same rows as plain text,
+  trailing spaces removed. The recording script keeps each recording's
+  `.ahr` as `session.ahr` in its output directory. Its scratch
+  (`FIXTURE_SCRATCH`) holds the agents' workspaces, whose paths the agents
+  print on their screens, so the TUI stories' recordings are made in a
+  scratch that names no user (`/run/user/<uid>/…`, not a home directory).
+- **Parity.** The session column has one style
+  ([Agent-Activity-TUI-PRD.md → AAT-AREQ7, AAT-AREQ8](Agent-Activity-TUI-PRD.md#aat-areq7)),
+  so captures carry no card style.
+  `--parity <report.json>` runs the information-parity proof of AAT-AREQ4 on the
+  recording and writes its per-fact report (`facts`: kind, text, `native`,
+  `ours`, `omitted`; and the counts), which the stories show beside the
+  captures.
+- _Observed:_ a test that a second resolution of the same capture runs
+  nothing; that editing the key script, the theme file or naming another `ah`
+  changes the key; that a step whose expected text is missing fails the
+  capture naming the step; and a story smoke test that renders every step of
+  the default script in each TUI theme.
+
+#### WTA-AREQ16: Terminal sessions play back over time, one story per scenario, with a UI picker
+
+☐ Proposed (operator, 2026-12-07): "I would prefer something that also
+shows me how the session evolves over time. An asciinema recording would be
+good. [...] we can add one more picker here allowing me to choose between
+native TUI of each third-party agent (in interactive and non-interactive
+modes) and the agent harbor TUI. One story per scenario file perhaps." And:
+"You can cover all of the third-party agents that we support and can drive
+throught the proxy. You also need to demonstrate close to parity in terms of
+what is being displayed in the agent harbor TUI when instantiated to drive
+the different third-party agents."
+
+- **Stories.** `TUI/Sessions/<agent>/<scenario>`: one story per recordable
+  scenario file (WTA-AREQ13's list), for every third-party agent the
+  recorder can drive through the LLM proxy. A scenario that is not recorded
+  yet still has its story, which names the recipe that records it.
+- **UI picker** (toolbar, `tuiUi`):
+  - `native` — the agent's own TUI in interactive mode: the recording's
+    `terminal.cast`;
+  - `native-print` — the agent's non-interactive mode (`claude --print`,
+    `codex exec`, and each agent's equivalent): a recording of the same
+    scenario with the agent launched non-interactively;
+  - `ah-activity` and `ah-native` — the Agent Harbor TUI replaying the
+    recording in real time (`ah agent replay --viewer --ui activity|native`
+    in a PTY, WTA-AREQ15's capture without `--frozen`), with the key
+    script's keys sent at their times, written as an asciicast v2.
+    The TUI theme and terminal palette pickers of WTA-AREQ15 apply
+    to the Agent Harbor casts; the palette also to the native ones.
+- **Native casts.** The `native` cast of an agent is its own TUI recorded
+  in real time at 120x40: `scripts/record-native-casts.sh` runs the
+  scenario through the native-TUI runner (the test `native_cast`) under
+  `ah agent record`, types the scenario's inputs at their times, lets each
+  turn end and quits the agent; `scripts/ahr-to-asciicast.py` then writes
+  every PTY chunk at its own timestamp, with nothing merged, dropped or
+  compressed, so spinners and animations play as drawn. A second cast,
+  `<agent>-idle.cast`, holds the idle TUI and then the first input typed a
+  key at a time, not submitted. With `--storybook` the script writes both
+  gzipped into `webui/app/src/stories/tui/native-casts/`, the casts the
+  stories play, and refuses a cast over the 1 MB limit on added files.
+  - The scenario is the agent's `<agent>_all_events`, else one it already
+    runs: `e2e/file_edits.yaml` for MiniMax Code and Antigravity.
+  - Crush has no adapter and no runner support: the direct PTY driver
+    `scripts/native-cast-crush.py` records it, with
+    `e2e/crush_native_tui.yaml` naming Crush's own tools (`view`, `bash`,
+    `write`, `edit`). Its small model, which writes the session title, is
+    pointed at a second proxy (`e2e/crush_title.yaml`), so the title
+    request never takes a scripted turn.
+  - Only the scenario proxy answers: placeholder keys, a scratch HOME and
+    workspace, the provider and enclosing-session variables unset. No
+    provider account is used, and a cast holds no home path, user or host
+    name, or key.
+- **Player.** Plays the cast at its recorded pace: play/pause, a scrubber,
+  speed (0.5×–8×), idle gaps capped at 2 s, a mark on the scrubber for each
+  key-script step and each session event, and the current time. Seeking
+  draws the screen as it was at that time. The screen is xterm.js at the
+  cast's size.
+- **Readable back.** `scripts/cast-frames.mjs <cast> --at <t,...> | --every
+<s> --out <dir>` renders a cast at given times to PNG and to screen text,
+  so a review (human or agent) can study layouts and animation frame by
+  frame.
+- **Parity across agents.** For every agent and scenario, the information-
+  parity proof of
+  [Agent-Activity-TUI-PRD.md → AAT-AREQ4](Agent-Activity-TUI-PRD.md)
+  runs in both directions (facts from the session events found on both
+  screens; every significant line the native TUI drew found in the Agent
+  Harbor TUI), and its report is shown beside the story: coverage per
+  direction and the lines and facts not shown, each listed with its reason.
+- **Readability.** A test computes the contrast of every drawn cell of every
+  Agent Harbor cast (each TUI theme, the `terminal` themes
+  under each terminal palette) and fails below WCAG 4.5:1 for body text and
+  3:1 for secondary text.
+- _Observed:_ a story per recordable scenario; seeking to a time draws the
+  same screen as playing up to it; the parity report and the contrast test
+  for each agent.
 
 ## Storybook Testing Layer
 
