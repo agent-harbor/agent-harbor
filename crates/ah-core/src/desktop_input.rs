@@ -16,6 +16,8 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod scope;
+
 /// The caller is not one the daemon will act for (another user, an unattested
 /// peer, a sandboxed caller without a capability for this session, a caller
 /// whose consent was declined, or a verb its capability does not allow).
@@ -465,7 +467,39 @@ impl DesktopOp {
         self.class() == DesktopClass::Input
     }
 
-    /// The application the verb targets, when it names one.
+    /// The accessibility session an accessibility verb names (`action`,
+    /// `focus` and the tree verbs), with the WebDriver endpoint it asks for.
+    /// Under a capability the endpoint is bound at the mint
+    /// ([`scope::CapabilityScope`]); the request's string is checked against
+    /// it and never used in its place.
+    pub fn target(&self) -> Option<&Target> {
+        match self {
+            DesktopOp::Action { target, .. }
+            | DesktopOp::Focus { target, .. }
+            | DesktopOp::Tree { target, .. } => Some(target),
+            DesktopOp::Click { .. }
+            | DesktopOp::Type { .. }
+            | DesktopOp::Key { .. }
+            | DesktopOp::Scroll { .. }
+            | DesktopOp::Drag { .. }
+            | DesktopOp::FocusWindow { .. }
+            | DesktopOp::Windows { .. }
+            | DesktopOp::ListApps
+            | DesktopOp::Screenshot { .. }
+            | DesktopOp::Record { .. }
+            | DesktopOp::Ocr { .. }
+            | DesktopOp::StopAll
+            | DesktopOp::Resume => None,
+        }
+    }
+
+    /// The application the request *says* the verb targets, when it names one.
+    ///
+    /// This is the caller's claim, not a fact about the desktop, and the daemon
+    /// must not authorize on it: a capability's application scope is decided
+    /// on the application the OS reports for the target
+    /// ([`scope::CapabilityScope::admit`]), which refuses a claim the OS
+    /// contradicts.
     pub fn app(&self) -> Option<&str> {
         match self {
             DesktopOp::Click { app, .. }

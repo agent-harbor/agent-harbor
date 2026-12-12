@@ -658,6 +658,113 @@ this is the security boundary):
    icon takes an "automating" badge) and a request that moves the pointer or
    types raises a throttled notification on the first event after 30 s idle.
 
+**Application scope enforcement.** The target applications a capability names
+(item 3) bind only if the daemon decides them from what the OS reports, for
+every verb, and binds the other things a request could point the daemon at. The
+policy is one module, `ah_core::desktop_input::scope`; the daemon applies it to
+every request presented with a capability. The user's own attested client
+(item 2) is the operator and is not scoped.
+
+_Status (#515):_ the policy module, its guard and its tests are in `ah-core`.
+The daemon's wiring (`ah-server`: mint through the guard, resolve, admit, act
+within the admission) and the native backend (`ah-cli`) are pending. Until
+they land, the daemon still decides on the request's `app`, and the defect is
+latent only because nothing mints an agent capability in production (consent
+is `DenyConsent`).
+
+1. **The OS-reported target, never a caller-supplied name.** A scope names
+   applications by their platform application id: the macOS bundle identifier,
+   the Linux desktop application id, or the Windows AppUserModelID. Ids are
+   compared exactly. A mint naming anything else is refused: a pattern, a
+   display name with a space, or an empty or over-long id. Immediately before
+   acting, the daemon's backend reads from the OS which processes the request
+   would reach, with each process's pid and the application id the OS reports
+   for it:
+   - for `click` and `scroll`, the owner of the topmost window under the point,
+     and for `drag`, under both ends;
+   - for `type` and `key`, the application holding keyboard focus;
+   - for `action`, `focus` and the tree verbs, the application that owns the
+     accessibility tree;
+   - for `focus-window`, the owner of the window;
+   - for the listings and captures, the running applications.
+
+   A request is admitted only if every process it reaches belongs to an
+   application in the scope. The request's `app` field is a claim. When present,
+   it must equal the application id the OS reports for every target, whether or
+   not the capability is scoped; otherwise the request is refused with
+   `not-authorized`. A target the OS names no owner for is refused when there is
+   a scope or a claim to check it against.
+2. **Every verb.** Input, capture and query verbs all go through this one
+   decision. The table that assigns each verb its targets has no default case,
+   so a verb added to the vocabulary does not build until it is classified. The
+   kill switch is never reached through a capability.
+   - Under a scope, `windows` and `list-apps` return only the entries of
+     admitted processes.
+   - `screenshot`, `record` and `ocr` capture only the windows of admitted
+     processes: a window capture (`screencapture -l`, or ScreenCaptureKit's
+     application filter), never the screen or a region. A request naming a
+     region is refused under a scope, and a backend that cannot restrict a
+     capture refuses it.
+3. **Delivery bound to the decision.** The backend delivers input to the
+   admitted process (`CGEventPostToPid` on macOS), not to whatever window is
+   under the pointer or focused when the event lands. Where a platform cannot
+   address a process, the backend reads the target again immediately before
+   posting and refuses if it changed.
+4. **Capture output in a capability-scoped directory.** An agent's capture is
+   written only as a file directly inside its capability's capture directory.
+   - **The directory.** The mint fixes it as
+     `<daemon state>/desktop-captures/<capability id>/`, where the capability
+     id is derived from the token's digest, never the token. The daemon creates
+     it with mode `0700` before the first capture. The agent's sandbox may read
+     it, never write it.
+   - **The file name.** The request may name the file, as a bare name or as an
+     absolute path whose parent is that directory. Any other path, a nested
+     path, `..`, a `:` (a Windows drive prefix or an NTFS stream) or a name
+     over 255 bytes is refused. With no name, the daemon picks a fresh one.
+   - **How it is written.** The capture is made at a staging path private to
+     the daemon, on the same file system, and is then linked into place with
+     `link(2)`. That call neither follows nor replaces anything already at the
+     name, so a link planted there is refused. For an agent, the daemon never
+     deletes a file at the output path and never creates directories.
+5. **The accessibility endpoint is bound by the capability.** At the mint, a
+   capability is bound to the accessibility (WebDriver) endpoint of its session,
+   by default `http://127.0.0.1:4723`. Only `http://127.0.0.1:<port>` and
+   `http://[::1]:<port>` are accepted: a host name, any other address, a path or
+   user info is refused.
+   - A request naming any other endpoint is refused.
+   - A request naming a recorded automation session (`--session`) is refused:
+     a session is reached at the endpoint its registry entry records, which
+     the policy cannot see.
+   - The backend uses the capability's canonical endpoint, never the request's
+     string, both to connect and to start an Appium server for `--new`. For an
+     agent it never looks a session up in the registry, named or default.
+   - These checks, and those of point 4 and the region rule, need only the
+     request. The daemon applies them before it asks the OS anything, because
+     resolving an accessibility verb contacts its endpoint.
+6. **No enforcement, no mint.** The daemon mints an agent capability only if
+   its desktop backend declares scope enforcement at exactly the policy's
+   version (`SCOPE_ENFORCEMENT_VERSION`, now 1). This means it resolves
+   targets as in point 1 and applies each admission as in points 2 to 5.
+   - A backend built without enforcement declares no version, so every mint is
+     refused: the build fails closed.
+   - A backend declares its version as a literal in its own code, never by
+     naming the policy's constant, which would follow every bump untaught.
+   - The scope a capability holds can only be constructed through this guard.
+   - The version is bumped whenever the policy needs something new from a
+     backend, such as a new verb, a new kind of target or a new field to apply.
+     A backend that has not been taught the change then stops minting instead
+     of acting unchecked.
+7. **Audit.** The audit line names the application ids the OS reported for the
+   target, not the claim.
+
+Two limits remain outside this policy:
+- An application id is what the application declares: a re-signed copy of
+  one application can declare another's bundle identifier. Pinning the
+  code-signing identity is an open decision.
+- The policy binds what the daemon does. An agent whose sandbox reaches the
+  accessibility endpoint itself bypasses the daemon, so the agent sandbox must
+  deny that loopback port, as it denies the daemon's REST port.
+
 **Lifecycle.** A desktop request to a stopped daemon starts it (auto-start; on
 macOS through launchd as above), waits for readiness, then retries once. The
 grant belongs to the code identity, so the identity must survive upgrades: the
@@ -733,6 +840,19 @@ identity, and is kept only as the fallback of M7.
   capability refused; unattested peer refused; per-session consent required and
   remembered per session only; rate limit and burst; kill switch refuses and
   `stop-all` revokes; audit lines hold lengths and no typed text.
+- _Application scope:_ each case below is refused:
+  - a request whose claimed application differs from the OS-reported target;
+  - every input verb aimed at a window of an application outside the scope,
+    and a drag with either end outside it;
+  - a tree read of an out-of-scope application;
+  - a listing or capture when no application in the scope is running (an
+    admitted one is restricted to the scope's processes);
+  - a capture to any path outside the capability's capture directory, and a
+    region capture under a scope;
+  - a link planted at the admitted capture name, which is not followed;
+  - a request naming another endpoint or a recorded session;
+  - a mint against a backend that declares no scope enforcement, or another
+    version than the policy's.
 - _Upgrade identity, as far as testable:_ the activation execs the bundle's own
   daemon binary in place, keeping the pid and its listening sockets (no client
   refused across the exec), refuses an activation-store or Nix store binary with
