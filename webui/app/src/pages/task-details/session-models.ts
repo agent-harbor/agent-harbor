@@ -23,6 +23,7 @@ import { createSignal, type Accessor } from 'solid-js';
 
 import type { SessionUsageSummary } from '@agent-harbor/rest-client';
 import { formatMicroUsd } from '@agent-harbor/webui-shared/viewmodel/status-chips-vm';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 
 /**
  * One model an agent software can run, by its id: the views name it through
@@ -136,7 +137,14 @@ export function createModelSwitchVM(
       }
       return read;
     } catch (cause) {
-      setError(`The models could not be read: ${message(cause)}`);
+      const reason = message(cause);
+      setError(
+        format(
+          t({
+            comment: 'reason says why the models could not be read',
+          })`The models could not be read: ${reason}`,
+        ),
+      );
       return undefined;
     }
   };

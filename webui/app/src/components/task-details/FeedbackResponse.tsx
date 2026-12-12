@@ -3,6 +3,7 @@
 
 import { Present } from '@agent-harbor/webui-shared/components/common/Present';
 import { Component, Index, Show, For, createMemo, createSignal } from 'solid-js';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 import {
   FeedbackAnnotationVM,
   appendAnnotationsToResponse,
@@ -76,39 +77,59 @@ const AnnotationPanel: Component<{ annotation: AnnotationContext }> = props => {
     <div class="mt-3 rounded-md border border-bdr p-2" data-testid="feedback-annotation-panel">
       <AnnotationTools annotation={props.annotation} />
       <Show when={items().length > 0}>
-        <ol class="mt-2 space-y-1 pl-0" data-testid="feedback-annotation-list">
+        <ol class="mt-2 space-y-1 ps-0" data-testid="feedback-annotation-list">
           <Index each={items()}>
-            {(item, index) => (
-              <li
-                class="flex list-none items-center gap-2 text-xs text-secondary"
-                data-testid="feedback-annotation-item"
-                data-kind={item().mark.kind}
-              >
-                <span class="shrink-0">
-                  {index + 1}. {MARK_LABELS[item().mark.kind]} on {item().attachmentId}
-                </span>
-                <input
-                  type="text"
-                  value={item().comment ?? ''}
-                  onInput={event =>
-                    props.annotation.vm.setComment(index, event.currentTarget.value)
-                  }
-                  placeholder="Comment on this mark"
-                  aria-label={`Comment on mark ${index + 1}`}
-                  data-testid="feedback-annotation-comment"
-                  class="h-7 min-w-0 flex-1 rounded border border-bdr-interactive bg-surface-input px-2 text-primary focus-ring"
-                />
-                <button
-                  type="button"
-                  onClick={() => props.annotation.vm.remove(index)}
-                  aria-label={`Remove mark ${index + 1}`}
-                  data-testid="feedback-annotation-remove"
-                  class="btn btn-ghost btn-sm"
+            {(item, index) => {
+              const number = index + 1;
+              const markLine = () => {
+                const mark = format(MARK_LABELS[item().mark.kind]);
+                const attachment = item().attachmentId;
+                return format(
+                  t({
+                    comment:
+                      'One annotation in the marks list; number is its position, mark its kind (e.g. Box), attachment the attachment id',
+                  })`${number}. ${mark} on ${attachment}`,
+                );
+              };
+              return (
+                <li
+                  class="flex list-none items-center gap-2 text-xs text-secondary"
+                  data-testid="feedback-annotation-item"
+                  data-kind={item().mark.kind}
                 >
-                  Remove
-                </button>
-              </li>
-            )}
+                  <span class="shrink-0">{markLine()}</span>
+                  <input
+                    type="text"
+                    value={item().comment ?? ''}
+                    onInput={event =>
+                      props.annotation.vm.setComment(index, event.currentTarget.value)
+                    }
+                    placeholder={format(t`Comment on this mark`)}
+                    aria-label={format(
+                      t({
+                        comment: "number is the mark's position in the list",
+                      })`Comment on mark ${number}`,
+                    )}
+                    dir="auto"
+                    data-testid="feedback-annotation-comment"
+                    class="h-7 min-w-0 flex-1 rounded border border-bdr-interactive bg-surface-input px-2 text-primary focus-ring"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => props.annotation.vm.remove(index)}
+                    aria-label={format(
+                      t({
+                        comment: "number is the mark's position in the list",
+                      })`Remove mark ${number}`,
+                    )}
+                    data-testid="feedback-annotation-remove"
+                    class="btn btn-ghost btn-sm"
+                  >
+                    {format(t`Remove`)}
+                  </button>
+                </li>
+              );
+            }}
           </Index>
         </ol>
       </Show>
@@ -130,7 +151,7 @@ const MockupDisclaimerBanner: Component<{
 }> = props => (
   <div
     role="note"
-    aria-label="Mockup disclaimer"
+    aria-label={format(t`Mockup disclaimer`)}
     data-testid="mockup-disclaimer"
     data-attachment-id={props.attachmentId}
     class="mb-2 max-w-[72ch] rounded-md border-2 border-status-warning bg-status-warning/10 px-3 py-2 text-sm text-primary"
@@ -145,6 +166,7 @@ const MockupDisclaimerBanner: Component<{
  * pages and the agent's form (Agent-Feedback.md § WebUI presentation).
  */
 const FullScreenButton: Component<{
+  /** The button's accessible name, a whole phrase ("View the image full screen"). */
   label: string;
   onClick: () => void;
   testId?: string;
@@ -153,13 +175,32 @@ const FullScreenButton: Component<{
   <button
     type="button"
     class="mt-1 inline-flex min-h-6 cursor-pointer items-center gap-1 rounded px-1.5 text-xs text-brand hover:bg-surface-hover focus-ring"
-    aria-label={`View ${props.label} full screen`}
+    aria-label={props.label}
     data-testid={props.testId ?? 'feedback-attachment-fullscreen'}
     onClick={() => props.onClick()}
   >
-    <span aria-hidden="true">⤢</span> {props.text ?? 'Full screen'}
+    <span aria-hidden="true">⤢</span> {props.text ?? format(t`Full screen`)}
   </button>
 );
+
+/** The full-screen button's accessible name for an attachment. */
+const fullScreenLabel = (attachment: FeedbackAttachment): string => {
+  const caption = attachment.caption;
+  if (caption !== undefined)
+    return format(
+      t({
+        comment: "caption is the attachment's caption, written by the agent",
+      })`View ${caption} full screen`,
+    );
+  switch (attachment.type) {
+    case 'image':
+      return format(t`View the image full screen`);
+    case 'video':
+      return format(t`View the video full screen`);
+    case 'url':
+      return format(t`View the page full screen`);
+  }
+};
 
 const AttachmentList: Component<{
   attachments?: FeedbackAttachment[] | undefined;
@@ -217,6 +258,7 @@ const AttachmentList: Component<{
                 target="_blank"
                 rel="noopener noreferrer"
                 class="break-all text-sm text-brand hover:underline"
+                dir="auto"
               >
                 {attachment.caption ?? attachment.src}
               </a>
@@ -225,17 +267,16 @@ const AttachmentList: Component<{
               {open => (
                 <div>
                   <FullScreenButton
-                    label={
-                      attachment.caption ??
-                      `the ${attachment.type === 'url' ? 'page' : attachment.type}`
-                    }
+                    label={fullScreenLabel(attachment)}
                     onClick={() => open()(attachment)}
                   />
                 </div>
               )}
             </Show>
             <Show when={attachment.caption && attachment.type !== 'url'}>
-              <figcaption class="mt-1 text-xs text-secondary">{attachment.caption}</figcaption>
+              <figcaption class="mt-1 text-xs text-secondary" dir="auto">
+                {attachment.caption}
+              </figcaption>
             </Show>
           </figure>
         )}
@@ -381,7 +422,14 @@ export const FeedbackResponse: Component<FeedbackResponseProps> = props => {
             role="alert"
             data-testid="mockup-disclaimer-refusal"
           >
-            This request cannot be shown: {disclaimerRefusal()}
+            {(() => {
+              const reason = disclaimerRefusal() ?? '';
+              return format(
+                t({
+                  comment: 'A feedback request refused before it is shown; reason says why',
+                })`This request cannot be shown: ${reason}`,
+              );
+            })()}
           </p>
         }
       >
@@ -411,7 +459,14 @@ export const FeedbackResponse: Component<FeedbackResponseProps> = props => {
                   feedbackId={props.feedbackId}
                   taskId={props.taskId}
                   context={props.context}
-                  title={`Feedback form ${props.feedbackId}, full screen`}
+                  title={(() => {
+                    const id = props.feedbackId;
+                    return format(
+                      t({
+                        comment: "Title of the agent's form frame; id is the feedback request id",
+                      })`Feedback form ${id}, full screen`,
+                    );
+                  })()}
                   onSubmit={respond}
                   onCancel={() => {
                     setFullScreen(null);
@@ -446,13 +501,20 @@ export const FeedbackResponse: Component<FeedbackResponseProps> = props => {
                 feedbackId={props.feedbackId}
                 taskId={props.taskId}
                 context={props.context}
-                title={`Feedback form ${props.feedbackId}`}
+                title={(() => {
+                  const id = props.feedbackId;
+                  return format(
+                    t({
+                      comment: "Title of the agent's form frame; id is the feedback request id",
+                    })`Feedback form ${id}`,
+                  );
+                })()}
                 onSubmit={respond}
                 onCancel={() => props.onCancel?.()}
                 testId="feedback-form-frame"
               />
               <FullScreenButton
-                label="the agent's form"
+                label={format(t`View the agent's form full screen`)}
                 onClick={openFormFullScreen}
                 testId="feedback-form-fullscreen"
               />
@@ -467,8 +529,14 @@ export const FeedbackResponse: Component<FeedbackResponseProps> = props => {
               when={result().ok && relatedReady()}
               fallback={
                 <p class="mt-2 text-sm text-status-error" role="alert">
-                  These questions cannot be shown:{' '}
-                  {(result() as { ok: false; error: string }).error}
+                  {(() => {
+                    const reason = (result() as { ok: false; error: string }).error;
+                    return format(
+                      t({
+                        comment: 'A related-options request that does not resolve; reason says why',
+                      })`These questions cannot be shown: ${reason}`,
+                    );
+                  })()}
                 </p>
               }
             >
@@ -492,10 +560,10 @@ export const FeedbackResponse: Component<FeedbackResponseProps> = props => {
             {/* A variant comparison: the candidates side by side, full screen. */}
             <Show when={candidates().length >= 2}>
               <FullScreenButton
-                label="the candidates side by side"
+                label={format(t`View the candidates side by side full screen`)}
                 onClick={() => setFullScreen({ index: 0, sideBySide: true })}
                 testId="feedback-compare-side-by-side"
-                text="Compare side by side"
+                text={format(t`Compare side by side`)}
               />
             </Show>
             <For each={props.options}>
@@ -509,11 +577,14 @@ export const FeedbackResponse: Component<FeedbackResponseProps> = props => {
                       checked={selectedOption() === opt.id}
                       onChange={() => setSelectedOption(opt.id)}
                     />
-                    {opt.label}
+                    <span dir="auto">{opt.label}</span>
                   </label>
                   <Show when={opt.description}>
                     {description => (
-                      <p class="mb-0 ml-6 mt-0.5 max-w-[72ch] text-[13px] text-secondary">
+                      <p
+                        class="mb-0 ms-6 mt-0.5 max-w-[72ch] text-[13px] text-secondary"
+                        dir="auto"
+                      >
                         <Description
                           text={description()}
                           linkify={props.linkify}
@@ -522,7 +593,7 @@ export const FeedbackResponse: Component<FeedbackResponseProps> = props => {
                       </p>
                     )}
                   </Show>
-                  <div class="ml-6">
+                  <div class="ms-6">
                     <AttachmentList
                       attachments={opt.attachments}
                       contentUrl={props.contentUrl}
@@ -543,13 +614,14 @@ export const FeedbackResponse: Component<FeedbackResponseProps> = props => {
               for={`feedback-answer-${props.feedbackId}`}
               class="mb-1 block text-xs font-medium text-secondary"
             >
-              Your answer
+              {format(t`Your answer`)}
             </label>
             <ComposerTextarea
               id={`feedback-answer-${props.feedbackId}`}
               value={textResponse()}
               onInput={e => setTextResponse(e.currentTarget.value)}
-              placeholder="Type your answer…"
+              placeholder={format(t`Type your answer…`)}
+              dir="auto"
               class="block w-full rounded-md border border-bdr-interactive bg-surface-input p-2 font-[inherit] text-sm text-primary placeholder:text-muted focus-ring"
               data-testid="feedback-response-textarea"
             />
@@ -565,10 +637,10 @@ export const FeedbackResponse: Component<FeedbackResponseProps> = props => {
         >
           <Show when={feedbackType() === 'confirmation'}>
             <button type="button" class="btn btn-secondary" onClick={() => handleConfirm(false)}>
-              Reject
+              {format(t`Reject`)}
             </button>
             <button type="button" class="btn btn-primary" onClick={() => handleConfirm(true)}>
-              Approve
+              {format(t`Approve`)}
             </button>
           </Show>
           <Show when={feedbackType() === 'options' && !related()}>
@@ -579,7 +651,7 @@ export const FeedbackResponse: Component<FeedbackResponseProps> = props => {
               disabled={!selectedOption()}
               data-testid="feedback-response-submit"
             >
-              Submit
+              {format(t`Submit`)}
             </button>
           </Show>
           {/* Submit stays available while a choice was just cleared: the
@@ -592,7 +664,7 @@ export const FeedbackResponse: Component<FeedbackResponseProps> = props => {
               disabled={!relatedReady() || relatedSelection().chosen.length === 0}
               data-testid="feedback-response-submit"
             >
-              Submit
+              {format(t`Submit`)}
             </button>
           </Show>
           <Show when={feedbackType() === 'question'}>
@@ -603,7 +675,7 @@ export const FeedbackResponse: Component<FeedbackResponseProps> = props => {
               disabled={!textResponse()}
               data-testid="feedback-response-submit"
             >
-              Submit
+              {format(t`Submit`)}
             </button>
           </Show>
           <Show when={feedbackType() === 'information'}>
@@ -612,7 +684,7 @@ export const FeedbackResponse: Component<FeedbackResponseProps> = props => {
               class="btn btn-primary"
               onClick={() => respond({ acknowledged: true })}
             >
-              Acknowledge
+              {format(t`Acknowledge`)}
             </button>
           </Show>
         </div>

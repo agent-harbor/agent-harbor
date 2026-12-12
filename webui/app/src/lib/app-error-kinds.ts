@@ -20,6 +20,8 @@
  * Everything else is `unknown` and must keep reporting itself verbatim.
  */
 
+import { format, t } from '@agent-harbor/webui-shared/l10n';
+
 import { isUnauthorizedError } from './auth-redirect';
 
 /** What the application error boundary is looking at. */
@@ -90,7 +92,7 @@ export function describeAppError(error: unknown): string {
   }
   if (error === undefined || error === null || error instanceof Error) {
     // `String(new Error(''))` is the word "Error", which explains nothing.
-    return 'An unknown error occurred.';
+    return format(t`An unknown error occurred.`);
   }
   return String(error);
 }

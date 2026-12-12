@@ -50,6 +50,8 @@ import {
 import type { ExecutorCpu } from '@agent-harbor/webui-shared/lib/fleet-summary/cpu-profile';
 import type { CpuStat } from '@agent-harbor/webui-shared/lib/fleet-summary/cpu-series';
 
+import { format, t } from '@agent-harbor/webui-shared/l10n';
+
 import { useInbox } from '../../contexts/InboxContext';
 import { usePlatform } from '../../contexts/PlatformContext';
 import { readExecutorSummary, type ExecutorSummaryService } from '../../services/executor-summary';
@@ -84,8 +86,18 @@ async function readJson<T>(
     if (notServed(response.status) || response.status === 401 || response.status === 403) {
       return { state: 'unavailable', gap };
     }
-    if (!response.ok)
-      return { state: 'error', message: `GET ${path} failed with ${response.status}` };
+    if (!response.ok) {
+      // Shown under the read's "could not be read" state (FleetDialog's Unavailable).
+      const status = response.status;
+      return {
+        state: 'error',
+        message: format(
+          t({
+            comment: '{$path} is an API path, {$status} an HTTP status code',
+          })`GET ${path} failed with ${status}`,
+        ),
+      };
+    }
     const value = accept(await response.json());
     // A body without the specified shape is a server that does not serve it yet.
     return value === null

@@ -10,6 +10,8 @@
 
 import { Show, type JSX } from 'solid-js';
 
+import { format, t } from '@agent-harbor/webui-shared/l10n';
+
 import type { NewNotePageVM } from './new-note-page-vm';
 
 export function NewNotePageView(props: { vm: NewNotePageVM }): JSX.Element {
@@ -20,7 +22,7 @@ export function NewNotePageView(props: { vm: NewNotePageVM }): JSX.Element {
       data-testid="new-note-page"
       data-state={vm.state()}
     >
-      <h1 class="text-lg font-semibold">Voice note</h1>
+      <h1 class="text-lg font-semibold">{format(t`Voice note`)}</h1>
       <button
         type="button"
         class="flex h-40 w-40 items-center justify-center rounded-full text-xl font-semibold shadow-lg"
@@ -30,7 +32,9 @@ export function NewNotePageView(props: { vm: NewNotePageVM }): JSX.Element {
         disabled={vm.state() === 'saving'}
         onClick={() => vm.toggle()}
       >
-        {vm.recording() ? 'Stop' : 'Record'}
+        {vm.recording()
+          ? format(t({ ctx: 'stop recording' })`Stop`)
+          : format(t({ ctx: 'verb' })`Record`)}
       </button>
       <Show when={vm.recording()}>
         <div class="flex flex-col items-center gap-2">
@@ -40,7 +44,7 @@ export function NewNotePageView(props: { vm: NewNotePageVM }): JSX.Element {
           <div
             class="h-2 w-48 overflow-hidden rounded bg-surface-inset"
             role="meter"
-            aria-label="Microphone level"
+            aria-label={format(t`Microphone level`)}
             aria-valuemin={0}
             aria-valuemax={1}
             aria-valuenow={vm.level()}
@@ -56,14 +60,20 @@ export function NewNotePageView(props: { vm: NewNotePageVM }): JSX.Element {
       </Show>
       <Show when={vm.state() === 'noted'}>
         <p class="text-2xl font-semibold" role="status" data-testid="new-note-noted">
-          Noted
+          {format(t({ comment: 'Shown once a voice note is safely queued' })`Noted`)}
         </p>
       </Show>
       <Show when={vm.saveError()}>
         {reason => (
           <p class="text-sm text-red-600" role="alert" data-testid="new-note-unsaved">
-            The note was not saved on this phone ({reason()}). It is kept while this page stays open
-            and uploads when the network returns.
+            {(() => {
+              const detail = reason();
+              return format(
+                t({
+                  comment: 'detail is the storage error the browser reported',
+                })`The note was not saved on this phone (${detail}). It is kept while this page stays open and uploads when the network returns.`,
+              );
+            })()}
           </p>
         )}
       </Show>
@@ -77,7 +87,14 @@ export function NewNotePageView(props: { vm: NewNotePageVM }): JSX.Element {
       <Show when={vm.error()}>
         {message => (
           <p class="text-sm text-red-600" role="alert" data-testid="new-note-error">
-            The microphone could not be opened: {message()}
+            {(() => {
+              const detail = message();
+              return format(
+                t({
+                  comment: 'detail is the error the browser reported',
+                })`The microphone could not be opened: ${detail}`,
+              );
+            })()}
           </p>
         )}
       </Show>

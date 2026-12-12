@@ -18,6 +18,7 @@
  */
 
 import { createSignal, For, Show } from 'solid-js';
+import { format, t, tn, type Msg } from '@agent-harbor/webui-shared/l10n';
 import {
   approveConfirmation,
   decideProposal,
@@ -33,6 +34,13 @@ const STATUS_CLASS: Record<ProposalCard['status'], string> = {
   pending: 'bg-status-waiting-bg text-status-waiting-text',
   approved: 'bg-status-success-bg text-status-success-text',
   rejected: 'bg-status-error-bg text-status-error-text',
+};
+
+/** A proposal's decision state in words: the status chip and the queue's filter. */
+export const PROPOSAL_STATUS_LABEL: Record<ProposalCard['status'], Msg> = {
+  pending: t({ comment: "A held connector call's decision state." })`pending`,
+  approved: t({ comment: "A held connector call's decision state." })`approved`,
+  rejected: t({ comment: "A held connector call's decision state." })`rejected`,
 };
 
 const TONE_CLASS: Record<ExecutionTone, string> = {
@@ -66,7 +74,9 @@ function SpendEnvelopeView(props: { envelope: SpendEnvelopeSummary }) {
           <ul class="mt-1 space-y-0.5 text-xs" data-testid="proposal-spend-envelope">
             <For
               each={rows()}
-              fallback={<li class="text-muted">No role in the route carries an envelope.</li>}
+              fallback={
+                <li class="text-muted">{format(t`No role in the route carries an envelope.`)}</li>
+              }
             >
               {row => (
                 <li class={row.covers ? 'text-status-success-text' : 'text-status-waiting-text'}>
@@ -79,6 +89,61 @@ function SpendEnvelopeView(props: { envelope: SpendEnvelopeSummary }) {
       </Show>
     </>
   );
+}
+
+/** One escalation of the route: who was over their envelope, when, and the level it went to. */
+function escalationLine(escalation: ProposalCard['escalations'][number]): string {
+  const from = escalation.from;
+  const at = escalation.at;
+  const to = escalation.to;
+  return to === undefined
+    ? format(
+        t`${from} was over their envelope at ${at}; escalated to no level that covers the amount`,
+      )
+    : format(
+        t({
+          comment: 'The last placeholder is the role the approval escalated to.',
+        })`${from} was over their envelope at ${at}; escalated to ${to}`,
+      );
+}
+
+/** Who decided the proposal, how they proved it, when, and their note. */
+function decisionLine(decision: NonNullable<ProposalCard['decision']>): string {
+  const by = decision.by;
+  const at = decision.at;
+  const credential = decision.credential;
+  const decided =
+    credential === undefined
+      ? format(t`Decided by ${by} at ${at}`)
+      : format(
+          t({
+            comment: 'The credential is how the owner proved it, e.g. "the desktop app".',
+          })`Decided by ${by} with ${credential} at ${at}`,
+        );
+  const note = decision.note;
+  if (!note) return decided;
+  return format(
+    t({
+      comment: 'A decision line ("Decided by …") followed by the approver\'s note, quoted.',
+    })`${decided}: “${note}”`,
+  );
+}
+
+/** The execution receipt's line: the outcome, the HTTP status, the attempts, the key and the time. */
+function receiptLine(receipt: NonNullable<ProposalCard['execution']['receipt']>): string {
+  const count = receipt.attempts;
+  const key = receipt.idempotencyKey;
+  const httpStatus = receipt.httpStatus;
+  const parts = [receipt.outcome];
+  if (httpStatus !== undefined) {
+    parts.push(
+      format(t({ comment: 'The HTTP status code the connector answered.' })`HTTP ${httpStatus}`),
+    );
+  }
+  parts.push(format(tn('{$count} attempt', '{$count} attempts', { count })));
+  parts.push(format(t({ comment: "The call's idempotency key." })`key ${key}`));
+  parts.push(receipt.at);
+  return parts.join(' · ');
 }
 
 /** Which form of the decision actions is open. */
@@ -122,7 +187,16 @@ function DecisionActions(props: {
   };
 
   return (
-    <section class="mt-3 space-y-2" aria-label="Decision" data-testid="proposal-actions">
+    <section
+      class="mt-3 space-y-2"
+      aria-label={format(
+        t({
+          ctx: 'noun',
+          comment: 'The section holding the approve and reject actions.',
+        })`Decision`,
+      )}
+      data-testid="proposal-actions"
+    >
       <Show when={step() === 'choose'}>
         <div class="flex flex-wrap gap-2">
           <button
@@ -134,7 +208,7 @@ function DecisionActions(props: {
               setStep('confirm-approve');
             }}
           >
-            Approve &amp; Execute
+            {format(t`Approve & Execute`)}
           </button>
           <button
             type="button"
@@ -145,7 +219,7 @@ function DecisionActions(props: {
               setStep('reject-feedback');
             }}
           >
-            Reject with Feedback
+            {format(t`Reject with Feedback`)}
           </button>
         </div>
       </Show>
@@ -161,7 +235,7 @@ function DecisionActions(props: {
         >
           <p class="text-xs text-heading">{approveConfirmation(props.card)}</p>
           <label class="block text-[11px] text-secondary">
-            Note (optional)
+            {format(t`Note (optional)`)}
             <input
               type="text"
               class="mt-0.5 w-full rounded border border-bdr-subtle bg-surface-page px-2 py-1 text-xs text-heading focus-ring"
@@ -177,7 +251,7 @@ function DecisionActions(props: {
               disabled={busy()}
               aria-busy={busy() ? 'true' : undefined}
             >
-              {busy() ? 'Approving…' : 'Confirm Approve & Execute'}
+              {busy() ? format(t`Approving…`) : format(t`Confirm Approve & Execute`)}
             </button>
             <button
               type="button"
@@ -185,7 +259,7 @@ function DecisionActions(props: {
               disabled={busy()}
               onClick={cancel}
             >
-              Cancel
+              {format(t`Cancel`)}
             </button>
           </div>
         </form>
@@ -201,7 +275,7 @@ function DecisionActions(props: {
           }}
         >
           <label class="block text-[11px] text-secondary">
-            Feedback for the agent (required)
+            {format(t`Feedback for the agent (required)`)}
             <textarea
               class="mt-0.5 w-full rounded border border-bdr-subtle bg-surface-page px-2 py-1 text-xs text-heading focus-ring"
               rows={3}
@@ -216,7 +290,7 @@ function DecisionActions(props: {
               class="btn btn-danger btn-sm"
               disabled={busy() || feedbackError(feedback()) !== undefined}
             >
-              {busy() ? 'Rejecting…' : 'Reject'}
+              {busy() ? format(t`Rejecting…`) : format(t({ ctx: 'verb' })`Reject`)}
             </button>
             <button
               type="button"
@@ -224,7 +298,7 @@ function DecisionActions(props: {
               disabled={busy()}
               onClick={cancel}
             >
-              Cancel
+              {format(t`Cancel`)}
             </button>
           </div>
         </form>
@@ -236,6 +310,7 @@ function DecisionActions(props: {
             role="alert"
             class="text-xs text-status-error-text"
             data-testid="proposal-decision-error"
+            dir="auto"
           >
             {message()}
           </p>
@@ -264,11 +339,13 @@ export function ConnectorProposalCardView(props: {
     >
       <header class="flex flex-wrap items-start justify-between gap-2">
         <div>
-          <h4 id={titleId()} class="font-mono text-sm font-semibold text-heading">
+          <h4 id={titleId()} class="font-mono text-sm font-semibold text-heading" dir="ltr">
             {card().tool}
           </h4>
-          <p class="mt-0.5 text-xs text-secondary">{card().summary}</p>
-          <p class="mt-0.5 font-mono text-[11px] text-muted">
+          <p class="mt-0.5 text-xs text-secondary" dir="auto">
+            {card().summary}
+          </p>
+          <p class="mt-0.5 font-mono text-[11px] text-muted" dir="ltr">
             {card().extension} · {card().department} · {card().id}
           </p>
         </div>
@@ -276,7 +353,8 @@ export function ConnectorProposalCardView(props: {
           <span
             class="chip chip-brand"
             data-testid="proposal-authority"
-            title="The authority an approver must hold"
+            title={format(t`The authority an approver must hold`)}
+            dir="ltr"
           >
             {card().approvalCategory}
           </span>
@@ -284,7 +362,7 @@ export function ConnectorProposalCardView(props: {
             class={`rounded-full px-2 py-0.5 text-xs ${STATUS_CLASS[card().status]}`}
             data-testid="proposal-status"
           >
-            {card().status}
+            {format(PROPOSAL_STATUS_LABEL[card().status])}
           </span>
         </div>
       </header>
@@ -292,45 +370,58 @@ export function ConnectorProposalCardView(props: {
       <dl class="mt-3 grid gap-x-4 gap-y-1 text-xs sm:grid-cols-2">
         <Show when={card().amountUsd !== undefined}>
           <div>
-            <dt class="inline text-muted">Amount: </dt>
-            <dd class="inline font-mono text-heading" data-testid="proposal-amount">
+            <dt class="inline text-muted">{format(t`Amount:`)} </dt>
+            <dd class="inline font-mono text-heading" data-testid="proposal-amount" dir="ltr">
               {formatUsd(card().amountUsd!)}
             </dd>
           </div>
         </Show>
         <div>
-          <dt class="inline text-muted">Requesting session: </dt>
-          <dd class="inline font-mono text-heading" data-testid="proposal-session">
-            {card().sessionId ?? 'unknown'}
+          <dt class="inline text-muted">{format(t`Requesting session:`)} </dt>
+          <dd class="inline font-mono text-heading" data-testid="proposal-session" dir="ltr">
+            {card().sessionId ??
+              format(t({ comment: 'No session is recorded for the call.' })`unknown`)}
           </dd>
         </div>
         <div>
-          <dt class="inline text-muted">Held: </dt>
-          <dd class="inline font-mono text-secondary">{card().createdAt}</dd>
+          <dt class="inline text-muted">{format(t`Held:`)} </dt>
+          <dd class="inline font-mono text-secondary" dir="ltr">
+            {card().createdAt}
+          </dd>
         </div>
         <div>
-          <dt class="inline text-muted">Artifact: </dt>
-          <dd class="inline font-mono text-secondary">{card().artifactPath}</dd>
+          <dt class="inline text-muted">{format(t`Artifact:`)} </dt>
+          <dd class="inline font-mono text-secondary" dir="ltr">
+            {card().artifactPath}
+          </dd>
         </div>
       </dl>
 
-      <section class="mt-3" aria-label="API parameters">
-        <h5 class="text-xs font-semibold text-heading">API parameters (run exactly on approval)</h5>
-        <table class="mt-1 w-full table-fixed text-left font-mono text-[11px]">
+      <section class="mt-3" aria-label={format(t`API parameters`)}>
+        <h5 class="text-xs font-semibold text-heading">
+          {format(t`API parameters (run exactly on approval)`)}
+        </h5>
+        <table class="mt-1 w-full table-fixed text-start font-mono text-[11px]">
           <thead class="sr-only">
             <tr>
-              <th scope="col">Parameter</th>
-              <th scope="col">Value</th>
+              <th scope="col">{format(t`Parameter`)}</th>
+              <th scope="col">{format(t`Value`)}</th>
             </tr>
           </thead>
           <tbody data-testid="proposal-arguments">
             <For each={card().arguments}>
               {row => (
                 <tr class={row.isAmount ? 'bg-status-waiting-bg' : ''}>
-                  <th scope="row" class="w-2/5 truncate py-0.5 pr-2 font-normal text-secondary">
+                  <th
+                    scope="row"
+                    class="w-2/5 truncate py-0.5 pe-2 font-normal text-secondary"
+                    dir="ltr"
+                  >
                     {row.path}
                   </th>
-                  <td class="py-0.5 break-all text-heading">{row.value}</td>
+                  <td class="py-0.5 break-all text-heading" dir="ltr">
+                    {row.value}
+                  </td>
                 </tr>
               )}
             </For>
@@ -338,46 +429,70 @@ export function ConnectorProposalCardView(props: {
         </table>
         <Show when={card().hiddenArgumentCount > 0}>
           <p class="mt-1 text-[11px] text-status-waiting-text">
-            {card().hiddenArgumentCount} more parameter(s) not shown; the artifact holds the full
-            call.
+            {(() => {
+              const count = card().hiddenArgumentCount;
+              return format(
+                tn(
+                  '{$count} more parameter not shown; the artifact holds the full call.',
+                  '{$count} more parameters not shown; the artifact holds the full call.',
+                  { count },
+                ),
+              );
+            })()}
           </p>
         </Show>
         <Show when={card().supportingDocuments.length > 0}>
           <p class="mt-1 text-[11px] text-muted">
-            Cites:{' '}
-            <span class="font-mono text-secondary">{card().supportingDocuments.join(', ')}</span>
+            {format(t({ comment: 'Followed by the supporting documents the call cites.' })`Cites:`)}{' '}
+            <span class="font-mono text-secondary" dir="ltr">
+              {card().supportingDocuments.join(', ')}
+            </span>
           </p>
         </Show>
       </section>
 
-      <section class="mt-3" aria-label="Role spend envelope">
-        <h5 class="text-xs font-semibold text-heading">Role spend envelope</h5>
+      <section class="mt-3" aria-label={format(t`Role spend envelope`)}>
+        <h5 class="text-xs font-semibold text-heading">{format(t`Role spend envelope`)}</h5>
         <SpendEnvelopeView envelope={card().spendEnvelope} />
       </section>
 
-      <section class="mt-3" aria-label="Approval route">
+      <section class="mt-3" aria-label={format(t`Approval route`)}>
         <h5 class="text-xs font-semibold text-heading">
-          Approval route{' '}
-          <span class="font-mono font-normal text-muted">({card().routeOutcome})</span>
+          {format(t`Approval route`)}{' '}
+          <span class="font-mono font-normal text-muted" dir="ltr">
+            ({card().routeOutcome})
+          </span>
         </h5>
         <ol class="mt-1 space-y-0.5 text-xs" data-testid="proposal-route">
           <For
             each={card().routeLevels}
-            fallback={<li class="text-muted">No escalation level is recorded.</li>}
+            fallback={<li class="text-muted">{format(t`No escalation level is recorded.`)}</li>}
           >
             {(level, index) => (
               <li class="text-secondary">
-                <span class="font-mono text-heading">
+                <span class="font-mono text-heading" dir="ltr">
                   {index() + 1}. {level.role}
                 </span>
                 {': '}
-                {level.people.length > 0 ? level.people.join(', ') : 'nobody holds this role'}
+                {level.people.length > 0
+                  ? level.people.join(', ')
+                  : format(t`nobody holds this role`)}
                 <Show when={level.covering.length > 0}>
-                  <span class="text-muted"> · covers the amount: {level.covering.join(', ')}</span>
+                  <span class="text-muted">
+                    {' · '}
+                    {(() => {
+                      const covering = level.covering.join(', ');
+                      return format(
+                        t({
+                          comment: 'Followed by the people at this level whose envelope covers it.',
+                        })`covers the amount: ${covering}`,
+                      );
+                    })()}
+                  </span>
                 </Show>
                 <Show when={level.notified}>
-                  <span class="ml-1 rounded bg-brand-primary/15 px-1 text-[10px] text-brand">
-                    notified
+                  <span class="ms-1 rounded bg-brand-primary/15 px-1 text-[10px] text-brand">
+                    {format(t({ comment: "A route level's approvers were notified." })`notified`)}
                   </span>
                 </Show>
               </li>
@@ -390,12 +505,7 @@ export function ConnectorProposalCardView(props: {
             data-testid="proposal-escalations"
           >
             <For each={card().escalations}>
-              {escalation => (
-                <li>
-                  {escalation.from} was over their envelope at {escalation.at}; escalated to{' '}
-                  {escalation.to ?? 'no level that covers the amount'}
-                </li>
-              )}
+              {escalation => <li>{escalationLine(escalation)}</li>}
             </For>
           </ul>
         </Show>
@@ -403,13 +513,8 @@ export function ConnectorProposalCardView(props: {
 
       <Show when={card().decision}>
         {decision => (
-          <p class="mt-3 text-xs text-secondary" data-testid="proposal-decision">
-            Decided by <span class="font-mono text-heading">{decision().by}</span>
-            <Show when={decision().credential}>
-              {credential => <span> with {credential()}</span>}
-            </Show>{' '}
-            at <span class="font-mono">{decision().at}</span>
-            <Show when={decision().note}>{note => <span>: “{note()}”</span>}</Show>
+          <p class="mt-3 text-xs text-secondary" data-testid="proposal-decision" dir="auto">
+            {decisionLine(decision())}
           </p>
         )}
       </Show>
@@ -425,34 +530,34 @@ export function ConnectorProposalCardView(props: {
         )}
       </Show>
 
-      <section class="mt-3" aria-label="Execution">
+      <section class="mt-3" aria-label={format(t`Execution`)}>
         <p class="text-xs" data-testid="proposal-execution">
-          <span class="text-muted">Execution: </span>
-          <span class={`font-mono ${TONE_CLASS[card().execution.tone]}`}>
+          <span class="text-muted">{format(t`Execution:`)} </span>
+          <span class={`font-mono ${TONE_CLASS[card().execution.tone]}`} dir="ltr">
             {card().execution.state}
           </span>
           <Show when={card().execution.retryable !== undefined}>
             <span class="text-muted">
-              {card().execution.retryable ? ' · nothing was sent' : ' · not retryable'}
+              {' · '}
+              {card().execution.retryable
+                ? format(t`nothing was sent`)
+                : format(t({ comment: 'The failed call cannot be retried.' })`not retryable`)}
             </span>
           </Show>
           <Show when={card().execution.reason}>
-            {reason => <span class="text-status-waiting-text"> · {reason()}</span>}
+            {reason => (
+              <span class="text-status-waiting-text">
+                {' · '}
+                <span dir="auto">{reason()}</span>
+              </span>
+            )}
           </Show>
         </p>
         <Show when={card().execution.receipt}>
           {receipt => (
             <div class="mt-1 rounded bg-surface-hover p-2" data-testid="proposal-receipt">
-              <p class="font-mono text-[11px] text-secondary">
-                {receipt().outcome}
-                <Show when={receipt().httpStatus !== undefined}>
-                  {' '}
-                  · HTTP {receipt().httpStatus}
-                </Show>
-                {' · '}
-                {receipt().attempts} attempt(s) · key {receipt().idempotencyKey} · {receipt().at}
-              </p>
-              <pre class="mt-1 max-h-40 overflow-auto font-mono text-[11px] text-heading">
+              <p class="font-mono text-[11px] text-secondary">{receiptLine(receipt())}</p>
+              <pre class="mt-1 max-h-40 overflow-auto font-mono text-[11px] text-heading" dir="ltr">
                 {receipt().response}
               </pre>
             </div>

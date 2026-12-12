@@ -23,6 +23,7 @@
  */
 
 import { ApiClientError } from '@agent-harbor/rest-client';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 
 /** Why the shown list may be out of date. */
 export type StaleReason =
@@ -125,23 +126,28 @@ function serverDetail(error: unknown): string | undefined {
 export function staleMessage(reason: StaleReason, error?: unknown): string {
   switch (reason) {
     case 'rate_limited':
-      return 'Too many requests. Showing the last list.';
+      return format(t`Too many requests. Showing the last list.`);
     case 'unauthorized':
-      return 'Signed out. Showing the last list.';
+      return format(t`Signed out. Showing the last list.`);
     case 'step_up':
-      return 'Confirm it is you to refresh this list. Showing the last list.';
+      return format(t`Confirm it is you to refresh this list. Showing the last list.`);
     case 'forbidden':
-      return 'Not allowed to refresh this list. Showing the last list.';
+      return format(t`Not allowed to refresh this list. Showing the last list.`);
     case 'network':
-      return 'Offline. Showing the last list.';
+      return format(t`Offline. Showing the last list.`);
     case 'server': {
       const detail = serverDetail(error);
       return detail
-        ? `The server says: ${detail} Showing the last list.`
-        : 'The server did not answer. Showing the last list.';
+        ? format(
+            t({
+              comment:
+                "The placeholder is the server's own reason, verbatim, ending in its own punctuation.",
+            })`The server says: ${detail} Showing the last list.`,
+          )
+        : format(t`The server did not answer. Showing the last list.`);
     }
     default:
-      return 'Could not refresh. Showing the last list.';
+      return format(t`Could not refresh. Showing the last list.`);
   }
 }
 

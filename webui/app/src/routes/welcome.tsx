@@ -12,6 +12,8 @@
 import { Title } from '@solidjs/meta';
 import { useNavigate, useSearchParams } from '@solidjs/router';
 
+import { format, t } from '@agent-harbor/webui-shared/l10n';
+
 import { resyncAccountTheme, useTheme } from '~/contexts/ThemeContext';
 import { WelcomePageView } from '~/pages/welcome/WelcomePageView';
 import { createWelcomePageVM } from '~/pages/welcome/welcome-page-vm';
@@ -28,7 +30,13 @@ export default function WelcomeRoute() {
   });
   return (
     <>
-      <Title>Choose a theme - Agent Harbor</Title>
+      <Title>
+        {format(
+          t({
+            comment: 'The browser tab title of the theme step of onboarding.',
+          })`Choose a theme - Agent Harbor`,
+        )}
+      </Title>
       <WelcomePageView vm={vm} />
     </>
   );
