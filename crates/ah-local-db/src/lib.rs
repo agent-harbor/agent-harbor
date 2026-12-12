@@ -58,6 +58,7 @@ pub mod executor_policy;
 pub mod executor_session_routes;
 pub mod executor_team_authorizations;
 pub mod extension_owner_grants;
+pub mod fleet_remedies;
 pub mod fork_sessions;
 pub mod group_commit;
 pub mod history;
@@ -95,6 +96,7 @@ pub mod safety_action_store;
 pub mod scheduled_tasks;
 pub mod schema;
 pub mod secret_file;
+pub mod session_connector_records;
 pub mod session_delivery_operations;
 pub mod session_events;
 pub mod session_fence;
@@ -443,6 +445,11 @@ pub use pending_drafts::{
 pub use approval_front_ends::{
     ApprovalFrontEnd, ApprovalFrontEnds, Enrolled as FrontEndEnrolled, MAX_FRONT_END_NAME_LEN,
 };
+/// The Fleet Balance remedies, their snoozes and standing rules (FBAL-M4).
+pub use fleet_remedies::{
+    FleetRemedies, RemedyInserted, RemedyListFilter, RemedyModified, RemedyReplaced, RemedyRow,
+    RemedyRule, RemedySnooze,
+};
 /// The passkeys people register to confirm themselves on a hosted deployment
 /// (APR-AREQ6).
 pub use person_passkeys::{MAX_CREDENTIAL_ID_LEN, PersonPasskey, PersonPasskeys, Registered};
@@ -644,6 +651,10 @@ pub use safety_action_store::{
 /// deadlines + expiry are computed/compared in DB time, never host clocks.
 pub use db_time::{db_now, db_now_conn, db_now_plus, db_now_plus_conn};
 
+pub use session_connector_records::{
+    RecordInsert, SessionConnectorRecordContent, SessionConnectorRecordRow,
+    SessionConnectorRecordStore, SessionRegistrationTokenStore, TokenRegistration,
+};
 /// Agent Session Supervision M1 durable obligation, launch, claim, recovery,
 /// continuation, and executor-assignment persistence.
 pub use session_obligations::{
@@ -652,14 +663,14 @@ pub use session_obligations::{
     ContinuationAdmissionResult, ContinuationApproval, ContinuationEffectIds, ExecutionAdoption,
     ExecutionIdentity, ForkAdmission, HOSTED_SESSION_SUPERVISION_LEDGER_TABLES,
     InstructionConsumption, LaunchFence, LaunchFenceAbsenceProof, LaunchModelSelection,
-    MAX_RECOVERY_LEASE_SECONDS, NativeSessionIdentities, NewRecoveryEvidence, NewSessionObligation,
-    ObligationManagementMode, PayloadPinState, PrerequisiteReadyProof, RecoveryAttempt,
-    RecoveryClaim, RecoveryClaimAuthority, RecoveryLaunch, RecoveryStatusUpdate,
-    RedactedLaunchCapsule, ReplacementAbsenceBoundary, ReplacementExecutionAbsence,
-    ReplacementRunnerRetirement, ReplacementStopConfirmation, RunnerReportRecording,
-    RuntimePayloadClassification, SessionObligation, SessionObligationLifecycleOperation,
-    SessionObligationLifecycleProbe, SessionObligationStore, StartEffects, StartPhase,
-    StoredContinuationOperation, StoredRecoveryEvidence, TerminalCommit,
+    MAX_RECOVERY_LEASE_SECONDS, NativeSessionIdRecording, NativeSessionIdentities,
+    NewRecoveryEvidence, NewSessionObligation, ObligationManagementMode, PayloadPinState,
+    PrerequisiteReadyProof, RecoveryAttempt, RecoveryClaim, RecoveryClaimAuthority, RecoveryLaunch,
+    RecoveryStatusUpdate, RedactedLaunchCapsule, ReplacementAbsenceBoundary,
+    ReplacementExecutionAbsence, ReplacementRunnerRetirement, ReplacementStopConfirmation,
+    RunnerReportRecording, RuntimePayloadClassification, SessionObligation,
+    SessionObligationLifecycleOperation, SessionObligationLifecycleProbe, SessionObligationStore,
+    StartEffects, StartPhase, StoredContinuationOperation, StoredRecoveryEvidence, TerminalCommit,
     WORKSPACE_RESERVATION_LEDGER_ENV, ambiguous_instruction_generation, redact_launch_arguments,
 };
 /// Who spawned a session, in the one encoding the ledger stores it in — shared

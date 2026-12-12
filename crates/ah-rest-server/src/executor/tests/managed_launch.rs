@@ -274,6 +274,15 @@ impl LaunchFixture {
         Ok(self.store.create_session(&request).await?.pop().expect("a session"))
     }
 
+    /// Have the executor hand each launch a session registration token for
+    /// this server at `url` (the executor is not yet shared).
+    fn with_session_registration_url(mut self, url: &str) -> Self {
+        let executor = Arc::try_unwrap(self.executor)
+            .unwrap_or_else(|_| panic!("the fixture's executor is not shared yet"));
+        self.executor = Arc::new(executor.with_session_registration_url(Some(url.to_string())));
+        self
+    }
+
     /// Install a launch probe (the executor is not yet shared).
     #[cfg(target_os = "linux")]
     fn with_launch_probe(mut self, probe: Arc<dyn crate::launch_fence::LaunchProbe>) -> Self {
@@ -808,6 +817,102 @@ async fn test_shield_values_reach_the_launch_only_through_its_descriptor() -> an
         !fixture.persisted_text(&session_id).await?.contains(SHIELD_VALUE),
         "the shield's values reached the durable supervision record"
     );
+    Ok(())
+}
+
+/// Platform TPWI connector hosts rule 5 (decision 21): "The server that places
+/// the session mints the token: one random token per session … It hands the
+/// token to the launcher through the launch secrets (an inherited descriptor,
+/// never the environment, the command line or a file)". The launch's
+/// descriptor carries a token for its own session and for this server; the
+/// token is in neither the launch's environment, its arguments nor the durable
+/// supervision record; it registers the session's record exactly once through
+/// the server's registration; and an executor with no registration URL hands
+/// no token at all.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(env)]
+async fn test_a_launch_is_handed_its_sessions_single_use_registration_token() -> anyhow::Result<()>
+{
+    use crate::session_connector_record::{Registration, register_with_token};
+    use ah_extensions::approved_call::{SessionConnectorRecord, SessionTrustClassId};
+    const URL: &str = "http://127.0.0.1:9/api/v1";
+    let fixture = LaunchFixture::new(Vec::new()).await?.with_session_registration_url(URL);
+    let session_id = fixture
+        .create_session(
+            AgentSoftware::CursorCli,
+            Some(provider_with_key("sk-unrelated")),
+        )
+        .await?;
+    fixture.executor.start_task(&session_id).await?;
+    wait_for_launcher_pid(fixture.launcher_dir.path()).await?;
+
+    let handed = std::fs::read_to_string(fixture.launcher_dir.path().join("secrets"))
+        .map_err(|error| anyhow::anyhow!("the launch was handed no descriptor: {error}"))?;
+    let handed: ah_proc_contain::launch_secrets::LaunchSecrets = serde_json::from_str(&handed)?;
+    let registration = handed
+        .session_registration
+        .ok_or_else(|| anyhow::anyhow!("the descriptor carries no registration token"))?;
+    assert_eq!(registration.session_id, session_id);
+    assert_eq!(registration.server_url, URL);
+    assert!(registration.token.len() >= 64, "a 256-bit token");
+    let child_env = std::fs::read_to_string(fixture.launcher_dir.path().join("env"))?;
+    let child_args = std::fs::read_to_string(fixture.launcher_dir.path().join("args"))?;
+    assert!(
+        child_env.contains("PATH="),
+        "vacuity: the environment was read"
+    );
+    assert!(
+        !child_env.contains(&registration.token) && !child_args.contains(&registration.token),
+        "the token reached the launch's environment or arguments"
+    );
+    assert!(
+        !fixture.persisted_text(&session_id).await?.contains(&registration.token),
+        "the token reached the durable supervision record"
+    );
+
+    let record = SessionConnectorRecord {
+        trust_class: SessionTrustClassId::ThirdPartyNoStore,
+        third_party_grant: true,
+        frozen_bindings: Vec::new(),
+    };
+    assert_eq!(
+        register_with_token(&fixture.db, &session_id, &registration.token, &record).await?,
+        Registration::Registered,
+        "the handed token registers the session"
+    );
+    assert_eq!(
+        register_with_token(&fixture.db, &session_id, &registration.token, &record).await?,
+        Registration::InvalidToken,
+        "once"
+    );
+    Ok(())
+}
+
+/// The control of the test above, one variable changed: an executor with no
+/// registration URL mints no token, so its launch, which needs nothing else,
+/// is handed no descriptor.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(env)]
+async fn test_an_executor_without_a_registration_url_hands_no_token() -> anyhow::Result<()> {
+    let fixture = LaunchFixture::new(Vec::new()).await?;
+    let session_id = fixture
+        .create_session(
+            AgentSoftware::CursorCli,
+            Some(provider_with_key("sk-unrelated")),
+        )
+        .await?;
+    fixture.executor.start_task(&session_id).await?;
+    wait_for_launcher_pid(fixture.launcher_dir.path()).await?;
+    assert!(
+        !fixture.launcher_dir.path().join("secrets").exists(),
+        "a launch was handed a descriptor with nothing to hand it"
+    );
+    let tokens: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM session_registration_tokens")
+        .fetch_one(fixture.db.pool())
+        .await?;
+    assert_eq!(tokens, 0, "no token was minted");
     Ok(())
 }
 
@@ -1765,6 +1870,90 @@ async fn test_session_supervision_rest_launch_records_probed_capability() -> any
             "{name}: the launch proceeds"
         );
     }
+    Ok(())
+}
+
+/// SS-17 on the path of a launch that allocates its own workspace: its
+/// obligation was committed (`commit_workspace_intent`) before the agent was
+/// probed, so it names no native session id then; the launch that continues it
+/// chooses one, records it on that obligation before its capsule is bound
+/// (and so before any fence), and passes it to the agent with the selected
+/// entry's `--session-id`. The capsule's arguments and the launcher's argv
+/// name the same id.
+///
+/// The agent executable is a stand-in answering the version the registry's
+/// Claude Code entry tests (for the reason the module comment gives), so that
+/// entry is selected; a refused selection fixes no id and fails the UUID check.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(env)]
+async fn test_session_supervision_workspace_launch_records_native_session_id_before_binding()
+-> anyhow::Result<()> {
+    let agents = tempfile::tempdir()?;
+    let binary = agents.path().join("claude");
+    ah_test_process_tree::write_executable(&binary, "#!/bin/sh\necho '2.1.312 (Claude Code)'\n")?;
+    let fixture = LaunchFixture::new(vec![(
+        "AH_CLAUDE_BINARY".to_string(),
+        binary.display().to_string(),
+    )])
+    .await?;
+    fixture.init_git_workspace()?;
+    let probe = WorkspaceIntentProbe::new(Arc::clone(&fixture.db), fixture.launcher_dir.path());
+    let fixture = fixture.with_launch_probe(probe.clone());
+
+    let session_id = fixture.create_worktree_session().await?;
+    fixture.executor.start_task(&session_id).await?;
+    wait_for_launcher_pid(fixture.launcher_dir.path()).await?;
+
+    // The intent was committed before the id was chosen: this is the path
+    // that records it on an existing obligation.
+    let seen = probe.observation(&session_id).expect("the intent stage was reached");
+    let intent = seen.obligation.as_ref().expect("the intent is committed");
+    assert_workspace_intent(intent, &session_id, &fixture.workspace_path)?;
+    assert_eq!(
+        intent.native_identities.native_session_id, None,
+        "the workspace intent names no native session id yet"
+    );
+
+    let live = fixture.obligation(&session_id).await?;
+    assert_eq!(
+        live.obligation_id, intent.obligation_id,
+        "one obligation, not two"
+    );
+    assert_eq!(live.start_phase, StartPhase::Live);
+    let recorded = live
+        .native_identities
+        .native_session_id
+        .clone()
+        .ok_or_else(|| anyhow::anyhow!("the launch recorded no native session id"))?;
+    let parsed = uuid::Uuid::parse_str(&recorded)?;
+    assert_eq!(parsed.hyphenated().to_string(), recorded, "canonical UUID");
+
+    // What the launcher hands the agent: the arguments after its last `--`
+    // (`ah agent record` also takes an AH `--session-id`, the session's own id,
+    // before the first one).
+    let agent_arguments = |arguments: &[String]| -> Vec<String> {
+        let start = arguments.iter().rposition(|argument| argument == "--").map_or(0, |i| i + 1);
+        arguments[start..].to_vec()
+    };
+    let expected = vec!["--session-id".to_string(), recorded.clone()];
+    let capsule = live.launch_capsule.as_ref().expect("the final capsule");
+    assert!(!ah_session_supervision::capsule_is_provisional(capsule));
+    assert_eq!(
+        agent_arguments(&capsule.arguments),
+        expected,
+        "the bound capsule passes the recorded id to the agent: {:?}",
+        capsule.arguments
+    );
+    let launched: Vec<String> = std::fs::read_to_string(fixture.launcher_dir.path().join("args"))?
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        agent_arguments(&launched),
+        expected,
+        "the launcher passes the recorded id to the agent: {launched:?}"
+    );
     Ok(())
 }
 

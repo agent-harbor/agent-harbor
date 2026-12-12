@@ -3158,7 +3158,9 @@ the WebUI, the TUI and the CLI render one order instead of computing their own.
 The sessions are scoped as on `GET /api/v1/sessions`, including its `org_id`
 and `project_id` query filters. ☐ An `async_feedback` item whose request names
 no session (q6, operator 2026-12-04) has no `session`; it carries `taskId` and
-the task's title instead, its id is `feedback:<requestId>`, and its task is
+the task's title instead (✓ (ah-manager-questions q8, built with the item; _Approved 2026-12-11 by ZK (q8: async feedback inbox listing)._): the fields are
+`taskId` and `taskTitle`, and an item with a session carries neither), its id is
+`feedback:<requestId>`, and its task is
 scoped as on `GET /api/v1/tasks`
 ([Inbox-Prioritization.md → How the server serves it](../Inbox-Prioritization.md#how-the-server-serves-it)).
 _Approved 2026-12-10 by ZK (ah-manager-questions q6: sessionless inbox requests)._
@@ -4256,6 +4258,23 @@ rejection needs a non-empty note (`400`). Both answer the updated `Proposal`.
   send time; an approval whose claim lapsed and was taken over cannot record its
   outcome over the newer claim's, and answers `409`. Every claim and its outcome
   is kept in the proposal's effect log.
+- **A session under a third-party grant: not sent.** A call run against the
+  connector's own stdio server is planned with what the server's own record of
+  the requesting session says: the trust class, grant marker and frozen
+  connector binding list its launcher registered, kept once per session and
+  never changed
+  ([Department-SaaS-Connectors.md → The out-of-uid broker for connector hosts (M8)](../Department-SaaS-Connectors.md#the-out-of-uid-broker-for-connector-hosts-m8),
+  items 3 and 6, decisions D6 and D7). When that record puts the session under a
+  third-party grant, the call is not sent: the approval answers the `Proposal`
+  with `execution.state: "failed"`, `retryable: true` and a `dispatch_failed`
+  receipt whose `response` names the refusal `third_party_approved_call_not_sent`
+  and rule 9, and no connector server is started, as long as no connector
+  broker service binds the call: such a call binds only through that service,
+  never through the launcher broker. A session with no record is refused the same
+  way (`unregistered_session_approved_call_not_sent`) only when the server's
+  own process carries the third-party grant marker (`AH_THIRD_PARTY_GRANT`);
+  on any other server it runs as a trusted-local session's call. A record that cannot be read back
+  refuses the approval with `422`, claiming nothing.
 - **The artifact.** `departments/<dept>/outbox/…/prop_<ULID>.md` is the
   human-readable view. The decision and the execution receipt are appended to
   it after the effect has run and its outcome is in the proposal store, through
@@ -4318,6 +4337,74 @@ rejection needs a non-empty note (`400`). Both answer the updated `Proposal`.
   is the tool capability, for its tool, of the capability its rule selects,
   and `capability_selection.candidates` lists tool capabilities. See
   [Department-SaaS-Connectors.md → Capabilities and Grant Bundles for Connector Tool Calls](../Department-SaaS-Connectors.md#capabilities-and-grant-bundles-for-connector-tool-calls).
+
+#### Register a session's connector record
+
+`POST /api/v1/sessions/{id}/connector-record` is how a session's launcher
+registers the session's connector record with the server that placed the
+session, before the agent starts: the trust class, the third-party grant marker
+and the frozen connector binding list that every approved call of the session is
+planned from
+([Department-SaaS-Connectors.md → The out-of-uid broker for connector hosts (M8)](../Department-SaaS-Connectors.md#the-out-of-uid-broker-for-connector-hosts-m8),
+item 3, decision D6).
+
+- **The registration token is the only credential.** When the server places a
+  session, it mints one random registration token for that session, in the
+  organization the session runs in, and hands it to the session's launcher over
+  the launch secrets (an inherited descriptor, never the environment, the
+  command line or a file). It keeps only the token's SHA-256. The request
+  carries the token in its body, and nothing else authenticates it: the route
+  reads no principal, so a REST credential, a UI credential or none is worth
+  nothing here, and a session capability token (`AhSessionToken`) is refused
+  with `403`, as on every route that is not a session route. The route is
+  tenant-exempt; the record is written in the organization the token was
+  minted for, and for the token's session only.
+- **Body.**
+
+  ```json
+  {
+    "registration_token": "ahsrt_…",
+    "record": {
+      "trust_class": "third-party-no-store",
+      "third_party_grant": true,
+      "frozen_bindings": [
+        {
+          "connector": "ledger",
+          "service": "ledger",
+          "credential": "ledger-write-key",
+          "manifest_hosts": ["api.ledger.test"],
+          "kind": "executor_credential"
+        }
+      ]
+    }
+  }
+  ```
+
+  `trust_class` is `trusted-local` or `third-party-no-store`; each binding's
+  `kind` is `session_credential` or `executor_credential`. Unknown fields are
+  refused.
+
+- **Once, and never changed.** The token is spent by the request that presents
+  it, whatever the outcome, and erased in the transaction that writes the
+  record. A session has one record per organization, which nothing updates or
+  deletes.
+- **Answers.** `201` with an empty body: registered. `401`
+  `invalid_registration_token`: the token is unknown, already spent, or was
+  minted for another session; nothing is written. `409`
+  `session_already_registered`: the session already has a record, which is
+  unchanged. `400` `invalid_registration`: the body does not parse; nothing is
+  spent. `404` on a multi-tenant server, which runs no approved connector
+  calls. `500` `registration_failed`: the server could not record the
+  registration. Every error body is `{"error": "<code>", "message": "…"}`.
+- **The launcher.** `ah agent start` registers when it was handed a token,
+  after any re-run of itself and before it starts any process of the session.
+  Under a third-party grant (`AH_THIRD_PARTY_GRANT`) a launch that holds no
+  token, which includes an `ah agent start` a person runs directly, is refused
+  (`session_registration_token_missing`) before any side effect, and a launch
+  whose registration fails, because the server is unreachable or refuses it,
+  is refused (`session_registration_failed`) before the agent starts. Without a
+  grant a launch without a token registers nothing, and a failed registration
+  is logged and does not stop the launch.
 
 #### Capability policy (APR-AREQ7 to APR-AREQ11)
 
@@ -11456,6 +11543,38 @@ M6b's: a client reads a server that predates them with `""`, `""`, `""`, `standa
   - The tray tags its requests on these routes as tray traffic, so they do not
     hold the daemon awake
     ([Auto-Daemonization.md](../Auto-Daemonization.md)).
+
+- **Fleet remedies** (☐ proposed with FBAL-M4 of
+  `milestones/2026-11-18-Fleet-Balance-Feed.milestones.org`;
+  [Remedies.md → REST](../Fleet-Balance/Remedies.md#rest); contract in
+  `ah_rest_api_contract::fleet_remedies`).
+  `GET /api/v1/fleet/remedies[?status=&kind=]` returns the caller's
+  organization's remedies in rank order as `{"items": [...]}`, filtered by
+  `status` and `kind`; an unknown, empty or repeated value is `400`
+  (`.../errors/fleet-remedies/invalid-request`). With `status=offered` each
+  item is the popup's projection, `{id, kind, action, pool, summary,
+runs_inline, href}`, with no options and so never a price
+  ([Remedies.md → Prices](../Fleet-Balance/Remedies.md#prices)); `href` is
+  `null` until the remedy page is specified. Otherwise the items are the
+  full records ([Remedies.md → The remedy record](../Fleet-Balance/Remedies.md#the-remedy-record)).
+  `GET /api/v1/fleet/remedies/{id}` returns one record with its options,
+  prices and evidence. `POST /api/v1/fleet/remedies/{id}/dismiss` with
+  `{"snooze": "24h"}`, `{"rule": true}` or an empty body dismisses an
+  offered remedy, or declines one in progress or waiting on a person, and
+  snoozes the action for the pool (`fleet.balance.remedies.snooze`, default
+  24 hours; a whole number of `s`, `m`, `h` or `d`, at most 365 days) or
+  records the standing rule; it returns the record. An unknown id is `404`
+  (`.../not-found`) and a step the lifecycle refuses is `409`
+  (`.../conflict`). Accepting a remedy (`POST …/accept`) is FBAL-M5's and
+  not served yet. Each stored change is a `remedy` event on the fleet event
+  stream, its data the record after the change.
+  - Visibility and authentication are the fleet balance's: a caller who may
+    not see the organization's fleet gets the balance's `403`
+    (`.../errors/fleet-balance/forbidden`), another organization's remedy
+    reads as `404`, and the tree is a **data endpoint** of the
+    `account-limits` source for every method.
+  - Only the popup's read, `GET /api/v1/fleet/remedies?status=offered`, is
+    tray traffic; one record (with prices) and the dismissal are not.
 
 - Tracing: provision → run → delivery spans with session id.
 

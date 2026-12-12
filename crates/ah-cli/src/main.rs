@@ -909,6 +909,15 @@ async fn run() -> Result<()> {
 
     // Construct the AhLib loader once, before the match moves cli.command.
     let ah_lib = cli.ah_lib_with_config(config_result.config.ah_lib_config.as_ref());
+    // The interface language of every TUI surface this process shows (the
+    // dashboard, the recorder's palette, an attach), resolved once from the
+    // final configuration before anything renders (specs/Localization.md §
+    // TUI). A refused catalog entry is logged; its text falls back to the next
+    // provider or English. The CLIs' own output stays English (D-L10N-2 A).
+    let (locale, l10n_dir) = config_result.config.interface_locale();
+    for refusal in ah_tui::l10n::init(locale.as_deref(), l10n_dir) {
+        tracing::warn!(%refusal, "localization catalog entry refused");
+    }
     // What the operator named on THIS command line, kept apart from what a
     // configuration file (repository scope included) contributed: `ah review`
     // runs loop code only from the former (`review::CommandLineAhLib`).
@@ -1233,6 +1242,9 @@ async fn run() -> Result<()> {
                 // binary's version (`specs/Session-Viewer-Status-Bar.md`
                 // § Version popup, "In a replay").
                 args.ah_version = Some(ah_cli::long_version_string());
+                // The `[tui]` settings' theme, which `--theme` overrides
+                // (`specs/TUI-Color-Theme.md` TCT-AREQ1).
+                args.tui_config = Some(config_result.config.tui().clone());
                 ah_tui::replay::execute(args).await
             }
             AgentCommands::BranchPoints(args) => {
