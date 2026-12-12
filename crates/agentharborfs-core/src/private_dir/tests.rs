@@ -521,6 +521,31 @@ fn only_the_user_and_administrators_are_trusted_owners() {
 }
 
 #[test]
+fn a_directory_on_a_volume_without_access_control_is_refused_saying_so() {
+    // On FAT and exFAT, Windows reports every file as owned by Everyone,
+    // and a descriptor passed at creation is dropped: even a directory just
+    // created is refused, and "make the current user its owner" cannot help.
+    let fake = FakeWindows::with_volume();
+    fake.mkdir_plain("/vol/AgentHarbor", USER);
+    fake.mkdir_plain(BASE, "S-1-1-0");
+
+    let err = ensure_private_dir_with(&fake, Path::new(BASE)).expect_err("refused");
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
+    let message = err.to_string();
+    assert!(message.contains(BASE), "{message}");
+    assert!(message.contains("S-1-1-0"), "{message}");
+    assert!(
+        message.contains("FAT or exFAT") && message.contains("NTFS or ReFS"),
+        "{message}"
+    );
+    assert!(
+        fake.dacl_writes.borrow().is_empty(),
+        "{:?}",
+        fake.dacl_writes.borrow()
+    );
+}
+
+#[test]
 fn a_link_in_place_of_the_directory_is_refused() {
     let fake = FakeWindows::with_volume();
     fake.mkdir_plain("/vol/AgentHarbor", USER);

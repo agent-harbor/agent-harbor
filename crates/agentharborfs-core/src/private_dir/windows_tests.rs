@@ -382,6 +382,35 @@ fn windows_a_missing_base_is_created_private_below_a_root_that_hands_out_modify(
 }
 
 #[test]
+fn windows_a_held_base_cannot_be_renamed_away_until_it_is_released() {
+    let mut log = TestLog::new("windows_a_held_base_cannot_be_renamed_away");
+    let user = current_user_sid().expect("user SID");
+    let (_temp, volume) = hazardous_volume(&user, &mut log);
+    let base = volume.join("AgentHarbor").join("agentharborfs-backstores");
+    let elsewhere = volume.join("AgentHarbor").join("renamed");
+
+    // `SessionBackstore::create_in` holds its parent like this while it
+    // creates the lease and the backstore in it.
+    let held = ensure_private_dir_all(&base).unwrap_or_else(|e| panic!("{e} ({log})"));
+    let refused = std::fs::rename(&base, &elsewhere);
+    log.line(format!("rename while held: {refused:?}"));
+    // `ERROR_SHARING_VIOLATION`: the rename asks for `DELETE`, which the
+    // held handle does not share.
+    assert_eq!(
+        refused.as_ref().err().and_then(io::Error::raw_os_error),
+        Some(32),
+        "a held base must not be renamable: {refused:?} ({log})"
+    );
+    assert!(base.is_dir() && !elsewhere.exists(), "{log}");
+
+    // Released, the same rename goes through: it was the handle that held.
+    drop(held);
+    std::fs::rename(&base, &elsewhere)
+        .unwrap_or_else(|e| panic!("rename once released: {e} ({log})"));
+    assert!(elsewhere.is_dir() && !base.exists(), "{log}");
+}
+
+#[test]
 fn windows_an_existing_base_that_inherited_modify_is_tightened() {
     let mut log = TestLog::new("windows_an_existing_base_that_inherited_modify_is_tightened");
     let user = current_user_sid().expect("user SID");

@@ -60,8 +60,10 @@
 //! | a symbolic link, junction or other reparse point, or a file | refused |
 //! | a volume root | refused: a volume's root ACL is never rewritten |
 //!
-//! The directory is examined, and tightened, through **one handle** opened
-//! without `FILE_SHARE_DELETE`: the object checked is the object changed,
+//! The directory is examined, and tightened, through **one handle**, opened
+//! with traverse access and without `FILE_SHARE_DELETE`. Without the
+//! traverse access Windows would not record the share mode at all. The
+//! object checked is the object changed,
 //! and while the returned [`PrivateDir`] lives nobody can rename or delete
 //! the directory — and so swap another one in under its name — between the
 //! check and the caller's use of it.
@@ -114,9 +116,9 @@ pub enum PrivateDirOutcome {
 
 /// A directory [`ensure_private_dir_all`] has made private.
 ///
-/// On Windows it holds the directory open without `FILE_SHARE_DELETE`, so
-/// the directory cannot be renamed, deleted or replaced while this value
-/// lives. Keep it alive until the files that must land in the private
+/// On Windows it holds the directory open, with traverse access and
+/// without `FILE_SHARE_DELETE`, so the directory cannot be renamed, deleted
+/// or replaced while this value lives. Keep it alive until the files that must land in the private
 /// directory have been created there.
 #[derive(Debug)]
 pub struct PrivateDir {

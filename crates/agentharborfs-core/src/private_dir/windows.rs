@@ -28,7 +28,7 @@ use windows_sys::Win32::Security::{
 use windows_sys::Win32::Storage::FileSystem::{
     CreateDirectoryW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, READ_CONTROL, WRITE_DAC,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, READ_CONTROL, WRITE_DAC,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -89,9 +89,18 @@ impl AclPlatform for WindowsAcl {
 
     fn open_no_follow(&self, path: &Path) -> io::Result<File> {
         // `READ_CONTROL` reads the owner and DACL, `WRITE_DAC` replaces the
-        // DACL, `FILE_READ_ATTRIBUTES` tells a directory from a link. No
-        // `FILE_SHARE_DELETE`: while the handle is open, nobody can rename
-        // or delete the directory, so the name keeps naming this object.
+        // DACL, `FILE_READ_ATTRIBUTES` tells a directory from a link.
+        //
+        // `FILE_TRAVERSE` and no `FILE_SHARE_DELETE`: while the handle is
+        // open, nobody can rename or delete the directory, so the name keeps
+        // naming this object. It takes both. Windows checks and records a
+        // handle's share mode only when the handle was opened to read or
+        // execute (traverse) data, to write data, or to delete. A handle with
+        // just the three rights above leaves its share mode unrecorded, and
+        // a later rename succeeds. See IoCheckShareAccess:
+        // <https://learn.microsoft.com/windows-hardware/drivers/ddi/wdm/nf-wdm-iocheckshareaccess>.
+        // Other processes holding the same directory this way share read and
+        // write, so they do not lock each other out.
         let open = |access: u32| {
             OpenOptions::new()
                 .access_mode(access)
@@ -99,12 +108,12 @@ impl AclPlatform for WindowsAcl {
                 .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
                 .open(path)
         };
-        match open(READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES) {
+        match open(FILE_TRAVERSE | READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES) {
             // Without `WRITE_DAC` the directory can still be judged: if it
             // is already private, nothing needs writing; if not, `set_dacl`
             // fails with an error that names the path.
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-                open(READ_CONTROL | FILE_READ_ATTRIBUTES)
+                open(FILE_TRAVERSE | READ_CONTROL | FILE_READ_ATTRIBUTES)
             }
             other => other,
         }

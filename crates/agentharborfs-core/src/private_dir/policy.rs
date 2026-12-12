@@ -270,14 +270,7 @@ pub(crate) fn ensure_private_dir_with<P: AclPlatform>(
         }
         Judgement::ForeignOwner => Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            format!(
-                "refusing to use {}: it is owned by {}, not by the current user ({user}) or \
-                 BUILTIN\\Administrators ({ADMINISTRATORS_SID}), and its owner can give any \
-                 account the right to plant or replace what is inside it; remove the \
-                 directory, or make the current user its owner, and retry",
-                path.display(),
-                facts.owner_sid
-            ),
+            foreign_owner_refusal(path, &facts.owner_sid, &user),
         )),
         Judgement::Tighten(why) => {
             platform.set_dacl(&object, &private_dacl_sddl(&user)?).map_err(|e| {
@@ -314,6 +307,33 @@ pub(crate) fn ensure_private_dir_with<P: AclPlatform>(
             }
         }
     }
+}
+
+/// `Everyone`: the owner Windows reports for everything on a volume that
+/// keeps no access control, such as FAT or exFAT.
+const EVERYONE_SID: &str = "S-1-1-0";
+
+/// Why a directory owned by `owner` is refused, naming `path` and saying
+/// what to do about it.
+fn foreign_owner_refusal(path: &Path, owner: &str, user: &str) -> String {
+    if owner == EVERYONE_SID {
+        // There is no owner to change: the volume cannot keep a DACL at
+        // all, so every account can write there whatever this code does.
+        return format!(
+            "refusing to use {}: it is owned by Everyone ({EVERYONE_SID}), which is what \
+             Windows reports on a volume without access control, such as FAT or exFAT; any \
+             account can plant or replace what is inside it there, so put it on an NTFS or \
+             ReFS volume",
+            path.display()
+        );
+    }
+    format!(
+        "refusing to use {}: it is owned by {owner}, not by the current user ({user}) or \
+         BUILTIN\\Administrators ({ADMINISTRATORS_SID}), and its owner can give any account \
+         the right to plant or replace what is inside it; remove the directory, or make the \
+         current user its owner, and retry",
+        path.display()
+    )
 }
 
 /// Create `path`, and every missing parent, each with `sddl`. `true` when
