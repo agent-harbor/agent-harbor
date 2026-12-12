@@ -72,7 +72,8 @@
     1 ah-tui::prd_input_tests
   #+end_example
 
-  The 47 failures outside =agent_activity= were not investigated; whether any of them
+  This issue's Observed section above already names 21 of these 47. The 47 failures
+  outside =agent_activity= were otherwise not investigated; whether any of them
   is one of the open 2026-11-01 issues (the model and arena defaults, the scenario
   fixtures) is not established. They are:
 
