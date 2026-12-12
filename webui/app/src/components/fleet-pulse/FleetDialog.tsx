@@ -43,7 +43,7 @@ import {
   type SeriesPoint,
 } from '@agent-harbor/webui-shared/lib/charts/series-geometry';
 import { intersectSpans, spanHours } from '@agent-harbor/webui-shared/lib/fleet-summary/accounts';
-import { aboutSessionHours } from '@agent-harbor/webui-shared/lib/fleet-summary/away-capacity';
+import { sessionHoursPerNightLabel } from '@agent-harbor/webui-shared/lib/fleet-summary/away-capacity';
 import { sampleSeries } from '@agent-harbor/webui-shared/lib/fleet-summary/activity-buffer';
 import { formatRate } from '@agent-harbor/webui-shared/lib/fleet-summary/burn-grade';
 import { fmtLoad } from '@agent-harbor/webui-shared/lib/fleet-summary/cpu-series';
@@ -304,23 +304,23 @@ export function wasteLines(
   }
   const away = snapshot?.away_waste;
   if (away?.compute != null) {
-    const amount = aboutSessionHours(away.compute);
+    const amount = sessionHoursPerNightLabel(away.compute);
     out.push({
       text: format(
         t({
-          comment: '{$amount} is an approximate number, e.g. "about 6"',
-        })`Machine capacity unused while you're away, ${amount} session-hours a night`,
+          comment: 'amount: an approximate figure per night, e.g. "about 6 session-hours a night"',
+        })`Machine capacity unused while you're away, ${amount}`,
       ),
       executor: null,
     });
   }
   if (away?.inference != null) {
-    const amount = aboutSessionHours(away.inference);
+    const amount = sessionHoursPerNightLabel(away.inference);
     out.push({
       text: format(
         t({
-          comment: '{$amount} is an approximate number, e.g. "about 6"',
-        })`Inference quota unused while you're away, ${amount} session-hours a night`,
+          comment: 'amount: an approximate figure per night, e.g. "about 6 session-hours a night"',
+        })`Inference quota unused while you're away, ${amount}`,
       ),
       executor: null,
     });

@@ -36,6 +36,7 @@ import {
   PLAN_ITERATION_SINGLE,
   PlanModalVM,
   formatPlanEditorTemplate,
+  inferredFromGoalPlaceholder,
   type PlanIteration,
 } from '@agent-harbor/webui-shared/viewmodel/plan-modal-vm';
 import { format, t } from '@agent-harbor/webui-shared/l10n';
@@ -106,7 +107,7 @@ export function createPlanPageVM(services: PlanPageServices): PlanPageVM {
   // `PlanModalViewModel::new`).
   createEffect(() => {
     if (state().goal.length === 0) {
-      const initial = formatPlanEditorTemplate('<inferred from goal>', 'auto');
+      const initial = formatPlanEditorTemplate(inferredFromGoalPlaceholder(), 'auto');
       setState(prev => ({ ...prev, goal: initial }));
     }
   });

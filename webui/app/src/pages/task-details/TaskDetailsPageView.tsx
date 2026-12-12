@@ -46,10 +46,10 @@ import type { FeedbackResponseItem } from '@agent-harbor/rest-client';
 import { Switch } from '@agent-harbor/webui-shared/components/common/Switch';
 import { LlmTrafficPanel } from '../../components/llm-traffic/LlmTrafficPanel';
 import {
-  API_EQUIVALENT_LABEL,
-  API_EQUIVALENT_TOOLTIP,
-  withoutByModel,
-} from '@agent-harbor/webui-shared/viewmodel/status-chips-vm';
+  apiEquivalentLabel,
+  apiEquivalentTooltip,
+} from '@agent-harbor/webui-shared/viewmodel/cost-figures';
+import { withoutByModel } from '@agent-harbor/webui-shared/viewmodel/status-chips-vm';
 import { InboxItemStrip } from '../../components/task-details/InboxItemStrip';
 import { SessionBudgetPause } from '../../components/task-details/SessionBudgetPause';
 import {
@@ -1038,7 +1038,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     );
   };
   const spendHeading = () => {
-    const figure = API_EQUIVALENT_LABEL;
+    const figure = apiEquivalentLabel();
     return format(
       t({
         comment:
@@ -1054,7 +1054,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
               cost popup labels its API-equivalent sections. */}
           <h3
             class="mb-1 text-[11px] font-semibold uppercase tracking-wide text-muted"
-            title={API_EQUIVALENT_TOOLTIP}
+            title={apiEquivalentTooltip()}
           >
             {spendHeading()}
           </h3>

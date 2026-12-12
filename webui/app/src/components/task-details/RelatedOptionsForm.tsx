@@ -38,6 +38,7 @@ import {
   requiresReferences,
   choiceOfReference,
   toggleChoice,
+  alternativesText,
   undoLastChange,
   visibleQuestions,
   type MatrixKey,
@@ -46,7 +47,7 @@ import {
   type RelatedSelection,
 } from '@agent-harbor/webui-shared/viewmodel/related-options';
 import type { LinkTarget } from '@agent-harbor/webui-shared/lib/hit-test';
-import { currentLocalizer, format, t, useProvidedLocalizer } from '@agent-harbor/webui-shared/l10n';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 
 import { LinkifiedText } from '@agent-harbor/webui-shared/components/task-details/LinkifiedText';
 
@@ -61,16 +62,6 @@ export interface RelatedOptionsFormProps {
   linkify?: DescriptionLinker | undefined;
   /** Opens a linked file in the files sidebar. */
   onOpenFile?: ((target: LinkTarget) => void) | undefined;
-}
-
-/**
- * `references` as one alternative ("A or B"), joined the way the interface's
- * language joins alternatives (`Intl.ListFormat`, type `disjunction`:
- * https://developer.mozilla.org/docs/Web/JavaScript/Reference/Global_Objects/Intl/ListFormat).
- */
-function anyOf(references: readonly string[]): string {
-  const locale = (useProvidedLocalizer() ?? currentLocalizer()).locale;
-  return new Intl.ListFormat(locale, { type: 'disjunction' }).format(references);
 }
 
 /** The window's width, followed while the form is open. */
@@ -326,7 +317,7 @@ function OptionList(props: {
               >
                 <span>
                   {(() => {
-                    const requirement = anyOf(requiresReferences(option().requires));
+                    const requirement = alternativesText(requiresReferences(option().requires));
                     return format(
                       t({
                         comment:

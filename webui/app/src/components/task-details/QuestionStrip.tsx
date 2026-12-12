@@ -30,7 +30,7 @@ import { format, t, tn } from '@agent-harbor/webui-shared/l10n';
 
 import {
   QUESTIONS_PER_PAGE,
-  feedbackRequestKindLabel,
+  feedbackRequestKindText,
   questionPageCount,
   questionPageOf,
   questionPageSlice,
@@ -262,7 +262,7 @@ function QuestionRow(props: QuestionRowProps): JSX.Element {
             class={`my-px flex-none rounded px-1.5 py-px text-[11px] font-medium leading-4 ${feedbackKindChipClass(props.item.type)}`}
             data-testid={`feedback-request-kind-${props.item.id}`}
           >
-            {feedbackRequestKindLabel(props.item.type)}
+            {feedbackRequestKindText(props.item.type)}
           </span>
           {/* A failed row in a narrow column gives the asker's room
             to the title (FB-30); the asker stays in the tooltip. */}
@@ -618,7 +618,7 @@ export function QuestionStrip(props: QuestionStripProps): JSX.Element {
                       <span
                         class={`w-16 flex-none font-medium ${feedbackKindTextClass(item.type)}`}
                       >
-                        {feedbackRequestKindLabel(item.type)}
+                        {feedbackRequestKindText(item.type)}
                       </span>
                       {/* The asker only when the askers differ. */}
                       <Show when={askersDiffer()}>
