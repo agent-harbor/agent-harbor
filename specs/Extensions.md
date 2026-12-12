@@ -2187,8 +2187,13 @@ allowlist** running entirely inside the session's network namespace (the
   unique-local address, the host's own networks, and slirp4netns's
   `10.0.2.0/24` (its `10.0.2.3` is the host's resolver, unfiltered). A
   dropped answer is never admitted, and a lookup left without an address gets
-  `REFUSED`. Only the operator's internal-answer allowlist makes an exception;
-  an Extension cannot add one. See
+  `REFUSED`. Only the launch's private destinations make an exception (the
+  user's `sandbox-private-destinations.toml` and the launcher's own); an
+  Extension's declared names never reach them. An IP literal an Extension
+  declares is another matter: `ah` puts it in the static allowlist, which
+  admits it whole, internal or not; the filter does not apply to it
+  ([issue](../issues/2026-12-12-sandbox-internal-answer-allowlist-config.org)).
+  See
   [Local-Sandboxing-on-Linux § 7](Sandboxing/Local-Sandboxing-on-Linux.md#7-networking-requirements),
   "Internal answers are refused".
 

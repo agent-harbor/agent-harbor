@@ -474,8 +474,9 @@ namespace's capabilities (the production uid map's shape).
   resolves through the same DNS-rebinding filter as a declared one: its
   internal answers (private, loopback, link-local, unique-local, the host's
   networks, slirp4netns's `10.0.2.0/24`) are dropped and never admitted. Only
-  the operator's internal-answer allowlist makes an exception, and no grant
-  reaches it ([Local-Sandboxing-on-Linux § 7](Local-Sandboxing-on-Linux.md#7-networking-requirements),
+  the launch's private destinations make an exception (the user's file and
+  the launcher's own), and no grant reaches them
+  ([Local-Sandboxing-on-Linux § 7](Local-Sandboxing-on-Linux.md#7-networking-requirements),
   "Internal answers are refused").
 - **Minimal base allowlist (EG3)**: the only host the base allowlist always adds
   is the agent's OWN LLM endpoint (so a sandboxed agent can function); every other

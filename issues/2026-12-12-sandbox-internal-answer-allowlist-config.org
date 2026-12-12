@@ -1,59 +1,82 @@
-#+TITLE: No configuration fills the sandbox resolver's internal-answer allowlist, so a name on the operator's network no longer resolves in a filtered sandbox
+#+TITLE: The sandbox resolver refuses the agent's own LLM endpoint by name until ah names it a private destination, and an Extension's IP literal bypasses the rebinding filter
 
 * Issue
   :PROPERTIES:
   :status: open
   :recorded: 2026-12-12
-  :observed_in: agent-harbor @ claude/sandbox-dns-rebinding-fix-aijg2h (audit #473), Linux x86_64
-  :area: =crates/sandbox-core= (=Sandbox::with_internal_answer_allowlist=), =crates/ah-cli= (launch configuration), =crates/ah-sandbox/tests/spec_admission_linux.rs=
+  :observed_in: agent-harbor, sandbox-core with the SEC-473 DNS-rebinding fix (=process/dns_rebinding.rs=) on top of SEC-464's private destinations, Linux x86_64
+  :area: =crates/ah-cli= (=agent/start.rs=, =agent/necessary_services.rs=, =agent/extensions_launch.rs=), =crates/ah-sandbox/tests/spec_admission_linux.rs=, =crates/sandbox-core= (=process/dns_filter.rs=)
   :END:
 
 * Observed
 
-  Audit #473 fixed DNS rebinding in the in-netns filtering resolver (EX8b).
-  The resolver now drops every internal A/AAAA answer for an allowed name:
+  SEC-473 fixed DNS rebinding in the in-netns filtering resolver (EX8b). The
+  resolver now drops every internal A/AAAA answer for an allowed name:
   private, loopback, link-local and unique-local addresses, the host's own
-  networks, and slirp4netns's =10.0.2.0/24=. The one exception is an
-  operator-only allowlist,
-  =Sandbox::with_internal_answer_allowlist= /
-  =ProcessManager::with_internal_answer_allowlist=. Nothing calls either
-  outside the tests yet, so:
+  networks, and slirp4netns's =10.0.2.0/24=. The only exceptions are the
+  launch's private destinations, the list SEC-464's slirp4netns host-reach
+  policy admits too: the user's =sandbox-private-destinations.toml=,
+  =Sandbox::with_private_destinations= and the launcher's host-reach
+  admissions. Four things are left:
 
-  - A sandbox whose egress is filtered can no longer reach a host on the
-    operator's network by name. Examples are an =--llm-api= endpoint such as
-    =http://gpu-box.lan:8000=, or a declared MCP host that resolves to a LAN
-    address. The lookup gets =REFUSED= and the resolver logs "refused an
-    internal answer for an allowed name (possible DNS rebinding)". The same
-    host is still reachable by address, through the static allowlist, which
-    is a separate path.
-  - =crates/ah-sandbox/tests/spec_admission_linux.rs=,
-    =network_brokered_row=, grants =granted.test=, which its stub resolves to
-    one of the host's own interface addresses. The resolver now refuses that
-    answer, so the row should fail wherever the test can run (it needs
-    slirp4netns and =ip=; the session that made the fix could run neither).
-    The row's =Sandbox= needs
-    =.with_internal_answer_allowlist(vec!["granted.test".into()])=, as the
-    three DNS tests in =crates/sandbox-core/tests/egress_allowlist_e2e.rs=
-    now have. That crate was out of the fix's scope.
+  - *The agent's LLM endpoint.* =ah agent start= does not yet name the
+    agent's own LLM endpoint a private destination. That is SEC-464's fleet
+    half, =fleet/ah-cli-private-allowlist.patch=, not yet built. Until it
+    lands, a filtered sandbox refuses an endpoint whose name resolves to an
+    internal address. Examples: =--llm-api http://gpu-box.lan:8000=, a
+    corporate LiteLLM proxy, a Tailscale MagicDNS name in =100.64/10=, a VPC
+    endpoint's private DNS. The lookup gets =REFUSED=, and the resolver logs
+    "refused an internal answer for an allowed name (possible DNS
+    rebinding)". The user's file is the workaround. Once the patch lands, the
+    same entry excepts the name in the resolver and admits its address on
+    slirp4netns's host side.
+  - *=ah-sandbox='s brokered row.* =e2e_linux_local_spec_fields_enforced_inside_sandbox=
+    (=network_brokered_row=) grants =granted.test=, which its stub resolves
+    to one of the host's own interface addresses. Nothing makes that address
+    a private destination, so the resolver refuses the answer, and the
+    host-reach broker refuses the address too. The row should fail wherever
+    the test runs (it needs slirp4netns and =ip=). The fix is
+    =fleet/ah-sandbox-brokered-row.patch=; that crate was outside SEC-473's
+    scope.
+  - *An Extension's IP literal* (pre-existing). =declared_egress_hosts= and
+    =egress_host_from_url= (=crates/ah-cli/src/agent/extensions_launch.rs=)
+    turn an MCP URL such as =http://192.168.1.1/x= into its host.
+    =sandbox_egress_plan= (=necessary_services.rs=) moves every host that
+    parses as an address into =allowlist_ips=. That becomes
+    =ProcessConfig::egress_allowlist_ips=, which the static allowlist admits
+    whole, on every port. Nothing vets these literals. The rebinding filter
+    then counts such an address as "already admitted". In a static-only
+    launch (literals, no names) a literal =10.0.2.3= also reopens unfiltered
+    DNS, because only the dynamic ruleset drops traffic to the upstream's
+    DNS port. SEC-464's host-reach policy admits =egress_allowlist_ips= too,
+    so only loopback, link-local and metadata stay refused host-side.
+  - *Lows in the resolver.*
+    - A query with =qdcount != 1= or a non-QUERY opcode is still forwarded
+      verbatim, and only its first name is checked (from the DNS-hardening
+      review).
+    - Each refused record logs a warning with no rate limit.
 
 * Expected
 
-  An operator can list the names (and addresses or CIDRs) that may resolve
-  to internal addresses inside a sandbox, in a configuration scope a session
-  cannot write. The precedent is =[workspace-feed] fetch-allow= in
-  =specs/Configuration.md=: the same syntax, exact names and no wildcards,
-  read from the system or user configuration only. It must never be read
-  from a repository, a project, an Extension manifest or a sandbox spec. The
-  launch passes it to =Sandbox::with_internal_answer_allowlist=. The
-  =ah-sandbox= row above is adapted in the same change.
+  - =ah agent start= names the agent's LLM endpoint a private destination,
+    and never an Extension's hosts: SEC-464's fleet patch, plus an =ah-cli=
+    test that =--llm-api http://gpu-box.lan:8000= reaches
+    =Sandbox::with_private_destinations= and an Extension-declared host never
+    does.
+  - =ah-sandbox='s brokered row admits its target as a private destination
+    (=fleet/ah-sandbox-brokered-row.patch=). Run it on a host where it does
+    not skip.
+  - =ah-cli= refuses, or drops with a warning, an Extension IP literal that
+    =ah_outbound_address::non_global_reason= flags or that lies in a host
+    network, unless a private destination names it. The test is an Extension
+    declaring =http://192.168.1.1/=, =http://10.0.2.3:8080/= and
+    =http://[::ffff:10.0.0.1]/=, which yields no static admission.
+  - The resolver answers =FORMERR= or =REFUSED= unless =qdcount == 1= and
+    =opcode == 0=, and coalesces the refusal warnings per (name, address).
 
 * Related
 
-  - =specs/Sandboxing/Local-Sandboxing-on-Linux.md= § 7, "Internal answers
-    are refused", describes the filter and the list.
-  - An answer inside the static allowlist's ranges (pre-resolved addresses
-    and CIDRs, =Sandbox::with_egress_allowlist_networks=) passes without the
-    list, because the static path admits those addresses whatever DNS says.
-    The static path filters nothing itself. The rebinding fix did not
-    examine which inputs fill it, nor whether an Extension's literal
-    address can.
+  - =specs/Sandboxing/Local-Sandboxing-on-Linux.md= § 7: "Internal answers
+    are refused", and "Private destinations" (interim, pending the owner's
+    ruling, operator item 173).
+  - =fleet/README.md=: how the fleet halves are applied and gated.

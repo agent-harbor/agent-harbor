@@ -92,7 +92,10 @@ fn spawn_backend(ip: Ipv4Addr) -> Option<Backend> {
 /// (SEC-464), and these tests prove what the egress allowlist (nftables, inside
 /// the sandbox) lets through and what it drops: slirp4netns must refuse
 /// none of them first, or a dropped connection would prove nothing about
-/// the allowlist.
+/// the allowlist. The same admissions are the filtering resolver's
+/// exceptions to its DNS-rebinding defence (SEC-473): `allowed.test`
+/// resolves to a backend, which as one of the host's own addresses is
+/// internal, so the resolver would otherwise refuse the answer.
 fn backend_admissions(ips: &[Ipv4Addr]) -> Vec<EgressNetwork> {
     ips.iter().map(|ip| EgressNetwork::from(IpAddr::V4(*ip))).collect()
 }
@@ -685,12 +688,8 @@ exit 0
         gid_map: None,
     };
 
-    // `allowed.test` resolves to this host's own address, which the resolver
-    // refuses as DNS rebinding unless the operator lists the name: the test
-    // stands for the operator here.
     let manager = ProcessManager::with_config(config)
         .with_namespace_config(ns_config)
-        .with_internal_answer_allowlist(vec!["allowed.test".to_string()])
         .with_host_reach_admissions(backend_admissions(&[ip_a, ip_b]));
     let result = manager.exec_as_pid1();
 
@@ -1014,12 +1013,8 @@ exit 0
         gid_map: None,
     };
 
-    // `allowed.test` resolves to this host's own address, which the resolver
-    // refuses as DNS rebinding unless the operator lists the name: the test
-    // stands for the operator here.
     let manager = ProcessManager::with_config(config)
         .with_namespace_config(ns_config)
-        .with_internal_answer_allowlist(vec!["allowed.test".to_string()])
         .with_host_reach_admissions(backend_admissions(&[ip_a]));
     let result = manager.exec_as_pid1();
 
@@ -1406,12 +1401,8 @@ exit 0
         gid_map: Some(gid_map),
     };
 
-    // `allowed.test` resolves to this host's own address, which the resolver
-    // refuses as DNS rebinding unless the operator lists the name: the test
-    // stands for the operator here.
     let manager = ProcessManager::with_config(config)
         .with_namespace_config(ns_config)
-        .with_internal_answer_allowlist(vec!["allowed.test".to_string()])
         .with_host_reach_admissions(backend_admissions(&[ip_a, ip_b]));
     let result = manager.exec_as_pid1();
 

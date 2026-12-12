@@ -1,0 +1,38 @@
+diff --git a/crates/ah-sandbox/tests/spec_admission_linux.rs b/crates/ah-sandbox/tests/spec_admission_linux.rs
+index ea8b7000c4..ebc359944c 100644
+--- a/crates/ah-sandbox/tests/spec_admission_linux.rs
++++ b/crates/ah-sandbox/tests/spec_admission_linux.rs
+@@ -157,6 +157,11 @@ struct Launch {
+     broker_channel: Option<i32>,
+     /// The delegated cgroup root, for the limits.
+     cgroup_root: Option<PathBuf>,
++    /// Destinations on the host's own network the run may reach and resolve
++    /// to (`Sandbox::with_private_destinations`). slirp4netns's host-reach
++    /// broker refuses the host's addresses (SEC-464), and the filtering
++    /// resolver refuses them as answers (SEC-473), unless one names them.
++    private_destinations: Vec<sandbox_core::PrivateDestination>,
+ }
+ 
+ /// Run `script` (`/bin/sh -c`) in the Linux `local` sandbox the lowering
+@@ -219,6 +224,7 @@ fn run_confined(
+         .with_filesystem(filesystem)
+         .with_process_config(process)
+         .with_egress_allowlist_networks(egress.networks.clone())
++        .with_private_destinations(launch.private_destinations)
+         .dying_with_launcher();
+     if let Some(root) = launch.cgroup_root {
+         sandbox = sandbox.with_cgroups(lowering.cgroup_config(root));
+@@ -615,6 +621,13 @@ fn network_brokered_row(curl: &str, target: &Listener, dns: u16) -> Row {
+         Launch {
+             dns_upstream: Some((target.ip, dns).into()),
+             broker_channel: Some(resolver_end.into_raw_fd()),
++            // The target listens on one of this host's own addresses, which
++            // `granted.test` resolves to: the operator's private destination,
++            // as a launcher would name it. A grant alone opens names, never
++            // the host's network.
++            private_destinations: vec![sandbox_core::PrivateDestination::Service(
++                (target.ip, target.port).into(),
++            )],
+             ..Launch::default()
+         },
+     );

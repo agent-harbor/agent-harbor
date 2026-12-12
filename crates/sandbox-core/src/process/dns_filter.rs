@@ -1056,9 +1056,9 @@ pub fn run_filtering_resolver(cfg: &ResolverConfig, ready_fd: RawFd) -> std::io:
         hosts = ?cfg.allow_hosts,
         host_networks = cfg.rebinding.host_networks.len(),
         statically_admitted = cfg.rebinding.statically_admitted.len(),
-        operator_internal_answer_allowlist = %answer_filter.operator_allowlist(),
+        internal_answer_exceptions = %answer_filter.operator_allowlist(),
         "EX8b: in-netns filtering DNS resolver listening; internal answers for allowed \
-         names are refused unless the operator's internal-answer allowlist names them"
+         names are refused unless the launch's private destinations name them"
     );
 
     let mut buf = vec![0u8; 4096];
@@ -1149,7 +1149,7 @@ fn log_filtered_reply(qname: &str, filtered: &FilteredReply) {
             qname = %qname,
             address = %address,
             internal = %internal,
-            "EX8b: passed an internal answer the operator's internal-answer allowlist names"
+            "EX8b: passed an internal answer a private destination of the launch names"
         );
     }
     if filtered.malformed {

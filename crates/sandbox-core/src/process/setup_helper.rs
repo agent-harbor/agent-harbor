@@ -839,7 +839,11 @@ impl ProcessManager {
                             let static_ip = !dynamic && self.has_static_egress_allowlist();
                             let helpers = &prepared.network_helpers;
                             let outcome = if dynamic {
-                                self.setup_dynamic_egress_firewall(helpers, &prepared.host_networks)
+                                self.setup_dynamic_egress_firewall(
+                                    helpers,
+                                    &prepared.host_networks,
+                                    &prepared.internal_answer_exceptions,
+                                )
                             } else if static_ip {
                                 self.setup_egress_firewall(helpers)
                             } else {
@@ -1267,8 +1271,7 @@ mod tests {
             command: vec!["sh".into(), "-c".into(), "true".into()],
             ..Default::default()
         })
-        .with_hosts_only_resolution(vec!["example.org".into()])
-        .with_internal_answer_allowlist(vec!["git.corp.test".into(), "10.20.0.0/16".into()]);
+        .with_hosts_only_resolution(vec!["example.org".into()]);
         let program = vec![
             libc::sock_filter {
                 code: 0x20,
@@ -1316,9 +1319,12 @@ mod tests {
                 PathBuf::from("/ah"),
             ],
             network_helpers: network_helpers.clone(),
-            // The rebinding filter's host networks are found in the parent,
-            // before the namespace, and reach the resolver only through here.
+            // The rebinding filter's host networks and exceptions are found
+            // in the parent, before the namespace (the user's private
+            // destinations are read there), and reach the resolver only
+            // through here.
             host_networks: host_networks.clone(),
+            internal_answer_exceptions: vec!["git.corp.test".into(), "10.20.0.0/16".into()],
         };
         let cwd = PathBuf::from(std::ffi::OsStr::from_bytes(b"/tmp/not-utf8-\xff"));
         let payload = SetupPayload::new(
@@ -1356,7 +1362,7 @@ mod tests {
         assert_eq!(decoded.prepared.network_helpers, network_helpers);
         assert_eq!(decoded.prepared.host_networks, host_networks);
         assert_eq!(
-            decoded.manager.launch_options.internal_answer_allowlist,
+            decoded.prepared.internal_answer_exceptions,
             ["git.corp.test", "10.20.0.0/16"]
         );
         assert_eq!(
