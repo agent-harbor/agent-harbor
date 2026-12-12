@@ -10,6 +10,8 @@
 
 import { createSignal, type Accessor } from 'solid-js';
 
+import { format, t, verbatim, type Msg } from '@agent-harbor/webui-shared/l10n';
+
 import type { AdminApi } from '../../services/admin/context';
 
 /** The slug a name suggests: lowercase, hyphenated, at most 64 characters. */
@@ -23,15 +25,21 @@ export function slugFromName(name: string): string {
 
 /** Why the name and slug cannot be submitted, or null. */
 export function validateTenant(name: string, slug: string): string | null {
+  const invalid = tenantValidationMessage(name, slug);
+  return invalid === null ? null : format(invalid);
+}
+
+/** `validateTenant`'s reason as a message, formatted by whoever shows it. */
+function tenantValidationMessage(name: string, slug: string): Msg | null {
   const trimmedName = name.trim();
   const trimmedSlug = slug.trim();
-  if (!trimmedName) return 'Name is required';
-  if (trimmedName.length > 255) return 'Name must be 255 characters or less';
-  if (!trimmedSlug) return 'Slug is required';
-  if (trimmedSlug.length > 64) return 'Slug must be 64 characters or less';
+  if (!trimmedName) return t`Name is required`;
+  if (trimmedName.length > 255) return t`Name must be 255 characters or less`;
+  if (!trimmedSlug) return t`Slug is required`;
+  if (trimmedSlug.length > 64) return t`Slug must be 64 characters or less`;
   // Lowercase letters, numbers and hyphens, starting with a letter.
   if (!/^[a-z][a-z0-9-]*[a-z0-9]$/.test(trimmedSlug) && !/^[a-z]$/.test(trimmedSlug)) {
-    return 'Slug must start with a letter, contain only lowercase letters, numbers, and hyphens, and not end with a hyphen';
+    return t`Slug must start with a letter, contain only lowercase letters, numbers, and hyphens, and not end with a hyphen`;
   }
   return null;
 }
@@ -53,13 +61,18 @@ export function createCreateTenantPageVM(
   const [name, setNameSignal] = createSignal('');
   const [slug, setSlugSignal] = createSignal('');
   const [submitting, setSubmitting] = createSignal(false);
-  const [error, setError] = createSignal<string | null>(null);
+  // Held as a message and formatted when read, so a locale change re-renders
+  // it; a server's own error text is carried verbatim.
+  const [error, setError] = createSignal<Msg | null>(null);
 
   return {
     name,
     slug,
     submitting,
-    error,
+    error: () => {
+      const current = error();
+      return current === null ? null : format(current);
+    },
     setName: value => {
       // The slug follows the name until it is edited.
       const previousAutoSlug = slugFromName(name());
@@ -68,7 +81,7 @@ export function createCreateTenantPageVM(
     },
     setSlug: value => setSlugSignal(value.toLowerCase()),
     submit: async () => {
-      const invalid = validateTenant(name(), slug());
+      const invalid = tenantValidationMessage(name(), slug());
       if (invalid) {
         setError(invalid);
         return;
@@ -81,12 +94,15 @@ export function createCreateTenantPageVM(
       } catch (err) {
         console.error('Failed to create tenant:', err);
         const status = (err as { status?: unknown } | null)?.status;
+        const taken = slug();
         setError(
           status === 409
-            ? `A tenant with slug "${slug()}" already exists`
+            ? t({
+                comment: 'taken is the URL slug the operator typed.',
+              })`A tenant with slug "${taken}" already exists`
             : err instanceof Error
-              ? err.message
-              : 'Failed to create tenant',
+              ? verbatim(err.message)
+              : t`Failed to create tenant`,
         );
       } finally {
         setSubmitting(false);
