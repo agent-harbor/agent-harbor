@@ -1889,6 +1889,7 @@ inside the index, before the candidate cap, on both backends.
   engine does not answer `PRAGMA cipher_version` (plain SQLite ignores
   `PRAGMA key` and would write plaintext), and reads the schema so a wrong key
   fails at connect time.
+- **The page cache of `history.sqlite`.** Each history connection sets `PRAGMA cache_size` right after `PRAGMA key`, from the `history` pool's size in the hub option `sqlitePageCache`. Its hits, misses and bytes in use are exported as the `history` pool's ([State-Persistence.md § Concurrency and Locking](State-Persistence.md#concurrency-and-locking)). A miss decrypts the page again (HMAC-SHA512 and AES), so the cache, not the disk, bounds the cost of reading a large history. With a cache configured, the history pool keeps at least one connection and no idle timeout closes it.
 - Migration: existing chat rows are decrypted with the current key hierarchy
   and copied into `history.sqlite`. **Proposed (for operator approval; changes
   this requirement, which said the old tables are then dropped and

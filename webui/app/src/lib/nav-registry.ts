@@ -11,7 +11,13 @@
  * The portal entries are also the source of the home screen's "Portal" menu
  * (`Navbar`), so the sidebar and the home screen cannot disagree about which
  * portal pages exist or which ones the current deployment shows.
+ *
+ * Item names and section titles are getters that format their message when
+ * they are read, so the tables stay module constants while the text follows
+ * the current locale.
  */
+
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 
 import type { PlatformCapabilities } from '~/contexts/PlatformContext';
 
@@ -56,21 +62,27 @@ const PORTAL_CORE_SECTION: NavSection = {
   title: null,
   items: [
     {
-      name: 'Dashboard',
+      get name() {
+        return format(t({ comment: 'Navigation menu entry' })`Dashboard`);
+      },
       href: '/portal',
       icon: 'M3 12l2-2m0 0l7-7 7 7M5 10v10a1 1 0 001 1h3m10-11l2 2m-2-2v10a1 1 0 01-1 1h-3m-6 0a1 1 0 001-1v-4a1 1 0 011-1h2a1 1 0 011 1v4a1 1 0 001 1m-6 0h6',
       exact: true,
       hostedOnly: true,
     },
     {
-      name: 'API Keys',
+      get name() {
+        return format(t({ comment: 'Navigation menu entry' })`API Keys`);
+      },
       href: '/portal/api-keys',
       icon: 'M15 7a2 2 0 012 2m4 0a6 6 0 01-7.743 5.743L11 17H9v2H7v2H4a1 1 0 01-1-1v-2.586a1 1 0 01.293-.707l5.964-5.964A6 6 0 1121 9z',
       exact: true,
       hostedOnly: true,
     },
     {
-      name: 'Credentials',
+      get name() {
+        return format(t({ comment: 'Navigation menu entry' })`Credentials`);
+      },
       href: '/portal/credentials',
       icon: 'M15 7a2 2 0 012 2m4 0a6 6 0 01-7.743 5.743L11 17H9v2H7v2H4a1 1 0 01-1-1v-2.586a1 1 0 01.293-.707l5.964-5.964A6 6 0 1121 9z',
       exact: true,
@@ -80,26 +92,34 @@ const PORTAL_CORE_SECTION: NavSection = {
       // windows and credential expiry. Not a capability-gated feature: the
       // local daemon serves it, and it is distinct from "Usage" below (Agent
       // Harbor's own billing usage).
-      name: 'Account limits',
+      get name() {
+        return format(t({ comment: 'Navigation menu entry' })`Account limits`);
+      },
       href: '/portal/account-limits',
       icon: 'M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z',
       exact: true,
     },
     {
-      name: 'Usage',
+      get name() {
+        return format(t({ comment: 'Navigation menu entry' })`Usage`);
+      },
       href: '/portal/usage',
       icon: 'M9 19v-6a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2a2 2 0 002-2zm0 0V9a2 2 0 012-2h2a2 2 0 012 2v10m-6 0a2 2 0 002 2h2a2 2 0 002-2m0 0V5a2 2 0 012-2h2a2 2 0 012 2v14a2 2 0 01-2 2h-2a2 2 0 01-2-2z',
       exact: true,
       hostedOnly: true,
     },
     {
-      name: 'Documentation',
+      get name() {
+        return format(t({ comment: 'Navigation menu entry' })`Documentation`);
+      },
       href: '/portal/docs',
       icon: 'M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z',
       exact: true,
     },
     {
-      name: 'Support',
+      get name() {
+        return format(t({ comment: 'Navigation menu entry' })`Support`);
+      },
       href: '/portal/support',
       icon: 'M8.228 9c.549-1.165 2.03-2 3.772-2 2.21 0 4 1.343 4 3 0 1.4-1.278 2.575-3.006 2.907-.542.104-.994.54-.994 1.093m0 3h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z',
       exact: true,
@@ -109,11 +129,15 @@ const PORTAL_CORE_SECTION: NavSection = {
 };
 
 const PORTAL_ORGANIZATION_SECTION: NavSection = {
-  title: 'Organization',
+  get title() {
+    return format(t({ comment: 'Navigation menu section heading' })`Organization`);
+  },
   requires: 'teams',
   items: [
     {
-      name: 'Members',
+      get name() {
+        return format(t({ comment: 'Navigation menu entry' })`Members`);
+      },
       href: '/portal/team',
       icon: 'M17 20h5v-2a3 3 0 00-5.356-1.857M17 20H7m10 0v-2c0-.656-.126-1.283-.356-1.857M7 20H2v-2a3 3 0 015.356-1.857M7 20v-2c0-.656.126-1.283.356-1.857m0 0a5.002 5.002 0 019.288 0M15 7a3 3 0 11-6 0 3 3 0 016 0zm6 3a2 2 0 11-4 0 2 2 0 014 0zM7 10a2 2 0 11-4 0 2 2 0 014 0z',
       exact: true,
@@ -125,14 +149,18 @@ const PORTAL_ORGANIZATION_SECTION: NavSection = {
       // (false in OSS → hidden; the route shows the upgrade stub). The twin of
       // "Org & People" for the `teams` entity — distinct from the M5 "Members"
       // (org_members roster) above.
-      name: 'Teams',
+      get name() {
+        return format(t({ comment: 'Navigation menu entry' })`Teams`);
+      },
       href: '/portal/team-management',
       icon: 'M17 20h5v-2a3 3 0 00-5.356-1.857M17 20H7m10 0v-2c0-.656-.126-1.283-.356-1.857M7 20H2v-2a3 3 0 015.356-1.857M7 20v-2c0-.656.126-1.283.356-1.857m0 0a5.002 5.002 0 019.288 0M15 7a3 3 0 11-6 0 3 3 0 016 0zm6 3a2 2 0 11-4 0 2 2 0 014 0zM7 10a2 2 0 11-4 0 2 2 0 014 0z',
       exact: true,
       requires: 'teams',
     },
     {
-      name: 'Settings',
+      get name() {
+        return format(t({ comment: 'Navigation menu entry' })`Settings`);
+      },
       href: '/portal/settings',
       icon: 'M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z',
       exact: true,
@@ -142,7 +170,9 @@ const PORTAL_ORGANIZATION_SECTION: NavSection = {
       // Configuration-System Reform CFG5: the org/people/grants editor, gated on
       // the `orgAccess` capability (false in OSS → hidden; the route shows the
       // upgrade stub).
-      name: 'Org & People',
+      get name() {
+        return format(t({ comment: 'Navigation menu entry' })`Org & People`);
+      },
       href: '/portal/org-config',
       icon: 'M12 4.354a4 4 0 110 5.292M15 21H3v-1a6 6 0 0112 0v1zm0 0h6v-1a6 6 0 00-9-5.197M13 7a4 4 0 11-8 0 4 4 0 018 0z',
       exact: true,
@@ -152,25 +182,33 @@ const PORTAL_ORGANIZATION_SECTION: NavSection = {
 };
 
 const PORTAL_BILLING_SECTION: NavSection = {
-  title: 'Billing',
+  get title() {
+    return format(t({ comment: 'Navigation menu section heading' })`Billing`);
+  },
   requires: 'billing',
   items: [
     {
-      name: 'Invoices',
+      get name() {
+        return format(t({ comment: 'Navigation menu entry' })`Invoices`);
+      },
       href: '/portal/billing',
       icon: 'M3 10h18M7 15h1m4 0h1m-7 4h12a3 3 0 003-3V8a3 3 0 00-3-3H6a3 3 0 00-3 3v8a3 3 0 003 3z',
       exact: true,
       requires: 'billing',
     },
     {
-      name: 'Subscription',
+      get name() {
+        return format(t({ comment: 'Navigation menu entry' })`Subscription`);
+      },
       href: '/portal/subscription',
       icon: 'M15 5v2m0 4v2m0 4v2M5 5a2 2 0 00-2 2v3a2 2 0 110 4v3a2 2 0 002 2h14a2 2 0 002-2v-3a2 2 0 110-4V7a2 2 0 00-2-2H5z',
       exact: true,
       requires: 'billing',
     },
     {
-      name: 'Marketplace',
+      get name() {
+        return format(t({ comment: 'Navigation menu entry' })`Marketplace`);
+      },
       href: '/portal/marketplace',
       icon: 'M16 11V7a4 4 0 00-8 0v4M5 9h14l1 12H4L5 9z',
       exact: true,
@@ -180,11 +218,15 @@ const PORTAL_BILLING_SECTION: NavSection = {
 };
 
 const PORTAL_EXECUTORS_SECTION: NavSection = {
-  title: 'Compute',
+  get title() {
+    return format(t({ comment: 'Navigation menu section heading' })`Compute`);
+  },
   requiresAny: ['byoExecutors', 'managedExecutors'],
   items: [
     {
-      name: 'Executors',
+      get name() {
+        return format(t({ comment: 'Navigation menu entry' })`Executors`);
+      },
       href: '/portal/executors',
       icon: 'M5 12h14M5 12a2 2 0 01-2-2V6a2 2 0 012-2h14a2 2 0 012 2v4a2 2 0 01-2 2M5 12a2 2 0 00-2 2v4a2 2 0 002 2h14a2 2 0 00-2-2m-2-4h.01M17 16h.01',
       exact: true,
@@ -281,28 +323,45 @@ const APP_MENU_CORE_SECTION: NavSection = {
   title: null,
   items: [
     {
-      name: 'Dashboard',
+      get name() {
+        return format(t({ comment: 'Navigation menu entry' })`Dashboard`);
+      },
       href: '/dashboard',
       icon: 'M3 12l2-2m0 0l7-7 7 7M5 10v10a1 1 0 001 1h3m10-11l2 2m-2-2v10a1 1 0 01-1 1h-3m-6 0a1 1 0 001-1v-4a1 1 0 011-1h2a1 1 0 011 1v4a1 1 0 001 1m-6 0h6',
       exact: true,
     },
     {
-      name: 'Analytics',
+      get name() {
+        return format(t({ comment: 'Navigation menu entry' })`Analytics`);
+      },
       href: '/analytics',
       icon: 'M9 19v-6a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2a2 2 0 002-2zm0 0V9a2 2 0 012-2h2a2 2 0 012 2v10m-6 0a2 2 0 002 2h2a2 2 0 002-2m0 0V5a2 2 0 012-2h2a2 2 0 012 2v14a2 2 0 01-2 2h-2a2 2 0 01-2-2z',
       exact: true,
     },
     {
-      name: 'Org & Heartbeat',
+      get name() {
+        return format(t({ comment: 'Navigation menu entry' })`Org & Heartbeat`);
+      },
       href: '/org-chart',
       icon: 'M17 20h5v-2a3 3 0 00-5.356-1.857M17 20H7m10 0v-2c0-.656-.126-1.283-.356-1.857M7 20H2v-2a3 3 0 015.356-1.857M7 20v-2c0-.656.126-1.283.356-1.857m0 0a5.002 5.002 0 019.288 0M15 7a3 3 0 11-6 0 3 3 0 016 0zm6 3a2 2 0 11-4 0 2 2 0 014 0zM7 10a2 2 0 11-4 0 2 2 0 014 0z',
       exact: true,
     },
     {
-      name: 'Settings',
+      get name() {
+        return format(t({ comment: 'Navigation menu entry' })`Settings`);
+      },
       href: '/settings',
       icon: 'M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z M15 12a3 3 0 11-6 0 3 3 0 016 0z',
       exact: true,
+    },
+    {
+      // The call history (WebUI-PRD.md WCALL-AREQ7).
+      get name() {
+        return format(t({ comment: 'Navigation menu entry' })`Calls`);
+      },
+      href: '/calls',
+      icon: 'M3 5a2 2 0 012-2h3.28a1 1 0 01.948.684l1.498 4.493a1 1 0 01-.502 1.21l-2.257 1.13a11.042 11.042 0 005.516 5.517l1.13-2.257a1 1 0 011.21-.502l4.493 1.498a1 1 0 01.684.949V19a2 2 0 01-2 2h-1C9.716 21 3 14.284 3 6V5z',
+      exact: false,
     },
   ],
 };
@@ -323,7 +382,9 @@ const SIGN_OUT_SECTION: NavSection = {
   title: null,
   items: [
     {
-      name: 'Sign out',
+      get name() {
+        return format(t({ comment: 'Navigation menu entry' })`Sign out`);
+      },
       href: '/auth/sign-out',
       icon: 'M17 16l4-4m0 0l-4-4m4 4H7m6 4v1a3 3 0 01-3 3H6a3 3 0 01-3-3V7a3 3 0 013-3h4a3 3 0 013 3v1',
       exact: true,
@@ -337,7 +398,7 @@ export function getAppMenuSections(
 ): NavSection[] {
   const portal = getHomePortalNavSections(capabilities).map(section => ({
     ...section,
-    title: section.title ?? 'Portal',
+    title: section.title ?? format(t({ comment: 'Navigation menu section heading' })`Portal`),
   }));
   const sections = [APP_MENU_CORE_SECTION, ...portal];
   return options.signedInToHub ? [...sections, SIGN_OUT_SECTION] : sections;
@@ -351,19 +412,25 @@ const ADMIN_CORE_SECTION: NavSection = {
   title: null,
   items: [
     {
-      name: 'Dashboard',
+      get name() {
+        return format(t({ comment: 'Navigation menu entry' })`Dashboard`);
+      },
       href: '/admin',
       icon: 'M3 12l2-2m0 0l7-7 7 7M5 10v10a1 1 0 001 1h3m10-11l2 2m-2-2v10a1 1 0 01-1 1h-3m-6 0a1 1 0 001-1v-4a1 1 0 011-1h2a1 1 0 011 1v4a1 1 0 001 1m-6 0h6',
       exact: true,
     },
     {
-      name: 'Tenants',
+      get name() {
+        return format(t({ comment: 'Navigation menu entry' })`Tenants`);
+      },
       href: '/admin/tenants',
       icon: 'M19 21V5a2 2 0 00-2-2H7a2 2 0 00-2 2v16m14 0h2m-2 0h-5m-9 0H3m2 0h5M9 7h1m-1 4h1m4-4h1m-1 4h1m-5 10v-5a1 1 0 011-1h2a1 1 0 011 1v5m-4 0h4',
       exact: false,
     },
     {
-      name: 'Audit Logs',
+      get name() {
+        return format(t({ comment: 'Navigation menu entry' })`Audit Logs`);
+      },
       href: '/admin/audit',
       icon: 'M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z',
       exact: true,
@@ -372,25 +439,33 @@ const ADMIN_CORE_SECTION: NavSection = {
 };
 
 const ADMIN_PLATFORM_SECTION: NavSection = {
-  title: 'Platform',
+  get title() {
+    return format(t({ comment: 'Navigation menu section heading' })`Platform`);
+  },
   requires: 'billing',
   items: [
     {
-      name: 'Customers',
+      get name() {
+        return format(t({ comment: 'Navigation menu entry' })`Customers`);
+      },
       href: '/admin/customers',
       icon: 'M12 4.354a4 4 0 110 5.292M15 21H3v-1a6 6 0 0112 0v1zm0 0h6v-1a6 6 0 00-9-5.197M13 7a4 4 0 11-8 0 4 4 0 018 0z',
       exact: false,
       requires: 'billing',
     },
     {
-      name: 'Revenue',
+      get name() {
+        return format(t({ comment: 'Navigation menu entry' })`Revenue`);
+      },
       href: '/admin/revenue',
       icon: 'M12 8c-1.657 0-3 .895-3 2s1.343 2 3 2 3 .895 3 2-1.343 2-3 2m0-8c1.11 0 2.08.402 2.599 1M12 8V7m0 1v8m0 0v1m0-1c-1.11 0-2.08-.402-2.599-1M21 12a9 9 0 11-18 0 9 9 0 0118 0z',
       exact: true,
       requires: 'billing',
     },
     {
-      name: 'Executors',
+      get name() {
+        return format(t({ comment: 'Navigation menu entry' })`Executors`);
+      },
       href: '/admin/executors',
       icon: 'M5 12h14M5 12a2 2 0 01-2-2V6a2 2 0 012-2h14a2 2 0 012 2v4a2 2 0 01-2 2M5 12a2 2 0 00-2 2v4a2 2 0 002 2h14a2 2 0 002-2v-4a2 2 0 00-2-2m-2-4h.01M17 16h.01',
       exact: true,

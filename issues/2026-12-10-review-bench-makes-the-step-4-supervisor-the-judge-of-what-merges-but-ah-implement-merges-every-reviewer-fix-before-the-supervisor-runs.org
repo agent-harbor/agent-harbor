@@ -1,0 +1,79 @@
+#+TITLE: Review-bench makes the Step-4 supervisor the judge of what merges, but ah implement merges every reviewer fix before the supervisor runs
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: ah-lib/loops/milestone-execution.ts (review round, =SupervisorDecision=); ah-lib workflow template milestone-execution/supervision.md
+  :spec: specs/Review-Bench/Adjudication.md § The judge is the review supervisor; specs/Review-Bench/Current-State.md § The review manager decides; specs/Long-Horizon-Task-Execution.md § Manager Agent (Step 4), item 2 "Merge Fixes"; RVB-AREQ2
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-rb, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  In the =ah implement= milestone loop, a review round collects the reviewer
+  branches, merges them with =ah review merge= and lands the coordinator branch
+  mechanically. For in-place reviewers the fixes are "already here". Only then
+  is the =supervise <M>= session launched, and it is given the merge report as
+  input. The supervisor's output, =SupervisorDecision=, is
+  ={action: CONTINUE | NEW_REVIEW_ROUND | COMPLETE, rationale?}=. It has no
+  per-fix or per-finding accept or reject, and nothing it decides can keep a fix
+  out of the merge. Its prompt tells it to treat =fixes_applied= as already
+  made and committed.
+
+* Expected
+
+  Adjudication.md:46-56 says the review supervisor "decides what of the
+  reviewers' work enters the final merge", that in the long-horizon loop this is
+  the Step-4 Manager, which "analyzes the reviewers' reports and patches, merges
+  them", and that "Recording the decision is the only addition to normal
+  operation there". Current-State.md:62-65 says the same. RVB-AREQ2 rests the
+  whole zero-token judging design on these decisions. Long-Horizon-Task-Execution.md
+  § Manager Agent (Step 4) lists "Merge Fixes" as the Manager's step 2.
+
+  Two further gaps follow:
+  - *Scope.* The =ah implement= review round is deliberately not an =ah review=
+    run (milestone-execution.ts:72-81 explains why). Yet RVB-AREQ1 and RVB-AREQ18
+    (Requirements.md:26-27, :241-245) and the contract's demand definition
+    (Score-Contract.md:209-210) limit measurement to "=ah review= runs". So the
+    loop the pages call the judge is outside what they measure.
+  - *Naming.* The pages call the judge a "Manager-role supervisor"
+    (=[review] supervisor = "manager"=, Adjudication.md:60-61), and the index
+    calls Manager-Agent.md "the review manager, which supervises the merge". In
+    ah-lib, =manager= is the fleet or campaign manager. The role that matches
+    this job is =supervisor= ("Read the reviews and decide continue / review
+    again / complete", ah-lib/roles/README.md:40).
+
+  Today no implemented step makes a per-fix accept or reject decision. Adding
+  one changes when =ah implement= merges, not just what it records. Either the
+  spec pages state this as new work (and Current-State says the merge is
+  mechanical in both loops), or the loop moves the merge after a supervisor
+  decision.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  At agents 3ea0520f05:
+  - ah-lib/loops/milestone-execution.ts:140-146 (=SupervisorDecision=), :641-666 (collect, merge and land before supervision), :740-757 (the =supervise= session receives =MERGE_REPORT=).
+  - specs/Review-Bench/Adjudication.md:46-56; specs/Review-Bench/Current-State.md:62-65; specs/Long-Horizon-Task-Execution.md:2028-2045.
+  - ah-lib/loops/milestone-execution.ts:72-81 (not an =ah review= run); ah-lib/roles/README.md:32-40 (=manager= vs =supervisor=).
+  - specs/Review-Bench/Requirements.md:26-27, :41-53 (RVB-AREQ2 "the reasons the supervisor already produces in normal operation"), :241-245; specs/Review-Bench/Score-Contract.md:209-210; specs/Adversarial-Review-Measurement.md:94-95.
+
+* Related
+
+  - issues/2026-12-10-review-on-pass-lands-and-pushes-a-multi-reviewer-merge-that-no-check-has-run-on.org (the standalone =ah review= merge is also mechanical).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Run =ah implement <plan> <M> --working-copy isolated= on a milestone whose
+  review produces a fix. The log prints "Reviewer fix branches were merged"
+  before "supervise <M>", and =supervisor.json= has only =action= and
+  =rationale=. Test idea: a loop test with a reviewer branch whose fix the
+  supervisor stub would reject. Today the fix is on the target branch whatever
+  the stub returns.

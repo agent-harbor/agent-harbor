@@ -1,0 +1,33 @@
+#+TITLE: The recordings-index backfill test never finishes within its 60 s on agents
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-09
+  :observed_in: agent-harbor call-surfaces at 12a1521430 (agents merged that day), on a shared Linux build host
+  :area: =crates/ah-rest-server/src/dependencies.rs= (=tests::recordings_index_backfill_decodes_off_the_async_worker=)
+  :END:
+
+* Observed
+
+  =dependencies::tests::recordings_index_backfill_decodes_off_the_async_worker=
+  reaches nextest's 60 s timeout every time it runs, and never passes:
+
+  - 8 runs in all: 2 in the =--lib -E 'test(/dependencies/)'= selection, and 6
+    run alone (=-E 'test(=…)'=);
+  - 3 of the runs alone had the call-surfaces change under test set aside,
+    tracked diff and untracked files alike;
+  - the load average ranged from 68 to 126.
+
+  The other 21 =dependencies= tests pass in the same runs. A test that only
+  ran slowly under load would finish at the lower loads, so this reads as a
+  hang, not slowness.
+
+* Expected
+
+  The test passes, or fails with an assertion, within its timeout.
+
+* Next
+
+  Its owner should run it with =RUST_LOG=debug= and a stack dump at the
+  timeout (=--no-capture=), and find what it waits on.

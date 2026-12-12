@@ -448,7 +448,9 @@ pub enum IngestCaller {
 /// too: the snapshot's account rows and its `perishable` entries name the
 /// accounts the account limits store holds, with their verdicts. Without this
 /// a single-user daemon with no REST credential would serve them to any local
-/// process. The rest of `/api/v1/fleet/…` is not a data endpoint.
+/// process. The remedies (`/api/v1/fleet/remedies[/…]`, FBAL-M4) are a data
+/// endpoint of the same source for every method: the list, one record and
+/// its dismissal. The rest of `/api/v1/fleet/…` is not a data endpoint.
 ///
 /// The session search's reads (`GET`, `HEAD` of [`SESSION_SEARCH_PATH`] and of
 /// `/api/v1/sessions/{id}/excerpt`, [`is_session_search_route`]) serve the
@@ -461,13 +463,20 @@ pub enum IngestCaller {
 /// Future source endpoints register here.
 pub fn data_endpoint_sources(method: &Method, path: &str) -> Option<&'static [&'static str]> {
     /// Trees that are data endpoints for every method.
-    const TREES: [(&str, &[&str]); 3] = [
+    const TREES: [(&str, &[&str]); 4] = [
         ("/api/v1/chat-history", BOTH_HISTORY_SOURCES),
         (
             HISTORY_PATH,
             ah_domain_types::conversation::HISTORY_MODEL_SOURCES,
         ),
         ("/api/v1/account-limits", ACCOUNT_LIMITS_SOURCES),
+        // The fleet's remedies (FBAL-M4): the records name its pools, the
+        // accounts a remedy answers and their prices, beside the balance;
+        // the dismissal changes them, so every method is a data endpoint.
+        (
+            ah_rest_api_contract::fleet_remedies::FLEET_REMEDIES_PATH,
+            ACCOUNT_LIMITS_SOURCES,
+        ),
     ];
     /// Trees that are data endpoints for `GET` and `HEAD` only.
     const READ_ONLY_TREES: [(&str, &[&str]); 4] = [
@@ -1511,6 +1520,9 @@ pub async fn data_endpoint_auth_middleware(
     if is_chat_history_import_route(&path) {
         return authorize_chat_history_import(&state, req, next).await;
     }
+    if is_delta_apply_route(&path) {
+        return authorize_delta_apply(&state, req, next).await;
+    }
     if is_breakage_reports_route(&path) {
         return authorize_breakage_reports_route(&state, req, next, &path).await;
     }
@@ -1532,6 +1544,9 @@ pub async fn data_endpoint_auth_middleware(
             }
             if is_session_manager_route(req.method(), &path) {
                 return authorize_session_manager_route(&state, req, next, &path).await;
+            }
+            if is_session_sender_route(req.method(), &path) {
+                return authorize_session_sender(&state, req, next).await;
             }
             return ServerError::Forbidden(
                 "a session capability token is accepted only on data endpoints".to_string(),
@@ -1732,6 +1747,70 @@ async fn authorize_chat_history_import(state: &AppState, mut req: Request, next:
         event = "chat_history_import_auth_failure",
         reason = %refusal,
         "refused a chat-history import request"
+    );
+    refusal.into_response()
+}
+
+/// Whether `path` is the workspace delta application route
+/// (`POST /api/v1/delta/apply`), whatever the method: every method of it goes
+/// through [`authorize_delta_apply`].
+pub fn is_delta_apply_route(path: &str) -> bool {
+    path == crate::handlers::delta::DELTA_APPLY_PATH
+}
+
+/// The credential check of the workspace delta application route
+/// (`specs/REST-Service/API.md` § Workspace Delta Application, "Who may apply,
+/// and where"). The route writes a host path the caller names, so it admits
+/// only the deployment owner:
+///
+/// * a multi-tenant or hosted server does not mount the route, and the
+///   handler refuses it there; this layer leaves that to them, so an unmounted
+///   route answers `404` (it runs on the router's fallback too);
+/// * the owner's REST credential (`ApiKey` or `Bearer`), which the tenant
+///   middleware then validates, only when REST authentication is configured:
+///   otherwise it would prove nothing, and the request is `401`;
+/// * a session capability token, a UI credential (GUI token or WebUI cookie)
+///   and an SDK token are refused `403`: an agent session must not write into
+///   the owner's checkouts, and no person-facing surface applies deltas;
+/// * no credential, or a scheme the server does not know, is `401`.
+///
+/// It marks an admitted request with [`DataPrincipal::RestCredential`], which
+/// the handler requires, so a router that mounts the handler without this
+/// layer refuses every request.
+async fn authorize_delta_apply(state: &AppState, mut req: Request, next: Next) -> Response {
+    let refusal = match presented_credential(req.headers()) {
+        Presented::RestCredential => {
+            if crate::auth::AuthConfig::from_server_config(&state.config).requires_auth() {
+                req.extensions_mut().insert(DataPrincipal::RestCredential);
+                return next.run(req).await;
+            }
+            ServerError::DataAuthRequired(
+                "this server has no REST authentication configured, so an ApiKey or Bearer \
+                 credential cannot be verified; delta application needs the owner's verified \
+                 REST credential"
+                    .to_string(),
+            )
+        }
+        Presented::SessionToken(_) => ServerError::Forbidden(
+            "a session capability token cannot apply a delta to the owner's checkouts; delta \
+             application admits only the owner's REST credential"
+                .to_string(),
+        ),
+        Presented::UiToken(_) | Presented::SdkToken(_) => ServerError::Forbidden(
+            "delta application admits only the owner's REST credential".to_string(),
+        ),
+        Presented::None if ui_session_cookie(req.headers()).is_some() => ServerError::Forbidden(
+            "delta application admits only the owner's REST credential".to_string(),
+        ),
+        Presented::None | Presented::UnknownScheme => ServerError::DataAuthRequired(
+            "delta application needs the owner's REST credential (ApiKey or Bearer)".to_string(),
+        ),
+    };
+    tracing::warn!(
+        target: "ah_audit",
+        event = "delta_apply_auth_failure",
+        reason = %refusal,
+        "refused a delta application request"
     );
     refusal.into_response()
 }
@@ -2448,6 +2527,50 @@ fn principal_session(principal: &DataPrincipal) -> &str {
     }
 }
 
+/// Whether `method` `path` is a route a session sends a message on as itself
+/// (ANC-AREQ7, `specs/REST-Service/API.md` § Send Prompt to Existing Session,
+/// "A session as the sender"): `POST /api/v1/sessions/{id}/prompt` and
+/// `POST /api/v1/sessions/{id}/messages`, for one non-empty `{id}`.
+pub fn is_session_sender_route(method: &Method, path: &str) -> bool {
+    if method != Method::POST {
+        return false;
+    }
+    let Some(rest) = path.strip_prefix("/api/v1/sessions/") else {
+        return false;
+    };
+    let mut segments = rest.split('/');
+    let (Some(id), Some(last), None) = (segments.next(), segments.next(), segments.next()) else {
+        return false;
+    };
+    !id.is_empty() && matches!(last, "prompt" | "messages")
+}
+
+/// Admit a session capability token on a [`is_session_sender_route`]: on a
+/// single-user server, as the token's session, live; a multi-tenant server
+/// refuses it (`401`), as no session of a hub's tenants holds a token it
+/// minted. The handler records the token's session as the sender.
+async fn authorize_session_sender(state: &AppState, mut req: Request, next: Next) -> Response {
+    if matches!(state.config.deployment_mode, DeploymentMode::MultiTenant) {
+        return ServerError::DataAuthRequired(
+            "a session capability token sends messages only on the daemon that launched the \
+             session"
+                .to_string(),
+        )
+        .into_response();
+    }
+    let Presented::SessionToken(token) = presented_credential(req.headers()) else {
+        return ServerError::DataAuthRequired("no session capability token".to_string())
+            .into_response();
+    };
+    let principal = match authorize_session_token(state, token, &[], true).await {
+        Ok(principal) => principal,
+        Err(error) => return error.into_response(),
+    };
+    insert_single_user_context(&mut req, &principal);
+    req.extensions_mut().insert(principal);
+    next.run(req).await
+}
+
 /// Whether a session capability token is admitted on `method` `path` at the
 /// session listener at all: a data endpoint, or one of the session's tool,
 /// browser, ledger, telemetry or Manager routes. Task and session creation
@@ -2455,6 +2578,7 @@ fn principal_session(principal: &DataPrincipal) -> &str {
 /// session token (Task-Completion-Criteria.md TCC-AREQ9).
 pub fn session_token_route(method: &Method, path: &str) -> bool {
     data_endpoint_sources(method, path).is_some()
+        || is_session_sender_route(method, path)
         || is_session_tool_route(method, path)
         || is_session_browser_route(path)
         || is_session_ledger_route(path)
@@ -3129,6 +3253,30 @@ mod tests {
             "/api/v1/fleet/eventsx",
             "/api/v2/fleet/balance",
         ] {
+            assert_eq!(data_endpoint_sources(&Method::GET, path), None, "{path}");
+        }
+    }
+
+    /// FBAL-M4: the fleet's remedies (the list, one record and its
+    /// dismissal) are data endpoints of the `account-limits` source for
+    /// every method, and the near misses are not.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_fleet_remedies_are_data_endpoints_of_the_account_limits_source() {
+        for path in [
+            "/api/v1/fleet/remedies",
+            "/api/v1/fleet/remedies/rem_01JD0000000000000000000004",
+            "/api/v1/fleet/remedies/rem_01JD0000000000000000000004/dismiss",
+        ] {
+            for method in [Method::GET, Method::HEAD, Method::POST] {
+                assert_eq!(
+                    data_endpoint_sources(&method, path),
+                    Some(ACCOUNT_LIMITS_SOURCES),
+                    "{method} {path}"
+                );
+            }
+        }
+        for path in ["/api/v1/fleet/remediesx", "/api/v2/fleet/remedies"] {
             assert_eq!(data_endpoint_sources(&Method::GET, path), None, "{path}");
         }
     }

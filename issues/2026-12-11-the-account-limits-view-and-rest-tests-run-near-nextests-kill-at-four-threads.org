@@ -1,0 +1,62 @@
+#+TITLE: The account-limits view and REST tests run near nextest's 60 s kill at four test threads on a loaded host
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-11
+  :observed_in: roster/al-view-c2 (HF-al-view2 merge-back onto agents), nixos-ci-bare-002, a pinned A/B of agents =daf6460d2bc7='s code against the merge-back
+  :area: =.config/nextest.toml= (=[profile.default]= slow-timeout), =crates/ah-rest-server/src/handlers/account_limits.rs= (=the_list_does_not_convoy_behind_the_views_rebuilds=), =crates/ah-rest-server/tests/account_limits_api.rs=
+  :END:
+
+* Observed
+
+  The default nextest profile kills a test at 60 s (=slow-timeout= 30 s,
+  =terminate-after= 2). A C2 gate run of 117 tests at four test threads
+  timed out five tests, back to back: =the_list_does_not_convoy_behind_the_views_rebuilds=
+  (60.4 s) and four =account_limits_api= tests (60.8 to 70.6 s). On green runs
+  the same tests take 2.8 to 32.8 s.
+
+  A pinned A/B then ran the five together, five alternating rounds at
+  =--test-threads 4=, =--retries 0=, through the gate's wrapper chain. A was
+  the merge-back; B was agents =daf6460d2bc7='s code, without the merge-back's
+  code changes. Durations in seconds (TO is a timeout at the 60 s kill):
+
+  | test                                  | A runs (s)                | B runs (s)                | median A | median B |
+  |---------------------------------------+---------------------------+---------------------------+----------+----------|
+  | convoy test                           | 35.7 46.2 TO TO 43.8      | TO 30.8 TO TO 30.9        |     46.2 |     60.0 |
+  | refuse tenant zero / session tokens   | 11.7 17.7 44.2 24.2 17.4  | 22.0 11.1 24.9 35.9 10.8  |     17.7 |     22.0 |
+  | list and account over REST            | 6.4 8.9 25.2 18.4 9.0     | 13.0 6.8 16.0 10.3 5.8    |      9.0 |     10.3 |
+  | manual refresh over REST              | 11.9 18.0 43.6 24.2 17.0  | 23.1 11.0 24.5 36.7 10.9  |     18.0 |     23.1 |
+  | refresh POST cookie rule              | 5.4 8.5 18.5 6.2 8.1      | 12.9 4.1 8.5 25.5 5.3     |      8.1 |      8.5 |
+
+  The convoy test is =the_list_does_not_convoy_behind_the_views_rebuilds=; the
+  others are =account_limits_api='s =e2e_account_limits_*= tests.
+
+  The 1-min load average ranged from 21 to 221 over the A/B (214 samples).
+  The runs started at load 31 to 74. Five of the ten convoy runs timed out,
+  on both sides (A 2 of 5, B 3 of 5). The REST tests passed every time but
+  ran up to 44 s.
+
+  So, at four test threads on a loaded host, the convoy test sits at the
+  kill whether or not the merge-back's code is in. It's a condition of the
+  base. The merge-back is no slower: its median is below B's on every test.
+
+* Expected
+
+  A timeout means the test hung, not that the host was busy. These tests
+  start real servers, pools and rebuilds, and they wait on wall-clock
+  windows, so their honest duration under load exceeds the default
+  profile's 60 s.
+
+  Fix direction: a =[[profile.default.overrides]]= entry for the
+  account-limits view and REST tests (=filter = "package(ah-rest-server) &
+  (test(/account_limit/) | binary(account_limits_api) |
+  binary(account_limits_view))"=) with a longer =slow-timeout= (for example
+  =period = "60s", terminate-after = 3=). It stays bounded, and keeps a real
+  hang a TIMEOUT. A test that still reaches the kill under it is a defect of
+  its own.
+
+* Notes
+
+  Found while gating the HF-al-view2 merge-back (C2). Raw output:
+  nixos-ci-bare-002 =~/ah/hub-perf-roster-c1/in2/concab/= (=status=,
+  =load.log=, =run-*.raw=).

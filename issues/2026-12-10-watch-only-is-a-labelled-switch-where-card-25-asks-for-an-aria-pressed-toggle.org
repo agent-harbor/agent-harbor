@@ -1,0 +1,36 @@
+#+TITLE: Watch only is a label plus a role=switch Switch where CARD-25 asks for an aria-pressed toggle button
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/app/src/pages/task-details/TaskDetailsPageView.tsx= (=watchOnlyToggle=)
+  :spec: =specs/Design-System/WebUI/instruction-card.md= CARD-25, § 2.5 The composer controls and Go
+  :severity: low -- a deliberate choice in code that the brief does not record
+  :END:
+
+* Observed
+
+  =watchOnlyToggle= renders =<label ...>Watch only <Switch checked=... label="Watch only"
+  testId="terminal-watch-only-toggle"/></label>= (webui/app/src/pages/task-details/TaskDetailsPageView.tsx:817-834@0abed1535a); the comment cites
+  CARD-25 and VIEW-8 but the control is the shared switch, not a pressed button.
+
+* Expected
+
+  specs/Design-System/WebUI/instruction-card.md:254-257@0abed1535a (CARD-25): "In TUI the slot holds **Watch only** (an `aria-pressed`
+  toggle with a visible pressed state, amber or brand fill plus a glyph or the word "On"),
+  right-aligned in the slot".
+
+* Evidence
+
+  Code reading. Either the brief adopts the Switch (it meets the "visible state" intent)
+  or the code becomes the pressed toggle.
+
+* Reproduction / test idea
+
+  Story =pages-taskdetails--terminal-view=: assert the control's role/aria attribute.
+
+* Related
+
+  baseline-review.md:1542 (item 8, the older plain-text Watch only).

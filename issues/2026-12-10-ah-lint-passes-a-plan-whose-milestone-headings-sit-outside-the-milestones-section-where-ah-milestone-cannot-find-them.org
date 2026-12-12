@@ -1,0 +1,49 @@
+#+TITLE: =ah lint= passes a plan whose milestone headings sit outside =* Milestones=, where =ah milestone= cannot find them
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor =agents= @ 4c3735a4a715; =milestones/2026-09-26-Agent-Notification-Channel.milestones.org= at a050778f3255
+  :area: =crates/ah-cli/src/lint/rules.rs=, the =ah milestone= extraction, =ah-lib/specs/Milestones-Files.md= (the extraction algorithm, step 3)
+  :END:
+
+* Observed
+
+  In the Agent Notification Channel plan, a level-1 =* References= heading
+  sat between M7 and M8 from the plan's first commit (7d4aaf02ca818). Every
+  milestone after it, M8 to M18, was therefore a child of =* References=,
+  not of =* Milestones=.
+  - =ah lint= reported "no issues found" for the file. It checked M8 to M18
+    as milestones, but it did not run its duplicate-test-name check across
+    them: four duplicates between M13 and M7, M10, M11 and M12 appeared only
+    once the heading moved.
+  - =ah milestone complete M17= (and M8, M15, M16, M18) answered "Milestone
+    Mxx not found". M3, which sits before the heading, was found.
+
+  So for ten milestones and two months, the plan passed every lint run
+  while no execution tool could see those milestones. The defect surfaced
+  only when a close was attempted.
+
+* Expected
+
+  =ah-lib/specs/Milestones-Files.md=, the extraction algorithm, step 3:
+  an inline plan's milestones are "the =** <ID>: <Title>= headings directly
+  under =* Milestones=". A heading elsewhere is not a milestone to
+  =ah implement= or =ah milestone=.
+
+  Not specified for =ah lint=. Proposed: lint reports an error for a
+  heading shaped like a milestone (=** <ID>: <Title>= with a =:status:=
+  property) that is not directly under the section the extraction reads,
+  naming that section. It applies every per-milestone check, the
+  duplicate-test-name check included, to exactly the milestones the
+  extraction returns.
+
+* Evidence
+
+  - The fix to the plan itself: the =* References= block moved to the end of
+    the file, and M13's four re-runs on Linux written as command pointers,
+    on branch =notif-routing-m17-results=.
+  - Found by ra-cli-start running =ah milestone complete M17=, and
+    reproduced on a scratch copy with the heading moved, where all four
+    gates passed.

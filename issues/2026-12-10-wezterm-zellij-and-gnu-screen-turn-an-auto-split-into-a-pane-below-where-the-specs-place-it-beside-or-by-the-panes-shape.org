@@ -1,0 +1,62 @@
+#+TITLE: WezTerm, zellij and GNU screen turn an =auto= split into a pane below, where the specs place it beside the current pane or by the pane's shape
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 6f500b6726
+  :area: crates/ah-mux/src/wezterm.rs (=split_pane=), crates/ah-mux/src/zellij.rs (=split_pane=), crates/ah-mux/src/screen.rs (=split_pane=)
+  :spec: =specs/CLI/session.md= § PLACEMENT; =specs/Clickable-Identifiers.md= § Split routine (Layout)
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-tmux, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+  Each of the three maps =SplitDirection::Auto= to the same split as =Horizontal=, a new pane
+  below, with the comment "Fall back to horizontal split for now":
+  - WezTerm: =split-pane --bottom= (=crates/ah-mux/src/wezterm.rs:666-677@6f500b6726=);
+  - zellij: =zellij run --direction down= (=crates/ah-mux/src/zellij.rs:1103-1108@6f500b6726=);
+  - GNU screen: =split= without =-v=, then =focus down= (=crates/ah-mux/src/screen.rs:495-509@6f500b6726=).
+  =Auto= is what =ah session attach --split auto=, a dashboard launch in =auto= split mode and the
+  default =session-viewer.side-split-direction= become (=crates/ah-tui-multiplexer/src/view_placement.rs:51-70@6f500b6726=;
+  =crates/ah-tui/src/workspace_tools.rs:560-563@6f500b6726=), and the viewer's split routine
+  passes it to =split_pane= unchanged (=crates/ah-tui-multiplexer/src/view_placement.rs:224-231@6f500b6726=).
+  None of the three looks at the pane's shape. The M6 placement test runs =--split auto= on all
+  three but checks only that the attachment connects, not where its pane went
+  (=crates/ah-cli/tests/session_attach_placement_m6.rs:1546,1792,1953@6f500b6726=).
+
+  Impact: =session-viewer.side-split-direction= defaults to =auto=, so under WezTerm and zellij
+  every view and tool split stacks below the viewer even in a wide window, and =ah session attach
+  --split auto= opens below on all three.
+
+* Expected
+  - =specs/CLI/session.md:576-578@6f500b6726=: "=horizontal= puts a new pane below the current one,
+    =vertical= and =auto= beside it".
+  - =specs/Clickable-Identifiers.md:709-710@6f500b6726=: =session-viewer.side-split-direction=
+    "(=auto= by default, which follows the pane's shape)".
+  The two pages describe =auto= differently (always beside for an attachment, by shape for a side
+  split); both rule out "always below". WezTerm.md, GNU-Screen.md and Zellij.md say nothing about
+  =auto=.
+
+* Evidence
+  Nothing was run: the finding is inferred from reading the code and the specifications at
+  agent-harbor 6f500b6726.
+  - =sed -n 666,677p crates/ah-mux/src/wezterm.rs=; =sed -n 1099,1108p crates/ah-mux/src/zellij.rs=;
+    =sed -n 493,509p crates/ah-mux/src/screen.rs=
+  - =git show 6f500b6726:specs/CLI/session.md | sed -n 572,580p=
+
+* Suggested direction
+  For the shape rule, the split routine (which knows the anchor) can read the pane's columns and
+  rows (=wezterm cli list= =size=, zellij =list-panes= =pane_columns=/=pane_rows=) and pass
+  =Vertical= or =Horizontal= instead of =Auto=.
+
+* Related
+  - =issues/2026-12-10-kitty-and-iterm2-turn-an-auto-split-into-a-pane-below-where-the-specs-place-it-beside-or-by-the-panes-shape.org=
+    (the same for kitty and iTerm2; tmux opens =auto= beside)
+
+* Confirmation
+  Not yet confirmed.
+
+  A unit test over the three argument builders: =Auto= must not give the =Horizontal= arguments
+  (=--bottom=, =--direction down=, =split= without =-v=).

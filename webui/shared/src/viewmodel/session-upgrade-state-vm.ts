@@ -10,6 +10,8 @@
 
 // specs/Live-Upgrades.md § Display; the reconnecting state is OD-5.
 
+import { format, t } from '../l10n';
+
 /** The session fields the state is read from (a `Session` has them all). */
 export interface SessionUpgradeInput {
   status: string;
@@ -60,12 +62,23 @@ export function sessionUpgradeState(session: SessionUpgradeInput): SessionUpgrad
   const reconnecting = session.reconnecting === true;
   let upgrade: SessionUpgradeState['upgrade'];
   if (session.agent_upgrade_pending) {
+    const version = reportedVersion(session.agent?.version);
     upgrade = {
       kind: 'agent-pending',
-      label: `pending agent ${reportedVersion(session.agent?.version)}→?`,
+      label: format(
+        t({
+          comment:
+            'Upgrade badge. version: the running agent version (or ?); the new version is unknown, shown as →?',
+        })`pending agent ${version}→?`,
+      ),
     };
   } else if (session.runner_behind) {
-    upgrade = { kind: 'runner-behind', label: 'runner behind' };
+    upgrade = {
+      kind: 'runner-behind',
+      label: format(
+        t({ comment: 'Upgrade badge: the session runner is on an older build' })`runner behind`,
+      ),
+    };
   }
 
   if (!reconnecting && !upgrade) return null;

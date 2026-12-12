@@ -1,0 +1,96 @@
+#+TITLE: A daemon started from a session scope replaces the unit's daemon at boot, and the declared vault join then never gets the passphrase the unit's environment file holds
+
+* Issue
+  :PROPERTIES:
+  :status: open (design choice left to the operator)
+  :recorded: 2026-12-09
+  :observed_in: fleet pin =ee80ab75f9= (0.6.22) on five NixOS executors whose managed config declares =join_vault=
+  :area: the per-user daemon unit (=nix/nixos-modules/ah-user-daemon.nix=, its =EnvironmentFile=), =ah server activate-installed-version= (the hand-over), client auto-start of the daemon, =crates/ah-cli/src/fleet/vault_join.rs=
+  :END:
+
+* Observed
+
+  - On every executor that switched to the pin, =ah login status= reports
+    the declared join (Self-Hosted-Fleet.md §3.2.2) as stuck:
+
+    #+begin_example
+    vault join (<hub>, http://<hub>:39030): error: server '<hub>': `join_vault` needs the vault
+    passphrase in the daemon's environment: neither AH_VAULT_PASSPHRASE nor
+    AH_VAULT_PASSPHRASE_FILE is set in this process's environment; ...
+    #+end_example
+
+    The daemon log repeats "the declared vault join did not complete;
+    recorded for `ah login status`, retried" every minute or so.
+  - The unit would have the passphrase: its
+    =EnvironmentFile=-/etc/agent-harbor/users/%u.env= sets
+    =AH_VAULT_PASSPHRASE_FILE=. The running daemon was not started by the
+    unit. Its cgroup is an agent session's scope
+    (=app.slice/ai-session-<n>.scope=), and its environment has no
+    =AH_VAULT_*= variable.
+  - How the unit lost the daemon, on one executor, after a boot
+    (journal of =agent-harbor-daemon.service=, local time UTC+2):
+
+    #+begin_example
+    10:44:34 systemd: Starting Agent Harbor per-user daemon...
+    10:44:35 systemd: Started Agent Harbor per-user daemon.
+    10:44:54 ah[2461]: [ah-rest-server] Server listening on port 3001
+    10:45:40 ah[2461]: ah daemon: shutdown exceeded its drain deadline of 15s in phase runtime-teardown
+             (phase 14.980137475s, shutdown 15.001962132s); exiting without finishing it
+    10:45:40 systemd: agent-harbor-daemon.service: Consumed 2min 48.646s CPU time over 1min 5.214s wall clock time
+    #+end_example
+
+    Nothing stopped the unit. The daemon log shows that a second daemon, with
+    a different memory cap (6 GiB, where the unit's has 8 GiB), took the
+    instance lock at 08:45:25Z, 15 s before the unit's daemon finished its
+    drain:
+
+    #+begin_example
+    08:45:25.775Z INFO ah_memory_guard: memory guard started ... cap_bytes=6442450944
+    08:45:25.788Z INFO ah_cli::daemon::startup_progress: daemon startup step finished step="taking the daemon instance lock"
+    #+end_example
+
+    The replacement ran inside a session restored at boot. That is the known
+    defect of a client replacing a running daemon (see Related).
+  - A later system switch does not repair it. The hand-over
+    (=ah server activate-installed-version=) starts the successor with the
+    running daemon's environment, so the successor lacks the variables too.
+    The deployment also skips the unit while any daemon runs, to avoid racing
+    the hand-over (an =ExecCondition= on =ah server status=). The unit's
+    =EnvironmentFile= therefore never reaches a daemon again until someone
+    stops the daemon and starts the unit.
+  - Doing exactly that by hand repairs it. On one executor, the
+    session-scope daemon was stopped with SIGTERM (there is no
+    =ah server stop=), and =systemctl --user start agent-harbor-daemon.service=
+    started the unit's daemon (cgroup =agent-harbor-daemon.service/daemon=,
+    =AH_VAULT_PASSPHRASE_FILE= in its environment). Four seconds after it
+    started, the join posted its request, and =ah login status= moved to
+    "waiting for approval; fingerprint ...".
+
+* Expected
+
+  - A daemon that the declaration covers carries what the declaration
+    needs, whoever started it. It should not depend on whether the unit or
+    a client won the race at boot.
+  - Either a client never replaces a running unit-owned daemon, or a
+    hand-over keeps the unit's environment, or the declared join does not
+    depend on the process environment at all: for example, the managed
+    config carries the passphrase file's path. Which one is a design choice,
+    left to the operator.
+
+* Related
+
+  - =2026-11-03-a-launch-whose-path-resolves-other-host-tools-replaces-the-running-daemon-of-the-same-build.org=
+    and =2026-11-03-first-launch-after-a-hot-upgrade-replaces-the-upgraded-daemon.org=:
+    the client-replaces-daemon defect being chased on the pin-upgrade work.
+  - A deployment-side mitigation (commit =aa5a75e= of the operator's home
+    configuration) orders the boot-time session restore =After== and
+    =Wants== the daemon unit, so restored sessions find the unit's daemon
+    instead of racing it. It takes effect at each host's next home switch.
+    It narrows the boot race. It does not cover a later client replacement
+    or the hand-over.
+  - The other way the unit loses its daemon is filed separately, in the
+    deployment repository (metacraft-labs/infra#2652). A system switch
+    re-run on an unchanged generation hands the unit-owned daemon over to
+    the same build (=ah server activate-installed-version=, wired by
+    =nix/nixos-modules/ah-user-daemon.nix=). The successor exits 1 after
+    commit (=failed-after-commit=), and no daemon is left running.

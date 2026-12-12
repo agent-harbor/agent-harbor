@@ -224,14 +224,15 @@ fn a_manager_sends_reframes_and_reads_it_back_as_sent() {
                 json!({ "inboxItemId": item, "sessionId": session, "requestId": "q-1" }),
             ),
         ] {
-            let (status, body) = send(
-                &hub,
-                caller,
-                &Method::POST,
-                &create,
-                &reframing(reframes.clone()),
-            )
-            .await;
+            let mut request = reframing(reframes.clone());
+            if std::ptr::eq(caller, &installer) {
+                // Every feedback request names the session that asks it
+                // (`specs/Agent-Feedback.md` § Create the request); a
+                // Manager's token names its own session, the installer's does
+                // not, so the installer's request names the task's session.
+                request["sessionId"] = json!(session);
+            }
+            let (status, body) = send(&hub, caller, &Method::POST, &create, &request).await;
             f.check(ok(status), || {
                 format!("{who}: POST {create}: {status}: {body}")
             });

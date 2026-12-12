@@ -1,0 +1,68 @@
+#+TITLE: The `AH_*` environment layer cannot set a key inside a section: `AH_REPO_TASK_RUNNER` becomes top-level `repo-task-runner`, not `repo.task-runner`
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a29
+  :area: crates/config-core/src/env.rs (env_overlay); every key in a section
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-top-2, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =env_overlay= (=crates/config-core/src/env.rs:10@0abed1535a29=) builds the environment layer like this:
+  #+begin_src rust
+  config::Config::builder()
+      .add_source(config::Environment::with_prefix("AH").convert_case(config::Case::Kebab))
+  #+end_src
+  No =separator= is configured, so =config-rs= never nests a variable. =AH_REPO_TASK_RUNNER= becomes
+  the top-level key =repo-task-runner=, and =AH_REPO_SUPPORTED_AGENTS= becomes
+  =repo-supported-agents=. Neither reaches =repo.task-runner= / =repo.supported-agents=.
+  The layer is merged at =Scope::Env= (=crates/config-core/src/lib.rs:769=), and the root schema
+  admits unknown keys, so the values are kept but no reader looks at them. The env-layer tests
+  do not cover nesting: =lib.rs:1870 test_env_overlay= checks only that keys are non-empty, and
+  =crates/ah-config-types/src/command_execution.rs:562= only checks top-level spellings.
+  Per-section variables (=AH_MANAGER_*=, =AH_AREQ_LEDGER_*=,
+  =AH_CREDENTIALS_WAIT_OUT_SESSION_LIMIT_UP_TO=, ...) work only where a dedicated reader
+  calls =std::env::var= itself. =rg 'AH_REPO_TASK_RUNNER|AH_REPO_SUPPORTED_AGENTS' crates= finds no such
+  reader for these two. Side effect: every unrelated =AH_*= variable (=AH_HOME=, =AH_TASK_CONFIG=,
+  =AH_TEST_HARNESS=, ...) also enters the merged document as a top-level string key
+  (=home=, =task-config=, ...). =drop_launch_only_keys= removes only =sandbox-profile=.
+
+  Severity: the documented ENV mapping silently does nothing for every key in a
+  section; users set a variable and nothing happens.
+
+* Expected
+
+  =specs/Configuration.md:1605-1621@0abed1535a29= (§"Mapping Rules (Flags ↔ Config ↔ ENV/JSON)"):
+  "JSON and environment variables replace dashes with underscores. ENV vars keep the =AH_= prefix."
+  and "Flag =--task-runner= ↔ TOML =repo.task-runner= ↔ ENV =AH_REPO_TASK_RUNNER=".
+  §"Repo"/example at =specs/Configuration.md:5905-5910=: "ENV examples: ... =AH_REPO_SUPPORTED_AGENTS=all=".
+  The precedence list (=:385=) puts "Environment variables — =AH_*= prefixed variables" above every file scope.
+
+* Evidence
+
+  Found by reading code at 0abed1535a29; nothing was run. Re-checked unchanged
+  at 3ea0520f0533.
+
+  - Read =env.rs= in full. =config-rs='s =Environment= splits keys into nested tables only when
+    =.separator(..)= is set; here it is not, so =flatten_keys= gets a map that is already flat.
+  - A fix has to decide how an underscore maps when the key itself contains a dash (=task-runner=).
+    A schema-guided mapping (match the longest schema path) is one option. A =__= separator is
+    another, but it would change the spec's example.
+
+* Related
+
+  - specs/CLI.md (flag mappings)
+  - crates/config-core/src/env.rs =ENV_KEYS_READ_BY_LAUNCHERS= (one collision already worked around)
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test idea (config-core, serial env): set =AH_REPO_TASK_RUNNER=just=, run
+  =load_all= with empty file layers, and assert =resolved.json["repo"]["task-runner"] == "just"=.
+  It fails today: the value appears at =resolved.json["repo-task-runner"]=.

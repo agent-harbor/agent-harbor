@@ -5,6 +5,7 @@
 import { createSignal, onMount, onCleanup, For } from 'solid-js';
 import { Effect } from 'effect';
 
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 import { getLiveClock } from '@agent-harbor/webui-shared/services/clock';
 
 export type ToastType = 'success' | 'error' | 'info' | 'warning';
@@ -81,18 +82,18 @@ const ToastItem = (props: ToastItemProps) => {
       data-toast
       class={`
         ${getToastStyles(props.toast.type)}
-        ${isVisible() ? 'translate-x-0 opacity-100' : `translate-x-full opacity-0`}
+        ${isVisible() ? 'translate-x-0 opacity-100' : `translate-x-full rtl:-translate-x-full opacity-0`}
       `}
       role="alert"
       aria-live="assertive"
     >
-      <div class="mr-3 flex-shrink-0">
+      <div class="me-3 flex-shrink-0">
         <span class="text-lg" aria-hidden="true">
           {getIcon(props.toast.type)}
         </span>
       </div>
       <div class="flex-1 font-medium">{props.toast.message}</div>
-      <div class="ml-3 flex items-center space-x-2">
+      <div class="ms-3 flex items-center space-x-2">
         <For each={props.toast.actions}>
           {action => {
             const variant = action.variant ?? 'primary';
@@ -127,7 +128,7 @@ const ToastItem = (props: ToastItemProps) => {
             focus-ring
             focus-visible:ring-offset-2 focus-visible:ring-offset-surface-page
           `}
-          aria-label="Dismiss notification"
+          aria-label={format(t`Dismiss notification`)}
         >
           <span class="text-lg" aria-hidden="true">
             ×
@@ -145,7 +146,11 @@ type ToastContainerProps = {
 
 export const ToastContainer = (props: ToastContainerProps) => {
   return (
-    <div class="fixed top-4 right-4 z-50 max-w-sm" role="region" aria-label="Notifications">
+    <div
+      class="fixed top-4 end-4 z-50 max-w-sm"
+      role="region"
+      aria-label={format(t`Notifications`)}
+    >
       <For each={props.toasts}>
         {toast => <ToastItem toast={toast} onRemove={props.onRemove} />}
       </For>

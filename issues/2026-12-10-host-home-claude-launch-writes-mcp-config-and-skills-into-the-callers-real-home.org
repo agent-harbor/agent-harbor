@@ -1,0 +1,77 @@
+#+TITLE: A host-home Claude Code launch writes =mcp-config.json= and skill files into the caller's real HOME, shared by every concurrent session
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading in a spec-vs-implementation audit; not measured)
+  :area: crates/ah-agents/src/claude.rs (=ClaudeAgent::prepare_launch=, MCP config and skill installation)
+  :spec: specs/3rd-Party-Agents/Claude-Code.md § Overview ("MCP servers of a task's Extensions"), § How is the use of MCP servers configured?, § Skill Files
+  :severity: medium -- concurrent host-home sessions (the fleet's launch mode) can start with another session's MCP servers or safety-prompt socket, and files are left in the user's HOME
+  :END:
+
+* Observed
+
+  With =--home-isolation host=, =AgentStartArgs::build_agent_config= sets the
+  launch's =home_dir= to the caller's real HOME
+  (crates/ah-cli/src/agent/start.rs:14796-14816@0abed1535a:
+  =ah_core::resolve_real_user_home()=).
+
+  =ClaudeAgent::prepare_launch= checks =config.uses_isolated_home()= before
+  writing =.claude.json= and =settings.json= (claude.rs:1004, 1082@0abed1535a),
+  and its comments explain why a hook must never be written into the real HOME.
+  Two other writes have no such check:
+
+  - MCP servers (claude.rs:1660-1666@0abed1535a):
+    #+begin_example
+    let mcp_config_path = config.home_dir.join("mcp-config.json");
+    crate::mcp_config::write_mcp_config_file(&mcp_servers, &mcp_config_path)
+    #+end_example
+    In host-home mode this is =~/mcp-config.json=. Every host-home Claude
+    session with MCP servers writes the same path. =write_mcp_config_file=
+    truncates and rewrites it with =std::fs::write= (mcp_config.rs:82@0abed1535a),
+    default mode, and the file is never removed. Its content is per-session:
+    the task's Extensions, =--github=/=--puppeteer= servers (with their =env=
+    and =headers=), and, for a =--print= launch with =AH_SAFETY_PROMPT_SOCKET=,
+    the safety-prompt relay pointed at that session's gate socket
+    (claude.rs:1630-1645@0abed1535a).
+  - Skill files (claude.rs:1699-1715@0abed1535a):
+    #+begin_example
+    let skill_dir = config.home_dir.join(format!(".claude/skills/{}", skill.name));
+    #+end_example
+    With =--use-desktop-skill= (start.rs:11059-11066@0abed1535a) this writes
+    =~/.claude/skills/desktop-automation/SKILL.md= into the user's own Claude
+    home. It persists, so every later, unrelated Claude Code session of the
+    user loads the skill.
+
+* Expected
+
+  specs/3rd-Party-Agents/Claude-Code.md:154-157@0abed1535a: "MCP servers of a
+  task's Extensions reach Claude Code through the session's own
+  =--mcp-config= file under its home". In host-home mode the file is not the
+  session's own.
+
+  specs/Credentials-Management.md:662-665@0abed1535a (§ Stored accounts with
+  the host HOME): "That HOME is never a credential target: Agent Harbor does not
+  write a stored account's credential, a projection marker or anything else
+  into =~/.claude=, ...". The skill file is written into =~/.claude=.
+
+  specs/3rd-Party-Agents/Claude-Code.md:678@0abed1535a says the skill goes into
+  "the agent's home directory"; for a host-home launch that home is the user's.
+
+* Evidence
+
+  Code reading. Test idea: two =prepare_launch= calls with =home_dir= set to
+  the caller's own home (=_AH_TEST_HOME=), each with a different
+  =McpServerConfig=; inspect both returned commands. Today both name
+  =<home>/mcp-config.json=, and the file holds only the second session's
+  servers. A correct build gives each session its own file outside the
+  user's HOME (for example under the session's state directory) and removes
+  it afterwards. A second test: =--use-desktop-skill= with host-home leaves
+  no file under =<home>/.claude/skills=.
+
+* Related
+
+  issues/2026-10-16-interactive-claude-launch-puts-mcp-config-after-the-prompt-separator.org
+  (same code path, different defect). milestones/2026-11-02-Host-Home-Snapshot-Leak.milestones.org
+  (same class: a hook written into the real HOME).

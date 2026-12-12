@@ -28,6 +28,14 @@
 //!   configuration grants the Manager an auto-answer category
 //!   (`[manager] auto-answer`), which the request cannot carry yet, is
 //!   refused before anything starts instead of running without it.
+//! - `test_session_supervision_launch_rpc_admits_into_single_owner_postgres`:
+//!   the same three launches against a daemon whose ledger is one PostgreSQL
+//!   database in the single-owner PostgreSQL mode (`AH_HUB_POSTGRES_URL`;
+//!   deliverable 3, the PostgreSQL ledger path admitted by the same daemon
+//!   RPC). The `managed` obligation, its `live` state and its verified
+//!   identity are read from PostgreSQL as the cluster superuser, and no SQLite
+//!   file under the world holds a row for either session. The launches use
+//!   the in-place working copy, so nothing allocates a workspace.
 //! - `test_session_supervision_a_supervised_launch_keeps_its_configured_sandbox_profile`:
 //!   a sandbox profile the launch resolves from `AH_SANDBOX_PROFILE` or the
 //!   configuration's `sandbox.profile` is carried to the daemon's task
@@ -42,8 +50,11 @@
 //! because no provider is reachable from the test (no credentials, no
 //! network). The ledger is read from the daemon's own `daemon.sqlite` with
 //! the key the namespace injects, as any process of the user outside a
-//! sandbox may. The tests fail with the remedy when no systemd user manager
-//! answers, and stop only the units they started, by their exact names.
+//! sandbox may, or from its PostgreSQL database; that database is a fresh
+//! one on the cluster `scripts/with-ephemeral-postgres.sh` starts, and the
+//! PostgreSQL test fails without it rather than skipping. The tests fail
+//! with the remedy when no systemd user manager answers, and stop only the
+//! units they started, by their exact names.
 
 #![cfg(target_os = "linux")]
 
@@ -344,10 +355,62 @@ fn detached_launch(world: &World, supervised: bool) -> std::process::Output {
 
 #[test]
 fn test_session_supervision_direct_launch_records_a_managed_obligation() {
-    const NAME: &str = "test_session_supervision_direct_launch_records_a_managed_obligation";
-    let mut log = FailureLog::new(SUITE, NAME);
+    direct_launch_records_a_managed_obligation(
+        "test_session_supervision_direct_launch_records_a_managed_obligation",
+        Backend::Sqlite,
+    );
+}
+
+/// The same launches as
+/// `test_session_supervision_direct_launch_records_a_managed_obligation`,
+/// against a daemon whose ledger is one PostgreSQL database in the
+/// single-owner PostgreSQL mode (M4 deliverable 3: the hosted PostgreSQL
+/// ledger path, admitted by the same daemon RPC, with SQLite/PostgreSQL
+/// parity). The obligation is read from PostgreSQL itself, and no SQLite file
+/// of the world holds a row for either session.
+#[test]
+fn test_session_supervision_launch_rpc_admits_into_single_owner_postgres() {
+    direct_launch_records_a_managed_obligation(
+        "test_session_supervision_launch_rpc_admits_into_single_owner_postgres",
+        Backend::SingleOwnerPostgres,
+    );
+}
+
+/// Where the world's daemon keeps its ledger.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Backend {
+    Sqlite,
+    SingleOwnerPostgres,
+}
+
+/// No SQLite file of `world` holds an obligation of `session`: on the
+/// PostgreSQL backend the ledger is PostgreSQL alone.
+fn assert_no_sqlite_obligation(world: &World, session: &str, log: &mut FailureLog) {
+    let (examined, holding) = world.sqlite_files_with_obligation(session);
+    log.note(&format!(
+        "SQLite files examined: {examined:?}; holding {session}: {holding:?}"
+    ));
+    assert!(
+        holding.is_empty(),
+        "a SQLite file holds (or could not be read for) an obligation of {session}: \
+         {holding:?}; log: {}",
+        log.path().display()
+    );
+}
+
+fn direct_launch_records_a_managed_obligation(name: &str, backend: Backend) {
+    let mut log = FailureLog::new(SUITE, name);
     require_user_manager();
-    let mut world = World::new("ahdo");
+    let mut world = World::new(match backend {
+        Backend::Sqlite => "ahdo",
+        Backend::SingleOwnerPostgres => "ahdp",
+    });
+    if backend == Backend::SingleOwnerPostgres {
+        world.use_single_owner_postgres();
+        if let supervised_daemon_world::Ledger::SingleOwnerPostgres(database) = &world.ledger {
+            log.note(&format!("hub database {}", database.name));
+        }
+    }
     let mut end_agents = EndAgents {
         stop: world.stop.clone(),
         runners: Vec::new(),
@@ -418,6 +481,9 @@ fn test_session_supervision_direct_launch_records_a_managed_obligation() {
         "the obligation's identity is not the runner of {unit}; log: {}",
         log.path().display()
     );
+    if backend == Backend::SingleOwnerPostgres {
+        assert_no_sqlite_obligation(&world, &session, &mut log);
+    }
 
     // 2. The same launch without `--supervised` stays unmanaged: it runs, and
     // claims no ledger row.
@@ -461,6 +527,9 @@ fn test_session_supervision_direct_launch_records_a_managed_obligation() {
         "an unmanaged direct launch claimed a ledger row; log: {}",
         log.path().display()
     );
+    if backend == Backend::SingleOwnerPostgres {
+        assert_no_sqlite_obligation(&world, &unmanaged, &mut log);
+    }
 
     // 3. A setting the launch resolves from its configuration, which the
     // request cannot carry yet (the Manager's auto-answer grant, here from the

@@ -1,0 +1,74 @@
+#+TITLE: Prompt-Engineering says the preamble is prepended to the task and updated when features toggle, but the prompt snapshot is assembled once and reused
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 421bab188b
+  :area: =crates/ah-prompt-assembly/src/snapshot.rs= (=PromptSnapshot=), =session_prompt_snapshots=, =specs/Prompt-Engineering.md=, =specs/Enabled-Practices.md=
+  :spec: =specs/Prompt-Engineering.md= § Injection Mechanics; =specs/Enabled-Practices.md= § Prompt assembly
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-top-7, spec-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  Prompt assembly runs once per session and the result is reused
+  (crates/ah-prompt-assembly/src/snapshot.rs:6-12@421bab188):
+
+  #+begin_example
+  //! `specs/Enabled-Practices.md` § "Prompt assembly": assembly happens once per
+  //! session, at creation, and the session records the expanded prompt text, ...
+  //! A resumed or forked session reuses the snapshot;
+  #+end_example
+
+  The snapshot is delivered as the session's system prompt through the
+  launcher's =--prompt-snapshot= flag, not prepended to the user's task, and
+  nothing re-assembles it when a feature is turned on mid-session.
+
+* Expected
+
+  The two specs disagree. specs/Prompt-Engineering.md:65-67@421bab188:
+
+  #+begin_example
+  - The runner composes a prompt preamble from active features and project config and prepends it to the user’s instruction.
+  - Injections are tagged in the session timeline and recorded for audit.
+  - Preamble is cached per session and updated when features toggle (e.g., enabling multi‑OS).
+  #+end_example
+
+  specs/Enabled-Practices.md:144-150@421bab188 hands the launcher the snapshot
+  "which delivers it verbatim" and records it in =session_prompt_snapshots=
+  "(one row per session, written once)". Prompt-Engineering is older and
+  still cites =docs/agents/= (:20, :90), a directory that does not exist.
+  Prompt-Engineering should describe the assembled snapshot (and say how a
+  feature turned on mid-session reaches the agent, if at all), or Enabled-
+  Practices should define the update.
+
+* Evidence
+
+  Inferred from reading the specifications and the code at =agents=
+  421bab188; nothing was built or run.
+
+  =ls docs/agents= fails.
+
+* Related
+
+  - 2026-12-10-no-launch-tells-an-agent-to-validate-across-oses-with-ah-agent-followers-run.org
+  - specs/Multi-Participant-Sessions.md (its preamble is injected lazily into the conversation, the one site that does update mid-session)
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it: a session test in
+  =crates/ah-cli/tests/= (or the prompt-assembly integration tests) that
+  starts a session with a mock agent, then turns on an Extension for the
+  session's scope, and asserts what specs/Prompt-Engineering.md:65-67
+  says: the preamble is prepended to the user's instruction (the mock
+  agent's first user message begins with it), and after the toggle the
+  session's =session_prompt_snapshots= row, or the next turn the agent
+  receives, carries the new preamble. Today the preamble arrives as the
+  system prompt, the row is unchanged and the agent gets no new preamble,
+  which is what specs/Enabled-Practices.md:144-150 says. Whichever spec
+  the fix keeps, the test asserts that one. Control: a session started
+  after the Extension is turned on has the Extension's fragment in its
+  snapshot, before and after the fix.

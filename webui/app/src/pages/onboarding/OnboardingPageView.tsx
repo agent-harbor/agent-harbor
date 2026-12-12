@@ -12,13 +12,14 @@
 
 import type { JSX } from 'solid-js';
 import { OnboardingWizard } from '@agent-harbor/platform-contract/onboarding';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 
 import { PlatformOnly } from '../../components/platform/PlatformOnly';
 import type { OnboardingPageVM } from './onboarding-page-vm';
 
 export function OnboardingPageView(props: { vm: OnboardingPageVM }): JSX.Element {
   return (
-    <PlatformOnly feature="auth" featureLabel="Onboarding">
+    <PlatformOnly feature="auth" featureLabel={format(t`Onboarding`)}>
       <OnboardingWizard
         api={props.vm.api}
         navigate={props.vm.navigate}

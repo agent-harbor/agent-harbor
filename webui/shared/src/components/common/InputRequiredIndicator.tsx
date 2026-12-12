@@ -13,6 +13,8 @@
 
 import { Show, type JSX } from 'solid-js';
 
+import { format, t, tn } from '../../l10n';
+
 import {
   BAR_ICON_ON_FILL_CLASS,
   BAR_ICON_TONE_CLASS,
@@ -52,10 +54,12 @@ export function InputRequiredIndicator(props: InputRequiredIndicatorProps): JSX.
       : totalCount() > 0
         ? `${BAR_ICON_TONE_CLASS} text-brand ${props.open ? BAR_ICON_ON_FILL_CLASS : 'hover:bg-brand-subtle'}`
         : barIconToneClass(props.open);
-  const title = () =>
-    totalCount() > 0
-      ? `${totalCount()} task${totalCount() > 1 ? 's' : ''} need${totalCount() === 1 ? 's' : ''} input`
-      : 'No input required';
+  const title = () => {
+    const count = totalCount();
+    return count > 0
+      ? format(tn('{$count} task needs input', '{$count} tasks need input', { count }))
+      : format(t`No input required`);
+  };
   const bell = () => (
     <svg
       class="h-4 w-4 flex-none"

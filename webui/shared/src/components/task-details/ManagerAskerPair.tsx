@@ -16,6 +16,7 @@
 
 import type { JSX } from 'solid-js';
 
+import { format, t } from '../../l10n';
 import { AgentAvatar } from './AgentAvatar.js';
 import type { ActiveAgent } from './agent-roles.js';
 
@@ -65,25 +66,39 @@ function PairGlyph(props: {
 }
 
 export function ManagerAskerPair(props: ManagerAskerPairProps): JSX.Element {
+  const groupLabel = () => {
+    const asker = props.askerLabel;
+    return format(
+      t({
+        comment: 'asker: the name of the session the Manager asks for',
+      })`Manager, asking for ${asker}`,
+    );
+  };
+  const askerName = () => {
+    const session = props.askerLabel;
+    return format(
+      t({ comment: 'session: the name of the asking session' })`Show ${session}'s transcript`,
+    );
+  };
   return (
     <div
       class="inline-flex h-6 flex-none items-center rounded-full bg-[var(--lane-7)]/15"
       role="group"
-      aria-label={`Manager, asking for ${props.askerLabel}`}
-      title={`Manager, asking for ${props.askerLabel}`}
+      aria-label={groupLabel()}
+      title={groupLabel()}
       data-testid="manager-asker-pair"
     >
       <PairGlyph
         agent={props.manager}
         pressed={props.selected === 'manager'}
-        name="Show the Manager's transcript"
+        name={format(t`Show the Manager's transcript`)}
         testId="manager-asker-pair-manager"
         onClick={() => props.onSelect('manager')}
       />
       <PairGlyph
         agent={props.asker}
         pressed={props.selected === 'asker'}
-        name={`Show ${props.askerLabel}'s transcript`}
+        name={askerName()}
         testId="manager-asker-pair-asker"
         onClick={() => props.onSelect('asker')}
       />

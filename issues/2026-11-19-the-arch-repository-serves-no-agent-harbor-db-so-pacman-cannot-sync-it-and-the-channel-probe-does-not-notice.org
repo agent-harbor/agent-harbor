@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved (v0.6.19, 2026-12-10)
   :recorded: 2026-11-19
   :observed_in: agent-harbor @ 3e4f6aad817 (bg-packaging, which contains origin/agents 9abc4915f75; the cited scripts read the same on both); arch.agent-harbor.com probed anonymously 2026-11-19
   :area: =scripts/build-arch-repo.sh=, =scripts/upload-repo-cloudflare.sh=, =scripts/lib/public-channels.sh= (=probe_arch()=); =specs/Packaging.md= § "Public Release Channels" (row 6)
@@ -108,3 +108,18 @@
   The channel probe reads x86_64/agent-harbor.db, the file pacman fetches.",
   with the planned test =tests/arch_repo_files_test.py= (=just
   test-arch-repo-files=) and the row-6 text of the draft's S10.
+
+* Resolution (2026-12-10)
+
+  v0.6.19 is the first release published since =scripts/build-arch-repo.sh=
+  started uploading =agent-harbor.db= and =agent-harbor.files= as regular
+  files. Release run 48330124163 (tag v0.6.19, attempt 2) uploaded them.
+  - =scripts/check-public-channels.sh 0.6.19= reads 0.6.19 from
+    =https://arch.agent-harbor.com/x86_64/agent-harbor.db= (OK).
+  - The install-script distro test against production (=distro-test.sh run
+    all=, agents' bundle, on nixos-ci-bare-001) installs on
+    =archlinux:latest=. =ah --version=, =oq --version=, =agentharborfs-fuse
+    --help= and the app's executable all verify.
+  - The test's =archlinux:latest= row is now =installed=.
+
+  The repository database is still unsigned (IS-M3, A9/Q1; IS-M4).

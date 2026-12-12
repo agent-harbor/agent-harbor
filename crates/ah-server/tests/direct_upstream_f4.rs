@@ -30,6 +30,7 @@ use ah_rest_api_contract::{
     DaemonDiffAnswer, DirectSessionRegistration, SessionPromptRequest, SessionStatus,
 };
 use ah_rest_server::daemon_channel::DaemonChannels;
+use ah_rest_server::models::PromptStatusChange;
 use ah_server::direct_upstream::{DirectUpstream, DirectUpstreamConfig, LocalSessions};
 use ah_server::server_pool::{
     CatalogOnlyResolver, ConnectionState, ServerConnectionPool, ServerPoolConfig,
@@ -91,9 +92,26 @@ struct StalledDelivery {
     settled: Mutex<HashMap<String, DaemonDiffAnswer>>,
     deliveries: Mutex<HashMap<String, usize>>,
     refuse: Mutex<Vec<String>>,
+    /// This machine's prompt status changes, as its server's store
+    /// announces them; sent by the test.
+    changes: OnceLock<tokio::sync::broadcast::Sender<PromptStatusChange>>,
 }
 
 impl StalledDelivery {
+    fn changes(&self) -> &tokio::sync::broadcast::Sender<PromptStatusChange> {
+        self.changes.get_or_init(|| tokio::sync::broadcast::channel(16).0)
+    }
+
+    /// This machine's store saw `operation_id` get as far as `status`.
+    fn changed(&self, operation_id: &str, status: ah_local_db::PromptStatus) {
+        let _ = self.changes().send(PromptStatusChange {
+            org_id: ORG.to_string(),
+            session_id: SESSION.to_string(),
+            operation_id: operation_id.to_string(),
+            prompt_status: status,
+        });
+    }
+
     fn deliveries(&self, operation_id: &str) -> usize {
         self.deliveries.lock().unwrap().get(operation_id).copied().unwrap_or(0)
     }
@@ -110,6 +128,11 @@ fn not_found() -> DaemonDiffAnswer {
 impl LocalSessions for StalledDelivery {
     async fn describe(&self, _session_id: &str) -> Option<DirectSessionRegistration> {
         Some(DirectSessionRegistration::bare(SessionStatus::Running))
+    }
+    fn prompt_status_changes(
+        &self,
+    ) -> Option<tokio::sync::broadcast::Receiver<PromptStatusChange>> {
+        Some(self.changes().subscribe())
     }
     async fn prompt(&self, session_id: &str, request: SessionPromptRequest) -> DaemonDiffAnswer {
         self.calls.fetch_add(1, Ordering::SeqCst);
@@ -264,6 +287,15 @@ async fn start_hub(channels: Arc<DaemonChannels>) -> String {
             ),
         )
         .route(
+            "/api/v1/daemon-channel/prompt-status",
+            post(
+                |axum::Json(push): axum::Json<ah_rest_api_contract::PromptStatusPush>| async move {
+                    pushes().lock().unwrap().push((push.operation_id, push.prompt_status));
+                    axum::Json(serde_json::json!({}))
+                },
+            ),
+        )
+        .route(
             "/api/v1/sessions/:id/direct",
             put(|| async {
                 (
@@ -282,6 +314,23 @@ async fn start_hub(channels: Arc<DaemonChannels>) -> String {
         let _ = axum::serve(listener, app).await;
     });
     url
+}
+
+/// The status pushes the stand-in hubs received: (operation, status). Tests
+/// name their operations apart, so one list serves them all.
+fn pushes() -> &'static Mutex<Vec<(String, String)>> {
+    static PUSHES: OnceLock<Mutex<Vec<(String, String)>>> = OnceLock::new();
+    PUSHES.get_or_init(Mutex::default)
+}
+
+fn pushed(operation_id: &str) -> Vec<String> {
+    pushes()
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(op, _)| op == operation_id)
+        .map(|(_, status)| status.clone())
+        .collect()
 }
 
 fn pool_for(url: &str) -> ServerConnectionPool {
@@ -561,5 +610,43 @@ async fn a_relayed_prompt_over_the_cap_is_refused_busy_and_not_started() {
         taken.status, 429,
         "a new prompt is taken once the in-flight ones settled: {taken:?}"
     );
+    relay.stop();
+}
+
+/// Part 2 of the async prompt route (approved 2026-12-09): a relayed prompt
+/// that settles here after its server was answered that it is still being
+/// delivered is reported to that server as delivered, and its later
+/// processing as processed, each once; a change of an operation no server
+/// relayed here is told to nobody.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_relayed_prompts_later_progress_is_pushed_to_its_server_once() {
+    let relay = Relay::start(8).await;
+    let (answer, _) = relay.relay("op-later").await;
+    assert!(still_delivering(&answer), "{answer:?}");
+    assert!(relay.settled("op-later").await);
+    assert!(
+        eventually(Duration::from_secs(10), || pushed("op-later")
+            == ["delivered"])
+        .await,
+        "the settled delivery is pushed: {:?}",
+        pushed("op-later")
+    );
+
+    relay.delivery.changed("op-later", ah_local_db::PromptStatus::Processed);
+    assert!(
+        eventually(Duration::from_secs(10), || {
+            pushed("op-later") == ["delivered", "processed"]
+        })
+        .await,
+        "processing is pushed: {:?}",
+        pushed("op-later")
+    );
+    // Told once: the same status again, or an older one, is not news.
+    relay.delivery.changed("op-later", ah_local_db::PromptStatus::Processed);
+    relay.delivery.changed("op-later", ah_local_db::PromptStatus::Delivered);
+    relay.delivery.changed("op-not-relayed", ah_local_db::PromptStatus::Processed);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(pushed("op-later"), ["delivered", "processed"]);
+    assert!(pushed("op-not-relayed").is_empty());
     relay.stop();
 }

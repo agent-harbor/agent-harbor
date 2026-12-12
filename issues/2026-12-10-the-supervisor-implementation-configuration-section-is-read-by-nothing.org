@@ -1,0 +1,44 @@
+#+TITLE: The =[supervisor.implementation]= configuration section (=default_agent=, =max_session_duration=) is read by nothing
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =ah-lib/agents/Implementation-Agent.md= (§ Configuration); configuration readers in =crates/=
+  :severity: low
+  :classification: MISSING
+  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :END:
+
+* Observed
+
+  =git grep -n 'max_session_duration\|max-session-duration\|supervisor.implementation'= over
+  crates, packages and ah-lib (excluding Markdown) finds nothing at 0abed1535a or
+  61eecd26de. No configuration type declares the section; a session is not stopped or
+  flagged after a maximum duration.
+
+* Expected
+
+  specs/Implementation-Agent.md:99-111@0abed1535a (§ Configuration, Draft):
+  =[supervisor.implementation]= with =default_agent = "claude-code"= and
+  =max_session_duration = "2h"= ("Maximum session duration before supervisor intervention").
+
+* Evidence
+
+  Code search at 0abed1535a, unchanged at 61eecd26de; re-checked at 61eecd26de, code read,
+  not run. The spec is Draft; either implement the keys or remove the section and point at
+  the configuration that does choose the agent.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it: a configuration test in the crate that
+  loads the supervisor's configuration, given =[supervisor.implementation]= with
+  =default_agent = "claude-code"= and =max_session_duration = "2h"=, asserting both
+  values are read and that a session past the duration is flagged for the supervisor.
+  Today no configuration type declares the section, so nothing reads it. Control: a
+  configuration key that is implemented, loaded the same way, is read today. If the
+  section is removed from the spec instead, the check is by reading only.

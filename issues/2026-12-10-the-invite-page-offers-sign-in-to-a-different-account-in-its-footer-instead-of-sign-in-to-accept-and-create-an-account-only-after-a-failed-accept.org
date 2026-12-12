@@ -1,0 +1,37 @@
+#+TITLE: The invite page offers "Sign in to a different account" in its footer instead of "Sign in to accept", and "Create an account to accept" only after a failed accept
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/shared/src/components/sign-in/InviteAcceptView.tsx= (=InviteAcceptView=), =webui/app/src/pages/auth/invite-accept-page-vm.ts=
+  :spec: =specs/Design-System/WebUI/auth.md= AUTH-42, § 2.5 Invitation accept
+  :severity: medium -- the invitee without a session is not told how to accept
+  :END:
+
+* Observed
+
+  =InviteAcceptView= (webui/shared/src/components/sign-in/InviteAcceptView.tsx:43-49@0abed1535a) puts one link,
+  "Sign in to a different account", in the =SignInShell= footer under a rule. "Create an account to accept" is a
+  primary button shown only in the =error= state when =needsAccount= is set (InviteAcceptView.tsx:80-91), and
+  =needsAccount= is derived by regex from the server's error text after a failed accept
+  (=setNeedsAccount(/create an account/i.test(error))=, invite-accept-page-vm.ts:58).
+
+* Expected
+
+  specs/Design-System/WebUI/auth.md:164-166@0abed1535a (AUTH-42): "Primary "Accept invitation" (busy
+  "Accepting…"); secondary links "Sign in to accept" and, when the server asks, "Create an account to accept",
+  stacked and centred, 14 px, ≥ 4.5:1." (Accept and its busy label are met.)
+
+* Evidence
+
+  Read of InviteAcceptView.tsx and invite-accept-page-vm.ts. Inferred from code reading.
+
+* Reproduction / test idea
+
+  vitest on =InviteAcceptView= in =idle= with =needsAccount=: expect links named "Sign in to accept" and "Create an account to accept" stacked under the Accept button.
+
+* Related
+
+  AUTH-40/AUTH-46 (milestones/2026-11-30-WebUI-Brief-Gaps.milestones.org:181-185): the details read would let the page know before Accept whether an account is needed.

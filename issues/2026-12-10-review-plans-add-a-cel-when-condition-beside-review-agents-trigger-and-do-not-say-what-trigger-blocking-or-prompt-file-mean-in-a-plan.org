@@ -1,0 +1,75 @@
+#+TITLE: Review plans add a CEL `when` condition beside `[[review_agents]]`'s own `trigger`, and do not say what `trigger`, `blocking` or `prompt_file` mean for a role used in a plan
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2ca
+  :area: specs/Code-Review-Agents/Review-Plans.md § Stages, § Conditions and control flow; crates/ah-extensions/src/role.rs (ReviewAgent)
+  :spec: specs/Code-Review-Agents/Review-Plans.md § Stages ("Where plans come from"); RVB-AREQ16 ("not in a second configuration system")
+  :kind: gap
+  :severity: low
+  :source: audit-ah-cra, spec-vs-implementation audit of specs/Code-Review-Agents, 2026-12-10
+  :END:
+
+* Observed
+
+  =ReviewAgent= parses =name=, =model=, =blocking=, =prompt_file= and
+  =trigger= (crates/ah-extensions/src/role.rs:100-125@70a2eb2ca); only the
+  role's Extensions are consumed (crates/ah-cli/src/role_extensions.rs:55),
+  as Review-Plans.md:53-55 correctly says. The documented =trigger= is a
+  path-glob/keyword predicate: =trigger = "path:migrations/**"  # Only run if
+  migrations changed= and =trigger = "always"=
+  (specs/Code-Review-Agents/Code-Review-Agents-Overview.md:199-208;
+  specs/Configuration.md:5892-5898@70a2eb2ca).
+
+  Review-Plans.md:101-106 says a =[[review_agents]]= role "may appear in a
+  plan by its name, and its own `model` is its default there", and that
+  honouring these entries "is part of this change, for plans and for the
+  equivalent flags". It says nothing about the entry's =trigger=, =blocking=
+  or =prompt_file=, while introducing a separate entry-level condition,
+  =when = "<expr>"= in CEL (Review-Plans.md:137, :143-148).
+
+  Severity: low. Design-stage, but the two predicate languages for "when does
+  this reviewer run" are the kind of second system RVB-AREQ16 calls a
+  non-negotiable constraint, and whoever implements "honouring these entries"
+  has no rule to follow.
+
+* Expected
+
+  RVB-AREQ16 (Review-Plans.md:26-29): "The description goes in the
+  configuration AH already has for reviews ... not in a second configuration
+  system; that clause is a non-negotiable constraint".
+
+  Not specified. Proposed: state that a role's =trigger= is an implicit entry
+  =when= (and how =path:<glob>= / =always= translate to CEL over
+  =subject.paths=), or retire =trigger= in favour of =when= with a migration
+  note in Configuration.md; state that =prompt_file= is the entry's prompt and
+  is recorded in the prompt digest; and state whether =blocking = false= makes
+  the role's blocking issues count toward =stages.<name>.blocking=.
+
+* Evidence
+
+  Found by reading code at 70a2eb2ca; nothing was run.
+
+  - =git show origin/agents:specs/Code-Review-Agents/Review-Plans.md | sed -n 101,106p;133,148p=
+  - =git show origin/agents:ah-lib/review-agents/Code-Review-Agents-Overview.md | sed -n 194,213p=
+  - =git show origin/agents:crates/ah-extensions/src/role.rs | sed -n 100,125p=
+  Inferred from code reading, not run.
+
+* Related
+
+  - Code-Review-Agents-Overview.md:213 says custom agents "are automatically
+    picked up by the supervisor's `ah review launch` command"; no such command
+    exists and =validate_reviewers= refuses non-built-in names
+    (crates/ah-cli/src/review/invocation.rs:114-124, "unknown built-in reviewer"). That is the Overview's
+    defect (its own audit), contradicting Review-Plans.md:104-105.
+
+* Confirmation
+
+  Not yet confirmed. No program run can demonstrate this: review plans are not
+  built, and the finding is that Review-Plans.md does not say what a role's
+  =trigger=, =blocking= and =prompt_file= mean in a plan. It is confirmed by
+  an independent reader re-checking the quotes in * Observed against
+  Review-Plans.md, the Overview and =role.rs= at the current tip, and closed
+  by the edit to Review-Plans.md.

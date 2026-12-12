@@ -1,0 +1,79 @@
+#+TITLE: The Passkey Credential Importer spec says nothing is implemented, though its policy, staging and two commands ship
+# cspell:ignore bitwarden
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 421bab188b
+  :area: =specs/Passkey-Credential-Importer.md= (Status line), =crates/ah-cli/src/credentials/passkey.rs= (=run_import=, =PasskeyCommands=), =crates/ah-credentials/src/passkey/= (=policy=, =staging=, =bitwarden=)
+  :spec: =specs/Passkey-Credential-Importer.md= Status
+  :kind: stale
+  :severity: low
+  :source: audit-ah-top-7, spec-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The code ships the policy half and the first source step:
+
+  - =credentials.passkey-import= and =credentials.passkey-unattended.<provider>=
+    are parsed, default off, floored to trusted layers
+    (crates/ah-credentials/src/passkey/policy.rs:45-57@421bab188,
+    =PasskeyPolicy::check_import=, =check_unattended=);
+  - =ah credentials passkey import= and =ah credentials passkey policy= exist
+    (crates/ah-cli/src/credentials/passkey.rs:29-37,99@421bab188). An enabled
+    import runs the =bw status= probe and then stops with
+    =passkey_import_unavailable= ("not implemented yet (... PCI-M3)", :125-131);
+  - RAM-backed staging with the swap probe (crates/ah-credentials/src/passkey/staging.rs).
+
+  The milestone file records PCI-M1 =done= and PCI-M2 =in_progress=
+  (milestones/2026-11-20-Passkey-Credential-Importer.milestones.org:74-76,153-155@421bab188),
+  and specs/CLI/credentials.md documents the commands.
+
+* Expected
+
+  specs/Passkey-Credential-Importer.md:5-7@421bab188:
+
+  #+begin_example
+  > **Status:** ✓ Approved 2026-11-18 by Zahary Karadjov, on the decisions below
+  > (§ Decisions 1-8). Nothing here is implemented yet; the operator wants a final
+  > read of the text before implementation starts.
+  #+end_example
+
+  The status should say what is built (policy keys and refusals, staging, the
+  =import= command up to the Bitwarden status probe, =policy=) and what is
+  not (item reading, the vault sink, the virtual authenticator, =self-test=,
+  the guided menu), so a reader does not conclude that =ah credentials passkey=
+  does not exist.
+
+* Evidence
+
+  Inferred from reading the specifications and the code at =agents=
+  421bab188b; nothing was built or run. The commands, policy and staging
+  are cited by file and line under * Observed.
+
+* Related
+
+  - milestones/2026-11-20-Passkey-Credential-Importer.milestones.org
+  - specs/CLI/credentials.md (=ah credentials passkey=)
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it (the reproduction recorded
+  with the finding): =ah credentials passkey policy= prints the effective
+  policy; with =[credentials.passkey-import] enabled = true= in the user
+  configuration and a logged-in =bw=, =ah credentials passkey import --source bitwarden --item X=
+  exits non-zero with =passkey_import_unavailable=. As a test: an
+  integration test in =crates/ah-cli/tests/= that runs
+  =ah credentials passkey policy= in a temporary configuration and asserts
+  it exits 0 and prints both =credentials.passkey-import= and the
+  unattended keys; and runs =ah credentials passkey import= with the import
+  policy off and asserts the policy refusal naming the key. Both commands
+  exist, which contradicts the status line's "Nothing here is implemented
+  yet"; the expected outcome is a status line that lists them as built.
+
+  Control: =ah credentials passkey self-test=, which PCI-M6 has not
+  delivered, is still refused as an unknown subcommand, matching the
+  spec's account of what is not built. Platform-independent (no =bw=
+  needed for the policy and refusal cases).

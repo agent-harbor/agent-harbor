@@ -280,7 +280,8 @@ pub enum HandoverRefusal {
     NoTerminal,
     /// The command is already with a person (`ask-user`).
     AlreadyWithPerson,
-    /// The command is not with a person (`hand-back`).
+    /// The command is not with a person (`hand-back`, and a person's keys or
+    /// kill).
     NotWithPerson,
 }
 
@@ -318,7 +319,10 @@ pub enum HandoverError {
         handed_over_at_ms: u64,
     },
     /// See [`HandoverRefusal::NotWithPerson`].
-    #[error("background process {0} is not with a person; there is nothing to hand back")]
+    #[error(
+        "background process {0} is not with a person: it is the agent's, so there is nothing to \
+         hand back, and a person's keys or kill do not reach it"
+    )]
     NotWithPerson(String),
 }
 

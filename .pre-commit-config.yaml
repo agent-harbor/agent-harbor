@@ -486,6 +486,19 @@ repos:
         files: ^(?:\.pre-commit-config\.yaml|\.envrc|repro\.nim|flake\.nix|nix/(?:devshell|packages)\.nix|bench/ah_bench\.py|\.config/nextest(?:-platform)?\.toml|dev-bin/cargo(?:\.cmd)?|scripts/.*\.(?:sh|py)|tests/fskit/.*\.sh)$
         pass_filenames: false
 
+      - id: verify-sudoers-dropins
+        name: verify the sudoers drop-ins name only root-owned installed copies
+        # A NOPASSWD rule that names a file the developer can write (the
+        # checkout, its build directory), keeps environment variables or lets a
+        # general-purpose tool take open arguments is a passwordless root shell
+        # for every process running as the developer. The test renders the
+        # agent-iteration and BPF-debug drop-ins and checks them with
+        # scripts/check_sudoers_dropins.py.
+        entry: python3 -m unittest scripts/test_check_sudoers_dropins.py
+        language: system
+        files: ^(?:scripts/(?:manage-agent-iteration-sudoers|manage-bpf-debug-sudoers|ah-tracefs-kprobe|start-ah-fs-snapshots-daemon|stop-ah-fs-snapshots-daemon)\.sh|scripts/lib/root-owned-install\.sh|scripts/(?:check|test_check)_sudoers_dropins\.py)$
+        pass_filenames: false
+
       - id: verify-cache-substitution-check
         name: verify the cache-substitution verdict
         # scripts/check_cache_substitution.py decides the Windows
@@ -868,7 +881,10 @@ repos:
         entry: bash scripts/hooks/check-sandbox-musl.sh
         language: system
         files: ^(?:crates/(?:sandbox-(?:cgroups|core|devices|fs|net|proto|seccomp)|sbx-helper|ah-(?:automation-pacing|config-types|domain-types|hub-metrics|logging|proc-contain|process-output|rest-api-contract))/|Cargo\.(?:lock|toml)$|\.cargo/config\.toml$|rust-toolchain(?:\.toml)?$|nix/(?:packages|workspace-rust-platform)\.nix$|flake\.nix$|flake\.lock$|scripts/hooks/check-sandbox-musl\.sh$)
-        pass_filenames: false
+        # The matching paths of the pushed range, for push_scope.py to tell
+        # the push's own change from what a merge of `agents` brought in.
+        pass_filenames: true
+        require_serial: true
         stages: [pre-push, manual]
 
       # The pattern above, recomputed: it must cover the whole workspace
@@ -882,6 +898,18 @@ repos:
         language: system
         files: ^(?:\.pre-commit-config\.yaml|Cargo\.toml|crates/[^/]+/Cargo\.toml|nix/packages\.nix|scripts/hooks/(?:check-sandbox-musl\.sh|test_sandbox_musl_trigger\.py))$
         pass_filenames: false
+
+      # The same requirement on the evaluated derivation closure: the check
+      # builds no WebUI derivation (specs/Agents-Branch-Gates.md AGG-AREQ1).
+      # An evaluation takes tens of seconds and needs a clean checkout, so it
+      # is manual: `prek run --hook-stage manual verify-sandbox-musl-source`.
+      - id: verify-sandbox-musl-source
+        name: the sandbox-crates-musl check builds no WebUI derivation
+        entry: python3 -m unittest scripts/test_sandbox_musl_source.py
+        language: system
+        always_run: true
+        pass_filenames: false
+        stages: [manual]
 
       - id: clippy-workspace
         name: clippy (whole workspace)
@@ -944,7 +972,19 @@ repos:
         # lints the whole workspace.
         entry: python3 -m unittest scripts/test_clippy_push_gate.py
         language: system
-        files: ^(?:\.pre-commit-config\.yaml|scripts/(?:hooks/clippy-push-gate|hooks/clippy-scope|hooks/cargo_disk_guard|test_clippy_push_gate|hook_test_env)\.py|scripts/hooks/clippy-lint-args\.sh)$
+        files: ^(?:\.pre-commit-config\.yaml|scripts/(?:hooks/clippy-push-gate|hooks/clippy-scope|hooks/cargo_disk_guard|hooks/push_scope|test_clippy_push_gate|hook_test_env)\.py|scripts/hooks/clippy-lint-args\.sh)$
+        pass_filenames: false
+
+      - id: verify-light-gate
+        name: verify a push is judged by its own change
+        # specs/Agents-Branch-Gates.md AGG-AREQ2. The tests push through the
+        # real `sandbox-crates-musl` hook (a stand-in `nix` records the build)
+        # to a local bare remote: a registered branch leaves the check to the
+        # landing queue, and a push whose matching paths came from a merge of
+        # `agents` builds nothing, while its own change to them still builds.
+        entry: python3 -m unittest scripts/test_light_gate.py
+        language: system
+        files: ^(?:\.pre-commit-config\.yaml|scripts/(?:hooks/push_scope|test_light_gate|hook_test_env|land_queue)\.py|scripts/hooks/check-sandbox-musl\.sh)$
         pass_filenames: false
 
       - id: verify-land-queue
@@ -1152,7 +1192,10 @@ repos:
         files: \.(c|cc|h|hpp|hh|cpp|go|rs|py|sh|bash|zsh|js|jsx|ts|tsx|yml|yaml|toml)$
         # The public integration surface ships under Apache-2.0 (see
         # spdx-addlicense-apache below), so keep the AGPL stamper away from it.
-        exclude: (\.yarn|next-env\.d\.ts|^third_party/|^public-repo/|^js-libs/rest-client/|^js-libs/embed/|^js-libs/embed-protocol/|^ah-lib/|^apps/docs\.agent-harbor\.com/)
+        # l10n/*-vectors.toml are generated test data shared byte for byte with
+        # IsoNim (l10n/tools/l10n_vectors.py writes them; its --check compares),
+        # so they carry no header of their own.
+        exclude: (\.yarn|next-env\.d\.ts|^third_party/|^public-repo/|^js-libs/rest-client/|^js-libs/embed/|^js-libs/embed-protocol/|^ah-lib/|^apps/docs\.agent-harbor\.com/|^l10n/[^/]+-vectors\.toml$)
         types: [file]
 
       - id: spdx-addlicense-apache
@@ -1336,6 +1379,18 @@ repos:
           ^tests/unified-e2e/fixtures/.*\.(milestones|plan)\.org$
         types: [file]
 
+      # ========================================================================
+      # Localization catalogs (specs/Localization.md § Catalog checker)
+      # ========================================================================
+      - id: l10n-check
+        name: Check the WebUI localization catalogs
+        # Rules 1-6 over webui/l10n (PO, MessageFormat 2) with the first wave
+        # and glossary of l10n/. The Rust crates' Fluent catalogs are checked
+        # when they build; `just l10n-check` also checks their literal files.
+        entry: yarn tsx scripts/l10n-check.ts
+        language: system
+        pass_filenames: false
+        files: ^(webui/l10n/.*\.(po|pot|json)|l10n/(locales|glossary)\.toml|webui/shared/src/l10n/tooling/(check|po|keys)\.ts|scripts/l10n-check\.ts)$
       - id: milestone-status-gate
         name: Milestone status gate (evidence-derived)
         # Durable-Execution-State-and-HA M8 CI status gate: a milestone may only

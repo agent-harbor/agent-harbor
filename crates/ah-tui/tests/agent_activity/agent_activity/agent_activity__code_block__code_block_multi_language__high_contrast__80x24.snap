@@ -3,28 +3,28 @@ source: crates/ah-tui/tests/agent_activity/code_block.rs
 expression: snapshot
 ---
 ╔════════════════════════════════════════════════════════════════════════════════╗
-║ Agent Activity  code-multi-lang-snap                                           ║
+║ Agent Activity  code-multi-lang-snap  · Everything                             ║
+║                                                                                ║
+║                                                                                ║
+║                                                                                ║
+║                                                                                ║
+║                                                                                ║
+║   THOUGHT Run this command:                                                    ║
+║                                                                                ║
+║       bash                                               ❐                     ║
+║       #!/bin/bash                                                              ║
+║       for f in *.txt; do                                                       ║
+║           echo "Processing $f"                                                 ║
+║       done                                                                     ║
+║                                                                                ║
+║     This iterates over text files.                                             ║
 ║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║
-║     ╭─────────╮                                          ╭───┬───┬───────╮     ║
-║   ╭─┤ THOUGHT ├──────────────────────────────────────────┤ ❐ │ ▼ │ --:-- ├─╮   ║
-║   │ ╰─────────╯                                          ╰───┴───┴───────╯ │   ║
-║   │ Run this command:                                                      │   ║
-║   │                                                                        │   ║
-║   │   bash                                               ❐                 │   ║
-║   │   #!/bin/bash                                                          │   ║
-║   │   for f in *.txt; do                                                   │   ║
-║   │       echo "Processing $f"                                             │   ║
-║   │   done                                                                 │   ║
-║   │                                                                        │   ║
-║   │ This iterates over text files.                                         │   ║
-║   ╰────────────────────────────────────────────────────────────────────────╯   ║
 ║                                                                                ║
 ║                                                                                ║
-║                                                                                ║
-║ ? All shortcuts         0 halts prevented • 0 changes recorded · 0 MB          ║
+║ ? All shortcuts                  0 halts prevented • 0 changes recorded · 0 MB ║
 ╚════════════════════════════════════════════════════════════════════════════════╝

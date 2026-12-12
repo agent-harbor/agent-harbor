@@ -28,6 +28,7 @@
 
 import type { PreventedHaltLeafTable } from '@agent-harbor/rest-client';
 
+import { format, t, tn } from '../l10n';
 import { haltsPopupRows, type HaltsPopupRow, type PublishedLeaf } from './halts-popup-vm.js';
 import { formatSnapshotSize } from './snapshot-vm.js';
 
@@ -242,18 +243,44 @@ export interface TaskHealthChipsInput {
   recordsChanges?: boolean;
 }
 
-/** Formats the halts-prevented chip label (no icon glyph). */
+/**
+ * Formats the halts-prevented chip label (no icon glyph). The English label
+ * has always used the plural for every count (`1 halts prevented`), so both
+ * plural forms read the same in English.
+ */
 export function formatHaltsPreventedLabel(count: number): string {
-  return `${count} halts prevented`;
+  return format(
+    tn(
+      '{$count} halts prevented',
+      '{$count} halts prevented',
+      { count },
+      {
+        comment: 'count: halts the harness prevented in this session',
+      },
+    ),
+  );
 }
 
 /** Formats the changes-recorded chip label (no icon glyph), e.g. `5 changes recorded · 412 MB`. */
 export function formatChangesRecordedLabel(count: number, diskBytes: number): string {
+  const size = formatSnapshotSize(diskBytes);
   if (count === 0) {
-    return `0 snapshots recorded · ${formatSnapshotSize(diskBytes)}`;
+    return format(
+      t({
+        comment: 'size: the disk space the recorded snapshots use (412 MB)',
+      })`0 snapshots recorded · ${size}`,
+    );
   }
-  const noun = count === 1 ? 'change' : 'changes';
-  return `${count} ${noun} recorded · ${formatSnapshotSize(diskBytes)}`;
+  return format(
+    tn(
+      '{$count} change recorded · {$size}',
+      '{$count} changes recorded · {$size}',
+      { count, size },
+      {
+        comment: 'count: recorded filesystem changes; size: the disk space they use (412 MB)',
+      },
+    ),
+  );
 }
 
 /**

@@ -1,0 +1,54 @@
+#+TITLE: Browser-Command and Computer-Use put the ancestor walk before the AH_<KIND> env var in default resolution, contradicting Automation-Session-Lifecycle and the code
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/Browser-Automation/Browser-Command.md, specs/Computer-Use/Computer-Use.md, specs/Automation-Session-Lifecycle.md
+  :kind: contradiction
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Automation-Session-Lifecycle.md vs consumer specs
+  :END:
+
+* Observed
+  =specs/Automation-Session-Lifecycle.md= § "Default-resolution algorithm" (lines 22-23@0abed1535a)
+  makes the =AH_<KIND>= environment variable step 1 and the ancestor process walk step 2, and the
+  "Order of precedence summary" table (lines 39-40) ranks the env var (3) above the walk (4).
+
+  =specs/Browser-Automation/Browser-Command.md= § "Instance Lifecycle" (line 102@0abed1535a):
+  "The default-resolution algorithm (process-tree ancestor walk → env var → unique-alive fallback
+  → auto-create) [...] are defined once in Automation-Session-Lifecycle". The same file's
+  =--instance= row (line 206) gives the other order: "(env-var → process-tree walk → unique-alive
+  → auto-create)".
+
+  =specs/Computer-Use/Computer-Use.md= (line 112@0abed1535a): "The default-resolution algorithm
+  (process-tree ancestor walk → env var → unique-alive fallback → auto-create) [...] are defined
+  once in Automation-Session-Lifecycle".
+
+  The code consults the env var first: =resolve_target_instance=
+  (=crates/ah-cli/src/browser.rs:4125-4156@0abed1535a=) and =resolve_target_session=
+  (=crates/ah-cli/src/use_cmd/desktop/session.rs:2026-2053@0abed1535a=) read =AH_BROWSER_INSTANCE=
+  / =AH_DESKTOP_SESSION= before calling =Registry::resolve_default= (the walk).
+
+* Expected
+  The consumer specs restate the order of the spec they defer to: env var → ancestor walk →
+  unique-alive → auto-create.
+
+* Evidence
+  Inferred from reading at 0abed1535a; nothing was run. Read the three spec passages and the two
+  resolver functions.
+  Re-checked at f358c1fb7f: still present.
+
+* Suggested direction
+  Correct the parenthetical in Browser-Command.md:102 and Computer-Use.md:112 (or drop it and
+  just link to the shared spec).
+
+* Related
+  specs/Automation-Session-Lifecycle.md § "Order of precedence summary".
+
+* Confirmation
+  Not yet confirmed. Test idea (Linux, =crates/ah-cli/tests/desktop_session.rs=): create two mock
+  desktop sessions A and B from the test process (so A is owned by the test's parent chain), set
+  =AH_DESKTOP_SESSION=B= and run a per-target command such as =ah desktop tree --json=; assert the
+  resolved session id is B (exact). Expected to pass at 0abed1535a; it pins the order the specs
+  should state.

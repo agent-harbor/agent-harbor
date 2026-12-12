@@ -6138,6 +6138,7 @@ async fn test_rate_limit_per_tenant_isolation() {
     let config = RateLimitConfig {
         requests_per_minute: 3,
         burst_size: 1,
+        ..RateLimitConfig::default()
     };
     let state = RateLimitState::new(config);
 
@@ -6188,6 +6189,7 @@ async fn test_http_rate_limit_isolation_uses_resolved_tenant_context() {
         rate_limit: RateLimitConfig {
             requests_per_minute: 2,
             burst_size: 1,
+            ..RateLimitConfig::default()
         },
         enable_cors: true,
         ..Default::default()

@@ -53,6 +53,7 @@ ah-hang-diag = { workspace = true }
 ah-intents = { workspace = true }
 # The recorder's request-capture notification sink listens on it.
 ah-ipc = { workspace = true }
+ah-l10n = { workspace = true }
 ah-llm-cost = { workspace = true }
 # `ah session traffic`: the LLM traffic visualizer's model, which the terminal
 # view renders (`specs/LLM-Traffic-Visualizer.md`).
@@ -223,3 +224,6 @@ windows-sys = { version = "0.60", features = [
   "Win32_Foundation",
   "Win32_System_Threading",
 ] }
+
+[build-dependencies]
+ah-l10n = { workspace = true, features = ["build"] }

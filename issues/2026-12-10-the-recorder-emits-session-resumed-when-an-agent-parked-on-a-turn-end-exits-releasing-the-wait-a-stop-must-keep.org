@@ -1,0 +1,99 @@
+#+TITLE: The recorder emits SessionResumed when an agent parked on a turn end exits, so a stopped or interrupted Claude Code session loses the turn-end wait NI-OD5 keeps
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-agent-activity/src/state.rs (StatePublisher::observe)
+  :spec: =specs/Session-Activity-States.md= "A stop or a lost execution does not end a session" (NI-OD5)
+  :severity: medium
+  :kind: divergence
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+  =StatePublisher::observe= (crates/ah-agent-activity/src/state.rs:225-240@421bab188b)
+  sets =update.resume= whenever a park was emitted and the state is no longer
+  =waiting_on_operator=:
+
+  #+begin_src rust
+  if self.parked && state != SessionState::WaitingOnOperator {
+      self.parked = false;
+      update.resume = true;
+  }
+  #+end_src
+
+  It does not exclude =ended=. =session_state= returns =Ended= as soon as
+  the tracker has seen =Signal::AgentExited= and no question is open
+  (state.rs:74@421bab188b). So for a Claude Code session with the ledger
+  feed, parked on a plain turn end, the agent's exit produces a
+  =session.activity.state= of =ended= followed by =SessionResumed=
+  (=SessionStateFeed::publish=, crates/ah-tui/src/record.rs:21354@421bab188b).
+  Both recorders run that step on exit: the native recorder
+  (record.rs:15634@421bab188b) and the passthrough recorder
+  (=apply_to_state_feed= with =AgentExited=, record.rs:10697@421bab188b).
+  Both forward it before the terminal status.
+
+  On the server, =WaitFold::apply_wait= clears the wait on any
+  =SessionResumed= (crates/ah-rest-server/src/inbox.rs:816-822@421bab188b,
+  =self.waiting = None=). The =stopped= or =interrupted= status that
+  follows has nothing left to keep. The session view then shows
+  =state: stopped= / =interrupted= with =awaiting_input: false=, and the
+  inbox drops the item.
+
+  The unit test =test_ni_m3_the_exit_is_published_as_ended=
+  (crates/ah-agent-activity/tests/publisher.rs:166@421bab188b) parks and
+  then exits, but asserts only the payload. It does not check =resume=.
+  The comment above the next test still says "A turn end does not outlive
+  the agent", which was the rule before NI-OD5.
+
+* Expected
+  specs/Session-Activity-States.md:286-295@421bab188b ("Neither ends a
+  wait"): "a session whose wait for the operator is open when it becomes
+  =stopped= or =interrupted= keeps that wait, whichever kind it is: a turn
+  end (b) stays =waiting_on_operator= and an inbox item".
+  Line 126@421bab188b: "A published =ended= alone ends neither kind of
+  wait: the final status that follows it decides."
+  Lines 1064-1067@421bab188b say =SessionResumed= is emitted when a parked
+  session leaves =waiting_on_operator= "without a hook (a peer message, a
+  notification taken)". That means a new turn. An agent exit is not one.
+  § Shown as such (305-318) describes "stopped, waiting for you". With
+  this behaviour no Claude Code session that uses the ledger feed can
+  reach that display from a turn end.
+
+* Evidence
+  Read at agents 421bab188b; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading.
+
+  Possible fix: skip the resume when the new state is =Ended=. The park
+  then stands until the final status decides, as the fold already does
+  for the =ended= publication.
+
+* Related
+  None found. Searched issues/ for =SessionResumed= / =session_resumed=
+  together with exit, park and turn end, and the Needs-Input-Classifier
+  and Inbox-Prioritization milestones. Related but distinct:
+  =issues/2026-12-09-an-interrupted-sessions-ended-turn-inbox-item-shows-it-running.org=
+  (that one is about the item's displayed status, not about losing it).
+
+* Confirmation
+  Not yet confirmed. Unit-level reproduction in
+  =crates/ah-agent-activity/tests/publisher.rs=: start a turn, apply
+  =ParkedAt TurnEnded=, observe at =T0= and at =T0 + QUIET_PERIOD_MS=
+  (park is true), apply =Signal::AgentExited=, then observe again.
+  Expected: =update.resume == false=. Actual (from the code): =true=.
+  Control: the same park followed by a new turn instead of an exit yields
+  =update.resume == true=, which is correct and passes today.
+
+  End to end: run =ah claude= with a prompt and let the turn end. Wait
+  more than 5 s so the inbox shows the ended-turn item. Then run
+  =ah session stop <id>=. Expected: =ah session show --json= gives
+  =state: waiting_on_operator=, =awaiting_input: true=, =status: stopped=,
+  and =GET /api/v1/inbox= still lists the session. Actual (inferred):
+  =state: stopped=, =awaiting_input: false=, and no inbox item. The same
+  happens when the agent crashes (=interrupted=). A session-state
+  scenario with =hook: Stop=, =advance= past the quiet period, then
+  =agentExit= and =expect: { needsInput: true }= would catch this at both
+  levels.

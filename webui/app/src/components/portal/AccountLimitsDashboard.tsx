@@ -65,6 +65,7 @@
  */
 
 import { createEffect, createMemo, createSignal, For, Show, type JSX } from 'solid-js';
+import { format, t, tn, verbatim, type Msg } from '@agent-harbor/webui-shared/l10n';
 
 import type {
   AccountCardModel,
@@ -158,7 +159,7 @@ const PACE_FILL: Record<PaceTone, string> = {
 };
 
 /** The hover text of an ETA the window cannot give (`unknown`): nothing is printed. */
-const NO_ETA_TITLE = "No ETA: this window's share, reset or length is not known";
+const NO_ETA_TITLE: Msg = t`No ETA: this window's share, reset or length is not known`;
 
 /** The ETA phrase under a bar (AL44): amber when the limit comes before the reset. */
 const ETA_TEXT: Record<LimitEtaState, string> = {
@@ -191,19 +192,34 @@ const SEVERITY_TEXT: Record<UrgencySeverity, string> = {
   critical: 'text-status-error',
 };
 
-const STATE_FILTERS: Array<{ value: AccountStateFilter; label: string }> = [
-  { value: 'all', label: 'All states' },
-  { value: 'available', label: 'Available' },
-  { value: 'limited', label: 'Limited' },
-  { value: 'signed_out', label: 'Signed out' },
-  { value: 'stale', label: 'Stale' },
+const STATE_FILTERS: Array<{ value: AccountStateFilter; label: Msg }> = [
+  { value: 'all', label: t`All states` },
+  { value: 'available', label: t({ ctx: 'account state' })`Available` },
+  { value: 'limited', label: t({ ctx: 'account state' })`Limited` },
+  { value: 'signed_out', label: t({ ctx: 'account state' })`Signed out` },
+  { value: 'stale', label: t({ ctx: 'account state' })`Stale` },
 ];
 
-const LIVE_LABEL: Record<LiveMode, string> = {
-  connecting: 'Connecting…',
-  live: 'Live',
-  polling: 'Updating every 60 s',
+const LIVE_LABEL: Record<LiveMode, Msg> = {
+  connecting: t`Connecting…`,
+  live: t({ ctx: 'live updates' })`Live`,
+  polling: t`Updating every 60 s`,
 };
+
+/** A window meter's status badge: the tone's name, in words. */
+const TONE_LABEL: Record<LimitTone, Msg> = {
+  ok: t({ ctx: 'limit status' })`ok`,
+  warning: t({ ctx: 'limit status' })`warning`,
+  limited: t({ ctx: 'limit status' })`limited`,
+  unknown: t({ ctx: 'limit status' })`unknown`,
+};
+
+/** A meter's accessible name: its window's label and "used". */
+function usedName(label: string): Msg {
+  return t({
+    comment: 'label: a limit window, e.g. "5h limit"; names a usage meter',
+  })`${label} used`;
+}
 
 /** A DOM-safe id fragment for an account id (`claude:work-a` → `claude-work-a`). */
 function testIdOf(accountId: string): string {
@@ -244,6 +260,118 @@ function KeyedFor<T>(props: {
       }}
     </For>
   );
+}
+
+/** The short name of the 5-hour window, before the time to its reset. */
+const FIVE_HOUR_SHORT: Msg = t({
+  comment: 'short for "5-hour window", before the time to its reset',
+})`5h`;
+
+/** The 5-hour limit's name (its bar's and its column's). */
+const FIVE_HOUR_LIMIT: Msg = t`5h limit`;
+
+// The messages over the render model's values. Each binds its values to bare
+// identifiers, which is what a message placeholder takes.
+
+function bankedTitle(banked: {
+  age: string;
+  source: string;
+  stale: boolean;
+  confirmed: boolean;
+}): Msg {
+  const { age, source } = banked;
+  if (banked.stale && !banked.confirmed)
+    return t({
+      comment: 'age: how long ago, e.g. "5m ago"; source: where the count was read',
+    })`As of ${age} via ${source}, stale, unconfirmed mapping`;
+  if (banked.stale)
+    return t({
+      comment: 'age: how long ago, e.g. "5m ago"; source: where the count was read',
+    })`As of ${age} via ${source}, stale`;
+  if (!banked.confirmed)
+    return t({
+      comment: 'age: how long ago, e.g. "5m ago"; source: where the count was read',
+    })`As of ${age} via ${source}, unconfirmed mapping`;
+  return t({
+    comment: 'age: how long ago, e.g. "5m ago"; source: where the count was read',
+  })`As of ${age} via ${source}`;
+}
+
+function bankedAsOf(banked: { age: string; stale: boolean; confirmed: boolean }): Msg {
+  const { age } = banked;
+  if (banked.stale && !banked.confirmed)
+    return t({
+      comment: 'age: how long ago the reset count was read',
+    })`(as of ${age}, stale, unconfirmed)`;
+  if (banked.stale)
+    return t({ comment: 'age: how long ago the reset count was read' })`(as of ${age}, stale)`;
+  if (!banked.confirmed)
+    return t({
+      comment: 'age: how long ago the reset count was read',
+    })`(as of ${age}, unconfirmed)`;
+  return t({ comment: 'age: how long ago the reset count was read' })`(as of ${age})`;
+}
+
+function newestReading(observedAt: string, source: string): Msg {
+  return t({
+    comment: 'observedAt: when the reading was taken; source: where it was read',
+  })`Newest reading ${observedAt} via ${source}`;
+}
+
+function resetAtTitle(clock: string): Msg {
+  return t({ comment: 'clock: the clock time of the reset' })`Reset at ${clock}`;
+}
+
+function atClock(clock: string): Msg {
+  return t({
+    comment: 'clock: the clock time of the reset, after the time left to it',
+  })`at ${clock}`;
+}
+
+function planLine(tier: string): Msg {
+  return t({ comment: 'tier: the subscription plan, e.g. Max' })`Plan: ${tier}`;
+}
+
+function verifiedLine(when: string): Msg {
+  return t({
+    comment: 'when: how long ago the credential was last verified, e.g. "2h ago"',
+  })`Verified ${when}`;
+}
+
+function paceLine(weekly: boolean, pacing: string): Msg {
+  return weekly
+    ? t({ comment: 'pacing: the weekly pacing verdict, e.g. "on pace"' })`Pace: ${pacing}`
+    : t({ comment: 'pacing: the 5-hour pacing verdict, e.g. "on pace"' })`5h pace: ${pacing}`;
+}
+
+function fromLine(source: string, age: string): Msg {
+  return t({
+    comment: 'source: where the reading came from; age: how long ago, e.g. "5m ago"',
+  })`From ${source}, ${age}`;
+}
+
+function softHardLine(soft: string, hard: string): Msg {
+  return t({
+    comment: 'soft and hard: the soft and hard expiry of the credential, in words',
+  })`Soft: ${soft} · Hard: ${hard}`;
+}
+
+function moreDevices(count: number): Msg {
+  return tn('{$count} more device', '{$count} more devices', { count });
+}
+
+function dismissName(title: string): Msg {
+  return t({ comment: 'title: the guidance note being dismissed' })`Dismiss: ${title}`;
+}
+
+function oneSubscriptionFor(surfaces: string): Msg {
+  return t({
+    comment: 'surfaces: the comma-separated products the subscription covers',
+  })`One subscription for: ${surfaces}`;
+}
+
+function shownOf(shown: number, total: number): Msg {
+  return tn('{$shown} of {$total} account', '{$shown} of {$total} accounts', { total, shown });
 }
 
 // =============================================================================
@@ -292,7 +420,7 @@ function ProviderIcon(props: { mark: ProviderMarkModel; testId: string }) {
  */
 function LimitBar(props: {
   bar: LimitBarModel | null;
-  label: string;
+  label: Msg;
   testId: string;
   /**
    * AL48: the account has no 5-hour limit. The cell holds "No 5h cap" in
@@ -301,6 +429,12 @@ function LimitBar(props: {
    */
   noCap?: NoFiveHourCapModel | null;
 }) {
+  const noWindow = (): Msg => {
+    const label = format(props.label);
+    return t({
+      comment: 'label: "5h limit" or "weekly limit"; the account reports no such window',
+    })`No ${label} window reported`;
+  };
   return (
     <Show
       when={props.bar}
@@ -310,11 +444,11 @@ function LimitBar(props: {
           fallback={
             <span
               class="text-muted"
-              title={`No ${props.label} window reported`}
+              title={format(noWindow())}
               data-testid={`${props.testId}-none`}
             >
               <span aria-hidden="true">—</span>
-              <span class="sr-only">No {props.label} window reported</span>
+              <span class="sr-only">{format(noWindow())}</span>
             </span>
           }
         >
@@ -357,13 +491,14 @@ function LimitBar(props: {
           >
             <div
               role="meter"
-              aria-label={`${bar().label} used`}
+              aria-label={format(usedName(bar().label))}
               aria-valuemin={0}
               aria-valuemax={100}
               aria-valuenow={bar().percent ?? undefined}
               aria-valuetext={bar().description}
-              class="relative h-1.5 w-full overflow-hidden rounded-full bg-surface-inset ring-1 ring-bdr-subtle"
+              class="relative h-1.5 w-full overflow-hidden rounded-full bg-surface-inset ring-1 ring-bdr-subtle rtl:-scale-x-100"
               data-testid={`${props.testId}-meter`}
+              dir="ltr"
             >
               <Show when={bar().percent !== null}>
                 <div
@@ -377,17 +512,20 @@ function LimitBar(props: {
                   aria-hidden="true"
                   class="absolute inset-y-0 w-px -translate-x-1/2 bg-text-heading"
                   data-testid={`${props.testId}-marker`}
+                  // A physical offset inside a track laid out left to right and
+                  // mirrored as a whole for right-to-left locales (the meter
+                  // above), so the fill and the marker mirror together.
                   style={{ left: `${bar().expectedPercent ?? 0}%` }}
                 />
               </Show>
             </div>
             <span
               class={`truncate text-[10px] leading-none ${ETA_TEXT[bar().eta?.state ?? 'unknown']}`}
-              title={bar().eta?.title ?? NO_ETA_TITLE}
+              title={bar().eta?.title ?? format(NO_ETA_TITLE)}
               data-testid={`${props.testId}-eta`}
               data-state={bar().eta?.state ?? 'unknown'}
             >
-              {bar().eta?.label ?? <span class="sr-only">No ETA</span>}
+              {bar().eta?.label ?? <span class="sr-only">{format(t`No ETA`)}</span>}
             </span>
           </div>
         </Show>
@@ -402,18 +540,24 @@ function LimitBar(props: {
  * updates the same element's text and title in place: an element replaced
  * every second would drop the hover tooltip it carries.
  */
-function ResetEntry(props: { bar: () => LimitBarModel | null; short: string; testId: string }) {
+function ResetEntry(props: { bar: () => LimitBarModel | null; short: Msg; testId: string }) {
   return (
     <Show when={props.bar()?.resetIn}>
       {resetIn => {
         const resetAt = () => props.bar()?.resetAt;
+        const resetsAt = (at: string): Msg => {
+          const label = props.bar()?.label ?? '';
+          return t({
+            comment: 'label: a limit window, e.g. "5h limit"; at: the clock time of its reset',
+          })`${label} resets at ${at}`;
+        };
         return (
           <span
             class="whitespace-nowrap"
-            title={resetAt() ? `${props.bar()?.label} resets at ${resetAt()}` : undefined}
+            title={resetAt() ? format(resetsAt(resetAt()!)) : undefined}
             data-testid={props.testId}
           >
-            <span class="text-muted">{props.short}</span> {resetIn()}
+            <span class="text-muted">{format(props.short)}</span> {resetIn()}
           </span>
         );
       }}
@@ -434,7 +578,7 @@ function ResetTimes(props: { card: AccountCardModel; testId: string }) {
         fallback={
           <ResetEntry
             bar={() => props.card.fiveHour}
-            short="5h"
+            short={FIVE_HOUR_SHORT}
             testId={`${props.testId}-rolling_5h`}
           />
         }
@@ -445,12 +589,17 @@ function ResetTimes(props: { card: AccountCardModel; testId: string }) {
             title={noCap().title}
             data-testid={`${props.testId}-rolling_5h-no-cap`}
           >
-            <span class="text-muted">5h</span> <span aria-hidden="true">—</span>
+            <span class="text-muted">{format(FIVE_HOUR_SHORT)}</span>{' '}
+            <span aria-hidden="true">—</span>
             <span class="sr-only">{noCap().title}</span>
           </span>
         )}
       </Show>
-      <ResetEntry bar={() => props.card.weekly} short="wk" testId={`${props.testId}-weekly`} />
+      <ResetEntry
+        bar={() => props.card.weekly}
+        short={t({ comment: 'short for "weekly", before the time to the weekly reset' })`wk`}
+        testId={`${props.testId}-weekly`}
+      />
       <Show
         when={
           !props.card.noFiveHourCap && !props.card.fiveHour?.resetIn && !props.card.weekly?.resetIn
@@ -458,11 +607,11 @@ function ResetTimes(props: { card: AccountCardModel; testId: string }) {
       >
         <span
           class="text-muted"
-          title="No reset time reported"
+          title={format(t`No reset time reported`)}
           data-testid={`${props.testId}-none`}
         >
           <span aria-hidden="true">—</span>
-          <span class="sr-only">No reset time reported</span>
+          <span class="sr-only">{format(t`No reset time reported`)}</span>
         </span>
       </Show>
     </div>
@@ -486,7 +635,7 @@ function BankableCell(props: { card: AccountCardModel; testId: string }) {
           fallback={
             <span
               class="text-muted opacity-60"
-              title="This provider reports no reset count"
+              title={format(t`This provider reports no reset count`)}
               data-testid={props.testId}
               data-supported="false"
             >
@@ -496,7 +645,7 @@ function BankableCell(props: { card: AccountCardModel; testId: string }) {
         >
           <span
             class="text-muted"
-            title="No reset count observed yet"
+            title={format(t`No reset count observed yet`)}
             data-testid={props.testId}
             data-supported="true"
             data-observed="false"
@@ -511,9 +660,7 @@ function BankableCell(props: { card: AccountCardModel; testId: string }) {
           class={`whitespace-nowrap font-mono text-[11px] ${
             banked().count > 0 ? 'text-primary' : 'text-secondary'
           }`}
-          title={`As of ${banked().age} via ${banked().source}${banked().stale ? ', stale' : ''}${
-            banked().confirmed ? '' : ', unconfirmed mapping'
-          }`}
+          title={format(bankedTitle(banked()))}
           data-testid={props.testId}
           data-supported="true"
           data-count={banked().count}
@@ -522,13 +669,15 @@ function BankableCell(props: { card: AccountCardModel; testId: string }) {
         >
           {banked().label}
           <Show when={!banked().confirmed}>
-            <span class="ml-0.5 text-status-warning" aria-hidden="true">
+            <span class="ms-0.5 text-status-warning" aria-hidden="true">
               ?
             </span>
-            <span class="sr-only"> (unconfirmed)</span>
+            <span class="sr-only"> {format(t`(unconfirmed)`)}</span>
           </Show>
           <Show when={banked().stale}>
-            <span class="ml-1 text-status-warning">stale</span>
+            <span class="ms-1 text-status-warning">
+              {format(t({ ctx: 'reading freshness' })`stale`)}
+            </span>
           </Show>
         </span>
       )}
@@ -579,13 +728,13 @@ function LivenessCell(props: { card: AccountCardModel; testId: string }) {
         <LivenessDot card={props.card} />
         <Show
           when={props.card.refreshing === null}
-          fallback={<span class="text-secondary">Refreshing…</span>}
+          fallback={<span class="text-secondary">{format(t`Refreshing…`)}</span>}
         >
-          <Show when={props.card.provenance} fallback={<span>no data</span>}>
+          <Show when={props.card.provenance} fallback={<span>{format(t`no data`)}</span>}>
             {provenance => (
               <span
                 class="whitespace-nowrap"
-                title={`Newest reading ${provenance().observedAt} via ${provenance().source}`}
+                title={format(newestReading(provenance().observedAt, provenance().source))}
               >
                 <span class={FRESHNESS_TEXT[provenance().freshness]}>
                   {provenance().freshnessLabel}
@@ -600,13 +749,13 @@ function LivenessCell(props: { card: AccountCardModel; testId: string }) {
       <Show when={props.card.rowRefreshNote}>
         {note => (
           <span
-            class={`truncate pl-3 ${REFRESH_TONE_TEXT[note().tone]}`}
+            class={`truncate ps-3 ${REFRESH_TONE_TEXT[note().tone]}`}
             title={note().title}
             data-testid={`account-limits-row-refresh-${props.testId}`}
             data-tone={note().tone}
           >
             <Show when={note().text !== 'queued'}>
-              <span class="sr-only">Not refreshed: </span>
+              <span class="sr-only">{format(t`Not refreshed:`)} </span>
             </Show>
             {note().text}
           </span>
@@ -634,10 +783,10 @@ function Meter(props: { meter: WindowMeterModel; accountTestId: string }) {
           {props.meter.label}
           <Show when={props.meter.display === 'meter'}>
             <span
-              class={`ml-1.5 rounded border px-1 py-px text-[10px] font-medium ${TONE_BADGE[props.meter.tone]}`}
+              class={`ms-1.5 rounded border px-1 py-px text-[10px] font-medium ${TONE_BADGE[props.meter.tone]}`}
               data-testid={`${testId()}-status`}
             >
-              {props.meter.tone}
+              {format(TONE_LABEL[props.meter.tone] ?? verbatim(props.meter.tone))}
             </span>
           </Show>
         </span>
@@ -650,7 +799,7 @@ function Meter(props: { meter: WindowMeterModel; accountTestId: string }) {
           <span class="font-mono text-primary" data-testid={`${testId()}-percent`}>
             {props.meter.percentLabel}
             <Show when={props.meter.usedLabel}>
-              <span class="ml-1 text-muted">({props.meter.usedLabel})</span>
+              <span class="ms-1 text-muted">({props.meter.usedLabel})</span>
             </Show>
           </span>
         </Show>
@@ -658,7 +807,7 @@ function Meter(props: { meter: WindowMeterModel; accountTestId: string }) {
       <Show when={props.meter.display === 'meter'}>
         <div
           role="meter"
-          aria-label={`${props.meter.label} used`}
+          aria-label={format(usedName(props.meter.label))}
           aria-valuemin={0}
           aria-valuemax={100}
           aria-valuenow={props.meter.barPercent ?? undefined}
@@ -677,14 +826,16 @@ function Meter(props: { meter: WindowMeterModel; accountTestId: string }) {
         <p class="flex flex-wrap gap-x-2 text-[11px]">
           <span
             class={props.meter.freshness === 'held' ? 'text-status-error' : 'text-muted'}
-            title={props.meter.resetClock ? `Reset at ${props.meter.resetClock}` : undefined}
+            title={
+              props.meter.resetClock ? format(resetAtTitle(props.meter.resetClock)) : undefined
+            }
             data-testid={`${testId()}-reset`}
           >
             {props.meter.resetLabel}
           </span>
           <Show when={props.meter.resetClock}>
             <span class="text-muted" data-testid={`${testId()}-reset-at`}>
-              at {props.meter.resetClock}
+              {format(atClock(props.meter.resetClock!))}
             </span>
           </Show>
         </p>
@@ -704,11 +855,9 @@ function CredentialFacts(props: { device: CredentialDeviceModel; accountTestId: 
         <Show when={props.device.kindLabel}>
           <span>{props.device.kindLabel}</span>
         </Show>
-        <Show when={props.device.planTier}>
-          <span>Plan: {props.device.planTier}</span>
-        </Show>
+        <Show when={props.device.planTier}>{tier => <span>{format(planLine(tier()))}</span>}</Show>
         <Show when={props.device.lastVerifiedLabel}>
-          <span>Verified {props.device.lastVerifiedLabel}</span>
+          {when => <span>{format(verifiedLine(when()))}</span>}
         </Show>
       </div>
       <Show when={props.device.expiries.length > 0}>
@@ -731,7 +880,7 @@ function CredentialFacts(props: { device: CredentialDeviceModel; accountTestId: 
         </dl>
       </Show>
       <Show when={props.device.factors.length > 0}>
-        <ul class="flex flex-wrap gap-1.5" aria-label="Enrolled sign-in factors">
+        <ul class="flex flex-wrap gap-1.5" aria-label={format(t`Enrolled sign-in factors`)}>
           <KeyedFor
             each={props.device.factors}
             keyOf={factor => `${factor.kindLabel}\u0000${factor.label}`}
@@ -813,7 +962,7 @@ function AccountDetail(props: {
             data-testid={`account-limits-pacing-${testId()}`}
             data-state={props.card.pacing.state}
           >
-            {props.card.pacing.basis === 'weekly' ? 'Pace' : '5h pace'}: {props.card.pacingLabel}
+            {format(paceLine(props.card.pacing.basis === 'weekly', props.card.pacingLabel))}
           </span>
         </p>
         {/* MAS-AREQ7: the weekly reset and the unspent share. */}
@@ -870,7 +1019,7 @@ function AccountDetail(props: {
             class="rounded-md border border-dashed border-bdr px-3 py-2 text-xs text-secondary"
             data-testid={`account-limits-no-source-${testId()}`}
           >
-            No limit source: this provider exposes no usage limits to read.
+            {format(t`No limit source: this provider exposes no usage limits to read.`)}
           </p>
         </Show>
         <Show when={props.card.noObservations}>
@@ -878,8 +1027,9 @@ function AccountDetail(props: {
             class="rounded-md border border-dashed border-bdr px-3 py-2 text-xs text-secondary"
             data-testid={`account-limits-no-windows-${testId()}`}
           >
-            No limit observed yet. Limits appear after the account's next request through Agent
-            Harbor.
+            {format(
+              t`No limit observed yet. Limits appear after the account's next request through Agent Harbor.`,
+            )}
           </p>
         </Show>
 
@@ -901,14 +1051,10 @@ function AccountDetail(props: {
               data-stale={banked().stale ? 'true' : undefined}
               data-confirmed={banked().confirmed ? 'true' : 'false'}
             >
-              <span class="font-medium text-primary">Resets</span>
+              <span class="font-medium text-primary">{format(t`Resets`)}</span>
               <span class="font-mono text-primary">
                 {banked().label}
-                <span class="ml-1 text-muted">
-                  (as of {banked().age}
-                  {banked().stale ? ', stale' : ''}
-                  {banked().confirmed ? '' : ', unconfirmed'})
-                </span>
+                <span class="ms-1 text-muted">{format(bankedAsOf(banked()))}</span>
               </span>
             </p>
           )}
@@ -923,7 +1069,7 @@ function AccountDetail(props: {
               data-testid={`account-limits-provenance-${testId()}`}
             >
               <span title={provenance().observedAt}>
-                From {provenance().source}, {provenance().age}
+                {format(fromLine(provenance().source, provenance().age))}
               </span>
               <span
                 class={`rounded border px-1.5 py-px font-medium ${
@@ -934,7 +1080,9 @@ function AccountDetail(props: {
               >
                 {provenance().freshnessLabel}
               </span>
-              <span class="font-mono">{provenance().deviceId}</span>
+              <span class="font-mono" dir="ltr">
+                {provenance().deviceId}
+              </span>
             </p>
           )}
         </Show>
@@ -1007,7 +1155,7 @@ function AccountDetail(props: {
           )}
         </For>
 
-        <section class="border-t border-bdr pt-2" aria-label="Credential">
+        <section class="border-t border-bdr pt-2" aria-label={format(t`Credential`)}>
           {/* The CLI's CREDENTIAL kind and SOFT/HARD badge, in words (AL4b). */}
           <Show when={props.card.credentialSummary}>
             {summary => (
@@ -1024,7 +1172,7 @@ function AccountDetail(props: {
                   </span>
                 </Show>
                 <span data-testid={`account-limits-soft-hard-${testId()}`}>
-                  Soft: {summary().softLabel} · Hard: {summary().hardLabel}
+                  {format(softHardLine(summary().softLabel, summary().hardLabel))}
                 </span>
               </p>
             )}
@@ -1036,7 +1184,7 @@ function AccountDetail(props: {
                 class="text-xs text-muted"
                 data-testid={`account-limits-no-credential-${testId()}`}
               >
-                Credential expiry not recorded yet.
+                {format(t`Credential expiry not recorded yet.`)}
               </p>
             }
           >
@@ -1045,14 +1193,15 @@ function AccountDetail(props: {
           <Show when={props.card.otherDevices.length > 0}>
             <details class="mt-2 text-xs">
               <summary class="cursor-pointer text-secondary hover:text-heading">
-                {props.card.otherDevices.length} more{' '}
-                {props.card.otherDevices.length === 1 ? 'device' : 'devices'}
+                {format(moreDevices(props.card.otherDevices.length))}
               </summary>
               <div class="mt-2 space-y-3">
                 <KeyedFor each={props.card.otherDevices} keyOf={device => device.deviceId}>
                   {device => (
                     <div>
-                      <p class="mb-1 font-mono text-[11px] text-muted">{device().deviceId}</p>
+                      <p class="mb-1 font-mono text-[11px] text-muted" dir="ltr">
+                        {device().deviceId}
+                      </p>
                       <CredentialFacts device={device()} accountTestId={testId()} />
                     </div>
                   )}
@@ -1137,6 +1286,7 @@ function GuidanceRow(props: { card: AccountCardModel; testId: string }) {
                     <p>
                       <code
                         class="rounded bg-surface-inset px-1 font-mono text-[11px]"
+                        dir="ltr"
                         data-testid={`account-limits-guidance-command-${props.testId}`}
                       >
                         {command()}
@@ -1160,7 +1310,7 @@ function GuidanceRow(props: { card: AccountCardModel; testId: string }) {
               <button
                 type="button"
                 class="shrink-0 rounded px-1 text-muted hover:text-primary"
-                aria-label={`Dismiss: ${shown().title}`}
+                aria-label={format(dismissName(shown().title))}
                 data-testid={`account-limits-guidance-dismiss-${props.testId}`}
                 onClick={() => {
                   rememberDismissed(props.card.accountId, shown().kind);
@@ -1208,10 +1358,10 @@ function AccountRow(props: {
         }`}
         data-testid={`account-limits-row-${testId()}`}
       >
-        <th scope="row" class="px-3 py-2 text-left font-normal">
+        <th scope="row" class="px-3 py-2 text-start font-normal">
           <button
             type="button"
-            class="flex w-full min-w-0 items-center gap-2 rounded-sm text-left focus-ring"
+            class="flex w-full min-w-0 items-center gap-2 rounded-sm text-start focus-ring"
             aria-expanded={props.open ? 'true' : 'false'}
             aria-controls={detailId()}
             data-testid={`account-limits-toggle-${testId()}`}
@@ -1233,7 +1383,7 @@ function AccountRow(props: {
           >
             <span
               aria-hidden="true"
-              class={`w-2 shrink-0 text-[9px] text-muted transition-transform ${props.open ? 'rotate-90' : ''}`}
+              class={`w-2 shrink-0 text-[9px] text-muted transition-transform ${props.open ? 'rotate-90' : 'rtl:-scale-x-100'}`}
             >
               ▶
             </span>
@@ -1251,7 +1401,7 @@ function AccountRow(props: {
               </span>
               <span class="mt-0.5 hidden truncate text-[11px] text-muted sm:block">
                 <span
-                  class="mr-1 rounded-sm border border-bdr bg-surface-inset px-1 font-mono text-[10px] text-secondary"
+                  class="me-1 rounded-sm border border-bdr bg-surface-inset px-1 font-mono text-[10px] text-secondary"
                   data-testid={`account-limits-provider-${testId()}`}
                 >
                   {props.card.agent}
@@ -1278,7 +1428,7 @@ function AccountRow(props: {
                       data-tier-unknown={subscription().tierUnknown ? 'true' : undefined}
                       title={
                         subscription().surfaceLabels.length > 0
-                          ? `One subscription for: ${subscription().surfaceLabels.join(', ')}`
+                          ? format(oneSubscriptionFor(subscription().surfaceLabels.join(', ')))
                           : undefined
                       }
                     >
@@ -1288,7 +1438,7 @@ function AccountRow(props: {
                 </Show>
               </span>
             </span>
-            <span class="ml-auto md:hidden">
+            <span class="ms-auto md:hidden">
               <LivenessDot card={props.card} />
             </span>
           </button>
@@ -1296,7 +1446,7 @@ function AccountRow(props: {
         <td class="px-3 py-2">
           <LimitBar
             bar={props.card.fiveHour}
-            label="5h limit"
+            label={FIVE_HOUR_LIMIT}
             testId={`account-limits-5h-${testId()}`}
             noCap={props.card.noFiveHourCap}
           />
@@ -1304,7 +1454,7 @@ function AccountRow(props: {
         <td class="px-3 py-2">
           <LimitBar
             bar={props.card.weekly}
-            label="weekly limit"
+            label={t`weekly limit`}
             testId={`account-limits-weekly-${testId()}`}
           />
         </td>
@@ -1330,7 +1480,7 @@ function AccountRow(props: {
 
 /** A sortable column header: a button that selects the column's order. */
 function SortHeader(props: {
-  label: string;
+  label: Msg;
   sort: AccountLimitsSortMode;
   current: AccountLimitsSortMode;
   onSortChange: (sort: AccountLimitsSortMode) => void;
@@ -1340,7 +1490,7 @@ function SortHeader(props: {
   return (
     <th
       scope="col"
-      class={`px-3 py-2 text-left font-semibold ${props.class ?? ''}`}
+      class={`px-3 py-2 text-start font-semibold ${props.class ?? ''}`}
       aria-sort={active() ? 'ascending' : 'none'}
     >
       <button
@@ -1351,7 +1501,7 @@ function SortHeader(props: {
         data-testid={`account-limits-sort-column-${props.sort}`}
         onClick={() => props.onSortChange(props.sort)}
       >
-        {props.label}
+        {format(props.label)}
         <span aria-hidden="true" class={active() ? 'text-brand-primary' : 'invisible'}>
           ▾
         </span>
@@ -1369,36 +1519,36 @@ function TableHead(props: {
     <thead class="border-b border-bdr bg-surface-inset text-[10px] tracking-wide text-muted">
       <tr>
         <SortHeader
-          label="Account"
+          label={t`Account`}
           sort="alphabetical"
           current={props.sort}
           onSortChange={props.onSortChange}
         />
         <SortHeader
-          label="5h limit"
+          label={t`5h limit`}
           sort="underutilization"
           current={props.sort}
           onSortChange={props.onSortChange}
         />
-        <th scope="col" class="px-3 py-2 text-left font-semibold uppercase">
-          Weekly limit
+        <th scope="col" class="px-3 py-2 text-start font-semibold uppercase">
+          {format(t`Weekly limit`)}
         </th>
         <SortHeader
-          label="Resets in"
+          label={t`Resets in`}
           sort="nearest_reset"
           current={props.sort}
           onSortChange={props.onSortChange}
         />
         <th
           scope="col"
-          class="px-3 py-2 text-left font-semibold uppercase"
-          title="Rate-limit resets the provider lets you bank and spend"
+          class="px-3 py-2 text-start font-semibold uppercase"
+          title={format(t`Rate-limit resets the provider lets you bank and spend`)}
           data-testid="account-limits-resets-header"
         >
-          Resets
+          {format(t`Resets`)}
         </th>
-        <th scope="col" class="hidden px-3 py-2 text-left font-semibold uppercase md:table-cell">
-          Data
+        <th scope="col" class="hidden px-3 py-2 text-start font-semibold uppercase md:table-cell">
+          {format(t({ ctx: 'column: how fresh the reading is' })`Data`)}
         </th>
       </tr>
     </thead>
@@ -1418,7 +1568,9 @@ const PLACEHOLDER_TEST_ID: Record<TablePlaceholderKind, string> = {
 };
 
 /** The group that carries the placeholder: the flat table's. */
-const PLACEHOLDER_GROUP: ProviderGroupModel = { provider: 'all', label: 'All accounts', cards: [] };
+function placeholderGroup(): ProviderGroupModel {
+  return { provider: 'all', label: format(t`All accounts`), cards: [] };
+}
 
 /**
  * The table body when there is no row to show: one row spanning every
@@ -1466,14 +1618,14 @@ export const AccountLimitsDashboard = (props: AccountLimitsDashboardProps) => {
   // show, the one flat table that carries the placeholder (the "By
   // provider" order has no group without accounts).
   const tableGroups = createMemo(() =>
-    props.model.placeholder === null ? props.model.groups : [PLACEHOLDER_GROUP],
+    props.model.placeholder === null ? props.model.groups : [placeholderGroup()],
   );
 
   return (
     <div class="space-y-4" data-testid="account-limits-dashboard">
       <div class="flex flex-wrap items-center gap-3">
         <label class="flex items-center gap-2 text-xs text-secondary">
-          <span>Sort</span>
+          <span>{format(t({ ctx: 'noun' })`Sort`)}</span>
           <select
             class="rounded-md border border-bdr bg-surface-card px-2 py-1.5 text-xs text-primary"
             data-testid="account-limits-sort"
@@ -1488,7 +1640,7 @@ export const AccountLimitsDashboard = (props: AccountLimitsDashboardProps) => {
           </select>
         </label>
         <label class="flex items-center gap-2 text-xs text-secondary">
-          <span>Provider</span>
+          <span>{format(t`Provider`)}</span>
           <select
             class="rounded-md border border-bdr bg-surface-card px-2 py-1.5 text-xs text-primary"
             data-testid="account-limits-filter-provider"
@@ -1497,14 +1649,14 @@ export const AccountLimitsDashboard = (props: AccountLimitsDashboardProps) => {
               props.onFiltersChange({ ...props.filters, provider: event.currentTarget.value })
             }
           >
-            <option value="all">All providers</option>
+            <option value="all">{format(t`All providers`)}</option>
             <KeyedFor each={props.model.providers} keyOf={option => option.provider}>
               {option => <option value={option().provider}>{option().label}</option>}
             </KeyedFor>
           </select>
         </label>
         <label class="flex items-center gap-2 text-xs text-secondary">
-          <span>State</span>
+          <span>{format(t`State`)}</span>
           <select
             class="rounded-md border border-bdr bg-surface-card px-2 py-1.5 text-xs text-primary"
             data-testid="account-limits-filter-state"
@@ -1517,7 +1669,7 @@ export const AccountLimitsDashboard = (props: AccountLimitsDashboardProps) => {
             }
           >
             <For each={STATE_FILTERS}>
-              {option => <option value={option.value}>{option.label}</option>}
+              {option => <option value={option.value}>{format(option.label)}</option>}
             </For>
           </select>
         </label>
@@ -1549,7 +1701,7 @@ export const AccountLimitsDashboard = (props: AccountLimitsDashboardProps) => {
           )}
         </Show>
         <span
-          class="ml-auto flex items-center gap-1.5 text-xs text-muted"
+          class="ms-auto flex items-center gap-1.5 text-xs text-muted"
           data-testid="account-limits-live"
           data-live={props.live}
           role="status"
@@ -1560,11 +1712,9 @@ export const AccountLimitsDashboard = (props: AccountLimitsDashboardProps) => {
               props.live === 'live' ? 'bg-status-success' : 'bg-status-neutral'
             }`}
           />
-          {LIVE_LABEL[props.live]}
+          {format(LIVE_LABEL[props.live])}
           <Show when={props.model.shownAccounts !== props.model.totalAccounts}>
-            <span>
-              · {props.model.shownAccounts} of {props.model.totalAccounts} accounts
-            </span>
+            <span>· {format(shownOf(props.model.shownAccounts, props.model.totalAccounts))}</span>
           </Show>
         </span>
       </div>

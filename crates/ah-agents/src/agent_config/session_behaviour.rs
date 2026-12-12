@@ -152,7 +152,7 @@ fn plan_per_agent_models(
         if let Some(models) = &settings.fallback_models {
             let name = format!("agents.{agent}.{FALLBACK_MODELS}");
             if for_target {
-                let facet_key = format!("agents.{}.{FALLBACK_MODELS}", facets.agent().cli_arg());
+                let facet_key = format!("agents.{}.{FALLBACK_MODELS}", facets.config_name());
                 plan_list(facets, &facet_key, &name, &models.value, &models.layer, out);
             } else {
                 out.refuse(
@@ -167,7 +167,7 @@ fn plan_per_agent_models(
         if let Some(model) = &settings.secondary_model {
             let name = format!("agents.{agent}.{SECONDARY_MODEL}");
             if for_target {
-                let facet_key = format!("agents.{}.{SECONDARY_MODEL}", facets.agent().cli_arg());
+                let facet_key = format!("agents.{}.{SECONDARY_MODEL}", facets.config_name());
                 plan_text(facets, &facet_key, &name, model, out);
             } else {
                 out.refuse(

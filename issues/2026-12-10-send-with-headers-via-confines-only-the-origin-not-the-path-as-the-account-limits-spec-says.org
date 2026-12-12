@@ -1,0 +1,83 @@
+#+TITLE: send_with_headers_via confines a request only to the origin, not to the base path without dot segments as the account-limits spec says
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-rest-client/src/client.rs, crates/ah-cli/src/daemon/account_limits_sync.rs, specs/Account-Limits-Dashboard.md
+  :kind: divergence
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Account-Limits-Dashboard.md vs ah-rest-client (AL49)
+  :END:
+
+* Observed
+  Spec, =specs/Account-Limits-Dashboard.md= § "As implemented (AL49)",
+  "Origin confinement by set", line 5018@0abed1535a:
+  "=get_response_via= and =send_with_headers_via= accept only one of them,
+  refuse every other origin before anything is sent, and confine the path at
+  that origin exactly as =get_response= confines it at the base URL (no dot
+  segment; nothing above the base path; an absolute URL naming another server
+  refused)."
+
+  Code: =RestClient::get_response_via=
+  (=crates/ah-rest-client/src/client.rs:573@0abed1535a=) calls
+  =confined_url_on= (=client.rs:4440=). That function refuses a dot segment
+  (literal or percent-encoded), another origin, and a path that leaves the base
+  directory. =RestClient::send_with_headers_via= (=client.rs:595@0abed1535a=)
+  does only =base.join(path)= and an origin comparison:
+  #+begin_src rust
+  let base = self.base_for(address)?;
+  let url = base.join(path)?;
+  if url.origin() != base.origin() { return Err(... "the request path names another server" ...) }
+  #+end_src
+  So it has no dot-segment refusal and no base-path check. Its doc comment says
+  so ("must stay on =address='s origin").
+
+  The AL16 sync worker is the only caller
+  (=RestSyncTransport::post_batch= / =pull=,
+  =crates/ah-cli/src/daemon/account_limits_sync.rs:501,527@0abed1535a=). It
+  sends absolute paths, =format!("/api/v1{ACCOUNT_LIMIT_OBSERVATIONS_BATCH_PATH}")=.
+  On an entry whose =url= has a path (=https://h/prefix/=), such a path
+  resolves to =https://h/api/v1/...=, above the base path. =confined_url_on=
+  would refuse it. The hub-view reader sends relative paths
+  (=LIST_PATH = "api/v1/account-limits"=,
+  =crates/ah-account-limits-hub/src/lib.rs:529=), which resolve under the
+  prefix. On a prefixed entry the reader and the sync worker therefore address
+  different routes.
+
+* Expected
+  As quoted above: both =_via= methods confine the path as =get_response=
+  does. That includes "nothing above the base path".
+
+* Evidence
+  Inferred from reading at 0abed1535a; nothing was run. Read:
+  =client.rs= (=with_alternate_bases=, =base_for=, =get_response_via=,
+  =send_with_headers_via=, =confined_url_on=), =account_limits_sync.rs=
+  (=walk=, =RestSyncTransport=) and =ah-account-limits-hub/src/transport.rs=.
+  No request input reaches the sync worker's paths today: they are constants.
+  The gap is therefore defence in depth plus a spec statement that does not
+  hold. It is not an exploitable leak.
+
+  Re-checked at f358c1fb7f: still present.
+
+* Suggested direction
+  Make =send_with_headers_via= use =confined_url_on=, and have the sync worker
+  pass relative paths (=api/v1/...=) as the reader does. A prefixed hub then
+  gets the same routes from both. The alternative is to narrow the spec
+  sentence to =get_response_via= and state the origin-only check of
+  =send_with_headers_via=.
+
+* Related
+  specs/Self-Hosted-Fleet.md §3.10; milestones/2026-11-04-Account-Limits-Dashboard-Hub-and-Later.milestones.org (AL49).
+  issues/2026-11-03-the-servers-catalog-loader-does-not-validate-fallback-urls.org (adjacent, a different defect).
+
+* Confirmation
+  Not yet confirmed. Add a unit test in the =ah-rest-client= =client.rs= test
+  module beside the existing ="a dot segment at an alternate"= test. Build a
+  client on =https://hub.example/prefix/= with one alternate. Call
+  =send_with_headers_via::<()>(alternate, GET, "api/v1/a/%2e%2e/b", ...)= and
+  assert =Err= before any request is sent (today it is sent). Call it again
+  with ="/api/v1/x"= and assert =Err= ("leaves the base URL"; today it
+  resolves to =https://hub.example/api/v1/x=). Use exact error-variant
+  matching, run on all platforms, and point the client at a closed local port
+  so that a request that does go out shows up as an =Http= error.

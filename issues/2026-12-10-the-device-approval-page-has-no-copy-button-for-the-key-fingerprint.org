@@ -1,0 +1,59 @@
+#+TITLE: The device approval page has no copy button for the key fingerprint
+# cspell:ignore deviceverification
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =webui/shared/src/components/sign-in/DeviceVerificationView.tsx= (=DeviceVerificationView=, the "Requesting device" panel)
+  :spec: =specs/Design-System/WebUI/auth.md= AUTH-32 (Requesting device panel)
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  The panel (=DeviceVerificationView.tsx:125-142=) shows the device name and,
+  when present, the grouped fingerprint:
+
+  #+begin_src tsx
+  <dt class="text-xs font-medium text-text-secondary">Key fingerprint</dt>
+  <dd class="mt-0.5 font-mono text-xs leading-5 text-text-primary">
+    {groupFingerprint(device().fingerprint)}
+  </dd>
+  #+end_src
+
+  There is no copy control; the file has no clipboard use.
+
+  Severity: low. The user compares a long fingerprint by eye; copying it to
+  compare elsewhere needs a manual selection.
+
+* Expected
+
+  =auth.md:135-139= AUTH-32: "the key fingerprint (12 px mono,
+  =--text-secondary=, broken every 4–8 characters or wrapped with
+  =overflow-wrap: anywhere=, with a copy button)." The copy button follows
+  SET-24 (Copy → "Copied", failure stated).
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - =git show origin/agents:webui/shared/src/components/sign-in/DeviceVerificationView.tsx | sed -n 125,142p=.
+
+* Related
+
+  - ah-ds-a's device-page issues (code field AUTH-31, initial focus
+    AUTH-110, Deny hover AUTH-33) cover the rest of this view.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  - Test idea (inferred from source, not run): render the view with a
+    device that has a fingerprint and a stand-in clipboard; click "Copy
+    fingerprint" and assert the clipboard received the ungrouped
+    fingerprint and a =role="status"= "Copied" appears. Story:
+    =pages-auth-deviceverification--default=.

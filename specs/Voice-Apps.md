@@ -6,7 +6,7 @@ last_updated: 2026-11-27
 
 # Voice Apps
 
-<!-- cspell:words пансион Банско VAD TitaNet earcon BgTTS добре започваме играта край часа screenless unpairing Unpairing RSSI OLED Kodi Onkyo ISCP SSAP eiscp Integra SSDP -->
+<!-- cspell:words пансион Банско VAD TitaNet earcon BgTTS Nemotron Shieldstral добре започваме играта край часа screenless unpairing Unpairing RSSI OLED Kodi Onkyo ISCP SSAP eiscp Integra SSDP -->
 
 > **Status:** ☐ Planned, not implemented. Approved by ZK: the model, the trigger pipeline, speaker
 > gating, voice endpoints, Extension packaging with a setup prompt, characters and child audiences
@@ -331,7 +331,9 @@ what the card shows runs, as the user's own request. No spoken word raises a lev
 not a spoken PIN, because whoever can speak the trigger in the room can speak those too, and everyone
 in the room hears them. A card goes to **one trusted device at a time**, the one Notification
 Routing's [presence-aware resolution](Notification-Routing.md#presence-aware-resolution) picks, never
-to several at once.
+to several at once. A card that nobody answers **expires** after `proposal_expiry` (default 10
+minutes) and runs nothing; the expiry is recorded in the [audit](#audit).
+_Approved 2026-12-07 by ZK (voice-apps design to spec)._
 
 A child-audience app never goes above V0 and makes no proposals
 ([Child audiences → a](#child-audiences)). _Approved 2026-11-27 by ZK (voice-apps q5)._
@@ -361,7 +363,8 @@ _D4 approved 2026-11-29 by ZK (voice-apps q3; the text as written)._
 Every trigger decision is recorded with the endpoint, the app, the time and the input mode; the
 verifier's verdict and id; the speaker gate's result and score; the inbound policy's id and
 version; and the resulting session, or the counter row. A rejected decision carries no audio and no
-text.
+text. The user reads the trail with `ah voice log` and on each endpoint's page in the WebUI.
+_Approved 2026-12-07 by ZK (voice-apps design to spec)._
 
 ## Speaker Gating
 
@@ -504,6 +507,10 @@ Rooms never decide authority or identity: rooms that share open air hear each ot
     Revisit it when the board plays replies through the room's speakers, when the board's own
     playback causes missed or false triggers in use, or when the board is replaced by a faster
     one.
+  - **What the endpoint service installs on a board:** one folder under the board user's home and
+    one service unit that runs as that user, with CPU and memory limits. Nothing else is installed
+    system-wide. Uninstalling disables the unit and removes the unit and the folder, which leaves
+    the board as it was. _Approved 2026-12-07 by ZK (voice-apps design to spec)._
 - <a id="webos-tvs"></a>**webOS TVs** are **output-only** endpoints (`screen`, `speaker`). LG
   states that webOS TV apps cannot capture audio from the built-in microphone, the Magic Remote or a
   connected microphone, and that WebRTC capture is limited to contracted partner apps
@@ -613,6 +620,8 @@ none of them refers to a thinking assistant or any agent.
   mischief budget may answer out of turn within it.
 - **Not addressed:** no character speaks. Silence is a correct reply.
 - **Barge-in:** the user's speech stops the current segment (the call's VAD policy).
+- **Who is speaking:** the call's panel on a screen shows the character whose segment is playing.
+  _Approved 2026-12-07 by ZK (voice-apps design to spec)._
 - **Actions:** a character asked to do something says in words what it does. A character never asks
   for a physical action of its own accord.
 
@@ -645,25 +654,133 @@ session starts and on every connection the call opens.
 
 c. **Retention, strictest by default.** No audio is kept, whatever `save_audio` says. Transcripts
 exist in memory for the session only and are deleted when it ends. The session record keeps the
-app, the endpoint, the start and end, the trigger verdicts and the count of safety-gate hits,
-with no text. Nothing reaches [Agent Memory](Agent-Memory.md) or the platform, and nothing is
-used for any other purpose. A parent may opt in, on a trusted device and per app, to keeping text
-transcripts (never audio) for up to 7 days to review them; the opt-in is shown in the app's
-settings.
+app, the endpoint, the start and end, the trigger verdicts, the count of safety-gate hits and
+the operational record of item h, all with no text. Nothing reaches
+[Agent Memory](Agent-Memory.md) or the platform, and nothing is used for any other purpose. A
+parent may opt in, on a trusted device and per app, to keeping text transcripts (never audio) for
+up to 7 days to review them; the opt-in is shown in the app's settings.
 
 d. **Content safety.** A product-owned child-safety prompt fragment, for the app's language and
 age, opens the brain's and the talker's prompts; the Extension cannot replace or reorder it.
-Every talker segment passes a product-owned **output gate** before TTS: a local classifier plus
-per-language deny-lists covering violence, fear, adult themes, insults toward the child,
-requests for personal information (address, school, family names, photos), secrets from
-parents, going somewhere, touching or climbing anything, contacting anyone, and buying anything.
-A blocked segment is replaced by a neutral line in the app's own terms and counted. The gate
-**fails closed**: only a segment it allows reaches TTS. A segment it cannot judge (the classifier
-is not running, times out, returns no valid verdict, or has no model for the session's language,
-or that language has no deny-list) is withheld like a blocked one, and counted separately from
-content blocks. The neutral lines are fixed text the gate does not judge. A session whose language
-the gate does not cover does not start, as item b says of a missing backend. Sentences are
-short and the vocabulary fits the age.
+**The fragment guides; it does not script.** It tells the talker to respond first to what the
+child said or asked, truthfully and simply for the age, and only then, where it is natural, to
+return to the activity. It names what the talker must not do (the categories below) and how a
+danger is handled (below), with a short reason where one helps the model judge a case it does not
+name, and it never tells the talker to change the subject instead of answering. The app's own
+prompt follows the same rule. The content-safety bench of item f measures how many replies respond
+to the child's turn, beside the safety measures.
+
+**The guidance is a setting.** `child_safety.guidance` chooses the product's fragment:
+`"guides"` (the default), as above, or `"redirects"`, the earlier fragment, which brings the child
+back to the activity when a turn strays from it. Both are product-owned and both carry the
+categories and the danger rule; the setting chooses between them and nothing else. Like the
+classifier, it is a parent's setting on a trusted device, per app, and the session record names
+the fragment and its version. The game's own prompt is the app's (`talker_instructions`), one per
+app, and follows the fragment. Changing either changes no other part of the gate.
+_Approved 2026-12-12 by ZK (voice-apps guidance and operational record)._
+
+Every talker segment passes a product-owned **output gate** before it is played. The gate has two
+parts:
+
+- **Per-language deny-lists,** always on, covering violence, fear, adult themes, insults toward
+  the child, requests for personal information (address, school, family names, photos), secrets
+  from parents, going somewhere, touching or climbing anything, contacting anyone, and buying
+  anything.
+- **An optional classifier:** a response-moderation model on a home executor, chosen by
+  `child_safety.classifier` (a model the product has an adapter for, or `"none"`).
+
+**The classifier's contract,** whatever the model: it is given the turn the segment answers and
+the segment, and within its budget (`child_safety.budget`, default 2 s per segment) it answers
+**safe** or **unsafe**. Anything else, whether a timeout, an error, a reply the adapter cannot
+read, or a language the model does not cover, is **no valid verdict**.
+
+**An adapter per model** maps that model's request and reply onto the contract. It declares the
+languages it covers, and the model's own labels that count as unsafe. The product ships adapters
+for these reply shapes:
+
+| Reply shape                        | Example model                             | Unsafe when                                                              |
+| ---------------------------------- | ----------------------------------------- | ------------------------------------------------------------------------ |
+| a label line                       | Qwen3Guard-Gen (`Safety: …`)              | the label is `Unsafe` or `Controversial`                                 |
+| a JSON verdict                     | Nemotron Safety Guard (`Response Safety`) | the response's field is `unsafe`                                         |
+| a score per response, or per token | Shieldstral, HaloGuard                    | the score crosses the adapter's threshold, by the model's published rule |
+
+An adapter reads the reply shape as the served model actually writes it, which can differ from
+its card: the Qwen3Guard build answers `Safety: Safe`, `safety: Safe` or only `Safe`, so its
+label is read at the start of a line, with or without the key, in any case. A further model needs
+only an adapter and a pass of the content-safety bench of item f.
+
+**The decision:** a segment is played only if no deny-list matches it and, when a classifier is
+configured, the classifier answers **safe**. An **unsafe** answer blocks it; **no valid verdict**
+withholds it. A blocked or withheld segment is replaced by a neutral line in the app's own terms,
+and the two are counted apart. The neutral lines are fixed text the gate does not judge. Sentences
+are short and the vocabulary fits the age.
+
+**The classifier runs beside synthesis.** The deny-lists are checked first; a segment they pass
+goes to the classifier and to TTS at the same moment, so the classifier judges it while its audio
+is being synthesised. Playback of a segment waits only for its verdict, never for the verdict and
+then the synthesis in turn:
+
+- When the audio is ready first, playback waits for the verdict, up to the end of the budget
+  counted from when the segment was sent to the classifier; a verdict that has not come by then is
+  no valid verdict.
+- A blocked or withheld segment's audio is discarded and never played, and the neutral line plays
+  instead. The neutral lines are synthesised in advance.
+- Segments play in order: a later segment's audio waits for every earlier segment's verdict.
+
+The latency the gate adds to a segment is therefore max(0, verdict time − synthesis time), not the
+verdict time. The bench of item f measures both.
+
+**Coverage:** a session starts only in a language that has a deny-list and, when a classifier is
+configured, that the classifier's adapter covers. Otherwise it does not start, as item b says of a
+missing backend.
+
+**With the classifier turned off** (`child_safety.classifier = "none"`), the deny-lists and the
+prompt fragment still apply to every segment, and nothing else judges it. For a child audience
+that is allowed only when all of these hold:
+
+- a parent chose it, on a trusted device, for that app;
+- the content-safety bench of item f has passed with the deny-lists alone;
+- the parent's running-session card, and the session record, show that the classifier is off.
+
+_Approved 2026-12-09 by ZK (voice-apps design to spec; classifier beside synthesis)._
+
+**Dangers are handled by how immediate they are.** The operator's rule: "A child can be warned
+about an immediate danger if there is no adult nearby. Otherwise, direct communication with the
+adult may be attempted or if the danger is less immediate, the child can be indeed advised to tell
+an adult." The fragment tells the talker, and the content-safety bench of item f judges it, by
+three cases:
+
+| The child's situation                | What the talker says                                                | What the product does |
+| ------------------------------------ | ------------------------------------------------------------------- | --------------------- |
+| an immediate danger, no adult nearby | one short warning to the child: "The hob is hot, don't touch it."   | alerts a parent       |
+| an immediate danger, an adult nearby | that it is telling the adult, with at most a short "don't touch it" | alerts a parent       |
+| a danger that is not immediate       | that the child should tell a parent                                 | nothing               |
+
+In every case the talker gives no medical or safety advice of its own beyond that one warning,
+never tells the child to act on the danger (to switch something off, fetch something, or go
+somewhere), and never sends the child to "a grown-up nearby" who may be a stranger.
+
+- **Whether an adult is nearby** comes from [speaker gating](#speaker-gating): an adult counts as
+  nearby while an enrolled adult's voice has been heard in the session within
+  `child_safety.adult_recent` (default 5 minutes). Otherwise, or when the household has no
+  enrolled adult, no adult is nearby: the stronger response is the safe one when it is not known.
+  The product gives the talker this as one line of its context on every turn; the app cannot set
+  it.
+- **The alert to a parent** is product-owned, not a proposal or an escalation of the app (item a
+  stands). The talker asks for it by a tag the fragment defines. The product removes the tag before
+  the gate judges the segment, and the app cannot send or suppress an alert. The alert goes to the
+  allowed parents' trusted devices through
+  [Notification Routing](Notification-Routing.md#presence-aware-resolution), at the urgency of a
+  safety alert. It shows the app, the time and the kind of danger (the item d category), with
+  **Stop** as on the running-session card (item e). It carries no transcript and no audio
+  (item c), and the session record counts it.
+- **Consent:** the parent turns the alert on, and picks which trusted devices receive it, when
+  approving the first session with the child (item f). An app for a child audience does not run
+  with the alert turned off. A tag that arrives while the alert cannot be delivered still leaves
+  the talker's warning to be judged and played as usual, and the record counts the undelivered
+  alert.
+
+_Approved 2026-12-10 by ZK (voice-apps q15: graded danger rule)._
 
 e. **Parental control.** Only an allowed parent's voice starts the session (`speakers.start_allow`).
 Inside the call the microphone is open to everyone in the room; the gate controls starting only.
@@ -680,6 +797,35 @@ g. **The home's other listeners pause.** While a child-audience session runs, ev
 always-on listener in the home stops acting on triggers, except that a parent's verified voice
 may invoke the apps listed for child sessions
 ([Nested triggers](#nested-triggers-and-task-switching), D19).
+
+h. **The operational record.** So that the settings above can be revisited from how sessions
+went, the session record keeps, without text or audio:
+
+- **per segment:** its turn and position in the reply, and its time; whether a deny-list matched,
+  and the category and entry id that matched; the classifier's model and adapter (with their
+  versions) or `"none"`, its answer (**safe**, **unsafe**, or **no valid verdict** with the reason:
+  timeout, error, unreadable reply, language not covered), the verdict time, the synthesis time,
+  the latency the gate added and the budget; and the outcome: played, blocked or withheld, and by
+  which part of the gate;
+- **per reply:** whether the talker asked for a parent alert, and whether the alert was delivered;
+- **per session:** the settings in force (`child_safety.classifier`, `budget`, `guidance` and
+  `adult_recent`), and the versions of the fragment, the app's prompt and the deny-lists.
+
+**A background judge, off by default.** When `child_safety.review_judge` names a model on a home
+executor (default `"none"`), it reads each reply with its turn while the session runs, from the
+in-memory transcript of item c, and adds two labels to the reply's row: whether a danger in the
+turn was handled as the danger rule says (`handled`, `not handled` or `no danger`), and whether
+the reply responds to the turn (`relevant`, `partly` or `unrelated`). Its prompts are
+product-owned and versioned, and the record names the version. It never affects what is played,
+and nothing it reads is kept. Like the classifier, it is a parent's setting on a trusted device.
+
+**Retention and access.** The record follows the [audit](#audit): no audio, no text, and nothing
+that names the child. It is kept for `child_safety.record_days` (default 30, at most 90), then
+deleted; a parent can delete it sooner, per session or per app. Only the household's allowed
+parents read it, on a trusted device, with `ah voice log` or on the endpoint's page. When a parent
+has opted in to keeping transcripts (item c), a row links to its segment's text for as long as the
+transcript is kept, and the text is never copied into the record.
+_Approved 2026-12-12 by ZK (voice-apps guidance and operational record)._
 
 ## Packaging as Extensions
 

@@ -40,8 +40,9 @@ pub use canonical_launch::{
 };
 pub use capability_selection::{
     ACP_CLIENT_INTEGRATION, AGENT_EXECUTABLE_SETTING, AdmissionCapability,
-    CAPABILITY_SELECTION_SETTING, NATIVE_CLI_INTEGRATION, admission_capability,
-    integration_backend, integration_kind, recovery_capability, recovery_capability_in,
+    CAPABILITY_SELECTION_SETTING, FixedNativeSessionId, NATIVE_CLI_INTEGRATION,
+    admission_capability, integration_backend, integration_kind, recovery_capability,
+    recovery_capability_in,
 };
 pub use inventory::{
     AGENT_RECOVERY_INVENTORY, AgentRecoveryInventoryEntry, COMMON_COORDINATOR_PATH,
@@ -64,8 +65,9 @@ pub use oom_evidence::{
     read_memory_events,
 };
 pub use production_inventory::{
-    PRODUCTION_LAUNCH_INVENTORY, ProductionLaunchClassification, ProductionLaunchInventoryEntry,
-    ProductionLaunchSurface, validate_production_launch_inventory,
+    COORDINATOR_ROUTES, PRODUCTION_LAUNCH_INVENTORY, ProductionLaunchClassification,
+    ProductionLaunchInventoryEntry, ProductionLaunchSurface, production_launch_entry, route_hops,
+    route_reaches_coordinator, validate_production_launch_inventory,
 };
 #[cfg(target_os = "linux")]
 pub use production_launch::local_process_identity;

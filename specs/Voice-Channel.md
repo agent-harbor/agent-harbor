@@ -1049,6 +1049,10 @@ A call keeps the user's audio only while `[voice.collection] enabled` is on, und
 the transcript, the decisions and the verdict, and no audio. _Approved 2026-11-30 by ZK
 (call-surfaces q4)._
 
+☐ A hosted server keeps the call records as a request-signed tenant relation
+([Hosted-Tenant-Isolation.md → Call records](Hosted-Tenant-Isolation.md#-planned-call-records)).
+_Approved 2026-12-09 by ZK (call-surfaces open decisions of 2026-12-08, item 2: request-signed)._
+
 ### Rate limits
 
 - **Per situation:** at most one urgent call per situation, keyed by the notification's
@@ -1157,6 +1161,15 @@ The commands, in any mode:
   "next, but tell Alice first" goes to the conversation.
 - While a verdict read-back is pending, "next" is asked about: "Confirm, change or discard this
   one first?". "Skip" leaves the item waiting, with no verdict.
+- ☐ "Back" to an item whose verdict was confirmed reopens the item's discussion. The confirmed
+  verdict stands, since it may already be relayed. A new verdict written for the item is reviewed
+  as a change to it ("Change the decision to …?"), and once confirmed it is relayed as the user's
+  revision of the first.
+- ☐ A decision the user delegated is read back once, as "Recorded: <the decision>", with no
+  question. "Undo" within 10 s takes it back, and the Manager relays it only after those 10 s. A
+  surface with a screen shows it as "Recorded as decided" (WCALL-AREQ5), with Undo for the same
+  10 s.
+  _These two: approved 2026-12-12 by ZK (call-demo's read-back questions)._
 
 ### Surface capabilities
 
@@ -1183,6 +1196,9 @@ ring stream and in every response it gives
 - The WebUI fills in the surface from the browser: `screen = "small"` below 600 CSS px wide,
   `"desktop"` otherwise, and `"large"` in large-screen mode; `mic` from whether a microphone can
   be asked for. The user can name and correct each surface in Settings → Calls.
+- ✓ In the WebUI each tab is a surface of its own. Its id lasts as long as the tab, a reload
+  included, so one browser's tabs show each other "Answered on <surface>". Its label is the
+  browser's: **This device's name**, shared by all of its tabs. _Approved 2026-12-09 by ZK (call-surfaces open decisions of 2026-12-08, item 6)._
 - A voice endpoint ([Voice-Apps.md → Voice Endpoints](Voice-Apps.md#voice-endpoints)) declares the same object at
   pairing. The installed phone app (the PWA) declares `small`, `touch`, `mic` and `speaker`, and
   reports `screen = "none"` while its page is hidden.
@@ -1196,6 +1212,13 @@ inputs act on them as the audio surface's would.
 The hub keeps each surface's latest declaration, and uses it to choose the verdict flow, to list
 the targets of **Show on…** (WCALL-AREQ9) and to find the surface that carries a companion
 display's audio.
+
+☐ A surface is **online** while at least one page is subscribed to the user's ring stream as it
+(`?surface=<id>`). The hub counts those subscriptions as they open and close, so a closed tab is
+offline at once, and a hub restart starts every surface offline until its pages reconnect. The last
+seen time says when a surface last subscribed; it cannot say whether it still is, so it is not used
+for this. **Show on…** lists only online surfaces, since only an open page receives the call.
+_Approved 2026-12-12 by ZK (online surfaces)._
 
 _The three subsections above, the review paragraph of The Inbox Voice Mode and
 `[voice.inbox_mode]`: approved 2026-11-30 by ZK (call-surfaces q4)._

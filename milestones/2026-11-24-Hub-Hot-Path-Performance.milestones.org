@@ -692,3 +692,157 @@
       | max RSS                  | 0.98-1.03 GB          | 1.12-1.36 GB      | 1.17 GB             |
 
       Without the account-limits pollers the CPU is the same (production 2.75-2.83, c990902cff 0.84-0.86 cores), so on both hubs the route is not where the CPU goes. The memory growth is the in-memory state; watch macbook-2012's memory after the deploy. Still over the HPA-AREQ2 targets: fanout (p50 about 255 ms) and append p99 (HHP-M4 and HHP-M5).
+
+** HHP-M8: R4 bound, the account limits view's staleness is bounded
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :prior_milestones: HF-al-view HF-al-view2 (forward merge stage 1, C1 and C2)
+   :complexity: small
+   :END:
+
+   Spec: [[file:../specs/REST-Service/API.md::#### Hot-path performance architecture][API.md § Hot-path performance architecture]], "The account limits are read from an in-memory view" (the maximum age, the first view, the rebuild duration). The fingerprint misses three writes: another connection's UPDATE with the same =updated_at_ms=, a PostgreSQL write to the history alone, and history pruning. Today none of them has a bound. This milestone's code starts once HF-al-view and HF-al-view2 are on agents.
+
+*** Deliverables
+    - [ ] A read of an organization whose last full rebuild is more than 10 min old (=VIEW_MAX_AGE=) starts a full rebuild in the background, on the probe's path. The read is served the current view at once and is never held for it. The rebuild is counted as =ah_hub_account_limits_view_rebuilds_total{kind="max_age"}=.
+    - [ ] =prune_history_of= announces each account it deleted history rows of, so this process's next read of it waits for its targeted rebuild.
+    - [ ] =ah_hub_account_limits_view_rebuild_seconds{kind}= (histogram): each rebuild's duration, the =R= of the spec's worst cases.
+    - [ ] The first view's =503= after =FIRST_VIEW_WAIT= carries =Retry-After: 5= and the problem type =account-limits-view-not-ready=.
+    - [ ] A =just test-account-limits-view-pg= target runs the PostgreSQL test under =scripts/with-ephemeral-postgres.sh=, as =test-hosted-serving-split-pg= does.
+
+*** Verification
+    Each =falsifying_mutation= is a revert check pinned before its run, with 3 parts: "1 test run: 0 passed, 1 failed", the named test FAILs, and the quoted message appears.
+    - test_name: a_write_no_fingerprint_shows_is_served_after_the_max_age
+      file: crates/ah-rest-server/src/account_limits/view.rs
+      description: On a SQLite file, a second connection's UPDATE that keeps a window's =updated_at_ms= is not served while the view is under 10 min old (injected clock), and is served by the reads after the next read's max-age rebuild installs.
+      status: pending
+      vacuity_guard: Before the max age, the read serves the old value and the fingerprint is unchanged, so the write is invisible to the probe; after, the new value is served and =rebuilds_total{kind="max_age"}= rose by 1.
+      negative_control: A read of an organization whose last full rebuild is 9 min old starts no max-age rebuild (=rebuilds_total{kind="max_age"}= unchanged).
+      falsifying_mutation: No max-age rebuild ("a write no fingerprint shows was never served").
+    - test_name: a_max_age_rebuild_does_not_hold_the_read
+      file: crates/ah-rest-server/src/account_limits/view.rs
+      description: With the max-age rebuild blocked on a barrier, the read that started it returns the current view in under 250 ms.
+      status: pending
+      vacuity_guard: The rebuild reached the barrier (it started) before the read's time is asserted, and the read's answer is the pre-rebuild view.
+      negative_control: A read of an organization under the max age, with no rebuild, also returns in under 250 ms and reaches no barrier.
+      falsifying_mutation: The max-age rebuild awaited on the read ("a max-age rebuild held the read past 250 ms").
+    - test_name: a_pruned_account_is_rebuilt_on_its_next_read
+      file: crates/ah-rest-server/src/account_limits/view.rs
+      description: After =prune_history_of= deletes rows the view holds for an account, that account's next read waits for its targeted rebuild and no longer serves the pruned rows.
+      status: pending
+      vacuity_guard: The rows pruned were served by the view before pruning, and the prune reported them deleted.
+      negative_control: An account with no row pruned gets no targeted rebuild from the prune (=rebuilds_total{kind="targeted"}= unchanged for it).
+      falsifying_mutation: Pruning announces nothing ("a pruned row was served after pruning").
+    - test_name: every_rebuild_observes_its_duration
+      file: crates/ah-rest-server/src/account_limits/view.rs
+      description: One full and one targeted rebuild each add one observation to =ah_hub_account_limits_view_rebuild_seconds= under their kind.
+      status: pending
+      vacuity_guard: =rebuilds_total= rose for both kinds, so both rebuilds ran.
+      negative_control: A read served from the current view with nothing written adds no observation.
+      falsifying_mutation: The duration not observed ("a rebuild's duration was not observed").
+    - test_name: the_first_view_503_says_it_is_not_ready_and_when_to_retry
+      file: crates/ah-rest-server/tests/account_limits_api.rs
+      description: With the store held past =FIRST_VIEW_WAIT=, =GET /api/v1/account-limits= answers =503= with =Retry-After: 5= and the problem type =account-limits-view-not-ready=.
+      status: pending
+      vacuity_guard: The status is asserted =503= before the header and the type are.
+      negative_control: Once the view exists, the same route answers =200= with no =Retry-After=.
+      falsifying_mutation: The generic service-unavailable type and no header ("the first-view 503 is not told apart").
+    - test_name: a_postgres_history_only_write_is_served_after_the_max_age
+      file: crates/ah-rest-server/tests/account_limits_view_pg.rs
+      description: On PostgreSQL, another connection's write to =account_limit_observations= alone is not served under the max age and is served after it, though the change watcher's digest does not move. The test fails closed: without =DATABASE_URL= it panics, as =hosted_boot_pg.rs= does, and never skips or returns early. It logs =postgres server: <host>:<port>/<database>= before its first statement. The gate runs it with PostgreSQL through =just test-account-limits-view-pg=. Its evidence is "1 passed" for this test name (not ignored or skipped) and that log line. Without both, the verdict is NOT RUN, which is not green.
+      status: pending
+      vacuity_guard: The watcher's digest is the same before and after the write, so no notice explains it; after the max age, the written history is served.
+      negative_control: Under the max age, the old history is served.
+      falsifying_mutation: No max-age rebuild ("a write no fingerprint shows was never served (PostgreSQL)").
+
+** HHP-M9: Every pool's page cache is sized, within a budget, and kept warm
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :prior_milestones: page cache part 1 (ah_db_status and the per-pool page-cache metrics, roster/page-cache-p1)
+   :complexity: medium
+   :END:
+
+   Spec: [[file:../specs/State-Persistence.md::### Concurrency and Locking][State-Persistence.md § Concurrency and Locking]], "Every connection's page cache is sized by its pool", and the page-cache bullet of [[file:../specs/Encrypted-Chat-History-Database.md::### ☐ Page-level encryption of the history database (SDS2, SDS3)][Encrypted-Chat-History-Database.md § Page-level encryption]]. Part 1 exports each pool's hits, misses and bytes in use. This milestone sets the sizes from those readings: production (build B, Pyroscope) spends 12.95 % of the hub's CPU in SQLCipher's HMAC-SHA512 under =readDbPage=, and no connection sets =cache_size=. The starting point is 64 MiB on =main= and =history= and less on =read= and =side=. The final sizes are decided from part 1's per-pool miss rates on production.
+
+*** Deliverables
+    - [ ] The hub option =sqlitePageCache=: a size per pool in MiB (=main=, =read=, =side=, =notification=, =notification_poll=, =history=, =backup=) and =budgetMiB= (default 1024, ceiling 2048). Unset sizes keep SQLite's default.
+    - [ ] The budget check: the hub refuses to start when the sum over the pools of =max_connections= × cache exceeds =budgetMiB=, naming each pool's share.
+    - [ ] =PRAGMA cache_size = -<KiB>= right after the key on every connection of a pool with a size, including notification routing's own pools and the backup connection.
+    - [ ] Warm pools: a pool with a cache configured has no idle timeout and a connection lifetime of hours, and the =history= pool keeps at least one connection.
+    - [ ] =ah_hub_db_page_cache_budget_bytes{pool}= (gauge): the configured cache × =max_connections=.
+    - [ ] The measurement below, recorded here, and the production sizes chosen from it.
+
+*** Verification
+    Each =falsifying_mutation= is a revert check pinned before its run, with 3 parts: "1 test run: 0 passed, 1 failed", the named test FAILs, and the quoted message appears.
+    - test_name: the_hub_refuses_a_page_cache_over_its_budget
+      file: crates/ah-rest-server/tests/page_cache_budget.rs
+      description: A hub started with =sqlitePageCache= whose pools sum to more than =budgetMiB= exits before it listens, and its error names the budget and each pool's share.
+      status: pending
+      vacuity_guard: The same sizes with =budgetMiB= raised over their sum start the hub and it answers =/healthz=, so the refusal comes from the budget and not from the sizes.
+      negative_control: A configuration exactly at the budget starts.
+      falsifying_mutation: No budget check ("a page cache over its budget started").
+    - test_name: every_pool_connection_reports_its_configured_cache_size
+      file: crates/ah-rest-server/tests/page_cache_budget.rs
+      description: With a distinct size configured per pool, =PRAGMA cache_size= on a connection of each pool (=main=, =read=, =side=, =notification=, =notification_poll=, =history=, =backup=) answers that pool's size as =-<KiB>=.
+      status: pending
+      vacuity_guard: The sizes are distinct, and each differs from SQLite's default =-2000=.
+      negative_control: A pool left unset answers =-2000=.
+      falsifying_mutation: The pragma skipped on the =history= pool ("the history pool's connections kept the default page cache").
+    - test_name: a_sized_pool_keeps_its_connections_warm
+      file: crates/ah-local-db/src/connection.rs
+      description: A pool with a cache configured has =idle_timeout= =None= and a =max_lifetime= of at least one hour, and the =history= pool's =min_connections= is at least 1.
+      status: pending
+      vacuity_guard: The same pool without a cache has sqlx's idle timeout and lifetime, so the test reads the options it changes.
+      negative_control: =ah_hub_db_connections_closed_total{pool="history",reason="idle"}= does not rise over an idle period longer than the default idle timeout (injected), while an unsized pool's does.
+      falsifying_mutation: The warm-pool settings not applied ("a sized pool closed its connections for idleness").
+    - test_name: the_budget_gauge_is_cache_times_connections
+      file: crates/ah-rest-server/src/perf.rs
+      description: =ah_hub_db_page_cache_budget_bytes{pool}= renders each sized pool's cache × =max_connections= in bytes.
+      status: pending
+      vacuity_guard: The sizes and connection counts differ per pool, so a constant or a swapped label fails.
+      negative_control: An unset pool renders 0.
+      falsifying_mutation: The gauge never set ("the page-cache budget was not exported").
+    - measurement: On a production-sized SQLCipher COPY, never production. The copy is synthetic or lane2's last copy, and its size source is named. The hub serves list and show load before (unset) and after (sized). Record per run: the decrypt share in a CPU profile (sha512, aes and pcache under =readDbPage=), =GET /api/v1/sessions= p50 and p99, RssAnon, and each pool's =ah_hub_db_page_cache_used_bytes= and hit rate. Memory reference: the deploy floor is more than 8 GB available on the production host (16.3 GB total, about 12.5 GB available today). The steady RSS increase is at most the configured budget, reached only when every pool's cache is full.
+
+** HHP-M10: A session's updatedAt is when its recording last grew, and old rows learn it without a refold
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :prior_milestones: the column, the fold, the backfill fill and the read rule landed in 0d03995b55bb (fix(sessions): a session's updatedAt is when its recording last grew, 2026-12-08)
+   :complexity: low
+   :END:
+
+   Spec: [[file:../specs/Session-Activity-States.md::### Recording summaries are kept as recordings are written][Session-Activity-States.md § Recording summaries are kept as recordings are written]]: the =latest_record_at= item of "One row per recording", the backfill's fill of old rows, and "A session was updated when its recording last grew". Before it, the list's =updatedAt= was the time of a session's last status: hours or days old for a session that worked or waited on a question, which the fleet's harvest took for stale (the needs-input false-negative sweep, 2026-12-08). The value comes from block headers the fold reads anyway, so the column needs no fold version bump (a bump refolds every row, which a 2-core hub cannot afford: PIN 25.3). An old row is filled from the file time it already keeps: one row update, no recording read, not a refold, so the fold-bump rule (eager refolds only for live sessions) does not govern it.
+
+*** Deliverables
+    - [X] =recording_summaries.latest_record_at= (nullable, both lineages: =20261208120000_recording_summaries_latest_record_at=), written by every fold from the newest block header it reads (0d03995b55bb).
+    - [X] The backfill's fill of rows without it, from =recording_modified_ms=, newest first, paced, at most 100,000 a pass, telling the roster and the recent recordings (0d03995b55bb).
+    - [X] The list and the show take the later of the latest event's time and =latest_record_at= (=LegacySessionEventSummary::latest_activity_at=) (0d03995b55bb).
+    - [ ] The spec text above.
+    - [ ] The two landed tests' revert checks (Verification below), each pinned before its run and run: REVERT-VALID with the pinned message.
+    - [ ] Forward-merge stage 2 (the frozen hotfix line, tip =1ece439f80656d05= and its predecessors, merged forward into agents) ends at this spec's behavior. The hotfix line has no =latest_record_at= code: no migration for it, no commit whose diff mentions it, and =0d03995b55bb= is not in it (checked against merge base =f7b0ea0c780c=, 37 commits). It does change the files this code lives in, so the merge reconciles them to this spec and lists any difference: =crates/ah-rest-server/src/recording_summaries.rs= and =crates/ah-local-db/src/recording_summaries.rs=, touched by =75a7be85f870= (hff22), =a15c8040d319= (hff24), =09dc6f4c221c= (hff15, the list writes nothing on its read path: the fill is the backfill's, not the list's), =a16940e6d65e= (hff4), =657e5b1b785b= (build C), =f64740a926c9= (HF-warmth, HF-al-view, HF-holders), =871b5a7ca95b= (HF7, HF10, HF11) and =42658c07eb53= (HF1).
+    - [ ] The first mainline deploy to production: the read-only count of =recording_summaries= rows with =latest_record_at IS NULL= reaches 0, and the list's p95 (=GET /api/v1/sessions=) over the fill window is unchanged against the hour before (Verification: production_fill_count).
+
+*** Verification
+    Each =falsifying_mutation= is a revert check pinned before its run, with 3 parts: "1 test run: 0 passed, 1 failed", the named test FAILs, and the quoted message appears.
+    - test_name: a_row_knows_when_its_recording_last_grew_and_an_old_row_learns_it_from_its_file_time
+      file: crates/ah-rest-server/src/recording_summaries.rs
+      description: A fold writes the newest block header time as =latest_record_at=; a row with the column cleared (folded before it) is filled by one backfill pass with its own =recording_modified_ms= without its recording being read or folded again; a later fold's header time takes over.
+      status: passing (0d03995b55bb); its revert check is pending
+      vacuity_guard: The cleared row's file time and its newest header time differ, so the fill's value is told apart from a refold's.
+      negative_control: A row that has =latest_record_at= keeps it through a backfill pass.
+      falsifying_mutation: The backfill's fill skipped (the message pinned with the revert script, before its run).
+    - test_name: the_list_and_the_show_agree_that_a_session_was_updated_when_its_recording_grew
+      file: crates/ah-rest-server/tests/rest_sessions_legacy_metadata.rs
+      description: A session whose last records after its last status are tool calls and usage lists and shows =updatedAt= as when its recording last grew, the same in the list and the show, not its last status's time.
+      status: passing (0d03995b55bb); its revert check is pending
+      vacuity_guard: The last status is an hour older than the last record, so the two rules give different times.
+      negative_control: A session whose last record is its last status lists that status's time.
+      falsifying_mutation: The list taking the latest event's time alone (the message pinned with the revert script, before its run).
+    - test_name: production_fill_count
+      file: (read-only production check, scripted; no code)
+      description: Before and after the first mainline deploy, =SELECT count(*) FROM recording_summaries WHERE latest_record_at IS NULL= on the production hub, read-only; and the list's p95 over the fill window against the hour before. Expected size: about 31,000 rows (lane2's read-only counts on 2026-12-01: 26,689 v2 and 4,688 v3 summaries), under the fill's 100,000 cap, so one backfill pass.
+      status: pending
+      vacuity_guard: The count before the deploy is above 0 (rows folded before the column exist).
+      negative_control: The count of all rows does not drop during the fill (no row is deleted or rebuilt).

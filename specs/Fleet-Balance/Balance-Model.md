@@ -346,11 +346,19 @@ the same for three or four resources):
 | `<r1>+<r2>…` | Two or three resources are within the tolerance of `T` and at least one other exceeds it: all of them bind                                                                               |
 | `unknown`    | More than `fleet.balance.unknown-limit` (default 30%) of the executors or accounts are `unknown`, or the operator verdict is `unknown`, or the backlog is unknown (_decided 2026-11-27_) |
 
+_Design choice, agent-upgrades 2026-12-07 (the operator may overrule):_ until
+an operator-signal source exists, an `unknown` operator verdict is left out of
+the pool state and reported only under `unknown.operator`. Without that source
+the verdict is always `unknown`, which would hold every pool `unknown` for
+good. The rule above applies once a source exists.
+
 An `unknown` pool has no binding resource and raises no deficit. It is raised
 as a level-triggered condition keyed `balance:unknown:<pool>`, naming the
 executors and accounts that are `unknown` or offline, so that the remedies that
 recover them ([Compute-Remedies.md → Revive](Compute-Remedies.md#2-revive))
-have a condition to answer (☐ Proposed 2026-11-30).
+have a condition to answer (☐ Proposed 2026-11-30). It is built with the list
+of those executors and accounts, in FBAL-M6 of the Fleet Balance plan
+(agent-upgrades, 2026-12-07).
 
 A state is reported once it has held for `fleet.balance.window` (default 30
 minutes). Until then the previous state stands. This prevents a burst of
@@ -374,6 +382,19 @@ An operator deficit is raised only while the operator verdict is `ok` or
 `overwhelmed`, never while the operator is `away`
 ([Operator-Capacity.md → The verdict](Operator-Capacity.md#the-verdict)). Its
 remedies are [Operator-Remedies.md](Operator-Remedies.md)'s.
+
+_Design choice, agent-upgrades 2026-12-07 (the operator may overrule):_ the
+condition is a level-triggered notification whose correlation id is the
+condition id. Its recipients are the operator and the fleet manager's inbox;
+the manager is woken when the condition starts or clears, as for the capacity
+signals ([Fleet-Capacity.md → Delivery](../Fleet-Capacity.md#delivery),
+[Manager-Agent.md → Triggers](../Manager-Agent.md#triggers)). Its urgency is
+Medium, the lowest routed level above Low: a deficit is a planning signal, not
+an outage. One notification goes to each recipient, with distinct correlation
+ids. It is updated in place while the deficit lasts and retracted when it
+clears. FBAL-M11 builds it, once notification routing keeps a level-triggered
+notification that expects no response live until it is retracted (decided
+2026-12-09 by agent-upgrades).
 
 ## Perishable surplus
 
@@ -458,7 +479,16 @@ turns into recommendations.
   ([Away-Hours.md → REST and CLI](Away-Hours.md#rest-and-cli)).
   `GET /api/v1/fleet/balance/history?from=&to=&step=&pool=` returns samples and
   waste events. A `balance` SSE event on the fleet event stream fires on every
-  state change and at most once per sample interval otherwise. Visibility follows
+  state change and at most once per sample interval otherwise. A state change
+  is a change in the set of `(pool, state)` pairs, a pool appearing or
+  disappearing included. A pool's state names its binding resources, so a
+  change of binding resource is a state change; a change in `deficit_sessions`
+  alone is not (_design choice, agent-upgrades 2026-12-07; the operator may
+  overrule_). _Implementation choice of FBAL-M3 (2026-12-09):_ the interval
+  is measured on the snapshots' own `at` with a 5% allowance, because a
+  sample's `at` is read after the timer wakes; two events that are not state
+  changes are at least 95% of a sample interval apart, and a client that
+  connects mid-interval gets each periodic sample at once. Visibility follows
   [Fleet-Capacity.md → Surfaces](../Fleet-Capacity.md#surfaces).
 - **Metrics.** Exported per [Fleet-Observability.md §5](../Fleet-Observability.md#5-metrics):
   `ah_fleet_balance_sessions{pool,resource}` (gauge),

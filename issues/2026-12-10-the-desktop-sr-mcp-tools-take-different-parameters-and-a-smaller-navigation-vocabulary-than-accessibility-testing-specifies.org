@@ -1,0 +1,82 @@
+#+TITLE: The desktop_sr MCP tools take different parameters and a smaller navigation vocabulary than Accessibility-Testing specifies
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f
+  :area: crates/ah-cli/src/use_cmd/desktop/mcp_tools.rs (=desktop_mcp_tools=, =mcp_input_to_request=), crates/ah-domain-types/src/speech_events.rs (=NavigationDirection=), crates/ah-cli/src/use_cmd/desktop/speech.rs, specs/Computer-Use/Accessibility-Testing.md
+  :spec: specs/Computer-Use/Accessibility-Testing.md § MCP Tools for Screen Reader Testing (Speech Capture, Screen Reader Navigation), § Example: Testing a Form's Accessibility
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-sac, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The MCP tool definitions in =desktop_mcp_tools()=, and the matching converters in
+  =mcp_input_to_request()=, give:
+  | tool                      | implemented input schema                    |
+  |---------------------------+---------------------------------------------|
+  | =desktop_sr_start=        | ={socket?}=                                 |
+  | =desktop_sr_get_speech=   | ={kind?, socket?}= ("Get all captured speech events, optionally filtered by kind") |
+  | =desktop_sr_navigate=     | ={direction (required), app?}=, "Direction: next, previous, or read_all" |
+  - =NavigationDirection= has three variants (=Next=, =Previous=, =ReadAll=). On Linux they map
+    to =Tab=, =shift+Tab= and =KP_Add=. None of =next_heading=, =next_landmark=, =next_form_field=,
+    =next_link=, =next_button=, =next_list=, =read_line= or =where_am_i= appears anywhere in
+    =crates/=.
+  - =desktop_sr_start= has no =reader= parameter. =desktop_sr_get_speech= has no =since= and no
+    =clear=, and nothing in =speech.rs= clears the buffer or the =<socket>.log= it reads from.
+
+* Expected
+
+  Accessibility-Testing.md § MCP Tools for Screen Reader Testing:
+  - =desktop_sr_start=: parameters =reader?: string= ("auto-detected by platform, or specify
+    =orca=, =nvda=, =voiceover=").
+  - =desktop_sr_get_speech=: =since?: timestamp=, =clear?: boolean=, "Return all captured speech
+    text since the last call (or since a timestamp). Optionally clear the buffer."
+  - =desktop_sr_navigate=: =command: string=, "Returns the announcement triggered by the
+    navigation", with commands =next= (Tab), =previous= (Shift+Tab), =next_heading=,
+    =next_landmark=, =next_form_field=, =next_link=, =next_button=, =next_list=, =read_line=,
+    =read_all=, =where_am_i=.
+  The spec's own example calls =desktop_sr_navigate= with ={ command: "next_form_field" }= and
+  ={ command: "next_button" }=. Against the implementation, the first is refused ("missing required
+  field: direction"), and the second would be too even with the key renamed, since =next_button=
+  is not a direction. =desktop_sr_get_speech { clear: true }= is accepted but ignored.
+
+* Evidence
+
+  Found by reading code at 3ea0520f; nothing was run.
+
+  At agents 3ea0520f:
+  - =specs/Computer-Use/Accessibility-Testing.md=: lines 125-138, 148-180.
+  - =crates/ah-cli/src/use_cmd/desktop/mcp_tools.rs=: lines 410-462 (definitions), 792-812
+    (converters).
+  - =crates/ah-domain-types/src/speech_events.rs=: =NavigationDirection= (line 48).
+  - =crates/ah-cli/src/use_cmd/desktop/speech.rs=: lines 1166-1168 (Orca key mapping).
+  - =rg -n 'next_heading|next_landmark|next_form_field|where_am_i' crates/= → no matches.
+  - =milestones/Computer-Use/Computer-Use.milestones.org= § M2.g2 is =done=. Its verification
+    =e2e_linux_orca_form_labels_required_state_and_alerts= ("navigate the accessibility fixture form
+    through =desktop_sr_navigate=") is =pending=.
+
+* Suggested direction
+
+  Rename the parameter to =command= (accepting =direction= as an alias for a release) and add the
+  structural commands. On Orca these are its browse-mode keys (=h=, =d=, =f=, =k=, =b=, =l=,
+  =KP_Insert+...=); on VoiceOver they are the VO rotor commands =speech.rs= already routes through.
+  Add =reader=, =since= and =clear=. Or, if the smaller vocabulary is intended for now, cut the
+  spec table down to what ships and list the rest as planned.
+
+* Related
+
+  - =issues/2026-12-10-desktop-sr-assert-speech-matches-a-case-insensitive-substring-so-the-pattern-examples-in-accessibility-testing-never-match.org=
+
+* Confirmation
+
+  Not yet confirmed.
+
+  A unit test on =mcp_input_to_request("desktop_sr_navigate", json!({"command": "next_form_field"}))=:
+  per the spec it yields a navigate request for the form-field command; today it returns
+  =Err("missing required field: direction")=. A second test checks that the
+  =desktop_sr_get_speech= schema has the =since= and =clear= properties, which it lacks today.
+  Negative control: ={"direction": "next"}= converts successfully today.

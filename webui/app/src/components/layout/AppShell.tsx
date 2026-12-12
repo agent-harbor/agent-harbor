@@ -18,6 +18,7 @@
  */
 
 import { useNavigate } from '@solidjs/router';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 import {
   createEffect,
   createSignal,
@@ -30,7 +31,7 @@ import {
 } from 'solid-js';
 
 import {
-  NO_SIDE_PANEL_REASON,
+  noSidePanelReason,
   TaskDetailsShell,
   TaskDetailsSidebarToggleButton,
 } from '@agent-harbor/webui-shared/components/task-details/TaskDetailsShell';
@@ -60,6 +61,13 @@ import { readExecutorSummary, type ExecutorSummaryService } from '../../services
 import { RingToast } from '../calls/RingToast';
 import { microphoneHelpUrl } from '../../lib/voice/calls/microphone-help';
 import { ActiveCall } from '../calls/ActiveCall';
+import { LargeRingBanner } from '../calls/large-screen/LargeRingBanner';
+import { ShellCallsContext } from '../calls/shell-calls';
+import {
+  browserLargeScreenOptions,
+  createLargeScreenService,
+} from '../../lib/voice/calls/large-screen-mode';
+import type { CallVM } from '../../lib/voice/calls/call';
 import { createLiveCallsServices } from '../calls/live-services';
 import type { AnsweredCallServices } from '../../lib/voice/calls/answered';
 import {
@@ -105,6 +113,11 @@ export interface AppShellViewProps {
   /** Called with the call an answer from this tab opened. */
   onCallAnswered?: ((call: AnsweredCall) => void) | undefined;
   /**
+   * Called with a call Show on… sent to this tab's surface (WCALL-AREQ9); the
+   * live shell opens it with `/calls/{id}?display=large`.
+   */
+  onCallDisplay?: ((callId: string) => void) | undefined;
+  /**
    * The ring's tone and system notifications, started with the rings that
    * still ring (WCALL-AREQ2: one tab per browser rings aloud). The live shell
    * passes the browser's (lib/voice/calls/ring-alert-browser.ts); absent, as
@@ -120,6 +133,8 @@ export interface AppShellViewProps {
  */
 function ShellRings(props: {
   services: CallsServices;
+  /** The shell's frame: its pages read the shell's calls ({@link ShellCallsContext}). */
+  children?: JSX.Element;
   answeredCalls?: AnsweredCallServices | undefined;
   /** The shell's bottom band, where the collapsed call bar goes. */
   band?: () => HTMLElement | undefined;
@@ -127,15 +142,20 @@ function ShellRings(props: {
   panelPlace?: () => HTMLElement | undefined;
   onPanelOpen?: (open: boolean) => void;
   onCallAnswered?: ((call: AnsweredCall) => void) | undefined;
+  onCallDisplay?: ((callId: string) => void) | undefined;
   ringAlert?: ((rings: Accessor<Ring[]>) => void) | undefined;
 }): JSX.Element {
   const [active, setActive] = createSignal<AnsweredCall | undefined>();
+  const [callVM, setCallVM] = createSignal<CallVM | undefined>();
+  // Large-screen mode on this device (Settings → Calls; WCALL-AREQ9).
+  const largeScreen = createLargeScreenService(browserLargeScreenOptions());
   const vm = createRingsVM(props.services, {
     onAnswered: call => {
       if (props.answeredCalls) setActive(call);
       else call.releaseMicrophone();
       props.onCallAnswered?.(call);
     },
+    onDisplay: call => props.onCallDisplay?.(call.callId),
   });
   onCleanup(() => vm.dispose());
   props.ringAlert?.(() =>
@@ -145,9 +165,12 @@ function ShellRings(props: {
       .map(item => item.ring),
   );
   return (
-    <>
+    <ShellCallsContext.Provider value={{ rings: vm, answered: active, call: callVM }}>
+      {props.children}
       <RingToast
         vm={vm}
+        largeScreen={largeScreen.enabled}
+        inCall={() => active() !== undefined}
         // A blocked microphone's notice links to this browser's help (WCALL-AREQ3).
         microphoneHelpUrl={microphoneHelpUrl(
           typeof navigator === 'undefined' ? '' : navigator.userAgent,
@@ -162,16 +185,55 @@ function ShellRings(props: {
             panelPlace={props.panelPlace}
             onPanelOpen={props.onPanelOpen}
             onDismiss={() => setActive(undefined)}
+            onCallVM={setCallVM}
+            largeScreen={largeScreen.enabled}
+            ring={
+              <Show when={vm.shown().filter(stillRinging)[0]}>
+                {item => (
+                  <LargeRingBanner
+                    kind={item().ring.kind === 'urgent_call' ? 'urgent' : 'call_request'}
+                    title={item().ring.title}
+                    whyNow={item().ring.whyNow}
+                    answer={() => void vm.answer(item().ring.ringId)}
+                    decline={() => void vm.decline(item().ring.ringId)}
+                  />
+                )}
+              </Show>
+            }
           />
         )}
       </Show>
-    </>
+    </ShellCallsContext.Provider>
   );
 }
 
-/** A side panel's name as its full-screen overlay's title ("inspector" → "Inspector"). */
+/**
+ * The shell's frame inside the shell's calls when the shell has calls, so its
+ * pages can read them (`/calls/{id}`); the frame alone otherwise.
+ */
+function ShellCallsArea(props: {
+  calls: CallsServices | undefined;
+  rings: Omit<Parameters<typeof ShellRings>[0], 'services' | 'children'>;
+  children: JSX.Element;
+}): JSX.Element {
+  return (
+    <Show when={props.calls} fallback={props.children}>
+      {services => (
+        <ShellRings services={services()} {...props.rings}>
+          {props.children}
+        </ShellRings>
+      )}
+    </Show>
+  );
+}
+
+/**
+ * A side panel's name as its full-screen overlay's title ("inspector" → "Inspector").
+ * The page's label arrives already localized; capitalizing its first letter is
+ * a no-op in scripts without case.
+ */
 const overlayName = (label: string | undefined) =>
-  label ? label.charAt(0).toUpperCase() + label.slice(1) : 'Side panel';
+  label ? label.charAt(0).toUpperCase() + label.slice(1) : format(t`Side panel`);
 
 /** The left sidebar's tree; built while the shell shows it, so it reads only then. */
 function ShellTree(props: {
@@ -275,11 +337,17 @@ export function AppShellView(props: AppShellViewProps): JSX.Element {
     return (
       <TaskDetailsSidebarToggleButton
         side={side}
-        label={
-          side === 'left'
-            ? 'Toggle the conversations and branches sidebar'
-            : `Toggle the ${panel()?.label ?? 'side panel'}`
-        }
+        label={(() => {
+          if (side === 'left') return format(t`Toggle the conversations and branches sidebar`);
+          // The page's panel name, already localized by the page ("inspector").
+          const panelName = panel()?.label;
+          if (!panelName) return format(t`Toggle the side panel`);
+          return format(
+            t({
+              comment: 'panelName: what a page’s side panel holds, lowercase, e.g. inspector',
+            })`Toggle the ${panelName}`,
+          );
+        })()}
         active={side === 'left' ? leftShown() : rightShown()}
         onClick={() => toggle(side)}
         maximized={expanded() === side}
@@ -288,7 +356,8 @@ export function AppShellView(props: AppShellViewProps): JSX.Element {
         {...(available()
           ? {}
           : {
-              disabledReason: side === 'left' ? 'This page has no sidebar' : NO_SIDE_PANEL_REASON,
+              disabledReason:
+                side === 'left' ? format(t`This page has no sidebar`) : noSidePanelReason(),
             })}
       />
     );
@@ -296,67 +365,67 @@ export function AppShellView(props: AppShellViewProps): JSX.Element {
   return (
     <ShellSidePanelContext.Provider value={host}>
       <RightSidebarHostContext.Provider value={callPlace.host}>
-        <AppFrame
-          band={<div ref={setBand} class="shrink-0" data-testid="app-shell-band" />}
-          navbar={
-            <Show when={shellBar()}>
-              <Navbar
-                executors={props.executors}
-                workspaceSwitcher={props.workspaceSwitcher}
-                search={props.search}
-                title={props.title}
-                leftToggle={toggleButton('left')}
-                rightToggle={toggleButton('right')}
+        {/* The rings sit outside the frame's bar switch, so a page with its own bar rings too. */}
+        <ShellCallsArea
+          calls={calls}
+          rings={{
+            answeredCalls,
+            band,
+            panelPlace: callPlace.place,
+            onPanelOpen: setCallPanelOpen,
+            onCallAnswered: props.onCallAnswered,
+            onCallDisplay: props.onCallDisplay,
+            ringAlert,
+          }}
+        >
+          <AppFrame
+            band={<div ref={setBand} class="shrink-0" data-testid="app-shell-band" />}
+            navbar={
+              <Show when={shellBar()}>
+                <Navbar
+                  executors={props.executors}
+                  workspaceSwitcher={props.workspaceSwitcher}
+                  search={props.search}
+                  title={props.title}
+                  leftToggle={toggleButton('left')}
+                  rightToggle={toggleButton('right')}
+                />
+              </Show>
+            }
+          >
+            <Show when={shellBar()} fallback={props.children}>
+              <TaskDetailsShell
+                class="h-full"
+                testId="app-shell-layout"
+                layout={layout()}
+                resizable
+                expanded={expanded()}
+                onExpandedChange={setExpanded}
+                // The width hid a sidebar: hidden for now, the user's saved
+                // choice kept; it shows again once the window is wide enough.
+                onSidebarHide={sidebars.onSidebarHide}
+                onSidebarsFit={sidebars.onSidebarsFit}
+                sidebarLabels={{ right: overlayName(panel()?.label) }}
+                taskList={
+                  <Show when={sidebar}>
+                    {services => (
+                      <ShellTree services={services()} fullWidth={() => expanded() === 'left'} />
+                    )}
+                  </Show>
+                }
+                center={
+                  <div
+                    class="min-h-0 flex-1 overflow-hidden bg-surface-page"
+                    data-testid="app-shell-page"
+                  >
+                    {props.children}
+                  </div>
+                }
+                files={panel()?.content()}
               />
             </Show>
-          }
-        >
-          <Show when={shellBar()} fallback={props.children}>
-            <TaskDetailsShell
-              class="h-full"
-              testId="app-shell-layout"
-              layout={layout()}
-              resizable
-              expanded={expanded()}
-              onExpandedChange={setExpanded}
-              // The width hid a sidebar: hidden for now, the user's saved
-              // choice kept; it shows again once the window is wide enough.
-              onSidebarHide={sidebars.onSidebarHide}
-              onSidebarsFit={sidebars.onSidebarsFit}
-              sidebarLabels={{ right: overlayName(panel()?.label) }}
-              taskList={
-                <Show when={sidebar}>
-                  {services => (
-                    <ShellTree services={services()} fullWidth={() => expanded() === 'left'} />
-                  )}
-                </Show>
-              }
-              center={
-                <div
-                  class="min-h-0 flex-1 overflow-hidden bg-surface-page"
-                  data-testid="app-shell-page"
-                >
-                  {props.children}
-                </div>
-              }
-              files={panel()?.content()}
-            />
-          </Show>
-        </AppFrame>
-        {/* Outside the frame's bar switch, so a page with its own bar rings too. */}
-        <Show when={calls}>
-          {services => (
-            <ShellRings
-              services={services()}
-              answeredCalls={answeredCalls}
-              band={band}
-              panelPlace={callPlace.place}
-              onPanelOpen={setCallPanelOpen}
-              onCallAnswered={props.onCallAnswered}
-              ringAlert={ringAlert}
-            />
-          )}
-        </Show>
+          </AppFrame>
+        </ShellCallsArea>
       </RightSidebarHostContext.Provider>
     </ShellSidePanelContext.Provider>
   );
@@ -392,6 +461,8 @@ export function AppShell(props: AppShellProps): JSX.Element {
         // A call rings on every page and, once answered here, stays with the
         // shell across pages (WCALL-AREQ1, WCALL-AREQ4).
         {...createLiveCallsServices()}
+        // A call Show on… sent here opens as the companion display (WCALL-AREQ9).
+        onCallDisplay={callId => navigate(`/calls/${encodeURIComponent(callId)}?display=large`)}
       >
         {props.children}
       </AppShellView>

@@ -1,0 +1,80 @@
+#+TITLE: iTerm2 =open_window= sets no title and ignores the init command, =env=, =profile= and =focus=, so a task, attachment or tool opened in a new iTerm2 tab gets only a shell
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 6f500b6726
+  :area: crates/ah-mux/src/iterm2.rs (=open_window=)
+  :spec: =specs/Terminal-Multiplexers/iTerm2.md= § Capabilities Summary ("Start commands per pane"), § Launching Commands in Each Pane, § Focusing an Existing Task's Pane/Window
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-tmux, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+  =open_window= (=crates/ah-mux/src/iterm2.rs:286-328@6f500b6726=) runs one fixed script: =activate=,
+  =create window with default profile= when there is no window, and
+  =create tab with default profile= (:291-301). When =cwd= is set it then writes =cd <cwd>= into the
+  front tab's current session (:309-324); the directory is neither quoted for the shell (a space
+  splits it) nor escaped for AppleScript (a double quote ends the string). It never reads =title=,
+  =init_command=, =env= or =profile=, and it runs =activate= whatever =focus= says. It returns a
+  per-process counter, =iterm2-window-<n>= (:289).
+
+  Consequences:
+  - =ah task= and the dashboard choose this backend inside iTerm2 on macOS
+    (=crates/ah-tui-multiplexer/src/task_manager_init.rs:113-116,176-179@6f500b6726=). With the
+    default split mode =none= the agent's command goes to =open_window= as =init_command=
+    (=crates/ah-tui-multiplexer/src/lib.rs:547-564@6f500b6726=); the new tab runs a shell, and the
+    session is registered and logged as launched (=crates/ah-tui-multiplexer/src/session_launcher.rs:565-592@6f500b6726=).
+  - =ah session attach --split none=, a =new-window= workspace tool
+    (=crates/ah-tui-multiplexer/src/workspace_tool_placement.rs:151-158@6f500b6726=) and =ah editor-mux=
+    with the iTerm2 host (=crates/ah-cli/src/editor_mux.rs:123,186-221@6f500b6726=) open an empty tab.
+  - No title is set, so =list_windows(Some(title))= (=find_windows_by_title=, :193-232, which compares
+    the current session's =name=) never finds a tab Agent Harbor opened. =find_marked_placement=
+    falls back to that lookup for iTerm2 (=crates/ah-tui-multiplexer/src/attach_placement.rs:149-166@6f500b6726=),
+    so pressing a workspace tool's key again, or attaching to the same session again, opens another
+    empty tab instead of focusing the first (TWT-AREQ2).
+  Only the trait's =start_session= runs a command after =open_window=, by typing it with
+  =run_command= (:599-604). The test =test_open_window_with_title_and_cwd= checks only the id
+  prefix (:1130-1134), not the title or the directory.
+
+  Impact: Inside iTerm2 on macOS (no tmux) =ah task= with the default split mode =none= registers a
+  session whose agent never starts; tabs Agent Harbor opens can never be found again by title, so
+  each request opens another.
+
+* Expected
+  - =specs/Terminal-Multiplexers/iTerm2.md:17@6f500b6726=: "Start commands per pane:
+    =write text "<cmd>"="; :59: "Use =write text= on the target session to run a shell command."
+  - iTerm2.md:34-39 (the recipe names its window =ah-task-<id>=) and :67: "Maintain a window/tab title
+    like =ah-task-<id>= and loop through windows/tabs to find it; call =activate=."
+  - =crates/ah-mux-core/src/lib.rs:132-139@6f500b6726=: =title=, =profile= ("implementation-defined
+    (e.g., iTerm2 profile)"), =init_command=, =focus=, =env=.
+  - =specs/Terminal-Multiplexers/TUI-Multiplexers-Overview.md:301-302@6f500b6726=: the task window and
+    the workspace tools are placed "by =open_window= or =split_pane=".
+  - =specs/TUI-PRD.md:81-82@6f500b6726= (TWT-AREQ2): "pressing the key twice leaves one tool pane, focused".
+
+* Evidence
+  Nothing was run: the finding is inferred from reading the code and the specifications at
+  agent-harbor 6f500b6726.
+  - =sed -n 286,328p crates/ah-mux/src/iterm2.rs=
+  - =sed -n 193,232p crates/ah-mux/src/iterm2.rs=
+  - =sed -n 143,189p crates/ah-tui-multiplexer/src/attach_placement.rs=
+
+* Related
+  - =issues/2026-12-10-iterm2-window-and-pane-ids-are-counters-that-name-no-iterm2-object-so-split-run-send-and-focus-act-on-the-current-or-second-session.org=
+  - =issues/2026-12-10-kitty-open-window-runs-no-init-command-and-drops-env-and-focus-false-so-a-new-kitty-tab-gets-only-a-shell.org=
+    and =issues/2026-12-10-inside-a-vim-or-neovim-terminal-or-emacs-vterm-ah-task-picks-an-editor-backend-that-never-starts-the-agent-and-reports-success.org=
+    (the same defect in other backends)
+
+* Confirmation
+  Not yet confirmed.
+
+  Put a fake =osascript= on =PATH= that saves each =-e= script and prints nothing. Call
+  =open_window= with =title: Some("ah-task-x")=, =init_command: Some("echo hi")=, =profile:
+  Some("AH")=, =env: Some(&[("A", "b")])= and =focus: false=. Today the saved script has =activate=,
+  the default profile, no session name and no command. Expected: the named profile, the session
+  named after the title (=set name to=), the command run in the new session (=A=b echo hi=, through
+  the =command= parameter of =create tab= or =write text=), the directory quoted, and no =activate=
+  when =focus= is false. On a Mac, =ah task --agent <mock> "x"= from an iTerm2 tab with no tmux
+  leaves a new tab at a shell prompt, and no agent process runs.

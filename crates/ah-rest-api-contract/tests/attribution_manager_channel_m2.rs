@@ -29,6 +29,7 @@ fn channel_sender(name: &str, channel: &str, trust: ParticipantTrust) -> Partici
             channel: Some(channel.to_string()),
             platform_handle: Some(name.to_string()),
             peer_session_id: None,
+            peer_host: None,
         },
     }
 }

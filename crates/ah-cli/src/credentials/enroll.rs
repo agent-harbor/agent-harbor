@@ -480,6 +480,7 @@ pub async fn run_enroll(
             browser_bin: args.browser.as_ref().map(|p| p.display().to_string()),
             headless: args.headless,
             page_timeout: None,
+            ..CdpMintSettings::default()
         };
         inputs.token_minter = Some(Arc::new(CdpSetupTokenMinter::new(
             user_data_dir,

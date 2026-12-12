@@ -1,0 +1,78 @@
+#+TITLE: The dispatch gate and the workspace breaker read and write the spend tables on real-hosted servers, whose roles hold no privilege on them
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-rest-server/src/workspace_breaker.rs (measure, window_ledger); crates/ah-rest-server/src/spend_dispatch.rs (admit_dispatch)
+  :spec: =specs/Spend-Circuit-Breakers.md= "Database Tables (=crates/ah-local-db=)" ("Hosted posture")
+  :severity: medium
+  :kind: divergence
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+  - =admit_dispatch= (=crates/ah-rest-server/src/spend_dispatch.rs:1022-1060@56b0a9b1b7=)
+    measures the workspace breaker for every dispatch whose task has a
+    catalog workspace (line 1042, =measure_boxed=), then reads the ledger
+    through =SpendGate::admit_dispatch= when any cap applies (line 1053).
+    The SDK =ask= and =admit_sub_session_in_task= call it
+    (=crates/ah-rest-server/src/handlers/sdk.rs:3339=, =4581=). No branch
+    checks the deployment.
+  - =measure= (=crates/ah-rest-server/src/workspace_breaker.rs:487-536@56b0a9b1b7=)
+    reads the =org= rollups and top-ups of the daily and monthly windows
+    unconditionally (=window_ledger=, lines 407-431, called at 501-502:
+    =spend_window_rollups= and =spend_budget_overrides=), even for a workspace
+    with no ceiling, and writes =workspace_breaker_states= on a transition
+    (line 507).
+  - These four tables are class U on the hosted plane: =UNSERVED_TENANT_TABLES=
+    (=crates/ah-migrate/src/lib.rs:955=, entries at 990-992 and 1006), whose
+    doc says the ledger is read and written "in the local daemon and on the
+    open server only" (lines 819-822). The real-hosted boot check holds that
+    "the request role holds no table, column or sequence privilege"
+    (=crates/ah-rest-server/src/dependencies.rs:200-203=).
+  - On a real-hosted server the server's own pool is the serving
+    (request-role) pool: "=config.database_path= *equals*
+    =AH_SERVING_DATABASE_URL=" (=crates/ah-rest-server/src/server.rs:5066-5070=).
+  - So on a real-hosted server each of these reads fails, and
+    =window_ledger= maps it to =ServerError::Internal("reading the spend ledger: …")=
+    (lines 420-422): a =500= for the dispatch.
+
+* Expected
+  =specs/Spend-Circuit-Breakers.md:2296-2300@56b0a9b1b7= (§ Database Tables,
+  "Hosted posture"): "No hosted serving path reads or writes them yet, so
+  =ah-migrate= converges them to the forced tenant floor ... with no serving
+  authority (class U, =UNSERVED_TENANT_TABLES=). The milestone that first
+  serves them on the hosted plane designs their grants." The same holds for
+  =workspace_breaker_states= (line 2411: "Hosted posture as for the ledger").
+
+  M4's dispatch gate and M6's breaker are hosted serving paths that read
+  and write these tables, and no milestone designed their grants. Either the
+  paths must not run on the real-hosted plane (with a stated answer for a
+  dispatch there), or the tables need served grants and tenant tests.
+
+* Evidence
+  Read at agents 56b0a9b1b7; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading; the hosted plane was not run.
+
+* Related
+  - =issues/2026-11-08-spend-ledger-tables-lack-a-cross-org-rls-test.md=
+    (open) assumed "no hosted path reads or writes these tables", which held
+    at M2 and no longer does.
+  - =issues/2026-12-10-the-tenant-isolation-registry-omits-51-tenant-relations-that-ah-migrate-converges.org=
+    (different defect: the registry, not the serving paths).
+  - Searched =issues/= for spend issues naming hosted, class U, unserved or
+    permission denied; the audit claim ledger.
+
+* Confirmation
+  Not yet confirmed. Test idea in the real-hosted PostgreSQL harness
+  (=crates/ah-rest-server/tests/hosted_boot_pg.rs=): boot a real-hosted
+  server, create a task with a catalog =workspace.id=, mint its SDK token and
+  call =POST /api/v1/tasks/{id}/sessions= (or =ask=). Expected: admitted (no
+  spend cap is configured). Actual from the code: the breaker measurement's
+  =SELECT= on =spend_window_rollups= is refused for the request role, and the
+  dispatch answers =500= "reading the spend ledger". Control: the same
+  dispatch on the open server, whose pool may read the ledger, is admitted,
+  so the =500= comes from the hosted role and not from the task or token.

@@ -19,7 +19,10 @@
 
 import { Show, createSignal, type JSX } from 'solid-js';
 
+import { format, t } from '../../l10n';
 import { SuggestionVM } from '../../viewmodel/suggestion-vm.js';
+import { ComposerTextarea } from '../common/ComposerTextarea.js';
+import { sendingLabel } from './InstructionsCard.js';
 
 export interface SuggestComposerProps {
   /** The view model backing the composer (posts the proposal). */
@@ -64,13 +67,15 @@ export function SuggestComposer(props: SuggestComposerProps): JSX.Element {
   return (
     <div class="border-t border-bdr bg-surface-overlay p-3" data-testid="suggest-composer">
       <div class="mb-1.5 flex items-center gap-2">
-        <span class="text-xs font-bold tracking-wider text-brand uppercase">Suggest</span>
+        <span class="text-xs font-bold tracking-wider text-brand uppercase">
+          {format(t({ ctx: 'suggest-mode composer heading' })`Suggest`)}
+        </span>
         <span class="text-[10px] text-muted">
-          Your proposal is held for the owner to approve before it reaches the agent.
+          {format(t`Your proposal is held for the owner to approve before it reaches the agent.`)}
         </span>
       </div>
 
-      <textarea
+      <ComposerTextarea
         value={draft()}
         onInput={e => {
           setDraft(e.currentTarget.value);
@@ -82,11 +87,10 @@ export function SuggestComposer(props: SuggestComposerProps): JSX.Element {
             void submit();
           }
         }}
-        placeholder="Suggest an instruction for the agent…"
-        rows={2}
-        class="w-full resize-none rounded border border-bdr bg-transparent p-2 text-[12px] text-primary outline-none placeholder-muted focus:border-brand-primary/40"
+        placeholder={format(t`Suggest an instruction for the agent…`)}
+        class="block w-full rounded border border-bdr bg-transparent p-2 text-[12px] text-primary outline-none placeholder-muted focus:border-brand-primary/40"
         data-testid="suggest-composer-input"
-        aria-label="Suggestion message"
+        aria-label={format(t`Suggestion message`)}
       />
 
       <Show when={error()}>
@@ -97,12 +101,12 @@ export function SuggestComposer(props: SuggestComposerProps): JSX.Element {
 
       <Show when={confirmation() === 'held'}>
         <p class="mt-1 text-[11px] text-brand" data-testid="suggest-composer-held">
-          Suggestion sent — awaiting approval.
+          {format(t`Suggestion sent — awaiting approval.`)}
         </p>
       </Show>
       <Show when={confirmation() === 'delivered'}>
         <p class="mt-1 text-[11px] text-status-success" data-testid="suggest-composer-delivered">
-          ✓ Suggestion approved and delivered to the agent.
+          {format(t`✓ Suggestion approved and delivered to the agent.`)}
         </p>
       </Show>
 
@@ -114,7 +118,7 @@ export function SuggestComposer(props: SuggestComposerProps): JSX.Element {
           class="rounded border border-brand-primary/25 bg-brand-primary/5 px-3 py-1 text-[11px] font-bold text-brand transition-colors hover:bg-brand-primary/10 disabled:cursor-not-allowed disabled:opacity-50"
           data-testid="suggest-composer-submit"
         >
-          {submitting() ? 'Sending…' : 'Suggest'}
+          {submitting() ? sendingLabel() : format(t({ ctx: 'verb' })`Suggest`)}
         </button>
       </div>
     </div>

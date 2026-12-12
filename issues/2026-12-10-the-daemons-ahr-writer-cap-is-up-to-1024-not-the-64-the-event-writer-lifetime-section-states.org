@@ -1,0 +1,48 @@
+#+TITLE: The daemon's REST events.ahr writer registry caps at a quarter of RLIMIT_NOFILE (64–1024), not the 64 that § Event writer lifetime states
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/Auto-Daemonization.md, crates/ah-rest-server/src/ahr_events.rs, crates/ah-rest-server/src/dependencies.rs
+  :kind: stale
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Auto-Daemonization.md vs ah-rest-server::ahr_events
+  :END:
+
+* Observed
+  Spec, specs/Auto-Daemonization.md § Event writer lifetime, lines 1889–1908@0abed1535a: the registry "bounds how many
+  it keeps — a daemon or hub runs for weeks"; "**Bounded.** A registry keeps at most **64** writers open
+  (`MAX_CACHED_WRITERS`)."
+
+  Code: crates/ah-rest-server/src/dependencies.rs:5672–5680@0abed1535a (in `build`, used by the daemon's REST server
+  too, which sets `recordings_dir` at crates/ah-cli/src/daemon/runtime.rs:2408) constructs the registry
+  `.with_max_cached_writers(crate::ahr_events::writer_cap_for_this_process())`; `writer_cap_for_nofile`
+  (ahr_events.rs:67–71) is `nofile_soft / 4` clamped to `MAX_CACHED_WRITERS (64) ..= MAX_HUB_CACHED_WRITERS (1024)`.
+  The daemon raises its soft limit to min(hard, 2^20) at startup (crates/ah-cli/src/daemon/nofile.rs), so on a
+  typical Linux host its REST registry keeps up to 1024 writers. Only the recording aggregator's registry
+  (crates/ah-server/src/recorder.rs:348) keeps the default 64. The code comment at dependencies.rs:5673 says this is
+  the hub's cap "rather than the daemon's 64", but the construction is not gated on hub vs per-user daemon.
+  Landed with HHP-M5 / I5 (milestones/2026-11-24-Hub-Hot-Path-Performance.milestones.org:121, :569, :574).
+
+* Expected
+  The spec states the cap the code applies (or the code applies 64 in the per-user daemon as its comment implies).
+
+* Evidence
+  Inferred from reading at 0abed1535a; nothing was run. Read: ahr_events.rs 45–90 and 320–340, dependencies.rs
+  5665–5685, daemon/runtime.rs 2400–2415.
+
+  Re-checked at f358c1fb7f: still present. The daemon's REST =recordings_dir= is set at runtime.rs:2440.
+
+* Suggested direction
+  Amend the spec's "Bounded" bullet: "at most a quarter of the process's open-file soft limit, between 64
+  (`MAX_CACHED_WRITERS`) and 1024 (`MAX_HUB_CACHED_WRITERS`); the recording aggregator's registry keeps 64". If the
+  per-user daemon is meant to keep 64, gate the cap on the hub role instead.
+
+* Related
+  milestones/2026-11-24-Hub-Hot-Path-Performance.milestones.org HHP-M5 (I5).
+
+* Confirmation
+  Not yet confirmed. Unit test exists in spirit: assert `writer_cap_for_nofile(1 << 20) == 1024` and
+  `writer_cap_for_nofile(256) == 64` (exact). For the daemon: start a daemon with soft NOFILE 65536 and assert its
+  REST registry's cap is 1024 (needs an accessor). Spec change otherwise.

@@ -189,7 +189,6 @@ pub struct DeliveryPlanner<'a> {
     keyed_files: Vec<super::keyed_files::KeyedFile>,
     system_prompt: Vec<String>,
     first_turn: Vec<String>,
-    session_preamble_file: Option<PathBuf>,
     named_launch_dirs: BTreeSet<&'static str>,
     exclude_entries: BTreeSet<String>,
     git: Option<GitWorkspace>,
@@ -211,7 +210,6 @@ impl<'a> DeliveryPlanner<'a> {
             keyed_files: Vec::new(),
             system_prompt: Vec::new(),
             first_turn: Vec::new(),
-            session_preamble_file: None,
             named_launch_dirs: BTreeSet::new(),
             exclude_entries: BTreeSet::new(),
             git: None,
@@ -400,14 +398,6 @@ impl<'a> DeliveryPlanner<'a> {
         true
     }
 
-    /// Record that the launch's session preamble
-    /// ([`super::LaunchFacts::session_preamble`]) travels in the planned
-    /// instruction file at `path`, so the launch leaves it out of the first
-    /// user turn.
-    pub fn set_session_preamble_file(&mut self, path: PathBuf) {
-        self.session_preamble_file = Some(path);
-    }
-
     /// Withdraw a file placed earlier in this plan (an artifact that turned
     /// out to be unusable once a later artifact it depends on could not be
     /// placed). Its launch arguments stay: they name a directory that may
@@ -488,7 +478,6 @@ impl<'a> DeliveryPlanner<'a> {
             keyed_files: self.keyed_files,
             system_prompt: join(self.system_prompt),
             first_turn: join(self.first_turn),
-            session_preamble_file: self.session_preamble_file,
             exclude_file,
             exclude_entries: self.exclude_entries.into_iter().collect(),
             permissions: self.permissions,
@@ -516,11 +505,6 @@ pub struct DeliveryPlan {
     pub system_prompt: Option<String>,
     /// Text prepended to the launch's initial user turn.
     pub first_turn: Option<String>,
-    /// The planned instruction file that carries the launch's session
-    /// preamble ([`super::LaunchFacts::session_preamble`]); `None` when the
-    /// preamble stays in front of the first user turn (no preamble, or no
-    /// instruction file this launch can use).
-    pub session_preamble_file: Option<PathBuf>,
     /// The repository's `info/exclude` file, when rule 3 placed anything.
     pub exclude_file: Option<PathBuf>,
     /// The workspace paths excluded for the session (`/`-rooted gitignore

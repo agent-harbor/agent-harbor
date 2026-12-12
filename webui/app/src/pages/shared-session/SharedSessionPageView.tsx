@@ -10,6 +10,8 @@
 
 import { Show, type JSX } from 'solid-js';
 
+import { format, t } from '@agent-harbor/webui-shared/l10n';
+
 import { SharedSessionView } from '../../components/task-details/SharedSessionView';
 import type { SharedSessionPageVM } from './shared-session-page-vm';
 
@@ -21,7 +23,7 @@ export function SharedSessionPageView(props: { vm: SharedSessionPageVM }): JSX.E
         when={vm().sessionId()}
         fallback={
           <div class="p-6 text-sm text-muted" data-testid="shared-session-missing">
-            This share link is missing a session id.
+            {format(t`This share link is missing a session id.`)}
           </div>
         }
       >

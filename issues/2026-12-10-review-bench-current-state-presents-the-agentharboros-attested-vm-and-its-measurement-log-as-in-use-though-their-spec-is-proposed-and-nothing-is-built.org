@@ -1,0 +1,65 @@
+#+TITLE: Review-bench's current-state page presents the AgentHarborOS attested VM and its measurement log as in use, though their spec is proposed and nothing is built
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: specs only (no AgentHarborOS attestation code in crates/)
+  :spec: specs/Review-Bench/Current-State.md § Attested, untampered software already has a mechanism; specs/Sensitive-Store-Key-Custody.md (status); RVB-AREQ15; specs/Review-Bench/Leaderboards.md
+  :kind: contradiction
+  :severity: medium
+  :source: audit-ah-rb, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  Current-State.md:82-87, the page that "records what exists today", says:
+  "Attested, untampered software already has a mechanism. AgentHarborOS runs as
+  a confidential VM on a byte-reproducible image, and its accepted measurements
+  are published in an append-only log … It is used today for key custody, not
+  for contributing measurements."
+
+* Expected
+
+  The page it cites, Sensitive-Store-Key-Custody.md, is "☐ Proposed
+  (2026-10-20), research-heavy. Requirements are =[status:proposed]=" (:5-6),
+  and says "Today the answer is 'the OS store…'" (:13-15). Its open questions
+  still include which transparency log to use. Nothing under crates/ implements
+  a confidential-VM holder: =rg -i 'sev-snp|tdx|confidential.vm' crates/= finds
+  no attestation code. Inference-Node.md lists the AgentHarborOS work as
+  "(proposed)" in the platform repository.
+
+  Leaderboards.md:66-68 repeats the claim: the platform verifies a
+  contribution "against a measurement published in the append-only log that
+  AgentHarborOS already uses".
+
+  RVB-AREQ15 makes attested TEE contributions the global board's only source,
+  and calls it a non-negotiable constraint. It therefore rests on a mechanism
+  the current-state page wrongly reports as existing. The bullet should say the
+  mechanism is proposed, and the global board's status should depend on it.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run. The specifications were
+  read and crates/ searched with =rg=.
+
+  At agents 3ea0520f05:
+  - specs/Review-Bench/Current-State.md:82-87; specs/Review-Bench/Leaderboards.md:66-68.
+  - specs/Sensitive-Store-Key-Custody.md:5-6, :13-15.
+  - specs/Inference-Node.md:45 (AgentHarborOS privacy-preserving inference "(proposed)").
+  - The proposed status already applied at f45de8c4fb (2026-10-23), the commit that wrote the bullet.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  =rg -n 'Status' specs/Sensitive-Store-Key-Custody.md= shows ☐ Proposed. =rg -il
+  'snp|tdx|attestation' crates/= has no confidential-VM key holder or
+  measurement log. A spec lint idea: any "today"/"already" claim in a
+  Current-State page that links to a page whose status is Proposed or Planned
+  is flagged.

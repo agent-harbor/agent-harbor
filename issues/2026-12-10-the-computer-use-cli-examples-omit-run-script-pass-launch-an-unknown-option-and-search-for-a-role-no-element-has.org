@@ -1,0 +1,111 @@
+#+TITLE: Computer-Use.md's CLI examples run scripts without run-script, pass launch an option it does not have, and search for a role no element has
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f
+  :area: specs/Computer-Use/Computer-Use.md (§ CLI Interface, § Convenience Subcommands), crates/ah-cli/src/use_cmd/desktop/mod.rs (=DesktopArgs=, =DesktopCommands=), crates/ah-cli/src/use_cmd/desktop/script_runner.rs (=RunScriptArgs=), crates/ah-cli/src/use_cmd/desktop/convenience.rs (=LaunchArgs=), crates/ah-cli/src/use_cmd/desktop/elements.rs (=ElementFilter::matches=), crates/ah-cli/src/browser.rs (=BrowserArgs=)
+  :spec: specs/Computer-Use/Computer-Use.md § CLI Interface (lines 85-106), § Convenience Subcommands (lines 204-234); specs/Browser-Automation/Browser-Command.md (line 244)
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-sac, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  Four of the command lines Computer-Use.md gives as the CLI do not do what it says:
+
+  - Scripts. =DesktopArgs= has a required =subcommand: DesktopCommands=, and no variant takes a
+    script path; a script runs through =ah desktop run-script [SCRIPT_PATH]= (=RunScriptArgs=,
+    which reads standard input when the path is omitted). So =ah desktop path/to/script.ts= is
+    an unrecognised subcommand, and =echo 'await desktop.getTree()' | ah desktop= stops with the
+    missing-subcommand usage error. =ah browser path/to/browser-script.ts= is refused the same
+    way: =BrowserArgs= also requires a subcommand, and scripts are =ah browser run-script=.
+  - =ah desktop launch "firefox" --wait-for-window=. =LaunchArgs= has =command=, a trailing
+    =args= list (=trailing_var_arg= without =allow_hyphen_values=), =--timeout= (default 15),
+    =--json=, =--session=, =--new= and =--endpoint=. There is no =--wait-for-window=, and clap
+    does not start the trailing list on a token that looks like a flag, so the line is a usage
+    error. Waiting for the window is what =launch= always does, up to =--timeout=.
+  - =ah desktop find --role button --name "Save"=. Roles match exactly (ignoring case) against
+    Agent Harbor's AT-SPI role names: =ElementFilter::matches= uses =eq_ignore_ascii_case=, and
+    on the GuiAssert substrate =find_by_ah_role= maps the contract role =button= to
+    =push button= and then filters on the name asked for. A button's role is =push button=, so
+    the example finds nothing on either substrate. The Linux parity suite asserts exactly this
+    as a negative control: "find --role button (GuiAssert's spelling) finds none of them".
+  - "These are syntactic sugar — each maps to a pre-packaged script executed through the
+    general =ah desktop= interface." Each convenience verb is a native subcommand with its own
+    =Args= and =run=. No pre-packaged scripts exist.
+
+  Browser-Command.md says "Script execution follows the same lifecycle as
+  [=ah desktop run-script=](../Computer-Use/Computer-Use.md#cli-interface)", but the section it
+  links to never names =run-script=.
+
+* Expected
+
+  Computer-Use.md § CLI Interface: "The primary CLI commands are =ah desktop= and =ah browser=,
+  which accept automation scripts", followed by =ah desktop path/to/script.ts=,
+  =echo 'await desktop.getTree()' | ah desktop= and =ah browser path/to/browser-script.ts=.
+  § Convenience Subcommands lists =ah desktop find --role button --name "Save"= and
+  =ah desktop launch "firefox" --wait-for-window=. The same document says, in § macOS specifics,
+  that roles use "the AT-SPI vocabulary used throughout this document (=AXButton= → =push button=
+  ...)".
+
+  The command lines in a spec's CLI examples should parse, and a search example should be
+  able to find something. Not specified which side moves. Proposed: the document changes, because
+  =run-script= is what GuiAssert-Substrate.md (lines 182, 345) and Browser-Command.md already
+  name.
+
+* Evidence
+
+  Found by reading code at 3ea0520f; nothing was run.
+
+  At agents 3ea0520f, inferred from reading; nothing was run:
+  - =specs/Computer-Use/Computer-Use.md=: lines 87-106 (CLI Interface), 211 (=find --role
+    button=), 230 (=launch ... --wait-for-window=), 234 (pre-packaged scripts), 448 (AT-SPI role
+    vocabulary).
+  - =crates/ah-cli/src/use_cmd/desktop/mod.rs=: lines 70-81 (=DesktopArgs=, the required
+    =subcommand= at 80), 84-181 (=DesktopCommands=, =RunScript= at 119).
+  - =crates/ah-cli/src/use_cmd/desktop/script_runner.rs=: lines 21-43 (=RunScriptArgs=,
+    =script_path= "read from stdin if omitted").
+  - =crates/ah-cli/src/browser.rs=: lines 124-139 (=BrowserArgs=, =BrowserCommands::RunScript=).
+  - =crates/ah-cli/src/use_cmd/desktop/convenience.rs=: lines 27-54 (=LaunchArgs=).
+  - clap_builder 4.6 =Arg::trailing_var_arg= documentation: a trailing var-arg starts on an
+    unknown flag only with =allow_hyphen_values=.
+  - =crates/ah-cli/src/use_cmd/desktop/elements.rs=: lines 175-178 (=ElementFilter::matches=,
+    role comparison).
+  - =crates/ah-cli/src/use_cmd/desktop/substrate.rs=: lines 565-592 (=find_by_ah_role=);
+    =crates/ah-desktop-guiassert/src/mapping.rs=: line 42 (=("button", "push button")=).
+  - =tests/computer-use/parity_linux_guiassert_substrate.sh=: lines 415-422 (=--role "push
+    button"= finds the buttons, =--role button= finds none, as a negative control).
+  - =specs/Browser-Automation/Browser-Command.md=: line 244.
+
+* Suggested direction
+
+  Rewrite § CLI Interface around =ah desktop run-script [SCRIPT]= (standard input when omitted)
+  and =ah browser run-script=, use =--role "push button"= in the find example and name the role
+  vocabulary there, drop =--wait-for-window= (or add it as a no-op alias of the default wait),
+  and replace the "pre-packaged script" sentence. The executor-targeting lines (=--executor=,
+  =--os=, =--label=) are planned work (M6.a) and are not part of this issue.
+
+* Related
+
+  - =issues/2026-12-10-the-ah-desktop-synopsis-gives-wrong-arguments-and-lists-commands-and-options-that-do-not-exist.org=
+    (audit area ah-cli-a, filed from another checkout): the same kind of defect in
+    specs/CLI/desktop.md's synopsis, a different document.
+  - =issues/2026-12-10-the-agent-cookbook-passes-coordinate-arrays-and-wildcard-names-that-the-desktop-tools-do-not-accept.org=:
+    name matching semantics.
+  - milestones/Computer-Use/Computer-Use.milestones.org M6.a (=--executor= / =--os= / label
+    targeting, planned).
+
+* Confirmation
+
+  Not yet confirmed. A doc check in ah-cli (beside =tests/cli_doc_flag_parity.rs=): extract each
+  =ah desktop ...= and =ah browser ...= line from the bash blocks of Computer-Use.md § CLI
+  Interface and § Convenience Subcommands, strip the =ah= and shell parts, and parse each with
+  the CLI's =try_parse_from=. Today =desktop path/to/script.ts=, =desktop= (no subcommand),
+  =browser path/to/browser-script.ts= and =desktop launch firefox --wait-for-window= fail with
+  clap errors. A second, live check on the Linux GTK fixture (the =find= e2e script's session):
+  =ah desktop find --role button --name Login --json= prints =[]=. Negative controls:
+  =desktop run-script path/to/script.ts= and =desktop launch firefox= parse, and
+  =find --role "push button" --name Login --json= returns the Login button.

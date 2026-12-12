@@ -1,0 +1,53 @@
+#+TITLE: The capture drops the WebSocket subprotocol the upstream selected
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :recorded: 2026-12-09
+  :resolved: 2026-12-09
+  :observed_in: agent-harbor =agents= at =b7d1acbfa4d2= (SAC-M8 stand-in matrix on arch, Amp 0.0.1794369644)
+  :area: =crates/llm-api-proxy/src/mitm.rs= (=proxy_http11_websocket=)
+  :END:
+
+* Observed
+
+  =ah amp --non-interactive …= under transparent capture, routed to the
+  =llm-api-proxy test-server= stand-in, exited 1 with "Error: WebSocket
+  connection failed. Check your connection or proxy settings and retry."
+  The capture shows Amp's thread socket upgrade
+  (=GET /actors/gateway/threadActor/websocket/…=, =Sec-WebSocket-Protocol:
+  rivet, rivet_encoding.bare, …=) answered =101 Switching Protocols= with no
+  =Sec-WebSocket-Protocol= header, although the upstream had selected =rivet=
+  (Amp reaches the same server without the capture, as the native-TUI matrix
+  drives it). Amp's WebSocket client refuses an answer that selects none of
+  the subprotocols it offered.
+
+* Expected
+
+  The capture relays a WebSocket upgrade transparently
+  (=specs/LLM-Request-Capture.md=, Transparent interpose/MITM path): the
+  agent's handshake must succeed whenever its upstream's does. RFC 6455
+  (§ 4.1, § 11.3.4) has the server's 101 name the subprotocol it selected,
+  and a client that offered some may fail the connection otherwise.
+
+* Notes
+
+  - =proxy_http11_websocket= builds its own 101 to the agent with
+    tungstenite's =create_response= from the agent's request alone, after it
+    has opened the upstream socket; the upstream's answer headers were read
+    (account-limit headers) but none was copied to the agent.
+  - Any agent whose provider socket names a subprotocol is affected, Amp's
+    production thread socket on =ampcode.com= included.
+
+* Resolution (2026-12-09, SAC-M8)
+
+  =proxy_http11_websocket= copies the upstream's =Sec-WebSocket-Protocol= into
+  the 101 it answers the agent with (=copy_selected_websocket_subprotocol=),
+  only when it is one of the subprotocols the agent offered (RFC 6455
+  § 4.2.2); anything else is left out, so the agent fails the handshake
+  rather than speak a subprotocol it never asked for.
+  Regression tests: =mitm::tests::a_websocket_upgrade_carries_the_upstream_subprotocol=
+  (a tungstenite client offering =rivet, rivet_encoding.bare= upgrades through
+  the relay to an upstream that selects =rivet=; it fails without the copy)
+  and =mitm::tests::only_an_offered_websocket_subprotocol_is_echoed=.
+  =specs/LLM-Request-Capture.md= step 4 states it (pending approval).

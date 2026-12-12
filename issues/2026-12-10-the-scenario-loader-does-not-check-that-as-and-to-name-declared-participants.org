@@ -1,0 +1,42 @@
+#+TITLE: The scenario loader does not check that as: and to: name declared participants
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-scenario-format/src/loader.rs (Scenario::from_file_with_symbols, validate_timeline)
+  :spec: =specs/Scenario-Format.md= "Declaring participants (top-level participants)"
+  :severity: low
+  :kind: gap
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+  =Scenario::from_file_with_symbols=
+  (=crates/ah-scenario-format/src/loader.rs:149-171@421bab188b=) runs
+  =validate_timeline= and =validate_acp_requirements_with_base=. Neither reads
+  =scenario.participants=. Nothing in =crates/ah-scenario-format/src= compares
+  an event's =as= (=UserInputEntry.as_actor=, =model.rs:2149=, and the
+  share/suggest/message events) or =to= with the roster. The field doc says
+  "Must match a =participants= roster entry", but nothing enforces it.
+
+* Expected
+  specs/Scenario-Format.md:959-960@421bab188b: "Any participant referenced by
+  =as:= or =to:= in the timeline MUST be declared here."
+
+* Evidence
+  Read at agents 421bab188b; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading.
+
+* Related
+  None found. Searched issues/ for "participants", "as:".
+
+* Confirmation
+  Not yet confirmed. A loader test in =crates/ah-scenario-format=: load a
+  scenario with =participants: [{id:
+  alice, kind: owner}]= and =userInputs: [{relativeTime: 0, input: hi, as:
+  bbo}]=. Expected: a load error naming =bbo=. Actual (inferred): it loads,
+  and the typo surfaces later, if at all, inside a harness. Control: the
+  same scenario with =as: alice= loads today and must keep loading.

@@ -1,0 +1,296 @@
+# Gates on the `agents` Branch
+
+What the git hooks of this repository run before a commit and before a push
+that lands on `agents`, and what they leave to the landing queue and to the
+promotion of `agents` to `dev`. The hooks are declared in
+`.pre-commit-config.yaml` and run by prek; how they are installed and how to
+fix a failure is in
+[docs/contributors/how-to-fix-pre-commit-issues.md](../docs/contributors/how-to-fix-pre-commit-issues.md).
+The landing procedure is in [AGENTS.md](../AGENTS.md) § "Landing on `agents`".
+
+The org-wide rules this applies are metacraft-dev-guidelines
+`policies/branching-policy.md` (§ "`agents` Has No CI: Local Gates Only") and
+`policies/agents-landing-queue.md`. codetracer-pm records the same decision
+for the CodeTracer repositories in `spec/Working-with-the-CodeTracer-Repos.md`
+(WCR-AREQ1, "The gates on `agents` are light").
+
+## Authoritative Requirements
+
+IDs in this document use the namespace `AGG` (`agents` Gates).
+
+### AGG-AREQ1: The gates on `agents` are light
+
+> **Status:** Approved by the operator, 2026-12-09 (relayed by
+> agent-upgrades).
+
+The operator decided this on 2026-12-09, in the main-manager session:
+
+> "Per out [our] branching policy, the gates on the agents branch should be
+> designed to be as lightweight as possible. In repos with high contention,
+> we use a landing queue (the new test-certificates-landing-queue)."
+>
+> "I'm also pointing out that 2h gate on the agents branch is potentially
+> not appropriate."
+
+- **Outcome.** A commit, or a push of a branch to be landed on `agents`,
+  finishes the checks it runs on the developer's host within a few minutes on
+  a warm checkout of a loaded host, and within the time of a scoped build on
+  a cold one. The local gate runs fast, path-scoped checks of the change being
+  pushed: formatting, lint of the packages it touches, spec and link checks,
+  lock-file consistency. Whole-workspace builds and lints, Nix builds of
+  checks, and long test suites run in the landing queue's gate or at the
+  promotion of `agents` to `dev`, never as a precondition of a push of a
+  registered branch.
+- **Rationale.** agent-harbor's `agents` is a high-contention branch: it took
+  170 landings between 2026-12-06 and 2026-12-09. A gate slower than the time
+  between landings lets nothing land, since every push the remote
+  moved past reruns it, and a heavy gate run by every session at once
+  exhausts the shared hosts. The landing queue runs the heavy checks once per
+  batch on its gate host, which is the point of having one.
+- **Observation.** The measured cost of each hook, per trigger, is in
+  [Measured cost of the hooks](#measured-cost-of-the-hooks); a hook that runs
+  a build or a whole-workspace lint on a push of a registered branch violates
+  this requirement.
+
+### AGG-AREQ2: A push is judged by its own change
+
+The paths a pre-push hook reads as "what this push changes" are those the
+pushed commit changes relative to its merge base with the `agents` branch of
+the remote being pushed to, intersected with those prek reports for the push
+(`PRE_COMMIT_FROM_REF...PRE_COMMIT_TO_REF`). A change the push carries only
+because the branch merged `agents` (rule R2 of the landing queue) was gated
+when it landed, and does not trigger a check again. In particular, a push
+whose own change touches only documentation, specs, issues or milestone files
+runs no build and no lint of Rust code.
+
+- **Rationale.** After a landing, rule R2 has the session merge
+  `origin/agents` into its branch, so the next push of that branch carries
+  every change that landed since its last push. A path filter applied to that
+  range fires on changes that are not the session's: on 2026-12-09 a
+  documentation-only push from a session on nixos-ci-bare-003 matched the
+  `sandbox-crates-musl` trigger through the `Cargo.lock` and crate changes it
+  had merged, and its Nix build (the workspace's dependency graph for the
+  musl target, and a hermetic WebUI build with its Yarn install) took the
+  host's free disk from 32 GB to 20 GB at about 4 GB a minute.
+- **Observation.** `scripts/test_light_gate.py`: a registered branch that
+  merged a sandbox-crate change from `agents` and pushes a docs-only commit
+  runs neither the musl build nor the whole-workspace lint, and an
+  unregistered push of the same shape runs neither; the same pushes changing
+  a sandbox crate themselves run them when unregistered.
+
+### AGG-AREQ3: What the local gate runs, and what it leaves to the queue
+
+| Where                                                         | Checks                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| ------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Pre-commit (every commit)                                     | Formatting (rustfmt, prettier, nixfmt, shfmt, taplo), Markdown lint and spelling, license headers, hygiene checks (large files, CRLF, merge markers, path lengths), lock consistency (`cargo-lock-is-locked`, `cargo-sort`, WebUI dependency fingerprint, platform pin), milestone lint, clippy of the packages the commit touches and their dependents, and the unit tests of a hook script when that script changes. |
+| Pre-push, every branch                                        | The checks of a pushed range that take seconds: the remote tip is current, the landing-queue registration, large files and CRLF over the pushed range, the platform pin, the WebUI dependency pin (a Nix evaluation, no build), migration release tags.                                                                                                                                                                |
+| Pre-push, unregistered branch or direct push to `agents`      | Also the whole-workspace clippy lint and the `sandbox-crates-musl` Nix check, each only when the push's own change (AGG-AREQ2) reaches what it checks. These pushes have no other gate before `agents`.                                                                                                                                                                                                                |
+| Landing queue gate (its push of the merged batch to `agents`) | Everything above, over the batch: the whole-workspace lint and the musl check run here once per batch.                                                                                                                                                                                                                                                                                                                 |
+| Promotion of `agents` to `dev`                                | The complete test suites (`just test-rust`, `just test-all`).                                                                                                                                                                                                                                                                                                                                                          |
+
+A new pre-push hook that builds, lints the whole workspace or runs a test
+suite skips a push of a registered branch, as `clippy-workspace` and
+`sandbox-crates-musl` do, and states its measured cost where it is declared.
+
+## Measured cost of the hooks
+
+Measured on nixos-ci-bare-001 (32 threads, 62 GB, load average about 20) on
+2026-12-09, at `agents` 70c8ada25b, with each hook run in a transient systemd
+scope: wall time, peak memory of the scope, and the drop in free disk. The
+incident range is a docs-only commit pushed over a branch tip of 184a0e87d6,
+the `agents` of the previous morning: the range carries 567 files merged from
+`agents`.
+
+| Trigger                                                                          | Hooks that run                                                                                                                                                           | Wall                                                                                                        | Peak memory  | Disk                                                           |
+| -------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------- | ------------ | -------------------------------------------------------------- |
+| Entering the dev shell, once per hook run started outside it                     |                                                                                                                                                                          | 21 s                                                                                                        |              |                                                                |
+| Commit of one Markdown file                                                      | 13 pre-commit hooks                                                                                                                                                      | 6 s                                                                                                         | 1.0 GB       | 0                                                              |
+| Push of that commit over its own range                                           | 11 pre-push hooks; `clippy-workspace` decides to lint nothing                                                                                                            | 10 s (6.3 s of it the clippy decision)                                                                      | 0.2 GB       | 0                                                              |
+| Push over the incident range, without the two hooks below                        | 11 pre-push hooks                                                                                                                                                        | 1.5 s                                                                                                       | 0.3 GB       | 0                                                              |
+| The same push: `sandbox-crates-musl`, before AGG-AREQ2                           | Nix build of the check: 5 derivations, among them the hermetic WebUI build (Yarn install, Vite) and a non-incremental musl compile of the check's whole dependency graph | not admitted by RunQuota within 60 min on bare-001                                                          |              | about 4 GB a minute on nixos-ci-bare-003 (32 GB to 20 GB free) |
+| The same push: `clippy-workspace`, unregistered, before AGG-AREQ2                | whole-workspace lint                                                                                                                                                     | 582 s on a warm target directory, up to about 30 min on a loaded host (`scripts/hooks/clippy-push-gate.py`) |              |                                                                |
+| The same push, after AGG-AREQ2                                                   | both hooks decide to do nothing                                                                                                                                          | under 1 s each                                                                                              |              | 0                                                              |
+| Commit of `.pre-commit-config.yaml`                                              | every `verify-*` hook suite                                                                                                                                              | about 20 min                                                                                                |              |                                                                |
+| The landing queue's gate on nixos-ci-bare-004, 170 landings, 2026-12-06 to 12-09 | full pre-push gate over the merged batch                                                                                                                                 | median 8.8 min, 90th percentile 12.3 min, longest 16.6 min                                                  | 14 GiB lease |                                                                |
+
+The musl check was rebuilt on almost every triggered push: its Nix source was
+the whole Rust workspace and the WebUI bundle (`rustWorkspaceSource`,
+nix/packages.nix), so any crate or WebUI change that landed on `agents` gave
+it a new derivation. Its source is now the workspace without the bundle
+(`rustWorkspaceSourceWithoutWebui`), since none of its crates embeds it.
+Measured on gpu-server-001 on 2026-12-09 (load about 45), one build at a time,
+the check alone:
+
+| Build of `sandbox-crates-musl`              | With the WebUI bundle (8f44adc65e)                                      | Without it       |
+| ------------------------------------------- | ----------------------------------------------------------------------- | ---------------- |
+| Cold (derivations built)                    | 1189 s (6, among them the WebUI's three and the cargo vendor directory) | 747 s (1)        |
+| Peak memory of all Nix builders on the host | 16.3 GB                                                                 | 11.1 GB          |
+| Free disk lost during the build             | 13 GB                                                                   | 8 GB             |
+| Warm (nothing to build)                     | 30 s                                                                    | 22 s             |
+| After a WebUI-only change                   | 4 derivations rebuilt, the check among them                             | nothing to build |
+
+The builders' memory includes other sessions' builds on the host.
+
+## The landing queue's trust boundary
+
+> **Status:** ☐ Proposed (2026-12-11; audit-mgr #491/#492/#493). This part
+> works with today's gate host and unit; the gate's isolation from the
+> queue's credentials (#491) needs operator infrastructure and is not in it.
+
+Serves: [AGG-AREQ3](#agg-areq3-what-the-local-gate-runs-and-what-it-leaves-to-the-queue)
+(the queue's gate is the batch's gate, and nothing lands that it did not
+pass).
+
+> **Decision Needed:** no authoritative requirement states the security
+> outcome this design serves ("nothing lands that a reviewer did not bind,
+> and the queue lands only what it merged"). It is proposed to the developer
+> as an areq, not added here.
+
+### A registration binds a reviewed sha
+
+The review is the control that keeps a hostile change off `agents`; the gate
+checks correctness, and a candidate's own hooks run inside it.
+
+A registration names its registrant (`registered_as`: `register --as
+<handle>`, by default its manager, else its session) and one reviewed
+commit: `reviewed_sha`, `reviewed_by`, `reviewed_at`, `review_expires` and
+who recorded it (`review_recorded_by`, `$USER@host`). After reviewing the
+pushed tip, a reviewer runs
+
+    python3 scripts/land_queue.py review --branch <b> --sha <full sha> --reviewer <their handle> [--expires-in-hours N]
+
+as a step separate from `register`. The reviewer's handle is none of the
+registered session, its manager and its registrant (compared without case
+or surrounding space): another manager, or landing-mgr, reviews. Handles
+are letters, digits and `._@:-`, at most 128 characters. `$USER@host` is no
+principal (every session on a host shares it) and is only recorded. A
+review holds for 24 h by default and 72 h at most, and is dated now: one
+dated more than 10 minutes ahead of the queue's clock is refused. The queue lands a branch only when its tip is exactly the reviewed
+sha, the review has not expired, and the record keeps these rules (it is
+checked again on what the store holds, since any store writer could write
+it by hand); any other tip waits, neither merged nor bounced. Its session
+(and manager) is told once per tip, until the notice is delivered, with the
+command to run, and
+`land-status` lists it as "waiting for a review". The registration is read
+again just before each push, after a lost race and in a split batch: a
+review revoked meanwhile, a takeover, or a closed or expired registration
+takes the candidate out, and the rest land without it. Review is required by
+default; `run --no-require-review` turns it off for the transition, and the
+queue logs it at start and `land-status` shows "REVIEW NOT REQUIRED":
+unbound registered tips land without a review; a binding still guards.
+In that mode a registration with no binding lands its tip as before, but a
+binding is still a guard: where a reviewer bound sha X, only X lands, and
+any other tip waits exactly as an unreviewed tip does when review is
+required (told once, listed as "waiting for a review", neither merged nor
+bounced). A binding guards even after its review expired, and X itself
+still lands then: the expiry matters only when review is required, and
+`land-status` shows such a binding as "expired, still guarding". A
+re-registration that drops the review (a takeover, a re-activation after
+`close` or an expiry, a change of manager or registrant) keeps its binding
+as a guard (`kept_binding_sha`, `kept_binding_by`, `kept_binding_at`): while
+review is not required only that sha lands until a new `review` binds one,
+which clears the guard, and `register`, `land-status` and `registrations`
+print "kept binding <sha> by <reviewer>: only it lands until a new review".
+With review required the kept guard changes nothing. Both the round's
+collection and the re-check before each push apply this rule, by exact sha.
+For a registration with no binding and no kept one, `register` and `land-status` read the
+mode from the queue's lease: with `review=off` they say "review not required
+until 2027-01-08; a binding, if made, restricts landing to its sha" (the
+date is `TRANSITION_ENDS` in `scripts/land_queue.py`, the day the unit drops
+the flag); with a lease that requires reviews, "nothing lands until a
+reviewer binds a sha"; with no readable lease, "no review bound: lands only
+once a reviewer binds a sha while the queue requires reviews (land-status
+shows the mode)".
+Deploying it: every existing registration has no review, so nothing lands
+until a reviewer binds one per branch (`registrations --stale` lists them).
+A registration of another session's active branch, or one that replaces its
+manager, is refused unless `--takeover` is given, which records
+`taken_over_from`, `taken_over_by` and `taken_over_at`; a takeover,
+a re-activation and any change of manager or registrant drop the review. Every write to a
+registration reads it inside the record store's compare-and-swap. A review
+covers a submodule's pin only as tree content: the pointer, not the commits
+it names.
+
+A record whose fields have the wrong type or form (a branch that is a
+number, a reviewed sha that is not a commit id, an unparseable time, a
+protected name) is skipped: the queue tells the operator once, the other
+branches land, and `registrations` and `land-status` list it as invalid. An
+exception no round expects is alerted once and ends the process, which the
+unit restarts.
+
+The record store's credential is shared, so every name in these records is
+what its writer says: the separation of reviewer and registrant is
+advisory until registrations and reviews are signed per session
+(`issues/2026-12-11-landing-queue-registrations-and-reviews-are-signed-by-a-shared-credential.org`).
+
+`land_queue.py registrations` lists the active registrations, their last
+known tip (from the queue's state, or `--ls-remote`), their review and the
+invalid records, reading only; `--stale` keeps those without a reviewed sha, past their
+expiry, or whose tip moved off it; `--expire <b>...` and `--expire-stale
+--yes` set `state = "expired"` with `expired_by` and `expired_at`.
+
+### What the queue pushes
+
+Before each gate push the queue checks that the tip is exactly the base plus
+the merged snapshots: each merge's first parent is the previous merge (the
+first one's, the base), its second the candidate's reviewed sha, it has no
+other, and its tree is the one `git merge-tree` derives from those two from
+the object store alone, with its first parent's attributes (`--attr-source`).
+Otherwise nothing is pushed, the candidate whose merge differs bounces
+(`unverified-merge`), and the others are merged and gated again without it;
+the queue does not pause. A `merge-tree` that gives no verdict (an exit
+other than 0 or 1) is the queue's own error (`merge_tree_failed`): it pauses
+and alerts, and bounces no one. `run` refuses a git older than 2.40, whose
+`merge-tree` lacks `--attr-source`.
+
+It also checks that the push runs reprobuild's managed pre-push hook: the
+hook git resolves is `<git dir>/hooks/pre-push` (`core.hooksPath` unset or
+naming that directory, as git reads it in the push's own environment), a
+regular executable file with the dispatcher's marker, the files it runs
+(`pre-push.repro-managed`, `pre-push.repro-local`) regular files, and, when
+the operator pins one with `--managed-hook-sha256`, the digest of all three
+that `land_queue.py hook-digest --checkout <dir>` prints. Deploy
+precondition: `core.hooksPath` is unset for the queue's user on the gate
+host, in its global configuration too (home-manager's `programs.git`
+included); otherwise every gate push is refused (`managed_hook_unverified`). Otherwise nothing is pushed and the operator is alerted
+(`managed_hook_unverified`). Without a pin a change of the hook's hash is
+logged and counted (`landing_hook_changed_total`), since repro reinstalls
+the hook. This proves the gate's configuration, not that a hostile tree was
+gated: the candidate's own hooks run inside the managed one.
+
+### The queue's other inputs
+
+What a store writer or a candidate can put in front of the queue is read as
+data, never followed or obeyed:
+
+- The record store's refresh, the registration listing, a registration's
+  and a bounce's read, and the bounce and registration writes never go
+  through a symlink a store commit left. A
+  record that does not parse is skipped and the operator told once; it does
+  not stop the round (audit #502).
+- A lease heartbeat that is not a time no later than now plus the staleness
+  allowance (`inf`, far-future, not a number) is stale, and an unexpected
+  error in a round is logged, never a crash of the unit (#503).
+- A registered branch name is plain (`[A-Za-z0-9._/-]`), and the one line a
+  notice types into a pane has no control, escape or bidi characters (#505).
+- `agents`, `dev`, `main`, `master`, `stable`, `live` and `release/*`, in
+  any case, are never registered, the queue skips a record naming one, and
+  the push hooks gate them whatever the store says (#506).
+- In a store whose history ever set `mode = "queue"` (or `'queue'`), or a shallow clone
+  whose history cannot tell, a missing or unreadable setting is `queue`, not
+  `direct` (#507).
+- A submodule a candidate adds is fetched only from the URL the checkout's
+  configuration or the target's `.gitmodules` has for it, or one given with
+  `--submodule-url`; otherwise, or when no single `.gitmodules` entry names
+  its path, it bounces as `submodule-url` (#508).
+
+### What remains
+
+- The gate is still the pre-push hook of the queue's own push, from its merge
+  checkout, with the queue's environment and the App's token (#491), and the
+  unit still starts the queue's code from that checkout. Separating them
+  needs the operator infrastructure the isolation change depends on.
+- `repro workspace lock`, the lock records below a batch tip, runs in the
+  queue's context over the batch's `repro.nim` and `repro.lock`.
+- Hold refs are unauthenticated (#504); which pane a notice is typed into is
+  still the registrant's word (#505).

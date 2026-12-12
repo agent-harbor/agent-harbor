@@ -54,7 +54,9 @@
 #
 # Env:   AH (default: `ah` on PATH), LLM_API_PROXY (default: next to `ah`),
 #        CODEX / CLAUDE (default: on PATH), FIXTURE_SCRATCH (default: mktemp;
-#        kept afterwards for inspection), SKIP_RECORD=1 (re-export an
+#        kept afterwards for inspection; the agents' screens show the
+#        workspace path under it, so give a path that names no user),
+#        TMPDIR (the scratch sockets'; default /tmp), SKIP_RECORD=1 (re-export an
 #        existing FIXTURE_SCRATCH without recording again),
 #        WEBUI_RECORDING_OUT (the output directory of the one scenario named;
 #        default: target/webui-recordings/manual/<name>).
@@ -163,7 +165,9 @@ ENCLOSING_ENV=(AH_BIN AH_SESSION_ID AH_AGENT_LAUNCHED_BY AH_RECORDER_IPC_SOCKET
   AH_NIX_STORE_BIN AH_NIX_GC_ROOTS_DIR AH_CONTINUOUS_SNAPSHOTS
   AH_STATIC_SYSCALL_INTERCEPTION_METHOD AH_CLAUDE_BINARY AH_RUNNER_AGENT_FILE
   AH_SANDBOX_TOOLS_DIR AH_SAFETY_EXEC_VETO_SOCKET AH_NOTIFICATION_USAGE_TIMING
+  AH_NOTIFICATION_OVERLOAD_HOLD
   AH_NOTIFICATION_HOLD_REASON
+  AH_NOTIFICATION_LOGIN_REJECTED
   AH_THIRD_PARTY_GRANT AH_API_BASE_URL TMUX TMUX_PANE STY ZELLIJ ZELLIJ_SESSION_NAME
   OPENAI_BASE_URL OPENAI_API_BASE CODEX_API_BASE OPENAI_API_KEY CODEX_API_KEY
   ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL CLAUDE_CONFIG_DIR CODEX_HOME
@@ -282,7 +286,7 @@ record_one() {
   mock_port=$(wait_port "$mock_log" "listening on port")
 
   local sockdir
-  sockdir=$(mktemp -d /tmp/ahfx-XXXX) # a unix socket path must stay short
+  sockdir=$(mktemp -d "${TMPDIR:-/tmp}/ahfx-XXXX") # a unix socket path must stay short
   local sock="$sockdir/n.sock"
   "$LLM_API_PROXY" proxy --port 0 --api-key placeholder --notification-socket "$sock" \
     --record-llm-traffic-in-ahr --capture-all-llm-requests >"$proxy_log" 2>&1 &
@@ -385,6 +389,9 @@ export_one() {
   # The terminal's keyframes over the exported frames, for the stand-in's
   # scrub of the TUI view (TDP-AREQ7): built here, never when a story renders.
   "$KEYFRAMES" "$out/pty-sse.json" "$out/keyframes.json"
+  # The recording itself, which the TUI stories replay in the real viewer
+  # (WTA-AREQ15, scripts/capture-tui-stories.sh) without recording again.
+  cp "$dir/session.ahr" "$out/session.ahr"
 }
 
 # The keyframes builder (crates/ah-recorder/src/bin/ahr_keyframes.rs), the

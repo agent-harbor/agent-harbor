@@ -430,3 +430,76 @@ fn a_database_or_repository_pin_cannot_mask_a_host_key() {
         },
     );
 }
+
+/// `l10n.dir` is an `invocation` key that admits only the host's own files,
+/// so neither a workspace file nor a repository file can choose the catalogs
+/// Agent Harbor's interface is rendered from, while `locale` loads from every
+/// layer (`specs/Localization.md` § "Catalog providers selected at build
+/// time", `l10n.dir`).
+#[test]
+fn l10n_dir_comes_only_from_the_hosts_own_files() {
+    logged("l10n_dir_comes_only_from_the_hosts_own_files", |log| {
+        let untrusted = "locale = \"de\"\n[l10n]\ndir = \"/untrusted/l10n\"\n";
+        for (user, expected) in [
+            (
+                "[l10n]\ndir = \"/home/me/l10n\"\n",
+                Some(json!("/home/me/l10n")),
+            ),
+            ("", None),
+        ] {
+            for (label, revision, _tier) in revisions() {
+                let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+                let paths = paths_with(dir.path(), user, Some(untrusted));
+                let layer = workspace_file(dir.path(), untrusted, revision);
+                let resolved = load_all_with_workspace_file(
+                    &paths,
+                    None,
+                    &[],
+                    Some(&layer),
+                    FileLayerPolicy::RejectInvalid,
+                )
+                .map_err(|e| format!("{label}: {e:#}"))?;
+                log.line(format!("user {user:?}, {label}:\n{}", describe(&resolved)));
+                let got = value_at(&resolved.json, "l10n.dir");
+                if got != expected.as_ref() {
+                    return Err(format!(
+                        "{label}, user {user:?}: l10n.dir resolved to {got:?}, expected {expected:?}"
+                    ));
+                }
+                // Vacuity guard: the same files' `locale` does load (it is in
+                // the key's history from both layers), so the layers were read
+                // and only `l10n.dir` was refused. The final value may come
+                // from AH_LOCALE, which the test runner pins.
+                let locale_from = |scope: Scope| {
+                    resolved.provenance.changes.get("locale").is_some_and(|changes| {
+                        changes.iter().any(|(from, value)| *from == scope && *value == json!("de"))
+                    })
+                };
+                if !locale_from(Scope::WorkspaceFile) || !locale_from(Scope::Repo) {
+                    return Err(format!(
+                        "{label}: the untrusted layers' locale did not load"
+                    ));
+                }
+                if value_at(&resolved.json, "l10n")
+                    .is_some_and(|l| l.get("dir") == Some(&json!("/untrusted/l10n")))
+                {
+                    return Err(format!(
+                        "{label}: an untrusted l10n.dir reached the resolved config"
+                    ));
+                }
+                let refused: Vec<_> = resolved
+                    .provenance
+                    .scope_refusals
+                    .iter()
+                    .filter(|r| r.key == "l10n.dir")
+                    .collect();
+                if refused.len() != 2 {
+                    return Err(format!(
+                        "{label}: expected the workspace and repository l10n.dir refused, got {refused:?}"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    });
+}

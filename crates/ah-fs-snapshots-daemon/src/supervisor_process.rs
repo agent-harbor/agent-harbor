@@ -56,6 +56,158 @@ pub(crate) fn configure_owned_process(command: &mut Command) {
     command.as_std_mut().process_group(0);
 }
 
+/// Capabilities a transport keeps once it no longer runs as root.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RetainedCapabilities {
+    /// None: the transport is an ordinary process of the requesting user.
+    /// The interpose daemon runs this way; its branch view is then mounted
+    /// through `fusermount3`, which checks the mount point itself.
+    Nothing,
+    /// `CAP_SYS_ADMIN` alone, raised to the ambient set so it survives
+    /// `execve`. The FUSE host keeps it for `FUSE_DEV_IOC_BACKING_OPEN`.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    SysAdmin,
+}
+
+/// Whether a transport spawned for `uid` must leave the supervisor's root
+/// identity: when the supervisor runs as root and the requester does not.
+///
+/// A transport that kept root acted on paths its requester controls with
+/// root's authority: the interpose daemon chowned a snapshot export's
+/// symlinked entries to the requester (SEC-361;
+/// `specs/Sandboxing/Privileged-Daemon.md` § "Identity").
+pub(crate) fn drops_privileges(supervisor_euid: u32, uid: u32) -> bool {
+    supervisor_euid == 0 && uid != 0
+}
+
+/// Arrange for `command` to run as `uid:gid`, with `gid` as its only group
+/// (no supplementary groups from the user database: a group the requester
+/// has dropped is not handed back to it, `specs/Sandboxing/Privileged-Daemon.md`
+/// § "Identifying the principal") and only the capabilities `retained`
+/// names.
+///
+/// Call it only when [`drops_privileges`] says so: a non-root supervisor
+/// cannot change its groups (`setgroups` needs `CAP_SETGID`).
+///
+/// The child sets its groups (`setgroups([gid])`), then its gid, then its
+/// uid (`setgid` after `setuid` would fail). It reads no user database after
+/// the fork, so nothing in it can block on a lock another thread held. With [`RetainedCapabilities::Nothing`] it then
+/// checks that it cannot become root again, so a failed drop never reaches
+/// `execve` (CERT POS37-C).
+#[cfg(unix)]
+pub(crate) fn drop_privileges_before_exec(
+    command: &mut Command,
+    uid: u32,
+    gid: u32,
+    retained: RetainedCapabilities,
+) {
+    // SAFETY: the closure runs in the forked child before `execve` and calls
+    // only the identity and capability system calls below, which are
+    // async-signal-safe.
+    unsafe {
+        command.pre_exec(move || {
+            #[cfg(target_os = "linux")]
+            if retained == RetainedCapabilities::SysAdmin
+                && libc::prctl(libc::PR_SET_KEEPCAPS, 1, 0, 0, 0) != 0
+            {
+                // PR_SET_KEEPCAPS keeps the permitted set across setuid;
+                // without it a 0 → non-zero setuid clears every capability.
+                return Err(io::Error::last_os_error());
+            }
+            let groups = [gid as libc::gid_t];
+            if libc::setgroups(1, groups.as_ptr()) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::setgid(gid) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::setuid(uid) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            match retained {
+                RetainedCapabilities::Nothing => {
+                    if libc::setuid(0) == 0 || libc::geteuid() == 0 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "the transport could become root again after dropping privileges",
+                        ));
+                    }
+                }
+                RetainedCapabilities::SysAdmin => {
+                    #[cfg(target_os = "linux")]
+                    raise_ambient_sys_admin()?;
+                }
+            }
+            Ok(())
+        });
+    }
+}
+
+/// Keep `CAP_SYS_ADMIN` alone, in the ambient set, across `execve`.
+///
+/// After a 0 → non-zero setuid the kernel marks the process non-dumpable,
+/// and a non-dumpable process loses its ambient set on `execve`, so dumpable
+/// is restored first. Linux capability v3: 64 bits in two 32-bit words;
+/// `CAP_SYS_ADMIN` (21) is in the low one (capabilities(7)).
+#[cfg(target_os = "linux")]
+unsafe fn raise_ambient_sys_admin() -> io::Result<()> {
+    const CAP_SYS_ADMIN: u32 = 21;
+    const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+    #[repr(C)]
+    struct CapUserHeader {
+        version: u32,
+        pid: i32,
+    }
+    #[repr(C)]
+    struct CapUserData {
+        effective: u32,
+        permitted: u32,
+        inheritable: u32,
+    }
+    // SAFETY: plain system calls on this process with valid arguments.
+    unsafe {
+        if libc::prctl(libc::PR_SET_DUMPABLE, 1, 0, 0, 0) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let header = CapUserHeader {
+            version: LINUX_CAPABILITY_VERSION_3,
+            pid: 0,
+        };
+        let bit = 1u32 << CAP_SYS_ADMIN;
+        let data = [
+            CapUserData {
+                effective: bit,
+                permitted: bit,
+                inheritable: bit,
+            },
+            CapUserData {
+                effective: 0,
+                permitted: 0,
+                inheritable: 0,
+            },
+        ];
+        if libc::syscall(
+            libc::SYS_capset,
+            &header as *const CapUserHeader,
+            data.as_ptr(),
+        ) != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        if libc::prctl(
+            libc::PR_CAP_AMBIENT,
+            libc::PR_CAP_AMBIENT_RAISE,
+            CAP_SYS_ADMIN as libc::c_ulong,
+            0,
+            0,
+        ) != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 /// Retains the process-group identity after Tokio has reaped the direct child.
 ///
 /// `tokio::process::Child::id` becomes `None` after a successful wait, but a

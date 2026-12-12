@@ -13,7 +13,7 @@
 
 import { For, Show, createMemo, type JSX } from 'solid-js';
 
-import { normalizeCitations } from './citations.js';
+import { normalizeCitations, sourcesLabel } from './citations.js';
 
 /** A link into the app a turn carries (the fork that served it). */
 export interface AppLink {
@@ -45,7 +45,11 @@ export function CitationChips(props: CitationChipsProps): JSX.Element {
 
   return (
     <Show when={citations().length > 0 || links().length > 0}>
-      <ul class="mt-2 flex flex-wrap gap-1.5" aria-label="Sources" data-testid="citation-chips">
+      <ul
+        class="mt-2 flex flex-wrap gap-1.5"
+        aria-label={sourcesLabel()}
+        data-testid="citation-chips"
+      >
         <For each={citations()}>
           {citation => (
             <li class="min-w-0 max-w-full">
@@ -60,11 +64,17 @@ export function CitationChips(props: CitationChipsProps): JSX.Element {
                 data-testid="citation-chip"
               >
                 <Show when={citation.marker !== undefined}>
-                  <span class="font-mono text-muted">{citation.marker}</span>
+                  <span class="font-mono text-muted" dir="ltr">
+                    {citation.marker}
+                  </span>
                 </Show>
-                <span class="shrink-0 font-semibold">{citation.domain}</span>
+                <span class="shrink-0 font-semibold" dir="ltr">
+                  {citation.domain}
+                </span>
                 <Show when={citation.title}>
-                  <span class="truncate text-muted">{citation.title}</span>
+                  <span class="truncate text-muted" dir="auto">
+                    {citation.title}
+                  </span>
                 </Show>
               </a>
             </li>
@@ -74,7 +84,9 @@ export function CitationChips(props: CitationChipsProps): JSX.Element {
           {link => (
             <li class="min-w-0 max-w-full">
               <a href={link.href} title={link.title} class={CHIP} data-testid="app-link-chip">
-                <span class="truncate font-mono">{link.label}</span>
+                <span class="truncate font-mono" dir="ltr">
+                  {link.label}
+                </span>
               </a>
             </li>
           )}

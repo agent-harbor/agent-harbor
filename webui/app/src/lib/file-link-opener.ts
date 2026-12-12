@@ -18,6 +18,7 @@ import type {
   SessionFileMetadata,
   SessionFileQuery,
 } from '@agent-harbor/rest-client';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 import type { LinkTarget } from '@agent-harbor/webui-shared/lib/hit-test';
 import type { FilePreviewState } from '@agent-harbor/webui-shared/components/task-details/FileDiff';
 
@@ -105,7 +106,7 @@ export async function loadReadonlyFile(
     deps.setReadonly({
       path,
       ...withLine,
-      state: { loading: false, error: deps.describeError(error, 'Failed to load file') },
+      state: { loading: false, error: deps.describeError(error, format(t`Failed to load file`)) },
     });
   }
 }

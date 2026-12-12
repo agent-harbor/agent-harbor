@@ -1,0 +1,50 @@
+#+TITLE: =gpu-memory-budget-mib= is read as the foreign memory an engine's GPUs may hold, so the spec's example (23500 on a 24 GB card) tolerates 23.5 GB of foreign memory
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-inference-node/src/config.rs= (=EngineConfig::gpu_memory_budget_mib=), =crates/ah-inference-node/src/gpu.rs= (=check_engine_gpus=)
+  :severity: medium
+  :classification: DIFFERS
+  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :END:
+
+* Observed
+
+  =EngineConfig::gpu_memory_budget_mib= is documented as "The most foreign memory (MiB) its
+  GPUs may hold when it starts" (crates/ah-inference-node/src/config.rs:230-232@0abed1535a),
+  default 2048 (=default_foreign_gpu_mib=, :279-281); the NixOS option says the same
+  (nix/nixos-modules/ah-inference-node.nix:88-92). =check_engine_gpus= refuses only when
+  =foreign_mib > budget_mib= (crates/ah-inference-node/src/gpu.rs:272-273@0abed1535a). With
+  the spec's example value 23500 on a 24 GB card, the engine starts beside up to 23.5 GB of
+  another process's memory, and the foreign-holder guard never fires.
+
+* Expected
+
+  specs/Inference-Node.md:190@0abed1535a (IN-AREQ7): "Configuration assigns each engine a
+  GPU set and a memory budget ... an engine whose GPUs hold more foreign memory than its
+  budget allows does not start". The example configuration (§ Configuration, :329 and
+  :343-344) gives the LLM =gpus = [0, 1]= and =gpu-memory-budget-mib = 23500= on "one host
+  with two 24 GB cards" as "that deployment's choice" of memory budget: the engine's own
+  share of the card, leaving about 1 GB for anything else.
+
+* Evidence
+
+  Code reading at 0abed1535a, re-checked at 61eecd26de, unchanged (code read, not run). tests/node.rs
+  =a_foreign_holder_on_the_engines_gpu_keeps_it_waiting_and_is_named= uses budget 2048
+  only. Either compute the allowance as card total − budget, or rename the key (e.g.
+  =foreign-memory-max-mib=) and fix the example.
+
+* Related
+
+  - milestones/2026-11-27-Inference-Node.milestones.org IN1 (GPU plan deliverable, planned)
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it: a test in crates/ah-inference-node/tests/node.rs
+  with =gpu-memory-budget-mib = 23500= and a fixture card of 24576 MiB holding a 9000 MiB
+  foreign process, asserting that the engine does not start and the refusal names the
+  holder, as the spec expects. Today the code starts the engine. Control: the existing
+  =a_foreign_holder_on_the_engines_gpu_keeps_it_waiting_and_is_named= with budget 2048 keeps
+  the engine waiting and passes.

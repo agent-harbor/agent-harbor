@@ -1,0 +1,118 @@
+#+TITLE: Any organization member can register and refresh presence for any executor id through the REST heartbeat route
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ f358c1fb7f
+  :area: crates/ah-rest-server/src/handlers/executor_enrollment.rs, crates/ah-rest-server/src/server.rs, crates/ah-rest-server/src/executor_presence.rs
+  :kind: divergence
+  :severity: low
+  :source: tm-ah-hub, threat-model audit, 2026-12-10
+  :class: security
+  :spec: specs/Executor-Enrollment.md §3.4.1 (Enforcement points), §6.7.1, §6.7.2
+  :END:
+
+* Observed
+
+  =POST /api/v1/executors/:id/heartbeat= is mounted on the ordinary
+  authenticated router (=server.rs:3115-3122@f358c1fb7f=). Its comment says
+  "the executor's identity is bound by the bearer token / SVID at the auth
+  layer, not by the body", but no such binding exists. The handler
+  (=executor_enrollment.rs:2773-2818@f358c1fb7f=, =heartbeat=) extracts only
+  =TenantContext=. It checks no permission, no executor identity and no
+  BYO setting. It then:
+
+  - registers a presence row for the path's =executor_id= in the caller's
+    organization when none exists, with =vm_id= taken from the request body
+    (=let vm_id = body.vm_id.unwrap_or_else(|| executor_id.clone())=, then
+    =register_in_org(..., &vm_id, EnrollmentProvenance::Unknown, now)=);
+  - refreshes the row's heartbeat (=record_heartbeat_in=), whoever's
+    executor it is.
+
+  So any authenticated member of the organization, of any role, a viewer
+  included, can create unbounded presence rows under any id in their
+  organization, and can keep any executor's row =Available=. The effects
+  today:
+
+  - a degraded executor that still holds a gateway lease is shown and used
+    as available;
+  - "Lost" alerts are suppressed and fleet counts skewed.
+
+  Placement still needs a gateway lease, and reap actions are only logged
+  today, so these effects are small.
+
+  The latent part is the reaper. When a row is reaped, the reaper revokes the
+  SVIDs of that *row's* =vm_id= (=executor_presence.rs:1347-1353=,
+  =revoke_reaped_executor_svids= =:1450-1466=). Here that =vm_id= came from
+  the heartbeat body. Today the revocation never runs, because every
+  production registry is built with =db: None= (=executor_presence.rs:800-809=;
+  =with_database= has no non-test caller). Once that is wired up as §6.7.1
+  requires, reaping a row whose =vm_id= a member wrote would revoke the SVIDs
+  of whichever executor that =vm_id= names.
+
+  Severity: low. A same-organization member; live on every server, with a
+  small effect today. It becomes "any member can revoke any executor's SVID"
+  once the reaper is given its database.
+
+* Expected
+
+  - =specs/Executor-Enrollment.md:1326-1329@f358c1fb7f= (§3.4.1,
+    Enforcement points): "Every executor-facing entry point checks the
+    matching permission *before* any side effect: … every *REST* route
+    under =/api/v1/executors/*= …".
+  - =specs/Executor-Enrollment.md:2431-2433= (§6.7.1 =Reaped=): "The reaped
+    executor's SVID is revoked so a stale process resurfacing on the
+    original host can't re-attach as the same identity". This assumes
+    presence rows describe executors that really connected.
+
+  A heartbeat is accepted only from the executor it names, authenticated by
+  that executor's SVID (the gateway's live connection already carries
+  heartbeats) or by an executor-scoped credential. The =vm_id= of a presence
+  row comes from the validated identity, never from a request body.
+
+* Evidence
+
+  Found by reading code at f358c1fb7f; nothing was run.
+
+  The route at =server.rs:3115-3122= sits behind the tenant middleware and
+  is not exempt (=middleware/tenant.rs:682-687=); the handler is
+  =executor_enrollment.rs:2773-2818=; the reap revocation is
+  =executor_presence.rs:1347-1353= and =:1450-1466=; =db: None= is at
+  =:800-809=. The cited files are unchanged at the current origin/agents.
+  A second, independent reader re-read the path and confirmed it, including
+  that no RBAC layer covers the route.
+
+* Suggested direction
+
+  - Drop the REST heartbeat route if the gateway's in-connection heartbeat is
+    the only real producer. Otherwise require an executor credential bound
+    to =:id= and take =vm_id= from it.
+  - Before giving the presence reaper its database (the §6.7.1 revocation),
+    make it revoke only by the serial of the connection that registered the
+    row, never by a row's free-text =vm_id=.
+
+* Related
+
+  - =issues/2026-12-10-the-presence-reaper-never-revokes-a-reaped-executors-svid-because-no-production-registry-has-a-database.org=
+    (the revocation that this route would steer once it runs).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  A handler test in =crates/ah-rest-server= (beside the presence tests in
+  =tests/executor_presence_state_machine.rs=) builds the router in
+  multi-tenant mode with one organization, an enrolled executor =E=, and an
+  ordinary member's session that holds no executor credential. It asserts the
+  expected behaviour, so it fails today and passes once fixed:
+
+  - the member's heartbeat for an unknown id is refused (=403=), and
+    =snapshot_in= for that id stays =None=;
+  - the member's heartbeat for =E= is refused, and =E='s last-seen time is
+    unchanged;
+  - no presence row's =vm_id= is ever the value of a request body: a row the
+    route creates carries the =vm_id= of the authenticated executor identity.
+
+  Control: =E='s own heartbeat, authenticated by its SVID (or delivered on
+  its gateway connection), is accepted and refreshes its row.

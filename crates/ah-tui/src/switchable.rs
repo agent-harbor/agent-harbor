@@ -933,6 +933,10 @@ impl SwitchableSession {
         &mut self,
         event: ah_rest_api_contract::SessionEvent,
     ) -> bool {
+        // Agent Harbor's lifecycle records are no card (AAT-AREQ5).
+        if !crate::view_model::hydration::shown_in_timeline(&event) {
+            return false;
+        }
         // A usage record (LRC-AREQ1) takes the same conversion and the same
         // path as every other event: the Activity model's usage ledger.
         let event = ah_core::rest_task_manager::session_event_from_contract(event);
@@ -2374,6 +2378,8 @@ impl SwitchableSession {
                         cursor = FrameCursor::resolve(Some(palette_cursor), None);
                         apply_frame_cursor(f, cursor);
                     }
+                    // A `terminal` theme's dim roles (TCT-AREQ2).
+                    theme.finish_frame(f.buffer_mut());
                     *frame_cursor = cursor;
                 })?;
             }
@@ -2424,6 +2430,8 @@ impl SwitchableSession {
                         cursor = FrameCursor::resolve(Some(palette_cursor), None);
                     }
                     apply_frame_cursor(f, cursor);
+                    // A `terminal` theme's dim roles (TCT-AREQ2).
+                    theme.finish_frame(f.buffer_mut());
                     *frame_cursor = cursor;
                 })?;
             }
@@ -3345,6 +3353,19 @@ impl SwitchableSession {
     /// (§ External focus commands); `None` follows every item here.
     pub fn set_pane_navigator(&mut self, navigator: Option<crate::external_focus::PaneNavigator>) {
         self.navigator = navigator;
+    }
+
+    /// Show `notice` (a launch prompt the recorder did not type, or none) on
+    /// both views' status rows. Returns whether it changed, so the caller
+    /// redraws only then.
+    pub fn set_launch_prompt_notice(&mut self, notice: Option<&str>) -> bool {
+        if self.native.launch_prompt_notice.as_deref() == notice {
+            return false;
+        }
+        let notice = notice.map(str::to_string);
+        self.native.launch_prompt_notice = notice.clone();
+        self.activity.set_launch_prompt_notice(notice);
+        true
     }
 
     /// The status-row notice of the last navigation step, if its focus

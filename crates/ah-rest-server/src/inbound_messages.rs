@@ -107,6 +107,11 @@ pub fn delivery_sender(operation: &SessionDeliveryOperation) -> DeliverySender {
     if named("manager") {
         return DeliverySender::Manager;
     }
+    // A session the server authenticated by its own token (ANC-AREQ7): an
+    // agent, whatever the prompt route records beside it.
+    if identity.get("fromSession").is_some_and(serde_json::Value::is_object) {
+        return DeliverySender::System;
+    }
     // The deliverer and the participant kind outrank the history actor: a
     // peer agent's message is recorded with `historyActor = "user"` because
     // it enters the transcript as input, not because a human sent it.
@@ -151,6 +156,19 @@ pub fn channel_sender(operation: &SessionDeliveryOperation) -> Option<MessageSen
         return None;
     }
     let identity = serde_json::from_str::<serde_json::Value>(&operation.idempotency_key).ok()?;
+    // The sender the server recorded from a session's own token: named by
+    // that record, and its words ride inline (ANC-AREQ7).
+    if let Some(session) = identity.get("fromSession").filter(|value| value.is_object()) {
+        let field =
+            |name: &str| session.get(name).and_then(serde_json::Value::as_str).map(str::to_string);
+        if let Some(session_id) = field("id") {
+            return Some(MessageSender::Session {
+                name: field("name").unwrap_or_else(|| session_id.clone()),
+                host: field("host"),
+                session_id,
+            });
+        }
+    }
     let from_kind = identity
         .get("from")
         .and_then(|from| from.get("kind"))
@@ -286,7 +304,9 @@ where
                 &SessionMessage {
                     session_id: &operation.session_id,
                     operation_id: &operation.operation_id,
-                    message: &operation.message,
+                    // The words, without the attribution line the delivery
+                    // framed them with for typing.
+                    message: ah_rest_api_contract::attributed_message_body(&operation.message),
                     sender,
                 },
             )

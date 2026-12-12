@@ -1163,7 +1163,7 @@ enroll`, `join_vault`, `vault_fingerprint` and `device_name`; every
   `[enrollment]` key and `network.quic-handshake-timeout`;
   `cloud.public-address` and `cloud.aws`; every `[fleet-balance]` key; every
   `[credentials.account-limits]` key; the `[inbox]` ordering keys (not
-  `default-priority`); the `[supervision]` runner keys (not `launch`). The
+  `default-priority`); every `[supervision]` key except `launch`. The
   complete table is
   [configuration-keys-inventory.md § Key scopes](configuration-keys-inventory.md#key-scopes).
   `llm-proxy.allow-plain-http` is `task`: every launch through a remote
@@ -1645,6 +1645,8 @@ Examples:
 - `terminal-multiplexer`: string — terminal multiplexer (`tmux` etc.). On the TUI root also spelled `multiplexer` (+ `default-multiplexer`).
 - `terminal-local-echo`: `boolean` (default `true`) — **planned, not yet read by any surface.** WebUI live terminal: draw typed printable characters dim before the agent echoes them, over a link whose measured round trip is slow. Today local echo is on by default in every writable live panel, and each viewer toggles it in the panel (stored in that browser). This key is the later fleet-wide off switch an admin would set. Spec: [WebUI-PRD.md § Live Terminal: Predictive Local Echo](WebUI-PRD.md#live-terminal-predictive-local-echo-planned) (LECHO-AREQ2).
 - `editor`: string — editor command.
+- `locale`: string — the language of Agent Harbor's own interface (TUI, Slint launcher, Electron shell): a BCP 47 tag, or `auto` (the default), which takes the OS locale. Environment `AH_LOCALE`. Scope `invocation` ([Key scopes](#key-scopes-daemon-wide-and-task-scoped-keys)). Not the language agents answer in (`agent-config.agents.<agent>.language`). Negotiation and fallback: [Localization.md](Localization.md#locale-negotiation-and-fallback).
+- `l10n.dir`: string (path) — a directory of `<locale>/<namespace>.ftl` catalog files that the `files` localization provider reads when the TUI or the launcher starts; a changed value takes effect at the next start. Scope `invocation`, admitting only the built-in default (unset) and the system, managed and user files: never process input, the workspace file, a repository file or the repo-user file, so a repository cannot supply the text Agent Harbor's interface shows ([Localization.md § Catalog providers](Localization.md#catalog-providers-selected-at-build-time)). Ignored by a build without the `files` provider.
 - `log-level`: string — log level (see also the [Logging keys](#logging-keys)).
 - `service-base-url`: string — WebUI/REST fetch base URL (also `[sharing].share-base-url` fallback).
 - `default-split-mode`: enum — default split mode for TUI launches (`none`|`horizontal`|`vertical`|`auto`).
@@ -1983,15 +1985,21 @@ min-spacing = "20s"
 max-in-flight = 1
 max-load = 16.0
 launch-timeout = "3m"
+provision-wait = "60s"
 clones-dir = "~/.local/state/agent-harbor/cloud-clones"
 headroom-floor = 0.05
 session-share = 0.003
+drain-horizon = "24h"
+max-running-per-account = 4
+environment = "ah-cloud"
 
 [cloud.accounts.zk-example-com]   # one account the launcher may use (CLD-M3)
 claude-config-dir = "~/.local/state/agent-harbor/cloud-accounts/zk-example-com"
 limits-account = "claude:zk-example-com"
 headroom-floor = 0.1
 session-share = 0.004
+max-running = 6
+browser-profile = "lim-claude-profile_1"
 ```
 
 The whole `[cloud]` section is read from the user configuration only: a
@@ -2050,6 +2058,9 @@ repository may be allowed to run.
   the one-minute load average above which a launch is refused.
 - `cloud.launch.launch-timeout`: a duration (default `3m`): the bound of one
   `claude --cloud` run.
+- `cloud.launch.provision-wait`: a duration (default `60s`): how long a
+  launch follows its new session until the sandbox is provisioned or refused
+  (`capacity_refused` at the organization's container limit).
 - `cloud.launch.clones-dir`: a directory (default
   `<state dir>/cloud-clones`; a leading `~/` is the home
   directory) holding one shared clone per repository.
@@ -2057,12 +2068,27 @@ repository may be allowed to run.
   from 0 to 1 (defaults `0.05` and `0.003`): the headroom a usage window
   keeps, and the share of the weekly window one session is expected to use
   before the launcher calibrates it per account.
+- `cloud.launch.drain-horizon`: a duration (default `24h`): an account
+  holding a banked reset that expires within it is drained first, soonest
+  expiry first, and into its limit (CLD-AREQ10, CLD-AREQ17).
+- `cloud.launch.max-running-per-account`: a positive integer (default 4):
+  the most sessions one account runs at once, so that several accounts
+  drain together.
+- `cloud.launch.environment`: the cloud environment a launched session runs
+  in: an environment id (`env_…`) or the name of exactly one of the
+  account's environments (`ah-cloud`), resolved per account through its
+  environment list. Unset: Claude Code's own choice, the account's first
+  `anthropic_cloud` environment (its `Default`).
 - `cloud.accounts.<label>`: one account the launcher may use, by label
   (lower-case letters, digits, `.`, `_`, `-`): `claude-config-dir` (its own
   Claude config dir; default `<state dir>/cloud-accounts/<label>`,
   never `~/.claude`), `limits-account` (its `ah account-limits` id,
-  `claude:<name>`, a second source of usage readings), and `headroom-floor`
-  and `session-share` overriding the `[cloud.launch]` values for it. See
+  `claude:<name>`, a second source of usage readings and where its banked
+  resets are recorded), and `headroom-floor`, `session-share`, `max-running`
+  and `environment` overriding the `[cloud.launch]` values for it, and
+  `browser-profile`: its Agent Harbor browser profile signed in to
+  claude.ai, the web session `ah cloud resets` reads its banked resets and
+  claims them through (CLD-AREQ12, CLD-AREQ17). See
   [Claude-Code-Web.md § Design: preflight, launcher and depletion policy](3rd-Party-Agents/Claude-Code-Web.md#design-preflight-launcher-and-depletion-policy-cld-m3).
 
 ### `[bundles.<name>]` Sections
@@ -2285,6 +2311,17 @@ Flag / ENV / REST mapping:
 - **REST**: per-task `{ "manager": { "autoAnswer": ["questions", "permissions"] } }` on
   `CreateTaskRequest` (serde default — omitting it falls through to the engine-derived default).
 
+☐ Not built. _Approved 2026-12-10 by ZK (q7: Manager auto-answer of async feedback; user default set)._ (ah-manager-questions q7, amending the 2026-12-09 Manager claim kinds ruling; the operator, 2026-12-10: "Yes, when opted in", option (b)):
+`manager.default-auto-answer` (same category values; user layer only; when unset it is `questions`,
+`permissions`, `feedback` and `continue`, that is `all` without `product-decisions`, and
+`safety-prompts` keeps its own rule; the operator, 2026-12-10) is the
+user's **default auto-answer set** for requests that name no session, such as a human-response
+wait's feedback request. A local server reads it from the user's configuration file; a multi-user
+server keeps it as the user's `manager_default_auto_answer` preference
+([REST-Service/API.md → User Preferences](REST-Service/API.md#user-preferences)). It never applies
+to a session: a session's consent is its own resolved `auto-answer`, and that wins whenever there is
+a session.
+
 **Precedence**: the standard chain — CLI flag > `AH_AUTO_ANSWER` env > repo-user > repo > user
 
 > system.
@@ -2348,6 +2385,29 @@ model = "opus"     # default: that default-agents entry's model, else the agent'
   host, as `ah session new` resolves it.
 - `manager.model`: **Flag** `--manager-model`, **ENV** `AH_MANAGER_MODEL`. Default: the model of
   that same `default-agents` entry; when it names none, the agent's own default.
+- `manager.model-fallback`: **ENV** `AH_MANAGER_MODEL_FALLBACK`. Whether Claude Code may run a
+  Manager session on another model than the one it was given when that model is refused. It
+  governs every Manager session: the daemon's own (the evaluation scheduler's sessions and the
+  long-lived ACP host's) and a seeded Manager's S, operator's fork and event forks. Default:
+  `true`, and Claude Code's own model substitution applies: when the model is refused, the
+  session continues on an allowed model and the conversation does not say so. `false` sets
+  `CLAUDE_CODE_NO_MODEL_FALLBACK=1` on every Manager session process, so a refused model fails
+  the turn with Claude Code's "model substitution is disabled" error instead of changing model.
+  The daemon reads it from the host's layers, as it reads `manager.model`. `ah manager tui`
+  reads it from the workspace's layers, and the forks of a seeded Manager follow that value,
+  carried in its launch configuration's `env`
+  ([Manager-Agent.md → The seed script, "One model"](Manager-Agent.md#the-seed-script)). A value
+  that is not a boolean, in any layer, is an error naming its layer: the daemon logs it and
+  keeps the default; `ah manager tui` refuses to launch.
+
+  ```toml
+  [manager]
+  model = "opus"
+  model-fallback = false   # default true: Claude Code may substitute a model when opus is refused
+  ```
+
+  _Approved 2026-12-10 by ZK (manager.model-fallback), relayed by fm-mgr._
+
 - `manager.executor`: **Flag** `--manager-executor`, **ENV** `AH_MANAGER_EXECUTOR`. The executor
   (a name or id, as `ah task create --executor` names one) an unpinned Manager session runs on
   (operator decision, 2026-11-24: "The user can start by designating an executor and the system
@@ -2576,21 +2636,31 @@ leader_suffix = ""      # optional word required after the name; default empty
 
 ### `[router]` Section
 
-Decided (operator, 2026-11-18 for the router; 2026-11-19 for the keys, the 2 s
-timeout and the Manager fallback).
+Decided (operator, 2026-11-18 for the router; 2026-11-19 for the 2 s timeout;
+2026-12-08 for the call path, these keys and the draft kept on a failure;
+2026-12-09 for the configured provider as the proxy's upstream).
 The conversation-kind router that sends a new
 conversation to the Manager or to web chat
 ([External-Conversation-Routing.md → The conversation-kind router](External-Conversation-Routing.md#the-conversation-kind-router)):
 
 ```toml
 [router]
-model = ""          # empty: the cheapest model of the default agent's provider
-timeout = "2s"      # past this, the message goes to a Manager conversation
+llm-provider = ""   # empty: the agent's own provider
+agent = ""          # empty: the user's default agent
+model = ""          # empty: that agent's fast tier
+timeout = "2s"      # past this, the message is kept as a draft and the user is notified
 ```
 
-- `router.model`: **ENV** `AH_ROUTER_MODEL`. A model name as `--model` spells it.
+- `router.llm-provider`: **ENV** `AH_ROUTER_LLM_PROVIDER`. The name of an `[[llm-provider]]` entry
+  (URL, `api-style` and key reference). Set: the LLM API proxy uses it as the upstream for the
+  router's one-shot launch ([One-Shot-LLM-Calls.md](One-Shot-LLM-Calls.md)); the agent still runs.
+  Empty: the agent uses its own provider.
+- `router.agent`: **ENV** `AH_ROUTER_AGENT`. The agent whose harness makes the call, as `--agent`
+  names it.
+- `router.model`: **ENV** `AH_ROUTER_MODEL`. A model tier (`fast`) or a model name as `--model`
+  spells it.
 - `router.timeout`: **ENV** `AH_ROUTER_TIMEOUT`. A duration above zero.
-- **Precedence**: the standard chain; the server reads both. A malformed value is
+- **Precedence**: the standard chain; the client or daemon that makes the call reads them. A malformed value is
   logged naming its layer and the default applies.
 
 ### `[areq-ledger]` Section
@@ -2734,9 +2804,11 @@ checked: a misspelled one applies to no agent.
 
 ### `[supervision]` Section
 
-Agent Session Supervision's launch and runner keys
+Agent Session Supervision's launch, runner, recovery and key-retention keys
 ([Agent-Session-Supervision.md §3.2 and §3.3](Agent-Session-Supervision.md#33-runner-heartbeats-and-lifecycle-reports);
-operator decision 2026-11-26: every knob of §3.3 is a configuration key).
+operator decision 2026-11-26: every knob of §3.3 is a configuration key; the
+recovery keys are §4's supervisor cadence and SS-19's attempt limit and
+backoff, operator decisions of 2026-12-09).
 Each key declares its scope, as the per-key scopes require (CKS-AREQ2; the
 `host`, `task` and `invocation` scopes of
 [Key scopes](#key-scopes-daemon-wide-and-task-scoped-keys)).
@@ -2750,17 +2822,27 @@ report-spool-dir = "/run/user/1000/ah/spool"   # default: beside the runner mani
 heartbeat-interval = "5s"
 stale-after = "15s"               # default: three heartbeat intervals
 report-spool-retention = "7d"
+recovery-max-attempts = 3
+recovery-backoff-initial = "5s"
+recovery-backoff-max = "5m"
+reconcile-interval = "30s"
+retain-one-off-keys = true        # hold a one-off provider key in the vault for recovery
 ```
 
-| Key                                  | Type, default             | Scope  | Flag                               | What it does                                                                                                                                                                                                           |
-| ------------------------------------ | ------------------------- | ------ | ---------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `supervision.launch`                 | boolean, `false`          | `task` | `--supervised` (`ah <agent>`)      | Launch a direct launcher's session through the daemon's supervised launch (§3.2) and view it. Read from the launch's own resolution (its working directory's layers); Linux only until M4m and M4w, refused elsewhere. |
-| `supervision.report-spool`           | boolean, `false`          | `host` | runner: `--report-spool`           | Whether a runner spools its reports to disk while no daemon takes them.                                                                                                                                                |
-| `supervision.report-spool-max-bytes` | integer, `65536`          | `host` | runner: `--report-spool-max-bytes` | The spool's cap, 4096 to 16777216 bytes. One report is always kept.                                                                                                                                                    |
-| `supervision.report-spool-dir`       | absolute path, unset      | `host` | runner: `--report-spool-dir`       | Where spool files live; unset, beside the runner manifest. A relative path is refused.                                                                                                                                 |
-| `supervision.heartbeat-interval`     | duration, `5s`            | `host` | runner: `--heartbeat-interval`     | How often a runner sends a heartbeat, 1 s to 30 s, whole seconds.                                                                                                                                                      |
-| `supervision.stale-after`            | duration, three intervals | `host` | none                               | When a runner with no stored heartbeat is stale: at least two intervals and under 120 s, inside the salvage window. Staleness never proves a runner gone.                                                              |
-| `supervision.report-spool-retention` | duration, `7d`            | `host` | none                               | How old an undelivered spool of a terminal session must be before rehydration removes it, 1 h to 365 d (manager decision 2026-11-26, not yet seen by the operator).                                                    |
+| Key                                    | Type, default             | Scope  | Flag                               | What it does                                                                                                                                                                                                                                                                          |
+| -------------------------------------- | ------------------------- | ------ | ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `supervision.launch`                   | boolean, `false`          | `task` | `--supervised` (`ah <agent>`)      | Launch a direct launcher's session through the daemon's supervised launch (§3.2) and view it. Read from the launch's own resolution (its working directory's layers); Linux only until M4m and M4w, refused elsewhere.                                                                |
+| `supervision.report-spool`             | boolean, `false`          | `host` | runner: `--report-spool`           | Whether a runner spools its reports to disk while no daemon takes them.                                                                                                                                                                                                               |
+| `supervision.report-spool-max-bytes`   | integer, `65536`          | `host` | runner: `--report-spool-max-bytes` | The spool's cap, 4096 to 16777216 bytes. One report is always kept.                                                                                                                                                                                                                   |
+| `supervision.report-spool-dir`         | absolute path, unset      | `host` | runner: `--report-spool-dir`       | Where spool files live; unset, beside the runner manifest. A relative path is refused.                                                                                                                                                                                                |
+| `supervision.heartbeat-interval`       | duration, `5s`            | `host` | runner: `--heartbeat-interval`     | How often a runner sends a heartbeat, 1 s to 30 s, whole seconds.                                                                                                                                                                                                                     |
+| `supervision.stale-after`              | duration, three intervals | `host` | none                               | When a runner with no stored heartbeat is stale: at least two intervals and under 120 s, inside the salvage window. Staleness never proves a runner gone.                                                                                                                             |
+| `supervision.report-spool-retention`   | duration, `7d`            | `host` | none                               | How old an undelivered spool of a terminal session must be before rehydration removes it, 1 h to 365 d (manager decision 2026-11-26, not yet seen by the operator).                                                                                                                   |
+| `supervision.recovery-max-attempts`    | integer, `3`              | `host` | none                               | How many automatic recovery attempts a session makes in a row before recovery is blocked with `automatic_attempts_exhausted` (Agent-Session-Supervision.md SS-19), 1 to 20 (bounds proposed by sup-recover; the operator approved the defaults on 2026-12-09).                        |
+| `supervision.recovery-backoff-initial` | duration, `5s`            | `host` | none                               | The delay after the first failed recovery attempt, doubled after each further one, with full jitter (SS-19), 1 s to 5 min (bounds proposed by sup-recover; the operator approved the defaults on 2026-12-09).                                                                         |
+| `supervision.recovery-backoff-max`     | duration, `5m`            | `host` | none                               | The cap on the recovery backoff delay, and how long a recovered execution stays live before its attempt count resets (SS-19), at least `recovery-backoff-initial` and at most 1 h (bounds proposed by sup-recover; the operator approved the defaults on 2026-12-09).                 |
+| `supervision.reconcile-interval`       | duration, `30s`           | `host` | none                               | How often the daemon runs a periodic supervisor pass, besides the pass on every stored `ended` runner report (Agent-Session-Supervision.md §4), 5 s to 10 min.                                                                                                                        |
+| `supervision.retain-one-off-keys`      | boolean, `true`           | `host` | none                               | The permit to hold a launch's one-off provider key in the vault for the session's recovery (Agent-Session-Supervision.md §3.1 rule 3; operator decision 2026-12-10). Off, or on a device with no vault, the launch keeps no key and warns that the session cannot recover unattended. |
 
 The `host` keys are read by the daemon, once, when it starts, from the host's
 own layers (system, managed and user files), never a workspace, repository or
@@ -2770,9 +2852,22 @@ hands a runner the values it resolved, not a way to set them, and the runner
 reads nothing else (no environment variable configures a runner). The loader
 refuses a `host` key's value from the environment layer (`AH_SUPERVISION_*`
 here) as from a workspace, database or repository layer (approval: pending). A value that is malformed or out of bounds is
-logged by key and its default kept. The execution epoch a runner reports is
+logged by key and its default kept; a `recovery-backoff-max` below the
+resolved `recovery-backoff-initial` is out of bounds. The four recovery keys
+(`recovery-max-attempts`, `recovery-backoff-initial`, `recovery-backoff-max`,
+`reconcile-interval`) configure the daemon's own supervisor, so no runner
+receives them. The execution epoch a runner reports is
 not a key: the daemon passes it as `ah agent record --execution-epoch`, from
 the launch fence it consumed.
+
+`supervision.retain-one-off-keys` is read by the daemon when it admits a
+launch that carries a one-off key. An administrator switches retention off
+for the host by pinning the key `false` in the system or managed file
+(`enforced = ["supervision.retain-one-off-keys"]`,
+[Non-overridable pins](#non-overridable-pins-generalized)); a user value
+cannot then turn it back on. _Operator decision 2026-12-10 (boolean, default
+on, admin-pinnable); the `host` scope, no flag and no environment variable
+follow this section's rule for `host` keys (pending the operator's review)._
 
 `supervision.launch` is `task`-scoped: a workspace may turn it on for its
 own launches. It changes how a launch is started, not what it may do: the
@@ -2780,7 +2875,8 @@ supervised launch runs under the same admission as `POST /api/v1/tasks`.
 
 The section is not in the configuration schema's root (like `[daemon]` and
 `[network]`), so its readers validate it: `ah_session_supervision::runner_settings`
-for the `host` keys and `ah_cli::supervised_cli_launch` for `launch`.
+for the runner keys, the daemon's supervisor for the four recovery keys, and
+`ah_cli::supervised_cli_launch` for `launch`.
 
 ### `[notifications]` Section
 
@@ -2790,13 +2886,16 @@ on the agent notification channel
 from sessions this agent spawned"), and the bounds on the LLM API proxy's
 re-arm of an ended monitor watch
 ([Agent-Notification-Channel.md](Agent-Notification-Channel.md) § "Keeping the
-monitor armed: proxy re-arm after expiry").
+monitor armed: proxy re-arm after expiry"), and the idle backstop's wait
+(ANC-AREQ7).
 
 ```toml
 [notifications]
 slow-threshold = "1h"                       # every command
 monitor-rearm-min-interval = "5m"           # never two re-arms of one session within this
 monitor-rearm-max = 200                     # re-arms per session
+idle-backstop = "10s"                       # type a channel event at an idle prompt after this
+idle-backstop-window = 16                   # events the idle backstop looks ahead for a message
 
 [notifications.slow-threshold-per-command]
 review = "2h"                               # a slow-by-design command raises its own
@@ -2807,6 +2906,24 @@ review = "2h"                               # a slow-by-design command raises it
 - `notifications.slow-threshold-per-command`: a table keyed by command name. More
   specific than the global key, so it wins against it — this is how a command that
   is slow by design raises its threshold **without disabling the signal**.
+- `notifications.idle-backstop`: a duration in the same syntax, default 10
+  seconds. How long a session must sit idle at its prompt, with no turn
+  started, after a `session.messaged` event is appended before TUI injection
+  types that event ([Agent-Notification-Channel.md](Agent-Notification-Channel.md)
+  ANC-AREQ7, "Every channel has an idle backstop"). `ah agent start`
+  resolves it through the file layers only (it has no flag or environment
+  variable) and hands it to the session's recorder, which applies it in its
+  TUI-injection decision. A malformed value is reported against the layer
+  that set it. `0` means no grace: the event is typed as soon as the session
+  is idle at its prompt.
+- `notifications.idle-backstop-window`: a whole number of events, default 16,
+  at least 1. How far ahead of TUI injection's position the idle backstop
+  looks for a due `session.messaged` event; it types that message together
+  with the events before it, in one paste. Resolved like `idle-backstop`.
+  The default keeps a paste to about 10 KB at most. A larger window is the
+  operator's setting, and its paste may exceed what an agent's composer
+  takes whole: compare it with the paste limits measured for each agent in
+  its `3rd-Party-Agents/` file. _Approved 2026-12-11 by ZK (notif-routing q16)._
 
 Flag / ENV mapping:
 
@@ -3792,48 +3909,96 @@ Third-party agents differ in their CLI flags and protocol support for system ins
 | `full`                     | Completely replaces the agent's system prompt with Agent Harbor's autonomous engineer instructions.                                                                                          | `--system-prompt <file\|text>` or `--instruction <file\|text>` | Requires `Capability::ReplaceSystemPrompt`. Falls back to `assembly` if absent. |
 | `assembly` (or `fallback`) | Bypasses dedicated system prompt flags entirely; prepends the instructions to the initial user turn in the agent conversation.                                                               | Standard prompt stdin / argument.                              | None (universal fallback).                                                      |
 
-##### The session preamble of an `assembly` launch
+##### The launch prompt of an `assembly` launch
 
-> ☐ Pending approval (SAC-M8, 2026-12-08; operator decision relayed by
-> sac-mgr): the text below is not approved yet.
+> ☐ Pending approval (SAC-M8, 2026-12-09; operator decision of 2026-12-09,
+> relayed by sac-mgr): the text below is not approved yet.
 
-What an `assembly` launch would put in front of the initial user turn is the
-**session preamble**: the system text and the task fragments of the session's
-prompt snapshot, the notification section of its delivery tier, and the
-other launch-time fragments that ride the first turn (the sub-session
-reporting fragment of a sub-session launch whose agent has no channel for it,
-the request broker's preambles when the broker is armed). When the agent reads a native
-user-level instruction file at a session-private location in this launch
-([Shared-Agent-Configuration/Instructions-and-Rules.md § Delivery](Shared-Agent-Configuration/Instructions-and-Rules.md#delivery),
-step 1), the preamble travels at the head of that file instead, before the
-instructions the user configured there, and the initial user turn is exactly
-the prompt the launch was given. A prompt that is a command line
-(`/review src/lib.rs`) then reaches the agent as that line, so the agent
-expands the command with its arguments; behind a preamble, an agent that
-recognises a command only at the start of the turn would not.
+What an `assembly` launch puts in front of the initial user turn is the
+**session preamble**: the system text and the task fragments of the
+session's prompt snapshot, the notification section of its delivery tier,
+and the other launch-time text that rides the first turn (the sub-session
+reporting fragment of a sub-session launch whose agent has no channel for
+it, the request broker's preambles when the broker is armed, and
+instructions that Shared Agent Configuration delivers in the first turn,
+[Instructions-and-Rules.md § Delivery](Shared-Agent-Configuration/Instructions-and-Rules.md#delivery)
+step 3). The preamble stays there.
 
-The preamble stays in front of the initial user turn when no such file is
-usable: the agent has no user-level instruction file (Cursor CLI, Muse,
-MiniMax Code), its configuration facet does not support the file for this
-version, the launch runs on the user's own home (`--home-isolation host`) or
-on a remote executor, or another session already holds the file in a shared
-managed home (`location-occupied`). The snapshot still records the `assembly`
-delivery; the file is where that text travels. When writing the file fails
-as the session starts (a read-only managed home, a full disk, any other I/O
-error) and the file held only the preamble, the launch does not fail: the
-preamble stays in front of the initial user turn and a warning is logged;
-when the file also carries instructions the user configured, their delivery
-fails the launch as it would without the preamble. An agent with a system-prompt
-channel (`lite`, `full`) is unchanged. A continuation is unchanged too: its
-first turn is in the restored transcript. A session started with no initial
-prompt is unchanged: it has no first turn, and its preamble rides its first
-follow-up, as before, so the preamble is delivered once.
+The **launch prompt** (the prompt the user gave the launch, such as
+`/review src/lib.rs`) of an interactive launch is delivered as a separate
+user message instead of following the preamble in the same turn: the
+initial user turn carries the preamble alone, and once the agent has
+answered it and waits at its prompt, the launch prompt is typed into the
+running session exactly as the user would type it. A launch prompt that is a
+command line then starts its own turn, so an agent that recognises a command
+only at the start of a turn expands it with its arguments.
 
-The file is removed when the session ends, with the rest of the session's
-Shared Agent Configuration delivery. A managed home is shared by the agent's
-concurrent Agent Harbor sessions, so while one session's file is in place, a
-second session of the same agent reads it as well as receiving its own
-preamble in its first turn.
+The recorder that owns the agent's terminal types it. `ah agent start`
+hands it to the recorder before the agent starts (the recorder's
+`LaunchPrompt` request; a recording takes one). The request carries a token
+the recorder gives only the launch it records, in that launch's environment
+(`AH_RECORDER_LAUNCH_PROMPT_TOKEN`), which `ah agent start` removes before
+the agent starts: the agent, and a launch the agent makes of its own, which
+inherit the recorder's IPC socket, cannot have the recorder type into the
+agent. `ah agent start` takes the token out of its environment as soon as it
+reads it, so nothing it starts before the agent (the agent's `--version`
+probe) inherits it either. The recorder compares the token in constant time,
+and a request without it is refused without using up the recording's one
+launch prompt. The recorder holds it
+first in the queue of messages it types at the agent's prompt boundary, then
+types, submits and confirms it by the rules for a message delivered over the
+terminal
+([Session-Lifecycle.md § Unified Delivery](Session-Lifecycle.md#unified-delivery)):
+only when the agent's turn has ended, its composer holds nothing unsent, the
+person at the terminal has stopped typing, bracketed paste is on and no
+question is on its screen; as one paste-safe bracketed paste followed by the
+carriage return. The launch prompt is not an operation of the server's: the
+recorder logs its outcome.
+
+The hold bound is two minutes from the agent's start, not from the
+hand-over, so the time `ah agent start` spends before the agent runs (a
+consent question on the terminal, delivery, sandbox setup) does not use it
+up. `ah agent start` tells the recorder when it starts the agent (the
+recorder's `LaunchPromptAgentStarted` request, with the same token); a
+recorder that is not told starts the hold at the first turn boundary the
+agent reports, which only a running agent reports. A prompt the gate kept
+closed for the whole hold is not typed: the recorder logs a warning and shows
+a notice on the session's status row, `launch prompt not typed (<why>); type
+it again: <prompt>`, the prompt on one line and cut at 60 characters. The
+notice stays until the person at the terminal submits something to the
+agent; the user types the prompt again. A message delivered to the session
+meanwhile waits behind it.
+
+> ☐ Pending approval (SAC-M8, 2026-12-09; operator decision of 2026-12-09,
+> relayed by sac-mgr): the hold's start at the agent's start and the
+> notice, in the paragraph above.
+
+The launch prompt is typed only when all of these hold; otherwise it follows
+the preamble in the initial user turn, as before:
+
+- the launch is interactive. A headless (one-shot) launch has no running
+  session to type into: its one turn is the preamble followed by the prompt.
+  A command that an agent expands only in its interactive session is
+  reported `unsupported` in a headless launch
+  ([Shared-Agent-Configuration/Commands.md](Shared-Agent-Configuration/Commands.md#template-language));
+- the launch composes an initial user turn from a prompt the user gave: a
+  fresh or seeded launch. A continuation's first turn is in its restored
+  session. A session started with no prompt has no first turn: its preamble
+  rides its first follow-up, as before;
+- the agent has no system-prompt channel for the session's system text (the
+  snapshot records `assembly`), and the preamble is not empty. With a channel
+  (`lite`, `full`) the initial user turn already is the prompt alone;
+- a recorder owns the agent's terminal and takes the prompt: not a
+  `--no-record` launch, and not the passthrough recorder;
+- the recorder can observe the agent's turn boundary in this launch: the
+  agent's TUI-injection contract
+  ([Agent-Notification-Channel.md § TUI injection](Agent-Notification-Channel.md#tui-injection-inject-next-turn-inject-mid-turn))
+  is verified for the version the agent reports, and an agent whose
+  turn-boundary hooks Agent Harbor installs runs in an Agent Harbor-managed
+  home. The launch installs those hooks for the launch prompt even when the
+  session's notifications are not delivered by TUI injection. An agent with
+  no verified contract (Amp, Muse, MiniMax Code, ZCode), or one reporting a
+  version outside its verified range, keeps the prompt behind the preamble.
 
 #### Why Delivery Mode Matters
 
@@ -4008,16 +4173,20 @@ The remote LLM API proxy agent launches route through
 `LlmProxyConfig`, `crates/ah-config-types/src/llm_proxy.rs`; `deny_unknown_fields`).
 Any configuration layer may set it.
 
-| Key                              | Type             | Purpose                                                                                                                                                                                                                                                         | Default                        |
-| -------------------------------- | ---------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------ |
-| `llm-proxy.url`                  | string           | The proxy's `https://` origin (`llm-api-proxy serve-remote`): scheme `https`, a host, an optional port, nothing else (no user info, path, query or fragment). Setting it turns remote mode on.                                                                  | none (remote mode off)         |
-| `llm-proxy.server`               | string           | The Agent Harbor server that issues this device's proxy token and reports the proxy's CA fingerprint: a `[servers.<name>]` catalog name or a server URL, resolved like `--server` on REST commands.                                                             | the server `ah login` resolves |
-| `llm-proxy.ca-sha256`            | string           | Optional pin: the 64 hex digits of the SHA-256 of the proxy CA's DER certificate (case-insensitive, stored lowercase). It must agree with the server's report; it never replaces it.                                                                            | none                           |
-| `llm-proxy.allow-plain-http`     | boolean          | Allow requesting a device or service proxy token from a server whose URL is plain `http://` to a non-loopback host. Only for a network that protects the traffic itself (an encrypted overlay): the issue response carries the token.                           | `false`                        |
-| `llm-proxy.persist-usage`        | boolean          | For a hub `ah server start` runs: the server key of the same name ([`[llm-proxy]` Section (server)](#llm-proxy-section-server)). A device's launches ignore it.                                                                                                 | `false`                        |
-| `llm-proxy.usage-retention-days` | integer (≥ 1)    | For a hub `ah server start` runs: the server key of the same name. A device's launches ignore it.                                                                                                                                                               | `30`                           |
-| `llm-proxy.direct-agents`        | array of strings | Agents (names as `--agent` takes them, e.g. `agy`, `cursor-cli`) that launch directly, with the device's own login, even when remote mode is on. Each such launch prints one line on stderr. An unknown name fails the configuration.                           | `[]`                           |
-| `llm-proxy.unserved-agents`      | string           | `"fail"` or `"direct"`: what a remote-mode launch without `--account` does when the proxy answers `remote_proxy_no_account` (the proxy host has no account for the agent). `"direct"` launches it directly, with a line on stderr; no other refusal falls back. | `"fail"`                       |
+| Key                                | Type                   | Purpose                                                                                                                                                                                                                                                                                                                                                                | Default                                                                                                                                      |
+| ---------------------------------- | ---------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| `llm-proxy.url`                    | string                 | The proxy's `https://` origin (`llm-api-proxy serve-remote`): scheme `https`, a host, an optional port, nothing else (no user info, path, query or fragment). Setting it turns remote mode on.                                                                                                                                                                         | none (remote mode off)                                                                                                                       |
+| `llm-proxy.server`                 | string                 | The Agent Harbor server that issues this device's proxy token and reports the proxy's CA fingerprint: a `[servers.<name>]` catalog name or a server URL, resolved like `--server` on REST commands.                                                                                                                                                                    | the server `ah login` resolves                                                                                                               |
+| `llm-proxy.ca-sha256`              | string                 | Optional pin: the 64 hex digits of the SHA-256 of the proxy CA's DER certificate (case-insensitive, stored lowercase). It must agree with the server's report; it never replaces it.                                                                                                                                                                                   | none                                                                                                                                         |
+| `llm-proxy.allow-plain-http`       | boolean                | Allow requesting a device or service proxy token from a server whose URL is plain `http://` to a non-loopback host. Only for a network that protects the traffic itself (an encrypted overlay): the issue response carries the token.                                                                                                                                  | `false`                                                                                                                                      |
+| `llm-proxy.persist-usage`          | boolean                | For a hub `ah server start` runs: the server key of the same name ([`[llm-proxy]` Section (server)](#llm-proxy-section-server)). A device's launches ignore it.                                                                                                                                                                                                        | `false`                                                                                                                                      |
+| `llm-proxy.usage-retention-days`   | integer (≥ 1)          | For a hub `ah server start` runs: the server key of the same name. A device's launches ignore it.                                                                                                                                                                                                                                                                      | `30`                                                                                                                                         |
+| `llm-proxy.capture-dir`            | string (absolute path) | The root of the local capture directories, one per session (`<root>/<agent>/<session>/`, [LLM-Request-Capture.md LRC-AREQ8](LLM-Request-Capture.md#lrc-areq8)). On disk, never a RAM-backed `/tmp`.                                                                                                                                                                    | `~/.cache/agent-harbor/request-capture` (`$XDG_CACHE_HOME`; `~/Library/Caches/…` on macOS, `%TEMP%\agent-harbor\request-capture` on Windows) |
+| `llm-proxy.capture-max-bytes`      | integer (≥ 1)          | The cap, in bytes, on the request and response bodies a session's capture directory keeps for the recorder's fallback; past it the oldest are evicted first, each logged in `body-evictions.ndjson`.                                                                                                                                                                   | `2147483648` (2 GiB)                                                                                                                         |
+| `llm-proxy.capture-retention-days` | integer (≥ 1)          | How many days a closed session's capture directory is kept after its last write; the next launch removes it. A live session's directory is never removed.                                                                                                                                                                                                              | `30`                                                                                                                                         |
+| `llm-proxy.request-fixtures`       | boolean                | Keep each request's whole body in the session's `requests.jsonl`, for `capture-agent-request-fixtures from-log` ([Agent-Request-Fixtures.md](Agent-Request-Fixtures.md)). It also turns the per-request `plaintext/` files on, which an ordinary session never writes. Off, each line is the request's metadata record and no body. Refused under a third-party grant. | `false`                                                                                                                                      |
+| `llm-proxy.direct-agents`          | array of strings       | Agents (names as `--agent` takes them, e.g. `agy`, `cursor-cli`) that launch directly, with the device's own login, even when remote mode is on. Each such launch prints one line on stderr. An unknown name fails the configuration.                                                                                                                                  | `[]`                                                                                                                                         |
+| `llm-proxy.unserved-agents`        | string                 | `"fail"` or `"direct"`: what a remote-mode launch without `--account` does when the proxy answers `remote_proxy_no_account` (the proxy host has no account for the agent). `"direct"` launches it directly, with a line on stderr; no other refusal falls back.                                                                                                        | `"fail"`                                                                                                                                     |
 
 ```toml
 [llm-proxy]
@@ -4058,6 +4227,17 @@ service-token mint` and launches, whether or not remote mode is on; setting only
   layer sets is ignored with a warning. In the environment they are
   `AH_LLM_PROXY_PERSIST_USAGE` and `AH_LLM_PROXY_USAGE_RETENTION_DAYS`
   ([Mapping Rules](#mapping-rules-flags--config--envjson)).
+- `llm-proxy.capture-dir`, `llm-proxy.capture-max-bytes`, `llm-proxy.capture-retention-days`
+  and `llm-proxy.request-fixtures` govern the **local** capture wrapper every launch with
+  transparent capture runs, remote mode or not
+  ([LLM-Request-Capture.md LRC-AREQ8](LLM-Request-Capture.md#lrc-areq8)). None turns remote mode
+  on. They are taken only from the layers `persist-usage` is taken from (system and user files,
+  environment, command line); a value another layer sets is ignored with a warning, so a
+  repository cannot move the directory, lift the cap or turn request bodies on. `ah` exports the
+  applied values at startup to `AH_REQUEST_CAPTURE_ROOT`, `AH_REQUEST_CAPTURE_MAX_BYTES`,
+  `AH_REQUEST_CAPTURE_RETENTION_DAYS` and `AH_REQUEST_FIXTURES` (each only when unset), so the
+  launcher, the recorder and the daemon it starts agree; setting one of them for a launch
+  (`AH_REQUEST_FIXTURES=1 ah claude`) overrides the configuration for that launch.
 - `llm-proxy.direct-agents` and `llm-proxy.unserved-agents` scope remote mode per agent
   (decision Q31,
   [Remote-LLM-Proxy-Launch.md § Which agents remote mode applies to](Remote-LLM-Proxy-Launch.md#which-agents-remote-mode-applies-to-decision-q31)).
@@ -4227,6 +4407,61 @@ because it holds the session's AHR file and is the only process that exists
 for exactly one stalled session and for the whole of its life — which is also
 what makes `max_concurrent` and `cooldown`, both per stalled session,
 enforceable.
+
+### `[anti_halting.overload_resume]` Section
+
+How the recorder resumes a session that a provider overload stopped after
+the proxy handed the overload back to the agent
+([Halt-Discovery.md § Resuming after an overload the proxy could not absorb](Halt-Discovery.md#resuming-after-an-overload-the-proxy-could-not-absorb),
+HD-AREQ6), typed by `OverloadResumeSettings` beside `ProxySilenceSettings`.
+
+| Key                                           | Type                                       | Purpose                                                                 | Default           |
+| --------------------------------------------- | ------------------------------------------ | ----------------------------------------------------------------------- | ----------------- |
+| `anti_halting.overload_resume.max_attempts`   | integer (0 to 4294967295)                  | Scheduled wakes an episode may take; `0` disables overload resume       | `1000`            |
+| `anti_halting.overload_resume.first_interval` | duration text (`"30s"`, `"2m"`, `"1h30m"`) | The first wait after the stopped turn; the wait doubles after each wake | `"2m"`            |
+| `anti_halting.overload_resume.max_interval`   | duration text                              | The longest wait; the schedule stays here once the doubling reaches it  | `"15m"`           |
+| `anti_halting.overload_resume.prompt`         | string                                     | What the recorder types into the session to resume it                   | the spec's prompt |
+| `anti_halting.overload_resume.max_hold`       | duration text                              | The longest the proxy holds one agent turn on overloads, all re-sends   | `"60m"`           |
+
+Every duration **requires a unit**, like every other `[anti_halting]`
+duration: a bare number is refused. The table also refuses a
+`first_interval` of zero, a `first_interval` longer than `max_interval`, a
+`max_hold` under 1 ms (zero included: the cap reaches the proxy in whole
+milliseconds, where a shorter one would read `0`, which means no cap), an
+empty `prompt` and a `max_attempts` that is not a whole number in range.
+
+`max_hold` (HD-AREQ7) is not part of the recorder's schedule: `ah agent
+record` declares it to the capture proxy of the command it records, which
+hands each overload of a turn held that long back to the agent at once, so
+the resume takes over
+([Halt-Discovery.md § One turn's hold is capped](Halt-Discovery.md#one-turns-hold-is-capped)).
+Each turn has the whole of it: the recorder tells the proxy when it types
+the resume prompt or a human types, and the proxy counts that turn afresh.
+It is declared only while the resume is on (`max_attempts` above zero).
+A refused value makes the `[anti_halting]` table unusable, as any value of
+the wrong type there does: the recorder says so, naming the key, and runs
+with the defaults (overload resume on). A key the table does not know is
+reported through `settings_notices`.
+
+`prompt`, `max_attempts` and `max_hold` are **read from trusted scopes
+only**, by the same mechanism as
+[`[anti_halting.proxy_silence.investigator]`](#anti_haltingproxy_silenceinvestigator-section):
+for each, the value of the highest-precedence layer that is not untrusted
+(the `repo`, `repo-user` and un-enrolled workspace-file layers are dropped),
+or the default. `prompt` is typed into the session as Agent Harbor's own
+input, `max_attempts = 0` turns the resume off, and `max_hold` trades the
+proxy's absorption against the resume in either direction, so a
+repository's `.agents/config.toml` may set none of them: its value is
+ignored and reported, naming the key. The user's and the system's
+configuration and the invoking user's `ah --config` may set them. `first_interval` and `max_interval` carry
+no floor. The **underscore spelling is the only one** the table accepts, for
+the same reason `[anti_halting.proxy_silence]` gives: the floor matches the
+literal dotted path. A kebab spelling is reported and ignored.
+
+The launcher reads the table with the rest of `[anti_halting]`, applies the
+floor, and hands the recorder the validated values (`ah agent record` and the direct launchers
+alike); with `max_attempts = 0` a turn that ends after a hand-off opens no
+episode.
 
 ### `[breakage-reports]` Section
 
@@ -4738,7 +4973,9 @@ views' gutter measured from the third-party agent's own screen,
 `template-activity` (strings of widget names in braces; unset: each view's
 default template) and `tui.status-bar.drop-order` (an array of widget names),
 [SVSB-AREQ8](Session-Viewer-Status-Bar.md#svsb-areq8). A template naming an
-unknown widget, naming `{spacer}` twice or with text outside braces, and a
+unknown widget, naming `{spacer}` more than twice or with text that has no widget
+before it (text between entries belongs to the entry before it,
+[SVSB-AREQ20](Session-Viewer-Status-Bar.md#svsb-areq20)), and a
 `drop-order` entry naming no widget, are faults of their layer, reported with
 the key, the file and the widget ([A layer that does not load](#a-layer-that-does-not-load)).
 The viewer reads them from the user file only.
@@ -4858,7 +5095,7 @@ enroll = true
 
 `ah servers add <name> <url> --api-key-file <path>` records the reference. `ah servers add <name> <url> --api-key <key>` always stores the key in `<config dir>/keys/<name>.apikey` (mode `0600`, directory `0700`; the directory of the link, not of its target, when the user config is a dotfiles-managed symlink) and references it via `api_key_file`; it never writes the key inline into `config.toml`, and an inline key already there is migrated into that file ([Remote-Mode.md](Remote-Mode.md) RMODE-AREQ1, operator decision of 2026-11-17). The migration runs when a command loads the user's server catalog (`ah servers add|remove|list`, and every command that resolves `--server <name>`): the key file is written first, then the configuration is rewritten atomically through the writer above, with one notice on stderr; a configuration Agent Harbor may not write (a link into the Nix store, a read-only file) is left untouched and a warning says what to change in its source, and a `keys/<name>.apikey` that already holds a different key is never overwritten (RMODE-AREQ1 lists the full semantics). `ah servers list` never prints key material.
 
-The resident daemon keeps one persistent connection to every enabled entry (`specs/Remote-Mode.md` §3.1). It follows the catalog without a restart: `ah servers add|remove` signal its `servers` config reload, and it also re-reads the file every few seconds, so a hand edit (for example `enabled = false`) takes effect too. `ah servers status [--json]` prints the running daemon's connection to each enabled server — state (`connecting`, `online`, `offline`), protocol, consecutive failures and the last error — over its control socket; it never starts a daemon and never prints key material. With no daemon running it prints `no daemon running: no upstream server connections` and exits 0 (not running is an answer, not an error); it exits non-zero only when a running daemon cannot be asked. `--json` prints one document shape in both cases, `{"daemon": "running", "servers": [<row>, ...]}` or `{"daemon": "not_running", "servers": []}`, where each row is the control socket's `GetServerConnections` row (`name`, `url`, `state`, `protocol`, `stream`, `online_since`, `last_seen`, `probe_rtt_ms`, `consecutive_failures`, `next_retry_ms`, `connects`, `last_failure`, `last_error`; unknown optional fields are omitted).
+The resident daemon keeps one persistent connection to every enabled entry (`specs/Remote-Mode.md` §3.1). It follows the catalog without a restart: `ah servers add|remove` signal its `servers` config reload, and it also re-reads the file every few seconds, so a hand edit (for example `enabled = false`) takes effect too. `ah servers status [--json]` prints the running daemon's connection to each enabled server — state (`connecting`, `online`, `offline`), protocol, consecutive failures and the last error — over its control socket; it never starts a daemon and never prints key material. With no daemon running it prints `no daemon running: no upstream server connections` and exits 0 (not running is an answer, not an error); it exits non-zero only when a running daemon cannot be asked. `--json` prints one document shape in both cases, `{"daemon": "running", "servers": [<row>, ...]}` or `{"daemon": "not_running", "servers": []}`, where each row is the control socket's `GetServerConnections` row (`name`, `url`, `state`, `protocol`, `stream`, `online_since`, `last_seen`, `probe_rtt_ms`, `consecutive_failures`, `next_retry_ms`, `connects`, `last_failure`, `last_error`, `open_streams`; unknown optional fields are omitted). `open_streams` maps a kind of long-lived stream to how many of them the daemon holds open on that server's connection (`specs/Remote-Mode.md` §3.1, "Open streams"), and is omitted when none is open.
 
 Flags and mapping:
 

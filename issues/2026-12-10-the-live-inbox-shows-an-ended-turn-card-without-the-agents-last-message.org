@@ -1,0 +1,76 @@
+#+TITLE: The live inbox shows an ended-turn card without the agent's last message
+# cspell:ignore INBP WINBOX
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =webui/app/src/pages/inbox/live-services.ts= (=createLiveInboxCardServices=), =webui/app/src/pages/inbox/InboxCardBody.tsx= (=EndedTurnBody=), =webui/app/src/pages/inbox/card-services.ts= (=InboxCardServices.lastMessage=)
+  :spec: =specs/Design-System/WebUI/inbox-page.md= INBP-3 (Elements and states, =ended_turn=); =specs/WebUI-PRD.md= WINBOX-AREQ2
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  The ended-turn body reads the message only through an optional card service:
+
+  - =InboxCardBody.tsx:382-384@70a2eb2cae= (=EndedTurnBody=):
+    : const message = services.lastMessage
+    :   ? useOnce(props.item, services.lastMessage)
+    :   : () => undefined;
+    With no service, =text()= is undefined and the =<Show when={text()}>= block that renders
+    =data-testid="inbox-card-last-message"= (=:392-414=) renders nothing; only the =InstructionsCard= reply
+    composer remains.
+  - =card-services.ts:78-79@70a2eb2cae= declares =lastMessage?:= ("The agent's last message of an ended turn").
+  - The stand-in provides it: =webui/app/src/stand-ins/inbox.tsx:705@70a2eb2cae=
+    (=lastMessage: async item => LAST_MESSAGES[item.session.id]=).
+  - The live services do not: =live-services.ts:102-144@70a2eb2cae= returns =questionFor=, =answerQuestion=,
+    =feedbackFor=, =respondToFeedback=, =reply=, the approval, login, sudo and domain reads, and
+    =sessionEvents=, but no =lastMessage=. =git grep -n lastMessage origin/agents -- webui/= finds only the
+    four lines above.
+
+  The comment over the live services (=live-services.ts:75-81=) lists only "security, AREQ and command items"
+  as kinds the server does not send yet. =ended_turn= is an existing server kind, so this is not covered by
+  the PRD's "Gap (2026-12-03)" note (=specs/WebUI-PRD.md:1181-1183=).
+
+  Severity: medium. In production every ended-turn card is a bare "Reply to …"
+  composer: the person is asked to reply to a message the card does not show.
+
+* Expected
+
+  =specs/Design-System/WebUI/inbox-page.md:89-91@70a2eb2cae= (INBP-3): "=ended_turn=: the agent's last message
+  (bounded to 8 lines, **more** expands it) and the task page's reply composer (=InstructionsCard=), which
+  sends the session's next turn."
+
+  =specs/WebUI-PRD.md:1160-1162@70a2eb2cae= (WINBOX-AREQ2): "an ended turn the agent's last message (bounded,
+  **more** expands it) and the reply composer that sends the session's next turn".
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  Read from the source at =70a2eb2cae=; not exercised against a server. The stories render the message only
+  because they use the stand-in services, so the review captures (=pages-inbox--kind-ended-turn= and the
+  populated stories) do not show the gap.
+
+  The live services already read the session's recent events for the peek (=sessionEvents=, =:142-143=,
+  =apiClient.getSession(sessionId).recent_events=), so the last agent message could be taken from the same
+  read.
+
+* Related
+
+  - =issues/2026-12-09-an-interrupted-sessions-ended-turn-inbox-item-shows-it-running.org= (a different
+    ended-turn defect, on the server).
+  - =milestones/2026-12-04-Interactive-Command-Handover.milestones.org= covers the command kind's live
+    terminal, not this.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test idea: in =webui/app/src/pages/inbox/__tests__/inbox-page.test.tsx=, mount the page over
+  =createLiveInboxPageServices= with a mocked =apiClient= whose inbox holds one =ended_turn= item and whose
+  session read has an agent message; assert =inbox-card-last-message= shows that text.

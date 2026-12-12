@@ -1,0 +1,60 @@
+#+TITLE: The burn grade's words for the settling and calm idle states and for a stall differ from the summary's grade table
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: webui/app/src/components/fleet-pulse/fleet-pulse-vm.ts (=burn= memo), crates/ah-background/src/fleet_popup/derive.rs (=burn_detail=)
+  :spec: specs/Fleet-Balance/Fleet-Summary.md § Vital signs (the grade table)
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-fb, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  Both presentations word the grade by position, not by grade:
+  - every idle grade (=idleFresh=, =idleSettling=, =idleCalm=) reads
+    "idle: no active sessions";
+  - =stalled= reads "stalled: sessions active, no tokens".
+  These words appear in the strip's and the tiles' accessible names, the
+  burn detail of the dialog's tile and the tray's Token burn indicator.
+  Thresholds, glyphs and tones match the table.
+
+* Expected
+
+  The grade table (lines 494-503) gives:
+  - =idleFresh=: "idle: no active sessions";
+  - =idleSettling= and =idleCalm=: "idle";
+  - =stalled=: "stalled: active, no tokens".
+  Line 488: the grade "is the one answer to 'below or above the target'",
+  and every presentation names it in these words.
+
+  Either the code follows the table, or the table is amended to the words
+  the code uses. The settling and calm idle states are graded idle by time
+  since the count fell to 0, so "no active sessions" is not wrong for them.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  At agents 3ea0520f05:
+  - =specs/Fleet-Balance/Fleet-Summary.md=: lines 488-503
+  - =webui/app/src/components/fleet-pulse/fleet-pulse-vm.ts=: lines 488-499 (=detail=)
+  - =crates/ah-background/src/fleet_popup/derive.rs=: lines 704-713 (=burn_detail=)
+
+* Related
+
+  None found (searched issues/ for "burn grade", "stalled"; audit-claim
+  check on =burn-grade.ts=).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  A VM test, and a =derive= unit test, at =idleCalm= (0 active,
+  =idleSinceMs= 15 minutes ago). It fails today: the detail is "idle: no
+  active sessions". It passes on "idle" (or on whatever amended word the
+  table settles). Negative control: =idleFresh= keeps "idle: no active
+  sessions".

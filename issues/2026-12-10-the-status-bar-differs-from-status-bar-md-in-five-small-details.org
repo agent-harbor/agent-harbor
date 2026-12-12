@@ -1,0 +1,90 @@
+#+TITLE: The status bar differs from status-bar.md in five small details
+# cspell:ignore focusable keyshortcuts tabindex
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =webui/app/src/components/layout/Footer.tsx= (=FooterContext=, =enterLabel=, =contextHints=, the All shortcuts panel), =webui/app/src/components/layout/status-bar-shortcuts.tsx= (the hint button), =webui/shared/src/components/common/InputRequiredIndicator.tsx= (the count pill), =webui/app/src/components/common/InboxNavigation.tsx= (the empty list)
+  :spec: =specs/Design-System/WebUI/status-bar.md= STAT-6, STAT-8, STAT-9, STAT-17, STAT-21
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  Each item can be fixed and ticked off on its own.
+
+  - [ ] *STAT-8: the contextual hints use other words, and a modal gets the default hints.*
+    =enterLabel= (=webui/app/src/components/layout/Footer.tsx:248-261@70a2eb2cae=) says
+    "View details" on the task feed and "Launch draft" / "Launch agents" on a draft.
+    =FooterContext= (=:72=) is ='draft-task' | 'task-feed' | 'composer' | 'default'=, with no
+    modal case, so a focused modal shows the default "Navigate / Enter Go" hints
+    (=contextHints=, =:342-357=). The modal focus state exists
+    (=webui/app/src/contexts/FocusContext.tsx:62=), but the footer does not read it.
+
+  - [ ] *STAT-9: the count has no =99+= cap.*
+    =InputRequiredIndicator.tsx:98-105= renders ={totalCount()}= as is. With 150 waiting
+    items the pill shows "150" and widens the button.
+
+  - [ ] *STAT-6: the hints and the bell are 20 px with no 24 px hit box.*
+    The hint button is =h-5= (=webui/app/src/components/layout/status-bar-shortcuts.tsx:124=)
+    and the compact bell =h-5= (=InputRequiredIndicator.tsx:91=), with no enlarged hit area.
+
+  - [ ] *STAT-17: the empty list line is 12 px, left-aligned, with no 64 px area.*
+    =<p class="popup-item-meta px-2.5 py-1.5">Nothing waits for you.</p>=
+    (=webui/app/src/components/common/InboxNavigation.tsx:355=).
+
+  - [ ] *STAT-21: Tab cannot cycle inside the All shortcuts panel.*
+    The panel (=Footer.tsx:524-548=) holds only =dl= rows of =kbd= and text, with no
+    focusable element, and focus stays on the hint. Escape does return focus (=Footer.tsx:130=).
+
+  Severity: low. Each item is wording, a small target or an edge case.
+
+* Expected
+
+  - *STAT-8* (=specs/Design-System/WebUI/status-bar.md:96-103@70a2eb2cae=): task feed
+    =↑↓ Navigate • Enter Select Task=; draft =Enter Launch Agent(s) • …=; "modal open:
+    =Esc Cancel • Tab Next • Shift+Tab Previous=".
+    Either the code adopts the PRD strings or STAT-8 is updated to the shipped ones; the modal
+    hints are missing either way.
+
+  - *STAT-9* (=status-bar.md:109-112=): the count stays inside the button's box "also with a
+    two-digit and a =99+= count".
+
+  - *STAT-6* (=status-bar.md:83-86=): "Hit area ≥ 24 px tall (the button may be 20 px drawn
+    inside a 24 px hit box …)".
+
+  - *STAT-17* (=status-bar.md:153-157=): empty "'Nothing waits for you.' — 13 px, muted at AA,
+    centred in a ≥ 64 px area".
+
+  - *STAT-21* (=status-bar.md:178-179=): "Escape or =⌘?= again closes it and returns focus to
+    the hint; Tab cycles inside it".
+    Either the panel takes focus (=tabindex="-1"= on the dialog, focus on open) or STAT-21 drops
+    "Tab cycles inside it" for a panel with nothing to focus.
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - Read the lines above at =70a2eb2cae=.
+  - =grep -rn '99+' webui/app/src webui/shared/src= finds only
+    =webui/app/src/components/task-details/ActivityFeed.tsx:1088=.
+  - Inferred from source, not measured.
+
+* Related
+
+  - =issues/2026-12-10-the-status-bar-shows-no-contextual-hints-in-the-tui-and-llm-views.org=
+    (audit ah-ds-a: the TUI and LLM views' hints, a different context).
+  - =specs/Design-System/WebUI/spec-audit.md:576-584= (STAT-6, STAT-9: PRD-side proposals).
+  - =issues/2026-12-10-the-waiting-items-list-has-no-arrow-keys-and-escape-does-not-return-focus-to-the-bell.org=
+
+* Confirmation
+
+  Not yet confirmed.
+
+  - Test ideas: a Footer test that opens a stand-in modal and expects the hints "Esc Cancel",
+    "Tab Next"; an =InputRequiredIndicator= test with 150 items expecting the text =99+=; a
+    layout test that each =[aria-keyshortcuts]= hint has a hit box ≥ 24 px tall.

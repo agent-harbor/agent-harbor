@@ -1,0 +1,80 @@
+#+TITLE: The WebUI, the TUI and the CLI apply different share-scope ceilings, and the TUI offers drive on a completed session
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-rest-server/src/handlers/sharing.rs (mint_share); crates/ah-rest-server/src/handlers/platform.rs (SharingCapabilities::from_config); crates/ah-tui/src/switchable.rs (open_share call); crates/ah-cli/src/session_cmd.rs (session_share_mint)
+  :spec: =specs/Session-Sharing.md= "Custom Domains and Permalink Base URL", "Sharing from the CLI and TUI"
+  :severity: low
+  :class: security
+  :kind: divergence
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+  The same unset or set =sharing.max-scope= means different things on each
+  surface.
+
+  - Server mint: an unset =max-scope= is no ceiling. =if let Some(ceiling) =
+    state.config.sharing.max_scope= is the only check
+    (=crates/ah-rest-server/src/handlers/sharing.rs:376-400@56b0a9b1b7=), so
+    =anyone_with_link= is minted.
+  - WebUI: the capabilities answer an unset value as =org_members=:
+    =max_scope: config.max_scope.unwrap_or(ShareScope::OrgMembers)=
+    (=crates/ah-rest-server/src/handlers/platform.rs:42-48@56b0a9b1b7=), and
+    the Share control offers only the scopes up to it (=allowedScopes=,
+    =webui/shared/src/components/task-details/ShareControl.tsx:208-211@56b0a9b1b7=).
+    On a default server the WebUI never offers /Signed-in users/ or /Anyone
+    with the link/.
+  - TUI: both production call sites open the popup with
+    =open_share(false, None)= (=crates/ah-tui/src/switchable.rs:2715@56b0a9b1b7=,
+    =crates/ah-tui/src/view_model/agent_session_model.rs:2229-2235@56b0a9b1b7=).
+    =None= is no ceiling (=available_scopes=,
+    =crates/ah-tui/src/view_model/share_modal.rs:293-303@56b0a9b1b7=), so the
+    TUI offers every scope even when =max-scope= is set (the server then
+    refuses the mint with =403=). =false= is "not completed", so the mode
+    segment is never collapsed to View only and offers suggest and drive on
+    a finished session. The comment there says the flag and the ceiling "are
+    not known to this model yet".
+  - CLI: =--scope= defaults to a hard-coded =ShareScope::OrgMembers=
+    (=crates/ah-cli/src/session_cmd.rs:4895-4896@56b0a9b1b7=), not to the
+    server's =sharing.default-scope=.
+
+* Expected
+  =specs/Session-Sharing.md:761-763@56b0a9b1b7=: "=sharing.default-scope= /
+  =sharing.max-scope= — the operator's default and ceiling for a link's
+  audience scope on this server ...; defaults keep /Anyone with the link/ an
+  explicit opt-in." One ceiling, whichever surface mints.
+  =specs/Session-Sharing.md:150-154@56b0a9b1b7= ("Sharing from the CLI and
+  TUI"): "The same mint / list / revoke operations — against the same REST
+  surface ... are exposed from the CLI and the terminal UI".
+  =specs/Session-Sharing.md:272-275@56b0a9b1b7= (TUI): a Share popup "that
+  mirrors the WebUI menu: a mode segment (View only / Can suggest / Can
+  drive, collapsed to view-only for a completed session), a policy-gated
+  scope choice".
+  =specs/CLI/session.md:1990-1992@56b0a9b1b7=: "=--scope= (default from the
+  server's =sharing.default-scope=)".
+
+* Evidence
+  Read at agents 56b0a9b1b7; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading.
+
+* Related
+  - =milestones/Session-Sharing.milestones.org= M7 Outstanding Tasks noted
+    that the scope policy was app-supplied before the capabilities endpoint;
+    the endpoint now exists, with a default that differs from the mint path.
+  - Searched =issues/= for =max-scope=, =default-scope=, =maxScope= and the
+    cross-session ledger; no record.
+
+* Confirmation
+  Not yet confirmed. Test idea on a server with no =sharing=
+  section: the WebUI Share menu lists only "People in {org}"; =ah session
+  share <id> --scope anyone-with-link --yes= mints a link; =Ctrl+Alt+S= in
+  =ah session view= offers all three scopes. Set =max-scope = "signed_in"=:
+  the TUI still offers /Anyone with the link/ and its Copy fails with =403=.
+  Open the TUI popup on a completed session: "Can drive" is selectable.
+  Control: with =max-scope = "signed_in"= the server's mint refuses
+  =anyone_with_link= and the WebUI hides it, so those two agree.

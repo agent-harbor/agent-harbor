@@ -13,7 +13,9 @@ bsdtar for the apk and Arch archives, dpkg-deb for the .deb, rpm -qp for the
 The payload binaries, the ah-lib tree, the Appium tree and the Electron app
 are stand-in files (see each test's mock justification). The launchers,
 systemd units, OpenRC service, polkit policy, desktop entry and maintainer
-scripts are the repository's real files.
+scripts are the repository's real files, and so is the archive keyring: it is
+built from packaging/keys/ by scripts/archive_keyring.py, as the release
+builds it.
 
 The container helpers run a shell script in a throwaway container created
 from a local image with no network, and remove that container by its ID.
@@ -32,8 +34,9 @@ ROOT = Path(__file__).resolve().parents[2]
 # so the tests read packages exactly as the release does.
 sys.path.insert(0, str(ROOT / "scripts"))
 from check_nfpm_packages import NAMES as CONFIGS  # noqa: E402,F401
-from check_nfpm_packages import (PACKAGERS, apk_hooks, arch_hooks, files, member,  # noqa: E402,F401
+from check_nfpm_packages import (FORMATS, PACKAGERS, apk_hooks, arch_hooks, files, member,  # noqa: E402,F401
                                  packager_only_paths, parity_problems, pkginfo, run)
+import archive_keyring  # noqa: E402
 
 VERSION = "0.6.17"
 VARIABLE = re.compile(r"\$\{([A-Z_]+)\}")
@@ -87,6 +90,8 @@ def stage(work: Path, ah_script: str | None = None) -> dict[str, str]:
     # The nFPM package carries the app with its CLI copies replaced by links
     # into the payload's bin/, staged by the script the release build runs.
     stage_electron(app, work / "electron")
+    # The keyring package's files, from the repository's trusted keys.
+    archive_keyring.build(ROOT / "packaging/keys", work / "keyring")
     return {
         "VERSION": VERSION,
         "ARCH": "amd64",
@@ -100,6 +105,7 @@ def stage(work: Path, ah_script: str | None = None) -> dict[str, str]:
         "AHLIB_DIR": str(work / "ah-lib"),
         "ELECTRON_DIR": str(work / "electron"),
         "DESKTOP_DIR": str(ROOT / "packaging/nfpm/desktop"),
+        "KEYRING_DIR": str(work / "keyring"),
     }
 
 
@@ -145,7 +151,10 @@ def build(config_text: str, packager: str, output: Path) -> Path:
 DEPENDS_BLOCK = re.compile(r"^(?P<indent> *)depends:\n(?P<items>(?:(?P=indent)  (?:- |#).*\n)+)", re.M)
 
 
-def keep_only_own_depends(text: str) -> str:
+KEYRING = "agent-harbor-archive-keyring"
+
+
+def keep_only_own_depends(text: str, keep_keyring: bool = False) -> str:
     """The config with every dependency on a distribution package removed.
 
     Kept: the dependencies on Agent Harbor's own packages and the apk's
@@ -154,11 +163,19 @@ def keep_only_own_depends(text: str) -> str:
     list. For the container tests, whose images have no network: what they
     check is the relations between Agent Harbor's packages and the
     maintainer scripts, not the distribution's dependency resolution.
+
+    The dependency on agent-harbor-archive-keyring is dropped too unless
+    `keep_keyring`: a test that installs only the packages it is about need
+    not build the keyring package. tests/nfpm_package_relations_test.py keeps
+    it, and installs the keyring package with the others.
     """
+    def own(line: str) -> bool:
+        name = line.split("- ", 1)[1].strip().strip("'\"")
+        return name.startswith(("!", "agent-harbor")) and (keep_keyring or not name.startswith(KEYRING))
+
     def keep(match: re.Match[str]) -> str:
         items = [line for line in match.group("items").splitlines(keepends=True)
-                 if not line.lstrip().startswith("#")
-                 and line.split("- ", 1)[1].strip().strip("'\"").startswith(("!", "agent-harbor"))]
+                 if not line.lstrip().startswith("#") and own(line)]
         return f"{match.group('indent')}depends:\n{''.join(items)}" if items else ""
     return DEPENDS_BLOCK.sub(keep, text)
 

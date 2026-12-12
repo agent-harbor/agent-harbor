@@ -1,0 +1,92 @@
+#+TITLE: Two documents describe the focused security reviewers' coverage differently from their prompts
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2ca
+  :area: =docs/contributors/how-to-confirm-and-fix-security-issues.md= § Run the Review System; =specs/ah-lib/ah-lib-file-inventory.md= § Review Lenses Catalog; =ah-lib/README.md:12=, =ah-lib/AGENTS.md:19=, =specs/Packaging.md:1992=
+  :spec: specs/Code-Review-Agents/Security-{Auth,Injection,Secrets,Lifecycle}-Reviewer.md § Prompt; specs/ah-lib/ah-lib-file-inventory.md
+  :kind: contradiction
+  :severity: medium
+  :source: audit-ah-cra, spec-vs-implementation audit of specs/Code-Review-Agents, 2026-12-10
+  :END:
+
+* Observed
+
+  The six focused prompts (ah-lib/review-agents/Security-*-Reviewer.md, of
+  which the specs are symlinks) are the coverage. Two documents describe it
+  otherwise:
+
+  - The operator guide that Code-Review-Agents-Overview.md:41 links for the
+    suite says:
+    - "=security-auth=: authentication, sessions, credentials, CSRF, and
+      browser/API boundary behavior" (docs/contributors/how-to-confirm-and-fix-security-issues.md:94@70a2eb2ca)
+    - "=security-secrets=: … and cache/artifact retention" (:100-101)
+    - "=security-lifecycle=: lifecycle races, stale capabilities, cleanup,
+      replay, and state transitions" (:102-103)
+    No security prompt mentions CSRF, replay, or retention
+    (=git grep -n -i 'csrf\|replay\|retention' ah-lib/review-agents/Security-*.md=
+    is empty).
+  - specs/ah-lib/ah-lib-file-inventory.md describes:
+    - Security-Auth: "Token validation, session lifecycle, password handling,
+      and credential exchanges" (:159@70a2eb2ca) — no prompt mentions passwords.
+    - Security-Injection: "SQL injection, command injection, cross-site
+      scripting (XSS), and deserialization bugs" (:161) — the injection prompt
+      does not list XSS (Security-Injection-Reviewer.md:50-62 lists SQL,
+      shell, path/symlink traversal, SSRF/redirects, header, template,
+      deserialization, XML entity, regex DoS).
+    - Security-Lifecycle: "State & Secrets Lifecycle — In-memory secret
+      wiping, safe destruction, key rotation, and resource cleanup" (:162) —
+      the prompt is about TOCTOU, stale authority, races and cancellation
+      (Security-Lifecycle-Reviewer.md:15-19, :49-61); secret wiping and key
+      rotation appear nowhere.
+  - Three listings count "12 reviewer prompts" (ah-lib/README.md:12,
+    ah-lib/AGENTS.md:19, specs/Packaging.md:1992); 18 ship (11 non-security,
+    =Security-Reviewer=, six focused).
+
+  The guide also points to "The CLI contract is documented in
+  `specs/CLI.md`" (:351-352); the =ah review= contract is
+  specs/CLI/review.md.
+
+  Severity: medium. An operator choosing which security reviewers to run (or
+  trusting that a suite run covered CSRF, XSS or replay) is told about
+  coverage no prompt asks for; the inventory gives the lifecycle reviewer a
+  different job altogether.
+
+* Expected
+
+  The descriptions should match the prompts each reviewer is given
+  (Security-Auth-Reviewer.md:15-64, Security-Injection-Reviewer.md:15-62,
+  Security-Secrets-Reviewer.md:15-65, Security-Lifecycle-Reviewer.md:15-61),
+  or the prompts should be extended to cover what the documents promise
+  (CSRF in auth, XSS in injection, replay in lifecycle). Not specified which
+  is authoritative. Proposed: the prompts are; fix the guide and the
+  inventory to their wording, update the three counts to 18, and point the
+  guide at specs/CLI/review.md.
+
+* Evidence
+
+  Found by reading code at 70a2eb2ca; nothing was run.
+
+  #+begin_src sh
+  git show 70a2eb2ca:docs/contributors/how-to-confirm-and-fix-security-issues.md | sed -n '90,103p;351,352p'
+  git show 70a2eb2ca:specs/ah-lib/ah-lib-file-inventory.md | sed -n '156,163p'
+  git grep -n -i 'csrf\|replay\|retention\|xss\|password\|rotation' 70a2eb2ca -- 'ah-lib/review-agents/Security-*.md'
+  ls ah-lib/review-agents/*-Reviewer.md | wc -l    # 18
+  #+end_src
+
+* Related
+
+  - specs/Long-Horizon-Task-Execution.md § Review Agent Types (:2396-2411)
+    lists only the base Security reviewer and none of the six focused ones.
+
+* Confirmation
+
+  Not yet confirmed. No program run can demonstrate this: two documents
+  disagree. It is confirmed by an independent reader re-checking the quotes
+  in * Observed and * Expected against both documents at the current tip, and
+  closed by the edit that makes them agree. The count half can be checked by
+  a program: a lint that counts =ah-lib/review-agents/*-Reviewer.md= and
+  compares the number with the count stated in =ah-lib/README.md=,
+  =ah-lib/AGENTS.md= and =specs/Packaging.md=.
