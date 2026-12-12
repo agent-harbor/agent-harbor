@@ -175,10 +175,14 @@ fn execute_remote_view(
         } => {
             let session_id = bound(session)?;
             let provider = provider.clone().unwrap_or(RemoteViewProvider::Rustdesk);
-            // wayvnc binds where `server_endpoint` says: an agent must not
-            // publish its desktop on every interface (SEC-514).
+            // wayvnc binds where `server_endpoint` says, and the noVNC web
+            // client where `web_client_url` says: an agent must publish its
+            // desktop on neither of every interface (SEC-514).
             if provider == RemoteViewProvider::Wayvnc {
                 verb::require_loopback_bind(server_endpoint)?;
+            }
+            if let Some(web_client_url) = web_client_url {
+                verb::require_loopback_bind(web_client_url)?;
             }
             let config = RemoteViewConfig {
                 // The CLI flag's `default_value = "rustdesk"`, spelled once more
@@ -802,8 +806,48 @@ mod tests {
             "[::1]:5900",
             "localhost:5900",
             "127.0.0.2:5901",
+            "unix:/run/user/1000/ah/vnc.sock",
         ] {
             require_loopback_bind(accepted).unwrap_or_else(|e| panic!("{accepted}: {e:#}"));
+        }
+        assert!(
+            require_loopback_bind("unix:").is_err(),
+            "an empty socket path was accepted"
+        );
+    }
+
+    /// SEC-514: the noVNC web client is checked like the VNC server: an agent
+    /// asking for its browser viewer on every interface is refused before
+    /// anything is launched, whatever the provider.
+    #[test]
+    fn an_agents_web_client_binds_loopback_only() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        use super::super::remote_view_registry::tests::{RegistryDirGuard, SessionsDirGuard};
+        use super::super::session_remote_view as verb;
+
+        let _surfaces = RegistryDirGuard::new();
+        let _sessions = SessionsDirGuard::new();
+        register_desktop_session("d-web", None);
+        for provider in [Some(RemoteViewProvider::Wayvnc), None] {
+            let error = block_on(execute_tool(
+                &DesktopToolRequest::Shared(DesktopRequest::RemoteViewStart {
+                    session: "d-web".into(),
+                    provider: provider.clone(),
+                    server_endpoint: "127.0.0.1:5900".into(),
+                    access_token: None,
+                    web_client_url: Some("0.0.0.0:6080".into()),
+                }),
+                Some("d-web"),
+            ))
+            .expect_err("a web client on every interface must be refused");
+            assert!(
+                format!("{error:#}").contains("0.0.0.0:6080"),
+                "the refusal names the endpoint: {error:#}"
+            );
+            assert!(
+                verb::surface_state("d-web").unwrap().is_none(),
+                "nothing may be started for a refused request ({provider:?})"
+            );
         }
     }
 }

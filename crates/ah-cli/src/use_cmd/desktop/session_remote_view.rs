@@ -443,12 +443,16 @@ fn shown(mut entry: serde_json::Value) -> serde_json::Value {
     entry
 }
 
-/// Refuse a `host:port` bind endpoint that is not on loopback (SEC-514).
+/// Refuse a bind endpoint that is not on loopback (SEC-514).
 ///
-/// wayvnc listens where its endpoint says, so an endpoint of `0.0.0.0:5900` or
-/// a routable address publishes the desktop on the network. A verb started by
-/// an agent may bind loopback only; the operator's CLI is not limited.
+/// wayvnc and the noVNC web client listen where their endpoints say, so an
+/// endpoint of `0.0.0.0:5900` or a routable address publishes the desktop on
+/// the network. A verb started by an agent may bind loopback or a Unix-domain
+/// socket (`unix:<path>`) only; the operator's CLI is not limited.
 pub(crate) fn require_loopback_bind(endpoint: &str) -> Result<()> {
+    if endpoint.strip_prefix("unix:").is_some_and(|path| !path.is_empty()) {
+        return Ok(());
+    }
     let host = endpoint
         .rsplit_once(':')
         .map(|(host, _)| host)
