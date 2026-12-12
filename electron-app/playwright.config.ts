@@ -22,6 +22,8 @@ export default defineConfig({
   timeout: 30000,
 
   use: {
+    // A developer's own locale never changes a test's result (specs/Localization.md § Tests).
+    locale: 'en-US',
     trace: 'on-first-retry',
     screenshot: 'only-on-failure',
   },

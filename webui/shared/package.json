@@ -121,6 +121,7 @@
     "@agent-harbor/sse-client": "workspace:*",
     "@fluent/langneg": "^0.7",
     "effect": "^3.21.0",
+    "magic-string": "^0.30.21",
     "messageformat": "^4",
     "shiki": "^3.0.0",
     "solid-js": "^1.9.9",
