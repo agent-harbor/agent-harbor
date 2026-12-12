@@ -59,10 +59,13 @@
   A removal by itself no longer hands the directory over. From =1cdacff5a=
   to =2fb1cf44c= the parent check of a lower-only object's removal
   (=check_lower_object_removal=) copied the directory up first, so outside
-  an interpose session a plain =unlink= or =rmdir= was enough, and
-  =rmdir_in_branch= judged such a copy too. =fe4704418= judges a
-  directory only the lower layer has by its lower owner and mode and
-  copies nothing up for the check.
+  an interpose session a plain =unlink= or =rmdir= was enough.
+  =rmdir_in_branch= and =check_rmdir_in_branch= (a FUSE host's
+  =/branches/<id>/=) have copied the directory to remove up, with the
+  directories above it, and judged the copies since before this task (as at
+  =f195b080e=). =fe4704418= judges a directory only the lower layer has by
+  its lower owner and mode, copies nothing up for that, and copies a
+  directory to remove up only once it may be removed.
 
   A removal changes only the branch (a whiteout), never the host. What
   the branch hands back (its export, a merge) no longer has the object. A
@@ -72,7 +75,9 @@
   use. FUSE branch mounts enforce POSIX permissions
   (=crates/ah-fs-snapshots-daemon/src/fuse_manager.rs:931-934@2fb1cf44c=:
   =enforce_posix_permissions = true=, =root_bypass_permissions = false=),
-  and interpose sessions do too.
+  and so do interpose sessions
+  (=crates/agentharborfs-daemon/src/daemon.rs:1363=, =:1397=, =:1531=,
+  =:1572@2fb1cf44c=).
 
 * Expected
 
