@@ -31,7 +31,9 @@ describe('l10n source transform', () => {
     expect(code).toContain(
       '__ahL10nMsg("fixture", "t-fmz1zb6rydqp1", "{$user} replied", { "user": user })',
     );
-    expect(code).toContain('.match $count\\none {{{$count} file}}\\n* {{{$count} files}}');
+    expect(code).toContain(
+      '.local $__n = {$count :number}\\n.match $__n\\none {{{$count} file}}\\n* {{{$count} files}}',
+    );
     expect(code).not.toMatch(/\bt`|\btn\(/);
   });
 

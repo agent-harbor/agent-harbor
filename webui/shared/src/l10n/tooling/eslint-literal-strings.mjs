@@ -28,7 +28,7 @@
  */
 
 import { readFileSync } from 'node:fs';
-import { relative, sep } from 'node:path';
+import { dirname, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 /** The repository root: this file is webui/shared/src/l10n/tooling/. */
@@ -38,6 +38,20 @@ export const repoRoot = fileURLToPath(new URL('../../../../../', import.meta.url
 const RUNTIME_SOURCES = ['@agent-harbor/webui-shared/l10n', 'virtual:ah-l10n/msg'];
 
 /** The attributes whose string value a user reads or hears. */
+/**
+ * Whether an import source is the localization runtime: its package name, the
+ * virtual typed-ID module, or (inside webui/shared) a relative path to
+ * webui/shared/src/l10n or its index.
+ */
+export function importsTheRuntime(source, filename, root = repoRoot) {
+  if (RUNTIME_SOURCES.includes(source)) return true;
+  if (!source.startsWith('.')) return false;
+  const target = relative(root, resolve(dirname(filename), source))
+    .split(sep)
+    .join('/');
+  return /^webui\/shared\/src\/l10n(\/index(\.[cm]?[jt]sx?)?)?$/.test(target);
+}
+
 /** The attributes whose string value a user reads or hears, on any element. */
 const USER_FACING_ATTRIBUTES = new Set([
   'title',
@@ -187,7 +201,7 @@ export const literalStringsRule = {
 
     return {
       ImportDeclaration(node) {
-        if (!RUNTIME_SOURCES.includes(node.source.value)) return;
+        if (!importsTheRuntime(node.source.value, context.filename, root)) return;
         importsRuntime = true;
         for (const specifier of node.specifiers) {
           if (specifier.type === 'ImportSpecifier' && specifier.imported.name === 'msg')
