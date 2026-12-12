@@ -733,52 +733,112 @@ fn content_blocks(line: &Value) -> impl Iterator<Item = &Value> {
         .flatten()
 }
 
+/// The last year an RFC 3339 timestamp can name: `date-fullyear` is four
+/// digits (<https://www.rfc-editor.org/rfc/rfc3339#section-5.6>).
+const LAST_RFC3339_YEAR: i64 = 9_999;
+
 /// Epoch milliseconds of an RFC 3339 UTC timestamp as Claude Code writes it
 /// (`2026-11-05T10:00:00.123Z`; fraction optional, `Z` or `+00:00`). The
 /// civil date is converted with H. Hinnant's `days_from_civil`
 /// (<https://howardhinnant.github.io/date_algorithms.html#days_from_civil>).
 /// Any other offset or shape is rejected rather than misread.
+///
+/// The text is read from transcript lines the agent wrote, so it can hold
+/// anything. A field outside its RFC 3339 range is a parse error: a year
+/// past four digits, a day the month does not have, a 24th hour. Every step
+/// of the arithmetic is checked as well, so no input panics (a debug build)
+/// or wraps around to another instant (a release build).
 pub fn parse_rfc3339_ms(text: &str) -> Option<u64> {
     let (date, time) = text.split_once('T')?;
     let time = time.strip_suffix('Z').or_else(|| time.strip_suffix("+00:00"))?;
-    let mut date_parts = date.splitn(3, '-').map(str::parse::<i64>);
-    let (year, month, day) = (
-        date_parts.next()?.ok()?,
-        date_parts.next()?.ok()?,
-        date_parts.next()?.ok()?,
-    );
-    let (clock, fraction) = time.split_once('.').unwrap_or((time, ""));
-    let mut clock_parts = clock.splitn(3, ':').map(str::parse::<u64>);
-    let (hour, minute, second) = (
-        clock_parts.next()?.ok()?,
-        clock_parts.next()?.ok()?,
-        clock_parts.next()?.ok()?,
-    );
-    if !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
+    let mut date_parts = date.splitn(3, '-').map(timestamp_field);
+    let year = date_parts.next().flatten()?;
+    let month = date_parts.next().flatten()?;
+    let day = date_parts.next().flatten()?;
+    let (clock, fraction) = match time.split_once('.') {
+        Some((clock, fraction)) => (clock, Some(fraction)),
+        None => (time, None),
+    };
+    let mut clock_parts = clock.splitn(3, ':').map(timestamp_field);
+    let hour = clock_parts.next().flatten()?;
+    let minute = clock_parts.next().flatten()?;
+    let second = clock_parts.next().flatten()?;
+    // A leap second (`:60`) is read as the first second of the next minute.
+    if year > LAST_RFC3339_YEAR
+        || !(1..=12).contains(&month)
+        || !(1..=days_in_month(year, month)).contains(&day)
         || hour > 23
         || minute > 59
         || second > 60
     {
         return None;
     }
-    let millis = if fraction.is_empty() {
-        0
+    let millis = fraction.map_or(Some(0), fraction_millis)?;
+    let day_seconds = hour
+        .checked_mul(3_600)?
+        .checked_add(minute.checked_mul(60)?)?
+        .checked_add(second)?;
+    let seconds = days_from_civil(year, month, day)?
+        .checked_mul(86_400)?
+        .checked_add(day_seconds)?;
+    // An instant before 1970 has no epoch milliseconds to give.
+    u64::try_from(seconds.checked_mul(1_000)?.checked_add(millis)?).ok()
+}
+
+/// A numeric field of a timestamp: one or more ASCII digits (no sign, no
+/// space), `None` for anything else or a number past `i64`.
+fn timestamp_field(text: &str) -> Option<i64> {
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
+}
+
+/// The milliseconds of a second's fraction (RFC 3339 `time-secfrac`, the
+/// digits after the `.`): one or more digits, of which the first three are
+/// read (`5` is 500 ms) and the rest dropped, not rounded.
+fn fraction_millis(digits: &str) -> Option<i64> {
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    // The digits are ASCII, so the first three bytes are the first three digits.
+    let millis = &digits[..digits.len().min(3)];
+    format!("{millis:0<3}").parse().ok()
+}
+
+/// The number of days `month` (1 to 12) has in `year`, by the Gregorian
+/// leap-year rule.
+fn days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+/// The days from 1970-01-01 to the proleptic Gregorian date
+/// `year-month-day` (H. Hinnant's `days_from_civil`), `None` for a month or
+/// day out of range or a year whose day count does not fit an `i64`. Its
+/// caller keeps the year to four digits; this does not rely on that.
+fn days_from_civil(year: i64, month: i64, day: i64) -> Option<i64> {
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    // The year is counted from March, so a leap day ends it.
+    let y = if month <= 2 {
+        year.checked_sub(1)?
     } else {
-        let digits: String = fraction.chars().take(3).collect();
-        if !digits.chars().all(|c| c.is_ascii_digit()) {
-            return None;
-        }
-        format!("{digits:0<3}").parse::<u64>().ok()?
+        year
     };
-    let y = if month <= 2 { year - 1 } else { year };
+    // Neither can overflow: the divisor is positive.
     let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let mp = (month + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = u64::try_from(era * 146_097 + doe - 719_468).ok()?;
-    Some(((days * 86_400 + hour * 3_600 + minute * 60 + second) * 1_000) + millis)
+    let yoe = y.rem_euclid(400); // [0, 399]
+    // With the month and day in range, these stay small.
+    let mp = (month + 9) % 12; // [0, 11], March is 0
+    let doy = (153 * mp + 2) / 5 + day - 1; // [0, 365]
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy; // [0, 146_096]
+    era.checked_mul(146_097)?.checked_add(doe)?.checked_sub(719_468)
 }
 
 /// The ledger's memory is bounded by the calls still waiting for a result
@@ -862,5 +922,52 @@ mod memory_tests {
             "{signals:?}"
         );
         assert_eq!(ledger.calls.len(), 0);
+    }
+}
+
+/// The day count behind [`parse_rfc3339_ms`] at the ends of `i64`, which the
+/// parser's own range checks keep it from ever being asked: it answers `None`
+/// there rather than panicking (a debug build) or wrapping (a release build).
+#[cfg(test)]
+mod timestamp_tests {
+    use super::*;
+
+    #[test]
+    fn days_from_civil_counts_days_from_the_epoch() {
+        assert_eq!(days_from_civil(1970, 1, 1), Some(0));
+        assert_eq!(days_from_civil(1969, 12, 31), Some(-1));
+        assert_eq!(days_from_civil(2000, 2, 29), Some(11_016));
+        assert_eq!(days_from_civil(2000, 3, 1), Some(11_017));
+        assert_eq!(days_from_civil(2026, 11, 11), Some(20_768));
+        assert_eq!(days_from_civil(9_999, 12, 31), Some(2_932_896));
+    }
+
+    #[test]
+    fn days_from_civil_is_none_at_the_ends_of_i64() {
+        for year in [i64::MAX, i64::MAX - 1, i64::MIN, i64::MIN + 1] {
+            for (month, day) in [(1, 1), (2, 29), (3, 1), (12, 31)] {
+                assert_eq!(
+                    days_from_civil(year, month, day),
+                    None,
+                    "{year}-{month}-{day}"
+                );
+            }
+        }
+        for (month, day) in [
+            (0, 1),
+            (13, 1),
+            (i64::MAX, 1),
+            (i64::MIN, 1),
+            (1, 0),
+            (1, 32),
+            (1, i64::MAX),
+            (1, i64::MIN),
+        ] {
+            assert_eq!(
+                days_from_civil(2026, month, day),
+                None,
+                "2026-{month}-{day}"
+            );
+        }
     }
 }
