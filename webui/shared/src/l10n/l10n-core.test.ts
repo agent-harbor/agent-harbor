@@ -12,7 +12,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 
-import { idKey, literalKey, pluralKey, spell } from './build/keys';
+import { idKey, literalKey, pluralKey, spell } from './tooling/keys';
 import { negotiate, requestedLocales } from './negotiate';
 import { accent, FILLER, transformParts, type Part } from './pseudo';
 

@@ -1390,7 +1390,7 @@ repos:
         entry: yarn tsx scripts/l10n-check.ts
         language: system
         pass_filenames: false
-        files: ^(webui/l10n/.*\.(po|pot|json)|l10n/(locales|glossary)\.toml)$
+        files: ^(webui/l10n/.*\.(po|pot|json)|l10n/(locales|glossary)\.toml|webui/shared/src/l10n/tooling/(check|po|keys)\.ts|scripts/l10n-check\.ts)$
       - id: milestone-status-gate
         name: Milestone status gate (evidence-derived)
         # Durable-Execution-State-and-HA M8 CI status gate: a milestone may only

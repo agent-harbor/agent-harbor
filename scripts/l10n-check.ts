@@ -13,7 +13,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-import { checkPoTree } from '../webui/shared/src/l10n/build/check';
+import { checkPoTree } from '../webui/shared/src/l10n/tooling/check';
 
 // `just` runs recipes from the repository root (tsx may run this file as
 // CommonJS, where import.meta.dirname is undefined).
