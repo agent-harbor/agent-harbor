@@ -456,7 +456,7 @@ fi
 account="$(json_get account.name)"
 account_uid="$(vm "id -u $account" 2>/dev/null | tr -d '\r')"
 ah_bin="$(json_get bundle.path)/$(json_get bundle.executable)"
-socket="$(sed -n 's/.*kAHDefaultSocketPath = @"\([^"]*\)".*/\1/p' "$provider_m")"
+socket="$(vo_capture_socket || true)"
 log_path="$socket.log"
 
 # --- L1. The provider, installed the way M3.b1 established --------------------

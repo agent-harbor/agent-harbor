@@ -46,6 +46,7 @@
 #import <os/log.h>
 
 #include <fcntl.h>
+#include <limits.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
@@ -53,35 +54,87 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include "ah_speech_tap_files.h"
+
 // ---------------------------------------------------------------------------
 // Configuration
 // ---------------------------------------------------------------------------
 
+// Where the capture lives: this user's private directory
+// `<per-user temp dir>/ah-speech/` (0700), never the shared /tmp. Everything
+// VoiceOver says ends up in the log, so the directory, the log (0600) and
+// the configuration are checked before every use by ah_speech_tap_files.c,
+// which carries the rules and their tests. `ah` (speech.rs in
+// `crates/ah-cli/src/use_cmd/desktop/`) must derive the same directory.
+//
 // An app extension does not inherit the launching process's environment, so
-// the capture path cannot be passed in as one. It is read from a plist that
-// the CLI writes before capture starts, with a compiled-in default that
-// matches `DEFAULT_MACOS_SOCKET_PATH` in
-// `crates/ah-cli/src/use_cmd/desktop/speech.rs`.
-static NSString *const kAHConfigPath = @"/tmp/ah-speech-provider.json";
-static NSString *const kAHDefaultSocketPath = @"/tmp/ah-speech-voiceover.sock";
+// the capture path cannot be passed in as one. It is read from the
+// configuration `ah desktop sr-start` publishes in that directory, and the
+// default socket is the one it binds there.
 
 // The voice this provider publishes. `kAHVoiceIdentifier` is what selects it
 // in VoiceOver and in `AVSpeechSynthesisVoice`.
 static NSString *const kAHVoiceName = @"Agent Harbor Tap";
 static NSString *const kAHVoiceIdentifier = @"dev.agentharbor.speech.tap";
 
-static NSString *AHSocketPath(void) {
-  NSData *data = [NSData dataWithContentsOfFile:kAHConfigPath];
-  if (data != nil) {
-    id doc = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
-    if ([doc isKindOfClass:[NSDictionary class]]) {
-      id socket = doc[@"socket"];
-      if ([socket isKindOfClass:[NSString class]] && [socket length] > 0) {
-        return socket;
-      }
-    }
+// This user's private capture directory, or nil when the per-user temporary
+// directory cannot be determined -- in which case the tap captures nothing
+// rather than fall back to a directory other accounts share.
+//
+// Inside the App Sandbox `_CS_DARWIN_USER_TEMP_DIR` names the extension's own
+// per-container subdirectory; ah_tap_user_temp_root drops that component, so
+// this is the same `/var/folders/…/T/ah-speech` `ah` uses. Extension.entitlements
+// opens /var/folders to the sandbox for it.
+static NSString *AHPrivateDir(void) {
+  char temp[PATH_MAX];
+  size_t needed = confstr(_CS_DARWIN_USER_TEMP_DIR, temp, sizeof(temp));
+  if (needed == 0 || needed > sizeof(temp)) {
+    return nil;
   }
-  return kAHDefaultSocketPath;
+  char root[PATH_MAX];
+  char dir[PATH_MAX];
+  if (ah_tap_user_temp_root(temp, root, sizeof(root)) != AH_TAP_OK ||
+      ah_tap_join(dir, sizeof(dir), root, AH_TAP_PRIVATE_DIR_NAME) != AH_TAP_OK) {
+    return nil;
+  }
+  return [[NSFileManager defaultManager] stringWithFileSystemRepresentation:dir
+                                                                     length:strlen(dir)];
+}
+
+// The socket to capture to.
+//
+// The one the configuration names, but only when the configuration is this
+// user's own 0600 file in the private directory -- read without following a
+// symbolic link -- and the socket it names is in a private directory of this
+// user's too. Anything else (a configuration another account planted or
+// pointed somewhere, a socket in a shared directory) is not honoured, and
+// the default socket in the private directory is used instead.
+static NSString *AHSocketPath(NSString *privateDir) {
+  NSString *fallback = [privateDir stringByAppendingPathComponent:@AH_TAP_SOCKET_FILE_NAME];
+  uid_t uid = geteuid();
+  char config[PATH_MAX];
+  if (ah_tap_ensure_private_dir([privateDir fileSystemRepresentation], uid, 0) != AH_TAP_OK ||
+      ah_tap_join(config, sizeof(config), [privateDir fileSystemRepresentation],
+                  AH_TAP_CONFIG_FILE_NAME) != AH_TAP_OK) {
+    return fallback;
+  }
+  char buf[AH_TAP_CONFIG_MAX_BYTES];
+  size_t len = 0;
+  if (ah_tap_read_private_file(config, uid, buf, sizeof(buf), &len) != AH_TAP_OK) {
+    return fallback;
+  }
+  id doc = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:buf length:len]
+                                           options:0
+                                             error:NULL];
+  if (![doc isKindOfClass:[NSDictionary class]]) {
+    return fallback;
+  }
+  id socket = doc[@"socket"];
+  if (![socket isKindOfClass:[NSString class]] || [socket length] == 0 ||
+      ah_tap_check_socket_path([socket fileSystemRepresentation], uid) != AH_TAP_OK) {
+    return fallback;
+  }
+  return socket;
 }
 
 // ---------------------------------------------------------------------------
@@ -191,8 +244,13 @@ static NSString *AHClassifyKind(NSString *text) {
 @end
 
 @implementation AHSpeechTap {
+  // nil when there is no private directory to capture to: see AHPrivateDir.
+  NSString *_privateDir;
   NSString *_socketPath;
   NSString *_logPath;
+  // Whether the log lives in `_privateDir`, which is ours by name and so may
+  // be created; a directory the configuration names must already be private.
+  BOOL _logInPrivateDir;
   int _fd;
   uint64_t _seq;
   NSLock *_lock;
@@ -210,9 +268,14 @@ static NSString *AHClassifyKind(NSString *text) {
 - (instancetype)init {
   self = [super init];
   if (self != nil) {
-    _socketPath = AHSocketPath();
-    // Matches the Linux module: `LOG_PATH = SOCKET_PATH + ".log"`.
-    _logPath = [_socketPath stringByAppendingString:@".log"];
+    _privateDir = AHPrivateDir();
+    if (_privateDir != nil) {
+      _socketPath = AHSocketPath(_privateDir);
+      // Matches the Linux module: `LOG_PATH = SOCKET_PATH + ".log"`.
+      _logPath = [_socketPath stringByAppendingString:@".log"];
+      _logInPrivateDir =
+          [[_socketPath stringByDeletingLastPathComponent] isEqualToString:_privateDir];
+    }
     _fd = -1;
     _seq = 0;
     _lock = [[NSLock alloc] init];
@@ -225,6 +288,11 @@ static NSString *AHClassifyKind(NSString *text) {
 // the fact, so a missing socket must never lose an utterance.
 - (void)connectLocked {
   if (_fd >= 0) {
+    return;
+  }
+  // Only a socket of this user's, in a private directory of this user's: the
+  // stream carries everything VoiceOver says.
+  if (ah_tap_check_socket([_socketPath fileSystemRepresentation], geteuid()) != AH_TAP_OK) {
     return;
   }
   int fd = socket(AF_UNIX, SOCK_STREAM, 0);
@@ -251,8 +319,14 @@ static NSString *AHClassifyKind(NSString *text) {
   if ([text length] == 0) {
     return;
   }
+  if (_privateDir == nil) {
+    os_log_error(OS_LOG_DEFAULT,
+                 "ah-speech-provider: no private capture directory; utterance not captured");
+    return;
+  }
 
   [_lock lock];
+  uid_t uid = geteuid();
 
   // Seed the sequence from the capture already on disk rather than from zero.
   //
@@ -261,14 +335,13 @@ static NSString *AHClassifyKind(NSString *text) {
   // per-instance counter would number all three utterances `1`. `seq` is the
   // field consumers order by, so it has to be monotonic across the capture,
   // not across the process.
+  //
+  // Counted without following a symbolic link, and only in this user's own
+  // log: see ah_tap_count_lines.
   if (_seq == 0) {
-    NSString *existing = [NSString stringWithContentsOfFile:_logPath
-                                                   encoding:NSUTF8StringEncoding
-                                                      error:NULL];
-    for (NSUInteger i = 0; i < [existing length]; i++) {
-      if ([existing characterAtIndex:i] == '\n') {
-        _seq += 1;
-      }
+    uint64_t lines = 0;
+    if (ah_tap_count_lines([_logPath fileSystemRepresentation], uid, &lines) == AH_TAP_OK) {
+      _seq = lines;
     }
   }
 
@@ -296,11 +369,16 @@ static NSString *AHClassifyKind(NSString *text) {
   [line appendBytes:"\n" length:1];
 
   // Persistent log first: it is the channel the CLI query commands read.
-  int logFd = open([_logPath fileSystemRepresentation], O_WRONLY | O_CREAT | O_APPEND, 0644);
-  if (logFd >= 0) {
-    ssize_t written = write(logFd, [line bytes], [line length]);
-    (void)written;
-    close(logFd);
+  // 0600, in a 0700 directory of this user's, never through a symbolic link:
+  // everything VoiceOver says is in it.
+  NSString *logDir = [_logPath stringByDeletingLastPathComponent];
+  int logged = ah_tap_ensure_private_dir([logDir fileSystemRepresentation], uid, _logInPrivateDir);
+  if (logged == AH_TAP_OK) {
+    logged = ah_tap_append_private_file([_logPath fileSystemRepresentation], uid, [line bytes],
+                                        [line length]);
+  }
+  if (logged != AH_TAP_OK) {
+    os_log_error(OS_LOG_DEFAULT, "ah-speech-provider: capture log refused (%d)", logged);
   }
 
   [self connectLocked];
@@ -389,9 +467,11 @@ static NSString *AHClassifyKind(NSString *text) {
 - (void)synthesizeSpeechRequest:(AVSpeechSynthesisProviderRequest *)speechRequest {
   // The raw SSML goes to the unified log, not into the event: the event
   // carries the *normalized* text by contract, and when normalisation is
-  // wrong the only way to see it is to have kept the input. Marked public so
-  // it survives os_log's default redaction of `%@`.
-  os_log(OS_LOG_DEFAULT, "ah-speech-provider: ssml=%{public}@", speechRequest.ssmlRepresentation);
+  // wrong the only way to see it is to have kept the input. It is everything
+  // VoiceOver says, so it is marked private: `log show` prints `<private>`
+  // unless private data has been enabled on the machine. Never `%{public}`
+  // (tests/computer-use/speech_tap_files_test.py checks every os_log here).
+  os_log(OS_LOG_DEFAULT, "ah-speech-provider: ssml=%{private}@", speechRequest.ssmlRepresentation);
 
   NSString *text = AHNormalizeSSML(speechRequest.ssmlRepresentation);
   // Capture off the render thread: this call is made on the host's request

@@ -114,10 +114,10 @@ fi
 ent="$provider_dir/Extension.entitlements"
 if grep -q 'com.apple.security.app-sandbox' "$ent" 2>/dev/null &&
   grep -q 'com.apple.security.temporary-exception.files.absolute-path.read-write' "$ent" 2>/dev/null; then
-  ok "the extension is signed sandboxed with one shared write path" \
-    "app-sandbox + a /tmp absolute-path exception"
+  ok "the extension is signed sandboxed with one per-user write path" \
+    "app-sandbox + a /var/folders absolute-path exception"
 else
-  ko "the extension is signed sandboxed with one shared write path" \
+  ko "the extension is signed sandboxed with one per-user write path" \
     "missing app-sandbox or the write exception in Extension.entitlements"
 fi
 
@@ -203,22 +203,38 @@ fi
 #
 # The extension inherits no environment, so the paths are compiled into both
 # sides. They have to be spelled the same or the CLI reads an empty capture
-# and reports "no speech events" instead of failing.
+# and reports "no speech events" instead of failing. Since #518 the capture
+# lives in the user's private directory under the per-user temporary
+# directory, `<DARWIN_USER_TEMP_DIR>/ah-speech/`, never in the shared /tmp:
+# the provider builds its paths from the names in ah_speech_tap_files.h, and
+# the CLI must spell the same names and no shared-/tmp path for them.
 
-obj_socket="$(sed -n 's/.*kAHDefaultSocketPath = @"\([^"]*\)".*/\1/p' \
-  "$provider_dir/ah_speech_provider.m")"
-rs_socket="$(sed -n '/cfg(target_os = "macos")/,/;/p' "$speech_rs" |
-  sed -n 's/^const DEFAULT_SOCKET_PATH: &str = "\([^"]*\)";/\1/p' | head -1)"
-obj_config="$(sed -n 's/.*kAHConfigPath = @"\([^"]*\)".*/\1/p' \
-  "$provider_dir/ah_speech_provider.m")"
-rs_config="$(sed -n 's/^const MACOS_PROVIDER_CONFIG_PATH: &str = "\([^"]*\)";/\1/p' "$speech_rs")"
-if [[ -n "$obj_socket" && "$obj_socket" == "$rs_socket" &&
-  -n "$obj_config" && "$obj_config" == "$rs_config" ]]; then
+tap_header="$provider_dir/ah_speech_tap_files.h"
+tap_name() { sed -n "s/^#define $1 \"\([^\"]*\)\"$/\1/p" "$tap_header"; }
+tap_dir_name="$(tap_name AH_TAP_PRIVATE_DIR_NAME)"
+tap_socket_name="$(tap_name AH_TAP_SOCKET_FILE_NAME)"
+tap_config_name="$(tap_name AH_TAP_CONFIG_FILE_NAME)"
+tap_side="missing names in $(basename "$tap_header")"
+if [[ -n "$tap_dir_name" && -n "$tap_socket_name" && -n "$tap_config_name" ]]; then
+  tap_side="ok"
+  for needle in _CS_DARWIN_USER_TEMP_DIR AH_TAP_PRIVATE_DIR_NAME AH_TAP_SOCKET_FILE_NAME \
+    AH_TAP_CONFIG_FILE_NAME; do
+    grep -q "$needle" "$provider_dir/ah_speech_provider.m" || tap_side="the provider does not use $needle"
+  done
+fi
+cli_side="ok"
+for name in "$tap_dir_name" "$tap_socket_name" "$tap_config_name"; do
+  grep -q "\"$name\"" "$speech_rs" || cli_side="the CLI does not spell \"$name\""
+  if grep -q "\"/tmp/$name\"\|\"/private/tmp/$name\"" "$speech_rs"; then
+    cli_side="the CLI still names /tmp/$name in the shared /tmp"
+  fi
+done
+if [[ "$tap_side" == ok && "$cli_side" == ok ]]; then
   ok "the tap and the CLI agree on the socket and config paths" \
-    "$obj_socket, $obj_config"
+    "<user temp>/$tap_dir_name/{$tap_socket_name,$tap_config_name}"
 else
   ko "the tap and the CLI agree on the socket and config paths" \
-    "tap=($obj_socket, $obj_config) cli=($rs_socket, $rs_config)"
+    "tap: $tap_side; cli: $cli_side"
 fi
 
 # --- the live half -----------------------------------------------------------
@@ -431,8 +447,7 @@ fi
 # (AVSpeechSynthesizer -> audio component -> the extension's XPC service) and
 # the text arrives at `-synthesizeSpeechRequest:` as SSML.
 
-socket="$(sed -n 's/.*kAHDefaultSocketPath = @"\([^"]*\)".*/\1/p' \
-  "$provider_dir/ah_speech_provider.m")"
+socket="$(vo_capture_socket || true)"
 log_path="$socket.log"
 
 capture_out="$(
@@ -445,7 +460,7 @@ for phrase in "Username text field" "Alert: changes were saved" "Agent Harbor sp
 done
 sleep 3
 echo "LOG<<"
-cat "$log_path" 2>/dev/null
+sudo cat "$log_path" 2>/dev/null
 echo ">>LOG"
 GUEST
 )"
@@ -508,7 +523,7 @@ fi
 # Reading it back through the CLI is what ties the tap to the public schema.
 
 ah_bin="$(json_get bundle.path)/$(json_get bundle.executable)"
-sr_out="$(vm "sudo '$ah_bin' desktop sr-get-speech --json" 2>&1)"
+sr_out="$(vm "sudo '$ah_bin' desktop sr-get-speech --socket '$socket' --json" 2>&1)"
 printf '%s\n' "$sr_out" >"$work_dir/sr-get-speech.json"
 sr_check="$(
   python3 - "$work_dir/sr-get-speech.json" <<'PY'
@@ -543,7 +558,7 @@ esac
 
 # --- L9. The negative control ------------------------------------------------
 
-absent="$(vm "sudo '$ah_bin' desktop sr-assert-speech 'this phrase was never spoken' --timeout 2 --json" 2>&1)"
+absent="$(vm "sudo '$ah_bin' desktop sr-assert-speech 'this phrase was never spoken' --socket '$socket' --timeout 2 --json" 2>&1)"
 printf '%s\n' "$absent" >"$work_dir/sr-assert-negative.json"
 if grep -q 'ASSERT_TIMEOUT' <<<"$absent"; then
   ok "a phrase that was never spoken is not found" \
@@ -600,7 +615,7 @@ for _ in 1 2 3 4 5 6 7 8; do
 done
 sleep 3
 
-vo_ndjson="$(vm "cat '$log_path'" 2>/dev/null)"
+vo_ndjson="$(vm "sudo cat '$log_path'" 2>/dev/null)"
 printf '%s\n' "$vo_ndjson" >"$work_dir/voiceover.ndjson"
 golden_control_names >"$work_dir/golden-names.txt"
 

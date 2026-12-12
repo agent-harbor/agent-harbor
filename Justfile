@@ -10251,6 +10251,16 @@ computer-use-macos-isolated-screenshot-recording:
 computer-use-macos-speech-provider:
     tests/computer-use/e2e_macos_speech_provider_captures_text_and_kind.sh
 
+# Unit (#518): where the speech taps keep their capture — the Linux
+# speech-dispatcher module and the macOS provider's file rules (built from
+# ah_speech_tap_files.c and driven through ctypes) keep the socket and the log
+# in a 0700 directory of the user's, never the shared /tmp; the log is 0600,
+# never written through a symbolic link, the provider's configuration is
+# honoured only when the user wrote it, and no os_log format is %{public}.
+# Runs on Linux and macOS with python3 and a C compiler.
+computer-use-speech-tap-files-test:
+    timeout 300 python3 tests/computer-use/speech_tap_files_test.py
+
 # E2E (M3.b2): the macOS notification fallback — an AXObserver on
 # kAXAnnouncementRequestedNotification, which captures the announcements an
 # application posts on purpose but never VoiceOver's own readout. It exists

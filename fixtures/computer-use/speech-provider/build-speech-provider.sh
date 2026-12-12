@@ -88,9 +88,13 @@ clang -Wall -Werror -fobjc-arc -mmacosx-version-min=13.0 \
 # `-Wl,-fatal_warnings` is deliberately not used: the linker warns about the
 # non-standard entry point on some SDKs, and that warning is the intended
 # state.
+#
+# ah_speech_tap_files.c holds the capture's file rules (private directory,
+# 0600 log, no symbolic links followed) in plain C, so that they are also
+# built and tested on Linux by tests/computer-use/speech_tap_files_test.py.
 clang -Wall -Werror -fobjc-arc -mmacosx-version-min=13.0 \
   -o "$appex/Contents/MacOS/AHSpeechTap" \
-  "$src_dir/ah_speech_provider.m" \
+  "$src_dir/ah_speech_provider.m" "$src_dir/ah_speech_tap_files.c" \
   -framework Foundation -framework AVFAudio -framework AudioToolbox \
   -e _NSExtensionMain
 

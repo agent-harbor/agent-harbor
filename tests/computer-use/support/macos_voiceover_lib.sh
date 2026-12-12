@@ -40,6 +40,23 @@
 voiceover_starter='/System/Library/CoreServices/VoiceOver.app/Contents/MacOS/VoiceOverStarter'
 voiceover_utility='/System/Applications/Utilities/VoiceOver Utility.app'
 
+# The provider's capture socket for `$account`, as the guest names it: the
+# private directory `ah-speech/` under the account's per-user temporary
+# directory (`getconf DARWIN_USER_TEMP_DIR`, /var/folders/.../T/), with the
+# names fixtures/computer-use/speech-provider/ah_speech_tap_files.h defines.
+# The capture is never in the shared /tmp (#518), so only the guest can say
+# where it is. Prints nothing and fails when it cannot. The directory is the
+# account's and 0700: read the log with `sudo`.
+vo_capture_socket() {
+  local header="$repo_root/fixtures/computer-use/speech-provider/ah_speech_tap_files.h"
+  local dir_name socket_name temp_dir
+  dir_name="$(sed -n 's/^#define AH_TAP_PRIVATE_DIR_NAME "\([^"]*\)"$/\1/p' "$header")"
+  socket_name="$(sed -n 's/^#define AH_TAP_SOCKET_FILE_NAME "\([^"]*\)"$/\1/p' "$header")"
+  temp_dir="$(vm "sudo -u '$account' getconf DARWIN_USER_TEMP_DIR" 2>/dev/null | tr -d '\r')"
+  [[ -n "$dir_name" && -n "$socket_name" && "$temp_dir" == /* ]] || return 1
+  printf '%s/%s/%s\n' "${temp_dir%/}" "$dir_name" "$socket_name"
+}
+
 # Run an `ah desktop` verb inside the guest's isolated Aqua session.
 vo_ah() {
   vm "sudo /usr/local/bin/ah-isolated desktop $*"
