@@ -602,7 +602,7 @@ impl Slirp4netns {
 /// absolute path, with the fixed helper environment.
 ///
 /// Its libslirp, as `slirp4netns --version` reports it, must not be older
-/// than [`LIBSLIRP_VERSION_FLOOR`] (audit #465), unless the host's own
+/// than [`LIBSLIRP_VERSION_FLOOR`] (SEC-465), unless the host's own
 /// [`HOST_SLIRP4NETNS_POLICY_PATH`] accepts that exact version. Both probes
 /// are bounded in time.
 pub(crate) fn prepare_slirp4netns(helper: &network_helpers::TrustedHelper) -> Result<Slirp4netns> {
@@ -778,7 +778,7 @@ fn read_with_deadline(
     }
 }
 
-/// nobody's uid and gid: what a root launch's slirp4netns runs as (#561).
+/// nobody's uid and gid: what a root launch's slirp4netns runs as (SEC-561).
 const SLIRP4NETNS_NOBODY_ID: u32 = 65534;
 
 /// Who a launch's slirp4netns runs as (see [`slirp4netns_identity`]), which
@@ -794,7 +794,7 @@ enum Slirp4netnsIdentity {
     /// slirp4netns runs as that root, which is that user outside, and skips
     /// its user namespace step.
     NamespaceRoot,
-    /// nobody's (#561): the launcher is root. slirp4netns becomes nobody
+    /// nobody's (SEC-561): the launcher is root. slirp4netns becomes nobody
     /// before it execs, keeping two capabilities until it enters its
     /// anchor's user namespace (see [`become_slirp4netns_nobody`]), and the
     /// launcher maps nobody to root in that namespace (see
@@ -802,7 +802,7 @@ enum Slirp4netnsIdentity {
     Nobody { uid: u32, gid: u32 },
 }
 
-/// Who a launch's slirp4netns runs as (#561), from the launcher's effective
+/// Who a launch's slirp4netns runs as (SEC-561), from the launcher's effective
 /// uid and the `uid_map` and `gid_map` of its user namespace
 /// (<https://man7.org/linux/man-pages/man7/user_namespaces.7.html>).
 ///
@@ -872,7 +872,7 @@ fn map_anchor_user_ns(anchor: Pid, uid: u32, gid: u32) -> std::io::Result<()> {
     write("gid_map", &format!("0 {gid} 1"))
 }
 
-/// The capabilities a root launch's slirp4netns keeps as nobody (#561), and
+/// The capabilities a root launch's slirp4netns keeps as nobody (SEC-561), and
 /// only until it enters its anchor's user namespace, before it reads a
 /// packet: entering a user namespace leaves a process capabilities in that
 /// namespace only, and clears its ambient set (user_namespaces(7)).
@@ -891,7 +891,7 @@ const SLIRP4NETNS_NOBODY_CAPABILITIES: [u32; 2] = [
 /// Make the calling process, slirp4netns's before its exec, nobody (`uid`
 /// and `gid`, no supplementary group), keeping only
 /// [`SLIRP4NETNS_NOBODY_CAPABILITIES`], raised into the ambient set so that
-/// its exec keeps them (#561). See
+/// its exec keeps them (SEC-561). See
 /// <https://man7.org/linux/man-pages/man7/capabilities.7.html>.
 ///
 /// It runs between `fork` and `exec` of a possibly multithreaded launcher:
@@ -1033,7 +1033,7 @@ impl AnchorStep {
 /// - A user's launch ([`Slirp4netnsIdentity::Launcher`]): the anchor enters
 ///   the sandbox's user namespace, then nests its own in it, mapping the
 ///   launcher's ids.
-/// - A root launch ([`Slirp4netnsIdentity::Nobody`], #561): the anchor
+/// - A root launch ([`Slirp4netnsIdentity::Nobody`], SEC-561): the anchor
 ///   enters the sandbox's network namespace as root, makes itself not
 ///   dumpable, takes nobody's uid as its effective one only and creates its
 ///   own user namespace in the launcher's, which nobody therefore owns; the
@@ -1207,7 +1207,7 @@ unsafe fn set_up_slirp4netns_anchor(
             return Err((AnchorStep::ParentDeath, libc::ESRCH));
         }
         if let Slirp4netnsIdentity::Nobody { uid, .. } = identity {
-            // A root launch's (#561): root may enter the network namespace
+            // A root launch's (SEC-561): root may enter the network namespace
             // from where it is.
             if libc::setns(netns_fd, libc::CLONE_NEWNET) != 0 {
                 return failed(AnchorStep::EnterNetNs);
@@ -1707,6 +1707,16 @@ fn capget_self() -> std::io::Result<(CapHeader, [CapData; 2])> {
         return Err(std::io::Error::last_os_error());
     }
     Ok((header, data))
+}
+
+/// Whether the calling thread has `cap` in its effective set (`capget(2)`,
+/// version 3). See <https://man7.org/linux/man-pages/man2/capget.2.html>.
+fn holds_effective_capability(cap: u32) -> std::io::Result<bool> {
+    let (_, data) = capget_self()?;
+    let word = data
+        .get((cap / 32) as usize)
+        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    Ok(word.effective & (1 << (cap % 32)) != 0)
 }
 
 /// Raise `CAP_NET_ADMIN` into the **ambient** capability set of the calling
@@ -5399,7 +5409,7 @@ impl ProcessManager {
     /// sandbox's user namespace for the tap helper, which needs it to enter
     /// the network namespace.
     ///
-    /// A root caller's slirp4netns runs as nobody (#561; see
+    /// A root caller's slirp4netns runs as nobody (SEC-561; see
     /// [`slirp4netns_identity`]): it becomes nobody before its exec, keeping
     /// `CAP_SYS_ADMIN` and `CAP_SYS_PTRACE` in its ambient set to reach the
     /// root-owned namespaces, and loses both when it enters the anchor's user
@@ -5417,7 +5427,7 @@ impl ProcessManager {
     ///
     /// Its main process stays in the host's network namespace, and its own
     /// seccomp filter allows `socket` and `connect`, so the launch confines
-    /// its reach itself (#464): slirp4netns execs under the socket filter of
+    /// its reach itself (SEC-464): slirp4netns execs under the socket filter of
     /// [`slirp4netns_confinement::SocketFilter`] (Internet sockets only, no
     /// Unix sockets, path or abstract, no `io_uring`, no other ABI), and it
     /// inherits only the descriptors it needs. Its `connect`, and its
@@ -5443,7 +5453,7 @@ impl ProcessManager {
             netns_fd,
             userns_fd
         );
-        // Who slirp4netns runs as (#561): never root.
+        // Who slirp4netns runs as (SEC-561): never root.
         let identity = slirp4netns_identity(
             nix::unistd::geteuid().as_raw(),
             &std::fs::read_to_string("/proc/self/uid_map").unwrap_or_default(),
@@ -5474,7 +5484,7 @@ impl ProcessManager {
         command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         // slirp4netns inherits the standard streams, the sandbox's user
         // namespace (`--userns-path`) and `--ready-fd`, and nothing else: no
-        // socket a library of this launcher left open reaches it (#464).
+        // socket a library of this launcher left open reaches it (SEC-464).
         let inherited = [userns_fd, ready_write];
         let fd_limit = slirp4netns_confinement::descriptor_limit();
         // SAFETY: `inherit_only` is async-signal-safe.
@@ -5513,7 +5523,7 @@ impl ProcessManager {
                 });
             }
         }
-        // The broker that serves the filter's notifications (#464): what
+        // The broker that serves the filter's notifications (SEC-464): what
         // slirp4netns may reach on the host's side.
         let mut broker =
             match self.host_reach_policy().and_then(slirp4netns_host_reach::Broker::start) {
@@ -6478,7 +6488,7 @@ mod slirp4netns_tests {
     }
 
     /// A slirp4netns whose libslirp is older than the floor, or that does
-    /// not report it, is refused (#465), unless the host's policy accepts
+    /// not report it, is refused (SEC-465), unless the host's policy accepts
     /// that exact version.
     #[test]
     fn slirp4netns_with_an_old_libslirp_is_refused() {
@@ -6624,7 +6634,7 @@ mod egress_port_restriction_tests {
 
 #[cfg(test)]
 mod host_reach_admission_tests {
-    //! What a launch lets slirp4netns's host side reach (audit #464; see
+    //! What a launch lets slirp4netns's host side reach (SEC-464; see
     //! `slirp4netns_host_reach`).
     use super::slirp4netns_host_reach::{Refusal, Transport};
     use super::{EgressNetwork, PrivateDestination, ProcessManager};
@@ -6743,7 +6753,7 @@ mod host_reach_admission_tests {
 
 #[cfg(test)]
 mod slirp4netns_identity_tests {
-    //! Who a launch's slirp4netns runs as (audit #561; see
+    //! Who a launch's slirp4netns runs as (SEC-561; see
     //! `slirp4netns_identity`). The real launches are in
     //! `tests/slirp4netns_hardening_e2e.rs`.
     use super::{Slirp4netnsIdentity, id_map_parent, slirp4netns_identity};

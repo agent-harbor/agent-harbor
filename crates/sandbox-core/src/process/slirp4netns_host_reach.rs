@@ -710,9 +710,37 @@ const SECCOMP_IOCTL_NOTIF_SEND: libc::c_ulong = 0xc018_2101;
 const SECCOMP_IOCTL_NOTIF_ID_VALID: libc::c_ulong = 0x4008_2102;
 const SECCOMP_IOCTL_NOTIF_ID_VALID_OLD: libc::c_ulong = 0x8008_2102;
 
+/// The Yama LSM's ptrace scope, absent on a kernel without Yama. See
+/// <https://www.kernel.org/doc/html/latest/admin-guide/LSM/Yama.html>.
+const YAMA_PTRACE_SCOPE: &str = "/proc/sys/kernel/yama/ptrace_scope";
+
+/// `CAP_SYS_PTRACE` (`linux/capability.h`).
+const CAP_SYS_PTRACE: u32 = 19;
+
+/// Why the Yama LSM keeps the broker from slirp4netns, if it does. Its
+/// `pidfd_getfd(2)` and `process_vm_readv(2)` need ptrace-attach rights over
+/// slirp4netns (`PTRACE_MODE_ATTACH_REALCREDS`), which Yama's `scope` 3
+/// grants to no process and scope 2 only to a holder of `CAP_SYS_PTRACE`.
+/// Scope 1 grants them to slirp4netns's ancestors, the launcher among them,
+/// and scope 0, or a kernel without Yama (`None`), leaves the ordinary
+/// checks.
+fn yama_refusal(scope: Option<&str>, holds_cap_sys_ptrace: bool) -> Option<&'static str> {
+    match scope.map(str::trim) {
+        Some("3") => Some("Yama's ptrace scope is 3, under which no process may attach to another"),
+        Some("2") if !holds_cap_sys_ptrace => Some(
+            "Yama's ptrace scope is 2, under which only a holder of CAP_SYS_PTRACE may attach to \
+             another, and this launcher holds none",
+        ),
+        _ => None,
+    }
+}
+
 /// Fail closed on a kernel that cannot run the broker: it needs
 /// `SECCOMP_RET_USER_NOTIF` (Linux 5.0), `pidfd_open(2)` (5.3) and
-/// `pidfd_getfd(2)` (5.6).
+/// `pidfd_getfd(2)` (5.6), and a Yama ptrace scope that lets the launcher
+/// attach to slirp4netns (see [`yama_refusal`]). The refusal names the
+/// cause; without this check the launch would still fail closed, when
+/// slirp4netns's listener cannot be taken (see [`Broker`]).
 pub(crate) fn check_kernel_support() -> Result<()> {
     let refuse = |what: &str| {
         Err(Error::Execution(format!(
@@ -750,6 +778,16 @@ pub(crate) fn check_kernel_support() -> Result<()> {
         unsafe { libc::close(got as RawFd) };
     } else if errno == Some(libc::ENOSYS) {
         return refuse("pidfd_getfd(2)");
+    }
+    let scope = std::fs::read_to_string(YAMA_PTRACE_SCOPE).ok();
+    let holds_cap_sys_ptrace = super::holds_effective_capability(CAP_SYS_PTRACE).unwrap_or(false);
+    if let Some(why) = yama_refusal(scope.as_deref(), holds_cap_sys_ptrace) {
+        return Err(Error::Execution(format!(
+            "sandbox network setup cannot be honoured: {why}, so the launcher cannot broker \
+             slirp4netns's connections to the host (pidfd_getfd(2) and process_vm_readv(2) need \
+             ptrace-attach rights over it; kernel.yama.ptrace_scope 0 or 1 grants them); refusing \
+             to run the command with internet access"
+        )));
     }
     Ok(())
 }
@@ -1290,7 +1328,7 @@ fn broker_call(
     // address it carries (`udp_sendmsg`, net/ipv4/udp.c): refused, unchecked
     // as it would be. libslirp never sends one.
     if call == Call::SendTo && destination == Destination::Unspecified {
-        debug!("slirp4netns's broker refuses a sendto(2) to AF_UNSPEC (#464)");
+        debug!("slirp4netns's broker refuses a sendto(2) to AF_UNSPEC (SEC-464)");
         return Err(libc::EACCES);
     }
     let data_len = if call == Call::SendTo {
@@ -1317,7 +1355,7 @@ fn broker_call(
         };
         if let Err(refusal) = policy.check(destination, transport) {
             debug!(
-                "slirp4netns's broker refuses {destination} ({transport:?}): {refusal:?} (#464)"
+                "slirp4netns's broker refuses {destination} ({transport:?}): {refusal:?} (SEC-464)"
             );
             return Err(libc::EACCES);
         }
@@ -1448,7 +1486,7 @@ mod tests {
     /// another fails with `EACCES` although something listens there, and so
     /// does UDP to the host's loopback; a datagram without an address is the
     /// kernel's to refuse; `sendmsg(2)` from slirp4netns itself, a source
-    /// route, a raw socket and an SCTP socket are refused (audit #464).
+    /// route, a raw socket and an SCTP socket are refused (SEC-464).
     #[test]
     fn slirp_host_reach_broker_makes_allowed_calls_and_refuses_the_rest() {
         let named = std::net::TcpListener::bind("127.0.0.1:0").expect("named port");
@@ -1592,6 +1630,28 @@ mod tests {
     #[test]
     fn slirp_host_reach_kernel_support_is_detected() {
         check_kernel_support().expect("seccomp user notification and pidfd_getfd(2)");
+    }
+
+    /// Yama keeps the broker from slirp4netns under ptrace scope 3, and
+    /// under scope 2 unless the launcher holds `CAP_SYS_PTRACE`; scopes 0
+    /// and 1 (the launcher is slirp4netns's ancestor) and a kernel without
+    /// Yama let it, and the refusal names the scope.
+    #[test]
+    fn slirp_host_reach_refuses_a_yama_scope_that_keeps_the_broker_out() {
+        for holds_cap_sys_ptrace in [false, true] {
+            let refusal = yama_refusal(Some("3\n"), holds_cap_sys_ptrace).expect("scope 3");
+            assert!(refusal.contains("scope is 3"), "{refusal}");
+            assert_eq!(yama_refusal(Some("1\n"), holds_cap_sys_ptrace), None);
+            assert_eq!(yama_refusal(Some("0\n"), holds_cap_sys_ptrace), None);
+            assert_eq!(yama_refusal(None, holds_cap_sys_ptrace), None);
+        }
+        let refusal = yama_refusal(Some("2\n"), false).expect("scope 2 without CAP_SYS_PTRACE");
+        assert!(refusal.contains("scope is 2"), "{refusal}");
+        assert_eq!(
+            yama_refusal(Some("2\n"), true),
+            None,
+            "a root launcher under scope 2"
+        );
     }
 
     fn v4(a: u8, b: u8, c: u8, d: u8) -> IpAddr {

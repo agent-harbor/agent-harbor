@@ -19,8 +19,8 @@
 //! backend listeners bind to two DISTINCT non-loopback host IP addresses
 //! discovered at runtime (e.g. `docker0` / bridge addresses). One IP is
 //! allowlisted (A), the other is not (B); the sandbox then proves A reachable
-//! and B blocked. slirp4netns itself refuses the host's own addresses (audit
-//! #464), so each launch admits both backends to slirp4netns's host side
+//! and B blocked. slirp4netns itself refuses the host's own addresses
+//! (SEC-464), so each launch admits both backends to slirp4netns's host side
 //! (`ProcessManager::with_host_reach_admissions`, which installs no allowlist):
 //! the nftables allowlist alone decides what gets through.
 //!
@@ -88,8 +88,8 @@ fn spawn_backend(ip: Ipv4Addr) -> Option<Backend> {
 
 /// The backends' addresses, admitted to slirp4netns's host side
 /// (`ProcessManager::with_host_reach_admissions`). The backends listen on the
-/// host's own addresses, which slirp4netns otherwise refuses to reach (audit
-/// #464), and these tests prove what the egress allowlist (nftables, inside
+/// host's own addresses, which slirp4netns otherwise refuses to reach
+/// (SEC-464), and these tests prove what the egress allowlist (nftables, inside
 /// the sandbox) lets through and what it drops: slirp4netns must refuse
 /// none of them first, or a dropped connection would prove nothing about
 /// the allowlist.
@@ -97,7 +97,11 @@ fn backend_admissions(ips: &[Ipv4Addr]) -> Vec<EgressNetwork> {
     ips.iter().map(|ip| EgressNetwork::from(IpAddr::V4(*ip))).collect()
 }
 
-/// Discover distinct non-loopback host IPv4 addresses via `ip -4 -o addr show`.
+/// Discover distinct host IPv4 addresses via `ip -4 -o addr show`, neither
+/// loopback nor link-local: slirp4netns's host-reach broker refuses a
+/// link-local address (`169.254.0.0/16`, an IPv4LL or cloud link's) whatever
+/// the launch admits (SEC-464), so a backend bound there could never be
+/// reached through the allowlist these tests exercise.
 fn host_ipv4_addrs() -> Vec<Ipv4Addr> {
     let out = match StdCommand::new("ip").args(["-4", "-o", "addr", "show"]).reliable_output() {
         Ok(o) if o.status.success() => o.stdout,
@@ -113,7 +117,7 @@ fn host_ipv4_addrs() -> Vec<Ipv4Addr> {
                 if let Some(cidr) = tokens.next() {
                     if let Some(ip_str) = cidr.split('/').next() {
                         if let Ok(ip) = ip_str.parse::<Ipv4Addr>() {
-                            if !ip.is_loopback() && !addrs.contains(&ip) {
+                            if !ip.is_loopback() && !ip.is_link_local() && !addrs.contains(&ip) {
                                 addrs.push(ip);
                             }
                         }

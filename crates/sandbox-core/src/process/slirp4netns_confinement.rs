@@ -13,8 +13,8 @@
 //! therefore still reached every Unix socket of the launcher's uid: the
 //! session bus (`StartTransientUnit` runs a command outside every sandbox),
 //! agent sockets, abstract sockets, and with a root launcher the Docker socket
-//! and the system bus (audit #464). This module takes that reach away, and
-//! keeps out the libslirp releases with published holes (audit #465):
+//! and the system bus (SEC-464). This module takes that reach away, and
+//! keeps out the libslirp releases with published holes (SEC-465):
 //!
 //! - [`SocketFilter`]: a seccomp filter installed on slirp4netns before it
 //!   execs, so it covers the whole process tree from its first instruction.
@@ -68,7 +68,7 @@ use crate::Result;
 use crate::error::Error;
 
 // ---------------------------------------------------------------------------
-// The socket filter (audit #464)
+// The socket filter (SEC-464)
 // ---------------------------------------------------------------------------
 
 /// `offsetof(struct seccomp_data, nr)`
@@ -120,7 +120,7 @@ const SOCK_TYPE_MASK: u32 = 0xf;
 /// calls that reach into another process (`pidfd_open`, `pidfd_getfd`,
 /// `ptrace`, `process_vm_*`) would let slirp4netns, which a non-root launcher
 /// runs as its own uid, take the launcher's descriptors, the host-reach
-/// broker's listener among them (audit #464); slirp4netns's own filter denies
+/// broker's listener among them (SEC-464); slirp4netns's own filter denies
 /// them too, but not in every version. slirp4netns, libslirp and GLib call
 /// none of them.
 const DENIED_SYSCALLS: [libc::c_long; 11] = [
@@ -549,7 +549,7 @@ pub fn inherit_only(keep: &[RawFd], fd_limit: RawFd) -> std::io::Result<()> {
 }
 
 // ---------------------------------------------------------------------------
-// The libslirp version floor (audit #465)
+// The libslirp version floor (SEC-465)
 // ---------------------------------------------------------------------------
 
 /// A libslirp release number.
@@ -1110,8 +1110,7 @@ mod tests {
     /// A process under the filter cannot reach into another: `pidfd_open`,
     /// `pidfd_getfd`, `ptrace` and `process_vm_*` fail with `EPERM`, so a
     /// compromised slirp4netns cannot take the host-reach broker's listener
-    /// from its launcher, whatever slirp4netns's own filter denies (audit
-    /// #464).
+    /// from its launcher, whatever slirp4netns's own filter denies (SEC-464).
     #[test]
     fn socket_filter_denies_reaching_into_other_processes() {
         fn vm(write: bool) -> libc::c_long {
@@ -1173,8 +1172,7 @@ mod tests {
     /// with `SECCOMP_FILTER_FLAG_NEW_LISTENER` fails with `EPERM`, so once
     /// the broker's listener is gone no later filter can take over the calls
     /// the socket filter sends there (they fail with `ENOSYS`). A filter
-    /// without a listener still installs, as slirp4netns's own does (audit
-    /// #464).
+    /// without a listener still installs, as slirp4netns's own does (SEC-464).
     #[test]
     fn socket_filter_refuses_a_listener_of_another_filter() {
         fn install(flags: libc::c_ulong) -> libc::c_long {
@@ -1374,7 +1372,7 @@ mod tests {
     }
 
     /// Without its broker (no listener), a call the filter sends there fails
-    /// with `ENOSYS`: closed, not open (audit #464).
+    /// with `ENOSYS`: closed, not open (SEC-464).
     #[test]
     fn socket_filter_fails_closed_without_its_broker() {
         let (baseline, filtered) = baseline_and_filtered(|| {

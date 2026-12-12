@@ -23,28 +23,28 @@
 //! - a slirp4netns that supports both is accepted and the command runs (the
 //!   control);
 //! - a slirp4netns whose libslirp is older than the floor (4.6.0), or that
-//!   does not report it, is refused (audit #465);
+//!   does not report it, is refused (SEC-465);
 //! - from inside the confinement the launch gives slirp4netns, a Unix socket
 //!   of the host (by path or abstract) cannot be reached, and a socket the
 //!   launcher left inheritable is not inherited, while Internet sockets work
-//!   (audit #464);
+//!   (SEC-464);
 //! - from inside that confinement, TCP and UDP to the host's loopback, to the
 //!   cloud metadata service and to the host's LAN fail and arrive nowhere,
-//!   while a public address is reached (audit #464, the host-reach broker);
+//!   while a public address is reached (SEC-464, the host-reach broker);
 //! - with the real slirp4netns, the running process has its own mount
 //!   namespace and two stacked seccomp filters (the launch's and its own),
 //!   the sandbox has its `tap0` uplink, the workload's TCP connection to a
-//!   public address arrives through slirp4netns (the control of #464), and
+//!   public address arrives through slirp4netns (the control of SEC-464), and
 //!   its connection to another host of the LAN does not; a root launch's
 //!   slirp4netns runs as nobody, never as root, with no supplementary group
 //!   and no ambient capability left, and dies with its launcher when that is
-//!   killed (audit #561).
+//!   killed (SEC-561).
 //!
 //! All but the last two use a fake `slirp4netns`, a shell script that records how
 //! it was run and reports ready on `--ready-fd` when given one. A launch runs
 //! only helpers it reaches through root-controlled entries, so these skip
 //! unless the fixtures are root's (run as root); a root launch runs the fake
-//! as nobody, like the real one (#561), so the files it writes are made
+//! as nobody, like the real one (SEC-561), so the files it writes are made
 //! writable to nobody, and its directories readable. The last two need the
 //! real slirp4netns (with both options) and `/dev/net/tun`, and skip without
 //! them. The two that reach other hosts run in a test network of their own
@@ -159,7 +159,7 @@ impl FakeSlirp4netns {
         let exe = std::env::current_exe().expect("this test binary");
         let exe = exe.to_str().expect("UTF-8 test binary path").to_string();
         assert!(!exe.contains('\''), "{exe}");
-        // Nobody (a root launch's slirp4netns, #561) reads it and appends.
+        // Nobody (a root launch's slirp4netns, SEC-561) reads it and appends.
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755))
             .expect("fake slirp4netns dir mode");
         writable_by_nobody(&dir.join("invocations.log"));
@@ -225,7 +225,7 @@ exec sleep 60
     ) -> Self {
         let exe = std::env::current_exe().expect("this test binary");
         assert!(!inet_targets.contains('\''), "{inet_targets}");
-        // The probe runs as nobody on a root launch (#561).
+        // The probe runs as nobody on a root launch (SEC-561).
         writable_by_nobody(report);
         ah_test_process_tree::write_executable(
             self.dir.join("probe"),
@@ -333,7 +333,7 @@ fn root_controlled(dir: &Path) -> bool {
 
 /// A fresh fixture directory for one test, under the sandbox-core fixture
 /// base (not `/tmp`, which the sandbox replaces with its own). Others may
-/// read it: a root launch runs slirp4netns, or the fake, as nobody (#561).
+/// read it: a root launch runs slirp4netns, or the fake, as nobody (SEC-561).
 fn fixture(label: &str) -> tempfile::TempDir {
     let dir = tempfile::Builder::new()
         .prefix(&format!("slirp-{label}-"))
@@ -345,7 +345,7 @@ fn fixture(label: &str) -> tempfile::TempDir {
 }
 
 /// Create `path`, empty, writable by anyone: a root launch runs slirp4netns,
-/// or the fake, as nobody (#561), which writes the fixture's files without
+/// or the fake, as nobody (SEC-561), which writes the fixture's files without
 /// the fixture's directories being writable to it (a launch runs helpers
 /// only from directories root controls; see [`root_controlled`]).
 fn writable_by_nobody(path: &Path) {
@@ -628,7 +628,7 @@ fn slirp4netns_supporting_both_options_lets_the_command_run() {
 
 /// A slirp4netns whose libslirp is older than 4.6.0, the floor, or that does
 /// not report it, is refused before it serves the sandbox, and the command
-/// does not run (audit #465).
+/// does not run (SEC-465).
 #[test]
 fn slirp4netns_with_an_old_libslirp_refuses_the_launch() {
     let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -801,7 +801,7 @@ fn reach_probe(report: &OsStr) {
 /// abstract both fail at `socket(2)` with `EAFNOSUPPORT`, so does a datagram
 /// socket pair (which could be aimed at any datagram path), and a socket the
 /// launcher left inheritable is not inherited. Internet sockets, which
-/// slirp4netns serves the sandbox with, still work (audit #464). The control:
+/// slirp4netns serves the sandbox with, still work (SEC-464). The control:
 /// both host sockets accept a connection from the test itself.
 #[test]
 fn slirp4netns_cannot_reach_the_hosts_unix_sockets() {
@@ -885,7 +885,7 @@ fn slirp4netns_cannot_reach_the_hosts_unix_sockets() {
 }
 
 // ---------------------------------------------------------------------------
-// The test network (audit #464)
+// The test network (SEC-464)
 // ---------------------------------------------------------------------------
 
 /// A destination of the test network: a TCP and a UDP listener on the same
@@ -1341,10 +1341,10 @@ fn slirp4netns_children_of(me: u32) -> Vec<(u32, Confinement)> {
 /// (the launch's socket filter and its own) and a mount namespace of its
 /// own, holding `/etc`. The workload's TCP connection to a public address,
 /// which slirp4netns opens for it through the host-reach broker, arrives (the
-/// control of audit #464); its connection to another host of the LAN fails,
+/// control of SEC-464); its connection to another host of the LAN fails,
 /// and nothing arrives there. A root launch's slirp4netns runs as nobody, is
 /// never seen with a root uid, and keeps no supplementary group and no
-/// ambient capability; a user's runs as the user (audit #561).
+/// ambient capability; a user's runs as the user (SEC-561).
 #[test]
 fn slirp4netns_real_launch_runs_confined() {
     // Run by this test's own workload as the guest client ([`guest_client`]):
@@ -1411,7 +1411,7 @@ fn slirp4netns_real_launch_runs_confined() {
             let watcher = scope.spawn(|| {
                 let mut last = None;
                 // Every sighting of the slirp4netns that serves the sandbox
-                // (the one given `--ready-fd`) with a root uid (#561). The
+                // (the one given `--ready-fd`) with a root uid (SEC-561). The
                 // launch's `--help` and `--version` probes before it run as
                 // the launcher: they read their arguments only, no packet.
                 let mut as_root = Vec::new();
@@ -1495,7 +1495,7 @@ fn slirp4netns_real_launch_runs_confined() {
         "slirp4netns (pid {pid}) must run in a mount namespace of its own holding /etc: \
          {confinement:?}"
     );
-    // #561: never root. A root launch's runs as nobody (65534), a user's as
+    // SEC-561: never root. A root launch's runs as nobody (65534), a user's as
     // the user (the control); both drop their ambient capabilities by the
     // time they are confined.
     let (uid, gid) = (
@@ -1550,7 +1550,7 @@ fn owner_death_launcher() -> ! {
 /// is killed (`PR_SET_PDEATHSIG`). A root launch runs it as nobody and it
 /// enters a user namespace nobody owns, which keeps that signal: entering
 /// one another uid owns clears it (`commit_creds`), and would leave it
-/// running once its launcher is gone (audit #561).
+/// running once its launcher is gone (SEC-561).
 #[test]
 fn slirp4netns_dies_with_its_killed_launcher() {
     // Run by this test as the launcher it kills ([`owner_death_launcher`]).
