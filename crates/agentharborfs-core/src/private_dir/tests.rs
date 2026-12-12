@@ -92,8 +92,13 @@ impl FakeWindows {
     /// A filesystem with one volume, `/vol`, whose root has the default
     /// DACL.
     fn with_volume() -> Self {
+        Self::with_volume_as(USER)
+    }
+
+    /// [`Self::with_volume`], seen by a process running as `user`.
+    fn with_volume_as(user: &str) -> Self {
         let fake = Self {
-            user: USER.to_string(),
+            user: user.to_string(),
             nodes: RefCell::new(BTreeMap::new()),
             dacl_writes: RefCell::new(Vec::new()),
         };
@@ -589,6 +594,80 @@ fn the_sddl_names_the_three_principals_as_the_updaters_private_directory_does() 
     assert_eq!(
         private_dacl_sddl("S-1-5-21-1-2-3-1001").unwrap(),
         "D:P(A;OICI;FA;;;S-1-5-21-1-2-3-1001)(A;OICI;FA;;;S-1-5-18)(A;OICI;FA;;;S-1-5-32-544)"
+    );
+}
+
+#[test]
+fn a_process_running_as_system_gets_one_entry_for_system() {
+    // A service-hosted Agent Harbor runs as LocalSystem: the user is SYSTEM.
+    assert_eq!(
+        private_dir_sddl(SYSTEM_SID).unwrap(),
+        "O:S-1-5-18D:P(A;OICI;FA;;;S-1-5-18)(A;OICI;FA;;;S-1-5-32-544)"
+    );
+    let entry = |sid: &str| AceFacts {
+        ace_type: 0,
+        flags: 0x03,
+        mask: 0x001F_01FF,
+        sid: sid.to_string(),
+    };
+    assert_eq!(
+        check_private_dacl(
+            SYSTEM_SID,
+            true,
+            Some(&[entry(SYSTEM_SID), entry(ADMINISTRATORS_SID)])
+        ),
+        Ok(())
+    );
+    // Two entries for SYSTEM are still not the private DACL.
+    assert!(
+        check_private_dacl(
+            SYSTEM_SID,
+            true,
+            Some(&[
+                entry(SYSTEM_SID),
+                entry(SYSTEM_SID),
+                entry(ADMINISTRATORS_SID)
+            ])
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn a_service_running_as_system_creates_a_private_base_and_then_reuses_it() {
+    // Before, its private DACL named SYSTEM twice. That is a DACL the check
+    // calls wider than private, so the base it had just created was
+    // "tightened" to the same DACL and refused as unchanged, every time.
+    let fake = FakeWindows::with_volume_as(SYSTEM_SID);
+
+    let (outcome, _held) = ensure_private_dir_with(&fake, Path::new(BASE)).expect("create");
+    assert_eq!(outcome, PrivateDirOutcome::Created);
+    let (outcome, _held) = ensure_private_dir_with(&fake, Path::new(BASE)).expect("reuse");
+    assert_eq!(outcome, PrivateDirOutcome::AlreadyPrivate);
+
+    let node = fake.node(BASE);
+    assert_eq!(node.owner, SYSTEM_SID);
+    assert!(
+        node.acl.protected,
+        "the DACL must be protected: {:?}",
+        node.acl
+    );
+    let aces = node.acl.aces.as_ref().expect("a DACL, not a NULL one");
+    let mut trustees: Vec<&str> = aces.iter().map(|ace| ace.sid.as_str()).collect();
+    trustees.sort_unstable();
+    assert_eq!(trustees, vec!["S-1-5-18", "S-1-5-32-544"], "{aces:?}");
+    for ace in aces {
+        assert_eq!(
+            (ace.ace_type, ace.flags, ace.mask),
+            (0, 0x03, 0x001F_01FF),
+            "{ace:?}"
+        );
+    }
+    assert!(!grants(&node.acl, AUTHENTICATED_USERS), "{:?}", node.acl);
+    assert!(
+        fake.dacl_writes.borrow().is_empty(),
+        "nothing needed tightening: {:?}",
+        fake.dacl_writes.borrow()
     );
 }
 

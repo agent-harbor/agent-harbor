@@ -456,7 +456,7 @@ The lease and the sweep act on whatever they find in `<base>`, and a backstore h
 
 `<base>` and `<base>\interpose-sessions` (and every directory `SessionBackstore::create_in` creates as a parent, including a missing `<volume>\AgentHarbor`) are therefore **private** (`agentharborfs_core::private_dir::ensure_private_dir_all`):
 
-- **DACL.** Protected (no inherited entries), with exactly one `FullControl` entry, inherited by files and subdirectories (SDDL `OI` and `CI`), for each of: the current user, `SYSTEM` (`S-1-5-18`) and `BUILTIN\Administrators` (`S-1-5-32-544`). The same DACL as the Windows updater's private staging directory. Backstores, leases and blobs created below inherit it.
+- **DACL.** Protected (no inherited entries), with exactly one `FullControl` entry, inherited by files and subdirectories (SDDL `OI` and `CI`), for each of: the current user, `SYSTEM` (`S-1-5-18`) and `BUILTIN\Administrators` (`S-1-5-32-544`). A process running as `SYSTEM`, such as a service-hosted Agent Harbor, gets one entry for `SYSTEM`. The same DACL as the Windows updater's private staging directory. Backstores, leases and blobs created below inherit it.
 - **Creation.** A missing directory is created with that descriptor (`CreateDirectoryW` with `SECURITY_ATTRIBUTES`, owner the current user), so it never exists with the inherited ACL, not even briefly.
 - **An existing directory** is opened without following reparse points and without `FILE_SHARE_DELETE` (so it cannot be renamed or replaced while it is being judged), and decided by its owner and DACL:
 

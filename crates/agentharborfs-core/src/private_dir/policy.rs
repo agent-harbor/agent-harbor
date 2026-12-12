@@ -37,9 +37,28 @@ pub(crate) fn is_sid(s: &str) -> bool {
     })
 }
 
-/// The private DACL as SDDL: protected (`P`), and one `FullControl` entry
-/// inherited by files and subdirectories (`OICI`) for each of the user,
-/// `SYSTEM` and Administrators.
+/// The principals the private DACL grants, each once, in this order: the
+/// user, `SYSTEM` and Administrators.
+///
+/// A process running as `SYSTEM` is both the user and `SYSTEM`; a
+/// service-hosted Agent Harbor runs as LocalSystem
+/// (`ah_core::session_identity`). It gets a single entry. Two identical
+/// entries would make a DACL that [`check_private_dacl`] calls wider than
+/// private: every directory would be "tightened" to that same DACL and
+/// then refused because the change did not take effect.
+pub(crate) fn private_principals(user_sid: &str) -> Vec<&str> {
+    let mut principals = vec![user_sid];
+    for sid in [SYSTEM_SID, ADMINISTRATORS_SID] {
+        if !principals.contains(&sid) {
+            principals.push(sid);
+        }
+    }
+    principals
+}
+
+/// The private DACL as SDDL: protected (`P`), and one `FullControl` entry,
+/// inherited by files and subdirectories (`OICI`), for each of
+/// [`private_principals`]: the user, `SYSTEM` and Administrators.
 pub(crate) fn private_dacl_sddl(user_sid: &str) -> io::Result<String> {
     if !is_sid(user_sid) {
         return Err(io::Error::new(
@@ -47,9 +66,11 @@ pub(crate) fn private_dacl_sddl(user_sid: &str) -> io::Result<String> {
             format!("{user_sid:?} is not a SID"),
         ));
     }
-    Ok(format!(
-        "D:P(A;OICI;FA;;;{user_sid})(A;OICI;FA;;;{SYSTEM_SID})(A;OICI;FA;;;{ADMINISTRATORS_SID})"
-    ))
+    let entries: String = private_principals(user_sid)
+        .into_iter()
+        .map(|sid| format!("(A;OICI;FA;;;{sid})"))
+        .collect();
+    Ok(format!("D:P{entries}"))
 }
 
 /// The security descriptor a private directory is created with: owned by
@@ -97,9 +118,7 @@ pub(crate) fn check_private_dacl(
     if !dacl_protected {
         return Err("inherits entries from its parent (its DACL is not protected)".to_string());
     }
-    let mut expected = vec![user_sid, SYSTEM_SID, ADMINISTRATORS_SID];
-    expected.sort_unstable();
-    expected.dedup();
+    let expected = private_principals(user_sid);
     let mut seen: Vec<&str> = Vec::new();
     for ace in aces {
         if ace.ace_type != ACCESS_ALLOWED
