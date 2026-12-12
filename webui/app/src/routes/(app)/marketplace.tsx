@@ -14,6 +14,7 @@
  */
 
 import { Title } from '@solidjs/meta';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 
 import { MarketplacePageView } from '../../pages/marketplace/MarketplacePageView';
 import { createMarketplacePageVM } from '../../pages/marketplace/marketplace-page-vm';
@@ -23,7 +24,7 @@ export default function MarketplaceRoute() {
   const vm = createMarketplacePageVM(useMarketplaceServices());
   return (
     <>
-      <Title>Marketplace — Agent Harbor</Title>
+      <Title>{format(t`Marketplace — Agent Harbor`)}</Title>
       <MarketplacePageView vm={vm} />
     </>
   );

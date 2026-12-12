@@ -20,6 +20,8 @@
  */
 
 import { Show, type JSX } from 'solid-js';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
+
 import { PlatformOnly } from './PlatformOnly';
 import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
 
@@ -34,17 +36,17 @@ export interface ShareMeteringReadoutProps {
 
 export function ShareMeteringReadout(props: ShareMeteringReadoutProps): JSX.Element {
   return (
-    <PlatformOnly feature="sessionSharingPolicy" featureLabel="Share metering">
+    <PlatformOnly feature="sessionSharingPolicy" featureLabel={format(t`Share metering`)}>
       <div
         class={`rounded-lg border ${SESSION_CARD_SURFACE} p-3`}
         data-testid="share-metering-readout"
       >
         <div class="mb-2 text-[10px] font-semibold uppercase tracking-wider text-muted">
-          Concurrent external audience
+          {format(t`Concurrent external audience`)}
         </div>
         <dl class="flex gap-6">
           <div>
-            <dt class="text-[10px] text-muted">Viewers</dt>
+            <dt class="text-[10px] text-muted">{format(t`Viewers`)}</dt>
             <dd class="text-lg font-semibold text-heading" data-testid="share-metering-viewers">
               {props.viewers ?? 0}
               <Show when={props.viewerCap != null}>
@@ -53,14 +55,16 @@ export function ShareMeteringReadout(props: ShareMeteringReadoutProps): JSX.Elem
             </dd>
           </div>
           <div>
-            <dt class="text-[10px] text-muted">Drivers</dt>
+            <dt class="text-[10px] text-muted">{format(t`Drivers`)}</dt>
             <dd class="text-lg font-semibold text-heading" data-testid="share-metering-drivers">
               {props.drivers ?? 0}
             </dd>
           </div>
         </dl>
         <p class="mt-2 text-[10px] text-muted">
-          Metered for billing per your plan tier. Read-only sharing within your org is not metered.
+          {format(
+            t`Metered for billing per your plan tier. Read-only sharing within your org is not metered.`,
+          )}
         </p>
       </div>
     </PlatformOnly>

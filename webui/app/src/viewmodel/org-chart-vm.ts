@@ -47,6 +47,7 @@ import type {
   SpendEnvelopeNode,
   WorkspaceOrgChartResponse,
 } from '@agent-harbor/rest-client';
+import { format, t, tn, verbatim, type Msg } from '@agent-harbor/webui-shared/l10n';
 import type { ScheduledTaskDto } from '@agent-harbor/webui-shared/services/scheduled-tasks-client';
 
 // =============================================================================
@@ -83,7 +84,7 @@ export const REQUEST_CATEGORIES = [
 ] as const;
 
 /** Heading for roles that carry no department tag. */
-const UNASSIGNED_DEPARTMENT = 'Unassigned';
+const UNASSIGNED_DEPARTMENT: Msg = t({ ctx: 'department' })`Unassigned`;
 
 /** A department column of the topology graph. */
 export interface DepartmentGroup {
@@ -109,7 +110,7 @@ export function groupRolesByDepartment(roles: readonly OrgRoleNode[]): Departmen
     roles: list,
   }));
   if (unassigned.length > 0) {
-    result.push({ department: UNASSIGNED_DEPARTMENT, roles: unassigned });
+    result.push({ department: format(UNASSIGNED_DEPARTMENT), roles: unassigned });
   }
   return result;
 }
@@ -125,12 +126,22 @@ export function peopleHoldingRole(
 /** The label of an authority badge: how many categories a role may decide. */
 export function roleAuthorityLabel(role: OrgRoleNode): string {
   if (role.grantsAll) {
-    return 'All categories';
+    return format(t`All categories`);
   }
-  if (role.grants.length === 0) {
-    return 'No grants';
+  const count = role.grants.length;
+  if (count === 0) {
+    return format(t`No grants`);
   }
-  return role.grants.length === 1 ? '1 category' : `${role.grants.length} categories`;
+  return format(
+    tn(
+      '{$count} category',
+      '{$count} categories',
+      { count },
+      {
+        comment: 'Authority badge: how many request categories a role may decide.',
+      },
+    ),
+  );
 }
 
 /** Format a USD amount without fractional cents noise (`$2,500`, `$412.50`). */
@@ -145,14 +156,20 @@ export function formatUsd(amount: number): string {
 /** The label of a spend-envelope badge (`$2,500/mo`, `Unlimited`, `No spend authority`). */
 export function envelopeLabel(envelope: SpendEnvelopeNode | undefined): string {
   if (!envelope) {
-    return 'No spend authority';
+    return format(t`No spend authority`);
   }
   if (envelope.unlimited) {
-    return 'Unlimited';
+    return format(t({ ctx: 'spend envelope' })`Unlimited`);
   }
-  return envelope.monthlyUsd === undefined
-    ? 'Envelope not stated'
-    : `${formatUsd(envelope.monthlyUsd)}/mo`;
+  if (envelope.monthlyUsd === undefined) {
+    return format(t`Envelope not stated`);
+  }
+  const amount = formatUsd(envelope.monthlyUsd);
+  return format(
+    t({
+      comment: 'A monthly spend envelope; amount is a dollar figure such as $2,500.',
+    })`${amount}/mo`,
+  );
 }
 
 /** The role and person ids of the escalation chain for `category`, with positions. */
@@ -212,7 +229,12 @@ function windowGauge(
   spentKnown: boolean,
 ): WindowGauge {
   if (status.ceilingUsd === undefined) {
-    return { window, tone: 'no-ceiling', percent: undefined, text: 'No ceiling configured' };
+    return {
+      window,
+      tone: 'no-ceiling',
+      percent: undefined,
+      text: format(t`No ceiling configured`),
+    };
   }
   const ceiling = formatUsd(status.ceilingUsd);
   if (!spentKnown || status.spentUsd === undefined || status.usedPercent === undefined) {
@@ -220,7 +242,11 @@ function windowGauge(
       window,
       tone: 'unobserved',
       percent: undefined,
-      text: `Spend unobserved — ceiling ${ceiling}`,
+      text: format(
+        t({
+          comment: 'ceiling is a dollar figure such as $2,500.',
+        })`Spend unobserved — ceiling ${ceiling}`,
+      ),
     };
   }
   const percent = Math.max(0, Math.min(100, status.usedPercent));
@@ -230,11 +256,16 @@ function windowGauge(
       ? 'warn'
       : 'ok';
   // A share of the ceiling, not a dollar amount (see "Money" above).
+  const used = status.usedPercent.toFixed(1);
   return {
     window,
     tone,
     percent,
-    text: `${status.usedPercent.toFixed(1)}% of the ${ceiling} ceiling used`,
+    text: format(
+      t({
+        comment: 'used is a percentage with one decimal (16.5); ceiling is a dollar figure.',
+      })`${used}% of the ${ceiling} ceiling used`,
+    ),
   };
 }
 
@@ -249,10 +280,27 @@ export type RoleUtilisation =
   | { kind: 'no-share' | 'not-read'; text: string };
 
 /** Why a role has no utilisation: the spend ledger was not read. */
+export const UTILISATION_NOT_READ_MSG: Msg = t`Not available: the spend ledger was not read for this projection, so utilisation of this envelope is unknown.`;
+
+/** Why a person has no utilisation: the ledger records spend by role. */
+export const UTILISATION_NOT_PER_PERSON_MSG: Msg = t`Not available: the spend ledger records spend by role, not by person; see each of the person's roles.`;
+
+/**
+ * The English text of {@link UTILISATION_NOT_READ_MSG}.
+ *
+ * @deprecated A string constant cannot follow the locale: render
+ * `format(UTILISATION_NOT_READ_MSG)` instead. Kept until its readers switch.
+ */
 export const UTILISATION_NOT_READ =
   'Not available: the spend ledger was not read for this projection, so utilisation of this envelope is unknown.';
 
-/** Why a person has no utilisation: the ledger records spend by role. */
+/**
+ * The English text of {@link UTILISATION_NOT_PER_PERSON_MSG}.
+ *
+ * @deprecated A string constant cannot follow the locale: render
+ * `format(UTILISATION_NOT_PER_PERSON_MSG)` instead. Kept until its readers
+ * (`OrgInspectionDrawer`) switch.
+ */
 export const UTILISATION_NOT_PER_PERSON =
   "Not available: the spend ledger records spend by role, not by person; see each of the person's roles.";
 
@@ -263,20 +311,26 @@ export const UTILISATION_NOT_PER_PERSON =
 export function roleUtilisation(role: OrgRoleNode): RoleUtilisation {
   const spend = role.periodSpend;
   if (!spend) {
-    return { kind: 'not-read', text: UTILISATION_NOT_READ };
+    return { kind: 'not-read', text: format(UTILISATION_NOT_READ_MSG) };
   }
   if (spend.envelopeUsedPercent === undefined || spend.envelopeRemainingPercent === undefined) {
     return {
       kind: 'no-share',
       text: role.spendEnvelope?.unlimited
-        ? 'Unlimited envelope: there is no share of it to use up.'
-        : 'No monthly envelope, so there is no utilisation to show.',
+        ? format(t`Unlimited envelope: there is no share of it to use up.`)
+        : format(t`No monthly envelope, so there is no utilisation to show.`),
     };
   }
+  const used = spend.envelopeUsedPercent.toFixed(1);
+  const left = spend.envelopeRemainingPercent.toFixed(1);
   return {
     kind: 'measured',
     percent: Math.max(0, Math.min(100, spend.envelopeUsedPercent)),
-    text: `${spend.envelopeUsedPercent.toFixed(1)}% of the envelope used this month, ${spend.envelopeRemainingPercent.toFixed(1)}% left`,
+    text: format(
+      t({
+        comment: 'used and left are percentages of the monthly envelope, with one decimal.',
+      })`${used}% of the envelope used this month, ${left}% left`,
+    ),
   };
 }
 
@@ -291,32 +345,51 @@ export interface BreakerGauge {
   escalation: string;
 }
 
+/** The badge of each breaker state (upper case, as the gauge draws it). */
+const BREAKER_BADGE: Record<CircuitBreakerStatus['state'], Msg> = {
+  unlimited: t({ ctx: 'circuit-breaker badge' })`UNLIMITED`,
+  armed: t({ ctx: 'circuit-breaker badge' })`ARMED`,
+  tripped: t({ ctx: 'circuit-breaker badge' })`TRIPPED`,
+  unobserved: t({ ctx: 'circuit-breaker badge' })`UNOBSERVED`,
+};
+
 /** Project the breaker status onto the gauge model. */
 export function breakerGauge(breaker: CircuitBreakerStatus): BreakerGauge {
   const windows = [
     windowGauge('daily', breaker.daily, breaker.spentKnown),
     windowGauge('monthly', breaker.monthly, breaker.spentKnown),
   ];
-  const explanation: Record<CircuitBreakerStatus['state'], string> = {
-    unlimited: 'No spend ceiling is configured, so nothing can trip.',
-    armed: 'A ceiling is configured, spend was observed and no ceiling is reached.',
+  const explanation: Record<CircuitBreakerStatus['state'], Msg> = {
+    unlimited: t`No spend ceiling is configured, so nothing can trip.`,
+    armed: t`A ceiling is configured, spend was observed and no ceiling is reached.`,
     tripped: breaker.invalidObservation
-      ? 'The spend reading was invalid, so the breaker tripped fail-closed. Autonomous spend is blocked until a human acts.'
-      : 'A ceiling is reached. Autonomous spend is blocked until a human acts.',
-    unobserved:
-      'A ceiling is configured but no spend reading is available, so whether it is armed or tripped cannot be told. This is not a safe state.',
+      ? t`The spend reading was invalid, so the breaker tripped fail-closed. Autonomous spend is blocked until a human acts.`
+      : t`A ceiling is reached. Autonomous spend is blocked until a human acts.`,
+    unobserved: t`A ceiling is configured but no spend reading is available, so whether it is armed or tripped cannot be told. This is not a safe state.`,
   };
+  const role = breaker.escalationTargetRole;
   const targets = [
-    breaker.escalationTargetRole ? `role ${breaker.escalationTargetRole}` : undefined,
+    role
+      ? format(t({ comment: 'An escalation target; role is a role identifier.' })`role ${role}`)
+      : undefined,
     breaker.escalationPeople.length > 0 ? breaker.escalationPeople.join(', ') : undefined,
   ].filter((part): part is string => part !== undefined);
+  const chain = targets.join(' → ');
   return {
     state: breaker.state,
-    badge: breaker.state.toUpperCase(),
-    explanation: explanation[breaker.state],
+    // A server state outside the known four falls back to its raw upper case.
+    badge: format(BREAKER_BADGE[breaker.state] ?? verbatim(breaker.state.toUpperCase())),
+    explanation: format(explanation[breaker.state]),
     windows,
     escalation:
-      targets.length > 0 ? `Pages ${targets.join(' → ')} on a trip` : 'No page target configured',
+      targets.length > 0
+        ? format(
+            t({
+              comment:
+                'chain lists who is paged, in order, joined by arrows: "role finance_lead → alice@example.com".',
+            })`Pages ${chain} on a trip`,
+          )
+        : format(t`No page target configured`),
   };
 }
 
@@ -360,18 +433,32 @@ export function heartbeatHealth(heartbeat: DepartmentScheduleHeartbeat): Heartbe
   return live.lastRunStatus ? RUN_STATUS_HEALTH[live.lastRunStatus] : 'not-observed';
 }
 
-/** Badge label per health. */
-export const HEARTBEAT_HEALTH_LABEL: Record<HeartbeatHealth, string> = {
-  healthy: 'Healthy',
-  running: 'Running',
-  misfired: 'Misfired',
-  failed: 'Failed',
-  skipped: 'Skipped',
-  cancelled: 'Cancelled',
-  paused: 'Paused',
-  disabled: 'Disabled',
-  'not-observed': 'Not observed',
+/** The message of each health badge. */
+const HEARTBEAT_HEALTH_MSG: Record<HeartbeatHealth, Msg> = {
+  healthy: t({ ctx: 'heartbeat health' })`Healthy`,
+  running: t({ ctx: 'heartbeat health' })`Running`,
+  misfired: t({ ctx: 'heartbeat health' })`Misfired`,
+  failed: t({ ctx: 'heartbeat health' })`Failed`,
+  skipped: t({ ctx: 'heartbeat health' })`Skipped`,
+  cancelled: t({ ctx: 'heartbeat health' })`Cancelled`,
+  paused: t({ ctx: 'heartbeat health' })`Paused`,
+  disabled: t({ ctx: 'heartbeat health' })`Disabled`,
+  'not-observed': t({ ctx: 'heartbeat health' })`Not observed`,
 };
+
+/**
+ * Badge label per health. Each entry is a getter, so a read formats the
+ * label in the locale current at that moment.
+ */
+export const HEARTBEAT_HEALTH_LABEL: Record<HeartbeatHealth, string> = Object.defineProperties(
+  {} as Record<HeartbeatHealth, string>,
+  Object.fromEntries(
+    Object.entries(HEARTBEAT_HEALTH_MSG).map(([health, msg]) => [
+      health,
+      { enumerable: true, get: () => format(msg) },
+    ]),
+  ),
+);
 
 /** Relative time (`2h ago`, `in 22h`) of an RFC 3339 instant against `now`. */
 export function relativeTime(iso: string | undefined, now: Date): string | undefined {
@@ -384,28 +471,46 @@ export function relativeTime(iso: string | undefined, now: Date): string | undef
   }
   const deltaSeconds = Math.round((at - now.getTime()) / 1000);
   const abs = Math.abs(deltaSeconds);
-  const unit =
+  const seconds = abs;
+  const minutes = Math.round(abs / 60);
+  const hours = Math.round(abs / 3600);
+  const days = Math.round(abs / 86_400);
+  const unit = format(
     abs < 60
-      ? `${abs}s`
+      ? t({ comment: 'Compact duration in seconds.' })`${seconds}s`
       : abs < 3600
-        ? `${Math.round(abs / 60)}m`
+        ? t({ comment: 'Compact duration in minutes.' })`${minutes}m`
         : abs < 86_400
-          ? `${Math.round(abs / 3600)}h`
-          : `${Math.round(abs / 86_400)}d`;
-  return deltaSeconds < 0 ? `${unit} ago` : `in ${unit}`;
+          ? t({ comment: 'Compact duration in hours.' })`${hours}h`
+          : t({ comment: 'Compact duration in days.' })`${days}d`,
+  );
+  return format(
+    deltaSeconds < 0
+      ? t({ comment: 'unit is a compact duration such as 2h.' })`${unit} ago`
+      : t({ comment: 'unit is a compact duration such as 2h.' })`in ${unit}`,
+  );
 }
 
 /** The persistent agent's live status line; honest when no live session is reported. */
 export function oracleStatusLine(oracle: OracleHeartbeatNode, oracleSessionsRead: boolean): string {
   if (!oracle.live) {
-    return oracleSessionsRead ? 'No live session' : 'Live session state not read';
+    return oracleSessionsRead ? format(t`No live session`) : format(t`Live session state not read`);
   }
+  // The status is the server's session state, shown as it is.
   const parts: string[] = [oracle.live.status];
-  if (oracle.live.lastEventCursor) {
-    parts.push(`cursor ${oracle.live.lastEventCursor}`);
+  const cursor = oracle.live.lastEventCursor;
+  if (cursor) {
+    parts.push(
+      format(t({ comment: 'cursor is the opaque id of the last event read.' })`cursor ${cursor}`),
+    );
   }
   if (oracle.live.forkCacheHitRate !== undefined) {
-    parts.push(`fork cache ${Math.round(oracle.live.forkCacheHitRate * 100)}%`);
+    const rate = Math.round(oracle.live.forkCacheHitRate * 100);
+    parts.push(
+      format(
+        t({ comment: 'rate is the fork cache hit rate, a whole percent.' })`fork cache ${rate}%`,
+      ),
+    );
   }
   return parts.join(' • ');
 }
@@ -433,16 +538,21 @@ export function runNowBlockedReason(
   schedulerRead: boolean,
 ): string | undefined {
   if (heartbeat.kind === 'trigger') {
-    return 'Event triggers have no manual run API yet';
+    return format(t`Event triggers have no manual run API yet`);
   }
   if (!heartbeat.enabled) {
-    return 'The schedule is disabled';
+    return format(t`The schedule is disabled`);
   }
   if (!schedulerRead) {
-    return 'The scheduler could not be read';
+    return format(t`The scheduler could not be read`);
   }
   if (!task) {
-    return `No scheduled task named "${heartbeat.id}" exists on the server`;
+    const id = heartbeat.id;
+    return format(
+      t({
+        comment: 'id is the schedule identifier.',
+      })`No scheduled task named "${id}" exists on the server`,
+    );
   }
   return undefined;
 }
@@ -620,7 +730,7 @@ export class OrgChartVM {
         runNowOutcome: {
           heartbeatId: heartbeat.id,
           ok: false,
-          message: blocked ?? 'Nothing to run',
+          message: blocked ?? format(t`Nothing to run`),
         },
       });
       return;
@@ -629,7 +739,12 @@ export class OrgChartVM {
     let outcome: RunNowOutcome;
     try {
       await this.scheduler.triggerScheduledTask(task.id);
-      outcome = { heartbeatId: heartbeat.id, ok: true, message: `Triggered ${heartbeat.id}` };
+      const id = heartbeat.id;
+      outcome = {
+        heartbeatId: id,
+        ok: true,
+        message: format(t({ comment: 'id is the schedule identifier.' })`Triggered ${id}`),
+      };
     } catch (error) {
       outcome = { heartbeatId: heartbeat.id, ok: false, message: messageOf(error) };
     }

@@ -27,6 +27,7 @@
  */
 
 import { Title } from '@solidjs/meta';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 
 import { usePlatform } from '~/contexts/PlatformContext';
 import { useMarketplaceServices } from '~/pages/marketplace/services-context';
@@ -45,7 +46,7 @@ export default function MarketplaceRoute() {
   );
   return (
     <>
-      <Title>Marketplace - Agent Harbor</Title>
+      <Title>{format(t`Marketplace - Agent Harbor`)}</Title>
       <PortalMarketplacePageView vm={vm} />
     </>
   );

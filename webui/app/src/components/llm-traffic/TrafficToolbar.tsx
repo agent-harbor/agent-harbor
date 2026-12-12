@@ -11,6 +11,7 @@
 
 import { createSignal, For, onCleanup, onMount, Show, type JSX } from 'solid-js';
 
+import { format, t, type Msg } from '@agent-harbor/webui-shared/l10n';
 import type { FilterCompletionLanguage } from '@agent-harbor/webui-shared/lib/history-completion';
 import { emptyHistoryFacets } from '@agent-harbor/webui-shared/lib/history-completion';
 
@@ -27,10 +28,11 @@ import {
 /** A pressed toggle chip: the segmented control's selected look (brand tint and edge). */
 const TOGGLE_ON = 'border-brand-primary bg-brand/15 text-heading';
 
-export const QUICK_CHIPS = [
-  { term: '!error', label: 'errors', title: 'Only failed calls (e)' },
-  { term: 'kind:other', label: 'non-inference', title: 'Include non-inference traffic (a)' },
-] as const;
+/** The quick chips: each shows its filter term as typed (filter syntax, not translated). */
+export const QUICK_CHIPS: readonly { term: string; label: Msg; title: Msg }[] = [
+  { term: '!error', label: t`errors`, title: t`Only failed calls (e)` },
+  { term: 'kind:other', label: t`non-inference`, title: t`Include non-inference traffic (a)` },
+];
 
 /** A menu on the shared popup surface, closed by a click outside or Esc. */
 export function PopupMenu(props: {
@@ -142,7 +144,9 @@ export function MenuItem(props: {
       </Show>
       <span class="flex-1">{props.children}</span>
       <Show when={props.hint}>
-        <kbd class="kbd">{props.hint}</kbd>
+        <kbd class="kbd" dir="ltr">
+          {props.hint}
+        </kbd>
       </Show>
     </button>
   );
@@ -207,12 +211,12 @@ export function TrafficToolbar(props: TrafficToolbarProps): JSX.Element {
               <button
                 type="button"
                 aria-pressed={on()}
-                title={chip.title}
+                title={format(chip.title)}
                 class={`btn btn-secondary btn-sm font-mono ${on() ? TOGGLE_ON : ''}`}
                 data-testid={`llm-traffic-chip-${chip.term.replace(/[^a-z]/g, '')}`}
                 onClick={() => props.onQuery(toggleTerm(props.query, chip.term))}
               >
-                {chip.term}
+                <span dir="ltr">{chip.term}</span>
               </button>
             );
           }}
@@ -222,7 +226,7 @@ export function TrafficToolbar(props: TrafficToolbarProps): JSX.Element {
           <button
             type="button"
             aria-pressed={props.follow}
-            title="Follow the newest exchange (f)"
+            title={format(t`Follow the newest exchange (f)`)}
             class={`btn btn-secondary btn-sm ${props.follow ? TOGGLE_ON : ''}`}
             data-testid="llm-traffic-follow"
             onClick={() => props.onFollow(!props.follow)}
@@ -230,7 +234,9 @@ export function TrafficToolbar(props: TrafficToolbarProps): JSX.Element {
             <span class="text-status-success" aria-hidden="true">
               ●
             </span>
-            live{props.follow ? ' · following' : ''}
+            {props.follow
+              ? format(t({ ctx: 'live traffic' })`live · following`)
+              : format(t({ ctx: 'live traffic' })`live`)}
           </button>
         </Show>
         <button
@@ -238,8 +244,8 @@ export function TrafficToolbar(props: TrafficToolbarProps): JSX.Element {
           type="button"
           aria-haspopup="menu"
           aria-expanded={menuOpen()}
-          aria-label="More: export, columns"
-          title="Export, columns, time"
+          aria-label={format(t`More: export, columns`)}
+          title={format(t`Export, columns, time`)}
           class={barIconButtonClass({ size: 'md', on: menuOpen() })}
           data-testid="llm-traffic-overflow"
           onClick={() => setMenuOpen(open => !open)}
@@ -253,8 +259,12 @@ export function TrafficToolbar(props: TrafficToolbarProps): JSX.Element {
           value={props.query}
           onChange={props.onQuery}
           facets={emptyHistoryFacets()}
-          placeholder="Filter: #thread @model !error tool: prompt:>50k … (? for keys)"
-          inputLabel="Filter the exchanges"
+          placeholder={format(
+            t({
+              comment: 'the terms after Filter: are filter syntax and stay as typed',
+            })`Filter: #thread @model !error tool: prompt:>50k … (? for keys)`,
+          )}
+          inputLabel={format(t`Filter the exchanges`)}
           testId="llm-traffic-filter"
           inputTestId="llm-traffic-filter-input"
           noAdvanced
@@ -265,7 +275,7 @@ export function TrafficToolbar(props: TrafficToolbarProps): JSX.Element {
         <PopupMenu
           anchor={menuButton!}
           onClose={() => setMenuOpen(false)}
-          label="Traffic options"
+          label={format(t`Traffic options`)}
           testId="llm-traffic-menu"
         >
           <MenuLink
@@ -273,21 +283,21 @@ export function TrafficToolbar(props: TrafficToolbarProps): JSX.Element {
             testId="llm-traffic-export-har"
             onSelect={() => setMenuOpen(false)}
           >
-            Export HAR
+            {format(t`Export HAR`)}
           </MenuLink>
           <MenuLink
             href={props.jsonlUrl}
             testId="llm-traffic-export-jsonl"
             onSelect={() => setMenuOpen(false)}
           >
-            Export JSONL (claude-trace)
+            {format(t`Export JSONL (claude-trace)`)}
           </MenuLink>
           <MenuSeparator />
           <MenuItem checked={props.absoluteTime} onSelect={props.onToggleTime}>
-            Absolute times
+            {format(t`Absolute times`)}
           </MenuItem>
           <MenuSeparator />
-          <div class="popup-section-label">Columns</div>
+          <div class="popup-section-label">{format(t`Columns`)}</div>
           <For each={TRAFFIC_COLUMNS.filter(column => column.priority > 6)}>
             {column => (
               <MenuItem
@@ -295,7 +305,7 @@ export function TrafficToolbar(props: TrafficToolbarProps): JSX.Element {
                 testId={`llm-traffic-column-${column.id}`}
                 onSelect={() => props.onToggleColumn(column.id)}
               >
-                {column.label === 'Δ' ? 'Δ prompt growth' : column.label}
+                {column.label === 'Δ' ? format(t`Δ prompt growth`) : column.label}
               </MenuItem>
             )}
           </For>

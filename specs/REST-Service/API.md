@@ -264,6 +264,73 @@ against. Each names the rule a hot-path change is reviewed against.
   level that is on by default for requests slower than their target, and it
   exports per-route latency histograms
   ([Fleet-Observability.md](../Fleet-Observability.md)).
+- **The account limits are read from an in-memory view.** `GET
+/api/v1/account-limits` and `GET /api/v1/account-limits/{account_id}` read
+  the stored part of an organization's accounts from a view held in memory.
+  A poll that finds nothing written issues no statement on the request path
+  and is answered from memory (the Poll target of HPA-AREQ2). The view's
+  freshness checks run in the background. Writes keep the view current:
+  - **Targeted rebuilds.** Every write through the account-limit store sends
+    a change notice naming the organization and the accounts written. The
+    next read of that organization waits for one rebuild, which reads the
+    small organization-wide tables again and the history of the written
+    accounts only; reads that arrive during it share it. A background
+    rebuild (for another connection's write) holds no lock a read waits
+    for, and its reading is installed only when no newer view was installed
+    meanwhile.
+  - **Another connection's writes.** On SQLite, at most every 5 s, a read
+    starts one freshness probe in the background, on the view's own
+    read-only connection (keyed like the pools, no statement logged). The
+    probe reads a fingerprint of the account-limit tables only: per table
+    its row count and the sum of its rows' `updated_at_ms`, and the newest
+    history row's `rowid`. It does not read `PRAGMA data_version`, which
+    moves with every commit to the file. When the fingerprint has moved and
+    no notice of this process's writes explains it (the notices are read
+    once, then again after 250 ms), the next read of each organization
+    starts a background rebuild, at most one per organization every 5 s. On
+    PostgreSQL, the account-limit change watcher
+    ([Account-Limits-Dashboard.md](../Account-Limits-Dashboard.md) § REST
+    API, "Change detection for SSE") compares a digest of the tables' row
+    versions every 1 s, and its notice starts the background rebuild, at
+    most one per organization every 10 s. With `R` the duration of one
+    rebuild (`ah_hub_account_limits_view_rebuild_seconds`), another
+    connection's write is therefore served, on a hub that is being read,
+    within about 5.3 s + 2 × `R` on SQLite and within about 11 s + 2 × `R`
+    on PostgreSQL.
+  - **The maximum age.** The first read of an organization whose last full
+    rebuild is more than 10 min old starts a full rebuild in the background,
+    as the probe's rebuilds start: that read is served the current view at
+    once, not held for it, and the reads after the rebuild installs see
+    every write committed before it began. An organization nobody reads is
+    rebuilt on its next read. This bounds the writes neither fingerprint
+    shows: an UPDATE by another connection that writes the `updated_at_ms`
+    a row already had; on PostgreSQL, any write to the history alone, which
+    the digest does not cover; and history pruning, which removes rows the
+    view may hold. Pruning also announces the accounts whose history it
+    thinned, so on this process their next read waits for their rebuild,
+    like any other write. The history's `local_seq` renumbering moves no
+    fingerprint and needs no rebuild: the view does not read `local_seq`.
+  - **The bounded wait and the stale serve.** A read waits at most 2 s for
+    the view to take this process's writes it must see. Past that, it serves
+    the view it has without them, and the hub counts it in
+    `ah_hub_account_limits_view_stale_serves_total`. A saturated pool or a
+    stream of writes cannot hold a read longer. A rebuild that fails keeps
+    the previous view.
+  - **The first view.** An organization with no view yet waits at most 30 s
+    for its first one. Past that, the read answers `503` with
+    `Retry-After: 5` and the problem type `account-limits-view-not-ready`,
+    so a client can tell it from other `503`s and retry it. It is a
+    hub-side error: the store did not answer within 30 s.
+
+  The view is observed through `ah_hub_account_limits_view_wait_seconds`
+  (histogram, no labels: a read's wait),
+  `ah_hub_account_limits_view_rebuild_seconds{kind}` (histogram: a rebuild's
+  duration, `R` above),
+  `ah_hub_account_limits_view_rebuilds_total{kind}` (counter; `full`,
+  `targeted`, `discarded`, `max_age`),
+  `ah_hub_account_limits_view_probes_total{result}` (counter; `unchanged`,
+  `explained`, `external`, `failed`) and
+  `ah_hub_account_limits_view_stale_serves_total` (counter, no labels).
 
 ##### HPA-AREQ2: Measurable targets for the hot paths `[status:approved]`
 
@@ -7707,7 +7774,7 @@ _Approved 2026-11-27 by ZK (the phone proposal, rough notes)._
 - `POST /api/v1/voice/inbox-mode` — start the inbox voice mode, naming the surface; returns the call's `callId`. `DELETE /api/v1/voice/inbox-mode` ends it at once ([Voice-Channel.md → The Inbox Voice Mode](../Voice-Channel.md#the-inbox-voice-mode)).
 - `POST /api/v1/voice/inbox-mode/next`, `/back` and `/skip` — the inbox voice mode's commands ([Voice-Channel.md → Moving between items](../Voice-Channel.md#moving-between-items)), from any of the call's surfaces, naming it.
 - `POST /api/v1/voice/calls/{callId}/display` — `{ "surface": "<id>" }`: show the call on that surface as its companion display; the surface's page opens `/calls/{callId}?display=large` ([Voice-Channel.md → Surface capabilities](../Voice-Channel.md#surface-capabilities)). ✓ The hub tells the surface with a `display` event on the user's ring stream (`callId`, `title`, `surface`). A page subscribed as that surface (`?surface=<id>`) opens the call; every other page ignores it, and a surface that is not subscribed when it is sent does not get it later. Refused: `404` for an unknown call or one that is over; `422` for a surface the hub does not know, one declared with `screen: "none"`, or the surface that carries the call's audio. The response is `202`, since the hub cannot know that the page opened. _Approved 2026-12-09 by ZK (call-surfaces open decisions of 2026-12-08, item 5)._
-- `PUT /api/v1/voice/surfaces/{surfaceId}` — declare or correct a surface (`label`, capabilities); a capability left out keeps the one declared before, and a body `id` other than the path's is `422`, as is a `kind`, `screen` or input outside the lists of [Voice-Channel.md → Surface capabilities](../Voice-Channel.md#surface-capabilities). `GET /api/v1/voice/surfaces` lists the user's, the one seen last first, each with `lastSeenAt`. A response to a ring declares its surface the same way.
+- `PUT /api/v1/voice/surfaces/{surfaceId}` — declare or correct a surface (`label`, capabilities); a capability left out keeps the one declared before, and a body `id` other than the path's is `422`, as is a `kind`, `screen` or input outside the lists of [Voice-Channel.md → Surface capabilities](../Voice-Channel.md#surface-capabilities). `GET /api/v1/voice/surfaces` lists the user's, the one seen last first, each with `lastSeenAt` and ☐ `online` (a page is subscribed to the ring stream as that surface now, [Voice-Channel.md → Surface capabilities](../Voice-Channel.md#surface-capabilities); _Approved 2026-12-12 by ZK (online surfaces)_). A response to a ring declares its surface the same way.
 - `GET /api/v1/voice/call-records?since=…` — the user's calls, call requests and urgent calls alike, with their outcomes, durations, decisions and verdict states, from the records the hub keeps across restarts. ✓ `{ "records": [...] }`, newest first, at most 500, each with `recordId` (the call request's or urgent call's id), `kind` (`call_request` or `urgent_call`), `title`, `callId` (the call an answer opened), `outcome` (as `ring_ended`'s; null while it rings), `answeredOn` (the label of the surface that gave it), `endReason` (why the answered call ended), `origin`, `decisions` (as the call's `decision` events), `verdicts` (`n`, `state`, `text`, `confidence`), `transcript` (each spoken turn's `role`, `turn` and `text`, at most 2000), `brief`, `rangAt`, `answeredAt` and `endedAt` (RFC 3339; a duration is the difference), `situation`, and an urgent call's `reason`, `urgency`, `whyNow` and `urgentMark` (`yes`, `no` or null). `since` (RFC 3339) keeps the records that rang at or after it. A verdict answered after the hub forgot its call is not recorded.
 - `POST /api/v1/manager/urgent-calls/{callId}/mark` — the user's "was this urgent?" mark, yes or no. ✓ `{ "mark": "yes" | "no" }`; the response gives the record's `recordId` and `urgentMark`. A later mark replaces it. `404` for an unknown call or a call request, `422` for any other value.
 - `GET /api/v1/manager/urgent-calls?since=…` — the urgent-call records. ✓ As `GET /api/v1/voice/call-records`, urgent calls only.

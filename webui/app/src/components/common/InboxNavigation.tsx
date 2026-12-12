@@ -49,6 +49,7 @@ import {
   followAnchor,
   type AnchoredPopupPosition,
 } from '@agent-harbor/webui-shared/lib/popup-position';
+import { format, t, tn } from '@agent-harbor/webui-shared/l10n';
 import { barIconToneClass } from '@agent-harbor/webui-shared/components/task-details/bar-icon-button';
 import {
   STATUS_BAR_CHIP_CLASS,
@@ -83,19 +84,34 @@ export function readStatusText(
   nowMs: number,
 ): { kind: 'loading' | 'failed'; text: string; hint?: string } | null {
   if (status.state === 'failed') {
-    return { kind: 'failed', text: `The inbox could not be read: ${status.message}` };
+    // The message is the server's (or the transport's) own text.
+    const message = status.message;
+    return {
+      kind: 'failed',
+      text: format(
+        t({
+          comment: 'message: the error the server or the network reported',
+        })`The inbox could not be read: ${message}`,
+      ),
+    };
   }
   if (status.state !== 'loading') return null;
   const elapsedMs = Math.max(0, nowMs - status.sinceMs);
   if (loaded && elapsedMs < SLOW_READ_MS) return null;
   const seconds = Math.floor(elapsedMs / 1000);
-  const text = `Loading the inbox… ${seconds} s`;
+  const text = format(
+    t({
+      comment: 'seconds: how long the read has been running; s is the unit, seconds',
+    })`Loading the inbox… ${seconds} s`,
+  );
   // The server gives no progress; after a while the hint says what the wait is.
   return seconds >= 10
     ? {
         kind: 'loading',
         text,
-        hint: 'The server is reading every session’s history (after a restart this can take minutes).',
+        hint: format(
+          t`The server is reading every session’s history (after a restart this can take minutes).`,
+        ),
       }
     : { kind: 'loading', text };
 }
@@ -110,12 +126,32 @@ export function readStatusText(
  */
 export function indexingText(indexing: InboxIndexing): string | null {
   const { backfill, unknown } = indexing;
-  const sessions = (count: number) => (count === 1 ? '1 session' : `${count} sessions`);
-  if (unknown > 0 && backfill) {
-    return `${sessions(unknown)} not yet indexed (${backfill.done}/${backfill.total})`;
+  const count = unknown;
+  // The progress stays plain digits ("4380/4612"), as the server counts them.
+  const done = backfill ? String(backfill.done) : '';
+  const total = backfill ? String(backfill.total) : '';
+  if (count > 0 && backfill) {
+    return format(
+      tn(
+        '{$count} session not yet indexed ({$done}/{$total})',
+        '{$count} sessions not yet indexed ({$done}/{$total})',
+        { count, done, total },
+        { comment: 'done/total: how many sessions the server has indexed so far, of all' },
+      ),
+    );
   }
-  if (unknown > 0) return `${sessions(unknown)} not yet indexed`;
-  if (backfill) return `Indexing sessions… ${backfill.done}/${backfill.total}`;
+  if (count > 0) {
+    return format(
+      tn('{$count} session not yet indexed', '{$count} sessions not yet indexed', { count }),
+    );
+  }
+  if (backfill) {
+    return format(
+      t({
+        comment: 'done/total: how many sessions the server has indexed so far, of all',
+      })`Indexing sessions… ${done}/${total}`,
+    );
+  }
   return null;
 }
 
@@ -203,7 +239,9 @@ export function StatusBarInbox(): JSX.Element {
                 class={`text-xs text-muted ${where === 'list' ? 'block px-3 py-2' : 'max-w-[16rem] truncate px-1'}`}
                 role="status"
                 data-testid={`inbox-indexing${where === 'list' ? '-list' : ''}`}
-                title="The inbox lists only the sessions whose wait is known; the server builds the others’ in the background."
+                title={format(
+                  t`The inbox lists only the sessions whose wait is known; the server builds the others’ in the background.`,
+                )}
               >
                 {text()}
               </span>
@@ -232,7 +270,7 @@ export function StatusBarInbox(): JSX.Element {
                     onClick={() => inbox().refresh()}
                     data-testid={`inbox-retry${where === 'list' ? '-list' : ''}`}
                   >
-                    Retry
+                    {format(t`Retry`)}
                   </button>
                 </Show>
               </span>
@@ -246,7 +284,25 @@ export function StatusBarInbox(): JSX.Element {
           const current = inbox().current();
           if (!place || !current) return null;
           const explanation = liveExplanation(current, inbox().serverNow());
-          return { ...place, explanation, reason: `Inbox · ${explanation}` };
+          const index = place.index;
+          const total = place.total;
+          return {
+            ...place,
+            explanation,
+            reason: format(
+              t({
+                comment: 'explanation: why the item waits for the operator',
+              })`Inbox · ${explanation}`,
+            ),
+            label: format(
+              t({
+                comment: 'index of total: the item’s place in the inbox; explanation: why it waits',
+              })`Inbox item ${index} of ${total}: ${explanation}`,
+            ),
+            short: format(
+              t({ comment: 'index of total: the item’s place in the inbox' })`${index} of ${total}`,
+            ),
+          };
         };
         // In the status bar Next has nothing to walk while nothing waits.
         const idle = () => waiting() === 0;
@@ -286,10 +342,10 @@ export function StatusBarInbox(): JSX.Element {
                       class={`${STATUS_BAR_CHIP_CLASS} font-sans tabular-nums focus-ring `}
                       tabindex="0"
                       role="note"
-                      aria-label={`Inbox item ${place().index} of ${place().total}: ${place().explanation}`}
+                      aria-label={place().label}
                       data-testid="inbox-position-compact-label"
                     >
-                      {place().index} of {place().total}
+                      {place().short}
                     </span>
                   </Tooltip>
                 </span>
@@ -300,7 +356,9 @@ export function StatusBarInbox(): JSX.Element {
                 id: 'next-in-inbox',
                 keys: keyLabel(']'),
                 ariaKeys: 'Alt+]',
-                label: 'Next in inbox',
+                get label() {
+                  return format(t`Next in inbox`);
+                },
                 run: () => inbox().next(),
                 enabled: () => !idle() && inbox().canNext(),
               }}
@@ -311,7 +369,7 @@ export function StatusBarInbox(): JSX.Element {
                 class="popup-surface fixed z-50 flex flex-col overflow-hidden"
                 style={listStyle()}
                 role="menu"
-                aria-label="Waiting for you"
+                aria-label={format(t`Waiting for you`)}
                 data-testid="inbox-list"
               >
                 {/* The rows scroll inside the frame, with a fade while more
@@ -320,15 +378,15 @@ export function StatusBarInbox(): JSX.Element {
                   {/* The heading, and the way to the inbox page: every item
                       as a long list of cards, the focused one's contents in
                       the right sidebar (WINBOX-AREQ1). */}
-                  <div class="flex items-center justify-between gap-2 pr-1.5">
-                    <h3 class="popup-section-label">Waiting for you</h3>
+                  <div class="flex items-center justify-between gap-2 pe-1.5">
+                    <h3 class="popup-section-label">{format(t`Waiting for you`)}</h3>
                     <a
                       href={inboxPagePath()}
                       class="inline-flex h-6 items-center rounded px-1.5 text-xs text-secondary transition-colors hover:text-brand focus-ring"
                       data-testid="inbox-list-show-all"
                       onClick={() => setOpen(false)}
                     >
-                      Show all
+                      {format(t`Show all`)}
                     </a>
                   </div>
                   {statusLine('list')}
@@ -340,7 +398,15 @@ export function StatusBarInbox(): JSX.Element {
                         data-testid="inbox-list-degraded"
                         title={missing.reason}
                       >
-                        {missing.server} could not be read: its items are not shown.
+                        {(() => {
+                          // The server's name as the hub reports it.
+                          const server = missing.server;
+                          return format(
+                            t({
+                              comment: 'server: the name of a hub or daemon',
+                            })`${server} could not be read: its items are not shown.`,
+                          );
+                        })()}
                       </p>
                     )}
                   </For>
@@ -352,7 +418,9 @@ export function StatusBarInbox(): JSX.Element {
                           inbox().degraded().length === 0 && inbox().loaded() && indexing() === null
                         }
                       >
-                        <p class="popup-item-meta px-2.5 py-1.5">Nothing waits for you.</p>
+                        <p class="popup-item-meta px-2.5 py-1.5">
+                          {format(t`Nothing waits for you.`)}
+                        </p>
                       </Show>
                     }
                   >

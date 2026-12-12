@@ -8,6 +8,8 @@
  */
 
 import { createSignal } from 'solid-js';
+
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 import type {
   CallDemoArm,
   CallDemoBrainActivity,
@@ -48,8 +50,8 @@ export function createCallDemoPageVM(makeClient: CallDemoClientFactory) {
   const [talker, setTalker] = createSignal<CallDemoTalker>('cascade');
   // The talkers the server offers (its hello); the built-in two until it says.
   const [talkers, setTalkers] = createSignal<CallDemoTalkerChoice[]>([
-    { id: 'cascade', label: 'Cascaded (Whisper → Qwen → Kokoro)' },
-    { id: 'minicpm', label: 'MiniCPM-o speech-to-speech (experimental)' },
+    { id: 'cascade', label: format(t`Cascaded (Whisper → Qwen → Kokoro)`) },
+    { id: 'minicpm', label: format(t`MiniCPM-o speech-to-speech (experimental)`) },
   ]);
   const [talkerLabel, setTalkerLabel] = createSignal('');
   const [delay, setDelay] = createSignal(0);
@@ -91,7 +93,9 @@ export function createCallDemoPageVM(makeClient: CallDemoClientFactory) {
         setBrief(event.brief);
         setTalkerInCall(event.talker);
         setTalkerLabel(
-          event.talker_label ?? talkers().find(t => t.id === event.talker)?.label ?? event.talker,
+          event.talker_label ??
+            talkers().find(choice => choice.id === event.talker)?.label ??
+            event.talker,
         );
         setEntries([]);
         setBrain([]);

@@ -13,6 +13,7 @@
  */
 
 import { Title } from '@solidjs/meta';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 import { useParams } from '@solidjs/router';
 
 import { TenantSectionPageView } from '~/pages/admin/TenantSectionPageView';
@@ -27,7 +28,7 @@ export default function TenantApiKeysPage() {
   });
   return (
     <>
-      <Title>API Keys - Agent Harbor Admin</Title>
+      <Title>{format(t`API Keys - Agent Harbor Admin`)}</Title>
       <TenantSectionPageView vm={vm} />
     </>
   );
