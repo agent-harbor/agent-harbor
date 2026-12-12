@@ -1,0 +1,67 @@
+#+TITLE: Agent Activity PageUp and PageDown step by terminal rows while a screen shows fewer cards, so the cards between two screens are never shown
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-12
+  :observed_in: agent-harbor =agents= =033f783bd8= (clean worktree; =3450100e85= has the same paging code), and =clk2= merging =033f783bd8=; test binary =ah-tui= =agent_activity=, run under =scripts/run-test-suite.sh=
+  :area: =crates/ah-tui/src/view_model/agent_session_model.rs= (=ScrollUpOneScreen= / =ScrollDownOneScreen=, =scroll_up=, =scroll_down=, =visible_indices=); =crates/ah-tui/src/view/agent_session_view.rs= (=render_agent_session=, the cards that fit)
+  :spec: =specs/ah-agent-record.md= (Agent Activity view keys: "leader =PgUp= scrolls the Activity view"); =specs/Clickable-Identifiers.md= CLK-AREQ6
+  :END:
+
+* Observed
+
+  In a short terminal (100x30, no task entry, as the session viewer shows a
+  recording) with 40 events (a prompt, 38 one-line thoughts
+  =Analyzing step N of the fix=, a tool call), PageUp to the top and then
+  PageDown, 38 times, show the step cards 1-12 and 26-38. Cards 13-25 are
+  never on any screen.
+
+  Test: =card_navigation::test_every_card_is_reachable_by_page_up_in_a_short_terminal=
+  (=crates/ah-tui/tests/agent_activity/card_navigation.rs=, fixture
+  =create_scrollable_timeline(40)=). The same test fails the same way on both
+  trees:
+
+  #+begin_example
+  agents 033f783bd8 (the test copied in, nothing else):
+    every card was shown by some scroll step: {1..12, 26..38}  left: 25  right: 38
+  clk2 merging 033f783bd8:
+    every card was shown by some scroll step: {1..12, 26..38}  left: 25  right: 38
+  #+end_example
+
+* Cause
+
+  The scroll counts shown rows (one per card) and a screen step is
+  =viewport_rows= of them (=agent_session_model.rs= 2322-2331, =scroll_down=
+  960, =scroll_up= 952): the terminal's row count less the chrome (26 here).
+  =visible_indices= (1050) hands the view a window of 26 cards, and the view
+  (=agent_session_view.rs= 1824) draws from its first card only those that
+  fit: a card at rest takes at least two terminal rows (its band and the
+  separator), so about 12. Each step then moves the window by 26 cards while
+  the screen showed 12, and the 14 cards in between are skipped. The
+  smallest card height makes the screen hold at most half of
+  =viewport_rows= cards, so the gap appears in any session longer than one
+  screen.
+
+  The step was right while a card was one terminal row. The band layout
+  (=3533e1ffc7=, 2026-12-06, "Agent Activity cards as bands, opened in
+  place", and =85b732b50f=, 2026-12-07) made every card at least two rows
+  with its separator, so a step of =viewport_rows= cards outran the screen.
+
+* Expected
+
+  Not specified in those words. Proposed: a screen step of the Activity view
+  moves by the cards the screen shows, so every card is shown by some step
+  ("leader =PgUp= scrolls the Activity view", =specs/ah-agent-record.md=). A
+  card no scroll step displays cannot have its marks clicked, which
+  CLK-AREQ6 (=specs/Clickable-Identifiers.md=) needs: what is marked must
+  be reachable on screen.
+
+* Suggested direction
+
+  Count the window in the cards the last render fitted: the view records
+  how many it placed (=placed.len()=), and the model's screen step, clamp
+  and =visible_indices= use that count (=viewport_rows= until a render
+  reports one). About 60 lines in the model and one in the view; the
+  clickable-identifiers branch carried this before its merge with the band
+  layout.
