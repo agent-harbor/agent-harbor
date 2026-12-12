@@ -449,6 +449,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     task,
     taskDetailsLayout,
     taskDetailsResolving,
+    sessionlessTask,
     taskId,
     terminalGrid,
     terminalLinkSpans,
@@ -1266,6 +1267,42 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     </Show>
   );
 
+  // A task with no session yet (TDP-AREQ22, "A request with no session";
+  // ah-manager-questions q6): its open questions as rows at the top of the
+  // centre column, working as on any task page, over an empty feed that says
+  // why. Nothing that needs a session is drawn: no Instructions Card, no
+  // terminal, no live-agents row, no Manager glyphs, no running-items line.
+  const sessionlessTaskPage = () => (
+    <div
+      class="flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-surface-page"
+      ref={element => setPageRoot(element)}
+      data-testid="task-details-sessionless"
+    >
+      <div class="relative flex min-h-0 flex-1 flex-col">
+        <OpenQuestions
+          questions={focusedFeedbackRequests()}
+          openId={openFeedbackId()}
+          focusFormOf={reframedState.focusFormOf()}
+          onFormFocused={reframedState.formFocusHandled}
+          onOpen={setOpenFeedbackId}
+          asker={feedbackRequestAsker}
+          error={feedbackError()}
+          retrying={feedbackRetrying()}
+          onRetry={retryFeedbackRespond}
+          onRespond={handleFeedbackRespond}
+          linkResolver={terminalLinkResolver}
+          onOpenFileLink={handleOpenTerminalFileLink}
+        />
+        <div
+          class="flex flex-1 items-center justify-center p-6 text-sm text-secondary"
+          data-testid="activity-feed-no-session"
+        >
+          {format(t`No session yet. This task waits for your answer.`)}
+        </div>
+      </div>
+    </div>
+  );
+
   return (
     <Show
       when={task() || activeChatSession()}
@@ -1274,21 +1311,23 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
           when={!taskDetailsResolving()}
           fallback={<TaskDetailsLoadingPageView taskId={taskId()} />}
         >
-          {/* A chat the route names, held back until the viewer confirms it is them (SDS6). */}
-          <Present when={historyStepUp()} fallback={<TaskDetailsNotFoundState />}>
-            {requirement => (
-              <div class="mx-auto mt-16 w-full max-w-md px-4" data-testid="chat-history-step-up">
-                <StepUpPrompt
-                  requirement={requirement()}
-                  onGranted={() => {
-                    setHistoryStepUp(null);
-                    setHistoryReadGeneration(generation => generation + 1);
-                  }}
-                  onDismiss={() => setHistoryStepUp(null)}
-                />
-              </div>
-            )}
-          </Present>
+          <Show when={!sessionlessTask()} fallback={sessionlessTaskPage()}>
+            {/* A chat the route names, held back until the viewer confirms it is them (SDS6). */}
+            <Present when={historyStepUp()} fallback={<TaskDetailsNotFoundState />}>
+              {requirement => (
+                <div class="mx-auto mt-16 w-full max-w-md px-4" data-testid="chat-history-step-up">
+                  <StepUpPrompt
+                    requirement={requirement()}
+                    onGranted={() => {
+                      setHistoryStepUp(null);
+                      setHistoryReadGeneration(generation => generation + 1);
+                    }}
+                    onDismiss={() => setHistoryStepUp(null)}
+                  />
+                </div>
+              )}
+            </Present>
+          </Show>
         </Show>
       }
     >
