@@ -212,15 +212,43 @@ fn continues_below(screen: &[&str], index: usize, frame: PromptFrame) -> bool {
         && !screen.get(index + 1).is_some_and(|below| is_rule(Some(below)))
 }
 
-/// The bytes that type `text` back as one paste, without submitting it. An
-/// embedded end marker is removed, so the text cannot close the paste early.
+/// The bytes that type `text` back as one paste, without submitting it.
+///
+/// An end marker in the text would close the paste early, and what follows
+/// it would arrive as typed keys (a newline among them submitting the line).
+/// The marker is stripped from the text until none is left: also the one a
+/// removal joins from the text around it (`ESC[20` + `ESC[201~` + `1~`), so
+/// the only end marker typed is the paste's own, at its end.
 pub fn bracketed_paste(text: &str) -> Vec<u8> {
-    let body = text.replace("\x1b[201~", "");
+    let body = without_paste_end(text.as_bytes());
     let mut bytes = Vec::with_capacity(PASTE_START.len() + body.len() + PASTE_END.len());
     bytes.extend_from_slice(PASTE_START);
-    bytes.extend_from_slice(body.as_bytes());
+    bytes.extend_from_slice(&body);
     bytes.extend_from_slice(PASTE_END);
     bytes
+}
+
+/// `text` with the paste end marker stripped to a fixed point: no run of
+/// the bytes left is the marker.
+///
+/// One pass reaches the fixed point. The bytes kept so far never hold the
+/// marker, so a byte added to them can only complete a marker that ends at
+/// it, and that marker is dropped at once; a marker a removal joins from
+/// the bytes around it is dropped when its last byte arrives. No proper
+/// prefix of the marker is also a suffix of it, so the markers cannot
+/// overlap: whatever order they are removed in leaves the same bytes, the
+/// ones that repeating `str::replace` until nothing changes would leave,
+/// here in linear time. Nor can the paste's own markers combine with these
+/// bytes into another end marker before the paste's own end.
+fn without_paste_end(text: &[u8]) -> Vec<u8> {
+    let mut kept = Vec::with_capacity(text.len());
+    for &byte in text {
+        kept.push(byte);
+        if kept.ends_with(PASTE_END) {
+            kept.truncate(kept.len() - PASTE_END.len());
+        }
+    }
+    kept
 }
 
 /// The private store of drafts, one file per session in a directory the

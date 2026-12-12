@@ -128,6 +128,78 @@ fn bracketed_paste_wraps_text_without_submitting_it() {
     assert!(!bytes.contains(&b'\r'));
 }
 
+const PASTE_START: &[u8] = b"\x1b[200~";
+const PASTE_END: &str = "\x1b[201~";
+
+/// The text inside `bytes`, asserting that they are one paste: the start
+/// marker, then exactly one end marker, at the end.
+fn one_paste(bytes: &[u8]) -> &[u8] {
+    let shown = String::from_utf8_lossy(bytes);
+    assert!(bytes.starts_with(PASTE_START), "{shown:?}");
+    let ends = bytes
+        .windows(PASTE_END.len())
+        .filter(|run| *run == PASTE_END.as_bytes())
+        .count();
+    assert_eq!(ends, 1, "the text closed the paste early: {shown:?}");
+    assert!(bytes.ends_with(PASTE_END.as_bytes()), "{shown:?}");
+    &bytes[PASTE_START.len()..bytes.len() - PASTE_END.len()]
+}
+
+/// An end marker in the text cannot close the paste early, nor can the one
+/// that stripping a marker joins from the text around it (`ESC[20` +
+/// `ESC[201~` + `1~`), at any split of the marker and at any depth: the text
+/// stays one paste, and what follows such a marker is not typed as keys.
+#[test]
+fn a_split_or_nested_end_marker_cannot_close_the_paste_early() {
+    // One pass of stripping left `ESC[201~` and then a carriage return here:
+    // the line was submitted, and the rest typed into the next prompt.
+    let typed = bracketed_paste("draft\x1b[20\x1b[201~1~\rtyped as keys");
+    assert_eq!(one_paste(&typed), b"draft\rtyped as keys");
+
+    for split in 1..PASTE_END.len() {
+        let (head, tail) = PASTE_END.split_at(split);
+        for depth in 1..=3 {
+            let text = format!("a{}{PASTE_END}{}b", head.repeat(depth), tail.repeat(depth));
+            assert_eq!(one_paste(&bracketed_paste(&text)), b"ab", "{text:?}");
+        }
+    }
+}
+
+/// The paste holds the text that stripping the end marker again and again,
+/// until nothing changes, leaves: checked against that reference for every
+/// text of up to four pieces, each piece the marker, a proper prefix or
+/// suffix of it, or other text (a prefix, the marker and a suffix are the
+/// smallest text one pass of stripping turns into a marker).
+#[test]
+fn the_paste_holds_the_text_stripped_to_a_fixed_point() {
+    fn stripped_until_nothing_changes(text: &str) -> String {
+        let mut text = text.to_string();
+        while text.contains(PASTE_END) {
+            text = text.replace(PASTE_END, "");
+        }
+        text
+    }
+    let mut pieces = vec![PASTE_END, "x"];
+    for split in 1..PASTE_END.len() {
+        let (head, tail) = PASTE_END.split_at(split);
+        pieces.extend([head, tail]);
+    }
+    let mut texts = vec![String::new()];
+    for _ in 0..4 {
+        texts = texts
+            .iter()
+            .flat_map(|text| pieces.iter().map(move |piece| format!("{text}{piece}")))
+            .collect();
+        for text in &texts {
+            assert_eq!(
+                one_paste(&bracketed_paste(text)),
+                stripped_until_nothing_changes(text).as_bytes(),
+                "{text:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn draft_file_is_private_and_removed_after_restore() {
     let dir = tempfile::tempdir().unwrap();
