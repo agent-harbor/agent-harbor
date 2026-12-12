@@ -7,7 +7,7 @@
   :observed_in: agent-harbor @ origin/agents 1543a8d0a8 (the landing of l10n-ah/webui @ db42c8002f at 2026-12-12T07:23:22Z)
   :area: =scripts/land_queue.py= (=register=, =review=, the landing loop), =scripts/land-queue.service= (=--no-require-review=)
   :spec: =specs/Agents-Branch-Gates.md= ("A registration binds a reviewed sha")
-  :kind: ux
+  :kind: bug
   :severity: medium
   :source: l10n-ah, reported to landing-mgr, raised with cloud-mgr
   :END:
@@ -38,12 +38,20 @@
 
 * Expected
 
-  Either a bound review holds even in the transition (a branch that has a
-  binding lands only its bound sha), or the registration message and
-  =land-status= say plainly that tips land unreviewed until 2027-01-08.
+  cloud-mgr's ruling (2026-12-12): in the review transition
+  (=--no-require-review=, until 2027-01-08) a reviewer's binding is still a
+  guard. Where a branch has a binding for sha X, a different tip is refused;
+  branches with no binding land as now. =land_queue.py register= stops saying
+  "nothing lands until a reviewer binds a sha" while review is not required.
+  Owner: cloud-land-4 (the land queue).
+
+  1543a8d0a8 stays on agents: fleet-review-2's REWORK points are fixed forward
+  by l10n-ah/webui part 4b, not reverted.
 
 * Workaround
 
-  An author whose tip was marked REWORK does not push that branch again until
-  the rework is ready, and pushes work in progress to an unregistered
-  =<branch>-wip=, as AGENTS.md "Landing on agents" already advises.
+  cloud-mgr's interim rule until the queue enforces bindings: check the
+  binding by hand before registering or pushing a new tip of a queue branch.
+  If a reviewer bound sha X, push the new tip to an unregistered
+  =<branch>-wip= for review, and push the registered branch only once that
+  exact sha is re-bound.
