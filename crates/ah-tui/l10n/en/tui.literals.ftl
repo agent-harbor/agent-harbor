@@ -9,14 +9,14 @@ t-03h0n78n646ad =
     }
 
 # ctx: teams key hint
-# at: src/view/dialogs.rs:1128
+# at: src/view/dialogs.rs:1132
 t-04wt6f2r993wc = add
 
 # ctx: teams key hint
-# at: src/view/dialogs.rs:1124
+# at: src/view/dialogs.rs:1128
 t-089gg9wz2dfrh = expand
 
-# at: src/view/dialogs.rs:730
+# at: src/view/dialogs.rs:733
 t-08stkvsaq51mj = Path to mcp-config.json file
 
 # ctx: launch action
@@ -24,11 +24,11 @@ t-08stkvsaq51mj = Path to mcp-config.json file
 t-0a41tpnbzz4yb = Launch in horizontal split
 
 # ctx: teams key hint
-# at: src/view/dialogs.rs:1129
+# at: src/view/dialogs.rs:1133
 t-0ahxtmfvnaw0p = role
 
 # ctx: button
-# at: src/view/dialogs.rs:1414
+# at: src/view/dialogs.rs:1419
 t-0ben1stc7x8aa = No
 
 # at: src/view/launch_options_modal.rs:466
@@ -42,7 +42,7 @@ t-0f6cj2rjazk4q = Winner
 # at: src/view_model/plan_modal.rs:126
 t-0k6s0k72tx2fm = auto
 
-# at: src/view/dialogs.rs:2131
+# at: src/view/dialogs.rs:2136
 t-0pkhpv1x7khzh = Context breakdown and files
 
 # ctx: launch action
@@ -105,7 +105,7 @@ t-1b9exzgwc1tjh =
 # at: src/view/dashboard_view.rs:2010
 t-1j45bdx21j69d = Error
 
-# at: src/view/dialogs.rs:2056
+# at: src/view/dialogs.rs:2061
 t-1jvg8a26ybnfw = Regex mode
 
 # ctx: task state
@@ -113,21 +113,21 @@ t-1jvg8a26ybnfw = Regex mode
 t-1kvqnc2rk6yem = Running
 
 # ctx: key hint
-# at: src/view/dialogs.rs:1904
+# at: src/view/dialogs.rs:1909
 t-1mecwp79crvnn = Cancel
 
 # ctx: search hint
 # at: src/view/agent_session_view.rs:1506
 t-1wmgtrwrg6ehc = Select
 
-# at: src/view/dialogs.rs:1959
+# at: src/view/dialogs.rs:1964
 t-1wyfm7gea4wc2 = Go to Line
 
-# at: src/view/dialogs.rs:600
+# at: src/view/dialogs.rs:603
 t-1xspvp0crnr65 = FS Snapshots Provider
 
 # ctx: key hint: change the instance count
-# at: src/view/dialogs.rs:1895
+# at: src/view/dialogs.rs:1900
 t-1yajzp434n52r = Count
 
 # at: src/view/launch_options_modal.rs:232
@@ -137,15 +137,15 @@ t-1zhe2y3k3k2t1 = Sandbox & Environment
 # at: src/view/dashboard_view.rs:1838
 t-208ace0y32xr7 = status: all
 
-# at: src/view/dialogs.rs:1675
+# at: src/view/dialogs.rs:1680
 t-20fbzgw4b4mgw = Loading agents...
 
 # ctx: settings footer hint
-# at: src/view/dialogs.rs:1319
+# at: src/view/dialogs.rs:1324
 t-21p9qb4pbehyn = Scope Bar
 
 # ctx: shortcut
-# at: src/view/dialogs.rs:2126
+# at: src/view/dialogs.rs:2131
 t-26c3en1n2pf01 = Dashboard
 
 # ctx: setting value
@@ -167,7 +167,7 @@ t-2ccs90zn8fk5c = {$author} SAID
 # at: src/view/launch_options_modal.rs:408
 t-2dg8yk74dm6j4 = Save As
 
-# at: src/view/dialogs.rs:1100
+# at: src/view/dialogs.rs:1104
 t-2fqfk2cnem2sz = Team Management
 
 # ctx: settings tab, compact
@@ -186,13 +186,13 @@ t-2q2x7zyjh0g43 = Stopping
 # at: src/view_model/settings_dialog.rs:168
 t-2t58tnvn7n3pb = Key
 
-# at: src/view/dialogs.rs:508
+# at: src/view/dialogs.rs:509
 t-2tqv36ye21y01 = (Adding additional binding)
 
 # at: src/view/agent_session_view.rs:1071
 t-2xertby7gbak5 = You answered:
 
-# at: src/view/dialogs.rs:1180
+# at: src/view/dialogs.rs:1185
 t-2xhvzwmw6xvqc = (no members)
 
 # ctx: plan phase
@@ -215,11 +215,12 @@ t-36c4855m2x9ga = Off
 # at: src/view/dashboard_view.rs:1142
 t-3958d8mnvtct7 = Merged
 
+# comment: key is a key name (Enter); keep it as a placeholder
 # at: src/view_model/share_modal.rs:449
 t-397b0ma4d8nhb = Anyone with the link can open this session — press {$key} again to confirm
 
 # ctx: shortcut category
-# at: src/view/dialogs.rs:2121
+# at: src/view/dialogs.rs:2126
 t-3bwhf72qmvawf = View
 
 # ctx: workspace terms
@@ -243,7 +244,7 @@ t-3kb23r8cnyemb = Repo-User
 t-3mmxjnvbw9b4t = AGENT QUESTION
 
 # ctx: key hint
-# at: src/view/dialogs.rs:1885
+# at: src/view/dialogs.rs:1890
 t-3mtj6kd8vjake = Select
 
 # at: src/view/launch_options_modal.rs:493
@@ -253,10 +254,10 @@ t-3tkz96xjsrkxq = yes
 # at: src/view/agent_session_view.rs:1505
 t-3wv37eje6vw76 = Prev
 
-# at: src/view/dialogs.rs:1377
+# at: src/view/dialogs.rs:1382
 t-3xznnx11tss10 = Settings will be saved to the {$scope} scope. Are you sure?
 
-# at: src/view/dialogs.rs:510
+# at: src/view/dialogs.rs:511
 t-3z3vhqcde7wp4 = (Replacing current binding)
 
 # ctx: plan phase
@@ -280,20 +281,20 @@ t-4f0s70aatwwmb = (no matches)
 # at: src/view/dashboard_view.rs:1856
 t-4gt6a1gws0qmn = TASKS
 
-# at: src/view/dialogs.rs:1980
+# at: src/view/dialogs.rs:1985
 t-4jahzmyxv84p7 = Line number:
 
 # ctx: save confirmation hint
-# at: src/view/dialogs.rs:1422
+# at: src/view/dialogs.rs:1427
 t-4jh7n0e5j1ym6 = Switch
 
 # at: src/view/agent_session_view.rs:1735
 t-4py6qsgq9ceqv = Agent Activity
 
-# at: src/view/dialogs.rs:1053
+# at: src/view/dialogs.rs:1057
 t-4q1ddvds75bf7 = disabled: {$reason}
 
-# at: src/view/dialogs.rs:597
+# at: src/view/dialogs.rs:600
 t-4v7hb9v9h4bj7 = Filesystem isolation strategy
 
 # at: src/view/launch_options_modal.rs:261
@@ -302,7 +303,7 @@ t-4wbp2hjnmrvg0 = Starting Point
 # at: src/view/launch_options_modal.rs:291
 t-4xcgv994pcvds = Allow Web Search
 
-# at: src/view/dialogs.rs:630
+# at: src/view/dialogs.rs:633
 t-4xdajhrrh7qzt = Persist agent session recordings
 
 # ctx: settings tab
@@ -314,14 +315,14 @@ t-4ymb8cv63ckb7 = Agent Settings
 t-4ynjrcv4p9z8a = Queued
 
 # ctx: teams key hint
-# at: src/view/dialogs.rs:1126
+# at: src/view/dialogs.rs:1130
 t-506h6ckywcmf0 = rename
 
 # ctx: answer
 # at: src/view/agent_session_view.rs:1118
 t-5159q7kh9r2rr = No
 
-# at: src/view/dialogs.rs:532
+# at: src/view/dialogs.rs:535
 t-52enph0msmcpb = Activate Current Item
 
 # ctx: answer
@@ -332,10 +333,10 @@ t-53bw157ezxygg = Yes
 # at: src/view/dashboard_view.rs:1147
 t-57250yhm2bykd = Battle Failed
 
-# at: src/view/dialogs.rs:628
+# at: src/view/dialogs.rs:631
 t-5cp5hwqc544cv = Record Sessions
 
-# at: src/view/dialogs.rs:2163
+# at: src/view/dialogs.rs:2168
 t-5d4t0cmvqwvtg = Show sandbox execution follower pane
 
 # ctx: search hint
@@ -359,10 +360,10 @@ t-5k2z1fg6qj17h = {$tokens} total out
 # at: src/view/dialogs.rs:371
 t-5m17j6bx15s54 = Default height for task cards
 
-# at: src/view/dialogs.rs:1361
+# at: src/view/dialogs.rs:1366
 t-5npkpavy82d9c = Save to {$scope} scope?
 
-# at: src/view/dialogs.rs:2182
+# at: src/view/dialogs.rs:2187
 t-5vkg2f2ywfr8m = Switch to the AH TUI in the live recorder
 
 # ctx: settings tab, compact
@@ -376,7 +377,7 @@ t-5xg2jynwt790b = Act
 # at: src/view/launch_options_modal.rs:279
 t-5xyjqxzbnvat5 = Allow Containers
 
-# at: src/view/dialogs.rs:619
+# at: src/view/dialogs.rs:622
 t-5znw8t5p0xs1r = Network Permissions
 
 # at: src/view/agent_session_view.rs:1589
@@ -393,7 +394,7 @@ t-6781exrr847cg = Failed
 # at: src/view/dialogs.rs:344
 t-69017b5pxydpa = Theme
 
-# at: src/view/dialogs.rs:616
+# at: src/view/dialogs.rs:619
 t-6dbj8cee3phar = Native: agent TUI, Agent Harbor: unified TUI
 
 # ctx: context panel heading
@@ -408,11 +409,11 @@ t-6j5f0kn7e9zdw = Launch in vertical split and focus
 t-6jq315dtnpe75 = Labels
 
 # ctx: button
-# at: src/view/dialogs.rs:1410
+# at: src/view/dialogs.rs:1415
 t-6m9y31xmtjvrp = Yes
 
 # ctx: modal title
-# at: src/view/dialogs.rs:2025
+# at: src/view/dialogs.rs:2030
 t-6q1sdaz9n2grq = Find
 
 # at: src/view/dialogs.rs:407
@@ -425,7 +426,7 @@ t-6rjbbt0d21bdc = RUNNING {$command_name}
 # at: src/view/agent_session_view.rs:1024
 t-6xfg5a9b7rdmp = No plan items
 
-# at: src/view/dialogs.rs:1071
+# at: src/view/dialogs.rs:1075
 t-6ya78dy82v2vp = Effective set (all scopes):
 
 # ctx: card title
@@ -448,17 +449,17 @@ t-726g8xzqarg3x = creator: all
 t-747hswvmecqkp = Launch in split view and focus
 
 # ctx: settings footer hint
-# at: src/view/dialogs.rs:1324
+# at: src/view/dialogs.rs:1329
 t-75e0976z7xc6m = Cancel
 
 # ctx: settings tab, minimal
 # at: src/view_model/settings_dialog.rs:169
 t-7bamra1j5r1dn = Agt
 
-# at: src/view/dialogs.rs:1603
+# at: src/view/dialogs.rs:1608
 t-7czjmx1264r5r = Agent Selection
 
-# at: src/view/dialogs.rs:950
+# at: src/view/dialogs.rs:954
 t-7d8kfxxk4hhsb = Extensions Defaults
 
 # at: src/view/launch_options_modal.rs:372
@@ -479,16 +480,17 @@ t-7pg9p7e64rw2f = no
 # at: src/view/dialogs.rs:380
 t-7q17g3crpr6b6 = Inline
 
-# at: src/view/dialogs.rs:1142
+# comment: key is the key that creates a team (c); keep it as a placeholder
+# at: src/view/dialogs.rs:1146
 t-7vdxmbb8v93s1 = No teams yet — press '{$key}' to create one.
 
 # at: src/view/launch_options_modal.rs:454
 t-7wcm2r5c5vhz9 = Target Branch
 
-# at: src/view/dialogs.rs:529
+# at: src/view/dialogs.rs:532
 t-7xt122dmc8jjg = Move to Beginning of Line
 
-# at: src/view/dialogs.rs:498
+# at: src/view/dialogs.rs:499
 t-7yrzh5734820j = Press key combination for
 
 # at: src/view/agent_session_view.rs:1603
@@ -506,21 +508,21 @@ t-82dy8hgdzg41g = Wrap long lines in text areas
 t-82rppacp89jr2 = Edit Value
 
 # count: count
-# at: src/view/dialogs.rs:1166
+# at: src/view/dialogs.rs:1171
 t-84wr4hpvxg88n =
     { $count ->
         [one] {$count} member
        *[other] {$count} members
     }
 
-# at: src/view/dialogs.rs:727
+# at: src/view/dialogs.rs:730
 t-89mg37bkdz8kj = Config Path
 
 # ctx: share link expiry
 # at: src/view_model/share_modal.rs:110
 t-8aywrk93p0ee1 = no expiry
 
-# at: src/view/dialogs.rs:530
+# at: src/view/dialogs.rs:533
 t-8c3fzqfczqew6 = Move to End of Line
 
 # at: src/view/launch_options_modal.rs:305
@@ -529,7 +531,7 @@ t-8ccszvhcahe3c = Interactive Mode
 # at: src/view/agent_session_view.rs:1601
 t-8fb6adeyjn299 = Agent Instructions
 
-# at: src/view/dialogs.rs:2158
+# at: src/view/dialogs.rs:2163
 t-8fexcafrwd5zj = Open the view switcher
 
 # ctx: card title
@@ -540,32 +542,34 @@ t-8g7p6rk5n634e = EDITED
 # at: src/view/dialogs.rs:383
 t-8hjgc8ty7j8b8 = Default
 
-# at: src/view/dialogs.rs:516
+# comment: edit and add are key names (Enter, Shift+Enter); keep them as placeholders
+# at: src/view/dialogs.rs:517
 t-8hqaxqpp1yzmm = Select an operation and press {$edit} to edit, {$add} to add binding
 
 # ctx: settings footer hint
-# at: src/view/dialogs.rs:1322
+# at: src/view/dialogs.rs:1327
 t-8jwtfjt5whvkt = Save to Scope…
 
-# at: src/view/dialogs.rs:2072
+# at: src/view/dialogs.rs:2077
 t-8qze0zx9f81g5 = Replace:
 
 # at: src/view/dashboard_view.rs:721
 t-8s51q6104w57x = No tasks match the current filter
 
 # ctx: modal title
-# at: src/view/dialogs.rs:1481
+# at: src/view/dialogs.rs:1486
 t-8t75yzjt7gymp = Select
 
 # ctx: user input card title
 # at: src/view/card_rendering.rs:850
 t-8vk1bkpt06mj1 = YOU SAID
 
+# comment: change, toggle and navigate are key names (← →, Space, ↑ ↓); keep them as placeholders
 # at: src/view/dialogs.rs:444
 t-8w28z3gwm6pk0 = Use {$change} to change values, {$toggle} to toggle, {$navigate} to navigate
 
 # ctx: save confirmation hint
-# at: src/view/dialogs.rs:1423
+# at: src/view/dialogs.rs:1428
 t-8xas0e3s2br5w = Cancel
 
 # at: src/view/dialogs.rs:364
@@ -586,23 +590,24 @@ t-906evgx21dzzr = MERGED
 # at: src/view/agent_session_view.rs:938
 t-9253q8rxh285x = RAN {$command_name}
 
-# at: src/view/dialogs.rs:890
+# comment: toggle is a key name (Space); keep it as a placeholder
+# at: src/view/dialogs.rs:893
 t-97yjd2b06g2ep = Press {$toggle} to toggle: top row = all agents; agent rows = all models; model rows = single model
 
-# at: src/view/dialogs.rs:648
+# at: src/view/dialogs.rs:651
 t-98s1nn9q4jey9 = Agent Execution Settings
 
 # ctx: task card action
 # at: src/view/dashboard_view.rs:995
 t-9aah1c74ef6nf = Logs
 
-# at: src/view/dialogs.rs:685
+# at: src/view/dialogs.rs:688
 t-9cyg3kk8h55p4 = MCP Tools
 
-# at: src/view/dialogs.rs:533
+# at: src/view/dialogs.rs:536
 t-9dw7a20g04370 = Create New Draft Task
 
-# at: src/view/dialogs.rs:811
+# at: src/view/dialogs.rs:814
 t-9f9vfcm6s8288 = All agents and models
 
 # at: src/view/launch_options_modal.rs:52
@@ -611,7 +616,7 @@ t-9fc6s1ws3dqgc = Advanced Launch Options
 # at: src/view/launch_options_modal.rs:192
 t-9gkywt85v6ngh = Advanced Settings
 
-# at: src/view/dialogs.rs:607
+# at: src/view/dialogs.rs:610
 t-9gvdyvpbx9t6m = text, basic-text, json, or stream-json
 
 # ctx: task state
@@ -643,7 +648,7 @@ t-9zs1pcs1wvfem = Queued...
 # at: src/view/dashboard_view.rs:1002
 t-a3fcp7sv0qk2k = Open
 
-# at: src/view/dialogs.rs:2153
+# at: src/view/dialogs.rs:2158
 t-a4a1qgtrf1jf2 = Switch between the agent's TUI and the AH TUI
 
 # ctx: status bar template notice
@@ -651,32 +656,34 @@ t-a4a1qgtrf1jf2 = Switch between the agent's TUI and the AH TUI
 t-a769vqeyvjt55 = {$setting} rejected: {$reason}
 
 # ctx: extensions key hint
-# at: src/view/dialogs.rs:993
+# at: src/view/dialogs.rs:2661
+# at: src/view/dialogs.rs:997
 t-a7x4ak5z9dkvf = toggle
 
 # ctx: extensions key hint
-# at: src/view/dialogs.rs:991
+# at: src/view/dialogs.rs:2659
+# at: src/view/dialogs.rs:995
 t-a7zgs1nmrggyw = change scope
 
 # ctx: settings footer hint
-# at: src/view/dialogs.rs:1318
+# at: src/view/dialogs.rs:1323
 t-a8c5ar9xqgyjs = Tabs
 
-# at: src/view/dialogs.rs:1003
+# at: src/view/dialogs.rs:1007
 t-a9cbnbwch258k = No Extensions enabled at this scope.
 
 # ctx: settings tab, minimal
 # at: src/view_model/settings_dialog.rs:172
 t-a9q4bbysf6awm = Tms
 
-# at: src/view/dialogs.rs:701
+# at: src/view/dialogs.rs:704
 t-a9qb8770x1ysk = {$buffer} (editing...)
 
 # ctx: plan phase
 # at: src/view_model/plan_modal.rs:489
 t-ajkxsk193vxdn = Fix {$n}
 
-# at: src/view/dialogs.rs:2136
+# at: src/view/dialogs.rs:2141
 t-apeqay154zy9d = Activity verbosity (cycle)
 
 # ctx: launch options footer
@@ -698,7 +705,7 @@ t-ax94xh2annt3s =
        *[other] {$count} rows
     }
 
-# at: src/view/dialogs.rs:2063
+# at: src/view/dialogs.rs:2068
 t-axce8f9ypwryk = Find:
 
 # ctx: launch action
@@ -708,10 +715,10 @@ t-ay0k8zxtx2wpq = Launch in new tab and focus
 # at: src/view/launch_options_modal.rs:285
 t-az0d4e971wk2d = Allow VMs
 
-# at: src/view/dialogs.rs:754
+# at: src/view/dialogs.rs:757
 t-b15mz7ypx02hd = Select which agent/model combinations are available in task creation
 
-# at: src/view/dialogs.rs:2171
+# at: src/view/dialogs.rs:2176
 t-b1jg1hr2k5fh2 = Leader in the live recorder (then ? lists all)
 
 # ctx: plan progress
@@ -727,7 +734,7 @@ t-b5tdyfgpy6b5c = Teams
 t-b64zbb6xdxjnn = Kill
 
 # ctx: no MCP config path
-# at: src/view/dialogs.rs:716
+# at: src/view/dialogs.rs:719
 t-b6v70dnhg108q = none
 
 # ctx: settings tab
@@ -742,7 +749,7 @@ t-b8t7w2ha4rfsz = 1 hour
 t-b9z4rx22c2taf = No tasks
 
 # ctx: network access
-# at: src/view/dialogs.rs:621
+# at: src/view/dialogs.rs:624
 t-bbw5ej5ap4kcw = Allowed
 
 # ctx: settings tab, minimal
@@ -753,32 +760,33 @@ t-bcydqe1jg0349 = Ext
 # at: src/view_model/plan_modal.rs:125
 t-bdg428vre3e16 = 1 (single-pass)
 
-# at: src/view/dialogs.rs:2271
+# comment: help and close are key names (?, Esc); keep them as placeholders
+# at: src/view/dialogs.rs:2276
 t-be1c32m397x9k = Press {$help} or {$close} to close
 
 # ctx: network access
-# at: src/view/dialogs.rs:623
+# at: src/view/dialogs.rs:626
 t-benvrx0pasygc = Blocked
 
 # ctx: status bar shortcut
 # at: src/view/status_bar.rs:1093
 t-bfqxs0433hfhc = New conversation
 
-# at: src/view/dialogs.rs:602
+# at: src/view/dialogs.rs:605
 t-bgc4h2xv5ne6p = Snapshot backend selection
 
-# at: src/view/dialogs.rs:2141
+# at: src/view/dialogs.rs:2146
 t-bj6bq2aerjcnz = Select activity card
 
 # at: src/view/launch_options_modal.rs:342
 t-bjnhfjtxnqna6 = Record Session
 
 # ctx: save confirmation hint
-# at: src/view/dialogs.rs:1421
+# at: src/view/dialogs.rs:1426
 t-bm33wrmchbxpy = Select
 
 # ctx: teams key hint
-# at: src/view/dialogs.rs:1125
+# at: src/view/dialogs.rs:1129
 t-bwn6kkea2vg3g = create
 
 # ctx: share link expiry
@@ -804,7 +812,7 @@ t-c5ry66zna9thx = Extensions
 t-c8btycwdbcn8g = Interrupt
 
 # ctx: key hint
-# at: src/view/dialogs.rs:1877
+# at: src/view/dialogs.rs:1882
 t-c9vw3s52w6h1d = Navigate
 
 # ctx: launch options footer
@@ -826,7 +834,7 @@ t-ccrsfvrqb5wqh = Enhanced contrast for accessibility
 # at: src/view_model/settings_dialog.rs:162
 t-ce2t1waeae9xf = Extension
 
-# at: src/view/dialogs.rs:1649
+# at: src/view/dialogs.rs:1654
 t-cgxnr6e5gmf9b = Type to search agents...
 
 # ctx: no LLM provider preset
@@ -843,7 +851,7 @@ t-cnch1k4zvkr6x = Saved, except these admin-enforced values (left as they are in
 # at: src/view/launch_options_modal.rs:299
 t-cp8hav8d14rfz = Agent Configuration
 
-# at: src/view/dialogs.rs:639
+# at: src/view/dialogs.rs:642
 t-cqwc0127745qn = Interactive: reprompt & collapse; Non-Interactive: one-shot
 
 # ctx: task card action
@@ -866,7 +874,7 @@ t-d0k38hqswgddr = Completed
 t-d1vx382mamkky = copied {$permalink}
 
 # ctx: teams key hint
-# at: src/view/dialogs.rs:1127
+# at: src/view/dialogs.rs:1131
 t-d20zd6wfgftjf = delete
 
 # ctx: failed rows
@@ -878,7 +886,7 @@ t-d4j9y9mdv3mk9 =
        *[other] {$count} failed
     }
 
-# at: src/view/dialogs.rs:531
+# at: src/view/dialogs.rs:534
 t-d55vvghzws9qd = Delete Character Forward
 
 # at: src/view/dialogs.rs:346
@@ -918,7 +926,7 @@ t-dxykab23kr642 = New...
 t-dy311686kfcqe = URL
 
 # ctx: modal title
-# at: src/view/dialogs.rs:2026
+# at: src/view/dialogs.rs:2031
 t-e20bdb9gsewsz = Replace
 
 # ctx: status bar shortcut
@@ -956,10 +964,10 @@ t-emvx48m954zpj = Selection dialog display style
 # at: src/view/launch_options_modal.rs:328
 t-ep9tahwbpzsfk = Task Executor
 
-# at: src/view/dialogs.rs:749
+# at: src/view/dialogs.rs:752
 t-erwv6x80ra6yk = Active Agents
 
-# at: src/view/dialogs.rs:592
+# at: src/view/dialogs.rs:595
 t-et1v0z78twm2w = Isolation level for agent execution
 
 # at: src/view/launch_options_modal.rs:788
@@ -977,17 +985,17 @@ t-eztvkjmw8hden = Stopped
 # at: src/view/dashboard_view.rs:1613
 t-f1tpd9dypagb2 = {$time_str} {$out_tokens}out
 
-# at: src/view/dialogs.rs:771
+# at: src/view/dialogs.rs:774
 t-f5b2zab69y9fh = No agents available. Configure agents in your Agent Harbor installation.
 
-# at: src/view/dialogs.rs:625
+# at: src/view/dialogs.rs:628
 t-f5cc82dt2vq6s = Allow agent network access
 
 # at: src/view/dialogs.rs:356
 t-f80z0bwg993y7 = Font rendering style
 
 # ctx: shortcut category
-# at: src/view/dialogs.rs:2120
+# at: src/view/dialogs.rs:2125
 t-f98hvjey4he5x = Navigation
 
 # at: src/view/dialogs.rs:394
@@ -1007,7 +1015,7 @@ t-fc5qv2tsqfsty = Delivery Method
 # at: src/view/dashboard_view.rs:2007
 t-fcsf9q67519h7 = Unsaved
 
-# at: src/view/dialogs.rs:2146
+# at: src/view/dialogs.rs:2151
 t-fd1cmrxnykbzt = Fork from selected card
 
 # at: src/view/launch_options_modal.rs:483
@@ -1022,7 +1030,7 @@ t-fg09tfqhz4hc5 = Menu
 t-fj5bta3s8c216 = OUTPUT
 
 # ctx: teams key hint
-# at: src/view/dialogs.rs:1130
+# at: src/view/dialogs.rs:1134
 t-fk2mdhg97bx4c = remove
 
 # at: src/view/dashboard_view.rs:1355
