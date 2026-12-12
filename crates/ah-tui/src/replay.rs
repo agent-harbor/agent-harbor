@@ -63,6 +63,33 @@ pub struct ReplayArgs {
     #[arg(long, requires = "print_llm_traffic")]
     pub json: bool,
 
+    /// With `--viewer`: the view the viewer opens in, `native` (the agent's
+    /// terminal) or `activity` (the Agent Activity view). Either way the
+    /// viewer is the session viewer, whose runtime switch flips between the
+    /// two (`specs/ah-agent-record.md` § `--viewer` with `--ui`, `--theme`
+    /// and `--frozen`).
+    #[arg(long, value_enum, value_name = "UI", requires = "viewer")]
+    pub ui: Option<ReplayUi>,
+
+    /// The theme for this run: a bundled theme's name or a TOML file,
+    /// overriding the `[tui] theme` setting (`specs/TUI-Color-Theme.md`
+    /// TCT-AREQ1).
+    #[arg(long, value_name = "NAME|FILE")]
+    pub theme: Option<String>,
+
+    /// With `--viewer`: open with the whole recording applied and the clock
+    /// stopped at its last record, animations at their first frame, and no
+    /// query to the terminal, so the same recording and keys give the same
+    /// screen every time (the Storybook captures of the TUI). Keys still work.
+    #[arg(long, requires = "viewer")]
+    pub frozen: bool,
+
+    /// The Agent Activity view's card style for this run, `bands` or
+    /// `outlined`, overriding `[tui] activity-card-style`
+    /// (`specs/Agent-Activity-TUI-PRD.md` AAT-AREQ3).
+    #[arg(long, value_name = "STYLE", value_parser = ["bands", "outlined"])]
+    pub card_style: Option<String>,
+
     /// Deprecated and ignored. The viewer draws no snapshot-indicator gutter
     /// (`specs/ah-agent-record.md` §3).
     #[arg(long, value_enum, hide = true)]
@@ -77,6 +104,55 @@ pub struct ReplayArgs {
     /// flag; `None` reads `unknown`.
     #[arg(skip)]
     pub ah_version: Option<String>,
+
+    /// The `[tui]` settings of the configuration the invoking binary loaded:
+    /// their `theme` and `high-contrast` choose the theme unless `--theme`
+    /// is given. Set in process, never a flag; `None` reads the defaults.
+    #[arg(skip)]
+    pub tui_config: Option<crate::tui_config::TuiConfig>,
+}
+
+/// The view `ah agent replay --viewer --ui` opens in.
+#[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplayUi {
+    /// The agent's own terminal (the native SessionViewer).
+    Native,
+    /// The Agent Activity view.
+    Activity,
+}
+
+/// The theme a replay draws with: `--theme`, else the `[tui]` settings'
+/// (`theme`, `high-contrast`). `--frozen` never queries the terminal
+/// (`specs/TUI-Color-Theme.md` TCT-AREQ2).
+fn replay_theme(
+    choice: Option<&str>,
+    tui: Option<&crate::tui_config::TuiConfig>,
+    frozen: bool,
+) -> Result<Theme> {
+    let tui = tui.cloned().unwrap_or_default();
+    let probe = if frozen {
+        crate::theme::BackgroundProbe::Environment
+    } else {
+        crate::theme::BackgroundProbe::Query
+    };
+    let mut theme = Theme::resolve(
+        choice.or(tui.theme.as_deref()),
+        tui.high_contrast.unwrap_or(false),
+        probe,
+    )
+    .context("--theme")?;
+    apply_card_style(&mut theme, tui.activity_card_style.as_deref());
+    if !frozen {
+        theme.apply_terminal_quirks();
+    }
+    Ok(theme)
+}
+
+/// `--card-style`, when given, over the configured card style.
+fn apply_card_style(theme: &mut Theme, style: Option<&str>) {
+    if let Some(style) = style.and_then(crate::theme::ActivityCardStyle::from_name) {
+        theme.activity_card_style = style;
+    }
 }
 
 /// Execute the replay command
@@ -93,9 +169,22 @@ pub async fn execute(args: ReplayArgs) -> Result<()> {
     } else if args.print_meta {
         // Print metadata and stats
         print_metadata(&ahr_path).await?;
+    } else if args.viewer && (args.ui.is_some() || args.frozen) {
+        // The session viewer over the recording, in the view `--ui` names.
+        let mut theme = replay_theme(args.theme.as_deref(), args.tui_config.as_ref(), args.frozen)?;
+        apply_card_style(&mut theme, args.card_style.as_deref());
+        run_session_viewer_replay(
+            &ahr_path,
+            args.ui.unwrap_or(ReplayUi::Native),
+            theme,
+            args.frozen,
+        )
+        .await?;
     } else if args.viewer {
         // Interactive viewer mode: load recording into live viewer
-        run_viewer_mode(&ahr_path, args.ah_version.as_deref()).await?;
+        let mut theme = replay_theme(args.theme.as_deref(), args.tui_config.as_ref(), false)?;
+        apply_card_style(&mut theme, args.card_style.as_deref());
+        run_viewer_mode(&ahr_path, args.ah_version.as_deref(), theme).await?;
     } else if args.fast {
         // Fast-forward replay: immediately show final state
         let until_ts_ns = args.at.as_deref().map(parse_moment_ns).transpose()?;
@@ -408,7 +497,7 @@ pub fn recorded_agent(events: &[ah_recorder::AhrEvent]) -> RecordedAgent {
 
 /// Run the viewer in interactive mode: the `.ahr` replay viewer over the
 /// recording at `ahr_path`, whose version item and popup name `ah_version`.
-async fn run_viewer_mode(ahr_path: &PathBuf, ah_version: Option<&str>) -> Result<()> {
+async fn run_viewer_mode(ahr_path: &PathBuf, ah_version: Option<&str>, theme: Theme) -> Result<()> {
     let replay_result =
         replay_ahr_file(ahr_path).context("Failed to replay recording for viewer")?;
     let (view_model, config) = replay_view_model(&replay_result);
@@ -419,9 +508,8 @@ async fn run_viewer_mode(ahr_path: &PathBuf, ah_version: Option<&str>) -> Result
         .expect("Failed to create local task manager");
 
     // Create event loop for the viewer (replay doesn't receive new snapshots)
-    let mut event_loop =
-        ViewerEventLoop::new(view_model, config.clone(), task_manager, Theme::default())
-            .context("Failed to create viewer event loop")?;
+    let mut event_loop = ViewerEventLoop::new(view_model, config.clone(), task_manager, theme)
+        .context("Failed to create viewer event loop")?;
     let viewer = event_loop.viewer_mut();
     viewer.set_leader_form(crate::live_keys::LeaderForm::detect());
     configure_replay_viewer(
@@ -436,6 +524,146 @@ async fn run_viewer_mode(ahr_path: &PathBuf, ah_version: Option<&str>) -> Result
     event_loop.run().await?;
 
     Ok(())
+}
+
+/// The recording's session events for the session viewer
+/// ([`crate::session_viewer_deps::RecordedReplay`]): every `AgentEvent`
+/// record that is a contract session event, lowered to the core event the
+/// Agent Activity model folds, with its record's time, and the replay host's
+/// prevented-halts publication at the end ([`recording_prevented_halts`]).
+/// The recording's first and last record times bound the clock.
+pub fn recorded_replay(
+    events: &[ah_recorder::AhrEvent],
+    frozen: bool,
+) -> crate::session_viewer_deps::RecordedReplay {
+    let record_ts = |event: &ah_recorder::AhrEvent| match event {
+        ah_recorder::AhrEvent::Data { ts_ns, .. }
+        | ah_recorder::AhrEvent::Resize { ts_ns, .. }
+        | ah_recorder::AhrEvent::AgentEvent { ts_ns, .. } => *ts_ns,
+        ah_recorder::AhrEvent::Snapshot(snapshot) => snapshot.ts_ns,
+    };
+    let start_ts_ns = events.iter().map(record_ts).min().unwrap_or(0);
+    let end_ts_ns = events.iter().map(record_ts).max().unwrap_or(0);
+    let mut session_events: Vec<(u64, ah_core::SessionEvent)> = events
+        .iter()
+        .filter_map(|event| match event {
+            ah_recorder::AhrEvent::AgentEvent { ts_ns, payload, .. } => {
+                serde_json::from_slice::<ah_rest_api_contract::SessionEvent>(payload)
+                    .ok()
+                    .filter(crate::view_model::hydration::shown_in_timeline)
+                    .map(|event| (*ts_ns, ah_core::session_event_from_contract(event)))
+                    .filter(|(_, event)| !is_debug_log(event))
+            }
+            _ => None,
+        })
+        .collect();
+    // A tool's result never comes before its call: the recorder can stamp
+    // the result (from the command trace) before it reads the call from the
+    // agent's session file. Such a result takes its call's time, as the
+    // WebUI's export does, so the call's card is the one it completes.
+    let mut called_at = std::collections::HashMap::new();
+    for (ts_ns, event) in &session_events {
+        if let ah_core::SessionEvent::ToolUse {
+            tool_execution_id, ..
+        } = event
+        {
+            called_at.entry(tool_execution_id.clone()).or_insert(*ts_ns);
+        }
+    }
+    for (ts_ns, event) in &mut session_events {
+        if let ah_core::SessionEvent::ToolResult {
+            tool_execution_id, ..
+        } = event
+        {
+            if let Some(call) = called_at.get(tool_execution_id.as_str()) {
+                *ts_ns = (*ts_ns).max(*call);
+            }
+        }
+    }
+    // Folded in time order (a result after its call at the same time): the
+    // recorder can stamp a record before one written ahead of it.
+    session_events.sort_by_key(|(ts_ns, event)| {
+        (
+            *ts_ns,
+            matches!(event, ah_core::SessionEvent::ToolResult { .. }),
+        )
+    });
+    session_events.push((end_ts_ns, recording_prevented_halts(events)));
+    crate::session_viewer_deps::RecordedReplay {
+        events: session_events,
+        start_ts_ns,
+        end_ts_ns,
+        frozen,
+    }
+}
+
+/// A debug- or trace-level line (captured LLM traffic, a wait's kind, the
+/// badge facts): kept in the recording for hydration, not shown as a card,
+/// as the WebUI's export does.
+fn is_debug_log(event: &ah_core::SessionEvent) -> bool {
+    matches!(
+        event,
+        ah_core::SessionEvent::Log {
+            level: ah_domain_types::task::LogLevel::Debug | ah_domain_types::task::LogLevel::Trace,
+            ..
+        }
+    )
+}
+
+/// `ah agent replay --viewer --ui` (and `--frozen`): the session viewer
+/// over the recording, the native view's terminal as the recording left it
+/// and the Agent Activity view folded from its session events, opening in
+/// `ui` (`specs/ah-agent-record.md` § `--viewer` with `--ui`, `--theme` and
+/// `--frozen`).
+async fn run_session_viewer_replay(
+    ahr_path: &PathBuf,
+    ui: ReplayUi,
+    theme: Theme,
+    frozen: bool,
+) -> Result<()> {
+    use crate::session_viewer_deps::{AgentSessionDependencies, AgentSessionUiMode};
+    let replay_result =
+        replay_ahr_file(ahr_path).context("Failed to replay recording for viewer")?;
+    let (view_model, viewer_config) = replay_view_model(&replay_result);
+    let recording_terminal_state = view_model.recording_terminal_state.clone();
+    let task_manager = ah_tui_multiplexer::create_session_viewer_task_manager()
+        .await
+        .map_err(|error| anyhow::anyhow!("Failed to create the task manager: {error}"))?;
+    let agent = recorded_agent(&replay_result.events);
+    let settings = crate::settings::Settings::from_config().unwrap_or_default();
+    let mut deps = AgentSessionDependencies::session_viewer(
+        recording_terminal_state,
+        viewer_config,
+        task_manager,
+        None,
+    );
+    deps.settings = settings;
+    deps.theme = theme;
+    deps.terminal_config = crate::terminal::TerminalConfig {
+        alternate_screen: true,
+        mouse_capture: true,
+        bracketed_paste: true,
+        ..crate::terminal::TerminalConfig::minimal()
+    };
+    deps.ui_mode = match ui {
+        ReplayUi::Native => AgentSessionUiMode::SessionViewer,
+        ReplayUi::Activity => AgentSessionUiMode::AgentActivity,
+    };
+    // A replay launches nothing: its composer is not shown.
+    deps.show_task_entry = false;
+    deps.session_id = None;
+    deps.agent_display_name =
+        agent.software.map(|software| software.short_display_name().to_string());
+    deps.status_row_facts = crate::session_viewer_deps::SessionStatusRowFacts {
+        agent_software: agent.software,
+        fs_snapshot_mode: Default::default(),
+        agent_screen_facts: crate::view::status_bar::agent_screen_facts(
+            agent.software,
+            agent.version.as_deref(),
+        ),
+    };
+    deps.recorded_replay = Some(recorded_replay(&replay_result.events, frozen));
+    crate::agent_session_loop::run_session_viewer(deps).await
 }
 
 /// A recording's usage source: its usage records fed through the viewers'
@@ -688,6 +916,72 @@ mod tests {
         assert!(
             coloured.starts_with("a\x1b[5Cb \u{65e5}\u{672c}\x1b[31m\u{8a9e}\x1b[m!\x1b[0m\n"),
             "the gap is a cursor-forward and the red covers one wide character: {coloured:?}"
+        );
+    }
+
+    /// The replay folds the recording's activity and leaves out what is
+    /// not activity: the recorder's own observations and debug lines.
+    ///
+    /// @spec specs/ah-agent-record.md
+    #[test]
+    fn recorded_replay_keeps_activity_and_drops_internal_records() {
+        let record = |ts_ns: u64, json: &str| ah_recorder::AhrEvent::AgentEvent {
+            ts_ns,
+            event_idx: 0,
+            event_kind_tag: 0,
+            payload: json.as_bytes().to_vec(),
+        };
+        let events = vec![
+            record(
+                1_000,
+                r#"{"type":"session_activity_observation","name":"session.activity.checkpoint","payload":"{}","timestamp":1}"#,
+            ),
+            record(
+                2_000,
+                r#"{"type":"session_awaiting_input_kind","request":"r","timestamp":2,"kind":"question_pending"}"#,
+            ),
+            record(
+                3_000,
+                r#"{"type":"thought","thought":"Read the config.","timestamp":3}"#,
+            ),
+            // The result is stamped before its call: it is folded after it.
+            record(
+                3_500,
+                r#"{"type":"tool_result","tool_name":"Read","tool_output":"x","tool_execution_id":"t1","status":"completed","exit_code":0,"timestamp":4}"#,
+            ),
+            record(
+                4_000,
+                r#"{"type":"tool_use","tool_name":"Read","tool_args":{},"tool_execution_id":"t1","status":"started","timestamp":4}"#,
+            ),
+            ah_recorder::AhrEvent::Resize {
+                ts_ns: 9_000,
+                cols: 80,
+                rows: 24,
+            },
+        ];
+        let replay = recorded_replay(&events, true);
+        assert_eq!((replay.start_ts_ns, replay.end_ts_ns), (1_000, 9_000));
+        assert!(replay.frozen);
+        let kinds: Vec<String> = replay
+            .events
+            .iter()
+            .map(|(ts, event)| {
+                format!(
+                    "{ts}:{}",
+                    format!("{event:?}").split([' ', '{', '(']).next().unwrap_or("")
+                )
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                "3000:Thought".to_string(),
+                "4000:ToolUse".to_string(),
+                "4000:ToolResult".to_string(),
+                "9000:PreventedHalts".to_string()
+            ],
+            "{:#?}",
+            replay.events
         );
     }
 

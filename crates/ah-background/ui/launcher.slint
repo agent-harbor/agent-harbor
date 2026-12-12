@@ -803,10 +803,10 @@ export component LauncherWindow inherits Window {
                             }
 
                             Centered {
-                                width: 52px;
+                                width: max(52px, stop-audio-text.preferred-width + 20px);
 
                                 Pressable {
-                                    width: 52px;
+                                    width: max(52px, stop-audio-text.preferred-width + 20px);
                                     height: 26px;
                                     border-radius: 6px;
                                     label: @tr("Stop audio");
@@ -815,7 +815,7 @@ export component LauncherWindow inherits Window {
                                         root.desktop-stop-audio();
                                     }
 
-                                    Text {
+                                    stop-audio-text := Text {
                                         text: @tr("Stop");
                                         color: Theme.muted;
                                         font-size: 12.5px;
@@ -863,10 +863,10 @@ export component LauncherWindow inherits Window {
                             }
 
                             Centered {
-                                width: 52px;
+                                width: max(52px, stop-screen-text.preferred-width + 20px);
 
                                 Pressable {
-                                    width: 52px;
+                                    width: max(52px, stop-screen-text.preferred-width + 20px);
                                     height: 26px;
                                     border-radius: 6px;
                                     label: @tr("Stop screen context");
@@ -875,7 +875,7 @@ export component LauncherWindow inherits Window {
                                         root.desktop-stop-screen-context();
                                     }
 
-                                    Text {
+                                    stop-screen-text := Text {
                                         text: @tr("Stop");
                                         color: Theme.muted;
                                         font-size: 12.5px;
@@ -977,10 +977,10 @@ export component LauncherWindow inherits Window {
                             }
 
                             if root.submission-retryable: Centered {
-                                width: 60px;
+                                width: max(60px, details-text.preferred-width + 20px);
 
                                 Pressable {
-                                    width: 60px;
+                                    width: max(60px, details-text.preferred-width + 20px);
                                     height: 26px;
                                     border-radius: 6px;
                                     label: @tr("Error details");
@@ -989,7 +989,7 @@ export component LauncherWindow inherits Window {
                                         root.show-error-details();
                                     }
 
-                                    Text {
+                                    details-text := Text {
                                         text: @tr("Details");
                                         color: Theme.muted;
                                         font-size: 12.5px;
@@ -998,10 +998,10 @@ export component LauncherWindow inherits Window {
                             }
 
                             if root.submission-retryable: Centered {
-                                width: 56px;
+                                width: max(56px, retry-text.preferred-width + 20px);
 
                                 Pressable {
-                                    width: 56px;
+                                    width: max(56px, retry-text.preferred-width + 20px);
                                     height: 26px;
                                     border-radius: 6px;
                                     label: @tr("Retry");
@@ -1012,7 +1012,7 @@ export component LauncherWindow inherits Window {
                                         root.submit();
                                     }
 
-                                    Text {
+                                    retry-text := Text {
                                         text: @tr("Retry");
                                         color: Theme.text;
                                         font-size: 12.5px;

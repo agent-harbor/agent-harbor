@@ -22,7 +22,7 @@ pub struct TuiConfig {
     /// tag or `auto` (specs/Localization.md § Locale negotiation and fallback).
     pub locale: Option<String>,
     /// `[l10n]`: the `files` catalog provider's directory (`l10n.dir`).
-    pub l10n: Option<TuiL10nConfig>,
+    pub l10n: Option<ah_config_types::ui::L10nSection>,
     /// TUI symbol style (unicode/nerdfont/ascii)
     pub tui_font_style: Option<String>,
     /// TUI font name for advanced terminal font customization
@@ -44,6 +44,9 @@ pub struct TuiConfig {
     pub theme: Option<String>,
     /// High contrast mode toggle
     pub high_contrast: Option<bool>,
+    /// The Agent Activity view's card style, `bands` (default) or
+    /// `outlined` (`specs/Agent-Activity-TUI-PRD.md` AAT-AREQ3).
+    pub activity_card_style: Option<String>,
     /// Activity lines count per card
     pub activity_lines_count: Option<usize>,
     /// Word wrap settings
@@ -172,13 +175,4 @@ pub struct TuiKeymapConfig {
     /// Session viewer task entry operations
     pub move_to_next_snapshot: Option<String>,
     pub move_to_previous_snapshot: Option<String>,
-}
-
-/// The `[l10n]` section as the TUI reads it (specs/Localization.md § Catalog
-/// providers; the key's scope admits only the host's own files).
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(rename_all = "kebab-case")]
-pub struct TuiL10nConfig {
-    /// A directory of `<locale>/tui.ftl` catalog files.
-    pub dir: Option<String>,
 }
