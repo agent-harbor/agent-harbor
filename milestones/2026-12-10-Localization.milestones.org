@@ -97,7 +97,7 @@
     - [ ] The Playwright configurations pin =locale: 'en-US'= (spec § Tests).
     - [ ] The TypeScript message API of spec § Message API: the branded =Msg= type, =verbatim=, the =t= tag and =tn=, the Vite/Vitest plugin that rewrites tags into keys (§ Message API, Keys), generates =msg= typed IDs from the =en= catalogs, fails the build on a non-static tag, a non-identifier interpolation, an unknown argument or a key collision, and selects the providers of spec § Catalog providers (=static=, =assets=, =overrides=, =source=); =vars= and =.input= declarations for gender selection in the source-text form.
     - [ ] =just l10n-extract= for TypeScript sources (=<tree>/templates/<namespace>.pot=, PO merge with =#, fuzzy= carry-forward) and =just l10n-xliff-export= / =l10n-xliff-import= (XLIFF 2); checker rules 1 to 6 over PO and MessageFormat 2.
-    - [ ] =l10n/key-vectors.toml=, copied from isonim's =tests/i18n/fixtures/key-vectors.toml= (computed there by a reference script on Python's =hashlib= and =unicodedata=) with an =UPSTREAM= line naming the isonim commit; no Agent Harbor code writes it.
+    - [ ] =l10n/key-vectors.toml= and =l10n/pseudo-vectors.toml= are written by =l10n/tools/l10n_vectors.py= (landed with L10N.T5); IsoNim keeps byte-identical copies written by the same script; the WebUI tests read them and no TypeScript code writes them.
 
 *** Verification
     - test_name: l10n_negotiation_table_webui
