@@ -32,10 +32,10 @@ pub const OTHER_CLASS: &str = "other";
 /// (GPT-6 Sol), `gemini-pro` (Gemini Pro), `grok-build` (Grok Build).
 pub fn model_class(model: &str) -> Option<&'static str> {
     let model = model.to_ascii_lowercase();
-    if model.contains("opus") {
-        Some("opus")
-    } else if model.contains("sonnet") {
-        Some("sonnet")
+    if model.contains(identifiers::OPUS) {
+        Some(identifiers::OPUS)
+    } else if model.contains(identifiers::SONNET) {
+        Some(identifiers::SONNET)
     } else if model.contains(identifiers::GPT_6_SOL) || model.starts_with("sol") {
         Some("sol")
     } else if model.contains("gemini") && model.contains("pro") {

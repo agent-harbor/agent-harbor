@@ -476,7 +476,7 @@ mod tests {
                             // `model_class`'s class keys, which it also matches model ids by.
                             | (
                                 "ah-llm-cost/src/plan_worth.rs",
-                                "opus" | "sonnet" | "gemini-pro" | "grok-build"
+                                "gemini-pro" | "grok-build"
                             )
                     );
                     // Executable, protocol capability, credential-kind and
