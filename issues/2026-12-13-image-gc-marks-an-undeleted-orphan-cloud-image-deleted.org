@@ -1,0 +1,105 @@
+#+TITLE: Image GC marks an orphan cloud image deleted when nothing was deleted, and one failing delete stops the reconcile
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-13
+  :observed_in: agent-harbor @ b7cd3ba46f (read, not run)
+  :area: =crates/ah-cli/src/gc.rs= (=reconcile_resolved_cloud_image=, =CloudImageGcBackend::reconcile=, =list_unfinished_intents=)
+  :END:
+
+* Observed
+
+  This is read from the code. It was not run: this session could not build
+  =ah-cli=. It describes the production path of image GC. The same defect
+  was fixed in =crates/ah-starting-point/src/cloud_image_adapter.rs=
+  (commit 0544b373c8). No crate outside =ah-starting-point= names
+  =CloudImageAdapter= (=grep= at b7cd3ba46f), so that fix does not reach
+  this path.
+
+  1. =reconcile_resolved_cloud_image= (gc.rs:1143-1179) deletes an
+     orphan's replicas and primary image, then sets the intent to
+     =Deleted= whether or not any =delete_image= call removed an
+     artifact. The calls' =deleted= flag only feeds the
+     =deleted_orphaned_cloud_images= counter.
+
+     =list_unfinished_intents= (gc.rs:511-525) skips =Deleted= intents. So
+     an orphan the provider did not delete is never reconciled again, and
+     the image stays in the cloud account with no record that will find
+     it.
+
+     An orphan here is a resolved image that no active ref names, under
+     =CloudImageOrphanPolicy::Delete=.
+
+  2. Any =delete_image= error leaves =reconcile_resolved_cloud_image= by
+     =?= before the intent is written, so no =last_error= is recorded.
+     =CloudImageGcBackend::reconcile= (gc.rs:930-938) then propagates it
+     by =.await?= out of the loop over the unfinished intents.
+
+     One orphan whose delete keeps failing stops every later intent in
+     that run. The list is ordered by =updated_at= (ascending), and the
+     failing intent is never written, so it keeps its place. Every later
+     run therefore stops at the same orphan.
+
+  3. =CloudImageIntentStatus::Deleting= has no case of its own. Under
+     =CloudImageOrphanPolicy::Adopt=, an intent that a deleter had moved to
+     =Deleting= is resolved again and set back to =Ready=. This adopts an
+     image whose delete had already begun.
+
+     Today nothing in production writes =Deleting=. The adapter above is
+     the only writer.
+
+* Expected
+
+  An orphan reaches =Deleted= only when its image is gone: either a
+  delete removed it, or a fresh resolve no longer finds it.
+
+  When a delete removes nothing and the image still resolves, or the
+  delete fails, the intent stays unfinished in =Deleting=. It records the
+  error in =last_error=, and the next GC run retries it.
+
+  The other intents of the run are still reconciled, and the error is
+  reported in the outcome.
+
+  Under =Adopt=, a =Deleting= intent is neither adopted nor returned to
+  =Ready=.
+
+* Evidence
+
+  - gc.rs:1170-1171 at b7cd3ba46f:
+    #+begin_src rust
+    let deleted = delete_cloud_artifact_refs_from_cloud_artifact(operations, &artifact).await?;
+    intent.status = CloudImageIntentStatus::Deleted;
+    #+end_src
+  - gc.rs:515-519 exclude =Ready=, =Deleted= and =Failed= from the
+    unfinished intents.
+  - The adapter fix in 0544b373c8 does what this issue expects. It has
+    tests: =test_cloud_image_adapter_retries_a_failed_orphan_delete=,
+    =..._keeps_an_orphan_the_provider_did_not_delete= and
+    =..._finishes_an_orphan_that_is_already_gone=. Reverting it turns them
+    red.
+
+* Suggested direction
+
+  Port the adapter's =delete_orphan= / =delete_recorded_orphan= logic to
+  =reconcile_resolved_cloud_image=:
+  - persist =Deleting= before the deletes;
+  - when nothing was deleted, re-resolve;
+  - mark =Deleted= only when the image is gone;
+  - on an error, keep =Deleting= with =last_error= and continue to the
+    next intent.
+
+  Alternatively, have GC call the adapter, so the two paths cannot drift
+  apart again.
+
+  Give each case a regression test against a fake
+  =ProviderCloudImageOperations= that, in turn:
+  - returns =deleted: false= while the image still resolves;
+  - fails the first delete;
+  - holds two orphans, the first of which keeps failing.
+
+* Related
+
+  - Raised in review of the =claude/agent-harbor-snapshot-load-fixes-ln7lpc=
+    branch, whose brief excludes =ah-cli=. The fix belongs to a session that
+    can build =ah-cli=.
