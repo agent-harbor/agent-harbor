@@ -15,6 +15,7 @@
 
 import { For, Show, type JSX } from 'solid-js';
 
+import { format, t, type Msg } from '@agent-harbor/webui-shared/l10n';
 import type { LlmTrafficExchangeSummary } from '@agent-harbor/rest-client';
 
 import {
@@ -39,11 +40,48 @@ export const CACHE_FILL: Record<CacheKind, JSX.CSSProperties> = {
   uncached: { 'background-color': 'color-mix(in oklab, var(--status-neutral) 55%, transparent)' },
 };
 
-export const CACHE_LABEL: Record<CacheKind, string> = {
-  read: 'cache read',
-  write: 'cache write',
-  uncached: 'uncached',
+export const CACHE_LABEL: Record<CacheKind, Msg> = {
+  read: t`cache read`,
+  write: t`cache write`,
+  uncached: t`uncached`,
 };
+
+/** The prompt's size and its share read from the cache. */
+function promptShareText(tokens: string, percent: number): string {
+  return format(
+    t({
+      comment: 'tokens is a compact count such as 12k; percent is 0-100',
+    })`${tokens} prompt tokens, ${percent}% from the cache`,
+  );
+}
+
+/** The Cost section without a split by category: the total, or why there is none. */
+function unsplitCostText(costUsd: number | undefined): string {
+  if (costUsd === undefined) return format(t`Not priced: the model is not in the price table.`);
+  const cost = formatCost(costUsd);
+  return format(
+    t({
+      comment: 'cost is a dollar amount',
+    })`${cost} (API-equivalent; the server sent no split by category)`,
+  );
+}
+
+/** What the provider's cache did to this call's cost. */
+function savedText(saved: number): string {
+  if (saved > 0) {
+    const cost = formatCost(saved);
+    return format(t({ comment: 'cost is a dollar amount' })`The cache saved ${cost} on this call.`);
+  }
+  if (saved < 0) {
+    const cost = formatCost(-saved);
+    return format(
+      t({
+        comment: 'cost is a dollar amount',
+      })`Writing to the cache cost ${cost} more than an uncached call; later reads pay it back.`,
+    );
+  }
+  return format(t`Nothing was cached.`);
+}
 
 /** A legend swatch. */
 export function CacheSwatch(props: { kind: CacheKind }): JSX.Element {
@@ -115,43 +153,47 @@ export function CostSection(props: { summary: LlmTrafficExchangeSummary }): JSX.
           : undefined;
   return (
     <section data-testid="cost-section">
-      <h3 class="mb-1 text-[11px] font-semibold uppercase tracking-wide text-muted">Cost</h3>
+      <h3 class="mb-1 text-[11px] font-semibold uppercase tracking-wide text-muted">
+        {format(t({ ctx: 'traffic heading' })`Cost`)}
+      </h3>
       <Show when={split()}>
         {s => (
           <div class="mb-1.5 flex items-center gap-2">
             <CacheBar split={s()} width={160} />
             <span class="text-[11px] text-muted">
-              {compactNumber(s().total)} prompt tokens,{' '}
-              {s().total > 0 ? Math.round((s().read.tokens / s().total) * 100) : 0}% from the cache
+              {promptShareText(
+                compactNumber(s().total),
+                s().total > 0 ? Math.round((s().read.tokens / s().total) * 100) : 0,
+              )}
             </span>
           </div>
         )}
       </Show>
       <Show
         when={props.summary.costBreakdown}
-        fallback={
-          <p class="text-[11px] text-muted">
-            {props.summary.costUsd !== undefined
-              ? `${formatCost(props.summary.costUsd)} (API-equivalent; the server sent no split by category)`
-              : 'Not priced: the model is not in the price table.'}
-          </p>
-        }
+        fallback={<p class="text-[11px] text-muted">{unsplitCostText(props.summary.costUsd)}</p>}
       >
         {cost => (
           <table class="font-mono text-[11px]" data-testid="cost-table">
             <thead>
               <tr class="text-[11px] text-muted">
-                <th class="pr-4 text-left font-normal" />
-                <th class="pr-3 text-right font-normal">tokens</th>
-                <th class="pr-3 text-right font-normal">× rate</th>
-                <th class="text-right font-normal">cost</th>
+                <th class="pe-4 text-start font-normal" />
+                <th class="pe-3 text-end font-normal">
+                  {format(t({ ctx: 'cost table column' })`tokens`)}
+                </th>
+                <th class="pe-3 text-end font-normal">
+                  {format(t({ ctx: 'cost table column' })`× rate`)}
+                </th>
+                <th class="text-end font-normal">
+                  {format(t({ ctx: 'cost table column' })`cost`)}
+                </th>
               </tr>
             </thead>
             <tbody>
               <For each={costRows(cost())}>
                 {row => (
                   <tr data-cost={row.key}>
-                    <td class="pr-4 text-muted">
+                    <td class="pe-4 text-muted">
                       <span class="inline-flex items-center gap-1.5">
                         <Show when={kindOf(row.key)} fallback={<span class="w-2.5" />}>
                           {kind => <CacheSwatch kind={kind()} />}
@@ -159,27 +201,27 @@ export function CostSection(props: { summary: LlmTrafficExchangeSummary }): JSX.
                         {row.label}
                       </span>
                     </td>
-                    <td class="pr-3 text-right tabular-nums">{row.tokens.toLocaleString()}</td>
-                    <td class="pr-3 text-right tabular-nums text-muted">
+                    <td class="pe-3 text-end tabular-nums">{row.tokens.toLocaleString()}</td>
+                    <td class="pe-3 text-end tabular-nums text-muted">
                       {formatRate(row.usdPerMtok)}
                     </td>
-                    <td class="text-right tabular-nums">{formatCost(row.usd)}</td>
+                    <td class="text-end tabular-nums">{formatCost(row.usd)}</td>
                   </tr>
                 )}
               </For>
               <tr class="border-t border-bdr-subtle">
-                <td class="pr-4 text-muted">total (API-equivalent)</td>
+                <td class="pe-4 text-muted">{format(t`total (API-equivalent)`)}</td>
                 <td />
                 <td />
-                <td class="text-right font-semibold tabular-nums">
+                <td class="text-end font-semibold tabular-nums">
                   {formatCost(props.summary.costUsd)}
                 </td>
               </tr>
               <tr data-testid="cost-without-cache">
-                <td class="pr-4 text-muted">without the cache</td>
+                <td class="pe-4 text-muted">{format(t`without the cache`)}</td>
                 <td />
                 <td />
-                <td class="text-right tabular-nums text-muted">
+                <td class="text-end tabular-nums text-muted">
                   {formatCost(cost().withoutCacheUsd)}
                 </td>
               </tr>
@@ -192,11 +234,7 @@ export function CostSection(props: { summary: LlmTrafficExchangeSummary }): JSX.
           const saved = () => cost().withoutCacheUsd - (props.summary.costUsd ?? 0);
           return (
             <p class="mt-1 text-[11px] text-secondary" data-testid="cost-saved">
-              {saved() > 0
-                ? `The cache saved ${formatCost(saved())} on this call.`
-                : saved() < 0
-                  ? `Writing to the cache cost ${formatCost(-saved())} more than an uncached call; later reads pay it back.`
-                  : 'Nothing was cached.'}
+              {savedText(saved())}
             </p>
           );
         }}

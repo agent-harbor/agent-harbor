@@ -1,0 +1,57 @@
+#+TITLE: ah vm recipe commands pick the first available backend, not the one the recipe family selects
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/vm/mod.rs= (=select_primary_for_recipe=, =local_orchestrator_specs=, =VmArgs::run=)
+  :spec: =specs/CLI/vm.md= § ah vm build (SC4), =--backend=, lines 179-183 @0abed1535a
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =VmArgs::run= (=crates/ah-cli/src/vm/mod.rs=, the =Build=, =Rebuild=,
+  =Import=, =StartingPoint= and =Shell= arms) calls =pick_primary_for_recipe=,
+  which calls =select_primary_for_recipe= (line 671@0abed1535a). Without
+  =--backend= it returns =orchestrators.first()=: the first available backend in
+  the fixed order of =local_orchestrator_specs= (=tart=, =lima=, =qemu=,
+  =hyperv=, =docker=). The recipe's =base.family= is not consulted before the
+  choice; the driver (=crates/ah-vm-recipe/src/driver.rs=) only refuses a
+  recipe that crosses the host OS (=recipe_crosses_host_os=). So on a macOS
+  host with both Tart and Lima installed a =linux-*= VM recipe is built with
+  the Tart macOS backend (=TartOrchestrator::new_macos=), and on a Linux host
+  where =limactl= is installed a =linux-*= recipe goes to Lima, not QEMU.
+
+* Expected
+
+  =specs/CLI/vm.md:179-183@0abed1535a= (=ah vm build=, =--backend=): "Override
+  the auto-selected backend … Auto-selection: =macos-*= family → =tart=;
+  =linux-*= family → =lima= (macOS host) or =qemu= (Linux host)." =ah vm
+  rebuild=, =ah vm starting-point= and =ah vm import= share that default.
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Inferred from code reading: =sed -n 671,690p crates/ah-cli/src/vm/mod.rs=
+  (=None => orchestrators.first()=); =sed -n 334,358p= (the order); no read of
+  =recipe.base.family= on the selection path in =vm/mod.rs=.
+
+* Related
+
+  =2026-12-10-ah-vm-backend-rejects-the-backend-names-its-spec-documents.org=
+  (the explicit override has its own defect).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  On macOS with =tart= and =limactl= on =PATH=, =ah vm build --recipe
+  <linux-nixos recipe>= drives =tart-macos= (visible in the cleanup-watchdog
+  argv and in =ah vm inspect=, which names the backend). Test idea: a unit test
+  of the selection with mock orchestrators =tart-macos=, =lima=, =qemu= and a
+  =linux-*= recipe, expecting =lima= on a macOS host and =qemu= on a Linux host.

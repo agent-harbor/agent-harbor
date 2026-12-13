@@ -5,7 +5,7 @@
 //! measures it (specs/Session-Activity-States.md § Evidence).
 //!
 //! ```text
-//! cargo run -p ah-agent-activity --example replay_transcripts -- [PROJECTS_DIR] [--no-bound]
+//! cargo run -p ah-agent-activity --example replay_transcripts -- [PROJECTS_DIR] [--bound]
 //! ```
 //!
 //! `PROJECTS_DIR` defaults to `~/.claude/projects`. For each session it merges
@@ -65,10 +65,12 @@ struct StopOutcome {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let mut root = None;
-    let mut bound = true;
+    // `--bound` measures the 2 h presumed end NI-OD3 proposed and the
+    // operator rejected (2026-12-11); the detector runs without it.
+    let mut bound = false;
     for arg in args.by_ref() {
         match arg.as_str() {
-            "--no-bound" => bound = false,
+            "--bound" => bound = true,
             path => root = Some(PathBuf::from(path)),
         }
     }
@@ -130,10 +132,13 @@ fn session_lines(main: &Path) -> std::io::Result<Vec<(u64, bool, usize, Value)>>
     Ok(lines)
 }
 
+/// The presumed end NI-OD3 proposed for unobserved background work (2 h).
+const REJECTED_BACKGROUND_BOUND_MS: u64 = 2 * 60 * 60 * 1_000;
+
 fn replay(main: &Path, bound: bool) -> std::io::Result<Vec<StopOutcome>> {
     let mut tracker = ActivityTracker::new(ClaudeTaskLedger::observability());
-    if !bound {
-        tracker = tracker.with_background_bound(None);
+    if bound {
+        tracker = tracker.with_background_bound(Some(REJECTED_BACKGROUND_BOUND_MS));
     }
     let mut ledger = ClaudeTaskLedger::default();
     let mut outcomes: Vec<StopOutcome> = Vec::new();

@@ -1,0 +1,80 @@
+#+TITLE: Creating a feedback request answers 200 without the request's type, createdAt or expiresAt, where the spec answers 201 with them
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-rest-server/src/handlers/feedback.rs, crates/ah-rest-api-contract/src/types.rs, specs/Agent-Feedback.md, specs/REST-Service/API.md
+  :kind: divergence
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Agent-Feedback.md vs crates/ah-rest-server/src/handlers/feedback.rs
+  :END:
+
+* Observed
+  Spec, =specs/Agent-Feedback.md= § "1. Create the request" (lines
+  1158-1175@0abed1535a):
+
+  #+begin_example
+  → 201 Created
+  {
+    "id": "fb-01HVZ6...",
+    "taskId": "01HVZ6...",
+    "type": "options",
+    "status": "pending",
+    "links": { ... },
+    "createdAt": "2026-05-12T10:00:00Z",
+    "expiresAt": "2026-05-13T10:00:00Z",
+    "origin": { ... }, "delivery": { ... }, ...
+  }
+  #+end_example
+
+  =specs/REST-Service/API.md= § Feedback (line 5708@0abed1535a) also says
+  "Response `201 Created`" and adds =sessionId=, =question=, echoed
+  =attachments= and =options=.
+
+  Code:
+  - =create_feedback_for_task= (=crates/ah-rest-server/src/handlers/feedback.rs=
+    line 843@0abed1535a, reached through
+    =manager_consent::guarded::create_feedback_for_task=,
+    =crates/ah-rest-server/src/manager_consent.rs= line 1363) returns
+    =ServerResult<Json<CreateFeedbackResponse>>=, which axum answers with
+    =200 OK=; neither wrapper sets =StatusCode::CREATED=.
+  - =CreateFeedbackResponse= (=crates/ah-rest-api-contract/src/types.rs=
+    line 15105) has only =id=, =taskId=, =status=, =links=, =origin=,
+    =delivery= and =reframes=. There is no =type=, =createdAt=, =expiresAt=
+    (nor API.md's =sessionId=, =question=, =options=, =attachments=), although
+    the stored record has all of them (=record_to_response= builds the full
+    =FeedbackResponse= for =GET=).
+
+  A client that checks for =201=, or reads =expiresAt= from the create answer
+  to schedule its own wait, does not get what both specs promise.
+
+* Expected
+  =201 Created= with at least =type=, =createdAt= and =expiresAt= (API.md: the
+  full request echoed), or both specs changed to the shape the server sends.
+
+* Evidence
+  Inferred from reading at 0abed1535a; nothing was run. Read the two
+  handlers, =CreateFeedbackResponse=, =record_to_response=, and the two spec
+  sections. Unchanged at the GitHub tip f358c1fb7f.
+
+* Suggested direction
+  Return =(StatusCode::CREATED, Json(record_to_response(&record)))= (the
+  full request, a superset of today's fields) so =GET= and =POST= answer the
+  same document; check callers that compare against =200= first
+  (=js-libs/rest-client=, the CLI, tests). Or amend the two specs.
+  The missing =expiresAt= value itself is part of
+  =2026-12-10-a-feedback-requests-timeout-never-expires-it-so-it-stays-pending-forever.org=
+  (this audit): today there is usually no expiry to report.
+
+* Related
+  - [[file:../specs/Agent-Feedback.md][Agent-Feedback.md]] § "1. Create the request".
+  - [[file:../specs/REST-Service/API.md][REST-Service/API.md]] § Feedback.
+  - =2026-12-10-a-feedback-requests-timeout-never-expires-it-so-it-stays-pending-forever.org= (this audit).
+
+* Confirmation
+  Not yet confirmed. A REST server test: =POST .../feedback= with
+  ={"type":"question","question":"q","timeout":"1h"}=; assert status =201=
+  and that the body has =type: "question"=, a =createdAt= and an =expiresAt=.
+  Today: =200=, and none of the three fields. Exact comparison; platform
+  independent.

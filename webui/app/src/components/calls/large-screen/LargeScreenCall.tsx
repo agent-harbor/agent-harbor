@@ -26,6 +26,7 @@
 
 import { For, Show, type JSX } from 'solid-js';
 
+import { format, t, verbatim } from '@agent-harbor/webui-shared/l10n';
 import { themeInfo, type ThemeId } from '@agent-harbor/webui-shared/lib/themes';
 
 import { callStateLabel, type CallVM } from '~/lib/voice/calls/call';
@@ -51,6 +52,27 @@ export interface LargeScreenCallProps {
   substitutes?: Readonly<Partial<Record<string, ThemeId>>> | undefined;
 }
 
+function callLabel(title: string): string {
+  return format(t({ comment: 'title is the call title the agent wrote' })`Call: ${title}`);
+}
+
+/** "Item 2 of 5: <title>": the item of an inbox voice mode call. */
+function itemLine(item: { n: number; total: number; title: string }): string {
+  const n = item.n;
+  const total = item.total;
+  const title = item.title;
+  return format(
+    t({
+      comment: 'n of total inbox items; title is the item title',
+    })`Item ${n} of ${total}: ${title}`,
+  );
+}
+
+/** The companion display's note: the surface that carries the call's audio. */
+function audioOnText(surface: string): string {
+  return format(t({ comment: 'surface is a device label, e.g. Phone' })`Audio on ${surface}`);
+}
+
 /** The theme the root element shows (`applyTheme` marks it). */
 function rootTheme(): string | undefined {
   return globalThis.document?.documentElement.getAttribute('data-theme') ?? undefined;
@@ -64,7 +86,7 @@ export function LargeScreenCall(props: LargeScreenCallProps): JSX.Element {
     <section
       class="flex min-h-screen flex-col items-center gap-[2vw] bg-surface-page px-[5vw] py-[5vh] text-[1.667vw] text-primary"
       classList={{ light: substitute() !== undefined && themeInfo(substitute()!).base === 'light' }}
-      aria-label={`Call: ${props.vm.title}`}
+      aria-label={callLabel(props.vm.title)}
       data-display="large"
       data-theme={substitute()}
       data-testid="large-call"
@@ -75,11 +97,13 @@ export function LargeScreenCall(props: LargeScreenCallProps): JSX.Element {
         </div>
       </Show>
       <header class="w-full max-w-[40ch] space-y-[0.6vw]">
-        <h1 class="text-[2.2vw] font-bold leading-tight">{props.vm.title}</h1>
+        <h1 class="text-[2.2vw] font-bold leading-tight" dir="auto">
+          {props.vm.title}
+        </h1>
         <Show when={props.item}>
           {item => (
-            <p class="font-semibold" data-testid="large-call-item">
-              Item {item().n} of {item().total}: {item().title}
+            <p class="font-semibold" data-testid="large-call-item" dir="auto">
+              {itemLine(item())}
             </p>
           )}
         </Show>
@@ -87,8 +111,8 @@ export function LargeScreenCall(props: LargeScreenCallProps): JSX.Element {
           {callStateLabel(props.vm.state())}
         </p>
         <p data-testid="large-call-microphone">
-          {MICROPHONE_LABEL[props.microphone]}
-          {props.audioOn ? ` · Audio on ${props.audioOn}` : ''}
+          {format(MICROPHONE_LABEL[props.microphone])}
+          {props.audioOn ? ` · ${audioOnText(props.audioOn)}` : ''}
         </p>
       </header>
 
@@ -98,9 +122,11 @@ export function LargeScreenCall(props: LargeScreenCallProps): JSX.Element {
             {line => (
               <li data-testid="large-call-turn" data-role={line.role}>
                 <span class="block font-semibold uppercase tracking-wide">
-                  {line.role === 'user' ? 'You' : 'Harbor'}
+                  {line.role === 'user'
+                    ? format(t({ ctx: 'transcript speaker' })`You`)
+                    : format(verbatim('Harbor'))}
                 </span>
-                {line.text}
+                <span dir="auto">{line.text}</span>
               </li>
             )}
           </For>

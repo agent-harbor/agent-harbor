@@ -144,6 +144,7 @@ const HELPER_REMOVED_ENV: &[&str] = &[
     SESSION_NETWORK_ENV,
     ah_rest_server::handoff_hosts::HELPER_ID_ENV,
     ah_rest_server::handoff_hosts::HELPER_KEY_ENV,
+    ah_rest_server::captcha_ledger::LEDGER_URL_ENV,
 ];
 
 // ---------------------------------------------------------------------------
@@ -697,6 +698,10 @@ pub struct DaemonBrowserHosts {
     store: Option<Arc<ah_notification_routing::NotificationStore>>,
     /// The daemon's listener ports ([`DAEMON_PORTS_ENV`]).
     daemon_ports: Vec<u16>,
+    /// The daemon's own URL, where its helpers reserve and settle a captcha
+    /// solve (`ah_rest_server::captcha_ledger`); `None`: no solve is
+    /// reserved, so every captcha goes to the person (`cap_unavailable`).
+    ledger_url: Option<String>,
     /// The helpers each session has running ([`MAX_HELPERS_PER_SESSION`]),
     /// by organization and session.
     running: Arc<std::sync::Mutex<std::collections::HashMap<(String, String), usize>>>,
@@ -748,6 +753,7 @@ impl DaemonBrowserHosts {
             current_dir: None,
             store: None,
             daemon_ports: Vec::new(),
+            ledger_url: None,
             running: Arc::default(),
             handoff_hosts: None,
             kept: Arc::default(),
@@ -836,6 +842,13 @@ impl DaemonBrowserHosts {
         self
     }
 
+    /// The daemon's URL its helpers reach its captcha ledger at
+    /// (`ah_rest_server::captcha_ledger::LEDGER_URL_ENV`).
+    pub fn with_ledger_url(mut self, url: impl Into<String>) -> Self {
+        self.ledger_url = Some(url.into());
+        self
+    }
+
     /// Count one more helper of `caller`'s session, or refuse it when the
     /// session already has [`MAX_HELPERS_PER_SESSION`] running.
     fn take_slot(
@@ -917,6 +930,11 @@ impl DaemonBrowserHosts {
                 self.daemon_ports.iter().map(u16::to_string).collect::<Vec<_>>().join(","),
             )
             .env(SESSION_NETWORK_ENV, caller.network.as_env())
+            .envs(
+                self.ledger_url
+                    .iter()
+                    .map(|url| (ah_rest_server::captcha_ledger::LEDGER_URL_ENV, url.as_str())),
+            )
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

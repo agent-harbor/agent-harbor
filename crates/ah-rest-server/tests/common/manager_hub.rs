@@ -192,6 +192,11 @@ pub struct HubSpec {
     /// bearers are validated and a Manager token is read as one; every request
     /// then carries a bearer.
     pub single_user_jwt: bool,
+    /// Give the server a `recordings_dir` inside the hub's own temporary
+    /// directory. A multi-tenant server keeps each user's preferences under
+    /// it, and without one writes them to `.ah/` in the working directory,
+    /// which for a test is the crate's source tree.
+    pub recordings: bool,
 }
 
 impl HubSpec {
@@ -203,6 +208,7 @@ impl HubSpec {
             executors: Vec::new(),
             database: None,
             single_user_jwt: false,
+            recordings: false,
         }
     }
 }
@@ -281,6 +287,9 @@ impl Hub {
                 feed_state: workdir.path().join("manager-feed"),
             });
             config.manager_executor = spec.manager_executor.clone();
+        }
+        if spec.recordings {
+            config.recordings_dir = Some(workdir.path().join("recordings"));
         }
         let feed_state = workdir.path().join("manager-feed");
         let controller = Arc::new(TestTaskController::new());

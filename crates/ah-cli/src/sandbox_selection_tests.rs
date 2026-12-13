@@ -228,6 +228,29 @@ fn every_override_flag_reaches_the_spec() {
     assert_eq!(again.overrides, cli.overrides);
 }
 
+/// Exposing `/dev/kvm` implies VM workloads in the lowered `[sandbox]`
+/// settings, whatever `--allow-vms` says, as the `[sandbox]` validation
+/// (`allow-kvm` requires `vm`) expects. Checked on the lowering itself,
+/// since Linux `local` admission refuses `--allow-vms no` before it lowers
+/// (SBP-M4). Control: without `--allow-kvm yes`, `--allow-vms no` lowers to
+/// `vm` off, so the `vm` on is the implication.
+#[test]
+fn kvm_implies_vms_in_the_lowered_settings() {
+    let resolved = resolve(&["--allow-vms", "no", "--allow-kvm", "yes"]).expect("resolves");
+    assert!(!resolved.spec.nesting.vms && resolved.spec.nesting.kvm);
+    let settings = sandbox_settings(&resolved.spec, &sensitive_data_paths());
+    assert_eq!(
+        settings.vm,
+        Some(true),
+        "--allow-kvm yes implies VM workloads"
+    );
+    assert_eq!(settings.allow_kvm, Some(true));
+    settings.validate().expect("kvm with implied vm validates");
+    let resolved = resolve(&["--allow-vms", "no"]).expect("resolves");
+    let settings = sandbox_settings(&resolved.spec, &sensitive_data_paths());
+    assert_eq!(settings.vm, Some(false), "control: --allow-vms no alone");
+}
+
 #[test]
 fn a_tighten_only_profile_refuses_a_widening_flag_naming_it() {
     let refused = resolve(&[
@@ -346,30 +369,54 @@ fn linux_local_admits_its_measured_fields_and_refuses_io_max() {
 }
 
 /// `tmpfs-size` defaults relative to the spec's own `memory-max`, so a
-/// launch that sets only `--memory-max` has not set it and `ah agent start`
-/// admits it; an explicit `--tmpfs-size`, which `ah agent start` does not
-/// apply, is refused there naming the field, and `ah sandbox`, which applies
-/// it, admits it (SBP-M4).
+/// launch that sets only `--memory-max` has not set it and its default is
+/// half that limit; an explicit `--tmpfs-size` is admitted on both launch
+/// paths, which both size their private `/tmp` from it (SBP-M4), and lowered
+/// as given.
 #[cfg(target_os = "linux")]
 #[test]
-fn tmpfs_size_is_refused_only_where_unenforced_and_only_when_set() {
-    let memory_only = resolve(&["--memory-max", "1G"]).expect("resolves");
-    admit_sandbox(&memory_only.spec, &sensitive_data_paths(), AGENT_START)
-        .expect("an unset tmpfs-size is its default");
-    let sized = resolve(&["--tmpfs-size", "64m"]).expect("resolves");
-    let refused = admit_sandbox(&sized.spec, &sensitive_data_paths(), AGENT_START)
-        .expect_err("ah agent start does not apply it");
-    assert_eq!(refused.ids(), vec![NOT_ENFORCED_ID]);
-    assert!(
-        refused.to_string().contains("`filesystem.tmpfs_size`"),
-        "{refused}"
-    );
-    admit_sandbox(
-        &sized.spec,
-        &sensitive_data_paths(),
-        LinuxLocalLaunchPath::Sandbox,
-    )
-    .expect("ah sandbox applies it");
+fn tmpfs_size_is_admitted_on_both_launch_paths_and_lowered() {
+    for path in [AGENT_START, LinuxLocalLaunchPath::Sandbox] {
+        let memory_only = resolve(&["--memory-max", "1G"]).expect("resolves");
+        let admitted = admit_sandbox(&memory_only.spec, &sensitive_data_paths(), path)
+            .expect("an unset tmpfs-size is its default");
+        assert_eq!(
+            admitted.settings.tmpfs_size.as_deref(),
+            Some("536870912"),
+            "{path:?}: half of --memory-max 1G"
+        );
+        let sized = resolve(&["--tmpfs-size", "64m"]).expect("resolves");
+        let admitted = admit_sandbox(&sized.spec, &sensitive_data_paths(), path)
+            .unwrap_or_else(|refused| panic!("{path:?} applies --tmpfs-size: {refused}"));
+        assert_eq!(
+            admitted.settings.tmpfs_size.as_deref(),
+            Some("67108864"),
+            "{path:?}: --tmpfs-size 64m"
+        );
+    }
+}
+
+/// `--allow-containers no` is admitted on both launch paths, which both
+/// deny the workload namespace creation under it (SBP-M4), and lowered as
+/// `containers = false`, which each path hands to `create_sandbox`; `yes`
+/// lowers as `true`.
+#[cfg(target_os = "linux")]
+#[test]
+fn containers_is_admitted_on_both_launch_paths_and_lowered() {
+    for path in [AGENT_START, LinuxLocalLaunchPath::Sandbox] {
+        for (value, lowered) in [("no", false), ("yes", true)] {
+            let resolved = resolve(&["--allow-containers", value]).expect("resolves");
+            let admitted = admit_sandbox(&resolved.spec, &sensitive_data_paths(), path)
+                .unwrap_or_else(|refused| {
+                    panic!("{path:?} enforces --allow-containers {value}: {refused}")
+                });
+            assert_eq!(
+                admitted.settings.containers,
+                Some(lowered),
+                "{path:?}: --allow-containers {value}"
+            );
+        }
+    }
 }
 
 /// A devcontainer spec with an egress allowlist is refused naming `network`

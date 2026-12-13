@@ -11,6 +11,8 @@
 
 import { Show } from 'solid-js';
 
+import { format, t } from '@agent-harbor/webui-shared/l10n';
+
 import { OnboardingThemeStep } from '../../components/onboarding/OnboardingThemeStep';
 import type { WelcomePageVM } from './welcome-page-vm';
 
@@ -22,7 +24,7 @@ export function WelcomePageView(props: { vm: WelcomePageVM }) {
     >
       <Show when={props.vm.phase() === 'asking'}>
         <div class="mx-auto flex w-full max-w-[640px] flex-col gap-6">
-          <p class="m-0 text-sm font-medium text-secondary">Welcome to Agent Harbor</p>
+          <p class="m-0 text-sm font-medium text-secondary">{format(t`Welcome to Agent Harbor`)}</p>
           <OnboardingThemeStep
             headingLevel={1}
             accountLinked={props.vm.accountLinked()}
@@ -33,7 +35,7 @@ export function WelcomePageView(props: { vm: WelcomePageVM }) {
                 data-testid="welcome-continue"
                 onClick={() => props.vm.continue()}
               >
-                Continue
+                {format(t`Continue`)}
               </button>
             }
           />

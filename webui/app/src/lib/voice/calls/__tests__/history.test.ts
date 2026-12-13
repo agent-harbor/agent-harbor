@@ -11,7 +11,7 @@
 import { describe, expect, it } from 'vitest';
 import type { VoiceCallRecord } from '@agent-harbor/rest-client';
 
-import { callHistory, formatDuration } from '../history';
+import { callHistory, formatDuration, formatDurationWords } from '../history';
 
 const base = (extra: Partial<VoiceCallRecord>): VoiceCallRecord => ({
   recordId: 'r',
@@ -20,6 +20,7 @@ const base = (extra: Partial<VoiceCallRecord>): VoiceCallRecord => ({
   rangAt: '2026-12-10T08:00:00Z',
   decisions: [],
   verdicts: [],
+  transcript: [],
   ...extra,
 });
 
@@ -96,5 +97,16 @@ describe('formatDuration', () => {
     expect(formatDuration(0)).toBe('0:00');
     expect(formatDuration(270_000)).toBe('4:30');
     expect(formatDuration(3_725_000)).toBe('1:02:05');
+  });
+});
+
+describe('formatDurationWords', () => {
+  it('says seconds, minutes and seconds, or hours and minutes', () => {
+    expect(formatDurationWords(45_000)).toBe('45 s');
+    expect(formatDurationWords(270_000)).toBe('4 min 30 s');
+    expect(formatDurationWords(240_000)).toBe('4 min');
+    expect(formatDurationWords(3_725_000)).toBe('1 h 2 min');
+    expect(formatDurationWords(3_600_000)).toBe('1 h');
+    expect(formatDurationWords(-5)).toBe('0 s');
   });
 });

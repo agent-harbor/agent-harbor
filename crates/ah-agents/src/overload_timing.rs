@@ -78,7 +78,7 @@ pub struct VerifiedOverloadTiming {
 pub const CODEX_USER_AGENT_PRODUCTS: &[&str] = &["codex_cli_rs", "codex_exec", "codex-tui"];
 
 /// The measurements both rows share.
-const CODEX_EVIDENCE: &str = "measured on gpu-server-002 (Linux x86_64), 2026-12-02, at Codex's \
+const CODEX_EVIDENCE: &str = "measured on Linux x86_64, 2026-12-02, at Codex's \
      defaults (AH_CODEX_TIMEOUTS_AT_DEFAULTS=1): \
      crates/llm-api-proxy/tests/codex_overload_absorption.rs \
      codex_stream_idle_timeout_* (300.0 s, 5 stream retries), \

@@ -73,7 +73,16 @@
 #                   arguments contain one fails as on HTTP 404 (curl -f exits
 #                   22, wget 8), after recording the request;
 #   FAKE_FAILS      space-separated tool names (apt-get, dnf, ...) that record
-#                   their call, then fail with exit status 100.
+#                   their call, then fail with exit status 100;
+#   FAKE_KEYRING_FPRS  space-separated fingerprints `gpg --show-keys` reports
+#                   for a downloaded keyring (default: the keys committed in
+#                   packaging/keys/, which the installer pins);
+#   FAKE_KEYRING_OWNED  non-empty: `dpkg-query -S` and `rpm -qf` report the
+#                   keyring file as owned by agent-harbor-archive-keyring from
+#                   the start (a re-run). Otherwise it is owned once an
+#                   apt-get, dnf or yum install named that package;
+#   FAKE_KEYRING_OWNER  the package those queries name as the owner
+#                   (default: agent-harbor-archive-keyring).
 #
 # Source this file after setting `root` (the repository root) and `work` (a
 # scratch directory the caller removes).
@@ -103,6 +112,10 @@ is_missing() {
   return 1
 }
 version="${FAKE_INSTALLED_VERSION:-0.6.16-1}"
+# The keyring package's ownership of its file: a marker beside the log, which
+# ish_run removes before each run.
+owned_marker="$(dirname "$log")/keyring-owned"
+keyring_owned() { [ -n "${FAKE_KEYRING_OWNED:-}" ] || [ -e "$owned_marker" ]; }
 last_arg() { for a in "$@"; do :; done; printf '%s' "${a:-}"; }
 fails() { case " ${FAKE_FAILS:-} " in *" $name "*) return 0 ;; esac; return 1; }
 not_found() {
@@ -137,6 +150,11 @@ sudo | doas)
 dpkg-query)
   pkg="$(last_arg "$@")"
   printf 'Q %s %s\n' "$name" "$*" >>"$log"
+  if [ "$1" = "-S" ]; then
+    keyring_owned || exit 1
+    printf '%s: %s\n' "${FAKE_KEYRING_OWNER:-agent-harbor-archive-keyring}" "$pkg"
+    exit 0
+  fi
   is_missing "$pkg" && exit 1
   case "$*" in
   *'${Version}'*) printf '%s' "$version" ;;
@@ -145,6 +163,12 @@ dpkg-query)
   exit 0
   ;;
 rpm)
+  if [ "$1" = "-qf" ]; then
+    printf 'Q %s %s\n' "$name" "$*" >>"$log"
+    keyring_owned || exit 1
+    printf '%s\n' "${FAKE_KEYRING_OWNER:-agent-harbor-archive-keyring}"
+    exit 0
+  fi
   if [ "$1" = "-q" ]; then
     printf 'Q %s %s\n' "$name" "$*" >>"$log"
     is_missing "$(last_arg "$@")" && exit 1
@@ -185,9 +209,23 @@ apt-get | dnf | yum)
   printf 'MUT %s %s\n' "$name" "$*" >>"$log"
   fails && exit 100
   case " $* " in *" install "*" tmux "*) create_installed ;; esac
+  case " $* " in *" install "*" agent-harbor-archive-keyring "*) : >"$owned_marker" ;; esac
+  # Installing gnupg (gnupg2 on the RPM distributions) puts gpg on PATH.
+  case " $* " in *" install "*" gnupg "* | *" install "*" gnupg2 "*) ln -sf .fake-tool "${bin}/gpg" ;; esac
   exit 0
   ;;
 gpg)
+  # `gpg --show-keys FILE` only reads: it prints a pub and an fpr record per
+  # key (doc/DETAILS of GnuPG), here the keys FAKE_KEYRING_FPRS names.
+  case " $* " in
+  *" --show-keys "*)
+    printf 'Q %s %s\n' "$name" "$*" >>"$log"
+    for fpr in ${FAKE_KEYRING_FPRS-$(cat "${bin}/.pinned-fprs")}; do
+      printf 'pub:-:4096:1:%s:1796676075:::-:::scSC::::::23::0:\nfpr:::::::::%s:\n' "$fpr" "$fpr"
+    done
+    exit 0
+    ;;
+  esac
   printf 'MUT %s %s\n' "$name" "$*" >>"$log"
   cat >/dev/null
   exit 0
@@ -223,6 +261,8 @@ id)
 esac
 FAKE
   chmod +x "${dir}/.fake-tool"
+  # The fingerprints the installer pins: the key files' names in packaging/keys/.
+  find "${root}/packaging/keys" -name '*.asc' -exec basename {} .asc \; | tr '\n' ' ' >"${dir}/.pinned-fprs"
   for tool in id uname sudo doas apt-get dpkg-query dnf yum rpm pacman apk gpg curl wget brew hdiutil sysctl; do
     case "$omit" in *" ${tool} "*) continue ;; esac
     ln -sf .fake-tool "${dir}/${tool}"
@@ -272,6 +312,7 @@ ish_run() {
   # the "no terminal" behaviour is what is tested (setsid(1), util-linux).
   sh_cmd=("$(command -v setsid)" -w "${sh_cmd[@]}")
   : >"${work}/fake.log"
+  rm -f "${work}/keyring-owned"
   case "$how" in
   stdin:*)
     out="$(env -i PATH="$bin" HOME="${work}/home" NO_COLOR=true OS_RELEASE_FILE="$osr" \
@@ -303,6 +344,7 @@ ish_run_tty() {
   local bin="$1" osr="$2" answers="$3" shell="$4" script="$5"
   shift 5
   : >"${work}/fake.log"
+  rm -f "${work}/keyring-owned"
   python3 -I "${root}/tests/lib/install-script-tty.py" "$answers" 120 -- \
     "$(command -v env)" -i PATH="$bin" HOME="${work}/home" NO_COLOR=true OS_RELEASE_FILE="$osr" \
     FAKE_LOG="${work}/fake.log" FAKE_REAL_BASH="$(command -v bash)" AH_ACTIVATED_ROOT="${work}/activated" "${ISH_ENV[@]}" \

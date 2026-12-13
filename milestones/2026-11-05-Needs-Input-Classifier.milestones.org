@@ -89,7 +89,7 @@
 
 ** NI-M2: The detector: task ledger and session state
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on: NI-M1
    :END:
 
@@ -904,3 +904,80 @@
 *** Hand-off (2026-11-22, decision 3 landed)
     Decision 3 had stayed on =wip/ni-m8-d3= since 2026-11-14 (its =agents= push never happened). Rebased onto =agents= at f56f7d043. The one conflict was in =run_watch_loop= (recorder_ingest.rs), where =agents= had added discovery's =unsettled= flag (e189868bb, wake discovery on changes) to the same two rule 3 verdict sites and the fork exclusion to the pin site: both kept; =unsettled= is computed from the reason's =followed()=, as it was from the old =follow=, and a fork's main transcript is logged on start as before.
     Evidence on the rebased tree: ah-agents and ah-tui NI-M8, answer 1, /clear and late-root tests 15/15; ah-cli =runner_prepare_upgrade_lu_m6= NI-M8 tests 4/4 (both recorders' attribution tests and the sub-agent counts); clippy =-D warnings= on ah-agents, ah-tui and ah-cli, all targets.
+
+** NI-M9: An expired login waits on the operator and goes to credential rotation (NI-AREQ3)
+   :PROPERTIES:
+   :status: completed
+   :depends_on: NI-M8
+   :END:
+
+   A turn that ends because the agent's login expired parks the session as a
+   =login_expired= wait (=waiting_on_operator=, reason =login_expired=) that
+   outlives the agent, and the wait goes to credential rotation: a switch to a
+   permitted alternate account, or a login request, either of which resumes
+   the session with a continuation prompt. The detector reads Claude Code's
+   =authentication_failed= API-error line and a provider =401= the LLM proxy
+   passed on to the agent, local or remote.
+
+*** Spec Changes
+    - spec: specs/WebUI-PRD.md
+      sections: Needs Input: Authoritative Requirements (NI-AREQ3)
+      summary: A session whose agent's login expired waits on the operator, and its wait goes to credential rotation.
+      commits: eefcdbea34 410f044cf7
+      approval: approved 2026-12-10 by ZK (relayed by fm-mgr)
+    - spec: specs/Session-Activity-States.md
+      sections: An expired login (its rotation block)
+      summary: The detector (the API-error line's code; a passed-on provider 401), the kind (a) wait that holds whatever runs and outlives the agent, and rotation: a balanced switch recorded as auth_failure or a login request, each resuming with a continuation prompt and SessionResumed (system).
+      commits: eefcdbea34 410f044cf7 01f6fb09a8
+      approval: approved 2026-12-10 by ZK (relayed by fm-mgr)
+    - spec: specs/REST-Service/API.md
+      sections: the inbox item kinds; the rotation block
+      summary: The inbox serves the login_expired kind and an InboxLoginRotation block (outcome, reason, loginRequestId, actions [send_login]).
+      commits: 01f6fb09a8
+      approval: approved 2026-12-10 by ZK (relayed by fm-mgr)
+    - spec: specs/Inbox-Prioritization.md
+      sections: the Expired login row and its kind rule
+      summary: An expired login is its own inbox kind, ranked as a wait that outlives the agent.
+      commits: 01f6fb09a8
+      approval: approved 2026-12-10 by ZK (relayed by fm-mgr)
+    - spec: specs/LLM-Traffic-Sources.md
+      sections: Proxy capture records
+      summary: A relayed capture record carries loginRejected when the answer passed on to the agent was the provider refusing its login.
+      commits: 22365572d0
+      approval: approved 2026-12-11 by ZK (relayed by fm-mgr)
+
+*** Deliverables
+    - [X] Slice 1, the detector (=crates/ah-agent-activity=): =ClaudeTaskLedger= parks the =authentication_failed= line as =ParkKind::LoginExpired=; =Signal::LoginRejected=; the publisher's =reason=. dbd9e075dd, landed in b4f1f38ff2.
+    - [X] Slice 2, the transport: =AwaitingInputKind::LoginExpired= (wire rule 3), =InboxItemKind::LoginExpired= that outlives the agent, =state_reason= on the session view. 1066dc2089, landed in 9b96dcb750.
+    - [X] Slice 4, rotation (=crates/ah-rest-server/src/login_rotation.rs=): =switch_on_behalf= with reason =auth_failure=, then the continuation prompt and =SessionResumed= (system); otherwise a login request bound to the session whose completion resumes it; the =InboxLoginRotation= block. 01f6fb09a8, landed in 8ba1cd88e3.
+    - [X] Slice 3a, the local 401: the =LoginRejected= proxy notice (selector 16), sent by the MITM and the rewriting proxy (Responses HTTP and WebSocket, Anthropic, chat, Gemini) and applied by both recorders. b5dd79fe1f and 764119d9dc, landed in bf59f165ce.
+    - [X] Slice 3b, the remote 401: =login_rejected= in the capture log, =loginRejected= on the relayed record, read by both recorders. 22365572d0, landed in d3b8b7ba24.
+
+*** Verification
+    - test_name: the_real_expired_login_line_parks_as_login_expired
+      description: Slice 1, crates/ah-agent-activity/tests/login_expired.rs, with its neighbours (the code, not the wording; holds whatever runs and outlives the agent; published at once and released by a resume).
+      vacuity_guard: the real Claude Code line (2.1.322) parks, and the state reads waiting_on_operator with reason login_expired
+      negative_control: a rate limit, a server error, the 403 organization refusal and a 401 the agent recovered from are not an expired login; a plain turn end names no reason
+      falsifying_mutation: each behaviour disabled in turn (the park kind, the hold, the reason) turned its test red
+      status: passing (2026-12-10)
+    - test_name: test_ni_areq3_an_expired_login_is_its_own_wait_and_outlives_the_agent
+      description: Slice 2, crates/ah-rest-server/src/inbox_tests.rs and the recorder's an_expired_login_parks_at_once_with_its_own_refinement: the kind, survival through completed, failed and finished, dismissal by cancelled, release by a resume and by working, the reason in the view.
+      negative_control: cancelled dismisses the item; a resume and a working state release it
+      falsifying_mutation: the kind mapping, the outlives rule, the reason and the recorder's refinement, each reverted, turned a test red
+      status: passing (2026-12-10)
+    - test_name: an_expired_login_is_rotated_to_another_account_and_the_session_resumes
+      description: Slice 4, crates/ah-rest-server/tests/account_switch_hub.rs against a stand-in proxy, with an_expired_login_with_no_alternate_raises_a_login_request_whose_completion_resumes and an_expired_login_no_proxy_holds_raises_a_login_request.
+      vacuity_guard: the switch is recorded with reason auth_failure, the continuation prompt is delivered and the wait leaves the inbox
+      falsifying_mutation: no resume after a switch, no login request, and no resume on the request's completion each turned its path red
+      status: passing (2026-12-10)
+    - test_name: a_provider_401_passed_on_is_announced_on_every_local_path
+      description: Slice 3a, crates/llm-api-proxy/tests/login_rejected_notice.rs (every local path), with only_a_provider_401_passed_on_is_a_login_rejection and the recorder's a_proxy_login_refusal_makes_the_next_turn_end_an_expired_login.
+      negative_control: the_organization_refusal_and_other_answers_are_not_login_rejections; a_recorder_that_did_not_declare_the_notice_is_not_sent_it
+      falsifying_mutation: the classifier and reader gating, the MITM emitter, the rewriting proxy's emitter and the recorder's application, each reverted, turned a test red
+      status: passing (2026-12-11)
+    - test_name: remote_capture_log_marks_a_provider_login_refusal
+      description: Slice 3b, crates/llm-api-proxy/tests/remote_injection.rs, end to end through the remote proxy with a one-account session, with a_login_refusal_is_logged_and_served_with_its_record and the recorder's a_remote_proxy_batch_carries_its_login_refusals.
+      vacuity_guard: the expired-login 401 reaches the agent and its log line is marked
+      negative_control: the organization refusal's 401 and a 200 on the same session are not marked
+      falsifying_mutation: the injection's pass-through, the capture log, the relay mapping and the recorder's batch reading, each reverted, turned a test red
+      status: passing (2026-12-11)

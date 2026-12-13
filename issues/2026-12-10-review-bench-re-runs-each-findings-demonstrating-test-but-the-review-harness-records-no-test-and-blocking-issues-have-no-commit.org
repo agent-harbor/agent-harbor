@@ -1,0 +1,76 @@
+#+TITLE: Review-bench re-runs each finding's demonstrating test, but the review harness records no test and blocking issues have no commit
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: ah-lib/loops/review-gates.ts (=ReviewReport=); ah-lib review harness prompt
+  :spec: specs/Review-Bench/Adjudication.md § How a finding is made, § Finding records (=test_ref=), reason =test-merged=; specs/Review-Bench/Supervisor-Checks.md § 2; specs/Code-Review-Agents/Shared-Review-Harness.md; RVB-AREQ10
+  :kind: gap
+  :severity: medium
+  :source: audit-ah-rb, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  Adjudication.md:15-21 describes the harness as it is today: the reviewer
+  writes "a test program that demonstrates the failure", "commits the test and
+  the fix", and an unfixed issue "goes under =blocking_issues=, with its
+  demonstrating test". The finding record then fills =test_ref= ("The commit and
+  path of the demonstrating test") (:34). Supervisor-Checks § 2 (:40-44)
+  re-runs "each finding's demonstrating test … before the fix, after the fix".
+  The =test-merged= acceptance reason merges a blocking finding's test as an
+  expected failure (:82).
+
+  The harness and the code provide none of this:
+  - Shared-Review-Harness.md:18-23 says "Prefer an automated regression test",
+    and lets an unverifiable issue become a "Potential Issue".
+  - :35-36 commits only the paths listed in =fixes_applied=. "If you made zero
+    changes … you do not need to create a commit", so a report with only
+    =blocking_issues= has no commit and no test anywhere.
+  - The report schema (:75-99) has free-text =verification= on fixes and
+    =evidence= / =why_unfixed= on blocking issues. It has no test path, test
+    command or commit field.
+  - =review-gates.ts:47-52=: "only =path= and =verification= of a fix are ever
+    inspected".
+  - A test and its fix are normally one commit, so "before the fix" needs a
+    split that nothing specifies.
+
+* Expected
+
+  The main token-free check (the mechanical re-run that marks a supervisor
+  erratic or withholds a snapshot), =test_ref=, and =test-merged= need a
+  machine-readable test reference and, for blocking issues, a committed test.
+  Supplying them changes the reviewer prompt and schema. RVB-AREQ10
+  (Requirements.md:166-176) says the reviewer prompt files are unchanged unless
+  a milestone says otherwise. No review-bench page names this change, and
+  Adjudication presents the current harness as already doing it. The spec
+  should name the schema and prompt change (a =test= field, a test-only commit
+  before the fix commit, a commit for blocking issues), or define the re-run
+  without them.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run. The specifications and
+  the ah-lib code were read.
+
+  At agents 3ea0520f05:
+  - specs/Review-Bench/Adjudication.md:15-21, :34, :82.
+  - specs/Review-Bench/Supervisor-Checks.md:38-46.
+  - specs/Code-Review-Agents/Shared-Review-Harness.md:18-23, :31-36, :75-99.
+  - ah-lib/loops/review-gates.ts:45-52.
+  - specs/Review-Bench/Requirements.md:166-176.
+
+* Related
+
+  - issues/2026-12-10-review-bench-says-the-review-schema-gate-matches-a-commit-to-each-claimed-fix-but-it-needs-one-commit-in-all-and-checks-nothing-in-place.org
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Take a set of real schema-valid reports from recent =ah review= runs and try
+  to fill =test_ref= mechanically for each entry. Fixes give only free text,
+  and blocking-only reports have no commit at all. Spec check: the harness
+  schema has a test field once this is resolved.

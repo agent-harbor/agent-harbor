@@ -1334,6 +1334,7 @@
 ** M14: Deployment-mode ownership matrix + CAS-on-shards.epoch correctness
    :PROPERTIES:
    :status: planned
+   :executor: hub-ha-replica (via FHA-M8, 2026-12-01)
    :complexity: large
    :depends_on: M12
    :END:
@@ -1345,6 +1346,12 @@
    epoch), not from a single-writer owner lease. The single-writer owner-lease
    path is removed from the first-release launch surface (it returns only with
    the load-triggered actor model).
+
+   Note (hub-ha, 2026-12-01): FHA-M8 pulls the typed selector forward as
+   =ah_local_db::CoordinationMode= (=AH_COORDINATION_MODE=, =single-node= |
+   =db-claimed=). Its singleton jobs run under a dedicated =singleton_leases=
+   table fenced on =(owner_node, term)=, not through =DbClaimedShardExecutor=,
+   which serves session-event writes only.
 
 *** Deliverables
     - [ ] Typed deployment-mode selector: `SingleNodeCoordinator` (OSS default),
@@ -1480,6 +1487,7 @@
 ** M17: Hosted event-spool numeric profile + inventory_leases single-worker ownership
    :PROPERTIES:
    :status: planned
+   :executor: hub-ha-replica (via FHA-M8, 2026-12-01)
    :complexity: large
    :depends_on: M8
    :END:
@@ -1534,6 +1542,7 @@
 ** M18: SafetyDescriptorStore cross-store atomicity + reconnect-grace live-lease admission
    :PROPERTIES:
    :status: planned
+   :executor: hub-ha-replica (via FHA-M8, 2026-12-01)
    :complexity: large
    :depends_on: M16
    :END:

@@ -562,6 +562,16 @@
                 }
               }
             }
+          },
+          "423": {
+            "description": "The vault is locked, so the task's one-off provider key cannot be held for the session's recovery; the problem's `code` is `vault-locked` and nothing was created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           }
         }
       }
@@ -3395,6 +3405,15 @@
             "description": "How many resets are usable now: Codex's banked count (`3 banked`),\nClaude's usable grant count (usually 0 or 1, `1 available`). 0 is a\nreading: the account has the feature and nothing usable now.",
             "minimum": 0
           },
+          "banked_count": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Every banked reset, usable now or not (Claude's `cedar_ember` grants'\n`resets_left` summed; milestone CLD-M10, AL-AREQ17), from the\nbanked-expiry row; `null` when the provider states no grants.",
+            "minimum": 0
+          },
           "confirmed": {
             "type": "boolean",
             "description": "Whether the provider's field mapping is confirmed: `true` for Codex,\nwhose client source reads the count exactly as stored; `false` for\nClaude, whose mapping is read from its client bundle and marked U\n(unconfirmed) until a live observation confirms it."
@@ -3402,6 +3421,21 @@
           "device_id": {
             "type": "string",
             "description": "The device that observed it."
+          },
+          "expires_at_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When the soonest banked reset expires (Unix milliseconds; the soonest\n`ends_at` of a grant with resets left); `null` when none states one."
+          },
+          "expiring_window": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The windows the soonest-expiring grant clears (`five_hour,seven_day`)."
           },
           "freshness": {
             "type": "string",
@@ -6674,7 +6708,8 @@
         "enum": [
           "turn_ended",
           "question_pending",
-          "unknown"
+          "unknown",
+          "login_expired"
         ]
       },
       "BadgeForgeKind": {
@@ -11035,6 +11070,9 @@
       "CreateFeedbackRequest": {
         "type": "object",
         "description": "Request body for creating a new feedback request.\n\nPOST /api/v1/tasks/{id}/feedback",
+        "required": [
+          "sessionId"
+        ],
         "properties": {
           "attachments": {
             "type": [
@@ -11110,11 +11148,8 @@
             ]
           },
           "sessionId": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "Optional session ID that created this request"
+            "type": "string",
+            "description": "The session that asks. Every feedback request names its session, so an\nasync request is an inbox item of that session; a request without it\nis refused with `400`."
           },
           "timeout": {
             "type": [
@@ -17619,6 +17654,17 @@
             ],
             "description": "The request the agent parked under, when it named one: the feedback\nrequest an answer to the item resolves (not an LLM request id). A\nManager's scheduler on another server reads it, and so this and the\ntwo fields below (`specs/Inbox-Prioritization.md` § \"A fleet's inbox\nthrough the local daemon\")."
           },
+          "rotation": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/InboxLoginRotation",
+                "description": "The credential rotation of an [`InboxItemKind::LoginExpired`] item\n(`specs/Session-Activity-States.md` § An expired login)."
+              }
+            ]
+          },
           "security": {
             "oneOf": [
               {
@@ -17637,6 +17683,13 @@
             ],
             "description": "The connected server the item lives on, on a daemon that merges its\nfleet's inboxes into its own (the `[servers.<name>]` name); absent for\nthe daemon's own items. The pair (`server`, `id`) identifies an item."
           },
+          "serverOrigin": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The base URL of the connected server the item lives on, alongside\n`server`: the catalog entry's `url` with any path prefix, and no\nuserinfo, query, fragment or trailing `/`. A client opens an item with\nno `session` under it (an `unreviewed_note` at\n`<serverOrigin>/notes?note=<id>`). Absent for the daemon's own items\n(`specs/REST-Service/API.md` § Inbox; approved 2026-12-10)."
+          },
           "session": {
             "oneOf": [
               {
@@ -17647,6 +17700,20 @@
                 "description": "The session the item belongs to. Absent on an item no session raised:\nan [`InboxItemKind::UnreviewedNote`], and a\n[`InboxItemKind::CallVerdict`] of a call no session started; the\nitem's `explanation` names it then (`specs/REST-Service/API.md`\n§ Inbox)."
               }
             ]
+          },
+          "taskId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The task of an [`InboxItemKind::AsyncFeedback`] item whose request\nnames no session (`feedback:<requestId>`): the item carries its task\nin place of a session. Absent on every item that has a session\n(`specs/REST-Service/API.md` § Inbox)."
+          },
+          "taskTitle": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "That task's title, its prompt's first line, beside [`Self::task_id`]."
           }
         }
       },
@@ -17658,6 +17725,7 @@
           "ended_turn",
           "permission_gate",
           "login_request",
+          "login_expired",
           "approval_request",
           "async_feedback",
           "budget_approval_required",
@@ -17667,6 +17735,40 @@
           "call_verdict",
           "unreviewed_note"
         ]
+      },
+      "InboxLoginRotation": {
+        "type": "object",
+        "description": "The credential rotation of an [`InboxItemKind::LoginExpired`] item\n(`specs/Session-Activity-States.md` § An expired login): what rotation did\nabout the session's expired login, and what it leaves to the operator.",
+        "required": [
+          "outcome"
+        ],
+        "properties": {
+          "actions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "What the operator can do besides completing the login request:\n`send_login` (send `/login` to the agent, whose sign-in then waits as\na `login` prompt)."
+          },
+          "loginRequestId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The login request rotation raised to renew the session's login\n(`GET /api/v1/login-requests/{id}`), for `login_requested`."
+          },
+          "outcome": {
+            "type": "string",
+            "description": "`rotating` while rotation runs; `login_requested` once it could not\nswitch the account and raised a login request to renew the login\n([`InboxLoginRotation::login_request_id`]), whose completion resumes\nthe session; `needs_operator` when it could do neither. A rotation\nthat switched the account, or whose login request completed, resumes\nthe session, whose wait then leaves the inbox."
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why rotation left the item to the operator: `holder_unreachable` (no\nremote proxy of the organization serves the session, such as the\nagent's own login behind this host's local proxy), `no_alternate`,\n`pinned` (the session was launched with a named account), or the\nswitch's other failure codes."
+          }
+        }
       },
       "InboxManagerComposing": {
         "type": "object",
@@ -25370,6 +25472,13 @@
             "propertyNames": {
               "type": "string"
             }
+          },
+          "state_reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "For `waiting_on_operator`, the wait's reason, named as the inbox\nitem's `kind` (`blocked_question`, `permission_gate`,\n`login_request`, `login_expired`, `ended_turn`, …;\n`specs/Session-Activity-States.md` § An expired login). Absent for\nany other state, and from servers that predate it."
           },
           "state_since": {
             "type": [
@@ -36710,6 +36819,16 @@
               "null"
             ],
             "description": "Auto-show inbox when tasks need input."
+          },
+          "manager_default_auto_answer": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "The user's **default auto-answer set** (`specs/REST-Service/API.md`\n§ User Preferences, q7): the auto-answer categories a Manager may act\nunder on the user's requests that name no session, such as a\nhuman-response wait's feedback request. It never applies to a request\nthat names a session, whose own consent decides it. Unset means\n`questions`, `permissions`, `feedback` and `continue`."
           },
           "open_ide_preference": {
             "oneOf": [

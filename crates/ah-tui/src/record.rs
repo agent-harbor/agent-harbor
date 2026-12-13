@@ -491,113 +491,6 @@ fn traffic_source_event_from_wire(
     event
 }
 
-/// The declarations that this recorder reads the capture's frames that an
-/// older recorder cannot decode, on its notification endpoints, for the
-/// environment of the command it records: `LlmUsageTiming`
-/// ([`ah_core::expected_events_client::NOTIFICATION_USAGE_TIMING_ENV`]),
-/// `OverloadHold` (HD-AREQ6,
-/// [`ah_core::expected_events_client::NOTIFICATION_OVERLOAD_HOLD_ENV`]) and
-/// `RateLimitAbsorbedReason` (Session-Analytics M7 D2,
-/// [`ah_core::expected_events_client::NOTIFICATION_HOLD_REASON_ENV`]).
-/// Empty without an endpoint, and for a recorder nested in an enclosing
-/// capture. The capture may be another build than the recorder, so it sends
-/// each such frame only where a reader declared it: here
-/// (`ExpectedEventsClient` folds the time into the call it precedes, for the
-/// spending rate of LRC-AREQ2, and the reason into the absorbed episode it
-/// precedes, which this recorder writes as the hold and its reason; the
-/// overload notices become `ProxyOverloadHold` events). A nested recorder's
-/// command runs no capture of its own (the enclosing one records its
-/// traffic), and the enclosing recorder declared what it reads; a nested
-/// recorder that reads the enclosing one's socket declares nothing for it.
-/// An older nested recorder reading a newer enclosing recorder's socket
-/// would still be sent the frames, which it cannot decode; that pairing is
-/// not guarded
-/// (issues/2026-11-11-an-older-nested-recorder-loses-its-captured-llm-requests-to-a-newer-enclosing-recorders-usage-timing-frames.org).
-fn notification_reads_declaration(
-    socket: Option<&str>,
-    sink: Option<&Path>,
-    nested: bool,
-) -> Vec<(String, String)> {
-    if nested {
-        return Vec::new();
-    }
-    let endpoints: Vec<PathBuf> = socket
-        .map(PathBuf::from)
-        .into_iter()
-        .chain(sink.map(Path::to_path_buf))
-        .collect();
-    if endpoints.is_empty() {
-        return Vec::new();
-    }
-    let Ok(declared) = env::join_paths(&endpoints) else {
-        return Vec::new();
-    };
-    let declared = declared.to_string_lossy().into_owned();
-    [
-        ah_core::expected_events_client::NOTIFICATION_USAGE_TIMING_ENV,
-        ah_core::expected_events_client::NOTIFICATION_OVERLOAD_HOLD_ENV,
-        ah_core::expected_events_client::NOTIFICATION_HOLD_REASON_ENV,
-    ]
-    .into_iter()
-    .map(|name| (name.to_string(), declared.clone()))
-    .collect()
-}
-
-/// What the recorder declares to the capture it records
-/// ([`notification_reads_declaration`]); no mocks, the function alone.
-#[cfg(test)]
-mod notification_reads_declaration_tests {
-    use super::*;
-
-    /// Every declaration, naming the same endpoints.
-    fn declared(endpoints: &str) -> Vec<(String, String)> {
-        vec![
-            (
-                ah_core::expected_events_client::NOTIFICATION_USAGE_TIMING_ENV.to_string(),
-                endpoints.to_string(),
-            ),
-            (
-                ah_core::expected_events_client::NOTIFICATION_OVERLOAD_HOLD_ENV.to_string(),
-                endpoints.to_string(),
-            ),
-            (
-                ah_core::expected_events_client::NOTIFICATION_HOLD_REASON_ENV.to_string(),
-                endpoints.to_string(),
-            ),
-        ]
-    }
-
-    #[test]
-    fn the_recorder_declares_the_endpoints_it_reads_and_a_nested_one_none() {
-        let both = env::join_paths(["/run/notify/events.sock", "/run/notify/sink.sock"])
-            .expect("a path list")
-            .to_string_lossy()
-            .into_owned();
-        assert_eq!(
-            notification_reads_declaration(
-                Some("/run/notify/events.sock"),
-                Some(Path::new("/run/notify/sink.sock")),
-                false,
-            ),
-            declared(&both)
-        );
-        assert_eq!(
-            notification_reads_declaration(None, Some(Path::new("/run/notify/sink.sock")), false),
-            declared("/run/notify/sink.sock")
-        );
-        assert_eq!(
-            notification_reads_declaration(None, None, false),
-            Vec::new()
-        );
-        // A recorder nested in an enclosing capture reads that capture's
-        // socket, which the enclosing recorder declared or not.
-        assert_eq!(
-            notification_reads_declaration(Some("/run/notify/events.sock"), None, true),
-            Vec::new()
-        );
-    }
-}
-
 /// The recorder's notification sink (`specs/LLM-Request-Capture.md` § "The
 /// notification sink"): a listener the recorder binds in an endpoint
 /// directory of its own session and exports as
@@ -954,7 +847,14 @@ async fn forward_captured_request(
         // relay's records, for the recording and the daemon.
         Ok(Request::TrafficSourceRecords(data)) => {
             match traffic_source_event_from_wire(&data, session_id) {
-                Some(event) => (event, "a traffic-source record"),
+                Some(event) => {
+                    // NI-AREQ3: the remote proxy's records of login refusals
+                    // it passed on, for the state feed's next tick.
+                    for at_ms in login_rejections_of(&event) {
+                        feed.note_login_rejected(at_ms);
+                    }
+                    (event, "a traffic-source record")
+                }
                 None => return ControlFlow::Continue(()),
             }
         }
@@ -981,6 +881,15 @@ async fn forward_captured_request(
             session_event_from_overload_hold(&data),
             "an overload hand-off",
         ),
+        // NI-AREQ3: the proxy passed the provider's refusal of the agent's
+        // login on; the state feed's next tick applies it to the activity.
+        Ok(Request::LoginRejected(data)) => {
+            let event = session_event_from_login_rejected(&data);
+            if let Some(at_ms) = login_rejected_at(&event) {
+                feed.note_login_rejected(at_ms);
+            }
+            (event, "a login refusal")
+        }
         // Expected tool events and the rest belong to the snapshot
         // machinery, which the passthrough recorder does not run.
         Ok(_) => return ControlFlow::Continue(()),
@@ -2665,69 +2574,10 @@ struct RequestCaptureRecord {
     path: String,
 }
 
-fn llm_request_events_from_capture_artifacts(out_dir: &Path) -> Result<Vec<SessionEvent>> {
-    let captures_path = out_dir.join("captures.ndjson");
-    let captures = fs::read_to_string(&captures_path)
-        .with_context(|| format!("read request-capture log {}", captures_path.display()))?;
-    let plaintext_dir = out_dir.join("plaintext");
-    let mut events = Vec::new();
-    let mut encoder = capture_artifact_encoder(out_dir);
-
-    for (idx, line) in captures.lines().enumerate() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let capture: RequestCaptureRecord = serde_json::from_str(line)
-            .with_context(|| format!("parse request-capture record {}", idx + 1))?;
-        let seq = format!("{:04}", idx + 1);
-        let request_body = fs::read(plaintext_dir.join(format!("{seq}.request.body")))
-            .with_context(|| format!("read request body for capture {seq}"))?;
-        let response_body = fs::read(plaintext_dir.join(format!("{seq}.response.body")))
-            .with_context(|| format!("read response body for capture {seq}"))?;
-        if let Some(event) =
-            session_event_from_capture(&capture, &request_body, &response_body, &mut encoder)
-        {
-            events.push(event);
-        }
-    }
-
-    Ok(events)
-}
-
-fn available_llm_request_events_from_capture_artifacts(
-    out_dir: &Path,
-) -> Result<Vec<SessionEvent>> {
-    let captures_path = out_dir.join("captures.ndjson");
-    let captures = fs::read_to_string(&captures_path)
-        .with_context(|| format!("read request-capture log {}", captures_path.display()))?;
-    let plaintext_dir = out_dir.join("plaintext");
-    let mut events = Vec::new();
-    let mut encoder = capture_artifact_encoder(out_dir);
-
-    for (idx, line) in captures.lines().enumerate() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let capture: RequestCaptureRecord = serde_json::from_str(line)
-            .with_context(|| format!("parse request-capture record {}", idx + 1))?;
-        let seq = format!("{:04}", idx + 1);
-        let Ok(request_body) = fs::read(plaintext_dir.join(format!("{seq}.request.body"))) else {
-            continue;
-        };
-        let Ok(response_body) = fs::read(plaintext_dir.join(format!("{seq}.response.body"))) else {
-            continue;
-        };
-        if let Some(event) =
-            session_event_from_capture(&capture, &request_body, &response_body, &mut encoder)
-        {
-            events.push(event);
-        }
-    }
-
-    Ok(events)
-}
+mod capture_artifacts;
+use capture_artifacts::{
+    available_llm_request_events_from_capture_artifacts, llm_request_events_from_capture_artifacts,
+};
 
 fn session_event_from_capture(
     capture: &RequestCaptureRecord,
@@ -4696,6 +4546,56 @@ fn recorded_status_row_facts(
 /// process was started in. `ah_recorder::non_interactive` then applies the
 /// prompt-suppressing defaults to the spawn without re-deciding anything
 /// (`specs/Agent-Anti-Halting.md` § "Proactive Non-Interactive Defaults").
+/// Whether a recorded launch hands its own standard input to the agent
+/// (specs/CLI/direct-launchers.md § "One-shot launches fail fast"; the
+/// operator approved it for non-interactive runs only, 2026-12-10).
+///
+/// Only a **one-shot** launch whose stdin is a pipe or a socket does: the
+/// agent's own one-shot mode reading a stream from its caller, as a warm
+/// one-shot session's `claude -p --input-format stream-json` does. An
+/// interactive launch never does, even from a pipe: it keeps the terminal,
+/// which a viewer, `ah attach` and the WebUI type into. A `--non-interactive`
+/// launch keeps the stdin its adapter gives it, closed or a file holding the
+/// prompt (Claude Code's), because its prompt comes with the launch; a pipe its
+/// caller holds open would also stall an agent that reads stdin to its end
+/// (HL11). A terminal, `/dev/null` or a file is never handed over.
+// The handoff exists on Unix only; elsewhere only the tests call this.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn stdin_is_handed_to_the_agent(
+    one_shot: bool,
+    non_interactive: bool,
+    stdin_is_a_stream: bool,
+) -> bool {
+    one_shot && !non_interactive && stdin_is_a_stream
+}
+
+#[cfg(test)]
+mod stdin_handoff_scope_tests {
+    use super::stdin_is_handed_to_the_agent;
+
+    /// Only a one-shot launch by the agent's own arguments, fed from a pipe
+    /// or a socket, hands its stdin over: never an interactive launch (the
+    /// operator, 2026-12-10), never `--non-interactive` (its closed stdin),
+    /// never a stdin that is not a stream.
+    #[test]
+    fn only_a_one_shot_launch_fed_from_a_stream_hands_its_stdin_over() {
+        assert!(stdin_is_handed_to_the_agent(true, false, true));
+        assert!(
+            !stdin_is_handed_to_the_agent(false, false, true),
+            "an interactive launch from a pipe"
+        );
+        assert!(
+            !stdin_is_handed_to_the_agent(true, true, true),
+            "--non-interactive"
+        );
+        assert!(
+            !stdin_is_handed_to_the_agent(true, false, false),
+            "a terminal, /dev/null or a file"
+        );
+        assert!(!stdin_is_handed_to_the_agent(false, false, false));
+    }
+}
+
 fn recorded_session_non_interactive(explicit: bool) -> bool {
     match ah_recorder::non_interactive::recorded_session_is_non_interactive(explicit) {
         Some(reason) => {
@@ -6133,12 +6033,20 @@ mod upgrade_stop;
 use self::upgrade_stop::*;
 mod terminal_status;
 pub use self::terminal_status::RecorderTerminalStatus;
+mod login_rejected;
+mod notification_reads;
+use notification_reads::notification_reads_declaration;
 mod passthrough_events;
+use login_rejected::{login_rejected_at, login_rejections_of, session_event_from_login_rejected};
+#[cfg(test)]
+mod login_expired_tests;
 use self::passthrough_events::*;
 mod stop_signal_handover;
 pub use self::stop_signal_handover::StopSignalHandover;
 mod hand_over;
+mod memory_shed;
 mod memory_warning;
+use self::memory_shed::request_sheds;
 use self::memory_warning::record_memory_warnings;
 mod passthrough_questions;
 use self::passthrough_questions::{bridge_questions, spawn_question_events};
@@ -9320,6 +9228,10 @@ struct PassthroughFeed {
     /// event through it, as `write_session_event_record` does on the
     /// foreground path.
     overload_resume: ah_recorder::overload_resume::OverloadResumeMonitor,
+    /// When the proxy passed provider login refusals on (NI-AREQ3), not yet
+    /// applied to the session's activity: the state feed's tick drains them
+    /// ([`Self::take_login_rejections`]). Shared by every clone.
+    login_rejections: std::sync::Arc<std::sync::Mutex<Vec<u64>>>,
 }
 
 impl PassthroughFeed {
@@ -9331,7 +9243,26 @@ impl PassthroughFeed {
             sender,
             telemetry,
             overload_resume: Default::default(),
+            login_rejections: Default::default(),
         }
+    }
+
+    /// Note a login refusal the proxy passed on at `at_ms` (NI-AREQ3).
+    fn note_login_rejected(&self, at_ms: u64) {
+        self.login_rejections
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(at_ms);
+    }
+
+    /// The login refusals noted since the last call, as activity signals.
+    fn take_login_rejections(&self) -> Vec<ah_agent_activity::Signal> {
+        std::mem::take(
+            &mut *self.login_rejections.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+        .into_iter()
+        .map(|at_ms| ah_agent_activity::Signal::LoginRejected { at_ms })
+        .collect()
     }
 
     /// Run the feed's overload-resume rule under `config`
@@ -10132,8 +10063,11 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
                         forward_state_feed_events(&hook_feed, hook_events.as_ref(), events).await;
                         break;
                     }
+                    // NI-AREQ3: the login refusals the proxy passed on since
+                    // the last tick, before the clock moves the state on.
+                    let rejections = hook_feed.take_login_rejections();
                     let mut events = apply_to_state_feed(hook_state_feed.as_deref(), &activity, |feed, now_ms| {
-                        feed.tick(now_ms).into_iter().collect()
+                        rejections.into_iter().chain(feed.tick(now_ms)).collect()
                     });
                     events.extend(hook_attribution.take_events());
                     forward_state_feed_events(&hook_feed, hook_events.as_ref(), events).await;
@@ -12284,6 +12218,8 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     let (silence_event_tx, mut silence_event_rx) = mpsc::unbounded_channel::<SessionEvent>();
     // The guard's soft-limit warning is a session fact too (memory_warning.rs).
     let _memory_warning_listener = record_memory_warnings(silence_event_tx.clone());
+    // And what it sheds is the loop's to drop (memory_shed.rs).
+    let (_memory_shedder, shed_requested) = request_sheds("agent-recorder");
     // Authoritative question content the proxy extracted upfront (the earliest
     // signal): the notification listener forwards `QuestionAsked` notifications
     // here, and the main loop hands them to the native-TUI question pipe so it
@@ -12632,6 +12568,11 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                         Ok(ah_core::expected_events_client::ExpectedEventRequest::OverloadHold(data)) => {
                             let _ = llm_request_event_tx.send(session_event_from_overload_hold(&data));
                         }
+                        // NI-AREQ3: the main loop records it and applies it
+                        // to the session's activity.
+                        Ok(ah_core::expected_events_client::ExpectedEventRequest::LoginRejected(data)) => {
+                            let _ = llm_request_event_tx.send(session_event_from_login_rejected(&data));
+                        }
                         Ok(ah_core::expected_events_client::ExpectedEventRequest::SpendSignal(data)) => {
                             if let Some(event) = session_event_from_spend_signal(&data)
                                 .filter(|event| budget_trips.admits(event))
@@ -12881,19 +12822,22 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         }
     };
 
-    // A recorded launch fed from a pipe gives the agent that pipe itself
-    // (specs/CLI/direct-launchers.md § "One-shot launches fail fast"): a
-    // caller such as a warm one-shot session writes its questions there.
-    // portable-pty would close it on the way to the PTY child, so it is
-    // offered on a private socket the supervisor takes it from
-    // (`ah_proc_contain::stdin_handoff`). A `--non-interactive` launch keeps
-    // its closed stdin, and a terminal, `/dev/null` or a file is not handed
-    // over: the agent keeps the terminal as its input, as before.
+    // A one-shot recorded launch fed from a pipe gives the agent that pipe
+    // itself (specs/CLI/direct-launchers.md § "One-shot launches fail
+    // fast"): a caller such as a warm one-shot session writes its questions
+    // there. portable-pty would close it on the way to the PTY child, so it
+    // is offered on a private socket the supervisor takes it from
+    // (`ah_proc_contain::stdin_handoff`). Which launches qualify is
+    // [`stdin_is_handed_to_the_agent`].
     #[cfg(unix)]
-    if !args.non_interactive {
+    {
         use std::os::fd::AsFd as _;
         let stdin = std::io::stdin();
-        if ah_proc_contain::stdin_handoff::is_a_stream_from_a_caller(stdin.as_fd()) {
+        if stdin_is_handed_to_the_agent(
+            args.one_shot_agent.is_some(),
+            args.non_interactive,
+            ah_proc_contain::stdin_handoff::is_a_stream_from_a_caller(stdin.as_fd()),
+        ) {
             let address = ah_proc_contain::stdin_handoff::offer(stdin.as_fd())
                 .context("offer the recorded launch's piped standard input to its agent")?;
             match address.to_str() {
@@ -15328,6 +15272,22 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                     llm_request_events_written = llm_request_events_written.saturating_add(1);
                                 }
                             }
+                            // NI-AREQ3: a login refusal the proxy passed on
+                            // (the local proxy's notice, or a remote proxy's
+                            // record) reaches the session's activity.
+                            let signals: Vec<_> = login_rejections_of(&event)
+                                .into_iter()
+                                .map(|at_ms| ah_agent_activity::Signal::LoginRejected { at_ms })
+                                .collect();
+                            if !signals.is_empty() {
+                                match state_feed.as_mut() {
+                                    Some(feed) => {
+                                        let emitted = feed.step(&mut activity, |_, _| signals);
+                                        emit_state_feed_events(&session, &mut agent_event_idx, &mut daemon_client, emitted);
+                                    }
+                                    None => signals.into_iter().for_each(|signal| activity.apply(signal)),
+                                }
+                            }
                         }
                     }
                     // LRC-AREQ1: the remote proxy's usage records, as the hub forwards
@@ -16684,6 +16644,23 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                         }
                     }
                     // Process shim-triggered snapshots (CommandEnd from command trace bridge).
+                    // The memory guard shed (memory_shed.rs; PMB-AREQ6 step 2):
+                    // drop the held frame lines the recording holds, and skip
+                    // the snapshots queued for commands that ended.
+                    _ = shed_requested.notified() => {
+                        let frame_lines = recording_terminal_state.borrow_mut().shed_frame_scrollback();
+                        let mut skipped_snapshots = 0usize;
+                        while cmdtrace_snapshot_rx.try_recv().is_ok() {
+                            skipped_snapshots += 1;
+                        }
+                        warn!(
+                            event = "recorder_memory_shed",
+                            frame_lines,
+                            skipped_snapshots,
+                            "the recorder's memory guard shed: dropped held frame lines (the \
+                             recording holds them) and skipped the queued command snapshots"
+                        );
+                    }
                     // Every top-level tool process exit detected by the interpose shim
                     // triggers a filesystem snapshot here, making snapshots agent-agnostic.
                     cmdtrace_req = recv_until_closed(&mut cmdtrace_snapshot_rx, &mut cmdtrace_snapshot_open, "command-trace snapshot") => {
@@ -17277,6 +17254,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             },
             shared_view_banner: None,
             has_native_view: true,
+            recorded_replay: None,
         };
         // Best-effort playback; don't fail the recording if the viewer errors.
         if let Err(err) = run_session_viewer(deps).await {
@@ -21273,9 +21251,17 @@ impl SessionStateFeed {
             ));
         }
         if update.park {
+            // An expired login parks under its own refinement (NI-AREQ3);
+            // every other park the feed emits is a turn end.
+            let kind = match update.park_kind {
+                Some(ah_agent_activity::ParkKind::LoginExpired) => {
+                    ah_rest_api_contract::AwaitingInputKind::LoginExpired
+                }
+                _ => ah_rest_api_contract::AwaitingInputKind::TurnEnded,
+            };
             events.extend(SessionEvent::awaiting_input_pair(
                 "claude-stop-hook",
-                ah_rest_api_contract::AwaitingInputKind::TurnEnded,
+                kind,
                 now_ms,
             ));
         }

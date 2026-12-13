@@ -1,0 +1,84 @@
+#+TITLE: The review overview documents repository-specific reviewers and `ah review launch` as working, and neither exists
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2ca
+  :area: =ah-lib/review-agents/Code-Review-Agents-Overview.md= (symlinked as the spec) § Repository-Specific Review Agents, § Usage; =crates/ah-cli/src/review/mod.rs= (=ReviewCommand=); =crates/ah-extensions/src/role.rs= (=ReviewAgent=)
+  :spec: =specs/Code-Review-Agents/Code-Review-Agents-Overview.md= § Repository-Specific Review Agents
+  :kind: contradiction
+  :severity: medium
+  :source: audit-ah-cra, spec-vs-implementation audit of specs/Code-Review-Agents, 2026-12-10
+  :END:
+
+* Observed
+
+  - =ah review= has no =launch= subcommand. =ReviewCommand=
+    (crates/ah-cli/src/review/mod.rs:166-186@70a2eb2ca) is =Changes=,
+    =Codebase=, =Cleanup=, =CleanupOrphans=, =Merge= and =Milestone=, and
+    crates/ah-cli/tests/review_is_a_workflow.rs:32@70a2eb2ca pins that set.
+  - =[[review_agents]]= entries are parsed into =ReviewAgent=
+    (crates/ah-extensions/src/role.rs:100-126@70a2eb2ca; =model=, =blocking=,
+    =prompt_file=, =trigger= are "carried" only). Nothing under
+    =crates/ah-cli/src/review/= or =ah-lib/loops/= reads them (=git grep -n
+    review_agents -- crates/ah-cli/src/review ah-lib/loops= finds only test
+    names). Only their =extensions= are consumed, by the launcher
+    (crates/ah-cli/src/agent/start_launch_extras.rs:322-349@70a2eb2ca).
+    =validate_reviewers= (crates/ah-cli/src/review/invocation.rs:114-124@70a2eb2ca)
+    refuses any name outside the built-in table, so =--reviewers migrations=
+    fails with "unknown built-in reviewer".
+  - The repository configuration scope is =.agents/config.toml= only
+    (crates/config-core/src/paths.rs:24,45@70a2eb2ca). No =ah.toml= repository
+    file is read.
+  - The gap is already recorded in two sibling specs:
+    specs/Review-Bench/Current-State.md:43-49@70a2eb2ca ("=ah review= does not
+    read the other fields: it neither adds such a role to a run nor honours its
+    =model=") and specs/Code-Review-Agents/Review-Plans.md:53-55,103-105@70a2eb2ca.
+    The Overview carries no gap note.
+  - A related stale line: Overview:139-140 says reviewers are launched "using
+    the direct foreground agent launchers". They are daemon sessions launched
+    through the SDK (mod.rs:19-23@70a2eb2ca) and may be detached (=--detach=,
+    mod.rs:663).
+
+  Severity: medium. A project that follows the documented example gets a
+  reviewer that silently never runs, and the supervisor command it names does
+  not exist.
+
+* Expected
+
+  Code-Review-Agents-Overview.md:182-213@70a2eb2ca presents the feature as
+  current: "Custom agents live in =.agents/reviewers/=", "Register them in
+  =.agents/config.toml= (or =ah.toml=)", and "Custom agents are automatically
+  picked up by the supervisor's =ah review launch= command if configured".
+
+  Proposed: the Overview should match the sibling specs. Mark
+  § Repository-Specific Review Agents as not implemented. Link
+  Review-Plans.md, which plans honouring these entries. Drop "(or =ah.toml=)"
+  and the =ah review launch= sentence, or replace them with the real entry
+  point once it exists. Update the launcher sentence at :139-140. Separately,
+  until the entries are honoured, =ah config= could warn when a
+  =[[review_agents]]= entry sets =prompt_file= or =trigger=, because today they
+  are accepted and ignored.
+
+* Evidence
+
+  Found by reading code at 70a2eb2ca; nothing was run.
+
+  - =git show 70a2eb2ca:crates/ah-cli/src/review/mod.rs | sed -n 166,186p=
+  - =git -C agent-harbor grep -n "review_agents\|prompt_file" -- crates/ah-cli/src/review ah-lib/loops=
+
+* Related
+
+  - specs/Review-Bench/Current-State.md § current state (records the unread fields)
+  - specs/Code-Review-Agents/Review-Plans.md (plans to honour them)
+
+* Confirmation
+
+  Not yet confirmed.
+
+  - Reproduction idea: add the Overview's =migrations= example to
+    =.agents/config.toml=, create =.agents/reviewers/migrations.md=, change a
+    file under =migrations/=, run =ah review changes --dry-run= and observe
+    that no =migrations= reviewer is planned. =ah review launch= gives a clap
+    "unrecognized subcommand" error.

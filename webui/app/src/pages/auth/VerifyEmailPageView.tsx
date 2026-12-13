@@ -9,6 +9,7 @@
 import { onMount, type JSX } from 'solid-js';
 import { VerifyEmailView } from '@agent-harbor/webui-shared/components/sign-in/index';
 
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 import { PlatformOnly } from '../../components/platform/PlatformOnly';
 import type { VerifyEmailPageVM } from './verify-email-page-vm';
 
@@ -19,7 +20,7 @@ function Content(props: { vm: VerifyEmailPageVM }): JSX.Element {
 
 export function VerifyEmailPageView(props: { vm: VerifyEmailPageVM }): JSX.Element {
   return (
-    <PlatformOnly feature="auth" featureLabel="Authentication">
+    <PlatformOnly feature="auth" featureLabel={format(t`Authentication`)}>
       <Content vm={props.vm} />
     </PlatformOnly>
   );

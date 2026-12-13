@@ -44,7 +44,7 @@
 
 ** PHN-S1: The specs: Phone-PWA.md, and the rough-note mode
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on:
    :complexity: medium
    :END:
@@ -55,12 +55,12 @@
     - [x] Voice-Dictation-Intents.md § Distilling Notes, the rough-note clauses and the measurement
     - [x] Voice-Transcription.md: note drafts reuse the collection's directory modes and redaction
     - [x] REST-Service/API.md: the notes endpoints; Glossary.md: Rough Note
-    - [ ] The distil step agreed by Manager-Agent.md's owner (requested through voice-mgr 2026-11-27); that spec is not edited here
+    - [x] The distil step agreed by Manager-Agent.md's owner (requested through voice-mgr 2026-11-27); that spec is not edited here (Manager-Agent.md § Distilling voice notes, approved 2026-12-04 by ZK)
 
 *** Verification
     - test_name: phn_s1_specs_lint
       description: ah lint passes on every changed spec and on this plan; every changed paragraph carries its approval line naming the operator
-      status: pending
+      status: passing (2026-12-11: ah lint passes on this plan, and markdownlint, the specs' lint, in each commit hook; no unapproved text of this milestone is left in Phone-PWA.md (the proposed home-network line of 2026-12-11 is PHN-O1's), Communication-Channels.md § Rough Notes, Voice-Dictation-Intents.md § Distilling Notes, the API notes routes, the Glossary or Voice-Transcription.md, the origin list's approval recorded 2026-12-11)
 
 ** PHN-O1: The hub's stable HTTPS origin (operator and infra)
    :PROPERTIES:
@@ -71,12 +71,13 @@
 
 *** Deliverables
     - [x] The operator's choice of origin: B, with A as the stopgap (2026-11-27)
-    - [ ] The host name for B and whether phones get NetBird (the operator)
+    - [x] Whether phones get NetBird: no; a phone reaches a self-hosted hub on its home network only (the operator, 2026-12-11; Phone-PWA.md § The Origin)
+    - [ ] The host name for B (the operator)
     - [ ] The name, its DNS record and its certificate issued and renewed by infra, with no code here
 
 *** Verification
     - test_name: phn_o1_origin_trusted_on_phones
-      description: The chosen origin loads with a certificate the stock Chrome on the Android phone and Safari on the iPhone trust, on the home Wi-Fi and over the overlay network away from it, with no user-installed root
+      description: The chosen origin loads with a certificate the stock Chrome on the Android phone and Safari on the iPhone trust, on the home Wi-Fi, with no user-installed root
       status: pending
 
 ** PHN-M1: The installable shell

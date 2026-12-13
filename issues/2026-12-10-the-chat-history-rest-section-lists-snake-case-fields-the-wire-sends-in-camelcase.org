@@ -1,0 +1,45 @@
+#+TITLE: Encrypted-Chat-History-Database §7.1 lists snake_case response fields, but the wire uses camelCase and different detail fields
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3f2dea326c
+  :area: specs/Encrypted-Chat-History-Database.md, crates/ah-rest-server/src/handlers/chat_history.rs
+  :kind: stale
+  :severity: low
+  :source: audit-ah-top-3, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =ChatHistorySessionItem= and the detail response use
+  =rename_all = "camelCase"=
+  (=crates/ah-rest-server/src/handlers/chat_history.rs:56-150@3f2dea326c=),
+  and the detail returns =turns=, =title=, ... rather than =summary= /
+  =payload.turns=. §7.1 lists =session_id=, =session_kind=,
+  =profile_name=, ...
+  (=specs/Encrypted-Chat-History-Database.md:1540@3f2dea326c=, =:1547=).
+
+* Expected
+
+  §7.1 documents the fields the server sends.
+
+* Evidence
+
+  Found by reading code at 3f2dea326c; nothing was run.
+
+  Read only.
+
+* Related
+
+  - =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=, finding ECHD-11.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  No program run can demonstrate this: it is documentation text the code
+  has moved past. It is confirmed by an independent reader re-checking the
+  quotes in * Observed against the cited code at the current tip, and
+  closed by the edit to the document.

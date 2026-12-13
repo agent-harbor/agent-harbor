@@ -301,3 +301,22 @@ describe('laterUntil', () => {
     expect(morning.getTime()).toBeGreaterThan(now.getTime());
   });
 });
+
+describe('Show on… (WCALL-AREQ9)', () => {
+  it('opens a call shown on this surface, and ignores one shown on another', async () => {
+    const f = fake();
+    await createRoot(async dispose => {
+      const shown: string[] = [];
+      const vm = createRingsVM(f.services, {
+        onDisplay: call => shown.push(`${call.callId} ${call.title}`),
+      });
+      f.emit({ event: 'display', callId: 'call-9', title: 'A force-push to dev', surface: 'tv-1' });
+      f.emit({ event: 'display', callId: 'call-7', title: 'The release', surface: 'tab-a' });
+      await flush();
+      expect(shown).toEqual(['call-7 The release']);
+      expect(vm.shown()).toEqual([]);
+      vm.dispose();
+      dispose();
+    });
+  });
+});

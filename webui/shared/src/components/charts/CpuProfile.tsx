@@ -41,9 +41,11 @@ import {
   MAX_LENGTH,
   cpuDemand,
   profileLine,
+  type CpuDemand,
   type ExecutorCpu,
   type ProfileLine,
 } from '../../lib/fleet-summary/cpu-profile.js';
+import { format, t, tn } from '../../l10n';
 
 export interface CpuProfileProps {
   executors: readonly ExecutorCpu[] | null;
@@ -68,9 +70,49 @@ export interface CpuProfileProps {
   testId?: string;
 }
 
+type CpuDemandSource = CpuDemand['source'];
+
 const pct = (v: number) => `${Math.round(v * 100)}%`;
 const TABLE_ROWS = 50;
 const fmt = (n: number) => (Number.isInteger(n) ? String(n) : n.toFixed(1));
+
+/** A machine's state "overloaded", in a CPU chart's readout and table (CpuProfile, CpuBars). */
+export const overloadedLabel = () => format(t({ ctx: 'machine state' })`overloaded`);
+/** The "State" column of a CPU chart's hidden table (CpuProfile, CpuBars). */
+export const stateHeaderLabel = () => format(t({ ctx: 'column header' })`State`);
+
+/**
+ * The pressure part of a readout row: `+12% waiting` for PSI, else the
+ * pressure's source (`load`, `steal`), which the English shows as its key.
+ */
+function pressureLabel(pressure: string, source: CpuDemandSource): string {
+  switch (source) {
+    case 'psi':
+      return format(
+        t({
+          comment: 'pressure: a percentage of CPU demand the cores could not serve (PSI)',
+        })`+${pressure} waiting`,
+      );
+    case 'load':
+      return format(
+        t({
+          comment: 'pressure: a percentage of CPU demand above the cores, from the load average',
+        })`+${pressure} load`,
+      );
+    case 'steal':
+      return format(
+        t({
+          comment: 'pressure: a percentage of CPU time the hypervisor stole',
+        })`+${pressure} steal`,
+      );
+    case 'none':
+      return format(
+        t({
+          comment: 'pressure: a percentage of CPU demand with no known source',
+        })`+${pressure} none`,
+      );
+  }
+}
 
 export function CpuProfile(props: CpuProfileProps): JSX.Element {
   let host: HTMLDivElement | undefined;
@@ -306,8 +348,21 @@ export function CpuProfile(props: CpuProfileProps): JSX.Element {
           >
             <Show when={r().detail.length > 1}>
               <div class="text-secondary">
-                {r().detail.length} machines, mean{' '}
-                {fmt(Math.round(r().point.length * target() * 100))}% of capacity
+                {(() => {
+                  const count = r().detail.length;
+                  const mean = fmt(Math.round(r().point.length * target() * 100));
+                  return format(
+                    tn(
+                      '{$count} machine, mean {$mean}% of capacity',
+                      '{$count} machines, mean {$mean}% of capacity',
+                      { count, mean },
+                      {
+                        comment:
+                          'count: machines under the pointer; mean: their mean load, a number',
+                      },
+                    ),
+                  );
+                })()}
               </div>
             </Show>
             <For each={r().detail.slice(0, 3)}>
@@ -318,19 +373,28 @@ export function CpuProfile(props: CpuProfileProps): JSX.Element {
                     <Show when={row.d.pressure > 0}>
                       <span class="font-normal text-secondary">
                         {' '}
-                        +{pct(row.d.pressure)} {row.d.source === 'psi' ? 'waiting' : row.d.source}
+                        {pressureLabel(pct(row.d.pressure), row.d.source)}
                       </span>
                     </Show>
                   </span>
                   <span class="font-mono text-secondary">
-                    {row.e.executor}
-                    {row.d.overloaded ? ' · overloaded' : ''}
+                    <span dir="ltr">{row.e.executor}</span>
+                    {row.d.overloaded ? ` · ${overloadedLabel()}` : ''}
                   </span>
                 </div>
               )}
             </For>
             <Show when={r().detail.length > 3}>
-              <div class="text-muted">and {r().detail.length - 3} more</div>
+              <div class="text-muted">
+                {(() => {
+                  const more = String(r().detail.length - 3);
+                  return format(
+                    t({
+                      comment: 'more: how many further machines the readout does not list',
+                    })`and ${more} more`,
+                  );
+                })()}
+              </div>
             </Show>
           </div>
         )}
@@ -340,21 +404,27 @@ export function CpuProfile(props: CpuProfileProps): JSX.Element {
           <caption>{props.label}</caption>
           <thead>
             <tr>
-              <th scope="col">Executor</th>
-              <th scope="col">CPU used</th>
-              <th scope="col">Waiting for CPU</th>
-              <th scope="col">State</th>
+              <th scope="col">{format(t`Executor`)}</th>
+              <th scope="col">{format(t`CPU used`)}</th>
+              <th scope="col">{format(t`Waiting for CPU`)}</th>
+              <th scope="col">{stateHeaderLabel()}</th>
             </tr>
           </thead>
           <tbody>
             <For each={demands().slice(0, TABLE_ROWS)}>
               {row => (
                 <tr>
-                  <th scope="row">{row.e.executor}</th>
+                  <th scope="row" dir="ltr">
+                    {row.e.executor}
+                  </th>
                   <td>{pct(row.d.util)}</td>
                   <td>{pct(row.d.pressure)}</td>
                   <td>
-                    {row.d.overloaded ? 'overloaded' : row.d.underused ? 'under-used' : 'healthy'}
+                    {row.d.overloaded
+                      ? overloadedLabel()
+                      : row.d.underused
+                        ? format(t({ ctx: 'machine state' })`under-used`)
+                        : format(t({ ctx: 'machine state' })`healthy`)}
                   </td>
                 </tr>
               )}

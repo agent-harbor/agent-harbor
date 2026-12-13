@@ -2389,6 +2389,7 @@ async fn test_a_tui_inject_endpoint_claims_for_its_own_reader() {
             reader: TUI_INJECT_READER,
             floors: &TUI_INJECT_FLOORS,
             batch: MAX_EVENTS_PER_INJECTION,
+            backstop: false,
         },
         InjectionRoute::Endpoint(socket.clone()),
     );

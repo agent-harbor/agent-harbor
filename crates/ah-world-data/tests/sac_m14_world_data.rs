@@ -20,8 +20,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use ah_lib_loader::{AhLib, AssetTier};
 use ah_world_data::{
-    ModelTier, PROVIDERS_DIR, ProviderCatalog, RefusalReason, WorldDataLoad, load_provider_catalog,
-    provider_catalog_asset, provider_catalogs,
+    FactDate, ModelTier, PROVIDERS_DIR, ProviderCatalog, RefusalReason, WorldDataLoad,
+    check_provider_catalog_freshness, load_provider_catalog, provider_catalog_asset,
+    provider_catalogs,
 };
 
 /// The providers seeded in the repository's ah-lib.
@@ -164,7 +165,7 @@ fn openai_variant(version: &str, fast: &str) -> String {
             1,
         )
         .replace(
-            "[tiers.fast]\nmodels = [\"gpt-6-luna\"]",
+            "[tiers.fast]\nmodels = [\"gpt-6-luna\", \"gpt-5.6-luna\"]",
             &format!("[tiers.fast]\nmodels = [\"{fast}\"]"),
         )
 }
@@ -361,55 +362,10 @@ fn sac_m14_world_data_unparsable_or_invalid_file_refused() {
     });
 }
 
-/// Replacing the provider catalog in an ah-lib overlay changes the loaded
-/// fast model with no rebuild: one process, one `AhLib`, successive reads.
-///
-/// SAC-M14 deliverable 4 extends this to the resolved fast model of an agent
-/// once the tier resolver reads world data; until then it is checked at the
-/// loader, which is what the resolver will call on every use.
-#[test]
-fn sac_m14_world_data_update_without_release() {
-    TestLog::new("sac_m14_world_data_update_without_release").run(|log| {
-        let chain = Chain::new();
-        let ah_lib = chain.ah_lib();
-
-        let before = load_provider_catalog(&ah_lib, "openai").ok_or("catalog name")?;
-        log.line(format!("before: {}", describe(&before)));
-        let fast = first_tier_model(&before, ModelTier::Fast);
-        ensure(fast.as_deref() == Some("gpt-6-luna"), || {
-            format!("before: {fast:?}")
-        })?;
-
-        write_catalog(
-            &chain.overlay,
-            "openai",
-            &openai_variant("1", "gpt-6.1-terra"),
-        );
-        let after = load_provider_catalog(&ah_lib, "openai").ok_or("catalog name")?;
-        log.line(format!("after overlay: {}", describe(&after)));
-        ensure(
-            after.loaded.as_ref().is_some_and(|file| file.tier == AssetTier::Overlay),
-            || describe(&after),
-        )?;
-        let fast = first_tier_model(&after, ModelTier::Fast);
-        ensure(fast.as_deref() == Some("gpt-6.1-terra"), || {
-            format!("after: {fast:?}")
-        })?;
-
-        write_catalog(&chain.overlay, "openai", &openai_variant("1", "gpt-6-sol"));
-        let replaced = load_provider_catalog(&ah_lib, "openai").ok_or("catalog name")?;
-        log.line(format!(
-            "after replacing the overlay: {}",
-            describe(&replaced)
-        ));
-        let fast = first_tier_model(&replaced, ModelTier::Fast);
-        ensure(fast.as_deref() == Some("gpt-6-sol"), || {
-            format!("replaced: {fast:?}")
-        })?;
-        ensure(replaced.refusals.is_empty(), || describe(&replaced))?;
-        Ok(())
-    });
-}
+// `sac_m14_world_data_update_without_release` (replacing the overlay catalog
+// changes the loaded and the resolved fast model in one process) is in
+// `crates/ah-agents/tests/agent_config_sac_m14.rs`, beside the tier resolver
+// it exercises.
 
 /// The seeded catalogs parse, both from the repository's `ah-lib/` and from
 /// the copy embedded in the binary (the bottom of the chain); every tier model
@@ -498,6 +454,99 @@ fn sac_m14_shipped_provider_catalogs_are_valid() {
         ensure(hydrogen.as_deref() == Some("gemini-4-hydrogen"), || {
             format!("gemini-4-hydrogen-low names {hydrogen:?}")
         })?;
+        Ok(())
+    });
+}
+
+/// The freshness check (`specs/ah-lib/ah-lib-overview.md` § 5, "Each catalog
+/// states its refresh interval"): a catalog holding a fact older than its
+/// `refresh-interval-days` on the given day is reported with each stale
+/// fact; a fresh one is not; and the stale catalog stays the one the loader
+/// returns. The day is passed in, so the result does not depend on the
+/// clock.
+#[test]
+fn sac_m14_world_data_freshness_reports_stale_catalog() {
+    TestLog::new("sac_m14_world_data_freshness_reports_stale_catalog").run(|log| {
+        let date = |text: &str| FactDate::parse(text).ok_or_else(|| format!("{text} is a date"));
+        let chain = Chain::new();
+        let ah_lib = chain.ah_lib();
+
+        // The shipped catalogs are dated 2026-12-08 and 2026-12-09 with a
+        // 30-day interval: 30 days on is not older than the interval.
+        let fresh = check_provider_catalog_freshness(&ah_lib, date("2027-01-07")?);
+        log.line(format!("2027-01-07: {fresh:#?}"));
+        ensure(fresh.is_empty(), || {
+            format!("nothing is stale yet: {fresh:?}")
+        })?;
+
+        // A day later the facts of 2026-12-08 are 31 days old; those of
+        // 2026-12-09 are not.
+        let stale = check_provider_catalog_freshness(&ah_lib, date("2027-01-08")?);
+        let lines: Vec<String> = stale.iter().map(ToString::to_string).collect();
+        log.line(format!("2027-01-08: {lines:#?}"));
+        let assets: Vec<&str> = stale.iter().map(|catalog| catalog.asset.as_str()).collect();
+        ensure(
+            assets
+                == [
+                    "world-data/providers/anthropic.toml",
+                    "world-data/providers/google.toml",
+                    "world-data/providers/openai.toml",
+                ],
+            || format!("every shipped catalog has a 2026-12-08 fact: {assets:?}"),
+        )?;
+        let openai = &stale[2];
+        let labels: Vec<&str> = openai.stale.iter().map(|fact| fact.label.as_str()).collect();
+        ensure(
+            openai.copy.starts_with("base copy, ")
+                && openai.stale.iter().all(|fact| fact.age_days == 31)
+                && labels.contains(&"model gpt-6-luna")
+                && labels.contains(&"tier strongest")
+                && !labels.contains(&"model gpt-5.6-luna")
+                && !labels.contains(&"tier fast")
+                && !labels.contains(&"tier balanced"),
+            || format!("openai's stale facts are those of 2026-12-08: {openai:?}"),
+        )?;
+
+        // An overlay catalog whose facts were last checked on 2026-10-01 is
+        // stale on 2026-12-10; the base's and the embedded catalogs are not.
+        write_catalog(
+            &chain.overlay,
+            "anthropic",
+            &shipped_catalog("anthropic").replace("as-of = 2026-12-08", "as-of = 2026-10-01"),
+        );
+        let stale = check_provider_catalog_freshness(&ah_lib, date("2026-12-10")?);
+        let lines: Vec<String> = stale.iter().map(ToString::to_string).collect();
+        log.line(format!("2026-12-10 with a stale overlay: {lines:#?}"));
+        let load = load_provider_catalog(&ah_lib, "anthropic").ok_or("a catalog name")?;
+        log.line(describe(&load));
+        let location = load.loaded.as_ref().map(|file| file.location.clone()).unwrap_or_default();
+        let prefix = format!(
+            "ah-lib://world-data/providers/anthropic.toml (overlay copy, {location}): 11 facts \
+             older than its refresh interval of 30 days on 2026-12-10: model claude-haiku-5-5 as \
+             of 2026-10-01 (70 days), "
+        );
+        ensure(
+            lines.len() == 1
+                && lines[0].starts_with(&prefix)
+                && lines[0]
+                    .ends_with("tier strongest as of 2026-10-01 (70 days); the data stays in use"),
+            || format!("one line for the stale overlay, starting {prefix:?}: {lines:?}"),
+        )?;
+
+        // Reported, not refused: the loader still returns the stale copy.
+        let in_effect = load.loaded.as_ref().ok_or("the stale copy is loaded")?;
+        ensure(
+            in_effect.tier == AssetTier::Overlay
+                && load.refusals.is_empty()
+                && first_tier_model(&load, ModelTier::Fast).as_deref() == Some("haiku")
+                && in_effect
+                    .data
+                    .tier(ModelTier::Fast)
+                    .map(|tier| tier.fact.as_of.to_string())
+                    .as_deref()
+                    == Some("2026-10-01"),
+            || format!("the stale overlay stays in use: {}", describe(&load)),
+        )?;
         Ok(())
     });
 }

@@ -12,6 +12,8 @@
 
 import { createSignal, onCleanup, type Accessor } from 'solid-js';
 
+import { format, tn } from '@agent-harbor/webui-shared/l10n';
+
 import {
   createNoteCapture,
   type NoteCaptureDeps,
@@ -76,8 +78,14 @@ export function formatElapsed(ms: number): string {
  */
 export function waitingWarning(waiting: number, persisted: boolean): string | null {
   if (persisted || waiting === 0) return null;
-  const notes = waiting === 1 ? '1 note is' : `${waiting} notes are`;
-  return `${notes} waiting to upload. They may be lost if the phone runs low on storage.`;
+  const count = waiting;
+  return format(
+    tn(
+      '{$count} note is waiting to upload. It may be lost if the phone runs low on storage.',
+      '{$count} notes are waiting to upload. They may be lost if the phone runs low on storage.',
+      { count },
+    ),
+  );
 }
 
 /** The note's surface for the page's `source` (Communication-Channels § Rough Notes). */

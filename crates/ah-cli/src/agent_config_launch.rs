@@ -336,6 +336,11 @@ pub struct LaunchFacts<'a> {
     /// ([`report_headless_command_prompt`]). `None` for an interactive
     /// launch, a continuation and a launch without a prompt.
     pub headless_launch_prompt: Option<&'a str>,
+    /// The ah-lib overlay chain the task's trusted layers select: the model
+    /// tiers read ah-lib's world data through it
+    /// (`specs/Shared-Agent-Configuration/Session-Settings.md` § Model and
+    /// reasoning effort).
+    pub world_data: ah_lib_loader::AhLib,
 }
 
 /// Shared Agent Configuration for one launch: plan, report, refuse a launch
@@ -381,6 +386,7 @@ pub async fn apply_to_launch(
         // A flag only one launch mode takes (`mcode exec --max-steps`) is
         // reported unsupported in the other; the value never changes.
         non_interactive: Some(config.output_config.non_interactive || !config.interactive),
+        world_data: Some(facts.world_data.clone()),
     };
     let mut planned = plan_launch(
         facts.layers,
@@ -650,6 +656,10 @@ impl start::AgentStartArgs {
                 headless_launch_prompt: self.prompt.as_deref().filter(|_| {
                     self.launch_is_one_shot(agent_software) && self.composes_first_turn()
                 }),
+                world_data: crate::extensions_resolve::builtin_ah_lib(
+                    &config_result.resolved_json,
+                    &config_result.provenance,
+                ),
             },
             config,
         )
@@ -818,8 +828,15 @@ impl PreviewArgs {
             &context,
             SessionPolicy::from_env(),
             db.as_ref(),
-            // A preview names no model and is not an ACP launch.
-            &ah_agents::agent_config::LaunchFacts::default(),
+            // A preview names no model and is not an ACP launch; its model
+            // tiers read the world data of the chain its layers select.
+            &ah_agents::agent_config::LaunchFacts {
+                world_data: Some(crate::extensions_resolve::builtin_ah_lib(
+                    &config.resolved_json,
+                    &config.provenance,
+                )),
+                ..Default::default()
+            },
             &hook_runtime(&config),
         )
         .await

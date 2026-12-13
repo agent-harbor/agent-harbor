@@ -336,6 +336,37 @@ pub struct ConversationTurn {
     pub fork_session_id: Option<String>,
 }
 
+/// What a session that serves a conversation does for it
+/// (`specs/REST-Service/API.md` § `GET /manager/conversations/{id}/events`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum LineageRole {
+    /// It answers the operator's turn.
+    Reply,
+    /// It distills the operator's turn (`FM-AREQ28`).
+    Distill,
+}
+
+/// One routing decision of a conversation: which session serves which turn,
+/// and whether that session was kept from the turn before or is new
+/// (`specs/Manager-Agent.md` § Manager Conversations, "A conversation is a
+/// session"; the `lineage` frame of the conversation's event stream).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationLineage {
+    pub session_id: String,
+    pub role: LineageRole,
+    /// The turn it serves: the operator's turn it answers, or, for a
+    /// conversation the Manager opened, its opening turn.
+    pub for_turn: u64,
+    /// The turn router kept the session that served the turn before
+    /// (stickiness, `FM-AREQ27`), rather than starting a fresh fork.
+    pub reused: bool,
+    pub at: DateTime<Utc>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]

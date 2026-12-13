@@ -1,0 +1,44 @@
+#+TITLE: Cursor-CLI.md's output-mode mapping contradicts itself and the Cursor CLI launcher
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading in a spec-vs-implementation audit; not measured)
+  :area: crates/ah-agents/src/cursor.rs (`CursorAgent::prepare_launch`, output flags); specs/3rd-Party-Agents/Cursor-CLI.md
+  :spec: specs/3rd-Party-Agents/Cursor-CLI.md § Task start-up commands ("Machine-readable output"), § Agent Harbor Output Options Mapping
+  :severity: low -- documented mapping is inconsistent; actual output for non-interactive text depends on cursor-agent's default, which the spec states two ways
+  :END:
+
+* Observed
+
+  `prepare_launch` adds `--print --trust` when the format is BasicText, when
+  `output_config.non_interactive` is set, or when `config.interactive` is false (crates/ah-agents/src/cursor.rs:772-778@0abed1535a). It
+  adds `--output-format json|stream-json` for Json/StreamJson in every mode,
+  including the interactive TUI, and no `--output-format` for Text/BasicText
+  (:896-908).
+
+* Expected
+
+  The spec states, in specs/3rd-Party-Agents/Cursor-CLI.md@0abed1535a:
+  - :83-84 "`--output-format text | json | stream-json` (default: stream-json)"
+    and "Works only with `--print` mode";
+  - :437-438 AH `text` is "(default)" Full TUI, `basic-text` is `-p`;
+  - :466-474 the "Supported Combinations" table gives `--output-format json` and
+    `stream-json` for animated and basic TUI styles without `-p` (contradicts
+    :84), and `-p --output-format text` for non-interactive text (the launcher
+    does not pass `--output-format text`, so with the :83 default it would get
+    stream-json);
+  - :481 "In `basic` mode, Agent Harbor stays running for follow-up prompts",
+    while :438 maps basic-text to `-p`, which :455 says "Exits after completing
+    the response".
+
+* Evidence
+
+  Code reading. Check against `cursor-agent --help` for the real default; then
+  either pass `--output-format text` with `--print` for Text/BasicText, or fix
+  :83. Correct the table rows that use `--output-format` without `-p`, and :481.
+
+* Related
+
+  - specs/3rd-Party-Agents/Cursor-CLI.md:39-43 (print mode example)

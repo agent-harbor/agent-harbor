@@ -148,6 +148,24 @@ pub(crate) async fn request_is_permission_gate(
     }))
 }
 
+/// Whether `session_id` is held on `request`: a question it parked on and has
+/// not resumed from. A feedback request it is not held on is async: it sent
+/// the request and kept working, and its answer is the `feedback` category's
+/// act, not the `questions` one (`specs/Manager-Agent.md` § The evaluation
+/// scheduler, q7).
+pub(crate) async fn request_is_held(
+    state: &AppState,
+    session_id: &str,
+    request: &str,
+) -> ServerResult<bool> {
+    let events = state.session_store.get_session_events(session_id).await.map_err(|error| {
+        ServerError::Internal(format!(
+            "read the events of session {session_id}: {error:#}"
+        ))
+    })?;
+    Ok(held_question(&events, request).is_some())
+}
+
 /// Handler: `POST /api/v1/sessions/{id}/feedback/{request}/respond`.
 pub async fn respond_to_session_question(
     Extension(tenant_ctx): Extension<TenantContext>,

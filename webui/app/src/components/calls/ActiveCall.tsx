@@ -19,12 +19,16 @@
 import { createEffect, createSignal, onCleanup, Show, type JSX } from 'solid-js';
 import { Portal } from 'solid-js/web';
 
-import { createCallVM } from '../../lib/voice/calls/call';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
+
+import { createCallVM, type CallVM } from '../../lib/voice/calls/call';
 import type { AnsweredCallServices } from '../../lib/voice/calls/answered';
 import type { CallMedia } from '../../lib/voice/calls/media';
 import { createCallActivation } from '../../lib/voice/calls/activation';
 import type { AnsweredCall } from '../../lib/voice/calls/rings';
 import { CallBar, CallPanel, type CallMicrophoneState } from './CallPanel';
+import { LargeScreenCall } from './large-screen/LargeScreenCall';
+import { isBackKey, moveFocusByArrow } from '~/lib/voice/calls/keys';
 
 export interface ActiveCallProps {
   answered: AnsweredCall;
@@ -45,6 +49,12 @@ export interface ActiveCallProps {
   panelPlace?: (() => HTMLElement | undefined) | undefined;
   /** Whether the panel is open (not collapsed into the bar), so it wants a place. */
   onPanelOpen?: ((open: boolean) => void) | undefined;
+  /** Large-screen mode on this device (WCALL-AREQ9): the call alone, over the page. */
+  largeScreen?: (() => boolean) | undefined;
+  /** In large-screen mode, a ring while the call shows: a banner in the call's flow. */
+  ring?: JSX.Element | undefined;
+  /** The call's ViewModel, shared with the shell's pages; `undefined` once it is gone. */
+  onCallVM?: ((vm: CallVM | undefined) => void) | undefined;
 }
 
 export function ActiveCall(props: ActiveCallProps): JSX.Element {
@@ -66,6 +76,8 @@ export function ActiveCall(props: ActiveCallProps): JSX.Element {
       releaseAnswerMicrophone();
     },
   });
+  props.onCallVM?.(vm);
+  onCleanup(() => props.onCallVM?.(undefined));
   // The call captures from the microphone the answer opened (asked once).
   const media = props.services.startMedia?.(
     answered.callId,
@@ -120,21 +132,21 @@ export function ActiveCall(props: ActiveCallProps): JSX.Element {
         />
       </div>
       <Show when={ended()}>
-        <div class="border-t border-default bg-surface-page p-2 text-right">
+        <div class="border-t border-default bg-surface-page p-2 text-end">
           <button
             type="button"
             class="inline-flex h-8 items-center rounded-md border border-default px-3 text-[13px] font-semibold text-primary focus-ring"
             onClick={() => props.onDismiss()}
             data-testid="active-call-close"
           >
-            Close
+            {format(t({ ctx: 'verb' })`Close`)}
           </button>
         </div>
       </Show>
     </>
   );
 
-  return (
+  const docked = () => (
     <Show
       when={panelOpen()}
       fallback={
@@ -171,7 +183,7 @@ export function ActiveCall(props: ActiveCallProps): JSX.Element {
         keyed
         fallback={
           <aside
-            class="fixed bottom-0 right-0 z-40 flex w-[380px] max-w-full flex-col border-l border-default shadow-lg"
+            class="fixed bottom-0 end-0 z-40 flex w-[380px] max-w-full flex-col border-s border-default shadow-lg"
             style={{ top: 'calc(max(var(--window-titlebar-height, 0px), 2.75rem))' }}
             data-testid="active-call-panel"
             data-placement="overlay"
@@ -185,7 +197,7 @@ export function ActiveCall(props: ActiveCallProps): JSX.Element {
           <Portal mount={place} ref={el => (el.style.display = 'contents')}>
             <section
               class="flex min-h-0 flex-1 flex-col"
-              aria-label="Call"
+              aria-label={format(t({ ctx: 'noun' })`Call`)}
               data-testid="active-call-panel"
               data-placement="sidebar"
             >
@@ -194,6 +206,57 @@ export function ActiveCall(props: ActiveCallProps): JSX.Element {
           </Portal>
         )}
       </Show>
+    </Show>
+  );
+  // Large-screen mode shows the call alone, over the page: no panel, no bar.
+  // Back from the call leaves it for the docked call (WCALL-AREQ9); the
+  // device's setting stays on for the next call.
+  const [leftLarge, setLeftLarge] = createSignal(false);
+  const large = () => props.largeScreen?.() === true && !leftLarge();
+  let overlay: HTMLDivElement | undefined;
+  // In large-screen mode the page always has the focus (WCALL-AREQ10): the
+  // overlay holds it until one of its controls takes it, and takes it back
+  // when it falls to the page, so the remote's keys always reach the call.
+  const holdFocus = () =>
+    queueMicrotask(() => {
+      if (!overlay || !large()) return;
+      const active = document.activeElement;
+      if (!active || active === document.body) overlay.focus();
+    });
+  createEffect(() => {
+    if (large()) holdFocus();
+  });
+  return (
+    <Show when={large()} fallback={docked()}>
+      <div
+        ref={overlay}
+        class="fixed inset-0 z-[60] overflow-auto bg-surface-page"
+        tabIndex={-1}
+        onFocusOut={holdFocus}
+        // The arrows always move the focus here (WCALL-AREQ10); Back leaves the
+        // mode, after an open editor has handled it, and never hangs up.
+        onKeyDown={event => {
+          if (moveFocusByArrow(event, event.currentTarget)) return;
+          if (event.defaultPrevented || !isBackKey(event)) return;
+          event.preventDefault();
+          setLeftLarge(true);
+        }}
+        data-testid="active-call-large"
+      >
+        <LargeScreenCall vm={vm} microphone={microphone()} ring={props.ring} />
+        <Show when={ended()}>
+          <div class="flex justify-center pb-[5vh]" data-display="large">
+            <button
+              type="button"
+              class="inline-flex min-h-[3.75vw] items-center rounded-lg border-[0.2vw] border-border-interactive bg-surface-page px-[1.5vw] text-[1.667vw] font-semibold text-primary focus-ring"
+              onClick={() => props.onDismiss()}
+              data-testid="active-call-large-close"
+            >
+              {format(t({ ctx: 'verb' })`Close`)}
+            </button>
+          </div>
+        </Show>
+      </div>
     </Show>
   );
 }

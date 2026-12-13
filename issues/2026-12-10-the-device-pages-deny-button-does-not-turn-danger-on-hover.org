@@ -1,0 +1,32 @@
+#+TITLE: The device page's Deny button does not turn danger on hover
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/shared/src/components/sign-in/DeviceVerificationView.tsx= (=DeviceVerificationView=)
+  :spec: =specs/Design-System/WebUI/auth.md= AUTH-33, § 2.4 Device verification
+  :severity: low -- a hover cue on a consequential choice is missing
+  :END:
+
+* Observed
+
+  Deny is =class="btn btn-secondary h-10 flex-1"= (webui/shared/src/components/sign-in/DeviceVerificationView.tsx:147-154@0abed1535a).
+  =.btn-secondary:not(:disabled):hover= only sets =background-color: var(--surface-hover)= (webui/app/src/app.css:2568-2570@0abed1535a); nothing adds a danger tone.
+
+* Expected
+
+  specs/Design-System/WebUI/auth.md:140@0abed1535a (AUTH-33): "Deny (secondary, turns danger on hover, SET-20) and Approve (primary) side by side".
+
+* Evidence
+
+  Read of the View and app.css =.btn-secondary= rules. Inferred from code reading.
+
+* Reproduction / test idea
+
+  Add =hover:border-status-error hover:text-status-error= (or a shared =btn-secondary-danger= variant) and assert the class in a vitest snapshot.
+
+* Related
+
+  SET-20.

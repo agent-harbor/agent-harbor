@@ -1,0 +1,57 @@
+#+TITLE: Scenario-Format calls top-level agentToolUse legacy while requiring it, and its examples use shapes the loader refuses
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-scenario-format/src/model.rs (TimelineEvent, UserInputEntry)
+  :spec: =specs/Scenario-Format.md= "Tool Execution Details (toolExecution)", "LLM Response Events (llmResponse)", "Top-Level Schema (high level)", "Simulation Mode"
+  :severity: low
+  :kind: contradiction
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+  The loader accepts top-level =agentToolUse= and =agentEdits= timeline items
+  (=TimelineEvent::AgentToolUse=, =AgentEdits=,
+  =crates/ah-scenario-format/src/model.rs:1207-1217@421bab188b=), and every
+  real scenario puts tool calls there. It has no variant for top-level
+  =think=, =applyPatch=, =agentActions= or =userActions=, so an item with
+  one of those keys fails the untagged =TimelineEvent= and the file is
+  refused. =UserInputEntry= (=model.rs:2140=) is a struct with
+  required =relativeTime= and =input=, so a =[200, 'text']= pair does not
+  deserialize either.
+
+* Expected
+  The spec says two opposite things:
+  - specs/Scenario-Format.md:422-424@421bab188b: "Scenarios *MUST* place
+    =agentToolUse= events outside =llmResponse= blocks as separate
+    =agentActions= events."
+  - specs/Scenario-Format.md:1226-1227: "Legacy timeline shapes (top-level
+    =think=, =agentToolUse=, =agentEdits=, or =assistant= events ...) are
+    *not supported*."
+  Its examples then use shapes the loader refuses: top-level =think= and
+  =applyPatch= in "Top-Level Schema" (lines 220-242), =agentActions:= and
+  =userActions:= wrappers and =[ms, text]= =userInputs= in "Simulation Mode"
+  (lines 1503-1504, 1541, 1575-1577), and two blocks that are not valid YAML
+  (=rules:= beside a list at line 170, =_meta:= beside list items under
+  =llmResponse= at lines 622-626).
+
+* Evidence
+  Read at agents 421bab188b; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading. The fix is in the spec: drop
+  top-level =agentToolUse=/=agentEdits= from the legacy list and rewrite the
+  examples in the shapes the loader accepts.
+
+* Related
+  None found. Searched issues/ for "legacy timeline", "agentActions".
+
+* Confirmation
+  Not yet confirmed. Paste the "Top-Level Schema" example into a
+  file and call =Scenario::from_file=. Expected per the spec: it loads.
+  Actual (inferred): "data did not match any variant of untagged enum
+  TimelineEvent" at the =think= item. A doc test can extract every YAML
+  example in =specs/Scenario-Format.md= and load each one. Control: a real
+  scenario under =tests/scenarios= with top-level =agentToolUse= loads today.

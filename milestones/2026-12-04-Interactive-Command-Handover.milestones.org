@@ -5,7 +5,8 @@
   :manager: @anti-halting-mgr
   :landing_branch: ask-user
   :current_milestone: ICH1
-  :last_updated: 2026-12-04
+  :last_updated: 2026-12-10
+  :next_steps: ICH1 complete; follow-ups: #723 (a terminal for Claude Code commands), #724 (real-agent tests and the LLM proxy), #726 (AH_HOME not passed to the agent); the WebUI card and relaying to a recorder on another host are not built
   :executive_summary: The Rust half of AAH-AREQ5: an agent (or the fallback) hands a stuck interactive command to a person as an inbox item with a live terminal; the person answers, kills or hands it back, and the agent's monitor reports the outcome.
   :END:
 
@@ -33,39 +34,52 @@
 
 ** ICH1: A stuck interactive command is handed to a person and back
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
 *** Deliverables
-    - [ ] D0 Item shape agreed with =tmux-ah-buttons= (bare-002, fm-mgr): the event(s) the recorder emits when a command is handed to a person, handed back or exits while with a person, and the item fields they carry. Recorded in Inbox-Prioritization.md § Inbox Items and REST-Service/API.md § Inbox.
-    - [ ] D1 =ah agent ask-user <COMMAND_ID> [--session] [--reason] [--json]= (crates/ah-cli/src/agent/background.rs beside =pty-snapshot=, =send-keys=, =kill=): one request to the recorder's control endpoint, returns at once, exit statuses as CLI/server.md says. Rename the heading to =### ah agent ask-user= (=cli_doc_flag_parity=).
-    - [ ] D2 Recorder (=BackgroundProcessManager=, =crates/ah-background-proc=): a command with a person has no auto-termination deadline; hand-back restarts it; a second ask-user on the same command is refused.
-    - [ ] D3 Fallback routing: a prompt matching a secret pattern (=password:=, =passphrase=, =verification code=, =Are you sure you want to continue connecting=, =[sudo] password for=) or the timeout with no agent action makes the item with the reason "The agent did not hand it over" instead of terminating the command.
-    - [ ] D4 =AntiHaltBlock= lists the "ASK THE USER" alternative after =send-keys=, with AAH-AREQ5's wording.
-    - [ ] D5 Monitor event (=ah agent monitor=, the notification channel) when the command exits while with a person, or is handed back: the command id, the exit status (or "handed back"), and the last output, quoted as data.
-    - [ ] D6 REST: =POST /sessions/{id}/commands/{commandId}/keys=, =…/kill=, =…/hand-back=, and the PTY stream reference the WebUI terminal attaches to (use the existing background-PTY stream if one exists; record what you chose in API.md). Keys typed by the person are never written to the session's transcript.
-    - [ ] D7 AAH-AREQ5's "Observed" line filled from a real run (below), the Gap sentence updated.
+    - [x] D0 Item shape agreed with =tmux-ah-buttons= (bare-002, fm-mgr): the event(s) the recorder emits when a command is handed to a person, handed back or exits while with a person, and the item fields they carry. Recorded in Inbox-Prioritization.md § Inbox Items and REST-Service/API.md § Inbox.
+    - [x] D1 =ah agent ask-user <COMMAND_ID> [--session] [--reason] [--json]= (crates/ah-cli/src/agent/background.rs beside =pty-snapshot=, =send-keys=, =kill=): one request to the recorder's control endpoint, returns at once, exit statuses as CLI/server.md says. Rename the heading to =### ah agent ask-user= (=cli_doc_flag_parity=).
+    - [x] D2 Recorder (=BackgroundProcessManager=, =crates/ah-background-proc=): a command with a person has no auto-termination deadline; hand-back restarts it; a second ask-user on the same command is refused.
+    - [x] D3 Fallback routing: a prompt matching a secret pattern (=password:=, =passphrase=, =verification code=, =Are you sure you want to continue connecting=, =[sudo] password for=) or the timeout with no agent action makes the item with the reason "The agent did not hand it over" instead of terminating the command.
+    - [x] D4 =AntiHaltBlock= lists the "ASK THE USER" alternative after =send-keys=, with AAH-AREQ5's wording.
+    - [x] D5 Monitor event (=ah agent monitor=, the notification channel) when the command exits while with a person, or is handed back: the command id, the exit status (or "handed back"), and the last output, quoted as data.
+    - [x] D6 REST: =POST /sessions/{id}/commands/{commandId}/keys=, =…/kill=, =…/hand-back=, and the PTY stream reference the WebUI terminal attaches to (use the existing background-PTY stream if one exists; record what you chose in API.md). Keys typed by the person are never written to the session's transcript.
+    - [x] D7 AAH-AREQ5's "Observed" line filled from a real run (below), the Gap sentence updated.
 
 *** Verification
     Test-first: each test shown failing before its deliverable and passing after.
     - test_name: ask_user_suspends_the_deadline_and_hand_back_restores_it
+      file: crates/ah-background-proc/src/manager.rs
       description: A taken-over interactive command with a short timeout survives past it while with a person; after hand-back it is terminated at the timeout as before. Control: a command not handed over is terminated at the timeout.
-      status: pending
+      status: passing (ah-background-proc 151/151, 2026-12-09)
     - test_name: secret_prompt_or_timeout_routes_to_a_person_instead_of_killing
+      file: crates/ah-background-proc/src/manager.rs
       description: A command printing "[sudo] password for x:" becomes the item with the fallback reason and is not killed; a command with no agent action at the timeout does the same.
-      status: pending
+      status: passing (ah-background-proc 151/151, 2026-12-09)
     - test_name: ask_user_cli_exit_statuses
+      file: crates/ah-cli/tests/background_proc_cli.rs
       description: Unknown id, ambiguous id, ended command, command without a terminal, already with a person — each non-zero with its message; the good case returns at once with the item id under --json.
-      status: pending
+      status: passing (background_proc_cli 6/6, 2026-12-09)
     - test_name: anti_halt_block_offers_ask_the_user
+      file: crates/ah-background-proc/src/block.rs
       description: Golden of the [AH-ANTI-HALT] block for an interactive command, with the ASK THE USER section after send-keys.
-      status: pending
+      status: passing (ah-background-proc 151/151, 2026-12-09)
     - test_name: monitor_reports_exit_or_hand_back
+      file: crates/ah-cli/tests/background_proc_cli.rs
       description: A real =ah agent monitor= subscriber receives one event on exit (status and last output) and one on hand-back.
-      status: pending
+      status: passing (background_proc_cli 6/6, 2026-12-09)
+      falsifying_mutation: Dropping the relay keeper's exit feed (no record_exit) makes the exit event's status assertion fail
     - test_name: rest_keys_kill_hand_back_and_pty_stream
+      file: crates/ah-cli/tests/background_proc_cli.rs
       description: Through the REST server, keys reach the command (it echoes them), kill ends it, hand-back returns it to the agent, and the PTY stream reference attaches and receives output. A password typed through keys does not appear in the session's recorded transcript.
-      status: pending
-    - test_name: real_agent_sudo_handover (end to end)
-      description: A real Claude Code session, under a scenario that runs an interactive command needing a person (a password prompt from a test helper, not real sudo), gets the block, calls ask-user with a reason and ends its turn; the person's keys through REST answer it; the monitor reports exit 0 with the last output.
-      status: pending
+      status: passing (background_proc_cli 6/6, 2026-12-09)
+      vacuity_guard: Each place searched for the password (transcript, recording, monitor queue, PTY stream) is first shown to hold the command's other output
+      negative_control: Keys to a command not with a person are refused with 409 not_with_person and do not reach it; an unknown command id answers 404 command_not_found
+      falsifying_mutation: Three mutations each make the test fail: logging the keys request body (the secrecy assertion), and breaking the routing in the REST route and in the recorder
+    - test_name: python3 scripts/real-agent-sudo-handover.py
+      file: scripts/real-agent-sudo-handover.py
+      description: A real Codex session (its exec_command runs a command on a terminal; Claude Code's Bash tool gives a command no terminal, so a password prompt there fails at once and never reaches a hand-over, see AAH-AREQ5's Gap), under a scenario that runs an interactive command needing a person (a password prompt from a test helper, not real sudo), gets the block, calls ask-user with a reason and ends its turn; the person's keys through REST answer it; the monitor reports exit 0 with the last output. Run outside the test harness, because a test run may not reach the off-host LLM proxy (#724); the in-tree test real_agent_sudo_handover (crates/ah-cli/tests/real_agent_sudo_handover.rs) is gated on AH_TEST_REQUIRE_REAL_AGENTS=1 and cannot run under that guard yet.
+      status: passing (run-5, Codex 0.167.1 exec_command, 2026-12-10; evidence docs/evidence/ich1-d7-real-codex-handover/run-5)
+      vacuity_guard: Every record searched for the password is first shown to hold the run's other traces (536 files scanned)
+      negative_control: With ASK THE USER removed from the block the agent never calls ask-user (docs/evidence/ich1-d7-real-codex-handover/negative-control)

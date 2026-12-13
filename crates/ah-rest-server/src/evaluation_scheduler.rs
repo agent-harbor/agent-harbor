@@ -962,10 +962,14 @@ pub(crate) fn boundary_covers(
         InboxItemKind::BlockedQuestion | InboxItemKind::PermissionGate => {
             boundary.for_gate(Some(gate)).allows(ManagerActionKind::AnswerBlockingQuestion)
         }
+        // An async feedback request, one the session sent and kept working
+        // past, is covered by `feedback` (q7, approved 2026-12-10).
+        InboxItemKind::AsyncFeedback => boundary.allow_async_feedback,
+        // An expired login goes to credential rotation, not to an answer.
         InboxItemKind::LoginRequest
+        | InboxItemKind::LoginExpired
         | InboxItemKind::ApprovalRequest
         | InboxItemKind::BudgetApprovalRequired
-        | InboxItemKind::AsyncFeedback
         // A sudo or egress gate, an AREQ's approval and a terminal handed
         // to a person are a person's decisions, as an approval is.
         | InboxItemKind::SecurityApproval
@@ -1537,7 +1541,10 @@ impl ManagerItemEvaluator {
         };
         // For another server's item the consent is the session's `manager`
         // block as its owner stores it ([`Self::consent`]).
-        let consent = consent.boundary;
+        let consent = match item.kind {
+            InboxItemKind::AsyncFeedback => feedback_answer_boundary(&consent.boundary),
+            _ => consent.boundary,
+        };
         let recent = recent_messages(&subject.events);
         // A session held on its question is waiting on a blocking RPC: any
         // message delivered to it is taken as the reply.
@@ -1562,14 +1569,39 @@ impl ManagerItemEvaluator {
                     recent,
                 )
             }
+            // An async feedback request is a question the Manager answers
+            // as it answers one the session is held on (FM-AREQ55's
+            // auto-answer row), though the session is not held: its answer
+            // goes to the request, not into the session as a reply.
+            InboxItemKind::AsyncFeedback => {
+                // Another server's request is answered by that server's own
+                // scheduler, where the request is held; only a held wait's
+                // decision crosses the substrate.
+                if item.server.is_some() {
+                    return Ok(EvaluationOutcome::Deferred(
+                        "another server's feedback request is answered there".into(),
+                    ));
+                }
+                let Some(request_id) = item.request_id.clone() else {
+                    return Ok(EvaluationOutcome::Deferred(
+                        "the item names no request to answer".into(),
+                    ));
+                };
+                DecisionPoint::parked_on(
+                    QuestionGate::Question,
+                    request_id,
+                    item.question.clone().unwrap_or_default(),
+                    recent,
+                )
+            }
             // An approval is a person's decision (APR-AREQ2): no agent, the
             // Manager included, approves a request an agent raised.
             // A budget approval needs a person's `spend.approve` authority
             // (`specs/Spend-Circuit-Breakers.md` § "Authority Check").
             InboxItemKind::LoginRequest
+            | InboxItemKind::LoginExpired
             | InboxItemKind::ApprovalRequest
             | InboxItemKind::BudgetApprovalRequired
-            | InboxItemKind::AsyncFeedback
             // A sudo or egress gate, an AREQ's approval and a terminal handed
             // to a person are a person's decisions, as an approval is.
             | InboxItemKind::SecurityApproval
@@ -1769,6 +1801,13 @@ impl ManagerItemEvaluator {
                 },
             );
         }
+        // An async feedback request is answered through the request, as an
+        // operator answers it, recorded as the Manager's: the session is not
+        // held, so nothing is delivered into it as a reply, and no resume is
+        // recorded for a session that never paused.
+        if item.kind == InboxItemKind::AsyncFeedback {
+            return Ok(self.answer_feedback(item, action, at).await);
+        }
         // Recorded beside the decisions other servers' schedulers deliver
         // here, so that none of them answers the item again while it is
         // still listed, and so that none is delivering to it now.
@@ -1819,6 +1858,66 @@ impl ManagerItemEvaluator {
         )))
     }
 
+    /// Answer `item`'s async feedback request with the Manager's `action`,
+    /// through the path an operator's answer takes (validated, recorded and
+    /// delivered to the session), recorded as the Manager's (q7). An answer
+    /// the request's type cannot carry faithfully, or one the request
+    /// refuses, leaves the item to the operator.
+    async fn answer_feedback(
+        &self,
+        item: &WaitingItem,
+        action: &ah_manager_agent::decision::ManagerAction,
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> EvaluationOutcome {
+        if action.kind() != ManagerActionKind::AnswerBlockingQuestion {
+            return EvaluationOutcome::Deferred(
+                "an async feedback request takes only an answer".into(),
+            );
+        }
+        let Some(id) = item.request_id.as_deref().and_then(|id| id.parse::<i64>().ok()) else {
+            return EvaluationOutcome::Deferred("the item names no feedback request".into());
+        };
+        let tenant = ah_local_db::TenantContext::default();
+        let record =
+            match ah_local_db::FeedbackRequestStore::for_database(self.state.db.as_ref(), &tenant)
+                .get(ah_local_db::FeedbackRequestId(id))
+                .await
+            {
+                Ok(Some(record)) => record,
+                Ok(None) => return EvaluationOutcome::NotEvaluated("the request is gone".into()),
+                Err(error) => {
+                    return EvaluationOutcome::NotEvaluated(format!(
+                        "the request could not be read: {error}"
+                    ));
+                }
+            };
+        let Some(response) = crate::handlers::feedback::manager_response_for(
+            &record,
+            action.answer.as_deref().unwrap_or_default(),
+        ) else {
+            return EvaluationOutcome::Deferred(
+                "the Manager's answer does not fit the request's type".into(),
+            );
+        };
+        match crate::handlers::feedback::answer_as_manager(
+            &self.state,
+            &record.task_id,
+            id,
+            response,
+        )
+        .await
+        {
+            Ok(_) => {
+                EvaluationOutcome::Delivered(disposition_for(action, at, &self.claimant, None))
+            }
+            // A request answered meanwhile, or one whose answer it refuses,
+            // stays with the operator.
+            Err(error) => EvaluationOutcome::NotEvaluated(format!(
+                "the request refused the Manager's answer: {error}"
+            )),
+        }
+    }
+
     /// What a reframe or a pass-on of `item`, decided at `at`, records on
     /// it. A reframe names the request the server finds reframing the item
     /// (the newest whose `reframes` names it) rather than the one the
@@ -1864,6 +1963,42 @@ impl ManagerItemEvaluator {
                 tracing::warn!(item = %item.id, %error, "evaluation scheduler: could not read the item's reframed question; recording the Manager's");
                 None
             }
+        }
+    }
+}
+
+/// The boundary the Manager decides an async feedback request under (q7):
+/// it may answer it when `feedback` is consented, as a question it is held on
+/// under `questions`, and do nothing else with it. A request the session is
+/// not held on is never a reason to steer, continue or decide for the session.
+fn feedback_answer_boundary(boundary: &ConsentBoundary) -> ConsentBoundary {
+    ConsentBoundary {
+        allow_continue: false,
+        allow_async_feedback: false,
+        allow_answer_blocking: boundary.allow_async_feedback,
+        allow_answer_permission: false,
+        allow_product_decision: false,
+    }
+}
+
+/// Whether `item`'s feedback request is still pending: an operator's answer,
+/// its expiry or its withdrawal ends it, and then nothing is delivered.
+async fn pending_feedback(state: &AppState, item: &WaitingItem) -> bool {
+    let Some(id) = item.request_id.as_deref().and_then(|id| id.parse::<i64>().ok()) else {
+        return false;
+    };
+    let tenant = ah_local_db::TenantContext::default();
+    match ah_local_db::FeedbackRequestStore::for_database(state.db.as_ref(), &tenant)
+        .get(ah_local_db::FeedbackRequestId(id))
+        .await
+    {
+        Ok(Some(record)) => {
+            record.is_pending() && !crate::feedback_channels::is_past_expiry(&record)
+        }
+        Ok(None) => false,
+        Err(error) => {
+            tracing::warn!(item = %item.id, %error, "the feedback request could not be read");
+            false
         }
     }
 }
@@ -1941,6 +2076,11 @@ impl ManagerItemEvaluator {
             return self.still_waiting_on(server, item).await;
         }
         let state = &self.state;
+        // An async feedback request waits while it is pending: the session's
+        // own wait is not what it waits on.
+        if item.kind == InboxItemKind::AsyncFeedback {
+            return pending_feedback(state, item).await;
+        }
         let waiting = state
             .inbox
             .waiting(&item.session_id, || async {
@@ -2764,8 +2904,8 @@ async fn sync(
         if matches!(
             item.kind,
             InboxItemKind::LoginRequest
+                | InboxItemKind::LoginExpired
                 | InboxItemKind::ApprovalRequest
-                | InboxItemKind::AsyncFeedback
                 // A person's decisions, which the Manager never makes.
                 | InboxItemKind::SecurityApproval
                 | InboxItemKind::AreqApproval

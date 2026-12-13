@@ -422,16 +422,10 @@ pub struct ConfigResult {
     pub db_workspace: Option<crate::workspace_db_layer::DbWorkspaceLayer>,
     /// What this resolution merged at [`config_core::Scope::BuiltIn`]: the
     /// built-in Extensions whose declared default enablement it holds, as
-    /// `(name, "ah-lib://extensions/<name> (<tier>)")` in name order, then
-    /// the shipped model tiers as ([`BUILTIN_MODEL_TIERS_DEFAULTS`],
-    /// `"ah-lib://agent-config/model-tiers.toml"`) when loaded. Empty when
-    /// neither contributes. Reported by `ah config --explain`.
+    /// `(name, "ah-lib://extensions/<name> (<tier>)")` in name order. Empty
+    /// when none contributes. Reported by `ah config --explain`.
     pub builtin_defaults: Vec<(String, String)>,
 }
-
-/// The name [`ConfigResult::builtin_defaults`] gives the shipped model-tier
-/// defaults, beside the built-in Extensions' names.
-pub const BUILTIN_MODEL_TIERS_DEFAULTS: &str = "agent-config.model-tiers";
 
 /// The fragment label of the built-in defaults layer.
 const BUILTIN_DEFAULTS_FRAGMENT: &str = "built-in defaults (ah-lib)";
@@ -439,11 +433,12 @@ const BUILTIN_DEFAULTS_FRAGMENT: &str = "built-in defaults (ah-lib)";
 /// The built-in defaults layer for a resolution already made without it
 /// (`specs/Configuration.md` § "Configuration Layers and Precedence", layer
 /// 14): the built-in Extensions' default enablement (`specs/Extensions.md`
-/// §"Built-in Extensions") and the `agent-config.model-tiers` defaults that
-/// ship in ah-lib (`specs/Shared-Agent-Configuration/Session-Settings.md`
-/// § Model and reasoning effort). Both come from the ah-lib chain that
-/// resolution's trusted layers select; an Extension installed in the store
-/// under a built-in's name shadows it.
+/// §"Built-in Extensions"), from the ah-lib chain that resolution's trusted
+/// layers select; an Extension installed in the store under a built-in's
+/// name shadows it. The model tiers are not configuration defaults: an
+/// unconfigured tier comes from ah-lib's world data when it is used
+/// (`specs/Shared-Agent-Configuration/Session-Settings.md` § Model and
+/// reasoning effort).
 fn builtin_defaults_layer(first: &ConfigResult) -> Option<(InjectedLayer, Vec<(String, String)>)> {
     let ah_lib = crate::extensions_resolve::builtin_ah_lib(&first.resolved_json, &first.provenance);
     let catalog = ah_extensions::builtin::BuiltinCatalog::discover(&ah_lib);
@@ -484,18 +479,6 @@ fn builtin_defaults_layer(first: &ConfigResult) -> Option<(InjectedLayer, Vec<(S
             document.extend(extensions);
         }
     }
-    // The asset sets only `agent-config` (its check refuses anything else),
-    // which the Extension document never sets.
-    if let Some(serde_json::Value::Object(tiers)) = builtin_model_tiers(&ah_lib) {
-        document.extend(tiers);
-        contributed.push((
-            BUILTIN_MODEL_TIERS_DEFAULTS.to_string(),
-            format!(
-                "ah-lib://{}",
-                ah_config_types::agent_config::defaults::BUILTIN_MODEL_TIERS_ASSET
-            ),
-        ));
-    }
     if document.is_empty() {
         return None;
     }
@@ -505,32 +488,6 @@ fn builtin_defaults_layer(first: &ConfigResult) -> Option<(InjectedLayer, Vec<(S
         BUILTIN_DEFAULTS_FRAGMENT,
     );
     Some((layer, contributed))
-}
-
-/// The shipped model-tier defaults, as a layer document, from `ah_lib`'s
-/// overlay chain. A base that replaces the built-in ah-lib and lacks the asset
-/// ships none; an asset that fails its check is reported and ships none.
-fn builtin_model_tiers(ah_lib: &ah_lib_loader::AhLib) -> Option<serde_json::Value> {
-    use ah_config_types::agent_config::defaults::{
-        BUILTIN_MODEL_TIERS_ASSET, builtin_model_tiers_document,
-    };
-    let text = match ah_lib.load_path(BUILTIN_MODEL_TIERS_ASSET) {
-        Ok(text) => text,
-        Err(error) => {
-            tracing::debug!(target: "ah::config", "no shipped model tiers: {error}");
-            return None;
-        }
-    };
-    match builtin_model_tiers_document(&text) {
-        Ok(document) => Some(document),
-        Err(problem) => {
-            tracing::warn!(
-                target: "ah::config",
-                "ah-lib://{BUILTIN_MODEL_TIERS_ASSET} is not loaded: {problem}"
-            );
-            None
-        }
-    }
 }
 
 /// The workspace a configuration resolution ran in, and its selected
@@ -1116,6 +1073,15 @@ impl Config {
         &self.tui
     }
 
+    /// The interface language's configuration, as the TUI's localizer takes
+    /// it (specs/Localization.md § Locale negotiation and fallback): the
+    /// `locale` key and the `l10n.dir` directory of the `files` provider.
+    pub fn interface_locale(&self) -> (Option<String>, Option<PathBuf>) {
+        let tui = self.tui();
+        let dir = tui.l10n.as_ref().and_then(|l10n| l10n.dir.as_ref()).map(PathBuf::from);
+        (tui.locale.clone(), dir)
+    }
+
     /// Get Manager Agent configuration (`[manager]` section), if present.
     pub fn manager(&self) -> Option<&ManagerConfig> {
         self.manager.as_ref()
@@ -1363,6 +1329,24 @@ mod tests {
         assert_eq!(config.browser_automation.enabled, Some(true));
         assert_eq!(config.fs_snapshots.provider.as_deref(), Some("auto"));
         assert_eq!(config.logging.level, Some(CliLogLevel::Info));
+    }
+
+    /// The interface language's configuration reaches the TUI's localizer:
+    /// the `locale` key and `l10n.dir` (specs/Localization.md § TUI), unset
+    /// when the configuration has neither.
+    #[test]
+    fn interface_locale_reads_locale_and_l10n_dir() {
+        let config: Config = serde_json::from_value(serde_json::json!({
+            "locale": "de",
+            "l10n": { "dir": "/srv/ah-l10n" }
+        }))
+        .unwrap();
+        assert_eq!(
+            config.interface_locale(),
+            (Some("de".to_string()), Some(PathBuf::from("/srv/ah-l10n")))
+        );
+        let config: Config = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(config.interface_locale(), (None, None));
     }
 
     /// Tests Config subsystem accessor methods return correct values.

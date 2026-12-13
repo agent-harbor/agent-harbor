@@ -1,0 +1,45 @@
+#+TITLE: Switch the landing queue to review-required: the --no-require-review transition expires on 2027-01-08
+
+* Issue
+  :PROPERTIES:
+  :status: open -- due 2027-01-08
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ origin/agents 1aaa8b5bb7 (the landing of the review binding); the gate host's queue unit, restarted from it on 2026-12-11
+  :area: =scripts/land-queue.service= (=ExecStart=, =--no-require-review=), =scripts/land_queue.py= (=registrations=, =review=)
+  :spec: =specs/Agents-Branch-Gates.md= ("A registration binds a reviewed sha")
+  :END:
+
+* Observed
+
+  The queue that runs on the gate host since 2026-12-11 checks for a
+  reviewed sha on every registration, but its unit starts it with
+  =--no-require-review=. That is the transition the spec describes:
+  registered tips land without a review binding them, the queue logs a
+  WARNING at start, and =just land-status= shows "REVIEW NOT REQUIRED".
+
+  The operator set the transition to four weeks (decision of 2026-12-11).
+  The unit carries the date beside the flag.
+
+* Expected
+
+  From 2027-01-08 the queue requires a bound review, as the spec makes the
+  default: a registered tip lands only when it is the reviewed sha of a
+  current review.
+
+* To do on 2027-01-08
+
+  1. List the registrations that would stop landing:
+     =python3 scripts/land_queue.py registrations --stale=.
+  2. Have a reviewer bind a review to each active branch that should keep
+     landing (=land_queue.py review=), and expire the abandoned ones
+     (=registrations --expire <branch>...=).
+  3. Remove =--no-require-review= and its transition comment from
+     =scripts/land-queue.service=, and land the change.
+  4. On the gate host, install the landed unit byte-for-byte as
+     =~/.config/systemd/user/agent-harbor-land-queue.service=, run
+     =systemctl --user daemon-reload= and restart the queue.
+  5. Check that the journal no longer shows the =--no-require-review=
+     WARNING, that =just land-status= no longer shows "REVIEW NOT REQUIRED",
+     and that a reviewed registration still lands.
+
+  Then mark this issue resolved.

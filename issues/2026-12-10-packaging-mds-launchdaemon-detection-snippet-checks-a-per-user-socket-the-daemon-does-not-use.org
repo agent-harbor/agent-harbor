@@ -1,0 +1,92 @@
+#+TITLE: Packaging.md's LaunchDaemon detection snippet checks ~/Library/Caches/agent-harbor/run/ah-fs-snapshots-daemon.sock, a socket the installed daemon does not use
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 421bab188b
+  :area: =electron-app/src/main/daemon-installer.ts= (=getDaemonSocketPath=, =isDaemonInstalled=), =crates/ah-domain-types/src/workspace.rs= (=DaemonPaths=, =MACOS_SYSTEM_SOCKET_DIR=)
+  :spec: =specs/Packaging.md= § LaunchDaemon Installation → Installation Flow, "2. Electron App Detection and Installation"
+  :kind: stale
+  :severity: low
+  :source: audit-ah-top-7, spec-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The production macOS daemon listens in a system-wide directory. Only dev
+  mode uses the per-user cache directory
+  (crates/ah-domain-types/src/workspace.rs:301,402-413@421bab188):
+
+  #+begin_example
+  pub const MACOS_SYSTEM_SOCKET_DIR: &str = "/var/run/agent-harbor";
+  ...
+  let socket_base = if dev_mode_applies() {
+      PathBuf::from(std::env::var("HOME")...).join("Library/Caches/agent-harbor/run")
+  } else {
+      PathBuf::from(MACOS_SYSTEM_SOCKET_DIR)
+  };
+  #+end_example
+
+  The socket name has no =.sock= suffix (=socket_name: "ah-fs-snapshots-daemon"=).
+  The app checks that path
+  (electron-app/src/main/daemon-installer.ts:59-61@421bab188):
+
+  #+begin_example
+  function getDaemonSocketPath(): string {
+    return '/var/run/agent-harbor/ah-fs-snapshots-daemon';
+  }
+  #+end_example
+
+  =ah-fs-snapshots-daemon status= and the installer's start wait
+  (=crates/ah-fs-snapshots-daemon/src/install.rs:806-813=) resolve the same
+  path through =get_default_socket_path=.
+
+* Expected
+
+  specs/Packaging.md:3369-3384@421bab188:
+
+  #+begin_example
+  const socketPath = join(
+    os.homedir(),
+    'Library/Caches/agent-harbor/run/ah-fs-snapshots-daemon.sock',
+  );
+  #+end_example
+
+  The code is consistent with itself, so the spec snippet is stale. A reader
+  who follows the spec checks a path that never exists for the root
+  LaunchDaemon.
+
+* Evidence
+
+  Inferred from reading the specifications and the code at =agents=
+  421bab188; nothing was built or run.
+
+  Compare the spec lines above with daemon-installer.ts:59-61 and
+  workspace.rs:301.
+
+* Suggested direction
+
+  Change the snippet to =/var/run/agent-harbor/ah-fs-snapshots-daemon= and
+  name =MACOS_SYSTEM_SOCKET_DIR= as the source.
+
+* Related
+
+  - 2026-12-10-privileged-daemon-md-gives-a-tmp-socket-path-mode-0666-and-no-group-gate-that-the-daemon-and-fs-snapshots-overview-replaced.org
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it, on a Mac with the
+  LaunchDaemon installed (not in dev mode): evaluate the spec's detection
+  snippet (specs/Packaging.md:3369-3384) and assert that it finds the
+  running daemon's socket, as the snippet's purpose requires. Today
+  =ls ~/Library/Caches/agent-harbor/run/= does not find it, so the snippet
+  reports the daemon missing. Control:
+  =ls /var/run/agent-harbor/ah-fs-snapshots-daemon= finds the socket, and
+  =isDaemonInstalled= in =electron-app/src/main/daemon-installer.ts=
+  (which checks that path) reports the daemon installed, before and after
+  the spec is corrected. A unit test of =DaemonPaths= in
+  =crates/ah-domain-types/src/workspace.rs= can pin the same fact without
+  a Mac: outside dev mode the macOS socket path is
+  =/var/run/agent-harbor/ah-fs-snapshots-daemon=, never the per-user
+  =.sock= path the spec names.

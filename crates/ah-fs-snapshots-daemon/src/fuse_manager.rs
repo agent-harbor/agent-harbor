@@ -3,9 +3,9 @@
 
 #[cfg(target_os = "linux")]
 use ah_process_output::ReliableOutput;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 use std::ffi::CString;
-use std::fs::{self, OpenOptions};
+use std::fs;
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -20,6 +20,7 @@ use tokio::time::{Duration, Instant, sleep, timeout};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
+use crate::containment::{self, ContainedPath, UserRoot};
 use crate::helper_bin::{FUSE_HOST, is_terminal_spawn_error};
 use crate::supervisor_process::{
     OwnedSupervisor, ProcessGroupGuard, TRANSPORT_TERMINATION_POLICY, configure_owned_process,
@@ -31,6 +32,8 @@ use crate::types::{
     AgentHarborFsFuseBackstore, AgentHarborFsFuseMountRequest, AgentHarborFsFuseState,
     AgentHarborFsFuseStatusData,
 };
+use std::ffi::CStr;
+use std::os::fd::{AsFd, OwnedFd};
 
 const DEFAULT_MOUNT_TIMEOUT_MS: u32 = 15_000;
 const UNMOUNT_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
@@ -71,14 +74,20 @@ struct TmpfsMount {
 
 #[cfg(target_os = "linux")]
 impl TmpfsMount {
-    /// Create and mount a tmpfs at `path` with the given size limit.
+    /// Create and mount a tmpfs at `path` with the given size limit, its
+    /// root owned by `uid:gid` and private to it (`mode=0700`).
     ///
     /// The size is specified in MiB and translates to the `size=` mount option
-    /// (see `mount(8)` — tmpfs section). Requires `CAP_SYS_ADMIN` / root.
-    fn create(path: &Path, size_mb: u32) -> Result<Self, FuseError> {
+    /// (see `mount(8)` — tmpfs section: `size`, `mode`, `uid`, `gid`).
+    /// Requires `CAP_SYS_ADMIN` / root. The root's owner and mode are set by
+    /// the mount itself, never by a later chown or chmod of the path: a tmpfs
+    /// root defaults to `1777`, and the path is reachable by every local user
+    /// through the per-user root, so a default-mode backstore would be open
+    /// to all of them.
+    fn create(path: &Path, size_mb: u32, uid: u32, gid: u32) -> Result<Self, FuseError> {
         fs::create_dir_all(path)?;
 
-        let size_opt = format!("size={}m", size_mb);
+        let size_opt = format!("size={size_mb}m,mode=0700,uid={uid},gid={gid}");
         let output = std::process::Command::new("mount")
             .args(["-t", "tmpfs", "-o", &size_opt, "tmpfs"])
             .arg(path)
@@ -236,9 +245,14 @@ impl AgentHarborFsFuseManager {
         manager
     }
 
+    /// Mount (or reuse) the host for `request` at `mount_point`, the
+    /// request's mount point contained under the caller's per-user root
+    /// (`containment`): the supervisor makes it, and gives it to the caller,
+    /// only through descriptors opened beneath that root.
     pub async fn mount(
         &self,
         mut request: AgentHarborFsFuseMountRequest,
+        mount_point: ContainedPath,
     ) -> Result<AgentHarborFsFuseStatusData, FuseError> {
         debug!(operation = "fuse_mount_start", mount_point = ?String::from_utf8_lossy(&request.mount_point), "Starting FUSE mount operation");
 
@@ -294,8 +308,16 @@ impl AgentHarborFsFuseManager {
         let host_bin = FUSE_HOST.locate().map_err(FuseError::runtime)?;
         debug!(operation = "fuse_mount_host_bin_resolved", host_bin = %host_bin.display(), "Resolved AgentHarborFS FUSE host binary");
 
+        // A host that keeps the daemon's identity (macOS) would open a
+        // HostFs store as root: refused for any requester but root.
+        refuse_hostfs_for_a_host_that_keeps_root(
+            &request.backstore,
+            host_keeps_daemon_identity(daemon_ids().0, request.uid),
+            request.uid,
+        )?;
+
         debug!(operation = "fuse_mount_prepare_runtime", mount_point = ?String::from_utf8_lossy(&request.mount_point), "Preparing FUSE runtime paths");
-        let runtime = Arc::new(FuseRuntimePaths::prepare(&request)?);
+        let runtime = Arc::new(FuseRuntimePaths::prepare(&request, mount_point.root())?);
         debug!(operation = "fuse_mount_runtime_prepared", mount_point = ?String::from_utf8_lossy(&request.mount_point), "FUSE runtime paths prepared");
 
         // Build and persist every fallible piece of configuration before
@@ -329,13 +351,23 @@ impl AgentHarborFsFuseManager {
         let tmpfs_mount = if let (Some(tmpfs_path), AgentHarborFsFuseBackstore::RamDisk(opts)) =
             (tmpfs_path.as_deref(), &request.backstore)
         {
-            let mount = TmpfsMount::create(tmpfs_path, opts.size_mb)?;
-
-            // Chown the tmpfs to the requesting user so the FUSE host (which
-            // drops privileges) can read/write the backstore directory.
-            if request.uid != 0 {
-                chown_path(tmpfs_path, request.uid, request.gid);
-            }
+            // The tmpfs goes on a directory the daemon makes, or finds as
+            // its own, beneath the runtime directory's descriptor and never
+            // through a symlink: an entry planted there must not carry the
+            // mount elsewhere. No one else may change the runtime directory,
+            // so the path the mount command resolves next names this one.
+            let (uid, gid) = daemon_ids();
+            containment::make_dir_at(runtime.dir.as_fd(), TMPFS_DIR, uid, gid, RUNTIME_DIR_MODE)
+                .map_err(|e| {
+                    FuseError::runtime(format!(
+                        "FUSE tmpfs backstore {} refused: {e}",
+                        tmpfs_path.display()
+                    ))
+                })?;
+            // The tmpfs root is the requester's and private (`mode=0700`),
+            // set by the mount options, so the FUSE host (which drops
+            // privileges to the requester) can use it and nobody else can.
+            let mount = TmpfsMount::create(tmpfs_path, opts.size_mb, request.uid, request.gid)?;
             Some(mount)
         } else {
             None
@@ -348,6 +380,7 @@ impl AgentHarborFsFuseManager {
         let mount = Arc::new(
             ManagedFuseMount::start(
                 request.clone(),
+                mount_point,
                 runtime.clone(),
                 fs_config.clone(),
                 self.log_level.clone(),
@@ -485,6 +518,7 @@ struct ManagedFuseMount {
 impl ManagedFuseMount {
     fn start(
         spec: AgentHarborFsFuseMountRequest,
+        contained_mount_point: ContainedPath,
         runtime: Arc<FuseRuntimePaths>,
         fs_config: Arc<FsConfig>,
         log_level: String,
@@ -502,6 +536,7 @@ impl ManagedFuseMount {
             shutdown: shutdown.clone(),
             log_level,
             mount_point: mount_point.clone(),
+            contained_mount_point,
             host_bin,
             #[cfg(target_os = "linux")]
             tmpfs_mount,
@@ -615,9 +650,38 @@ impl FuseSupervisorSnapshot {
     }
 }
 
+/// Mode of a FUSE mount point the supervisor makes for its caller (what
+/// `create_dir_all` gave it before, under the usual umask).
+const MOUNT_POINT_MODE: libc::mode_t = 0o755;
+
+/// Mode of a FUSE runtime directory and of the tmpfs directory in it: the
+/// daemon's, readable and searchable by the host it runs as the requester.
+const RUNTIME_DIR_MODE: libc::mode_t = 0o755;
+/// Mode of the files the supervisor writes in a FUSE runtime directory.
+const RUNTIME_FILE_MODE: libc::mode_t = 0o644;
+/// The entries of a FUSE runtime directory.
+const CONFIG_FILE: &CStr = c"fs-config.json";
+const PID_FILE: &CStr = c"agentharborfs-fuse-host.pid";
+const STATUS_FILE: &CStr = c"status.json";
+const MOUNTPOINT_FILE: &CStr = c"mountpoint";
+const LOG_FILE: &CStr = c"agentharborfs-fuse-host.log";
+#[cfg(target_os = "linux")]
+const TMPFS_DIR: &CStr = c"tmpfs-backstore";
+
+/// The daemon's effective uid and gid.
+fn daemon_ids() -> (u32, u32) {
+    // SAFETY: geteuid and getegid have no preconditions.
+    unsafe { (libc::geteuid(), libc::getegid()) }
+}
+
+/// The runtime directory of a FUSE mount: its path (for the host's
+/// arguments and the status) and a descriptor of it, opened without
+/// following a symlink and checked to be the daemon's, through which every
+/// file is written and the tmpfs directory made (`containment`).
 #[derive(Clone)]
 struct FuseRuntimePaths {
     root: PathBuf,
+    dir: Arc<OwnedFd>,
     config_path: PathBuf,
     pid_path: PathBuf,
     status_path: PathBuf,
@@ -626,31 +690,55 @@ struct FuseRuntimePaths {
 }
 
 impl FuseRuntimePaths {
-    fn prepare(request: &AgentHarborFsFuseMountRequest) -> Result<Self, FuseError> {
-        let root = runtime_dir_from_env();
-        fs::create_dir_all(&root)?;
-        #[cfg(unix)]
+    /// Prepare the runtime directory of a mount for `request`.
+    ///
+    /// The directory is the daemon's and never the requester's: the
+    /// supervisor writes the host's config, status, PID and log files there
+    /// by path, and mounts a RamDisk backstore's tmpfs in it, so a
+    /// requester-owned directory let the requester redirect all of that
+    /// through a planted symlink. (It used to be chowned to the last
+    /// requester; the host needs no write access, since it logs to the
+    /// descriptors the supervisor opens for it.) A requester other than the
+    /// daemon's own user gets a directory of its own under its per-user
+    /// root, unless the daemon's environment names one
+    /// (`AGENTHARBORFS_FUSE_RUNTIME_DIR`).
+    fn prepare(
+        request: &AgentHarborFsFuseMountRequest,
+        user_root: &UserRoot,
+    ) -> Result<Self, FuseError> {
+        let (daemon_uid, _) = daemon_ids();
+        let (root, dir) = if std::env::var_os("AGENTHARBORFS_FUSE_RUNTIME_DIR").is_none()
+            && request.uid != daemon_uid
         {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = fs::metadata(&root)?.permissions();
-            perms.set_mode(0o755);
-            fs::set_permissions(&root, perms)?;
-
-            // Chown the runtime directory to the requesting user so the FUSE host
-            // process (which runs as that user) can write logs and status files.
-            if request.uid != 0 {
-                let path_cstr = CString::new(root.as_os_str().as_bytes())
-                    .map_err(|_| FuseError::runtime("runtime path contains null bytes"))?;
-                unsafe {
-                    if libc::chown(path_cstr.as_ptr(), request.uid, request.gid) != 0 {
-                        let err = std::io::Error::last_os_error();
-                        warn!(error = %err, path = %root.display(), "failed to chown runtime directory");
-                    }
-                }
-            }
-        }
+            // A name reserved for the daemon in the per-user root: no path a
+            // request names lies in it (`containment`, SEC-569).
+            let root = user_root.path().join(containment::FUSE_RUNTIME_DIR_NAME);
+            let dir = user_root
+                .contain_daemon_dir("FUSE runtime directory", containment::FUSE_RUNTIME_DIR_NAME)
+                .and_then(|dir| dir.ensure_daemon_dir())
+                .map_err(|e| FuseError::runtime(e.to_string()))?;
+            (root, dir)
+        } else {
+            // The directory the daemon's environment names (or the
+            // default): made if missing, then opened without following a
+            // symlink and kept only if it is the daemon's, made 0755
+            // through the descriptor. One a requester owns (an earlier
+            // daemon chowned it to its last requester) or one reached
+            // through a symlink is refused before anything is written or
+            // mounted in it.
+            let root = runtime_dir_from_env();
+            fs::create_dir_all(&root)?;
+            let dir = containment::open_daemon_dir(&root, Some(RUNTIME_DIR_MODE)).map_err(|e| {
+                FuseError::runtime(format!(
+                    "FUSE runtime directory {} refused: {e}",
+                    root.display()
+                ))
+            })?;
+            (root, dir)
+        };
 
         let runtime = Self {
+            dir: Arc::new(dir),
             root: root.clone(),
             config_path: root.join("fs-config.json"),
             pid_path: root.join("agentharborfs-fuse-host.pid"),
@@ -665,11 +753,36 @@ impl FuseRuntimePaths {
         Ok(runtime)
     }
 
+    /// Write `bytes` to the file `name` of the runtime directory, through
+    /// its descriptor and never through a symlink or a hard link
+    /// (`containment::write_file_at`).
+    fn write(&self, name: &CStr, bytes: &[u8]) -> std::io::Result<()> {
+        let (uid, gid) = daemon_ids();
+        containment::write_file_at(self.dir.as_fd(), name, bytes, uid, gid, RUNTIME_FILE_MODE)
+    }
+
+    /// Remove the file `name` of the runtime directory (the entry itself,
+    /// never what a symlink there names); a missing one is fine.
+    fn remove(&self, name: &CStr) -> std::io::Result<()> {
+        containment::remove_at(self.dir.as_fd(), name, false)
+    }
+
+    /// Open the host's log in the runtime directory for appending, with the
+    /// checks of [`Self::write`].
+    fn open_log(&self) -> std::io::Result<fs::File> {
+        let (uid, gid) = daemon_ids();
+        containment::append_file_at(self.dir.as_fd(), LOG_FILE, uid, gid, RUNTIME_FILE_MODE)
+    }
+
     fn persist_config(&self, config: &FsConfig) -> Result<(), FuseError> {
         let buf = serde_json::to_vec_pretty(config)
             .map_err(|e| FuseError::runtime(format!("failed to serialize config: {e}")))?;
-        fs::write(&self.config_path, buf)?;
-        Ok(())
+        self.write(CONFIG_FILE, &buf).map_err(|e| {
+            FuseError::runtime(format!(
+                "failed to write FUSE config {}: {e}",
+                self.config_path.display()
+            ))
+        })
     }
 
     fn persist_status(&self, status: &AgentHarborFsFuseStatusData) {
@@ -690,41 +803,38 @@ impl FuseRuntimePaths {
             "backstore": describe_backstore(&status.backstore),
         });
 
-        if let Err(err) = fs::write(
-            &self.status_path,
-            serde_json::to_string_pretty(&doc).unwrap(),
+        if let Err(err) = self.write(
+            STATUS_FILE,
+            serde_json::to_string_pretty(&doc).unwrap().as_bytes(),
         ) {
             warn!(error = %err, path = %self.status_path.display(), "failed to persist status summary");
         }
     }
 
     fn persist_pid(&self, pid: u32) {
-        if let Err(err) = fs::write(&self.pid_path, pid.to_string()) {
+        if let Err(err) = self.write(PID_FILE, pid.to_string().as_bytes()) {
             warn!(error = %err, path = %self.pid_path.display(), "failed to persist PID file");
         }
     }
 
     fn clear_pid(&self) {
-        if let Err(err) = fs::remove_file(&self.pid_path) {
-            if err.kind() != std::io::ErrorKind::NotFound {
-                warn!(error = %err, path = %self.pid_path.display(), "failed to remove PID file");
-            }
+        if let Err(err) = self.remove(PID_FILE) {
+            warn!(error = %err, path = %self.pid_path.display(), "failed to remove PID file");
         }
     }
 
     fn persist_mountpoint_path(&self, mount_point: &Path) -> Result<(), FuseError> {
-        fs::write(
-            &self.mountpoint_path,
-            mount_point.to_string_lossy().into_owned().into_bytes(),
-        )?;
-        Ok(())
+        self.write(MOUNTPOINT_FILE, mount_point.as_os_str().as_bytes()).map_err(|e| {
+            FuseError::runtime(format!(
+                "failed to write FUSE mount point record {}: {e}",
+                self.mountpoint_path.display()
+            ))
+        })
     }
 
     fn clear_mountpoint(&self) {
-        if let Err(err) = fs::remove_file(&self.mountpoint_path) {
-            if err.kind() != std::io::ErrorKind::NotFound {
-                warn!(error = %err, path = %self.mountpoint_path.display(), "failed to remove mountpoint metadata");
-            }
+        if let Err(err) = self.remove(MOUNTPOINT_FILE) {
+            warn!(error = %err, path = %self.mountpoint_path.display(), "failed to remove mountpoint metadata");
         }
     }
 }
@@ -825,6 +935,54 @@ fn build_fs_config(
     Ok(config)
 }
 
+/// Whether the FUSE host serving `uid` keeps the identity of the daemon
+/// (effective uid `daemon_euid`) instead of running as `uid`: the daemon
+/// serves another user and does not drop privileges for the host
+/// (`spawn_agentharborfs_host`: never on macOS, whose macFUSE mounts need the
+/// session's privileges; on Linux whenever a root daemon serves a non-root
+/// requester).
+fn host_keeps_daemon_identity(daemon_euid: u32, uid: u32) -> bool {
+    let host_drops = cfg!(not(target_os = "macos"))
+        && crate::supervisor_process::drops_privileges(daemon_euid, uid);
+    daemon_euid != uid && !host_drops
+}
+
+/// Refuse a `HostFs` backstore for a non-root requester whose host keeps the
+/// daemon's identity (`keeps_daemon_identity`, from
+/// [`host_keeps_daemon_identity`]; macOS, whose macFUSE host keeps root).
+///
+/// Such a host opens the store as root: `Store::open` makes the root and
+/// what is missing below it, creates its lock file and opens its database,
+/// all by path. Confining the root to the requester's per-user root was not
+/// enough: a directory there the requester owns (a former mount point, its
+/// interpose runtime directory) can hold the requester's symlinks
+/// (`store.lock`, `blobs`, `snapshots/<id>` to `/etc` or
+/// `/Library/LaunchDaemons`), which root would follow (SEC-565 on
+/// macOS, review). An `Overlay` backstore is refused the same way: such a
+/// host would read its lower root as root, past the permissions of every
+/// directory above it. A root requester could act as root anyway and is
+/// served as before.
+fn refuse_hostfs_for_a_host_that_keeps_root(
+    backstore: &AgentHarborFsFuseBackstore,
+    keeps_daemon_identity: bool,
+    uid: u32,
+) -> Result<(), FuseError> {
+    if matches!(
+        backstore,
+        AgentHarborFsFuseBackstore::HostFs(_) | AgentHarborFsFuseBackstore::Overlay(_)
+    ) && keeps_daemon_identity
+        && uid != 0
+    {
+        return Err(FuseError::runtime(
+            "a HostFs or Overlay backstore needs a host that runs as the requester; this \
+             platform's FUSE host keeps the daemon's identity, so it is refused for uid other \
+             than root"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
 fn backstore_from_request(
     backstore: &AgentHarborFsFuseBackstore,
     tmpfs_root: Option<&Path>,
@@ -834,7 +992,16 @@ fn backstore_from_request(
         AgentHarborFsFuseBackstore::HostFs(opts) => {
             let root = path_from_bytes(&opts.root)
                 .map_err(|e| FuseError::runtime(format!("invalid HostFs root: {e}")))?;
-            fs::create_dir_all(&root)?;
+            // The daemon never makes the root itself (SEC-565): it
+            // used to `create_dir_all` it as root, so any peer had root make
+            // 0755 directories wherever it named (under `/etc`, say). The
+            // host opens the store and makes what is missing of it
+            // (`agentharborfs_core::persist::Store::open`) with the rights
+            // it runs with: the requester's where the supervisor drops
+            // privileges to it (Linux), and the daemon's where it does not
+            // (macOS, whose macFUSE host keeps root), in which case only a
+            // root requester gets here
+            // (`refuse_hostfs_for_a_host_that_keeps_root`).
             // A disk backstore is a persistent store: a host the supervisor
             // restarts (or the next daemon) reopens every snapshot and branch
             // (AgentHarborFS-Persistence.md). In-memory and tmpfs backstores
@@ -878,6 +1045,9 @@ struct FuseSupervisorContext {
     shutdown: CancellationToken,
     log_level: String,
     mount_point: PathBuf,
+    /// `mount_point` under the caller's per-user root, made and given to
+    /// the caller through descriptors before each start of the host.
+    contained_mount_point: ContainedPath,
     /// The `agentharborfs-fuse-host` binary resolved up front by
     /// [`AgentHarborFsFuseManager::mount`]; the supervisor spawns exactly this
     /// path and never re-resolves by ambient `PATH`.
@@ -895,6 +1065,7 @@ async fn supervisor_loop(context: FuseSupervisorContext) {
         shutdown,
         log_level,
         mount_point,
+        contained_mount_point,
         host_bin,
         #[cfg(target_os = "linux")]
         mut tmpfs_mount,
@@ -920,7 +1091,7 @@ async fn supervisor_loop(context: FuseSupervisorContext) {
         )
         .await;
 
-        if let Err(err) = ensure_mountpoint(&mount_point, request.uid, request.gid) {
+        if let Err(err) = contained_mount_point.ensure_dir(MOUNT_POINT_MODE).map(drop) {
             let error = format!("failed to prepare FUSE mount point: {err}");
             update_status(
                 &status,
@@ -993,7 +1164,12 @@ async fn supervisor_loop(context: FuseSupervisorContext) {
                         )
                         .await;
                         runtime.clear_pid();
-                        unmount_until_gone(&mount_point, &cleanup_status).await;
+                        unmount_contained_until_gone(
+                            &contained_mount_point,
+                            &mount_point,
+                            &cleanup_status,
+                        )
+                        .await;
                         if shutdown.is_cancelled() {
                             break;
                         }
@@ -1054,7 +1230,7 @@ async fn supervisor_loop(context: FuseSupervisorContext) {
                         )
                         .await;
                         runtime.clear_pid();
-                        unmount_until_gone(&mount_point, &cleanup_status).await;
+                        unmount_contained_until_gone(&contained_mount_point, &mount_point, &cleanup_status).await;
 
                         if shutdown.is_cancelled() || terminal_error.is_some() {
                             break;
@@ -1133,7 +1309,7 @@ async fn supervisor_loop(context: FuseSupervisorContext) {
         runtime: &runtime,
         restart_count,
     };
-    unmount_until_gone(&mount_point, &cleanup_status).await;
+    unmount_contained_until_gone(&contained_mount_point, &mount_point, &cleanup_status).await;
 
     #[cfg(target_os = "linux")]
     if let Some(tmpfs_mount) = tmpfs_mount.as_mut() {
@@ -1221,6 +1397,27 @@ async fn terminate_transport_until_reaped(
     }
 }
 
+/// [`unmount_until_gone`] for a mount point under a per-user root, after the
+/// directories above it are checked again (`ContainedPath::check_ancestors`):
+/// still the daemon's and on the per-user root's filesystem. The unmount
+/// commands resolve the path by name as root, so a mount in one of those
+/// directories could otherwise answer for the last component (a symlink to
+/// another mount point, which root would unmount). When the check fails,
+/// nothing is unmounted by path; the failure is reported instead.
+async fn unmount_contained_until_gone(
+    contained: &ContainedPath,
+    mount_point: &Path,
+    cleanup_status: &FuseCleanupStatus<'_>,
+) {
+    if let Err(error) = contained.check_ancestors() {
+        let message = format!("the FUSE mount point is not unmounted by path: {error}");
+        warn!(error = %error, path = %mount_point.display(), "refusing to unmount a FUSE mount point whose directories changed");
+        cleanup_status.report_failure(0, message).await;
+        return;
+    }
+    unmount_until_gone(mount_point, cleanup_status).await;
+}
+
 /// Confirm that the mount is gone before allowing a restart or releasing the
 /// manager's ownership. Command failures are retried by this long-lived task,
 /// while callers remain bounded by [`SUPERVISOR_SHUTDOWN_TIMEOUT`].
@@ -1287,7 +1484,7 @@ async fn spawn_agentharborfs_host(
     cmd.arg(request.materialization_mode.to_cli_arg());
     cmd.arg(mount_point);
 
-    let stdout_file = OpenOptions::new().create(true).append(true).open(&runtime.log_path)?;
+    let stdout_file = runtime.open_log()?;
     let stderr_file = stdout_file.try_clone()?;
     cmd.stdout(Stdio::from(stdout_file));
     cmd.stderr(Stdio::from(stderr_file));
@@ -1322,18 +1519,6 @@ async fn spawn_agentharborfs_host(
         // On Linux, drop privileges as before
         #[cfg(not(target_os = "macos"))]
         if current_euid == 0 && request.uid != 0 {
-            // Look up username from uid for initgroups call. We need the username
-            // to properly initialize supplementary groups.
-            let username = lookup_username(request.uid);
-            let username_for_log = username.as_ref().map(|s| s.to_string_lossy().into_owned());
-
-            debug!(
-                uid = request.uid,
-                gid = request.gid,
-                username = ?username_for_log,
-                "looked up username for privilege drop"
-            );
-
             // The unsafe block is required by CommandExt but the operations are
             // limited to setting the uid/gid of the child process plus
             // preserving CAP_SYS_ADMIN through setuid + execve via the
@@ -1354,102 +1539,12 @@ async fn spawn_agentharborfs_host(
             // running as root, which means *not* hitting this branch.  The
             // code below is kept correct so it's a one-line revert at the
             // gate when the EPERM root cause is identified.
-            unsafe {
-                let uid = request.uid;
-                let gid = request.gid;
-                cmd.pre_exec(move || {
-                    // PR_SET_KEEPCAPS keeps the permitted-cap set across setuid;
-                    // without it, switching uid→non-zero drops every permitted
-                    // capability.
-                    if libc::prctl(libc::PR_SET_KEEPCAPS, 1, 0, 0, 0) != 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-
-                    // Initialize supplementary groups from the system user database.
-                    if let Some(ref name) = username {
-                        let result = libc::initgroups(name.as_ptr(), gid as libc::gid_t);
-                        if result != 0 {
-                            // initgroups failed, fall back to clearing groups
-                            if libc::setgroups(0, std::ptr::null()) != 0 {
-                                return Err(std::io::Error::last_os_error());
-                            }
-                        }
-                    } else {
-                        // No username found, clear supplementary groups
-                        if libc::setgroups(0, std::ptr::null()) != 0 {
-                            return Err(std::io::Error::last_os_error());
-                        }
-                    }
-                    // Set GID before UID (setuid drops privilege to change gid)
-                    if libc::setgid(gid) != 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    if libc::setuid(uid) != 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    // After a 0 → non-zero setuid, the kernel marks the
-                    // process non-dumpable (SUID_DUMP_DISABLE).  Non-dumpable
-                    // processes have their ambient set cleared on execve, so
-                    // restore dumpable explicitly before the cap-raise.
-                    if libc::prctl(libc::PR_SET_DUMPABLE, 1, 0, 0, 0) != 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-
-                    // Pin a least-privilege capability set containing only
-                    // CAP_SYS_ADMIN, then raise it to ambient so it survives
-                    // execve.  Linux capability v3: 64 bits split across two
-                    // u32 datas; CAP_SYS_ADMIN = 21 fits in the low word.
-                    const CAP_SYS_ADMIN: u32 = 21;
-                    const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
-                    #[repr(C)]
-                    struct CapUserHeader {
-                        version: u32,
-                        pid: i32,
-                    }
-                    #[repr(C)]
-                    struct CapUserData {
-                        effective: u32,
-                        permitted: u32,
-                        inheritable: u32,
-                    }
-                    let header = CapUserHeader {
-                        version: LINUX_CAPABILITY_VERSION_3,
-                        pid: 0,
-                    };
-                    let bit = 1u32 << CAP_SYS_ADMIN;
-                    let data = [
-                        CapUserData {
-                            effective: bit,
-                            permitted: bit,
-                            inheritable: bit,
-                        },
-                        CapUserData {
-                            effective: 0,
-                            permitted: 0,
-                            inheritable: 0,
-                        },
-                    ];
-                    if libc::syscall(
-                        libc::SYS_capset,
-                        &header as *const CapUserHeader,
-                        data.as_ptr(),
-                    ) != 0
-                    {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    if libc::prctl(
-                        libc::PR_CAP_AMBIENT,
-                        libc::PR_CAP_AMBIENT_RAISE,
-                        CAP_SYS_ADMIN as libc::c_ulong,
-                        0,
-                        0,
-                    ) != 0
-                    {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    Ok(())
-                });
-            }
+            crate::supervisor_process::drop_privileges_before_exec(
+                &mut cmd,
+                request.uid,
+                request.gid,
+                crate::supervisor_process::RetainedCapabilities::SysAdmin,
+            );
             debug!(
                 uid = request.uid,
                 gid = request.gid,
@@ -1502,93 +1597,6 @@ async fn spawn_agentharborfs_host(
         ))
     })?;
     Ok((child, process_group))
-}
-
-/// Look up the username for a given uid from the system password database.
-///
-/// This is used on Linux to call `initgroups()` when dropping privileges,
-/// which requires the username to properly initialize supplementary groups.
-///
-/// Returns `None` if the user cannot be found or an error occurs during lookup.
-#[cfg(target_os = "linux")]
-fn lookup_username(uid: u32) -> Option<CString> {
-    use std::ffi::CStr;
-
-    // Buffer size for getpwuid_r. 1024 is typically enough for most systems,
-    // but we use a larger buffer to be safe. See sysconf(_SC_GETPW_R_SIZE_MAX).
-    let mut buf = vec![0u8; 4096];
-    let mut passwd: libc::passwd = unsafe { std::mem::zeroed() };
-    let mut result: *mut libc::passwd = std::ptr::null_mut();
-
-    // SAFETY: We're calling getpwuid_r with properly sized buffers and checking
-    // the return value. The passwd struct and buffer are valid for the duration
-    // of the call.
-    let ret = unsafe {
-        libc::getpwuid_r(
-            uid,
-            &mut passwd,
-            buf.as_mut_ptr() as *mut libc::c_char,
-            buf.len(),
-            &mut result,
-        )
-    };
-
-    if ret != 0 || result.is_null() {
-        return None;
-    }
-
-    // SAFETY: We've verified result is not null and getpwuid_r succeeded.
-    // The pw_name pointer is valid as long as we don't modify buf.
-    let name_ptr = unsafe { (*result).pw_name };
-    if name_ptr.is_null() {
-        return None;
-    }
-
-    // SAFETY: pw_name is a valid null-terminated C string from the passwd database.
-    let name_cstr = unsafe { CStr::from_ptr(name_ptr) };
-    Some(name_cstr.to_owned())
-}
-
-/// Best-effort chown of `path` to `uid:gid`. Logs a warning on failure.
-///
-/// Note: This function is currently unused but kept for potential future use
-/// when FUSE mounting requires chown operations.
-#[cfg(unix)]
-#[allow(dead_code)]
-fn chown_path(path: &Path, uid: u32, gid: u32) {
-    let path_cstr = match CString::new(path.as_os_str().as_bytes()) {
-        Ok(c) => c,
-        Err(_) => {
-            warn!(path = %path.display(), "path contains interior null bytes; skipping chown");
-            return;
-        }
-    };
-    unsafe {
-        if libc::chown(path_cstr.as_ptr(), uid, gid) != 0 {
-            let err = std::io::Error::last_os_error();
-            warn!(error = %err, path = %path.display(), uid, gid, "failed to chown path");
-        }
-    }
-}
-
-fn ensure_mountpoint(path: &Path, uid: u32, gid: u32) -> Result<(), std::io::Error> {
-    fs::create_dir_all(path)?;
-    #[cfg(unix)]
-    {
-        let bytes = path.as_os_str().as_bytes();
-        if let Ok(c_path) = CString::new(bytes) {
-            unsafe {
-                let res = libc::chown(c_path.as_ptr(), uid, gid);
-                if res != 0 {
-                    let err = std::io::Error::last_os_error();
-                    warn!(error = %err, path = %path.display(), "failed to chown mountpoint");
-                }
-            }
-        } else {
-            warn!(path = %path.display(), "mountpoint path contains interior null bytes; skipping chown");
-        }
-    }
-    Ok(())
 }
 
 async fn wait_for_control(
@@ -2046,20 +2054,32 @@ async fn lazy_unmount_and_remove(mount_point: &Path) {
 /// status that cannot be read or parsed is left untouched.
 #[cfg(target_os = "linux")]
 fn reap_stale_runtime_status(runtime_root: &Path) {
-    let status_path = runtime_root.join("status.json");
-    let Ok(meta) = std::fs::metadata(&status_path) else {
+    // Only a runtime directory that is the daemon's own is touched, and its
+    // files only through its descriptor, never through a symlink: one an
+    // earlier daemon chowned to a requester may hold an entry its owner
+    // planted (`containment`).
+    let Ok(dir) = containment::open_daemon_dir(runtime_root, None) else {
         return;
     };
+    let status_path = runtime_root.join("status.json");
+    let Ok(meta) = containment::stat_entry(dir.as_fd(), STATUS_FILE) else {
+        return;
+    };
+    if meta.st_mode & libc::S_IFMT != libc::S_IFREG {
+        return;
+    }
     // Min-age guard: do not touch a status a concurrent/just-started instance
     // may be mid-write on.
-    if let Ok(modified) = meta.modified() {
-        if let Ok(age) = std::time::SystemTime::now().duration_since(modified) {
-            if age < STALE_RUNTIME_MIN_AGE {
-                return;
-            }
+    let modified = std::time::UNIX_EPOCH + Duration::from_secs(meta.st_mtime.max(0) as u64);
+    if let Ok(age) = std::time::SystemTime::now().duration_since(modified) {
+        if age < STALE_RUNTIME_MIN_AGE {
+            return;
         }
     }
-    let Ok(raw) = std::fs::read_to_string(&status_path) else {
+    let Ok(raw) =
+        containment::open_beneath(dir.as_fd(), STATUS_FILE, libc::O_RDONLY | libc::O_NONBLOCK)
+            .and_then(|fd| std::io::read_to_string(fs::File::from(fd)))
+    else {
         return;
     };
     let Ok(mut doc) = serde_json::from_str::<serde_json::Value>(&raw) else {
@@ -2099,11 +2119,18 @@ fn reap_stale_runtime_status(runtime_root: &Path) {
         );
     }
     if let Ok(serialized) = serde_json::to_string_pretty(&doc) {
-        let _ = std::fs::write(&status_path, serialized);
+        let (uid, gid) = daemon_ids();
+        let _ = containment::write_file_at(
+            dir.as_fd(),
+            STATUS_FILE,
+            serialized.as_bytes(),
+            uid,
+            gid,
+            RUNTIME_FILE_MODE,
+        );
     }
     // Drop the stale pid file so nothing reads a dead pid as live.
-    let pid_path = runtime_root.join("agentharborfs-fuse-host.pid");
-    let _ = std::fs::remove_file(pid_path);
+    let _ = containment::remove_at(dir.as_fd(), PID_FILE, false);
 }
 
 /// Whether `mount_point` is a live (responsive) mount: it exists and does not
@@ -2222,6 +2249,16 @@ while true; do sleep 1; done
         script_path
     }
 
+    /// `mount_point` contained under the temporary directory, as the test
+    /// process's own user (the manager tests mount in temporary directories).
+    fn contained(mount_point: &Path) -> ContainedPath {
+        // SAFETY: geteuid and getegid have no preconditions.
+        let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        UserRoot::at_unchecked(&std::env::temp_dir(), uid, gid)
+            .contain("FUSE mount point", mount_point)
+            .expect("a temporary mount point is contained")
+    }
+
     fn sample_request(mount_point: &Path) -> AgentHarborFsFuseMountRequest {
         AgentHarborFsFuseMountRequest {
             mount_point: mount_point.to_string_lossy().into_owned().into_bytes(),
@@ -2250,7 +2287,10 @@ while true; do sleep 1; done
 
         let manager = AgentHarborFsFuseManager::new();
         let req = sample_request(mount_dir.path());
-        let status = manager.mount(req.clone()).await.expect("mount works");
+        let status = manager
+            .mount(req.clone(), contained(mount_dir.path()))
+            .await
+            .expect("mount works");
         assert_eq!(
             AgentHarborFsFuseState::from_code(status.state),
             AgentHarborFsFuseState::Running
@@ -2382,7 +2422,8 @@ while true; do sleep 1; done
         let _host = ScopedEnv::set("AGENTHARBORFS_FUSE_HOST_BIN", &host_bin);
 
         let manager = AgentHarborFsFuseManager::new();
-        let mount_result = manager.mount(sample_request(&mount_point)).await;
+        let mount_result =
+            manager.mount(sample_request(&mount_point), contained(&mount_point)).await;
         let status = manager.status(b"").await;
         let followup_unmount = manager.unmount(b"").await;
         let diagnostics = format!(
@@ -2434,7 +2475,8 @@ while true; do sleep 1; done
 
         let manager = AgentHarborFsFuseManager::new();
         let started = Instant::now();
-        let result = manager.mount(sample_request(&mount_root.path().join("mnt"))).await;
+        let mount_point = mount_root.path().join("mnt");
+        let result = manager.mount(sample_request(&mount_point), contained(&mount_point)).await;
         let elapsed = started.elapsed();
         let error = result.expect_err("a host that cannot execute must fail the mount").to_string();
         assert!(
@@ -2692,5 +2734,59 @@ while true; do sleep 1; done
         unsafe {
             libc::utimes(cpath.as_ptr(), times.as_ptr());
         }
+    }
+
+    /// Audit review (SEC-565 on macOS): a host that keeps the daemon's
+    /// identity would open a HostFs store as root, following symlinks the
+    /// requester planted in it, so a HostFs backstore is refused for a
+    /// non-root requester of such a host; a host that runs as the requester
+    /// (Linux) is given any root, and a root requester is served as before.
+    #[test]
+    fn contain_hostfs_backstore_is_refused_when_the_host_keeps_root() {
+        let hostfs =
+            AgentHarborFsFuseBackstore::HostFs(crate::types::AgentHarborFsHostFsBackstore {
+                root: b"/private/var/stand-in/store".to_vec(),
+                prefer_native_snapshots: false,
+            });
+        let refused = refuse_hostfs_for_a_host_that_keeps_root(&hostfs, true, 501);
+        assert!(
+            refused.as_ref().is_err_and(|e| e.to_string().contains("runs as the requester")),
+            "a non-root requester's HostFs store is refused for a root host: {refused:?}"
+        );
+        assert!(
+            refuse_hostfs_for_a_host_that_keeps_root(&hostfs, true, 0).is_ok(),
+            "a root requester is served as before"
+        );
+        let overlay =
+            AgentHarborFsFuseBackstore::Overlay(crate::types::AgentHarborFsHostFsBackstore {
+                root: b"/Users/someone/private/sub".to_vec(),
+                prefer_native_snapshots: false,
+            });
+        assert!(
+            refuse_hostfs_for_a_host_that_keeps_root(&overlay, true, 501).is_err(),
+            "a root host would read a non-root requester's overlay lower root as root"
+        );
+        assert!(
+            refuse_hostfs_for_a_host_that_keeps_root(&hostfs, false, 1000).is_ok(),
+            "a host that runs as the requester opens its own store"
+        );
+        assert!(
+            refuse_hostfs_for_a_host_that_keeps_root(
+                &AgentHarborFsFuseBackstore::InMemory(Vec::new()),
+                true,
+                501
+            )
+            .is_ok()
+        );
+
+        // Who keeps the daemon's identity: never the requester's own daemon
+        // or root serving root; a root daemon serving another user on macOS
+        // (macFUSE needs it), never on Linux (the host drops to the user).
+        assert!(!host_keeps_daemon_identity(1000, 1000));
+        assert!(!host_keeps_daemon_identity(0, 0));
+        #[cfg(target_os = "macos")]
+        assert!(host_keeps_daemon_identity(0, 501));
+        #[cfg(not(target_os = "macos"))]
+        assert!(!host_keeps_daemon_identity(0, 1000));
     }
 }

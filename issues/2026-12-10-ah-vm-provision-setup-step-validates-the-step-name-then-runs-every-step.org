@@ -1,0 +1,48 @@
+#+TITLE: =ah-vm-provision setup --step X= validates the name, then runs every step
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3f2dea326c
+  :area: crates/ah-vm-provision/src/bin/main.rs
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-top-3, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =main.rs:518-580@3f2dea326c= checks =--step= against =AVAILABLE_STEPS=
+  and then runs the standard plan; asking for =nix-install= also runs
+  SSH-key, workspace, follower-install and fleet-enroll steps.
+
+  Severity: medium (unrequested host modifications).
+
+* Expected
+
+  =specs/Existing-VM-Fleet-Setup.md= § CLI ("Run a specific step only":
+  =ah-vm-provision setup --host linux-vm --step nix-install=): =--step=
+  runs that step.
+
+* Evidence
+
+  Found by reading code at 3f2dea326c; nothing was run.
+
+  Read only (the section-8 reviewer's report; the name check was
+  re-read). Audit item VF-3 of
+  =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  A test in =crates/ah-vm-provision= that runs =setup --step nix-install=
+  against a recording executor (or a disposable test VM) and asserts that
+  only the =nix-install= step's commands are issued. It fails today: every
+  step of the standard (or full) plan runs. Control: =setup= without
+  =--step= issues every step's commands.
