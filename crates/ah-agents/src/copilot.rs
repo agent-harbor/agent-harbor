@@ -5,6 +5,7 @@ use crate::common::AgentStatus;
 use crate::session::{export_directory, import_directory};
 use crate::traits::*;
 use crate::{binary_resolver, binary_resolver::ResolvedBinarySource};
+use ah_core::scan_budget::{self, Keep, ScanBudget};
 use ah_domain_types::OutputFormat;
 use async_trait::async_trait;
 use regex::Regex;
@@ -12,6 +13,17 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use tokio::process::Child;
 use tracing::{debug, info, warn};
+
+/// The byte and item caps of the Copilot output detector,
+/// [`CopilotAgent`]'s `parse_output` (audit-mgr #681; the rule and every
+/// scanner's caps are in [`ah_core::scan_budget`]):
+///
+/// - a line keeps its first 4096 bytes, and its event ends in
+///   [`scan_budget::TRUNCATION_MARKER`] when it was longer;
+/// - one output yields at most 4096 events and 1 MiB of them, the latest (a
+///   run's answer comes last), after one `Output` event that is the marker
+///   ([`scan_budget::Truncation::marker`]) counting the lines left out.
+pub const COPILOT_OUTPUT_BUDGET: ScanBudget = ScanBudget::new(4096, 4096, 1 << 20);
 
 pub struct CopilotAgent {
     binary_path: String,
@@ -797,39 +809,58 @@ impl AgentExecutor for CopilotAgent {
     fn parse_output(&self, raw_output: &[u8]) -> AgentResult<Vec<AgentEvent>> {
         // Parse Copilot CLI output into normalized events.
         // Heuristic approach until a formal stream format is adopted.
-        let output = String::from_utf8_lossy(raw_output);
-        let mut events = Vec::new();
+        //
+        // The output is the agent's, and whatever it printed, so what this
+        // keeps is bounded by `COPILOT_OUTPUT_BUDGET` (#681): each line is
+        // decoded on its own, at most the budget's item bytes of it, so the
+        // output is never copied whole, and the events are the latest that
+        // fit the budget.
+        let budget = COPILOT_OUTPUT_BUDGET;
+        let mut events = budget.emission(Keep::Last);
 
-        for line in output.lines() {
+        for raw_line in raw_output.split(|byte| *byte == b'\n') {
+            let (line, cut) = scan_budget::decode_prefix(raw_line, budget.max_item_bytes);
             let lt = line.trim();
             if lt.is_empty() {
                 continue;
             }
+            // The event carries the line as kept, marked when it was cut; it
+            // is classified by the kept text, which the marker cannot sway.
+            let mut content = lt.to_string();
+            if cut {
+                scan_budget::mark_cut(&mut content);
+            }
+            let bytes = content.len();
 
-            if lt.contains("Thinking") || lt.contains("reasoning") {
-                events.push(AgentEvent::Thinking {
-                    content: lt.to_string(),
-                });
+            let event = if lt.contains("Thinking") || lt.contains("reasoning") {
+                AgentEvent::Thinking { content }
             } else if lt.contains("Tool")
                 || lt.contains("Command")
                 || lt.contains("Running")
                 || lt.contains("shell(")
             {
-                events.push(AgentEvent::ToolUse {
+                AgentEvent::ToolUse {
                     tool_name: "shell".to_string(),
-                    arguments: serde_json::json!({"line": lt}),
-                });
+                    arguments: serde_json::json!({"line": content}),
+                }
             } else if lt.to_lowercase().contains("error") || lt.to_lowercase().contains("failed") {
-                events.push(AgentEvent::Error {
-                    message: lt.to_string(),
-                });
+                AgentEvent::Error { message: content }
             } else {
-                events.push(AgentEvent::Output {
-                    content: lt.to_string(),
-                });
-            }
+                AgentEvent::Output { content }
+            };
+            events.push(event, bytes);
         }
 
+        let (mut events, truncation) = events.into_parts();
+        if truncation.is_truncated() {
+            // The earliest lines were left out: say so first.
+            events.insert(
+                0,
+                AgentEvent::Output {
+                    content: truncation.marker("lines"),
+                },
+            );
+        }
         Ok(events)
     }
 

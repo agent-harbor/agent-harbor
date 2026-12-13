@@ -19,9 +19,40 @@
 //! The `ah serve` broker never resolves; it only relays the spans (which live in
 //! the AHR alongside `RecData`, so replay linkifies for free).
 
+use ah_core::scan_budget::{Keep, ScanBudget, Truncation};
 use ah_rest_api_contract::{LinkSpan, LinkTarget};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+
+/// The caps of one link span's targets (audit-mgr #680; the rule and every
+/// scanner's caps are in [`ah_core::scan_budget`]): at most 32 targets, the
+/// best ranked, of at most 4096 path bytes each and 16 KiB together. A token
+/// resolves to a target for every indexed file with its basename, so without
+/// a cap one `mod.rs` in a large workspace became thousands of targets.
+pub const LINK_TARGET_BUDGET: ScanBudget = ScanBudget::new(4096, 32, 16 * 1024);
+
+/// The caps of one terminal line's emission (#680): at most 64 spans, the
+/// leftmost, and 64 KiB of targets. The line itself is at most
+/// `MAX_LINE_CHARS` characters (#343).
+pub const LINK_LINE_BUDGET: ScanBudget = ScanBudget::new(4096, 64, 64 * 1024);
+
+/// The caps of one activity text's emission (#680): the text's first 1 MiB is
+/// scanned, and the emission holds at most 1024 spans, the leftmost, and
+/// 1 MiB of targets. Activity text (a command's output, a thought) has no
+/// line cap of its own.
+pub const LINK_ACTIVITY_BUDGET: ScanBudget = ScanBudget::new(1 << 20, 1024, 1 << 20);
+
+/// The bytes a target counts toward an emission besides its path: its other
+/// fields, as the JSON event the recorder stores spells them.
+const LINK_TARGET_OVERHEAD: usize = 96;
+
+/// The bytes a span counts toward an emission besides its targets.
+const LINK_SPAN_OVERHEAD: usize = 96;
+
+/// The bytes `target` counts toward an emission.
+fn target_bytes(target: &LinkTarget) -> usize {
+    target.path.len() + LINK_TARGET_OVERHEAD
+}
 
 /// A workspace filename index: `basename -> [workspace-relative paths]`.
 ///
@@ -305,6 +336,13 @@ fn looks_like_path(path: &str) -> bool {
 /// Scan a plain-text string for path-shaped tokens with their char ranges.
 pub fn scan_path_tokens(text: &str) -> Vec<PathToken> {
     let mut tokens = Vec::new();
+    for_each_path_token(text, |token| tokens.push(token));
+    tokens
+}
+
+/// Hand each path-shaped token of `text` to `visit`, in order, without
+/// collecting them.
+fn for_each_path_token(text: &str, mut visit: impl FnMut(PathToken)) {
     let chars: Vec<char> = text.chars().collect();
     let mut i = 0usize;
     while i < chars.len() {
@@ -337,91 +375,119 @@ pub fn scan_path_tokens(text: &str) -> Vec<PathToken> {
         if !looks_like_path(&norm) {
             continue;
         }
-        tokens.push(PathToken {
+        visit(PathToken {
             char_start: tok_start,
             char_end: tok_end,
             raw: trimmed.to_string(),
         });
     }
-    tokens
 }
 
 /// Resolve a single trimmed token against the index + context into ranked
-/// targets. Empty vec = not a link.
+/// targets. Empty vec = not a link. At most [`LINK_TARGET_BUDGET`]'s targets,
+/// the best ranked; [`resolve_token_bounded`] also says what it left out.
 pub fn resolve_token(
     index: &WorkspaceIndex,
     cwd_rel: Option<&str>,
     modified: &HashSet<String>,
     token: &str,
 ) -> Vec<LinkTarget> {
+    resolve_token_bounded(index, cwd_rel, modified, token, LINK_TARGET_BUDGET).0
+}
+
+/// [`resolve_token`] within `budget`: the best-ranked targets that fit its
+/// target count and bytes (a path longer than its item bytes is left out
+/// rather than cut, which would point elsewhere), and what was left out.
+///
+/// Ranking selects the best `max_items` candidates before sorting them and
+/// clones only those, so a basename shared by many indexed files costs
+/// neither a copy of every candidate nor a full sort.
+pub fn resolve_token_bounded(
+    index: &WorkspaceIndex,
+    cwd_rel: Option<&str>,
+    modified: &HashSet<String>,
+    token: &str,
+    budget: ScanBudget,
+) -> (Vec<LinkTarget>, Truncation) {
+    let none = (Vec::new(), Truncation::default());
     if is_obvious_non_path(token) {
-        return Vec::new();
+        return none;
     }
     let (path_part, line, col) = split_location(token);
     let norm = normalize_rel(path_part);
     if !looks_like_path(&norm) {
-        return Vec::new();
+        return none;
     }
 
     // Absolute path within the workspace root.
     let is_absolute = path_part.starts_with('/') || path_part.starts_with('\\');
-    let mut matches: Vec<String> = if is_absolute {
-        let abs = Path::new(path_part);
-        if let Ok(rel) = abs.strip_prefix(index.root()) {
-            let rel = normalize_rel(&rel.to_string_lossy());
-            if index.contains(&rel) {
-                vec![rel]
-            } else {
-                Vec::new()
-            }
-        } else {
-            Vec::new()
-        }
+    let absolute_rel = if is_absolute {
+        Path::new(path_part)
+            .strip_prefix(index.root())
+            .ok()
+            .map(|rel| normalize_rel(&rel.to_string_lossy()))
+            .filter(|rel| index.contains(rel))
     } else {
-        let base = basename(&norm);
-        let candidates: Vec<String> = index.candidates(base).to_vec();
+        None
+    };
+    let mut matches: Vec<&str> = if is_absolute {
+        absolute_rel.iter().map(String::as_str).collect()
+    } else {
+        let candidates = index.candidates(basename(&norm)).iter().map(String::as_str);
         if norm.contains('/') {
             // Prefix filter: keep candidates whose path ends with the cited
             // suffix `.../<norm>` (or equals it).
-            candidates
-                .into_iter()
-                .filter(|p| p == &norm || p.ends_with(&format!("/{norm}")))
-                .collect()
+            let suffix = format!("/{norm}");
+            candidates.filter(|p| *p == norm || p.ends_with(&suffix)).collect()
         } else {
-            candidates
+            candidates.collect()
         }
     };
 
     // Rank: cwd-first, session-modified, shortest path, then lexicographic.
-    matches.sort_by(|a, b| {
-        let under_cwd =
-            |p: &str| cwd_rel.map(|c| !c.is_empty() && path_under(p, c)).unwrap_or(false);
-        let key = |p: &String| (!under_cwd(p), !modified.contains(p), p.len(), p.clone());
-        key(a).cmp(&key(b))
-    });
-
-    matches
-        .into_iter()
-        .map(|rel| {
-            let mut t = LinkTarget::new(rel.clone(), true);
-            t.modified_in_session = modified.contains(&rel);
-            if let Some(l) = line {
-                t.line = l;
-            }
-            if let Some(c) = col {
-                t.col = c;
-            }
-            t
-        })
-        .collect()
-}
-
-fn path_under(path: &str, dir: &str) -> bool {
-    let dir = normalize_rel(dir);
-    if dir.is_empty() {
-        return true;
+    let cwd = cwd_rel.filter(|c| !c.is_empty()).map(normalize_rel);
+    let key = |p: &str| {
+        let under_cwd = cwd.as_deref().is_some_and(|c| {
+            c.is_empty() || p == c || p.strip_prefix(c).is_some_and(|rest| rest.starts_with('/'))
+        });
+        (!under_cwd, !modified.contains(p), p.len())
+    };
+    let rank = |a: &&str, b: &&str| key(a).cmp(&key(b)).then_with(|| a.cmp(b));
+    let mut truncation = Truncation::default();
+    if matches.len() > budget.max_items {
+        // Only the best `max_items` can be kept: select them, then sort
+        // those alone.
+        matches.select_nth_unstable_by(budget.max_items - 1, rank);
+        for left_out in &matches[budget.max_items..] {
+            truncation.absorb(Truncation {
+                dropped_items: 1,
+                dropped_bytes: (left_out.len() + LINK_TARGET_OVERHEAD) as u64,
+            });
+        }
+        matches.truncate(budget.max_items);
     }
-    path == dir || path.starts_with(&format!("{dir}/"))
+    matches.sort_by(rank);
+
+    let mut targets = budget.emission(Keep::First);
+    for rel in matches {
+        let bytes = rel.len() + LINK_TARGET_OVERHEAD;
+        if rel.len() > budget.max_item_bytes || !targets.would_admit(bytes) {
+            targets.leave_out(bytes);
+            continue;
+        }
+        let mut target = LinkTarget::new(rel, true);
+        target.modified_in_session = modified.contains(rel);
+        if let Some(l) = line {
+            target.line = l;
+        }
+        if let Some(c) = col {
+            target.col = c;
+        }
+        targets.push(target, bytes);
+    }
+    let (targets, left_out) = targets.into_parts();
+    truncation.absorb(left_out);
+    (targets, truncation)
 }
 
 /// A stateful resolver bound to a workspace index + session context.
@@ -454,48 +520,108 @@ impl LinkResolver {
 
     /// Scan a plain-text activity string and produce `SPAN_ACTIVITY` link spans
     /// (char ranges). ANSI is stripped first; offsets are relative to the
-    /// stripped text the client renders.
+    /// stripped text the client renders. Bounded by [`LINK_ACTIVITY_BUDGET`];
+    /// [`Self::resolve_activity_text_bounded`] also says what it left out.
     pub fn resolve_activity_text(&self, text: &str) -> Vec<LinkSpan> {
-        let clean = strip_ansi(text);
-        let mut spans = Vec::new();
-        for token in scan_path_tokens(&clean) {
-            let targets = self.resolve(&token.raw);
-            if targets.is_empty() {
-                continue; // zero targets → no span (text stays inert)
-            }
-            spans.push(LinkSpan::activity(
-                token.char_start as u32,
-                token.char_end as u32,
-                targets,
-            ));
+        self.resolve_activity_text_bounded(text).0
+    }
+
+    /// [`Self::resolve_activity_text`], and what it left out: the text past
+    /// its first [`LINK_ACTIVITY_BUDGET`] item bytes is not scanned (its
+    /// bytes count as left out), and the spans and targets past the budget's
+    /// caps are not emitted.
+    pub fn resolve_activity_text_bounded(&self, text: &str) -> (Vec<LinkSpan>, Truncation) {
+        let budget = LINK_ACTIVITY_BUDGET;
+        let mut end = text.len().min(budget.max_item_bytes);
+        while !text.is_char_boundary(end) {
+            end -= 1;
         }
-        spans
+        let clean = strip_ansi(&text[..end]);
+        let (spans, mut truncation) = self.resolve_spans(&clean, budget, |token, targets| {
+            LinkSpan::activity(token.char_start as u32, token.char_end as u32, targets)
+        });
+        truncation.dropped_bytes =
+            truncation.dropped_bytes.saturating_add((text.len() - end) as u64);
+        (spans, truncation)
     }
 
     /// Scan one plain terminal grid line and produce `SPAN_TERMINAL` link spans
     /// anchored to `line_index` / `anchor_byte`. Column offsets are char columns
-    /// within the line.
+    /// within the line. Bounded by [`LINK_LINE_BUDGET`];
+    /// [`Self::resolve_terminal_line_bounded`] also says what it left out.
     pub fn resolve_terminal_line(
         &self,
         line_content: &str,
         line_index: u32,
         anchor_byte: u64,
     ) -> Vec<LinkSpan> {
-        let mut spans = Vec::new();
-        for token in scan_path_tokens(line_content) {
-            let targets = self.resolve(&token.raw);
-            if targets.is_empty() {
-                continue;
-            }
-            spans.push(LinkSpan::terminal(
+        self.resolve_terminal_line_bounded(line_content, line_index, anchor_byte).0
+    }
+
+    /// [`Self::resolve_terminal_line`], and what it left out.
+    pub fn resolve_terminal_line_bounded(
+        &self,
+        line_content: &str,
+        line_index: u32,
+        anchor_byte: u64,
+    ) -> (Vec<LinkSpan>, Truncation) {
+        self.resolve_spans(line_content, LINK_LINE_BUDGET, |token, targets| {
+            LinkSpan::terminal(
                 line_index,
                 token.char_start as u32,
                 token.char_end as u32,
                 anchor_byte,
                 targets,
-            ));
-        }
-        spans
+            )
+        })
+    }
+
+    /// The spans of `text` within `budget`, the leftmost first: each path
+    /// token resolves to at most [`LINK_TARGET_BUDGET`]'s targets, and to no
+    /// more than the emission's bytes still free. Once a span does not fit,
+    /// no later token is resolved; each counts as a span left out.
+    fn resolve_spans(
+        &self,
+        text: &str,
+        budget: ScanBudget,
+        make_span: impl Fn(&PathToken, Vec<LinkTarget>) -> LinkSpan,
+    ) -> (Vec<LinkSpan>, Truncation) {
+        let mut spans = budget.emission(Keep::First);
+        let mut truncation = Truncation::default();
+        for_each_path_token(text, |token| {
+            if spans.is_closed() {
+                spans.leave_out(0);
+                return;
+            }
+            // The targets may use the emission's free bytes, less the span's
+            // own, and no more than a span's budget.
+            let room = spans.remaining_bytes().saturating_sub(LINK_SPAN_OVERHEAD);
+            let target_budget = ScanBudget::new(
+                LINK_TARGET_BUDGET.max_item_bytes.min(room),
+                LINK_TARGET_BUDGET.max_items,
+                LINK_TARGET_BUDGET.max_emission_bytes.min(room),
+            );
+            let (targets, left_out) = resolve_token_bounded(
+                &self.index,
+                self.cwd_rel.as_deref(),
+                &self.modified,
+                &token.raw,
+                target_budget,
+            );
+            truncation.absorb(left_out);
+            if targets.is_empty() {
+                if left_out.is_truncated() {
+                    // A link whose targets did not fit: the span is left out.
+                    spans.leave_out(LINK_SPAN_OVERHEAD);
+                }
+                return; // zero targets → no span (text stays inert)
+            }
+            let bytes = LINK_SPAN_OVERHEAD + targets.iter().map(target_bytes).sum::<usize>();
+            spans.push(make_span(&token, targets), bytes);
+        });
+        let (spans, left_out) = spans.into_parts();
+        truncation.absorb(left_out);
+        (spans, truncation)
     }
 }
 
@@ -507,9 +633,23 @@ pub struct LineSpans {
     pub line_index: u32,
     /// PTY byte offset of the line's first byte.
     pub anchor_byte: u64,
-    /// The link spans for this rendering of the line.
+    /// The link spans for this rendering of the line: at most
+    /// [`LINK_LINE_BUDGET`]'s, each with at most [`LINK_TARGET_BUDGET`]'s
+    /// targets.
     pub spans: Vec<LinkSpan>,
+    /// The truncation marker of this emission: the spans and targets of the
+    /// line that the budgets left out (none when it is not truncated).
+    pub truncation: Truncation,
 }
+
+/// The most characters of one line a [`TerminalLinkScanner`] keeps: 4096,
+/// 16 KiB as `char`s. Escape-sequence bytes count toward it, as the scanner does
+/// not strip them, so a heavily styled line, or a full-screen frame drawn with
+/// cursor movements and no newline, reaches it with fewer visible columns. A
+/// line that outgrows it is dropped: the scanner keeps and scans none of it,
+/// and emits nothing for it, until its newline (specs/Process-Memory-Bounds.md,
+/// PMB-AREQ1, "The terminal link scanner's line").
+const MAX_LINE_CHARS: usize = 4096;
 
 /// A lightweight terminal-line link scanner.
 ///
@@ -520,13 +660,48 @@ pub struct LineSpans {
 /// (re-)emitted against the live content, anchored to the live line index /
 /// `anchor_byte` — mirroring how snapshot associations track the active line
 /// (see `specs/ah-agent-record.md` §7).
+///
+/// The recorder and the daemon's executor run every byte of a session's output
+/// through a scanner, outside the sandbox's memory limit, so what the output
+/// can make it hold and do is bounded (specs/Process-Memory-Bounds.md,
+/// PMB-AREQ1, "The terminal link scanner's line"):
+///
+/// - **Memory.** It keeps at most [`MAX_LINE_CHARS`] characters of a line; a
+///   longer line is dropped until its newline. Byte offsets and line indices
+///   keep counting through it.
+/// - **Work.** A line is scanned only when it changed since its last scan: at
+///   its newline, and at a `\r` once at least as many characters were written
+///   since its last scan as it holds, so a re-scan is paid for by the output
+///   that redrew the line. Each character of output thus pays for at most two
+///   scanned ([`Self::chars_scanned`]), however many `\r` follow a line.
+/// - **Emissions.** Each is the result of such a scan, so a redraw that leaves
+///   the line as it was, or a bare `\r`, emits nothing; the daemon stores each
+///   emission as a session event. What one emission holds is bounded too
+///   (#680): at most [`LINK_LINE_BUDGET`]'s spans and bytes, each span with at
+///   most [`LINK_TARGET_BUDGET`]'s targets, and what they leave out is counted
+///   in the emission's [`LineSpans::truncation`] marker.
+///
+/// A redraw that rewrites only part of a line is therefore emitted at the next
+/// `\r` that completes a full redraw's worth of output, or at its newline.
 pub struct TerminalLinkScanner {
     resolver: LinkResolver,
+    /// The line being written, one `char` per column: at most
+    /// [`MAX_LINE_CHARS`].
     grid: Vec<char>,
     col: usize,
     line_index: u32,
     anchor_byte: u64,
     global_byte: u64,
+    /// The line outgrew [`MAX_LINE_CHARS`]: none of it is kept or scanned
+    /// until its newline.
+    overlong: bool,
+    /// The line changed since it was last scanned.
+    changed: bool,
+    /// The characters written into the line since it was last scanned, which
+    /// pay for a re-scan at a `\r`.
+    written: usize,
+    /// The characters handed to the resolver so far.
+    chars_scanned: u64,
 }
 
 impl TerminalLinkScanner {
@@ -539,17 +714,34 @@ impl TerminalLinkScanner {
             line_index: 0,
             anchor_byte: 0,
             global_byte: 0,
+            overlong: false,
+            changed: false,
+            written: 0,
+            chars_scanned: 0,
         }
+    }
+
+    /// The characters the scanner has handed to its resolver so far: at most
+    /// twice the characters it was fed.
+    pub fn chars_scanned(&self) -> u64 {
+        self.chars_scanned
     }
 
     fn current_line(&self) -> String {
         self.grid.iter().collect()
     }
 
-    fn emit_current(&self) -> Option<LineSpans> {
+    /// Scan the line as it now stands, returning its spans if it has any.
+    fn scan_line(&mut self) -> Option<LineSpans> {
+        self.changed = false;
+        self.written = 0;
+        self.chars_scanned += self.grid.len() as u64;
         let content = self.current_line();
-        let spans =
-            self.resolver.resolve_terminal_line(&content, self.line_index, self.anchor_byte);
+        let (spans, truncation) = self.resolver.resolve_terminal_line_bounded(
+            &content,
+            self.line_index,
+            self.anchor_byte,
+        );
         if spans.is_empty() {
             None
         } else {
@@ -557,8 +749,34 @@ impl TerminalLinkScanner {
                 line_index: self.line_index,
                 anchor_byte: self.anchor_byte,
                 spans,
+                truncation,
             })
         }
+    }
+
+    /// Write one character at the cursor, unless the line is being dropped.
+    fn write(&mut self, c: char) {
+        if self.overlong {
+            return;
+        }
+        if self.col < self.grid.len() {
+            if self.grid[self.col] != c {
+                self.grid[self.col] = c;
+                self.changed = true;
+            }
+        } else if self.grid.len() < MAX_LINE_CHARS {
+            self.grid.push(c);
+            self.changed = true;
+        } else {
+            // The line outgrew the cap: drop it until its newline. What it
+            // emitted before stays emitted, as for any overwrite.
+            self.overlong = true;
+            self.changed = false;
+            self.grid.clear();
+            return;
+        }
+        self.col += 1;
+        self.written = self.written.saturating_add(1);
     }
 
     /// Feed PTY bytes, returning any link-span emissions produced at line
@@ -570,31 +788,33 @@ impl TerminalLinkScanner {
             let ch_len = ch.len_utf8() as u64;
             match ch {
                 '\n' => {
-                    if let Some(e) = self.emit_current() {
-                        emissions.push(e);
+                    // The line is finalized: emit it unless its last scan
+                    // already saw it as it stands.
+                    if self.changed {
+                        emissions.extend(self.scan_line());
                     }
                     self.global_byte += ch_len;
                     self.grid.clear();
                     self.col = 0;
-                    self.line_index += 1;
+                    self.line_index = self.line_index.saturating_add(1);
                     self.anchor_byte = self.global_byte;
+                    self.overlong = false;
+                    self.changed = false;
+                    self.written = 0;
                 }
                 '\r' => {
                     // Overwrite point: re-emit the line as it currently stands,
-                    // then move the cursor back to column 0.
-                    if let Some(e) = self.emit_current() {
-                        emissions.push(e);
+                    // then move the cursor back to column 0. Only a line that
+                    // changed is re-scanned, and only once the output since its
+                    // last scan has paid for it (see the type's documentation).
+                    if self.changed && self.written >= self.grid.len() {
+                        emissions.extend(self.scan_line());
                     }
                     self.global_byte += ch_len;
                     self.col = 0;
                 }
                 c => {
-                    if self.col < self.grid.len() {
-                        self.grid[self.col] = c;
-                    } else {
-                        self.grid.push(c);
-                    }
-                    self.col += 1;
+                    self.write(c);
                     self.global_byte += ch_len;
                 }
             }
@@ -602,8 +822,9 @@ impl TerminalLinkScanner {
         emissions
     }
 
-    /// Flush the current (unterminated) line, emitting its spans if any.
+    /// Flush the current (unterminated) line, emitting its spans if any and
+    /// if its last scan did not already see it as it stands.
     pub fn flush(&mut self) -> Option<LineSpans> {
-        self.emit_current()
+        if self.changed { self.scan_line() } else { None }
     }
 }

@@ -62,6 +62,7 @@ pub mod repositories_enumerator;
 pub mod repository;
 pub mod resident;
 pub mod rest_task_manager;
+pub mod scan_budget;
 pub mod server_lifecycle;
 pub mod session;
 pub mod session_control;

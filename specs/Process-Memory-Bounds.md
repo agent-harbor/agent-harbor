@@ -8,7 +8,10 @@
 > § [Escalation of the recorder](#escalation-of-the-recorder-pmb-areq6) ☐
 > not implemented yet.
 > Design: § [Bounded structures](#bounded-structures) ✓ terminal parser OSC
-> limit, ☐ per-command sets; § [The memory guard](#the-memory-guard) ✓
+> limit, ✓ the screen model's focus-reporting scan, ✓ the terminal link
+> scanner's line and re-scans, ✓ the size of its emissions, ✓ the
+> [terminal output scanners](#terminal-output-scanners)' byte and item caps
+> (☐ predictive echo, `ah-cli`), ☐ per-command sets; § [The memory guard](#the-memory-guard) ✓
 > implemented for the agent wrappers, `ah agent record` and the daemon;
 > § [The allocator's arenas](#the-allocators-arenas) ✓ implemented.
 
@@ -49,8 +52,11 @@ _Observed by:_ an allocation- or RSS-budget test per bounded structure that
 fails when the bound is removed (§ [Bounded structures](#bounded-structures)).
 _Partial:_ the terminal parser's OSC buffer and the daemon's reading of a
 session's recording for upload, the structures that grew in the incidents, are
-bounded; the per-command sets of § [Other structures](#other-structures) are
-not yet.
+bounded, as are the screen model's focus-reporting scan, the terminal link
+scanner's line, re-scans and emissions, and the other
+[terminal output scanners](#terminal-output-scanners) but predictive echo;
+predictive echo's escape-sequence buffers (`ah-cli`) and the per-command sets
+of § [Other structures](#other-structures) are not yet.
 
 ### PMB-AREQ2: No wrapper or daemon takes a host down `[status:implemented]`
 
@@ -183,6 +189,131 @@ inputs. `ah` consumes no OSC payload through
 `vt100` (its `vt100::Callbacks` implementations, in `ah-recorder` and
 `ah-mux-ah`, handle CSI queries only), so the limit changes nothing `ah`
 shows.
+
+### The screen model's focus-reporting scan
+
+`ah_recorder::screen_snapshot::ScreenModel` pairs its `vt100::Parser` with a
+scan of its own for focus reporting (`DECSET` / `DECRST 1004`), the one input
+mode its screen snapshots restore that `vt100` does not model. Every
+`ScreenModel` runs it: the recorder's session backlog, and in the daemon the
+model of each session's terminal and the screen snapshots. The scan kept every
+parameter of a `CSI ?` sequence until the sequence's final byte, two bytes per
+`;`, so an agent writing `ESC [ ?` and then `;` for as long as it ran grew the
+recorder and the daemon without limit, outside the sandbox's memory limit
+(the daemon models every session's terminal, so one agent could take down the
+hub that serves the others).
+
+**Bound and policy.** The scan keeps no parameters: for the sequence it is in,
+a count of the parameters read and whether one of them was 1004, a state of a
+few fixed fields (a `Copy` type, so it cannot own an allocation). It reads at
+most 32 parameters of one sequence, the limit of `vte`, `vt100`'s parser: past
+it, the separators and digits of further parameters are read past, the final
+byte still ends the sequence, and a 1004 among the first 32 still sets or
+resets the mode, as `vte` keeps the first 32 parameters and `vt100` applies
+them. So on a sequence of parameter digits and `;`, however long, the scan
+and the modelled terminal agree; the sequences after an overlong one are read
+as before. A sequence with any other byte before its final byte (a C0 control,
+which `vte` executes without leaving the sequence; DEL or a byte from 0x80,
+which it ignores; a `:`, which starts a sub-parameter) the scan gives up on, so
+a 1004 written that way can be missed where `vt100` applies it
+(`ESC [ ? 1 0 0 4 LF h`): a limit of the snapshot's fidelity, not of its memory.
+
+### The terminal link scanner's line
+
+`ah_recorder::link_resolver::TerminalLinkScanner` finds the file paths in a
+session's terminal output for click-to-open: the recorder (`ah agent record`,
+with click-to-open on, the default) and the daemon's executor run every PTY
+byte of a session through one, and the daemon stores each of its emissions as
+a session event. It kept the line being written, four bytes per character,
+until its newline, so an agent that wrote one line without end grew the
+recorder and the daemon without limit, outside the sandbox's memory limit; and
+it re-scanned the whole line at every `\r`, so a long line followed by a flood
+of `\r` cost work quadratic in the output (a 1 MiB line and 10 000 `\r`, ten
+billion characters scanned) and one stored event per `\r`.
+
+**Bound and policy.** The scanner keeps at most 4096 characters of a line
+(`MAX_LINE_CHARS`, 16 KiB), escape-sequence bytes included: it does not strip
+them, so a heavily styled line, or a full-screen frame drawn with cursor
+movements and no newline, reaches the cap with fewer visible columns. A line
+that outgrows it is dropped: none of it is kept, scanned or emitted until its
+newline, and the byte offsets and line
+indices keep counting through it, so the lines after it are anchored where
+they are. A line is scanned only when it changed since its last scan: at its
+newline, and at a `\r` once at least as many characters were written since its
+last scan as it holds, so a re-scan is paid for by the output that redrew the
+line. Each character of output pays for at most two scanned
+(`TerminalLinkScanner::chars_scanned`), and each emission is the result of
+such a scan: a bare `\r`, or a redraw that leaves the line as it was, emits
+nothing. A redraw that rewrites only part of a line is emitted at the next `\r`
+that completes a full redraw's worth of output, or at its newline. The daemon
+gets this with a rebuild: its executor calls the same `push`.
+
+**The size of an emission** (audit-mgr #680). The above bounds the number of
+scans and emissions; what one emission holds is bounded by the scanner's
+budgets (§ [Terminal output scanners](#terminal-output-scanners)). A path
+token resolves to a target for every indexed file with its basename, so one
+`mod.rs` in a large workspace resolved to thousands of targets: a span keeps
+at most 32 targets, the best ranked, of at most 4096 path bytes each and
+16 KiB together (`LINK_TARGET_BUDGET`), and the ranking selects them without
+copying or fully sorting the other candidates. An emission keeps at most 64
+spans, the leftmost, and 64 KiB of targets (`LINK_LINE_BUDGET`); once a span
+does not fit, no later token of the line is resolved. Each target counts its
+path and 96 bytes, each span 96 bytes, an upper bound of their JSON as the
+daemon stores it. What the budgets leave out is counted in the emission's
+`LineSpans::truncation`, its marker; the stored event's wire type has no field
+for it yet, so the recorder logs it. Activity text, which has no line cap of
+its own, is scanned in its first 1 MiB, for at most 1024 spans and 1 MiB of
+targets (`LINK_ACTIVITY_BUDGET`, `LinkResolver::resolve_activity_text_bounded`).
+
+### Terminal output scanners
+
+Several components scan what an agent's terminal prints, outside the
+sandbox's memory limit, and the agent controls that output (anything it
+`cat`s or fetches included). Each kept or emitted an amount that grew with the
+output (audit-mgr #680, #681): the dashboard's PTY line extractor kept a line
+until its end and emitted every line of a 16 MiB chunk; the Copilot output
+detector copied every line whole into an event, one event per line; the link
+scanner's emissions grew with the workspace index; predictive echo kept an
+escape sequence until its final byte.
+
+**One rule.** Each scanner holds a budget, `ah_core::scan_budget::ScanBudget`:
+the most bytes one item keeps (a line, an escape sequence, a target's path),
+the most items one emission holds (the lines of a chunk, the events of an
+output, the spans of a line, the targets of a span) and the most bytes one
+emission holds. Its buffers and emissions are cut by that budget through one
+shared helper, `BoundedBytes` for an item being accumulated and
+`BoundedItems` for an emission, and what is cut is counted (`Truncation`) and
+marked: a cut text item ends in `[...truncated]` (`TRUNCATION_MARKER`), and an
+emission that left items out carries the marker `[...truncated] N <items>
+(M bytes) left out`, as one more text item where the emission is text, as its
+`truncation` field where it is structured.
+
+| Scanner                                                              | Item bytes                                                  | Items per emission       | Emission bytes | Keeps                           |
+| -------------------------------------------------------------------- | ----------------------------------------------------------- | ------------------------ | -------------- | ------------------------------- |
+| PTY line extractor (`ah-core`, `local_task_manager.rs`)              | 4096 per line; a partial line keeps its first and last 4096 | 4096 lines per PTY chunk | 1 MiB          | the latest lines                |
+| Link scanner, targets of a span (`ah-recorder`)                      | 4096 per path                                               | 32 targets               | 16 KiB         | the best ranked                 |
+| Link scanner, spans of a terminal line (`ah-recorder`)               | 4096 characters per line                                    | 64 spans                 | 64 KiB         | the leftmost                    |
+| Link scanner, activity text (`ah-recorder`)                          | its first 1 MiB is scanned                                  | 1024 spans               | 1 MiB          | the leftmost                    |
+| Copilot output detector (`ah-agents`, `copilot.rs`)                  | 4096 per line                                               | 4096 events              | 1 MiB          | the latest events               |
+| Copilot session watcher (`ah-agents`, `session_watchers/copilot.rs`) | 16 MiB per record                                           | — (records stream out)   | —              | every record within the cap     |
+| Predictive echo (`ah-cli`, ☐ not landed)                             | 4096 per escape sequence                                    | —                        | —              | its head; its end still ends it |
+
+A stream keeps its latest items, where the newest output (a TUI's status
+line, a run's answer) is; a ranked list keeps its best, a line its leftmost
+spans. The PTY line extractor's partial status line is a view of the screen's
+last 4096 bytes, not an emission, and carries no marker: the status
+classifier matches its start.
+
+The Copilot session watcher reads Copilot's `events.jsonl`, where a tool's
+whole output is one record. It frames the log with `CappedJsonlFraming`, which
+holds at most 16 MiB of one record (`COPILOT_RECORD_BUDGET`). A longer record
+is dropped as it arrives, up to its newline, since a cut JSON value does not
+parse, and is counted as an entry parse failure at its offset, with a message
+that starts with the marker. A watcher started at the end of the log reads the
+history it skips through the same framing, a slice at a time and only up to the
+log's length when it started, instead of reading the file whole. The other
+session watchers frame their logs with `IncrementalJsonlParser` uncapped;
+bounding their records is tracked with the per-command sets below.
 
 ### The daemon's upload of a session's recording
 
@@ -555,6 +686,20 @@ there, so the daemon's limit never covers an agent's processes:
   which commands run a guard, under which component.
 - `blocksense-network/vt100-rust` (branch `agent-harbor`), `src/parser.rs`:
   the OSC payload limit; pinned through `Cargo.lock`.
+- `crates/ah-recorder/src/screen_snapshot.rs` (`FocusReporting`,
+  `MAX_PARAMS`): the screen model's focus-reporting scan.
+- `crates/ah-recorder/src/link_resolver.rs` (`TerminalLinkScanner`,
+  `MAX_LINE_CHARS`): the terminal link scanner's line, its re-scans and the
+  number of its emissions; `LINK_TARGET_BUDGET`, `LINK_LINE_BUDGET`,
+  `LINK_ACTIVITY_BUDGET` and `resolve_token_bounded`: the size of its
+  emissions.
+- `crates/ah-core/src/scan_budget.rs`: the terminal output scanners' rule
+  (`ScanBudget`, `BoundedBytes`, `BoundedItems`, `Truncation`) and the table
+  of their caps; `crates/ah-core/src/local_task_manager.rs`
+  (`PTY_LINE_BUDGET`): the PTY line extractor; `crates/ah-agents/src/copilot.rs`
+  (`COPILOT_OUTPUT_BUDGET`): the Copilot output detector;
+  `crates/ah-agents/src/session_watchers/copilot.rs` (`COPILOT_RECORD_BUDGET`,
+  `CappedJsonlFraming`): the Copilot session watcher.
 - `crates/ah-server/src/recording_tail.rs`, over
   `ah_recorder::AhrReader::block_at` and `read_block_records`: the
   incremental reading of a recording for upload.
@@ -568,6 +713,48 @@ there, so the daemon's limit never covers an agent's processes:
 - `crates/ah-recorder/tests/terminal_state_memory_budget.rs`: the recorder's
   live terminal model stays within its allocation budget under an
   unterminated OSC.
+- `crates/ah-recorder/tests/screen_model_focus_scan_memory_budget.rs`: a
+  screen model fed `ESC [ ?` and 16 MiB of `;` keeps its heap within 1 MiB,
+  then tracks the focus-reporting sequence after it and snapshots it.
+- `crates/ah-recorder/src/screen_snapshot.rs` tests: the focus scan takes in
+  at most 32 parameters of a 4 MiB parameter list and reads the sequences
+  after it; it reads the parameters of a `CSI ?` sequence that `vt100`'s
+  parser applies, and no others, read whole or a byte at a time.
+- `crates/ah-recorder/tests/link_scanner_memory_budget.rs`: a terminal link
+  scanner fed `ESC [ ?` and 16 MiB of `;` on one line keeps its heap within
+  1 MiB, then finds the link on the next line at its line index and byte
+  offset.
+- `crates/ah-recorder/tests/link_resolver.rs`: after a 1 MiB or a 4000-character
+  line, 10 000 `\r` or one-character rewrites keep the resolver's work within
+  twice the characters fed; redraws that change nothing emit nothing; redraws
+  that change a line re-emit its links.
+- `crates/ah-recorder/tests/link_scan_emission_budget.rs`: a token with a
+  million targets keeps the 32 best ranked, a line of 450 links its 64
+  leftmost spans, spans too large together are cut at 64 KiB stored, and
+  seeded random lines of nested escapes and paths nested 300 deep stay within
+  the budgets, each with a truncation marker counting what was left out; a
+  line within budget is emitted as before.
+- `crates/ah-recorder/tests/link_scan_activity_memory_budget.rs`: 100 MiB of
+  activity text with 2000 links keeps the resolver's heap within 16 MiB and
+  its spans to the 1024 leftmost, with the marker counting the rest.
+- `crates/ah-core/src/local_task_manager.rs` tests
+  (`pty_line_extractor_bounds_*`, `pty_line_extractor_stays_bounded_*`): a
+  100 MiB line keeps the extractor's line buffer within 16 KiB and is emitted
+  cut and marked; a chunk of a million lines emits the latest 4096 after a
+  marker; 16 MiB of seeded random output with nested escapes stays bounded;
+  normal lines are emitted as before. `crates/ah-core/src/scan_budget.rs`
+  tests: the helper's caps, policies and cuts.
+- `crates/ah-agents/tests/copilot_output_bounds.rs`: a 100 MiB line is cut and
+  marked, a million lines yield the latest 4096 events after a marker, a
+  million nested brackets and seeded random output stay within budget, and a
+  normal output yields the events it did before.
+- `crates/ah-agents/tests/copilot_session_record_bounds.rs`: the Copilot
+  session watcher reads past a 100 MiB record, from the log's start and from
+  its end, within 48 MiB of heap; the record is left out and counted at its
+  offset, a record nested 100,000 arrays deep is a parse failure, and the
+  records after them still come. Seeded random logs fed in random slices are
+  framed as the parser frames them, less exactly the records over the cap, and
+  normal records come out unchanged.
 - `crates/ah-server/tests/direct_upstream_memory.rs`: uploading a 64 MiB
   recording, and each later pass that sends a few new records, adds at most
   16 MiB to the daemon's heap.
