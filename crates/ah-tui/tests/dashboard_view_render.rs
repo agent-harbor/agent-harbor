@@ -1164,3 +1164,43 @@ fn renders_task_card_actions_bottom_aligned_when_selected() {
         }
     });
 }
+
+/// L10N.F1 (review follow-up on l10n-ah/tui): the footer shows each
+/// shortcut's description through the TUI's localizer
+/// (specs/Localization.md § TUI): the English text as before, and the en-XA
+/// pseudo-locale's text on a thread whose localizer is en-XA.
+#[test]
+fn footer_descriptions_follow_the_interface_language() {
+    let theme = Theme::default();
+    let mut vm = common::build_view_model();
+    vm.update_footer();
+    let operation = vm.footer.shortcuts.first().expect("the footer lists shortcuts").operation;
+    let screen = |vm: &mut ViewModel| -> String {
+        let buffer = render_dashboard_with_modals(vm, 200, 40, &theme);
+        buffer.content().iter().map(|cell| cell.symbol()).collect()
+    };
+
+    let english = screen(&mut vm);
+    let description = operation.english_description();
+    assert!(
+        english.contains(&description),
+        "{description:?} not on screen"
+    );
+
+    let pseudo = ah_tui::l10n::for_locale("en-XA");
+    let (on_screen, expanded) = ah_tui::l10n::with_localizer(pseudo, || {
+        (screen(&mut vm), ah_tui::l10n::tr(&operation.description()))
+    });
+    // The footer may cut a long text; its first word is always shown.
+    let first_word = expanded.trim_start_matches('[').split(' ').next().unwrap_or_default();
+    // Vacuity guard: the pseudo text differs from English.
+    assert!(!description.contains(first_word), "{first_word:?}");
+    assert!(
+        on_screen.contains(first_word),
+        "{first_word:?} not on the en-XA screen"
+    );
+    assert!(
+        !on_screen.contains(&description),
+        "the English text is still shown"
+    );
+}

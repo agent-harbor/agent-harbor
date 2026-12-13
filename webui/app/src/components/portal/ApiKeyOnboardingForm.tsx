@@ -18,6 +18,7 @@
 
 import { createSignal, For, Show } from 'solid-js';
 import type { CreateAccountRequest, CreateAccountResponse } from '@agent-harbor/rest-client';
+import { format, t, verbatim, type Msg } from '@agent-harbor/webui-shared/l10n';
 
 import {
   createAccountRequest,
@@ -48,7 +49,7 @@ export function ApiKeyOnboardingForm(props: ApiKeyOnboardingFormProps) {
   let label = '';
   const [busy, setBusy] = createSignal(false);
   const [done, setDone] = createSignal<string | null>(null);
-  const [failure, setFailure] = createSignal<string | null>(null);
+  const [failure, setFailure] = createSignal<Msg | null>(null);
 
   const forget = () => {
     values = {};
@@ -61,7 +62,12 @@ export function ApiKeyOnboardingForm(props: ApiKeyOnboardingFormProps) {
     setFailure(null);
     const missing = missingFields(props.form, values);
     if (missing.length > 0) {
-      setFailure(`Fill in: ${missing.join(', ')}.`);
+      const fields = missing.join(', ');
+      setFailure(
+        t({
+          comment: 'fields: the comma-separated labels of the empty required fields',
+        })`Fill in: ${fields}.`,
+      );
       return;
     }
     setBusy(true);
@@ -71,12 +77,29 @@ export function ApiKeyOnboardingForm(props: ApiKeyOnboardingFormProps) {
       setDone(describeCreated(response));
     } catch (error) {
       // The server's refusal names the field or dashboard, never the key.
-      setFailure(error instanceof Error ? error.message : String(error));
+      setFailure(verbatim(error instanceof Error ? error.message : String(error)));
     } finally {
       forget();
       label = '';
       setBusy(false);
     }
+  };
+
+  // The heading and the storage note, as messages over the provider's name
+  // (read inside, so they follow the props).
+  const heading = (): Msg => {
+    const provider = props.displayName;
+    const credential = props.form.title;
+    return t({
+      comment:
+        'provider: the provider name (e.g. Kimi); credential: the key kind it declares (e.g. API key)',
+    })`Add your ${provider} ${credential}`;
+  };
+  const storageNote = (): Msg => {
+    const provider = props.displayName;
+    return t({
+      comment: 'provider: the provider name (e.g. Kimi)',
+    })`Agent Harbor checks the key with ${provider} and stores it only if it is accepted. It is never shown again.`;
   };
 
   return (
@@ -88,13 +111,8 @@ export function ApiKeyOnboardingForm(props: ApiKeyOnboardingFormProps) {
       onSubmit={submit}
     >
       <div>
-        <p class="text-base font-semibold text-heading">
-          Add your {props.displayName} {props.form.title}
-        </p>
-        <p class="mt-1 text-xs text-secondary">
-          Agent Harbor checks the key with {props.displayName} and stores it only if it is accepted.
-          It is never shown again.
-        </p>
+        <p class="text-base font-semibold text-heading">{format(heading())}</p>
+        <p class="mt-1 text-xs text-secondary">{format(storageNote())}</p>
         <Show when={props.form.helpUrl}>
           {href => (
             <a
@@ -104,7 +122,7 @@ export function ApiKeyOnboardingForm(props: ApiKeyOnboardingFormProps) {
               rel="noopener noreferrer"
               data-testid="add-account-key-help"
             >
-              Where do I get my key?
+              {format(t`Where do I get my key?`)}
             </a>
           )}
         </Show>
@@ -116,7 +134,7 @@ export function ApiKeyOnboardingForm(props: ApiKeyOnboardingFormProps) {
             <span class="text-xs font-medium text-heading">
               {field.label}
               <Show when={field.required}>
-                <span class="text-secondary"> (required)</span>
+                <span class="text-secondary"> {format(t`(required)`)}</span>
               </Show>
             </span>
             <input
@@ -136,7 +154,8 @@ export function ApiKeyOnboardingForm(props: ApiKeyOnboardingFormProps) {
 
       <label class="block space-y-1">
         <span class="text-xs font-medium text-heading">
-          Account label <span class="text-secondary">(optional; defaults to the provider)</span>
+          {format(t`Account label`)}{' '}
+          <span class="text-secondary">{format(t`(optional; defaults to the provider)`)}</span>
         </span>
         <input
           class={INPUT_CLASS}
@@ -156,7 +175,7 @@ export function ApiKeyOnboardingForm(props: ApiKeyOnboardingFormProps) {
           class="rounded-md border border-status-error/40 bg-status-error/10 px-3 py-2 text-xs text-primary"
           data-testid="add-account-key-error"
         >
-          {failure()}
+          {format(failure()!)}
         </p>
       </Show>
       <Show when={done()}>
@@ -176,7 +195,7 @@ export function ApiKeyOnboardingForm(props: ApiKeyOnboardingFormProps) {
           disabled={busy()}
           data-testid="add-account-key-submit"
         >
-          {busy() ? 'Checking…' : 'Check and add'}
+          {busy() ? format(t`Checking…`) : format(t`Check and add`)}
         </button>
         <button
           type="button"
@@ -186,7 +205,7 @@ export function ApiKeyOnboardingForm(props: ApiKeyOnboardingFormProps) {
             props.onCancel();
           }}
         >
-          {done() ? 'Close' : 'Cancel'}
+          {done() ? format(t`Close`) : format(t`Cancel`)}
         </button>
       </div>
     </form>

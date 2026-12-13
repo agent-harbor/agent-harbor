@@ -707,7 +707,7 @@ mod optional_nullable {
 /// serde reads a missing `Option` field as `None`; a field with
 /// `deserialize_with` is instead reported missing, which is what a required
 /// field needs. Serialization is the default one (`None` → `null`).
-mod required_nullable {
+pub(crate) mod required_nullable {
     use serde::{Deserialize, Deserializer};
 
     pub fn deserialize<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>

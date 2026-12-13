@@ -16,6 +16,7 @@ import {
 } from '@agent-harbor/webui-shared/viewmodel/feature-catalog-vm';
 
 import type { FileChange } from '../changes-api';
+import { format, t, tn } from '@agent-harbor/webui-shared/l10n';
 
 /**
  * The document kinds. `feature-catalog` and `milestones` have specialized
@@ -110,12 +111,29 @@ export function specDocuments(files: readonly FileChange[]): SpecDocument[] {
 
 /** A catalog document's one-line summary from its files alone (before anything is read). */
 export function documentFileSummary(doc: SpecDocument): string {
-  const count = (s: FileChange['status']) => doc.files.filter(f => f.status === s).length;
+  const tally = (s: FileChange['status']) => doc.files.filter(f => f.status === s).length;
+  const added = tally('added');
+  const modified = tally('modified');
+  const deleted = tally('deleted');
   const parts = [
-    count('added') ? `${count('added')} added` : '',
-    count('modified') ? `${count('modified')} modified` : '',
-    count('deleted') ? `${count('deleted')} deleted` : '',
+    added ? format(t({ comment: 'added: a number of files' })`${added} added`) : '',
+    modified ? format(t({ comment: 'modified: a number of files' })`${modified} modified`) : '',
+    deleted ? format(t({ comment: 'deleted: a number of files' })`${deleted} deleted`) : '',
   ].filter(Boolean);
-  const n = doc.files.length;
-  return `${n} file${n === 1 ? '' : 's'} changed${parts.length ? `: ${parts.join(', ')}` : ''}`;
+  const count = doc.files.length;
+  if (parts.length === 0) {
+    return format(tn('{$count} file changed', '{$count} files changed', { count }));
+  }
+  const details = parts.join(', ');
+  return format(
+    tn(
+      '{$count} file changed: {$details}',
+      '{$count} files changed: {$details}',
+      {
+        count,
+        details,
+      },
+      { comment: 'details: how many were added, modified and deleted' },
+    ),
+  );
 }

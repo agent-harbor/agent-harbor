@@ -2928,6 +2928,30 @@ impl TerminalState {
         &mut self.parser
     }
 
+    /// Drop the frame scrollback's lines but those of the last captured frame,
+    /// for the recorder's memory guard (`specs/Process-Memory-Bounds.md`
+    /// § Escalation of the recorder (PMB-AREQ6), step 2). They are the oldest
+    /// lines held (frames are captured only while the parser holds no
+    /// scrollback of its own), and the recording on disk holds them. They count
+    /// as dropped, so the absolute number of every line still held does not
+    /// move (`specs/ah-agent-record.md` section 7.7). The last frame stays so
+    /// that an in-place update of it still overwrites it rather than adding
+    /// it again. Returns how many lines it dropped.
+    pub fn shed_frame_scrollback(&mut self) -> usize {
+        let held = self.frame_scrollback_plain.len();
+        let last_frame = self.last_captured_frame_plain.as_ref().map_or(0, Vec::len);
+        let dropped = held.saturating_sub(last_frame);
+        if dropped == 0 {
+            return 0;
+        }
+        self.frame_scrollback_plain.drain(..dropped);
+        self.frame_scrollback_formatted.drain(..dropped);
+        self.frame_scrollback_plain.shrink_to_fit();
+        self.frame_scrollback_formatted.shrink_to_fit();
+        self.frame_lines_dropped += dropped;
+        dropped
+    }
+
     /// Number of lines in the virtual frame scrollback buffer.
     ///
     /// Non-zero only for cursor-addressed TUI agents (Codex, Claude Code) that
@@ -7750,6 +7774,47 @@ mod tests {
                 seen.insert(abs, trimmed);
             }
         }
+    }
+
+    /// Shedding the frame scrollback (PMB-AREQ6 step 2) drops every frame line
+    /// but the last frame's, and the lines still held keep their absolute
+    /// numbers (§7.7); the next frames are captured after them as before.
+    #[test]
+    fn shedding_the_frame_scrollback_keeps_the_last_frame_and_the_numbering() {
+        let mut log = TestLog::new("shed_frame_scrollback");
+        let mut state = TerminalState::new_with_scrollback(4, 40, 1_000);
+        let mut seen = std::collections::BTreeMap::new();
+        state.process_data(b"\x1b[?1049h");
+        for frame in 0..20 {
+            state.process_data(
+                format!("\x1b[H\x1b[2Jframe {frame} line A\r\nframe {frame} line B").as_bytes(),
+            );
+        }
+        assert_absolute_numbering_stable(&mut log, &mut seen, &state, "frames");
+        let held = state.frame_scrollback_line_count();
+        let total = state.total_output_lines();
+        assert!(held > 4, "the frames were captured: {held}");
+
+        let dropped = state.shed_frame_scrollback();
+        log.record(&format!("held {held}, dropped {dropped}"));
+        assert!(dropped > 0 && dropped < held, "dropped {dropped} of {held}");
+        assert_eq!(state.frame_scrollback_line_count(), held - dropped);
+        assert_eq!(
+            state.total_output_lines(),
+            total,
+            "no line is lost from the count"
+        );
+        assert_eq!(state.first_line_index_in_memory(), LineIndex(dropped));
+        assert_absolute_numbering_stable(&mut log, &mut seen, &state, "after the shed");
+        assert_eq!(state.shed_frame_scrollback(), 0, "nothing more to shed");
+
+        for frame in 20..25 {
+            state.process_data(
+                format!("\x1b[H\x1b[2Jframe {frame} line A\r\nframe {frame} line B").as_bytes(),
+            );
+            assert_absolute_numbering_stable(&mut log, &mut seen, &state, "frames after");
+        }
+        assert!(state.frame_scrollback_line_count() > held - dropped);
     }
 
     /// A full-screen agent's frames, captured into the frame scrollback on the

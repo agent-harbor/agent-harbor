@@ -175,6 +175,28 @@ pub enum ExpectedEventRequest {
     /// SSZ union indices of the earlier variants are unchanged; the proxy's
     /// copy of this enum carries the same layout.
     OverloadProbeResult(OverloadProbeResultData),
+    /// The provider refused the agent's login: the proxy passed a provider
+    /// `401` on to the agent (NI-AREQ3, `specs/Session-Activity-States.md`
+    /// § An expired login). The recorder applies it to the session's
+    /// activity as `Signal::LoginRejected`. Sent only to a recorder that
+    /// declared it reads it ([`NOTIFICATION_LOGIN_REJECTED_ENV`]). Appended
+    /// last so the SSZ union indices of the earlier variants are unchanged;
+    /// the proxy's copy of this enum carries the same layout.
+    LoginRejected(LoginRejectedData),
+}
+
+/// See [`ExpectedEventRequest::LoginRejected`]; the layout is the proxy's
+/// `LoginRejectedData`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct LoginRejectedData {
+    /// The Agent Harbor session (UTF-8), when the proxy knows it.
+    pub session_id: Vec<u8>,
+    /// The proxy's id of the refused request (UTF-8).
+    pub upstream_request_id: Vec<u8>,
+    /// The provider host that refused the login (UTF-8).
+    pub provider_host: Vec<u8>,
+    /// When the proxy passed the refusal on (proxy clock, epoch ns).
+    pub received_at_ns: u64,
 }
 
 /// See [`ExpectedEventResponse::OverloadProbe`]; the layout is the proxy's
@@ -405,6 +427,12 @@ pub const NOTIFICATION_USAGE_TIMING_ENV: &str = "AH_NOTIFICATION_USAGE_TIMING";
 /// such frame has its own declaration. The proxy's
 /// `NOTIFICATION_OVERLOAD_HOLD_ENV` is the same name.
 pub const NOTIFICATION_OVERLOAD_HOLD_ENV: &str = "AH_NOTIFICATION_OVERLOAD_HOLD";
+
+/// The environment variable through which a recorder declares that it reads
+/// [`ExpectedEventRequest::LoginRejected`] (NI-AREQ3): the notification
+/// endpoints it reads, as for [`NOTIFICATION_USAGE_TIMING_ENV`]. The proxy's
+/// `NOTIFICATION_LOGIN_REJECTED_ENV` is the same name.
+pub const NOTIFICATION_LOGIN_REJECTED_ENV: &str = "AH_NOTIFICATION_LOGIN_REJECTED";
 
 /// The environment variable through which a recorder declares that it reads
 /// [`ExpectedEventRequest::RateLimitAbsorbedReason`]: the notification
@@ -2195,5 +2223,31 @@ mod overload_probe_tests {
             ..OverloadProbeResultData::default()
         });
         assert_eq!(unknown.outcome, OverloadProbeOutcome::Failed);
+    }
+}
+
+#[cfg(test)]
+mod login_rejected_mirror_tests {
+    use super::*;
+    use ssz::{Decode, Encode};
+
+    /// The bytes the proxy's `LoginRejected` frame encodes to (selector 16,
+    /// after `OverloadProbeResult`, then the same four fields) decode here as
+    /// the same notice: the proxy's `a_login_rejection_is_appended_and_
+    /// reaches_only_its_readers` pins the proxy's side.
+    #[test]
+    fn a_login_rejection_decodes_as_the_proxy_encodes_it() {
+        let data = LoginRejectedData {
+            session_id: b"sess-1".to_vec(),
+            upstream_request_id: b"req-1".to_vec(),
+            provider_host: b"api.anthropic.com".to_vec(),
+            received_at_ns: 1_796_751_856_213_000_000,
+        };
+        let encoded = ExpectedEventRequest::LoginRejected(data.clone()).as_ssz_bytes();
+        assert_eq!(encoded[0], 16, "union selector after OverloadProbeResult");
+        assert_eq!(
+            ExpectedEventRequest::from_ssz_bytes(&encoded).expect("decode"),
+            ExpectedEventRequest::LoginRejected(data)
+        );
     }
 }

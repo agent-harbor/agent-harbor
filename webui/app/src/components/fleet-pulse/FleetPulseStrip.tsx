@@ -45,6 +45,8 @@ import { fmtLoad } from '@agent-harbor/webui-shared/lib/fleet-summary/cpu-series
 import { Sparkline } from '@agent-harbor/webui-shared/components/charts/Sparkline';
 import { STATUS_TEXT_CLASS } from '@agent-harbor/webui-shared/components/common/status-tone';
 
+import { format, t, tn } from '@agent-harbor/webui-shared/l10n';
+
 import type { BurnView, FleetPulseVM, Indicator } from './fleet-pulse-vm';
 
 /**
@@ -61,10 +63,10 @@ export const TOP_ROW_HEIGHT = 'h-[calc(var(--spacing-sidebar-header)-var(--spaci
  * truncates (Fleet-Summary.md § The top row → Widths; `StripFits` checks it).
  */
 const TILE =
-  'flex min-w-0 flex-1 basis-0 flex-col justify-center gap-[3px] rounded-lg bg-surface-inset px-[3px] text-left transition-colors hover:bg-surface-hover focus-ring';
+  'flex min-w-0 flex-1 basis-0 flex-col justify-center gap-[3px] rounded-lg bg-surface-inset px-[3px] text-start transition-colors hover:bg-surface-hover focus-ring';
 /** The one tile of a strip whose activity stream is unavailable. */
 const UNAVAILABLE_TILE =
-  'flex min-w-0 flex-1 items-center gap-1.5 rounded-lg bg-surface-inset px-2 text-left text-[11px] text-secondary transition-colors hover:bg-surface-hover focus-ring';
+  'flex min-w-0 flex-1 items-center gap-1.5 rounded-lg bg-surface-inset px-2 text-start text-[11px] text-secondary transition-colors hover:bg-surface-hover focus-ring';
 /** The cpu tile shows from a 250 px row. */
 const CPU_TILE = `${TILE} hidden @min-[250px]/pulse:flex`;
 /** A graphic fills its cell's width without adding to it: the text sets the width. */
@@ -90,13 +92,14 @@ export function burnGlyph(position: BurnView['position']): string {
 }
 
 /**
- * The response stat's mark: a reply arrow for the median answer time, an
- * hourglass for the longest wait now (font glyphs render unevenly at 10 px).
+ * The response stat's mark: a reply arrow for the median answer time (mirrored
+ * in an RTL layout), an hourglass for the longest wait now (font
+ * glyphs render unevenly at 10 px).
  */
 export function ResponseIcon(props: { kind: 'median' | 'oldest' }): JSX.Element {
   return (
     <svg
-      class="mr-0.5 inline-block h-2.5 w-2.5 align-[-1px]"
+      class={`me-0.5 inline-block h-2.5 w-2.5 align-[-1px] ${props.kind === 'median' ? 'rtl:-scale-x-100' : ''}`}
       viewBox="0 0 10 10"
       fill="none"
       stroke="currentColor"
@@ -163,13 +166,13 @@ export function FleetPulseStrip(props: { vm: FleetPulseVM }): JSX.Element {
     >
       <Switch>
         <Match when={state() === 'loading'}>
-          <button {...opens('sessions')} class={TILE} aria-label="Sessions loading">
+          <button {...opens('sessions')} class={TILE} aria-label={format(t`Sessions loading`)}>
             <Skeleton />
           </button>
-          <button {...opens('burn')} class={TILE} aria-label="Token burn loading">
+          <button {...opens('burn')} class={TILE} aria-label={format(t`Token burn loading`)}>
             <Skeleton />
           </button>
-          <button {...opens('cpu')} class={CPU_TILE} aria-label="Fleet CPU loading">
+          <button {...opens('cpu')} class={CPU_TILE} aria-label={format(t`Fleet CPU loading`)}>
             <Skeleton />
           </button>
         </Match>
@@ -177,7 +180,7 @@ export function FleetPulseStrip(props: { vm: FleetPulseVM }): JSX.Element {
           <button
             {...opens(null)}
             class={UNAVAILABLE_TILE}
-            aria-label="Fleet activity unavailable. Show the fleet summary"
+            aria-label={format(t`Fleet activity unavailable. Show the fleet summary`)}
             data-testid="fleet-pulse-unavailable"
           >
             <svg
@@ -196,9 +199,13 @@ export function FleetPulseStrip(props: { vm: FleetPulseVM }): JSX.Element {
               />
             </svg>
             <span class="whitespace-nowrap @max-[249px]/pulse:hidden">
-              Fleet activity unavailable
+              {format(t`Fleet activity unavailable`)}
             </span>
-            <span class="whitespace-nowrap @min-[250px]/pulse:hidden">Unavailable</span>
+            <span class="whitespace-nowrap @min-[250px]/pulse:hidden">
+              {format(
+                t({ comment: 'Fleet activity is unavailable, in a narrow strip' })`Unavailable`,
+              )}
+            </span>
           </button>
         </Match>
         <Match when={state() === 'live'}>
@@ -206,21 +213,19 @@ export function FleetPulseStrip(props: { vm: FleetPulseVM }): JSX.Element {
             {...opens('sessions')}
             class={TILE}
             data-cell="sessions"
-            aria-label={`${vm.latest()!.activeAgents} working sessions${
-              vm.waitingOnYou() !== null ? `, ${vm.waitingOnYou()} waiting for your input` : ''
-            }${vm.responseStat() ? `, ${vm.responseStat()!.detail}` : ''}. Show the sessions in detail`}
+            aria-label={sessionsTileLabel(vm)}
           >
             <span class="flex items-baseline gap-0.5 whitespace-nowrap leading-[13px]">
               <span
                 class="text-xs font-semibold tabular-nums text-heading"
-                title="Working sessions"
+                title={format(t`Working sessions`)}
               >
                 {vm.latest()!.activeAgents}
               </span>
               <Show when={vm.responseStat()}>
                 {stat => (
                   <span
-                    class="ml-auto hidden whitespace-nowrap pl-0.5 text-[10px] tabular-nums text-secondary @min-[250px]/pulse:inline"
+                    class="ms-auto hidden whitespace-nowrap ps-0.5 text-[10px] tabular-nums text-secondary @min-[250px]/pulse:inline"
                     data-testid="fleet-pulse-response"
                     data-kind={stat().kind}
                   >
@@ -245,11 +250,22 @@ export function FleetPulseStrip(props: { vm: FleetPulseVM }): JSX.Element {
                 span={vm.span()}
                 step
                 fit
-                label={`Working sessions over the last hour, now ${vm.latest()!.activeAgents}${
-                  vm.waitingOnYou() !== null
-                    ? `; waiting for your input, dashed, now ${vm.waitingOnYou()}`
-                    : ''
-                }`}
+                label={(() => {
+                  const working = vm.latest()!.activeAgents;
+                  const waiting = vm.waitingOnYou();
+                  return waiting !== null
+                    ? format(
+                        t({
+                          comment:
+                            "A chart's accessible name; {$working} and {$waiting} count sessions",
+                        })`Working sessions over the last hour, now ${working}; waiting for your input, dashed, now ${waiting}`,
+                      )
+                    : format(
+                        t({
+                          comment: "A chart's accessible name; {$working} counts sessions",
+                        })`Working sessions over the last hour, now ${working}`,
+                      );
+                })()}
                 testId="fleet-pulse-sessions-spark"
               />
             </span>
@@ -259,9 +275,22 @@ export function FleetPulseStrip(props: { vm: FleetPulseVM }): JSX.Element {
             class={TILE}
             data-cell="burn"
             data-position={vm.burn()?.position}
-            aria-label={`Token burn ${vm.burn()?.rateText ?? '0'} tokens per second${
-              vm.burn()?.detail ? `, ${vm.burn()!.detail}` : ''
-            }. Show the token burn in detail`}
+            aria-label={(() => {
+              const rate = vm.burn()?.rateText ?? '0';
+              const detail = vm.burn()?.detail;
+              return detail
+                ? format(
+                    t({
+                      comment:
+                        '{$rate} is a compact rate ("3.4k"), {$detail} how it compares with the target',
+                    })`Token burn ${rate} tokens per second, ${detail}. Show the token burn in detail`,
+                  )
+                : format(
+                    t({
+                      comment: '{$rate} is a compact rate ("3.4k")',
+                    })`Token burn ${rate} tokens per second. Show the token burn in detail`,
+                  );
+            })()}
           >
             <span class="flex items-baseline gap-0.5 whitespace-nowrap leading-[13px]">
               <Show when={vm.burn() && burnGlyph(vm.burn()!.position)}>
@@ -277,8 +306,14 @@ export function FleetPulseStrip(props: { vm: FleetPulseVM }): JSX.Element {
                 {vm.burn()?.rateText}
               </span>
               {/* The unit in full where the row has room, else "/s". */}
-              <span class="text-[10px] text-secondary @min-[420px]/pulse:hidden">/s</span>
-              <span class="hidden text-[10px] text-secondary @min-[420px]/pulse:inline">tok/s</span>
+              <span class="text-[10px] text-secondary @min-[420px]/pulse:hidden">
+                {format(
+                  t({ comment: 'Per second, the shortest form of the unit tokens per second' })`/s`,
+                )}
+              </span>
+              <span class="hidden text-[10px] text-secondary @min-[420px]/pulse:inline">
+                {format(t({ comment: 'The unit tokens per second, abbreviated' })`tok/s`)}
+              </span>
             </span>
             <span class={GRAPHIC_SLOT}>
               <Sparkline
@@ -286,7 +321,16 @@ export function FleetPulseStrip(props: { vm: FleetPulseVM }): JSX.Element {
                 points={vm.burnSeries()}
                 span={vm.span()}
                 reference={vm.burn()?.target ?? null}
-                label={`Token burn over the last hour, now ${vm.burn()?.rateText ?? '0'} tokens per second, ${vm.burn()?.detail ?? ''}; the target is the thin line`}
+                label={(() => {
+                  const rate = vm.burn()?.rateText ?? '0';
+                  const detail = vm.burn()?.detail ?? '';
+                  return format(
+                    t({
+                      comment:
+                        'A chart\'s accessible name; {$rate} is a compact rate ("3.4k"), {$detail} how it compares with the target',
+                    })`Token burn over the last hour, now ${rate} tokens per second, ${detail}; the target is the thin line`,
+                  );
+                })()}
                 testId="fleet-pulse-burn-spark"
               />
             </span>
@@ -295,7 +339,16 @@ export function FleetPulseStrip(props: { vm: FleetPulseVM }): JSX.Element {
             {...opens('cpu')}
             class={CPU_TILE}
             data-cell="cpu"
-            aria-label={`${cpuStatusWords(vm)}; ${vm.cpuWords()}. Show the fleet CPU in detail`}
+            aria-label={(() => {
+              const status = cpuStatusWords(vm);
+              const words = vm.cpuWords();
+              return format(
+                t({
+                  comment:
+                    '{$status} says how many executors are online, {$words} describes the CPU loads',
+                })`${status}; ${words}. Show the fleet CPU in detail`,
+              );
+            })()}
           >
             <CpuTileBody vm={vm} />
           </button>
@@ -308,16 +361,50 @@ export function FleetPulseStrip(props: { vm: FleetPulseVM }): JSX.Element {
 /** The executors in words: "6 executors, all online", "5 of 6 executors online, 1 offline". */
 export function cpuStatusWords(vm: FleetPulseVM): string {
   const n = vm.executorCounts();
-  if (!n) return 'Executors not reported';
-  if (n.online === n.total) return `${n.total} executor${n.total === 1 ? '' : 's'}, all online`;
-  return `${n.online} of ${n.total} executors online, ${n.total - n.online} offline`;
+  if (!n) return format(t`Executors not reported`);
+  const total = n.total;
+  const online = n.online;
+  const offline = n.total - n.online;
+  if (online === total)
+    return format(tn('{$total} executor, all online', '{$total} executors, all online', { total }));
+  return format(
+    tn(
+      '{$online} of {$total} executor online, {$offline} offline',
+      '{$online} of {$total} executors online, {$offline} offline',
+      { total, online, offline },
+    ),
+  );
+}
+
+/** The sessions tile's accessible name: every value it shows, in words. */
+function sessionsTileLabel(vm: FleetPulseVM): string {
+  const working = vm.latest()?.activeAgents ?? 0;
+  const waiting = vm.waitingOnYou();
+  const parts = [
+    format(tn('{$working} working session', '{$working} working sessions', { working })),
+  ];
+  if (waiting !== null)
+    parts.push(
+      format(
+        tn('{$waiting} waiting for your input', '{$waiting} waiting for your input', { waiting }),
+      ),
+    );
+  const stat = vm.responseStat();
+  if (stat) parts.push(stat.detail);
+  const summary = parts.join(', ');
+  return format(
+    t({
+      comment:
+        '{$summary} lists the tile\'s values: "12 working sessions, 3 waiting for your input"',
+    })`${summary}. Show the sessions in detail`,
+  );
 }
 
 /** The dashed circle of an offline executor (offline is dotted everywhere in the summary). */
 function OfflineIcon(): JSX.Element {
   return (
     <svg
-      class="mr-px inline-block h-2 w-2 align-[-0.5px]"
+      class="me-px inline-block h-2 w-2 align-[-0.5px]"
       viewBox="0 0 8 8"
       fill="none"
       stroke="currentColor"
@@ -347,7 +434,12 @@ export function CpuTileBody(props: { vm: FleetPulseVM }): JSX.Element {
           when={mean() !== null}
           fallback={
             <span class="text-[11px] text-secondary" data-testid="fleet-pulse-cpu-none">
-              CPU <span class="text-muted">–</span>
+              {format(
+                t({
+                  comment: 'Precedes a dash when the fleet CPU load is not known: "CPU –"',
+                })`CPU`,
+              )}{' '}
+              <span class="text-muted">–</span>
             </span>
           }
         >
@@ -361,7 +453,7 @@ export function CpuTileBody(props: { vm: FleetPulseVM }): JSX.Element {
         <Show when={counts()}>
           {n => (
             <span
-              class="ml-auto flex-none text-[10px] font-semibold tabular-nums"
+              class="ms-auto flex-none text-[10px] font-semibold tabular-nums"
               data-testid="fleet-pulse-executors"
               title={cpuStatusWords(vm)}
               data-status={n().online === n().total ? 'all-online' : 'offline'}
@@ -385,7 +477,14 @@ export function CpuTileBody(props: { vm: FleetPulseVM }): JSX.Element {
           stats={vm.cpuStats()}
           span={vm.span()}
           maxGapMs={vm.cpuMaxGapMs}
-          label={`Fleet CPU load over the last hour: ${vm.cpuWords()}; the ideal is the thin line`}
+          label={(() => {
+            const words = vm.cpuWords();
+            return format(
+              t({
+                comment: "A chart's accessible name; {$words} describes the CPU loads",
+              })`Fleet CPU load over the last hour: ${words}; the ideal is the thin line`,
+            );
+          })()}
           testId="fleet-pulse-cpu-chart"
         />
       </span>
@@ -409,8 +508,18 @@ export function NewConversationButton(props: {
       type="button"
       onClick={() => props.onClick()}
       aria-current={props.selected ? 'page' : undefined}
-      aria-label="New Conversation"
-      title="New Conversation"
+      aria-label={format(
+        t({
+          comment:
+            'The + New button\'s accessible name: it must contain the button\'s visible word, "New"',
+        })`New Conversation`,
+      )}
+      title={format(
+        t({
+          comment:
+            'The + New button\'s accessible name: it must contain the button\'s visible word, "New"',
+        })`New Conversation`,
+      )}
       data-testid="sidebar-new-conversation"
       class={`flex ${TOP_ROW_HEIGHT} ${props.wide ? 'flex-1' : 'flex-none'} items-center justify-center gap-1 rounded-lg border px-2.5 text-xs font-medium text-primary transition-colors hover:bg-surface-hover focus-ring ${
         props.selected ? 'border-brand bg-brand/10' : 'border-bdr-interactive bg-transparent'
@@ -430,7 +539,7 @@ export function NewConversationButton(props: {
           d="M12 4v16m8-8H4"
         />
       </svg>
-      New
+      {format(t({ comment: 'The button that starts a new conversation' })`New`)}
     </button>
   );
 }

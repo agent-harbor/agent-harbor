@@ -175,6 +175,20 @@ pub struct SendOutcome {
     pub duplicate: bool,
 }
 
+/// The JSON payload asking the worker to stop its current turn: the
+/// stream-json control protocol's `interrupt` request, `{"type":
+/// "control_request", "request_id", "request": {"subtype": "interrupt"}}`
+/// (the subtype the worker's `system/init` lists under `capabilities`). The
+/// ACP adapter posts it on `session/cancel`; it is **not verified live**
+/// (spec § Design: cloud sessions as an ACP agent, "Cancelling").
+pub fn interrupt_payload(request_id: &str) -> Value {
+    json!({
+        "type": "control_request",
+        "request_id": request_id,
+        "request": {"subtype": "interrupt"},
+    })
+}
+
 /// Which call an HTTP answer belongs to, for the status mapping.
 #[derive(Clone, Copy)]
 enum Call<'a> {
@@ -521,6 +535,13 @@ impl CloudClient {
     /// `POST /v1/code/sessions/{id}/archive` with `{}` (read from the
     /// 2.1.322 binary; **not verified live**, so nothing calls it while
     /// [`crate::archive::ARCHIVE_ENDPOINT_VERIFIED`] is false).
+    /// Posts an [`interrupt_payload`] (`session/cancel` of the ACP adapter).
+    pub async fn post_interrupt(&self, id: &str) -> Result<SendOutcome, CloudError> {
+        validate_session_id(id)?;
+        let uuid = uuid::Uuid::new_v4();
+        self.post_event(id, interrupt_payload(&format!("interrupt-{uuid}")), uuid).await
+    }
+
     pub async fn archive_session(&self, id: &str) -> Result<(), CloudError> {
         validate_session_id(id)?;
         let url = self.endpoint(&[id, "archive"])?;
@@ -705,6 +726,143 @@ impl CloudClient {
                 message: self.server_message(&body),
             },
         })
+    }
+
+    /// `GET /api/oauth/usage[?<query>]` with `anthropic-beta:
+    /// oauth-2025-04-20` (spec § Design: banked resets; CLD-M10): the
+    /// account's usage body, whose `cedar_ember` member holds its grants.
+    /// Answers the body of a 200; a login without `user:profile` is refused
+    /// before any request, as Claude Code refuses it (`no_profile_scope`).
+    pub async fn oauth_usage(
+        &self,
+        read: crate::resets::UsageRead,
+        scopes: &[String],
+    ) -> Result<String, CloudError> {
+        if !scopes.iter().any(|scope| scope == crate::resets::PROFILE_SCOPE) {
+            return Err(CloudError::Api {
+                status: 0,
+                message: "no_profile_scope: the login lacks user:profile".to_owned(),
+            });
+        }
+        self.token.check_not_expired(now_ms())?;
+        let mut url = self.base.clone();
+        url.path_segments_mut()
+            .map_err(|()| CloudError::InvalidBaseUrl {
+                reason: "the base URL cannot take a path".to_owned(),
+            })?
+            .pop_if_empty()
+            .extend(["api", "oauth", "usage"]);
+        url.set_query(read.query());
+        let response = self
+            .http
+            .get(url)
+            .timeout(READ_TIMEOUT)
+            .bearer_auth(self.token.token.expose_secret())
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("anthropic-beta", crate::resets::OAUTH_BETA)
+            .send()
+            .await
+            .map_err(transport)?;
+        let status = response.status();
+        let text = response.text().await.map_err(transport)?;
+        if status.is_success() {
+            return Ok(text);
+        }
+        Err(self.status_error(status, &text, Call::List))
+    }
+
+    /// `POST /api/organizations/<org>/reset_rate_limits` (spec § Design:
+    /// banked resets; CLD-M11): one send of a claim. Never retried here and
+    /// never called except by the claim state machine, which persisted the
+    /// request id first. A transport failure, a timeout, a 408, 429 or 5xx,
+    /// or a 2xx that does not read is [`ClaimSend::Unknown`]: the reset may
+    /// have been spent.
+    ///
+    /// [`ClaimSend::Unknown`]: crate::resets::ClaimSend::Unknown
+    pub async fn reset_rate_limits(
+        &self,
+        request: &crate::resets::ResetClaimRequest,
+    ) -> crate::resets::ClaimSend {
+        use crate::resets::{ClaimAnswer, ClaimSend};
+        if let Err(error) = self.token.check_not_expired(now_ms()) {
+            // Not sent: nothing can have been spent.
+            return ClaimSend::Refused {
+                status: 0,
+                message: error.to_string(),
+            };
+        }
+        let mut url = self.base.clone();
+        match url.path_segments_mut() {
+            Ok(mut segments) => {
+                segments.pop_if_empty().extend([
+                    "api",
+                    "organizations",
+                    request.organization_uuid(),
+                    "reset_rate_limits",
+                ]);
+            }
+            Err(()) => {
+                return ClaimSend::Refused {
+                    status: 0,
+                    message: "the base URL cannot take a path".to_owned(),
+                };
+            }
+        }
+        let sent = self
+            .http
+            .post(url)
+            .timeout(Duration::from_millis(crate::resets::CLAIM_TIMEOUT_MS))
+            .bearer_auth(self.token.token.expose_secret())
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("anthropic-beta", crate::resets::OAUTH_BETA)
+            .body(request.body().to_string())
+            .send()
+            .await;
+        let response = match sent {
+            Ok(response) => response,
+            Err(error) => {
+                return ClaimSend::Unknown {
+                    detail: self.scrub(&transport(error).to_string()),
+                };
+            }
+        };
+        let status = response.status().as_u16();
+        let text = match response.text().await {
+            Ok(text) => text,
+            Err(error) => {
+                return ClaimSend::Unknown {
+                    detail: self.scrub(&format!(
+                        "HTTP {status}, the answer was lost: {}",
+                        transport(error)
+                    )),
+                };
+            }
+        };
+        match status {
+            200..=299 => match ClaimAnswer::parse(&text) {
+                Some(answer) => ClaimSend::Answered(answer),
+                None => ClaimSend::Unknown {
+                    detail: format!("HTTP {status}, an answer that does not read"),
+                },
+            },
+            408 | 429 | 500..=599 => ClaimSend::Unknown {
+                detail: format!("HTTP {status}: {}", self.server_message(&text)),
+            },
+            _ => ClaimSend::Refused {
+                status,
+                message: self.server_message(&text),
+            },
+        }
+    }
+
+    /// `text` with the token cut out.
+    fn scrub(&self, text: &str) -> String {
+        let secret = self.token.token.expose_secret();
+        if secret.is_empty() {
+            text.to_owned()
+        } else {
+            text.replace(secret, "[redacted]")
+        }
     }
 
     /// `<base>/api/oauth/organizations/<org>/<segment>…`.

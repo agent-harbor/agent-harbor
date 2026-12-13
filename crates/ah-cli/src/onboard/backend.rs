@@ -848,6 +848,7 @@ fn agent_kind_for_import(agent: &str) -> Result<AgentKind> {
         AgentSoftware::Opencode => Ok(AgentKind::Opencode),
         AgentSoftware::Copilot => Ok(AgentKind::Copilot),
         AgentSoftware::Amp => Ok(AgentKind::Amp),
+        AgentSoftware::Muse => Ok(AgentKind::Muse),
         _ => anyhow::bail!("{agent} has no local credential import"),
     }
 }

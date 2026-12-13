@@ -31,6 +31,7 @@
  * ```
  */
 
+import { format, t, tn } from '../l10n';
 import type { SelectorRepository } from './repository-selector-vm.js';
 
 // =============================================================================
@@ -118,13 +119,34 @@ export function validateDescription(
 
   if (trimmed.length < minLength) {
     if (minLength === 1) {
-      return 'Description is required';
+      return format(t`Description is required`);
     }
-    return `Description must be at least ${minLength} characters`;
+    // `count` selects the plural form; `min` is the same number as text, so
+    // it renders without digit grouping, as the English always has.
+    const count = minLength;
+    const min = String(minLength);
+    return format(
+      tn(
+        'Description must be at least {$min} character',
+        'Description must be at least {$min} characters',
+        { count, min },
+        { comment: 'min: the minimum description length (count is the same number)' },
+      ),
+    );
   }
 
   if (trimmed.length > maxLength) {
-    return `Description must be at most ${maxLength} characters`;
+    // As above: `max` renders the limit without digit grouping (10000).
+    const count = maxLength;
+    const max = String(maxLength);
+    return format(
+      tn(
+        'Description must be at most {$max} character',
+        'Description must be at most {$max} characters',
+        { count, max },
+        { comment: 'max: the maximum description length (count is the same number)' },
+      ),
+    );
   }
 
   return null;
@@ -151,10 +173,8 @@ export function calculateTotalAgents(models: Map<string, number>): number {
  * @returns "Launch Agent" for 1 agent, "Launch Agents" for multiple or zero
  */
 export function getLaunchButtonText(agentCount: number): string {
-  if (agentCount === 1) {
-    return 'Launch Agent';
-  }
-  return 'Launch Agents';
+  const count = agentCount;
+  return format(tn('Launch Agent', 'Launch Agents', { count }, { ctx: 'button' }));
 }
 
 /**
@@ -580,7 +600,7 @@ export class TaskOptionsDialogVM {
    */
   failSave(error?: string): void {
     this._saveState = 'error';
-    this._saveError = error ?? 'Failed to save changes';
+    this._saveError = error ?? format(t`Failed to save changes`);
   }
 
   /**
@@ -743,7 +763,7 @@ export class TaskOptionsDialogVM {
       this._launchError = null;
       // Optionally close dialog on successful launch
     } else {
-      this._launchError = error ?? 'Failed to launch task';
+      this._launchError = error ?? format(t`Failed to launch task`);
     }
   }
 
@@ -827,10 +847,11 @@ export class TaskOptionsDialogVM {
 
     const agentCount = this.totalAgents;
     if (agentCount > 0) {
-      parts.push(`${agentCount} agent${agentCount === 1 ? '' : 's'}`);
+      const count = agentCount;
+      parts.push(format(tn('{$count} agent', '{$count} agents', { count })));
     }
 
-    return parts.length > 0 ? parts.join(' / ') : 'No configuration';
+    return parts.length > 0 ? parts.join(' / ') : format(t`No configuration`);
   }
 
   /**

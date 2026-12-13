@@ -17,6 +17,12 @@
 import type { JSX } from 'solid-js';
 import { createSignal, createUniqueId, For, Match, onCleanup, Show, Switch } from 'solid-js';
 
+import { format, t } from '../../l10n';
+import { MESSAGE_SLOT, aroundSlot } from '../common/message-slot.js';
+
+/** "Back to dashboard": the way out of a sign-in page whose request is decided. */
+export const backToDashboardLabel = (): string => format(t`Back to dashboard`);
+
 /** How a message reads: its colour and its icon. Never colour alone. */
 export type SignInTone = 'error' | 'warning' | 'info' | 'success';
 
@@ -113,7 +119,7 @@ export function SignInMessage(props: SignInMessageProps): JSX.Element {
       <Show when={props.title} fallback={<div class="min-w-0 flex-1">{props.children}</div>}>
         {title => (
           <div class="min-w-0 flex-1">
-            <p class="font-medium text-text-heading">{title()}</p>
+            <p class="font-medium break-words text-text-heading">{title()}</p>
             <Show when={props.children}>
               <div class="mt-0.5 text-text-secondary">{props.children}</div>
             </Show>
@@ -174,12 +180,12 @@ export function PasswordField(props: PasswordFieldProps): JSX.Element {
           aria-describedby={props.invalid ? props.describedBy : undefined}
           value={props.value}
           onInput={event => props.onInput(event.currentTarget.value)}
-          class={`${SIGN_IN_INPUT_CLASS} pr-11`}
+          class={`${SIGN_IN_INPUT_CLASS} pe-11`}
         />
         <button
           type="button"
-          class="absolute inset-y-0 right-0 flex w-10 items-center justify-center rounded-r-lg text-text-muted hover:text-text-heading focus-ring"
-          aria-label={shown() ? 'Hide password' : 'Show password'}
+          class="absolute inset-y-0 end-0 flex w-10 items-center justify-center rounded-e-lg text-text-muted hover:text-text-heading focus-ring"
+          aria-label={shown() ? format(t`Hide password`) : format(t`Show password`)}
           aria-controls={props.id}
           onClick={() => setShown(value => !value)}
         >
@@ -235,10 +241,10 @@ export function KeepSignedInCheckbox(props: KeepSignedInCheckboxProps): JSX.Elem
       />
       <div class="text-sm leading-5">
         <label for={id} class="cursor-pointer text-text-primary">
-          Keep me signed in on this device
+          {format(t`Keep me signed in on this device`)}
         </label>
         <p id={hint} class="text-xs text-text-secondary">
-          Not for shared computers
+          {format(t`Not for shared computers`)}
         </p>
       </div>
     </div>
@@ -258,6 +264,11 @@ export interface SignInButtonProps {
   describedBy?: string;
 }
 
+/** A button's label while its request is in flight, when the caller gives none: "Sign in…". */
+function busyLabel(label: string): string {
+  return format(t({ comment: 'label: the button label, such as Sign in' })`${label}…`);
+}
+
 /**
  * The card's one primary button: the shared `.btn-primary`, full width and
  * 40 px. While busy it says so and cannot be pressed again.
@@ -272,7 +283,7 @@ export function SignInButton(props: SignInButtonProps): JSX.Element {
       onClick={() => props.onClick?.()}
       class="btn btn-primary h-10 w-full rounded-lg px-4 text-sm"
     >
-      {props.busy ? (props.busyLabel ?? `${props.label}…`) : props.label}
+      {props.busy ? (props.busyLabel ?? busyLabel(props.label)) : props.label}
     </button>
   );
 }
@@ -303,7 +314,13 @@ export function InlineCodeText(props: { text: string }): JSX.Element {
   return (
     <For each={parts()}>
       {(part, index) =>
-        index() % 2 === 1 ? <code class={INLINE_CODE_CLASS}>{part}</code> : <>{part}</>
+        index() % 2 === 1 ? (
+          <code class={INLINE_CODE_CLASS} dir="ltr">
+            {part}
+          </code>
+        ) : (
+          <>{part}</>
+        )
       }
     </For>
   );
@@ -330,14 +347,17 @@ function CommandBlock(props: { command: string }): JSX.Element {
   };
   return (
     <div class={`mt-1.5 flex items-stretch overflow-hidden ${CODE_BLOCK_CLASS}`}>
-      <code class={`min-w-0 flex-1 overflow-x-auto px-2.5 py-2 whitespace-pre ${CODE_FACE}`}>
+      <code
+        class={`min-w-0 flex-1 overflow-x-auto px-2.5 py-2 whitespace-pre ${CODE_FACE}`}
+        dir="ltr"
+      >
         {props.command}
       </code>
       <button
         type="button"
         onClick={() => void copy()}
-        aria-label={copied() ? 'Copied' : 'Copy command'}
-        class="flex w-9 shrink-0 items-center justify-center border-l border-bdr text-text-muted hover:text-text-heading focus-ring"
+        aria-label={copied() ? format(t`Copied`) : format(t`Copy command`)}
+        class="flex w-9 shrink-0 items-center justify-center border-s border-bdr text-text-muted hover:text-text-heading focus-ring"
       >
         <svg
           class="h-4 w-4"
@@ -386,23 +406,36 @@ export function SetPasswordCommand(props: SetPasswordCommandProps): JSX.Element 
       tone="info"
       role="status"
       testId="sign-in-not-set"
-      title="No password is set on this hub yet."
+      title={format(t`No password is set on this hub yet.`)}
     >
       <p>
-        On the hub's computer
-        <Show when={props.user}>
-          {user => (
-            <>
-              , as{' '}
-              <strong class="font-semibold whitespace-nowrap text-text-primary">{user()}</strong>
-            </>
-          )}
+        <Show when={props.user} fallback={format(t`On the hub's computer, run:`)}>
+          {name => {
+            const parts = () => {
+              const user = MESSAGE_SLOT;
+              return aroundSlot(
+                format(
+                  t({
+                    comment: 'user: the account the hub runs as, shown in bold',
+                  })`On the hub's computer, as ${user}, run:`,
+                ),
+              );
+            };
+            return (
+              <>
+                {parts()[0]}
+                <strong class="font-semibold whitespace-nowrap text-text-primary" dir="auto">
+                  {name()}
+                </strong>
+                {parts()[1]}
+              </>
+            );
+          }}
         </Show>
-        , run:
       </p>
       <CommandBlock command={props.command} />
       <p class="mt-2">
-        Or, from a computer whose <code class={INLINE_CODE_CLASS}>ah</code> reaches this hub:
+        <InlineCodeText text={format(t`Or, from a computer whose \`ah\` reaches this hub:`)} />
       </p>
       <CommandBlock command={SET_PASSWORD_OVER_SERVER} />
     </SignInMessage>

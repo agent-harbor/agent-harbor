@@ -1,0 +1,72 @@
+#+TITLE: Scenario assert events (fs, text, json, git) and the expect section are never evaluated, so they cannot fail a run
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/llm-api-proxy/src/scenario/mod.rs (LlmMockServer), crates/mock-agent/src/executor.rs, tests/e2e-tests/acp-client-runs-scenario/src/matcher.rs
+  :spec: =specs/Scenario-Format.md= "Assertions"; "Tool Execution Details" (=expect=)
+  :severity: medium
+  :kind: gap
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+  =llm-api-proxy= has no code that reads =TimelineEvent::Assert= or
+  =AssertionData=. Its module doc still says "The test server processes
+  timeline events in order, executing assertions before returning the next
+  response" (=crates/llm-api-proxy/src/scenario/mod.rs:69-73@421bab188b=).
+
+  The other consumers skip or only log the event:
+  - =mock-agent=: =TimelineEvent::Assert { .. }= is a no-op
+    (=crates/mock-agent/src/executor.rs:1716@421bab188b=).
+  - the ACP client runner's matchers: "Skipping control event"
+    (=tests/e2e-tests/acp-client-runs-scenario/src/matcher.rs:367=,
+    =test_event_matcher.rs:332=).
+  - the mock REST server logs "assertion executed: ..." without checking
+    anything (=crates/ah-rest-server/src/mock_dependencies.rs:1735-1744=).
+  - =rest_multi_participant_harness.rs:694= checks only =roster=,
+    =delivered=, =suggestions= and similar, not =fs=, =text=, =json= or =git=.
+  =AssertionRunner= (=tests/e2e-tests/acp-client-runs-scenario/src/assertions.rs:26=)
+  can check =fs=/=text=/=json=/=git=, but only its own unit tests and
+  =tests/assertions.rs= call it, and those create the expected file themselves.
+
+  The top-level =expect= (=ExpectConfig=, =crates/ah-scenario-format/src/model.rs:1940=:
+  =exitCode=, =artifacts=) has no reader in any crate or harness. 212 scenario
+  files carry =expect:= and 13 carry =assert:= events.
+
+  One harness checks something similar with a private schema:
+  =crates/ah-cli/tests/task_scenario_tests.rs@421bab188b= (=run_task_scenario=)
+  reads its own =userCommand.expect= (=exitCode=, =stdoutContains=, =fs=) and
+  =assertGit= events, for the =ah task= scenarios only. It does not use
+  =ah-scenario-format=, and it reads neither =assert= events nor the top-level
+  =expect= section.
+
+* Expected
+  specs/Scenario-Format.md:1233-1243@421bab188b: assertions "execute *before
+  the next response is returned* only in the =LlmMockServer= in order to
+  ensure filesystem state and other conditions are validated", with
+  =assert.fs.exists=, =notExists=, =text.contains=, =json.file=,
+  =git.commit=. Line 1229-1231: =expect.exitCode= "Expected process exit
+  code", =expect.artifacts[]= "File/glob expectations after run."
+
+* Evidence
+  Read at agents 421bab188b; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading.
+
+* Related
+  None found. Searched issues/ for "assert.fs", "AssertionRunner",
+  "expect.exitCode"; =milestones/Scenario-Format.status.md= has no item for
+  executing assertions.
+
+* Confirmation
+  Not yet confirmed. Edit
+  =tests/scenarios/assertions/assert_fs_exists.yaml= to expect a file the
+  scenario never creates, and run it through =llm-api-proxy test-server= with
+  a real agent. Expected: the next response is refused and the run fails.
+  Actual (inferred): the run passes. The same holds for =expect.exitCode: 1=
+  on a run that exits 0. Control: =AssertionRunner= called directly on the
+  same =fs.exists= assertion for the missing file fails today, so the
+  check itself works and only the wiring is absent.

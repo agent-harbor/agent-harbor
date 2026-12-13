@@ -12,6 +12,7 @@
  */
 
 import { Show, type JSX } from 'solid-js';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 import { MarketplacePage } from '@agent-harbor/platform-contract/marketplace';
 
 import { MarketplaceFramework } from '../../components/marketplace/MarketplaceFramework';
@@ -22,12 +23,15 @@ export function PortalMarketplacePageView(props: { vm: PortalMarketplacePageVM }
   return (
     <>
       <MarketplaceFramework api={props.vm.extensions} />
-      <PlatformOnly feature="billing" featureLabel="Paid Extensions & multi-tenant admin">
+      <PlatformOnly
+        feature="billing"
+        featureLabel={format(t`Paid Extensions & multi-tenant admin`)}
+      >
         <Show
           when={props.vm.orgId()}
           fallback={
             <p class="max-w-2xl text-sm text-secondary" data-testid="portal-no-organization">
-              You are not part of an organization yet.
+              {format(t`You are not part of an organization yet.`)}
             </p>
           }
         >

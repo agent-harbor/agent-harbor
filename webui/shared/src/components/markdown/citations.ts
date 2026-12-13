@@ -12,6 +12,10 @@
  */
 
 import { classifyHref } from './safe-url.js';
+import { format, t } from '../../l10n';
+
+/** "Sources": the heading of a turn's footnotes and the name of its citation chips. */
+export const sourcesLabel = (): string => format(t({ ctx: 'cited sources' })`Sources`);
 
 /** A citation that is safe to render as an external source chip. */
 export interface NormalizedCitation {

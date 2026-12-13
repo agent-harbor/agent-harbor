@@ -9,13 +9,14 @@
  */
 
 import type { JSX } from 'solid-js';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 
 import { PortalApiKeyManager } from '../../components/portal';
 import { HostedOnlyRoute } from '../../components/platform/HostedOnlyRoute';
 
 export function PortalApiKeysPageView(): JSX.Element {
   return (
-    <HostedOnlyRoute areaLabel="API key management">
+    <HostedOnlyRoute areaLabel={format(t`API key management`)}>
       <PortalApiKeyManager />
     </HostedOnlyRoute>
   );

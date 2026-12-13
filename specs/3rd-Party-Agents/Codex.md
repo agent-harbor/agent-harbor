@@ -662,3 +662,16 @@ approval):_ read from the Codex source at the tags `rust-v0.165.0` and
   launcher's `tui.disable_paste_burst`) and which keys empty the composer
   (its bindings are a configurable keymap) need a lab measurement against
   the real Codex.
+
+## Composer paste limit
+
+The largest paste Codex's composer takes whole, as one draft that a single
+Enter submits. Agent-Notification-Channel.md ANC-AREQ7's idle backstop types
+a message with the events queued before it in one paste and relies on this
+limit; each record names the version range, the date and the method.
+
+_Approved 2026-12-11 by ZK (notif-routing q16)._
+
+| Versions | Limit        | Measured | Method                                                                                                                                                         |
+| -------- | ------------ | -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| none     | not measured | —        | pending: a bracketed paste of 10, 20 and 40 KB typed by TUI injection into the real agent under the recorder, checking that the submitted prompt arrives whole |

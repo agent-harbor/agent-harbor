@@ -123,7 +123,13 @@ class OqConflictTest(unittest.TestCase):
                 with self.subTest(config=name, packager=packager):
                     package = build(text, packager, self.work / f"{name}-without" / packager)
                     self.assertTrue(contains_usr_bin_oq(packager, package), package)
-                    self.assertTrue(conflicts(packager, package), "vacuity guard: the reader sees the other conflicts")
+                    # Vacuity guard: the same reader finds oq in the package
+                    # built with the entry, so an empty result here means the
+                    # entry is gone, not that the reader sees nothing. (The
+                    # conflicts with retired packages that this guard used to
+                    # lean on were removed on 2026-12-11.)
+                    with_entry = build(self.config_text(name), packager, self.work / f"{name}-with" / packager)
+                    self.assertIn("oq", conflicts(packager, with_entry))
                     self.assertNotIn("oq", conflicts(packager, package))
 
 

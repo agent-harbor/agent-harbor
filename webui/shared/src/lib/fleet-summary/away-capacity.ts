@@ -30,6 +30,7 @@
  * Pure.
  */
 
+import { format, t } from '../../l10n';
 import type { AwayWaste, BalanceSample, InferenceAcquisition, OperatorAttention } from './model.js';
 import { fmtCount } from './operator-numbers.js';
 
@@ -185,10 +186,28 @@ export function awayWaste(e: AwayEvidence, spanMs: number): AwayWaste | null {
   };
 }
 
-/** A per-night figure, "about"-rounded: whole under 10, else to the nearest 5. */
+/** A per-night figure rounded for "about": whole under 10, else to the nearest 5. */
+function aboutRounded(n: number): number {
+  return n < 10 ? Math.max(1, Math.round(n)) : Math.round(n / 5) * 5;
+}
+
+/**
+ * A per-night figure, "about"-rounded: whole under 10, else to the nearest 5.
+ * English, as the hub writes it in the remedy's summary ({@link awaySummary});
+ * a WebUI label uses {@link sessionHoursPerNightLabel}.
+ */
 export function aboutSessionHours(n: number): string {
-  const r = n < 10 ? Math.max(1, Math.round(n)) : Math.round(n / 5) * 5;
-  return `about ${fmtCount(r)}`;
+  return `about ${fmtCount(aboutRounded(n))}`;
+}
+
+/** "about 60 session-hours a night" in the current locale: a per-night figure as the WebUI shows it. */
+export function sessionHoursPerNightLabel(n: number): string {
+  const hours = fmtCount(aboutRounded(n));
+  return format(
+    t({
+      comment: 'hours: a rounded number of session-hours (12, 1.2k)',
+    })`about ${hours} session-hours a night`,
+  );
 }
 
 /**
@@ -199,6 +218,9 @@ export function aboutSessionHours(n: number): string {
  * over its away windows (the operator, 2026-11-25: "Cap + per night"). When
  * the combined figure is under the minimum, no figure: what each resource
  * lost is the Going to waste list's (amended 2026-11-26).
+ *
+ * The hub writes this line; the WebUI's stand-ins simulate it here, so it
+ * stays English like every other server-produced text.
  */
 export function awaySummary(e: AwayEvidence, spanMs: number): string {
   const min = AWAY_MIN_UNUSED_PER_WEEK * (spanMs / (7 * 86_400_000));

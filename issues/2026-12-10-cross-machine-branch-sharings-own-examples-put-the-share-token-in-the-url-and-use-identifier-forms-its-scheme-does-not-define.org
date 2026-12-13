@@ -1,0 +1,79 @@
+#+TITLE: Cross-Machine-Branch-Sharing.md's own examples put the share token in the URL query, against its multi-tenant rule, and use identifier forms its scheme does not define (an =ah1d:= delta prefix, a ULID branch id, a root hash that is not base32)
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: =specs/AgentHarborFS/Cross-Machine-Branch-Sharing.md= (§Identifier Scheme example, §URL Scheme Examples, §Trust 1.)
+  :spec: =specs/AgentHarborFS/Cross-Machine-Branch-Sharing.md= (lines 62, 131, 154-163, 308)
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-ahfs, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  - Line 131: "Capability bearer tokens are intentionally not carried in URL query
+    parameters for multi-tenant deployments ... Query-token URLs are legacy
+    single-user compatibility only."
+
+    Line 162-163, however, gives as the share example a hosted host with a query
+    token:
+    =agent-harbor://fs/snapshot/ah1s:b3:n7m4…?host=share.ah.example.com&token=ZWY3M2I5Yz...=
+    ("A public capability link to a snapshot for a bug report").
+
+    Line 308 ("1. Account-linked: The URL omits =token=") likewise implies that the
+    other regime puts the token in the URL. The code follows line 131:
+    - =capability_token= ignores =?token= unless single-user
+      (=crates/ah-rest-server/src/handlers/agentharborfs.rs:448-457@3ea0520f05=);
+    - =create_share= puts it in the URL only in single-user mode (=338=);
+    - =parse_import_url= drops it otherwise
+      (=crates/ah-rest-server/src/agentharborfs_snapshots.rs:2989-2995=).
+  - Lines 154-157 spell a branch identifier as
+    =ah1b:01HZQT…:ah1s:b3:k5j7…:ah1d:b3:m2p4…=. Lines 76-82 define
+    =ah1b:<branch-uuid>:<base-snap-id>:<delta-root-hash>=, where =<branch-uuid>= is a
+    UUIDv7 and the delta root is a bare hash. Neither =ah1d:= nor an algorithm tag on
+    the delta hash is defined anywhere, and =01HZQT…= is a ULID, not a UUID.
+    =agentharborfs_cas::Branch::id= prints the hyphenated UUID and a bare hex delta
+    (=crates/agentharborfs-cas/src/lib.rs:684-691=).
+  - Line 62's sample =ah1s:b3:k5j7n2r4x8q9w3t6m1f0z2p5l7v9b8d4c6a1e0g3h5i7j9k2= has 48
+    characters, and contains =0=, =1=, =8= and =9=, which are not in the RFC 4648 base32
+    alphabet that line 59 mandates. A 256-bit BLAKE3 root is 52 base32 characters.
+    =AgentHarborFsSnapshotIdentifier::validate= rejects it
+    (=crates/agentharborfs-core/src/types.rs:125-131=).
+
+  Severity: doc-only contradictions. They matter because the code has to choose
+  one side: the hosted server ignores query tokens and the core identifier
+  parser rejects the example root hash, so the examples mislead implementers and
+  tests.
+
+* Expected
+
+  The examples should satisfy the rules stated beside them:
+  - the share example should show the URL without =token= and the token delivered
+    out of band (as lines 131 and 312 say), or be labelled single-user legacy;
+  - the branch example should follow lines 76-82;
+  - the snapshot example should be a valid 52-character lower-case base32 root.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  Spec-side fix only. The code's handling of query tokens matches line 131.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  - Feed the spec's example identifiers to =AgentHarborFsSnapshotIdentifier::from_str=
+    and to an =ah1b= parser built from lines 76-82: both reject them.
+  - Ask a multi-tenant server for a snapshot share (=POST /api/v1/agentharborfs/share=).
+    It never returns a URL shaped like line 163: =include_bearer_token_in_url= is false
+    there.
+  - Import the line-163 URL on a multi-tenant receiver: =parse_import_url= drops the
+    token (=allow_token_in_url= is false).

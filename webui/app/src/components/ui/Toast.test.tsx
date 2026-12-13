@@ -246,7 +246,9 @@ describe('M9: Toast Notifications Tests', () => {
       expect(toastContainer).toBeInTheDocument();
       expect(toastContainer?.className).toContain('fixed');
       expect(toastContainer?.className).toContain('top-4');
-      expect(toastContainer?.className).toContain('right-4');
+      // The end edge: top right in a left-to-right locale, top left in a
+      // right-to-left one (specs/Localization.md § Right-to-left layouts).
+      expect(toastContainer?.className).toContain('end-4');
       expect(toastContainer?.className).toContain('z-50'); // High z-index for overlay
       expect(toastContainer?.className).toContain('max-w-sm'); // Constrained width
     });

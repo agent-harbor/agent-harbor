@@ -19,6 +19,9 @@
  * checks it), so adding one is a data change here.
  */
 
+import { format, t } from '../l10n';
+import { sessionSearchKeyDescription } from './session-search-query.js';
+
 /** One global shortcut of the search box. */
 export interface SearchBoxShortcut {
   /** Stable id (`data-shortcut`). */
@@ -33,12 +36,23 @@ export interface SearchBoxShortcut {
   scope: string | null;
 }
 
-/** The shortcuts, in the order the listings print them. */
+/** The shortcuts, in the order the listings print them; each `label` reads in the current locale. */
 export const SEARCH_BOX_SHORTCUTS: readonly SearchBoxShortcut[] = [
-  { id: 'search-everything', label: 'Search everything', key: 'k', shift: false, scope: null },
+  {
+    id: 'search-everything',
+    get label() {
+      return format(t`Search everything`);
+    },
+    key: 'k',
+    shift: false,
+    scope: null,
+  },
   {
     id: 'search-session-titles',
-    label: 'Search session titles',
+    // The same words as the `title:` scope's description: one message.
+    get label() {
+      return sessionSearchKeyDescription('title') ?? '';
+    },
     key: 'k',
     shift: true,
     scope: 'title',

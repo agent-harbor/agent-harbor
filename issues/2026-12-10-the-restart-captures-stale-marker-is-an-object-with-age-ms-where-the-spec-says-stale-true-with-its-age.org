@@ -1,0 +1,47 @@
+#+TITLE: The restart capture marks a stale snapshot as "stale": {"age_ms": N}, where the spec says "stale": true with its age
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-agent-activity/src/capture.rs= (=RestartCapture::stale=, =Stale=)
+  :severity: low
+  :classification: DIFFERS
+  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :END:
+
+* Observed
+
+  =RestartCapture= (crates/ah-agent-activity/src/capture.rs:119-127@0abed1535a)
+  serializes =stale: Option<Stale>= with =Stale { age_ms: u64 }=, so an
+  unplanned-restart capture carries ="stale": {"age_ms": N}= and a planned one
+  omits the field. No boolean =stale= is written.
+  crates/ah-agent-activity/tests/capture.rs pins this shape.
+
+* Expected
+
+  specs/Live-Upgrades.md:1314-1317@0abed1535a, § The restart capture
+  (LU-AREQ9): "When a restart is unplanned […] the recovery uses the last one
+  written, marked ="stale": true= with its age." A reader written to the spec
+  (=stale == true=) never matches the object. Either the spec gives the
+  as-built shape (=stale.age_ms=), or the capture writes =stale: true= and
+  the age beside it.
+
+* Evidence
+
+  Code reading at 0abed1535a, unchanged at 455b516656 (the four files changed
+  in =crates/ah-agent-activity= between the two do not include capture.rs);
+  re-checked at 455b516656, code read, not run.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it: a test in crates/ah-agent-activity/tests
+  (next to capture.rs) that serializes a capture built from a stale snapshot and asserts
+  =value["stale"] == json!(true)= with the age beside it, as the spec says; it fails today
+  because the field is ={"age_ms": N}=. If the owner instead amends the spec to the
+  as-built shape, the existing test already holds. Control: a capture built from a fresh
+  (planned) snapshot omits =stale=, which passes today.

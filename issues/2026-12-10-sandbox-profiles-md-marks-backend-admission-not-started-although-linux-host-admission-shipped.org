@@ -1,0 +1,53 @@
+#+TITLE: Sandbox-Profiles.md marks backend admission not started, although Linux-host admission shipped
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: specs/Sandbox-Profiles.md § Implementation Status, § Planned Changes
+  :spec: specs/Sandbox-Profiles.md; specs/Sandboxing/Sandbox-Spec.md § Implementation
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-sandboxing, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  Sandbox-Profiles.md § Planned Changes lists "backend admission (☐)",
+  and its Implementation Status row says "backend admission (SBP-M4..M6)
+  ... are open". Sandbox-Spec.md § Implementation says "Backend admission
+  is implemented for the backends of a Linux host (SBP-M4), except that a
+  =brokered= launch arming the egress broker is planned". The code has it:
+  =ah_sandbox::spec_admission::admit_on_linux_host= and
+  =linux_local_unenforced=, called from =admit_sandbox= by =ah sandbox=
+  and =ah agent start=, with =spec_admission_tests.rs= and
+  =sandbox_unenforced_refusals_linux.rs=. SBP-M4 is
+  =partially_completed=.
+
+* Expected
+
+  The parent spec's status matches the owning spec's: admission ✓ on
+  Linux hosts (SBP-M4, brokered arming open), ☐ on macOS and Windows
+  (SBP-M5, SBP-M6).
+
+* Evidence
+
+  Found by reading specs and code at 3ea0520f05; nothing was run.
+
+  At agents 3ea0520f05:
+  - specs/Sandbox-Profiles.md:31, :413-415.
+  - specs/Sandboxing/Sandbox-Spec.md:364-370.
+  - crates/ah-sandbox/src/spec_admission.rs (=admit_on_linux_host=, =linux_local_unenforced=).
+  - milestones/2026-09-29-Sandbox-Profiles.milestones.org (SBP-M4 =partially_completed=).
+
+* Related
+
+  - issues/2026-12-10-on-macos-and-windows-hosts-a-devcontainer-or-vm-spec-is-admitted-with-fields-the-spec-says-those-backends-refuse.org.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Read both status sections after the edit: they name the same state for
+  each host. No code change is involved.

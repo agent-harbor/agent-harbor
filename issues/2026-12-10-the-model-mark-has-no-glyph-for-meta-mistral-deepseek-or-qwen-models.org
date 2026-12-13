@@ -1,0 +1,62 @@
+#+TITLE: The feed's model mark has no glyph for Meta, Mistral, DeepSeek or Qwen models, which fall back to a letter monogram
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/shared/src/components/activity-feed/marks.tsx= (=ProviderGlyph=), =webui/shared/src/lib/activity-feed/feed-items.ts= (=ModelProvider=, =providerOf=)
+  :spec: =specs/Design-System/WebUI/activity-feed.md= FEED-11, § 2.2 The model mark
+  :severity: medium -- a numbered requirement names eight provider glyphs; four are absent, and the two feed specs disagree on the set
+  :END:
+
+* Observed
+
+  The provider type has four providers and =unknown=
+  (=webui/shared/src/lib/activity-feed/feed-items.ts:77@0abed1535a=):
+
+  #+begin_src ts
+  export type ModelProvider = 'anthropic' | 'openai' | 'google' | 'xai' | 'unknown';
+  #+end_src
+
+  =providerOf= (=feed-items.ts:351-358@0abed1535a=) recognises only
+  anthropic/claude/opus/sonnet/haiku/fable, openai/gpt/codex/o<N>,
+  google/gemini/gemma and xai/grok; every other id is =unknown=.
+  =ProviderGlyph= (=webui/shared/src/components/activity-feed/marks.tsx:124-169@0abed1535a=)
+  draws an SVG for those four and, as the =Switch= fallback, the first
+  letter of the friendly name. So a Llama, Mistral, DeepSeek or Qwen model
+  shows "L", "M", "D" or "Q": a monogram, not a provider glyph, and two
+  unrelated unknown models starting with the same letter look identical.
+
+* Expected
+
+  =specs/Design-System/WebUI/activity-feed.md:162-167@0abed1535a= (FEED-11):
+  "The mark identifies the model family by its provider glyph (Anthropic,
+  OpenAI, Google, xAI, Meta, Mistral, DeepSeek, Qwen, and a neutral monogram
+  fallback for an unknown provider)".
+
+  The sibling spec narrows the set without saying it overrides FEED-11:
+  =specs/Design-System/WebUI/activity-feed-gui.md:98-101@0abed1535a= (FST-7)
+  "Provider glyphs (prototype set, plain geometric signifiers, not logos):
+  Anthropic models — an eight-ray asterisk; OpenAI — a hexagon; Google — a
+  four-point star; xAI — a diagonal cross; unknown — the first letter of the
+  friendly name as a monogram." The code follows FST-7's prototype set.
+  Either add the four glyphs (and their =providerOf= patterns) or amend
+  FEED-11 to FST-7's set.
+
+* Evidence
+
+  Inferred from code reading: =grep -n "meta\|llama\|mistral\|deepseek\|qwen" webui/shared/src/lib/activity-feed/feed-items.ts webui/shared/src/components/activity-feed/marks.tsx=
+  returns nothing.
+
+* Reproduction / test idea
+
+  vitest: =providerOf('meta-llama/llama-4-maverick')=, =providerOf('mistral-large-2')=,
+  =providerOf('deepseek-v3')=, =providerOf('qwen3-coder')= each return their
+  provider, and =ModelMark= renders an =svg= (not a text monogram) with a
+  distinct =data-provider= for each.
+
+* Related
+
+  - =specs/Design-System/WebUI/spec-audit.md:475-482= (FEED-11, CARD-12: one glyph set, proposed).
+  - Sibling audit draft: the-model-mark-shows-every-gemini-model-in-the-small-tier-because-gemini-contains-mini (same =marks.tsx=).

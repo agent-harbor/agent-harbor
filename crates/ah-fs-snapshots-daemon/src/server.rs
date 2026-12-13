@@ -359,6 +359,10 @@ pub(crate) struct ElevationCapability {
     pub canonical_command: Vec<u8>,
     pub run_as_uid: u32,
     pub run_as_gid: u32,
+    /// The kernel-reported uid of the peer that registered the token. A
+    /// token is redeemed only if this is root or the daemon's own user
+    /// (`elevation::registrant_may_arm`).
+    pub registered_by_uid: u32,
 }
 
 /// In-memory, single-use capability table mapping a `decision_token` to the
@@ -424,6 +428,13 @@ impl DecisionTokenTable {
                 if cap.run_as_uid != run_as_uid || cap.run_as_gid != run_as_gid {
                     return Err(
                         "RunElevated refused: decision_token does not authorize this identity"
+                            .to_string(),
+                    );
+                }
+                if !crate::elevation::registrant_may_arm(cap.registered_by_uid) {
+                    return Err(
+                        "RunElevated refused: decision_token was not registered by root or the \
+                         daemon's own user"
                             .to_string(),
                     );
                 }
@@ -523,6 +534,26 @@ fn refuse_unauthorized_identity(
         "Rejected request naming an identity the peer does not hold"
     );
     Some(Response::error(msg))
+}
+
+/// Log and answer a request whose path lies outside the caller's per-user
+/// root, or is reached through a symlink (`containment`). The answer is boxed
+/// so the `Result`s carrying it stay small (`clippy::result_large_err`).
+fn refuse_uncontained_path(
+    request_name: &str,
+    requested_uid: u32,
+    peer_cred: Option<PeerCred>,
+    error: &dyn std::fmt::Display,
+) -> Box<Response> {
+    warn!(
+        operation = "request_path_refused",
+        request = request_name,
+        requested_uid,
+        peer_uid = ?peer_cred.map(|c| c.uid),
+        reason = %error,
+        "Rejected a request path outside the caller's per-user root"
+    );
+    Box::new(Response::error(format!("{request_name} refused: {error}")))
 }
 
 /// Confirm the daemon can actually assume `requested_uid` for a `RunElevated`
@@ -1751,6 +1782,10 @@ pub struct DaemonState {
     /// renewal that validated a target cannot race deletion between validation
     /// and `zfs set`, and deletion cannot race an in-flight replay adoption.
     zfs_mutations: Mutex<()>,
+    /// The base of the per-user roots (`containment`): every mount point,
+    /// runtime directory and socket path a request names must lie under
+    /// `<base>/<uid>` of the uid it runs as.
+    user_root_base: std::path::PathBuf,
 }
 
 impl DaemonState {
@@ -1827,6 +1862,7 @@ impl DaemonState {
             unrestricted,
             decision_tokens: DecisionTokenTable::default(),
             zfs_mutations: Mutex::new(()),
+            user_root_base: crate::containment::user_root_base_from_env(),
         }
     }
 
@@ -2022,7 +2058,11 @@ impl DaemonState {
     ///
     /// A path is allowed if it equals an allowed prefix, or starts with an
     /// allowed prefix followed by `/`.
-    fn validate_btrfs_path(&self, path: &str) -> Result<(), String> {
+    /// Validate a Btrfs path against the allowlist and return the canonical
+    /// path that was checked: the handlers act on exactly that path, opened
+    /// with no symlink in it (SEC-351), never on the request's
+    /// literal path resolved again later.
+    fn validate_btrfs_path(&self, path: &str) -> Result<PathBuf, String> {
         // SECURITY: the previous lexical `starts_with` check let
         // `/allowed/../../etc` slip through and then ran
         // `btrfs subvolume delete/snapshot` (as root) on the traversed
@@ -2047,7 +2087,7 @@ impl DaemonState {
             // No allowlist: fail closed in production unless explicitly
             // opted into unrestricted mode.
             if self.unrestricted {
-                return Ok(());
+                return Ok(canonicalize_best_effort(requested));
             }
             return Err(unrestricted_required_msg("Btrfs path", path));
         }
@@ -2064,7 +2104,7 @@ impl DaemonState {
             let allowed_path = std::path::Path::new(allowed);
             let canon_allowed = canonicalize_best_effort(allowed_path);
             if canon_requested == canon_allowed || canon_requested.starts_with(&canon_allowed) {
-                return Ok(());
+                return Ok(canon_requested);
             }
         }
 
@@ -2196,7 +2236,7 @@ impl DaemonState {
                     return Response::error(msg);
                 }
                 let _guard = self.zfs_mutations.lock().await;
-                handle_zfs_snapshot_owned(source_str, snapshot_str, identity).await
+                handle_zfs_snapshot_owned(source_str, snapshot_str, identity, peer_cred).await
             }
             Request::CreateZfsOwned((dataset, identity)) => {
                 let dataset_str = match decode_zfs_wire_target(dataset, "owned ZFS dataset") {
@@ -2225,7 +2265,7 @@ impl DaemonState {
                     return Response::error(msg);
                 }
                 let _guard = self.zfs_mutations.lock().await;
-                handle_zfs_clone_owned(snapshot_str, clone_str, identity).await
+                handle_zfs_clone_owned(snapshot_str, clone_str, identity, peer_cred).await
             }
             Request::DeleteZfsOwned((target, policy)) => {
                 let target_str = match decode_zfs_wire_target(target, "owned ZFS delete target") {
@@ -2236,7 +2276,7 @@ impl DaemonState {
                     return Response::error(msg);
                 }
                 let _guard = self.zfs_mutations.lock().await;
-                handle_zfs_delete_owned(target_str, policy).await
+                handle_zfs_delete_owned(target_str, policy, peer_cred).await
             }
             Request::UnmountZfsOwned((dataset, policy)) => {
                 let dataset_str = match decode_zfs_wire_target(dataset, "owned ZFS unmount target")
@@ -2248,7 +2288,7 @@ impl DaemonState {
                     return Response::error(msg);
                 }
                 let _guard = self.zfs_mutations.lock().await;
-                handle_zfs_unmount_owned(dataset_str, policy).await
+                handle_zfs_unmount_owned(dataset_str, policy, peer_cred).await
             }
             Request::RenewZfsLease(request) => {
                 for target in &request.targets {
@@ -2263,7 +2303,7 @@ impl DaemonState {
                     }
                 }
                 let _guard = self.zfs_mutations.lock().await;
-                handle_zfs_renew_lease(request).await
+                handle_zfs_renew_lease(request, peer_cred).await
             }
             Request::DeleteZfsExact((target, policy)) => {
                 let target = match String::from_utf8(target) {
@@ -2278,7 +2318,7 @@ impl DaemonState {
                     return Response::error(msg);
                 }
                 let _guard = self.zfs_mutations.lock().await;
-                handle_zfs_delete_exact(target, policy).await
+                handle_zfs_delete_exact(target, policy, peer_cred).await
             }
             Request::UnmountZfsExact((target, policy)) => {
                 let target = match String::from_utf8(target) {
@@ -2293,7 +2333,7 @@ impl DaemonState {
                     return Response::error(msg);
                 }
                 let _guard = self.zfs_mutations.lock().await;
-                handle_zfs_unmount_exact(target, policy).await
+                handle_zfs_unmount_exact(target, policy, peer_cred).await
             }
             Request::PrepareZfsCloneTeardownExact((target, policy)) => {
                 let target = match decode_zfs_wire_target(target, "exact ZFS teardown target") {
@@ -2304,7 +2344,10 @@ impl DaemonState {
                     return Response::error(msg);
                 }
                 let _guard = self.zfs_mutations.lock().await;
-                crate::operations::handle_zfs_prepare_clone_teardown_exact(target, policy).await
+                crate::operations::handle_zfs_prepare_clone_teardown_exact(
+                    target, policy, peer_cred,
+                )
+                .await
             }
             Request::ConfirmZfsAbsentExact((target, policy)) => {
                 let target = match decode_zfs_wire_target(target, "exact ZFS absence target") {
@@ -2320,31 +2363,48 @@ impl DaemonState {
             Request::CloneBtrfs((source, destination)) => {
                 let source_str = String::from_utf8_lossy(&source).to_string();
                 let destination_str = String::from_utf8_lossy(&destination).to_string();
-                if let Err(msg) = self.validate_btrfs_path(&source_str) {
-                    return Response::error(msg);
-                }
-                if let Err(msg) = self.validate_btrfs_path(&destination_str) {
-                    return Response::error(msg);
-                }
-                handle_btrfs_clone(source_str, destination_str, peer_cred).await
+                let source_path = match self.validate_btrfs_path(&source_str) {
+                    Ok(path) => path,
+                    Err(msg) => return Response::error(msg),
+                };
+                let destination_path = match self.validate_btrfs_path(&destination_str) {
+                    Ok(path) => path,
+                    Err(msg) => return Response::error(msg),
+                };
+                handle_btrfs_clone(
+                    source_path.to_string_lossy().into_owned(),
+                    destination_path.to_string_lossy().into_owned(),
+                    peer_cred,
+                )
+                .await
             }
             Request::SnapshotBtrfs((source, destination)) => {
                 let source_str = String::from_utf8_lossy(&source).to_string();
                 let destination_str = String::from_utf8_lossy(&destination).to_string();
-                if let Err(msg) = self.validate_btrfs_path(&source_str) {
-                    return Response::error(msg);
-                }
-                if let Err(msg) = self.validate_btrfs_path(&destination_str) {
-                    return Response::error(msg);
-                }
-                handle_btrfs_snapshot(source_str, destination_str, peer_cred).await
+                let source_path = match self.validate_btrfs_path(&source_str) {
+                    Ok(path) => path,
+                    Err(msg) => return Response::error(msg),
+                };
+                let destination_path = match self.validate_btrfs_path(&destination_str) {
+                    Ok(path) => path,
+                    Err(msg) => return Response::error(msg),
+                };
+                handle_btrfs_snapshot(
+                    source_path.to_string_lossy().into_owned(),
+                    destination_path.to_string_lossy().into_owned(),
+                    peer_cred,
+                )
+                .await
             }
             Request::DeleteBtrfs(target) => {
                 let target_str = String::from_utf8_lossy(&target).to_string();
-                if let Err(msg) = self.validate_btrfs_path(&target_str) {
-                    return Response::error(msg);
-                }
-                handle_btrfs_delete(target_str).await
+                let target_path = match self.validate_btrfs_path(&target_str) {
+                    Ok(path) => path,
+                    Err(msg) => return Response::error(msg),
+                };
+                // SECURITY: only the subvolume's owner (or root) may delete
+                // it (SEC-351).
+                handle_btrfs_delete(target_path.to_string_lossy().into_owned(), peer_cred).await
             }
             Request::QgroupShowBtrfs(path) => {
                 let path_str = String::from_utf8_lossy(&path).to_string();
@@ -2376,7 +2436,14 @@ impl DaemonState {
                 ) {
                     return refusal;
                 }
-                self.handle_mount_agentharborfs_fuse(req, &session_id).await
+                // SECURITY: the mount point must lie under the caller's
+                // per-user root; `mount_point: /etc` made the daemon chown
+                // /etc to the caller (`containment`).
+                let mount_point = match self.contain_fuse_mount_point(&req, peer_cred) {
+                    Ok(mount_point) => mount_point,
+                    Err(refusal) => return *refusal,
+                };
+                self.handle_mount_agentharborfs_fuse(req, mount_point, &session_id).await
             }
             Request::UnmountAgentHarborFsFuse(mount_point) => {
                 self.handle_unmount_agentharborfs_fuse(&mount_point).await
@@ -2395,9 +2462,19 @@ impl DaemonState {
                 ) {
                     return refusal;
                 }
+                let user_root = match self.contain_interpose_paths(
+                    "MountAgentHarborFsInterpose",
+                    &req,
+                    None,
+                    peer_cred,
+                ) {
+                    Ok(user_root) => user_root,
+                    Err(refusal) => return *refusal,
+                };
                 self.do_mount_agentharborfs_interpose(
                     req,
                     None,
+                    user_root,
                     self.log_level().to_string(),
                     self.log_to_file(),
                     self.log_dir(),
@@ -2414,9 +2491,22 @@ impl DaemonState {
                 ) {
                     return refusal;
                 }
+                // SECURITY: the runtime directory and socket must lie under
+                // the caller's per-user root; `socket_path: /etc/shadow`
+                // unlinked /etc/shadow and chowned /etc (`containment`).
+                let user_root = match self.contain_interpose_paths(
+                    "MountAgentHarborFsInterposeWithHints",
+                    &req,
+                    Some(&hints),
+                    peer_cred,
+                ) {
+                    Ok(user_root) => user_root,
+                    Err(refusal) => return *refusal,
+                };
                 self.do_mount_agentharborfs_interpose(
                     req,
                     Some(hints),
+                    user_root,
                     self.log_level().to_string(),
                     self.log_to_file(),
                     self.log_dir(),
@@ -2429,6 +2519,29 @@ impl DaemonState {
             }
             Request::StatusAgentHarborFsInterpose(socket) => {
                 self.handle_status_agentharborfs_interpose(&socket).await
+            }
+            Request::ResolveUserRoot(req) => {
+                // SECURITY: a peer learns, and has the daemon make, only the
+                // per-user root of an identity it holds, as for a mount
+                // request. A peer without credentials is refused outright:
+                // it could otherwise make roots for the daemon's own uid.
+                if peer_cred.is_none() {
+                    warn!(
+                        operation = "requested_identity_denied",
+                        request = "ResolveUserRoot",
+                        requested_uid = req.uid,
+                        "Rejected a per-user root request from a peer without credentials"
+                    );
+                    return Response::error(
+                        "ResolveUserRoot refused: peer credentials unavailable".to_string(),
+                    );
+                }
+                if let Some(refusal) =
+                    refuse_unauthorized_identity("ResolveUserRoot", req.uid, req.gid, peer_cred)
+                {
+                    return refusal;
+                }
+                self.handle_resolve_user_root(req.uid, req.gid)
             }
             Request::LaunchAgentHarborFsSandbox(req) => {
                 // SECURITY: the trampoline accepts arbitrary argv/uid/gid
@@ -2461,9 +2574,21 @@ impl DaemonState {
             Request::RegisterDecisionToken(reg) => {
                 // SECURITY: only a peer that is the daemon's own euid (the
                 // broker runs in-process as the same user the daemon serves) or
-                // a root peer may register elevation capabilities. A stray
-                // unprivileged client must not be able to mint a token for an
-                // identity it does not already control.
+                // a root peer may register elevation capabilities
+                // (`elevation::authorize_elevation_peer`). Any other peer, a
+                // sandboxed agent holding the socket among them, would
+                // otherwise arm an unsandboxed run of its own command.
+                if let Err(msg) =
+                    crate::elevation::authorize_elevation_peer("RegisterDecisionToken", peer_cred)
+                {
+                    warn!(
+                        operation = "register_decision_token_denied",
+                        peer_uid = ?peer_cred.map(|c| c.uid),
+                        reason = %msg,
+                        "Rejected RegisterDecisionToken from a peer that may not arm an elevation"
+                    );
+                    return Response::error(msg);
+                }
                 if let Some(refusal) = refuse_unauthorized_identity(
                     "RegisterDecisionToken",
                     reg.run_as_uid,
@@ -2478,11 +2603,29 @@ impl DaemonState {
                         canonical_command: reg.canonical_command,
                         run_as_uid: reg.run_as_uid,
                         run_as_gid: reg.run_as_gid,
+                        // `peer_cred` is `Some` here: the check above refuses
+                        // an unverified peer.
+                        registered_by_uid: peer_cred.map_or(u32::MAX, |c| c.uid),
                     },
                 );
                 Response::success()
             }
             Request::RunElevated(req) => {
+                // SECURITY: only root or the daemon's own user may redeem an
+                // elevation, so a token that leaks into a sandbox is useless
+                // there (`elevation::authorize_elevation_peer`).
+                if let Err(msg) =
+                    crate::elevation::authorize_elevation_peer("RunElevated", peer_cred)
+                {
+                    warn!(
+                        operation = "run_elevated_denied",
+                        requested_uid = req.run_as_uid,
+                        peer_uid = ?peer_cred.map(|c| c.uid),
+                        reason = %msg,
+                        "Rejected RunElevated from a peer that may not run an elevation"
+                    );
+                    return Response::error(msg);
+                }
                 // Authorize by the broker-minted single-use decision_token, not
                 // the raw peer uid: the broker owns sudo policy. The token must
                 // already be registered (RegisterDecisionToken) and bound to
@@ -2513,6 +2656,18 @@ impl DaemonState {
                         requested_uid = req.run_as_uid,
                         reason = %msg,
                         "Rejected RunElevated: caller-supplied canonical command diverged from argv"
+                    );
+                    return Response::error(msg);
+                }
+                // Check the working directory before the single-use token is
+                // spent, so a refused workdir does not burn an approved token
+                // (the handler opens it again the same way).
+                if let Err(msg) = crate::elevation::open_elevated_cwd(&req.workdir) {
+                    warn!(
+                        operation = "run_elevated_denied",
+                        requested_uid = req.run_as_uid,
+                        reason = %msg,
+                        "Rejected RunElevated: working directory not usable"
                     );
                     return Response::error(msg);
                 }
@@ -2589,9 +2744,81 @@ impl DaemonState {
     async fn handle_mount_agentharborfs_fuse(
         &self,
         request: AgentHarborFsFuseMountRequest,
+        mount_point: crate::containment::ContainedPath,
         session_id: &str,
     ) -> Response {
-        handle_mount_agentharborfs_fuse(self.fuse_manager(), request, session_id).await
+        handle_mount_agentharborfs_fuse(self.fuse_manager(), request, mount_point, session_id).await
+    }
+
+    /// The per-user root of `uid` (`<base>/<uid>`, made when missing).
+    fn user_root(
+        &self,
+        uid: u32,
+        gid: u32,
+    ) -> Result<crate::containment::UserRoot, crate::containment::ContainError> {
+        crate::containment::UserRoot::open(&self.user_root_base, uid, gid)
+    }
+
+    /// Answer `ResolveUserRoot` for an identity already authorised: make the
+    /// per-user root of `uid` when missing (daemon-owned, 0755) and name it,
+    /// so the client places its mount points and interpose sockets where
+    /// the containment of its later requests accepts them.
+    fn handle_resolve_user_root(&self, uid: u32, gid: u32) -> Response {
+        match self.user_root(uid, gid) {
+            Ok(root) => {
+                debug!(
+                    operation = "resolve_user_root",
+                    uid,
+                    user_root = %root.path().display(),
+                    "Resolved the per-user root"
+                );
+                Response::success_with_path(root.path().to_string_lossy().into_owned())
+            }
+            Err(error) => {
+                warn!(
+                    operation = "resolve_user_root",
+                    uid,
+                    error = %error,
+                    "Could not open the per-user root"
+                );
+                Response::error(format!("ResolveUserRoot failed: {error}"))
+            }
+        }
+    }
+
+    /// Contain the FUSE mount point `req` names under the caller's per-user
+    /// root and check what exists of it, or answer the refusal. Nothing is
+    /// created, chowned or chmodded outside the root.
+    fn contain_fuse_mount_point(
+        &self,
+        req: &AgentHarborFsFuseMountRequest,
+        peer_cred: Option<PeerCred>,
+    ) -> Result<crate::containment::ContainedPath, Box<Response>> {
+        const REQUEST: &str = "MountAgentHarborFsFuse";
+        let contained = self.user_root(req.uid, req.gid).and_then(|root| {
+            let path = root.contain_bytes("FUSE mount point", &req.mount_point)?;
+            path.check()?;
+            Ok(path)
+        });
+        contained.map_err(|error| refuse_uncontained_path(REQUEST, req.uid, peer_cred, &error))
+    }
+
+    /// Contain the runtime directory and socket of an interpose mount (the
+    /// hints, or their defaults) under the caller's per-user root, or answer
+    /// the refusal. Nothing is created, chowned or unlinked outside the root.
+    pub(crate) fn contain_interpose_paths(
+        &self,
+        request_name: &str,
+        req: &AgentHarborFsInterposeMountRequest,
+        hints: Option<&AgentHarborFsInterposeMountHints>,
+        peer_cred: Option<PeerCred>,
+    ) -> Result<crate::containment::UserRoot, Box<Response>> {
+        let user_root = self
+            .user_root(req.uid, req.gid)
+            .map_err(|error| refuse_uncontained_path(request_name, req.uid, peer_cred, &error))?;
+        crate::interpose_manager::check_hint_containment(&user_root, hints)
+            .map_err(|error| refuse_uncontained_path(request_name, req.uid, peer_cred, &error))?;
+        Ok(user_root)
     }
 
     async fn handle_unmount_agentharborfs_fuse(&self, mount_point: &[u8]) -> Response {
@@ -2602,10 +2829,12 @@ impl DaemonState {
         handle_status_agentharborfs_fuse(self.fuse_manager(), mount_point).await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn do_mount_agentharborfs_interpose(
         &self,
         request: AgentHarborFsInterposeMountRequest,
         hints: Option<AgentHarborFsInterposeMountHints>,
+        user_root: crate::containment::UserRoot,
         log_level: String,
         log_to_file: bool,
         log_dir: &std::path::Path,
@@ -2616,6 +2845,7 @@ impl DaemonState {
             .mount(
                 request,
                 hints,
+                user_root,
                 &log_level,
                 log_to_file,
                 log_dir,
@@ -3860,8 +4090,37 @@ impl DaemonState {
                 true
             }
         });
-
-        let workdir = String::from_utf8(request.workdir).unwrap_or_else(|_| "/".to_string());
+        // SECURITY: the child runs outside any sandbox, so the request does
+        // not steer it: its argv[0] may only name the authorised program, its
+        // environment is the daemon's (`elevated_child_env`), and its working
+        // directory is the requested one only when that is absolute and
+        // reached with no symlink in any component (`open_elevated_cwd`); the
+        // child enters it by descriptor.
+        let arg0_override = match crate::elevation::bound_arg0(&argv[0], arg0_override.as_deref()) {
+            Ok(arg0) => arg0,
+            Err(msg) => {
+                warn!(
+                    operation = "run_elevated_denied",
+                    requested_uid = request.run_as_uid,
+                    reason = %msg,
+                    "Rejected RunElevated: argv[0] override does not name the program"
+                );
+                return Response::error(msg);
+            }
+        };
+        let env = crate::elevation::elevated_child_env(request.run_as_uid, &env);
+        let cwd = match crate::elevation::open_elevated_cwd(&request.workdir) {
+            Ok(cwd) => cwd,
+            Err(msg) => {
+                warn!(
+                    operation = "run_elevated_denied",
+                    requested_uid = request.run_as_uid,
+                    reason = %msg,
+                    "Rejected RunElevated: working directory not usable"
+                );
+                return Response::error(msg);
+            }
+        };
         let uid = request.run_as_uid;
         let gid = request.run_as_gid;
         let stdio_mode = request.stdio_mode;
@@ -3995,8 +4254,18 @@ impl DaemonState {
         for (k, v) in env {
             cmd.env(k, v);
         }
-        if !workdir.is_empty() {
-            cmd.current_dir(&workdir);
+        // Enter the checked working directory through its descriptor, so no
+        // path is resolved again in the child. `cwd` lives until the spawn.
+        let cwd_fd = cwd.as_raw_fd();
+        // SAFETY: the closure runs in the forked child before `execve` and
+        // calls only fchdir(2), which is async-signal-safe.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::fchdir(cwd_fd) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
         }
 
         // Privilege transition (NO drop to a sandbox; we become the requested
@@ -5708,7 +5977,8 @@ exit 99
                     "zfs-renewal-race".to_string(),
                     Vec::new(),
                     ActiveSessions::new(),
-                    None,
+                    // Root: the fence, not the creator-uid rule, is under test.
+                    Some(PeerCred::new(0, 0)),
                 )
                 .await
         });
@@ -5805,7 +6075,7 @@ exit 99
                     "zfs-delete-race".to_string(),
                     Vec::new(),
                     ActiveSessions::new(),
-                    None,
+                    Some(PeerCred::new(0, 0)),
                 )
                 .await
         });
@@ -6478,6 +6748,7 @@ mod idle_exit_tests {
                 canonical_command: b"true".to_vec(),
                 run_as_uid: 0,
                 run_as_gid: 0,
+                registered_by_uid: 0,
             },
         );
         let (mut server, _socket, _kept) = socket_activated(temp.path(), state);
@@ -6648,6 +6919,7 @@ mod idle_reexec_tests {
                 canonical_command: b"true".to_vec(),
                 run_as_uid: 0,
                 run_as_gid: 0,
+                registered_by_uid: 0,
             },
         );
         let (server, _socket, request) = self_bound(temp.path(), state.clone());

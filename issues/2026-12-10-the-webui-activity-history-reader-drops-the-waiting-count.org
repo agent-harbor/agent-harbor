@@ -1,0 +1,77 @@
+#+TITLE: The WebUI's activity-history reader drops the waiting count, so the waiting line never shows the time before the page opened
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: webui/app/src/components/fleet-pulse/live-services.ts (=createLiveFleetPulseServices= → =activityHistory=)
+  :spec: specs/Fleet-Balance/Fleet-Summary.md § Vital signs (Waiting for input), § Data sources and gaps (G1)
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-fb, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The live =activityHistory= read of
+  =GET /api/v1/metrics/tokens/history= maps each sample to =t=,
+  =activeAgents=, =tokensPerSec= and =targetTokensPerSec=. It drops
+  =waiting=.
+
+  =ActivityBuffer.merge= would keep =waiting= from a history sample, and the
+  waiting line reads it (=sampleSeries(samples(), 'waiting')=). But the
+  field never reaches the buffer, so the history before the page opened
+  never has it. On a server that serves G1:
+  - the strip's and the dialog's dashed waiting line starts when the page
+    opened, while the working line covers the whole hour;
+  - the operator area's "Waiting for input" over the span
+    (=spanActivity=) has no waiting counts.
+
+  The tray popup reads the same field
+  (=ActivityHistorySample.waiting=), so the two presentations would draw
+  different waiting lines from one read.
+
+* Expected
+
+  Vital signs (line 479): Waiting for input comes from "the inbox (A4),
+  recorded per sample while open; the activity history's =waiting= (G1)".
+
+  G1 (lines 945-952): the aggregator records =activeAgents=,
+  =tokensPerSec=, =targetTokensPerSec= "and =waiting=, the inbox's distinct
+  waiting sessions at that moment".
+
+  The Operator drill-down's "Waiting for input" (lines 873-874, 880) uses
+  the page's recording only "until the activity history (G1) carries
+  =waiting=". The fixtures' G1 shape includes =waiting=
+  (=specs/Fleet-Balance/fixtures/README.md=, the
+  =metrics-tokens-history.json= row). Line 285: "two presentations of one
+  snapshot never disagree".
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  At agents 3ea0520f05:
+  - =specs/Fleet-Balance/Fleet-Summary.md=: lines 479, 873-874, 880, 945-952, 285
+  - =webui/app/src/components/fleet-pulse/live-services.ts=: lines 519-533 (the G1 accept maps four fields)
+  - =webui/shared/src/lib/fleet-summary/activity-buffer.ts=: lines 66-72 (=merge= keeps whatever the sample carries)
+  - =webui/app/src/components/fleet-pulse/fleet-pulse-vm.ts=: lines 439-445 (history merged), 546 (=waitingSeries=)
+  - =crates/ah-background/src/fleet_popup/reads.rs=: lines 171-180 (the tray reads =waiting=); =view_model.rs= lines 698-701
+  - =specs/Fleet-Balance/fixtures/busy/metrics-tokens-history.json=: samples with ="waiting": 12=
+
+* Related
+
+  None found (searched issues/ for "activity history", "waiting";
+  audit-claim check on =live-services.ts=). The sibling for G3 is
+  =2026-12-10-the-webui-balance-history-reader-drops-the-operator-supply-and-reads-an-unknown-backlog-as-zero.org=.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  A =live-services.test.ts= case that scripts the G1 response from the
+  =busy= fixture and asserts the samples carry =waiting=. It fails today.
+  Then a VM test: after the history merge, =waitingSeries()= has points
+  before the first frame. Negative control: a G1 body without =waiting=
+  still yields samples without it (no invented 0).

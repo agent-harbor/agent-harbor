@@ -25,6 +25,7 @@ import {
   type JSX,
 } from 'solid-js';
 
+import { format, t, tn } from '@agent-harbor/webui-shared/l10n';
 import type { LlmTrafficExchangeDetail, LlmTrafficList } from '@agent-harbor/rest-client';
 
 import {
@@ -52,10 +53,17 @@ import {
   type TrafficSort,
 } from '~/viewmodel/llm-traffic-table';
 import { ExchangeDetail, DETAIL_TABS, type CopyKind, type DetailTab } from './ExchangeDetail';
-import { trafficKeyAction } from './traffic-keys';
+import { TRAFFIC_KEYS, trafficKeyAction, type TrafficKeyAction } from './traffic-keys';
 import { ROW_HEIGHT, TrafficTable } from './TrafficTable';
 import { TrafficFooter } from './TrafficFooter';
 import { MenuItem, PopupMenu, TrafficToolbar } from './TrafficToolbar';
+
+/** The configuration line that turns body capture on: a config key and value, never translated. */
+const CAPTURE_SETTING = '[monitoring] record-llm-traffic-in-ahr = true';
+
+/** A key's label as All shortcuts shows it (`g`, `T`), for a menu item's hint. */
+const keyLabel = (action: TrafficKeyAction): string =>
+  TRAFFIC_KEYS.find(entry => entry.action === action)?.label ?? '';
 
 /** Under this container width the list and the detail stack. */
 export const STACK_BELOW_PX = 900;
@@ -128,10 +136,59 @@ export interface LlmTrafficViewProps {
   initialTab?: DetailTab;
 }
 
+/** The empty list under a filter: the query (filter syntax, shown as typed) and how many rows it hides. */
+function noMatchText(query: string, count: number): string {
+  return count > 0
+    ? format(
+        tn(
+          'No exchange matches {$query} ({$count} hidden).',
+          'No exchange matches {$query} ({$count} hidden).',
+          { count, query },
+        ),
+      )
+    : format(t({ comment: 'query is the filter the user typed' })`No exchange matches ${query}.`);
+}
+
+function capReachedText(maxBytes: number): string {
+  const bytes = maxBytes.toLocaleString();
+  return format(
+    t({
+      comment: 'bytes is a byte count',
+    })`The capture stopped at its limit (${bytes} bytes); later exchanges are not recorded.`,
+  );
+}
+
+function connectionsText(opened: number, refused: number): string {
+  return format(
+    t({
+      comment: 'counts of proxy connections',
+    })`Connections: ${opened} opened, ${refused} refused`,
+  );
+}
+
+function loadErrorText(error: string): string {
+  return format(
+    t({ comment: 'error is the server error' })`Could not read the LLM traffic: ${error}`,
+  );
+}
+
+function newPillText(count: number): string {
+  return format(tn('{$count} new ↓', '{$count} new ↓', { count }));
+}
+
+function exchangeMenuLabel(seq: number | undefined): string {
+  const number = seq ?? '';
+  return format(t({ comment: 'number is the exchange sequence number' })`Exchange #${number}`);
+}
+
 /** Skeleton rows while the list loads (LTV-AREQ8). */
 function Skeleton(): JSX.Element {
   return (
-    <div data-testid="llm-traffic-skeleton" aria-busy="true" aria-label="Loading the exchanges">
+    <div
+      data-testid="llm-traffic-skeleton"
+      aria-busy="true"
+      aria-label={format(t`Loading the exchanges`)}
+    >
       <For each={[0, 1, 2, 3, 4, 5, 6, 7]}>
         {index => (
           <div class="flex h-6 items-center gap-2 px-2">
@@ -402,12 +459,13 @@ export function LlmTrafficView(props: LlmTrafficViewProps): JSX.Element {
           <For each={empty.sources}>{line => <p class="mt-1 text-xs text-muted">{line}</p>}</For>
           <Show when={!empty.noTraffic && current.availability?.reason === 'recording_off'}>
             <p class="mt-2 text-[11px]">
-              Bodies are captured with{' '}
+              {format(t({ comment: 'followed by a configuration line' })`Bodies are captured with`)}{' '}
               <code
+                dir="ltr"
                 class="rounded bg-surface-hover px-1 font-mono"
                 data-testid="llm-traffic-config-chip"
               >
-                [monitoring] record-llm-traffic-in-ahr = true
+                {CAPTURE_SETTING}
               </code>
             </p>
           </Show>
@@ -417,18 +475,14 @@ export function LlmTrafficView(props: LlmTrafficViewProps): JSX.Element {
     const hidden = allRows().length - filtered().length;
     return (
       <div class="p-3 text-xs text-secondary" data-testid="llm-traffic-empty">
-        <p>
-          No exchange matches{' '}
-          <code class="rounded bg-surface-hover px-1 font-mono">{props.query}</code>
-          {hidden > 0 ? ` (${hidden} hidden)` : ''}.
-        </p>
+        <p>{noMatchText(props.query, hidden)}</p>
         <button
           type="button"
           class="btn btn-secondary btn-sm mt-2"
           data-testid="llm-traffic-clear-filter"
           onClick={() => props.onQuery('')}
         >
-          Clear filter
+          {format(t`Clear filter`)}
         </button>
       </div>
     );
@@ -473,7 +527,9 @@ export function LlmTrafficView(props: LlmTrafficViewProps): JSX.Element {
         >
           {list()!.availability?.reason === 'proxy_metadata_only'
             ? list()!.availability?.detail
-            : 'Metadata only: request and response bodies were not captured for this session.'}
+            : format(
+                t`Metadata only: request and response bodies were not captured for this session.`,
+              )}
         </p>
       </Show>
       <Show when={list()?.capReached}>
@@ -482,8 +538,7 @@ export function LlmTrafficView(props: LlmTrafficViewProps): JSX.Element {
             class="flex-none border-b border-bdr-subtle bg-status-warning/10 px-2 py-0.5 text-[11px]"
             role="note"
           >
-            The capture stopped at its limit ({cap().maxBytes.toLocaleString()} bytes); later
-            exchanges are not recorded.
+            {capReachedText(cap().maxBytes)}
           </p>
         )}
       </Show>
@@ -494,9 +549,13 @@ export function LlmTrafficView(props: LlmTrafficViewProps): JSX.Element {
             data-testid="llm-traffic-tunnels"
           >
             <summary class="cursor-pointer text-secondary">
-              Connections: {panel().opened} opened, {panel().refused} refused
+              {connectionsText(panel().opened, panel().refused)}
             </summary>
-            <ul class="max-h-40 overflow-auto font-mono" aria-label="Connections">
+            <ul
+              class="max-h-40 overflow-auto font-mono"
+              aria-label={format(t`Connections`)}
+              dir="ltr"
+            >
               <For each={panel().rows}>
                 {tunnel => (
                   <li class={tunnel.refused ? 'text-status-error-text' : 'text-muted'}>
@@ -520,13 +579,13 @@ export function LlmTrafficView(props: LlmTrafficViewProps): JSX.Element {
             data-testid="llm-traffic-load-error"
           >
             <span aria-hidden="true">⚠</span>
-            <span>Could not read the LLM traffic: {props.loadError}</span>
+            <span>{loadErrorText(props.loadError ?? '')}</span>
             <button
               type="button"
-              class="btn btn-secondary btn-sm ml-auto"
+              class="btn btn-secondary btn-sm ms-auto"
               onClick={() => props.onRetryLoad()}
             >
-              Retry
+              {format(t`Retry`)}
             </button>
           </div>
         }
@@ -561,7 +620,7 @@ export function LlmTrafficView(props: LlmTrafficViewProps): JSX.Element {
                 ref={el => {
                   listScroller = el;
                   el.tabIndex = 0;
-                  el.setAttribute('aria-label', 'Exchanges (j/k to move)');
+                  el.setAttribute('aria-label', format(t`Exchanges (j/k to move)`));
                 }}
                 onScroll={atBottom => {
                   if (props.live && !atBottom && props.follow) props.onFollow(false);
@@ -571,11 +630,11 @@ export function LlmTrafficView(props: LlmTrafficViewProps): JSX.Element {
               <Show when={props.live && !props.follow && props.newCount > 0}>
                 <button
                   type="button"
-                  class="absolute bottom-8 left-1/2 -translate-x-1/2 rounded-full bg-brand px-3 py-1 text-xs font-medium text-on-brand shadow"
+                  class="absolute bottom-8 start-1/2 -translate-x-1/2 rtl:translate-x-1/2 rounded-full bg-brand px-3 py-1 text-xs font-medium text-on-brand shadow"
                   data-testid="llm-traffic-new-pill"
                   onClick={() => props.onFollow(true)}
                 >
-                  {props.newCount} new ↓
+                  {newPillText(props.newCount)}
                 </button>
               </Show>
               <TrafficFooter totals={totals()} line={totalsLine(totals())} />
@@ -583,12 +642,12 @@ export function LlmTrafficView(props: LlmTrafficViewProps): JSX.Element {
             <div
               role="separator"
               aria-orientation={stacked() ? 'horizontal' : 'vertical'}
-              aria-label="Resize the list and the detail"
+              aria-label={format(t`Resize the list and the detail`)}
               aria-valuenow={Math.round(share() * 100)}
               aria-valuemin={20}
               aria-valuemax={80}
               tabindex="0"
-              class={`relative flex flex-none items-center justify-center before:absolute before:bg-bdr-subtle hover:bg-brand/30 focus-visible:bg-brand/40 focus:outline-none ${stacked() ? 'h-1.5 cursor-row-resize before:inset-x-0 before:top-1/2 before:h-px' : 'w-1.5 cursor-col-resize before:inset-y-0 before:left-1/2 before:w-px'}`}
+              class={`relative flex flex-none items-center justify-center before:absolute before:bg-bdr-subtle hover:bg-brand/30 focus-visible:bg-brand/40 focus:outline-none ${stacked() ? 'h-1.5 cursor-row-resize before:inset-x-0 before:top-1/2 before:h-px' : 'w-1.5 cursor-col-resize before:inset-y-0 before:start-1/2 before:w-px'}`}
               data-testid="llm-traffic-splitter"
               onPointerDown={startDrag}
               onKeyDown={splitterKeys}
@@ -607,33 +666,35 @@ export function LlmTrafficView(props: LlmTrafficViewProps): JSX.Element {
                 anchor={listScroller!}
                 at={menu().at}
                 onClose={() => setRowMenu(undefined)}
-                label={`Exchange #${allRows().find(row => row.summary.id === menu().id)?.summary.seq ?? ''}`}
+                label={exchangeMenuLabel(
+                  allRows().find(row => row.summary.id === menu().id)?.summary.seq,
+                )}
                 testId="llm-traffic-row-menu"
               >
                 <Show when={props.onGui}>
                   <MenuItem
                     testId="llm-traffic-row-menu-gui"
-                    hint="g"
+                    hint={keyLabel('gui')}
                     onSelect={() => {
                       const at = momentOf(menu().id);
                       setRowMenu(undefined);
                       if (at !== undefined) props.onGui?.(at);
                     }}
                   >
-                    Show in GUI feed
+                    {format(t`Show in GUI feed`)}
                   </MenuItem>
                 </Show>
                 <Show when={props.onTui}>
                   <MenuItem
                     testId="llm-traffic-row-menu-tui"
-                    hint="T"
+                    hint={keyLabel('tui')}
                     onSelect={() => {
                       const at = momentOf(menu().id);
                       setRowMenu(undefined);
                       if (at !== undefined) props.onTui?.(at);
                     }}
                   >
-                    Show in TUI at this moment
+                    {format(t`Show in TUI at this moment`)}
                   </MenuItem>
                 </Show>
               </PopupMenu>

@@ -329,6 +329,23 @@ impl<'a> BranchWorkspaceStore<'a> {
         rows.iter().map(row_to_workspace).collect()
     }
 
+    /// Every tombstoned branch (`ah branch rm` ran: `deleted_at` is set),
+    /// oldest first. A reclaimer reads it as its owner's decision that the
+    /// branch's working copy is disposable (`ah gc zfs-snapshots
+    /// --include-branch-clones`).
+    pub async fn list_deleted(&self) -> Result<Vec<BranchWorkspace>> {
+        let sql = portable(
+            self.pool,
+            &format!(
+                "SELECT {SELECT_COLUMNS} FROM branch_workspaces WHERE deleted_at IS NOT NULL \
+                 ORDER BY created_at, branch_id"
+            ),
+        )
+        .await?;
+        let rows = sqlx::query(&sql).fetch_all(self.pool).await?;
+        rows.iter().map(row_to_workspace).collect()
+    }
+
     /// Stamp the branch as just entered. Returns whether a row was updated, so
     /// a caller can treat a missing row as "nothing to record" rather than an
     /// error: entering is best-effort activity reporting, never a gate.

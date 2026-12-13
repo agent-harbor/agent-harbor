@@ -1160,6 +1160,33 @@ fn test_inbox_title_skips_placeholder_prompts() {
     );
 }
 
+/// `serverOrigin` is the catalog entry's base URL: scheme, host, port and any
+/// path prefix, with no userinfo, query, fragment or trailing `/`
+/// (`specs/REST-Service/API.md` § Inbox). A URL a browser could not open (not
+/// `http`/`https`, no host, unparseable) gives none, rather than a link that
+/// leads nowhere.
+#[test]
+fn server_origin_is_the_catalog_base_url() {
+    for (url, origin) in [
+        ("https://hub.example", Some("https://hub.example")),
+        ("https://hub.example/", Some("https://hub.example")),
+        ("http://10.0.0.5:8080", Some("http://10.0.0.5:8080")),
+        ("https://h.example/ah/", Some("https://h.example/ah")),
+        ("https://h.example/a/b", Some("https://h.example/a/b")),
+        (
+            "https://user:secret@h.example/ah?token=t#frag",
+            Some("https://h.example/ah"),
+        ),
+        ("HTTPS://Hub.Example:443/", Some("https://hub.example")),
+        ("ftp://h.example", None),
+        ("unix:/run/ah.sock", None),
+        ("not a url", None),
+        ("", None),
+    ] {
+        assert_eq!(server_origin(url).as_deref(), origin, "{url:?}");
+    }
+}
+
 /// A wire item for the merge tests: `id` on its server, at `priority`,
 /// boosted until `boost_until` (seconds after T0) when given, entered at
 /// `entered` seconds.
@@ -1190,6 +1217,9 @@ fn wire(id: &str, priority: SessionPriority, boost_until: Option<u64>, entered: 
         cache_warmth: None,
         budget: None,
         server: None,
+        server_origin: None,
+        task_id: None,
+        task_title: None,
         request_id: None,
         manager: None,
         manager_role: None,
@@ -1201,6 +1231,7 @@ fn wire(id: &str, priority: SessionPriority, boost_until: Option<u64>, entered: 
         note: None,
         last_message: None,
         manager_disposition: None,
+        rotation: None,
     }
 }
 
@@ -3207,4 +3238,319 @@ fn a_notes_excerpt_is_its_transcripts_start_at_most_120_characters() {
     // Characters, not bytes: a multi-byte transcript is cut on a boundary.
     let wide = "ж".repeat(200);
     assert_eq!(note_excerpt(&wide).expect("excerpt").chars().count(), 120);
+}
+
+/// NI-AREQ3 (approved 2026-12-10): a turn that ends on an expired login is a
+/// wait of its own kind, `login_expired`. The recorder parks it with the
+/// `SessionAwaitingInputKind` refinement and publishes `waiting_on_operator`
+/// with `reason: "login_expired"`. Like a question it outlives the agent
+/// (only `cancelled` and `reclaimed` dismiss it) and is released by a resume
+/// or by a published state other than `waiting_on_operator` and `ended`. The
+/// session view names it as `state_reason`.
+///
+/// @tag inbox-prioritization
+/// @tag unit
+/// @spec specs/Session-Activity-States.md#an-expired-login
+#[test]
+fn test_ni_areq3_an_expired_login_is_its_own_wait_and_outlives_the_agent() {
+    let published = |offset: u64, state: &str, reason: Option<&str>| {
+        let reason = reason.map(|r| format!(r#","reason":"{r}""#)).unwrap_or_default();
+        SessionEvent::session_activity_observation(
+            ah_agent_activity::STATE_EVENT,
+            format!(
+                r#"{{"state":"{state}","source":"claude-task-ledger","since":{}{reason}}}"#,
+                at(offset)
+            ),
+            at(offset),
+        )
+    };
+    let mut expired = vec![published(10, "waiting_on_operator", Some("login_expired"))];
+    expired.extend(SessionEvent::awaiting_input_pair(
+        "claude-stop-hook",
+        AwaitingInputKind::LoginExpired,
+        at(10),
+    ));
+
+    let fold = WaitFold::of(&expired);
+    let waiting = fold.waiting().expect("an expired login waits on the operator");
+    assert_eq!(waiting.kind, Kind::LoginExpired);
+    assert_eq!(waiting.since, time(10));
+
+    // The session view names the wait's reason; an ended turn names its own.
+    let mut activity = ah_rest_api_contract::SessionActivity::default();
+    fold.project(&mut activity, Some(&SessionStatus::Running));
+    assert_eq!(activity.state.as_deref(), Some("waiting_on_operator"));
+    assert_eq!(activity.state_reason.as_deref(), Some("login_expired"));
+    assert!(activity.awaiting_input);
+    let mut activity = ah_rest_api_contract::SessionActivity::default();
+    WaitFold::of([&parked(10)]).project(&mut activity, Some(&SessionStatus::Running));
+    assert_eq!(activity.state_reason.as_deref(), Some("ended_turn"));
+    let mut activity = ah_rest_api_contract::SessionActivity::default();
+    WaitFold::of([&parked(10), &published(11, "working", None)])
+        .project(&mut activity, Some(&SessionStatus::Running));
+    assert_eq!(activity.state_reason, None, "no wait, no reason");
+
+    // It outlives the agent's exit and the statuses that only say so, as a
+    // question does; a turn end would end on `completed`.
+    for exit in [
+        SessionStatus::Stopped,
+        SessionStatus::Interrupted,
+        SessionStatus::Completed,
+        SessionStatus::Failed,
+        SessionStatus::Finished,
+    ] {
+        let mut events = expired.clone();
+        events.push(published(20, "ended", None));
+        events.push(status(21, exit.clone()));
+        let fold = WaitFold::of(&events);
+        assert_eq!(
+            fold.waiting().map(|w| w.kind),
+            Some(Kind::LoginExpired),
+            "an expired login then {exit:?}"
+        );
+        assert!(fold.waiting_in(Some(&exit)).is_some(), "in {exit:?}");
+    }
+    for dismissal in [SessionStatus::Cancelled, SessionStatus::Reclaimed] {
+        let mut events = expired.clone();
+        events.push(status(21, dismissal.clone()));
+        assert!(WaitFold::of(&events).waiting().is_none(), "{dismissal:?}");
+    }
+
+    // Credential rotation resumes the session: the resume, or the restored
+    // agent's own state, releases the wait.
+    let mut resumed = expired.clone();
+    resumed.push(SessionEvent::session_resumed(
+        SessionDeliverer::System,
+        at(30),
+    ));
+    assert!(WaitFold::of(&resumed).waiting().is_none());
+    let mut working = expired.clone();
+    working.push(published(30, "working", None));
+    assert!(WaitFold::of(&working).waiting().is_none());
+
+    // A refinement that names an expired login after a plain turn end's park
+    // is the more specific wait, and the kind survives a later plain park.
+    let mut refined = vec![parked(10)];
+    refined.extend(SessionEvent::awaiting_input_pair(
+        "claude-stop-hook",
+        AwaitingInputKind::LoginExpired,
+        at(11),
+    ));
+    refined.push(parked(12));
+    assert_eq!(
+        WaitFold::of(&refined).waiting().map(|w| w.kind),
+        Some(Kind::LoginExpired)
+    );
+}
+
+/// A minimal stored session for the `async_feedback` placement tests.
+fn feedback_session(id: &str) -> Session {
+    serde_json::from_value(serde_json::json!({
+        "id": id,
+        "task": {"prompt": "Pick an audience", "attachments": {}, "labels": {}},
+        "agent": {"agent": {"software": "claude", "version": "latest"}},
+        "runtime": {"type": "local"},
+        "workspace": {"snapshotProvider": "git", "mountPath": "/w"},
+        "vcs": {"repoUrl": null, "branch": null, "commit": null},
+        "status": "running",
+        "createdAt": "2026-12-11T00:00:00Z",
+        "updatedAt": "2026-12-11T00:00:00Z",
+        "links": {"self": "", "events": "", "logs": ""},
+    }))
+    .expect("a minimal session")
+}
+
+fn feedback_request(
+    request_id: &str,
+    since: DateTime<Utc>,
+    origin: FeedbackOrigin,
+) -> FeedbackItem {
+    FeedbackItem {
+        request_id: request_id.to_string(),
+        since,
+        question: format!("question {request_id}"),
+        origin,
+    }
+}
+
+/// An item already listed for `session` (its wait), with the request it holds.
+fn listed_wait(
+    session: &Session,
+    since: DateTime<Utc>,
+    request_id: Option<&str>,
+) -> (InboxCandidate, ItemContext) {
+    let id = format!("{}@{}", session.id, since.timestamp_millis());
+    let candidate = InboxCandidate {
+        id,
+        session_id: Some(session.id.clone()),
+        kind: Kind::BlockedQuestion,
+        priority: SessionPriority::Normal,
+        entered_at: since,
+        warmth: None,
+    };
+    let context = ItemContext {
+        session: Some(summary(session)),
+        question: None,
+        cache_warmth: None,
+        request_id: request_id.map(str::to_string),
+        status: Some(session.status.clone()),
+        manager_role: None,
+        manager: None,
+        budget: None,
+        security: None,
+        areq: None,
+        command: None,
+        last_message: None,
+        note: None,
+        call: None,
+        task: None,
+        rotation: None,
+    };
+    (candidate, context)
+}
+
+fn place(
+    listed: Vec<(InboxCandidate, ItemContext)>,
+    feedback: Vec<FeedbackItem>,
+) -> (Vec<InboxCandidate>, HashMap<String, ItemContext>) {
+    let mut candidates = Vec::new();
+    let mut contexts = HashMap::new();
+    for (candidate, context) in listed {
+        contexts.insert(candidate.id.clone(), context);
+        candidates.push(candidate);
+    }
+    place_feedback_items(feedback, &mut candidates, &mut contexts);
+    (candidates, contexts)
+}
+
+/// A request with a session is `<sessionId>@<createdAt ms>` at the session's
+/// priority, with no warmth (its agent keeps working), carrying its question
+/// and `requestId`.
+///
+/// Fails if the id is not the session and the creation time, or if the item
+/// gets a warmth that would boost it.
+#[test]
+fn an_async_feedback_item_is_its_session_and_creation_time() {
+    let session = feedback_session("s-1");
+    let since = time(10);
+    let (candidates, contexts) = place(
+        Vec::new(),
+        vec![feedback_request(
+            "7",
+            since,
+            FeedbackOrigin::Session(Box::new(session.clone())),
+        )],
+    );
+    assert_eq!(candidates.len(), 1);
+    let item = &candidates[0];
+    assert_eq!(item.id, format!("s-1@{}", since.timestamp_millis()));
+    assert_eq!(item.kind, Kind::AsyncFeedback);
+    assert_eq!(item.session_id.as_deref(), Some("s-1"));
+    assert!(item.warmth.is_none(), "its agent keeps working");
+    let context = &contexts[&item.id];
+    assert_eq!(context.request_id.as_deref(), Some("7"));
+    assert_eq!(context.question.as_deref(), Some("question 7"));
+    assert!(context.task.is_none());
+    assert_eq!(crate::inbox_claims::item_session(&item.id), Some("s-1"));
+}
+
+/// A request created in the millisecond of another item of its session takes
+/// the next free millisecond, and keeps the `<sessionId>@<ms>` form (q8).
+///
+/// Fails if two items share an id (one would overwrite the other's context),
+/// or if the moved id no longer names its session.
+#[test]
+fn an_async_feedback_item_never_shares_an_id_with_its_sessions_items() {
+    let session = feedback_session("s-1");
+    let since = time(10);
+    let ms = since.timestamp_millis();
+    let (candidates, _) = place(
+        vec![listed_wait(&session, since, None)],
+        vec![
+            feedback_request(
+                "7",
+                since,
+                FeedbackOrigin::Session(Box::new(session.clone())),
+            ),
+            feedback_request(
+                "8",
+                since,
+                FeedbackOrigin::Session(Box::new(session.clone())),
+            ),
+        ],
+    );
+    let ids: Vec<&str> = candidates.iter().map(|item| item.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        [
+            format!("s-1@{ms}"),
+            format!("s-1@{}", ms + 1),
+            format!("s-1@{}", ms + 2)
+        ]
+    );
+}
+
+/// A request the session is held on is already the session's item, whose
+/// `requestId` names it, and is not listed again (q8); a request of another
+/// session with the same id is.
+///
+/// Fails if a held request is listed twice.
+#[test]
+fn a_request_its_session_is_held_on_is_listed_once() {
+    let held = feedback_session("s-1");
+    let other = feedback_session("s-2");
+    let (candidates, _) = place(
+        vec![listed_wait(&held, time(5), Some("7"))],
+        vec![
+            feedback_request(
+                "7",
+                time(10),
+                FeedbackOrigin::Session(Box::new(held.clone())),
+            ),
+            feedback_request(
+                "7",
+                time(10),
+                FeedbackOrigin::Session(Box::new(other.clone())),
+            ),
+        ],
+    );
+    let feedback: Vec<&str> = candidates
+        .iter()
+        .filter(|item| item.kind == Kind::AsyncFeedback)
+        .map(|item| item.session_id.as_deref().unwrap_or_default())
+        .collect();
+    assert_eq!(feedback, ["s-2"]);
+}
+
+/// A request with no session is `feedback:<requestId>`, at the default
+/// priority, with no session and its task in its place; its explanation is
+/// named by the task.
+///
+/// Fails if it is given a session, an id `item_session` reads one from, or no
+/// task.
+#[test]
+fn a_request_with_no_session_is_a_feedback_item_with_its_task() {
+    let (candidates, contexts) = place(
+        Vec::new(),
+        vec![feedback_request(
+            "9",
+            time(10),
+            FeedbackOrigin::Task("task-1".to_string(), Some("Ship the release".to_string())),
+        )],
+    );
+    let item = &candidates[0];
+    assert_eq!(item.id, "feedback:9");
+    assert!(item.session_id.is_none());
+    assert_eq!(item.priority, SessionPriority::Normal);
+    assert_eq!(crate::inbox_claims::item_session(&item.id), None);
+    let context = &contexts["feedback:9"];
+    assert!(context.session.is_none());
+    assert_eq!(
+        context.task,
+        Some(("task-1".to_string(), Some("Ship the release".to_string())))
+    );
+    assert_eq!(
+        sessionless_name(context).as_deref(),
+        Some("Feedback · Ship the release")
+    );
 }

@@ -8,6 +8,8 @@
 
 import type { JSX } from 'solid-js';
 
+import { format, t } from '@agent-harbor/webui-shared/l10n';
+
 import { TenantList } from '../../components/admin';
 import type { Tenant } from '../../services/admin/types';
 
@@ -15,9 +17,9 @@ export function TenantsPageView(props: { onTenantSelect: (tenant: Tenant) => voi
   return (
     <div class="space-y-6">
       <div>
-        <h2 class="text-xl font-semibold text-heading">Tenant organizations</h2>
+        <h2 class="text-xl font-semibold text-heading">{format(t`Tenant organizations`)}</h2>
         <p class="mt-1 text-sm text-secondary">
-          Manage tenant organizations and their configurations.
+          {format(t`Manage tenant organizations and their configurations.`)}
         </p>
       </div>
       <TenantList onTenantSelect={tenant => props.onTenantSelect(tenant)} />

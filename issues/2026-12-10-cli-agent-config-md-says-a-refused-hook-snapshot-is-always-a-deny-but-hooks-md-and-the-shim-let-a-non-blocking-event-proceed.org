@@ -1,0 +1,79 @@
+#+TITLE: CLI agent-config.md says a refused hook snapshot is always a deny, but Hooks.md and the shim let a non-blocking event proceed
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (spec-vs-implementation audit, code reading)
+  :area: =crates/ah-agents/src/agent_config/hooks/shim.rs= (=run=, =unknown_hook=, =names_non_blocking_event=); =specs/CLI/agent-config.md=
+  :spec: =specs/CLI/agent-config.md= § "ah agent-hook run"
+  :severity: low
+  :END:
+
+* Observed
+
+  When the snapshot fails to load, including when its digest is not =--digest=,
+  =run= returns =unknown_hook(...)=
+  (crates/ah-agents/src/agent_config/hooks/shim.rs:100-108@0abed1535a).
+  =unknown_hook= (shim.rs:190-206@0abed1535a) denies only when the payload
+  does not name a non-blocking event:
+
+  #+begin_src rust
+  if native.as_ref().is_some_and(names_non_blocking_event) {
+      native_allow(dialect, Some(&format!(
+          "{message}; the event cannot block anything, so the session proceeds")))
+  } else {
+      native_deny(dialect, message)
+  }
+  #+end_src
+
+  The regression test =an_untrusted_snapshot_blocks_only_where_something_can_be_blocked=
+  (shim.rs:700-760) asserts exit status 0 for =Stop=, =SessionStart=,
+  =PostToolUse= and similar events with a bad digest.
+
+* Expected
+
+  The two specs disagree, and the code follows the domain spec.
+
+  specs/CLI/agent-config.md:123-127@0abed1535a, § "ah agent-hook run":
+
+  #+begin_quote
+  The hook's command, matcher, timeout and on-failure policy are read from
+  the session's hook snapshot, ... A snapshot whose digest is not DIGEST is
+  refused (the answer is a deny), so an edit made during the session cannot
+  change what a hook runs.
+  #+end_quote
+
+  specs/Shared-Agent-Configuration/Hooks.md:97-102@0abed1535a, § "The
+  neutral payload and answer":
+
+  #+begin_quote
+  A hook whose snapshot the shim cannot trust ... is answered with a `deny`,
+  so a registered `pre-tool-use` hook is never skipped silently, unless the
+  agent's own payload names a non-blocking native event: there the session
+  proceeds, because exit status 2 is not ignored by the agent (Claude Code
+  and Codex CLI read it on `Stop` as "do not stop").
+  #+end_quote
+
+  The CLI page should state the exception, or link to Hooks.md for it, so
+  that its "the answer is a deny" does not read as unconditional. Someone
+  testing the shim against the CLI page would report the correct
+  behaviour as a bug.
+
+* Evidence
+
+  Inferred from code and spec reading, not measured. Found with
+  =grep -n -i "digest\|non-blocking" specs/Shared-Agent-Configuration/Hooks.md specs/CLI/agent-config.md=
+  and by reading =shim::run= and =unknown_hook=.
+
+* Reproduction or test idea
+
+  =echo '{"hook_event_name":"Stop"}' | ah agent-hook run --session /nonexistent/session.json --digest sha256:00 h; echo $?=
+  prints 0, and the stderr line ends "the event cannot block anything, so the
+  session proceeds". Read literally, the CLI spec expects a deny (2).
+  Fix the spec, not the code: add the non-blocking exception to the CLI page.
+
+* Related
+
+  - specs/Shared-Agent-Configuration/Hooks.md § "Visibility to the model"
+    (the snapshot and its digest).

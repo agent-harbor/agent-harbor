@@ -17,6 +17,8 @@ import type {
   LlmTrafficExchangeSummary,
   LlmTrafficMessage,
 } from '@agent-harbor/rest-client';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
+import { formatDecimal } from '~/lib/voice/number-format';
 
 import { compactNumber, formatCost, promptTokens } from './llm-traffic-table';
 
@@ -50,15 +52,40 @@ export function cacheSplit(summary: LlmTrafficExchangeSummary): CacheSplit | und
 
 const share = (part: number, total: number) =>
   total > 0 ? `${Math.round((part / total) * 100)}%` : '0%';
+// The cost after a part's words: a separator and an amount, no words.
 const costOf = (usd: number | undefined) => (usd === undefined ? '' : ` · ${formatCost(usd)}`);
 
 /** The prompt bar's tooltip: the tokens of each part, their share and cost. */
 export function cacheTooltip(split: CacheSplit): string {
+  const total = compactNumber(split.total);
+  const readTokens = compactNumber(split.read.tokens);
+  const readShare = share(split.read.tokens, split.total);
+  const writeTokens = compactNumber(split.write.tokens);
+  const writeShare = share(split.write.tokens, split.total);
+  const uncachedTokens = compactNumber(split.uncached.tokens);
+  const uncachedShare = share(split.uncached.tokens, split.total);
   return [
-    `Prompt ${compactNumber(split.total)} tokens`,
-    `Cache read ${compactNumber(split.read.tokens)} (${share(split.read.tokens, split.total)})${costOf(split.read.usd)}`,
-    `Cache write ${compactNumber(split.write.tokens)} (${share(split.write.tokens, split.total)})${costOf(split.write.usd)}`,
-    `Uncached ${compactNumber(split.uncached.tokens)} (${share(split.uncached.tokens, split.total)})${costOf(split.uncached.usd)}`,
+    format(
+      t({ comment: 'Prompt bar tooltip: the prompt size, e.g. 12.3k' })`Prompt ${total} tokens`,
+    ),
+    format(
+      t({
+        comment:
+          'Prompt bar tooltip: tokens read from the cache (e.g. 12.3k) and their share (e.g. 45%)',
+      })`Cache read ${readTokens} (${readShare})`,
+    ) + costOf(split.read.usd),
+    format(
+      t({
+        comment:
+          'Prompt bar tooltip: tokens written to the cache (e.g. 12.3k) and their share (e.g. 45%)',
+      })`Cache write ${writeTokens} (${writeShare})`,
+    ) + costOf(split.write.usd),
+    format(
+      t({
+        comment:
+          'Prompt bar tooltip: tokens billed uncached (e.g. 12.3k) and their share (e.g. 45%)',
+      })`Uncached ${uncachedTokens} (${uncachedShare})`,
+    ) + costOf(split.uncached.usd),
   ].join('\n');
 }
 
@@ -95,18 +122,23 @@ export interface CostRow {
 /** The detail's Cost section: tokens × rate per category. */
 export function costRows(cost: LlmTrafficExchangeCost): CostRow[] {
   const rows: CostRow[] = [
-    { key: 'cacheRead', label: 'cache read', ...cost.cacheRead },
-    { key: 'cacheWrite', label: 'cache write', ...cost.cacheWrite },
-    { key: 'uncachedInput', label: 'uncached input', ...cost.uncachedInput },
-    { key: 'output', label: 'output', ...cost.output },
+    { key: 'cacheRead', label: format(t`cache read`), ...cost.cacheRead },
+    { key: 'cacheWrite', label: format(t`cache write`), ...cost.cacheWrite },
+    { key: 'uncachedInput', label: format(t`uncached input`), ...cost.uncachedInput },
+    {
+      key: 'output',
+      label: format(t({ comment: 'Output tokens, in the cost breakdown' })`output`),
+      ...cost.output,
+    },
   ];
   return rows.filter(row => row.tokens > 0 || row.key === 'uncachedInput' || row.key === 'output');
 }
 
 /** `$3.00/M`, `$0.30/M`, `$0.125/M`. */
 export function formatRate(usdPerMtok: number): string {
-  const three = usdPerMtok.toFixed(3);
-  return `$${three.endsWith('0') ? usdPerMtok.toFixed(2) : three}/M`;
+  // Two decimals unless the third is significant ($0.125/M).
+  const rate = formatDecimal(usdPerMtok, usdPerMtok.toFixed(3).endsWith('0') ? 2 : 3);
+  return format(t({ comment: 'US dollars per million tokens: $3.00/M' })`$${rate}/M`);
 }
 
 // ---------------------------------------------------------------------------
@@ -231,7 +263,19 @@ export function cachedPrefix(detail: LlmTrafficExchangeDetail): CachedPrefix | u
 
 /** The divider's words: `cached above (12.3k tokens)`. */
 export function cachedPrefixLabel(prefix: CachedPrefix): string {
-  return `cached above (${prefix.atBreakpoint ? '' : '≈ '}${compactNumber(prefix.tokens)} tokens)`;
+  const tokens = compactNumber(prefix.tokens);
+  return prefix.atBreakpoint
+    ? format(
+        t({
+          comment: 'Divider below the messages read from the prompt cache; tokens is e.g. 12.3k',
+        })`cached above (${tokens} tokens)`,
+      )
+    : format(
+        t({
+          comment:
+            'Divider below the messages estimated to be read from the prompt cache; tokens is e.g. 12.3k',
+        })`cached above (≈ ${tokens} tokens)`,
+      );
 }
 
 /** The Turn tab's rewrite note: the prompt tokens billed without the cache. */

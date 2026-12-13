@@ -1,0 +1,33 @@
+#+TITLE: The task card's title is not a link, so middle-click cannot open the task in a new tab
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/shared/src/components/task-feed/session/TaskCard.tsx= (=TaskCard=)
+  :spec: =specs/Design-System/WebUI/dashboard.md= DASH-59, § 6 Interaction states
+  :severity: low -- DASH-59's "the title is the real link" holds for session cards only
+  :END:
+
+* Observed
+
+  The title is a plain =<h3>{props.title}</h3>= (webui/shared/src/components/task-feed/session/TaskCard.tsx:356-361@0abed1535a); the whole =<article>= gets an
+  =onClick= and =role="button"= (webui/shared/src/components/task-feed/session/TaskCard.tsx:338-351@0abed1535a). =SessionCardView= wraps its title in
+  =<a href={props.detailHref}>= (webui/shared/src/components/task-feed/session/SessionCardView.tsx:418-438@0abed1535a).
+
+* Expected
+
+  specs/Design-System/WebUI/dashboard.md:370-372@0abed1535a (DASH-59): "Whole card is a click target opening the task-details page; the title is the real link (middle-click opens a new tab)".
+
+* Evidence
+
+  Read of webui/shared/src/components/task-feed/session/TaskCard.tsx:338-361@0abed1535a. Inferred from code reading at 0abed1535a; nothing was run.
+
+* Reproduction / test idea
+
+  vitest: a TaskCard rendered with a task id contains =a[href="/tasks/<id>"]= around its title.
+
+* Related
+
+  —

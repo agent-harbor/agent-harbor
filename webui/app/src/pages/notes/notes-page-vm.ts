@@ -19,6 +19,8 @@
 
 import { createMemo, createSignal, type Accessor } from 'solid-js';
 
+import { format, t, tn, type Msg } from '@agent-harbor/webui-shared/l10n';
+
 import {
   createBrowseShellVM,
   type BrowseShellServices,
@@ -79,10 +81,10 @@ export interface NoteRow {
 
 export type NotesPageState = 'loading' | 'ready' | 'error';
 
-const EMPTY: Record<NoteStatus, string> = {
-  unreviewed: 'No unreviewed notes',
-  reviewed: 'No reviewed notes',
-  all: 'No notes',
+const EMPTY: Record<NoteStatus, Msg> = {
+  unreviewed: t`No unreviewed notes`,
+  reviewed: t`No reviewed notes`,
+  all: t`No notes`,
 };
 
 /**
@@ -135,17 +137,22 @@ export function createNotesPageVM(services: NotesPageServices, opts: NotesPageOp
 
   function row(draft: NoteDraft): NoteRow {
     const age = formatRelativeAge(draft.captured_at, new Date(services.now()));
-    const redactions = draft.redactions ?? 0;
+    const count = draft.redactions ?? 0;
     return {
       id: draft.id,
-      age: age === 'now' || age === '' ? age : `${age} ago`,
+      age:
+        age === format(t({ ctx: 'relative age' })`now`) || age === ''
+          ? age
+          : format(t({ comment: 'age is a short relative age such as 5m or 2d' })`${age} ago`),
       capturedAt: draft.captured_at,
       surface: draft.surface,
       context: pageInFocus(draft.context ?? undefined) ?? null,
       transcript: draft.transcript,
       failure: draft.transcript === null ? (draft.transcription_error ?? '') : null,
       redactions:
-        redactions > 0 ? `${redactions} secret${redactions === 1 ? '' : 's'} removed` : null,
+        count > 0
+          ? format(tn('{$count} secret removed', '{$count} secrets removed', { count }))
+          : null,
       audioUrl: draft.audio_kept ? services.api.audioUrl(draft.id) : null,
     };
   }
@@ -203,7 +210,7 @@ export function createNotesPageVM(services: NotesPageServices, opts: NotesPageOp
     keys,
     rowFor,
     /** What the page says when the choice holds no notes. */
-    emptyText: () => EMPTY[status()],
+    emptyText: () => format(EMPTY[status()]),
 
     /** The focused note's id (`?note=`). */
     selected: opts.note,

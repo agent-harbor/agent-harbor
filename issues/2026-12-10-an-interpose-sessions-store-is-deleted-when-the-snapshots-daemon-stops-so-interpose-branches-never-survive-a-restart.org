@@ -1,0 +1,93 @@
+#+TITLE: An interpose session's "persistent" store lives in a per-session runtime directory and is deleted when the session or the snapshots daemon stops, so interpose branches never survive a daemon restart or a reboot
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: =crates/ah-fs-snapshots-daemon/src/interpose_manager.rs= (=InterposeRuntimePaths::prepare=, supervisor loop, =cleanup_backstore_until_done=); =crates/ah-fs-snapshots/src/agentharborfs.rs= (=AgentHarborFsHarness::start=)
+  :spec: =specs/AgentHarborFS/AgentHarborFS-Persistence.md= (§ Summary, § Goals, § Ownership, § The interpose transport item 6); =specs/AgentHarborFS/AgentHarborFS.md= (§ Interpose: "A branch outlives the processes bound to it")
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-ahfs, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  - *A fresh store per session.* =InterposeRuntimePaths::prepare= puts
+    the session's store at =<runtime root>/backstore-<pid>-<nanos>-<n>=
+    (=unique_backstore_dir_name=,
+    =crates/ah-fs-snapshots-daemon/src/interpose_manager.rs:656-662=,
+    =:1353-1364@3ea0520f05=). It passes it to =agentharborfs-daemon= as
+    =--backstore-mode Persistent --backstore-root <it>= (=:1279-1299=).
+    The name is new every time, so no later session or daemon reopens an
+    earlier store.
+  - *It is deleted when the session ends.* After the supervisor loop
+    ends, on shutdown, unmount or a terminal error such as a missing
+    helper binary, the supervisor runs
+    =cleanup_backstore_until_done=, which =remove_dir_all=s the store
+    (=:1056-1058=, =:1162-1236=). Shutdown of the snapshots daemon ends every
+    session ("a session ends only when it is unmounted by its socket, or
+    with every other one when the daemon shuts down", =:60-72=). A crash
+    of =agentharborfs-daemon= alone restarts it on the same store
+    (=:985-1012=). That case works.
+  - *The runtime root is session scratch.* The CLI creates the root as a
+    =tempfile::TempDir= under =$XDG_RUNTIME_DIR/agentharborfs-interpose-sessions/=
+    (a tmpfs on systemd hosts), or else the system temp directory. The
+    harness keeps it, and dropping the harness deletes it
+    (=crates/ah-fs-snapshots/src/agentharborfs.rs:7261-7284=, =:7380-7384=).
+    Without a hint the manager's default is =/tmp/agentharborfs-interpose=
+    (=interpose_manager.rs:29=, =:1384-1388=).
+
+  The FUSE path does keep its store. =fuse_manager= turns a =HostFs=
+  request into =Persistent { root }= at the caller's stable root
+  (=crates/ah-fs-snapshots-daemon/src/fuse_manager.rs:833-844=), which the
+  next mount reopens.
+
+  Severity: every snapshot and branch of an interpose session, including an =ah
+  branch exec= branch kept for later, is lost on a privileged-daemon restart
+  (upgrade, crash recovery) or a reboot, without being reclaimed.
+
+* Expected
+
+  - =specs/AgentHarborFS/AgentHarborFS-Persistence.md:14-17@3ea0520f05=:
+    snapshots and branches "survive the process that hosts the filesystem:
+    after a crash, a restart or a reboot, reopening the store brings back
+    every snapshot and every branch".
+  - =:19-23=: "Persistence is a property of =agentharborfs-core= ... every
+    transport gets it unchanged: FUSE, WinFsp, FSKit and interpose".
+  - =:54-55= (Goals): "Snapshot and branch survive any termination of the
+    hosting process, including =SIGKILL= and power loss".
+  - =:351-356= (Ownership): "When it exits, the store stays on disk; the next
+    owner reopens it. A store is never swept."
+  - =:246-248= (item 6): "An interpose session's branch is a branch of the
+    store; creating, snapshotting and deleting it follows this document".
+  - =specs/AgentHarborFS/AgentHarborFS.md:223-226=: "A branch outlives the
+    processes bound to it and is removed only when it is reclaimed".
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  - Fix direction: give interpose sessions a stable, on-disk store
+    location keyed by repository/branch (as the REST service does with
+    =stores/<hash>=, and FUSE with =--backstore-root=). Reopen it when the
+    daemon (re)starts, and delete it only when =ah branch delete= reclaims
+    the branch. If interpose branches are meant to be session-scoped
+    scratch, Persistence.md and AgentHarborFS.md § Interpose must say so,
+    and the =Persistent= mode then buys nothing but the blob layout.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  On Linux with the privileged daemon: =ah branch create= an interpose
+  branch (or start an interpose sandbox session) and write a file in it.
+  Then =systemctl restart= the snapshots daemon (or reboot). The branch's
+  store directory is gone (=ls <runtime root>/backstore-*=), and
+  =ah branch list= / an =ah branch exec= into it can no longer find the
+  file. Expected: the branch and its content are reopened.

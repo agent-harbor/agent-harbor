@@ -8,7 +8,8 @@
  * opens), whether a forest holds a session (the highlight of the selection's
  * collapsed ancestors), and the plans the progress popup draws from the tree's
  * own records, the record a session card draws, and a session row after a
- * lifecycle change. No framework imports.
+ * lifecycle change. No framework imports beyond the l10n runtime that names the
+ * placeholder milestones and deliverables.
  */
 
 import type {
@@ -23,6 +24,7 @@ import {
   type PlanProgress,
 } from '@agent-harbor/webui-shared/viewmodel/milestone-vm';
 import { sessionHandleDisplay } from '@agent-harbor/webui-shared/lib/session-handle';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 import type { SessionInfo } from '@agent-harbor/webui-shared/viewmodel/session-breadcrumbs-vm';
 import {
   isFinished,
@@ -145,9 +147,18 @@ export function planFromCounts(input: {
   const milestones = Array.from({ length: Math.max(0, input.total) }, (_, index): Milestone => {
     const id = `m${index + 1}`;
     const isCurrent = index === input.completed;
+    const number = index + 1;
     return {
       id,
-      title: isCurrent && input.current ? input.current : `Milestone ${index + 1}`,
+      title:
+        isCurrent && input.current
+          ? input.current
+          : format(
+              t({
+                comment:
+                  'Placeholder title of a milestone known only by its count; number is its 1-based position',
+              })`Milestone ${number}`,
+            ),
       status:
         index < input.completed
           ? 'completed'
@@ -239,10 +250,19 @@ export function planFromMilestonesResponse(
       status: MILESTONE_STATUSES.includes(milestone.status as Milestone['status'])
         ? (milestone.status as Milestone['status'])
         : 'planned',
-      deliverables: Array.from({ length: milestone.deliverables.total }, (_, index) => ({
-        text: `Deliverable ${index + 1} of ${milestone.deliverables.total}`,
-        done: index < milestone.deliverables.done,
-      })),
+      deliverables: Array.from({ length: milestone.deliverables.total }, (_, index) => {
+        const number = index + 1;
+        const total = milestone.deliverables.total;
+        return {
+          text: format(
+            t({
+              comment:
+                'Placeholder text of a deliverable the API only counts; number is its 1-based position, total the count',
+            })`Deliverable ${number} of ${total}`,
+          ),
+          done: index < milestone.deliverables.done,
+        };
+      }),
     })),
     ...(file.currentMilestone ? { currentMilestone: file.currentMilestone } : {}),
   };

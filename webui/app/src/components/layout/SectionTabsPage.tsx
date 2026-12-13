@@ -12,6 +12,7 @@
 
 import { A } from '@solidjs/router';
 import { For, Show, type JSX } from 'solid-js';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 
 import type { NavItem, NavSection } from '../../lib/nav-registry';
 
@@ -54,7 +55,14 @@ export function SectionTabsPage(props: SectionTabsPageProps): JSX.Element {
           // The first tab's underline starts at the page gutter, the content's
           // left edge (Design-System.md, "Insets and gutters").
           class="flex gap-1 overflow-x-auto"
-          aria-label={`${props.label} sections`}
+          aria-label={(() => {
+            const area = props.label;
+            return format(
+              t({
+                comment: 'area: the name of a sectioned area of the app, e.g. Portal or Admin',
+              })`${area} sections`,
+            );
+          })()}
           data-testid="section-tabs"
         >
           <For each={props.sections}>
@@ -76,7 +84,7 @@ export function SectionTabsPage(props: SectionTabsPageProps): JSX.Element {
                         <span class="w-4 flex-none" aria-hidden="true" />
                       </Show>
                       <span
-                        class="cursor-default pr-1 text-[11px] font-semibold tracking-wide text-muted uppercase select-none"
+                        class="cursor-default pe-1 text-[11px] font-semibold tracking-wide text-muted uppercase select-none"
                         aria-hidden="true"
                         data-testid="section-tabs-group-title"
                       >

@@ -100,6 +100,13 @@ mod btrfs_stub;
 
 mod git;
 
+/// Where this crate asks the snapshots daemon to place an interpose session's
+/// socket and runtime directory, and an on-demand FUSE mount point: beneath
+/// the caller's per-user root, which the daemon names (`ResolveUserRoot`).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub use agentharborfs::interpose_session_hints;
+#[cfg(target_os = "linux")]
+pub use agentharborfs::on_demand_fuse_mount_point;
 pub use agentharborfs::{AgentHarborFsMode, AgentHarborFsProvider};
 /// Single source of truth for whether a Windows interpose session
 /// installs the § 5.8 safety-net device map — and therefore whether the

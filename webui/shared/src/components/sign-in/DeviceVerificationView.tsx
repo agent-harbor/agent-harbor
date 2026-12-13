@@ -13,6 +13,7 @@ import type { JSX } from 'solid-js';
 import { Show } from 'solid-js';
 
 import {
+  backToDashboardLabel,
   InlineCodeText,
   SIGN_IN_INPUT_CLASS,
   SignInButton,
@@ -20,6 +21,7 @@ import {
   type SignInTone,
 } from './SignInParts.js';
 import { SignInShell } from './SignInShell.js';
+import { format, t } from '../../l10n';
 
 export type DeviceVerificationViewState =
   | 'idle'
@@ -52,39 +54,46 @@ function groupFingerprint(fingerprint: string): string {
 }
 
 /** A decided request: the page's heading and its one message (AUTH-34). */
-const OUTCOME: Partial<
-  Record<
-    DeviceVerificationViewState,
-    { heading: string; tone: SignInTone; title?: string; text: string }
-  >
-> = {
-  approved: {
-    heading: 'Device approved',
-    tone: 'success',
-    text: 'The device is signed in. You can return to it and close this window.',
-  },
-  denied: {
-    heading: 'Device denied',
-    tone: 'info',
-    text: 'The sign-in request was rejected. The device is not signed in.',
-  },
-  expired: {
-    heading: 'Code expired',
-    tone: 'error',
-    title: 'This code has expired or was already used.',
-    text: 'Run `ah login` again on the device for a new code.',
-  },
-};
+type Outcome = { heading: string; tone: SignInTone; title?: string; text: string };
+
+/** The outcome of a decided request, formatted when shown; undefined while deciding. */
+function outcomeOf(state: DeviceVerificationViewState): Outcome | undefined {
+  switch (state) {
+    case 'approved':
+      return {
+        heading: format(t`Device approved`),
+        tone: 'success',
+        text: format(t`The device is signed in. You can return to it and close this window.`),
+      };
+    case 'denied':
+      return {
+        heading: format(t`Device denied`),
+        tone: 'info',
+        text: format(t`The sign-in request was rejected. The device is not signed in.`),
+      };
+    case 'expired':
+      return {
+        heading: format(t`Code expired`),
+        tone: 'error',
+        title: format(t`This code has expired or was already used.`),
+        text: format(t`Run \`ah login\` again on the device for a new code.`),
+      };
+    default:
+      return undefined;
+  }
+}
 
 export function DeviceVerificationView(props: DeviceVerificationViewProps): JSX.Element {
   const deciding = () =>
     props.state === 'idle' || props.state === 'submitting' || props.state === 'error';
   const busy = () => props.state === 'submitting';
-  const outcome = () => OUTCOME[props.state];
+  const outcome = () => outcomeOf(props.state);
   return (
     <SignInShell
-      heading={outcome()?.heading ?? 'Approve a device'}
-      {...(deciding() ? { context: 'A device is asking to sign in to your account.' } : {})}
+      heading={outcome()?.heading ?? format(t`Approve a device`)}
+      {...(deciding()
+        ? { context: format(t`A device is asking to sign in to your account.`) }
+        : {})}
       testId="device-verification"
     >
       <Show
@@ -99,17 +108,19 @@ export function DeviceVerificationView(props: DeviceVerificationViewProps): JSX.
               <InlineCodeText text={outcome()?.text ?? props.message} />
             </SignInMessage>
             <a href={props.homeHref ?? '/'} class="btn btn-secondary h-10 w-full">
-              Back to dashboard
+              {backToDashboardLabel()}
             </a>
           </>
         }
       >
         <p class="text-sm text-text-secondary">
-          Check that the code below matches the one shown on the device, then approve or deny.
+          {format(
+            t`Check that the code below matches the one shown on the device, then approve or deny.`,
+          )}
         </p>
         <div class="flex flex-col gap-1.5">
           <label for="user-code" class="text-sm font-medium text-text-heading">
-            Device code
+            {format(t`Device code`)}
           </label>
           <input
             id="user-code"
@@ -120,19 +131,26 @@ export function DeviceVerificationView(props: DeviceVerificationViewProps): JSX.
             onInput={event => props.onUserCodeInput(event.currentTarget.value)}
             disabled={busy()}
             class={`${SIGN_IN_INPUT_CLASS} text-center font-mono text-base tracking-[0.3em]`}
+            dir="ltr"
           />
         </div>
         <Show when={props.device}>
           {device => (
             <dl class="flex flex-col gap-2 rounded-lg bg-surface-inset px-3 py-2.5 text-sm">
               <div>
-                <dt class="text-xs font-medium text-text-secondary">Requesting device</dt>
-                <dd class="mt-0.5 font-mono text-text-primary">{device().name}</dd>
+                <dt class="text-xs font-medium text-text-secondary">
+                  {format(t`Requesting device`)}
+                </dt>
+                <dd class="mt-0.5 font-mono text-text-primary" dir="ltr">
+                  {device().name}
+                </dd>
               </div>
               <Show when={device().fingerprint}>
                 <div>
-                  <dt class="text-xs font-medium text-text-secondary">Key fingerprint</dt>
-                  <dd class="mt-0.5 font-mono text-xs leading-5 text-text-primary">
+                  <dt class="text-xs font-medium text-text-secondary">
+                    {format(t`Key fingerprint`)}
+                  </dt>
+                  <dd class="mt-0.5 font-mono text-xs leading-5 text-text-primary" dir="ltr">
                     {groupFingerprint(device().fingerprint)}
                   </dd>
                 </div>
@@ -150,13 +168,13 @@ export function DeviceVerificationView(props: DeviceVerificationViewProps): JSX.
             disabled={busy()}
             class="btn btn-secondary h-10 flex-1"
           >
-            Deny
+            {format(t({ ctx: 'verb' })`Deny`)}
           </button>
           <div class="flex-1">
             <SignInButton
               type="button"
-              label="Approve"
-              busyLabel="Approving…"
+              label={format(t({ ctx: 'verb' })`Approve`)}
+              busyLabel={format(t`Approving…`)}
               busy={busy()}
               onClick={() => props.onDecide('approve')}
             />

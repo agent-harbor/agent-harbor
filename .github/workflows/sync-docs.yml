@@ -101,6 +101,17 @@ jobs:
             echo "CHANGES=true" >> "$GITHUB_ENV"
           fi
 
+      # The public mirror must name no machine of the internal fleet, as no
+      # release artifact may
+      # (issues/2026-12-13-the-dev-channel-ah-embeds-internal-fleet-host-names-and-milestone-measurement-notes.org).
+      # Everything the next step commits is scanned. `just` runs recipes in
+      # the private checkout, so the paths are absolute.
+      - name: Refuse internal fleet host names in the public docs
+        run: >-
+          cd private && nix shell --inputs-from . nixpkgs#python3 nixpkgs#just nixpkgs#_7zz nixpkgs#libarchive nixpkgs#zstd -c just check-release-fleet-names
+          "$GITHUB_WORKSPACE/public/docs" "$GITHUB_WORKSPACE/public/README.md"
+          "$GITHUB_WORKSPACE/public/llms.txt" "$GITHUB_WORKSPACE/public/llms-full.txt"
+
       - name: Commit and push
         if: ${{ env.CHANGES == 'true' && !inputs.dry_run }}
         run: |
@@ -108,10 +119,11 @@ jobs:
           git config user.name "agent-harbor-bot"
           git config user.email "bot@agent-harbor.com"
           git add docs/ README.md llms.txt llms-full.txt
+          # The private commit's message is not copied: it is not scanned, and
+          # may name what the public mirror must not (release-fleet-names.txt).
           git commit -m "sync: update docs site content from private repo
 
-          Source commit: ${{ github.sha }}
-          Triggered by: ${{ github.event.head_commit.message || 'manual dispatch' }}"
+          Source commit: ${{ github.sha }}"
           git push
 
       - name: Dry run summary

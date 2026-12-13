@@ -10,38 +10,42 @@
 
 import { For, Match, Show, Switch, type JSX } from 'solid-js';
 
+import { format, t } from '@agent-harbor/webui-shared/l10n';
+
 import type { ThisDeviceVM } from '../../lib/push/push-devices';
 
 export function ThisDeviceNotifications(props: { vm: ThisDeviceVM }): JSX.Element {
   const vm = props.vm;
   return (
     <section class="max-w-2xl space-y-4" data-testid="this-device-notifications">
-      <h3 class="text-base font-semibold">This device</h3>
+      <h3 class="text-base font-semibold">{format(t`This device`)}</h3>
       <Switch>
         <Match when={vm.state() === 'loading'}>
-          <p class="text-sm text-secondary">Checking this device…</p>
+          <p class="text-sm text-secondary">{format(t`Checking this device…`)}</p>
         </Match>
         <Match when={vm.state() === 'unsupported'}>
           <p class="text-sm text-secondary" data-testid="push-unsupported">
-            This browser cannot receive notifications. On an iPhone, add Agent Harbor to the Home
-            Screen and open it from there.
+            {format(
+              t`This browser cannot receive notifications. On an iPhone, add Agent Harbor to the Home Screen and open it from there.`,
+            )}
           </p>
         </Match>
         <Match when={vm.state() === 'not-configured'}>
           <p class="text-sm text-secondary" data-testid="push-not-configured">
-            Notifications are not set up on this hub (it has no Web Push key).
+            {format(t`Notifications are not set up on this hub (it has no Web Push key).`)}
           </p>
         </Match>
         <Match when={vm.state() === 'blocked'}>
           <p class="text-sm text-secondary" data-testid="push-blocked">
-            Notifications are blocked for this site. Allow them in the browser&apos;s site settings,
-            then come back here.
+            {format(
+              t`Notifications are blocked for this site. Allow them in the browser's site settings, then come back here.`,
+            )}
           </p>
         </Match>
         <Match when={vm.state() === 'off' || vm.state() === 'on'}>
           <div class="flex flex-wrap items-end gap-3">
             <label class="flex flex-col gap-1 text-sm">
-              <span>Device name</span>
+              <span>{format(t`Device name`)}</span>
               <input
                 class="input"
                 data-testid="push-device-label"
@@ -61,7 +65,7 @@ export function ThisDeviceNotifications(props: { vm: ThisDeviceVM }): JSX.Elemen
                   disabled={vm.busy()}
                   onClick={() => void vm.turnOn()}
                 >
-                  Turn on notifications
+                  {format(t`Turn on notifications`)}
                 </button>
               }
             >
@@ -72,7 +76,7 @@ export function ThisDeviceNotifications(props: { vm: ThisDeviceVM }): JSX.Elemen
                 disabled={vm.busy()}
                 onClick={() => void vm.turnOff()}
               >
-                Turn off
+                {format(t`Turn off`)}
               </button>
             </Show>
           </div>
@@ -87,14 +91,16 @@ export function ThisDeviceNotifications(props: { vm: ThisDeviceVM }): JSX.Elemen
       </Show>
       <Show when={vm.devices().length > 0}>
         <div>
-          <h4 class="mb-2 text-sm font-semibold">Your devices</h4>
+          <h4 class="mb-2 text-sm font-semibold">{format(t`Your devices`)}</h4>
           <ul class="divide-y divide-bdr rounded border" data-testid="push-devices">
             <For each={vm.devices()}>
               {device => (
                 <li class="flex items-center gap-3 p-3 text-sm" data-testid="push-device">
                   <span class="flex-1">
                     {device.device_label || device.platform}
-                    <span class="ml-2 text-secondary">{device.platform}</span>
+                    <span class="ms-2 text-secondary" dir="ltr">
+                      {device.platform}
+                    </span>
                   </span>
                   <button
                     type="button"
@@ -103,7 +109,7 @@ export function ThisDeviceNotifications(props: { vm: ThisDeviceVM }): JSX.Elemen
                     disabled={vm.busy()}
                     onClick={() => void vm.sendTest(device.id)}
                   >
-                    Send a test notification
+                    {format(t`Send a test notification`)}
                   </button>
                   <button
                     type="button"
@@ -112,7 +118,7 @@ export function ThisDeviceNotifications(props: { vm: ThisDeviceVM }): JSX.Elemen
                     disabled={vm.busy()}
                     onClick={() => void vm.removeDevice(device.id)}
                   >
-                    Remove
+                    {format(t`Remove`)}
                   </button>
                 </li>
               )}

@@ -1,0 +1,96 @@
+#+TITLE: The Linux speech tap is a Python stand-in that misreads the speech-dispatcher module protocol
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f
+  :area: fixtures/computer-use/speech-dispatcher/ah-agent-harbor.py, crates/ah-cli/src/use_cmd/desktop/speech.rs (=SpeechCaptureManager::start_screen_reader=), specs/Computer-Use/Accessibility-Testing.md
+  :spec: specs/Computer-Use/Accessibility-Testing.md § Linux: Speech-Dispatcher Output Module, § Speech Capture (=desktop_sr_start=), § Resolved Questions (Orca module format)
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-sac, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The Linux tap that milestone M2.g1 ("done") names as the production module is
+  =fixtures/computer-use/speech-dispatcher/ah-agent-harbor.py=, a Python script that hand-parses
+  stdin. Three things about it:
+
+  1. It is not a module built on =libspeechd_module=, and its own installation header registers it
+     through the generic module: =AddModule "ah-agent-harbor" "sd_generic" "ah-agent-harbor.conf"=.
+     =sd_generic= is the =GenericExecuteSynth= shell-command module, which the spec allows only as
+     a debug fallback. (Run that way, =sd_generic= would execute whatever =GenericExecuteSynth= the
+     =.conf= names, a file the repository does not contain; the script's stdin loop would not be
+     used.)
+  2. If it is instead registered as the module binary itself, its stdin loop does not follow the
+     module protocol as speech-dispatcher's module code implements it (=module_main.c=; from
+     memory of upstream, not checked here). It prints =299-OUTPUT MODULE ACTIVE= / =299 OK= before
+     any =INIT=. It sends no reply to =SPEAK=, where the server waits for
+     =202 OK RECEIVING MESSAGE=, and none to =SET= / =AUDIO= other than an immediate =200 OK SET= /
+     =200 OK AUDIO=, where the server expects =203= / =207= and then a block of =key=value= lines
+     ended by =.=. Because =SET= and =AUDIO= do not switch the parser state, those =key=value= lines
+     fall into the =else= branch (=current_text_parts.append(line)=). On the terminating =.= they
+     are emitted as a speech event (=_emit_event(" ".join(...))=), so a voice-rate change would
+     appear as a captured utterance such as "rate=0 pitch=0 ...".
+  3. =ah desktop sr-start= on Linux (=start_screen_reader=) only spawns =orca= with stdout and stderr
+     discarded, and a comment says "speech-dispatcher must be configured to route to the
+     ah-agent-harbor module". Nothing in =crates/=, =nix/= or =flake.nix= writes that
+     configuration (=git grep -i 'ah-agent-harbor\|speech-dispatcher' -- nix/ flake.nix= → no
+     output), and =orca= is started without =--replace=.
+
+  The M2.g1 verification =e2e_linux_speech_dispatcher_module_emits_ndjson= and all three M2.g2/g3
+  Linux speech tests are =status: pending=: the module has never run against a real
+  speech-dispatcher in a test.
+
+* Expected
+
+  Accessibility-Testing.md § Linux: "Production path: A real speech-dispatcher output module that
+  streams NDJSON over a Unix socket. This module is linked against =libspeechd_module= and writes
+  structured utterance data preserving: text, SSML markup, speech priority, language and voice
+  metadata", and "Developer fallback only: The generic shell-command module (=GenericExecuteSynth=)
+  is allowed only as a developer debug fallback, not as the production capture path". The example
+  starts it as =speech-dispatcher -m agent-harbor-tap=. § Speech Capture: =desktop_sr_start=
+  "Configures text capture — no audio is produced". § Resolved Questions repeats that the generic
+  shell module is not the production path.
+
+* Evidence
+
+  Found by reading code at 3ea0520f; nothing was run.
+
+  At agents 3ea0520f:
+  - =specs/Computer-Use/Accessibility-Testing.md=: lines 28-51, 127, 235.
+  - =fixtures/computer-use/speech-dispatcher/ah-agent-harbor.py= (via =git show=): lines 13-18
+    (installation header), 65-93 (=_emit_event=, no priority/language/SSML), 113-180 (=main= loop;
+    =SET=/=AUDIO= at 152-157, the =else= accumulation at 166).
+  - =crates/ah-cli/src/use_cmd/desktop/speech.rs=: lines 402-413 (=start_screen_reader=, Linux).
+  - =milestones/Computer-Use/Computer-Use.milestones.org= § M2.g1 (done; outstanding task "Keep
+    the generic speech-dispatcher shell module available only as a debug fallback"; test pending),
+    § M2.g2, § M2.g3 (tests pending).
+  - The protocol details in Observed 2 are recalled from speech-dispatcher's =src/modules/module_main.c=
+    (=do_speak=, =do_set=, =do_audio=, =do_init=) and should be checked against the upstream source
+    by the confirmer.
+
+* Suggested direction
+
+  Either write the module in C against =libspeechd_module= (what the spec says), or, if a Python
+  module is acceptable, implement the protocol states (=INIT=, =SPEAK= with =202=, =SET=/=AUDIO=
+  blocks with =203=/=207=, =701=/=702= events), ship its =AddModule= line pointing at the script
+  itself, and say so in the spec. Either way =sr-start= should provision the speech-dispatcher
+  configuration (a private =XDG_CONFIG_HOME= / =-C= config dir) rather than assume it.
+
+* Related
+
+  - =issues/2026-12-10-the-speech-event-schema-differs-from-the-normalized-schema-the-accessibility-testing-spec-defines.org=
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Unit level, no Orca: pipe a recorded module-protocol session into the script
+  (=INIT=, =SET= / =rate=10= / =.=, =SPEAK= / =Hello= / =.=, =QUIT=) with =AH_SPEECH_SOCKET= at a
+  test socket. Expected: one event, text "Hello". Today the log gets a "rate=10" event as well, and
+  no =202= line is printed before the text. Integration level: run =speech-dispatcher= with the
+  documented =AddModule= line and =spd-say Hello=, and check the NDJSON log. Negative control: the
+  =SPEAK=/=.= block alone yields exactly the "Hello" event.

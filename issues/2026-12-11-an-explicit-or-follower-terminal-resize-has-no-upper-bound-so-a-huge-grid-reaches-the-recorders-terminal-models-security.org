@@ -1,0 +1,136 @@
+#+TITLE: An explicit or follower terminal resize has no bound, so a 65535 x 65535 grid reaches the recorder's terminal models, which cannot hold it
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ b7b7b366b
+  :area: crates/ah-rest-server/src/handlers/sessions.rs (=parse_terminal_ws_text=, =handle_terminal_ws_text=), crates/ah-recorder/src/terminal_size.rs (=validate_terminal_dimensions=), crates/ah-recorder/src/passthrough_recorder.rs (=publish_follower_frame=, =SessionBacklog::record_resize=), crates/ah-recorder/src/screen_snapshot.rs (=ScreenModel::resize=), crates/ah-rest-server/src/task_socket.rs, webui/app/src/components/task-details/TerminalPanel.tsx
+  :spec: specs/WebUI-Terminal-Size.md TSIZE-AREQ2, TSIZE-AREQ4; specs/Process-Memory-Bounds.md PMB-AREQ1
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-top-10, spec-vs-implementation audit, 2026-12-11
+  :class: security
+  :END:
+
+* Observed
+
+  SECURITY. Found by reading code; nothing was run.
+
+  A viewer *report* is bounded: the =viewer= frame is refused outside 1..=1000
+  columns and 1..=500 rows (=crates/ah-rest-server/src/handlers/sessions.rs:17375-17388@b7b7b366b=),
+  and the rule clamps to =MIN_GRID= (20 x 5) and =MAX_GRID= (1000 x 500), "a
+  larger report is not a terminal window"
+  (=crates/ah-recorder/src/viewer_grid.rs:20-25@b7b7b366b=).
+
+  An explicit resize is not. The JSON =resize= frame takes any number and
+  turns a value above 65535 into 65535 (=sessions.rs:17367-17374=):
+
+  #+begin_example
+  Some("resize") => {
+      let cols = value.get("cols").and_then(|v| v.as_u64())?;
+      let rows = value.get("rows").and_then(|v| v.as_u64())?;
+      Some(TerminalWsInput::Resize {
+          cols: u16::try_from(cols).unwrap_or(u16::MAX),
+          rows: u16::try_from(rows).unwrap_or(u16::MAX),
+      })
+  }
+  #+end_example
+
+  A read-write connection sends it on with =inject_resize= (=:17329-17331=);
+  the binary framing and the relays pass a =PtyResize= frame of any size
+  (=:16393-16395=, =upstream_step= =:17037-17039=). The recorder's only check
+  is that neither side is zero (=crates/ah-recorder/src/terminal_size.rs:46-55@b7b7b366b=),
+  on every path: a session-socket follower
+  (=crates/ah-recorder/src/passthrough_recorder.rs:1448-1468=), a
+  task-manager frame (=crates/ah-tui/src/record.rs:8853-8863@b7b7b366b=,
+  =validate_runtime_terminal_resize=), the PTY's own event
+  (=crates/ah-recorder/src/pty.rs:2123-2136=). So 1 x 1, under the 20 x 5
+  floor, and 65535 x 65535 are both applied.
+
+  Each terminal model the resize reaches calls =vt100='s =set_size= with the
+  new grid: the recording's =TerminalState=, before the =RecResize= is
+  written (=pty.rs:2123-2136=, =crates/ah-recorder/src/terminal_state.rs:1272-1278@b7b7b366b=),
+  the session socket's backlog model, which a follower's resize reaches
+  before the PTY does (=publish_follower_frame= ->
+  =record_resize= -> =ScreenModel::resize=,
+  =passthrough_recorder.rs:1177-1194=, =:717-720=,
+  =crates/ah-recorder/src/screen_snapshot.rs:161-168=), and, once forwarded,
+  the server's =TaskSocketHub= model (=crates/ah-rest-server/src/task_socket.rs:399-402=).
+  In the vt100 fork the lockfile pins (=blocksense-network/vt100-rust=,
+  =7f8e9d61d4=), =Grid::set_size= grows every row to the new width and then
+  appends rows, each a fresh =vec![Cell::new(); cols]= (=src/grid.rs:68-83=,
+  =src/row.rs:24-29=), with a 32-byte =Cell= (=src/cell.rs:14-19=), for the
+  main and the alternate grid (=src/screen.rs:93-97=). A 65535 x 65535 grid
+  is about 128 GiB per grid, 256 GiB per model, written cell by cell.
+
+  The browser panel applies any positive size from the server
+  (=webui/app/src/components/task-details/TerminalPanel.tsx:1217-1232=,
+  =term.resize(nextCols, nextRows)=), so every viewer of a session that a
+  large but survivable resize reached allocates it too.
+
+* Expected
+
+  =specs/WebUI-Terminal-Size.md:68-69@b7b7b366b= (TSIZE-AREQ2): "A report is
+  all a viewer sends about size: no viewer resizes the PTY directly."
+
+  =specs/WebUI-Terminal-Size.md:87-91@b7b7b366b= (TSIZE-AREQ4): the shared
+  grid "is never below 20 × 5".
+
+  =specs/Process-Memory-Bounds.md:44-46@b7b7b366b= (PMB-AREQ1): "Every
+  structure that accumulates input has a bound and a documented policy for
+  what happens at the bound".
+
+  Not specified for a ceiling. Proposed: every resize, explicit or not, is
+  held to the grid bounds the viewer rule already uses (=MIN_GRID=,
+  =MAX_GRID=) before it reaches a PTY or a terminal model, at the server's
+  edge and again in the recorder, and a size outside them is refused as the
+  recorder refuses a zero.
+
+* Evidence
+
+  Inferred from code at b7b7b366b, not measured.
+
+  - Read: the parse and dispatch above, =validate_terminal_dimensions=, the
+    recorder's three resize entries, the four models' =resize=, and the
+    vt100 fork's =Screen::set_size= / =Grid::set_size= in the local cargo
+    checkout of =7f8e9d61d4= (the =Cargo.lock= pin at b7b7b366b).
+  - Searches: =rg -n 'PtyResize' crates/ah-recorder/src crates/ah-rest-server/src/task_socket.rs=;
+    =rg -n 'fn validate_terminal_dimensions' crates/=; no record in
+    =issues/= or the audit ledger names a resize bound.
+  - What follows, inferred: the first model to take a 65535 x 65535 resize
+    is in the recorder, so its memory guard (PMB-AREQ2) or the kernel stops
+    the recorder, and with it the agent, since PMB-AREQ6's restart in place is
+    not built yet. A grid the recorder can hold (say 8000 x 4000, about 1 GiB
+    per model) then also lands in the server's =TaskSocketHub= for that
+    session and in every browser that shows it.
+  - Who can send it: any read-write attachment, and through the binary
+    framing a read-only one too (see Related).
+
+* Suggested direction
+
+  One check, shared by =parse_terminal_ws_text=, the binary relay and the
+  recorder: clamp or refuse a resize outside =MIN_GRID= .. =MAX_GRID=
+  (=ah_recorder::viewer_grid=), reusing =validate_terminal_dimensions= so
+  the recorder enforces it whatever a server let through. The browser panel
+  can clamp what it applies to the same bounds.
+
+* Related
+
+  - issues/2026-12-11-a-read-only-terminal-attachment-resizes-the-sessions-pty-security.org
+    (a watch-only attachment can send such a resize)
+  - a security record held until its fix lands
+  - specs/Process-Memory-Bounds.md PMB-AREQ6 (the recorder's escalation that
+    would keep the agent, not implemented)
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test idea: a unit test in =ah-recorder= that =SessionBacklog::record_resize=
+  (or =ScreenModel::resize=) given =(u16::MAX, u16::MAX)= leaves the model
+  within =MAX_GRID=, run under an allocation budget like the PMB tests;
+  today it allocates the full grid. At the edge: a =terminal_ws.rs= test
+  that sends a resize above =MAX_GRID= on a read-write JSON socket and
+  asserts the test controller's =inject_resize= is not called with it. Platform independent; run the allocation test with a
+  low =ulimit -v= so it fails fast instead of exhausting the host.

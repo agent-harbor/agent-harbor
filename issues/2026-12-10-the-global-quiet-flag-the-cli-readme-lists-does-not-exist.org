@@ -1,0 +1,53 @@
+#+TITLE: The global =--quiet= flag the CLI README lists does not exist
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/lib.rs= (=Cli=), =crates/ah-logging/src/lib.rs= (=CliLoggingArgs=)
+  :spec: =specs/CLI/README.md= § Global Behavior and Flags, line 74 @0abed1535a
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The top-level parser =Cli= (=crates/ah-cli/src/lib.rs:350-425@0abed1535a=)
+  declares =--config=, the flattened =CliLoggingArgs= (=--log-level=,
+  =--log-format=, =--log-dir=, =--log-file=; =crates/ah-logging/src/lib.rs:402-422=),
+  =--repo=, =--api-base-url=, =--self-digest=, =--fs-snapshots=,
+  =--experimental-features=, =--static-syscall-interception-method=,
+  =--non-interactive=, =--json=, =--ah-lib= and =--ah-lib-overlay=. There is no
+  =--quiet= (nor =-q=), and =crates/ah-cli/Cargo.toml= does not depend on
+  =clap-verbosity-flag=, which the README names as the provider of
+  "standardized verbose/quiet flag handling". =ah --quiet session list= is
+  rejected with "unexpected argument '--quiet'".
+
+* Expected
+
+  =specs/CLI/README.md:68-74@0abed1535a= ("Actual top-level global flags"):
+  "=--quiet=: Reduce output". =specs/CLI/README.md:27=: "*clap-verbosity-flag*:
+  Standardized verbose/quiet flag handling".
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Inferred from code reading: =git grep -n 'long = "quiet"\|pub quiet' origin/agents -- crates/ah-cli/src/lib.rs crates/ah-logging/src=
+  (no match); =git grep -l clap-verbosity-flag origin/agents -- '*Cargo.toml'= (no match).
+
+* Related
+
+  - The same README section says =--log-level= "Defaults to =info= in release
+    builds and =debug= in debug builds"; =CliLogLevel= defaults to =Info=
+    (=crates/ah-logging/src/lib.rs:360=) in every build. Low; noted, not filed.
+  - The README also names =clap_mangen= for man pages; no crate depends on it.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  =ah --quiet --help= exits 2 with "unexpected argument '--quiet' found". A
+  test: parse =["ah", "--quiet", "config"]= with =Cli::try_parse_from=; it errors.

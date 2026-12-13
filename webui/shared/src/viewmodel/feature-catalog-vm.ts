@@ -14,6 +14,8 @@
  * operator's staged comments. No DOM, no signals, no fetching.
  */
 
+import { format, t, tn } from '../l10n';
+
 // =============================================================================
 // Types
 // =============================================================================
@@ -155,20 +157,20 @@ export function parseFeatureFile(path: string, text: string): FeatureEntry | und
   const description: string[] = [];
   let inDrawer = false;
   for (const line of feature) {
-    const t = line.trim();
-    if (/^:properties:$/i.test(t)) {
+    const trimmed = line.trim();
+    if (/^:properties:$/i.test(trimmed)) {
       inDrawer = true;
       continue;
     }
     if (inDrawer) {
-      if (/^:end:$/i.test(t)) inDrawer = false;
+      if (/^:end:$/i.test(trimmed)) inDrawer = false;
       else {
-        const p = /^:([\w-]+):\s*(.*)$/.exec(t);
+        const p = /^:([\w-]+):\s*(.*)$/.exec(trimmed);
         if (p) props.set(p[1]!.toLowerCase(), p[2]!.trim());
       }
       continue;
     }
-    description.push(t);
+    description.push(trimmed);
   }
   const status = props.get('status') as FeatureStatus | undefined;
   const priority = props.get('priority')?.toUpperCase();
@@ -256,18 +258,46 @@ export function priorityBand(p: FeaturePriority, precision: PriorityPrecision): 
   return band;
 }
 
-/** The coarse levels' names (critical/high/medium/low/deferred). */
+const criticalLabel = () => format(t({ ctx: 'feature priority' })`Critical`);
+const highLabel = () => format(t({ ctx: 'feature priority' })`High`);
+const mediumLabel = () => format(t({ ctx: 'feature priority' })`Medium`);
+const lowLabel = () => format(t({ ctx: 'feature priority' })`Low`);
+
+/**
+ * The coarse levels' names (critical/high/medium/low/deferred). Each entry is
+ * a getter, so the name is formatted in the current locale when it is read.
+ */
 export const PRIORITY_BAND_LABEL: Record<FeaturePriority, string> = {
-  P1: 'Critical',
-  P2: 'Critical',
-  P3: 'High',
-  P4: 'High',
-  P5: 'Medium',
-  P6: 'Medium',
-  P7: 'Low',
-  P8: 'Low',
-  P9: 'Backlog',
-  P10: 'Deferred',
+  get P1() {
+    return criticalLabel();
+  },
+  get P2() {
+    return criticalLabel();
+  },
+  get P3() {
+    return highLabel();
+  },
+  get P4() {
+    return highLabel();
+  },
+  get P5() {
+    return mediumLabel();
+  },
+  get P6() {
+    return mediumLabel();
+  },
+  get P7() {
+    return lowLabel();
+  },
+  get P8() {
+    return lowLabel();
+  },
+  get P9() {
+    return format(t({ ctx: 'feature priority' })`Backlog`);
+  },
+  get P10() {
+    return format(t({ ctx: 'feature priority' })`Deferred`);
+  },
 };
 
 /** One step along the precision's scale from `p` (negative: higher priority); clamped. */
@@ -687,12 +717,58 @@ export function summarizeChanges(
 
 /** "3 added · 2 changed (1 re-prioritised) · 1 removed"; empty when nothing changed. */
 export function changeSummaryText(s: CatalogChangeSummary): string {
+  const { added, modified, reprioritized, removed } = s;
   return [
-    s.added ? `${s.added} added` : '',
-    s.modified
-      ? `${s.modified} changed${s.reprioritized ? ` (${s.reprioritized} re-prioritised)` : ''}`
+    added
+      ? format(
+          tn(
+            '{$added} added',
+            '{$added} added',
+            { added },
+            {
+              comment: 'added: features added to the catalog (one item of a · separated summary).',
+            },
+          ),
+        )
       : '',
-    s.removed ? `${s.removed} removed` : '',
+    modified
+      ? reprioritized
+        ? format(
+            tn(
+              '{$modified} changed ({$reprioritized} re-prioritised)',
+              '{$modified} changed ({$reprioritized} re-prioritised)',
+              { modified, reprioritized },
+              {
+                comment:
+                  'modified: features changed in the catalog; reprioritized: how many of them changed priority.',
+              },
+            ),
+          )
+        : format(
+            tn(
+              '{$modified} changed',
+              '{$modified} changed',
+              { modified },
+              {
+                comment:
+                  'modified: features changed in the catalog (one item of a · separated summary).',
+              },
+            ),
+          )
+      : '',
+    removed
+      ? format(
+          tn(
+            '{$removed} removed',
+            '{$removed} removed',
+            { removed },
+            {
+              comment:
+                'removed: features removed from the catalog (one item of a · separated summary).',
+            },
+          ),
+        )
+      : '',
   ]
     .filter(Boolean)
     .join(' · ');

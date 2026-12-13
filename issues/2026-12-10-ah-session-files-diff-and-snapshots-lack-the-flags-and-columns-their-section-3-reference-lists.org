@@ -1,0 +1,68 @@
+#+TITLE: =ah session files=, =diff= and =snapshots= lack the flags and columns their § 3 reference lists, which § 4.2 of the same spec contradicts
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec/implementation audit; not measured)
+  :area: =crates/ah-cli/src/session_cmd.rs= (=SessionFilesArgs=, =SessionDiffArgs=, =SessionSnapshotsArgs=, the =SessionCommands::Files= arm); =specs/CLI/session.md= § 3 and § 4.2
+  :spec: =specs/CLI/session.md= §§ "ah session files" (lines 1384-1405), "ah session diff" (1407-1432), "ah session snapshots" (1434-1451), against § "ah session files/file/diff" (2142-2151) and § "ah session timeline/time travel/branching" (2488) @0abed1535a
+  :severity: medium
+  :END:
+
+* Observed
+
+  - =SessionDiffArgs= (=session_cmd.rs:1116-1124@0abed1535a=) has =PATH=,
+    =--snapshot= and =--context= only: no =--full=, =--format= or =--files=.
+    =--context= is passed through with no bound of 10.
+  - =SessionSnapshotsArgs= (=session_cmd.rs:1128-1136=) has =--branchable=
+    and =--limit=; no =--format <table|json>=.
+  - The =SessionCommands::Files= arm (=session_cmd.rs:1828-1838=) prints
+    =<status>\t<path>= per file. The server's =SessionFileMetadata= carries
+    =lines_added= and =lines_removed=, but the text output drops them, and
+    no modification timestamp exists in the response at all.
+
+* Expected
+
+  § 3 presents these as the commands "as they are today" (line 12):
+  - =ah session diff= (lines 1415-1420): "=--context <N>= Number of context
+    lines (default: 3, max: 10)", "=--full= Include full file content",
+    "=--format <unified|split|html>= Diff format (default: unified)",
+    "=--files <FILE1,FILE2,...>= Specific files to include"; behaviour
+    lines 1429-1432 ("Can display full file content when --full is
+    specified", "Supports HTML format").
+  - =ah session snapshots= (line 1443): "=--format <table|json>= Output
+    format (default: table)".
+  - =ah session files= (line 1404): "Shows file status, lines added/removed,
+    and modification timestamps".
+
+  § 4.2 of the same file gives the built shapes instead:
+  =ah session diff <SESSION_ID> [PATH] [--snapshot <SNAPSHOT_ID>] [--context <N>]=
+  (line 2147), "The CLI prints server unified diffs; split and HTML
+  renderers remain planned UI work" (2150-2151), and
+  =ah session snapshots <SESSION_ID> [--branchable <BOOL>] [--limit <N>]=
+  (2488). The CLI/REST parity table (=specs/CLI/snapshot.md:677=) marks only
+  =--format split/html= planned; =--full=, =--files=, the =--context= cap,
+  =snapshots --format= and the files columns are recorded nowhere as
+  planned.
+
+* Evidence
+
+  Inferred from code reading of the three =Args= structs and the =Files=
+  arm at =0abed1535a=; =git grep -n -i -E 'session diff.*--(full|format|files)'
+  origin/agents -- issues milestones specs= finds only the spec line and the
+  parity row for split/html.
+
+* Reproduction
+
+  =ah session diff <id> --full=, =ah session diff <id> --files a.rs=,
+  =ah session snapshots <id> --format json=: each should be refused by clap
+  as an unexpected argument. =ah session files <id>= on a session that
+  changed a file prints =modified\tpath= with no line counts.
+
+* Related
+
+  - =specs/CLI/snapshot.md= CLI/REST parity table, row
+    =ah session diff --format split/html= (planned).
+  - Either the § 3 reference blocks are reduced to the § 4.2 shapes (with
+    the rest marked planned), or the flags and the files columns are built.

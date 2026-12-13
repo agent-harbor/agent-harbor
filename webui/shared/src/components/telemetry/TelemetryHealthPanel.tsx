@@ -16,7 +16,9 @@
  * `webui/AGENTS.md`: data attributes, not semantic classes).
  */
 
-import { For, Match, Show, Switch } from 'solid-js';
+import { For, Match, Show, Switch, type JSX } from 'solid-js';
+
+import { format, t } from '../../l10n';
 
 import {
   formatCount,
@@ -41,6 +43,30 @@ const card = 'rounded-xl border border-bdr bg-surface-overlay p-4';
 const heading = 'mb-3 text-sm font-semibold text-heading';
 const term = 'text-xs text-secondary';
 const value = 'font-mono text-sm text-primary break-all';
+
+/** Labels shown more than once in this panel. */
+const endpointLabel = () => format(t`Endpoint`);
+const metricPointsExportedLabel = () => format(t`Metric points exported`);
+
+/**
+ * Renders a formatted message with one placeholder whose value is shown in
+ * code font: `message` is the whole sentence (so a translation can move the
+ * code anywhere), and `code` is the placeholder's value, found again in the
+ * formatted text and wrapped in a left to right `<code>`.
+ */
+function withCode(message: string, code: string): JSX.Element {
+  const at = message.indexOf(code);
+  if (at < 0) return message;
+  return (
+    <>
+      {message.slice(0, at)}
+      <code class="font-mono" dir="ltr">
+        {code}
+      </code>
+      {message.slice(at + code.length)}
+    </>
+  );
+}
 
 const ALERT_TONE: Record<TelemetryAlert['severity'], string> = {
   error: 'border-status-error/40 bg-status-error/10',
@@ -82,10 +108,11 @@ export const TelemetryHealthPanel = (props: TelemetryHealthPanelProps) => {
   return (
     <div class="max-w-4xl space-y-6" data-testid="telemetry-health">
       <div>
-        <h2 class="text-lg font-bold text-heading">Telemetry</h2>
+        <h2 class="text-lg font-bold text-heading">{format(t`Telemetry`)}</h2>
         <p class="mt-1 text-sm text-secondary">
-          OpenTelemetry export health for this installation. Refreshes every few seconds while
-          shown.
+          {format(
+            t`OpenTelemetry export health for this installation. Refreshes every few seconds while shown.`,
+          )}
         </p>
       </div>
 
@@ -98,7 +125,7 @@ export const TelemetryHealthPanel = (props: TelemetryHealthPanelProps) => {
         fallback={
           <Show when={!props.statusError}>
             <p class="text-sm text-muted" data-testid="telemetry-loading">
-              Loading telemetry health…
+              {format(t`Loading telemetry health…`)}
             </p>
           </Show>
         }
@@ -107,12 +134,22 @@ export const TelemetryHealthPanel = (props: TelemetryHealthPanelProps) => {
           <>
             {/* Configured table */}
             <section class={card} data-testid="telemetry-configured">
-              <h3 class={heading}>Configured export</h3>
+              <h3 class={heading}>{format(t`Configured export`)}</h3>
               <Switch>
                 <Match when={view().configured.kind === 'not-configured'}>
                   <p class="text-sm text-secondary" data-testid="telemetry-not-configured">
-                    Not configured. Add a <code class="font-mono">[telemetry.otel]</code> table to
-                    the server configuration to export traces and metrics.
+                    {(() => {
+                      const table = '[telemetry.otel]';
+                      return withCode(
+                        format(
+                          t({
+                            comment:
+                              'table: the configuration table name [telemetry.otel], shown in code font',
+                          })`Not configured. Add a ${table} table to the server configuration to export traces and metrics.`,
+                        ),
+                        table,
+                      );
+                    })()}
                   </p>
                 </Match>
                 <Match
@@ -124,32 +161,36 @@ export const TelemetryHealthPanel = (props: TelemetryHealthPanelProps) => {
                   {configured => (
                     <dl class="grid grid-cols-1 gap-x-6 gap-y-3 sm:grid-cols-2">
                       <div>
-                        <dt class={term}>Status</dt>
+                        <dt class={term}>{format(t`Status`)}</dt>
                         <dd class={value} data-testid="telemetry-configured-status">
                           {configured().error !== null
-                            ? 'Cannot export'
+                            ? format(t`Cannot export`)
                             : configured().enabled
-                              ? 'Enabled'
-                              : 'Disabled'}
+                              ? format(t({ ctx: 'export status' })`Enabled`)
+                              : format(t({ ctx: 'export status' })`Disabled`)}
                         </dd>
                       </div>
                       <div>
-                        <dt class={term}>Preset</dt>
-                        <dd class={value} data-testid="telemetry-configured-preset">
+                        <dt class={term}>{format(t`Preset`)}</dt>
+                        <dd class={value} dir="ltr" data-testid="telemetry-configured-preset">
                           {configured().preset}
                         </dd>
                       </div>
                       <div>
-                        <dt class={term}>Protocol</dt>
-                        <dd class={value}>{configured().protocol}</dd>
+                        <dt class={term}>{format(t`Protocol`)}</dt>
+                        <dd class={value} dir="ltr">
+                          {configured().protocol}
+                        </dd>
                       </div>
                       <div>
-                        <dt class={term}>Source</dt>
-                        <dd class={value}>{configured().source}</dd>
+                        <dt class={term}>{format(t({ ctx: 'configuration source' })`Source`)}</dt>
+                        <dd class={value} dir="ltr">
+                          {configured().source}
+                        </dd>
                       </div>
                       <div class="sm:col-span-2">
-                        <dt class={term}>Endpoint</dt>
-                        <dd class={value} data-testid="telemetry-configured-endpoint">
+                        <dt class={term}>{endpointLabel()}</dt>
+                        <dd class={value} dir="ltr" data-testid="telemetry-configured-endpoint">
                           {configured().endpoint}
                         </dd>
                       </div>
@@ -193,28 +234,28 @@ export const TelemetryHealthPanel = (props: TelemetryHealthPanelProps) => {
             {/* Totals */}
             <div class="grid grid-cols-2 gap-4 md:grid-cols-5" data-testid="telemetry-totals">
               <Stat
-                label="Active exporters"
+                label={format(t`Active exporters`)}
                 value={view().totals.activeExporters}
                 testId="telemetry-total-active"
               />
               <Stat
-                label="Spans exported"
+                label={format(t`Spans exported`)}
                 value={view().totals.exportedSpans}
                 testId="telemetry-total-spans"
               />
               <Stat
-                label="Metric points exported"
+                label={metricPointsExportedLabel()}
                 value={view().totals.exportedMetricPoints}
                 testId="telemetry-total-metric-points"
               />
               <Stat
-                label="Items dropped"
+                label={format(t`Items dropped`)}
                 value={view().totals.droppedItems}
                 testId="telemetry-total-dropped"
                 warn={view().totals.droppedItems > 0}
               />
               <Stat
-                label="Secrets redacted"
+                label={format(t`Secrets redacted`)}
                 value={view().totals.redactionsApplied}
                 testId="telemetry-total-redactions"
               />
@@ -226,20 +267,30 @@ export const TelemetryHealthPanel = (props: TelemetryHealthPanelProps) => {
                 when={view().processes.length > 0}
                 fallback={
                   <p class="p-4 text-sm text-secondary" data-testid="telemetry-no-processes">
-                    No process is exporting telemetry.
+                    {format(t`No process is exporting telemetry.`)}
                   </p>
                 }
               >
                 <table class="w-full text-sm" data-testid="telemetry-processes">
                   <thead>
-                    <tr class="border-b border-bdr text-left text-xs font-medium uppercase text-secondary">
-                      <th class="px-4 py-3">Process</th>
-                      <th class="px-4 py-3">State</th>
-                      <th class="px-4 py-3 text-right">Queue</th>
-                      <th class="px-4 py-3 text-right">Spans</th>
-                      <th class="px-4 py-3 text-right">Metric points</th>
-                      <th class="px-4 py-3 text-right">Dropped</th>
-                      <th class="px-4 py-3 text-right">Redactions</th>
+                    <tr class="border-b border-bdr text-start text-xs font-medium uppercase text-secondary">
+                      <th class="px-4 py-3">{format(t({ ctx: 'column header' })`Process`)}</th>
+                      <th class="px-4 py-3">{format(t({ ctx: 'column header' })`State`)}</th>
+                      <th class="px-4 py-3 text-end">
+                        {format(t({ ctx: 'column header' })`Queue`)}
+                      </th>
+                      <th class="px-4 py-3 text-end">
+                        {format(t({ ctx: 'column header' })`Spans`)}
+                      </th>
+                      <th class="px-4 py-3 text-end">
+                        {format(t({ ctx: 'column header' })`Metric points`)}
+                      </th>
+                      <th class="px-4 py-3 text-end">
+                        {format(t({ ctx: 'column header' })`Dropped`)}
+                      </th>
+                      <th class="px-4 py-3 text-end">
+                        {format(t({ ctx: 'column header' })`Redactions`)}
+                      </th>
                     </tr>
                   </thead>
                   <tbody class="divide-y divide-default/60">
@@ -266,22 +317,22 @@ export const TelemetryHealthPanel = (props: TelemetryHealthPanelProps) => {
                           >
                             {process.stateLabel}
                           </td>
-                          <td class="px-4 py-3 text-right font-mono">
+                          <td class="px-4 py-3 text-end font-mono">
                             {formatCount(process.queueDepth)} / {formatCount(process.maxQueueSize)}
                           </td>
-                          <td class="px-4 py-3 text-right font-mono">
+                          <td class="px-4 py-3 text-end font-mono">
                             {formatCount(process.exportedSpans)}
                           </td>
-                          <td class="px-4 py-3 text-right font-mono">
+                          <td class="px-4 py-3 text-end font-mono">
                             {formatCount(process.exportedMetricPoints)}
                           </td>
                           <td
-                            class="px-4 py-3 text-right font-mono"
+                            class="px-4 py-3 text-end font-mono"
                             classList={{ 'text-status-warning': process.droppedItems > 0 }}
                           >
                             {formatCount(process.droppedItems)}
                           </td>
-                          <td class="px-4 py-3 text-right font-mono">
+                          <td class="px-4 py-3 text-end font-mono">
                             {formatCount(process.redactionsApplied)}
                           </td>
                         </tr>
@@ -299,10 +350,11 @@ export const TelemetryHealthPanel = (props: TelemetryHealthPanelProps) => {
       <section class={card} data-testid="telemetry-test-export">
         <div class="flex items-center justify-between gap-4">
           <div>
-            <h3 class="text-sm font-semibold text-heading">Test export</h3>
+            <h3 class="text-sm font-semibold text-heading">{format(t`Test export`)}</h3>
             <p class="text-xs text-secondary">
-              Sends a canary trace through the configured table and reports what the collector
-              accepted.
+              {format(
+                t`Sends a canary trace through the configured table and reports what the collector accepted.`,
+              )}
             </p>
           </div>
           <button
@@ -313,7 +365,7 @@ export const TelemetryHealthPanel = (props: TelemetryHealthPanelProps) => {
             data-testid="telemetry-test-export-button"
             onClick={() => props.onRunTestExport()}
           >
-            {running() ? 'Sending…' : 'Send test export'}
+            {running() ? format(t`Sending…`) : format(t`Send test export`)}
           </button>
         </div>
 
@@ -360,23 +412,25 @@ export const TelemetryHealthPanel = (props: TelemetryHealthPanelProps) => {
                 </ul>
                 <dl class="grid grid-cols-1 gap-x-6 gap-y-1 text-xs sm:grid-cols-2">
                   <div>
-                    <dt class={term}>Trace ID</dt>
-                    <dd class="font-mono break-all text-primary">{result().traceId}</dd>
+                    <dt class={term}>{format(t`Trace ID`)}</dt>
+                    <dd class="font-mono break-all text-primary" dir="ltr">
+                      {result().traceId}
+                    </dd>
                   </div>
                   <div>
-                    <dt class={term}>Endpoint</dt>
-                    <dd class="font-mono break-all text-primary">
+                    <dt class={term}>{endpointLabel()}</dt>
+                    <dd class="font-mono break-all text-primary" dir="ltr">
                       {result().endpoint} ({result().preset})
                     </dd>
                   </div>
                   <div>
-                    <dt class={term}>Metric points exported</dt>
+                    <dt class={term}>{metricPointsExportedLabel()}</dt>
                     <dd class="font-mono text-primary">
                       {formatCount(result().exportedMetricPoints)}
                     </dd>
                   </div>
                   <div>
-                    <dt class={term}>Canary redactions</dt>
+                    <dt class={term}>{format(t`Canary redactions`)}</dt>
                     <dd class="font-mono text-primary">{formatCount(result().canaryRedactions)}</dd>
                   </div>
                 </dl>

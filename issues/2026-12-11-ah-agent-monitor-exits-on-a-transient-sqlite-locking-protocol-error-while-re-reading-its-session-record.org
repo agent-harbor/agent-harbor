@@ -1,0 +1,65 @@
+#+TITLE: ah agent monitor exits on a transient SQLite "locking protocol" error while re-reading its session record
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-11
+  :observed_in: nixos-ci-bare-002, =agent-harbor-cli-0.6.22= release pin, the session event monitor that Agent Harbor starts for a Claude Code session (=ah agent monitor --session=… --database=~/.local/share/agent-harbor/daemon.sqlite=); code read on agents @ 5e4913019b46
+  :area: crates/ah-cli/src/agent/monitor.rs (=QueueSource::poll=); crates/ah-notification-routing/src/agent_session_records.rs (=SqliteAgentSessionRecords::resolve_within_org=)
+  :spec: specs/Agent-Notification-Channel.md (the session event monitor)
+  :END:
+
+* Observed
+
+  The monitor exited with status 1 twice in one day on an otherwise
+  healthy host, both times while it was idle between events:
+
+  #+begin_example
+  could not re-read the session record
+    0: could not read the session record: error returned from database: (code: 15) locking protocol
+    1: error returned from database: (code: 15) locking protocol
+    2: (code: 15) locking protocol
+  #+end_example
+
+  - 2026-12-10, about 09:40Z, monitor started with =--since 146=;
+  - 2026-12-11, 14:54Z, monitor started with =--since 318=.
+
+  Agent Harbor started a new monitor each time, so no event was lost.
+  A session whose monitor is not restarted would stop receiving events
+  until someone noticed.
+
+* Cause
+
+  =QueueSource::poll= (monitor.rs, the =Self::Database= arm) re-reads the
+  session record on every poll to learn whether the session ended. It
+  passes any error from =resolve_within_org= straight up with
+  =.context("could not re-read the session record")?=, and the monitor
+  exits.
+
+  SQLite error 15 (=SQLITE_PROTOCOL=) means a WAL lock could not be
+  taken after SQLite's own internal retries. It is transient, like
+  =SQLITE_BUSY=, but the pool's =busy_timeout(5 s)= does not cover it:
+  the busy handler is not invoked for =SQLITE_PROTOCOL=
+  (https://www.sqlite.org/rescode.html#protocol). The daemon database
+  has several writers on a busy host (the daemon, the recorder, other
+  sessions' hooks), so the error can occur on any poll.
+
+* Expected
+
+  A transient database error while polling does not end the stream. The
+  monitor retries the read with a bounded backoff. It exits only when
+  the error persists past that bound, and then it says the error
+  persisted. It treats =SQLITE_BUSY=, =SQLITE_LOCKED= and
+  =SQLITE_PROTOCOL= as transient. Every other error still ends the
+  stream at once, as it does today.
+
+* Test for the fix
+
+  A red/green test against a real SQLite file, in monitor.rs's existing
+  poll tests: a second connection takes the WAL locks so that the
+  monitor's next re-read fails with =SQLITE_PROTOCOL= (or a test double
+  of =AgentSessionRecords= that fails the first N reads with that error
+  code, then succeeds). The monitor must keep streaming and deliver the
+  next event. Red before the fix: the monitor exits 1 with the message
+  above. A second case checks that an error that persists past the bound
+  still ends the stream with a clear message.

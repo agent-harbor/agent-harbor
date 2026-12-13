@@ -30,6 +30,8 @@
 
 import type { ApprovalDecisionRequest, ApprovalRequest } from '@agent-harbor/rest-client';
 
+import { format, t } from '../l10n';
+
 /** What the person is doing on a request's card. */
 export type ApprovalMode = 'idle' | 'editing' | 'rejecting';
 
@@ -84,12 +86,22 @@ export function settledRunsAt(request: ApprovalRequest): string | undefined {
 export function settledByLabel(request: ApprovalRequest): string | undefined {
   const policy = request.pendingPolicy?.settlement ?? request.decision?.policy;
   if (request.pendingPolicy || request.decision?.kind === 'policy') {
-    return policy
-      ? `Settled by policy (revision ${policy.revision}, key ${policy.key})`
-      : 'Settled by policy';
+    if (!policy) return format(t`Settled by policy`);
+    // Pre-formatted so English keeps its ungrouped digits.
+    const revision = String(policy.revision);
+    const key = policy.key;
+    return format(
+      t({
+        comment:
+          'revision: the policy revision number; key: the key of the policy entry that applied',
+      })`Settled by policy (revision ${revision}, key ${key})`,
+    );
   }
   const grant = request.pendingGrant?.grantId ?? request.coveredBy;
-  if (grant !== undefined) return `Settled by grant ${grant}`;
+  if (grant !== undefined)
+    return format(
+      t({ comment: 'grant: the identifier of the session grant' })`Settled by grant ${grant}`,
+    );
   return undefined;
 }
 
@@ -102,15 +114,48 @@ export function formatTimeLeft(expiresAt: string | undefined, nowMs: number): st
   const at = Date.parse(expiresAt);
   if (Number.isNaN(at)) return undefined;
   const seconds = Math.floor((at - nowMs) / 1000);
-  if (seconds <= 0) return 'expired';
-  const days = Math.floor(seconds / 86_400);
+  if (seconds <= 0) return format(t({ ctx: 'time left' })`expired`);
+  // Days are unbounded: pre-formatted so English keeps its ungrouped digits.
+  const days = String(Math.floor(seconds / 86_400));
   const hours = Math.floor((seconds % 86_400) / 3_600);
   const minutes = Math.floor((seconds % 3_600) / 60);
   const secs = seconds % 60;
-  if (days > 0) return hours > 0 ? `${days}d ${hours}h` : `${days}d`;
-  if (hours > 0) return minutes > 0 ? `${hours}h ${minutes}m` : `${hours}h`;
-  if (minutes > 0) return secs > 0 ? `${minutes}m ${secs}s` : `${minutes}m`;
-  return `${secs}s`;
+  if (seconds >= 86_400) {
+    return hours > 0
+      ? format(
+          t({
+            comment: 'Time left. days, hours: whole days and hours ("d", "h" abbreviate them)',
+          })`${days}d ${hours}h`,
+        )
+      : format(t({ comment: 'Time left. days: whole days ("d" abbreviates days)' })`${days}d`);
+  }
+  if (hours > 0) {
+    return minutes > 0
+      ? format(
+          t({
+            comment:
+              'Time left. hours, minutes: whole hours and minutes ("h", "m" abbreviate them)',
+          })`${hours}h ${minutes}m`,
+        )
+      : format(t({ comment: 'Time left. hours: whole hours ("h" abbreviates hours)' })`${hours}h`);
+  }
+  if (minutes > 0) {
+    return secs > 0
+      ? format(
+          t({
+            comment:
+              'Time left. minutes, secs: whole minutes and seconds ("m", "s" abbreviate them)',
+          })`${minutes}m ${secs}s`,
+        )
+      : format(
+          t({
+            comment: 'Time left. minutes: whole minutes ("m" abbreviates minutes)',
+          })`${minutes}m`,
+        );
+  }
+  return format(
+    t({ comment: 'Time left. secs: whole seconds ("s" abbreviates seconds)' })`${secs}s`,
+  );
 }
 
 /** An amount in minor units, e.g. `1250` + `USD` → `"12.50 USD"`. */
@@ -274,7 +319,7 @@ export class ApprovalRequestVM {
   approveEdited(requestId: string): Promise<boolean> {
     return this.submit(requestId, request => {
       const edited = this.getEditText(requestId);
-      if (edited.trim().length === 0) return 'The edited text cannot be empty.';
+      if (edited.trim().length === 0) return format(t`The edited text cannot be empty.`);
       return edited === request.step.text
         ? { decision: 'approve' }
         : { decision: 'approve', editedText: edited };
@@ -285,7 +330,7 @@ export class ApprovalRequestVM {
   reject(requestId: string): Promise<boolean> {
     return this.submit(requestId, () => {
       const reason = this.getReason(requestId).trim();
-      if (reason.length === 0) return 'A rejection needs a reason.';
+      if (reason.length === 0) return format(t`A rejection needs a reason.`);
       return { decision: 'reject', reason };
     });
   }
@@ -297,7 +342,7 @@ export class ApprovalRequestVM {
     const draft = this.draft(requestId);
     if (draft.submitting) return false;
     if (!this._withdrawer) {
-      draft.error = 'No approval-request withdrawer configured';
+      draft.error = format(t`No approval-request withdrawer configured`);
       return false;
     }
     draft.submitting = true;
@@ -338,7 +383,7 @@ export class ApprovalRequestVM {
     const draft = this.draft(requestId);
     if (draft.submitting) return false;
     if (!this._decider) {
-      draft.error = 'No approval-request decider configured';
+      draft.error = format(t`No approval-request decider configured`);
       return false;
     }
     const body = build(request);

@@ -1,0 +1,70 @@
+#+TITLE: Account-Limits-Dashboard's Implementation Status lists AL9 (selection and wait-out read the store) as planned, and its header and Planned Changes call the whole spec planned, though AL9 and AL1-AL52 are implemented
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/Account-Limits-Dashboard.md, crates/ah-credentials/src/account_limits/snapshot.rs, crates/ah-credentials/src/selection.rs
+  :kind: stale
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Account-Limits-Dashboard.md vs ah-credentials account_limits / selection
+  :END:
+
+* Observed
+  The spec's own status sections disagree with the code and with each other:
+
+  - specs/Account-Limits-Dashboard.md § Implementation Status, line 103@0abed1535a:
+    "| Selection and wait-out read the store | ☐ | AL9 |" -- the only row besides AL53-AL55 and
+    AL55-hub still marked ☐ (planned).
+  - Same spec, § Current state, line 492@0abed1535a: "So the 5-hour and weekly windows are merged.
+    AL9 fixed this: the runtime reports one window per meter ...".
+  - Same spec, § Goals, AL-AREQ8, lines 249-253@0abed1535a, still in the future tense: "Their
+    fixtures change, because they set `telemetry.rate_limits` directly
+    (`crates/ah-credentials/src/selection.rs` test module, about lines 1131-1243). AL9 rewrites
+    those fixtures ..." -- the rewritten fixtures exist and the test module is now near line 2800.
+  - Same spec, header line 5@0abed1535a: "**Status:** ☐ Planned." and § Planned Changes, line
+    7662@0abed1535a: "All of this document is planned work.", while the Implementation Status
+    table marks AL1-AL52 ⚠ (implemented, live checks pending).
+  - Code: crates/ah-credentials/src/account_limits/snapshot.rs:147@0abed1535a, trait
+    `LimitSnapshotSource`, and its store implementation `StoreLimitSnapshots` (line 297); the AL9
+    tests crates/ah-credentials/src/selection.rs:2825@0abed1535a
+    `test_al9_rewritten_fixtures_keep_their_scores` and :2964 `test_percent_only_windows_rank_accounts`.
+  - milestones/2026-10-21-Account-Limits-Dashboard.milestones.org, `** AL9`, `:status:
+    partially_completed`, Status: "every deliverable is implemented and every automated
+    verification passes under cargo nextest" (only the just-recipe legs wait).
+
+  Minor, same section: the header names milestones "AL1-AL38 ... and AL39-AL55", but the
+  Hub-and-Later milestones file also carries AL56 (planned, "The sync pull follows a commit-ordered
+  cursor"), which the spec never mentions (`rg -n AL56 specs/Account-Limits-Dashboard.md`: no hit).
+
+* Expected
+  § Planned Changes, line 7774@0abed1535a: "As each milestone lands, the corresponding section
+  here moves to present-tense description, and the Implementation Status table is updated."
+  The AL9 row should read ⚠ (implemented, just-recipe legs pending), AL-AREQ8 should describe the
+  rewritten fixtures in the present tense, and the header / Planned Changes lead should say that
+  most of the spec is implemented with AL53-AL56 and AL55-hub planned.
+
+* Evidence
+  Inferred from reading at 0abed1535a; nothing was run. Read: the spec's header, § Implementation
+  Status, § Goals (AL-AREQ8), § Current state and § Planned Changes; the AL9 and AL56 entries of
+  the two Account-Limits milestones files; `rg -n 'LimitSnapshotSource|test_al9_rewritten'` over
+  crates/.
+
+  Re-checked at f358c1fb7f: still present.
+
+* Suggested direction
+  Spec-only edit: flip the AL9 row to ⚠ with the milestone's wording, update AL-AREQ8's fixture
+  paragraph, reword the header status and the first line of Planned Changes, and reference AL56.
+
+* Related
+  milestones/2026-10-21-Account-Limits-Dashboard.milestones.org (AL9);
+  milestones/2026-11-04-Account-Limits-Dashboard-Hub-and-Later.milestones.org (AL56).
+  issues/2026-12-10-the-account-limits-dashboard-current-state-section-describes-surfaces-and-readers-that-later-milestones-replaced.org (the same spec's § Current state, a sibling stale section).
+
+* Confirmation
+  Not yet confirmed. Documentation check, no test: a reviewer greps
+  `rg -n '\| Selection and wait-out read the store' specs/Account-Limits-Dashboard.md` and expects
+  the row's status cell to be ⚠, not ☐; and `rg -n 'AL56' specs/Account-Limits-Dashboard.md`
+  expects at least one hit. A spec-lint (if one is added under scripts/) could compare each
+  Implementation Status row's milestone ids with the milestones files' `:status:`; exact string
+  comparison; platform-independent.

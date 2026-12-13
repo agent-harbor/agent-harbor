@@ -11,6 +11,7 @@
  */
 
 import { createMemo, For, Show, type JSX } from 'solid-js';
+import { format, t, tn } from '@agent-harbor/webui-shared/l10n';
 import {
   MilestoneTracker,
   type MilestoneAnnotation,
@@ -22,9 +23,13 @@ import type { SpecRenderContext } from './registry';
 function annotation(change: MilestoneChange): MilestoneAnnotation | undefined {
   switch (change.kind) {
     case 'added':
-      return { chip: 'new', tone: 'success' };
+      return { chip: format(t({ ctx: 'milestone change' })`new`), tone: 'success' };
     case 'modified':
-      return { chip: 'changed', tone: 'brand', detail: change.details.join(' · ') };
+      return {
+        chip: format(t({ ctx: 'milestone change' })`changed`),
+        tone: 'brand',
+        detail: change.details.join(' · '),
+      };
     case 'removed':
       return undefined;
   }
@@ -60,22 +65,32 @@ export function MilestonesRenderer(props: { ctx: SpecRenderContext }): JSX.Eleme
   return (
     <Show
       when={input()}
-      fallback={<p class="text-xs text-muted">The milestones file could not be read.</p>}
+      fallback={
+        <p class="text-xs text-muted">{format(t`The milestones file could not be read.`)}</p>
+      }
     >
       {i => (
         <div class="flex flex-col gap-3" data-testid="milestones-renderer">
           <header class="flex flex-col gap-1">
-            <h3 class="text-sm font-semibold text-heading">{i().plan.title ?? i().path}</h3>
+            <h3 class="text-sm font-semibold text-heading" dir="auto">
+              {i().plan.title ?? i().path}
+            </h3>
             <Show when={changedCount() > 0}>
               <p class="text-xs text-secondary" data-testid="milestones-changes">
-                <span class="font-medium text-heading">This session:</span> {changedCount()}{' '}
-                milestone{changedCount() === 1 ? '' : 's'} changed
+                <span class="font-medium text-heading">{format(t`This session:`)}</span>{' '}
+                {(() => {
+                  const count = changedCount();
+                  return format(
+                    tn('{$count} milestone changed', '{$count} milestones changed', { count }),
+                  );
+                })()}
               </p>
             </Show>
             <Show when={i().plan.nextSteps}>
               {next => (
                 <p class="rounded-md border border-bdr-subtle bg-surface-inset px-2.5 py-1.5 text-xs text-secondary">
-                  <span class="font-medium text-heading">Next steps:</span> {next()}
+                  <span class="font-medium text-heading">{format(t`Next steps:`)}</span>{' '}
+                  <span dir="auto">{next()}</span>
                 </p>
               )}
             </Show>
@@ -88,15 +103,15 @@ export function MilestonesRenderer(props: { ctx: SpecRenderContext }): JSX.Eleme
             showIds
           />
           <Show when={removed().length > 0}>
-            <section aria-label="Removed milestones">
+            <section aria-label={format(t`Removed milestones`)}>
               <h4 class="mb-1 text-[11px] font-semibold uppercase tracking-wide text-status-error-text">
-                Removed by this session
+                {format(t`Removed by this session`)}
               </h4>
               <ul class="flex flex-col gap-0.5 text-xs">
                 <For each={removed()}>
                   {([id, c]) => (
                     <li class="text-muted line-through" data-testid={`milestone-removed-${id}`}>
-                      <span class="font-mono">{id}</span> {c.title}
+                      <span class="font-mono">{id}</span> <span dir="auto">{c.title}</span>
                     </li>
                   )}
                 </For>

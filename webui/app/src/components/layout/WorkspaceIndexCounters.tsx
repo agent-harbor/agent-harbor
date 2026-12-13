@@ -11,6 +11,8 @@
 
 import { Match, Switch, type JSX } from 'solid-js';
 
+import { format, t } from '@agent-harbor/webui-shared/l10n';
+
 import {
   areqCounter,
   compactCount,
@@ -114,7 +116,7 @@ export function WorkspaceIndexCounters(props: WorkspaceIndexCountersProps): JSX.
         <span
           class="flex flex-none items-center gap-1"
           aria-busy="true"
-          aria-label="Loading counts"
+          aria-label={format(t`Loading counts`)}
           data-testid="workspace-counters-loading"
         >
           <span class={skeletonClass()} />

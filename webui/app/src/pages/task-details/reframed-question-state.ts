@@ -17,6 +17,7 @@ import type { FeedbackResponseItem, InboxItem, SessionStatus } from '@agent-harb
 import type { ActiveAgent } from '@agent-harbor/webui-shared/components/task-details/agent-roles';
 import { questionForInboxItem } from '@agent-harbor/webui-shared/viewmodel/feedback-question-vm';
 import { hasSession } from '@agent-harbor/webui-shared/viewmodel/inbox-vm';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 
 import type { InboxContextValue } from '../../contexts/InboxContext';
 import {
@@ -244,7 +245,7 @@ export function createReframedQuestionState(deps: ReframedQuestionDeps) {
     const managerAgent: ActiveAgent = {
       ...(listedAgent(reframed.sessionId ?? '') ?? {
         id: reframed.sessionId ?? 'manager',
-        label: 'Manager',
+        label: format(t({ comment: 'The Manager agent' })`Manager`),
         status: 'running' as const,
       }),
       role: 'manager',

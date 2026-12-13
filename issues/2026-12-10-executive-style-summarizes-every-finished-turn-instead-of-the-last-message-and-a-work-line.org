@@ -1,0 +1,49 @@
+#+TITLE: The Executive style summarizes each finished turn and leaves the live turn expanded, unlike ETS-AREQ1/AREQ9
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3f2dea326c
+  :area: webui/shared/src/lib/activity-feed/gui-styles.ts
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-top-3, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =executiveRows= (=gui-styles.ts:385, :444@3f2dea326c=) turns every
+  finished turn into a synthesized summary and leaves the running turn
+  expanded.
+
+* Expected
+
+  =specs/Executive-Turn-Summary.md= ETS-AREQ1 (:81) and AREQ9
+  (:413-416@3f2dea326c): a turn shows its last message plus a work line,
+  and the running turn a spinner line.
+
+* Evidence
+
+  Found by reading code at 3f2dea326c; nothing was run.
+
+  Read only (the section-7 reviewer's report).
+
+* Related
+
+  - =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=, finding ETS-4.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  A unit test in
+  =webui/app/src/components/activity-feed/__tests__/gui-styles.test.ts=
+  calls =rowsFor(items, 'executive')= on a feed of a human message, a
+  finished agent turn that did not need the user (two tool calls and a
+  closing agent message), a second human message and a running turn.
+  Expected: the finished turn's last agent message is shown as written,
+  followed by its work line (=Worked … · read … · ran …=), not a
+  =Turn summary= row; the running turn is one spinner line, not its rows.
+  Fails today. Control: a turn that needs the user (an open question)
+  still shows its executive summary.

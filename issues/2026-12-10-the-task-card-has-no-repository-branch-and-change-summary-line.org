@@ -1,0 +1,33 @@
+#+TITLE: The task card has no repository · branch · change-summary metadata line, and its truncated summary has no title
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/shared/src/components/task-feed/session/TaskCard.tsx= (=TaskCardProps=, =TaskCard=)
+  :spec: =specs/Design-System/WebUI/dashboard.md= DASH-10, § 2.3 Task card
+  :severity: medium -- a numbered anatomy row is absent from every task card
+  :END:
+
+* Observed
+
+  =TaskCardProps= (webui/shared/src/components/task-feed/session/TaskCard.tsx:65-91@0abed1535a) has no repository, branch or change-summary field; the card's second
+  line is status pill · agent · elapsed · phase (webui/shared/src/components/task-feed/session/TaskCard.tsx:364-379@0abed1535a) and there is no further metadata line.
+  The compact executive summary is =truncate=d (webui/shared/src/components/task-feed/session/TaskCard.tsx:400-404@0abed1535a) without a =title= attribute.
+
+* Expected
+
+  specs/Design-System/WebUI/dashboard.md:119-125@0abed1535a (DASH-10): "one metadata line (repo · branch · time · change summary `N files +A −D` · badges) ... executive summary (≤ 120 chars, truncated in compact with full text in `title`)".
+
+* Evidence
+
+  Read of webui/shared/src/components/task-feed/session/TaskCard.tsx:65-91, 364-404@0abed1535a; =grep -n "repo\|branch" webui/shared/src/components/task-feed/session/TaskCard.tsx= finds nothing. Inferred from code reading at 0abed1535a; nothing was run.
+
+* Reproduction / test idea
+
+  Storybook play on =task-feed-taskcard--compact-running=: expect a meta row containing the repo and branch, and the summary =<p>= to have =title= equal to the full summary.
+
+* Related
+
+  SessionCardView's =session-card-meta= row is the model (=SessionCardView.tsx:520-606=).

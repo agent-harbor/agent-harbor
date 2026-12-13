@@ -1,0 +1,65 @@
+#+TITLE: The rewriting proxy answers a provider 401 with a 200 envelope on three routes
+#+DATE: 2026-12-11
+#+STATUS: closed (by design)
+
+* Observed
+
+The request-rewriting proxy (=llm-api-proxy proxy=) answers every error of
+=LlmApiProxy::proxy_request= on three routes with HTTP =200= and its own JSON
+envelope, =internal_error= "Proxy error: …":
+
+- Anthropic messages, =handle_anthropic_messages= (crates/llm-api-proxy/src/main.rs);
+- OpenAI chat completions (the handler around the =/v1/chat/completions= route);
+- Gemini, =handle_gemini=.
+
+That includes =Error::Provider= with the provider's own status, such as a
+=401= for an expired login. The Responses handlers instead pass a provider
+error on unchanged (=provider_error_passthrough=,
+=wrapped_websocket_error_event=), as specs/Halt-Discovery.md § "Provider
+overload absorption" requires for the code the agent classifies the answer by.
+
+* Why it matters
+
+An agent behind these three routes never reads the provider's =401=: Claude
+Code, for one, writes no =authentication_failed= line, so the transcript half
+of the expired-login detector (specs/Session-Activity-States.md § An expired
+login) cannot see the expiry, and the agent cannot react to it (=/login=).
+Since the login_expired slice 3a the proxy also sends the recorder a
+=LoginRejected= notice for these routes, so the session still parks as
+=login_expired=; what is lost is the agent's own handling of the status.
+
+* Expected
+
+The provider's own error status and body reach the agent on every route, as on
+the Responses routes. Not specified: whether the three routes' envelope was
+deliberate for some client; to be decided by the proxy's owner.
+
+* Found by
+
+needs-input@agent-upgrades, mapping the provider-401 pass-on points for
+NI-AREQ3 (asked by fm-mgr, 2026-12-10).
+
+* Resolution (2026-12-12): by design
+
+The operator (2026-12-12, relayed by fm-mgr) ruled the expectation above
+wrong: deciding what the agent sees on a provider fault is one of the
+proxy's goals, so that the agent never halts on an account problem. Hiding
+a provider =401= or =429= from the agent is intended. The proxy classifies
+the fault and recovers it itself: it switches the account and answers the
+pending request with the method the agent's version was measured to retry
+on, or rewrites the native login. See:
+
+- specs/3rd-Party-Agents/Fault-Injection-and-Credential-Switching.md,
+  § Handling a Real Production Credential Fault ("AH should not
+  immediately forward terminal credential faults to the local agent") and
+  § Credential Switching Design;
+- specs/3rd-Party-Agents/Credential-Switching.md, § Selected strategy (the
+  per-agent methods: M1's =503=, M1′'s =401= re-read for Claude Code and
+  grok, M6) and the per-agent sections it links, such as
+  specs/3rd-Party-Agents/Claude-Code.md § Credential switching.
+
+The proposed spec text (a new Halt-Discovery.md bullet) is withdrawn and
+no fix is made. An expired login stays visible to Agent Harbor through
+the proxy's own =LoginRejected= notice, which the proxy sends before it
+answers the agent (NI-AREQ3, Session-Activity-States.md § An expired
+login), so the session still parks as =login_expired=.

@@ -186,6 +186,14 @@ pub struct ProxyRequestRecord {
     /// The proxy-host account the request was presented as.
     #[serde(default)]
     pub account: String,
+    /// The answer the proxy passed on to the agent was the provider refusing
+    /// the agent's login: a provider `401` that was not the proxy's own
+    /// answer nor the organization refusal (NI-AREQ3,
+    /// `specs/Session-Activity-States.md` § An expired login). The recorder
+    /// applies it to the session's activity. Absent (false) otherwise, and
+    /// from proxies that predate it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub login_rejected: bool,
 }
 
 /// A batch of [`ProxyRequestRecord`]s (`kind` [`KIND_PROXY_REQUESTS`]).

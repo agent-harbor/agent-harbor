@@ -1,0 +1,28 @@
+#+TITLE: webui/admin's index.html hard-codes lang="en" and an English title
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-12
+  :observed_in: agent-harbor @ l10n-ah/webui 2445b53883 (l10n-web-cdef's read of area e)
+  :area: webui/admin/index.html (lines 12 and 17), webui/admin's Vite build
+  :spec: =specs/Localization.md= § WebUI ("<html lang dir>")
+  :kind: bug
+  :severity: low
+  :source: l10n-web-cdef, recorded by l10n-ah per the campaign manager's D-L10N-VIEWMODEL ruling
+  :END:
+
+* Observed
+
+  The admin console's =index.html= fixes =<html lang="en">= and the title
+  "Agent Harbor Admin". The admin build has neither the l10n Vite plugin nor a
+  dependency on =@agent-harbor/webui-shared=, so its pages cannot set the
+  document language or translate the title. Its sources hold no other counted
+  literal (=just l10n-literal-count --namespace admin= covers them).
+
+* Expected
+
+  The admin console sets =<html lang dir>= from the interface language, as the
+  app does, and its title is a message ("Agent Harbor" itself stays
+  untranslated). That needs the plugin and the runtime dependency in
+  webui/admin's build.

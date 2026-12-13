@@ -24,6 +24,7 @@ import type {
   OnboardingField,
   OnboardingMethod,
 } from '@agent-harbor/rest-client';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 
 /** A provider button of the picker. */
 export interface PickerProvider {
@@ -38,12 +39,37 @@ export interface PickerProvider {
  * without `GET /login-capabilities`): the providers every server serves, so
  * the flow still works rather than showing nothing.
  */
+/** The hint of a provider that signs in through the browser. */
+function signInHint(): string {
+  return format(
+    t({ comment: 'The hint of a provider button: how the account is added.' })`Sign in`,
+  );
+}
+
+/** The hint of a provider that takes an API key. */
+function apiKeyHint(): string {
+  return format(
+    t({ comment: 'The hint of a provider button: how the account is added.' })`Paste an API key`,
+  );
+}
+
+/** A fallback provider: the label is a product name; the hint is read in the current locale. */
+function fallbackProvider(id: string, label: string): PickerProvider {
+  return {
+    id,
+    label,
+    get hint() {
+      return signInHint();
+    },
+  };
+}
+
 export const FALLBACK_PROVIDERS: PickerProvider[] = [
-  { id: 'chatgpt', label: 'ChatGPT', hint: 'Sign in' },
-  { id: 'claude', label: 'Claude', hint: 'Sign in' },
-  { id: 'gemini', label: 'Gemini', hint: 'Sign in' },
-  { id: 'cursor', label: 'Cursor', hint: 'Sign in' },
-  { id: 'grok', label: 'Grok', hint: 'Sign in' },
+  fallbackProvider('chatgpt', 'ChatGPT'),
+  fallbackProvider('claude', 'Claude'),
+  fallbackProvider('gemini', 'Gemini'),
+  fallbackProvider('cursor', 'Cursor'),
+  fallbackProvider('grok', 'Grok'),
 ];
 
 /** The picker's providers: the server's listing, else {@link FALLBACK_PROVIDERS}. */
@@ -52,7 +78,7 @@ export function pickerProviders(listing: LoginProvidersResponse | null): PickerP
   return listing.providers.map(provider => ({
     id: provider.provider,
     label: provider.displayName,
-    hint: provider.preferredMethod === 'api_key' ? 'Paste an API key' : 'Sign in',
+    hint: provider.preferredMethod === 'api_key' ? apiKeyHint() : signInHint(),
   }));
 }
 
@@ -148,15 +174,31 @@ export function createAccountRequest(
 
 /** The sentence shown after a key was stored; it names no field value. */
 export function describeCreated(response: CreateAccountResponse): string {
-  const where = `${response.label} (${response.accountId})`;
+  // The account's label (the operator's or the server's) and its id are data.
+  const label = response.label;
+  const accountId = response.accountId;
   switch (response.probe.status) {
     case 'verified':
-      return response.probe.limitsKnown
-        ? `Added ${where}; the provider accepted the key.`
-        : `Added ${where}; the provider accepted the key. Its limits are not readable yet.`;
+      return format(
+        response.probe.limitsKnown
+          ? t({
+              comment: 'label is the account name; accountId its identifier.',
+            })`Added ${label} (${accountId}); the provider accepted the key.`
+          : t({
+              comment: 'label is the account name; accountId its identifier.',
+            })`Added ${label} (${accountId}); the provider accepted the key. Its limits are not readable yet.`,
+      );
     case 'unverified':
-      return `Added ${where} without checking it; it is verified on first use.`;
+      return format(
+        t({
+          comment: 'label is the account name; accountId its identifier.',
+        })`Added ${label} (${accountId}) without checking it; it is verified on first use.`,
+      );
     case 'unchanged':
-      return `${where} already holds this key; nothing changed.`;
+      return format(
+        t({
+          comment: 'label is the account name; accountId its identifier.',
+        })`${label} (${accountId}) already holds this key; nothing changed.`,
+      );
   }
 }

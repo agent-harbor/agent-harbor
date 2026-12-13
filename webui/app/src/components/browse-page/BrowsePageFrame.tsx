@@ -13,6 +13,7 @@
 
 import { Title } from '@solidjs/meta';
 import { Show, type JSX } from 'solid-js';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 import { PageTopBar } from '@agent-harbor/webui-shared/components/task-details/PageTopBar';
 import { SessionSearchBox } from '@agent-harbor/webui-shared/components/task-details/SessionSearchBox';
 import { PageStatusBar } from '@agent-harbor/webui-shared/components/task-details/PageStatusBar';
@@ -43,16 +44,24 @@ export interface BrowsePageFrameProps {
 
 export function BrowsePageFrame(props: BrowsePageFrameProps): JSX.Element {
   const shell = props.shell;
+  const documentTitle = () => {
+    const title = props.title;
+    return format(
+      t({
+        comment: "The browser tab's title: the page's title, then the product name.",
+      })`${title} — Agent Harbor`,
+    );
+  };
   return (
     <div class="flex h-full min-h-0 flex-col bg-surface-page" data-testid={`${props.testId}-page`}>
-      <Title>{`${props.title} — Agent Harbor`}</Title>
+      <Title>{documentTitle()}</Title>
       <PageTopBar
         testId={`${props.testId}-top-bar`}
         left={
           <>
             <TaskDetailsSidebarToggleButton
               side="left"
-              label="Toggle the conversations and branches sidebar"
+              label={format(t`Toggle the conversations and branches sidebar`)}
               active={shell.layout().isTaskListVisible}
               onClick={() => shell.toggleTree()}
               maximized={shell.fullWidth() === 'left'}
@@ -97,14 +106,26 @@ export function BrowsePageFrame(props: BrowsePageFrameProps): JSX.Element {
         onExpandedChange={shell.setFullWidth}
         onSidebarHide={shell.hideSidebar}
         onSidebarsFit={shell.sidebarsFit}
-        sidebarLabels={{ right: 'Contents' }}
+        sidebarLabels={{
+          right: format(
+            t({
+              ctx: 'sidebar',
+              comment: "The right sidebar's name: the focused card's contents.",
+            })`Contents`,
+          ),
+        }}
         taskList={<WorkspaceSidebar vm={shell.sidebar} />}
         center={props.center}
         files={props.contents}
       />
       <PageStatusBar
         testId={`${props.testId}-status-bar`}
-        label="Status"
+        label={format(
+          t({
+            ctx: 'status bar',
+            comment: "The accessible name of the page's status bar.",
+          })`Status`,
+        )}
         trailing={<StatusBarInbox />}
       />
     </div>
