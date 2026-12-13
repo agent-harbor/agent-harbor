@@ -21,6 +21,7 @@ pub mod fixtures;
 /// audio server (Voice-Backend-System.md § Self-Hosted Server Backends).
 #[cfg(feature = "openai-audio-http")]
 pub mod http_backends;
+pub mod kokoro_speakers;
 pub mod leader;
 pub mod manager_call;
 pub mod manager_voice;
@@ -78,6 +79,7 @@ pub use config::{NoteInboxPriority, VoiceConfig, VoiceNotesConfig};
 pub use content::{ContentAdaptation, ContentAdaptationRule, adapt_tts_content};
 pub use correction::DomainErrorCorrector;
 pub use fixtures::{FixtureAsrBackend, FixtureTtsBackend, FixtureVadBackend};
+pub use kokoro_speakers::{KOKORO_RELEASES, KokoroRelease};
 pub use leader::{
     LeaderPhraseConfig, LeaderPhraseRejectReason, LeaderPhraseResult, strip_leader_phrase,
 };
