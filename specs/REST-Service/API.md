@@ -7046,6 +7046,10 @@ are updated.
   - Fields that have never been set are omitted from the response.
   - `open_ide_preference`, when set, is one of `vscode`, `cursor`, or `windsurf`
     and is consumed by the client-side `agent-harbor://task/...` Open IDE flow.
+  - `motion` and `motion_speed`, when set, are the WebUI's personal settings
+    `ui.motion` (`system`, `on` or `off`) and `ui.motionSpeed` (`slow`,
+    `normal` or `fast`) as account preferences, stored and merged like `theme`.
+    A `PUT` with any other value is refused with `400` and changes nothing.
   - `theme`, when set, is the user's WebUI theme, the personal setting
     `ui.theme` as an account preference
     ([Themes.md THM-8](../Design-System/Themes.md#thm-8-the-theme-is-an-account-preference)):

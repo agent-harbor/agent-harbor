@@ -288,6 +288,30 @@ pub(crate) fn default_set_allows_feedback(preferences: &UserPreferences) -> bool
     set.iter().any(|name| name == "feedback" || name == "all")
 }
 
+/// The values the WebUI's motion settings take (webui/shared/src/lib/motion-setting.ts).
+const MOTION_SETTINGS: [&str; 3] = ["system", "on", "off"];
+const MOTION_SPEEDS: [&str; 3] = ["slow", "normal", "fast"];
+
+/// Refuses a `PUT` whose fields hold values the clients cannot read back, so a
+/// stored preference is always one a client understands.
+fn validate_preferences(incoming: &UserPreferences) -> Result<(), ServerError> {
+    if let Some(motion) = &incoming.motion {
+        if !MOTION_SETTINGS.contains(&motion.as_str()) {
+            return Err(ServerError::BadRequest(format!(
+                "motion must be one of {MOTION_SETTINGS:?}, not {motion:?}"
+            )));
+        }
+    }
+    if let Some(speed) = &incoming.motion_speed {
+        if !MOTION_SPEEDS.contains(&speed.as_str()) {
+            return Err(ServerError::BadRequest(format!(
+                "motion_speed must be one of {MOTION_SPEEDS:?}, not {speed:?}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn merge_preferences(existing: &mut UserPreferences, incoming: UserPreferences) {
     if incoming.auto_show_inbox.is_some() {
         existing.auto_show_inbox = incoming.auto_show_inbox;
@@ -297,6 +321,12 @@ fn merge_preferences(existing: &mut UserPreferences, incoming: UserPreferences) 
     }
     if incoming.theme.is_some() {
         existing.theme = incoming.theme;
+    }
+    if incoming.motion.is_some() {
+        existing.motion = incoming.motion;
+    }
+    if incoming.motion_speed.is_some() {
+        existing.motion_speed = incoming.motion_speed;
     }
     if incoming.open_ide_preference.is_some() {
         existing.open_ide_preference = incoming.open_ide_preference;
@@ -356,6 +386,7 @@ pub async fn update_preferences(
     if let Some(set) = body.preferences.manager_default_auto_answer.as_deref() {
         validate_default_auto_answer(set).map_err(ServerError::BadRequest)?;
     }
+    validate_preferences(&body.preferences)?;
     let _guard = WRITE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut existing = read_preferences(&state.config, &tenant_ctx, &principal)?;
     merge_preferences(&mut existing, body.preferences);
@@ -556,6 +587,8 @@ mod tests {
             auto_show_inbox: Some(true),
             agent_selection: Some(json!({"agent": "codex"})),
             theme: Some("dark".to_string()),
+            motion: Some("off".to_string()),
+            motion_speed: Some("slow".to_string()),
             open_ide_preference: Some(OpenIdePreference::Cursor),
             show_real_cost: Some(false),
             manager_default_auto_answer: Some(vec!["questions".to_string()]),

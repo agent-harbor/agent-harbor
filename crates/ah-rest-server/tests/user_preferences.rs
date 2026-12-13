@@ -224,3 +224,48 @@ async fn a_non_boolean_show_real_cost_is_refused() {
         "a refused request changed nothing: {preferences}"
     );
 }
+
+/// The WebUI's motion settings (`ui.motion`, `ui.motionSpeed`) are stored and
+/// merged like the other fields; before they were in the contract, the server
+/// dropped them and the account preference never persisted
+/// (issues/2026-12-12-the-motion-account-preferences-are-dropped-by-the-server.org).
+#[tokio::test(flavor = "multi_thread")]
+async fn motion_preferences_are_stored_merged_and_validated() {
+    let fixture = Fixture::start().await;
+    let (status, body) = fixture.put(&json!({"motion": "off", "motion_speed": "slow"})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let preferences = fixture.get().await;
+    assert_eq!(preferences["motion"], json!("off"), "{preferences}");
+    assert_eq!(preferences["motion_speed"], json!("slow"), "{preferences}");
+
+    // Merged: a PUT of another field leaves them; a PUT of one changes only it.
+    let (status, _) = fixture.put(&json!({"theme": "dark"})).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = fixture.put(&json!({"motion_speed": "fast"})).await;
+    assert_eq!(status, StatusCode::OK);
+    let preferences = fixture.get().await;
+    assert_eq!(preferences["motion"], json!("off"), "{preferences}");
+    assert_eq!(preferences["motion_speed"], json!("fast"), "{preferences}");
+
+    // Values a client cannot read back are refused, and change nothing.
+    for bad in [
+        json!({"motion": "sometimes"}),
+        json!({"motion": ""}),
+        json!({"motion_speed": "ludicrous"}),
+        json!({"motion_speed": "Normal"}),
+    ] {
+        let (status, body) = fixture.put(&bad).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {body}");
+    }
+    let preferences = fixture.get().await;
+    assert_eq!(
+        preferences["motion"],
+        json!("off"),
+        "unchanged: {preferences}"
+    );
+    assert_eq!(
+        preferences["motion_speed"],
+        json!("fast"),
+        "unchanged: {preferences}"
+    );
+}
