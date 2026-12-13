@@ -1,0 +1,112 @@
+#+TITLE: Crates outside sandbox-core still set the removed ProcessConfig::net_isolation
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-13
+  :observed_in: agent-harbor @ 72e39b17e2
+  :area: crates/ah-cli/src/agent/fs.rs, crates/ah-cli/src/agent/start_sandbox.rs, crates/ah-cli/src/branch_context.rs, crates/ah-cli/src/extensions/connector_call.rs, crates/ah-cli/src/sandbox.rs, crates/ah-cli/tests/sandbox_necessary_services.rs, crates/ah-cli/tests/sandbox_repository_boundary.rs, crates/sbx-helper/src/main.rs, crates/agentharborfs/tests/branch_isolation_tests.rs, crates/ah-sandbox/tests/spec_admission_linux.rs, tests/sandbox-integration/main.rs, tests/e2e-tests/acp-client-runs-scenario/tests/egress_request_domain_e2e.rs
+  :kind: defect
+  :severity: high
+  :source: the sandbox-core half of the net_isolation removal, 72e39b17e2 on claude/process-config-net-isolation-mzv2hj
+  :END:
+
+* Observed
+
+  Commit =72e39b17e2= removed =ProcessConfig::net_isolation= from
+  =sandbox-core=. Nothing had read the field: a sandbox's network namespace
+  follows =NamespaceConfig::net_ns= alone. The session that made that commit
+  could not change or build =ah-cli=. Eighteen struct literals in twelve
+  files outside =sandbox-core= still set the field, so the workspace does not
+  compile at =72e39b17e2=. For example,
+  =timeout 900 cargo check -p sbx-helper= exited 101 after 74 s, at
+  2026-12-13T10:05:38Z:
+
+  #+begin_example
+  error[E0560]: struct `ProcessConfig` has no field named `net_isolation`
+     --> crates/sbx-helper/src/main.rs:180:9
+      |
+  180 |         net_isolation: true, // Network isolation enabled by default
+      |         ^^^^^^^^^^^^^ `ProcessConfig` does not have this field
+      |
+      = note: all struct fields are already assigned
+  #+end_example
+
+  =git grep -n net_isolation 72e39b17e2= finds these lines outside
+  =sandbox-core=, =issues/= and =milestones/=:
+
+  #+begin_example
+  crates/agentharborfs/tests/branch_isolation_tests.rs:154:        net_isolation: true,
+  crates/agentharborfs/tests/branch_isolation_tests.rs:297:        net_isolation: true,
+  crates/ah-cli/src/agent/fs.rs:956:                net_isolation: true,             // Enable network isolation
+  crates/ah-cli/src/agent/start_sandbox.rs:369:            net_isolation: true,
+  crates/ah-cli/src/branch_context.rs:1496:        net_isolation: false,
+  crates/ah-cli/src/extensions/connector_call.rs:291:            net_isolation: true,
+  crates/ah-cli/src/sandbox.rs:2528:                    net_isolation: true,
+  crates/ah-cli/tests/sandbox_necessary_services.rs:196:        net_isolation: true,
+  crates/ah-cli/tests/sandbox_necessary_services.rs:551:        net_isolation: true,
+  crates/ah-cli/tests/sandbox_repository_boundary.rs:205:        net_isolation: true,
+  crates/ah-sandbox/tests/spec_admission_linux.rs:206:        net_isolation: true,
+  crates/sbx-helper/src/main.rs:180:        net_isolation: true, // Network isolation enabled by default
+  tests/e2e-tests/acp-client-runs-scenario/tests/egress_request_domain_e2e.rs:1036:        net_isolation: true,
+  tests/e2e-tests/acp-client-runs-scenario/tests/egress_request_domain_e2e.rs:1524:        net_isolation: true,
+  tests/sandbox-integration/main.rs:88:        net_isolation: true,
+  tests/sandbox-integration/main.rs:959:        net_isolation: true,
+  tests/sandbox-integration/main.rs:1263:        net_isolation: true,
+  tests/sandbox-integration/main.rs:1390:        net_isolation: true,
+  #+end_example
+
+* Expected
+
+  Every =agents= tip that lands builds. The landing queue gates the merged
+  tree with the full pre-push gate (=AGENTS.md= § "Landing on =agents="). So
+  =72e39b17e2= lands only together with the change that drops the field from
+  its callers.
+
+  The removal itself follows
+  [[file:../specs/Sandboxing/Local-Sandboxing-on-Linux.md][Local-Sandboxing-on-Linux.md]] § 7 and § 16 step 5. A sandbox gets a
+  private network namespace, with loopback only, exactly when its namespace
+  configuration asks for one. No spec names =net_isolation=.
+
+* Evidence
+
+  - None of the eighteen deletions changes behaviour, because nothing read
+    the field.
+  - Some of these callers set =net_isolation: true= next to =net_ns: false=.
+    One example is =test_cgroups_integration= in
+    =tests/sandbox-integration/main.rs=. Such a process was never isolated,
+    whatever the field said.
+  - The comment =// The agent always gets its own network namespace.= above
+    the field in =crates/ah-cli/src/agent/start_sandbox.rs:368= is removed
+    with it.
+  - The patch beside this file,
+    [[file:2026-12-13-crates-outside-sandbox-core-still-set-the-removed-process-config-net-isolation.agent-harbor.patch][2026-12-13-…-net-isolation.agent-harbor.patch]], is
+    =git format-patch --base=72e39b17e2= of commit =369b584ad5=. That commit
+    was never pushed. It changes 12 files, with 1 insertion and 20
+    deletions.
+    - It was made by deleting each =net_isolation: true|false,= line and the
+      comment above.
+    - =rustfmt= then realigned one trailing comment in
+      =crates/sbx-helper/src/main.rs=.
+  - Checked with the patch applied, at =369b584ad5=:
+    - =timeout 600 cargo check -p sbx-helper= exited 0.
+    - =timeout 600 cargo check -p sandbox-integration --all-targets= exited
+      0 after 131 s.
+  - Not built here, because the session that wrote this could not build
+    =ah-cli=:
+    - =ah-cli=;
+    - the =agentharborfs= and =ah-sandbox= tests;
+    - the =acp-client-runs-scenario= tests.
+
+    Their edits are the same one-line deletions.
+
+* Suggested direction
+
+  In the landing that takes =72e39b17e2=, apply the patch with =git am=; its
+  base commit is =72e39b17e2=. Then build the workspace, including =ah-cli=,
+  and delete this file and the patch.
+
+* Related
+
+  - [[file:2026-12-13-a-sandbox-without-a-network-namespace-ignores-its-egress-allowlist.org][A sandbox without a network namespace ignores its egress allowlist]]
+    was found while reviewing the same removal.

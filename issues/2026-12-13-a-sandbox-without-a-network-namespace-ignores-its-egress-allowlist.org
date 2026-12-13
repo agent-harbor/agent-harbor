@@ -1,0 +1,336 @@
+#+TITLE: A sandbox without a network namespace ignores its egress allowlist
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-13
+  :observed_in: agent-harbor @ 72e39b17e2
+  :area: crates/sandbox-core/src/process/mod.rs (prepare_launch), crates/sandbox-core/src/process/setup_helper.rs (the PID-namespace and network-namespace branches)
+  :kind: gap
+  :severity: low
+  :class: security
+  :source: review of the ProcessConfig::net_isolation removal, 2026-12-13
+  :spec: specs/Sandboxing/Local-Sandboxing-on-Linux.md § 7; specs/Sandboxing/Sandbox-Spec.md § Backend admission
+  :END:
+
+* Observed
+
+  =sandbox-core= launches a workload that asks for egress filters without
+  refusing, when its =NamespaceConfig= leaves out the namespace those filters
+  need, and then does not install them.
+
+  A launch with =allow_internet: true= and =egress_allowlist_ips: [192.0.2.1]=,
+  and with user, mount and PID namespaces but =net_ns: false=, ran its
+  workload in the host's network namespace. The allowlist was not applied,
+  and the launch was not refused:
+
+  #+begin_example
+  not refused: the launch ran and the probe exited exit status: 0 (exit status 0 = the workload is in the host's network namespace, net:[4026531833], and its allowlist is ignored)
+  #+end_example
+
+  The same allowlist with =net_ns: true= and =pid_ns: false= was not refused
+  either. That launch then failed at a later step, so no workload ran without
+  its filters:
+
+  - With a user namespace, the setup helper could not mount =/proc=:
+
+    #+begin_example
+    agent-harbor sandbox: Failed to establish the sandbox's private mount tree: Process execution failed: Failed to mount /proc: EPERM: Operation not permitted
+    #+end_example
+
+  - As root without a user namespace, the uplink failed. An earlier version
+    of the root-only test printed this at the same commit; the version in the
+    patch accepts the error:
+
+    #+begin_example
+    Process execution failed: sandbox network setup failed: internet access was requested but cannot be provided (no network namespace fds were available for slirp4netns); refusing to run the command without it
+    #+end_example
+
+  So the PID-namespace half fails closed in both configurations tried. It does
+  so because a later step happens to fail, not because a check refuses it.
+
+* Expected
+
+  [[file:../specs/Sandboxing/Local-Sandboxing-on-Linux.md][Local-Sandboxing-on-Linux.md]] § 7: "Default: loopback only; no egress
+  and no inbound." When the sandbox has egress, the spec's =allowlist= "is the
+  uplink behind the deny-by-default egress chain". A process that shares the
+  host's network namespace has neither of these.
+
+  [[file:../specs/Sandboxing/Sandbox-Spec.md][Sandbox-Spec.md]] § Backend admission says a backend that cannot honour
+  a field "refuses and names the field. It never ignores the field." That
+  section governs =SandboxSpec= fields, so it applies here only by analogy.
+  =prepare_launch= already follows it for hosts-only name resolution, which
+  it refuses without a network namespace: "it is a resolver boundary and
+  needs a private network namespace (without one the host network is
+  reachable by address)".
+
+  Not specified for the egress filters. Proposed: =prepare_launch= refuses,
+  with =Error::Config= and naming the setting, a launch that sets any egress
+  filter when it lacks =net_ns=, or when it lacks =pid_ns=. The egress
+  filters are =egress_allowlist_ips=, =egress_allowlist_hosts=,
+  =resolver_control_fd=, =ProcessManager::with_egress_allowlist_networks=,
+  =with_host_loopback_ports= and =with_egress_port_restrictions=. The setup
+  helper installs every one of them only on its PID-namespace path.
+
+* Evidence
+
+  All line numbers are at =72e39b17e2=.
+
+  - =crates/sandbox-core/src/process/setup_helper.rs:720=: =if has_pid_ns {=.
+    Everything the setup helper does for the network is inside this branch.
+    Its =else= branch (=:885=) only mounts =/proc=.
+  - =setup_helper.rs:804-806=: =let has_net_ns = …; if has_net_ns { if let
+    Err(e) = self.setup_network_isolation() {=. This brings up loopback.
+    Under =if self.config.allow_internet {= (=:830=) it then installs, all
+    inside both conditions:
+    - the allowlist chain: =setup_dynamic_egress_firewall= at =:842= and
+      =setup_egress_firewall= at =:844=;
+    - the host-loopback narrowing at =:858=;
+    - the port restrictions at =:868=.
+  - =crates/sandbox-core/src/process/mod.rs:2121= (the preflight for =ip= and
+    =slirp4netns=) and =:2260= (the slirp4netns start) both depend on
+    =has_net_ns && self.config.allow_internet=. Without =net_ns=, nothing
+    starts and the process keeps the launcher's network.
+  - =mod.rs:1829= (=prepare_launch=) checks the namespace configuration only
+    for hosts-only resolution, at =:1839= and =:1842=.
+  - No caller reaches these combinations today. =ah-cli='s sandbox builder
+    sets =pid_ns: true= and =net_ns: true= (=crates/ah-cli/src/sandbox.rs:5550=
+    and =:5553=), and =sbx-helper --no-pid-ns= sets no egress filter. The
+    severity is therefore low. The gap is latent: it waits for the next
+    caller that builds its own =NamespaceConfig=.
+  - Until =72e39b17e2=, =ProcessConfig= carried a =net_isolation= field that
+    nothing read. It let a caller set =net_ns: false= and still believe the
+    process was isolated.
+
+* Suggested direction
+
+  Refuse the combinations in =prepare_launch=, next to the hosts-only checks
+  and in the same form. This is the smaller change and matches the existing
+  pattern. The alternative is to move the network setup out of the
+  =has_pid_ns= branch so that both paths run it. The two =*_is_refused= tests
+  in the patch below then pass, and the other two must keep passing.
+
+* Related
+
+  - [[file:2026-12-13-crates-outside-sandbox-core-still-set-the-removed-process-config-net-isolation.org][Crates outside sandbox-core still set the removed ProcessConfig::net_isolation]]
+    is the other half of the =net_isolation= removal in =72e39b17e2=.
+
+* Confirmation
+
+  - Test: =crates/sandbox-core/tests/egress_filters_need_net_and_pid_namespaces.rs=.
+    It demonstrates a security weakness, so it is kept as a patch here and
+    is not committed.
+  - Commit: =72e39b17e2=, with the patch below applied.
+  - Command: =timeout 900 cargo test -p sandbox-core --test
+    egress_filters_need_net_and_pid_namespaces -- --test-threads=1=. It exited
+    101 after 17 s, at 2026-12-13T10:03:15Z.
+  - Platform: a Linux 6.18 x86_64 cloud VM, running as root (uid 0), with
+    cgroup v1. =ip= (iproute2 7.3.0) and =slirp4netns= (1.3.8) came from
+    nixpkgs, and =nft= was on =PATH=.
+
+  Two tests fail for the stated reason, and the control and the root-only
+  check pass:
+
+  #+begin_example
+  running 4 tests
+  test an_egress_allowlist_without_a_network_namespace_is_refused ... FAILED
+  test an_egress_allowlist_without_a_pid_namespace_is_refused ... agent-harbor sandbox: Failed to establish the sandbox's private mount tree: Process execution failed: Failed to mount /proc: EPERM: Operation not permitted
+  FAILED
+  test control_with_pid_and_network_namespaces_the_allowlist_blocks_that_host ... ok
+  test without_a_pid_namespace_the_workload_does_not_reach_a_host_outside_its_allowlist ... ok
+
+  failures:
+
+  ---- an_egress_allowlist_without_a_network_namespace_is_refused stdout ----
+
+  thread 'an_egress_allowlist_without_a_network_namespace_is_refused' (1370) panicked at crates/sandbox-core/tests/egress_filters_need_net_and_pid_namespaces.rs:95:23:
+  not refused: the launch ran and the probe exited exit status: 0 (exit status 0 = the workload is in the host's network namespace, net:[4026531833], and its allowlist is ignored)
+  note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+  ---- an_egress_allowlist_without_a_pid_namespace_is_refused stdout ----
+
+  thread 'an_egress_allowlist_without_a_pid_namespace_is_refused' (1375) panicked at crates/sandbox-core/tests/egress_filters_need_net_and_pid_namespaces.rs:111:23:
+  not refused: the launch ran (exit status: 1); the setup helper installs the allowlist only on its PID-namespace path (setup_helper.rs:720)
+
+
+  failures:
+      an_egress_allowlist_without_a_network_namespace_is_refused
+      an_egress_allowlist_without_a_pid_namespace_is_refused
+
+  test result: FAILED. 2 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 15.61s
+  #+end_example
+
+  What this does not cover:
+
+  - Only =egress_allowlist_ips= is exercised.
+  - These are read from the code, not run: the host-pattern allowlist (the
+    dynamic chain), =with_egress_allowlist_networks=,
+    =with_host_loopback_ports= and =with_egress_port_restrictions=. They are
+    installed in the same branch.
+  - The control and the root-only test need =ip=, =nft= and =slirp4netns= on
+    =PATH= and have no skip guard.
+  - No launch without a PID namespace was found that reaches its workload
+    with an uplink.
+
+  Applies to =72e39b17e2=:
+
+  #+begin_src diff
+  diff --git a/crates/sandbox-core/tests/egress_filters_need_net_and_pid_namespaces.rs b/crates/sandbox-core/tests/egress_filters_need_net_and_pid_namespaces.rs
+  new file mode 100644
+  index 0000000000000000000000000000000000000000..da731aea7220d9a58c85e2f321fd97c643f7024c
+  --- /dev/null
+  +++ b/crates/sandbox-core/tests/egress_filters_need_net_and_pid_namespaces.rs
+  @@ -0,0 +1,152 @@
+  +// Copyright 2026 Schelling Point Labs Inc
+  +// SPDX-License-Identifier: AGPL-3.0-only
+  +
+  +//! Demonstration for
+  +//! `issues/2026-12-13-a-sandbox-without-a-network-namespace-ignores-its-egress-allowlist.org`:
+  +//! a launch that asks for an egress allowlist is not refused when its
+  +//! namespace configuration lacks the network or the PID namespace. Without a
+  +//! network namespace the workload runs on the host network and the allowlist
+  +//! is not enforced. The `*_is_refused` tests assert the proposed behaviour
+  +//! (refusal at launch, as hosts-only resolution does) and fail today; the
+  +//! other two pass today and must keep passing.
+  +
+  +#![cfg(target_os = "linux")]
+  +
+  +use std::net::{IpAddr, Ipv4Addr, TcpListener, UdpSocket};
+  +
+  +use sandbox_core::error::Error;
+  +use sandbox_core::{NamespaceConfig, ProcessConfig, ProcessManager};
+  +
+  +/// Internet access behind an allowlist that admits only TEST-NET-1's
+  +/// 192.0.2.1 (RFC 5737), running `script`.
+  +fn allowlisted(script: &str) -> ProcessConfig {
+  +    ProcessConfig {
+  +        command: vec!["sh".to_string(), "-c".to_string(), script.to_string()],
+  +        env: vec![(
+  +            "PATH".to_string(),
+  +            std::env::var("PATH").unwrap_or_else(|_| "/usr/sbin:/usr/bin:/bin".to_string()),
+  +        )],
+  +        allow_internet: true,
+  +        egress_allowlist_ips: vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))],
+  +        ..ProcessConfig::default()
+  +    }
+  +}
+  +
+  +fn namespaces(user_ns: bool, pid_ns: bool, net_ns: bool) -> NamespaceConfig {
+  +    NamespaceConfig {
+  +        user_ns,
+  +        mount_ns: true,
+  +        pid_ns,
+  +        uts_ns: false,
+  +        ipc_ns: false,
+  +        net_ns,
+  +        time_ns: false,
+  +        uid_map: None,
+  +        gid_map: None,
+  +    }
+  +}
+  +
+  +/// The host's outbound IPv4 address: the source the kernel picks for a route
+  +/// to 192.0.2.1 (a UDP connect sends nothing).
+  +fn host_ipv4() -> Ipv4Addr {
+  +    let socket = UdpSocket::bind("0.0.0.0:0").expect("bind a UDP socket");
+  +    socket.connect("192.0.2.1:9").expect("the host has an IPv4 route");
+  +    match socket.local_addr().expect("local address").ip() {
+  +        IpAddr::V4(ip) if !ip.is_loopback() && !ip.is_unspecified() => ip,
+  +        other => panic!("no usable outbound IPv4 address: {other}"),
+  +    }
+  +}
+  +
+  +/// Launches, under `ns`, a workload with the 192.0.2.1-only allowlist that
+  +/// tries for about five seconds to complete a TCP handshake with a listener
+  +/// on the host's outbound address, which the allowlist does not admit.
+  +/// Returns how the launch ended; exit status 0 means the handshake completed.
+  +fn probe_a_host_outside_the_allowlist(
+  +    ns: NamespaceConfig,
+  +) -> Result<std::process::ExitStatus, Error> {
+  +    let ip = host_ipv4();
+  +    let listener = TcpListener::bind((ip, 0)).expect("bind a listener");
+  +    let port = listener.local_addr().expect("listener address").port();
+  +    let probe = format!(
+  +        "for i in 1 2 3 4 5 6 7 8 9 10; do \
+  +           timeout 1 bash -c 'exec 3<>/dev/tcp/{ip}/{port}' 2>/dev/null && exit 0; \
+  +           sleep 0.5; \
+  +         done; exit 1"
+  +    );
+  +    let ended = ProcessManager::with_config(allowlisted(&probe))
+  +        .with_namespace_config(ns)
+  +        .exec_as_pid1_status();
+  +    drop(listener);
+  +    ended
+  +}
+  +
+  +#[test]
+  +fn an_egress_allowlist_without_a_network_namespace_is_refused() {
+  +    let host = std::fs::read_link("/proc/self/ns/net").expect("host network namespace");
+  +    let same_as_host = format!(
+  +        "[ \"$(readlink /proc/self/ns/net)\" = '{}' ]",
+  +        host.display()
+  +    );
+  +    match ProcessManager::with_config(allowlisted(&same_as_host))
+  +        .with_namespace_config(namespaces(true, true, false))
+  +        .exec_as_pid1_status()
+  +    {
+  +        Err(Error::Config(_)) => {}
+  +        Ok(status) => panic!(
+  +            "not refused: the launch ran and the probe exited {status} (exit status 0 = the \
+  +             workload is in the host's network namespace, {}, and its allowlist is ignored)",
+  +            host.display()
+  +        ),
+  +        Err(other) => panic!("the launch failed for another reason: {other}"),
+  +    }
+  +}
+  +
+  +#[test]
+  +fn an_egress_allowlist_without_a_pid_namespace_is_refused() {
+  +    match ProcessManager::with_config(allowlisted("true"))
+  +        .with_namespace_config(namespaces(true, false, true))
+  +        .exec_as_pid1_status()
+  +    {
+  +        Err(Error::Config(_)) => {}
+  +        Ok(status) => panic!(
+  +            "not refused: the launch ran ({status}); the setup helper installs the allowlist \
+  +             only on its PID-namespace path (setup_helper.rs:720)"
+  +        ),
+  +        Err(other) => panic!("not refused: the launch failed for another reason: {other}"),
+  +    }
+  +}
+  +
+  +/// Root only: without a user namespace the setup helper can mount /proc
+  +/// without a PID namespace. Today the launch then fails closed (no network
+  +/// namespace fds reach slirp4netns); this pins that the workload never gets
+  +/// an unfiltered uplink on this path.
+  +#[test]
+  +fn without_a_pid_namespace_the_workload_does_not_reach_a_host_outside_its_allowlist() {
+  +    if !nix::unistd::geteuid().is_root() {
+  +        eprintln!("skipped: needs root (no user namespace)");
+  +        return;
+  +    }
+  +    if let Ok(status) = probe_a_host_outside_the_allowlist(namespaces(false, false, true)) {
+  +        assert_ne!(
+  +            status.code(),
+  +            Some(0),
+  +            "the allowlist admits only 192.0.2.1, yet the workload completed a TCP handshake \
+  +             with {}: egress is unfiltered",
+  +            host_ipv4()
+  +        );
+  +    }
+  +}
+  +
+  +/// Control for the probe above: with PID and network namespaces the
+  +/// allowlist blocks the same host.
+  +#[test]
+  +fn control_with_pid_and_network_namespaces_the_allowlist_blocks_that_host() {
+  +    let status = probe_a_host_outside_the_allowlist(namespaces(true, true, true))
+  +        .expect("the control launch runs");
+  +    assert_eq!(
+  +        status.code(),
+  +        Some(1),
+  +        "control: the 192.0.2.1-only allowlist must block {}",
+  +        host_ipv4()
+  +    );
+  +}
+  #+end_src

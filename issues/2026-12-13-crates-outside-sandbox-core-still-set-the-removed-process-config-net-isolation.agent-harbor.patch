@@ -1,0 +1,237 @@
+From 369b584ad56dbf960a518b2219495676a03a667f Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 13 Dec 2026 10:05:51 +0000
+Subject: [PATCH] fix: drop ProcessConfig::net_isolation from the crates
+ outside sandbox-core
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+sandbox-core removed `ProcessConfig::net_isolation` in 72e39b17e2: nothing
+read it, and a sandbox's network namespace follows `NamespaceConfig::net_ns`
+alone (specs/Sandboxing/Local-Sandboxing-on-Linux.md § 7, § 16 step 5).
+This removes the 18 struct-literal lines in 12 files outside sandbox-core
+that still set it, and the comment in ah-cli's start_sandbox.rs that
+described it. No behaviour changes: every launch's network namespace is
+still whatever its `net_ns` says.
+
+It must land together with 72e39b17e2: without it the workspace does not
+compile (E0560, "struct `ProcessConfig` has no field named
+`net_isolation`").
+
+Closes issues/2026-12-13-crates-outside-sandbox-core-still-set-the-removed-process-config-net-isolation.org
+---
+ crates/agentharborfs/tests/branch_isolation_tests.rs          | 2 --
+ crates/ah-cli/src/agent/fs.rs                                 | 1 -
+ crates/ah-cli/src/agent/start_sandbox.rs                      | 2 --
+ crates/ah-cli/src/branch_context.rs                           | 1 -
+ crates/ah-cli/src/extensions/connector_call.rs                | 1 -
+ crates/ah-cli/src/sandbox.rs                                  | 1 -
+ crates/ah-cli/tests/sandbox_necessary_services.rs             | 2 --
+ crates/ah-cli/tests/sandbox_repository_boundary.rs            | 1 -
+ crates/ah-sandbox/tests/spec_admission_linux.rs               | 1 -
+ crates/sbx-helper/src/main.rs                                 | 3 +--
+ .../tests/egress_request_domain_e2e.rs                        | 2 --
+ tests/sandbox-integration/main.rs                             | 4 ----
+ 12 files changed, 1 insertion(+), 20 deletions(-)
+
+diff --git a/crates/agentharborfs/tests/branch_isolation_tests.rs b/crates/agentharborfs/tests/branch_isolation_tests.rs
+index 8990d8f70a..771dae7b54 100644
+--- a/crates/agentharborfs/tests/branch_isolation_tests.rs
++++ b/crates/agentharborfs/tests/branch_isolation_tests.rs
+@@ -151,7 +151,6 @@ echo "SANDBOX_TEST_SUCCESS"
+         working_dir: Some(branch1_path.to_string_lossy().to_string()),
+         env: std::env::vars().collect(),
+         tmpfs_size: Some("256m".to_string()),
+-        net_isolation: true,
+         allow_internet: false,
+         agentharborfs_overlay: None,
+         agentharborfs_interpose_runtime_dir: None,
+@@ -294,7 +293,6 @@ fi
+         working_dir: Some(branch1_path.to_string_lossy().to_string()),
+         env: std::env::vars().collect(),
+         tmpfs_size: Some("256m".to_string()),
+-        net_isolation: true,
+         allow_internet: false,
+         agentharborfs_overlay: None,
+         agentharborfs_interpose_runtime_dir: None,
+diff --git a/crates/ah-cli/src/agent/fs.rs b/crates/ah-cli/src/agent/fs.rs
+index 493353bff2..0b6c2aad14 100644
+--- a/crates/ah-cli/src/agent/fs.rs
++++ b/crates/ah-cli/src/agent/fs.rs
+@@ -953,7 +953,6 @@ impl AgentHarborFsCommands {
+                 working_dir: Some(branch_path.to_string_lossy().to_string()),
+                 env: std::env::vars().collect(), // Inherit environment variables
+                 tmpfs_size: Some("256m".to_string()), // Isolated /tmp
+-                net_isolation: true,             // Enable network isolation
+                 allow_internet: false,           // No internet by default
+                 agentharborfs_overlay: None,     // Branch path is already the AgentHarborFS mount
+                 agentharborfs_interpose_runtime_dir: None,
+diff --git a/crates/ah-cli/src/agent/start_sandbox.rs b/crates/ah-cli/src/agent/start_sandbox.rs
+index 78efa11867..3a7a34a5eb 100644
+--- a/crates/ah-cli/src/agent/start_sandbox.rs
++++ b/crates/ah-cli/src/agent/start_sandbox.rs
+@@ -365,8 +365,6 @@ impl AgentStartArgs {
+             working_dir: Some(process.working_dir),
+             env: process.env,
+             tmpfs_size: Some(crate::sandbox::resolved_tmpfs_size(&self.sandbox_settings)?),
+-            // The agent always gets its own network namespace.
+-            net_isolation: true,
+             // Restricted sessions also use slirp, but only when an
+             // enforceable deny-by-default LLM/broker policy is present.
+             allow_internet: process.egress.allow_internet || process.spec_networks,
+diff --git a/crates/ah-cli/src/branch_context.rs b/crates/ah-cli/src/branch_context.rs
+index e53eedd647..5e6b747e19 100644
+--- a/crates/ah-cli/src/branch_context.rs
++++ b/crates/ah-cli/src/branch_context.rs
+@@ -1493,7 +1493,6 @@ pub(crate) async fn run_in_bound_view(
+         // commands the spec shows being stacked on it.
+         env: Vec::new(),
+         tmpfs_size: None,
+-        net_isolation: false,
+         allow_internet: true,
+         agentharborfs_overlay: Some(overlay),
+         agentharborfs_interpose_runtime_dir: None,
+diff --git a/crates/ah-cli/src/extensions/connector_call.rs b/crates/ah-cli/src/extensions/connector_call.rs
+index 8422731a3e..ea7a615ec8 100644
+--- a/crates/ah-cli/src/extensions/connector_call.rs
++++ b/crates/ah-cli/src/extensions/connector_call.rs
+@@ -288,7 +288,6 @@ async fn run_planned_call(
+             working_dir: Some(run_dir.to_string_lossy().into_owned()),
+             env,
+             tmpfs_size: None,
+-            net_isolation: true,
+             allow_internet: true,
+             agentharborfs_overlay: None,
+             agentharborfs_interpose_runtime_dir: None,
+diff --git a/crates/ah-cli/src/sandbox.rs b/crates/ah-cli/src/sandbox.rs
+index 7f71f43502..a689a593a3 100644
+--- a/crates/ah-cli/src/sandbox.rs
++++ b/crates/ah-cli/src/sandbox.rs
+@@ -2525,7 +2525,6 @@ impl SandboxRunArgs {
+                     working_dir: Some(sandbox_working_dir.to_string_lossy().to_string()),
+                     env: env_vars,
+                     tmpfs_size: Some(tmpfs_size.clone()),
+-                    net_isolation: true,
+                     allow_internet: egress.allow_internet,
+                     agentharborfs_overlay: agentharborfs_overlay_config,
+                     agentharborfs_interpose_runtime_dir,
+diff --git a/crates/ah-cli/tests/sandbox_necessary_services.rs b/crates/ah-cli/tests/sandbox_necessary_services.rs
+index 4ed9bdccd4..5898f5c9f5 100644
+--- a/crates/ah-cli/tests/sandbox_necessary_services.rs
++++ b/crates/ah-cli/tests/sandbox_necessary_services.rs
+@@ -193,7 +193,6 @@ fn necessary_services_sandbox_child() {
+         working_dir: Some(scratch_str.clone()),
+         env,
+         tmpfs_size: None,
+-        net_isolation: true,
+         allow_internet: true,
+         agentharborfs_overlay: None,
+         agentharborfs_interpose_runtime_dir: None,
+@@ -548,7 +547,6 @@ fn telemetry_relay_sandbox_child() {
+         working_dir: Some(scratch_str.clone()),
+         env,
+         tmpfs_size: None,
+-        net_isolation: true,
+         allow_internet: true,
+         agentharborfs_overlay: None,
+         agentharborfs_interpose_runtime_dir: None,
+diff --git a/crates/ah-cli/tests/sandbox_repository_boundary.rs b/crates/ah-cli/tests/sandbox_repository_boundary.rs
+index 9ed66731ba..9bd6d458f8 100644
+--- a/crates/ah-cli/tests/sandbox_repository_boundary.rs
++++ b/crates/ah-cli/tests/sandbox_repository_boundary.rs
+@@ -202,7 +202,6 @@ fn sandbox_command_child() {
+             )))
+             .collect(),
+         agentharborfs_overlay: overlay,
+-        net_isolation: true,
+         allow_internet: network,
+         ..Default::default()
+     })
+diff --git a/crates/ah-sandbox/tests/spec_admission_linux.rs b/crates/ah-sandbox/tests/spec_admission_linux.rs
+index ea8b7000c4..cc777a9417 100644
+--- a/crates/ah-sandbox/tests/spec_admission_linux.rs
++++ b/crates/ah-sandbox/tests/spec_admission_linux.rs
+@@ -203,7 +203,6 @@ fn run_confined(
+             ("WS".into(), workspace.to_string_lossy().into_owned()),
+         ],
+         tmpfs_size: Some(lowering.tmpfs_size_bytes.to_string()),
+-        net_isolation: true,
+         allow_internet: egress.allow_internet,
+         agentharborfs_overlay: None,
+         agentharborfs_interpose_runtime_dir: None,
+diff --git a/crates/sbx-helper/src/main.rs b/crates/sbx-helper/src/main.rs
+index a2c6a15953..97b1b337fa 100644
+--- a/crates/sbx-helper/src/main.rs
++++ b/crates/sbx-helper/src/main.rs
+@@ -176,8 +176,7 @@ async fn main() -> anyhow::Result<()> {
+         command,
+         working_dir: args.working_dir.clone(),
+         env: env_vars,
+-        tmpfs_size: None,    // Use default tmpfs size for /tmp isolation
+-        net_isolation: true, // Network isolation enabled by default
++        tmpfs_size: None, // Use default tmpfs size for /tmp isolation
+         allow_internet: args.allow_network, // Internet access via slirp4netns if --allow-network
+         agentharborfs_overlay: None, // No AgentHarborFS overlay for sbx-helper (not using fs-snapshots)
+         agentharborfs_interpose_runtime_dir: None,
+diff --git a/tests/e2e-tests/acp-client-runs-scenario/tests/egress_request_domain_e2e.rs b/tests/e2e-tests/acp-client-runs-scenario/tests/egress_request_domain_e2e.rs
+index 6bce7a7113..d6f563d8b5 100644
+--- a/tests/e2e-tests/acp-client-runs-scenario/tests/egress_request_domain_e2e.rs
++++ b/tests/e2e-tests/acp-client-runs-scenario/tests/egress_request_domain_e2e.rs
+@@ -1033,7 +1033,6 @@ exit 0
+             ),
+         ],
+         tmpfs_size: None,
+-        net_isolation: true,
+         allow_internet: true, // slirp uplink so the granted host is reachable
+         agentharborfs_overlay: None,
+         agentharborfs_interpose_runtime_dir: None,
+@@ -1521,7 +1520,6 @@ exit 0
+             ),
+         ],
+         tmpfs_size: None,
+-        net_isolation: true,
+         allow_internet: true,
+         agentharborfs_overlay: None,
+         agentharborfs_interpose_runtime_dir: None,
+diff --git a/tests/sandbox-integration/main.rs b/tests/sandbox-integration/main.rs
+index 4d634f3592..b96a3636b8 100644
+--- a/tests/sandbox-integration/main.rs
++++ b/tests/sandbox-integration/main.rs
+@@ -85,7 +85,6 @@ fn sh_process(script: &str) -> sandbox_core::ProcessConfig {
+         working_dir: None,
+         env: vec![],
+         tmpfs_size: None,
+-        net_isolation: true,
+         allow_internet: false,
+         agentharborfs_overlay: None,
+         agentharborfs_interpose_runtime_dir: None,
+@@ -956,7 +955,6 @@ async fn test_cgroups_integration() {
+         working_dir: None,
+         env: vec![],
+         tmpfs_size: None,
+-        net_isolation: true,
+         allow_internet: false,
+         agentharborfs_overlay: None,
+         agentharborfs_interpose_runtime_dir: None,
+@@ -1260,7 +1258,6 @@ async fn test_init_files_visible_in_sandbox() {
+         working_dir: None,
+         env: vec![],
+         tmpfs_size: None,
+-        net_isolation: true,
+         allow_internet: false,
+         agentharborfs_overlay: None,
+         agentharborfs_interpose_runtime_dir: None,
+@@ -1387,7 +1384,6 @@ async fn test_init_files_do_not_shadow_host_run() {
+         working_dir: None,
+         env: vec![],
+         tmpfs_size: None,
+-        net_isolation: true,
+         // Network access is intentionally disabled — we only check the
+         // resolv.conf chain is *visible*, not that the slirp4netns
+         // pipe is up.
+
+base-commit: 72e39b17e272a8e25444ff7fda6a3d74bca53fa0
+-- 
+2.43.0
+
