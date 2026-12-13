@@ -4042,6 +4042,12 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // `ah session attach` with no `--server`, through the same transport an
     // attach with `--server` uses, with the server's pooled credential.
     upstream = upstream.with_terminal_opener(crate::session_attach::daemon_terminal_opener());
+    // AQ13: and name this machine on the captcha ledger calls it forwards to
+    // the organization's ledger server (the device its sessions' mirrors
+    // name).
+    upstream = upstream.resolving_device_id(|| {
+        crate::daemon::account_limits_import::daemon_device_id().map_err(|err| format!("{err:#}"))
+    });
     // Self-Hosted-Fleet M14: and serve the connected servers to the REST API,
     // so the local WebUI launches on the fleet through this daemon.
     fleet_upstream.install(Arc::new(upstream.clone()));

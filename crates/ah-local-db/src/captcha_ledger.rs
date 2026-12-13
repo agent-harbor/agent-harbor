@@ -349,6 +349,30 @@ impl<'a> CaptchaLedgerStore<'a> {
         Ok(CaptchaSettleOutcome::Settled { overcharged })
     }
 
+    /// The session reservation `reservation_id` of `org_id` was made for;
+    /// `None`: no such reservation.
+    pub async fn reservation_session(
+        &self,
+        org_id: &str,
+        reservation_id: &str,
+    ) -> Result<Option<String>> {
+        let mut conn = self.pool.acquire().await?;
+        let sql = portable_conn(
+            &mut conn,
+            "SELECT session_id FROM captcha_ledger_reservations \
+             WHERE org_id = ? AND reservation_id = ?",
+        );
+        let row = sqlx::query(&sql)
+            .bind(org_id)
+            .bind(reservation_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+        Ok(match row {
+            Some(row) => Some(row.try_get("session_id")?),
+            None => None,
+        })
+    }
+
     /// The month's spend of the organization (`user_id = None`) or of one of
     /// its users.
     pub async fn spend(

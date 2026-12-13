@@ -88,6 +88,9 @@ pub struct UpstreamBroker {
     streams: AdaptiveStreamManager,
     router: SessionRoutingTable,
     terminal_opener: Option<TerminalOpener>,
+    /// This machine's device id, which the captcha ledger's forwarded calls
+    /// carry (`X-AH-Device-Id`, AQ13); unset until resolved.
+    device_id: std::sync::Arc<std::sync::OnceLock<String>>,
 }
 
 impl UpstreamBroker {
@@ -122,7 +125,43 @@ impl UpstreamBroker {
             streams,
             router,
             terminal_opener: None,
+            device_id: std::sync::Arc::default(),
         }
+    }
+
+    /// This broker naming `device_id` as this machine on the calls that need
+    /// it (the captcha ledger's, AQ13).
+    pub fn with_device_id(self, device_id: impl Into<String>) -> Self {
+        let _ = self.device_id.set(device_id.into());
+        self
+    }
+
+    /// [`Self::with_device_id`] with the id resolved by `resolve` on a
+    /// blocking thread, so resolving it never delays the daemon's start;
+    /// until it is resolved, the calls that need it are refused.
+    pub fn resolving_device_id(
+        self,
+        resolve: impl FnOnce() -> Result<String, String> + Send + 'static,
+    ) -> Self {
+        let slot = std::sync::Arc::clone(&self.device_id);
+        tokio::spawn(async move {
+            match tokio::task::spawn_blocking(resolve).await {
+                Ok(Ok(device_id)) => {
+                    let _ = slot.set(device_id);
+                }
+                Ok(Err(error)) => tracing::warn!(
+                    %error,
+                    "no device id for this machine; captcha reservations on a ledger server are refused"
+                ),
+                Err(error) => tracing::warn!(%error, "resolving this machine's device id failed"),
+            }
+        });
+        self
+    }
+
+    /// This machine's device id, once resolved.
+    pub fn device_id(&self) -> Option<&str> {
+        self.device_id.get().map(String::as_str)
     }
 
     /// This broker attaching remote sessions' terminals through `opener`;

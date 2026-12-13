@@ -25,7 +25,7 @@ with the milestones that implement them.
 | Host              | Queue, in order | Why there                                        |
 |-------------------+-----------------+--------------------------------------------------|
 | nixos-ci-bare-004 | AQ1, AQ3, AQ5   | Email chain; Linux, Mailpit tests                |
-| home-pc           | AQ2, AQ4, AQ8, AQ9, AQ10, AQ11, AQ12 | Approval chain; Linux                      |
+| home-pc           | AQ2, AQ4, AQ8, AQ9, AQ10, AQ11, AQ12, AQ13 | Approval chain; Linux                |
 | m3                | AQ6, AQ7        | Browser and desktop on a real Mac (macOS)        |
 
 Before starting a milestone, pull this file and check its =:depends_on:=
@@ -3505,3 +3505,91 @@ a cost above the reservation without any further effect.
   PostgreSQL's advisory lock skipped →
   =postgres_concurrent_reservations_fit_both_caps= fails (2000 spent of a
   1000 cap, 20 reservations). Unmutated, every test passes.
+
+** AQ13: Daemons on separate machines spend through the organization's server ledger
+:PROPERTIES:
+:status: planned
+:depends_on: AQ12
+:complexity: medium
+:END:
+
+Serves BRW-AREQ3 through specs/Browser-Automation/Browser-Command.md
+§ "Solving a captcha" step 5, "Where the organization's ledger is". Manager
+decision of 2026-12-13: AQ12's ledger in a server's database stays the
+mechanism of the server that holds it, but daemons on separate machines,
+each with its own database, still spend N times the organization's cap; a
+daemon whose organization's ledger is on another server forwards to it.
+
+Research (2026-12-13, written into the spec): a workstation daemon's
+sessions, their grants and its organization layer are in its own database;
+the hub it catalogs gets a mirror of each session (=direct_sessions=, the
+origin device and the authenticated user), not its grants; there is no
+single key naming the organization's server.
+
+*** Deliverables
+- [x] =captcha-solver.ledger-server=: a =[servers.<name>]= entry, read
+  from the organization's or the user's layer; absent, the daemon's own
+  ledger (AQ12). Specified in Configuration.md. Manager decision of
+  2026-12-13: once the organization's layer names one, no user or file
+  layer may unset it or name another; such a value is ignored and
+  reported; a user's layer sets it only where the organization's layer is
+  silent. (=ah_config_types::captcha_solver::resolve_ledger_server=.)
+- [x] With it set, the daemon checks the session's grant itself (AQ12), then
+  forwards the reservation and the settlement to that server (new routes on
+  the server, authenticated with the daemon's catalog credential for it and
+  its device id); the server reserves in its ledger only for a session whose
+  mirror it holds from that device, counts it under that mirror's user, and
+  resolves the provider and the organization's and per-member caps from its
+  own organization layer; the user's own cap comes from the daemon's user
+  layer and can only lower the user's cap. (=forward_reservation= and
+  =settle_solve= in =ah_rest_server::captcha_ledger=, through the daemon's
+  =FleetUpstream::captcha_ledger_post=, which =UpstreamBroker= implements
+  with the pooled client of that catalog entry and the machine's device id;
+  the server's =POST /api/v1/captcha-ledger/reservations= and
+  =/settlements= take the user from the session's =direct_sessions= mirror,
+  refused unless the mirror's origin device is the caller's.)
+- [x] A daemon that cannot reach that server refuses =cap_unavailable= and
+  never reserves in its own tables.
+- [x] Browser-Command.md § "Solving a captcha": the forwarding as built ("The organization's server ledger"; Configuration.md =[captcha-solver]= =ledger-server=).
+
+*** Verification
+- test_name: captcha_daemons_on_separate_machines_share_the_organization_cap
+  description: Two real daemons, each with its own database, configured with one real hub as their ledger server, reserve concurrently for their users' sessions; the hub's ledger never passes the organization's cap nor either user's cap, and the daemons' own ledger tables stay empty.
+  status: passing
+  location: crates/ah-server/tests/captcha_ledger_hub.rs
+- test_name: captcha_forwarded_reservation_refuses_when_the_ledger_server_is_unreachable
+  description: With the hub stopped, both daemons refuse the reservation cap_unavailable and record nothing in their own ledgers.
+  status: passing
+  location: crates/ah-server/tests/captcha_ledger_hub.rs
+- test_name: captcha_ledger_server_named_by_the_organization_cannot_be_overridden_by_a_user
+  description: The organization's layer names the hub; a user layer names nothing (an empty section) or another server; reservations still go to the hub, and the user's value is reported as ignored.
+  status: passing
+  location: crates/ah-server/tests/captcha_ledger_hub.rs
+- test_name: captcha_ledger_server_refuses_a_session_another_device_mirrors
+  description: A daemon cannot reserve on the hub for a session the hub mirrors from another device, nor for one it does not mirror at all.
+  status: passing
+  location: crates/ah-server/tests/captcha_ledger_hub.rs
+- test_name: the_organizations_ledger_server_cannot_be_unset_or_redirected_by_a_user
+  description: Unit test of the resolution: the organization's value wins over a user's other value (reported), a user's section without the key leaves it, the user's layer names it where the organization is silent, another layer never does.
+  status: passing
+  location: crates/ah-config-types/src/captcha_solver.rs
+- Evidence (2026-12-13, nixos-ci-bare-004, Linux): =ah-server=
+  =captcha_ledger_hub= 4/4 against a real hub (its own SQLite, per-user
+  API keys) and two real daemons (each its own SQLite, a real
+  =ServerConnectionPool= and =UpstreamBroker= to the hub); =ah-config-types=
+  =captcha_solver= 11/11. The test's pools keep the hub by health probes
+  alone (a stream path the hub does not serve): the hub's fleet token
+  stream answers only its owner, and these daemons authenticate as their
+  users. The hub is cut off through a loopback TCP relay the test stops,
+  since aborting the hub's server leaves the pools' keep-alive connections
+  answering.
+- Falsifying mutations (2026-12-13, same host; each one edit, its test run,
+  the file restored): forwarding skipped (the daemon reserves locally) →
+  =captcha_daemons_on_separate_machines_share_the_organization_cap= fails;
+  the hub accepting a mirror from any device →
+  =captcha_ledger_server_refuses_a_session_another_device_mirrors= fails; a
+  user's =ledger-server= overriding the organization's →
+  =captcha_ledger_server_named_by_the_organization_cannot_be_overridden_by_a_user=
+  fails; an unreachable hub falling back to the daemon's own ledger →
+  =captcha_forwarded_reservation_refuses_when_the_ledger_server_is_unreachable=
+  fails. Unmutated, every test passes.
