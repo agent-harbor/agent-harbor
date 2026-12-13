@@ -14,7 +14,10 @@
 use crate::{
     config::CredentialsConfig,
     error::{Error, Result},
-    storage::{credential_temp_file_path, lock_credential_file, write_private_temp_file},
+    storage::{
+        create_dir_with_permissions, credential_temp_file_path, lock_credential_file,
+        write_private_temp_file,
+    },
     types::AgentSoftware,
 };
 use serde::{Deserialize, Serialize};
@@ -150,18 +153,25 @@ pub async fn save_rotation_state(config: &CredentialsConfig, state: &RotationSta
     publish_rotation_state_while_locked(&state_file, state).await
 }
 
-/// Create the directory that holds `rotation-state.toml`, so that both the
-/// advisory lock file and the staging file can be created beside it.
+/// Make sure the directory that holds `rotation-state.toml` exists and is
+/// owner-only, so that both the advisory lock file and the staging file can be
+/// created beside it.
+///
+/// That directory is the credentials directory itself, and a round-robin
+/// launch can be the first thing to create it. It is created `0700` by
+/// `mkdir(2)` itself, an existing one of this user's is tightened to `0700`,
+/// and one that belongs to another user is refused
+/// ([`create_dir_with_permissions`]); a default-mode `create_dir_all` here
+/// left the directory, and with it the names of every account and agent
+/// under `keys/`, readable by every local user (audit-mgr #638).
 ///
 /// This must run *before* [`lock_credential_file`], which opens
 /// `.rotation-state.toml.lock` in that same directory.
 async fn ensure_rotation_state_dir(state_file: &Path) -> Result<()> {
-    if let Some(parent) = state_file.parent() {
-        if !parent.exists() {
-            async_fs::create_dir_all(parent).await?;
-        }
-    }
-    Ok(())
+    let parent = state_file
+        .parent()
+        .ok_or_else(|| Error::PermissionDenied(state_file.to_path_buf()))?;
+    create_dir_with_permissions(parent, 0o700).await
 }
 
 /// Serialize `state` and publish it at `state_file`.
@@ -202,24 +212,17 @@ async fn publish_rotation_state_while_locked(
 /// `state_file` with an atomic rename. Callers must hold the rotation-state
 /// lock and are responsible for removing `temp_file` when this returns an
 /// error.
+///
+/// The staging file is created `0600` and its mode set to exactly `0600` on
+/// its own handle before any content is written
+/// ([`write_private_temp_file`]), so `rotation-state.toml` is never
+/// reachable with any other mode: the rename publishes that inode as it is.
 async fn stage_and_publish_state(
     temp_file: &Path,
     state_file: &Path,
     content: &[u8],
 ) -> Result<()> {
     write_private_temp_file(temp_file, content).await?;
-
-    // Set permissions on Unix (0600). `write_private_temp_file` already creates
-    // the file with mode 0600, but `open(2)` masks that against the umask, so a
-    // restrictive umask can drop owner-write; this restores it explicitly.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let metadata = async_fs::metadata(temp_file).await?;
-        let mut permissions = metadata.permissions();
-        permissions.set_mode(0o600);
-        async_fs::set_permissions(temp_file, permissions).await?;
-    }
 
     // Atomic rename
     async_fs::rename(temp_file, state_file).await?;
@@ -486,6 +489,123 @@ mod tests {
             0,
             "Untouched agent should be at 0"
         );
+    }
+
+    // =========================================================================
+    // The modes of what a rotation writes (audit-mgr #638)
+    //
+    // The credentials directory is owner-only (0700): its listing names every
+    // account and agent. `rotation-state.toml`, its lock file and its staging
+    // file are 0600. Each mode must be set by the code, not left to the umask,
+    // so the fresh-store checks run under a umask that would expose a mode left
+    // to it ([`crate::umask_test`]).
+    // =========================================================================
+
+    /// Two rotations, the first into a store that does not exist yet, each
+    /// followed by a check of every mode: the credentials directory 0700;
+    /// `rotation-state.toml` and its lock file 0600; and no staging file left
+    /// behind (the staging file is the inode the rename publishes as
+    /// `rotation-state.toml`, so its mode is the one checked there).
+    #[cfg(unix)]
+    fn rotate_into_a_fresh_store_and_check_every_mode(log: &TestLog) {
+        use crate::umask_test::mode_of;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let home = TempDir::new().unwrap();
+        // The test's own scratch directory is owner-only whatever the umask,
+        // so every mode checked below is the code's doing.
+        fs::set_permissions(home.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let config = make_test_config(&home);
+        let storage_dir = config.storage_dir().unwrap();
+        let state_file = config.rotation_state_file().unwrap();
+        let lock_file = storage_dir.join(".rotation-state.toml.lock");
+        assert!(
+            !storage_dir.exists(),
+            "the store must not exist before the first rotation"
+        );
+
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        for (round, expected_index) in [(1, 0), (2, 1)] {
+            let index = runtime
+                .block_on(advance_and_save(&config, &AgentSoftware::Claude, 3))
+                .unwrap_or_else(|error| panic!("rotation {round} failed: {error}"));
+            assert_eq!(index, expected_index, "rotation {round}");
+            for (what, path, expected) in [
+                ("credentials directory", &storage_dir, 0o700),
+                ("rotation-state.toml", &state_file, 0o600),
+                ("rotation-state lock file", &lock_file, 0o600),
+            ] {
+                let actual = mode_of(path);
+                log.append(format!("rotation {round}: {what} {actual:o}"));
+                assert_eq!(
+                    actual, expected,
+                    "rotation {round}: the {what} has mode {actual:o}, not {expected:o}"
+                );
+            }
+            let mut entries: Vec<String> = fs::read_dir(&storage_dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            entries.sort();
+            assert_eq!(
+                entries,
+                [".rotation-state.toml.lock", "rotation-state.toml"],
+                "rotation {round}: the store holds something besides the state and its lock"
+            );
+        }
+    }
+
+    /// Under the most permissive umask (0o000), the store a rotation creates
+    /// is still owner-only. A default-mode `create_dir_all` left the
+    /// credentials directory 0777 here (0755 under the usual umask).
+    #[cfg(unix)]
+    #[test]
+    fn a_rotation_creates_an_owner_only_store_under_a_permissive_umask() {
+        let log = TestLog::new("rotation_modes_under_permissive_umask");
+        crate::umask_test::run_under_umask(
+            &log,
+            "rotation::tests::a_rotation_creates_an_owner_only_store_under_a_permissive_umask",
+            crate::umask_test::PERMISSIVE,
+            || rotate_into_a_fresh_store_and_check_every_mode(&log),
+        );
+    }
+
+    /// Under a umask that takes the owner's own write and search bits away
+    /// (0o377), a rotation's directory and files still come out exactly 0700
+    /// and 0600: the modes are set, not left to the umask.
+    #[cfg(unix)]
+    #[test]
+    fn a_rotation_sets_exact_modes_under_an_owner_narrowing_umask() {
+        let log = TestLog::new("rotation_modes_under_owner_narrowing_umask");
+        crate::umask_test::run_under_umask(
+            &log,
+            "rotation::tests::a_rotation_sets_exact_modes_under_an_owner_narrowing_umask",
+            crate::umask_test::OWNER_NARROWING,
+            || rotate_into_a_fresh_store_and_check_every_mode(&log),
+        );
+    }
+
+    /// An existing credentials directory of this user's that everyone may list
+    /// (0755, as a default-mode `create_dir_all` left it) is tightened to 0700
+    /// by the next rotation, the round-robin selection's save.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_rotation_tightens_an_existing_listable_credentials_dir_of_this_users() {
+        use crate::umask_test::mode_of;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let log = TestLog::new("rotation_tightens_existing_credentials_dir");
+        let home = TempDir::new().unwrap();
+        let config = make_test_config(&home);
+        let storage_dir = config.storage_dir().unwrap();
+        fs::create_dir(&storage_dir).unwrap();
+        fs::set_permissions(&storage_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        save_rotation_state(&config, &RotationState::new()).await.unwrap();
+
+        let mode = mode_of(&storage_dir);
+        log.append(format!("credentials directory after the save: {mode:o}"));
+        assert_eq!(mode, 0o700, "the credentials directory was left {mode:o}");
     }
 
     // =========================================================================

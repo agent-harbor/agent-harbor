@@ -79,51 +79,173 @@ pub async fn ensure_credentials_dirs(config: &CredentialsConfig) -> Result<()> {
     Ok(())
 }
 
-/// Create a directory with specific permissions
-async fn create_dir_with_permissions(path: &Path, mode: u32) -> Result<()> {
-    // Silence unused-variable on non-unix: `mode` is only consulted on unix
-    // where PermissionsExt exists.
-    #[cfg(not(unix))]
-    let _ = mode;
-    match async_fs::symlink_metadata(path).await {
-        Ok(metadata) => {
-            if metadata.file_type().is_symlink() || !metadata.is_dir() {
-                return Err(Error::PermissionDenied(path.to_path_buf()));
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            async_fs::create_dir_all(path).await?;
-            let metadata = async_fs::symlink_metadata(path).await?;
-            if metadata.file_type().is_symlink() || !metadata.is_dir() {
-                return Err(Error::PermissionDenied(path.to_path_buf()));
-            }
-        }
-        Err(e) => return Err(Error::Io(e)),
-    }
+/// Make `path` a directory this user owns with exactly `mode` (`0o700` at
+/// every call site): create it, and any missing ancestor, when it is missing,
+/// and secure it when it exists.
+///
+/// The credentials directory and every directory under it are owner-only
+/// (`specs/CLI/credentials.md` § Storage: "owner-only permissions enforced
+/// where supported"). The files in them are `0600`, but a directory anyone
+/// may read still lists them, and the listing alone names every account and
+/// agent (`keys/<account>/<agent>.json`; audit-mgr #638). So:
+///
+/// * **A missing directory** is created by `mkdir(2)` with `mode` itself
+///   ([`fs::DirBuilder`] with [`DirBuilderExt::mode`]), never with the default
+///   mode and a `chmod` afterwards: the umask can only narrow `mode`, so the
+///   directory is never open to anyone else, not even for an instant.
+///   Missing ancestors get the same mode. The creation is then verified: a
+///   directory that came out with a permission bit beyond `mode` was open to
+///   others from the start, so it is removed and refused, never tightened
+///   into use. Owner bits the umask took away are restored.
+/// * **An existing directory** this user owns is tightened to `mode`.
+///   Directories elsewhere in this repository follow the same rule
+///   (`specs/Sandboxing/Privileged-Daemon.md`: "tightens an existing one of
+///   its own to `0700`").
+/// * **An existing directory another user owns is refused**, untouched: this
+///   user cannot make it private, and its owner could open it again at any
+///   time. So is a symbolic link or anything that is not a directory.
+///
+/// The result is checked again after any change, so a directory that does not
+/// end up as required is an error, never a silent success.
+///
+/// [`DirBuilderExt::mode`]: std::os::unix::fs::DirBuilderExt::mode
+pub(crate) async fn create_dir_with_permissions(path: &Path, mode: u32) -> Result<()> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || create_dir_with_permissions_blocking(&path, mode))
+        .await
+        .map_err(|error| {
+            Error::Io(std::io::Error::other(format!(
+                "credential directory task failed: {error}"
+            )))
+        })?
+}
 
-    // Set permissions on Unix-like systems
+/// [`create_dir_with_permissions`] for code already running on a blocking
+/// thread.
+pub(crate) fn create_dir_with_permissions_blocking(path: &Path, mode: u32) -> Result<()> {
     #[cfg(unix)]
     {
-        let metadata = async_fs::metadata(path).await?;
-        let mut permissions = metadata.permissions();
-        permissions.set_mode(mode);
-        async_fs::set_permissions(path, permissions).await?;
+        // SAFETY: `geteuid(2)` has no preconditions and cannot fail.
+        let euid = unsafe { libc::geteuid() };
+        secure_private_dir(path, mode, euid)
     }
 
-    // On Windows and other platforms, we can't set Unix-style permissions
-    // The OS will use default permissions, and validation will catch issues
+    // Windows has no Unix modes to set; its ACLs are not managed here, and
+    // `validate_permissions` says so.
     #[cfg(not(unix))]
     {
-        // For now, just ensure the directory was created successfully
-        // Windows permission handling would need more complex ACL management
-        if !path.exists() {
-            return Err(Error::Io(std::io::Error::other(
-                "Failed to create directory on non-Unix platform",
-            )));
+        let _ = mode;
+        match fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+                Err(Error::PermissionDenied(path.to_path_buf()))
+            }
+            Ok(_) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir_all(path)?;
+                match fs::symlink_metadata(path) {
+                    Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+                        Err(Error::PermissionDenied(path.to_path_buf()))
+                    }
+                    Ok(_) => Ok(()),
+                    Err(error) => Err(Error::Io(error)),
+                }
+            }
+            Err(error) => Err(Error::Io(error)),
         }
     }
+}
 
+/// [`create_dir_with_permissions`] on unix, for a directory that must belong
+/// to `owner` (the effective uid in production; a test names another uid to
+/// stand for a directory someone else owns).
+///
+/// Every check reads the entry itself (`lstat(2)`), never what a symbolic link
+/// at `path` points to. The `chmod(2)` in between can only narrow a mode, so a
+/// directory swapped for a link between the check and the change can at worst
+/// lose access for others to a file of this user's own, and the check after the
+/// change then refuses it.
+#[cfg(unix)]
+fn secure_private_dir(path: &Path, mode: u32, owner: u32) -> Result<()> {
+    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
+
+    let created = match fs::symlink_metadata(path) {
+        Ok(_) => false,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+                fs::DirBuilder::new().recursive(true).mode(mode).create(parent)?;
+            }
+            match fs::DirBuilder::new().mode(mode).create(path) {
+                Ok(()) => true,
+                // Another writer created it meanwhile: an existing directory.
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => false,
+                Err(error) => return Err(Error::Io(error)),
+            }
+        }
+        Err(error) => return Err(Error::Io(error)),
+    };
+
+    let checked = check_private_dir_entry(path, owner)?;
+    let permissions = checked.mode() & 0o777;
+    // Verify the creation: `mkdir(2)` applies `mode` narrowed by the umask, so
+    // a directory this call made with a permission bit beyond `mode` did not
+    // get it, and was open to others from its first instant (anyone could
+    // have created entries in it). It is not tightened into use: it is
+    // removed while still empty, and refused.
+    if created && permissions & !mode != 0 {
+        let _ = fs::remove_dir(path);
+        return Err(Error::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "credential directory {} was created with mode {permissions:o} instead of \
+                 {mode:o}; refusing to use it",
+                path.display()
+            ),
+        )));
+    }
+    // An existing directory of this user's, or a new one whose owner bits
+    // the umask narrowed (or that inherited a parent's set-group-ID bit):
+    // set exactly `mode`.
+    if checked.mode() & 0o7777 == mode {
+        return Ok(());
+    }
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+    let secured = check_private_dir_entry(path, owner)?;
+    if secured.mode() & 0o7777 != mode {
+        return Err(Error::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "credential directory {} has mode {:o} after it was set to {mode:o}",
+                path.display(),
+                secured.mode() & 0o7777
+            ),
+        )));
+    }
     Ok(())
+}
+
+/// `lstat(2)` of `path`, required to be a real directory (not a symbolic
+/// link) that `owner` owns.
+#[cfg(unix)]
+fn check_private_dir_entry(path: &Path, owner: u32) -> Result<fs::Metadata> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(Error::PermissionDenied(path.to_path_buf()));
+    }
+    if metadata.uid() != owner {
+        return Err(Error::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing to use credential directory {}: it belongs to uid {}, not to this \
+                 user (uid {owner}), so it cannot be made owner-only (0700); change its owner \
+                 or point `credentials.storage-path` at a directory of your own",
+                path.display(),
+                metadata.uid()
+            ),
+        )));
+    }
+    Ok(metadata)
 }
 
 /// Load the account registry from disk
@@ -437,16 +559,8 @@ async fn stage_and_publish_registry(
     accounts_file: &Path,
     content: &[u8],
 ) -> Result<()> {
+    // Staged with mode 0600, set on the file's own handle before any content.
     write_private_temp_file(temp_file, content).await?;
-
-    // Set permissions on the temp file (0600)
-    #[cfg(unix)]
-    {
-        let metadata = async_fs::metadata(temp_file).await?;
-        let mut permissions = metadata.permissions();
-        permissions.set_mode(0o600);
-        async_fs::set_permissions(temp_file, permissions).await?;
-    }
 
     // Atomic rename
     async_fs::rename(temp_file, accounts_file).await?;
@@ -845,6 +959,14 @@ fn reject_unsafe_existing_file(path: &Path) -> Result<()> {
     }
 }
 
+/// Create `path` (which must not exist) with mode `0600` and write `data` to
+/// it, synced: the staging file of an atomic replace.
+///
+/// `open(2)` creates the file with `0600` narrowed by the umask, never wider,
+/// and the mode is then set to exactly `0600` on the open handle (`fchmod(2)`)
+/// before a byte is written, so a restrictive umask cannot leave the owner
+/// without write access either. The file is never reachable through any other
+/// mode, and a rename publishes it with this one.
 pub(crate) async fn write_private_temp_file(path: &Path, data: &[u8]) -> Result<()> {
     let mut options = async_fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -853,6 +975,12 @@ pub(crate) async fn write_private_temp_file(path: &Path, data: &[u8]) -> Result<
         options.mode(0o600).custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
     }
     let mut file = options.open(path).await?;
+
+    #[cfg(unix)]
+    if let Err(e) = file.set_permissions(fs::Permissions::from_mode(0o600)).await {
+        let _ = async_fs::remove_file(path).await;
+        return Err(Error::Io(e));
+    }
 
     if let Err(e) = file.write_all(data).await {
         let _ = async_fs::remove_file(path).await;
@@ -1438,5 +1566,93 @@ mod tests {
         }
 
         log.append("absent registry loads empty; present-but-unreadable registries fail loudly");
+    }
+
+    /// A credential directory another user owns is refused with an error that
+    /// says whose it is, and is left exactly as it was: this user cannot make
+    /// it owner-only, and its owner could open it again at any time
+    /// (audit-mgr #638). The same directory, as its owner sees it, is
+    /// tightened to 0700.
+    ///
+    /// The other user is a uid other than the directory's owner, passed for
+    /// the effective uid production code reads: a real directory of another
+    /// user's cannot be made without privileges.
+    #[cfg(unix)]
+    #[test]
+    fn a_credential_directory_another_user_owns_is_refused_and_left_untouched() {
+        use crate::umask_test::mode_of;
+        use std::os::unix::fs::MetadataExt as _;
+
+        let log = TestLog::new("private_dir_of_another_user_refused");
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path().join("credentials");
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let owner = fs::symlink_metadata(&dir).unwrap().uid();
+        let other_user = owner.wrapping_add(1);
+
+        let error = secure_private_dir(&dir, 0o700, other_user)
+            .expect_err("a directory of another user's must be refused");
+        log.append(format!("refusal: {error}"));
+        match &error {
+            Error::Io(io) => {
+                assert_eq!(io.kind(), std::io::ErrorKind::PermissionDenied, "{error}");
+                let message = io.to_string();
+                assert!(
+                    message.contains(&format!("belongs to uid {owner}")),
+                    "{message}"
+                );
+                assert!(
+                    message.contains(&format!("(uid {other_user})")),
+                    "{message}"
+                );
+            }
+            other => panic!("expected a permission refusal, got {other:?}"),
+        }
+        assert_eq!(error.public_classification(), "permission denied");
+        assert_eq!(
+            mode_of(&dir),
+            0o755,
+            "a refused directory must be left untouched"
+        );
+
+        secure_private_dir(&dir, 0o700, owner).unwrap();
+        assert_eq!(
+            mode_of(&dir),
+            0o700,
+            "the owner's own directory is tightened"
+        );
+    }
+
+    /// A symbolic link or a file where a credential directory belongs is
+    /// refused, and the link is not followed: the directory it points to keeps
+    /// its mode.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_or_a_file_in_place_of_a_credential_directory_is_refused() {
+        use crate::umask_test::mode_of;
+        use std::os::unix::fs::MetadataExt as _;
+
+        let log = TestLog::new("private_dir_link_or_file_refused");
+        let scratch = tempfile::tempdir().unwrap();
+        let target = scratch.path().join("elsewhere");
+        fs::create_dir(&target).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+        let owner = fs::symlink_metadata(&target).unwrap().uid();
+        let link = scratch.path().join("credentials-link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let file = scratch.path().join("credentials-file");
+        fs::write(&file, b"").unwrap();
+
+        for path in [&link, &file] {
+            let outcome = secure_private_dir(path, 0o700, owner);
+            log.append(format!("{}: {outcome:?}", path.display()));
+            assert!(
+                matches!(&outcome, Err(Error::PermissionDenied(refused)) if refused == path),
+                "{}: {outcome:?}",
+                path.display()
+            );
+        }
+        assert_eq!(mode_of(&target), 0o755, "the link must not be followed");
     }
 }

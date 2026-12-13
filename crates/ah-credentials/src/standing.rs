@@ -351,10 +351,13 @@ pub async fn append_standing_event(
     let path = account_events_path(config)?;
     let mut line = serde_json::to_vec(event)?;
     line.push(b'\n');
-    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+    tokio::task::spawn_blocking(move || -> Result<()> {
         use std::io::Write as _;
+        // The log lives in the credentials directory itself, which this can
+        // be the first to create: owner-only, like every credential directory
+        // (`create_dir_with_permissions`; audit-mgr #638).
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+            crate::storage::create_dir_with_permissions_blocking(parent, 0o700)?;
         }
         let mut options = std::fs::OpenOptions::new();
         options.create(true).append(true);
@@ -363,11 +366,11 @@ pub async fn append_standing_event(
             use std::os::unix::fs::OpenOptionsExt as _;
             options.mode(0o600);
         }
-        options.open(&path)?.write_all(&line)
+        options.open(&path)?.write_all(&line)?;
+        Ok(())
     })
     .await
     .map_err(|error| Error::Config(format!("append to the account event log: {error}")))?
-    .map_err(Error::from)
 }
 
 /// How recent an automatic read must be for `ah accounts enable` to refuse
@@ -915,5 +918,53 @@ mod tests {
         assert!(!apply_vault_standing(&mut account, Some(&suspended)));
         assert!(!apply_vault_standing(&mut account, None));
         assert_eq!(account.standing.as_ref(), Some(&suspended));
+    }
+
+    /// The account event log lives in the credentials directory itself, so an
+    /// event can be the first write into a store that does not exist yet. The
+    /// directory it creates is owner-only even under the most permissive
+    /// umask, where a default-mode `create_dir_all` left it 0777 (audit-mgr
+    /// #638), and the log is 0600.
+    #[cfg(unix)]
+    #[test]
+    fn the_first_event_creates_an_owner_only_credentials_dir_under_a_permissive_umask() {
+        let log = TestLog::new("standing_event_log_creates_private_dir");
+        crate::umask_test::run_under_umask(
+            &log,
+            "standing::tests::the_first_event_creates_an_owner_only_credentials_dir_under_a_permissive_umask",
+            crate::umask_test::PERMISSIVE,
+            || {
+                use crate::umask_test::mode_of;
+                use std::os::unix::fs::PermissionsExt as _;
+
+                let home = tempfile::tempdir().unwrap();
+                std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o700))
+                    .unwrap();
+                let config = CredentialsConfig {
+                    ah_home_override: Some(home.path().to_path_buf()),
+                    ..CredentialsConfig::default()
+                };
+                let event = StandingChangedEvent {
+                    event: STANDING_CHANGED_EVENT.to_string(),
+                    account: "codex:work".to_string(),
+                    from: StandingState::Active,
+                    to: StandingState::Disabled,
+                    source: Some(StandingSource::Operator),
+                    actor: "device/user".to_string(),
+                    at: 0,
+                };
+                let runtime =
+                    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+                runtime.block_on(append_standing_event(&config, &event)).unwrap();
+
+                let dir_mode = mode_of(&config.storage_dir().unwrap());
+                let log_mode = mode_of(&account_events_path(&config).unwrap());
+                log.append(format!(
+                    "credentials directory {dir_mode:o}, event log {log_mode:o}"
+                ));
+                assert_eq!(dir_mode, 0o700, "the credentials directory is {dir_mode:o}");
+                assert_eq!(log_mode, 0o600, "the event log is {log_mode:o}");
+            },
+        );
     }
 }

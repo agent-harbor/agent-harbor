@@ -42,7 +42,9 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::config::CredentialsConfig;
-use crate::storage::{atomic_write_private_file, credential_file_path};
+use crate::storage::{
+    atomic_write_private_file, create_dir_with_permissions, credential_file_path,
+};
 use crate::types::{AgentSoftware, HolderRecord};
 
 use super::entry::HolderCustody;
@@ -153,8 +155,11 @@ async fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> crate::Result<O
 }
 
 async fn write_json<T: Serialize>(path: &Path, value: &T) -> crate::Result<()> {
+    // `keys/<name>/`, and the credentials directories above it when they are
+    // missing: owner-only, like every credential directory, since their
+    // listing names the accounts (`create_dir_with_permissions`; audit-mgr #638).
     if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent).await?;
+        create_dir_with_permissions(parent, 0o700).await?;
     }
     atomic_write_private_file(path, &serde_json::to_vec(value)?).await
 }
@@ -600,5 +605,54 @@ mod tests {
         assert!(journaled_accounts(&config).is_empty());
         // Removing again is not an error.
         remove_intake_journal(&config, "solo", AgentSoftware::Grok).await.unwrap();
+    }
+
+    /// A journal can be the first write into a store that does not exist yet:
+    /// the credentials directory, `keys/` and `keys/<name>/` it creates are
+    /// owner-only even under the most permissive umask, where a default-mode
+    /// `create_dir_all` left them 0777 (audit-mgr #638: their listing names
+    /// the accounts).
+    #[cfg(unix)]
+    #[test]
+    fn a_journal_creates_owner_only_key_directories_under_a_permissive_umask() {
+        let log = TestLog::new("vault_handover_journal_creates_private_dirs");
+        crate::umask_test::run_under_umask(
+            &log,
+            "vault_account::handover::tests::a_journal_creates_owner_only_key_directories_under_a_permissive_umask",
+            crate::umask_test::PERMISSIVE,
+            || {
+                use crate::umask_test::mode_of;
+                use std::os::unix::fs::PermissionsExt as _;
+
+                let scratch = tempfile::tempdir().unwrap();
+                std::fs::set_permissions(scratch.path(), std::fs::Permissions::from_mode(0o700))
+                    .unwrap();
+                let storage_dir = scratch.path().join("credentials");
+                let config = CredentialsConfig {
+                    storage_path: Some(storage_dir.clone()),
+                    ..Default::default()
+                };
+                let runtime =
+                    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+                runtime
+                    .block_on(write_handover_journal(
+                        &config,
+                        "work-a",
+                        AgentSoftware::Codex,
+                        &journal(HandoverStep::Started),
+                    ))
+                    .unwrap();
+
+                let journal_path =
+                    handover_journal_path(&config, "work-a", AgentSoftware::Codex).unwrap();
+                let key_dir = journal_path.parent().unwrap().to_path_buf();
+                for dir in [storage_dir.clone(), storage_dir.join("keys"), key_dir] {
+                    let mode = mode_of(&dir);
+                    log.append(format!("{}: {mode:o}", dir.display()));
+                    assert_eq!(mode, 0o700, "{} is {mode:o}", dir.display());
+                }
+                assert_eq!(mode_of(&journal_path), 0o600);
+            },
+        );
     }
 }

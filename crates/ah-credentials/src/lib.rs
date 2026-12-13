@@ -110,6 +110,9 @@ pub mod switch_strategy;
 pub mod traffic_redaction;
 pub mod two_factor;
 pub mod types;
+// Test support: a test body under a chosen umask, in a child process.
+#[cfg(all(test, unix))]
+mod umask_test;
 pub mod unspent_loss;
 pub mod validation;
 pub mod vault_account;
