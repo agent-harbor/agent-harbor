@@ -697,6 +697,184 @@ async fn email_dkim_detailed_body_structure_survives_relaxed_canonicalization() 
     assert!(!verdict.body_structure_signed);
 }
 
+/// Only the *body* is canonicalized when checking that the text reads the
+/// same: a header field folded onto a line of only whitespace (the obsolete
+/// folding of RFC 5322 §4.2) — which the `relaxed` body canonicalization
+/// would turn into the empty line ending the header section — is not part of
+/// the body, so the body structure of a message carrying one is still signed.
+/// Without the field it is signed too (positive control).
+///
+/// Falsifying mutations (`dkim.rs`): in
+/// `body_reading_survives_relaxed_canonicalization`, the header/body
+/// separator searched with `!=` (the body taken to start four bytes into the
+/// message) or the body start computed as `separator - 4` — each
+/// canonicalizes the folded field into a blank line, so the text reads
+/// differently and the body structure is reported unsigned.
+#[tokio::test]
+async fn email_dkim_detailed_body_structure_is_judged_on_the_body_alone() {
+    let detailed = |raw: Vec<u8>| async move {
+        verify_dkim_detailed_with_resolver(&raw, TEST_SENDER, fixture_resolver()).await
+    };
+    let signed = build_signed_email_over("hello, world", &STRUCTURE_SIGNED_HEADERS);
+    let verdict = detailed(signed.clone()).await;
+    assert_eq!(verdict.result, DkimResult::Pass);
+    assert!(verdict.body_structure_signed);
+
+    // `X-Note: folded`, then a line holding one space, as the last field.
+    let folded = with_field_appended(&signed, "X-Note: folded\r\n ");
+    assert_eq!(
+        first_body_line(&folded).as_deref(),
+        Some("hello, world"),
+        "the folded field is read as a header field"
+    );
+    let verdict = detailed(folded).await;
+    assert_eq!(verdict.result, DkimResult::Pass);
+    assert!(
+        verdict.body_structure_signed,
+        "header whitespace is not body whitespace"
+    );
+}
+
+/// The `relaxed` body canonicalization drops a space before a CRLF, not
+/// before a bare LF (RFC 6376 §3.4.4 knows only CRLF line ends): a body line
+/// ending in a bare LF reads the same canonicalized, so its structure is
+/// signed.
+///
+/// Falsifying mutation (`dkim.rs`): `relaxed_body_whitespace` taking a byte
+/// followed by LF for a line end (`&&` as `||`) — the space before the `5`
+/// of `meet at 5` is dropped, the text reads `meet at5`, and the body
+/// structure is reported unsigned.
+#[tokio::test]
+async fn email_dkim_detailed_body_structure_keeps_a_space_before_a_bare_lf() {
+    let signed = build_signed_email_over("meet at 5\nbye", &STRUCTURE_SIGNED_HEADERS);
+    let verdict =
+        verify_dkim_detailed_with_resolver(&signed, TEST_SENDER, fixture_resolver()).await;
+    assert_eq!(verdict.result, DkimResult::Pass);
+    assert!(verdict.body_structure_signed);
+}
+
+/// `raw_email` (CRLF line endings, each field of `signed_headers` present
+/// once and written `Name: value`) with a `DKIM-Signature` of `TEST_DOMAIN`
+/// prepended whose body-length tag covers only the first `body_length` bytes
+/// of the body: `c=simple/simple`, `a=rsa-sha256`, the body hash and the
+/// header hash computed as RFC 6376 §3.7 describes and `cfdkim` 0.3 verifies
+/// them (`cfdkim`'s signer cannot write `l=`).
+fn sign_email_body_prefix(raw_email: &str, signed_headers: &[&str], body_length: usize) -> Vec<u8> {
+    use base64::Engine as _;
+    use sha2::Digest as _;
+
+    let base64 = base64::engine::general_purpose::STANDARD;
+    let (header_section, body) =
+        raw_email.split_once("\r\n\r\n").expect("a header section and a body");
+    // `simple` body canonicalization (RFC 6376 §3.4.3): the fixture bodies end
+    // in one CRLF, which it keeps; `l=` counts canonical bytes.
+    assert!(body.ends_with("\r\n") && !body.ends_with("\r\n\r\n"));
+    let body_hash = sha2::Sha256::digest(&body.as_bytes()[..body_length]);
+
+    let tags = format!(
+        "v=1; a=rsa-sha256; c=simple/simple; d={TEST_DOMAIN}; s={TEST_SELECTOR}; \
+         l={body_length}; h={}; bh={}; b=",
+        signed_headers.join(":"),
+        base64.encode(body_hash),
+    );
+    // `simple` header canonicalization: each signed field as written, then
+    // the signature field with an empty `b=` and no CRLF (RFC 6376 §3.7).
+    let mut signed = Vec::new();
+    for name in signed_headers {
+        let field = header_section
+            .split("\r\n")
+            .find(|line| {
+                line.split_once(':')
+                    .is_some_and(|(field_name, _)| field_name.eq_ignore_ascii_case(name))
+            })
+            .expect("each signed field is present");
+        signed.extend_from_slice(field.as_bytes());
+        signed.extend_from_slice(b"\r\n");
+    }
+    signed.extend_from_slice(format!("DKIM-Signature: {tags}").as_bytes());
+
+    let private_key = rsa::RsaPrivateKey::from_pkcs8_pem(TEST_DKIM_PRIVATE_KEY_PEM)
+        .expect("parse test PKCS#8 private key");
+    let signature = private_key
+        .sign(
+            rsa::Pkcs1v15Sign::new::<sha2::Sha256>(),
+            &sha2::Sha256::digest(&signed),
+        )
+        .expect("sign the header hash");
+
+    let mut out = format!("DKIM-Signature: {tags}{}\r\n", base64.encode(signature)).into_bytes();
+    out.extend_from_slice(raw_email.as_bytes());
+    out
+}
+
+/// A signature whose body-length tag covers only a prefix of the body does
+/// not make the chat-channel verdict a `Pass`, though it verifies: the text
+/// below the prefix — here a line a relay appended — is not covered by it.
+/// The inbound-mail authenticator, given the same message, authenticates it
+/// (the signature verifies: positive control) without vouching for its
+/// domain.
+///
+/// Falsifying mutation (`dkim.rs`): `verdict_of_parsed`'s `l=` guard
+/// replaced with `false` — the length-limited signature is a `Pass`.
+#[tokio::test]
+async fn email_dkim_verify_fails_a_body_length_limited_signature() {
+    let message = format!(
+        "From: Alice <alice@{TEST_DOMAIN}>\r\n\
+         To: Bot <bot@acme.com>\r\n\
+         Subject: Test\r\n\
+         Message-ID: <limited-1@{TEST_DOMAIN}>\r\n\
+         Date: Fri, 11 Jul 2003 21:00:37 -0700\r\n\
+         \r\n\
+         hello, world\r\n\
+         appended by a relay\r\n"
+    );
+    let limited = sign_email_body_prefix(
+        &message,
+        &["from", "to", "subject", "date", "message-id"],
+        14,
+    );
+    assert_eq!(
+        verify_dkim_with_resolver(&limited, TEST_SENDER, fixture_resolver()).await,
+        DkimResult::Fail
+    );
+    let authentication = super::authentication::InboundMailAuthenticator::new(fixture_resolver())
+        .authenticate(&limited)
+        .await
+        .expect("no transient failure");
+    assert!(authentication.body_length_limited(), "{authentication:?}");
+    assert_eq!(authentication.authenticated_domain(), None);
+}
+
+/// A published key record `cfdkim` cannot use — a `p=` that is not base64,
+/// or base64 of something that is not an RSA public key — is a permanent
+/// `Fail`, not a `TempError` the receiving paths would retry: `cfdkim`
+/// reports it as `KeyUnavailable`, as it does a transient DNS failure, but
+/// retrying cannot change it (RFC 6376 §6.1.2 PERMFAIL). A revoked key (an
+/// empty `p=`, RFC 6376 §3.6.1) is a `Fail` too.
+///
+/// Falsifying mutations (`dkim.rs`): `is_unusable_key_record` returning
+/// `false`, or `verify_signatures_for_domain`'s guard on it replaced with
+/// `true` — the undecodable records are a `TempError`.
+#[tokio::test]
+async fn email_dkim_verify_fails_on_an_unusable_key_record() {
+    let raw = build_signed_email("hello, world");
+    for record in [
+        "v=DKIM1; k=rsa; p=not*base64",
+        "v=DKIM1; k=rsa; p=AAAA",
+        "v=DKIM1; k=rsa; p=",
+    ] {
+        let resolver = Arc::new(StaticDkimResolver::new().with_record(
+            format!("{TEST_SELECTOR}._domainkey.{TEST_DOMAIN}"),
+            vec![record.to_string()],
+        ));
+        assert_eq!(
+            verify_dkim_with_resolver(&raw, TEST_SENDER, resolver).await,
+            DkimResult::Fail,
+            "{record}"
+        );
+    }
+}
+
 /// `raw` with `fields` (header lines without their CRLF) put above its first
 /// `To:` field.
 fn with_fields_above_the_to(raw: &[u8], fields: &[&str]) -> Vec<u8> {
