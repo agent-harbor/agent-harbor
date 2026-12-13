@@ -166,18 +166,31 @@ pub mod meter {
         PEAK.with(Cell::get) - start
     }
 
-    /// The bytes this thread has read so far (`rchar` of
-    /// `/proc/thread-self/io`, which counts what `read(2)` and its kin
-    /// returned to this thread;
-    /// <https://www.kernel.org/doc/html/latest/filesystems/proc.html>).
+    /// The bytes this thread has read so far (see [`read_bytes`]).
     #[cfg(target_os = "linux")]
     pub fn thread_read_bytes() -> u64 {
-        let io = std::fs::read_to_string("/proc/thread-self/io")
-            .expect("read /proc/thread-self/io (task I/O accounting)");
-        io.lines()
+        read_bytes(std::path::Path::new("/proc/thread-self/io"))
+    }
+
+    /// The `io` file of this thread under `/proc`, by a name other threads
+    /// can read too (`/proc/thread-self` names the reading thread).
+    #[cfg(target_os = "linux")]
+    pub fn thread_io() -> std::path::PathBuf {
+        let task = std::fs::read_link("/proc/thread-self").expect("read /proc/thread-self");
+        std::path::Path::new("/proc").join(task).join("io")
+    }
+
+    /// The bytes the thread of the `io` file at `io` has read so far: its
+    /// `rchar`, which counts what `read(2)` and its kin returned to it
+    /// (<https://www.kernel.org/doc/html/latest/filesystems/proc.html>).
+    #[cfg(target_os = "linux")]
+    pub fn read_bytes(io: &std::path::Path) -> u64 {
+        let text = std::fs::read_to_string(io)
+            .unwrap_or_else(|error| panic!("read {} (task I/O accounting): {error}", io.display()));
+        text.lines()
             .find_map(|line| line.strip_prefix("rchar:"))
             .and_then(|count| count.trim().parse().ok())
-            .expect("an rchar line in /proc/thread-self/io")
+            .unwrap_or_else(|| panic!("an rchar line in {}", io.display()))
     }
 
     /// What `work` cost this thread: its result, the bytes it read from

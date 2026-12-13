@@ -302,8 +302,10 @@ fn a_huge_attachment_is_read_only_up_to_its_bound() {
 /// is not left blocked on that write while the daemon waits for the page,
 /// which would hang the sync until the helper's timeout. A failing helper
 /// that does the same ends in an error that keeps the start of its error
-/// output, bounded.
-#[tokio::test]
+/// output, and only that start is held: the daemon never holds near the
+/// 1 MiB at once. The runtime is a current-thread one, so the meter, which
+/// counts this thread's allocations, sees the pipes' reads.
+#[tokio::test(flavor = "current_thread")]
 async fn a_helper_that_fills_its_error_output_first_does_not_hang() {
     let dir = tempfile::tempdir().expect("tempdir");
     let db = chat_db(dir.path());
@@ -332,15 +334,24 @@ async fn a_helper_that_fills_its_error_output_first_does_not_hang() {
 
     let adapter =
         AppleMessagesAdapter::new(helper(format!("{noisy}; exit 3")), db, "fixture-phone");
-    let error = tokio::time::timeout(patience, adapter.page(None))
-        .await
-        .expect("the failure arrives while the helper writes its error output")
-        .expect_err("a failing helper");
-    let message = error.to_string();
-    assert!(message.contains("heron error line"), "{message}");
-    assert!(
-        message.len() < 8 * 1024,
-        "the error output kept is bounded: {} bytes",
-        message.len()
-    );
+    // Twice: the first error builds the errors' one-time state (the secret
+    // detectors' compiled patterns), so only the second shows what reading
+    // the error output holds.
+    for round in 0..2 {
+        let held_before = meter::reset_peak();
+        let error = tokio::time::timeout(patience, adapter.page(None))
+            .await
+            .expect("the failure arrives while the helper writes its error output")
+            .expect_err("a failing helper");
+        let held = meter::peak_since(held_before);
+        let message = error.to_string();
+        assert!(message.contains("heron error line"), "{message}");
+        // The page's read buffer (64 KiB) and the error output kept
+        // (`MAX_HELPER_ERRORS`, 4 KiB) are all it needs.
+        assert!(
+            round == 0 || held < 512 * 1024,
+            "{held} bytes held at once while the helper's error output was read: \
+             more than its start was kept"
+        );
+    }
 }

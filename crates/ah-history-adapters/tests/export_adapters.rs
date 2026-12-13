@@ -615,48 +615,69 @@ fn the_entry_bound_counts_the_whole_export() {
     assert_eq!(export.conversations.len(), 2, "both chats");
 }
 
-/// An export file is bounded by its read, not by a size checked before it:
-/// a chat file that grows past `MAX_EXPORT_FILE_BYTES` after the parse has
-/// checked its length, while the parse reads it, is refused, and nothing
-/// past the bound is read (Linux) or kept. A writer grows the 256 MiB sparse
-/// file while it is read: first a line far past the bound, then one just
-/// under it.
+/// One parse of a chat file that a writer grows past `MAX_EXPORT_FILE_BYTES`
+/// while it is parsed, checked: nothing past the bound is read (Linux) or
+/// kept. The writer grows the 128 MiB sparse file with a line far past the
+/// bound and then one just under it, as soon as the parse (this thread) has
+/// read 1 MiB more (Linux; only the chat file's read reaches that, so its
+/// length was checked by then and most of it is still to read), or once
+/// 2 ms have passed (everywhere; it lands inside a read that takes the whole
+/// file in one call). Whether the parse refused the file as one that grew
+/// while it was read: `false` when the writer came before the length was
+/// checked or after the read.
 #[cfg(unix)]
-#[test]
-fn an_export_file_that_grows_after_its_size_check_is_not_read_past_the_bound() {
+fn parse_while_it_grows() -> bool {
     use ah_history_adapters::exports::MAX_EXPORT_FILE_BYTES;
     use std::os::unix::fs::FileExt as _;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
     let dir = tempfile::tempdir().expect("tempdir");
     let chat = dir.path().join("WhatsApp Chat with Fixture Bea.txt");
-    // Large enough that reading it takes far longer than the writer waits.
     sparse(
         &chat,
         b"20/10/2026, 08:00 - Fixture Bea: the heron landed\n",
-        256 * MIB,
+        128 * MIB,
     );
     let grower = std::fs::OpenOptions::new().write(true).open(&chat).expect("open");
-    let (go, ready) = std::sync::mpsc::channel::<()>();
-    let writer = std::thread::spawn(move || {
-        ready.recv().expect("go");
-        std::thread::sleep(std::time::Duration::from_millis(2));
-        // Past the bound first: from then on the file is too large, however
-        // far the parse has read.
-        grower
-            .write_all_at(
-                b"\n20/10/2026, 08:05 - Fixture Bea: past the bound\n",
-                MAX_EXPORT_FILE_BYTES + 64 * MIB,
-            )
-            .expect("grow past the bound");
-        grower
-            .write_all_at(
-                b"\n20/10/2026, 08:04 - Fixture Bea: within the bound\n",
-                MAX_EXPORT_FILE_BYTES - MIB,
-            )
-            .expect("grow under the bound");
-    });
-    go.send(()).expect("go");
-    let (parsed, read, _) =
+    let parsed = Arc::new(AtomicBool::new(false));
+    let start = Instant::now();
+    #[cfg(target_os = "linux")]
+    let (reader, from) = (meter::thread_io(), meter::thread_read_bytes());
+    let due = move || {
+        #[cfg(target_os = "linux")]
+        let read_enough = meter::read_bytes(&reader) >= from + MIB;
+        #[cfg(not(target_os = "linux"))]
+        let read_enough = false;
+        read_enough || start.elapsed() >= Duration::from_millis(2)
+    };
+    let writer = {
+        let parsed = Arc::clone(&parsed);
+        std::thread::spawn(move || {
+            // Spinning, to land as early as it can; a parse that ended
+            // first ends the wait.
+            while !due() && !parsed.load(Ordering::Acquire) {
+                std::hint::spin_loop();
+            }
+            // Past the bound first: from then on the file is too large,
+            // however far the parse has read.
+            grower
+                .write_all_at(
+                    b"\n20/10/2026, 08:05 - Fixture Bea: past the bound\n",
+                    MAX_EXPORT_FILE_BYTES + 64 * MIB,
+                )
+                .expect("grow past the bound");
+            grower
+                .write_all_at(
+                    b"\n20/10/2026, 08:04 - Fixture Bea: within the bound\n",
+                    MAX_EXPORT_FILE_BYTES - MIB,
+                )
+                .expect("grow under the bound");
+        })
+    };
+    let (outcome, read, _) =
         meter::measure(|| WhatsappExport.parse(&chat, &account("whatsapp"), &[]));
+    parsed.store(true, Ordering::Release);
     writer.join().expect("writer");
     if let Some(read) = read {
         assert!(
@@ -664,13 +685,17 @@ fn an_export_file_that_grows_after_its_size_check_is_not_read_past_the_bound() {
             "{read} bytes read; at most the bound and one byte of the chat file"
         );
     }
-    match parsed {
-        // The usual case: the file grew past the bound while it was read.
-        Err(error) => assert!(
-            matches!(error, AdapterError::Io { .. })
-                && error.to_string().contains("is larger than"),
-            "{error}"
-        ),
+    match outcome {
+        Err(error) => {
+            let text = error.to_string();
+            let grew = text.contains("while it was read");
+            assert!(
+                matches!(error, AdapterError::Io { .. })
+                    && (grew || text.contains("is larger than")),
+                "{text}"
+            );
+            grew
+        }
         // The writer came after the read: only what the file held then.
         Ok(export) => {
             let kept = serde_json::to_string(&export.conversations).expect("json");
@@ -678,6 +703,26 @@ fn an_export_file_that_grows_after_its_size_check_is_not_read_past_the_bound() {
                 !kept.contains("past the bound") && !kept.contains("within the bound"),
                 "the chat file was read past the length it had when it was checked"
             );
+            false
         }
     }
+}
+
+/// An export file is bounded by its read, not by a size checked before it:
+/// a chat file that grows past `MAX_EXPORT_FILE_BYTES` after the parse has
+/// checked its length, while the parse reads it, is refused, and nothing
+/// past the bound is read (Linux) or kept ([`parse_while_it_grows`]). The
+/// writer can still be scheduled too late, so on Linux the parse is tried up
+/// to five times, stopping at the first that saw the growth (each reads
+/// about 512 MiB), and one must; elsewhere one parse, whichever way the race
+/// went.
+#[cfg(unix)]
+#[test]
+fn an_export_file_that_grows_after_its_size_check_is_not_read_past_the_bound() {
+    let attempts = if cfg!(target_os = "linux") { 5 } else { 1 };
+    let grew = (0..attempts).any(|_| parse_while_it_grows());
+    assert!(
+        grew || !cfg!(target_os = "linux"),
+        "in {attempts} parses the chat file never grew while it was read: the writer came too late each time"
+    );
 }

@@ -139,7 +139,9 @@ fn open_export_file(
 /// refuses a file already too large, since the file can grow between that
 /// check and the read (it is the export's, and whoever wrote it may still be
 /// writing). One byte more than the bound is read at most, and its arrival
-/// refuses the file, so nothing past the bound is ever read or kept.
+/// refuses the file, so nothing past the bound is ever read or kept. The two
+/// refusals say which check refused: a file already too large "is larger
+/// than" the bound, one that grew past it "grew past" it "while it was read".
 ///
 /// # Errors
 ///
@@ -151,20 +153,21 @@ pub fn read_export_file(
     path: &Path,
 ) -> Result<Vec<u8>, AdapterError> {
     let io = |detail: String| AdapterError::Io { platform, detail };
-    let too_large = || {
-        io(format!(
-            "{} is larger than {MAX_EXPORT_FILE_BYTES} bytes",
-            path.display()
-        ))
-    };
     let (file, length) = open_export_file(platform, root, path)?;
     if length > MAX_EXPORT_FILE_BYTES {
-        return Err(too_large());
+        return Err(io(format!(
+            "{} is larger than {MAX_EXPORT_FILE_BYTES} bytes",
+            path.display()
+        )));
     }
     let bytes = read_prefix(file, MAX_EXPORT_FILE_BYTES + 1, length)
         .map_err(|error| io(format!("{}: {error}", path.display())))?;
     if bytes.len() as u64 > MAX_EXPORT_FILE_BYTES {
-        return Err(too_large());
+        // It was within the bound when it was opened.
+        return Err(io(format!(
+            "{} grew past {MAX_EXPORT_FILE_BYTES} bytes while it was read",
+            path.display()
+        )));
     }
     Ok(bytes)
 }
