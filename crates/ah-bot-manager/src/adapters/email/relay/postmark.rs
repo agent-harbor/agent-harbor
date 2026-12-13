@@ -350,6 +350,42 @@ mod tests_unit {
         assert!(parse_postmark_json(&payload).is_err());
     }
 
+    /// Without a `RawEmail` field the message is rebuilt from the parsed
+    /// fields, and only when both `From` and `To` are given: a payload
+    /// carrying just one of them is refused, as one carrying neither is,
+    /// rather than rebuilt with an empty `From:` or `To:` header.
+    ///
+    /// Falsifying mutation: `||` -> `&&` in the From/To check of
+    /// `parse_postmark_json` (postmark.rs), under which only a payload
+    /// missing both is refused.
+    #[test]
+    fn postmark_parse_refuses_a_fallback_payload_missing_from_or_to() {
+        let fallback = |from: Option<&str>, to: Option<&str>| {
+            let mut payload = serde_json::json!({ "Subject": "hi", "TextBody": "body" });
+            if let Some(from) = from {
+                payload["From"] = from.into();
+            }
+            if let Some(to) = to {
+                payload["To"] = to.into();
+            }
+            parse_postmark_json(&payload)
+        };
+        fallback(Some("alice@x.com"), Some("bot@y.com")).expect("both given");
+        for (from, to) in [(Some("alice@x.com"), None), (None, Some("bot@y.com"))] {
+            match fallback(from, to) {
+                Err(RelayParseError::MalformedPayload(msg)) => {
+                    assert!(
+                        msg.contains("fallback fields"),
+                        "from {from:?}, to {to:?}: {msg}"
+                    );
+                }
+                other => {
+                    panic!("from {from:?}, to {to:?}: expected MalformedPayload, got {other:?}")
+                }
+            }
+        }
+    }
+
     /// Header-injection regression: a malicious sender supplying a
     /// `Subject` containing `\r\nBcc: ...` (encoded as JSON-escaped
     /// CRLF) must NOT produce a MIME blob carrying the injected `Bcc:`

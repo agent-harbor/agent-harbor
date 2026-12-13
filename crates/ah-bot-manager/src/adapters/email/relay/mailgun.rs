@@ -870,6 +870,44 @@ mod tests_unit {
         assert!(s.contains("the body"));
     }
 
+    /// Without the raw `body-mime` field the message is rebuilt from the
+    /// convenience fields, and only when both a sender (`From`) and a
+    /// recipient (`To`) are given: a payload carrying just one of them is
+    /// refused rather than rebuilt with an empty `From:` or `To:` header.
+    ///
+    /// Falsifying mutation: `||` -> `&&` in the From/To check of
+    /// `parse_mailgun_form` (mailgun.rs), under which only a payload missing
+    /// both is refused.
+    #[test]
+    fn mailgun_parse_refuses_a_fallback_payload_missing_from_or_to() {
+        let fallback = |from: Option<&str>, to: Option<&str>| {
+            let mut parts = HashMap::new();
+            if let Some(from) = from {
+                parts.insert("From".to_string(), from.to_string());
+            }
+            if let Some(to) = to {
+                parts.insert("To".to_string(), to.to_string());
+            }
+            parts.insert("subject".to_string(), "hi".to_string());
+            parts.insert("body-plain".to_string(), "the body".to_string());
+            parse_mailgun_form(&parts)
+        };
+        fallback(Some("alice@x.com"), Some("bot@y.com")).expect("both given");
+        for (from, to) in [(Some("alice@x.com"), None), (None, Some("bot@y.com"))] {
+            match fallback(from, to) {
+                Err(RelayParseError::MalformedPayload(msg)) => {
+                    assert!(
+                        msg.contains("fallback fields"),
+                        "from {from:?}, to {to:?}: {msg}"
+                    );
+                }
+                other => {
+                    panic!("from {from:?}, to {to:?}: expected MalformedPayload, got {other:?}")
+                }
+            }
+        }
+    }
+
     /// Header-injection regression: a malicious sender supplying a
     /// `subject` containing `\r\nBcc: ...` must NOT result in a MIME
     /// blob carrying the injected `Bcc:` header.

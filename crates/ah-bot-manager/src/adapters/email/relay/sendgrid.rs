@@ -263,6 +263,44 @@ mod tests_unit {
         assert!(parse_sendgrid_form(&parts).is_err());
     }
 
+    /// Without the raw `email` field the message is rebuilt from the
+    /// convenience fields, and only when both `from` and `to` are given: a
+    /// payload carrying just one of them is refused, as one carrying neither
+    /// is, rather than rebuilt with an empty `From:` or `To:` header.
+    ///
+    /// Falsifying mutation: `||` -> `&&` in the `from`/`to` check of
+    /// `parse_sendgrid_form` (sendgrid.rs), under which only a payload
+    /// missing both is refused.
+    #[test]
+    fn sendgrid_parse_refuses_a_fallback_payload_missing_from_or_to() {
+        let fallback = |from: Option<&str>, to: Option<&str>| {
+            let mut parts = HashMap::new();
+            if let Some(from) = from {
+                parts.insert("from".to_string(), from.to_string());
+            }
+            if let Some(to) = to {
+                parts.insert("to".to_string(), to.to_string());
+            }
+            parts.insert("subject".to_string(), "hi".to_string());
+            parts.insert("text".to_string(), "body".to_string());
+            parse_sendgrid_form(&parts)
+        };
+        fallback(Some("alice@x.com"), Some("bot@y.com")).expect("both given");
+        for (from, to) in [(Some("alice@x.com"), None), (None, Some("bot@y.com"))] {
+            match fallback(from, to) {
+                Err(RelayParseError::MalformedPayload(msg)) => {
+                    assert!(
+                        msg.contains("fallback fields"),
+                        "from {from:?}, to {to:?}: {msg}"
+                    );
+                }
+                other => {
+                    panic!("from {from:?}, to {to:?}: expected MalformedPayload, got {other:?}")
+                }
+            }
+        }
+    }
+
     /// Header-injection regression: a malicious sender supplying a
     /// `subject` that contains `\r\nBcc: attacker@evil` must NOT
     /// produce a MIME blob carrying the injected `Bcc:` header.
