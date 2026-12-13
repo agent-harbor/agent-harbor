@@ -459,7 +459,6 @@ impl SessionSandbox {
             command: command.argv.clone(),
             working_dir: Some(working_dir),
             env,
-            net_isolation: isolated,
             allow_internet: false,
             ..ProcessConfig::default()
         };

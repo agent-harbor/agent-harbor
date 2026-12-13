@@ -281,7 +281,6 @@ fn run_branch_view(repo: &Path, branch: &Path, script: &str) -> Result<String, S
         working_dir: Some(repo.display().to_string()),
         env: Vec::new(),
         tmpfs_size: None,
-        net_isolation: false,
         allow_internet: true,
         agentharborfs_overlay: Some(AgentHarborFsOverlayConfig {
             fuse_mount_path: branch.display().to_string(),

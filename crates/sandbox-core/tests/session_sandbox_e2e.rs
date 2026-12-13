@@ -1795,7 +1795,6 @@ async fn low_level_launch(
         command: command.iter().map(|s| s.to_string()).collect(),
         working_dir: None,
         env: vec![("PATH".to_string(), host_path())],
-        net_isolation: true,
         ..ProcessConfig::default()
     };
     let uid = nix::unistd::getuid().as_raw();
@@ -2102,7 +2101,6 @@ async fn path_class_launch(
         command,
         working_dir: Some(string(workspace)),
         env: vec![("PATH".to_string(), host_path())],
-        net_isolation: true,
         ..ProcessConfig::default()
     };
     let uid = nix::unistd::getuid().as_raw();

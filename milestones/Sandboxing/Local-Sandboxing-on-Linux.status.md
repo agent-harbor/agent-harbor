@@ -661,7 +661,7 @@ All crates target stable Rust; Linux‑only crates gated behind `cfg(target_os =
 
 - Implementation details:
   - **`NamespaceConfig.net_ns`** (`crates/sandbox-core/src/namespaces/mod.rs`): Added `net_ns: bool` field to enable network namespace isolation via `CLONE_NEWNET`
-  - **`ProcessConfig` networking** (`crates/sandbox-core/src/process/mod.rs`): Added `net_isolation: bool` and `allow_internet: bool` fields to control network behavior per-process
+  - **`ProcessConfig` networking** (`crates/sandbox-core/src/process/mod.rs`): Added the `allow_internet: bool` field, which gives the network namespace internet access per-process. A `net_isolation: bool` field added beside it was never read (`CLONE_NEWNET` follows `NamespaceConfig.net_ns` alone) and was removed on 2026-12-13
   - **Loopback setup** (`crates/sandbox-core/src/process/mod.rs`): Added `setup_network_isolation()` method that brings up the loopback interface inside the new network namespace using `ip link set lo up`
   - **slirp4netns integration** (`crates/sandbox-core/src/process/mod.rs`): Added `spawn_slirp4netns()` method that starts slirp4netns from the parent process with the child's PID to provide user-mode TCP/IP stack for internet access
   - **CLI wiring** (`crates/ah-cli/src/sandbox.rs`): Updated `create_sandbox()` to enable network namespace by default and configure slirp4netns when `--allow-network yes` is specified

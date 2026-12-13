@@ -524,6 +524,14 @@ pub fn preflight_network_helpers(
 }
 
 /// Configuration for process execution
+///
+/// Network isolation is not a setting of this struct. A sandbox gets a
+/// private network namespace with only loopback (no egress, no inbound:
+/// `specs/Sandboxing/Local-Sandboxing-on-Linux.md` §7, realized by step 5 of
+/// the namespace bootstrap in §16) exactly when its namespace configuration
+/// sets [`NamespaceConfig::net_ns`], as [`Sandbox::new`](crate::Sandbox::new)
+/// does. This struct only says what that namespace gets besides loopback:
+/// [`allow_internet`](Self::allow_internet) and the egress filters below.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ProcessConfig {
     /// Command to execute
@@ -536,11 +544,10 @@ pub struct ProcessConfig {
     /// Set to "0" or empty string to disable /tmp isolation entirely.
     /// Default: "256m"
     pub tmpfs_size: Option<String>,
-    /// Enable network isolation (creates isolated network namespace with loopback only)
-    /// Default: true (network is isolated by default)
-    pub net_isolation: bool,
-    /// Enable internet access via slirp4netns
-    /// Only relevant when net_isolation is true.
+    /// Enable internet access via slirp4netns.
+    /// Read only when the sandbox has its own network namespace
+    /// ([`NamespaceConfig::net_ns`]); without one the process shares the
+    /// launcher's network and no slirp4netns is started.
     /// Default: false
     pub allow_internet: bool,
     /// Snapshot overlay mount configuration (for AgentHarborFS, ZFS, Btrfs, Git).
@@ -1304,7 +1311,6 @@ impl Default for ProcessConfig {
             working_dir: None,
             env: Vec::new(),
             tmpfs_size: None,            // Uses default "256m" when None
-            net_isolation: true,         // Network is isolated by default for security
             allow_internet: false,       // No internet access by default
             agentharborfs_overlay: None, // No AgentHarborFS overlay by default
             agentharborfs_interpose_runtime_dir: None, // No interpose runtime dir by default
@@ -1318,6 +1324,61 @@ impl Default for ProcessConfig {
         }
     }
 }
+
+/// Compile checks for [`ProcessConfig`]'s network settings. The item exists
+/// only while rustdoc collects doctests (`cfg(doctest)`); it is not API.
+///
+/// `ProcessConfig` used to have a `net_isolation` field, documented as
+/// creating the sandbox's network namespace (and `true` by default), that
+/// nothing read: `CLONE_NEWNET` has always followed
+/// [`NamespaceConfig::net_ns`] alone, so a caller that set the field got no
+/// isolation from it, and one that cleared it kept the namespace. The field
+/// was removed, not wired up, because the spec's network isolation is a step
+/// of the namespace bootstrap (`specs/Sandboxing/Local-Sandboxing-on-Linux.md`
+/// §16, step 5), which `net_ns` drives; a second switch for the same
+/// namespace, with the opposite default, could only disagree with it. A
+/// caller that still sets or reads the field must fail to compile, so it has
+/// to state `net_ns` instead.
+///
+/// The struct literal and the field read compile with the settings that
+/// exist:
+///
+/// ```
+/// use sandbox_core::ProcessConfig;
+///
+/// let config = ProcessConfig {
+///     allow_internet: false,
+///     ..ProcessConfig::default()
+/// };
+/// let internet: bool = config.allow_internet;
+/// assert!(!internet);
+/// ```
+///
+/// and the same literal naming `net_isolation` does not (`E0560`: the struct
+/// has no such field):
+///
+/// ```compile_fail,E0560
+/// use sandbox_core::ProcessConfig;
+///
+/// let config = ProcessConfig {
+///     net_isolation: true,
+///     allow_internet: false,
+///     ..ProcessConfig::default()
+/// };
+/// ```
+///
+/// nor does reading it (`E0609`). Stable rustdoc does not check the error
+/// codes, so the compiling example above is what ties each failure to the
+/// missing field rather than to the rest of the snippet:
+///
+/// ```compile_fail,E0609
+/// use sandbox_core::ProcessConfig;
+///
+/// let config = ProcessConfig::default();
+/// let isolated: bool = config.net_isolation;
+/// ```
+#[cfg(doctest)]
+pub struct ProcessConfigNetworkCompileChecks;
 
 /// How much of the private mount tree a mount namespace is asked to build.
 ///
@@ -4978,7 +5039,6 @@ mod tests {
             working_dir: Some("/tmp".to_string()),
             env: vec![("TEST".to_string(), "value".to_string())],
             tmpfs_size: Some("512m".to_string()), // Test custom tmpfs size
-            net_isolation: true,                  // Test network isolation enabled
             allow_internet: false,                // Test no internet access
             agentharborfs_overlay: None,          // Test no AgentHarborFS overlay
             agentharborfs_interpose_runtime_dir: None,
@@ -4994,9 +5054,28 @@ mod tests {
         assert_eq!(manager.config().command, config.command);
         assert_eq!(manager.config().working_dir, config.working_dir);
         assert_eq!(manager.config().tmpfs_size, config.tmpfs_size);
-        assert!(manager.config().net_isolation);
         assert!(!manager.config().allow_internet);
         assert!(manager.config().agentharborfs_overlay.is_none());
+    }
+
+    /// `ProcessConfig` carries no network isolation switch. It had one,
+    /// `net_isolation`, that nothing read: the network namespace follows
+    /// `NamespaceConfig::net_ns` alone. The setup helper receives the
+    /// configuration in this serialized form, and this test runs in the
+    /// nextest gates, which skip doctests; the `compile_fail` doctests on
+    /// `ProcessConfigNetworkCompileChecks` cover a caller that names the field.
+    #[test]
+    fn process_config_has_no_network_isolation_switch() {
+        let serialized =
+            serde_json::to_value(ProcessConfig::default()).expect("ProcessConfig serializes");
+        let fields = serialized.as_object().expect("ProcessConfig serializes to a JSON object");
+        assert!(
+            !fields.contains_key("net_isolation"),
+            "ProcessConfig has a `net_isolation` setting again; a sandbox's network namespace \
+             is NamespaceConfig::net_ns, and a second switch would be ignored or disagree with it"
+        );
+        // The network setting the namespace does read is still serialized.
+        assert!(fields.contains_key("allow_internet"));
     }
 
     /// Verifies that AgentHarborFsOverlayConfig is correctly stored in ProcessConfig
@@ -5008,7 +5087,6 @@ mod tests {
             working_dir: Some("/home/user/repo".to_string()),
             env: Vec::new(),
             tmpfs_size: None,
-            net_isolation: true,
             allow_internet: false,
             allow_containers: false,
             agentharborfs_overlay: Some(AgentHarborFsOverlayConfig {
@@ -5040,7 +5118,6 @@ mod tests {
             working_dir: Some("/home/user/repo".to_string()),
             env: Vec::new(),
             tmpfs_size: None,
-            net_isolation: true,
             allow_internet: false,
             allow_containers: false,
             agentharborfs_overlay: Some(AgentHarborFsOverlayConfig {
@@ -5078,7 +5155,6 @@ mod tests {
             working_dir: Some("/tmp/repo".to_string()),
             env: Vec::new(),
             tmpfs_size: None,
-            net_isolation: true,
             allow_internet: false,
             allow_containers: false,
             agentharborfs_overlay: Some(AgentHarborFsOverlayConfig {
