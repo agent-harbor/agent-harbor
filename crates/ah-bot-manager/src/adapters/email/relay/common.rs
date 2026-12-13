@@ -72,11 +72,15 @@ pub enum RelayParseError {
     /// The payload names no envelope recipient (the routing key).
     #[error("the payload carries no envelope recipient: {0}")]
     EnvelopeMissing(String),
-    /// The request reuses a single-use webhook token (Mailgun's `token`), or
-    /// the replay cache cannot record its token; refused as a possible
-    /// replay.
+    /// The request reuses a single-use webhook token (Mailgun's `token`)
+    /// already verified by the same signing key; refused as a replay.
     #[error("possible replay: {0}")]
     Replay(&'static str),
+    /// The token store cannot record the request's token because the key
+    /// holder's share is full; refused (fail closed) until tokens age out.
+    /// Not evidence of a replay: a transient refusal the provider retries.
+    #[error("token store full: {0}")]
+    ReplayStoreFull(&'static str),
 }
 
 /// Why a relay webhook's configuration is refused, before it serves a
@@ -123,15 +127,21 @@ impl std::fmt::Debug for RelaySigningSecret {
     }
 }
 
-/// The shortest relay secret a relay starts with: the rule the deployment's
-/// own relay applies to its `AH_INBOUND_EMAIL_*` secrets
+/// The shortest relay secret accepted: the rule the deployment's own relay
+/// applies to its `AH_INBOUND_EMAIL_*` secrets
 /// (`ah_rest_server::inbound_email::relay::RelaySecrets::from_env_values`),
 /// so an install's secret is no weaker than the deployment's.
 ///
-/// Only start-up applies it. A request is refused for an empty key alone
+/// It is enforced on every request, not only at start-up: the per-install
+/// relay webhook validates the install's credentials
+/// ([`RelayCredentials::from_install_metadata`]) before it uses
+/// anything in the request, and refuses a request whose install's secret is
+/// shorter (`503`, so the provider retries while the operator rotates it).
+/// The deployment relay refuses to start with a shorter secret, and the
+/// server logs every relay install whose secret breaks the rule at
+/// start-up. The verifiers themselves refuse an empty key
 /// ([`super::MailgunVerifier::verify`], [`super::SendgridVerifier::verify`],
-/// [`super::PostmarkAuth::verify`]), so an install whose shorter secret
-/// verifies genuine traffic today keeps working until it is validated.
+/// [`super::PostmarkAuth::verify`]).
 pub const RELAY_SECRET_MIN_LEN: usize = 16;
 
 /// Why `value` cannot be a relay secret, if it cannot: it is shorter than

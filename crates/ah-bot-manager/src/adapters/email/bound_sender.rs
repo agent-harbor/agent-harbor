@@ -15,11 +15,19 @@
 //! says: a domain that publishes none is exactly one whose mail anyone can
 //! forge.
 //!
-//! Some senders' mail systems do not sign. An install admits their unsigned
-//! mail by listing the bound address under [`DKIM_UNSIGNED_OPT_OUT_KEY`] in
-//! its `install_metadata`. The opt-out is explicit — exact addresses, no
-//! wildcards or domains — covers unsigned mail only, never a failing
-//! signature, and every message it admits is logged at `warn`.
+//! Some senders' mail systems do not sign. An install is meant to admit their
+//! unsigned mail by listing the bound address under
+//! [`DKIM_UNSIGNED_OPT_OUT_KEY`] in its `install_metadata`. The opt-out is
+//! explicit — exact addresses, no wildcards or domains — covers unsigned mail
+//! only, never a failing signature, and every message it admits is logged at
+//! `warn`.
+//!
+//! **Not in effect yet.** The Email Channel dispatcher parses the opt-out but
+//! decides with [`BoundSenderDkimPolicy::require_pass`] until binding lookups
+//! and `/unbind` are scoped by organization: today an opt-out on one
+//! organization's install would admit unsigned mail acting on the binding the
+//! address has in another
+//! (`issues/2026-12-11-the-email-dkim-opt-out-is-disabled-until-binding-lookups-are-organization-scoped.org`).
 
 use std::collections::BTreeSet;
 
@@ -103,7 +111,10 @@ impl BoundSenderDkimPolicy {
     pub fn decide(&self, sender: &str, dkim: DkimResult) -> BoundSenderDkimDecision {
         match dkim {
             DkimResult::Pass => BoundSenderDkimDecision::Accept,
-            DkimResult::Fail => BoundSenderDkimDecision::Refuse,
+            // A failing signature is never admitted, and a verdict that may
+            // change on retry is not a pass (the receiving paths retry it
+            // before it gets here).
+            DkimResult::Fail | DkimResult::TempError => BoundSenderDkimDecision::Refuse,
             DkimResult::None | DkimResult::Neutral => {
                 let sender = normalize_address(sender);
                 if self.unsigned_opt_out.contains(&sender) {

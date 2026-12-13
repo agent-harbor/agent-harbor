@@ -317,15 +317,38 @@ must each be at least 16 printable ASCII characters without spaces,
 the rule the deployment-level relay secrets follow
 (`openssl rand -hex 32` satisfies it). `postmark_basic_user` must be
 non-empty printable ASCII without spaces and must not contain `:`
-(RFC 7617: a Basic user-id cannot). An install whose credentials are missing, empty or too
-short, or whose `relay_provider` is unknown, is refused with an error
-naming the provider and the `install_metadata` field, never the value;
-no request is authenticated against an empty key or empty Basic
-credentials. A Mailgun signature covers only `timestamp + token`, not
-the body, so each verified token is single-use: a second request with
-the same token is refused as a replay, as is a timestamp outside ±300
-seconds, and while a tenant holds 10,000 live tokens its new Mailgun
-requests are refused until they age out.
+(RFC 7617: a Basic user-id cannot). The relay webhook reads the
+install's `install_metadata` on every request and checks these rules
+before it uses anything in the request: an install whose `relay_provider`
+is unknown is answered `400`, and one whose credentials are missing,
+empty or too short `503`, so the provider holds the message and retries
+it. The server logs the refusal at WARN, naming the provider and the
+`install_metadata` field, never the value. **Rotate a short secret
+before you upgrade**: an install whose secret worked before this rule is
+refused from the first request after it, and its mail waits at the
+provider until the secret is replaced on both sides. No request is
+authenticated against an empty key or empty Basic credentials.
+
+At start-up the server logs, at WARN, every active relay-mode install
+whose webhook would refuse its requests (`email_relay: this install's
+relay webhook refuses every request until its install_metadata is
+fixed`, with the install id and the offending field). Check for that
+line after upgrading, and after editing an install's `install_metadata`.
+
+A Mailgun signature covers only `timestamp + token`, not the body, so
+each verified token is single-use: a second request with the same token
+verified by the same signing key is refused `401` as a replay, whatever
+its body and whichever tenant's webhook it reaches (two organizations on
+one Mailgun account share that key's tokens), as is a timestamp outside
+±300 seconds. Each tenant may hold 10,000 live tokens — the tenant of the
+install row the URL's `webhook_secret` resolves to, never one the request
+names; while it holds that many, its new Mailgun requests are answered
+`503` and Mailgun retries them; other tenants are unaffected. The
+deployment-level Mailgun route (`/api/v1/inbound-email/relay/mailgun/mime`)
+applies the same rule, with a share of its own. The token store is held
+in memory by each server process: a restart empties it, and with several
+AH replicas behind one webhook URL each refuses only the replays it
+receives itself.
 
 ## 7. DMARC enforcement notes
 
@@ -333,27 +356,71 @@ Two decisions are made separately for each inbound message.
 
 **Sender identity.** The From address names a sender only when the
 message carries an aligned DKIM pass: a verifying signature whose
-`d=` is the From domain (`DkimResult::Pass`). Only such a message is
-looked up in `chat_user_bindings` or project bindings, and only such a
-message may run `/bind`, `/bind-project` or `/unbind`. A message that
-is unsigned, signed only by another domain (`Neutral`), or failing
-DKIM is unauthenticated: it reaches no binding and invokes no agent,
+`d=` is the From domain (`DkimResult::Pass`). Only such a message acts
+for an address in `chat_user_bindings` or project bindings, and only
+such a message may run `/bind`, `/bind-project` or `/unbind`. A message
+that is unsigned, signed only by another domain (`Neutral`), or failing
+DKIM is unauthenticated: it acts for no binding and invokes no agent,
 whatever the domain's DMARC policy and whatever the install's
-override; from a bound address it is dropped (marked seen, not
-dispatched) and logged. The override below changes what happens to the
-message, never whether its sender is trusted. The one exception is the
-opt-out that follows.
+override. From a bound address it is dropped: logged at WARN
+(`no DKIM pass from the sender's domain; not acting for the address`),
+marked seen, not dispatched and not answered; a relay webhook still answers the
+delivery `200`, since a retry cannot change it. A signature with a
+body-length tag (`l=`) covers only part of the body and counts as failing.
+If the sender's DKIM key cannot be fetched for a transient reason, the
+relay webhook answers `503` and the provider retries; an IMAP mailbox
+leaves the message unread and retries it for up to an hour (counted in
+memory: a restart starts the hour again), then processes it as failing
+DKIM. A relay delivery that arrives again while
+its first copy is still being dispatched is also answered `503`.
+A hard bounce marks a binding delivery-failed (stopping replies to that
+address) only when it is proven to concern mail sent there: it names a
+message the mailbox sent to the address, or it comes DKIM-signed from the
+`MAILER-DAEMON`/`postmaster` of the recipient's own mail domain or of the
+bot's. Other bounces, unsigned ones included, are logged and ignored. A
+bounce marks only the binding of the tenant whose mailbox received it. The override below changes what
+happens to the message, never whether its sender is trusted. The one
+exception is the opt-out that follows.
 
-**Unsigned-mail opt-out.** For a bound sender whose mail system does
-not sign, list its exact address in
-`install_metadata.dkim_unsigned_opt_out`: a JSON array of
-`local@domain` strings, compared case-insensitively (no wildcards,
-display names, angle brackets or whitespace). Unsigned and `Neutral`
-mail from a listed address is then treated as from that sender, and
-may run `/unbind` but not `/bind` or `/bind-project`; each such
-message is logged at WARN. `Fail` mail is never admitted. A malformed
-value (not an array, or an entry that is not a plain address) is
-ignored with a warning, and the strict rule above applies.
+**Binding by email needs DKIM** (decided 2026-12-11, pending operator
+review, item 108). `/bind` and `/bind-project` act only on mail with an
+aligned DKIM pass, whatever the opt-out below says (once it is in effect). A refused one is not
+answered (the reply would go to an unverified address); its token is
+spent, and the server logs at WARN a notice such as `refused /bind for
+
+<address>: binding an address by email needs a DKIM signature aligned
+with <domain> that covers the whole message, and this message's verdict
+is unsigned; its token, minted by AH user <user>, is now spent. To bind
+it, enable DKIM signing for <domain> at its mail provider, mint a new
+token and send /bind again`. An address whose provider does not sign with its own
+domain — a Microsoft 365 custom domain without custom DKIM, a
+distribution list that rewrites `From:` — cannot be bound by email, and
+there is no other bind path yet: set up DKIM signing for the domain
+first.
+
+**Where a command is read from.** A command in the `Subject:` counts
+only when the sender's DKIM signature covers the `Subject:`; a command
+on the first line of the body counts only when the signature covers the
+`Content-Type` and `Content-Transfer-Encoding` header fields (a
+signature that leaves them out lets anyone holding the message change
+which text is read as its body). Gmail signs the `Subject:` but not
+`Content-Type`, so tell users to put `/bind <token>`, `/unbind` and the
+other commands in the subject line. A command that does not count is
+not refused: the message is handled as the sender's ordinary mail. Mail
+whose header lines do not all end in CRLF (bare LF line endings, as some
+scripts send) never passes DKIM here, because the signature and the
+mail parsers would read different bodies.
+
+**Unsigned-mail opt-out: not in effect yet.**
+`install_metadata.dkim_unsigned_opt_out` (a JSON array of exact
+`local@domain` strings) is accepted in an install's configuration but
+ignored: every bound sender needs a DKIM pass, `/unbind` included, until
+binding lookups are scoped by organization (an opt-out on one
+organization's install could otherwise act on another organization's
+binding of the same address). An install that lists addresses logs a
+WARN once saying so; a malformed value logs a warning too. Do not rely on
+it for a sender whose mail system does not sign: set up DKIM signing for
+that domain instead.
 
 **Disposition.** AH applies DMARC per the receiver-side semantics in
 RFC 7489:

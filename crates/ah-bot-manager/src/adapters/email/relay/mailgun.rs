@@ -43,11 +43,14 @@
 //! warns that its webhook delivery can be delayed, so the window is 5
 //! minutes. [`MailgunVerifier::verify_and_consume`] adds the token replay
 //! cache: a token is remembered until its timestamp leaves that window,
-//! after which the window alone refuses it. The cache keeps each signing
-//! key holder's tokens apart ([`MailgunReplayScope`]: a tenant, or the
-//! deployment), each within its own bound, so one tenant's flood fills only
-//! its own share. [`MailgunVerifier::verify`] checks the signature and the
-//! window only.
+//! after which the window alone refuses it. A token is spent for the
+//! **signing key** that verified it (the cache keys it by the key's SHA-256),
+//! so two holders that verify with one key — a self-hosted organization on
+//! the deployment's Mailgun account, two organizations under one account —
+//! cannot replay each other's requests. The *bound* is per key holder
+//! ([`MailgunReplayScope`]: a tenant, or the deployment), so one tenant's
+//! flood fills only its own share. [`MailgunVerifier::verify`] checks the
+//! signature and the window only.
 
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
@@ -100,12 +103,14 @@ impl MailgunVerifier {
         Self::verify_signature(api_key, timestamp, token, signature, now_secs).map(|_| ())
     }
 
-    /// Verify a request like [`Self::verify`], then consume its token in
-    /// `replay` — the share of a [`MailgunReplayCache`] that belongs to the
-    /// holder of `api_key` ([`MailgunReplayCache::scope`]) — bound to the
-    /// SHA-256 of `body` (the whole request body), so the same token is
-    /// refused for the rest of its window ([`RelayParseError::Replay`]) — with
-    /// this body or any other.
+    /// Verify a request like [`Self::verify`], then consume its token for
+    /// `api_key` in `replay` — a [`MailgunReplayCache`], charged to the share
+    /// of the holder of `api_key` ([`MailgunReplayCache::scope`]) — bound to
+    /// the SHA-256 of `body` (the whole request body), so the same token
+    /// verified by the same key is refused for the rest of its window
+    /// ([`RelayParseError::Replay`]) — with this body or any other, and in
+    /// any scope. A full share refuses with
+    /// [`RelayParseError::ReplayStoreFull`].
     ///
     /// The token is consumed before the payload is processed, so a request
     /// that fails later is not accepted again within the window. Mailgun's
@@ -128,7 +133,15 @@ impl MailgunVerifier {
         }
         let timestamp_secs =
             Self::verify_signature(api_key, timestamp, token, signature, now_secs)?;
-        replay.cache.consume(replay.scope, token, timestamp_secs, body, now_secs)
+        let key_sha256: [u8; 32] = Sha256::digest(api_key).into();
+        replay.cache.consume(
+            replay.scope,
+            key_sha256,
+            token,
+            timestamp_secs,
+            body,
+            now_secs,
+        )
     }
 
     /// The checks of [`Self::verify`]; returns the parsed timestamp.
@@ -218,14 +231,21 @@ impl From<MailgunReplayScope<'_>> for ScopeKey {
 /// then on the window check refuses it without the cache. Only requests whose
 /// signature verified are recorded, so only a key's holder can add tokens.
 ///
-/// A tenant holds its own key and can sign requests at will, so tokens are
-/// kept per [`MailgunReplayScope`]: each scope has its own token namespace
-/// and its own bound ([`Self::with_capacity_per_scope`]). A full scope
-/// refuses its own new tokens (fail closed; Mailgun retries later) rather
-/// than forgetting live ones, and no scope's flood evicts, blocks or admits
-/// another scope's tokens. A scope leaves with its last token, so memory
-/// follows the scopes with live tokens: at most the bound, times a few
-/// hundred bytes, for each.
+/// **Namespace: the signing key.** A token is recorded under the SHA-256 of
+/// the key that verified it, so the same token verified by the same key is
+/// refused in every scope: two scopes that share a key (a tenant using the
+/// deployment's Mailgun account, two tenants under one account) cannot
+/// replay each other's requests. A token verified by another key is another
+/// request.
+///
+/// **Bound: the scope.** A tenant holds its own key and can sign requests at
+/// will, so each [`MailgunReplayScope`] may hold at most
+/// [`Self::with_capacity_per_scope`] live tokens. A full scope refuses its
+/// own new tokens ([`RelayParseError::ReplayStoreFull`]; fail closed, Mailgun
+/// retries later) rather than forgetting live ones, and no scope's flood
+/// evicts or blocks another scope's tokens. A scope's count leaves with its
+/// last token, so memory follows the live tokens: at most the bound, times a
+/// few hundred bytes, for each scope.
 ///
 /// The cache is per process: share one instance (in an `Arc`) between the
 /// handlers of a server; servers behind one webhook URL each refuse the
@@ -246,14 +266,19 @@ impl std::fmt::Debug for MailgunReplayCache {
     }
 }
 
+/// A live token: the SHA-256 of the key that verified it, and the token.
+type TokenKey = ([u8; 32], String);
+
 #[derive(Debug, Default)]
 struct ReplayState {
-    /// Each scope's live tokens, with their expiry and body digest. A scope
-    /// leaves with its last token.
-    scopes: HashMap<ScopeKey, HashMap<String, ReplayEntry>>,
-    /// `(expiry, scope, token)`, soonest first, so expired tokens leave in
-    /// order, whichever scope holds them.
-    by_expiry: BTreeSet<(i64, ScopeKey, String)>,
+    /// The live tokens, by verifying key and token.
+    tokens: HashMap<TokenKey, ReplayEntry>,
+    /// How many live tokens each scope was charged. A scope leaves with its
+    /// last token.
+    scopes: HashMap<ScopeKey, usize>,
+    /// `(expiry, key digest, token)`, soonest first, so expired tokens leave
+    /// in order, whichever scope was charged for them.
+    by_expiry: BTreeSet<(i64, [u8; 32], String)>,
 }
 
 #[derive(Debug)]
@@ -262,6 +287,8 @@ struct ReplayEntry {
     expires_at: i64,
     /// SHA-256 of the request body the token was accepted with.
     body_sha256: [u8; 32],
+    /// The scope charged for the token.
+    scope: ScopeKey,
 }
 
 impl Default for MailgunReplayCache {
@@ -303,22 +330,23 @@ impl MailgunReplayCache {
     }
 
     /// Record `token` (of a request stamped `timestamp_secs`, whose
-    /// signature verified with `scope`'s key) as used for `body`, or refuse
-    /// it as a replay.
+    /// signature verified with the key whose SHA-256 is `key_sha256`) as used
+    /// for `body`, charged to `scope`, or refuse it as a replay.
     fn consume(
         &self,
         scope: MailgunReplayScope<'_>,
+        key_sha256: [u8; 32],
         token: &str,
         timestamp_secs: i64,
         body: &[u8],
         now_secs: i64,
     ) -> Result<(), RelayParseError> {
-        let key = ScopeKey::from(scope);
+        let scope = ScopeKey::from(scope);
+        let token_key: TokenKey = (key_sha256, token.to_owned());
         let body_sha256: [u8; 32] = Sha256::digest(body).into();
         let mut state = self.lock();
         state.drop_expired(now_secs);
-        let held = state.scopes.get(&key);
-        if let Some(entry) = held.and_then(|tokens| tokens.get(token)) {
+        if let Some(entry) = state.tokens.get(&token_key) {
             return Err(RelayParseError::Replay(
                 if entry.body_sha256 == body_sha256 {
                     "the token was already used, with the same body"
@@ -327,18 +355,20 @@ impl MailgunReplayCache {
                 },
             ));
         }
-        if held.map_or(0, HashMap::len) >= self.capacity_per_scope {
-            return Err(RelayParseError::Replay(
-                "this key's share of the replay cache is full, so the token cannot be recorded",
+        if state.scopes.get(&scope).copied().unwrap_or(0) >= self.capacity_per_scope {
+            return Err(RelayParseError::ReplayStoreFull(
+                "this key holder's share of the token store is full, so the token cannot be recorded",
             ));
         }
         let expires_at = timestamp_secs.saturating_add(MAILGUN_MAX_AGE_SECS);
-        state.by_expiry.insert((expires_at, key.clone(), token.to_owned()));
-        state.scopes.entry(key).or_default().insert(
-            token.to_owned(),
+        state.by_expiry.insert((expires_at, key_sha256, token.to_owned()));
+        *state.scopes.entry(scope.clone()).or_default() += 1;
+        state.tokens.insert(
+            token_key,
             ReplayEntry {
                 expires_at,
                 body_sha256,
+                scope,
             },
         );
         Ok(())
@@ -364,26 +394,30 @@ pub struct ScopedMailgunReplayCache<'a> {
 impl ReplayState {
     /// The number of live tokens, in all scopes.
     fn len(&self) -> usize {
-        self.scopes.values().map(HashMap::len).sum()
+        self.tokens.len()
     }
 
     /// Forget the tokens whose timestamp the window refuses at `now_secs`,
-    /// in every scope, and the scopes left empty.
+    /// uncharging their scopes, and the scopes left with none.
     fn drop_expired(&mut self, now_secs: i64) {
         while self.by_expiry.first().is_some_and(|(expires_at, _, _)| *expires_at < now_secs) {
-            let Some((expires_at, scope, token)) = self.by_expiry.pop_first() else {
+            let Some((expires_at, key_sha256, token)) = self.by_expiry.pop_first() else {
                 break;
             };
-            let Some(tokens) = self.scopes.get_mut(&scope) else {
-                continue;
-            };
+            let token_key: TokenKey = (key_sha256, token);
             // Only the entry this expiry was recorded for: never a later
             // entry of the same token.
-            if tokens.get(&token).is_some_and(|entry| entry.expires_at == expires_at) {
-                tokens.remove(&token);
+            if self.tokens.get(&token_key).is_none_or(|entry| entry.expires_at != expires_at) {
+                continue;
             }
-            if tokens.is_empty() {
-                self.scopes.remove(&scope);
+            let Some(entry) = self.tokens.remove(&token_key) else {
+                continue;
+            };
+            if let Some(count) = self.scopes.get_mut(&entry.scope) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    self.scopes.remove(&entry.scope);
+                }
             }
         }
     }
@@ -569,11 +603,27 @@ mod tests_unit {
         body: &[u8],
         now: i64,
     ) -> Result<(), RelayParseError> {
-        let key = b"api-key";
+        consume_keyed(cache, b"api-key", scope, ts, token, body, now)
+    }
+
+    /// [`consume_as`] for a request signed and verified with `key`.
+    fn consume_keyed(
+        cache: &MailgunReplayCache,
+        key: &[u8],
+        scope: MailgunReplayScope<'_>,
+        ts: i64,
+        token: &str,
+        body: &[u8],
+        now: i64,
+    ) -> Result<(), RelayParseError> {
         let ts = ts.to_string();
         let sig = MailgunVerifier::compute_signature(key, &ts, token);
         MailgunVerifier::verify_and_consume(key, &ts, token, &sig, body, now, cache.scope(scope))
     }
+
+    const KEY_A: &[u8] = b"mailgun-key-of-tenant-a";
+    const KEY_B: &[u8] = b"mailgun-key-of-tenant-b";
+    const KEY_DEPLOYMENT: &[u8] = b"mailgun-key-of-the-deployment";
 
     /// [`consume_as`] for one tenant.
     fn consume(
@@ -685,66 +735,105 @@ mod tests_unit {
         consume(&cache, now, "tok-1", b"b", now).expect("fits");
         assert!(matches!(
             consume(&cache, now, "tok-2", b"b", now),
-            Err(RelayParseError::Replay(_))
+            Err(RelayParseError::ReplayStoreFull(_))
         ));
         let later = now + MAILGUN_MAX_AGE_SECS + 1;
         consume(&cache, later, "tok-2", b"b", later).expect("tok-1 expired");
     }
 
-    /// A tenant signs requests with its own key, so it can flood the cache at
-    /// will: the flood fills only its own share. It neither evicts another
-    /// tenant's tokens (their replays stay refused) nor blocks their new
-    /// ones, and the same token string in another scope is another request.
+    /// The bound is per key holder: a tenant signs requests with its own key,
+    /// so it can flood the cache at will, and the flood fills only its own
+    /// share. It neither evicts another tenant's tokens (their replays stay
+    /// refused) nor blocks their new ones. The namespace is the verifying
+    /// key: the same token string verified by another key is another
+    /// request.
     #[test]
-    fn mailgun_replay_cache_keeps_tenants_apart_and_bounds_each() {
+    fn mailgun_replay_cache_bounds_each_tenant_and_keys_tokens_by_signing_key() {
         let cache = MailgunReplayCache::with_capacity_per_scope(3);
         let now: i64 = 1717584000;
         let tenant_b = MailgunReplayScope::Tenant("tenant-b");
-        consume_as(&cache, tenant_b, now, "b-1", b"b", now).expect("B's first request");
+        consume_keyed(&cache, KEY_B, tenant_b, now, "b-1", b"b", now).expect("B's first request");
         for token in ["a-1", "a-2", "a-3"] {
-            consume_as(&cache, TENANT_A, now, token, b"a", now).expect("within A's share");
+            consume_keyed(&cache, KEY_A, TENANT_A, now, token, b"a", now)
+                .expect("within A's share");
         }
-        match consume_as(&cache, TENANT_A, now, "a-4", b"a", now) {
-            Err(RelayParseError::Replay(reason)) => {
+        match consume_keyed(&cache, KEY_A, TENANT_A, now, "a-4", b"a", now) {
+            Err(RelayParseError::ReplayStoreFull(reason)) => {
                 assert!(reason.contains("full"), "A's share is full: {reason}")
             }
             other => panic!("A's share is bounded: {other:?}"),
         }
         assert!(
             matches!(
-                consume_as(&cache, tenant_b, now, "b-1", b"b", now + 1),
+                consume_keyed(&cache, KEY_B, tenant_b, now, "b-1", b"b", now + 1),
                 Err(RelayParseError::Replay(_))
             ),
             "A's flood must not evict B's token, so B's replay stays refused"
         );
-        consume_as(&cache, tenant_b, now, "b-2", b"b", now + 1)
+        consume_keyed(&cache, KEY_B, tenant_b, now, "b-2", b"b", now + 1)
             .expect("A's flood must not block B");
-        consume_as(&cache, tenant_b, now, "a-1", b"b", now + 1)
-            .expect("A's token string is another request in B's scope");
+        consume_keyed(&cache, KEY_B, tenant_b, now, "a-1", b"b", now + 1)
+            .expect("A's token string verified by B's key is another request");
         assert!(
             matches!(
-                consume_as(&cache, tenant_b, now, "b-3", b"b", now + 1),
-                Err(RelayParseError::Replay(_))
+                consume_keyed(&cache, KEY_B, tenant_b, now, "b-3", b"b", now + 1),
+                Err(RelayParseError::ReplayStoreFull(_))
             ),
             "B's share has the same bound"
         );
-        consume_as(
+        consume_keyed(
             &cache,
+            KEY_DEPLOYMENT,
             MailgunReplayScope::Deployment,
             now,
             "a-1",
             b"d",
             now + 1,
         )
-        .expect("the deployment's key has its own share");
+        .expect("the deployment's key is another namespace, with its own share");
         assert_eq!(cache.len(), 7);
 
         // Once the window has passed, every scope's tokens expire and the
         // emptied scopes leave.
         let later = now + MAILGUN_MAX_AGE_SECS + 1;
-        consume_as(&cache, TENANT_A, later, "a-5", b"a", later).expect("A's tokens expired");
+        consume_keyed(&cache, KEY_A, TENANT_A, later, "a-5", b"a", later)
+            .expect("A's tokens expired");
         assert_eq!(cache.len(), 1);
         assert_eq!(cache.lock().scopes.len(), 1, "empty scopes are dropped");
+    }
+
+    /// Two key holders that verify with one key — a self-hosted organization
+    /// on the deployment's Mailgun account, two tenants under one account —
+    /// share that key's token namespace: a token accepted in one scope is a
+    /// replay in the other, with this body or another, while each scope is
+    /// still charged only for its own tokens.
+    #[test]
+    fn mailgun_token_verified_by_one_key_is_spent_in_every_scope() {
+        let cache = MailgunReplayCache::with_capacity_per_scope(1);
+        let now: i64 = 1717584000;
+        let tenant_b = MailgunReplayScope::Tenant("tenant-b");
+        consume_keyed(
+            &cache,
+            KEY_A,
+            MailgunReplayScope::Deployment,
+            now,
+            "shared",
+            b"x",
+            now,
+        )
+        .expect("first use");
+        for (scope, body) in [(TENANT_A, &b"x"[..]), (tenant_b, &b"forged"[..])] {
+            assert!(
+                matches!(
+                    consume_keyed(&cache, KEY_A, scope, now, "shared", body, now + 1),
+                    Err(RelayParseError::Replay(_))
+                ),
+                "the same key's token is spent in {scope:?}"
+            );
+        }
+        consume_keyed(&cache, KEY_B, tenant_b, now, "shared", b"x", now + 1)
+            .expect("another key verifies another request, and B's share was not charged");
+        assert_eq!(cache.len(), 2);
     }
 
     /// The token is the cache key: an empty one, or one far longer than

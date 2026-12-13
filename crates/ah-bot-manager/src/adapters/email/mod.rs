@@ -76,12 +76,13 @@ pub use bound_sender::{
     BoundSenderDkimDecision, BoundSenderDkimPolicy, DKIM_UNSIGNED_OPT_OUT_KEY, DkimOptOutError,
 };
 pub use client::{
-    DkimResult, EMAIL_CHANNEL_TYPE, EmailApiClient, EmailError, EmailInboxStream,
+    DkimResult, DkimVerification, EMAIL_CHANNEL_TYPE, EmailApiClient, EmailError, EmailInboxStream,
     InboundMessageUid, MailpitHttpEmailApiClient, OutboundEmail, RawEmail, RealEmailApiClient,
 };
 pub use commands::{ParsedCommand, parse_command};
 pub use dkim::{
-    DkimDomainOutcome, StaticDkimResolver, verify_dkim_with_resolver, verify_signatures_for_domain,
+    DKIM_VERIFICATION_DEADLINE, DkimDomainOutcome, StaticDkimResolver,
+    verify_dkim_detailed_with_resolver, verify_dkim_with_resolver, verify_signatures_for_domain,
 };
 pub use dmarc::{
     DmarcAction, DmarcAlignment, DmarcLookup, DmarcOverride, DmarcPolicy, DmarcVerdict,
