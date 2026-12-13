@@ -2198,9 +2198,11 @@ enum RecordedBranches {
 }
 
 /// The invoking user's catalog, read with [`recorded_branches_at`]. A run as
-/// root reads none: root's own catalog is not the one that records the
+/// root (Unix) reads none: root's own catalog is not the one that records the
 /// branches the snapshots daemon created for users.
 async fn recorded_branches() -> RecordedBranches {
+    // Windows has no uid-0 root: a run there reads the invoking user's catalog.
+    #[cfg(unix)]
     if nix::unistd::geteuid().is_root() {
         tracing::warn!(
             "ah gc zfs-snapshots: running as root, which owns no user's branch catalog; \

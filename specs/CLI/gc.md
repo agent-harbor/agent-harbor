@@ -106,7 +106,10 @@ Behavior:
   and not live: its owner's decision. A branch the catalog records live, one it
   does not know (another user's, a session's), and every one when the catalog
   cannot be read (no file, no catalog table, a run as root, which owns no
-  user's catalog) are kept. Each kept one is listed with the reason.
+  user's catalog) are kept. Each kept one is listed with the reason. Windows
+  has no root user, so there a run always consults the invoking user's
+  catalog (a service account such as LocalSystem normally has none, so every
+  branch workspace is kept).
 - **Authority.** A resource is selected only by its locally-set `ah:owner`
   (this deployment), `ah:branch`, `ah:lease-id` and `ah:lifecycle`, never by
   its name, and every selected resource is re-validated against those
