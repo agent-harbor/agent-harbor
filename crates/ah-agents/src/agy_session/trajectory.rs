@@ -65,6 +65,11 @@ use aes_gcm::{Aes256Gcm, Nonce};
 use prost::Message as _;
 use serde_json::{Map, Value, json};
 
+use crate::session_watchers::read_bounded_blocking;
+use crate::session_watchers::store_value_bounds::{
+    CappedValueReader, MAX_RECORD_VALUE_BYTES, StoreValue, limit_value_length,
+};
+
 /// The key the AntiGravity language server seals `conversations/<id>.pb`
 /// with (see the module docs). A compiled-in constant of the vendor's
 /// binary, not a secret of the user.
@@ -857,63 +862,121 @@ pub fn read_store(path: &Path) -> Result<AgyStoreRead, AgyStoreError> {
 /// Read the steps of the SQLite store at `database` whose index is at least
 /// `from_index`, rendered, in index order.
 pub fn read_database(database: &Path, from_index: u64) -> Result<AgyStoreRead, AgyStoreError> {
+    read_database_within(database, from_index, u64::MAX)
+}
+
+/// [`read_database`], ending after the step whose values take the bytes
+/// read past `budget`: a watcher reads the rest from the next step on its
+/// next poll, so one poll's memory is bounded (SEC-681). Each value is fetched
+/// only when it is at most a record's length ([`MAX_RECORD_VALUE_BYTES`]):
+/// a longer payload renders the step from its plain columns, as a payload
+/// that does not decode does, and is never read.
+pub fn read_database_within(
+    database: &Path,
+    from_index: u64,
+    budget: u64,
+) -> Result<AgyStoreRead, AgyStoreError> {
     let conn = open_database(database)?;
     let query_error = |source| AgyStoreError::Query {
         path: database.to_path_buf(),
         source,
     };
+    // The blob columns are never selected: their `typeof()` is (answered
+    // from the record header), and each value is fetched by `rowid` through
+    // a reader that measures it first (SEC-681, `store_value_bounds`).
     let mut stmt = conn
         .prepare(
-            "SELECT idx, step_type, status, metadata, error_details, step_payload \
-             FROM steps WHERE idx >= ?1 ORDER BY idx",
+            "SELECT idx, step_type, status, rowid, typeof(metadata), typeof(error_details), \
+             typeof(step_payload) FROM steps WHERE idx >= ?1 ORDER BY idx",
         )
         .map_err(query_error)?;
+    let mut metadata_values = step_values(&conn, "metadata");
+    let mut error_values = step_values(&conn, "error_details");
+    let mut payload_values = step_values(&conn, "step_payload");
     let from = i64::try_from(from_index).unwrap_or(i64::MAX);
-    let rows = stmt
-        .query_map([from], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, Option<i64>>(1)?,
-                row.get::<_, Option<i64>>(2)?,
-                row.get::<_, Option<Vec<u8>>>(3)?,
-                row.get::<_, Option<Vec<u8>>>(4)?,
-                row.get::<_, Option<Vec<u8>>>(5)?,
-            ))
-        })
-        .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
-        .map_err(query_error)?;
+    let mut rows = stmt.query([from]).map_err(query_error)?;
     let mut read = AgyStoreRead::default();
-    for (idx, step_type, status, metadata, error, payload) in rows {
+    let mut spent = 0_u64;
+    while let Some(row) = rows.next().map_err(query_error)? {
+        let idx: i64 = row.get(0).map_err(query_error)?;
+        let step_type: Option<i64> = row.get(1).map_err(query_error)?;
+        let status: Option<i64> = row.get(2).map_err(query_error)?;
+        let rowid: i64 = row.get(3).map_err(query_error)?;
         let Ok(step_index) = u64::try_from(idx) else {
             continue;
         };
-        let step = match payload.as_deref().map(Step::decode) {
-            Some(Ok(step)) => step,
-            // A row without a payload, or one that does not decode: render
-            // what the plain columns say, so the step is still accounted for.
-            payload => Step {
+        let mut fetch = |values: &mut CappedValueReader<'_>, column: usize| {
+            let value_type: String = row.get(column)?;
+            let value = values.read(rowid, &value_type)?;
+            if let StoreValue::Bytes(bytes) = &value {
+                spent = spent.saturating_add(bytes.len() as u64);
+            }
+            Ok::<_, rusqlite::Error>(value)
+        };
+        let metadata = fetch(&mut metadata_values, 4).map_err(query_error)?;
+        let error = fetch(&mut error_values, 5).map_err(query_error)?;
+        let payload = fetch(&mut payload_values, 6).map_err(query_error)?;
+        let decoded = match &payload {
+            StoreValue::Bytes(bytes) => Step::decode(bytes.as_slice()).ok(),
+            StoreValue::Missing | StoreValue::OverCap(_) => None,
+        };
+        let step = match decoded {
+            Some(step) => step,
+            // A row without a payload, or one that does not decode or is
+            // longer than a record: render what the plain columns say, so
+            // the step is still accounted for.
+            None => Step {
                 step_type: step_type.and_then(|v| i32::try_from(v).ok()).unwrap_or_default(),
                 status: status.and_then(|v| i32::try_from(v).ok()).unwrap_or_default(),
-                metadata: metadata.as_deref().and_then(|bytes| StepMetadata::decode(bytes).ok()),
-                error: error.as_deref().and_then(|bytes| ErrorDetails::decode(bytes).ok()),
+                metadata: value_bytes(&metadata).and_then(|bytes| StepMetadata::decode(bytes).ok()),
+                error: value_bytes(&error).and_then(|bytes| ErrorDetails::decode(bytes).ok()),
                 ..Step::default()
             }
-            .with_undecodable_payload(matches!(payload, Some(Err(_)))),
+            .with_undecodable_payload(!matches!(payload, StoreValue::Missing)),
         };
         read.records.push(AgyStoreRecord {
             step_index,
             json: render_step(step_index, &step, AgyStoreKind::Database).to_string(),
         });
+        if spent >= budget {
+            break;
+        }
     }
     Ok(read)
 }
 
+/// A reader of the `steps` column `column`, capped at a record's length.
+fn step_values<'conn>(
+    conn: &'conn rusqlite::Connection,
+    column: &'static str,
+) -> CappedValueReader<'conn> {
+    CappedValueReader::new(conn, "steps", column, MAX_RECORD_VALUE_BYTES)
+}
+
+/// The bytes of a value read within its cap.
+fn value_bytes(value: &StoreValue) -> Option<&[u8]> {
+    match value {
+        StoreValue::Bytes(bytes) => Some(bytes),
+        StoreValue::Missing | StoreValue::OverCap(_) => None,
+    }
+}
+
 /// Read and decrypt the IDE trajectory at `path`.
 pub fn read_protobuf(path: &Path) -> Result<AgyStoreRead, AgyStoreError> {
-    let sealed = std::fs::read(path).map_err(|source| AgyStoreError::Io {
+    // At most a record's length, opened without following a symlink or
+    // blocking on a FIFO (SEC-681): a longer one is not read.
+    let io_error = |source| AgyStoreError::Io {
         path: path.to_path_buf(),
         source,
-    })?;
+    };
+    let sealed = read_bounded_blocking(path, MAX_RECORD_VALUE_BYTES)
+        .map_err(io_error)?
+        .ok_or_else(|| {
+            io_error(std::io::Error::new(
+                std::io::ErrorKind::FileTooLarge,
+                format!("longer than the {MAX_RECORD_VALUE_BYTES} bytes a trajectory may be"),
+            ))
+        })?;
     let plain =
         decrypt_protobuf(&sealed).ok_or_else(|| AgyStoreError::Decrypt(path.to_path_buf()))?;
     let trajectory =
@@ -979,22 +1042,30 @@ pub fn recorded_tool_call(
     let Ok(idx) = i64::try_from(step_index) else {
         return Ok(None);
     };
-    /// A step's `step_payload` and `metadata` columns.
-    type StepBlobs = (Option<Vec<u8>>, Option<Vec<u8>>);
-    let row: Option<StepBlobs> = conn
+    // The step's `rowid` and its blobs' types; the blobs are fetched through
+    // capped readers, never selected (SEC-681).
+    let row: Option<(i64, String, String)> = conn
         .query_row(
-            "SELECT step_payload, metadata FROM steps WHERE idx = ?1",
+            "SELECT rowid, typeof(step_payload), typeof(metadata) FROM steps WHERE idx = ?1",
             [idx],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .map(Some)
         .or_else(|error| match error {
             rusqlite::Error::QueryReturnedNoRows => Ok(None),
             other => Err(other),
         })?;
-    let Some((payload, metadata)) = row else {
+    let Some((rowid, payload_type, metadata_type)) = row else {
         return Ok(None);
     };
+    let fetch = |column: &'static str, value_type: &str| {
+        step_values(conn, column).read(rowid, value_type).map(|value| match value {
+            StoreValue::Bytes(bytes) => Some(bytes),
+            StoreValue::Missing | StoreValue::OverCap(_) => None,
+        })
+    };
+    let payload = fetch("step_payload", &payload_type)?;
+    let metadata = fetch("metadata", &metadata_type)?;
     let metadata = payload
         .as_deref()
         .and_then(|bytes| Step::decode(bytes).ok())
@@ -1013,12 +1084,16 @@ pub fn recorded_tool_call(
 /// (`ah_foreign_sqlite::ForeignOpenMode::NoSideFiles`).
 pub fn open_database(database: &Path) -> Result<rusqlite::Connection, AgyStoreError> {
     use ah_foreign_sqlite::{ForeignOpenOptions, open_foreign_sqlite};
-    open_foreign_sqlite(database, ForeignOpenOptions::new().without_side_files()).map_err(
-        |source| AgyStoreError::Open {
+    let conn = open_foreign_sqlite(database, ForeignOpenOptions::new().without_side_files())
+        .map_err(|source| AgyStoreError::Open {
             path: database.to_path_buf(),
             source: Box::new(source),
-        },
-    )
+        })?;
+    // No value longer than a record is loaded: the step blobs are fetched
+    // through capped readers, and any other value that long fails the query
+    // (SEC-681).
+    limit_value_length(&conn);
+    Ok(conn)
 }
 
 // ---------------------------------------------------------------------------
@@ -1047,8 +1122,8 @@ impl Step {
 /// JSON encoding (the mirror double-encodes argument values), plus the
 /// call's `id`.
 fn tool_call_record(call: &ChatToolCall) -> Value {
-    let args = match serde_json::from_str::<Value>(&call.arguments_json) {
-        Ok(Value::Object(map)) => Value::Object(
+    let args = match crate::session_watchers::parse_embedded_json::<Value>(&call.arguments_json) {
+        Some(Value::Object(map)) => Value::Object(
             map.into_iter()
                 .map(|(key, value)| (key, Value::String(value.to_string())))
                 .collect(),

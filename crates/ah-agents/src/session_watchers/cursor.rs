@@ -62,12 +62,12 @@ use ah_core::observed_events::AgentType;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
-use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
 use tokio::sync::mpsc;
 use tracing::{debug, trace, warn};
 use uuid::Uuid;
 
+use super::open_session_file_async;
 use super::rendered::Conversion;
 use super::{
     DEFAULT_POLL_INTERVAL, EntryParseFailures, IgnoredRecordReason, IncrementalJsonlParser,
@@ -90,9 +90,8 @@ fn text_of<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
 /// results are both, depending on the release).
 fn json_or_text(value: Option<&Value>) -> Value {
     match value {
-        Some(Value::String(text)) => {
-            serde_json::from_str::<Value>(text).unwrap_or_else(|_| Value::String(text.clone()))
-        }
+        Some(Value::String(text)) => crate::session_watchers::parse_embedded_json::<Value>(text)
+            .unwrap_or_else(|| Value::String(text.clone())),
         Some(other) => other.clone(),
         None => json!({}),
     }
@@ -667,7 +666,8 @@ impl CursorSessionWatcher {
         let running = Arc::clone(&watcher.running);
         let offset = Arc::clone(&watcher.offset);
         let path = watcher.session_path.clone();
-        let mut parser = IncrementalJsonlParser::new(0);
+        let mut parser = IncrementalJsonlParser::new(0)
+            .counting_skipped_lines_in(Arc::clone(&watcher.parse_failures), "CursorSessionWatcher");
         let mut buffer = vec![0u8; 8192];
         let mut file = loop {
             if !running.load(Ordering::Relaxed) {
@@ -677,7 +677,7 @@ impl CursorSessionWatcher {
                 running.store(false, Ordering::Relaxed);
                 return;
             }
-            match File::open(&path).await {
+            match open_session_file_async(&path).await {
                 Ok(file) => break file,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                     trace!("CursorSessionWatcher: waiting for {}", path.display());

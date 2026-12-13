@@ -22,6 +22,10 @@
 //! be writing, and without creating or writing any file beside the store
 //! ([`super::conversation::open_store`]).
 
+use crate::session_watchers::store_value_bounds::{
+    CappedValueReader, MAX_RECORD_VALUE_BYTES, StoreValue, read_capped,
+};
+use crate::session_watchers::{JsonlFramingLimits, check_parse_cost};
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -77,13 +81,21 @@ struct Blobs<'a> {
 
 impl BlobSource for Blobs<'_> {
     fn blob(&self, id: &[u8]) -> Result<Option<Vec<u8>>, CursorStoreError> {
+        // The blob is fetched through a capped reader, never selected: one
+        // longer than a record is not read, and reads as missing (SEC-681).
         self.connection
             .query_row(
-                "SELECT data FROM blobs WHERE id = ?1",
+                "SELECT rowid, typeof(data) FROM blobs WHERE id = ?1",
                 [hex::encode(id)],
-                |row| row.get::<_, Vec<u8>>(0),
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
             )
             .optional()
+            .and_then(|row| match row {
+                Some((rowid, value_type)) => {
+                    read_capped(self.connection, "blobs", "data", rowid, &value_type)
+                }
+                None => Ok(None),
+            })
             .map_err(|source| CursorStoreError::Query {
                 path: self.path.display().to_string(),
                 source,
@@ -98,22 +110,34 @@ fn read_metadata(connection: &Connection, path: &Path) -> Result<Value, CursorSt
         path: path.display().to_string(),
         detail,
     };
-    let value: Option<String> = connection
-        .query_row("SELECT value FROM meta WHERE key = '0'", [], |row| {
-            row.get(0)
-        })
+    // Fetched through a capped reader, never selected (SEC-681).
+    let value: Option<Vec<u8>> = connection
+        .query_row(
+            "SELECT rowid, typeof(value) FROM meta WHERE key = '0'",
+            [],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+        )
         .optional()
+        .and_then(|row| match row {
+            Some((rowid, value_type)) => {
+                read_capped(connection, "meta", "value", rowid, &value_type)
+            }
+            None => Ok(None),
+        })
         .map_err(|source| CursorStoreError::Query {
             path: path.display().to_string(),
             source,
         })?;
     let value = value.ok_or_else(|| metadata_error("no metadata row"))?;
+    let value = String::from_utf8(value).map_err(|_| metadata_error("metadata is not UTF-8"))?;
     let text = match hex::decode(value.trim()) {
         Ok(bytes) => {
             String::from_utf8(bytes).map_err(|_| metadata_error("metadata is not UTF-8"))?
         }
         Err(_) => value,
     };
+    check_parse_cost(text.as_bytes(), &JsonlFramingLimits::SESSION_WATCHERS)
+        .map_err(|_| metadata_error("metadata is too costly to parse"))?;
     serde_json::from_str::<Value>(&text)
         .ok()
         .filter(Value::is_object)
@@ -201,23 +225,32 @@ fn render_unreferenced(
         path: path.display().to_string(),
         source,
     };
+    // Each blob is fetched through a capped reader, never selected (SEC-681).
     let mut statement = connection
-        .prepare("SELECT id, data FROM blobs ORDER BY rowid")
+        .prepare("SELECT rowid, id, typeof(data) FROM blobs ORDER BY rowid")
         .map_err(query_error)?;
     let rows = statement
         .query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
         })
         .map_err(query_error)?;
+    let mut values = CappedValueReader::new(connection, "blobs", "data", MAX_RECORD_VALUE_BYTES);
     let mut unreferenced = Vec::new();
     for row in rows {
-        let (id, data) = row.map_err(query_error)?;
+        let (rowid, id, value_type) = row.map_err(query_error)?;
         let Ok(id) = hex::decode(&id) else {
             continue;
         };
         if renderer.has_rendered(&id) {
             continue;
         }
+        let StoreValue::Bytes(data) = values.read(rowid, &value_type).map_err(query_error)? else {
+            continue;
+        };
         if let Some(message) = as_model_message(&data) {
             unreferenced.push((id, message));
         }

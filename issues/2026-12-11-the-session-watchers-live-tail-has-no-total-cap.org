@@ -1,0 +1,48 @@
+#+TITLE: The session watchers' live tail has no total cap: a watch reads an append-only file for as long as the agent writes it
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 400b91c2a8
+  :area: crates/ah-agents/src/session_watchers/jsonl_framing.rs
+  :kind: design
+  :severity: low
+  :source: landing-mgr security campaign under SEC-680/SEC-681, 2026-12-11 (owner's answer: a total cap on the live tail, or a follow-up)
+  :END:
+
+* Observed
+
+  The capped framing under SEC-680/SEC-681 bounds a line (32 MiB), a read (1 MiB),
+  and what a watcher reads outside its live tail (256 MiB per session). The
+  live tail itself has no total: a watch follows the session file for as long
+  as the agent appends to it. The framing's memory is bounded by the per-line
+  maximum, not by the file. An agent that appends without end, though, keeps
+  the recorder reading, converting and storing for as long as it runs.
+
+* Expected
+
+  An owner's decision: either the live tail stays unbounded, since the
+  recording is the product and memory is already bounded, or it gets a
+  per-session total. A total would have to say what happens at the cap: stop
+  the watch with a visible failure, or keep reading but stop storing.
+  =docs/guides/session-watcher-limits.md= documents the current behaviour.
+
+* Evidence
+
+  By design at 400b91c2a8: =JsonlFramingLimits= has no total for the tail.
+  The cap was not added under SEC-680/SEC-681 because it is not small. It needs a
+  policy for what follows the cap, and a place to report it (the recording's
+  own record, and =ah session-file audit=).
+
+* Suggested direction
+
+  Decide the policy first. If a cap is wanted, add =max_tail_bytes= to
+  =JsonlFramingLimits=, enforce it in the watchers' tail loops through the
+  shared parser, and count the first unread byte as a failed entry, so the
+  audit reports where the recording stopped.
+
+* Related
+
+  - SEC-680/SEC-681: the session watchers' capped framing, commit afb2355494.
+  - =docs/guides/session-watcher-limits.md=.

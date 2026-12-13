@@ -1,0 +1,57 @@
+#+TITLE: The session watchers' hostile tests have no case for ZCode, the Cursor IDE store or AntiGravity's metadata blob
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-12
+  :observed_in: agent-harbor @ 287f306d25
+  :area: crates/ah-agents/src/session_watchers/hostile_stream_tests.rs
+  :kind: security
+  :severity: low
+  :source: SEC-681 remainder (session watchers: SQLite blob length cap), review of 287f306d25, 2026-12-12
+  :END:
+
+* Observed
+
+  The hostile cases in =hostile_stream_tests.rs= cover a 640 MiB store value
+  for OpenCode, Goose, Zed, AntiGravity steps and the Cursor CLI store, and a
+  FIFO and a symlink for the Gemini CLI watcher. Unit tests now cover a FIFO
+  or symlink for Zed's store probe, AntiGravity's presence lock and live-state
+  transcript, and Cursor's =workspace.json=. The review of 287f306d25 found
+  these cases still missing:
+
+  - a ZCode store value over the cap;
+  - a Cursor IDE store (=state.vscdb=) value over the cap: a =composerData=
+    or a =bubbleId:= value;
+  - an AntiGravity =trajectory_metadata_blob= over the cap;
+  - a dense store value or document under the length cap but over the parse
+    budget, for each SQLite watcher (only the Cursor message blob, the
+    legacy Gemini document, Codex tool arguments and the Copilot Chat log are
+    tested);
+  - a FIFO and a symlink as the session file of each live-tail watcher other
+    than Gemini CLI.
+
+  The code paths share the helpers the existing cases test
+  (=CappedValueReader=, =check_parse_cost=, =open_session_file=), so a gap
+  is a missing regression test, not a known defect.
+
+* Expected
+
+  Each reader of an agent's store or session file has a hostile case of its
+  own, so that a change that bypasses the shared helper at one site goes red.
+
+* Evidence
+
+  The review record of 287f306d25 (finding F12), and the case list in
+  =run_case= at that commit.
+
+* Suggested direction
+
+  Add the cases to =run_case= in the shape of =cursor_store_value_case= (a
+  =zeroblob= of 640 MiB, last in its row) and =fifo_and_symlink_case=. Run
+  each in a child process under =PEAK_RESIDENT_LIMIT_BYTES=.
+
+* Related
+
+  - SEC-681: the session watchers' SQLite value cap.
+  - =docs/guides/session-watcher-limits.md=.

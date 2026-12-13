@@ -622,3 +622,45 @@ fn an_lmdb_store_without_threads_lists_none() {
         log.hint()
     );
 }
+
+/// A thread that decompresses past a record's length is refused as too
+/// large before it is parsed (SEC-681), however small its zstd: 40 MiB of
+/// one JSON string compress to a few kilobytes.
+#[test]
+#[serial_test::parallel(env)]
+fn a_thread_decompressing_past_a_record_is_too_large() {
+    let document = format!("\"{}\"", "a".repeat(40 << 20));
+    let compressed = zstd::encode_all(document.as_bytes(), 3).expect("compress");
+    assert!(
+        compressed.len() < 1 << 20,
+        "{} bytes compressed",
+        compressed.len()
+    );
+    match decode_thread("t1", "zstd", &compressed) {
+        Err(ZedError::TooLarge { .. }) => {}
+        Ok(_) => panic!("the thread was decompressed and parsed whole"),
+        Err(other) => panic!("refused, but not as too large: {other}"),
+    }
+}
+
+/// A FIFO given as a Zed store cannot block the probe of its kind
+/// (SEC-681): it is opened without blocking and refused.
+#[cfg(unix)]
+#[test]
+#[serial_test::parallel(env)]
+fn a_fifo_given_as_a_store_does_not_block_its_probe() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("threads");
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).expect("path");
+    // SAFETY: `c_path` is a valid NUL-terminated path.
+    assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0, "mkfifo");
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(ZedStoreFile::of_file(&path));
+    });
+    let kind = receiver
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the probe blocked on a FIFO");
+    assert_eq!(kind, None);
+}

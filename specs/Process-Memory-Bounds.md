@@ -305,15 +305,34 @@ last 4096 bytes, not an emission, and carries no marker: the status
 classifier matches its start.
 
 The Copilot session watcher reads Copilot's `events.jsonl`, where a tool's
-whole output is one record. It frames the log with `CappedJsonlFraming`, which
-holds at most 16 MiB of one record (`COPILOT_RECORD_BUDGET`). A longer record
-is dropped as it arrives, up to its newline, since a cut JSON value does not
-parse, and is counted as an entry parse failure at its offset, with a message
-that starts with the marker. A watcher started at the end of the log reads the
-history it skips through the same framing, a slice at a time and only up to the
-log's length when it started, instead of reading the file whole. The other
-session watchers frame their logs with `IncrementalJsonlParser` uncapped;
-bounding their records is tracked with the per-command sets below.
+whole output is one record. It frames the log with `CappedJsonlFraming`, over
+the session watchers' shared capped parser (`IncrementalJsonlParser`), which
+holds at most 16 MiB of one record (`COPILOT_RECORD_BUDGET`), half the 32 MiB
+per line the other watchers frame with, and reads the log 64 KiB at a time. A
+longer record is dropped as it arrives, up to its newline, since a cut JSON
+value does not parse, and is counted as an entry parse failure at its offset,
+with a message that starts with the marker. A watcher started at the end of
+the log learns only the last 256 MiB of the history it skips, through the same
+16 MiB cap, a slice at a time, instead of reading the file whole. The other
+JSONL session watchers frame their logs with the same shared parser at
+32 MiB per line, with a 256 MiB history window and a 256 MiB parse budget per
+record (`JsonlFramingLimits::SESSION_WATCHERS`, whose table of the session
+watchers' bounds is below). What they still hold without a bound is open
+(SEC-681), each in its own issue:
+`issues/2026-12-11-the-session-watchers-live-tail-has-no-total-cap.org`,
+`issues/2026-12-11-each-session-event-keeps-its-own-copy-of-the-raw-record.org`,
+`issues/2026-12-11-session-watchers-keep-per-session-state-that-grows-with-the-session.org`,
+`issues/2026-12-11-the-grok-summary-and-opencode-storage-readers-read-files-whole.org`,
+`issues/2026-12-11-the-session-file-import-scan-reads-a-line-without-bound.org`,
+`issues/2026-12-12-the-opencode-watcher-holds-a-whole-pass-of-records-at-once.org`,
+`issues/2026-12-12-the-session-import-loads-whole-sqlite-rows-of-native-stores.org`,
+`issues/2026-12-12-session-discovery-holds-every-rows-fields-up-to-the-value-cap.org`
+and
+`issues/2026-12-12-an-antigravity-protobuf-record-decodes-into-far-more-memory-than-its-length.org`
+(AntiGravity and Cursor protobuf records);
+`issues/2026-12-12-the-session-watchers-hostile-tests-lack-cases-for-zcode-cursor-ide-and-agy-metadata.org`
+tracks the hostile-stream cases ZCode, the Cursor IDE store and AntiGravity's
+metadata blob still lack.
 
 ### The daemon's upload of a session's recording
 
@@ -372,6 +391,46 @@ what the result's reading needs (`command`, `task_id`, `shell_id`). It kept
 every call's whole input for the recorder's life, the content of every file
 a `Write` or `Edit` wrote among them
 (`issues/2026-12-10-the-claude-task-ledger-keeps-every-tool-calls-whole-input-for-the-recorders-life.org`).
+
+The session watchers, which read the agents' session files and stores into
+the recorder and the daemon, bound what one record can cost
+([docs/guides/session-watcher-limits.md](../docs/guides/session-watcher-limits.md),
+SEC-680/SEC-681). The bounds are those of
+`JsonlFramingLimits::SESSION_WATCHERS` and
+`store_value_bounds::MAX_RECORD_VALUE_BYTES` (`crates/ah-agents`); the Copilot
+CLI watcher frames with the stricter `COPILOT_FRAMING_LIMITS`
+(`session_watchers/copilot.rs`), whose record cap and reads are smaller:
+
+| Bound                                                                            | Cap                            |
+| -------------------------------------------------------------------------------- | ------------------------------ |
+| one JSONL line, one file or document read whole                                  | 32 MiB                         |
+| one read of a session file                                                       | 1 MiB                          |
+| a file's history read at once (start from the end)                               | 256 MiB                        |
+| one record's parse, by estimate, nested documents too                            | 256 MiB                        |
+| one SQLite value read, and any value a watcher's or discovery's connection loads | 32 MiB                         |
+| a Zed thread decompressed                                                        | 32 MiB                         |
+| a Copilot Chat log's replayed state                                              | 256 MiB, by the parse estimate |
+| a Cursor `workspace.json`                                                        | 64 KiB                         |
+| the fields of one Cursor protobuf message                                        | about 2 million                |
+| one Copilot CLI `events.jsonl` record (`COPILOT_RECORD_BUDGET`)                  | 16 MiB                         |
+| one read of a Copilot CLI `events.jsonl`                                         | 64 KiB                         |
+
+What they hold beyond one record is not yet bounded:
+
+- ☐ an AntiGravity protobuf record's decode, which can take many times its
+  length, and a Cursor conversation state's: the field cap does not count
+  its maps' tables and allocations, and a sub-agent's state is decoded while
+  its parent's is held
+  (`issues/2026-12-12-an-antigravity-protobuf-record-decodes-into-far-more-memory-than-its-length.org`);
+- ☐ the rows a session discovery or session list holds, each up to the value
+  cap
+  (`issues/2026-12-12-session-discovery-holds-every-rows-fields-up-to-the-value-cap.org`);
+- ☐ a whole pass of records at once (OpenCode, Cursor IDE, Goose)
+  (`issues/2026-12-12-the-opencode-watcher-holds-a-whole-pass-of-records-at-once.org`);
+- ☐ per-session state that grows with the session
+  (`issues/2026-12-11-session-watchers-keep-per-session-state-that-grows-with-the-session.org`);
+- ☐ the session import's whole SQLite rows
+  (`issues/2026-12-12-the-session-import-loads-whole-sqlite-rows-of-native-stores.org`).
 
 The recorder's structures are shed through the guard's process-wide
 shedders (`ah_memory_guard::add_shedder`, registered by the recorder once

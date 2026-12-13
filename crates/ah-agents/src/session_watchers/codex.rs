@@ -47,12 +47,12 @@ use std::time::Duration;
 
 use ah_core::observed_events::AgentType;
 use async_trait::async_trait;
-use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
 use tokio::sync::mpsc;
 use tracing::{debug, trace, warn};
 use uuid::Uuid;
 
+use super::open_session_file_async;
 use super::{
     DEFAULT_POLL_INTERVAL, EntryParseFailures, IgnoredRecordReason, IncrementalJsonlParser,
     SessionEntryType, SessionFileEvent, SessionFileWatcher, SessionWatcherError,
@@ -200,6 +200,19 @@ impl CodexSessionEventParser {
             jsonl: IncrementalJsonlParser::new(start_offset),
             held_header: None,
         }
+    }
+
+    /// Count each record line the framing skips for its length as a failed
+    /// entry of `watcher` in `failures`
+    /// ([`IncrementalJsonlParser::counting_skipped_lines_in`]).
+    #[must_use]
+    pub fn counting_skipped_lines_in(
+        mut self,
+        failures: Arc<EntryParseFailures>,
+        watcher: &'static str,
+    ) -> Self {
+        self.jsonl = self.jsonl.counting_skipped_lines_in(failures, watcher);
+        self
     }
 
     /// Project every complete JSONL record in `content`.
@@ -540,7 +553,9 @@ impl InjectedFragment {
             "<subagent_notification>".len()
                 ..text.len().saturating_sub("</subagent_notification>".len()),
         )?;
-        let body: serde_json::Value = serde_json::from_str(body.trim()).ok()?;
+        // The body is a JSON document inside the message's text, which the
+        // line's own cost check counted as a string (SEC-681).
+        let body: serde_json::Value = crate::session_watchers::parse_embedded_json(body.trim())?;
         let agent = ["agent_path", "agent_id"]
             .iter()
             .find_map(|key| body.get(*key).and_then(serde_json::Value::as_str))
@@ -1311,8 +1326,8 @@ impl CodexSessionWatcher {
             "function_call" => {
                 let tool_name = text("name").unwrap_or("unknown");
                 let arguments = text("arguments").unwrap_or("{}");
-                let args = serde_json::from_str(arguments)
-                    .unwrap_or_else(|_| serde_json::json!({ "raw": arguments }));
+                let args = crate::session_watchers::parse_embedded_json(arguments)
+                    .unwrap_or_else(|| serde_json::json!({ "raw": arguments }));
 
                 SessionEntryType::ToolUse {
                     tool_name: tool_name.to_string(),
@@ -1759,8 +1774,9 @@ impl CodexSessionWatcher {
 
             CodexRolloutItem::FunctionCall { payload } => {
                 // Parse the arguments JSON string
-                let args: serde_json::Value = serde_json::from_str(&payload.arguments)
-                    .unwrap_or_else(|_| serde_json::json!({"raw": payload.arguments}));
+                let args: serde_json::Value =
+                    crate::session_watchers::parse_embedded_json(&payload.arguments)
+                        .unwrap_or_else(|| serde_json::json!({"raw": payload.arguments}));
 
                 // TODO: Codex sub-agent detection. Codex sub-agents operate at the API
                 // level — the CLI spawns parallel agents that make separate API calls.
@@ -1865,7 +1881,8 @@ impl CodexSessionWatcher {
             read_pause,
             tail_wake,
         } = mode;
-        let mut parser = CodexSessionEventParser::new(0);
+        let mut parser = CodexSessionEventParser::new(0)
+            .counting_skipped_lines_in(Arc::clone(&parse_failures), "CodexSessionWatcher");
         let mut buffer = vec![0u8; read_chunk_bytes];
 
         // Wait for file to exist
@@ -1879,7 +1896,7 @@ impl CodexSessionWatcher {
                 return;
             }
 
-            match File::open(&session_path).await {
+            match open_session_file_async(&session_path).await {
                 Ok(f) => {
                     break f;
                 }
@@ -2027,7 +2044,7 @@ impl CodexSessionWatcher {
                             offset.store(0, Ordering::Relaxed);
                             parser.reset(0);
 
-                            if let Ok(f) = File::open(&session_path).await {
+                            if let Ok(f) = open_session_file_async(&session_path).await {
                                 file = f;
                             }
                         }
@@ -4610,5 +4627,76 @@ mod tests {
             log.hint()
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod embedded_json_cost_tests {
+    use super::*;
+
+    /// A `<subagent_notification>` whose JSON body is too costly to parse
+    /// stands for no notification (SEC-681), and a small one still does.
+    /// The dense pad (30 MB of `0,`) would parse into 15 million values,
+    /// about 480 MB, before the agent and status are read.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_costly_subagent_notification_body_is_not_parsed() {
+        let notification = |pad: &str| {
+            format!(
+                "<subagent_notification>{{\"agent_path\":\"worker\",\"status\":\"running\"{pad}}}</subagent_notification>"
+            )
+        };
+        let dense = format!(",\"pad\":[{}0]", "0,".repeat(15_000_000));
+        assert_eq!(
+            InjectedFragment::subagent_notification(&notification(&dense)),
+            None,
+            "the costly body was parsed"
+        );
+        assert_eq!(
+            InjectedFragment::subagent_notification(&notification("")).as_deref(),
+            Some("Sub-agent worker running.")
+        );
+    }
+
+    /// A tool call whose `arguments` string holds a JSON document too
+    /// costly to parse keeps the text, unparsed (SEC-681). The line's own
+    /// cost check counts a string as its length, so the document inside it
+    /// is checked where it is parsed: these 30 MB of `0,` would parse into
+    /// 15 million values, about 480 MB. A small document still parses.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn costly_tool_call_arguments_are_kept_as_text() {
+        let dense = format!("[{}0]", "0,".repeat(15_000_000));
+        let payload = serde_json::json!({
+            "type": "function_call",
+            "name": "shell",
+            "arguments": dense,
+            "call_id": "call-1",
+        });
+        let Ok(entries) = CodexSessionWatcher::response_item_entries(0, &payload) else {
+            panic!("the costly call gave no entry");
+        };
+        let Some(SessionEntryType::ToolUse { args, .. }) = entries.first() else {
+            panic!("the costly call gave no tool use");
+        };
+        assert_eq!(
+            args.get("raw").and_then(serde_json::Value::as_str).map(str::len),
+            Some(dense.len()),
+            "the costly arguments were parsed rather than kept as text"
+        );
+
+        let small = serde_json::json!({
+            "type": "function_call",
+            "name": "shell",
+            "arguments": "{\"cmd\":\"ls\"}",
+            "call_id": "call-2",
+        });
+        let Ok(entries) = CodexSessionWatcher::response_item_entries(0, &small) else {
+            panic!("the small call gave no entry");
+        };
+        assert!(
+            matches!(entries.first(), Some(SessionEntryType::ToolUse { args, .. }) if args["cmd"] == "ls"),
+            "the small arguments were not parsed"
+        );
     }
 }

@@ -47,16 +47,16 @@ use ah_core::observed_events::AgentType;
 use async_trait::async_trait;
 use base64::Engine as _;
 use serde_json::Value;
-use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
 use tokio::sync::mpsc;
 use tracing::{debug, trace, warn};
 use uuid::Uuid;
 
+use super::open_session_file_async;
 use super::{
     DEFAULT_POLL_INTERVAL, EntryParseFailures, IgnoredRecordReason, IncrementalJsonlParser,
-    SessionEntryType, SessionFileEvent, SessionFileWatcher, SessionWatcherError,
-    SessionWatcherResult,
+    JsonlFramingLimits, SessionEntryType, SessionFileEvent, SessionFileWatcher,
+    SessionWatcherError, SessionWatcherResult, read_bounded_blocking,
 };
 
 /// The file name of a MiniMax Code session's message history.
@@ -106,9 +106,14 @@ pub fn session_id_from_dir_name(dir_name: &str) -> Option<String> {
 /// `sessionId` when it can be read, else the one the directory name encodes.
 fn session_id_for_log(session_path: &Path) -> Option<String> {
     let dir = session_path.parent()?;
-    let from_manifest = std::fs::read(dir.join(MANIFEST_FILE))
+    // The manifest is one JSON document, as long as a record may be at
+    // most: a larger one is not read.
+    let manifest_limit = JsonlFramingLimits::SESSION_WATCHERS.max_line_bytes as u64;
+    let from_manifest = read_bounded_blocking(&dir.join(MANIFEST_FILE), manifest_limit)
         .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .flatten()
+        // A manifest too costly to parse (SEC-681) is not read either.
+        .and_then(|bytes| crate::session_watchers::parse_json_checked::<Value>(&bytes))
         .and_then(|manifest| manifest.get("sessionId")?.as_str().map(str::to_string))
         .filter(|id| !id.trim().is_empty());
     from_manifest.or_else(|| session_id_from_dir_name(dir.file_name()?.to_str()?))
@@ -374,7 +379,8 @@ impl MinimaxCodeSessionWatcher {
             parse_failures: Arc::clone(&parse_failures),
             shutdown_tx: None,
         };
-        let mut parser = IncrementalJsonlParser::new(0);
+        let mut parser = IncrementalJsonlParser::new(0)
+            .counting_skipped_lines_in(Arc::clone(&parse_failures), "MinimaxCodeSessionWatcher");
         let mut buffer = vec![0u8; 8192];
 
         let mut file = loop {
@@ -385,7 +391,7 @@ impl MinimaxCodeSessionWatcher {
                 running.store(false, Ordering::Relaxed);
                 return;
             }
-            match File::open(&session_path).await {
+            match open_session_file_async(&session_path).await {
                 Ok(f) => break f,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     trace!(
@@ -444,7 +450,7 @@ impl MinimaxCodeSessionWatcher {
                             parser.reset(0);
                         }
                         if metadata.len() != current_offset {
-                            if let Ok(f) = File::open(&session_path).await {
+                            if let Ok(f) = open_session_file_async(&session_path).await {
                                 file = f;
                             }
                         }

@@ -33,12 +33,18 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
 use tokio::sync::mpsc;
 use tracing::{debug, trace, warn};
 
+use super::open_session_file_async;
 use super::recorder_ingest::{NativeSessionFileIdentity, native_session_file_identity};
 use super::{
     DEFAULT_POLL_INTERVAL, EntryParseFailures, IgnoredRecordReason, IncrementalJsonlParser,
-    SessionEntryType, SessionFileEvent, SessionFileWatcher, SessionWatcherError,
-    SessionWatcherResult, TailWake,
+    JsonlFramingLimits, SessionEntryType, SessionFileEvent, SessionFileWatcher,
+    SessionWatcherError, SessionWatcherResult, TailWake, prefix_seed_start,
 };
+
+/// How many bytes before its offset the watch keeps, to verify that a log
+/// whose metadata changed still holds what was read (an append), rather than
+/// a rewind or a replacement.
+const CONSUMED_TAIL_VERIFY_BYTES: usize = 256;
 
 /// Return the session ID encoded by a Copilot 1.0.40 session-event path.
 ///
@@ -69,11 +75,15 @@ pub(crate) fn copilot_session_id_from_path(path: &Path) -> Option<String> {
 ///
 /// A record is one line of `events.jsonl`, and a tool's whole output lands in
 /// one, so what a command printed reaches this watcher. The watcher holds at
-/// most 16 MiB of one record. A longer record is left out whole, since a cut
-/// JSON value does not parse, and counted in [`EntryParseFailures`] at its
-/// offset, with a message that starts with [`TRUNCATION_MARKER`]. A watcher
-/// started at the end of the log reads the history it skips through the same
-/// cap, a slice at a time, instead of reading the file whole.
+/// most 16 MiB of one record, half the 32 MiB per line of
+/// [`JsonlFramingLimits::SESSION_WATCHERS`] (SEC-680/SEC-681), which the
+/// other session watchers frame with. A longer record is left out whole,
+/// since a cut JSON value does not parse, and counted in
+/// [`EntryParseFailures`] at its offset, with a message that starts with
+/// [`TRUNCATION_MARKER`]. A watcher started at the end of the log reads at
+/// most the last [`JsonlFramingLimits::max_session_read_bytes`] of the history
+/// it skips, through the same cap, a slice at a time, instead of reading the
+/// file whole.
 pub const COPILOT_RECORD_BUDGET: ScanBudget = ScanBudget::new(16 << 20, 1, 16 << 20);
 
 /// The most bytes [`CappedJsonlFraming::feed`] gives its parser at once, and
@@ -81,9 +91,16 @@ pub const COPILOT_RECORD_BUDGET: ScanBudget = ScanBudget::new(16 << 20, 1, 16 <<
 /// exceeds the cap by at most this.
 const FEED_SLICE_BYTES: usize = 64 * 1024;
 
-/// How many consumed bytes the watcher re-reads to tell an append from a
-/// rewrite ([`CopilotSessionWatcher::consumed_tail_matches`]).
-const CONSUMED_TAIL_BYTES: usize = 256;
+/// The bounds the Copilot session watcher frames and reads with: the session
+/// watchers' shared limits (SEC-680/SEC-681), with the stricter record cap of
+/// [`COPILOT_RECORD_BUDGET`] per line and reads of [`FEED_SLICE_BYTES`]. The
+/// per-session read (the history a watch started at the end learns) and the
+/// parse budget are the shared ones.
+const COPILOT_FRAMING_LIMITS: JsonlFramingLimits = JsonlFramingLimits {
+    max_line_bytes: COPILOT_RECORD_BUDGET.max_item_bytes,
+    max_read_bytes: FEED_SLICE_BYTES,
+    ..JsonlFramingLimits::SESSION_WATCHERS
+};
 
 /// A record that [`CappedJsonlFraming`] left out: where it starts in the log
 /// and how many bytes it held before its newline.
@@ -105,28 +122,86 @@ impl std::fmt::Display for OversizedRecord {
     }
 }
 
-/// Frames `events.jsonl` records with [`IncrementalJsonlParser`] while holding
-/// at most `max_record_bytes` of one record (#681).
+/// Frames `events.jsonl` records with the session watchers' shared
+/// [`IncrementalJsonlParser`] while holding at most `max_record_bytes` of one
+/// record (#681).
 ///
 /// A record that grows past the cap is dropped as it arrives, up to its
 /// newline, and reported once, by [`Self::feed`], as an [`OversizedRecord`].
-/// Records within the cap come out as the parser yields them.
+/// Records within the cap come out as the parser yields them. The parser
+/// beneath keeps its other bounds ([`COPILOT_FRAMING_LIMITS`]): a record whose
+/// parse it estimates above the parse budget is skipped, and counted where
+/// [`Self::counting_failures_in`] says. Its per-line maximum is set above the
+/// cap plus one slice, so that only this framing drops a record for its
+/// length, and a record is counted once.
 #[derive(Debug)]
 pub struct CappedJsonlFraming {
     parser: IncrementalJsonlParser,
     max_record_bytes: usize,
     /// The record being dropped, until its newline arrives.
     skipping: Option<OversizedRecord>,
+    /// Where the rest of a line a read started inside begins, while it is
+    /// passed over ([`Self::resync_at_next_line`]): it is no record, and is
+    /// neither yielded nor reported.
+    resyncing_from: Option<u64>,
+    /// Where the parser counts the records it skips, and the watcher's name.
+    failures: Option<(Arc<EntryParseFailures>, &'static str)>,
 }
 
 impl CappedJsonlFraming {
     /// Frame from `start_offset`, holding at most `max_record_bytes` (at least
     /// one) of a record.
     pub fn new(start_offset: u64, max_record_bytes: usize) -> Self {
+        let max_record_bytes = max_record_bytes.max(1);
         Self {
-            parser: IncrementalJsonlParser::new(start_offset),
-            max_record_bytes: max_record_bytes.max(1),
+            parser: Self::capped_parser(start_offset, max_record_bytes, None),
+            max_record_bytes,
             skipping: None,
+            resyncing_from: None,
+            failures: None,
+        }
+    }
+
+    /// Count each record the parser beneath skips (a parse estimated above
+    /// [`JsonlFramingLimits::max_parse_bytes`]) as a failed entry of `watcher`
+    /// in `failures`, as
+    /// [`IncrementalJsonlParser::counting_skipped_lines_in`] does. A record
+    /// over the cap is reported by [`Self::feed`] instead.
+    #[must_use]
+    pub fn counting_failures_in(
+        mut self,
+        failures: Arc<EntryParseFailures>,
+        watcher: &'static str,
+    ) -> Self {
+        self.failures = Some((failures, watcher));
+        self.parser = self.new_parser(self.parser.offset());
+        self
+    }
+
+    /// A parser at `offset` with this framing's limits and failure counter.
+    fn new_parser(&self, offset: u64) -> IncrementalJsonlParser {
+        Self::capped_parser(offset, self.max_record_bytes, self.failures.as_ref())
+    }
+
+    /// A parser at `offset` for a framing that holds at most
+    /// `max_record_bytes` of a record, counting what it skips in `failures`.
+    fn capped_parser(
+        offset: u64,
+        max_record_bytes: usize,
+        failures: Option<&(Arc<EntryParseFailures>, &'static str)>,
+    ) -> IncrementalJsonlParser {
+        let limits = JsonlFramingLimits {
+            // Above what the framing ever lets the parser hold (the cap and
+            // one slice), so that the cap, not the parser, drops a record.
+            max_line_bytes: max_record_bytes.saturating_add(FEED_SLICE_BYTES),
+            ..COPILOT_FRAMING_LIMITS
+        };
+        let parser = IncrementalJsonlParser::with_limits(offset, limits);
+        match failures {
+            Some((failures, watcher)) => {
+                parser.counting_skipped_lines_in(Arc::clone(failures), watcher)
+            }
+            None => parser,
         }
     }
 
@@ -135,13 +210,17 @@ impl CappedJsonlFraming {
         self.parser.offset()
     }
 
-    /// Whether a record has begun and not yet ended, held or being dropped.
+    /// Whether a record has begun and not yet ended, held, being dropped or
+    /// being passed over.
     pub fn has_partial_line(&self) -> bool {
-        self.skipping.is_some() || self.parser.has_partial_line()
+        self.resyncing_from.is_some() || self.skipping.is_some() || self.parser.has_partial_line()
     }
 
     /// The offset just past the last complete record.
     pub fn complete_offset(&self) -> u64 {
+        if let Some(from) = self.resyncing_from {
+            return from;
+        }
         self.skipping
             .map_or_else(|| self.parser.complete_offset(), |record| record.offset)
     }
@@ -156,6 +235,17 @@ impl CappedJsonlFraming {
     pub fn reset(&mut self, new_offset: u64) {
         self.parser.reset(new_offset);
         self.skipping = None;
+        self.resyncing_from = None;
+    }
+
+    /// Frame nothing until the next newline: the next byte fed may be inside
+    /// a line, which must not be taken for a record of its own
+    /// ([`IncrementalJsonlParser::resync_at_next_line`]). Drops any partial
+    /// record, which is not reported.
+    pub fn resync_at_next_line(&mut self) {
+        let offset = self.parser.offset();
+        self.reset(offset);
+        self.resyncing_from = Some(offset);
     }
 
     /// Feed newly read bytes. Returns the complete records within the cap, as
@@ -176,6 +266,15 @@ impl CappedJsonlFraming {
         records: &mut Vec<(u64, String)>,
         oversized: &mut Vec<OversizedRecord>,
     ) {
+        if self.resyncing_from.is_some() {
+            let Some(newline) = slice.iter().position(|byte| *byte == b'\n') else {
+                self.parser.reset(self.parser.offset() + slice.len() as u64);
+                return;
+            };
+            self.parser.reset(self.parser.offset() + newline as u64 + 1);
+            self.resyncing_from = None;
+            slice = &slice[newline + 1..];
+        }
         if let Some(mut record) = self.skipping.take() {
             let Some(newline) = slice.iter().position(|byte| *byte == b'\n') else {
                 record.bytes += slice.len() as u64;
@@ -206,9 +305,19 @@ impl CappedJsonlFraming {
             });
             // A new parser, not a reset one: a reset keeps the capacity the
             // dropped record grew the buffer to.
-            self.parser = IncrementalJsonlParser::new(self.parser.offset());
+            self.parser = self.new_parser(self.parser.offset());
         }
     }
+}
+
+/// Where a watch that starts at the end of the log begins
+/// ([`CopilotSessionWatcher::seed_from_prefix`]).
+struct CopilotTailStart {
+    /// The first byte the tail reads.
+    offset: u64,
+    /// Whether [`Self::offset`] is inside a line, whose rest the tail passes
+    /// over.
+    inside_a_line: bool,
 }
 
 /// Progress the watch loop reports back to its [`CopilotSessionWatcher`].
@@ -549,51 +658,61 @@ impl CopilotSessionWatcher {
         Ok(vec![event])
     }
 
-    /// Read the history that a watcher started at the end skips, a slice at a
-    /// time through the record cap (#681), and seed `seen` with its event ids.
-    /// The history is the log's bytes when the scan starts: a record appended
-    /// while it runs is the watcher's to emit. Returns the offset just past the
-    /// history's last complete record, and the bytes before that offset that
-    /// [`Self::consumed_tail_matches`] verifies.
-    async fn scan_history(
-        session_path: &Path,
+    /// Where a watch that starts at the end of the log begins: just past the
+    /// last complete line of the log as it stands. The ids of the events
+    /// before it go into `seen`, without the events being forwarded, so that
+    /// a later replay of them is suppressed.
+    ///
+    /// The seed reads only the last [`JsonlFramingLimits::max_session_read_bytes`]
+    /// of the log, a slice at a time through the record cap
+    /// ([`COPILOT_FRAMING_LIMITS`]), never the whole log (SEC-680/SEC-681,
+    /// #681): an event before that is not suppressed should the log replay
+    /// it. A record the seed leaves out is history, and is not reported. When
+    /// those bytes hold no line end at all (they are all one line, which the
+    /// framing skips anyway), the tail starts inside that line, at the first
+    /// byte read, and `inside_a_line` says so: the tail then passes over the
+    /// rest of the line.
+    async fn seed_from_prefix(
+        file: &mut File,
         seen: &mut HashSet<String>,
-    ) -> std::io::Result<(u64, Vec<u8>)> {
-        let mut file = File::open(session_path).await?;
-        let history_len = file.metadata().await?.len();
-        let mut framing = CappedJsonlFraming::new(0, COPILOT_RECORD_BUDGET.max_item_bytes);
-        let mut chunk = vec![0_u8; FEED_SLICE_BYTES];
-        loop {
-            let unread = history_len.saturating_sub(framing.offset());
-            let want =
-                usize::try_from(unread).map_or(chunk.len(), |unread| unread.min(chunk.len()));
-            if want == 0 {
-                break;
-            }
-            let bytes_read = file.read(&mut chunk[..want]).await?;
-            if bytes_read == 0 {
-                break;
-            }
-            // History is skipped, so a record it leaves out is not reported.
-            let (records, _left_out) = framing.feed(&chunk[..bytes_read]);
-            for (_, record) in records {
-                if let Ok(value) = serde_json::from_str::<Value>(&record) {
-                    if let Some(event_id) = value.get("id").and_then(Value::as_str) {
-                        seen.insert(event_id.to_string());
-                    }
+    ) -> std::io::Result<CopilotTailStart> {
+        let limits = COPILOT_FRAMING_LIMITS;
+        let end = file.metadata().await?.len();
+        let start = prefix_seed_start(end, &limits);
+        file.seek(SeekFrom::Start(start)).await?;
+        let mut seed = IncrementalJsonlParser::with_limits(start, limits);
+        if start > 0 {
+            seed.resync_at_next_line();
+        }
+        seed.read_records_from(file, end - start, |_, line| {
+            if let Ok(value) = serde_json::from_str::<Value>(&line) {
+                if let Some(event_id) = value.get("id").and_then(Value::as_str) {
+                    seen.insert(event_id.to_string());
                 }
             }
-        }
-        let complete_end = framing.complete_offset();
-        let tail_len = complete_end.min(CONSUMED_TAIL_BYTES as u64);
-        let mut tail = vec![0_u8; usize::try_from(tail_len).unwrap_or(CONSUMED_TAIL_BYTES)];
-        file.seek(SeekFrom::Start(complete_end - tail_len)).await?;
-        file.read_exact(&mut tail).await?;
-        Ok((complete_end, tail))
+        })
+        .await?;
+        let offset = seed.complete_offset();
+        Ok(CopilotTailStart {
+            offset,
+            inside_a_line: start > 0 && offset == start,
+        })
+    }
+
+    /// The (at most [`CONSUMED_TAIL_VERIFY_BYTES`]) bytes of the log just
+    /// before `offset`: the consumed tail of a watch that starts there.
+    async fn bytes_before(file: &mut File, offset: u64) -> std::io::Result<Vec<u8>> {
+        let len = usize::try_from(offset).map_or(CONSUMED_TAIL_VERIFY_BYTES, |offset| {
+            offset.min(CONSUMED_TAIL_VERIFY_BYTES)
+        });
+        let mut bytes = vec![0_u8; len];
+        file.seek(SeekFrom::Start(offset - len as u64)).await?;
+        file.read_exact(&mut bytes).await?;
+        Ok(bytes)
     }
 
     fn extend_consumed_tail(consumed_tail: &mut Vec<u8>, bytes: &[u8]) {
-        const VERIFY_BYTES: usize = CONSUMED_TAIL_BYTES;
+        const VERIFY_BYTES: usize = CONSUMED_TAIL_VERIFY_BYTES;
         if bytes.len() >= VERIFY_BYTES {
             consumed_tail.clear();
             consumed_tail.extend_from_slice(&bytes[bytes.len() - VERIFY_BYTES..]);
@@ -616,7 +735,7 @@ impl CopilotSessionWatcher {
         if verify_len == 0 {
             return Ok(true);
         }
-        let mut current_file = File::open(session_path).await?;
+        let mut current_file = open_session_file_async(session_path).await?;
         current_file.seek(SeekFrom::Start(current_offset - verify_len as u64)).await?;
         let mut actual = vec![0_u8; verify_len];
         current_file.read_exact(&mut actual).await?;
@@ -637,8 +756,10 @@ impl CopilotSessionWatcher {
             parse_failures,
             tail_wake,
         } = progress;
-        // Records are framed within the record cap (#681).
-        let mut parser = CappedJsonlFraming::new(0, COPILOT_RECORD_BUDGET.max_item_bytes);
+        // Records are framed within the record cap (#681), and each record
+        // the framing leaves out or skips is counted as a failed entry.
+        let mut parser = CappedJsonlFraming::new(0, COPILOT_RECORD_BUDGET.max_item_bytes)
+            .counting_failures_in(Arc::clone(&parse_failures), "CopilotSessionWatcher");
         let mut buffer = vec![0_u8; 8192];
         let mut seen_event_ids = HashSet::new();
         let mut consumed_tail = Vec::new();
@@ -648,7 +769,7 @@ impl CopilotSessionWatcher {
                 running.store(false, Ordering::Relaxed);
                 return;
             }
-            match File::open(&session_path).await {
+            match open_session_file_async(&session_path).await {
                 Ok(file) => break file,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                     trace!(
@@ -673,15 +794,21 @@ impl CopilotSessionWatcher {
             .map(|metadata| SessionPathSnapshot::from_metadata(&session_path, &metadata));
 
         if start_from_end {
-            match Self::scan_history(&session_path, &mut seen_event_ids).await {
-                Ok((start_offset, history_tail)) => {
-                    if let Err(error) = file.seek(SeekFrom::Start(start_offset)).await {
-                        warn!(%error, "failed to seek Copilot session log to its tail");
-                    } else {
-                        parser.reset(start_offset);
-                        offset.store(start_offset, Ordering::Relaxed);
-                        Self::extend_consumed_tail(&mut consumed_tail, &history_tail);
+            let seeded = async {
+                let start = Self::seed_from_prefix(&mut file, &mut seen_event_ids).await?;
+                let before = Self::bytes_before(&mut file, start.offset).await?;
+                file.seek(SeekFrom::Start(start.offset)).await?;
+                Ok::<_, std::io::Error>((start, before))
+            }
+            .await;
+            match seeded {
+                Ok((start, before)) => {
+                    parser.reset(start.offset);
+                    if start.inside_a_line {
+                        parser.resync_at_next_line();
                     }
+                    offset.store(start.offset, Ordering::Relaxed);
+                    Self::extend_consumed_tail(&mut consumed_tail, &before);
                 }
                 Err(error) => {
                     warn!(%error, "failed to inspect Copilot session log before tailing");
@@ -724,7 +851,7 @@ impl CopilotSessionWatcher {
                                 }
                             };
                         let resume_offset = if prefix_matches { current_offset } else { 0 };
-                        match File::open(&session_path).await {
+                        match open_session_file_async(&session_path).await {
                             Ok(mut reopened) => {
                                 if let Err(error) =
                                     reopened.seek(SeekFrom::Start(resume_offset)).await

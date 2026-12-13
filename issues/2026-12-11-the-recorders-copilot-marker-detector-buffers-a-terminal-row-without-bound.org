@@ -1,0 +1,211 @@
+#+TITLE: The recorder's Copilot marker detector buffers a terminal row without bound, growing with every PTY chunk of a row that never ends
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 28c1ddc24d
+  :area: crates/ah-tui/src/record.rs
+  :kind: security
+  :severity: high
+  :source: landing-mgr security campaign under SEC-680/SEC-681, 2026-12-11
+  :END:
+
+* Observed
+
+  =CopilotNativeFileToolMarkerDetector= (=crates/ah-tui/src/record.rs:7748-7812@28c1ddc24d=)
+  keeps the visible bytes of the row the agent's terminal is drawing in a
+  =Vec<u8>=, and pushes onto it every byte that is not =ESC=, =\r= or =\n=
+  (=self.visible_line.push(byte)=, =:7792=). Nothing bounds the row. The
+  recorder calls =observe= on every PTY chunk of a Copilot session (=:15782=),
+  outside the agent's sandbox, so an agent whose output never ends a row (a
+  gibibyte without a line end, say) makes the recorder hold all of it, growing
+  with every chunk.
+
+* Expected
+
+  The recorder reads agent-controlled bytes with bounded memory, as the
+  session watchers do since =afb2355494=
+  (=crates/ah-agents/src/session_watchers/jsonl_framing.rs=): past a cap, the
+  row is dropped, the detector resynchronises at the row's end, and its buffer
+  does not grow with each chunk. A marker row
+  (=TerminalState::is_copilot_native_file_tool_marker=,
+  =crates/ah-recorder/src/terminal_state.rs:2391=) is one short terminal row, so
+  a cap of 64 KiB loses no marker.
+
+* Evidence
+
+  Read from the code, not run: the session that found this does not build
+  =ah-tui=. The test in the patch below streams a gibibyte row through
+  =observe= in 64 KiB chunks, one chunk reused, and checks the buffer after
+  every chunk. Inferred: at =28c1ddc24d= its assertion fails at the second
+  chunk (128 KiB held, against 64 KiB), because the =Vec= grows by each chunk.
+
+* Suggested direction
+
+  Hold the row in the session watchers' =CappedLine=
+  (=ah_agents::session_watchers::CappedLine=; =ah-tui= already depends on
+  =ah-agents=), capped at 64 KiB. Past the cap the row is dropped and refused
+  until its =\r= or =\n=, and it ends as an empty row, which is no marker.
+  The patch below applies to =afb2355494= (branch
+  =claude/session-watcher-bounds-89zzig=) and to any tree that holds it: save
+  the block as a file and =git am= it. Its test,
+  =copilot_native_file_tool_marker_detector_caps_a_row_that_never_ends=, is
+  the regression test; the fix commit deletes this file.
+
+  The test's gibibyte is its proof: it shows that the buffer stays bounded
+  over a long stream, so keep the full gibibyte in the run that lands it (the
+  owner's answer, 2026-12-11). Record that run's measured time in the fix
+  commit. Only if the measurement shows it is too slow for the suite, make
+  the default smaller and keep the full gibibyte behind an explicit opt-in (an
+  environment variable the test reads, or an =#[ignore]=d twin run by name).
+  The session that wrote the patch could not build =ah-tui=, so it has no
+  measurement of its own.
+
+#+begin_src diff
+From 055c800eafffe0e82bbfcaf927c6baf82e199fa6 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 11 Dec 2026 21:54:27 +0000
+Subject: [PATCH] fix(ah-tui): cap the Copilot marker detector's row buffer
+ (SEC-680/SEC-681)
+
+Security: the recorder's Copilot marker detector buffered a terminal row
+without bound.
+
+CopilotNativeFileToolMarkerDetector kept every visible byte of the row
+being drawn until a \r or \n, so an agent whose PTY output never ends a
+row grew the recorder's memory with every chunk. The row is now a
+CappedLine (the session watchers' line bound,
+ah_agents::session_watchers) of at most 64 KiB: a longer row is dropped,
+the rest of it refused until its line end, and it is never a marker; the
+next row starts empty.
+
+The new test streams a gibibyte row in 64 KiB chunks (one chunk reused,
+never allocated), checks the buffer after every chunk, and then finds the
+marker row that follows.
+---
+ crates/ah-tui/src/record.rs | 62 ++++++++++++++++++++++++++++++++++---
+ 1 file changed, 58 insertions(+), 4 deletions(-)
+
+diff --git a/crates/ah-tui/src/record.rs b/crates/ah-tui/src/record.rs
+index d03736deb6..27af7f728c 100644
+--- a/crates/ah-tui/src/record.rs
++++ b/crates/ah-tui/src/record.rs
+@@ -44,6 +44,7 @@ use crate::viewer::{
+     update_row_metadata_with_autofollow,
+ };
+ use ah_agents::request_capture::{self, REQUEST_CAPTURE_ENV, RequestCaptureSetting};
++use ah_agents::session_watchers::CappedLine;
+ use ah_agents::{
+     AgentCommandEvent, AgentCommandsSetup, CommandTraceBridge, CommandTraceBridgeConfig,
+ };
+@@ -7745,12 +7746,31 @@ struct GeminiRenderedToolBlock {
+     marker_line: String,
+ }
+ 
+-#[derive(Debug, Default)]
++/// The longest visible row [`CopilotNativeFileToolMarkerDetector`] keeps. A
++/// marker row is one terminal row (`● Create|Edit|Delete <path> +n -m`, or
++/// its `└` detail row); a longer row is no marker, so the detector drops it
++/// and resynchronises at the row's end instead of buffering the agent's PTY
++/// output without bound (SEC-680/SEC-681).
++const COPILOT_MARKER_MAX_ROW_BYTES: usize = 64 * 1024;
++
++#[derive(Debug)]
+ struct CopilotNativeFileToolMarkerDetector {
+-    visible_line: Vec<u8>,
++    /// The visible bytes of the row being drawn, capped at
++    /// [`COPILOT_MARKER_MAX_ROW_BYTES`] by the session watchers' line bound
++    /// ([`CappedLine`]): a row that never ends cannot grow per PTY chunk.
++    visible_line: CappedLine,
+     pending_cr_line: Option<Vec<u8>>,
+ }
+ 
++impl Default for CopilotNativeFileToolMarkerDetector {
++    fn default() -> Self {
++        Self {
++            visible_line: CappedLine::new(COPILOT_MARKER_MAX_ROW_BYTES),
++            pending_cr_line: None,
++        }
++    }
++}
++
+ impl CopilotNativeFileToolMarkerDetector {
+     fn observe(&mut self, data: &[u8]) -> Vec<TerminalToolMarker> {
+         let mut markers = Vec::new();
+@@ -7771,7 +7791,8 @@ impl CopilotNativeFileToolMarkerDetector {
+                     idx = skip_ansi_escape_sequence(data, idx);
+                 }
+                 b'\r' => {
+-                    let line = std::mem::take(&mut self.visible_line);
++                    // A dropped (over-long) row ends as an empty one: no marker.
++                    let line = self.visible_line.end_line().unwrap_or_default();
+                     if idx + 1 >= data.len() {
+                         self.pending_cr_line = Some(line);
+                         idx += 1;
+@@ -7784,11 +7805,13 @@ impl CopilotNativeFileToolMarkerDetector {
+                     }
+                 }
+                 b'\n' => {
+-                    let line = std::mem::take(&mut self.visible_line);
++                    let line = self.visible_line.end_line().unwrap_or_default();
+                     idx += 1;
+                     Self::maybe_push_marker(&mut markers, idx, line);
+                 }
+                 byte => {
++                    // Past the cap the row is dropped, and the rest of it
++                    // refused, until its `\r` or `\n`.
+                     self.visible_line.push(byte);
+                     idx += 1;
+                 }
+@@ -19137,6 +19160,37 @@ mod shim_snapshot_gate_tests {
+         assert_eq!(markers[0].line, "└ Create test.txt");
+     }
+ 
++    /// The agent's PTY drawing one row that never ends (a gibibyte of
++    /// visible bytes in 64 KiB chunks, one chunk reused, so the test never
++    /// allocates the row) leaves the detector holding at most its cap
++    /// (`COPILOT_MARKER_MAX_ROW_BYTES`, 64 KiB) after every chunk, and the
++    /// marker row after it is still found (SEC-680/SEC-681).
++    #[test]
++    fn copilot_native_file_tool_marker_detector_caps_a_row_that_never_ends() {
++        let mut log =
++            TestLog::new("copilot_native_file_tool_marker_detector_caps_a_row_that_never_ends");
++        let chunk = vec![b'x'; 64 * 1024];
++        let mut detector = CopilotNativeFileToolMarkerDetector::default();
++        let mut largest = 0;
++        for index in 0..(1_usize << 30) / chunk.len() {
++            assert!(detector.observe(&chunk).is_empty(), "chunk {index}");
++            largest = largest.max(detector.visible_line.len());
++            assert!(
++                detector.visible_line.len() <= 64 * 1024,
++                "chunk {index}: the detector holds {} bytes of one row; log={}",
++                detector.visible_line.len(),
++                log.path.display()
++            );
++        }
++        let marker_row = b"\r\n\x1b[32m\xE2\x97\x8F\x1b[39m Create test.txt +1\r\n";
++        let markers = detector.observe(marker_row);
++
++        let _ = writeln!(log.file, "largest_row={largest} markers={markers:?}");
++        assert_eq!(markers.len(), 1);
++        assert_eq!(markers[0].end, marker_row.len());
++        assert_eq!(markers[0].line, "● Create test.txt +1");
++    }
++
+     #[test]
+     fn copilot_terminal_markers_match_expected_file_action() {
+         let write_expected = ExpectedToolSnapshot {
+
+base-commit: afb2355494cba82c81c80980cc592a89f985d20a
+-- 
+2.43.0
+
+#+end_src
+
+* Related
+
+  - =afb2355494= fix(ah-agents): frame every session watcher's JSONL through
+    capped framing (SEC-680/SEC-681): the same bound for the session watchers.
+  - The detector's existing tests, =copilot_native_file_tool_markers_*= in
+    =crates/ah-tui/src/record.rs= (=shim_snapshot_gate_tests=).

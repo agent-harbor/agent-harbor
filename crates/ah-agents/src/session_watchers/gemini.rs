@@ -71,15 +71,16 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use ah_core::observed_events::AgentType;
 use async_trait::async_trait;
-use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
 use tokio::sync::mpsc;
 use tracing::{debug, trace, warn};
 use uuid::Uuid;
 
+use super::open_session_file_async;
 use super::{
-    DEFAULT_POLL_INTERVAL, IncrementalJsonlParser, SessionEntryType, SessionFileEvent,
-    SessionFileWatcher, SessionWatcherResult, TailWake,
+    DEFAULT_POLL_INTERVAL, EntryParseFailures, IncrementalJsonlParser, JsonlFramingLimits,
+    SessionEntryType, SessionFileEvent, SessionFileWatcher, SessionWatcherResult, TailWake,
+    prefix_seed_start, read_bounded,
 };
 
 /// Flatten a `@google/genai` `PartListUnion` value into plain text.
@@ -583,16 +584,23 @@ pub struct GeminiSessionWatcher {
     /// How the watch loop waits at the end of the file for more
     /// ([`SessionFileWatcher::set_tail_wake`]).
     tail_wake: TailWake,
+    /// Entries that failed to parse; see [`EntryParseFailures`]. A line that
+    /// is not JSON converts to nothing and is counted by the import's own
+    /// scan, so this counts only the lines the framing skipped for being
+    /// longer than [`JsonlFramingLimits::max_line_bytes`]: the scan reads
+    /// such a line as valid JSON, and would not report it.
+    parse_failures: Arc<EntryParseFailures>,
     /// Shutdown signal sender.
     shutdown_tx: Option<mpsc::Sender<()>>,
 }
 
 /// How a watch loop reads: where it starts, whether the source is complete,
-/// and how it waits for more.
+/// how it waits for more, and where it counts the lines it skips.
 struct LoopMode {
     start_from_end: bool,
     complete_read: bool,
     tail_wake: TailWake,
+    parse_failures: Arc<EntryParseFailures>,
 }
 
 impl GeminiSessionWatcher {
@@ -608,6 +616,7 @@ impl GeminiSessionWatcher {
             offset: Arc::new(AtomicU64::new(0)),
             complete_read: false,
             tail_wake: TailWake::polling(),
+            parse_failures: EntryParseFailures::new(),
             shutdown_tx: None,
         }
     }
@@ -639,6 +648,44 @@ impl GeminiSessionWatcher {
         reader.read(record).no_event_reason()
     }
 
+    /// Teach `reader` the records of the first `end` bytes of
+    /// `session_path` without forwarding them, as a watch that starts at
+    /// `end` must. The prefix is framed as the tail is (capped lines), and
+    /// only its last [`JsonlFramingLimits::max_session_read_bytes`] are read
+    /// ([`prefix_seed_start`]): a message appended again after more than that
+    /// was written since converts again, which is better than a watch that
+    /// cannot start. A read error leaves the reader with what it learned
+    /// before it, with a warning.
+    async fn seed_reader_from_prefix(
+        session_path: &Path,
+        end: u64,
+        reader: &mut GeminiRecordReader,
+    ) {
+        let limits = JsonlFramingLimits::SESSION_WATCHERS;
+        let start = prefix_seed_start(end, &limits);
+        let seeded = async {
+            let mut file = open_session_file_async(session_path).await?;
+            file.seek(SeekFrom::Start(start)).await?;
+            let mut seed = IncrementalJsonlParser::with_limits(start, limits);
+            if start > 0 {
+                seed.resync_at_next_line();
+            }
+            seed.read_records_from(&mut file, end - start, |_, line| {
+                let _ = reader.read_line(&line);
+            })
+            .await
+        }
+        .await;
+        if let Err(error) = seeded {
+            warn!(
+                "GeminiSessionWatcher: Error reading the records before offset {} of {}: {}",
+                end,
+                session_path.display(),
+                error
+            );
+        }
+    }
+
     /// Watch the file and emit events on the channel.
     async fn watch_loop(
         session_path: PathBuf,
@@ -656,9 +703,11 @@ impl GeminiSessionWatcher {
         let LoopMode {
             start_from_end,
             tail_wake,
+            parse_failures,
             ..
         } = mode;
-        let mut parser = IncrementalJsonlParser::new(0);
+        let mut parser = IncrementalJsonlParser::new(0)
+            .counting_skipped_lines_in(parse_failures, "GeminiSessionWatcher");
         let mut buffer = vec![0u8; 8192];
         let mut reader = GeminiRecordReader::default();
         let mut event_index: u64 = 0;
@@ -672,7 +721,7 @@ impl GeminiSessionWatcher {
                 running.store(false, Ordering::Relaxed);
                 return;
             }
-            match File::open(&session_path).await {
+            match open_session_file_async(&session_path).await {
                 Ok(f) => break f,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     trace!(
@@ -699,11 +748,7 @@ impl GeminiSessionWatcher {
                 // The records already written are not forwarded, but the
                 // reader must know their messages, or the next append of one
                 // would convert again.
-                if let Ok(content) = tokio::fs::read_to_string(&session_path).await {
-                    for line in content.lines().filter(|line| !line.trim().is_empty()) {
-                        let _ = reader.read_line(line);
-                    }
-                }
+                Self::seed_reader_from_prefix(&session_path, pos, &mut reader).await;
                 debug!("GeminiSessionWatcher: Starting from end at offset {}", pos);
             }
         }
@@ -762,7 +807,7 @@ impl GeminiSessionWatcher {
                             offset.store(0, Ordering::Relaxed);
                             parser.reset(0);
                             reader = GeminiRecordReader::default();
-                            if let Ok(f) = File::open(&session_path).await {
+                            if let Ok(f) = open_session_file_async(&session_path).await {
                                 file = f;
                             }
                         }
@@ -797,11 +842,16 @@ impl GeminiSessionWatcher {
             start_from_end,
             complete_read,
             tail_wake,
+            parse_failures,
         } = mode;
         let mut reader = GeminiRecordReader::default();
         let mut event_index: u64 = 0;
         let mut forward = !start_from_end;
         let mut last_read: Option<Vec<u8>> = None;
+        // A document is one record: it is read whole only when it is no
+        // larger than one may be, and its size is checked before it is read.
+        let limit = JsonlFramingLimits::SESSION_WATCHERS.max_line_bytes as u64;
+        let mut too_large_warned: Option<u64> = None;
         loop {
             if !running.load(Ordering::Relaxed) {
                 return;
@@ -810,8 +860,42 @@ impl GeminiSessionWatcher {
                 running.store(false, Ordering::Relaxed);
                 return;
             }
-            let bytes = match tokio::fs::read(&session_path).await {
-                Ok(bytes) => bytes,
+            let read = match tokio::fs::metadata(&session_path).await {
+                Ok(metadata) if metadata.len() > limit => Ok(None),
+                Ok(_) => read_bounded(&session_path, limit).await,
+                Err(error) => Err(error),
+            };
+            let bytes = match read {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => {
+                    let size = tokio::fs::metadata(&session_path)
+                        .await
+                        .map_or(limit.saturating_add(1), |metadata| metadata.len());
+                    if too_large_warned != Some(size) {
+                        let error = format!(
+                            "{} holds {} bytes, more than a session document may ({} bytes); \
+                             it is not read",
+                            session_path.display(),
+                            size,
+                            limit
+                        );
+                        if too_large_warned.is_none() {
+                            // The document is one record, rejected whole:
+                            // counted once however it grows, as a JSONL line
+                            // skipped for its length is.
+                            parse_failures.record("GeminiSessionWatcher", Some(0), &error);
+                        } else {
+                            warn!("GeminiSessionWatcher: {error}");
+                        }
+                        too_large_warned = Some(size);
+                    }
+                    if complete_read {
+                        running.store(false, Ordering::Relaxed);
+                        return;
+                    }
+                    tail_wake.wait().await;
+                    continue;
+                }
                 Err(error) => {
                     trace!("GeminiSessionWatcher: cannot read document yet: {error}");
                     tokio::time::sleep(DEFAULT_POLL_INTERVAL).await;
@@ -822,8 +906,9 @@ impl GeminiSessionWatcher {
                 tail_wake.wait().await;
                 continue;
             }
-            let records = serde_json::from_slice::<serde_json::Value>(&bytes)
-                .ok()
+            // A document too costly to parse (SEC-681) is treated as one
+            // that does not parse.
+            let records = crate::session_watchers::parse_json_checked::<serde_json::Value>(&bytes)
                 .and_then(|document| legacy_session_document_records(&document));
             let Some(records) = records else {
                 if complete_read {
@@ -912,6 +997,7 @@ impl SessionFileWatcher for GeminiSessionWatcher {
             start_from_end,
             complete_read: self.complete_read,
             tail_wake: self.tail_wake.clone(),
+            parse_failures: Arc::clone(&self.parse_failures),
         };
 
         tokio::spawn(async move {
@@ -955,6 +1041,10 @@ impl SessionFileWatcher for GeminiSessionWatcher {
 
     fn set_tail_wake(&mut self, wake: TailWake) {
         self.tail_wake = wake;
+    }
+
+    fn entry_parse_failures(&self) -> Option<Arc<EntryParseFailures>> {
+        Some(Arc::clone(&self.parse_failures))
     }
 }
 

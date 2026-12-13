@@ -100,7 +100,8 @@ pub async fn read_complete_session_file(
 /// catches a directory: it opens like a file on Unix and fails only on read
 /// (`EISDIR`).
 fn ensure_readable(path: &Path) -> std::io::Result<()> {
-    let mut file = std::fs::File::open(path)?;
+    // Opened without following a symlink or blocking on a FIFO (SEC-681).
+    let mut file = super::open_session_file(path)?;
     let mut byte = [0_u8; 1];
     let _ = file.read(&mut byte)?;
     Ok(())

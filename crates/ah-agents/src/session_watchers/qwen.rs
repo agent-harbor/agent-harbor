@@ -52,15 +52,15 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use ah_core::observed_events::AgentType;
 use async_trait::async_trait;
-use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
 use tokio::sync::mpsc;
 use tracing::{debug, trace, warn};
 use uuid::Uuid;
 
+use super::open_session_file_async;
 use super::{
-    DEFAULT_POLL_INTERVAL, IgnoredRecordReason, IncrementalJsonlParser, SessionEntryType,
-    SessionFileEvent, SessionFileWatcher, SessionWatcherResult, TailWake,
+    DEFAULT_POLL_INTERVAL, EntryParseFailures, IgnoredRecordReason, IncrementalJsonlParser,
+    SessionEntryType, SessionFileEvent, SessionFileWatcher, SessionWatcherResult, TailWake,
 };
 
 /// Flatten a single Google `Content` part object into plain text. Only `text`
@@ -113,8 +113,22 @@ pub struct QwenSessionWatcher {
     /// How the watch loop waits at the end of the file for more
     /// ([`SessionFileWatcher::set_tail_wake`]).
     tail_wake: TailWake,
+    /// Entries that failed to parse; see [`EntryParseFailures`]. A line that
+    /// is not JSON converts to nothing and is counted by the import's own
+    /// scan, so this counts only the lines the framing skipped for being
+    /// longer than [`super::JsonlFramingLimits::max_line_bytes`]: the scan reads
+    /// such a line as valid JSON, and would not report it.
+    parse_failures: Arc<EntryParseFailures>,
     /// Shutdown signal sender.
     shutdown_tx: Option<mpsc::Sender<()>>,
+}
+
+/// How a watch loop reads: where it starts, how it waits for more, and
+/// where it counts the lines it skips.
+struct LoopMode {
+    start_from_end: bool,
+    tail_wake: TailWake,
+    parse_failures: Arc<EntryParseFailures>,
 }
 
 impl QwenSessionWatcher {
@@ -125,6 +139,7 @@ impl QwenSessionWatcher {
             running: Arc::new(AtomicBool::new(false)),
             offset: Arc::new(AtomicU64::new(0)),
             tail_wake: TailWake::polling(),
+            parse_failures: EntryParseFailures::new(),
             shutdown_tx: None,
         }
     }
@@ -236,10 +251,15 @@ impl QwenSessionWatcher {
         offset: Arc<AtomicU64>,
         event_tx: mpsc::Sender<SessionFileEvent>,
         mut shutdown_rx: mpsc::Receiver<()>,
-        start_from_end: bool,
-        tail_wake: TailWake,
+        mode: LoopMode,
     ) {
-        let mut parser = IncrementalJsonlParser::new(0);
+        let LoopMode {
+            start_from_end,
+            tail_wake,
+            parse_failures,
+        } = mode;
+        let mut parser = IncrementalJsonlParser::new(0)
+            .counting_skipped_lines_in(parse_failures, "QwenSessionWatcher");
         let mut buffer = vec![0u8; 8192];
         let mut line_count: u64 = 0;
         let mut event_index: u64 = 0;
@@ -252,7 +272,7 @@ impl QwenSessionWatcher {
                 running.store(false, Ordering::Relaxed);
                 return;
             }
-            match File::open(&session_path).await {
+            match open_session_file_async(&session_path).await {
                 Ok(f) => break f,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     trace!(
@@ -276,12 +296,15 @@ impl QwenSessionWatcher {
             if let Ok(pos) = file.seek(SeekFrom::End(0)).await {
                 offset.store(pos, Ordering::Relaxed);
                 parser.reset(pos);
-                if let Ok(content) = tokio::fs::read_to_string(&session_path).await {
-                    line_count = content.lines().count() as u64;
-                }
+                // The lines already written are not read. All the count
+                // decides is whether an appended line is the file's first,
+                // and it is not when anything came before it: the prefix is
+                // not read to count its lines.
+                line_count = u64::from(pos > 0);
                 debug!(
-                    "QwenSessionWatcher: Starting from end at offset {}, line_count={}",
-                    pos, line_count
+                    "QwenSessionWatcher: Starting from end at offset {}, after a first line: {}",
+                    pos,
+                    pos > 0
                 );
             }
         }
@@ -343,7 +366,7 @@ impl QwenSessionWatcher {
                             offset.store(0, Ordering::Relaxed);
                             parser.reset(0);
                             line_count = 0;
-                            if let Ok(f) = File::open(&session_path).await {
+                            if let Ok(f) = open_session_file_async(&session_path).await {
                                 file = f;
                             }
                         }
@@ -395,19 +418,14 @@ impl SessionFileWatcher for QwenSessionWatcher {
         let session_path = self.session_path.clone();
         let running = self.running.clone();
         let offset = self.offset.clone();
-        let tail_wake = self.tail_wake.clone();
+        let mode = LoopMode {
+            start_from_end,
+            tail_wake: self.tail_wake.clone(),
+            parse_failures: Arc::clone(&self.parse_failures),
+        };
 
         tokio::spawn(async move {
-            Self::watch_loop(
-                session_path,
-                running,
-                offset,
-                event_tx,
-                shutdown_rx,
-                start_from_end,
-                tail_wake,
-            )
-            .await;
+            Self::watch_loop(session_path, running, offset, event_tx, shutdown_rx, mode).await;
         });
 
         debug!(
@@ -443,6 +461,10 @@ impl SessionFileWatcher for QwenSessionWatcher {
 
     fn set_tail_wake(&mut self, wake: TailWake) {
         self.tail_wake = wake;
+    }
+
+    fn entry_parse_failures(&self) -> Option<Arc<EntryParseFailures>> {
+        Some(Arc::clone(&self.parse_failures))
     }
 }
 

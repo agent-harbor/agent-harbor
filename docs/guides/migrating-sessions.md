@@ -127,6 +127,10 @@ Dropped items are listed in the text and JSON output (`live_state[]` with
 `disposition: dropped`) and in the re-arm prompt, so the resumed agent knows
 about them too.
 
+A transcript line longer than 32 MiB cannot carry over either. It is skipped
+when the transcript is read, and counted as a line that failed to parse. See
+[Size limits for the session files Agent Harbor reads](session-watcher-limits.md).
+
 ## The source must be stopped
 
 Migrating copies the conversation. It does not move it. If `agy` is still

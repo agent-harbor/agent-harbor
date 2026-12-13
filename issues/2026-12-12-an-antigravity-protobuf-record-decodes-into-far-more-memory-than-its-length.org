@@ -1,0 +1,98 @@
+#+TITLE: An AntiGravity or Cursor protobuf record within the length cap can decode into far more memory than its length
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-12
+  :observed_in: agent-harbor @ 004de68b05
+  :area: crates/ah-agents/src/agy_session/trajectory.rs, crates/ah-agents/src/agy_session/metadata.rs, crates/ah-agents/src/cursor_session/wire.rs
+  :kind: security
+  :severity: high
+  :source: SEC-681 remainder (session watchers: SQLite blob length cap), 2026-12-12
+  :END:
+
+* Observed
+
+  Under SEC-681 the AntiGravity readers bound the length of what they decode: a
+  step's =step_payload=, =metadata= and =error_details= values, the
+  =trajectory_metadata_blob=, and the IDE trajectory file (=.pb=) are at most
+  32 MiB each (=store_value_bounds::MAX_RECORD_VALUE_BYTES=). They then decode
+  each one whole with =prost=: =Step=, =StepMetadata=, =ErrorDetails=,
+  =CortexTrajectoryMetadata= and =Trajectory=.
+
+  A protobuf element of a repeated message field can cost 2 bytes on the
+  wire (a tag and a zero length), yet decode into a whole struct. A
+  =Trajectory= holds =repeated Step steps= (tag 2), and
+  =CortexTrajectoryMetadata= holds =repeated CortexWorkspaceMetadata= (tag 1).
+  So a 32 MiB record of empty elements decodes into about 16 million
+  structs, which can take gigabytes. The JSON readers bound this with a
+  parse-cost estimate (=check_parse_cost=); the protobuf readers have no
+  equivalent.
+
+  The sites (fleet review of 287f306d25): =trajectory.rs:920=, =:931-932=,
+  =:983=, =:1071-1073=, and =metadata.rs:233=.
+
+  Cursor's conversation state has the same shape. =cursor_session/wire.rs=
+  =fields= (lines 73-106) pushes one entry of about 32 bytes for each field
+  it reads, and a field can be 2 bytes on the wire. A 32 MiB blob read from
+  the CLI store (=cli_store.rs:184=) or from a composer's
+  =conversationState= in the IDE store (=ide_store.rs:215=) is therefore
+  split into up to 16 million entries, about 512 MiB, before any of it is
+  used, and =ConversationState::decode= then builds more vectors from them
+  while they are alive (=bytes_of=, =map_entries= and the owned copies):
+  about 30 times the blob's length in all (review of 3dffa1247b).
+
+  =wire::fields= now counts a message's fields in a pass that holds none of
+  them, and refuses one of more than =MAX_FIELDS= (the parse budget over 136
+  bytes, about 2 million) before it holds any. That bounds the field list,
+  not the decode (review of 4840faf272, figures estimated, not measured):
+
+  - field 30 (=subagent_parent_calls=) builds a =HashMap= whose tables the
+    136 bytes do not count, nor the allocation (at least 32 bytes) of each
+    non-empty key and value, so a state at the cap can still peak at about
+    0.5 GB;
+  - =render_subagent= (=conversation.rs=) decodes a sub-agent's state while
+    its parent's is held, up to =MAX_SUBAGENT_DEPTH= levels, and a blob id
+    is not checked against its content (=cli_store.rs:83-90=), so one
+    self-referencing blob is decoded five times over, about 1.5 GB.
+
+  The hostile case =cursor_state_of_many_map_entries_is_not_decoded= checks
+  only a state above the cap. The Cursor half stays open until one budget
+  covers the whole decode, nested states included (or each map field keeps
+  a small number of entries), with child-process cases under the 512 MiB
+  limit: =MAX_FIELDS= field-30 entries of distinct ids, the same for field
+  16 with 1-byte keys and values, and a self-referencing field-31 chain. The
+  AntiGravity half stays open too: =prost= decodes a repeated field itself,
+  so it needs a counting pass of its own.
+
+  Severity is high (fleet review): a store value or file of the agent's own
+  is enough, and the decode's memory is many times what the length cap
+  admits.
+
+* Expected
+
+  The memory a decode can take is bounded, not only the record's length: for
+  example a cap on the elements of each repeated field, or an estimate of
+  the decoded size that is checked before the decode, as =json_parse_cost=
+  does for JSON.
+
+* Evidence
+
+  Inferred by reading the code and the message definitions at 004de68b05.
+  Not measured.
+
+* Suggested direction
+
+  Write a hostile case in =hostile_stream_tests.rs= with a store step of a
+  few million empty =Step= elements, under 32 MiB, and measure the decode's
+  peak resident memory. Then bound the decode: count the elements of each
+  repeated field in one wire-format pass before decoding, or decode the steps
+  of a =Trajectory= one at a time. For Cursor, count the fields in a first
+  pass of =wire::fields= and refuse a blob whose count times the entry size
+  is over the parse budget (=JsonlFramingLimits::max_parse_bytes=), as
+  =check_parse_cost= refuses a JSON record.
+
+* Related
+
+  - SEC-681: the session watchers' SQLite value cap.
+  - =docs/guides/session-watcher-limits.md=.

@@ -53,16 +53,20 @@ use ah_foreign_sqlite::{ForeignOpenOptions, open_foreign_sqlite};
 use async_trait::async_trait;
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
-use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
 use tokio::sync::mpsc;
 use tracing::{debug, trace, warn};
 use uuid::Uuid;
 
+use super::open_session_file_async;
+use super::store_value_bounds::{
+    CappedValueReader, MAX_RECORD_VALUE_BYTES, OverCapLedger, limit_value_length,
+    open_watched_store,
+};
 use super::{
-    DEFAULT_POLL_INTERVAL, EntryParseFailures, IncrementalJsonlParser, SessionEntryType,
-    SessionFileEvent, SessionFileWatcher, SessionWatcherError, SessionWatcherResult,
-    SqliteStoreSession, TailWake, recorded_time_span_ms, strip_leading_bom,
+    DEFAULT_POLL_INTERVAL, EntryParseFailures, IncrementalJsonlParser, JsonlFramingLimits,
+    SessionEntryType, SessionFileEvent, SessionFileWatcher, SessionWatcherError,
+    SessionWatcherResult, SqliteStoreSession, TailWake, recorded_time_span_ms,
 };
 
 // The JSONL block shape of Agent Harbor's earlier Goose fixtures, still read
@@ -113,6 +117,9 @@ struct GooseSqliteWatchState {
     /// Nudged by the recording's discovery watch, or polling
     /// (`specs/AHR-Event-Fusion.md` § "Tail wakeups").
     tail_wake: TailWake,
+    /// Where skipped store values are counted
+    /// ([`SessionFileWatcher::entry_parse_failures`]).
+    parse_failures: Arc<EntryParseFailures>,
 }
 
 /// Result envelope used by Goose's serialized tool request/response blocks.
@@ -203,7 +210,7 @@ impl GooseSessionWatcher {
         // A one-shot read of a foreign file: full untrusted-database
         // hardening, `quick_check` included, and no file is created or written beside the store
         // (`ah_foreign_sqlite::ForeignOpenMode::NoSideFiles`).
-        let conn = open_foreign_sqlite(db_path, ForeignOpenOptions::new().without_side_files())
+        let conn = open_watched_store(db_path, ForeignOpenOptions::new().without_side_files())
             .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
         let has_working_dir = conn
             .prepare("SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'working_dir'")
@@ -268,7 +275,12 @@ impl GooseSessionWatcher {
     /// the file a session of its own.
     ///
     /// `Ok(false)` when there is no `sessions.db` beside the file, or it holds
-    /// no session of the file's stem.
+    /// no session of the file's stem. The file is framed as the watcher
+    /// frames it, and read only up to the per-session budget
+    /// ([`JsonlFramingLimits::max_session_read_bytes`]): a longer file, a line
+    /// longer than a record may be, or an unterminated last line that is not
+    /// a whole record, is `Ok(false)`, a session of its own, like any line
+    /// that cannot be matched to a row.
     ///
     /// # Errors
     ///
@@ -288,12 +300,19 @@ impl GooseSessionWatcher {
         // with a `created` time cannot be matched to a row: unless it is the
         // `SessionMetadata` header, the file is not held.
         let mut unmatched: HashMap<(String, i64), usize> = HashMap::new();
-        let text = std::fs::read_to_string(jsonl_path)?;
-        // The converter reads past a leading byte order mark
-        // (`IncrementalJsonlParser`), so this check does too: the header
-        // line is matched as the header it is.
-        let text = strip_leading_bom(&text);
-        for (index, line) in text.lines().filter(|line| !line.trim().is_empty()).enumerate() {
+        // The converter's framing ([`IncrementalJsonlParser`]), so the lines
+        // are the records the watcher reads: past a leading byte order mark
+        // (the header line is matched as the header it is), blank lines left
+        // out, and never more than a record's worth of one line in memory.
+        let limits = JsonlFramingLimits::SESSION_WATCHERS;
+        let mut file = super::open_session_file(jsonl_path)?;
+        if file.metadata()?.len() > limits.max_session_read_bytes {
+            return Ok(false);
+        }
+        let mut parser = IncrementalJsonlParser::with_limits(0, limits);
+        let mut index = 0_usize;
+        let mut held = true;
+        let mut match_line = |line: &str| {
             let value = serde_json::from_str::<serde_json::Value>(line).ok();
             let role = value.as_ref().and_then(|v| v.get("role")).and_then(|r| r.as_str());
             let created = value.as_ref().and_then(|v| v.get("created")).and_then(|c| c.as_i64());
@@ -303,11 +322,25 @@ impl GooseSessionWatcher {
                 }
                 // The header has no `role`.
                 (None, _) if index == 0 && value.as_ref().is_some_and(|v| v.is_object()) => {}
-                _ => return Ok(false),
+                _ => held = false,
             }
+            index += 1;
+        };
+        let read = parser.read_records_from_blocking(
+            &mut file,
+            limits.max_session_read_bytes,
+            |_, line| match_line(&line),
+        )?;
+        // A file without a trailing newline: its last line is a record when
+        // it is a whole JSON value, as a line of its own would be.
+        if let Some((_, line)) = parser.take_complete_partial_line() {
+            match_line(&line);
+        }
+        if !held || !read.reached_end || parser.has_partial_line() || parser.skipped_lines() > 0 {
+            return Ok(false);
         }
         let io_error = |e: rusqlite::Error| SessionWatcherError::Io(std::io::Error::other(e));
-        let conn = open_foreign_sqlite(&db_path, ForeignOpenOptions::new().without_side_files())
+        let conn = open_watched_store(&db_path, ForeignOpenOptions::new().without_side_files())
             .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
         let in_store = conn
             .prepare("SELECT 1 FROM sessions WHERE id = ?1")
@@ -737,6 +770,7 @@ impl GooseSessionWatcher {
         seen_blocks: &mut HashSet<([u8; 32], usize)>,
         start_from_end: bool,
         event_index: &mut u64,
+        over_cap: &mut OverCapLedger,
     ) -> SessionWatcherResult<Vec<SessionFileEvent>> {
         // Goose's store is a foreign file, reopened on every poll: the
         // untrusted-database hardening applies, without the whole-file
@@ -748,6 +782,10 @@ impl GooseSessionWatcher {
             ForeignOpenOptions::new().without_side_files().polling(),
         )
         .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
+        // No value longer than a record is loaded: `content_json` is fetched
+        // through a capped reader, and any other value that long fails the
+        // poll (SEC-681).
+        limit_value_length(&conn);
 
         let session_id = match selected_session_id.as_ref() {
             Some(session_id) => session_id.clone(),
@@ -765,9 +803,15 @@ impl GooseSessionWatcher {
             },
         };
 
+        // `content_json` is never selected: its `typeof()` is (answered from
+        // the record header), and the value is fetched by `rowid` through a
+        // reader that measures it first and skips one longer than a record
+        // (SEC-681, `store_value_bounds`).
+        let mut contents =
+            CappedValueReader::new(&conn, "messages", "content_json", MAX_RECORD_VALUE_BYTES);
         let mut stmt = conn
             .prepare(
-                "SELECT role, content_json, created_timestamp FROM messages \
+                "SELECT role, rowid, typeof(content_json), created_timestamp FROM messages \
                  WHERE session_id = ?1 \
                  ORDER BY created_timestamp, id",
             )
@@ -783,10 +827,25 @@ impl GooseSessionWatcher {
         {
             let role: String =
                 row.get(0).map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
-            let content_json: String =
+            let rowid: i64 =
                 row.get(1).map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
-            let created_timestamp: i64 =
+            let content_type: String =
                 row.get(2).map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
+            let created_timestamp: i64 =
+                row.get(3).map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
+            // A message longer than a record, or too costly to parse, is
+            // skipped and counted once, never read (SEC-681); a NULL one holds
+            // no blocks.
+            let Some(content_bytes) = over_cap
+                .fetch_json(&mut contents, rowid, &content_type, || {
+                    format!("Goose SQLite message {rowid} of session {session_id}")
+                })
+                .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?
+            else {
+                continue;
+            };
+            let content_json = String::from_utf8(content_bytes)
+                .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
             let raw_blocks: Vec<serde_json::Value> = match serde_json::from_str(&content_json) {
                 Ok(blocks) => blocks,
                 Err(error) => {
@@ -872,6 +931,9 @@ impl GooseSessionWatcher {
     ) {
         let mut seen_blocks: HashSet<([u8; 32], usize)> = HashSet::new();
         let mut event_index = state.events_seen.load(Ordering::Relaxed);
+        // The store values skipped as longer than a record, counted once each.
+        let mut over_cap =
+            OverCapLedger::new(Arc::clone(&state.parse_failures), "GooseSessionWatcher");
         let mut first_read = true;
 
         loop {
@@ -906,6 +968,7 @@ impl GooseSessionWatcher {
                 &mut seen_blocks,
                 skip_existing,
                 &mut event_index,
+                &mut over_cap,
             ) {
                 Ok(events) => {
                     first_read = false;
@@ -969,7 +1032,8 @@ impl GooseSessionWatcher {
             tail_wake: TailWake::polling(),
         };
 
-        let mut parser = IncrementalJsonlParser::new(0);
+        let mut parser = IncrementalJsonlParser::new(0)
+            .counting_skipped_lines_in(Arc::clone(&parse_failures), "GooseSessionWatcher");
         let mut buffer = vec![0u8; 8192];
         let mut line_count: u64 = 0; // Track line number for header detection
 
@@ -984,7 +1048,7 @@ impl GooseSessionWatcher {
                 return;
             }
 
-            match File::open(&session_path).await {
+            match open_session_file_async(&session_path).await {
                 Ok(f) => {
                     break f;
                 }
@@ -1011,14 +1075,15 @@ impl GooseSessionWatcher {
             if let Ok(pos) = file.seek(SeekFrom::End(0)).await {
                 offset.store(pos, Ordering::Relaxed);
                 parser.reset(pos);
-                // If starting from end, we've "missed" existing lines
-                // Count them for line_count tracking
-                if let Ok(content) = tokio::fs::read_to_string(&session_path).await {
-                    line_count = content.lines().count() as u64;
-                }
+                // The lines already written are not read. All the count
+                // decides is whether an appended line is the file's first
+                // (the header), and it is not when anything came before it:
+                // the prefix is not read to count its lines.
+                line_count = u64::from(pos > 0);
                 debug!(
-                    "GooseSessionWatcher: Starting from end at offset {}, line_count={}",
-                    pos, line_count
+                    "GooseSessionWatcher: Starting from end at offset {}, after a header: {}",
+                    pos,
+                    pos > 0
                 );
             }
         }
@@ -1087,7 +1152,7 @@ impl GooseSessionWatcher {
                             parser.reset(0);
                             line_count = 0;
 
-                            if let Ok(f) = File::open(&session_path).await {
+                            if let Ok(f) = open_session_file_async(&session_path).await {
                                 file = f;
                             }
                         }
@@ -1159,6 +1224,7 @@ impl SessionFileWatcher for GooseSessionWatcher {
                         caught_up,
                         complete_read,
                         tail_wake,
+                        parse_failures,
                     },
                     event_tx,
                     shutdown_rx,
@@ -1779,6 +1845,7 @@ mod tests {
                     &mut HashSet::new(),
                     false,
                     &mut 0,
+                    &mut OverCapLedger::new(EntryParseFailures::new(), "GooseSessionWatcher"),
                 )
                 .expect("poll the store");
                 assert_eq!(selected.as_deref(), Some("invented"));

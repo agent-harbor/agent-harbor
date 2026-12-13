@@ -23,6 +23,9 @@
 //! fields; every other field is skipped as unknown, as the protobuf wire
 //! format allows (<https://protobuf.dev/programming-guides/encoding/>).
 
+use crate::session_watchers::store_value_bounds::{
+    CappedValueReader, MAX_RECORD_VALUE_BYTES, StoreValue, limit_value_length,
+};
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
@@ -127,16 +130,43 @@ pub fn read_conversation_metadata(
     // Several distinct cascade IDs would not say which one this is.
     let conversation_id = (ids.len() == 1).then(|| ids.remove(0));
 
+    // The blob is fetched through a capped reader, never selected: a value
+    // longer than a record is not read, and the store's workspaces are then
+    // unknown (SEC-681).
     let blob: Option<Vec<u8>> = conn
         .query_row(
-            "SELECT data FROM trajectory_metadata_blob WHERE id = 'main'",
+            "SELECT rowid, typeof(data) FROM trajectory_metadata_blob WHERE id = 'main'",
             [],
-            |row| row.get(0),
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
         )
         .map(Some)
         .or_else(|error| match error {
             rusqlite::Error::QueryReturnedNoRows => Ok(None),
             other => Err(other),
+        })
+        .and_then(|row| {
+            let Some((rowid, value_type)) = row else {
+                return Ok(None);
+            };
+            let value = CappedValueReader::new(
+                &conn,
+                "trajectory_metadata_blob",
+                "data",
+                MAX_RECORD_VALUE_BYTES,
+            )
+            .read(rowid, &value_type)?;
+            Ok(match value {
+                StoreValue::Bytes(bytes) => Some(bytes),
+                StoreValue::Missing => None,
+                StoreValue::OverCap(bytes) => {
+                    tracing::warn!(
+                        "AntiGravity: skipping the {bytes}-byte trajectory metadata of {}, \
+                         longer than a record",
+                        database.display()
+                    );
+                    None
+                }
+            })
         })
         .map_err(|source| query_error(database, "trajectory_metadata_blob", source))?;
     let workspaces = match blob {
@@ -217,12 +247,14 @@ pub fn decode_workspace_uris(blob: &[u8]) -> Result<Vec<String>, prost::DecodeEr
 /// (`ah_foreign_sqlite::ForeignOpenMode::NoSideFiles`).
 fn open_read_only(database: &Path) -> Result<rusqlite::Connection, AgyMetadataError> {
     use ah_foreign_sqlite::{ForeignOpenOptions, open_foreign_sqlite};
-    open_foreign_sqlite(database, ForeignOpenOptions::new().without_side_files()).map_err(
-        |source| AgyMetadataError::Open {
+    let conn = open_foreign_sqlite(database, ForeignOpenOptions::new().without_side_files())
+        .map_err(|source| AgyMetadataError::Open {
             path: database.to_path_buf(),
             source: Box::new(source),
-        },
-    )
+        })?;
+    // No value longer than a record is loaded (SEC-681).
+    limit_value_length(&conn);
+    Ok(conn)
 }
 
 /// `CortexStepStatus` values stored in the `steps.status` column, from the

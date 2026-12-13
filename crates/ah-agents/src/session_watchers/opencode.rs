@@ -97,14 +97,20 @@ use ah_core::observed_events::AgentType;
 use ah_foreign_sqlite::{ForeignOpenOptions, open_foreign_sqlite};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::fs;
 use tokio::sync::mpsc;
 use tracing::{debug, trace, warn};
 use uuid::Uuid;
 
+use super::store_value_bounds::{
+    CappedValueReader, MAX_RECORD_VALUE_BYTES, OverCapLedger, limit_value_length,
+    open_watched_store, short_key,
+};
 use super::{
-    DEFAULT_POLL_INTERVAL, SessionEntryType, SessionFileEvent, SessionFileWatcher,
-    SessionWatcherError, SessionWatcherResult, SqliteStoreSession, TailWake, recorded_time_span_ms,
+    DEFAULT_POLL_INTERVAL, EntryParseFailures, JsonlFramingLimits, SessionEntryType,
+    SessionFileEvent, SessionFileWatcher, SessionWatcherError, SessionWatcherResult,
+    SqliteStoreSession, TailWake, check_parse_cost, read_bounded, recorded_time_span_ms,
 };
 
 // ============================================================================
@@ -504,6 +510,10 @@ pub struct OpenCodeSessionWatcher {
     /// How the SQLite watch waits at the end of the store
     /// ([`SessionFileWatcher::set_tail_wake`]); the JSON formats poll.
     tail_wake: TailWake,
+    /// The store values a SQLite watch skipped (longer than a record may be,
+    /// or too costly to parse), counted as failed entries
+    /// ([`SessionFileWatcher::entry_parse_failures`]).
+    parse_failures: Arc<EntryParseFailures>,
 }
 
 /// Progress a watch loop publishes back to the [`OpenCodeSessionWatcher`]
@@ -585,10 +595,13 @@ impl WatchProgress {
 
 /// How the 1.1.x JSON store's watch loop starts: from the end, and where the
 /// session's history ends ([`OpenCodeSessionWatcher::with_history_before`]).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct JsonWatchMode {
     start_from_end: bool,
     history_before_ms: Option<u64>,
+    /// Where the files skipped for their length or cost are counted
+    /// ([`OpenCodeSessionWatcher::entry_parse_failures`]).
+    parse_failures: Arc<EntryParseFailures>,
 }
 
 /// How the SQLite watch loop reads the store: whether it skips what is
@@ -606,6 +619,9 @@ struct SqliteWatchMode {
     /// recording's discovery watch, or polling (`specs/AHR-Event-Fusion.md`
     /// § "Tail wakeups").
     tail_wake: TailWake,
+    /// Where skipped store values are counted
+    /// ([`OpenCodeSessionWatcher::parse_failures`]).
+    parse_failures: Arc<EntryParseFailures>,
 }
 
 /// The outcome of one scan of the OpenCode SQLite store.
@@ -727,10 +743,60 @@ enum SqlitePartIdentity {
 
 #[derive(Debug, Clone)]
 struct SeenSqlitePart {
-    data: String,
+    /// The SHA-256 of the part's `data` as last seen: what tells a changed
+    /// row from an unchanged one, at 32 bytes a part instead of the part's
+    /// JSON (a live session's parts hold every tool output, SEC-681).
+    digest: [u8; 32],
     tool_lifecycle: Option<ToolLifecycle>,
     tool_use_emitted: bool,
 }
+
+/// The OpenCode JSON file at `path` (a session, message or part file of
+/// the 1.1.x storage, or a legacy session document), read for parsing: at
+/// most a record's length ([`MAX_RECORD_VALUE_BYTES`]) and a record's parse
+/// cost ([`check_parse_cost`]), opened without following a symlink or
+/// blocking on a FIFO ([`read_bounded`], SEC-681). `None` when it cannot be
+/// read or is longer or costlier than that: the watcher skips it, as it
+/// skips a file it cannot parse. A file skipped for its length or cost is
+/// counted as a failed entry in `over_cap`, when given, once for as long as
+/// it keeps its length: a watch meets it again on every pass.
+async fn read_json_file(path: &Path, over_cap: Option<&mut OverCapLedger>) -> Option<Vec<u8>> {
+    let (bytes, detail) = match read_bounded(path, MAX_RECORD_VALUE_BYTES).await {
+        Ok(Some(bytes)) => match check_parse_cost(&bytes, &JsonlFramingLimits::SESSION_WATCHERS) {
+            Ok(()) => return Some(bytes),
+            Err(costly) => (bytes.len() as u64, costly.to_string()),
+        },
+        Ok(None) => {
+            // Not read. Its length as the file system reports it, which
+            // names it in the warning and in the ledger.
+            let bytes = fs::symlink_metadata(path).await.map_or(0, |metadata| metadata.len());
+            (
+                bytes,
+                format!(
+                    "skipping a file of {bytes} bytes, more than the {MAX_RECORD_VALUE_BYTES} \
+                     bytes a record may hold"
+                ),
+            )
+        }
+        Err(error) => {
+            trace!(path = %path.display(), %error, "OpenCodeSessionWatcher: cannot read");
+            return None;
+        }
+    };
+    let name = path.file_name().map(|name| name.to_string_lossy()).unwrap_or_default();
+    let what = format!("OpenCode file {}", short_key(&name));
+    let reason = format!("{what}: {detail}");
+    match over_cap {
+        Some(ledger) => {
+            ledger.count_skipped(&what, bytes, &reason);
+        }
+        None => debug!(path = %path.display(), "OpenCodeSessionWatcher: {reason}"),
+    }
+    None
+}
+
+/// The name the watcher counts the store values and files it skips under.
+const WATCHER_NAME: &str = "OpenCodeSessionWatcher";
 
 /// How an unpinned scan of an OpenCode SQLite store picks its session: the
 /// most recently updated one.
@@ -858,12 +924,17 @@ impl OpenCodeSessionWatcher {
             force_sqlite: false,
             shutdown_tx: None,
             tail_wake: TailWake::polling(),
+            parse_failures: EntryParseFailures::new(),
         }
     }
 
-    /// Extract session ID from the session file.
-    async fn read_session(session_path: &Path) -> Option<OpenCode11xSession> {
-        let content = fs::read(session_path).await.ok()?;
+    /// Extract session ID from the session file, counting it in `over_cap`
+    /// when it is skipped for its length or cost ([`read_json_file`]).
+    async fn read_session(
+        session_path: &Path,
+        over_cap: &mut OverCapLedger,
+    ) -> Option<OpenCode11xSession> {
+        let content = read_json_file(session_path, Some(over_cap)).await?;
         serde_json::from_slice(&content).ok()
     }
 
@@ -907,7 +978,7 @@ impl OpenCodeSessionWatcher {
         while let Ok(Some(entry)) = entries.next_entry().await {
             let path = entry.path();
             if path.extension().is_some_and(|ext| ext == "json") {
-                if let Ok(content) = fs::read(&path).await {
+                if let Some(content) = read_json_file(&path, None).await {
                     if let Ok(msg) = serde_json::from_slice::<OpenCode11xMessage>(&content) {
                         messages.push(msg);
                     }
@@ -934,7 +1005,7 @@ impl OpenCodeSessionWatcher {
         while let Ok(Some(entry)) = entries.next_entry().await {
             let path = entry.path();
             if path.extension().is_some_and(|ext| ext == "json") {
-                if let Ok(content) = fs::read(&path).await {
+                if let Some(content) = read_json_file(&path, None).await {
                     if let Ok(part) = serde_json::from_slice::<OpenCode11xPart>(&content) {
                         parts.push(part);
                     }
@@ -958,7 +1029,9 @@ impl OpenCodeSessionWatcher {
         let JsonWatchMode {
             start_from_end,
             history_before_ms,
+            parse_failures,
         } = mode;
+        let mut over_cap = OverCapLedger::new(parse_failures, WATCHER_NAME);
         // Wait for session file to exist and read session ID
         let session = loop {
             if !running.load(Ordering::Relaxed) {
@@ -972,7 +1045,7 @@ impl OpenCodeSessionWatcher {
                 return;
             }
 
-            if let Some(session) = Self::read_session(&session_path).await {
+            if let Some(session) = Self::read_session(&session_path, &mut over_cap).await {
                 debug!("OpenCodeSessionWatcher: Found session ID: {}", session.id);
                 break session;
             }
@@ -1018,7 +1091,7 @@ impl OpenCodeSessionWatcher {
                 while let Ok(Some(entry)) = entries.next_entry().await {
                     let path = entry.path();
                     if path.extension().is_some_and(|ext| ext == "json") {
-                        if let Ok(content) = fs::read(&path).await {
+                        if let Some(content) = read_json_file(&path, Some(&mut over_cap)).await {
                             if let Ok(msg) = serde_json::from_slice::<OpenCode11xMessage>(&content)
                             {
                                 seen_messages.insert(msg.id.clone());
@@ -1030,7 +1103,10 @@ impl OpenCodeSessionWatcher {
                                     {
                                         let part_path = part_entry.path();
                                         if part_path.extension().is_some_and(|ext| ext == "json") {
-                                            if let Ok(part_content) = fs::read(&part_path).await {
+                                            if let Some(part_content) =
+                                                read_json_file(&part_path, Some(&mut over_cap))
+                                                    .await
+                                            {
                                                 if let Ok(part) =
                                                     serde_json::from_slice::<OpenCode11xPart>(
                                                         &part_content,
@@ -1088,7 +1164,7 @@ impl OpenCodeSessionWatcher {
                 while let Ok(Some(entry)) = entries.next_entry().await {
                     let path = entry.path();
                     if path.extension().is_some_and(|ext| ext == "json") {
-                        if let Ok(content) = fs::read(&path).await {
+                        if let Some(content) = read_json_file(&path, Some(&mut over_cap)).await {
                             if let Ok(msg) = serde_json::from_slice::<OpenCode11xMessage>(&content)
                             {
                                 messages.push(msg);
@@ -1114,7 +1190,8 @@ impl OpenCodeSessionWatcher {
                     while let Ok(Some(entry)) = entries.next_entry().await {
                         let path = entry.path();
                         if path.extension().is_some_and(|ext| ext == "json") {
-                            if let Ok(content) = fs::read(&path).await {
+                            if let Some(content) = read_json_file(&path, Some(&mut over_cap)).await
+                            {
                                 if let Ok(part) =
                                     serde_json::from_slice::<OpenCode11xPart>(&content)
                                 {
@@ -1637,7 +1714,7 @@ impl OpenCodeSessionWatcher {
         // every session of one store, and a whole-file scan per session made
         // an import of a 72 MB store of 8,781 sessions take a day (m4,
         // 2026-12-01).
-        let conn = open_foreign_sqlite(
+        let conn = open_watched_store(
             db_path,
             ForeignOpenOptions::new().without_side_files().checked_once_while_unchanged(),
         )
@@ -1701,7 +1778,7 @@ impl OpenCodeSessionWatcher {
         // every session of one store, and a whole-file scan per session made
         // an import of a 72 MB store of 8,781 sessions take a day (m4,
         // 2026-12-01).
-        let conn = open_foreign_sqlite(
+        let conn = open_watched_store(
             db_path,
             ForeignOpenOptions::new().without_side_files().checked_once_while_unchanged(),
         )
@@ -1757,6 +1834,7 @@ impl OpenCodeSessionWatcher {
             event_index,
             header_for,
             history_before_ms,
+            &mut OverCapLedger::new(EntryParseFailures::new(), WATCHER_NAME),
         )
     }
 
@@ -1771,6 +1849,7 @@ impl OpenCodeSessionWatcher {
         event_index: &mut u64,
         header_for: &mut Option<String>,
         history_before_ms: Option<u64>,
+        over_cap: &mut OverCapLedger,
     ) -> SessionWatcherResult<SqliteScan> {
         // Reopened on every poll: the untrusted-database hardening applies,
         // without the whole-file `quick_check` an every-poll reopen cannot
@@ -1782,6 +1861,10 @@ impl OpenCodeSessionWatcher {
             ForeignOpenOptions::new().without_side_files().polling(),
         )
         .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
+        // No value longer than a record is loaded: the record columns
+        // (`message.data`, `part.data`) are fetched through capped readers,
+        // and any other value that long fails the scan (SEC-681).
+        limit_value_length(&conn);
 
         let session_id = match pinned_session_id {
             Some(session_id) => session_id.to_owned(),
@@ -1845,9 +1928,16 @@ impl OpenCodeSessionWatcher {
             }
         }
 
+        // A row's `data` is never selected: its `typeof()` is (answered from
+        // the record header), and the value is fetched by `rowid` through a
+        // reader that measures it first and skips one longer than a record
+        // (SEC-681, `store_value_bounds`).
+        let mut message_values =
+            CappedValueReader::new(&conn, "message", "data", MAX_RECORD_VALUE_BYTES);
+        let mut part_values = CappedValueReader::new(&conn, "part", "data", MAX_RECORD_VALUE_BYTES);
         let mut message_stmt = conn
             .prepare(&format!(
-                "SELECT id, data, time_created FROM message WHERE session_id = ?1 {}",
+                "SELECT rowid, id, typeof(data), time_created FROM message WHERE session_id = ?1 {}",
                 dialect.message_order
             ))
             .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
@@ -1860,14 +1950,28 @@ impl OpenCodeSessionWatcher {
             .next()
             .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?
         {
-            let message_id: String = message_row
+            let message_rowid: i64 = message_row
                 .get(0)
                 .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
-            let message_data: String = message_row
+            let message_id: String = message_row
                 .get(1)
                 .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
+            let message_type: String = message_row
+                .get(2)
+                .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
+            // A message longer than a record, or too costly to parse, is
+            // skipped with its parts and counted once; a NULL one has no
+            // parts to project.
+            let Some(message_data) = over_cap
+                .fetch_json(&mut message_values, message_rowid, &message_type, || {
+                    format!("OpenCode SQLite message {}", short_key(&message_id))
+                })
+                .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?
+            else {
+                continue;
+            };
             let message_json: serde_json::Value =
-                serde_json::from_str(&message_data).map_err(|e| {
+                serde_json::from_slice(&message_data).map_err(|e| {
                     SessionWatcherError::JsonParse {
                         offset: *event_index,
                         message: format!("Failed to parse OpenCode SQLite message: {e}"),
@@ -1879,7 +1983,7 @@ impl OpenCodeSessionWatcher {
             let role = message_json["role"].as_str().unwrap_or("assistant");
             // A message of the session's history (`with_history_before`):
             // its parts are recorded as seen, never projected.
-            let message_created_ms = message_row.get::<_, Option<i64>>(2).ok().flatten();
+            let message_created_ms = message_row.get::<_, Option<i64>>(3).ok().flatten();
             let history = history_before_ms.is_some_and(|before| {
                 message_created_ms
                     .is_some_and(|created| u64::try_from(created).unwrap_or(0) < before)
@@ -1887,7 +1991,8 @@ impl OpenCodeSessionWatcher {
 
             let mut part_stmt = conn
                 .prepare(&format!(
-                    "SELECT id, data FROM part WHERE session_id = ?1 AND message_id = ?2 {}",
+                    "SELECT rowid, id, typeof(data) FROM part \
+                     WHERE session_id = ?1 AND message_id = ?2 {}",
                     dialect.part_order
                 ))
                 .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
@@ -1899,15 +2004,36 @@ impl OpenCodeSessionWatcher {
                 .next()
                 .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?
             {
-                let part_id: String = part_row
+                let part_rowid: i64 = part_row
                     .get(0)
                     .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
-                let part_data: String = part_row
+                let part_id: String = part_row
                     .get(1)
                     .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
+                let part_type: String = part_row
+                    .get(2)
+                    .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
+                // A part longer than a record, or too costly to parse, is
+                // skipped and counted once, never read (SEC-681).
+                let Some(part_bytes) = over_cap
+                    .fetch_json(&mut part_values, part_rowid, &part_type, || {
+                        format!("OpenCode SQLite part {}", short_key(&part_id))
+                    })
+                    .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?
+                else {
+                    continue;
+                };
+                let part_digest: [u8; 32] = Sha256::digest(&part_bytes).into();
 
-                let part_json: serde_json::Value = match serde_json::from_str(&part_data) {
-                    Ok(part_json) => part_json,
+                let parsed = String::from_utf8(part_bytes)
+                    .map_err(|error| error.to_string())
+                    .and_then(|part_data| {
+                        serde_json::from_str::<serde_json::Value>(&part_data)
+                            .map(|part_json| (part_data, part_json))
+                            .map_err(|error| error.to_string())
+                    });
+                let (part_data, part_json) = match parsed {
+                    Ok(parsed) => parsed,
                     Err(error) => {
                         // A row we cannot parse must not discard the events this
                         // pass already gathered, and must not be recorded as
@@ -1927,7 +2053,7 @@ impl OpenCodeSessionWatcher {
                 // Dedupe on both the logical identity and current content.
                 // OpenCode mutates rows in place, and defensive import paths
                 // may reuse a row id for a different retained callID.
-                if seen_parts.get(&identity).is_some_and(|seen| seen.data == part_data) {
+                if seen_parts.get(&identity).is_some_and(|seen| seen.digest == part_digest) {
                     continue;
                 }
 
@@ -1946,7 +2072,7 @@ impl OpenCodeSessionWatcher {
                     seen_parts.insert(
                         identity,
                         SeenSqlitePart {
-                            data: part_data,
+                            digest: part_digest,
                             tool_lifecycle,
                             tool_use_emitted: false,
                         },
@@ -2012,7 +2138,7 @@ impl OpenCodeSessionWatcher {
                 seen_parts.insert(
                     identity,
                     SeenSqlitePart {
-                        data: part_data,
+                        digest: part_digest,
                         tool_lifecycle,
                         tool_use_emitted,
                     },
@@ -2038,7 +2164,10 @@ impl OpenCodeSessionWatcher {
             dialect,
             history_before_ms,
             tail_wake,
+            parse_failures,
         } = mode;
+        // The store values skipped as longer than a record, counted once each.
+        let mut over_cap = OverCapLedger::new(parse_failures, WATCHER_NAME);
         // Logical row/call identity -> the exact payload, highest lifecycle,
         // and whether this watcher actually emitted the call's ToolUse.
         let mut seen_parts: HashMap<SqlitePartIdentity, SeenSqlitePart> = HashMap::new();
@@ -2088,6 +2217,7 @@ impl OpenCodeSessionWatcher {
                 &mut event_index,
                 &mut header_for,
                 history_before_ms,
+                &mut over_cap,
             ) {
                 Ok(scan) => {
                     first_read = false;
@@ -2164,7 +2294,11 @@ impl OpenCodeSessionWatcher {
         event_tx: mpsc::Sender<SessionFileEvent>,
         mut shutdown_rx: mpsc::Receiver<()>,
         start_from_end: bool,
+        parse_failures: Arc<EntryParseFailures>,
     ) {
+        // A document skipped for its length or cost is counted once while it
+        // keeps its length ([`read_json_file`]).
+        let mut over_cap = OverCapLedger::new(parse_failures, WATCHER_NAME);
         let mut messages_seen: usize = 0;
         let mut last_file_len: u64 = 0;
         let mut file_found = false;
@@ -2188,7 +2322,8 @@ impl OpenCodeSessionWatcher {
                     last_file_len = metadata.len();
 
                     // Read and process the initial file content
-                    if let Ok(content) = fs::read(&session_path).await {
+                    if let Some(content) = read_json_file(&session_path, Some(&mut over_cap)).await
+                    {
                         if let Ok(session) = serde_json::from_slice::<OpenCodeSession>(&content) {
                             if start_from_end {
                                 // Just count messages to skip them
@@ -2274,17 +2409,9 @@ impl OpenCodeSessionWatcher {
                 last_file_len = current_len;
 
                 // Read and parse the file
-                let content = match fs::read(&session_path).await {
-                    Ok(c) => c,
-                    Err(e) => {
-                        debug!(
-                            "OpenCodeSessionWatcher: Error reading file: {} - {}",
-                            session_path.display(),
-                            e
-                        );
-                        tokio::time::sleep(DEFAULT_POLL_INTERVAL).await;
-                        continue;
-                    }
+                let Some(content) = read_json_file(&session_path, Some(&mut over_cap)).await else {
+                    tokio::time::sleep(DEFAULT_POLL_INTERVAL).await;
+                    continue;
                 };
 
                 match Self::parse_new_entries_legacy(&content, messages_seen) {
@@ -2362,9 +2489,10 @@ impl OpenCodeSessionWatcher {
             "assistant" => {
                 if let Some(tool_calls) = &message.tool_calls {
                     if let Some(first_call) = tool_calls.first() {
-                        let args: serde_json::Value =
-                            serde_json::from_str(&first_call.function.arguments)
-                                .unwrap_or(serde_json::Value::Null);
+                        let args: serde_json::Value = crate::session_watchers::parse_embedded_json(
+                            &first_call.function.arguments,
+                        )
+                        .unwrap_or(serde_json::Value::Null);
 
                         return SessionEntryType::ToolUse {
                             tool_name: first_call.function.name.clone(),
@@ -2443,6 +2571,7 @@ impl SessionFileWatcher for OpenCodeSessionWatcher {
         let complete_read = self.complete_read;
         let history_before_ms = self.history_before_ms;
         let tail_wake = self.tail_wake.clone();
+        let parse_failures = Arc::clone(&self.parse_failures);
 
         // Detect format: 1.2.x uses SQLite DBs; 1.1.x uses
         // storage/session/{projectID}/ses_*.json path structure.
@@ -2472,6 +2601,7 @@ impl SessionFileWatcher for OpenCodeSessionWatcher {
                         dialect,
                         history_before_ms,
                         tail_wake,
+                        parse_failures,
                     },
                 )
                 .await;
@@ -2492,6 +2622,7 @@ impl SessionFileWatcher for OpenCodeSessionWatcher {
                     JsonWatchMode {
                         start_from_end,
                         history_before_ms,
+                        parse_failures,
                     },
                 )
                 .await;
@@ -2509,6 +2640,7 @@ impl SessionFileWatcher for OpenCodeSessionWatcher {
                     event_tx,
                     shutdown_rx,
                     start_from_end,
+                    parse_failures,
                 )
                 .await;
             });
@@ -2564,6 +2696,10 @@ impl SessionFileWatcher for OpenCodeSessionWatcher {
     /// count against a database file's length and therefore never be true.
     fn is_caught_up(&self) -> bool {
         self.progress.is_caught_up()
+    }
+
+    fn entry_parse_failures(&self) -> Option<Arc<EntryParseFailures>> {
+        Some(Arc::clone(&self.parse_failures))
     }
 
     fn prepare_complete_read(&mut self) {

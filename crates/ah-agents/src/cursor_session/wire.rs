@@ -41,7 +41,27 @@ pub(crate) enum WireError {
     /// writes), or an undefined wire type.
     #[error("invalid protobuf field key")]
     InvalidKey,
+    /// More fields than one message's decoded entries may cost
+    /// ([`MAX_FIELDS`], SEC-681).
+    #[error("protobuf message of more fields than it may decode into")]
+    TooManyFields,
 }
+
+/// The most a field of a message can cost a decode, in bytes: its
+/// `(u32, WireValue)` entry (32), and what `ConversationState::decode`
+/// builds from it while the entries are alive: a `bytes_of` slice (16), a
+/// `map_entries` pair (40) and the owned pair it is copied into (48).
+const FIELD_DECODE_COST: usize = 32 + 16 + 40 + 48;
+
+/// The most fields [`fields`] decodes from one message. A field can be 2
+/// to 4 bytes on the wire, so a decode of a message of empty fields would
+/// take some 30 times its length. It may take at most one record's parse
+/// budget (`JsonlFramingLimits::max_parse_bytes`, SEC-681), as the values
+/// of a JSON record may: about 2 million fields, far more than a real
+/// conversation state holds.
+pub(crate) const MAX_FIELDS: usize = crate::session_watchers::JsonlFramingLimits::SESSION_WATCHERS
+    .max_parse_bytes as usize
+    / FIELD_DECODE_COST;
 
 /// Read one varint at `*pos`, advancing it.
 fn read_varint(bytes: &[u8], pos: &mut usize) -> Result<u64, WireError> {
@@ -67,42 +87,61 @@ fn take<'a>(bytes: &'a [u8], pos: &mut usize, len: usize) -> Result<&'a [u8], Wi
 
 /// Every field of the message in `bytes`, in wire order.
 ///
+/// The fields are counted in a first pass that holds none of them, and a
+/// message of more than [`MAX_FIELDS`] is refused before any is held
+/// (SEC-681); the second pass holds exactly as many as there are.
+///
 /// # Errors
 ///
-/// [`WireError`] when `bytes` is not a well-formed protobuf message.
+/// [`WireError`] when `bytes` is not a well-formed protobuf message, or has
+/// more than [`MAX_FIELDS`] fields.
 pub(crate) fn fields(bytes: &[u8]) -> Result<Vec<(u32, WireValue<'_>)>, WireError> {
-    let mut out = Vec::new();
+    let mut count = 0usize;
     let mut pos = 0usize;
     while pos < bytes.len() {
-        let key = read_varint(bytes, &mut pos)?;
-        let number = u32::try_from(key >> 3).map_err(|_| WireError::InvalidKey)?;
-        if number == 0 {
-            return Err(WireError::InvalidKey);
+        next_field(bytes, &mut pos)?;
+        count += 1;
+        if count > MAX_FIELDS {
+            return Err(WireError::TooManyFields);
         }
-        let value = match key & 7 {
-            0 => WireValue::Varint(read_varint(bytes, &mut pos)?),
-            1 => {
-                let raw = take(bytes, &mut pos, 8)?;
-                let mut array = [0u8; 8];
-                array.copy_from_slice(raw);
-                WireValue::Fixed64(u64::from_le_bytes(array))
-            }
-            2 => {
-                let len = usize::try_from(read_varint(bytes, &mut pos)?)
-                    .map_err(|_| WireError::Truncated)?;
-                WireValue::Bytes(take(bytes, &mut pos, len)?)
-            }
-            5 => {
-                let raw = take(bytes, &mut pos, 4)?;
-                let mut array = [0u8; 4];
-                array.copy_from_slice(raw);
-                WireValue::Fixed32(u32::from_le_bytes(array))
-            }
-            _ => return Err(WireError::InvalidKey),
-        };
-        out.push((number, value));
+    }
+    let mut out = Vec::with_capacity(count);
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        out.push(next_field(bytes, &mut pos)?);
     }
     Ok(out)
+}
+
+/// Read the field at `*pos`, advancing past it.
+fn next_field<'a>(bytes: &'a [u8], pos: &mut usize) -> Result<(u32, WireValue<'a>), WireError> {
+    let key = read_varint(bytes, pos)?;
+    let number = u32::try_from(key >> 3).map_err(|_| WireError::InvalidKey)?;
+    if number == 0 {
+        return Err(WireError::InvalidKey);
+    }
+    let value = match key & 7 {
+        0 => WireValue::Varint(read_varint(bytes, pos)?),
+        1 => {
+            let raw = take(bytes, pos, 8)?;
+            let mut array = [0u8; 8];
+            array.copy_from_slice(raw);
+            WireValue::Fixed64(u64::from_le_bytes(array))
+        }
+        2 => {
+            let len =
+                usize::try_from(read_varint(bytes, pos)?).map_err(|_| WireError::Truncated)?;
+            WireValue::Bytes(take(bytes, pos, len)?)
+        }
+        5 => {
+            let raw = take(bytes, pos, 4)?;
+            let mut array = [0u8; 4];
+            array.copy_from_slice(raw);
+            WireValue::Fixed32(u32::from_le_bytes(array))
+        }
+        _ => return Err(WireError::InvalidKey),
+    };
+    Ok((number, value))
 }
 
 /// The length-delimited occurrences of field `number`, in order.
@@ -252,5 +291,30 @@ mod tests {
             Err(WireError::OverlongVarint)
         );
         assert_eq!(fields(&[]), Ok(Vec::new()));
+    }
+
+    /// A message of more fields than its decode may cost is refused before
+    /// any is held (SEC-681): its 2-byte empty fields would decode into some
+    /// 30 times its length. The limit itself decodes.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_message_of_more_fields_than_the_budget_is_refused() {
+        let budget = crate::session_watchers::JsonlFramingLimits::SESSION_WATCHERS.max_parse_bytes;
+        let entry = std::mem::size_of::<(u32, WireValue<'static>)>() as u64;
+        let entries_only = usize::try_from(budget / entry).expect("the limit fits");
+        assert!(
+            MAX_FIELDS < entries_only,
+            "the cap leaves room for what the decode builds from the entries"
+        );
+        let limit = MAX_FIELDS;
+        // Field 1, wire type 2, length 0: two bytes each.
+        let mut message = [0x0a_u8, 0x00].repeat(limit + 1);
+        assert!(
+            fields(&message).is_err(),
+            "{} empty fields were decoded, over the {budget}-byte budget",
+            limit + 1
+        );
+        message.truncate(2 * limit);
+        assert_eq!(fields(&message).map(|fields| fields.len()), Ok(limit));
     }
 }

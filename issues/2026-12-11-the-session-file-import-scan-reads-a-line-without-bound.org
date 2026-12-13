@@ -1,0 +1,58 @@
+#+TITLE: The session-file import scan reads each line whole with read_until, with no bound on the line's length
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 400b91c2a8
+  :area: crates/ah-cli/src/session_file_cmd.rs
+  :kind: security
+  :severity: high
+  :source: landing-mgr security campaign under SEC-680/SEC-681, 2026-12-11 (found while wiring the session watchers' skipped lines into the audit)
+  :END:
+
+* Observed
+
+  Before the watcher reads a JSONL session file, =ah session-file= runs its
+  own R2 scan, =scan_jsonl_input= (=session_file_cmd.rs:2379=, @400b91c2a8).
+  The scan reads each line with =BufRead::read_until(b'\n', &mut line)=
+  (=:2412=) into a =Vec= that nothing bounds. =ah session migrate= reads its
+  source through the same code (=prepare_native_conversion=). A file with a
+  line of a gibibyte, and no newline, therefore makes the command allocate
+  the whole line before the capped watcher sees a byte. The watcher's framing
+  has been capped since afb2355494 (SEC-680/SEC-681). This scan is outside that
+  task's scope (=ah-cli=).
+
+  The scan also reads an over-long line of valid JSON as a good line. Since
+  the follow-up commit of SEC-680/SEC-681, the watcher counts that line as a failed
+  entry at its offset. The CLI merges the two counts with
+  =scan.bad_lines.max(watcher_failures)=, so the larger count hides the
+  smaller one.
+
+* Expected
+
+  The scan frames through the session watchers' capped framing
+  (=ah_agents::session_watchers::IncrementalJsonlParser=, or =CappedLine=
+  under its own loop) with the same per-line limit (32 MiB). It counts a
+  longer line as a bad line without buffering it. The R2 counts add each
+  line once: the union of the scan's bad offsets and the watcher's
+  =EntryParseFailures::offsets=, not the larger of two counts.
+
+* Evidence
+
+  Inferred by reading the code at 400b91c2a8. Not reproduced: this session
+  may not build =ah-cli=.
+
+* Suggested direction
+
+  Replace the =read_until= loop with =IncrementalJsonlParser::read_records_from_blocking=
+  over the file, with its budget at the file's length. Count each record that
+  is not a JSON object as now, plus =parser.skipped_lines()=. Add a test with
+  a sparse gibibyte line under the hostile-stream harness's memory limit (see
+  =crates/ah-agents/src/session_watchers/hostile_stream_tests.rs=).
+
+* Related
+
+  - SEC-680/SEC-681: the session watchers' capped framing, commits afb2355494 and
+    its follow-up (skipped lines counted as failed entries).
+  - =docs/guides/session-watcher-limits.md=.

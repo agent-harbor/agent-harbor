@@ -1,0 +1,66 @@
+#+TITLE: The session import loads whole SQLite rows of OpenCode and Goose stores, with no bound on a value's length
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-12
+  :observed_in: agent-harbor @ 004de68b05
+  :area: crates/ah-agents/src/session_watchers/store_records.rs
+  :kind: security
+  :severity: medium
+  :source: SEC-681 remainder (session watchers: SQLite blob length cap), 2026-12-12
+  :END:
+
+* Observed
+
+  Under SEC-681 every session watcher measures a SQLite value before it reads
+  it, and skips one longer than a record, 32 MiB
+  (=session_watchers/store_value_bounds.rs=). The records that
+  =ah session import= keeps of a native store are read another way:
+  =goose_sqlite_records= and =opencode_sqlite_records= (=store_records.rs=)
+  run =SELECT *= over the session's rows and turn each row into a JSON object
+  (=row_object=), so each value is loaded whole, whatever its length. Goose
+  and OpenCode write those stores, and a value can be as long as SQLite
+  allows, about 1 GB.
+
+* Expected
+
+  No value longer than a record is loaded. The import must account for every
+  record (=specs/Fleet-Session-Archive.md= §6), so such a value never
+  vanishes silently. Which outcome it gets instead is the owner's call:
+
+  - the import fails, with an error that names the table, the row and the
+    value's length; or
+  - the record is kept, with the value replaced by a marker that says it was
+    withheld and how long it was.
+
+* Evidence
+
+  Inferred by reading the code at 004de68b05. Not reproduced. Setting
+  =SQLITE_LIMIT_LENGTH= on the import's connection
+  (=store_value_bounds::limit_value_length=) would make such a read fail with
+  =SQLITE_TOOBIG= before the value is loaded (=OP_Column= in SQLite 3.39.4
+  refuses a column it loads that is longer than the limit). The SEC-681 fix left
+  that out of the import. It would turn a session with one large value into a
+  failed import, with an error that names neither the row nor the length.
+
+* Suggested direction
+
+  Select =rowid= and =typeof()= for each value column first, and read each
+  TEXT or BLOB value through =CappedValueReader=, as the watchers now do. Then
+  apply the over-cap outcome chosen above. Test it with a store that holds a
+  =zeroblob()= value of 640 MiB, as the =opencode_store_value= case of
+  =hostile_stream_tests.rs= does.
+
+  The fleet review of 287f306d25 lists the two opens of =store_records.rs=
+  (lines 113 and 174) among those without the length limit. The watchers'
+  and discovery's opens now set it (=store_value_bounds::open_watched_store=);
+  these two are left as they are until the over-cap outcome is chosen, since
+  with the limit a hostile value fails the whole import of its store.
+
+* Related
+
+  - SEC-681: the session watchers' SQLite value cap.
+  - =issues/2026-12-11-the-grok-summary-and-opencode-storage-readers-read-files-whole.org=
+    (the same import's JSON storage files).
+  - =docs/guides/session-watcher-limits.md=.

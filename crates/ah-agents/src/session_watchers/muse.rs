@@ -62,12 +62,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use ah_core::observed_events::AgentType;
 use async_trait::async_trait;
 use serde_json::Value;
-use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
 use tokio::sync::mpsc;
 use tracing::{debug, trace, warn};
 use uuid::Uuid;
 
+use super::open_session_file_async;
 use super::{
     DEFAULT_POLL_INTERVAL, EntryParseFailures, IgnoredRecordReason, IncrementalJsonlParser,
     SessionEntryType, SessionFileEvent, SessionFileWatcher, SessionWatcherError,
@@ -108,6 +108,12 @@ pub fn records_of_line(line: &Value) -> Result<Vec<Value>, String> {
         })
         .collect();
     ordered.sort_by_key(|(index, _)| *index);
+    // Each child's `record_json` is a JSON document nested in the line, and
+    // the framing counted it only at its length. The parsed children are held
+    // together, so they share one record's parse budget (SEC-681): a child
+    // that would take the frame past it is refused before it is parsed.
+    let budget = crate::session_watchers::JsonlFramingLimits::SESSION_WATCHERS.max_parse_bytes;
+    let mut spent = 0u64;
     ordered
         .into_iter()
         .map(|(index, child)| {
@@ -115,6 +121,14 @@ pub fn records_of_line(line: &Value) -> Result<Vec<Value>, String> {
                 .get("record_json")
                 .and_then(Value::as_str)
                 .ok_or_else(|| format!("transaction frame child {index} has no record_json"))?;
+            let remaining = budget.saturating_sub(spent);
+            let cost = super::jsonl_framing::json_parse_cost(json.as_bytes(), remaining);
+            if cost > remaining {
+                return Err(format!(
+                    "transaction frame child {index} would take the frame past its parse budget"
+                ));
+            }
+            spent += cost;
             serde_json::from_str(json)
                 .map_err(|e| format!("transaction frame child {index} is not a record: {e}"))
         })
@@ -136,9 +150,8 @@ fn run_event(record: &Value) -> Option<&Value> {
 /// Parse a tool call's `args`, which Muse stores as a JSON string.
 fn parse_tool_arguments(arguments: Option<&Value>) -> Value {
     match arguments {
-        Some(Value::String(raw)) => {
-            serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.clone()))
-        }
+        Some(Value::String(raw)) => crate::session_watchers::parse_embedded_json(raw)
+            .unwrap_or_else(|| Value::String(raw.clone())),
         Some(other) => other.clone(),
         None => Value::Object(serde_json::Map::new()),
     }
@@ -589,7 +602,8 @@ impl MuseSessionWatcher {
         start_from_end: bool,
     ) {
         let mut records = MuseRecordParser::new();
-        let mut parser = IncrementalJsonlParser::new(0);
+        let mut parser = IncrementalJsonlParser::new(0)
+            .counting_skipped_lines_in(Arc::clone(&parse_failures), "MuseSessionWatcher");
         let mut buffer = vec![0u8; 8192];
 
         let mut file = loop {
@@ -600,7 +614,7 @@ impl MuseSessionWatcher {
                 running.store(false, Ordering::Relaxed);
                 return;
             }
-            match File::open(&session_path).await {
+            match open_session_file_async(&session_path).await {
                 Ok(f) => break f,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     trace!(
@@ -652,13 +666,13 @@ impl MuseSessionWatcher {
                             offset.store(0, Ordering::Relaxed);
                             parser.reset(0);
                             records = MuseRecordParser::new();
-                            if let Ok(f) = File::open(&session_path).await {
+                            if let Ok(f) = open_session_file_async(&session_path).await {
                                 file = f;
                             }
                         } else if metadata.len() > current_offset {
                             // The path was replaced while the open handle
                             // sat at its old end; follow the path.
-                            if let Ok(f) = File::open(&session_path).await {
+                            if let Ok(f) = open_session_file_async(&session_path).await {
                                 file = f;
                             }
                         }
@@ -779,6 +793,43 @@ impl SessionFileWatcher for MuseSessionWatcher {
 mod tests {
     use super::*;
     use crate::session_watchers::{infer_agent_type_from_path, read_complete_session_file};
+
+    /// A transaction frame's children are JSON documents nested in one line
+    /// and held together (SEC-681): a dense `record_json` is refused before
+    /// it is parsed, and so are children that only together cost more than
+    /// one record's parse. A small frame still yields its records.
+    #[test]
+    fn a_costly_transaction_frame_child_is_not_parsed() {
+        let dense = format!("[{}0]", "0,".repeat(15_000_000));
+        let frame = serde_json::json!({
+            "retained_frame": true,
+            "children": [{"child_index": 0, "record_json": dense}],
+        });
+        // A parsed child is not printed: it would be millions of values.
+        match records_of_line(&frame) {
+            Ok(records) => panic!("the dense child was parsed ({} records)", records.len()),
+            Err(error) => assert!(error.contains("child 0"), "{error}"),
+        }
+
+        let child = format!("[{}0]", "0,".repeat(1_000_000));
+        let children: Vec<Value> = (0..20)
+            .map(|index| serde_json::json!({"child_index": index, "record_json": child}))
+            .collect();
+        let frame = serde_json::json!({"retained_frame": true, "children": children});
+        assert!(
+            records_of_line(&frame).is_err(),
+            "the children's total was not charged"
+        );
+
+        let frame = serde_json::json!({
+            "retained_frame": true,
+            "children": [{"child_index": 0, "record_json": "{\"a\":1}"}],
+        });
+        assert_eq!(
+            records_of_line(&frame).expect("a small frame"),
+            vec![serde_json::json!({"a": 1})]
+        );
+    }
 
     /// Muse Code 1.4.8 logs written by the real binary in a synthetic HOME
     /// (`tests/fixtures/muse/1.4.8/fixtures.json` names the version, the MSP
