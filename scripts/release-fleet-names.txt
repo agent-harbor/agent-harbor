@@ -1,0 +1,22 @@
+# Names of Agent Harbor's internal fleet that must never reach a shipped
+# artifact: the `ah` binary, the web UI bundle it embeds, or the ah-lib files
+# it embeds. scripts/check-release-fleet-names.py reads this file; it is the
+# only list. See
+# issues/2026-12-13-the-dev-channel-ah-embeds-internal-fleet-host-names-and-milestone-measurement-notes.org.
+#
+# One Python regular expression per line, matched case-insensitively against
+# the raw bytes. Blank lines and lines starting with `#` are ignored.
+#
+# Fleet names belong in specs, milestones, issues, comments and tests, none of
+# which are compiled into a shipped artifact. They do not belong in string
+# literals, embedded config or bundled web UI code.
+#
+# Not listed: hosts whose names are ordinary words (`m4`, `arch`), which a
+# byte scan cannot tell from other text, and `.home.arpa`, the special-use
+# home-network domain (RFC 8375) that the passkey code handles on purpose.
+nixos-ci-bare-[0-9]+
+gpu-server-[0-9]+
+xps-nixos
+home-pc
+macbook-2012
+eli-pc

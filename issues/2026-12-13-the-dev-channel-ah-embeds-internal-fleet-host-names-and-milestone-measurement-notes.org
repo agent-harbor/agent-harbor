@@ -1,0 +1,102 @@
+#+TITLE: The dev-channel ah embeds internal fleet host names and milestone measurement notes
+
+* Issue
+  :PROPERTIES:
+  :status: fixed (2026-12-13, branch release-fleet-hostname-gate)
+  :recorded: 2026-12-13
+  :found_by: codetracer-gui, scanning the dev-channel =ah= it meant to ship in CodeTracer's test kit (via agent-upgrades)
+  :observed_in: =.#ah-portable= built from =agents= (=ah 0.6.19-dev=, checkout c099218bea10, and 34242f339 on agents 5228363f6), scanned with =grep -a= on nixos-ci-bare-002; the published release 0.6.17 is clean by the same scan
+  :area: crates/ah-scenario-format (agent_question/config_facet.rs, config_facet/agent_specific.rs); crates/ah-agent-activity/src/declaration.rs; crates/ah-agents/src/overload_timing.rs; crates/ah-search-query/src/help.rs; ah-lib/agent-config/one-shot.toml; ah-lib/skills/Session-Search.md; webui/app/src/components/call/CallPanel.tsx; .github/workflows/release.yml
+  :severity: release gate: the next public release would publish these strings
+  :END:
+
+* Observed
+
+  The shipped =ah= embeds three things verbatim, with no compression:
+  its string literals, the web UI bundle
+  (=crates/ah-rest-server/src/webui_assets.rs=, =webui/app/dist/client=)
+  and the whole ah-lib tree (=crates/ah-lib-loader=, rust-embed of
+  =ah-lib/=). All three carried names of the internal fleet's machines,
+  some inside notes quoting internal milestone measurements. In a
+  dev-channel =ah-portable= (=0.6.19-dev=, c099218bea10), with the
+  surrounding bytes:
+
+  | String in the binary | Source |
+  |---|---|
+  | =@claude-code -host:home-pc flaky= | =crates/ah-search-query/src/help.rs= (a help example) |
+  | =did not reproduce on 2026-11-08 (nixos-ci-bare-002, tmpfs, shim 0.6.16)= | =crates/ah-agent-activity/src/declaration.rs= (an agent's =quirks=) |
+  | =measured through `ah <agent> --non-interactive` (xps-nixos, 2026-12-08/09)= | =ah-lib/agent-config/one-shot.toml= (embedded) |
+  | =excludes a filter's values (`-host:home-pc`)= | =ah-lib/skills/Session-Search.md= (embedded) |
+  | =MiniCPM-o speech-to-speech (gpu-server-002)= | =webui/app/src/components/call/CallPanel.tsx= (bundled) |
+  | =SAC-M2 Implementation Details: Measurements (nixos-ci-bare-004, 2026-12-04)= | =crates/ah-scenario-format/src/agent_question/config_facet.rs= |
+  | =SAC-M4 … Measurements (nixos-ci-bare-003, 2026-12-05 and 2026-12-06)=, SAC-M6 likewise | same file |
+  | =(index.js: computeAgentsDirs and the readonly executors), read on nixos-ci-bare-003= | same file |
+
+  On =agents= at ced29e9a1d18a two more were compiled in:
+  =SAC-M12 … Measurements (xps-nixos, 2026-12-08)=
+  (=config_facet/agent_specific.rs=) and =measured on gpu-server-002 (Linux
+  x86_64)= (=crates/ah-agents/src/overload_timing.rs=, =CODEX_EVIDENCE=).
+
+  None of this is in the published 0.6.17
+  (=agent-harbor-portable-0.6.17-x86_64-linux.tar.gz= on
+  downloads.agent-harbor.com): every string entered the tree after it. The
+  next public release built from =agents= would have published them.
+  Nothing in the release refused them: its checks prove the binary's
+  channel and that it serves the web UI, not what it says.
+
+  Not leaks, checked: the fleet names in =crates/ah-identifiers/src/fixtures.rs=
+  sit behind =#[cfg(feature = "fixtures")]=, which only dev-dependencies
+  enable; the web UI stand-ins and =__fixtures__/terminal-output.ts= are not
+  in the bundle (no match in the binary); =.home.arpa= in
+  =crates/ah-rest-server/src/webui_passkey.rs= is the RFC 8375 special-use
+  domain, handled on purpose. Names in comments, =#[cfg(test)]= code, test
+  files, specs, milestones and issues are not compiled and stay.
+
+* Expected
+
+  No shipped artifact names a machine of the internal fleet. Fleet names
+  and measurement notes live in specs, milestones, issues, comments and
+  tests; a string literal, an embedded config file or bundled web UI code
+  that needs a provenance note cites the milestone and the date, not the
+  host. The release refuses an =ah= that breaks this before uploading it.
+
+* Resolution
+
+  - The strings above lose their host names; each keeps its date and its
+    milestone reference, where the full measurement notes remain. The help
+    example and the Session-Search skill use =-host:laptop=; the call panel
+    says =MiniCPM-o speech-to-speech=.
+  - =scripts/release-fleet-names.txt= lists the fleet's names once, as
+    regular expressions (=nixos-ci-bare-N=, =gpu-server-N=, =xps-nixos=,
+    =home-pc=, =macbook-2012=, =eli-pc=).
+    =scripts/check-release-fleet-names.py= scans the raw bytes of the files
+    and directories it is given and exits 1 listing each match with its
+    offset and surrounding text. It also requires a positive control
+    (=agent-harbor=) to occur in what it scanned, so a missing, stripped or
+    compressed artifact fails instead of passing quietly.
+  - release.yml runs it (=just check-release-fleet-names=) on every =ah= a
+    Linux tarball ships, the portable and the musl one, after building them
+    and before any upload, in both tarball jobs. The x86_64 and aarch64
+    builds compile the same sources, so the same strings would be in each.
+  - =tests/release_fleet_names_test.py= (=just test-release-fleet-names=,
+    run by ci.yml): the checker on synthetic binary bytes (each listed name
+    refused and located; clean bytes pass; a missing control fails; an
+    empty list is refused), the embedded =ah-lib/= tree is clean, and each
+    tarball job's step scans every =ah= it ships before uploading.
+    =AH_FLEET_NAMES_BINARY=/path/to/ah= also scans a built binary.
+
+  Red before the fix: the =ah-lib= test (=one-shot.toml=,
+  =Session-Search.md=) and the workflow test (no step in either job) fail,
+  and the checker on the dev =ah-portable= above reports all nine strings.
+  Green after it. Reverting the =one-shot.toml= line alone turns the test
+  red again.
+
+* Not done here
+
+  - The release's other channels (the nFPM packages, the macOS and Windows
+    builds) embed the same sources; the Linux tarball check refuses a
+    release before any of them is published only because they are built
+    from the same commit. A per-artifact step in those jobs would make each
+    one self-contained.
+  - Hosts named with ordinary words (=m4=, =arch=) cannot be scanned for in
+    raw bytes without false positives and are not listed.

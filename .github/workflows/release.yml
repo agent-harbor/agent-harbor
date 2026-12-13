@@ -426,6 +426,16 @@ jobs:
       - name: Verify musl static binary on Alpine
         run: just verify-musl-alpine result-ah-musl
 
+      # Refuse an `ah` that names a machine of the internal fleet: string
+      # literals, the embedded WebUI bundle and the embedded ah-lib tree all
+      # land in the binary verbatim, and a dev-channel build once carried
+      # host names and milestone measurement notes in all three
+      # (issues/2026-12-13-the-dev-channel-ah-embeds-internal-fleet-host-names-and-milestone-measurement-notes.org).
+      # The names are listed once, in scripts/release-fleet-names.txt. Pinned
+      # by tests/release_fleet_names_test.py.
+      - name: Refuse internal fleet host names in the shipped ah
+        run: just check-release-fleet-names result-ah-portable/bin/ah result-ah-musl/bin/ah
+
       # Package all portable binaries into a single tarball for easy distribution.
       # The binaries are fully static musl builds — no lib/ directory needed.
       #   agent-harbor-portable-x86_64-linux/
@@ -692,6 +702,16 @@ jobs:
       # tests/lightweight_packages_release_channel_test.py.
       - name: Verify portable ah serves the embedded WebUI
         run: ./scripts/assert-ah-webui-embedded.sh result-ah-portable/bin/ah
+
+      # As in build-linux: refuse an `ah` that names a machine of the internal fleet: string
+      # literals, the embedded WebUI bundle and the embedded ah-lib tree all
+      # land in the binary verbatim, and a dev-channel build once carried
+      # host names and milestone measurement notes in all three
+      # (issues/2026-12-13-the-dev-channel-ah-embeds-internal-fleet-host-names-and-milestone-measurement-notes.org).
+      # The names are listed once, in scripts/release-fleet-names.txt. Pinned
+      # by tests/release_fleet_names_test.py.
+      - name: Refuse internal fleet host names in the shipped ah
+        run: just check-release-fleet-names result-ah-portable/bin/ah
 
       - name: Upload portable binaries
         uses: actions/upload-artifact@v4

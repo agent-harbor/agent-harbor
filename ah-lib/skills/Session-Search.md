@@ -37,7 +37,7 @@ daemon. The printed resume command already includes it.
 - `-word` excludes: it drops every session holding the word anywhere
   (`-"a phrase"`, `-prefix*` too). It needs a word, scope or filter beside
   it; `-draft` alone is the error `exclusion_only`. `-key:value` is a
-  different thing: it excludes a filter's values (`-host:home-pc`).
+  different thing: it excludes a filter's values (`-host:laptop`).
 - There are no regular expressions. `.*`, `\d`, `[a-z]`, `a|b`, `^x`, `x$` and
   `re:` are errors. `OR`, `AND`, `NOT` and parentheses are plain words.
 - A URL (`https://github.com/o/r/pull/12`) is literal text: no quotes

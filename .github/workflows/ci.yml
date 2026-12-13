@@ -234,6 +234,11 @@ jobs:
       - name: Verify the release's nFPM packages carry release-channel binaries
         run: just test-lightweight-packages-release-channel
 
+      # No Nix build: the checker on synthetic bytes, the embedded ah-lib tree
+      # and the release.yml steps that scan each shipped ah.
+      - name: Verify the release refuses internal fleet host names in a shipped ah
+        run: just test-release-fleet-names
+
       - name: Verify the release's check of the nFPM packages it built
         run: just test-check-nfpm-packages
 
