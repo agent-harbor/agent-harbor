@@ -454,15 +454,24 @@ impl AgentMessageDetector {
     ///
     /// Call this when the PTY stream ends to ensure any buffered message
     /// content is emitted.
+    ///
+    /// A stream that ends without a trailing newline leaves its last line in
+    /// the line buffer. That line is terminated here and goes through the
+    /// same per-line analysis as every other line, so it extends the message
+    /// in progress, starts one, or ends one (a final tool start) instead of
+    /// being dropped. Analysing one line either completes the message in
+    /// progress or adds to it, never both, so at most one message comes out.
     pub fn flush(&mut self) -> Option<DetectedAgentMessage> {
-        // Also process any partial line that was buffered
+        let mut completed = None;
         if self.line_buffer.has_partial_line() {
-            // Force the partial line to be processed
-            // (This handles the case where the last line doesn't have a newline)
-            let _ = self.line_buffer.process_bytes(b"\n");
+            for line in self.line_buffer.process_bytes(b"\n") {
+                if let Some(message) = self.process_line(&line) {
+                    completed = Some(message);
+                }
+            }
         }
 
-        self.complete_current_message()
+        completed.or_else(|| self.complete_current_message())
     }
 }
 
@@ -729,6 +738,61 @@ mod tests {
         let final_msg = detector.flush();
         assert!(final_msg.is_some(), "Flush should emit pending message");
         assert_eq!(final_msg.unwrap().content, "Pending message.");
+    }
+
+    /// A stream that ends without a trailing newline: `flush` emits its
+    /// final line, as a message of its own or as the end of the message in
+    /// progress, and a final line that is a tool start still only ends the
+    /// message before it.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_flush_emits_final_line_without_newline() {
+        let mut detector = AgentMessageDetector::new(AgentType::ClaudeCode);
+        let data = "\u{23fa} Done, the parser is fixed.".as_bytes();
+        assert!(
+            detector.process_data(data).is_empty(),
+            "no complete line yet"
+        );
+        let msg = detector.flush().expect("flush emits the final unterminated line");
+        assert_eq!(msg.content, "Done, the parser is fixed.");
+        assert_eq!(msg.end_byte_offset, data.len() as u64);
+        assert!(
+            detector.flush().is_none(),
+            "a second flush has nothing left"
+        );
+
+        let mut detector = AgentMessageDetector::new(AgentType::ClaudeCode);
+        let data = "\u{23fa} First line of message.\n\u{23fa} Second line, unterminated".as_bytes();
+        assert!(
+            detector.process_data(data).is_empty(),
+            "the message is still open"
+        );
+        let msg = detector.flush().expect("flush emits the message in progress");
+        assert!(
+            msg.content.contains("First line of message.")
+                && msg.content.contains("Second line, unterminated"),
+            "the final line ends the message in progress: {:?}",
+            msg.content
+        );
+
+        // The final line arrives split across chunks.
+        let mut detector = AgentMessageDetector::new(AgentType::ClaudeCode);
+        assert!(detector.process_data("\u{23fa} Split acr".as_bytes()).is_empty());
+        assert!(detector.process_data("oss chunks".as_bytes()).is_empty());
+        assert_eq!(
+            detector.flush().map(|msg| msg.content),
+            Some("Split across chunks".to_string())
+        );
+
+        // A final tool start is a boundary, not message content.
+        let mut detector = AgentMessageDetector::new(AgentType::ClaudeCode);
+        let data = "\u{23fa} I'll create the file.\n\u{2726} Write(test.txt)".as_bytes();
+        assert!(detector.process_data(data).is_empty());
+        assert_eq!(
+            detector.flush().map(|msg| msg.content),
+            Some("I'll create the file.".to_string())
+        );
+        assert!(detector.flush().is_none());
     }
 
     // ========================================================================
