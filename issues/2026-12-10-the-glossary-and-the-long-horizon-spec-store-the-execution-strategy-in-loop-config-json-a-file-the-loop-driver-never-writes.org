@@ -1,0 +1,61 @@
+#+TITLE: The glossary and the long-horizon spec store the execution strategy in loop-config.json, a file the loop driver never writes
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 180492580f (spec-vs-implementation audit, code reading; not run)
+  :area: packages/loop-driver/src/dump/recorder.ts (=recordTaskConfig=, =recordStartupDecision=, =recordLoopState=)
+  :spec: specs/Glossary.md § Task Orchestration → Execution Strategy; specs/Long-Horizon-Task-Execution.md § Loop State
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-top-4b, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The loop driver writes its state under the dump directory (=.ah/loop-state/=)
+  as =task-config.json= (=recordTaskConfig=, the loop configuration),
+  =startup-decision.json= (=recordStartupDecision=, the Start-Up Agent's
+  strategy decision), =loop-state.json= (=recordLoopState=; the state machine's
+  =stateFilePath=, where =setStrategy= "durably persist[s] the strategy in
+  state") and =loop-state-log.jsonl=. Recovery (=driver.ts=) and the CLI
+  summary read =task-config.json= and =loop-state.json=. No code in
+  =packages/=, =crates/= or =js-libs/= reads or writes a =loop-config.json=.
+
+* Expected
+
+  Glossary § Execution Strategy: "Code: Stored in
+  =.ah/loop-state/loop-config.json=, not in the database."
+  Long-Horizon-Task-Execution.md § Loop State lists "=loop-config.json=:
+  Strategy selection and custom loop configuration" beside =loop-state.json=.
+  A reader looking for a task's selected strategy opens a file that does not
+  exist. The code layout looks deliberate (config, decision and state split
+  into three files), so the specs are the side to update.
+
+* Evidence
+
+  At agents 180492580f:
+  - specs/Glossary.md line 510.
+  - specs/Long-Horizon-Task-Execution.md lines 75-77 and 2908.
+  - packages/loop-driver/src/dump/recorder.ts lines 173-177
+    (=task-config.json=), 184-188 (=startup-decision.json=), 210-212
+    (=loop-state.json=).
+  - packages/loop-driver/src/state-machine.ts line 659 (=stateFilePath=).
+  - packages/loop-driver/src/types.ts lines 917-918 (=setStrategy=).
+  - packages/loop-driver/src/driver.ts lines 557-576 (recovery reads
+    =recovery-metadata.json= and =task-config.json=).
+  - =rg -n 'loop-config' packages crates js-libs= (excluding Markdown): no
+    match.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Run any PLANNING-strategy loop-driver test that leaves its dump directory
+  (for example =packages/loop-driver/tests/state-machine.test.ts=) and list
+  the directory: =loop-config.json= is absent and the selected strategy is in
+  =loop-state.json= / =startup-decision.json=. Negative control: the same
+  listing shows =loop-state.json=, which both specs name correctly.

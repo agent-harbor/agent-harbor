@@ -6565,8 +6565,12 @@ pub struct SessionProxySilenceEvent {
         deserialize_with = "session_event_json::deserialize_utf8"
     )]
     pub detail: Vec<u8>,
-    /// The `interventionId` of the open `AntiHaltingMonitor` incident this
-    /// silence is linked to, when one explains it; empty otherwise. UTF-8.
+    /// The open incident this silence is linked to, when one explains it;
+    /// empty otherwise. UTF-8. Either the `interventionId` of an open
+    /// `AntiHaltingMonitor` incident, or the provider overload the session
+    /// is held or stopped on: `overload-resume:<episodeId>` for an open
+    /// `OverloadResume` episode, `overload-sequence:<sequenceId>` for a held
+    /// sequence.
     #[serde(
         rename = "linkedInterventionId",
         serialize_with = "session_event_json::serialize_utf8",
@@ -6585,6 +6589,210 @@ pub struct SessionProxySilenceEvent {
     pub unattended: bool,
     /// Unix timestamp.
     pub timestamp: u64,
+}
+
+/// [`SessionProxyOverloadHoldEvent::phase`]: the proxy stopped absorbing an
+/// overload and handed it to the agent as a retryable error.
+pub const OVERLOAD_HOLD_PHASE_HANDED_OFF: &str = "handed_off";
+/// [`SessionProxyOverloadHoldEvent::phase`]: an answer that was not a
+/// hand-off reached the agent, which ends the held sequence.
+pub const OVERLOAD_HOLD_PHASE_ENDED: &str = "ended";
+/// [`SessionProxyOverloadHoldEvent::phase`]: an error other than the
+/// overload the proxy holds answered a request of the sequence. The
+/// sequence goes on: it ends only with an answer (`ended`), so a turn the
+/// agent resumes after the failure still ends it.
+pub const OVERLOAD_HOLD_PHASE_FAILED: &str = "failed";
+/// [`SessionProxyOverloadHoldEvent::outcome`] of an ended sequence: the
+/// answer was a success (2xx; on the Responses WebSocket a
+/// `response.completed`), the only answer that ends one.
+pub const OVERLOAD_HOLD_OUTCOME_ANSWERED: &str = "answered";
+
+/// A held provider-overload sequence of the session (HD-AREQ6,
+/// `specs/Halt-Discovery.md` § "Resuming after an overload the proxy could
+/// not absorb").
+///
+/// A sequence is the overload hold of one agent turn across every request
+/// the agent sends for it: it begins with the first overload of a request
+/// the proxy hands back to the agent (each re-send then opens a fresh proxy
+/// budget) and ends when a successful answer reaches the agent. One
+/// `handed_off` event is recorded per delivered hand-off, one `failed` event
+/// per other error answering a request of the sequence (which goes on), and
+/// one `ended` event when the sequence ends; each carries how long the
+/// sequence has held the turn so far (`heldMs`). A hand-off is not a prevented halt:
+/// the overload reached the agent.
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionProxyOverloadHoldEvent {
+    /// The sequence; every event of one sequence carries it, and an
+    /// `OverloadResume` episode opened after it names it. UTF-8.
+    #[serde(
+        rename = "sequenceId",
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub sequence_id: Vec<u8>,
+    /// [`OVERLOAD_HOLD_PHASE_HANDED_OFF`], [`OVERLOAD_HOLD_PHASE_FAILED`] or
+    /// [`OVERLOAD_HOLD_PHASE_ENDED`]. UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub phase: Vec<u8>,
+    /// For `ended`: [`OVERLOAD_HOLD_OUTCOME_ANSWERED`]; empty for
+    /// `handed_off` and `failed`. UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub outcome: Vec<u8>,
+    /// The proxy path and transport of the request: `rewriting-http`,
+    /// `rewriting-websocket`, `mitm-http` or `mitm-websocket`. UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub transport: Vec<u8>,
+    /// For `handed_off`: the overloads the proxy retried for this request
+    /// before handing the next one back. Zero for `ended`.
+    pub attempts: u32,
+    /// For `handed_off`: the backoff this request waited, ms.
+    #[serde(rename = "waitedMs")]
+    pub waited_ms: u64,
+    /// For `handed_off`: the retry delay handed to the agent, seconds.
+    #[serde(rename = "retryAfterSecs")]
+    pub retry_after_secs: u64,
+    /// Hand-offs delivered in the sequence so far, this one included.
+    pub handoffs: u32,
+    /// How long the sequence has held the turn: from the first overload of
+    /// its first handed-off request to this event, ms (on the proxy's
+    /// clock).
+    #[serde(rename = "heldMs")]
+    pub held_ms: u64,
+    /// Unix timestamp (milliseconds).
+    pub timestamp: u64,
+}
+
+/// [`SessionOverloadResumeEvent::state`]: the episode opened.
+pub const OVERLOAD_RESUME_STATE_OPENED: &str = "opened";
+/// [`SessionOverloadResumeEvent::state`]: the episode closed.
+pub const OVERLOAD_RESUME_STATE_CLOSED: &str = "closed";
+/// [`SessionOverloadResumeEvent::state`]: one scheduled wake of the open
+/// episode, written once the wake's provider probe has an outcome
+/// ([`SessionOverloadResumeEvent::attempt`],
+/// [`SessionOverloadResumeEvent::probe`],
+/// [`SessionOverloadResumeEvent::prompted`]).
+pub const OVERLOAD_RESUME_STATE_WAKE: &str = "wake";
+/// [`SessionOverloadResumeEvent::reason`] of an opened episode: the agent's
+/// turn ended after an overload hand-off, with no successful LLM traffic
+/// between them.
+pub const OVERLOAD_RESUME_OPENED_TURN_ENDED_AFTER_HANDOFF: &str = "turn_ended_after_handoff";
+
+/// An overload-resume episode of the session (HD-AREQ6,
+/// `specs/Halt-Discovery.md` § "The recorder resumes the session").
+///
+/// The recorder opens one when the agent's turn ends after the proxy handed
+/// it a provider overload, with no successful LLM traffic since; the
+/// episode is what the recorder then retries the session under, and it
+/// closes for one of the stop conditions the spec lists.
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionOverloadResumeEvent {
+    /// The episode; its `opened` and `closed` events share it. UTF-8.
+    #[serde(
+        rename = "episodeId",
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub episode_id: Vec<u8>,
+    /// [`OVERLOAD_RESUME_STATE_OPENED`], [`OVERLOAD_RESUME_STATE_WAKE`] or
+    /// [`OVERLOAD_RESUME_STATE_CLOSED`]. UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub state: Vec<u8>,
+    /// Why it opened ([`OVERLOAD_RESUME_OPENED_TURN_ENDED_AFTER_HANDOFF`]) or
+    /// closed (`llm_traffic_succeeded`, `human_input`, `session_ended`,
+    /// `attempts_exhausted`, `abandoned`); empty for a
+    /// [`OVERLOAD_RESUME_STATE_WAKE`]. UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub reason: Vec<u8>,
+    /// The held sequence whose hand-off stopped the turn
+    /// ([`SessionProxyOverloadHoldEvent::sequence_id`]). UTF-8.
+    #[serde(
+        rename = "sequenceId",
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub sequence_id: Vec<u8>,
+    /// Hand-offs the sequence had delivered when the turn ended.
+    pub handoffs: u32,
+    /// How long the sequence had held the turn at its last hand-off, ms.
+    #[serde(rename = "heldMs")]
+    pub held_ms: u64,
+    /// Unix timestamp (milliseconds).
+    pub timestamp: u64,
+    /// A wake: which scheduled wake of the episode this is, from 1. `0`
+    /// otherwise.
+    #[serde(default)]
+    pub attempt: u32,
+    /// A wake: what the provider probe found (`recovered`, `overloaded`,
+    /// `failed`, `unanswered` or `no_sequence`). Empty otherwise. UTF-8.
+    #[serde(
+        default,
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub probe: Vec<u8>,
+    /// A wake: whether the probe's outcome has the recorder type the resume
+    /// prompt next (only a `recovered` probe). The event is written before
+    /// the prompt is typed: it records the decision, not the keystrokes.
+    /// `false` otherwise.
+    #[serde(default)]
+    pub prompted: bool,
+    /// A close: the scheduled wakes the episode took. `0` otherwise.
+    #[serde(default)]
+    pub attempts: u32,
+}
+
+impl SessionOverloadResumeEvent {
+    /// The event in one line, for the views that list session events:
+    /// `opened: turn_ended_after_handoff`, `wake 2: probe overloaded`,
+    /// `wake 3: probe recovered, typing the prompt`,
+    /// `closed: attempts_exhausted after 3 wakes`. A wake has no reason, so
+    /// it shows its attempt and probe instead.
+    pub fn summary(&self) -> String {
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+        if self.state == OVERLOAD_RESUME_STATE_WAKE.as_bytes() {
+            let probe = if self.probe.is_empty() {
+                "unknown".to_string()
+            } else {
+                text(&self.probe)
+            };
+            let prompted = if self.prompted {
+                ", typing the prompt"
+            } else {
+                ""
+            };
+            format!("wake {}: probe {probe}{prompted}", self.attempt)
+        } else if self.state == OVERLOAD_RESUME_STATE_CLOSED.as_bytes() {
+            let wakes = if self.attempts == 1 { "wake" } else { "wakes" };
+            format!(
+                "closed: {} after {} {wakes}",
+                text(&self.reason),
+                self.attempts
+            )
+        } else {
+            format!("{}: {}", text(&self.state), text(&self.reason))
+        }
+    }
 }
 
 /// Context files tracking event — reports which files are in the agent's context.
@@ -9110,6 +9318,17 @@ pub enum SessionEvent {
     /// Appended last so every earlier SSZ union index is unchanged; a reader
     /// that does not know it drops it.
     BudgetConstraintExpired(SessionBudgetConstraintExpiredEvent),
+    /// A held provider-overload sequence: a hand-off the proxy delivered to
+    /// the agent, or the answer that ended the sequence (HD-AREQ6,
+    /// `specs/Halt-Discovery.md` § "Resuming after an overload the proxy
+    /// could not absorb"). Appended last so every earlier SSZ union index is
+    /// unchanged; a reader that does not know it drops it.
+    ProxyOverloadHold(SessionProxyOverloadHoldEvent),
+    /// An overload-resume episode opened or closed by the recorder (HD-AREQ6,
+    /// `specs/Halt-Discovery.md` § "The recorder resumes the session").
+    /// Appended last so every earlier SSZ union index is unchanged; a reader
+    /// that does not know it drops it.
+    OverloadResume(SessionOverloadResumeEvent),
 }
 
 /// The command a [`SessionEvent::CommandHandedToPerson`] hands over: the
@@ -9761,6 +9980,8 @@ impl SessionEvent {
             // Unix milliseconds, like the other session-lifecycle events.
             SessionEvent::SessionSupervision(event) => event.timestamp,
             SessionEvent::BudgetConstraintExpired(event) => event.timestamp,
+            SessionEvent::ProxyOverloadHold(event) => event.timestamp,
+            SessionEvent::OverloadResume(event) => event.timestamp,
         }
     }
 
@@ -10740,6 +10961,32 @@ impl SessionEvent {
             count: leaves.iter().map(|leaf| leaf.count).sum(),
             leaves,
             timestamp,
+        })
+    }
+
+    /// An overload-resume episode event (HD-AREQ6, `specs/Halt-Discovery.md`
+    /// § "The recorder resumes the session"); `timestamp` in milliseconds.
+    pub fn overload_resume(
+        episode_id: impl Into<String>,
+        state: impl Into<String>,
+        reason: impl Into<String>,
+        sequence_id: impl Into<String>,
+        handoffs: u32,
+        held_ms: u64,
+        timestamp: u64,
+    ) -> Self {
+        Self::OverloadResume(SessionOverloadResumeEvent {
+            episode_id: episode_id.into().into_bytes(),
+            state: state.into().into_bytes(),
+            reason: reason.into().into_bytes(),
+            sequence_id: sequence_id.into().into_bytes(),
+            handoffs,
+            held_ms,
+            timestamp,
+            attempt: 0,
+            probe: Vec::new(),
+            prompted: false,
+            attempts: 0,
         })
     }
 

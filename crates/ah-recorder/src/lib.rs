@@ -44,6 +44,7 @@ pub mod link_resolver;
 /// A session's captured LLM traffic (HD-AREQ5), reassembled from its AHR file.
 pub mod llm_traffic;
 pub mod non_interactive;
+pub mod overload_resume;
 pub mod passthrough_recorder;
 pub mod propagation_self_test;
 pub mod pty;
