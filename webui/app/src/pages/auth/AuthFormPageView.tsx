@@ -13,12 +13,13 @@
 import { Match, Switch, type JSX } from 'solid-js';
 import { LoginPage, ResetPasswordPage, SignupPage } from '@agent-harbor/platform-contract/auth';
 
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 import { PlatformOnly } from '../../components/platform/PlatformOnly';
 import type { AuthFormPageVM } from './auth-form-page-vm';
 
 export function AuthFormPageView(props: { vm: AuthFormPageVM }): JSX.Element {
   return (
-    <PlatformOnly feature="auth" featureLabel="Authentication">
+    <PlatformOnly feature="auth" featureLabel={format(t`Authentication`)}>
       <Switch>
         <Match when={props.vm.kind === 'login'}>
           <LoginPage {...props.vm.form} />

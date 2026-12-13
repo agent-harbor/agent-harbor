@@ -1,0 +1,164 @@
+#+TITLE: The Windows sandbox's hiding is not a boundary against code that manipulates its own token
+
+* Issue
+  :PROPERTIES:
+  :status: open -- SEC-738 (critical; confirmed on Windows CI, run 48976206928: the probe read a hidden file); design decision for the operator (options below); follow-up of SEC-699
+  :recorded: 2026-12-12
+  :observed_in: review of the Windows state hiding (branch ahsec-win/sec-windows-hide-set, head f0d55d85e8), 2026-12-12
+  :area: =crates/ah-sandbox-windows/src/state_hiding.rs= (restricted token, deny entries)
+  :spec: =specs/Sandboxing/Local-Sandboxing-on-Windows.md= § 5.3.1 ("Not covered"), § 2 and § 4.1 (AppContainer mode)
+  :END:
+
+* Observed
+
+  The Windows state hiding (SEC-699) gives the workload a restricted token
+  whose restricting SIDs are the user's own SIDs plus a derived sandbox SID,
+  and denies that sandbox SID on every hidden path. The sandbox SID is in no
+  other part of the token: it matches only in the restricting-SID pass of an
+  access check.
+
+  A restricting-SID set can only shrink: a token derived from an already
+  restricted token keeps the intersection of the two sets. Shrinking it
+  normally only loses access, but here it loses the SID the denies match.
+  A workload that derives a further-restricted token from its own, keeping
+  the user's SIDs and leaving the sandbox SID out, and then acts with that
+  token, is no longer matched by any deny and reaches what the user reaches:
+  the hidden paths, Agent Harbor's own processes, other sessions.
+
+  The same holds for a token the workload does not derive but borrows: its
+  user SID (normal and restricting) opens the user's other processes, as any
+  program the user runs can, and with them their tokens, which never held
+  the sandbox SID. A fix for derived tokens alone does not close this record.
+
+  So the hiding stops what reads files and processes in the ordinary way
+  (agent tools, scripts, accidental reads), which is what it was built
+  against first, and does not stop code written to escape it. The spec says
+  so (§ 5.3.1), and every Windows sandboxed launch warns that the session
+  does not isolate untrusted code until SEC-738 is fixed. The end-to-end test
+  =a_workload_that_filters_its_own_token_still_cannot_read_hidden_state=
+  probes it.
+
+* Expected
+
+  A workload cannot reach a hidden path, or Agent Harbor's processes, by any
+  token it can derive from its own or obtain from another process.
+
+  Closing test (audit, 2026-12-12): from inside the sandbox, opening the
+  token of a same-user process that is not sandboxed is refused, or a token
+  so obtained still cannot read a hidden path; and the existing probe (a
+  token derived from the workload's own) no longer reads one. A fix that
+  covers only derived tokens does not close SEC-738.
+
+* Options (design decision)
+
+  The fix is a change of model: access must depend on what the workload's
+  token *has*, which it cannot add to, not on a SID it could drop. For each
+  option: what breaks (toolchains, home access, network, named pipes), a
+  work estimate, and the residual risk. Nothing below has been measured on
+  Windows yet: "known" is from the documented semantics and from this
+  unit's CI runs; the estimates assume this lane and the self-hosted Windows
+  runners (about one CI round per day of work when runners are busy).
+
+** A. Allow-list token (restricting SIDs without the user SID)
+
+   The workload's restricting SIDs are a per-session SID and the well-known
+   groups (=Everyone=, =Users=, =Authenticated Users=), not the user SID. A
+   path the workload may use is granted to the session SID explicitly; the
+   rest of the profile, whose permissions name only the user, SYSTEM and
+   Administrators, is out of reach, Agent Harbor's state included, with no
+   deny needed. Shedding restricting SIDs then only loses access.
+
+   - What breaks:
+     - Home access: everything under =%USERPROFILE%= not granted (the
+       agent's own configuration if it lives outside its managed home,
+       =~\.gitconfig=, =~\.ssh=, =~\.npmrc=, =~\.cargo=, =~\.rustup=,
+       =AppData\Roaming\npm=, =AppData\Local\Programs= installs). Each needs
+       a read (or read-write) grant to the session SID, i.e. an allow-list
+       per agent and per toolchain, and the grants change the user's files'
+       permissions (as the hiding does today, but on many more paths).
+     - Toolchains under =Program Files= keep working (=Users= reads them).
+     - Named pipes: a pipe created with the default descriptor names the
+       creating user, so the workload cannot open the daemon's task-manager
+       pipe, the LLM proxy or IDE pipes unless each is created with a
+       descriptor granting the session SID (or =Everyone=). Agent Harbor's own
+       pipes are under our control; third-party ones (Git Credential Manager,
+       ssh-agent's =openssh-ssh-agent= pipe) are not.
+     - Network: unchanged (the token does not gate sockets); the loopback
+       proxy keeps working.
+     - Registry: =HKCU= keys name the user, so per-user settings the agent's
+       tools read become unreadable unless granted (Git, .NET, Python
+       launchers read =HKCU=).
+   - Work estimate: about 1 week for the mechanism (it reuses this unit's
+     carve-out code), plus an open-ended allow-list per supported agent and
+     toolchain, each verified on Windows CI (a few days per agent).
+   - Residual risk: low for files and processes (a missing grant fails
+     closed); the user's other processes and brokered activation stay
+     reachable only if their objects grant well-known groups (most do not);
+     a grant that is too broad re-opens what it covers.
+
+** B. Lower integrity level with labels
+
+   The workload runs below Medium integrity. The mandatory integrity check
+   runs before the DACL, and a process cannot raise its own level, so a
+   no-read-up label on Agent Harbor's state and processes keeps it out.
+
+   - What breaks:
+     - Writes everywhere the user owns: an unlabelled object counts as Medium
+       with no-write-up, so the workload can write nothing until the
+       workspace, the agent's home, =%TEMP%=, caches and package stores are
+       relabelled down (a durable change to the user's files, and new files
+       there must inherit the label). Toolchains that write into the profile
+       (cargo, npm, pip, Go) fail outside relabelled paths.
+     - Reads: unchanged for unlabelled objects (Medium no-write-up does not
+       stop reads), so only labelled paths are hidden: the hidden set needs a
+       no-read-up label on every entry, like today's denies.
+     - Named pipes and other objects: the workload cannot open (for write)
+       an object at Medium created by the user's processes, the daemon's
+       task-manager pipe included, unless it is created with a low label.
+     - Processes: the user's Medium processes become unreachable for write
+       and (with no-read-up on process objects, the default) for memory reads,
+       which also closes the "user's other processes" residual of SEC-699.
+     - Network: unchanged.
+   - Work estimate: about 1-2 weeks for labelling and the pipe descriptors,
+     plus compatibility work for tools that write outside relabelled paths.
+   - Residual risk: medium. Read hiding still depends on labels being on
+     every hidden entry (a missed or newly created file without the label is
+     readable, as with denies today); write confinement is strong.
+
+** C. AppContainer mode (§ 2, § 4.1 of the spec)
+
+   A per-session AppContainer token reaches only what is granted to its
+   package SID or to =ALL APPLICATION PACKAGES=.
+
+   - What breaks:
+     - Everything not granted, as in A, but stricter: =Users= grants do not
+       apply, so even =Program Files= toolchains need =ALL APPLICATION
+       PACKAGES= (often present on system directories, not on user-installed
+       ones) or explicit grants.
+     - Network: needs the =internetClient= / =privateNetworkClientServer=
+       capabilities, and loopback to the LLM proxy needs a loopback exemption
+       or the capability (WFP rules per § 18 are unimplemented:
+       =WfpRuleSet::install= returns =NotImplemented=).
+     - Named pipes: each pipe the workload opens must grant the package SID
+       (or be in its named-object namespace).
+     - Tools that probe for or refuse AppContainer (debuggers, installers,
+       some shells) fail; the spec lists this as the known compatibility
+       risk.
+   - Work estimate: weeks (the spec's planned mode: profile lifecycle,
+     grants, capabilities, WFP or loopback exemptions, broker for brokered
+     actions), with the largest compatibility surface.
+   - Residual risk: lowest; it is the kernel boundary the spec already
+     names, closing this class and the process residuals together.
+
+** Recommendation for the decision
+
+   A is the smallest change that closes SEC-738 for files and Agent Harbor's
+   processes while keeping today's compatibility model; its cost is the
+   allow-list. C is the end state the spec already plans. B trades read
+   hiding (still label-based) for strong write confinement and is the
+   weakest fit for this finding.
+
+* Until then
+
+  The hiding lands as a partial measure: Windows hid nothing before it, and
+  ordinary reads are now refused. The redesign is a separate unit.

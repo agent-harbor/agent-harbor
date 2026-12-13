@@ -26,6 +26,7 @@
  */
 
 import { Title } from '@solidjs/meta';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 import { useSearchParams } from '@solidjs/router';
 
 import { resolvePostLoginTarget } from '~/lib/auth-redirect';
@@ -46,7 +47,7 @@ export default function PasswordSignInRoute() {
   });
   return (
     <>
-      <Title>Sign In - Agent Harbor</Title>
+      <Title>{format(t`Sign In - Agent Harbor`)}</Title>
       <PasswordSignInPageView vm={vm} />
     </>
   );

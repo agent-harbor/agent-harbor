@@ -22,6 +22,8 @@
 import { createEffect, createMemo, createSignal, For, Show, onCleanup, untrack } from 'solid-js';
 
 import { Icon } from './Icon/index.js';
+import { closeLabel } from './Modal';
+import { format, t } from '../../l10n';
 import { modelLabel } from '../../lib/model-display-name.js';
 
 // =============================================================================
@@ -97,8 +99,10 @@ const ChipGlyph = (props: { d: string }) => (
 );
 
 /** The accessible names of a model's − and +, shared by its chip and its list row. */
-const fewerLabel = (name: string) => `Fewer ${name} agents`;
-const moreLabel = (name: string) => `More ${name} agents`;
+const fewerLabel = (name: string) =>
+  format(t({ comment: 'name: an agent or model display name' })`Fewer ${name} agents`);
+const moreLabel = (name: string) =>
+  format(t({ comment: 'name: an agent or model display name' })`More ${name} agents`);
 
 /**
  * A selected agent: [− count +] name [×] in one tonal chip, no edge: it sits
@@ -108,6 +112,10 @@ const moreLabel = (name: string) => `More ${name} agents`;
 const ModelBadge = (props: { model: ModelEntry } & ModelItemHandlers) => {
   const isArena = () => isArenaMode(props.model.model);
   const name = () => modelChoiceLabel(props.model.model);
+  const removeLabel = () => {
+    const agent = name();
+    return format(t({ comment: 'agent: an agent or model display name' })`Remove ${agent}`);
+  };
   return (
     <li
       class={`flex h-6 flex-none items-center rounded-full border ${isArena() ? 'border-status-warning bg-status-warning/10' : 'border-transparent bg-surface-hover'}`}
@@ -117,7 +125,7 @@ const ModelBadge = (props: { model: ModelEntry } & ModelItemHandlers) => {
         class={CHIP_BUTTON}
         onClick={() => props.decrement(props.model)}
         aria-label={fewerLabel(name())}
-        title="Fewer"
+        title={format(t({ ctx: 'fewer agents' })`Fewer`)}
       >
         <ChipGlyph d="M6 12h12" />
       </button>
@@ -129,7 +137,7 @@ const ModelBadge = (props: { model: ModelEntry } & ModelItemHandlers) => {
         class={CHIP_BUTTON}
         onClick={() => props.increment(props.model)}
         aria-label={moreLabel(name())}
-        title="More"
+        title={format(t({ ctx: 'more agents' })`More`)}
       >
         <ChipGlyph d="M12 6v12M6 12h12" />
       </button>
@@ -143,8 +151,8 @@ const ModelBadge = (props: { model: ModelEntry } & ModelItemHandlers) => {
         type="button"
         class={CHIP_BUTTON}
         onClick={() => props.reset(props.model)}
-        aria-label={`Remove ${name()}`}
-        title="Remove"
+        aria-label={removeLabel()}
+        title={format(t({ ctx: 'verb' })`Remove`)}
       >
         <ChipGlyph d="M7 7l10 10M17 7L7 17" />
       </button>
@@ -349,7 +357,7 @@ export const ModelsDropdown = (props: ModelsDropdownProps) => {
       ref={el => {
         dropdownRef = el;
       }}
-      aria-label="Model selection"
+      aria-label={format(t`Model selection`)}
       data-testid={props.testId}
       class={`relative ${compact() ? 'w-fit min-w-[320px]' : 'w-fit min-w-[380px]'}`}
       onKeyDown={handleKeyDown}
@@ -363,7 +371,7 @@ export const ModelsDropdown = (props: ModelsDropdownProps) => {
             : `min-h-8 rounded-lg bg-surface-input px-3 py-1 ${isOpen() ? 'border-brand-primary ring-1 ring-brand-primary/30' : 'border-bdr-interactive hover:border-[color-mix(in_oklab,var(--border-interactive)_60%,var(--text-primary))]'}`
         }`}
         role="group"
-        aria-label="Selected models"
+        aria-label={format(t`Selected models`)}
         onClick={e => {
           if ((e.target as HTMLElement).closest('button')) return;
           if (!isOpen()) openDropdown();
@@ -383,7 +391,7 @@ export const ModelsDropdown = (props: ModelsDropdownProps) => {
               <li
                 class={`${compact() ? 'text-xs' : 'text-[14px]'} leading-normal font-medium text-muted`}
               >
-                {props.placeholder ?? 'Agents'}
+                {props.placeholder ?? format(t`Agents`)}
               </li>
             }
           >
@@ -405,7 +413,7 @@ export const ModelsDropdown = (props: ModelsDropdownProps) => {
           wrapperSize="md"
           size="sm"
           type="button"
-          aria-label={isOpen() ? 'Close' : 'Open model list'}
+          aria-label={isOpen() ? closeLabel() : format(t`Open model list`)}
           aria-expanded={isOpen()}
           aria-haspopup="listbox"
           onClick={e => {
@@ -414,7 +422,7 @@ export const ModelsDropdown = (props: ModelsDropdownProps) => {
             else openDropdown();
           }}
           iconProps={{ 'aria-hidden': 'true' }}
-          wrapperClass="ml-auto transition-transform duration-base"
+          wrapperClass="ms-auto transition-transform duration-base"
           wrapperClassList={{ 'rotate-180': isOpen() }}
         />
       </div>
@@ -422,7 +430,7 @@ export const ModelsDropdown = (props: ModelsDropdownProps) => {
       {/* Dropdown — positioned dynamically above or below */}
       <Show when={isOpen()}>
         <ul
-          class={`absolute left-0 right-0 z-50 list-none popup-surface popup-list overflow-y-auto ${dropdownPosition() === 'above' ? 'bottom-full mb-1' : 'top-full mt-1'}`}
+          class={`absolute start-0 end-0 z-50 list-none popup-surface popup-list overflow-y-auto ${dropdownPosition() === 'above' ? 'bottom-full mb-1' : 'top-full mt-1'}`}
           style={{ 'max-height': `${dropdownMaxHeight()}px` }}
           role="listbox"
         >
@@ -436,7 +444,7 @@ export const ModelsDropdown = (props: ModelsDropdownProps) => {
                 setFilterText(e.currentTarget.value);
                 setHighlightedIndex(0);
               }}
-              placeholder="Type to filter..."
+              placeholder={format(t`Type to filter...`)}
               class="w-full bg-surface-input border border-bdr-interactive rounded-md px-2 py-1 text-[13px] text-primary placeholder-muted outline-none focus:border-brand-primary"
             />
           </li>
@@ -459,7 +467,7 @@ export const ModelsDropdown = (props: ModelsDropdownProps) => {
                   }}
                 >
                   {/* Counter group — visually grouped with tight spacing */}
-                  <div class="flex items-center gap-0.5 flex-shrink-0 mr-3">
+                  <div class="flex items-center gap-0.5 flex-shrink-0 me-3">
                     <button
                       type="button"
                       class="flex h-6 w-6 items-center justify-center rounded border border-bdr-interactive bg-surface-input text-xs font-bold text-secondary hover:border-brand-primary hover:text-heading transition-colors cursor-pointer"
@@ -487,7 +495,7 @@ export const ModelsDropdown = (props: ModelsDropdownProps) => {
                     </button>
                   </div>
 
-                  {/* Agent/model name — left-aligned text for all items */}
+                  {/* Agent/model name — left aligned text for all items */}
                   <span
                     class={`font-medium flex-1 ${isArena ? 'text-status-warning-text' : 'text-primary'}`}
                     title={model.model.replace(/^⚔\s*/, '')}
@@ -497,12 +505,14 @@ export const ModelsDropdown = (props: ModelsDropdownProps) => {
 
                   {/* Arena indicator — at end of line for alignment */}
                   <Show when={isArena}>
-                    <span class="text-[11px] text-status-warning-text ml-1">arena</span>
+                    <span class="text-[11px] text-status-warning-text ms-1">
+                      {format(t({ ctx: 'arena mode marker' })`arena`)}
+                    </span>
                   </Show>
 
                   {/* Selected indicator */}
                   <Show when={model.count > 0 && !isArena}>
-                    <span class="text-xs text-brand ml-1">✓</span>
+                    <span class="text-xs text-brand ms-1">✓</span>
                   </Show>
                 </li>
               );
@@ -511,7 +521,9 @@ export const ModelsDropdown = (props: ModelsDropdownProps) => {
 
           {/* Empty state */}
           <Show when={filteredModels().length === 0}>
-            <li class="px-3 py-4 text-center text-sm text-muted">No models match filter</li>
+            <li class="px-3 py-4 text-center text-sm text-muted">
+              {format(t`No models match filter`)}
+            </li>
           </Show>
         </ul>
       </Show>

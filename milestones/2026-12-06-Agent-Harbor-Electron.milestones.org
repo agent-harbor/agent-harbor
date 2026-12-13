@@ -142,7 +142,7 @@
     - [ ] claude-code-acp, the automatic Node.js choice and Appium use ah-node on Linux and Windows (Packaging.md PKG-AREQ11; Computer-Use.md § Electron Node.js Runtime)
 
 *** Verification
-    - test_name: release_uses_own_electron_contract
+    - test_name: release_uses_own_electron_contract (Linux, Windows)
       file: tests/release_own_electron_contract.py
       description: Extended to the Linux and Windows jobs
       status: pending

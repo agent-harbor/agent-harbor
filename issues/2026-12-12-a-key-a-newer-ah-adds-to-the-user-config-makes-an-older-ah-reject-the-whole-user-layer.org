@@ -1,0 +1,114 @@
+#+TITLE: A key a newer ah adds to the user configuration makes an older ah reject the whole user layer
+
+* Issue
+  :PROPERTIES:
+  :status: provisional (awaiting decision)
+  :recorded: 2026-12-12
+  :observed_in: agent-harbor @ 79f8eefac7
+  :area: crates/config-core/src/lib.rs, crates/ah-config-types/src/llm_proxy.rs, specs/Configuration.md
+  :kind: design
+  :severity: high
+  :source: the M16 driver and ah-status-row, closing M2h of the Status Row And Cost Meter plan
+  :END:
+
+* Observed
+
+  ah 0.6.28 adds =llm-proxy.capture-max-bytes= (LRC-AREQ8, milestone M2h).
+  Dotfiles af89dfc set it to 268435456 for arch in the home-manager user
+  configuration, and at 10:13 on 2026-12-12 =ah config get
+  llm-proxy.capture-max-bytes= on 0.6.28 printed it. But 133 processes from ah
+  0.6.22 were still running on arch. A 0.6.22 that resolves configuration does
+  not know the key. Its =[llm-proxy]= type is =deny_unknown_fields=, so it
+  rejects the whole user layer (=configuration_layer_invalid=). Every
+  user-layer setting is lost with it, =[servers]= and =[llm-proxy]= included:
+  the hub address, the proxy URL and its CA pin. Dotfiles 335ca42 (10:39) took
+  the key out again for that reason. Its message: "arch still runs 133
+  processes from ah 0.6.22, which does not know llm-proxy.capture-max-bytes and
+  rejects the whole user configuration layer over it
+  (configuration_layer_invalid), losing [servers] and [llm-proxy]." So arch
+  runs the 2 GiB default until no 0.6.22 process remains.
+
+* Expected
+
+  Not specified. Proposed: a key a newer ah added does not cost an older ah the
+  rest of the user layer.
+
+  Today's behaviour is the rule of Configuration.md § "A layer that does not
+  load": "A configuration layer is all-or-nothing: a file that does not parse
+  as TOML, or that does not validate against the configuration schema,
+  contributes nothing." Each section type is =deny_unknown_fields= (listed per
+  section in Configuration.md, =[llm-proxy]= among them), so an unknown key
+  fails schema validation. The strictness catches misspelt keys, so that a typo
+  does not quietly configure nothing, as the retired-key rule in the same
+  section says. The spec names the rollout cost once, for one table:
+  =[credentials.selection]='s "Deploy order" says a proxy build that predates
+  =overdue-boost= drops that whole table. No rule weighs a rollout for the user
+  layer as a whole, where it costs every section in the file. On a fleet host
+  the shared user file is always newer than some of its readers for a while:
+  the binaries pinned by older sessions outlive the home-manager switch.
+
+* Evidence
+
+  - Dotfiles af89dfc ("cap arch's request capture at 256 MiB with ah 0.6.28")
+    and 335ca42 ("llm-proxy: drop arch's capture-max-bytes again"), whose
+    message is quoted above. The 133-process count and the lost sections are
+    from that message; this record did not measure them.
+  - On arch after 335ca42, in a session relaunched on 0.6.28:
+    =~/.config/agent-harbor/config.toml= has no capture key, =ah config get
+    llm-proxy.capture-max-bytes= answers "Configuration key
+    'llm-proxy.capture-max-bytes' not found", and the session's environment has
+    =AH_REQUEST_CAPTURE_MAX_BYTES=2147483648=.
+  - =crates/ah-config-types/src/llm_proxy.rs:66=: =#[serde(rename_all =
+    "kebab-case", deny_unknown_fields)]=. =crates/config-core/src/lib.rs:281=
+    names the layer fault =configuration_layer_invalid=.
+
+* Suggested direction
+
+  An unknown key in a *known* section is a warning to older readers. The
+  warning names the scope, the file and the key, never the value, the way "A
+  layer that does not load" already words its diagnostics. The rest of that
+  section and of the layer load. These still invalidate the layer:
+  - an unknown *section*;
+  - a value of the wrong type for a known key;
+  - a retired key.
+
+  A misspelt key still needs a hard stop somewhere. Options:
+  1. The file carries a stamp its writer sets (=config-version= or =min-ah=).
+     Only a binary at least as new as the stamp refuses unknown keys; older
+     ones warn.
+  2. Every reader warns. =ah config set= keeps the refusal, and a new =ah
+     config= validation command gives it to a file written by hand or by
+     home-manager.
+  3. Keep the rule. Make deploy order a documented requirement for every new
+     key in a user-layer section, with a check that refuses a home-manager
+     switch while older binaries run.
+
+  The decision belongs in Configuration.md § "A layer that does not load"
+  first. That section's caveat ("it is not going to change cheaply") is about
+  partial merges. This proposal keeps whole-document merges and only stops
+  treating one unknown key as a fault in the document.
+
+* Related
+
+  - =specs/Configuration.md= § "A layer that does not load", and
+    =[credentials.selection]='s "Deploy order".
+  - =specs/LLM-Request-Capture.md= LRC-AREQ8;
+    =milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org= M2h, whose
+    notes record arch running the default cap until no 0.6.22 process remains.
+  - =crates/ah-cli/tests/configuration_layer_load_diagnostics.rs=, the
+    diagnostics a layer that does not load prints.
+
+* Confirmation
+
+  Awaits the decision. Once an option is chosen, the test uses two layers in a
+  temporary =AH_HOME=. The user file has =[servers]=, a known =[llm-proxy]= key
+  and one key the binary does not know in =[llm-proxy]=. Under option 1 or 2,
+  =ah config get= of the =[servers]= value returns it and stderr names the
+  unknown key. Negative control: the same file with an unknown section still
+  reports =configuration_layer_invalid=.
+
+* Decision needed
+
+  Which of the three options in * Suggested direction, or a rule that names
+  why the current strictness must hold during a rollout. Owner: the
+  Configuration.md owner, through ah-status-row.

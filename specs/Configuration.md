@@ -1645,6 +1645,8 @@ Examples:
 - `terminal-multiplexer`: string — terminal multiplexer (`tmux` etc.). On the TUI root also spelled `multiplexer` (+ `default-multiplexer`).
 - `terminal-local-echo`: `boolean` (default `true`) — **planned, not yet read by any surface.** WebUI live terminal: draw typed printable characters dim before the agent echoes them, over a link whose measured round trip is slow. Today local echo is on by default in every writable live panel, and each viewer toggles it in the panel (stored in that browser). This key is the later fleet-wide off switch an admin would set. Spec: [WebUI-PRD.md § Live Terminal: Predictive Local Echo](WebUI-PRD.md#live-terminal-predictive-local-echo-planned) (LECHO-AREQ2).
 - `editor`: string — editor command.
+- `locale`: string — the language of Agent Harbor's own interface (TUI, Slint launcher, Electron shell): a BCP 47 tag, or `auto` (the default), which takes the OS locale. Environment `AH_LOCALE`. Scope `invocation` ([Key scopes](#key-scopes-daemon-wide-and-task-scoped-keys)). Not the language agents answer in (`agent-config.agents.<agent>.language`). Negotiation and fallback: [Localization.md](Localization.md#locale-negotiation-and-fallback).
+- `l10n.dir`: string (path) — a directory of `<locale>/<namespace>.ftl` catalog files that the `files` localization provider reads when the TUI or the launcher starts; a changed value takes effect at the next start. Scope `invocation`, admitting only the built-in default (unset) and the system, managed and user files: never process input, the workspace file, a repository file or the repo-user file, so a repository cannot supply the text Agent Harbor's interface shows ([Localization.md § Catalog providers](Localization.md#catalog-providers-selected-at-build-time)). Ignored by a build without the `files` provider.
 - `log-level`: string — log level (see also the [Logging keys](#logging-keys)).
 - `service-base-url`: string — WebUI/REST fetch base URL (also `[sharing].share-base-url` fallback).
 - `default-split-mode`: enum — default split mode for TUI launches (`none`|`horizontal`|`vertical`|`auto`).
@@ -2383,6 +2385,29 @@ model = "opus"     # default: that default-agents entry's model, else the agent'
   host, as `ah session new` resolves it.
 - `manager.model`: **Flag** `--manager-model`, **ENV** `AH_MANAGER_MODEL`. Default: the model of
   that same `default-agents` entry; when it names none, the agent's own default.
+- `manager.model-fallback`: **ENV** `AH_MANAGER_MODEL_FALLBACK`. Whether Claude Code may run a
+  Manager session on another model than the one it was given when that model is refused. It
+  governs every Manager session: the daemon's own (the evaluation scheduler's sessions and the
+  long-lived ACP host's) and a seeded Manager's S, operator's fork and event forks. Default:
+  `true`, and Claude Code's own model substitution applies: when the model is refused, the
+  session continues on an allowed model and the conversation does not say so. `false` sets
+  `CLAUDE_CODE_NO_MODEL_FALLBACK=1` on every Manager session process, so a refused model fails
+  the turn with Claude Code's "model substitution is disabled" error instead of changing model.
+  The daemon reads it from the host's layers, as it reads `manager.model`. `ah manager tui`
+  reads it from the workspace's layers, and the forks of a seeded Manager follow that value,
+  carried in its launch configuration's `env`
+  ([Manager-Agent.md → The seed script, "One model"](Manager-Agent.md#the-seed-script)). A value
+  that is not a boolean, in any layer, is an error naming its layer: the daemon logs it and
+  keeps the default; `ah manager tui` refuses to launch.
+
+  ```toml
+  [manager]
+  model = "opus"
+  model-fallback = false   # default true: Claude Code may substitute a model when opus is refused
+  ```
+
+  _Approved 2026-12-10 by ZK (manager.model-fallback), relayed by fm-mgr._
+
 - `manager.executor`: **Flag** `--manager-executor`, **ENV** `AH_MANAGER_EXECUTOR`. The executor
   (a name or id, as `ah task create --executor` names one) an unpinned Manager session runs on
   (operator decision, 2026-11-24: "The user can start by designating an executor and the system
@@ -4766,7 +4791,8 @@ behaviour is specified in
 organization's, the system's, the environment's and the command line's layers
 may set it; a repository or workspace layer's section is ignored and
 reported. A later layer's section replaces an earlier one as a whole, except
-the caps, which are read from their own layers whichever section is in effect:
+the caps, which are read from their own layers whichever section is in effect
+(a section that sets only caps names no provider and replaces none):
 `monthly-cap-minor` in the organization's layer is the organization's cap and
 in the user's layer the user's own cap, and `monthly-cap-per-user-minor`,
 which only the organization's layer sets, caps each member of the
@@ -4785,6 +4811,7 @@ organization's layer, is ignored and reported.
 | `captcha-solver.monthly-cap-minor`          | integer | The most spent per calendar month (UTC), in minor units: the organization's or the user's cap, by layer             | none    |
 | `captcha-solver.monthly-cap-per-user-minor` | integer | The most each member of the organization spends per calendar month (UTC), in minor units; organization's layer only | none    |
 | `captcha-solver.max-cost-per-solve-minor`   | integer | Reserved against each cap before each solve, from 1 to the smallest cap; required                                   | none    |
+| `captcha-solver.ledger-server`              | string  | The `[servers.<name>]` entry whose ledger the daemon reserves and settles on; organization's or user's layer        | none    |
 | `captcha-solver.timeout-secs`               | integer | How long one solve may take (1 to 600)                                                                              | 120     |
 
 ```toml
@@ -4801,6 +4828,27 @@ max-cost-per-solve-minor = 300
 A configured provider with no cap in any layer, a reservation above a cap, a URL
 that is not allowed or a credential that is not a vault reference is an error
 (the captcha then goes to the person), never a provider without a cap.
+
+`ledger-server` names the server that keeps the organization's captcha ledger
+for this daemon: its `[servers.<name>]` catalog entry (a name, never a URL).
+Absent, the daemon keeps the ledger in its own database. Set, the daemon still
+checks the session's grant itself, then forwards each reservation and
+settlement to that server, with its own credential for that entry and its
+device id. That server reserves only for a session whose mirror it holds from
+that device (`direct_sessions`), counts it under the user that mirror records,
+and reads the provider, the organization's cap and the per-member cap from its
+own organization layer; the daemon sends the user's own cap, which can only
+lower that user's cap. A daemon that cannot reach the server refuses
+(`cap_unavailable`) and never reserves in its own tables
+([Browser-Command.md §"Solving a captcha"](Browser-Automation/Browser-Command.md#solving-a-captcha), step 5).
+
+Only the organization's and the user's layers may set `ledger-server`. Once the
+organization's layer names one, no other layer may unset it or name another:
+such a value is ignored and reported, so a user's configuration cannot take the
+daemon back to its own ledger and spend past the organization's cap. The user's
+layer sets it only where the organization's layer is silent. In any other layer
+it is ignored and reported. A section that sets only `ledger-server` and caps
+names no provider and replaces none.
 
 ### `[workspace-feed]` Section (server)
 

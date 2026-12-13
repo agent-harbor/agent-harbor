@@ -1,0 +1,101 @@
+#+TITLE: Four status_row tests run past nextest's 60-second limit on agents: busy building sessions, not waiting on anything
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-13
+  :observed_in: agent-harbor =agents= =033f783bd8= and =3450100e85=; nixos-ci-bare-002, debug build, =scripts/run-test-suite.sh=
+  :area: =crates/ah-tui/tests/status_row_layout.rs=, =status_row_template.rs=, =status_row_popup.rs=
+  :owner: ah-status-row; the fix is taken by status-bar-m16 as an M16 follow-up
+  :END:
+
+* Observed
+
+  These four tests time out at nextest's 60 s limit:
+
+  - =status_row_layout= =native_live_row_narrows_in_the_specified_order=
+  - =status_row_layout= =status_row_tools_widget_lists_configured_tools=
+  - =status_row_template= =m16_default_priorities_reproduce_the_drop_order=
+  - =status_row_popup= =the_shared_popup_behaves_the_same_for_every_popup_in_every_view=
+
+  The other 78 =status_row_*= tests pass. The same four time out in every
+  run, with or without an unrelated Agent Activity paging change, and with
+  or without the session's command-trace shim:
+
+  | run | tree                                   | environment                         | result               |
+  |-----+----------------------------------------+-------------------------------------+----------------------|
+  | r46 | agents =3450100e85=                    | agent session (shim preloaded)      | 4 timed out at 60 s  |
+  | r45 | =3450100e85= + paging fix              | agent session                       | 78 passed, 4 timed out |
+  | r47 | =3450100e85= + paging fix, fresh =node_modules= | agent session              | 4 timed out at 60 s  |
+  | r49 | =3450100e85=, without and with the fix | clean transient user unit, no shim  | 4 timed out each     |
+
+  A clean worktree of =033f783bd8= shows the same set (=status_row_layout=
+  and =status_row_popup= timed out there in the clickable-identifiers
+  verification as well, and =status_row_popup= passed in 183 s under
+  =cargo test= with no limit on =e0ac16f789=).
+
+* Where they are at 40 and 55 seconds
+
+  Each test was run alone (=--exact=) in the clean unit and sampled
+  through =/proc=. None of them waits on anything: no socket, no pipe, no
+  daemon. Each is busy on a CPU:
+
+  - =native_live_row_narrows_in_the_specified_order=: 1 min 13 s of CPU in
+    40 s (183%), 4 threads. The test thread is in =hrtimer_nanosleep=, the
+    process's main thread in =futex_do_wait=, and two short-lived worker
+    threads are running (=R=). Its fds are stdio, the test log, two
+    =eventpoll=, an =eventfd= and one socket pair; it has no children. Its
+    log shows 44 of its 404 widths done after 55 s (202 widths × 2 snapshot
+    modes, each a new =SwitchableSession=): about 1.25 s per width, so it
+    would finish in about 8 minutes. It is slow, not stuck.
+  - =status_row_tools_widget_lists_configured_tools=: 192% CPU, the same
+    thread shape.
+  - =m16_default_priorities_reproduce_the_drop_order=: 97% CPU, the test
+    thread in =hrtimer_nanosleep= and a worker running.
+  - =the_shared_popup_behaves_the_same_for_every_popup_in_every_view=: 98%
+    CPU with its test thread running, and the plugin host it starts
+    (=node … tsx js-libs/plugin-host/src/serve.ts=) as a child. It is not
+    waiting on that child.
+
+  There are no stacks: =ptrace_scope= is 1 on the host, so =eu-stack= could
+  not attach, and a =gdb=-as-parent capture was dropped at the time box.
+
+  The test helpers (=live_session=, =feed_busy_session=, =status_row= in
+  =status_row_layout.rs=) contain no wait or retry loop. Each width
+  constructs a =SwitchableSession=, feeds it 200 PTY lines and a usage
+  event, and renders it once. The per-width cost (and the sleeping test
+  thread with worker threads) is in building or rendering that session.
+
+* Suspects checked
+
+  - M17 literal template text (=3b9d4dfad9=, status-bar-m16): it changed
+    =view/status_bar.rs= and these tests' files, so it is on the render
+    path of all four. It did not add the per-width loops:
+    =native_live_row_narrows_in_the_specified_order= has walked 1..=202
+    widths since =7f2627d9bd= (2026-11-19), and
+    =m16_default_priorities_reproduce_the_drop_order= came in with
+    =72d6832393= (2026-12-03). Whether it made each render slower is not
+    measured.
+  - M2h capture paths (=b000f6c942=): not on the stuck path. It changed
+    =record.rs= and =record/capture_artifacts.rs= (the recorder's capture
+    directory), which a =SwitchableSession= built in these tests does not
+    reach.
+  - M9k sandbox-claim plumbing: not found on these tests' path. No commit on
+    =agents= in the last ten days names a sandbox claim in =ah-tui=; the
+    tests start no sandbox.
+
+* Expected
+
+  Not specified in those words. Proposed: a test of the status row finishes
+  within the suite's per-test limit on a CI-class host, or the suite
+  declares it a slow test with its own limit
+  (=.config/nextest.toml= overrides). The loops over every width should
+  not rebuild a whole session per width when one session can be rendered
+  at each width.
+
+* Suggested direction
+
+  For status-bar-m16: measure the cost of one =live_session= plus one
+  =status_row= render (it is about 1.25 s in a debug build), and build the
+  session once per snapshot mode, rendering it at each width. Raising the
+  limit alone hides an eight-minute test.

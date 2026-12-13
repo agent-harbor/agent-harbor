@@ -126,6 +126,10 @@ type RequestDefinerPosture = (bool, bool, bool, bool, bool, bool, bool, bool);
 /// The people's passkeys (APR-AREQ6, the hosted passkey) are registered, read
 /// and given a new counter or disabled by the person-passkey routes; nothing
 /// deletes one (no DELETE, no sequence).
+/// The Fleet Balance remedies (FBAL-M4) are inserted, read and advanced,
+/// never deleted (no DELETE); their snoozes are upserted (no DELETE) and
+/// their standing rules recorded and removed, never rewritten (no UPDATE).
+/// None has a sequence.
 /// The chat history's sync state ([`ah_local_db::SYNC_STATE_TABLES`], FSA12)
 /// is read, written, rewritten and removed by its member alone, in a
 /// transaction signed for the organization and the member: all four
@@ -136,7 +140,7 @@ type RequestDefinerPosture = (bool, bool, bool, bool, bool, bool, bool, bool);
 /// the owner policy that also admits the tenant's coding sessions
 /// (`owner_user_id = '' OR owner_user_id = current_user_id()`,
 /// [`ah_local_db::hosted_history_owner_predicate_of`]).
-const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 34] = [
+const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 37] = [
     ("binding_budgets", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("chat_accounts", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("chat_backfill_cursors", "DELETE,INSERT,SELECT,UPDATE", ""),
@@ -161,6 +165,9 @@ const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 34] = [
     ("execution_profile_binding_revisions", "INSERT,SELECT", ""),
     ("execution_profile_bindings", "INSERT,SELECT", ""),
     ("execution_profile_revisions", "INSERT,SELECT", ""),
+    ("fleet_remedies", "INSERT,SELECT,UPDATE", ""),
+    ("fleet_remedy_rules", "DELETE,INSERT,SELECT", ""),
+    ("fleet_remedy_snoozes", "INSERT,SELECT,UPDATE", ""),
     ("fs_snapshots", "DELETE,INSERT,SELECT", "USAGE"),
     ("history_index_segments", "DELETE,INSERT,SELECT", ""),
     ("history_index_words", "DELETE,INSERT,SELECT", ""),
@@ -256,11 +263,15 @@ const HUB_WAL_CHECKPOINT_INTERVAL: std::time::Duration = std::time::Duration::fr
 /// (`20261127000200_vcs_activity_forge_import`), which only a single-tenant daemon
 /// or server keeps (a multi-tenant server refuses to run the consumer), and
 /// the inbox cursors (`20261202000200_inbox_cursors`), whose routes answer 404
-/// on a multi-tenant server. The feed log itself has hosted
+/// on a multi-tenant server, and the session connector records
+/// (`20261212090000_session_connector_records`), which only the approved-call
+/// executor of connector proposals reads, with their registration tokens
+/// (`20261212090100_session_registration_tokens`), whose route answers 404 on
+/// a multi-tenant server. The feed log itself has hosted
 /// writers ([`validate_real_hosted_workspace_feed_events_posture`]), and the
 /// commit sweep's repository baselines and branch tips are the background
 /// login's ([`validate_real_hosted_workspace_feed_sweep_posture`]).
-const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 59] = [
+const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 64] = [
     "agents",
     "runtimes",
     "operations",
@@ -292,6 +303,9 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 59] = [
     "cloud_account_records",
     "cloud_launches",
     "claude_reset_claims",
+    "captcha_ledger_spend",
+    "captcha_ledger_reservations",
+    "captcha_ledger_suspensions",
     "cache_gap_samples",
     "direct_sessions",
     "direct_session_deletions",
@@ -307,6 +321,8 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 59] = [
     "email_suppressions",
     "connector_proposals",
     "connector_proposal_effects",
+    "session_connector_records",
+    "session_registration_tokens",
     "email_threads",
     "email_thread_replies",
     "session_wait_state",
@@ -5973,7 +5989,18 @@ impl DefaultServerDependencies {
                 ),
             )
             .with_handoff_feedback_relay(feedback_relay)
-            .with_side_effects(Arc::clone(&side_effects));
+            .with_side_effects(Arc::clone(&side_effects))
+            // M8 E2b: every locally launched session's launcher is handed a
+            // single-use token to register its connector record with this
+            // server, at the URL a session on this host reaches it by
+            // (platform TPWI connector hosts rule 5, decision 21). A
+            // multi-tenant server keeps no records (the route answers 404),
+            // so it mints none.
+            .with_session_registration_url(
+                (config.deployment_mode != crate::config::DeploymentMode::MultiTenant)
+                    .then(|| crate::sdk_auth::sdk_base_url_for_config(&config))
+                    .flatten(),
+            );
             // Task completion criteria (TCC-AREQ7): a verdict of not met
             // reaches the agent on its own notification queue, which lives in
             // the notification store's database, the one its `ah agent
@@ -6506,6 +6533,7 @@ impl DefaultServerDependencies {
             ahr_event_writers,
             tray_metrics: None,
             fleet_balance: None,
+            fleet_remedy_events: Default::default(),
             multi_server_tray: None,
             servers_catalog_observer: None,
             task_context_files: Arc::new(crate::state::TaskContextFileRegistry::new()),

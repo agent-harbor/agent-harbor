@@ -1014,6 +1014,48 @@ async fn e2e_scheduler_answers_a_permitted_question_at_the_acting_bias() {
     );
 }
 
+/// q7 (approved 2026-12-10): an async feedback request, one the session
+/// sent and kept working past, is answered by the Manager when the task's
+/// `--auto-answer` set holds `feedback`, at the acting bias as a question is.
+///
+/// Fails if the scheduler still treats async feedback as a person's
+/// decision (it never answers), or answers it some other way than through
+/// the request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_scheduler_answers_async_feedback_under_feedback() {
+    use ah_domain_types::AutoAnswerCategory;
+    let mut log = TestLog::new("async-feedback-answered");
+    let fixture = Fixture::answering("Use the v2 schema.").await;
+    let (_, feedback) = fixture.asks_async_feedback(&[AutoAnswerCategory::Feedback]).await;
+
+    fixture.at(ChronoDuration::hours(2));
+    assert_eq!(
+        fixture.feedback_status_within(feedback, DUE, &mut log).await,
+        Some(ah_local_db::FeedbackStatus::Answered),
+        "the Manager answered the async request"
+    );
+}
+
+/// The negative twin: `questions` alone does not cover an async feedback
+/// request (q7), so the scheduler leaves it to the operator.
+///
+/// Fails if `questions` lets the Manager answer a request the session is not
+/// held on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn async_feedback_is_not_answered_under_questions_alone() {
+    use ah_domain_types::AutoAnswerCategory;
+    let mut log = TestLog::new("async-feedback-questions-only");
+    let fixture = Fixture::answering("Use the v2 schema.").await;
+    let (_, feedback) = fixture.asks_async_feedback(&[AutoAnswerCategory::Questions]).await;
+
+    fixture.at(ChronoDuration::hours(2));
+    assert_eq!(
+        fixture.feedback_status_within(feedback, QUIET, &mut log).await,
+        Some(ah_local_db::FeedbackStatus::Pending),
+        "questions alone does not answer an async request"
+    );
+}
+
 /// A permission gate's options, as the REST ACP client reports a
 /// `session/request_permission`.
 fn gate_options() -> Vec<ah_rest_api_contract::SessionAgentQuestionOption> {
@@ -1380,6 +1422,61 @@ impl Fixture {
         )
         .await;
         let _ = self.item_of(&session_id).await;
+        (session_id, feedback)
+    }
+
+    /// A running session of a task whose `--auto-answer` set is
+    /// `categories`, which sent a feedback request and kept working: an async
+    /// request, not one it is held on, so it is the inbox's `async_feedback`
+    /// item. Returns the session and the feedback request's id.
+    async fn asks_async_feedback(
+        &self,
+        categories: &[ah_domain_types::AutoAnswerCategory],
+    ) -> (String, i64) {
+        use ah_local_db::{
+            CreateFeedbackRequestParams, CreateTaskParams, FeedbackRequestStore, FeedbackType,
+            TaskId, TaskStore, TenantContext,
+        };
+        let mut request = RestHarness::sample_task_request();
+        request.manager = Some(ah_rest_api_contract::ManagerRequest {
+            auto_answer: categories.to_vec(),
+            question_automation: None,
+            auto_answer_timing: None,
+        });
+        let session_id = self.running_session_with(request).await;
+        let tenant = TenantContext::default();
+        TaskStore::new(self.harness.db.pool(), &tenant)
+            .create(&CreateTaskParams {
+                id: Some(TaskId(session_id.clone())),
+                prompt: "do the work".into(),
+                workspace_path: None,
+                created_by_user_id: None,
+            })
+            .await
+            .expect("create task row");
+        let feedback = FeedbackRequestStore::new(self.harness.db.pool(), &tenant)
+            .create(&CreateFeedbackRequestParams {
+                questions: None,
+                task_id: session_id.clone(),
+                feedback_type: FeedbackType::Question,
+                question: "Which schema should the export use?".into(),
+                options: None,
+                attachments: None,
+                context: None,
+                session_id: Some(session_id.clone()),
+                content_dir: None,
+                timeout: None,
+                expires_at: None,
+                origin: None,
+            })
+            .await
+            .expect("create feedback request")
+            .id
+            .0;
+        // Written straight to the store, as the server's own wait operation
+        // writes one; the create route would also wake the inbox's readers,
+        // the scheduler among them, so this does too.
+        self.harness.inbox.change_signal().notify_waiters();
         (session_id, feedback)
     }
 

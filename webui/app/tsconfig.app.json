@@ -46,5 +46,8 @@
     ".vinxi/**",
     "storybook-static/**",
     "node_modules/**"
-  ]
+  ],
+  // The default "**/*", plus the generated types of virtual:ah-l10n/msg
+  // (webui/shared, written by `just l10n-extract`).
+  "include": ["**/*", "../shared/src/l10n/msg.generated.d.ts"]
 }

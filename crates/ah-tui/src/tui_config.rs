@@ -18,6 +18,11 @@ pub struct TuiConfig {
     pub terminal_multiplexer: Option<String>,
     /// Default editor command
     pub editor: Option<String>,
+    /// The interface language (`locale`, environment `AH_LOCALE`): a BCP 47
+    /// tag or `auto` (specs/Localization.md § Locale negotiation and fallback).
+    pub locale: Option<String>,
+    /// `[l10n]`: the `files` catalog provider's directory (`l10n.dir`).
+    pub l10n: Option<ah_config_types::ui::L10nSection>,
     /// TUI symbol style (unicode/nerdfont/ascii)
     pub tui_font_style: Option<String>,
     /// TUI font name for advanced terminal font customization
@@ -39,6 +44,9 @@ pub struct TuiConfig {
     pub theme: Option<String>,
     /// High contrast mode toggle
     pub high_contrast: Option<bool>,
+    /// The Agent Activity view's card style, `bands` (default) or
+    /// `outlined` (`specs/Agent-Activity-TUI-PRD.md` AAT-AREQ3).
+    pub activity_card_style: Option<String>,
     /// Activity lines count per card
     pub activity_lines_count: Option<usize>,
     /// Word wrap settings

@@ -27,6 +27,8 @@
  * ```
  */
 
+import { format, t, tn } from '../l10n';
+
 // =============================================================================
 // Types and Interfaces
 // =============================================================================
@@ -260,28 +262,40 @@ export function getVoiceStatusIcon(status: VoiceStatus): string {
 export function getVoiceStatusLabel(status: VoiceStatus): string {
   switch (status) {
     case 'idle':
-      return 'Idle';
+      return format(t({ ctx: 'voice call state' })`Idle`);
     case 'connecting':
-      return 'Connecting';
+      return format(t({ ctx: 'voice call state' })`Connecting`);
     case 'listening':
-      return 'Listening';
+      return format(t({ ctx: 'voice call state' })`Listening`);
     case 'user-speaking':
-      return 'User speaking';
+      return format(t({ ctx: 'voice call state' })`User speaking`);
     case 'thinking':
-      return 'Thinking';
+      return format(t({ ctx: 'voice call state' })`Thinking`);
     case 'assistant-speaking':
-      return 'Assistant speaking';
+      return format(t({ ctx: 'voice call state' })`Assistant speaking`);
     case 'interrupted':
-      return 'Interrupted';
+      return format(t({ ctx: 'voice call state' })`Interrupted`);
     case 'reconnecting':
-      return 'Reconnecting';
+      return format(t({ ctx: 'voice call state' })`Reconnecting`);
     case 'ended':
-      return 'Ended';
+      return format(t({ ctx: 'voice call state' })`Ended`);
     case 'error':
-      return 'Error';
+      return format(t({ ctx: 'voice call state' })`Error`);
     default:
-      return 'Unknown';
+      return unknownLabel();
   }
+}
+
+/** The label of a voice state or speaker this module does not know. */
+function unknownLabel(): string {
+  return format(t({ ctx: 'voice state or speaker' })`Unknown`);
+}
+
+/** The status label of a voice backend or TTS engine option, by its availability. */
+function availabilityLabel(availability: VoiceBackendAvailability): string {
+  return availability === 'available'
+    ? format(t({ ctx: 'voice backend availability' })`available`)
+    : format(t({ ctx: 'voice backend availability' })`unavailable`);
 }
 
 /**
@@ -360,11 +374,11 @@ export function formatVoiceDuration(seconds: number): string {
 export function getSpeakerLabel(speaker: VoiceSpeaker): string {
   switch (speaker) {
     case 'user':
-      return 'You';
+      return format(t({ ctx: 'voice transcript speaker' })`You`);
     case 'agent':
-      return 'Agent';
+      return format(t({ ctx: 'voice transcript speaker' })`Agent`);
     default:
-      return 'Unknown';
+      return unknownLabel();
   }
 }
 
@@ -374,13 +388,13 @@ export function getSpeakerLabel(speaker: VoiceSpeaker): string {
 export function getVoiceAudioModeLabel(mode: VoiceAudioMode): string {
   switch (mode) {
     case 'push-to-talk':
-      return 'Push-to-talk';
+      return format(t({ ctx: 'microphone mode' })`Push-to-talk`);
     case 'hold-to-talk':
-      return 'Hold-to-talk';
+      return format(t({ ctx: 'microphone mode' })`Hold-to-talk`);
     case 'always-on':
-      return 'Always-on';
+      return format(t({ ctx: 'microphone mode' })`Always-on`);
     default:
-      return 'Voice';
+      return format(t({ ctx: 'microphone mode' })`Voice`);
   }
 }
 
@@ -390,11 +404,16 @@ export function getVoiceAudioModeLabel(mode: VoiceAudioMode): string {
 export function getVoiceAudioModeDescription(mode: VoiceAudioMode): string {
   switch (mode) {
     case 'push-to-talk':
-      return 'Single turn';
+      return format(t({ comment: 'Describes the push-to-talk microphone mode' })`Single turn`);
     case 'hold-to-talk':
-      return 'Held capture';
+      return format(t({ comment: 'Describes the hold-to-talk microphone mode' })`Held capture`);
     case 'always-on':
-      return 'Leader wake';
+      return format(
+        t({
+          comment:
+            'Describes the always-on microphone mode, which listens for a spoken leader phrase',
+        })`Leader wake`,
+      );
     default:
       return '';
   }
@@ -406,15 +425,15 @@ export function getVoiceAudioModeDescription(mode: VoiceAudioMode): string {
 export function getVoiceScreenContextModeLabel(mode: VoiceScreenContextMode): string {
   switch (mode) {
     case 'off':
-      return 'Screen off';
+      return format(t({ ctx: 'screen-context mode' })`Screen off`);
     case 'metadata':
-      return 'Metadata only';
+      return format(t({ ctx: 'screen-context mode' })`Metadata only`);
     case 'screenshot-ocr':
-      return 'Screenshot/OCR';
+      return format(t({ ctx: 'screen-context mode' })`Screenshot/OCR`);
     case 'vision-summary':
-      return 'Vision summary';
+      return format(t({ ctx: 'screen-context mode' })`Vision summary`);
     default:
-      return 'Screen context';
+      return format(t({ ctx: 'screen-context mode' })`Screen context`);
   }
 }
 
@@ -424,6 +443,7 @@ export function getVoiceScreenContextModeLabel(mode: VoiceScreenContextMode): st
 export function buildVoiceLeaderPhraseVM(
   config: Partial<VoiceLeaderPhraseConfig> = {},
 ): VoiceLeaderPhraseVM {
+  // The default phrases are spoken commands the recognizer matches, not labels.
   const leaderPhrase = (config.leaderPhrase ?? 'Harbor').trim();
   const wakePhrase = (config.wakePhrase ?? 'please').trim();
   const valid = leaderPhrase.length > 0 && wakePhrase.length > 0;
@@ -433,7 +453,7 @@ export function buildVoiceLeaderPhraseVM(
     wakePhrase,
     phrase: valid ? `${leaderPhrase}, ${wakePhrase}` : '',
     valid,
-    validationMessage: valid ? null : 'Leader and wake phrases are required',
+    validationMessage: valid ? null : format(t`Leader and wake phrases are required`),
   };
 }
 
@@ -447,14 +467,14 @@ export function buildVoicePermissionPrompts(
   return [
     {
       id: 'microphone',
-      label: permissionLabel('Microphone', microphone),
+      label: permissionLabel('microphone', microphone),
       state: microphone,
       actionLabel: permissionActionLabel(microphone),
       blocked: microphone === 'denied' || microphone === 'unavailable',
     },
     {
       id: 'screen-context',
-      label: permissionLabel('Screen context', screenContext),
+      label: permissionLabel('screen-context', screenContext),
       state: screenContext,
       actionLabel: permissionActionLabel(screenContext),
       blocked: screenContext === 'denied' || screenContext === 'unavailable',
@@ -468,9 +488,31 @@ export function buildVoicePermissionPrompts(
 export function buildVoiceCallStateVM(call: VoiceCallState): VoiceCallStateVM {
   const label = getVoiceCallConnectionLabel(call.connectionState);
   const tone = getVoiceCallConnectionTone(call.connectionState);
-  const callPart = call.callId ? `Call ${call.callId}` : 'No active call';
-  const turnPart = `${call.completedTurns} turn${call.completedTurns === 1 ? '' : 's'}`;
-  const sequencePart = call.closed ? 'closed' : `next chunk ${call.nextSequence}`;
+  const callId = call.callId;
+  const callPart = callId
+    ? format(t({ comment: 'Voice call detail; callId: the call identifier' })`Call ${callId}`)
+    : format(t`No active call`);
+  const turns = call.completedTurns;
+  const turnPart = format(
+    tn(
+      '{$turns} turn',
+      '{$turns} turns',
+      { turns },
+      {
+        comment: 'Voice call detail; turns: completed conversation turns',
+      },
+    ),
+  );
+  // Pre-formatted, so a long call's sequence number keeps its ungrouped digits.
+  const nextSequence = String(call.nextSequence);
+  const sequencePart = call.closed
+    ? format(t({ ctx: 'voice call' })`closed`)
+    : format(
+        t({
+          comment: 'Voice call detail; nextSequence: number of the next audio chunk',
+        })`next chunk ${nextSequence}`,
+      );
+  // The terminal reason is the server's text and stays as it is.
   const reasonPart = call.terminalReason ? `; ${call.terminalReason}` : '';
 
   return {
@@ -501,18 +543,18 @@ export function buildVoiceBackendSelectionVM(
     null;
   const degraded = selected ? selected.availability !== 'available' : backends.length > 0;
   const degradedReason = degraded
-    ? (selected?.reason ?? 'Selected voice backend is unavailable')
+    ? (selected?.reason ?? format(t`Selected voice backend is unavailable`))
     : null;
 
   return {
     selectedBackendId: selected?.id ?? null,
-    selectedBackendLabel: selected?.label ?? 'No voice backend',
+    selectedBackendLabel: selected?.label ?? format(t`No voice backend`),
     degraded,
     degradedReason,
     options: backends.map(backend => ({
       ...backend,
       selected: selected?.id === backend.id,
-      statusLabel: backend.availability === 'available' ? 'available' : 'unavailable',
+      statusLabel: availabilityLabel(backend.availability),
     })),
   };
 }
@@ -540,21 +582,21 @@ export function buildVoiceTtsSelectionVM(
   const degradedReason = degraded
     ? (selectedEngine?.reason ??
       (selectedEngine?.voices.length === 0
-        ? 'Selected TTS engine has no configured voices'
-        : 'Selected TTS engine is unavailable'))
+        ? format(t`Selected TTS engine has no configured voices`)
+        : format(t`Selected TTS engine is unavailable`)))
     : null;
 
   return {
     selectedEngineId: selectedEngine?.id ?? null,
-    selectedEngineLabel: selectedEngine?.label ?? 'No TTS engine',
+    selectedEngineLabel: selectedEngine?.label ?? format(t`No TTS engine`),
     selectedVoiceId: selectedVoice?.id ?? null,
-    selectedVoiceLabel: selectedVoice?.label ?? 'No voice',
+    selectedVoiceLabel: selectedVoice?.label ?? format(t`No voice`),
     degraded,
     degradedReason,
     engineOptions: engines.map(engine => ({
       ...engine,
       selected: engine.id === selectedEngine?.id,
-      statusLabel: engine.availability === 'available' ? 'available' : 'unavailable',
+      statusLabel: availabilityLabel(engine.availability),
     })),
     voiceOptions: (selectedEngine?.voices ?? []).map(voice => ({
       ...voice,
@@ -563,31 +605,9 @@ export function buildVoiceTtsSelectionVM(
   };
 }
 
+/** The connection label of a persistent call: the same words as {@link getVoiceStatusLabel}. */
 function getVoiceCallConnectionLabel(state: VoiceCallConnectionState): string {
-  switch (state) {
-    case 'idle':
-      return 'Idle';
-    case 'connecting':
-      return 'Connecting';
-    case 'listening':
-      return 'Listening';
-    case 'user-speaking':
-      return 'User speaking';
-    case 'thinking':
-      return 'Thinking';
-    case 'assistant-speaking':
-      return 'Assistant speaking';
-    case 'interrupted':
-      return 'Interrupted';
-    case 'reconnecting':
-      return 'Reconnecting';
-    case 'ended':
-      return 'Ended';
-    case 'error':
-      return 'Error';
-    default:
-      return 'Unknown';
-  }
+  return getVoiceStatusLabel(state);
 }
 
 function getVoiceCallConnectionTone(state: VoiceCallConnectionState): VoiceCallStateVM['tone'] {
@@ -612,32 +632,47 @@ function getVoiceCallConnectionTone(state: VoiceCallConnectionState): VoiceCallS
   }
 }
 
-function permissionLabel(prefix: string, state: VoicePermissionState): string {
+/** A permission prompt's label: one whole message per device and state. */
+function permissionLabel(id: VoicePermissionPromptVM['id'], state: VoicePermissionState): string {
+  if (id === 'microphone') {
+    switch (state) {
+      case 'granted':
+        return format(t`Microphone granted`);
+      case 'prompt':
+        return format(t`Microphone needs permission`);
+      case 'denied':
+        return format(t`Microphone blocked`);
+      case 'unavailable':
+        return format(t`Microphone unavailable`);
+      default:
+        return format(t({ ctx: 'permission' })`Microphone`);
+    }
+  }
   switch (state) {
     case 'granted':
-      return `${prefix} granted`;
+      return format(t`Screen context granted`);
     case 'prompt':
-      return `${prefix} needs permission`;
+      return format(t`Screen context needs permission`);
     case 'denied':
-      return `${prefix} blocked`;
+      return format(t`Screen context blocked`);
     case 'unavailable':
-      return `${prefix} unavailable`;
+      return format(t`Screen context unavailable`);
     default:
-      return prefix;
+      return format(t({ ctx: 'permission' })`Screen context`);
   }
 }
 
 function permissionActionLabel(state: VoicePermissionState): string {
   switch (state) {
     case 'granted':
-      return 'Ready';
+      return format(t({ ctx: 'permission state' })`Ready`);
     case 'prompt':
-      return 'Allow';
+      return format(t({ ctx: 'permission action' })`Allow`);
     case 'denied':
-      return 'Open browser settings';
+      return format(t`Open browser settings`);
     case 'unavailable':
-      return 'Unavailable';
+      return format(t({ ctx: 'permission state' })`Unavailable`);
     default:
-      return 'Check';
+      return format(t({ ctx: 'permission action' })`Check`);
   }
 }

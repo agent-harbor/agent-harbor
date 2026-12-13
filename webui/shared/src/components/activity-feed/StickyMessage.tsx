@@ -26,6 +26,7 @@
 
 import { For, Show, createMemo, createSignal, onCleanup, onMount } from 'solid-js';
 
+import { format, t } from '../../l10n';
 import { PersonMark, authorColor } from './marks.js';
 import { motionDuration, motionEnabled, scrollBehavior } from '../../lib/motion.js';
 import type { FeedItem } from '../../lib/activity-feed/feed-items.js';
@@ -52,6 +53,35 @@ export interface StickyMessageProps {
   expansion: () => Expansion;
   /** Called before the jump (the harness leaves follow mode). */
   onJump?: () => void;
+}
+
+/** The bar's accessible name: whose message, its time when known, its line. */
+function barLabel(self: boolean, author: string, time: string, line: string): string {
+  if (self) {
+    return time
+      ? format(
+          t({
+            comment: 'time: when it was sent (HH:MM:SS); line: the message, on one line',
+          })`Your message in effect (${time}): ${line}. Go to the message.`,
+        )
+      : format(
+          t({
+            comment: 'line: the message, on one line',
+          })`Your message in effect: ${line}. Go to the message.`,
+        );
+  }
+  return time
+    ? format(
+        t({
+          comment:
+            'author: the person who sent it; time: when it was sent (HH:MM:SS); line: the message, on one line',
+        })`${author}'s message in effect (${time}): ${line}. Go to the message.`,
+      )
+    : format(
+        t({
+          comment: 'author: the person who sent it; line: the message, on one line',
+        })`${author}'s message in effect: ${line}. Go to the message.`,
+      );
 }
 
 /** One line of a message: markdown markers and whitespace runs dropped. */
@@ -186,15 +216,15 @@ export function StickyMessage(props: StickyMessageProps) {
                   data-author={item().author.role}
                   tabindex={gone() ? -1 : 0}
                   aria-hidden={gone() ? 'true' : undefined}
-                  aria-label={`${self() ? 'Your' : `${item().author.name}'s`} message in effect${
-                    item().timeLabel ? ` (${item().timeLabel})` : ''
-                  }: ${line()}. Go to the message.`}
+                  aria-label={barLabel(self(), item().author.name, item().timeLabel, line())}
                   title={item().text}
                   style={{ '--af-author': authorColor(item().author) }}
                   onClick={() => jump(item().id)}
                 >
                   {/* FST-B-40: no name; the avatar names the author. */}
-                  <span class="af-sticky-text">{line()}</span>
+                  <span class="af-sticky-text" dir="auto">
+                    {line()}
+                  </span>
                   <Show when={item().timeLabel}>
                     <time
                       class="af-sticky-time"

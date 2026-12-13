@@ -206,6 +206,10 @@ members = [
   # (specs/Sensitive-Store-Key-Custody.md, KC-AREQ1). The Linux separate-uid
   # broker and the Secret Service negative control.
   "crates/ah-key-custody",
+  # Localization runtime, message macros and their fixture tests (specs/Localization.md, L10N.T5).
+  "crates/ah-l10n",
+  "crates/ah-l10n-macros",
+  "crates/ah-l10n-tests",
   "crates/ah-lib-loader",
   "crates/ah-link-surface",
   # EP14 cost and cache accounting: one provider usage normaliser, request-side
@@ -539,7 +543,12 @@ members = [
   "tests/vm-enforcement",
 ]
 default-members = ["crates/ah-cli"]
-exclude = ["PoC", "tests/agentharborfs-daemon-backstore-integration", "vendor"]
+exclude = [
+  "PoC",
+  "crates/ah-l10n-tests/compile-fail",
+  "tests/agentharborfs-daemon-backstore-integration",
+  "vendor",
+]
 resolver = "2"
 
 [workspace.package]
@@ -678,6 +687,8 @@ ah-intents = { path = "./crates/ah-intents" }
 ah-ipc = { path = "./crates/ah-ipc" }
 ah-iwa-executor = { path = "./crates/ah-iwa-executor" }
 ah-key-custody = { path = "./crates/ah-key-custody" }
+ah-l10n = { path = "./crates/ah-l10n" }
+ah-l10n-macros = { path = "./crates/ah-l10n-macros" }
 ah-lib-loader = { path = "./crates/ah-lib-loader" }
 ah-link-surface = { path = "./crates/ah-link-surface" }
 ah-llm-cost = { path = "./crates/ah-llm-cost" }

@@ -27,6 +27,7 @@ import type {
   ConnectorDeclaredCredentialNode,
   ConnectorWriteGatedToolNode,
 } from '@agent-harbor/rest-client';
+import { format, t, type Msg } from '@agent-harbor/webui-shared/l10n';
 
 // =============================================================================
 // Groups
@@ -38,18 +39,18 @@ export type DepartmentGroupId = 'finance' | 'marketing' | 'legal' | 'other';
 /** The groups the spec names, in display order, with the departments each holds. */
 const DEPARTMENT_GROUPS: ReadonlyArray<{
   id: Exclude<DepartmentGroupId, 'other'>;
-  title: string;
+  title: Msg;
   departments: readonly string[];
 }> = [
-  { id: 'finance', title: 'Finance & Billing', departments: ['finance'] },
-  { id: 'marketing', title: 'Marketing & CRM', departments: ['marketing'] },
+  { id: 'finance', title: t`Finance & Billing`, departments: ['finance'] },
+  { id: 'marketing', title: t`Marketing & CRM`, departments: ['marketing'] },
   // The catalog's third group is "Legal, Ops & Knowledge": the Notion
   // knowledge connector serves the `ops` department.
-  { id: 'legal', title: 'Legal & Knowledge', departments: ['legal', 'ops'] },
+  { id: 'legal', title: t`Legal & Knowledge`, departments: ['legal', 'ops'] },
 ];
 
 /** The title of the group holding connectors of any other department. */
-const OTHER_GROUP_TITLE = 'Other Departments';
+const OTHER_GROUP_TITLE: Msg = t`Other Departments`;
 
 /** The group a connector of `department` belongs to. */
 export function departmentGroupOf(department: string): DepartmentGroupId {
@@ -194,8 +195,8 @@ export function groupDepartmentConnectors(
     .filter((card): card is ConnectorCard => card !== undefined);
   const byName = new Map(cards.map(card => [card.name, card]));
   const groups: DepartmentGroup[] = [
-    ...DEPARTMENT_GROUPS.map(group => ({ id: group.id, title: group.title })),
-    { id: 'other' as const, title: OTHER_GROUP_TITLE },
+    ...DEPARTMENT_GROUPS.map(group => ({ id: group.id, title: format(group.title) })),
+    { id: 'other' as const, title: format(OTHER_GROUP_TITLE) },
   ].map(group => ({ ...group, departments: [], presets: [], connectors: [] }));
   const groupById = new Map(groups.map(group => [group.id, group]));
 

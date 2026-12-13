@@ -551,6 +551,12 @@ pub struct ServerConfig {
     /// Address to bind the server to
     pub bind_addr: SocketAddr,
 
+    /// The user configuration layer this server reads for its own user
+    /// (`crate::captcha_ledger::resolve_provider`: the user's own captcha
+    /// cap); `None` discovers it as every command does. An embedder that
+    /// serves another user's daemon names that user's file.
+    pub user_config_path: Option<std::path::PathBuf>,
+
     /// SDS5: the address of the token-only session listener, when the
     /// embedder binds and serves it itself (`ah daemon` through
     /// `BoundServer::with_session_listener`, `ah acp` through
@@ -944,6 +950,13 @@ pub struct ServerConfig {
     /// so a baseline and the forks of it share one provider prompt cache.
     /// `None` by default: each launch picks its account as any other does.
     pub manager_account: Option<String>,
+
+    /// Whether Claude Code may run the Manager's sessions on another model
+    /// when theirs is refused (`manager.model-fallback`,
+    /// `specs/Configuration.md` → `[manager]` Section). `true` by default;
+    /// `false` sets `CLAUDE_CODE_NO_MODEL_FALLBACK=1` on every Manager session
+    /// this server starts.
+    pub manager_model_fallback: bool,
 
     /// The executor an unpinned Manager session runs on (`manager.executor`,
     /// `specs/Configuration.md` → `[manager]` Section; a name or id, as
@@ -1765,6 +1778,7 @@ impl Default for ServerConfig {
             DeploymentMode::from_database_url(&format!("sqlite:{}", database_path));
         Self {
             bind_addr: "127.0.0.1:3001".parse().unwrap(),
+            user_config_path: None,
             session_listener_addr: None,
             metrics_listen: None,
             database_path,
@@ -1827,6 +1841,7 @@ impl Default for ServerConfig {
             ),
             manager_spawn: None,
             manager_account: None,
+            manager_model_fallback: true,
             manager_executor: None,
             manager_acp_command: None,
             manager_agent_ui_style: Default::default(),

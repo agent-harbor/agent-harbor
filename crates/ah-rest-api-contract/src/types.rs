@@ -4178,6 +4178,15 @@ pub struct InboxItem {
     /// § Inbox).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<InboxSessionSummary>,
+    /// The task of an [`InboxItemKind::AsyncFeedback`] item whose request
+    /// names no session (`feedback:<requestId>`): the item carries its task
+    /// in place of a session. Absent on every item that has a session
+    /// (`specs/REST-Service/API.md` § Inbox).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    /// That task's title, its prompt's first line, beside [`Self::task_id`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_title: Option<String>,
     /// The session's user-set level; an item without a session has its own
     /// (an unreviewed note's is `[voice.notes] inbox_priority` when the note
     /// was stored).
@@ -19510,6 +19519,14 @@ pub struct UserPreferences {
     /// (`specs/REST-Service/API.md` § User Preferences, WPAR-AREQ1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub show_real_cost: Option<bool>,
+    /// The user's **default auto-answer set** (`specs/REST-Service/API.md`
+    /// § User Preferences, q7): the auto-answer categories a Manager may act
+    /// under on the user's requests that name no session, such as a
+    /// human-response wait's feedback request. It never applies to a request
+    /// that names a session, whose own consent decides it. Unset means
+    /// `questions`, `permissions`, `feedback` and `continue`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manager_default_auto_answer: Option<Vec<String>>,
 }
 
 /// Request body for `PUT /api/v1/user/preferences`.

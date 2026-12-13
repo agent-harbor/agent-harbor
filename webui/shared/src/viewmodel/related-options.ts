@@ -18,6 +18,8 @@
 
 import type { FeedbackQuestion, FeedbackRequires } from '@agent-harbor/rest-client';
 
+import { format, t, tn } from '../l10n';
+
 /** The most questions one request asks together. */
 export const MAX_RELATED_QUESTIONS = 4;
 /** The most options one question offers (the CLI letters them a–z). */
@@ -46,7 +48,11 @@ export function choiceOfKey(key: string): Choice {
   return { q: q ?? 0, o: o ?? 0 };
 }
 
-/** How a choice is written: `"<header>: <label>"`. */
+/**
+ * How a choice is written: `"<header>: <label>"`. This is the reference
+ * syntax of `requires` (matched by string), so it stays as it is in every
+ * locale.
+ */
 export function choiceReference(header: string, label: string): string {
   return `${header}: ${label}`;
 }
@@ -73,32 +79,115 @@ export function referenceOf(related: RelatedOptions, choice: Choice): string {
 }
 
 /**
+ * Alternatives as read to the user: "A", "A or B", "A or B or C" (each
+ * alternative a choice reference).
+ */
+export function alternativesText(alternatives: readonly string[]): string {
+  if (alternatives.length === 0) return '';
+  let text = alternatives[0]!;
+  for (const alternative of alternatives.slice(1)) {
+    const earlier = text;
+    text = format(
+      t({
+        comment:
+          'Choices any one of which is needed. earlier: one or more choices already joined this way; alternative: one more choice (both are "Question: Option" references)',
+      })`${earlier} or ${alternative}`,
+    );
+  }
+  return text;
+}
+
+/**
  * Read a request's questions: check their shape, resolve every `requires`, and
  * refuse a request in which some option can never be chosen, naming it.
+ *
+ * The refusals are shown in the form; in English they are spelled exactly as
+ * the server spells them (the shared vectors check both).
  */
 export function resolveRelatedOptions(questions: readonly FeedbackQuestion[]): ResolveResult {
   const fail = (error: string): ResolveResult => ({ ok: false, error });
-  if (questions.length === 0) return fail('A related-options request asks at least one question');
-  if (questions.length > MAX_RELATED_QUESTIONS)
-    return fail(`A related-options request asks at most ${MAX_RELATED_QUESTIONS} questions`);
+  if (questions.length === 0)
+    return fail(format(t`A related-options request asks at least one question`));
+  if (questions.length > MAX_RELATED_QUESTIONS) {
+    const max = MAX_RELATED_QUESTIONS;
+    return fail(
+      format(
+        tn(
+          'A related-options request asks at most {$max} questions',
+          'A related-options request asks at most {$max} questions',
+          { max },
+          { comment: 'max: the most questions one request may ask' },
+        ),
+      ),
+    );
+  }
   const headers = new Set<string>();
   for (const question of questions) {
-    if (question.header.trim() === '') return fail('Every question needs a header');
-    if (headers.has(question.header)) return fail(`Duplicate question header: ${question.header}`);
-    headers.add(question.header);
-    if (question.question.trim() === '') return fail(`Question ${question.header} has no text`);
-    if (question.options.length === 0) return fail(`Question ${question.header} offers no options`);
-    if (question.options.length > MAX_OPTIONS_PER_QUESTION)
+    // The header is the agent's own text.
+    const header = question.header;
+    if (header.trim() === '') return fail(format(t`Every question needs a header`));
+    if (headers.has(header))
       return fail(
-        `Question ${question.header} offers more than ${MAX_OPTIONS_PER_QUESTION} options`,
+        format(
+          t({
+            comment: 'header: a question header written by the agent',
+          })`Duplicate question header: ${header}`,
+        ),
       );
+    headers.add(header);
+    if (question.question.trim() === '')
+      return fail(
+        format(
+          t({
+            comment: 'header: a question header written by the agent',
+          })`Question ${header} has no text`,
+        ),
+      );
+    if (question.options.length === 0)
+      return fail(
+        format(
+          t({
+            comment: 'header: a question header written by the agent',
+          })`Question ${header} offers no options`,
+        ),
+      );
+    if (question.options.length > MAX_OPTIONS_PER_QUESTION) {
+      const max = MAX_OPTIONS_PER_QUESTION;
+      return fail(
+        format(
+          tn(
+            'Question {$header} offers more than {$max} options',
+            'Question {$header} offers more than {$max} options',
+            { max, header },
+            {
+              comment:
+                'header: a question header written by the agent; max: the most options one question may offer',
+            },
+          ),
+        ),
+      );
+    }
     const labels = new Set<string>();
     for (const option of question.options) {
-      if (option.label.trim() === '')
-        return fail(`An option of question ${question.header} has no label`);
-      if (labels.has(option.label))
-        return fail(`Duplicate option in question ${question.header}: ${option.label}`);
-      labels.add(option.label);
+      const label = option.label;
+      if (label.trim() === '')
+        return fail(
+          format(
+            t({
+              comment: 'header: a question header written by the agent',
+            })`An option of question ${header} has no label`,
+          ),
+        );
+      if (labels.has(label))
+        return fail(
+          format(
+            t({
+              comment:
+                'header: a question header written by the agent; label: an option label written by the agent',
+            })`Duplicate option in question ${header}: ${label}`,
+          ),
+        );
+      labels.add(label);
     }
   }
 
@@ -115,13 +204,25 @@ export function resolveRelatedOptions(questions: readonly FeedbackQuestion[]): R
       const references = requiresReferences(option.requires);
       const own = choiceReference(question.header, option.label);
       if (option.requires !== undefined && references.length === 0)
-        return fail(`Option ${own} has an empty requires`);
+        return fail(
+          format(
+            t({
+              comment:
+                'own: an option reference such as "Scope: Per run"; requires is a field name, kept in English',
+            })`Option ${own} has an empty requires`,
+          ),
+        );
       const needs: Choice[] = [];
       for (const reference of references) {
         const choice = byReference.get(reference);
         if (!choice)
           return fail(
-            `Option ${own} requires ${reference}, which is not an option of this request`,
+            format(
+              t({
+                comment:
+                  'own, reference: option references such as "Scope: Per run" written by the agent',
+              })`Option ${own} requires ${reference}, which is not an option of this request`,
+            ),
           );
         needs.push(choice);
       }
@@ -137,9 +238,15 @@ export function resolveRelatedOptions(questions: readonly FeedbackQuestion[]): R
     for (let o = 0; o < question.options.length; o++) {
       if (!possible.has(choiceKey({ q, o }))) {
         const option = question.options[o]!;
+        const reference = choiceReference(question.header, option.label);
+        const requirement = alternativesText(requiresReferences(option.requires));
         return fail(
-          `Option ${choiceReference(question.header, option.label)} can never be chosen: ` +
-            `no answer meets its requirement (${requiresReferences(option.requires).join(' or ')})`,
+          format(
+            t({
+              comment:
+                'reference: an option reference such as "Scope: Per run"; requirement: the choices it needs, joined with "or"',
+            })`Option ${reference} can never be chosen: no answer meets its requirement (${requirement})`,
+          ),
         );
       }
     }
@@ -206,7 +313,8 @@ export type FeedbackAnswers = Record<string, string[]>;
 
 /**
  * Check a response payload `{ answers: { <header>: [<label>, ...] } }` the way
- * the server does; null when it would be accepted, else the server's refusal.
+ * the server does; null when it would be accepted, else the server's refusal
+ * (in English spelled as the server spells it).
  */
 export function checkAnswers(related: RelatedOptions, response: unknown): string | null {
   const raw =
@@ -214,34 +322,76 @@ export function checkAnswers(related: RelatedOptions, response: unknown): string
       ? (response as { answers?: unknown }).answers
       : undefined;
   if (!raw || typeof raw !== 'object' || Array.isArray(raw))
-    return 'A related-options response must include response.answers';
+    return format(t`A related-options response must include response.answers`);
+  const listOfLabels = (header: string) =>
+    format(
+      t({
+        comment: 'header: a question header written by the agent',
+      })`The answer to ${header} must be a list of labels`,
+    );
   const chosen: Choice[] = [];
   for (const [header, labels] of Object.entries(raw as Record<string, unknown>)) {
     const q = related.questions.findIndex(question => question.header === header);
-    if (q < 0) return `Unknown question in answers: ${header}`;
+    if (q < 0)
+      return format(
+        t({
+          comment: 'header: a question header from the response',
+        })`Unknown question in answers: ${header}`,
+      );
     const question = related.questions[q]!;
-    if (!Array.isArray(labels)) return `The answer to ${header} must be a list of labels`;
+    if (!Array.isArray(labels)) return listOfLabels(header);
     const seen = new Set<number>();
     for (const label of labels) {
-      if (typeof label !== 'string') return `The answer to ${header} must be a list of labels`;
+      if (typeof label !== 'string') return listOfLabels(header);
       const o = question.options.findIndex(option => option.label === label);
-      if (o < 0) return `Unknown option in answers: ${choiceReference(header, label)}`;
-      if (seen.has(o)) return `Duplicate option in answers: ${choiceReference(header, label)}`;
+      const reference = choiceReference(header, label);
+      if (o < 0)
+        return format(
+          t({
+            comment: 'reference: an option reference such as "Scope: Per run"',
+          })`Unknown option in answers: ${reference}`,
+        );
+      if (seen.has(o))
+        return format(
+          t({
+            comment: 'reference: an option reference such as "Scope: Per run"',
+          })`Duplicate option in answers: ${reference}`,
+        );
       seen.add(o);
       chosen.push({ q, o });
     }
-    if (!question.multiSelect && labels.length > 1) return `Question ${header} takes one answer`;
+    if (!question.multiSelect && labels.length > 1)
+      return format(
+        t({
+          comment: 'header: a question header written by the agent',
+        })`Question ${header} takes one answer`,
+      );
   }
-  if (chosen.length === 0) return 'A related-options response must answer at least one question';
+  if (chosen.length === 0)
+    return format(t`A related-options response must answer at least one question`);
   const set = new Set(chosen.map(choiceKey));
   const ordered = [...chosen].sort((a, b) => a.q - b.q || a.o - b.o);
   for (const choice of ordered) {
     if (!isAvailable(related, choice, set)) {
-      const needs = related.requirements[choice.q]![choice.o]!.map(need =>
+      const needList = related.requirements[choice.q]![choice.o]!.map(need =>
         referenceOf(related, need),
       );
-      const named = needs.length === 1 ? needs[0]! : `one of ${needs.join(', ')}`;
-      return `${referenceOf(related, choice)} requires ${named}, which is not chosen`;
+      const reference = referenceOf(related, choice);
+      if (needList.length === 1) {
+        const need = needList[0]!;
+        return format(
+          t({
+            comment: 'reference, need: option references such as "Scope: Per run"',
+          })`${reference} requires ${need}, which is not chosen`,
+        );
+      }
+      const needs = needList.join(', ');
+      return format(
+        t({
+          comment:
+            'reference: an option reference such as "Scope: Per run"; needs: a comma-separated list of such references',
+        })`${reference} requires one of ${needs}, which is not chosen`,
+      );
     }
   }
   return null;
@@ -272,9 +422,9 @@ export const EMPTY_SELECTION: RelatedSelection = { chosen: [], cleared: [] };
 
 /** The requirement of a choice as read to the user: "Scope: Fleet-wide" or "A or B". */
 export function needsText(related: RelatedOptions, choice: Choice): string {
-  return (related.requirements[choice.q]?.[choice.o] ?? [])
-    .map(need => referenceOf(related, need))
-    .join(' or ');
+  return alternativesText(
+    (related.requirements[choice.q]?.[choice.o] ?? []).map(need => referenceOf(related, need)),
+  );
 }
 
 /** Drop every choice whose requirement no longer holds, until none is left. */

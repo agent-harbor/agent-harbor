@@ -32,7 +32,7 @@ import {
   type JSX,
 } from 'solid-js';
 import { STATUS_DOT_CLASS, statusTone } from '../common/status-tone.js';
-import { CommentComposer } from '../common/CommentComposer.js';
+import { CommentComposer, type CommentDestination } from '../common/CommentComposer.js';
 import {
   catalogProblems,
   changeSummaryText,
@@ -64,6 +64,7 @@ import {
   type FieldChange,
   type PriorityPrecision,
 } from '../../viewmodel/feature-catalog-vm.js';
+import { format, t, tn, verbatim } from '../../l10n';
 
 // =============================================================================
 // Props
@@ -102,8 +103,8 @@ export interface FeatureCatalogProps {
   onDiscardComments?: () => void;
   /** Sends the staged comments (to the Manager); the bar shows while it runs. */
   onSendComments?: () => Promise<void> | void;
-  /** Where sending lands ("in this conversation"). */
-  sendDestination?: string;
+  /** Where sending lands (this conversation, a new one). */
+  sendDestination?: CommentDestination;
   /** Renders an org section (technical description, related specs, notes). */
   renderOrg?: (org: string) => JSX.Element;
   /** Opens a feature's file in the source view. */
@@ -121,13 +122,42 @@ export interface FeatureCatalogProps {
 
 const WIDE_AT = 760;
 
-const STATUS_LABEL: Record<FeatureEntry['status'], string> = {
-  proposed: 'Proposed',
-  approved: 'Approved',
-  in_progress: 'In progress',
-  completed: 'Completed',
-  deferred: 'Deferred',
-};
+/** A status's name, as a label (a chip, the status menu, a row). */
+function statusLabel(status: FeatureEntry['status']): string {
+  switch (status) {
+    case 'proposed':
+      return format(t({ ctx: 'feature status' })`Proposed`);
+    case 'approved':
+      return format(t({ ctx: 'feature status' })`Approved`);
+    case 'in_progress':
+      return format(t({ ctx: 'feature status' })`In progress`);
+    case 'completed':
+      return format(t({ ctx: 'feature status' })`Completed`);
+    case 'deferred':
+      return format(t({ ctx: 'feature status' })`Deferred`);
+  }
+}
+
+/**
+ * A status's name inside a sentence ("you set in progress"), lower case; a
+ * value that is no status (the file's own text) as it is.
+ */
+function statusInSentence(value: string): string {
+  switch (value) {
+    case 'proposed':
+      return format(t({ ctx: 'feature status, in a sentence' })`proposed`);
+    case 'approved':
+      return format(t({ ctx: 'feature status, in a sentence' })`approved`);
+    case 'in_progress':
+      return format(t({ ctx: 'feature status, in a sentence' })`in progress`);
+    case 'completed':
+      return format(t({ ctx: 'feature status, in a sentence' })`completed`);
+    case 'deferred':
+      return format(t({ ctx: 'feature status, in a sentence' })`deferred`);
+    default:
+      return value.toLowerCase();
+  }
+}
 
 function statusDot(status: FeatureEntry['status']): string {
   if (status === 'approved') return STATUS_DOT_CLASS.queued;
@@ -135,13 +165,20 @@ function statusDot(status: FeatureEntry['status']): string {
   return STATUS_DOT_CLASS[statusTone(status)];
 }
 
-const COMPLEXITY_LABEL: Record<FeatureEntry['complexity'], string> = {
-  trivial: 'trivial',
-  low: 'low',
-  medium: 'medium',
-  high: 'high',
-  very_high: 'very high',
-};
+function complexityLabel(complexity: FeatureEntry['complexity']): string {
+  switch (complexity) {
+    case 'trivial':
+      return format(t({ ctx: 'feature complexity' })`trivial`);
+    case 'low':
+      return format(t({ ctx: 'feature complexity' })`low`);
+    case 'medium':
+      return format(t({ ctx: 'feature complexity' })`medium`);
+    case 'high':
+      return format(t({ ctx: 'feature complexity' })`high`);
+    case 'very_high':
+      return format(t({ ctx: 'feature complexity' })`very high`);
+  }
+}
 
 /** A priority's badge: the error tone for critical, warning for high, then quieter. */
 function priorityTone(p: FeaturePriority): string {
@@ -152,35 +189,59 @@ function priorityTone(p: FeaturePriority): string {
   return 'chip-neutral';
 }
 
-const FIELD_LABEL: Record<FeatureField, string> = {
-  name: 'Title',
-  status: 'Status',
-  priority: 'Priority',
-  complexity: 'Complexity',
-  origin: 'Origin',
-  milestone: 'Milestone',
-  estimatedEffort: 'Effort',
-  description: 'Description',
-  dependsOn: 'Depends on',
-  acceptanceCriteria: 'Acceptance criteria',
-  technical: 'Technical description',
-  notes: 'Notes',
-};
+/** A field's name: in the change list and as the detail's section headings. */
+function fieldLabel(field: FeatureField): string {
+  switch (field) {
+    case 'name':
+      return format(t({ ctx: 'feature field' })`Title`);
+    case 'status':
+      return format(t({ ctx: 'feature field' })`Status`);
+    case 'priority':
+      return format(t({ ctx: 'feature field' })`Priority`);
+    case 'complexity':
+      return format(t({ ctx: 'feature field' })`Complexity`);
+    case 'origin':
+      return format(t({ ctx: 'feature field' })`Origin`);
+    case 'milestone':
+      return format(t({ ctx: 'feature field' })`Milestone`);
+    case 'estimatedEffort':
+      return format(t({ ctx: 'feature field' })`Effort`);
+    case 'description':
+      return format(t({ ctx: 'feature field' })`Description`);
+    case 'dependsOn':
+      return format(t({ ctx: 'feature field' })`Depends on`);
+    case 'acceptanceCriteria':
+      return format(t({ ctx: 'feature field' })`Acceptance criteria`);
+    case 'technical':
+      return format(t({ ctx: 'feature field' })`Technical description`);
+    case 'notes':
+      return format(t({ ctx: 'feature field' })`Notes`);
+  }
+}
+
+/** The chip of a dependency or a criterion the session added. */
+const addedChipText = (): string => format(t({ ctx: 'feature change' })`added`);
+
+/** The milestone group of the features in none. */
+const noMilestoneText = (): string => format(t`Not in a milestone`);
+
+/** An edit note's Dismiss (a not-saved or a refused edit). */
+const dismissLabel = (): string => format(t({ ctx: 'verb' })`Dismiss`);
 
 function changeChip(change: FeatureChange | undefined): { text: string; cls: string } | undefined {
   if (!change) return undefined;
   switch (change.kind) {
     case 'added':
-      return { text: 'new', cls: 'chip-success' };
+      return { text: format(t({ ctx: 'feature change' })`new`), cls: 'chip-success' };
     case 'removed':
-      return { text: 'removed', cls: 'chip-error' };
+      return { text: format(t({ ctx: 'feature change' })`removed`), cls: 'chip-error' };
     case 'edited':
-      return { text: 'edited', cls: 'chip-brand' };
+      return { text: format(t({ ctx: 'feature change' })`edited`), cls: 'chip-brand' };
     case 'modified': {
       const p = change.fields.find(f => f.field === 'priority');
       if (p && change.fields.length === 1)
         return { text: `${p.before} → ${p.after}`, cls: 'chip-brand' };
-      return { text: 'changed', cls: 'chip-brand' };
+      return { text: format(t({ ctx: 'feature change' })`changed`), cls: 'chip-brand' };
     }
   }
 }
@@ -205,12 +266,35 @@ function PriorityBadge(props: {
   let root: HTMLSpanElement | undefined;
 
   const shown = () => preview() ?? props.value;
-  const label = () =>
-    `Priority ${shown()} (${PRIORITY_BAND_LABEL[shown()]})${
-      props.marked && shown() !== props.feature.priority
-        ? `; the file says ${props.feature.priority}`
-        : ''
-    }`;
+  const label = () => {
+    const priority = shown();
+    const band = PRIORITY_BAND_LABEL[priority];
+    const written = props.feature.priority;
+    return props.marked && priority !== written
+      ? format(
+          t({
+            comment:
+              'priority: the priority shown (P1..P10); band: its name (critical, high, ...); written: the priority the file has',
+          })`Priority ${priority} (${band}); the file says ${written}`,
+        )
+      : format(
+          t({
+            comment: 'priority: the priority (P1..P10); band: its name (critical, high, ...)',
+          })`Priority ${priority} (${band})`,
+        );
+  };
+  const dragTitle = () => {
+    const priority = label();
+    return format(
+      t({
+        comment: 'priority: the name of the badge, as in "Priority P3 (high)"',
+      })`${priority}. Drag up or down, or use the arrow keys`,
+    );
+  };
+  const pickerName = () => {
+    const feature = props.feature.name;
+    return format(t({ comment: 'feature: the title of the feature' })`Priority of ${feature}`);
+  };
 
   const onPointerDown = (e: PointerEvent) => {
     if (!props.editable || (e.button ?? 0) !== 0) return;
@@ -260,7 +344,7 @@ function PriorityBadge(props: {
           props.editable ? 'cursor-ns-resize touch-none' : 'cursor-default'
         } ${props.marked || preview() ? 'ring-2 ring-brand-primary/70' : ''}`}
         aria-label={label()}
-        title={props.editable ? `${label()}. Drag up or down, or use the arrow keys` : label()}
+        title={props.editable ? dragTitle() : label()}
         aria-haspopup={props.editable ? 'listbox' : undefined}
         aria-expanded={props.editable ? open() : undefined}
         data-testid={`feature-priority-${props.feature.id}`}
@@ -279,9 +363,9 @@ function PriorityBadge(props: {
       </button>
       <Show when={open() && props.editable}>
         <div
-          class="popup-surface absolute left-0 top-full z-30 mt-1 flex gap-0.5 p-1"
+          class="popup-surface absolute start-0 top-full z-30 mt-1 flex gap-0.5 p-1"
           role="listbox"
-          aria-label={`Priority of ${props.feature.name}`}
+          aria-label={pickerName()}
           data-testid={`feature-priority-picker-${props.feature.id}`}
           onClick={e => e.stopPropagation()}
         >
@@ -412,6 +496,61 @@ export function FeatureCatalog(props: FeatureCatalogProps): JSX.Element {
   });
 
   const stats = createMemo(() => computeFeatureCatalogStats(live()));
+  /**
+   * The header's counts, one item each, joined by " · " (as the change
+   * summary). The English of the counted items does not vary with the count;
+   * a translation may.
+   */
+  const statsText = () => {
+    const s = stats();
+    const total = s.total;
+    const approved = s.byStatus.approved;
+    const percent = s.completionPercent;
+    const items = [
+      format(
+        tn(
+          '{$total} features',
+          '{$total} features',
+          { total },
+          {
+            comment: 'total: features in the catalog (one item of a · separated summary)',
+          },
+        ),
+      ),
+      format(
+        tn(
+          '{$approved} approved',
+          '{$approved} approved',
+          { approved },
+          {
+            comment: 'approved: approved features (one item of a · separated summary)',
+          },
+        ),
+      ),
+      format(
+        t({
+          comment: 'percent: the share of completed features (one item of a · separated summary)',
+        })`${percent}% done`,
+      ),
+    ];
+    if (s.developerCount > 0) {
+      const developers = s.developerCount;
+      items.push(
+        format(
+          tn(
+            '{$developers} developer-stated',
+            '{$developers} developer-stated',
+            { developers },
+            {
+              comment:
+                'developers: features the developer stated (one item of a · separated summary)',
+            },
+          ),
+        ),
+      );
+    }
+    return items.join(' · ');
+  };
   const changeText = createMemo(() => changeSummaryText(summarizeChanges(changes())));
   const problems = createMemo(() => catalogProblems(live()));
   const inversions = createMemo(() => {
@@ -449,15 +588,15 @@ export function FeatureCatalog(props: FeatureCatalogProps): JSX.Element {
         >
           <CommentComposer
             quote={target().quote}
-            whole={`the whole feature “${byId().get(featureId)?.name ?? featureId}”`}
-            destination="sent with your other comments"
+            regarding={regardingFeatureText(byId().get(featureId)?.name ?? featureId)}
+            destination="staged"
             value={draft()}
             onInput={setDraft}
             sending={false}
             sent={false}
             onCancel={() => setComposing(null)}
             onSend={addComment}
-            sendLabel="Add"
+            sendLabel={format(t({ ctx: 'add a comment' })`Add`)}
             testId={part => `feature-comment-${part}-${featureId}`}
           />
         </div>
@@ -561,27 +700,26 @@ export function FeatureCatalog(props: FeatureCatalogProps): JSX.Element {
       <header class="flex flex-col gap-1">
         <div class="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
           <h3 class="min-w-0 truncate text-sm font-semibold text-heading">
-            {props.title ?? 'Feature catalog'}
+            {props.title ?? format(t`Feature catalog`)}
           </h3>
           <span class="text-[11px] text-muted tabular-nums" data-testid="feature-catalog-stats">
-            {stats().total} features · {stats().byStatus.approved} approved ·{' '}
-            {stats().completionPercent}% done
-            <Show when={stats().developerCount > 0}>
-              {' '}
-              · {stats().developerCount} developer-stated
-            </Show>
+            {statsText()}
           </span>
         </div>
         <Show when={changeText()}>
           <p class="text-xs text-secondary" data-testid="feature-catalog-changes">
-            <span class="font-medium text-heading">This session:</span> {changeText()}
+            <span class="font-medium text-heading">{format(t`This session:`)}</span> {changeText()}
           </p>
         </Show>
       </header>
 
       {/* Toolbar: view, precision, changes only, sort. Wraps rather than clips. */}
-      <div class="flex flex-wrap items-center gap-2" role="toolbar" aria-label="Catalog view">
-        <div class="segmented" role="tablist" aria-label="View">
+      <div
+        class="flex flex-wrap items-center gap-2"
+        role="toolbar"
+        aria-label={format(t`Catalog view`)}
+      >
+        <div class="segmented" role="tablist" aria-label={format(t({ ctx: 'noun' })`View`)}>
           <For each={['list', 'graph', 'milestones'] as const}>
             {v => (
               <button
@@ -592,29 +730,33 @@ export function FeatureCatalog(props: FeatureCatalogProps): JSX.Element {
                 data-testid={`feature-catalog-view-${v}`}
                 onClick={() => setView(v)}
               >
-                {v === 'list' ? 'List' : v === 'graph' ? 'Graph' : 'Milestones'}
+                {v === 'list'
+                  ? format(t({ ctx: 'catalog view' })`List`)
+                  : v === 'graph'
+                    ? format(t({ ctx: 'catalog view' })`Graph`)
+                    : format(t({ ctx: 'catalog view' })`Milestones`)}
               </button>
             )}
           </For>
         </div>
-        <div class="segmented" role="radiogroup" aria-label="Priority levels">
+        <div class="segmented" role="radiogroup" aria-label={format(t`Priority levels`)}>
           <button
             type="button"
             role="radio"
             class="segmented-item"
             aria-checked={precision() === 'coarse'}
-            title="Five levels: P1, P3, P5, P7, P10"
+            title={format(t`Five levels: P1, P3, P5, P7, P10`)}
             data-testid="feature-catalog-precision-coarse"
             onClick={() => setPrecision('coarse')}
           >
-            5 levels
+            {format(t`5 levels`)}
           </button>
           <button
             type="button"
             role="radio"
             class="segmented-item"
             aria-checked={precision() === 'fine'}
-            title="Ten levels: P1 to P10"
+            title={format(t`Ten levels: P1 to P10`)}
             data-testid="feature-catalog-precision-fine"
             onClick={() => setPrecision('fine')}
           >
@@ -629,7 +771,8 @@ export function FeatureCatalog(props: FeatureCatalogProps): JSX.Element {
             data-testid="feature-catalog-changes-only"
             onClick={() => setChangesOnly(v => !v)}
           >
-            {changesOnly() ? '✓ ' : ''}Changes only
+            {changesOnly() ? '✓ ' : ''}
+            {format(t`Changes only`)}
             <span class="text-muted tabular-nums">{changes().size}</span>
           </button>
         </Show>
@@ -638,10 +781,10 @@ export function FeatureCatalog(props: FeatureCatalogProps): JSX.Element {
             type="button"
             class="btn btn-secondary btn-sm"
             data-testid="feature-catalog-sort-now"
-            title="Re-apply the priority and dependency order"
+            title={format(t`Re-apply the priority and dependency order`)}
             onClick={sortNow}
           >
-            Sort now
+            {format(t`Sort now`)}
           </button>
         </Show>
       </div>
@@ -678,9 +821,9 @@ export function FeatureCatalog(props: FeatureCatalogProps): JSX.Element {
                   )}
                 </For>
                 <Show when={removed().filter(visibleRemoved).length > 0}>
-                  <section aria-label="Removed by this session">
+                  <section aria-label={format(t`Removed by this session`)}>
                     <h4 class="mb-1 text-[11px] font-semibold uppercase tracking-wide text-status-error-text">
-                      Removed{' '}
+                      {format(t({ ctx: 'feature change group' })`Removed`)}{' '}
                       <span class="font-normal text-muted">
                         {removed().filter(visibleRemoved).length}
                       </span>
@@ -719,17 +862,17 @@ export function FeatureCatalog(props: FeatureCatalogProps): JSX.Element {
                 >
                   {g => (
                     <section
-                      aria-label={g.milestone ?? 'Not in a milestone'}
+                      aria-label={g.milestone ?? noMilestoneText()}
                       data-testid={`feature-milestone-${g.milestone ?? 'none'}`}
                     >
                       <h4 class="mb-1 flex items-baseline gap-2 text-[11px] font-semibold uppercase tracking-wide text-secondary">
-                        <span class="font-mono normal-case">
-                          {g.milestone ?? 'Not in a milestone'}
+                        <span class="font-mono normal-case" dir={g.milestone ? 'ltr' : undefined}>
+                          {g.milestone ?? noMilestoneText()}
                         </span>
                         <span class="font-normal text-muted">{g.features.length}</span>
                         <Show when={g.lateDependencies.size > 0}>
                           <span class="chip chip-warning">
-                            {g.lateDependencies.size} out of order
+                            {outOfOrderText(g.lateDependencies.size)}
                           </span>
                         </Show>
                       </h4>
@@ -744,10 +887,11 @@ export function FeatureCatalog(props: FeatureCatalogProps): JSX.Element {
                                       class="text-[11px] text-status-warning-text"
                                       data-testid={`feature-late-dep-${f.id}-${late.dependency}`}
                                     >
-                                      ⚠ Needs{' '}
-                                      {byId().get(late.dependency)?.name ?? late.dependency}, which
-                                      is{' '}
-                                      {late.milestone ? `in ${late.milestone}` : 'in no milestone'}
+                                      ⚠{' '}
+                                      {lateDependencyText(
+                                        byId().get(late.dependency)?.name ?? late.dependency,
+                                        late.milestone,
+                                      )}
                                     </p>
                                   )}
                                 </For>
@@ -764,14 +908,15 @@ export function FeatureCatalog(props: FeatureCatalogProps): JSX.Element {
           </Switch>
         </div>
         <Show when={wide()}>
-          <aside class="min-w-0" aria-label="Feature detail">
+          <aside class="min-w-0" aria-label={format(t`Feature detail`)}>
             <div class="sticky top-0">
               <Show
                 when={selected()}
                 fallback={
                   <p class="rounded-lg border border-dashed border-bdr-interactive p-3 text-xs text-muted">
-                    Select a feature to read it: its description, acceptance criteria, dependencies
-                    and what this session changed.
+                    {format(
+                      t`Select a feature to read it: its description, acceptance criteria, dependencies and what this session changed.`,
+                    )}
                   </p>
                 }
               >
@@ -789,9 +934,9 @@ export function FeatureCatalog(props: FeatureCatalogProps): JSX.Element {
           data-testid="feature-catalog-staged"
         >
           <span class="min-w-0 flex-1 text-xs text-primary">
-            {`${commentCount()} comment${commentCount() === 1 ? '' : 's'}`} not sent
+            {notSentText(commentCount())}
             <Show when={props.sendDestination}>
-              <span class="text-muted"> · goes to the Manager {props.sendDestination}</span>
+              {destination => <span class="text-muted"> · {goesToManagerText(destination())}</span>}
             </Show>
             <Show when={sendError()}>
               <span class="block text-status-error-text">{sendError()}</span>
@@ -803,7 +948,7 @@ export function FeatureCatalog(props: FeatureCatalogProps): JSX.Element {
             data-testid="feature-catalog-discard"
             onClick={() => props.onDiscardComments?.()}
           >
-            Discard
+            {format(t({ ctx: 'verb' })`Discard`)}
           </button>
           <Show when={props.onSendComments}>
             <button
@@ -814,7 +959,7 @@ export function FeatureCatalog(props: FeatureCatalogProps): JSX.Element {
               data-testid="feature-catalog-send"
               onClick={() => void send()}
             >
-              Send to the Manager
+              {format(t`Send to the Manager`)}
             </button>
           </Show>
         </div>
@@ -839,12 +984,64 @@ function bandRange(band: FeaturePriority): string {
   return ranges[band] ?? band;
 }
 
+/**
+ * "N out of order": a milestone's dependencies planned later than it. The
+ * English does not vary with the count; a translation may.
+ */
+function outOfOrderText(count: number): string {
+  return format(tn('{$count} out of order', '{$count} out of order', { count }));
+}
+
+/** A feature planned before a dependency: what it needs and where that is. */
+function lateDependencyText(dependency: string, milestone: string | null): string {
+  return milestone
+    ? format(
+        t({
+          comment: 'dependency: a feature title; milestone: the milestone id it is planned in',
+        })`Needs ${dependency}, which is in ${milestone}`,
+      )
+    : format(
+        t({
+          comment: 'dependency: a feature title',
+        })`Needs ${dependency}, which is in no milestone`,
+      );
+}
+
+/** The staged comments' count, not yet sent. */
+function notSentText(count: number): string {
+  return format(tn('{$count} comment not sent', '{$count} comments not sent', { count }));
+}
+
+/** Where the staged comments go ("in this conversation"). */
+/** Where the staged comments go, a whole phrase per destination. */
+function goesToManagerText(destination: CommentDestination): string {
+  switch (destination) {
+    case 'this-conversation':
+      return format(t`goes to the Manager in this conversation`);
+    case 'new-conversation':
+      return format(t`goes to the Manager in a new conversation`);
+    case 'origin-conversation':
+      return format(t`goes to the Manager in the conversation it came from`);
+    case 'staged':
+      return format(t`goes to the Manager`);
+  }
+}
+
+/** The comment composer's line for a comment on a whole feature. */
+function regardingFeatureText(feature: string): string {
+  return format(
+    t({
+      comment: 'feature: a feature name, as written in the catalog',
+    })`Regarding the whole feature “${feature}”`,
+  );
+}
+
 function EmptyNote(props: { features: number }): JSX.Element {
   return (
     <p class="py-6 text-center text-xs text-muted" data-testid="feature-catalog-empty">
       {props.features === 0
-        ? 'No features yet: the discovery sweep has not written any.'
-        : 'No feature matches the filter.'}
+        ? format(t`No features yet: the discovery sweep has not written any.`)
+        : format(t`No feature matches the filter.`)}
     </p>
   );
 }
@@ -854,27 +1051,43 @@ function ProblemsBanner(props: {
   byId: Map<string, FeatureEntry>;
 }): JSX.Element {
   const name = (id: string) => props.byId.get(id)?.name ?? id;
+  const titleText = () => {
+    const count = props.problems.length;
+    return format(
+      t({
+        comment: 'count: how many problems the catalog has',
+      })`The catalog does not validate (${count})`,
+    );
+  };
+  const problemText = (p: CatalogProblem): string => {
+    if (p.kind === 'missing_dependency') {
+      const feature = name(p.feature);
+      const dependency = p.dependency;
+      return format(
+        t({
+          comment: 'feature: a feature title; dependency: the id it names',
+        })`${feature} depends on “${dependency}”, which is no feature file`,
+      );
+    }
+    if (p.kind === 'cycle') {
+      const cycle = `${p.features.map(name).join(' → ')} → ${name(p.features[0]!)}`;
+      return format(
+        t({
+          comment: 'cycle: feature titles joined by arrows, back to the first',
+        })`Dependency cycle: ${cycle}`,
+      );
+    }
+    return '';
+  };
   return (
     <div
       class="rounded-lg border border-status-warning/40 bg-status-warning-bg px-3 py-2 text-xs text-primary"
       role="status"
       data-testid="feature-catalog-problems"
     >
-      <p class="mb-0.5 font-medium text-status-warning-text">
-        The catalog does not validate ({props.problems.length})
-      </p>
-      <ul class="list-disc pl-4">
-        <For each={props.problems}>
-          {p => (
-            <li>
-              {p.kind === 'missing_dependency'
-                ? `${name(p.feature)} depends on “${p.dependency}”, which is no feature file`
-                : p.kind === 'cycle'
-                  ? `Dependency cycle: ${p.features.map(name).join(' → ')} → ${name(p.features[0]!)}`
-                  : ''}
-            </li>
-          )}
-        </For>
+      <p class="mb-0.5 font-medium text-status-warning-text">{titleText()}</p>
+      <ul class="list-disc ps-4">
+        <For each={props.problems}>{p => <li>{problemText(p)}</li>}</For>
       </ul>
     </div>
   );
@@ -890,10 +1103,8 @@ function marked(edit: FeatureFieldEdit | undefined): boolean {
 }
 
 function valueLabel(field: FeatureEditField, value: string | null | undefined): string {
-  if (!value) return 'none';
-  return field === 'status'
-    ? (STATUS_LABEL[value as FeatureEntry['status']] ?? value).toLowerCase()
-    : value;
+  if (!value) return format(t({ ctx: 'feature value' })`none`);
+  return field === 'status' ? statusInSentence(value) : value;
 }
 
 /**
@@ -927,6 +1138,62 @@ function EditNotes(props: {
       {edit => {
         const v = (x: string | null | undefined) => valueLabel(edit.field, x);
         const tid = `feature-edit-${props.id}-${edit.field}`;
+        // The texts of the edit's states; `value`, `previous` and `current`
+        // are a priority (P3) or a status in lower case.
+        const savingText = () => {
+          const value = v(edit.to);
+          return edit.field === 'priority'
+            ? format(
+                t({ comment: 'value: the priority being saved (P3)' })`saving priority ${value}…`,
+              )
+            : format(
+                t({
+                  comment: 'value: the status being saved, lower case',
+                })`saving status ${value}…`,
+              );
+        };
+        const savedText = () => {
+          const previous = v(edit.from);
+          return format(
+            t({ comment: 'previous: the value before the edit' })`was ${previous} · saved`,
+          );
+        };
+        const conflictText = () => {
+          const value = v(edit.to);
+          const current = v(edit.current);
+          return format(
+            t({
+              comment: 'value: what the operator set; current: what the file has now',
+            })`you set ${value}; the file now has ${current}`,
+          );
+        };
+        const reapplyText = () => {
+          const value = v(edit.to);
+          return format(t({ comment: 'value: what the operator set' })`Re-apply ${value}`);
+        };
+        const keepText = () => {
+          const current = v(edit.current);
+          return format(t({ comment: 'current: what the file has now' })`Keep ${current}`);
+        };
+        const notSavedText = () => {
+          const value = v(edit.to);
+          const message = edit.message ?? '';
+          return format(
+            t({
+              comment: 'value: what the operator set; message: why it failed (from the server)',
+            })`${value} not saved: ${message}`,
+          );
+        };
+        const refusedText = () => {
+          const value = v(edit.to);
+          const message = edit.message ?? '';
+          return format(
+            t({
+              comment:
+                'value: what the operator set; message: why it was refused (from the server)',
+            })`${value} refused: ${message}`,
+          );
+        };
         return (
           <p
             class="mt-0.5 flex flex-wrap items-baseline gap-x-1.5 text-[11px]"
@@ -936,36 +1203,30 @@ function EditNotes(props: {
           >
             <Switch>
               <Match when={edit.state === 'saving'}>
-                <span class="text-muted">
-                  saving {edit.field} {v(edit.to)}…
-                </span>
+                <span class="text-muted">{savingText()}</span>
               </Match>
               <Match when={edit.state === 'saved'}>
-                <span class="text-status-success-text">was {v(edit.from)} · saved</span>
+                <span class="text-status-success-text">{savedText()}</span>
               </Match>
               <Match when={edit.state === 'conflict'}>
                 <span class="text-status-warning-text" title={edit.message}>
-                  you set {v(edit.to)}; the file now has {v(edit.current)}
+                  {conflictText()}
                 </span>
-                {action(`Re-apply ${v(edit.to)}`, `${tid}-reapply`, () =>
-                  props.onReapply(edit.field),
-                )}
-                {action(`Keep ${v(edit.current)}`, `${tid}-keep`, () =>
-                  props.onDismiss(edit.field),
-                )}
+                {action(reapplyText(), `${tid}-reapply`, () => props.onReapply(edit.field))}
+                {action(keepText(), `${tid}-keep`, () => props.onDismiss(edit.field))}
               </Match>
               <Match when={edit.state === 'not_saved'}>
                 <span class="text-status-error-text" title={edit.message}>
-                  {v(edit.to)} not saved: {edit.message}
+                  {notSavedText()}
                 </span>
-                {action('Retry', `${tid}-retry`, () => props.onRetry(edit.field))}
-                {action('Dismiss', `${tid}-dismiss`, () => props.onDismiss(edit.field))}
+                {action(format(t({ ctx: 'verb' })`Retry`), `${tid}-retry`, () =>
+                  props.onRetry(edit.field),
+                )}
+                {action(dismissLabel(), `${tid}-dismiss`, () => props.onDismiss(edit.field))}
               </Match>
               <Match when={edit.state === 'refused'}>
-                <span class="text-status-error-text">
-                  {v(edit.to)} refused: {edit.message}
-                </span>
-                {action('Dismiss', `${tid}-dismiss`, () => props.onDismiss(edit.field))}
+                <span class="text-status-error-text">{refusedText()}</span>
+                {action(dismissLabel(), `${tid}-dismiss`, () => props.onDismiss(edit.field))}
               </Match>
             </Switch>
           </p>
@@ -1008,6 +1269,37 @@ function FeatureRow(props: {
   const f = () => props.feature;
   const chip = () => changeChip(props.change);
   const removed = () => props.change?.kind === 'removed';
+  const commentLabel = () => {
+    const feature = f().name;
+    return format(t({ comment: 'feature: the title of the feature' })`Comment on ${feature}`);
+  };
+  // The English does not vary with the count; a translation may.
+  const needsText = () => {
+    const count = props.needs;
+    return format(
+      tn(
+        'needs {$count}',
+        'needs {$count}',
+        { count },
+        {
+          comment: 'count: how many features this one depends on',
+        },
+      ),
+    );
+  };
+  const unblocksText = () => {
+    const count = props.unblocks;
+    return format(
+      tn(
+        'unblocks {$count}',
+        'unblocks {$count}',
+        { count },
+        {
+          comment: 'count: how many features depend on this one',
+        },
+      ),
+    );
+  };
   return (
     <div
       class={`group rounded-md ${
@@ -1054,19 +1346,20 @@ function FeatureRow(props: {
                 f().status === 'deferred' ? 'text-muted' : ''
               }`}
               title={f().name}
+              dir="auto"
             >
               {f().name}
             </span>
             <Show when={f().origin === 'developer'}>
               <span
                 class="flex-none text-[11px] text-brand"
-                title="Stated by the developer: an authoritative requirement"
-                aria-label="developer-stated"
+                title={format(t`Stated by the developer: an authoritative requirement`)}
+                aria-label={format(t({ ctx: 'feature origin' })`developer-stated`)}
               >
                 ◆
               </span>
             </Show>
-            <span class="ml-auto flex flex-none items-center gap-1">
+            <span class="ms-auto flex flex-none items-center gap-1">
               <Show when={chip()}>
                 {c => (
                   <span class={`chip ${c().cls}`} data-testid={`feature-change-${f().id}`}>
@@ -1078,7 +1371,7 @@ function FeatureRow(props: {
                 {comment => (
                   <CommentButton
                     count={props.comments}
-                    label={`Comment on ${f().name}`}
+                    label={commentLabel()}
                     testId={`feature-comment-${f().id}`}
                     onClick={() => comment()()}
                   />
@@ -1087,20 +1380,25 @@ function FeatureRow(props: {
             </span>
           </div>
           <div class="flex min-w-0 flex-wrap gap-x-2 text-[11px] text-muted">
-            <span>{STATUS_LABEL[f().status]}</span>
-            <span>{COMPLEXITY_LABEL[f().complexity]}</span>
+            <span>{statusLabel(f().status)}</span>
+            <span>{complexityLabel(f().complexity)}</span>
             <Show when={f().milestone}>
-              <span class="font-mono">{f().milestone}</span>
+              <span class="font-mono" dir="ltr">
+                {f().milestone}
+              </span>
             </Show>
             <Show when={props.needs > 0}>
-              <span title="Depends on">needs {props.needs}</span>
+              <span title={fieldLabel('dependsOn')}>{needsText()}</span>
             </Show>
             <Show when={props.unblocks > 0}>
-              <span title="Depended on by">unblocks {props.unblocks}</span>
+              <span title={format(t`Depended on by`)}>{unblocksText()}</span>
             </Show>
             <Show when={props.inversion}>
-              <span class="text-status-warning-text" title="Depends on a lower-priority feature">
-                ⚠ priority below a dependency
+              <span
+                class="text-status-warning-text"
+                title={format(t`Depends on a lower-priority feature`)}
+              >
+                ⚠ {format(t`priority below a dependency`)}
               </span>
             </Show>
           </div>
@@ -1117,6 +1415,23 @@ function FeatureRow(props: {
       <Show when={props.composer}>{c => <div class="px-2 pb-2 empty:hidden">{c()()}</div>}</Show>
       <Show when={props.detail}>{detail => <div class="px-2 pb-2">{detail()()}</div>}</Show>
     </div>
+  );
+}
+
+/**
+ * A comment button's name with its staged count: "Comment on X (2 not sent)".
+ * The English does not vary with the count; a translation may.
+ */
+function notSentName(label: string, count: number): string {
+  return format(
+    tn(
+      '{$label} ({$count} not sent)',
+      '{$label} ({$count} not sent)',
+      { count, label },
+      {
+        comment: 'label: the button name, as in "Comment on Search"; count: staged comments',
+      },
+    ),
   );
 }
 
@@ -1139,7 +1454,7 @@ function CommentButton(props: {
           ? 'text-brand opacity-100'
           : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100'
       }`}
-      aria-label={props.count > 0 ? `${props.label} (${props.count} not sent)` : props.label}
+      aria-label={props.count > 0 ? notSentName(props.label, props.count) : props.label}
       title={props.label}
       data-testid={props.testId}
       // Keep a text selection: a mouse-down on a button would clear it first.
@@ -1229,7 +1544,9 @@ function FeatureDetail(props: {
           {props.renderOrg ? (
             props.renderOrg(text())
           ) : (
-            <pre class="whitespace-pre-wrap font-sans text-xs text-secondary">{text()}</pre>
+            <pre class="whitespace-pre-wrap font-sans text-xs text-secondary" dir="auto">
+              {text()}
+            </pre>
           )}
         </section>
       )}
@@ -1246,14 +1563,15 @@ function FeatureDetail(props: {
         <Show
           when={dep}
           fallback={
-            <span class="truncate text-xs text-status-error-text">{id} (no such feature)</span>
+            <span class="truncate text-xs text-status-error-text">{noSuchFeatureText(id)}</span>
           }
         >
           {d => (
             <button
               type="button"
-              class="min-w-0 truncate text-left text-xs text-brand hover:underline"
+              class="min-w-0 truncate text-start text-xs text-brand hover:underline"
               onClick={() => props.onSelect(id)}
+              dir="auto"
             >
               {d().name}
             </button>
@@ -1263,7 +1581,7 @@ function FeatureDetail(props: {
           {d => <span class="flex-none font-mono text-[11px] text-muted">{d().priority}</span>}
         </Show>
         <Show when={fieldChange('dependsOn')?.added?.includes(id)}>
-          <span class="chip chip-success">added</span>
+          <span class="chip chip-success">{addedChipText()}</span>
         </Show>
       </li>
     );
@@ -1279,11 +1597,12 @@ function FeatureDetail(props: {
         <div class="min-w-0 flex-1">
           <h4
             class={`text-sm font-semibold text-heading ${props.change?.kind === 'removed' ? 'line-through' : ''}`}
+            dir="auto"
           >
             {f().name}
           </h4>
-          <p class="truncate font-mono text-[11px] text-muted" title={f().path ?? f().id}>
-            {f().path ?? `${f().id}.org`}
+          <p class="truncate font-mono text-[11px] text-muted" title={f().path ?? f().id} dir="ltr">
+            {f().path ?? format(verbatim(`${f().id}.org`))}
           </p>
         </div>
         <Show when={props.onComment}>
@@ -1291,12 +1610,12 @@ function FeatureDetail(props: {
             type="button"
             class="btn btn-secondary btn-sm"
             data-testid="feature-detail-comment"
-            title="Comment to the Manager: on the selected text, or on the whole feature"
+            title={format(t`Comment to the Manager: on the selected text, or on the whole feature`)}
             // Keep the selection: a mouse-down on a button would clear it first.
             onMouseDown={e => e.preventDefault()}
             onClick={commentOnSelectionOrFeature}
           >
-            Comment
+            {format(t({ ctx: 'verb' })`Comment`)}
           </button>
         </Show>
         <Show when={props.onOpenSource && props.change?.kind !== 'removed'}>
@@ -1306,13 +1625,13 @@ function FeatureDetail(props: {
             data-testid="feature-open-source"
             onClick={() => props.onOpenSource?.(f().id)}
           >
-            Source
+            {format(t({ ctx: 'open the source file' })`Source`)}
           </button>
         </Show>
         <button
           type="button"
           class="btn btn-ghost btn-sm"
-          aria-label="Close the feature"
+          aria-label={format(t`Close the feature`)}
           onClick={() => props.onClose()}
         >
           ✕
@@ -1323,7 +1642,7 @@ function FeatureDetail(props: {
       <Show when={props.comments.length > 0}>
         <section data-testid="feature-staged-comments">
           <h5 class="mb-1 text-[11px] font-semibold uppercase tracking-wide text-brand">
-            Your comments · not sent
+            {format(t`Your comments · not sent`)}
           </h5>
           <ul class="flex flex-col gap-1">
             <For each={props.comments}>
@@ -1336,17 +1655,19 @@ function FeatureDetail(props: {
                     <Show when={c.quote}>
                       {q => (
                         <span class="block truncate text-[11px] text-muted">
-                          {c.on === 'criterion' ? 'Criterion: ' : 'Regarding: '}“{q()}”
+                          {quotedText(c.on, q())}
                         </span>
                       )}
                     </Show>
-                    <span class="text-primary">{c.text}</span>
+                    <span class="text-primary" dir="auto">
+                      {c.text}
+                    </span>
                   </span>
                   <Show when={props.onRemoveComment}>
                     <button
                       type="button"
                       class="btn btn-ghost btn-sm h-6 px-1"
-                      aria-label="Remove the comment"
+                      aria-label={format(t`Remove the comment`)}
                       data-testid={`feature-remove-comment-${c.id}`}
                       onClick={() => props.onRemoveComment?.(c.id)}
                     >
@@ -1375,20 +1696,22 @@ function FeatureDetail(props: {
             <span
               class={`chip ${f().status === 'completed' ? 'chip-success' : f().status === 'in_progress' ? 'chip-active' : f().status === 'approved' ? 'chip-queued' : 'chip-neutral'}`}
             >
-              {STATUS_LABEL[f().status]}
+              {statusLabel(f().status)}
             </span>
           }
         >
           <select
-            class={`h-6 min-w-0 rounded-md pl-1.5 pr-6 text-[11px] ${
+            class={`h-6 min-w-0 rounded-md ps-1.5 pe-6 text-[11px] ${
               marked(props.statusEdit) ? 'ring-2 ring-brand-primary/70' : ''
             }`}
-            aria-label={`Status of ${f().name}`}
+            aria-label={statusMenuName(f().name)}
             data-testid={`feature-status-${f().id}`}
             value={f().status}
             onChange={e => props.onSetField('status', e.currentTarget.value)}
           >
-            <For each={FEATURE_STATUSES}>{s => <option value={s}>{STATUS_LABEL[s]}</option>}</For>
+            <For each={FEATURE_STATUSES}>
+              {status => <option value={status}>{statusLabel(status)}</option>}
+            </For>
           </select>
         </Show>
         <Show when={f().origin}>
@@ -1396,16 +1719,20 @@ function FeatureDetail(props: {
             class={`chip ${f().origin === 'developer' ? 'chip-brand' : 'chip-neutral'}`}
             title={
               f().origin === 'developer'
-                ? 'Stated by the developer: authoritative, agents must not drop it'
-                : 'Discovered by the agents: revisable'
+                ? format(t`Stated by the developer: authoritative, agents must not drop it`)
+                : format(t`Discovered by the agents: revisable`)
             }
           >
-            {f().origin === 'developer' ? 'Developer-stated' : 'Agent-proposed'}
+            {f().origin === 'developer'
+              ? format(t({ ctx: 'feature origin' })`Developer-stated`)
+              : format(t({ ctx: 'feature origin' })`Agent-proposed`)}
           </span>
         </Show>
-        <span class="chip chip-neutral">{COMPLEXITY_LABEL[f().complexity]}</span>
+        <span class="chip chip-neutral">{complexityLabel(f().complexity)}</span>
         <Show when={f().milestone}>
-          <span class="chip chip-neutral font-mono">{f().milestone}</span>
+          <span class="chip chip-neutral font-mono" dir="ltr">
+            {f().milestone}
+          </span>
         </Show>
         <Show when={f().estimatedEffort}>
           <span class="text-[11px] text-muted">{f().estimatedEffort}</span>
@@ -1421,12 +1748,7 @@ function FeatureDetail(props: {
       <Show when={props.inversion}>
         {deps => (
           <p class="text-[11px] text-status-warning-text">
-            ⚠ Depends on lower-priority{' '}
-            {deps()
-              .map(d => byId().get(d)?.name ?? d)
-              .join(', ')}
-            : raise
-            {deps().length === 1 ? ' it' : ' them'} or lower this one.
+            ⚠ {inversionText(deps().map(d => byId().get(d)?.name ?? d))}
           </p>
         )}
       </Show>
@@ -1436,7 +1758,11 @@ function FeatureDetail(props: {
       </Show>
 
       <Show when={f().description}>
-        <p class="text-[13px] leading-relaxed text-primary" data-testid="feature-description">
+        <p
+          class="text-[13px] leading-relaxed text-primary"
+          data-testid="feature-description"
+          dir="auto"
+        >
           {f().description}
         </p>
       </Show>
@@ -1444,7 +1770,7 @@ function FeatureDetail(props: {
       <Show when={(f().acceptanceCriteria ?? []).length > 0}>
         <section>
           <h5 class="mb-1 text-[11px] font-semibold uppercase tracking-wide text-muted">
-            Acceptance criteria{' '}
+            {fieldLabel('acceptanceCriteria')}{' '}
             <span class="font-normal">
               {(f().acceptanceCriteria ?? []).filter(c => c.done).length}/
               {(f().acceptanceCriteria ?? []).length}
@@ -1457,13 +1783,19 @@ function FeatureDetail(props: {
                   <div class="flex items-start gap-1.5">
                     <span
                       class={c.done ? 'text-status-success-text' : 'text-muted'}
-                      aria-label={c.done ? 'met' : 'open'}
+                      aria-label={
+                        c.done
+                          ? format(t({ ctx: 'acceptance criterion' })`met`)
+                          : format(t({ ctx: 'acceptance criterion' })`open`)
+                      }
                     >
                       {c.done ? '☑' : '☐'}
                     </span>
-                    <span class="min-w-0 flex-1 text-secondary">{c.text}</span>
+                    <span class="min-w-0 flex-1 text-secondary" dir="auto">
+                      {c.text}
+                    </span>
                     <Show when={addedCriteria().has(c.text)}>
-                      <span class="chip chip-success">added</span>
+                      <span class="chip chip-success">{addedChipText()}</span>
                     </Show>
                     <Show when={props.onComment}>
                       {comment => (
@@ -1472,7 +1804,7 @@ function FeatureDetail(props: {
                             props.comments.filter(x => x.on === 'criterion' && x.quote === c.text)
                               .length
                           }
-                          label="Comment on this criterion"
+                          label={format(t`Comment on this criterion`)}
                           testId={`feature-criterion-comment-${f().id}-${criterionIndex(c.text)}`}
                           onClick={() => comment()('criterion', c.text)}
                         />
@@ -1490,11 +1822,11 @@ function FeatureDetail(props: {
       <div class="grid grid-cols-1 gap-3 @[480px]:grid-cols-2">
         <section>
           <h5 class="mb-1 text-[11px] font-semibold uppercase tracking-wide text-muted">
-            Depends on <span class="font-normal">{f().dependsOn.length}</span>
+            {fieldLabel('dependsOn')} <span class="font-normal">{f().dependsOn.length}</span>
           </h5>
           <Show
             when={f().dependsOn.length > 0}
-            fallback={<p class="text-xs text-muted">Nothing: a root.</p>}
+            fallback={<p class="text-xs text-muted">{format(t`Nothing: a root.`)}</p>}
           >
             <ul class="flex flex-col gap-0.5">
               <For each={f().dependsOn}>{depLink}</For>
@@ -1503,11 +1835,11 @@ function FeatureDetail(props: {
         </section>
         <section>
           <h5 class="mb-1 text-[11px] font-semibold uppercase tracking-wide text-muted">
-            Needed by <span class="font-normal">{dependents().length}</span>
+            {format(t`Needed by`)} <span class="font-normal">{dependents().length}</span>
           </h5>
           <Show
             when={dependents().length > 0}
-            fallback={<p class="text-xs text-muted">Nothing yet.</p>}
+            fallback={<p class="text-xs text-muted">{format(t`Nothing yet.`)}</p>}
           >
             <ul class="flex flex-col gap-0.5">
               <For each={dependents()}>{d => depLink(d.id)}</For>
@@ -1516,13 +1848,52 @@ function FeatureDetail(props: {
         </section>
       </div>
 
-      {section('Technical description', f().technical, 'feature-technical')}
-      {section('Related specs', f().relatedSpecs, 'feature-related')}
-      {section('Notes', f().notes, 'feature-notes')}
+      {section(fieldLabel('technical'), f().technical, 'feature-technical')}
+      {section(format(t`Related specs`), f().relatedSpecs, 'feature-related')}
+      {section(fieldLabel('notes'), f().notes, 'feature-notes')}
       <Show when={f().reportedBy}>
-        {by => <p class="text-[11px] text-muted">Reported by {by().join(', ')}</p>}
+        {by => <p class="text-[11px] text-muted">{reportedByText(by())}</p>}
       </Show>
     </article>
+  );
+}
+
+/** A dependency id no feature file has. */
+function noSuchFeatureText(id: string): string {
+  return format(t({ comment: 'id: the feature id the dependency names' })`${id} (no such feature)`);
+}
+
+/** A staged comment's quote, with what it is on. */
+function quotedText(on: FeatureComment['on'], quote: string): string {
+  return on === 'criterion'
+    ? format(t({ comment: 'quote: the acceptance criterion commented on' })`Criterion: “${quote}”`)
+    : format(t({ comment: 'quote: the text commented on' })`Regarding: “${quote}”`);
+}
+
+/** The status menu's accessible name. */
+function statusMenuName(feature: string): string {
+  return format(t({ comment: 'feature: the title of the feature' })`Status of ${feature}`);
+}
+
+/** A priority inversion: the lower-priority features this one depends on. */
+function inversionText(features: readonly string[]): string {
+  const count = features.length;
+  const names = features.join(', ');
+  return format(
+    tn(
+      'Depends on lower-priority {$names}: raise it or lower this one.',
+      'Depends on lower-priority {$names}: raise them or lower this one.',
+      { count, names },
+      { comment: 'names: the titles of the features, comma separated; count: how many' },
+    ),
+  );
+}
+
+/** Who reported a feature. */
+function reportedByText(reporters: readonly string[]): string {
+  const names = reporters.join(', ');
+  return format(
+    t({ comment: 'names: who reported the feature, comma separated' })`Reported by ${names}`,
   );
 }
 
@@ -1533,16 +1904,19 @@ function ChangeList(props: { change: FeatureChange }): JSX.Element {
       data-testid="feature-change-list"
     >
       <h5 class="mb-1 text-[11px] font-semibold uppercase tracking-wide text-brand">
-        Changed in this session
+        {format(t`Changed in this session`)}
       </h5>
       <Switch>
         <Match when={props.change.kind === 'added'}>
-          <p class="text-xs text-secondary">A new feature: the session wrote this file.</p>
+          <p class="text-xs text-secondary">
+            {format(t`A new feature: the session wrote this file.`)}
+          </p>
         </Match>
         <Match when={props.change.kind === 'edited'}>
           <p class="text-xs text-secondary">
-            The file was edited; open the Diff view for the lines (the record has no patch to
-            compare fields with).
+            {format(
+              t`The file was edited; open the Diff view for the lines (the record has no patch to compare fields with).`,
+            )}
           </p>
         </Match>
         <Match when={props.change.kind === 'modified' && props.change}>
@@ -1551,7 +1925,7 @@ function ChangeList(props: { change: FeatureChange }): JSX.Element {
               <For each={(c() as Extract<FeatureChange, { kind: 'modified' }>).fields}>
                 {fc => (
                   <li class="min-w-0" data-testid={`feature-field-change-${fc.field}`}>
-                    <span class="font-medium text-heading">{FIELD_LABEL[fc.field]}</span>{' '}
+                    <span class="font-medium text-heading">{fieldLabel(fc.field)}</span>{' '}
                     <Show
                       when={fc.added || fc.removed}
                       fallback={
@@ -1567,7 +1941,9 @@ function ChangeList(props: { change: FeatureChange }): JSX.Element {
                             </span>
                           }
                         >
-                          <span class="text-secondary">reworded</span>
+                          <span class="text-secondary">
+                            {format(t({ ctx: 'feature change' })`reworded`)}
+                          </span>
                           <Show when={fc.field === 'description' && fc.before}>
                             <span class="mt-0.5 block text-[11px] text-muted line-through">
                               {fc.before}
@@ -1622,6 +1998,18 @@ const NODE_H = 44;
 const GAP_X = 12;
 const GAP_Y = 36;
 const PAD = 8;
+
+/** A graph node's accessible name: its title, priority and status. */
+function nodeName(feature: FeatureEntry): string {
+  const name = feature.name;
+  const priority = feature.priority;
+  const status = statusLabel(feature.status);
+  return format(
+    t({
+      comment: 'name: the feature title; priority: P1..P10; status: its status',
+    })`${name}, ${priority}, ${status}`,
+  );
+}
 
 function DependencyGraph(props: {
   features: FeatureEntry[];
@@ -1738,7 +2126,7 @@ function DependencyGraph(props: {
               return (
                 <button
                   type="button"
-                  class={`absolute flex flex-col justify-center gap-0.5 rounded-md border px-2 text-left transition-opacity ${
+                  class={`absolute flex flex-col justify-center gap-0.5 rounded-md border px-2 text-start transition-opacity ${
                     props.selectedId === n.id
                       ? 'border-brand-primary bg-[color-mix(in_oklab,var(--brand-primary)_16%,var(--surface-elevated))]'
                       : 'border-bdr-interactive bg-surface-elevated hover:border-brand-primary/60'
@@ -1750,7 +2138,7 @@ function DependencyGraph(props: {
                     height: `${NODE_H}px`,
                   }}
                   aria-pressed={props.selectedId === n.id}
-                  aria-label={`${f().name}, ${f().priority}, ${STATUS_LABEL[f().status]}`}
+                  aria-label={nodeName(f())}
                   data-testid={`feature-node-${n.id}`}
                   data-layer={n.layer}
                   onClick={() => props.onSelect(n.id)}
@@ -1760,7 +2148,7 @@ function DependencyGraph(props: {
                       class={`h-1.5 w-1.5 flex-none rounded-full ${statusDot(f().status)}`}
                       aria-hidden="true"
                     />
-                    <span class="min-w-0 truncate text-xs text-primary" title={f().name}>
+                    <span class="min-w-0 truncate text-xs text-primary" title={f().name} dir="auto">
                       {f().name}
                     </span>
                   </span>
@@ -1779,9 +2167,13 @@ function DependencyGraph(props: {
         </div>
       </Show>
       <p class="border-t border-bdr-subtle px-2 py-1 text-[11px] text-muted">
-        Arrows point from a dependency to what needs it. Select a feature to trace it:{' '}
-        <span class="text-brand">upstream</span>,{' '}
-        <span class="text-status-active-text">downstream</span>.
+        {format(t`Arrows point from a dependency to what needs it.`)}{' '}
+        {format(t`Select a feature to trace it:`)}{' '}
+        <span class="text-brand">{format(t({ ctx: 'dependency direction' })`upstream`)}</span>,{' '}
+        <span class="text-status-active-text">
+          {format(t({ ctx: 'dependency direction' })`downstream`)}
+        </span>
+        .
       </p>
     </div>
   );

@@ -23,6 +23,8 @@
 
 import type { Workspace } from '@agent-harbor/rest-client';
 
+import { format, t, tn } from '../l10n';
+
 // =============================================================================
 // Display Formatting
 // =============================================================================
@@ -36,10 +38,16 @@ import type { Workspace } from '@agent-harbor/rest-client';
  * @returns Formatted string (e.g., "3 repositories", "1 repository", "0 repositories")
  */
 export function formatRepoCount(count: number): string {
-  if (count === 1) {
-    return '1 repository';
-  }
-  return `${count} repositories`;
+  return format(
+    tn(
+      '{$count} repository',
+      '{$count} repositories',
+      { count },
+      {
+        comment: 'count: the number of repositories in a workspace',
+      },
+    ),
+  );
 }
 
 /**
@@ -107,15 +115,15 @@ export function validateWorkspaceName(name: string): string | null {
   const trimmed = name.trim();
 
   if (trimmed.length === 0) {
-    return 'Workspace name is required';
+    return format(t`Workspace name is required`);
   }
 
   if (trimmed.length < 2) {
-    return 'Workspace name must be at least 2 characters';
+    return format(t`Workspace name must be at least 2 characters`);
   }
 
   if (trimmed.length > 50) {
-    return 'Workspace name must be at most 50 characters';
+    return format(t`Workspace name must be at most 50 characters`);
   }
 
   return null;

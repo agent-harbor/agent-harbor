@@ -21,6 +21,7 @@ import {
   type JSX,
 } from 'solid-js';
 
+import { format, t } from '../../l10n';
 import type { TaskDetailsLayoutVM } from '../../viewmodel/task-details-layout-vm.js';
 import { trackScrollbarActivity } from '../../lib/scrollbar-activity.js';
 import {
@@ -118,7 +119,15 @@ export interface TaskDetailsSidebarToggleButtonProps {
   disabledReason?: string;
 }
 
-/** The tooltip of a right toggle on a page with no side panel (TOP-66). */
+/** The tooltip of a right toggle on a page with no side panel (TOP-66), in the current locale. */
+export const noSidePanelReason = () => format(t`This page has no side panel`);
+
+/**
+ * The same tooltip in English, for callers that have not moved to
+ * {@link noSidePanelReason} yet (webui/app's AppShell formats its own).
+ *
+ * @deprecated Use {@link noSidePanelReason}, which follows the locale.
+ */
 export const NO_SIDE_PANEL_REASON = 'This page has no side panel';
 
 /** How long a sidebar toggle's single click waits for a second click (a double click). */
@@ -158,7 +167,8 @@ export function TaskDetailsSidebarToggleButton(
   props: TaskDetailsSidebarToggleButtonProps,
 ): JSX.Element {
   const baseLabel = () =>
-    props.label ?? (props.side === 'left' ? 'Toggle task list' : 'Toggle files panel');
+    props.label ??
+    (props.side === 'left' ? format(t`Toggle task list`) : format(t`Toggle files panel`));
   const state = (): SidebarToggleState =>
     props.maximized
       ? 'maximized'
@@ -170,9 +180,18 @@ export function TaskDetailsSidebarToggleButton(
   const label = () => {
     if (props.disabledReason) return props.disabledReason;
     if (!props.onMaximizedChange) return baseLabel();
+    const toggle = baseLabel();
     return state() === 'maximized'
-      ? `${baseLabel()}: click to restore the normal width, double-click or Shift+Enter to hide`
-      : `${baseLabel()} (double-click or Shift+Enter to maximize)`;
+      ? format(
+          t({
+            comment: 'toggle: what the button toggles, such as Toggle task list',
+          })`${toggle}: click to restore the normal width, double-click or Shift+Enter to hide`,
+        )
+      : format(
+          t({
+            comment: 'toggle: what the button toggles, such as Toggle task list',
+          })`${toggle} (double-click or Shift+Enter to maximize)`,
+        );
   };
   const guideX = () => (props.side === 'left' ? '9' : '15');
 
@@ -273,7 +292,14 @@ export function TaskDetailsSidebarToggleButton(
       data-maximized={props.maximized ? '' : undefined}
       data-testid={`task-details-${props.side}-sidebar-toggle`}
     >
-      <svg class="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
+      {/* The guide marks the sidebar's side, so the icon mirrors with the layout. */}
+      <svg
+        class="h-4 w-4 rtl:-scale-x-100"
+        fill="none"
+        stroke="currentColor"
+        viewBox="0 0 24 24"
+        aria-hidden="true"
+      >
         <rect x="3" y="3" width="18" height="18" rx="2" stroke-width="1.5" />
         <line x1={guideX()} y1="3" x2={guideX()} y2="21" stroke-width="1.5" />
       </svg>
@@ -293,8 +319,18 @@ const MIN_SIDEBAR = SIDEBAR_MIN_WIDTH_PX;
 const HANDLE_PX = RESIZE_HANDLE_PX;
 const MIN_CENTER = CENTER_MIN_WIDTH_PX;
 
-/** The overlay's default names (`sidebarLabels`). */
-const OVERLAY_LABELS = { left: 'Conversations and branches', right: 'Side panel' } as const;
+/** The overlay's default name of a side (`sidebarLabels`). */
+function overlayDefaultLabel(side: 'left' | 'right'): string {
+  return side === 'left' ? format(t`Conversations and branches`) : format(t`Side panel`);
+}
+
+/** A full-screen sidebar's close button: its name, in lower case (`Close the side panel`). */
+function closeOverlayLabel(label: string): string {
+  const panel = label.toLowerCase();
+  return format(
+    t({ comment: 'panel: the name of the full-screen sidebar, in lower case' })`Close the ${panel}`,
+  );
+}
 
 /** The focusable elements inside `root`, in tab order (the overlay's focus trap). */
 function tabbables(root: HTMLElement): HTMLElement[] {
@@ -313,8 +349,8 @@ function OverlayBar(props: { label: string; onClose: () => void; side: 'left' | 
       <button
         type="button"
         class={`${barIconButtonClass()} cursor-pointer`}
-        aria-label={`Close the ${props.label.toLowerCase()}`}
-        title="Close (Esc)"
+        aria-label={closeOverlayLabel(props.label)}
+        title={format(t`Close (Esc)`)}
         aria-keyshortcuts="Escape"
         data-testid={`task-details-${props.side}-overlay-close`}
         onClick={() => props.onClose()}
@@ -456,12 +492,16 @@ function ResizeHandle(props: {
       role="separator"
       tabIndex={0}
       aria-orientation="vertical"
-      aria-label={props.side === 'left' ? 'Resize the left sidebar' : 'Resize the right sidebar'}
+      aria-label={
+        props.side === 'left'
+          ? format(t`Resize the left sidebar`)
+          : format(t`Resize the right sidebar`)
+      }
       aria-valuenow={Math.round(props.value)}
       aria-valuemin={Math.round(props.min)}
       aria-valuemax={Math.round(Math.max(props.min, props.max))}
-      title="Drag or use the arrow keys to resize; double-click or Enter for full width"
-      class={`group relative w-1 flex-none cursor-col-resize touch-none transition-colors before:absolute before:inset-y-0 before:left-1/2 before:w-px before:-translate-x-1/2 before:bg-bdr-subtle hover:bg-brand/50 focus-visible:bg-brand/70 focus-visible:outline-none`}
+      title={format(t`Drag or use the arrow keys to resize; double-click or Enter for full width`)}
+      class={`group relative w-1 flex-none cursor-col-resize touch-none transition-colors before:absolute before:inset-y-0 before:start-1/2 before:w-px before:-translate-x-1/2 rtl:before:translate-x-1/2 before:bg-bdr-subtle hover:bg-brand/50 focus-visible:bg-brand/70 focus-visible:outline-none`}
       data-testid={`task-details-${props.side}-resize-handle`}
       onPointerDown={start}
       onKeyDown={onKeyDown}
@@ -586,7 +626,7 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
     return left ? 'left' : right ? 'right' : null;
   };
   const overlayLabel = (side: 'left' | 'right') =>
-    props.sidebarLabels?.[side] ?? OVERLAY_LABELS[side];
+    props.sidebarLabels?.[side] ?? overlayDefaultLabel(side);
   const closeOverlay = (side: 'left' | 'right') => {
     if (props.expanded) props.onExpandedChange?.(null);
     // A look at the sidebar where it does not fit; closing it keeps the
@@ -780,7 +820,7 @@ function FixedShell(props: TaskDetailsShellProps): JSX.Element {
       <Show when={props.layout.isTaskListVisible}>
         <aside
           class={`
-            ${props.taskListAlwaysVisible ? 'flex' : 'hidden'} w-72 flex-shrink-0 flex-col overflow-hidden border-r ${props.taskListAlwaysVisible ? '' : 'lg:flex'}
+            ${props.taskListAlwaysVisible ? 'flex' : 'hidden'} w-72 flex-shrink-0 flex-col overflow-hidden border-e ${props.taskListAlwaysVisible ? '' : 'lg:flex'}
             border-bdr-subtle bg-surface-section
           `}
           data-testid="task-details-task-list-panel"
@@ -792,7 +832,7 @@ function FixedShell(props: TaskDetailsShellProps): JSX.Element {
       <section
         class={`
           flex min-w-0 flex-1 flex-col overflow-hidden bg-surface-section
-          ${props.layout.isFilesVisible ? 'xl:border-r xl:border-bdr-subtle' : ''}
+          ${props.layout.isFilesVisible ? 'xl:border-e xl:border-bdr-subtle' : ''}
         `}
         data-testid="task-details-activity-panel"
       >

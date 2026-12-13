@@ -14,6 +14,8 @@
  * browser reports `isSecureContext`, and the hub's RP origin is `https`.
  */
 
+import { format, t } from '@agent-harbor/webui-shared/l10n';
+
 import { throttledMessage } from './password-sign-in';
 
 /** Which sign-in methods the hub offers (`GET`, no session needed). */
@@ -321,7 +323,7 @@ export async function enrolPasskey(nickname: string): Promise<EnrolOutcome> {
     return { kind: 'enrolled', id: body.id };
   }
   if (response.status === 400) {
-    return { kind: 'refused', message: 'The hub did not accept the passkey. Try again.' };
+    return { kind: 'refused', message: format(t`The hub did not accept the passkey. Try again.`) };
   }
   return { kind: 'failed', status: response.status };
 }
@@ -332,14 +334,18 @@ export function passkeyMessage(outcome: PasskeyOutcome): string {
     case 'signed-in':
       return '';
     case 'refused':
-      return 'The passkey was not recognized. Use the passkey enrolled for this hub.';
+      return format(t`The passkey was not recognized. Use the passkey enrolled for this hub.`);
     case 'cancelled':
-      return 'The passkey prompt was closed. Try again to sign in with your passkey.';
+      return format(t`The passkey prompt was closed. Try again to sign in with your passkey.`);
     case 'throttled':
       return throttledMessage(outcome.retryAfterSeconds);
     case 'not-offered':
-      return 'Passkey sign-in is not offered by this hub.';
-    case 'failed':
-      return `Sign-in failed (HTTP ${outcome.status}).`;
+      return format(t`Passkey sign-in is not offered by this hub.`);
+    case 'failed': {
+      const status = outcome.status;
+      return format(
+        t({ comment: 'status: the HTTP status code' })`Sign-in failed (HTTP ${status}).`,
+      );
+    }
   }
 }

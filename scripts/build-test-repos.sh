@@ -8,8 +8,24 @@
 # .pkg.tar.zst) and creates a complete test repository structure suitable for
 # serving via HTTP for end-to-end testing of install.sh.
 #
-# The script calls the existing build-*-repo.sh scripts with --skip-signing
-# or --unsigned flags to create unsigned test repositories.
+# The script calls the existing build-*-repo.sh scripts. The APT and YUM
+# repositories are signed, because the install script has no unsigned path
+# for them (specs/Packaging.md § "The release key and its keyring package"):
+#
+#   - a throwaway signing key is generated in a temporary GNUPGHOME, which is
+#     deleted at exit, so its private half never leaves this run;
+#   - its public half is written to <output-dir>/keys/<FINGERPRINT>.asc, laid
+#     out as packaging/keys/ is: the install script under test is bundled with
+#     `--keys-dir <output-dir>/keys`, so it pins that key;
+#   - the input's agent-harbor-archive-keyring packages (which carry the real
+#     release key) are replaced by ones built from that directory at the same
+#     version, so the keyring package the install script installs takes over
+#     a file that verifies these repositories;
+#   - build-apt-repo.sh and build-yum-repo.sh sign with the key and serve its
+#     keyring (--keys-dir), as the release does with the release key.
+#
+# The Alpine and Arch repositories stay unsigned (--unsigned), as the release
+# builds them, and the install script trusts them only with SKIP_GPG_CHECK=true.
 #
 # Usage:
 #   ./scripts/build-test-repos.sh [OPTIONS]
@@ -21,8 +37,9 @@
 #
 # Output Structure:
 #   dist/test-repos/
-#     apt/                  APT repository (unsigned)
-#     yum/                  YUM repository (unsigned)
+#     keys/                 the throwaway key's public half (<FINGERPRINT>.asc)
+#     apt/                  APT repository (signed with the throwaway key)
+#     yum/                  YUM repository (signed with the throwaway key)
 #     apk/                  Alpine APK repository (unsigned)
 #     arch/                 Arch Linux repository (unsigned)
 #
@@ -83,8 +100,9 @@ Options:
 
 Output Structure:
   <output-dir>/
-    apt/                  APT repository (unsigned)
-    yum/                  YUM repository (unsigned)
+    keys/                 the throwaway signing key's public half, to pin
+    apt/                  APT repository (signed with the throwaway key)
+    yum/                  YUM repository (signed with the throwaway key)
     apk/                  Alpine APK repository (unsigned)
     arch/                 Arch Linux repository (unsigned)
 
@@ -134,15 +152,72 @@ log_info "Output directory: ${OUTPUT_DIR}"
 # Track which repos were built
 REPOS_BUILT=0
 
-# Build APT repository (unsigned) if .deb files exist
-DEB_FILES=$(find "${INPUT_DIR}" -maxdepth 1 -name "*.deb" -type f 2>/dev/null | head -1 || true)
+# shellcheck source=lib/gnupg-tools.sh
+source "${SCRIPT_DIR}/lib/gnupg-tools.sh"
+
+# The APT and YUM input: the input's .deb and .rpm files, with the keyring
+# packages rebuilt from the throwaway key (below).
+SIGNED_INPUT="$(mktemp -d)"
+SIGNING_HOME=""
+cleanup() {
+  if [[ -n "${SIGNING_HOME}" ]]; then
+    "$(gnupg_tool gpgconf)" --homedir "${SIGNING_HOME}" --kill gpg-agent >/dev/null 2>&1 || true
+    rm -rf "${SIGNING_HOME:?}"
+  fi
+  rm -rf "${SIGNED_INPUT:?}"
+}
+trap cleanup EXIT
+
+if find "${INPUT_DIR}" -maxdepth 1 \( -name "*.deb" -o -name "*.rpm" \) -type f | grep -q .; then
+  log_step "Generating the throwaway signing key of the APT and YUM test repositories"
+  if ! GPG_BIN="$(gnupg_tool gpg)"; then
+    log_error "gpg not found on PATH or beside rpm's GnuPG (enter the Nix dev shell)"
+    exit 1
+  fi
+  # build-apt-repo.sh and build-yum-repo.sh run `gpg`; give them this one.
+  mkdir -p "${SIGNED_INPUT}/.bin"
+  ln -s "${GPG_BIN}" "${SIGNED_INPUT}/.bin/gpg"
+  export PATH="${SIGNED_INPUT}/.bin:${PATH}"
+  SIGNING_HOME="$(mktemp -d)"
+  chmod 700 "${SIGNING_HOME}"
+  export GNUPGHOME="${SIGNING_HOME}"
+  gpg --batch --quiet --passphrase '' \
+    --quick-gen-key "Agent Harbor test repositories <test-repos@test.invalid>" rsa3072 sign 1d
+  SIGNING_KEY="$(gpg --batch --with-colons --list-secret-keys | awk -F: '/^fpr:/ { print $10; exit }')"
+  rm -rf "${OUTPUT_DIR:?}/keys"
+  mkdir -p "${OUTPUT_DIR}/keys"
+  gpg --batch --armor --export "${SIGNING_KEY}" >"${OUTPUT_DIR}/keys/${SIGNING_KEY}.asc"
+  log_info "Signing key: ${SIGNING_KEY} (public half in ${OUTPUT_DIR}/keys)"
+
+  find "${INPUT_DIR}" -maxdepth 1 \( -name "*.deb" -o -name "*.rpm" \) -type f \
+    ! -name "agent-harbor-archive-keyring[_-]*" -exec cp {} "${SIGNED_INPUT}/" \;
+  # The keyring packages at agent-harbor's own version (it depends on them
+  # with `=`), carrying the throwaway key.
+  for format in deb rpm; do
+    package_file="$(find "${SIGNED_INPUT}" -maxdepth 1 \( -name "agent-harbor_[0-9]*.deb" -o -name "agent-harbor-[0-9]*.rpm" \) \
+      -name "*.${format}" -type f -print -quit)"
+    [[ -n "${package_file}" ]] || continue
+    if [[ "${format}" == deb ]]; then
+      package_version="$(dpkg-deb -f "${package_file}" Version)"
+      package_version="${package_version%-*}"
+    else
+      package_version="$(rpm -qp --nosignature --qf '%{VERSION}' "${package_file}")"
+    fi
+    log_info "Building agent-harbor-archive-keyring ${package_version} (${format}) from ${OUTPUT_DIR}/keys"
+    VERSION="${package_version}" AH_ARCHIVE_KEYS_DIR="${OUTPUT_DIR}/keys" \
+      "${SCRIPT_DIR}/build-lightweight-packages.sh" "${format}" agent-harbor-archive-keyring "${SIGNED_INPUT}"
+  done
+fi
+
+# Build the APT repository, signed with the throwaway key, if .deb files exist
+DEB_FILES=$(find "${SIGNED_INPUT}" -maxdepth 1 -name "*.deb" -type f 2>/dev/null | head -1 || true)
 if [[ -n "${DEB_FILES}" ]]; then
   log_step "Building APT test repository..."
   if [[ -x "${SCRIPT_DIR}/build-apt-repo.sh" ]]; then
-    "${SCRIPT_DIR}/build-apt-repo.sh" \
-      --input-dir "${INPUT_DIR}" \
+    GPG_KEY_ID="${SIGNING_KEY}" "${SCRIPT_DIR}/build-apt-repo.sh" \
+      --input-dir "${SIGNED_INPUT}" \
       --output-dir "${OUTPUT_DIR}/apt" \
-      --skip-signing
+      --keys-dir "${OUTPUT_DIR}/keys"
     REPOS_BUILT=$((REPOS_BUILT + 1))
   else
     log_warn "build-apt-repo.sh not found or not executable, skipping APT repo"
@@ -151,15 +226,15 @@ else
   log_info "No .deb files found, skipping APT repository"
 fi
 
-# Build YUM repository (unsigned) if .rpm files exist
-RPM_FILES=$(find "${INPUT_DIR}" -maxdepth 1 -name "*.rpm" -type f 2>/dev/null | head -1 || true)
+# Build the YUM repository, signed with the throwaway key, if .rpm files exist
+RPM_FILES=$(find "${SIGNED_INPUT}" -maxdepth 1 -name "*.rpm" -type f 2>/dev/null | head -1 || true)
 if [[ -n "${RPM_FILES}" ]]; then
   log_step "Building YUM test repository..."
   if [[ -x "${SCRIPT_DIR}/build-yum-repo.sh" ]]; then
-    "${SCRIPT_DIR}/build-yum-repo.sh" \
-      --input-dir "${INPUT_DIR}" \
+    GPG_KEY_ID="${SIGNING_KEY}" "${SCRIPT_DIR}/build-yum-repo.sh" \
+      --input-dir "${SIGNED_INPUT}" \
       --output-dir "${OUTPUT_DIR}/yum" \
-      --skip-signing
+      --keys-dir "${OUTPUT_DIR}/keys"
     REPOS_BUILT=$((REPOS_BUILT + 1))
   else
     log_warn "build-yum-repo.sh not found or not executable, skipping YUM repo"
@@ -223,5 +298,5 @@ echo "To serve these repositories:"
 echo "  ./scripts/serve-test-repos.sh -d ${OUTPUT_DIR} -p 8080"
 echo ""
 echo "Then test the install script in a container with:"
-echo "  ./scripts/verify-install-script-e2e.sh --repo-url http://localhost:8080 <distro>"
+echo "  ./scripts/verify-install-script-e2e.sh --repo-url http://localhost:8080 --keys-dir ${OUTPUT_DIR}/keys <distro>"
 echo ""

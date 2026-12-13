@@ -13,6 +13,7 @@
  */
 
 import { Title } from '@solidjs/meta';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 import { useSearchParams } from '@solidjs/router';
 
 import { VerifyEmailPageView } from '../../pages/auth/VerifyEmailPageView';
@@ -26,7 +27,7 @@ export default function VerifyEmailRoute() {
   );
   return (
     <>
-      <Title>Verify your email - Agent Harbor</Title>
+      <Title>{format(t`Verify your email - Agent Harbor`)}</Title>
       <VerifyEmailPageView vm={vm} />
     </>
   );

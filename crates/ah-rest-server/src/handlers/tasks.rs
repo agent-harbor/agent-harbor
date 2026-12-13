@@ -7761,6 +7761,7 @@ mod tests {
     /// a loopback port, its session store keeping one-off keys in
     /// `credentials`. Returns the base URL, the daemon's state, and what to
     /// abort when the test ends.
+    #[cfg(target_os = "linux")] // only the Linux-only locked-vault tests use it
     async fn serve_daemon_with_session_credentials(
         credentials: crate::session_credentials::SharedSessionCredentials,
     ) -> anyhow::Result<(String, AppState, Vec<tokio::task::AbortHandle>)> {
@@ -7810,6 +7811,7 @@ mod tests {
     }
 
     /// A vault in a fresh directory, created with `pass` and locked.
+    #[cfg(target_os = "linux")] // only the Linux-only locked-vault tests use it
     fn one_off_key_vault(pass: &str) -> tempfile::TempDir {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut vault = ah_vault::Vault::open(dir.path());
@@ -7821,6 +7823,7 @@ mod tests {
     /// A task that names no repository and no working directory, so its
     /// creation would give it a scratch workspace, with a one-off provider
     /// key and `count` sessions of one agent.
+    #[cfg(target_os = "linux")] // only the Linux-only locked-vault tests use it
     fn one_off_key_task(key: &str, count: usize) -> serde_json::Value {
         serde_json::json!({
             "prompt": "a task with its own provider key",
@@ -7837,6 +7840,7 @@ mod tests {
     }
 
     /// What a refused creation must not leave in the daemon's database.
+    #[cfg(target_os = "linux")] // only the Linux-only locked-vault tests use it
     async fn rows_of(state: &AppState, table: &str) -> anyhow::Result<i64> {
         Ok(
             sqlx::query_scalar::<_, i64>(&format!("SELECT COUNT(*) FROM {table}"))
@@ -7846,6 +7850,7 @@ mod tests {
     }
 
     /// The entries of the scratch workspaces root.
+    #[cfg(target_os = "linux")] // only the Linux-only locked-vault tests use it
     fn scratch_entries(root: &std::path::Path) -> Vec<std::path::PathBuf> {
         match std::fs::read_dir(root) {
             Ok(entries) => entries.flatten().map(|entry| entry.path()).collect(),
@@ -7974,6 +7979,7 @@ mod tests {
     /// halves are real vaults: one opened with its passphrase, the other the
     /// same vault opened with a wrong one. A double rather than a real lock
     /// because nothing else can place the lock at that instant.
+    #[cfg(target_os = "linux")] // only the Linux-only locked-vault tests use it
     #[derive(Debug)]
     struct LocksAfterTheFirstSeal {
         unlocked: crate::session_credentials::VaultSessionCredentials,
@@ -7981,6 +7987,7 @@ mod tests {
         seals: std::sync::atomic::AtomicUsize,
     }
 
+    #[cfg(target_os = "linux")] // only the Linux-only locked-vault tests use it
     impl crate::session_credentials::SessionCredentials for LocksAfterTheFirstSeal {
         fn store(
             &self,

@@ -1505,6 +1505,17 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // so every writer set built in this process runs that work in a helper
     // process of this build's `ah` (`ah session-file writer-helper`).
     install_foreign_database_helpers();
+    // A sandboxed workload runs as the same user: on Windows, deny the
+    // sandbox SID access to this process and its threads before the daemon
+    // loads any key (`specs/Sandboxing/Local-Sandboxing-on-Windows.md`
+    // § 5.3.1). Fatal: a daemon a workload could open would hand it the keys.
+    #[cfg(windows)]
+    ah_sandbox_windows::state_hiding::protect_current_process().map_err(|e| {
+        anyhow::anyhow!(
+            "could not keep sandboxed workloads out of the daemon process ({e}); \
+             refusing to start"
+        )
+    })?;
     // SDS3 step 4: key `daemon.sqlite` before anything in this process opens
     // it, so the conversion's exclusivity check sees only other processes.
     key_daemon_database().await?;
@@ -2511,6 +2522,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             semantic_index_embedding: configured_semantic_index_embedding(),
             manager_agent: Some(manager.agent),
             manager_account: manager.account,
+            manager_model_fallback: manager.model_fallback,
             manager_executor: manager.executor,
             manager_acp_command: manager.acp_command,
             manager_agent_ui_style: manager.agent_ui_style,
@@ -2769,6 +2781,19 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                     std::path::PathBuf::from(&lease_db_path),
                 )
                 .with_daemon_ports([bound.port(), session_bound.port()])
+                // Its helpers reserve and settle captcha solves on this
+                // daemon's ledger (`ah_rest_server::captcha_ledger`).
+                .with_ledger_url(format!(
+                    "http://{}",
+                    std::net::SocketAddr::new(
+                        if bound.ip().is_unspecified() {
+                            std::net::IpAddr::from([127, 0, 0, 1])
+                        } else {
+                            bound.ip()
+                        },
+                        bound.port(),
+                    )
+                ))
                 // The proxy of a handoff's view forwards only for a handoff
                 // one of these helpers raised (`ah_rest_server::handoff_hosts`).
                 .with_handoff_hosts(std::sync::Arc::clone(&state.handoff_hosts))
@@ -4017,6 +4042,12 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // `ah session attach` with no `--server`, through the same transport an
     // attach with `--server` uses, with the server's pooled credential.
     upstream = upstream.with_terminal_opener(crate::session_attach::daemon_terminal_opener());
+    // AQ13: and name this machine on the captcha ledger calls it forwards to
+    // the organization's ledger server (the device its sessions' mirrors
+    // name).
+    upstream = upstream.resolving_device_id(|| {
+        crate::daemon::account_limits_import::daemon_device_id().map_err(|err| format!("{err:#}"))
+    });
     // Self-Hosted-Fleet M14: and serve the connected servers to the REST API,
     // so the local WebUI launches on the fleet through this daemon.
     fleet_upstream.install(Arc::new(upstream.clone()));

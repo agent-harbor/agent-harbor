@@ -473,6 +473,19 @@ const SESSION_SUPERVISION_LEDGER_TABLES: [&str; 5] =
 ///   transaction. Nothing deletes a front-end (a revoked one stays on record),
 ///   so the request role gets no DELETE. Its text key has no sequence.
 ///
+/// * `fleet_remedies`, `fleet_remedy_snoozes`, `fleet_remedy_rules`: the
+///   Fleet Balance remedies of an organization, the snoozes its dismissals
+///   start and its standing "Don't suggest this again" rules
+///   (Fleet-Balance/Remedies.md; migration `20261211140000_fleet_remedies`).
+///   The remedies routes and the server's remedy lifecycle insert a record,
+///   read and list them and advance one (`ah_local_db::FleetRemedies`), each
+///   in the organization's signed tenant transaction; nothing deletes a
+///   record, so `fleet_remedies` gets SELECT, INSERT and UPDATE. A dismissal
+///   writes or replaces its snooze (an upsert: SELECT, INSERT, UPDATE; an
+///   expired snooze stays and reads as over). A rule is recorded and
+///   removed, never rewritten (SELECT, INSERT, DELETE). No text key has a
+///   sequence.
+///
 /// * `chat_backfill_cursors`, `chat_sync_conversations`, `chat_sync_listings`,
 ///   `chat_sync_accounts`, `chat_sync_account_throttle`, `chat_accounts`,
 ///   `chat_session_aliases`: the chat history's sync state
@@ -530,7 +543,7 @@ const SESSION_SUPERVISION_LEDGER_TABLES: [&str; 5] =
 /// No worker principal has a consumer, so neither receives authority.
 /// Maintenance keeps its gated SELECT. The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same privileges.
-const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 35] = [
+const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 38] = [
     ("approval_front_ends", "SELECT, INSERT, UPDATE"),
     ("binding_budgets", "SELECT, INSERT, UPDATE, DELETE"),
     ("chat_accounts", "SELECT, INSERT, UPDATE, DELETE"),
@@ -555,6 +568,9 @@ const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 35] = [
     ("execution_profile_binding_revisions", "SELECT, INSERT"),
     ("execution_profile_bindings", "SELECT, INSERT"),
     ("execution_profile_revisions", "SELECT, INSERT"),
+    ("fleet_remedies", "SELECT, INSERT, UPDATE"),
+    ("fleet_remedy_rules", "SELECT, INSERT, DELETE"),
+    ("fleet_remedy_snoozes", "SELECT, INSERT, UPDATE"),
     ("fs_snapshots", "SELECT, INSERT, DELETE"),
     ("history_index_segments", "SELECT, INSERT, DELETE"),
     ("history_index_words", "SELECT, INSERT, DELETE"),
@@ -798,6 +814,15 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///   (CLD-AREQ17, CLD-M11; migration `20261210160000_claude_reset_claims`),
 ///   kept by the host that holds the account's login and served by no route.
 ///
+/// The captcha spend ledger (Browser-Command.md § "Solving a captcha", step
+/// 5; migration `20261212180000_captcha_ledger`, AQ12), kept by the
+/// organization's single-owner server its daemons reserve through; no hosted
+/// path serves it yet:
+///
+/// * `captcha_ledger_spend`: the month's spend per organization and user;
+/// * `captcha_ledger_reservations`: each reservation and its one settlement;
+/// * `captcha_ledger_suspensions`: providers suspended after an overcharge.
+///
 /// Learned prompt-cache lifetime samples (Inbox-Prioritization.md "Sources, in
 /// order of precedence"; migration `20261024000600_cache_gap_samples`), which
 /// the cache-warmth tracker persists in the local daemon and on the open
@@ -870,7 +895,15 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 /// path reads or writes them:
 ///
 /// * `connector_proposals`: each held call, its decision and its effect state;
-/// * `connector_proposal_effects`: the effect log, one row per execution claim.
+/// * `connector_proposal_effects`: the effect log, one row per execution claim;
+/// * `session_connector_records`: each session's registered trust class, grant
+///   marker and frozen connector binding list, which only the approved-call
+///   executor reads (TPWI connector hosts rule 5; migration
+///   `20261212090000_session_connector_records`);
+/// * `session_registration_tokens`: the hash of each session's single-use
+///   registration token, spent by the record's registration (TPWI connector
+///   hosts rule 5, decision 21; migration
+///   `20261212090100_session_registration_tokens`).
 ///
 /// The record of each external thread an agent conducts, with the replies it
 /// received (Communication-Channels.md EML-AREQ3; migration
@@ -952,7 +985,7 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///
 /// The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same posture.
-const UNSERVED_TENANT_TABLES: [&str; 59] = [
+const UNSERVED_TENANT_TABLES: [&str; 64] = [
     "agents",
     "runtimes",
     "operations",
@@ -984,6 +1017,9 @@ const UNSERVED_TENANT_TABLES: [&str; 59] = [
     "cloud_account_records",
     "cloud_launches",
     "claude_reset_claims",
+    "captcha_ledger_spend",
+    "captcha_ledger_reservations",
+    "captcha_ledger_suspensions",
     "cache_gap_samples",
     "direct_sessions",
     "direct_session_deletions",
@@ -999,6 +1035,8 @@ const UNSERVED_TENANT_TABLES: [&str; 59] = [
     "email_suppressions",
     "connector_proposals",
     "connector_proposal_effects",
+    "session_connector_records",
+    "session_registration_tokens",
     "email_threads",
     "email_thread_replies",
     "session_wait_state",
