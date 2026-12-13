@@ -660,11 +660,12 @@ async fn database_query(
     if let Some(after) = args.opt_str("edited_after")? {
         // Inclusive, Notion's `on_or_after`
         // (<https://developers.notion.com/reference/post-database-query-filter#timestamp>),
-        // as § Legal and knowledge connector handlers ("Notion mirror")
-        // requires: a mirror resumes from the newest `last_edited_at` it
-        // saved, and other rows can carry that same instant (rows edited
-        // together, or one edited at that instant after the poll read). The
-        // exclusive `after` skipped them on every later poll. The rows at the
+        // as `specs/Department-SaaS-Connectors.md` § Legal and knowledge
+        // connector handlers ("Notion mirror") requires: a mirror resumes from
+        // the newest `last_edited_at` it saved, and other rows can carry that
+        // same instant (rows edited together, or one added or edited at that
+        // instant after the poll read). The exclusive `after` skipped them on
+        // every later poll. The rows at the
         // instant that the mirror already holds come back again, and it skips
         // each whose id and `last_edited_at` it holds (skill `notion-mirror`,
         // "File"); the connector keeps no poll state. `rfc3339_utc` drops
