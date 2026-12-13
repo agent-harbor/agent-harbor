@@ -1,0 +1,39 @@
+#+TITLE: The Apple Messages sync waits for its helper's pipes to close, not for the helper to exit
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-13
+  :observed_in: agent-harbor @ eae9652e14eb (branch claude/history-adapters-hardening-39y1w4)
+  :area: crates/ah-history-adapters/src/apple_messages.rs (run_helper)
+  :kind: defect
+  :severity: low
+  :source: review of the history-adapters hardening (claude/history-adapters-hardening-39y1w4); predates it
+  :END:
+
+* Observed
+
+  =run_helper= reads the helper's output and error output to their ends,
+  at once since the hardening, and only then waits for the helper to exit
+  (=src/apple_messages.rs:493-516=; =tokio::try_join!= at line 500,
+  =child.wait()= at line 503), all within =HELPER_TIMEOUT=, two minutes
+  (line 66). A pipe ends when every process holding its write end has
+  closed it, not when the helper exits. A helper that leaves a descendant
+  holding either pipe (a wrapper script that starts a background process,
+  say) has its page waited for the full two minutes, and the sync then
+  fails with "the reader timed out", although the helper finished and its
+  page was complete. Before the hardening it waited the same two minutes,
+  for the output and then the error output. Read from the code, not
+  reproduced.
+
+* Expected
+
+  The sync ends when the helper does: its page is what it wrote before it
+  exited.
+
+* Suggested direction
+
+  Wait for the helper's exit alongside the two reads. Once it has exited,
+  read what is already in the pipes for a short grace, then stop draining
+  and drop them; kill what the helper left behind (its process group,
+  since =kill_on_drop= reaches the helper only).

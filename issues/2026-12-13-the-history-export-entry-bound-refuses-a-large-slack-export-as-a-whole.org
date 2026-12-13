@@ -1,0 +1,57 @@
+#+TITLE: The history export entry bound refuses a large Slack export as a whole, and Telegram's attachments do not count toward it
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-13
+  :observed_in: agent-harbor @ eae9652e14eb (branch claude/history-adapters-hardening-39y1w4)
+  :area: crates/ah-history-adapters/src/exports/mod.rs (MAX_EXPORT_FILES, ExportWalk), src/exports/slack.rs, src/exports/telegram.rs
+  :kind: design
+  :severity: low
+  :owner: the history adapters' owner (three open decisions, below)
+  :source: review of the history-adapters hardening (claude/history-adapters-hardening-39y1w4)
+  :END:
+
+* Observed
+
+  An export is refused when its directories hold more than
+  =MAX_EXPORT_FILES= (100,000) entries in all
+  (=src/exports/mod.rs:48=; =ExportWalk=, lines 240-285, whose =list_dir=
+  counts every entry it lists across the parse). Until the hardening each
+  directory was counted alone, so the bound was in effect per directory.
+
+  A Slack export has a directory per channel and a file per channel day,
+  and one walk counts them all (=src/exports/slack.rs:105-118=). An
+  export of 300 channels with 340 days of messages each holds 102,000 day
+  files: it was read before the hardening and is refused whole now, with
+  "the export at ... holds more than 100000 entries".
+
+  A Telegram export is not walked: it reads =result.json= and the files
+  its messages name (=src/exports/telegram.rs:186-201=), so those files
+  do not count toward the bound, however many the messages name.
+
+* Expected
+
+  The crate's documentation (=src/exports/mod.rs:21-23=) says "an export
+  of more than [=MAX_EXPORT_FILES=] files (in all its directories
+  together, [=ExportWalk=]) is refused", which is what it does. Keeping 100,000 and
+  refusing the export as a whole is the bounded, fail-closed choice, and is
+  the decision for now (2026-12-13).
+
+* Open decisions
+
+  For the owner; none is taken here:
+
+  1. Raise the bound (each listed entry costs a =PathBuf= and the
+     export's =ParsedExport= is held whole), so that a large Slack export
+     is read.
+  2. Truncate instead of refusing: read the first entries in name order up
+     to the bound and mark the export as read in part, rather than read
+     none of it.
+  3. Count Telegram's attachment files (the distinct files its messages
+     name) toward the same bound.
+
+* Related
+
+  - =issues/2026-12-13-telegram-and-whatsapp-exports-read-and-keep-a-text-attachment-once-for-every-message-that-names-it.org=
+    (what an unbounded number of named attachments costs).

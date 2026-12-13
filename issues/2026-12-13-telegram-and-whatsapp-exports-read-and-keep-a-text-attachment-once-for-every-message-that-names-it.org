@@ -1,0 +1,52 @@
+#+TITLE: Telegram and WhatsApp exports read and keep a text attachment once for every message that names it, with no total bound
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-13
+  :observed_in: agent-harbor @ eae9652e14eb (branch claude/history-adapters-hardening-39y1w4)
+  :area: crates/ah-history-adapters/src/exports/telegram.rs, src/exports/whatsapp.rs
+  :kind: defect
+  :severity: medium
+  :spec: specs/Sensitive-Data-Sources.md § "History adapters as implemented (SDS9)"
+  :source: review of the history-adapters hardening (claude/history-adapters-hardening-39y1w4); predates it
+  :END:
+
+* Observed
+
+  Each message that names an attachment has the file read anew: Telegram
+  for every message whose =file= names it
+  (=src/exports/telegram.rs:193-201=), WhatsApp for every line that says
+  it is attached (=src/exports/whatsapp.rs:285-298=). Nothing remembers a
+  file already read, and nothing bounds what a parse reads or keeps of
+  attachments in all. Telegram also adds the file to the export's file
+  list once per message (line 198).
+
+  Since the hardening a text attachment is read only up to its first MiB
+  and keeps at most 64 KiB of text, but that holds per message. A
+  =result.json= or chat file within the 512 MiB bound can name one text
+  file millions of times: each reference reads its MiB and keeps its text,
+  and the parse holds the whole export in memory
+  (=src/exports/mod.rs:369=), so a hostile export makes the daemon read
+  terabytes and hold far more text than it can. Read from the code, not
+  reproduced.
+
+* Expected
+
+  SDS9 bounds hostile input ("**Bounds on hostile input.**" in the same
+  section): a parse's work and memory should be bounded by the export, not
+  multiplied by its references.
+
+* Suggested direction
+
+  - A per-export cache: read and extract each attachment file once per
+    parse, keyed by its resolved path, and share the text among the
+    messages that name it (an =Arc<str>=), recording the file once.
+  - A total cap per export on the attachment bytes read and the attachment
+    text kept; past it an attachment keeps its name and type only, as a
+    binary one does.
+
+* Related
+
+  - =issues/2026-12-13-the-history-export-entry-bound-refuses-a-large-slack-export-as-a-whole.org=
+    (Telegram's attachments are not counted toward the entry bound).

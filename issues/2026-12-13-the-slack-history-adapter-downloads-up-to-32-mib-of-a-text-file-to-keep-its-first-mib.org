@@ -1,0 +1,41 @@
+#+TITLE: The Slack history adapter downloads up to 32 MiB of a text file to keep its first MiB
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-13
+  :observed_in: agent-harbor @ eae9652e14eb (branch claude/history-adapters-hardening-39y1w4)
+  :area: crates/ah-history-adapters/src/slack.rs (file_text), src/http.rs (get_url, read_bounded)
+  :kind: divergence
+  :severity: low
+  :spec: specs/Sensitive-Data-Sources.md § "History adapters as implemented (SDS9)"
+  :source: review of the history-adapters hardening (claude/history-adapters-hardening-39y1w4); predates it
+  :END:
+
+* Observed
+
+  =SlackApi::file_text= downloads a text file through =get_url=
+  (=src/slack.rs:451=), whose body is read up to the client's
+  =DEFAULT_MAX_BODY=, 32 MiB (=src/http.rs:42=), and only then cut to its
+  first MiB (=src/slack.rs:452=). A text file of up to 32 MiB is
+  downloaded whole to keep 1 MiB of it; a larger one is refused when its
+  body passes 32 MiB ("a response is larger than ..."), and the page then
+  keeps the file's name without any of its text (=src/slack.rs:682-697=).
+
+* Expected
+
+  SDS9, "**Extraction quality.**": attachment text is read "at most 1 MiB
+  read and 64 KiB kept", and "The 1 MiB bounds the read whatever the
+  attachment's size: a larger text attachment is not refused, its first
+  MiB is read and nothing past it" (the sentence added on 2026-12-13).
+  The export readers and the Apple Messages adapter follow it since the
+  hardening; the Slack adapter does not.
+
+* Suggested direction
+
+  The same 1 MiB read rule: read a file's body only up to
+  =MAX_ATTACHMENT_BYTES= and stop (a prefix variant of =read_bounded= that
+  ends the read at the bound instead of refusing the body), and ask for no
+  more (=Range: bytes=0-1048575=; a host that ignores it still stops being
+  read at the bound). A larger file then keeps its first MiB's text
+  instead of losing it.
