@@ -10,23 +10,12 @@ use std::os::fd::RawFd;
 
 use super::error::PidFdError;
 
-/// System call number for `pidfd_send_signal()` on x86_64 Linux.
-///
-/// Reference: <https://github.com/torvalds/linux/blob/master/arch/x86/entry/syscalls/syscall_64.tbl>
-#[cfg(target_arch = "x86_64")]
-const SYS_PIDFD_SEND_SIGNAL: libc::c_long = 424;
-
-/// System call number for `pidfd_send_signal()` on aarch64 Linux.
-///
-/// Reference: <https://github.com/torvalds/linux/blob/master/include/uapi/asm-generic/unistd.h>
-#[cfg(target_arch = "aarch64")]
-const SYS_PIDFD_SEND_SIGNAL: libc::c_long = 424;
-
-/// System call number for `pidfd_send_signal()` on other architectures.
-///
-/// Most architectures use the same syscall number from the generic table.
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-const SYS_PIDFD_SEND_SIGNAL: libc::c_long = 424;
+/// System call number for `pidfd_send_signal()`: `libc`'s, which is right
+/// for each architecture. It is 424 in the generic table
+/// (<https://github.com/torvalds/linux/blob/master/include/uapi/asm-generic/unistd.h>)
+/// and on x86_64, but not everywhere: mips numbers it 4424, 5424 or 6424 by
+/// ABI, and alpha 534.
+const SYS_PIDFD_SEND_SIGNAL: libc::c_long = libc::SYS_pidfd_send_signal;
 
 /// Send a signal to a process via its pidfd.
 ///
