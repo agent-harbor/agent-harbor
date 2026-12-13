@@ -94,16 +94,43 @@ export function checkPoTree(options: CheckOptions): Finding[] {
     }
   };
 
-  const englishFiles = existsSync(join(options.tree, 'en'))
-    ? readdirSync(join(options.tree, 'en')).filter(f => f.endsWith('.po'))
-    : [];
+  // English is two files per namespace: the typed IDs of en/<namespace>.po
+  // and the literals extraction writes to templates/<namespace>.pot
+  // (fleet-review-2, part 4e M3: with en/*.po alone, every literal a locale
+  // translates was "a message English does not have").
+  const listed = (dir: string, extension: string) =>
+    existsSync(join(options.tree, dir))
+      ? readdirSync(join(options.tree, dir))
+          .filter(f => f.endsWith(extension))
+          .map(f => f.slice(0, -extension.length))
+      : [];
+  const englishNamespaces = [
+    ...new Set([...listed('en', '.po'), ...listed('templates', '.pot')]),
+  ].sort();
+  const englishFiles = englishNamespaces.map(namespace => `${namespace}.po`);
   const english = new Map<string, Map<string, { entry: PoEntry; vars: Set<string> }>>();
-  for (const file of englishFiles) {
-    const namespace = file.slice(0, -3);
+  for (const namespace of englishNamespaces) {
+    const file = `${namespace}.po`;
     const path = join(options.tree, 'en', file);
     const messages = new Map<string, { entry: PoEntry; vars: Set<string> }>();
     const texts = new Map<string, string>();
-    for (const entry of read('en', file) ?? []) {
+    const typedIds = existsSync(path) ? (read('en', file) ?? []) : [];
+    const template = existsSync(join(options.tree, 'templates', `${namespace}.pot`))
+      ? (read('templates', `${namespace}.pot`) ?? [])
+      : [];
+    // The template repeats en's typed IDs, so those are taken from en, their
+    // source; a literal with an explicit id (also an `id:` context) exists only
+    // in the template and stays (fleet-review-2, review-l10n-ah-extract-fixes).
+    const enIds = new Set(typedIds.map(catalogId));
+    const templatePath = join(options.tree, 'templates', `${namespace}.pot`);
+    const sources = [
+      ...typedIds.map(entry => ({ entry, path })),
+      ...template
+        .filter(entry => !enIds.has(catalogId(entry)))
+        .map(entry => ({ entry, path: templatePath })),
+    ];
+    // Each finding names the file the message comes from.
+    for (const { entry, path } of sources) {
       if (entry.ctx?.startsWith('id:') && !entry.ctx.slice(3).startsWith(`${namespace}-`)) {
         report(1, path, `typed ID ${entry.ctx.slice(3)} does not start with ${namespace}-`);
       }

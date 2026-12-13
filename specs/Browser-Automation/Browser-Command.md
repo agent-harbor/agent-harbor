@@ -988,10 +988,60 @@ in this order, and the first check that fails sends the page to the person
    reservation first (on SQLite that takes the write lock before the spend is
    read; on PostgreSQL an advisory lock per organization, provider, currency
    and month serializes it), checks the suspension and each cap, and adds the
-   reservation to the organization's row and the user's. The daemons of an
-   organization share the ledger by sharing that database. A helper the
+   reservation to the organization's row and the user's. A helper the
    daemon gave no ledger URL, or one whose call fails, refuses
    `cap_unavailable` and calls no provider.
+
+   **Where the organization's ledger is.** Those tables are the ledger only
+   of the servers that use that database: one daemon, or the replicas of
+   one hub. A workstation daemon has a database of its own, so it is not
+   how the daemons of an organization on several machines share a ledger.
+   What each of them holds (2026-12-13):
+   - A session started on a workstation daemon, its capability grants
+     (`capability_grant` rows of `login_requests`) and that daemon's copy of
+     the organization's configuration layer (`Scope::DbOrg` fragments) are
+     in that daemon's database only; no grant or organization fragment is
+     synchronized with a hub. The hub the daemon catalogs receives a mirror
+     of the session (`PUT /api/v1/sessions/{id}/direct`, a `direct_sessions`
+     row naming the origin device, `X-AH-Device-Id`, and the user the
+     daemon's credential authenticates), not its grants.
+   - A session a hub places on a fleet executor has its row on the hub,
+     none on the executor's daemon, so that daemon's browser host does not
+     serve it; solving a captcha for such a session is not supported.
+   - No single configuration key names "the organization's server": each
+     feature names a `[servers.<name>]` entry of its own (`remote-server`,
+     the control plane the daemon enrolls with;
+     `credentials.account-limits.sync-server`, the hub that collects account
+     limits).
+
+   **The organization's server ledger** ([AQ13](../../milestones/2026-11-12-Agent-Driven-Acquisition-Gaps.milestones.org)).
+   A daemon whose organization keeps its ledger on another server
+   (`captcha-solver.ledger-server`, a `[servers.<name>]` entry;
+   [Configuration.md § `[captcha-solver]`](../Configuration.md#captcha-solver-section))
+   answers its helper's reservation this way:
+   1. It checks the session's grant itself, in its own database (step 4):
+      grants stay on the daemon that holds the session.
+   2. It forwards the reservation to that server, `POST
+/api/v1/captcha-ledger/reservations` with `{ sessionId, site,
+attemptId, userOwnCapMinor? }`, authenticated with its own credential
+      for that catalog entry and its device id (`X-AH-Device-Id`).
+   3. That server reserves only for a session whose mirror it holds from
+      that device (the `direct_sessions` row the daemon's session mirror
+      wrote); a session it does not mirror, or mirrors from another device,
+      is refused. It counts the reservation under the user that mirror
+      records, reads the provider, its suspension, the organization's cap
+      and the per-member cap from its own organization layer, takes
+      `userOwnCapMinor` as the user's own cap (which can only lower the
+      user's cap), and reserves in one transaction on its ledger.
+   4. The settlement is forwarded the same way (`POST
+/api/v1/captcha-ledger/settlements` with `{ sessionId, reservationId,
+costMinor?, attemptId }`); that server settles only a reservation it
+      made for that device's mirrored session, once.
+
+   A daemon that cannot reach that server, or gets no answer it can read,
+   refuses `cap_unavailable` and never reserves in its own tables. A user's
+   layer cannot unset or redirect a `ledger-server` the organization's layer
+   names.
 
 **What goes to the provider is the page's.** The Electron host, not the
 script, gives the page URL (the top-level page's). A token captcha's

@@ -2581,6 +2581,10 @@ pub struct AppState {
     /// that runs the answered ones (`crate::voice_engine`).
     pub voice_rings: Arc<crate::voice_engine::VoiceCalls>,
 
+    /// Waiting voice endpoint pairings and the signed requests' replay
+    /// window (`crate::voice_endpoints`); the registry itself is in `db`.
+    pub voice_endpoints: Arc<crate::voice_endpoints::VoiceEndpoints>,
+
     /// Bounded store for manager thinking assistants spawned by live calls.
     pub manager_thinking_assistants: Arc<ManagerThinkingAssistantStore>,
 
