@@ -40,8 +40,8 @@ pub fn model_class(model: &str) -> Option<&'static str> {
         Some("sol")
     } else if model.contains("gemini") && model.contains("pro") {
         Some("gemini-pro")
-    } else if model.contains("grok-build") {
-        Some("grok-build")
+    } else if model.contains(identifiers::GROK_BUILD) {
+        Some(identifiers::GROK_BUILD)
     } else {
         None
     }

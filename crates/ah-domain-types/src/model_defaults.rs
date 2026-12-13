@@ -473,11 +473,8 @@ mod tests {
                                 "ah-llm-cost/src/plan_priors.rs",
                                 "claude-pro" | "claude-max" | "claude-ultra"
                             )
-                            // `model_class`'s class keys, which it also matches model ids by.
-                            | (
-                                "ah-llm-cost/src/plan_worth.rs",
-                                "gemini-pro" | "grok-build"
-                            )
+                            // `model_class`'s Gemini Pro class key, not a catalogued model id.
+                            | ("ah-llm-cost/src/plan_worth.rs", "gemini-pro")
                     );
                     // Executable, protocol capability, credential-kind and
                     // archive names share provider prefixes but are not models.
