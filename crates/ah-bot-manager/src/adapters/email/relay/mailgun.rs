@@ -924,4 +924,43 @@ mod tests_unit {
         parts.insert("body-plain".to_string(), "body".to_string());
         assert!(parse_mailgun_form(&parts).is_err());
     }
+
+    /// A new cache is empty, and a verified request leaves its token in it:
+    /// `is_empty` and `len` report what the cache holds.
+    ///
+    /// Falsifying mutation: `MailgunReplayCache::is_empty` returning `true`.
+    #[test]
+    fn mailgun_replay_cache_is_empty_until_a_token_is_consumed() {
+        let cache = MailgunReplayCache::new();
+        assert!(cache.is_empty());
+        assert_eq!(cache.len(), 0);
+        let now: i64 = 1717584000;
+        consume(&cache, now, "token-1", b"body-mime=x", now).expect("a fresh token");
+        assert!(!cache.is_empty(), "the consumed token is held");
+        assert_eq!(cache.len(), 1);
+    }
+
+    /// The cache's `Debug` reports how full it is — the per-scope bound, the
+    /// scopes charged and the live tokens — and never a token, which a reader
+    /// of the log could replay within its window.
+    ///
+    /// Falsifying mutation: the `Debug` implementation of `MailgunReplayCache`
+    /// writing nothing.
+    #[test]
+    fn mailgun_replay_cache_debug_reports_its_size_but_no_token() {
+        let cache = MailgunReplayCache::with_capacity_per_scope(7);
+        let now: i64 = 1717584000;
+        consume(&cache, now, "secret-token-1", b"b", now).expect("a fresh token");
+        consume(&cache, now, "secret-token-2", b"b", now).expect("a fresh token");
+        let debug = format!("{cache:?}");
+        for field in [
+            "MailgunReplayCache",
+            "capacity_per_scope: 7",
+            "scopes: 1",
+            "len: 2",
+        ] {
+            assert!(debug.contains(field), "{field} in {debug}");
+        }
+        assert!(!debug.contains("secret-token"), "{debug}");
+    }
 }

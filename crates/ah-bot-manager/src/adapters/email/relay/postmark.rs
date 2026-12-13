@@ -413,4 +413,56 @@ mod tests_unit {
         });
         assert!(parse_postmark_json(&payload).is_err());
     }
+
+    /// Configured credentials expose their Basic user, and their `Debug`
+    /// shows that user while redacting the password (`PostmarkCredentials`
+    /// documentation).
+    ///
+    /// Falsifying mutations: `PostmarkCredentials::user` returning `""` or
+    /// `"xyzzy"`; the `Debug` implementation of `PostmarkCredentials` writing
+    /// nothing.
+    #[test]
+    fn postmark_credentials_show_the_user_and_redact_the_password() {
+        let creds = PostmarkCredentials::new("ah-user", "ah-pass-0123456789").expect("usable");
+        assert_eq!(creds.user(), "ah-user");
+        let debug = format!("{creds:?}");
+        assert!(
+            debug.contains("PostmarkCredentials") && debug.contains("ah-user"),
+            "Debug names the user: {debug}"
+        );
+        assert!(debug.contains("<redacted>"), "{debug}");
+        assert!(!debug.contains("0123456789"), "{debug}");
+    }
+
+    /// Presented credentials of the configured lengths that differ from the
+    /// configured ones in a single character are refused, in the user as in
+    /// the password: the comparison covers every byte, not only the length.
+    ///
+    /// Falsifying mutation: `constant_time_eq` (postmark.rs) accumulating the
+    /// differences with `&=` instead of `|=` — any user and password of the
+    /// configured lengths are accepted.
+    #[test]
+    fn postmark_auth_refuses_credentials_that_differ_only_in_content() {
+        let basic = |s: &str| {
+            format!(
+                "Basic {}",
+                base64::engine::general_purpose::STANDARD.encode(s)
+            )
+        };
+        let creds = PostmarkCredentials::new("ah-user", "ah-pass-0123456789").expect("usable");
+        assert!(creds.verify(&basic("ah-user:ah-pass-0123456789")).is_ok());
+        for presented in [
+            "ah-user:ah-pass-0123456788",
+            "ah-usex:ah-pass-0123456789",
+            "xxxxxxx:xxxxxxxxxxxxxxxxxx",
+        ] {
+            assert!(
+                matches!(
+                    creds.verify(&basic(presented)),
+                    Err(RelayParseError::SignatureFailed(_))
+                ),
+                "{presented}"
+            );
+        }
+    }
 }

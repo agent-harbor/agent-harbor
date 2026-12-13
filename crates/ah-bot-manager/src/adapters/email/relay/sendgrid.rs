@@ -329,4 +329,86 @@ mod tests_unit {
         parts.insert("text".to_string(), "body".to_string());
         assert!(parse_sendgrid_form(&parts).is_err());
     }
+
+    /// The signature is the lowercase hex HMAC-SHA256, keyed with the signing
+    /// secret, of the timestamp header's value followed by the raw body, with
+    /// nothing between them. Checked against digests computed by an independent
+    /// implementation (Python's `hmac` module; the first is the well-known
+    /// HMAC-SHA256 example keyed with `"key"`), so a signer and a verifier that
+    /// agree only with each other cannot pass. Whitespace around the header
+    /// value is ignored.
+    ///
+    /// Falsifying mutations: `hex_encode` (sendgrid.rs) returning `""` or
+    /// `"xyzzy"` — `compute_signature` and `verify` still agree with each
+    /// other, but not with the provider.
+    #[test]
+    fn sendgrid_signature_is_the_hex_hmac_sha256_of_timestamp_then_body() {
+        const FOX: &str = "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8";
+        let fox = b"The quick brown fox jumps over the lazy dog";
+        assert_eq!(SendgridVerifier::compute_signature(b"key", "", fox), FOX);
+        assert_eq!(
+            SendgridVerifier::compute_signature(
+                b"key",
+                "The quick brown fox ",
+                b"jumps over the lazy dog"
+            ),
+            FOX,
+            "the timestamp is hashed first, then the body"
+        );
+        assert!(SendgridVerifier::verify(b"key", "", fox, FOX).is_ok());
+
+        let secret = b"sendgrid-signing-key-0123";
+        let body = br#"{"email":"raw"}"#;
+        let expected = "9d49b5f8ae0a402ec9b8d34853cb4179638f1def4d83638f4e3f93a507709151";
+        assert_eq!(
+            SendgridVerifier::compute_signature(secret, "1717584000", body),
+            expected
+        );
+        assert!(SendgridVerifier::verify(secret, "1717584000", body, expected).is_ok());
+        assert!(
+            SendgridVerifier::verify(secret, "1717584000", body, &format!(" {expected}\r\n"))
+                .is_ok(),
+            "whitespace around the header value is ignored"
+        );
+    }
+
+    /// A signature of the right length is refused when any one of its
+    /// characters differs from the expected one, and so is the signature of
+    /// another body or another timestamp: the comparison covers every byte,
+    /// not only the length.
+    ///
+    /// Falsifying mutation: `constant_time_eq` (sendgrid.rs) accumulating the
+    /// differences with `&=` instead of `|=` — every 64-character signature
+    /// verifies.
+    #[test]
+    fn sendgrid_verify_refuses_a_forged_signature_of_the_right_length() {
+        let secret = b"sendgrid-signing-key-0123";
+        let ts = "1717584000";
+        let body = b"the body bytes";
+        let good = SendgridVerifier::compute_signature(secret, ts, body);
+        assert!(SendgridVerifier::verify(secret, ts, body, &good).is_ok());
+        for index in [0, good.len() / 2, good.len() - 1] {
+            let mut forged = good.clone().into_bytes();
+            forged[index] = if forged[index] == b'0' { b'1' } else { b'0' };
+            let forged = String::from_utf8(forged).expect("hex");
+            assert!(
+                matches!(
+                    SendgridVerifier::verify(secret, ts, body, &forged),
+                    Err(RelayParseError::SignatureFailed(_))
+                ),
+                "one character changed at {index}: {forged}"
+            );
+        }
+        for forged in [
+            SendgridVerifier::compute_signature(secret, ts, b"another body"),
+            SendgridVerifier::compute_signature(secret, "1717584001", body),
+            SendgridVerifier::compute_signature(b"another-signing-key-01", ts, body),
+            "0".repeat(64),
+        ] {
+            assert!(
+                SendgridVerifier::verify(secret, ts, body, &forged).is_err(),
+                "{forged}"
+            );
+        }
+    }
 }
