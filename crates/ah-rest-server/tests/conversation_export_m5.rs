@@ -136,6 +136,9 @@ async fn spawn_export_server(
         inbox: Default::default(),
         voice_always_on: Arc::new(ah_rest_server::state::VoiceAlwaysOnStore::new()),
         voice_calls: Arc::new(ah_rest_server::state::VoiceCallStore::new()),
+        voice_endpoints: std::sync::Arc::new(
+            ah_rest_server::voice_endpoints::VoiceEndpoints::default(),
+        ),
         voice_rings: ah_rest_server::voice_engine::VoiceCalls::new(
             &ah_rest_server::config::VoiceCallServerConfig::default(),
         ),
