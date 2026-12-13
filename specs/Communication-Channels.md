@@ -512,7 +512,10 @@ the author.
   signatures than are evaluated. Such a message is delivered with disposition
   `quarantine` instead. Every other unauthenticated message is delivered
   marked unauthenticated, with the policy's disposition (`quarantine` / none);
-  handlers that act on mail refuse unauthenticated messages.
+  handlers that act on mail refuse unauthenticated messages. A `pct=` below
+  100 applies the policy to that share of failing messages and the next-lower
+  policy (reject → quarantine, quarantine → none) to the rest (RFC 7489
+  §6.6.4); sampling never authenticates a message.
 - A transient DNS failure while fetching an aligned signature's key, with no
   aligned signature passing, is `503` so the adapter retries. A key record
   that cannot be used (including the empty `p=` of a revoked key) is a
