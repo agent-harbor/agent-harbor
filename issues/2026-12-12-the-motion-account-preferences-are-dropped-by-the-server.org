@@ -3,6 +3,7 @@
 * Issue
   :PROPERTIES:
   :status: resolved
+  :resolved: 2026-12-13
   :recorded: 2026-12-12
   :observed_in: agent-harbor @ l10n-ah/webui 43b9afa24c (agents df0beba73b)
   :area: webui/app/src/lib/account-preference-sync.ts (ACCOUNT_UI_PREFERENCE_FIELDS), crates/ah-rest-api-contract/src/types.rs (UserPreferences), crates/ah-rest-server/src/handlers/user.rs (merge_preferences)
@@ -25,8 +26,10 @@
 * Fix
 
   =motion= ("system", "on", "off") and =motion_speed= ("slow", "normal",
-  "fast") are =UserPreferences= fields, merged like =theme=; a =PUT= with any
-  other value is refused with =400= and changes nothing. The REST client
+  "fast") are =UserPreferences= fields, merged like =theme= and, like it,
+  stored as opaque tokens: a value a newer release adds needs no server
+  change, and a =PUT= with a value that is not 1–64 characters of
+  =[a-z0-9-]= is refused with =400= and changes nothing. The REST client
   types, =public-repo/api/openapi.json= and =specs/REST-Service/API.md= § User
   Preferences follow. Test:
   =motion_preferences_are_stored_merged_and_validated= in

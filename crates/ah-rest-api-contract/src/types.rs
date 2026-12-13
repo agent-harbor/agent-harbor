@@ -19507,12 +19507,12 @@ pub struct UserPreferences {
     /// Theme preference (e.g. "light", "dark", "system").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub theme: Option<String>,
-    /// The WebUI's motion setting (`ui.motion`): "system", "on" or "off".
-    /// A `PUT` with any other value is refused.
+    /// The WebUI's motion setting (`ui.motion`): "system", "on" or "off";
+    /// stored as an opaque token (1-64 characters of `[a-z0-9-]`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub motion: Option<String>,
     /// The WebUI's motion speed (`ui.motionSpeed`): "slow", "normal" or
-    /// "fast". A `PUT` with any other value is refused.
+    /// "fast"; stored as an opaque token (1-64 characters of `[a-z0-9-]`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub motion_speed: Option<String>,
     /// Preferred IDE for local `agent-harbor://task/...` Open IDE actions.

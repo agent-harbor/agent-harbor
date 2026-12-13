@@ -288,25 +288,27 @@ pub(crate) fn default_set_allows_feedback(preferences: &UserPreferences) -> bool
     set.iter().any(|name| name == "feedback" || name == "all")
 }
 
-/// The values the WebUI's motion settings take (webui/shared/src/lib/motion-setting.ts).
-const MOTION_SETTINGS: [&str; 3] = ["system", "on", "off"];
-const MOTION_SPEEDS: [&str; 3] = ["slow", "normal", "fast"];
+/// Whether `value` is a preference token: 1–64 characters of `[a-z0-9-]`
+/// (specs/REST-Service/API.md § User Preferences).
+fn is_preference_token(value: &str) -> bool {
+    (1..=64).contains(&value.len())
+        && value.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
 
-/// Refuses a `PUT` whose fields hold values the clients cannot read back, so a
-/// stored preference is always one a client understands.
+/// Refuses a `PUT` whose `motion` or `motion_speed` is not a preference
+/// token. The values themselves are opaque, as `theme`'s are: a value a newer
+/// client adds is stored, and clients treat one they do not know as unset.
 fn validate_preferences(incoming: &UserPreferences) -> Result<(), ServerError> {
-    if let Some(motion) = &incoming.motion {
-        if !MOTION_SETTINGS.contains(&motion.as_str()) {
-            return Err(ServerError::BadRequest(format!(
-                "motion must be one of {MOTION_SETTINGS:?}, not {motion:?}"
-            )));
-        }
-    }
-    if let Some(speed) = &incoming.motion_speed {
-        if !MOTION_SPEEDS.contains(&speed.as_str()) {
-            return Err(ServerError::BadRequest(format!(
-                "motion_speed must be one of {MOTION_SPEEDS:?}, not {speed:?}"
-            )));
+    for (field, value) in [
+        ("motion", &incoming.motion),
+        ("motion_speed", &incoming.motion_speed),
+    ] {
+        if let Some(value) = value {
+            if !is_preference_token(value) {
+                return Err(ServerError::BadRequest(format!(
+                    "{field} must be 1-64 characters of [a-z0-9-], not {value:?}"
+                )));
+            }
         }
     }
     Ok(())
