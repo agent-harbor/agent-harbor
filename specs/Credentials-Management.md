@@ -88,7 +88,7 @@ Agent Harbor rewrites `accounts.toml` whenever the registry changes (`add`, `rem
 [[accounts]]
 name = "work"
 agent = "codex"
-aliases = ["john.doe@company.com"]
+aliases = ["john-codex"]
 encrypted = false  # Default: false, can be set to true for sensitive accounts
 created = "2025-01-15T10:30:00Z"
 last_used = "2025-01-20T14:22:00Z"
@@ -97,7 +97,7 @@ status = "active"
 [[accounts]]
 name = "work"
 agent = "claude"
-aliases = ["john.doe@company.com"]
+aliases = ["john-claude"]
 encrypted = false
 created = "2025-01-10T09:15:00Z"
 last_used = "2025-01-19T16:45:00Z"
@@ -106,7 +106,7 @@ status = "active"
 [[accounts]]
 name = "blocksense"
 agent = "codex"
-aliases = ["dev@blocksense.io"]
+aliases = ["blocksense-dev"]
 encrypted = false
 created = "2025-01-12T11:20:00Z"
 last_used = "2025-01-18T13:10:00Z"
@@ -122,7 +122,7 @@ last_used = "2025-01-18T13:10:00Z"
 status = "active"
 ```
 
-**Note**: Aliases must be globally unique across all accounts (unlike names which can be shared across agents). This prevents ambiguity when looking up accounts by alias.
+**Note**: Aliases must be globally unique across all accounts (unlike names which can be shared across agents). This prevents ambiguity when looking up accounts by alias. So the two `work` accounts above carry different aliases, and no alias is another account's name. An alias follows the account-name rules (letters, digits, and single `-` or `_` between them), so an email address is not an alias.
 
 ### Credential Encryption (Optional)
 
