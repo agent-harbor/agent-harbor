@@ -21,9 +21,9 @@
 //! **Bounds.** No file larger than [`MAX_EXPORT_FILE_BYTES`] is read, and an
 //! export of more than [`MAX_EXPORT_FILES`] files (in all its directories
 //! together, [`ExportWalk`]) is refused, so a planted or runaway directory
-//! cannot exhaust the daemon. An attachment is read only
-//! when its name or type says it is text, and then only its first
-//! [`MAX_ATTACHMENT_BYTES`] ([`read_export_attachment`]).
+//! cannot exhaust the daemon. An attachment is read only when its name or
+//! type says it is text, and then only its first [`MAX_ATTACHMENT_BYTES`]
+//! ([`read_export_attachment`]).
 
 pub mod discord;
 pub mod slack;

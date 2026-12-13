@@ -24,7 +24,11 @@ use ah_history_adapters::apple_messages::{
     AppleMessagesAdapter, HelperCommand, StorePage, read_store_page,
 };
 use ah_local_db::history::{HistoryAdapter as _, sync_adapter};
-use support::{StoreFixture, find, meter, partition, sparse, transcripts};
+use support::{StoreFixture, find, meter, partition, transcripts};
+// The test that reads a 600 MiB attachment needs a sparse file, which
+// `set_len` makes on the Unix file systems; NTFS would reserve its size.
+#[cfg(unix)]
+use support::sparse;
 
 /// Every allocation of this binary is counted per thread, so a test can read
 /// what a synchronous read held ([`meter::measure`]).
@@ -252,6 +256,7 @@ async fn the_daemon_runs_the_reader_as_a_helper() {
 /// `Attachments` gives the text of its start, and the rest of it is never
 /// read (Linux) nor held. The file is sparse, so the test writes almost
 /// nothing.
+#[cfg(unix)]
 #[test]
 fn a_huge_attachment_is_read_only_up_to_its_bound() {
     let dir = tempfile::tempdir().expect("tempdir");

@@ -21,13 +21,18 @@ use ah_history_adapters::exports::telegram::TelegramExport;
 use ah_history_adapters::exports::whatsapp::WhatsappExport;
 use ah_history_adapters::exports::{ExportAdapter, ExportParser};
 use ah_local_db::history::{HistoryAdapter as _, HistoryStore as _, sync_adapter};
-use support::{StoreFixture, every_source, find, meter, partition, sparse, transcripts};
+use support::{StoreFixture, every_source, find, meter, partition, transcripts};
+// The tests that read hundreds of MiB need sparse files, which `set_len`
+// makes on the Unix file systems; NTFS would reserve the whole size.
+#[cfg(unix)]
+use support::sparse;
 
 /// Every allocation of this binary is counted per thread, so a test can read
 /// what a synchronous parse held ([`meter::measure`]).
 #[global_allocator]
 static METER: meter::Meter = meter::Meter;
 
+#[cfg(unix)]
 const MIB: u64 = 1024 * 1024;
 
 fn account(platform: &str) -> ah_local_db::history::SyncAccount {
@@ -447,6 +452,7 @@ async fn a_directory_link_out_of_an_export_is_not_followed() {
 /// in `dir`: two text files whose start is text and the rest a hole (600 MiB,
 /// above the 512 MiB bound of an export's own files, and 500 MiB, below it),
 /// and a 500 MiB video.
+#[cfg(unix)]
 fn huge_attachments(dir: &Path) {
     sparse(
         &dir.join("log-600m.txt"),
@@ -468,6 +474,7 @@ fn huge_attachments(dir: &Path) {
 /// What a parse of the [`huge_attachments`] must come to: the text of each
 /// text file's start, nothing of the video, and no more read (Linux) or
 /// held than the two text files' first MiB and change.
+#[cfg(unix)]
 fn check_huge_attachments(
     platform: &str,
     (export, read, held): (
@@ -518,6 +525,7 @@ fn check_huge_attachments(
 /// MiB video is not read at all, in a Telegram and a WhatsApp export. The
 /// bytes read (Linux) and the memory the parse held stay within a few MiB.
 /// The files are sparse, so the test writes almost nothing.
+#[cfg(unix)]
 #[test]
 fn a_huge_attachment_is_read_only_up_to_its_bound() {
     let telegram = tempfile::tempdir().expect("telegram");
