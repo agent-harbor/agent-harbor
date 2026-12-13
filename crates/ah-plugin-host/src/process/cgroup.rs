@@ -308,4 +308,104 @@ mod tests {
             Ok(())
         });
     }
+
+    /// The owner's failover kill writes `1` to the cgroup's `cgroup.kill` (the
+    /// kernel then kills every member), and a cgroup without that file (a
+    /// kernel before 5.14) is an error the caller sees, never a silent
+    /// success; removing a cgroup that is already gone succeeds (the owner's
+    /// two failover paths may race to remove it). On an ordinary directory
+    /// shaped like a cgroup, which the code treats alike.
+    #[test]
+    fn kill_writes_cgroup_kill_and_removing_a_gone_cgroup_succeeds() {
+        logged(
+            "kill_writes_cgroup_kill_and_removing_a_gone_cgroup_succeeds",
+            |log| {
+                let parent = tempfile::tempdir().map_err(|e| e.to_string())?;
+                let path = parent.path().join("shaped");
+                std::fs::create_dir(&path).map_err(|e| e.to_string())?;
+                let switch = path.join("cgroup.kill");
+                std::fs::write(&switch, b"").map_err(|e| e.to_string())?;
+                let shaped = CgroupDir { path: path.clone() };
+                let killed = shaped.kill();
+                let written = std::fs::read(&switch).map_err(|e| e.to_string())?;
+                log.line(format!(
+                    "kill: {killed:?}; cgroup.kill holds {:?}",
+                    String::from_utf8_lossy(&written)
+                ));
+                ensure!(
+                    log,
+                    killed.is_ok() && written == b"1",
+                    "the kill did not write 1 to cgroup.kill: {killed:?}, {written:?}"
+                );
+                std::fs::remove_file(&switch).map_err(|e| e.to_string())?;
+                let without = shaped.kill();
+                log.line(format!("kill without cgroup.kill: {without:?}"));
+                ensure!(
+                    log,
+                    without.is_err(),
+                    "a kill without cgroup.kill was reported done"
+                );
+                let removed = shaped.remove();
+                let again = shaped.remove();
+                log.line(format!("remove: {removed:?}; once more: {again:?}"));
+                ensure!(
+                    log,
+                    removed.is_ok() && !path.exists(),
+                    "an empty cgroup was not removed: {removed:?}"
+                );
+                ensure!(
+                    log,
+                    again.is_ok(),
+                    "removing a cgroup that is already gone failed: {again:?}"
+                );
+                Ok(())
+            },
+        );
+    }
+
+    /// Set (to `child`) in the child process of
+    /// [`no_cgroup_is_created_once_joins_were_refused`].
+    const REFUSED_ROLE: &str = "AHPH_CGROUP_REFUSED_ROLE";
+
+    /// Once a join was refused (`disable`), the owner creates no other cgroup:
+    /// `create` refuses at once with `PermissionDenied`, so later launches go
+    /// straight to process-tree containment instead of forking twice. Run in a
+    /// child process of this binary, because the refusal is process-wide.
+    #[test]
+    fn no_cgroup_is_created_once_joins_were_refused() {
+        let name = "no_cgroup_is_created_once_joins_were_refused";
+        logged(name, |log| {
+            if std::env::var(REFUSED_ROLE).as_deref() == Ok("child") {
+                disable();
+                let created = CgroupDir::create();
+                log.line(format!("create once joins were refused: {created:?}"));
+                ensure!(
+                    log,
+                    created.as_ref().err().map(io::Error::kind)
+                        == Some(io::ErrorKind::PermissionDenied),
+                    "a cgroup was created for an owner whose joins were refused: {created:?}"
+                );
+                return Ok(());
+            }
+            let (status, output) = crate::test_reaper::rerun(
+                module_path!(),
+                name,
+                &[(REFUSED_ROLE, std::ffi::OsStr::new("child"))],
+                std::time::Duration::from_secs(60),
+            )?;
+            log.line(format!("child: {status:?}\n{output}"));
+            ensure!(
+                log,
+                status.is_some_and(|status| status.success()),
+                "the child failed: {status:?}"
+            );
+            let judged = crate::test_reaper::ran_exactly_once(&output, module_path!(), name);
+            ensure!(
+                log,
+                judged.is_ok(),
+                "the re-run did not run exactly `{name}` once: {judged:?}"
+            );
+            Ok(())
+        });
+    }
 }
