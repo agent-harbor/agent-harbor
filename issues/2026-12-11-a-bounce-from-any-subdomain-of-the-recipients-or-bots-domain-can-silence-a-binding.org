@@ -1,0 +1,91 @@
+#+TITLE: A DKIM-signed bounce from the bounce mailbox of any subdomain of the recipient's or the bot's domain can mark a binding delivery-failed
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 5067a28bdc (with the email-relay security fix applied)
+  :area: crates/ah-rest-server/src/email_inbound.rs
+  :END:
+
+* Observed
+
+  =bounce_from_reporting_mta= accepts a hard bounce as proof about the
+  failed recipient when it is DKIM-signed by, and comes from the
+  =MAILER-DAEMON= or =postmaster= of, a domain that =domains_aligned= with
+  the recipient's domain or the bot's own: equal, a parent, or a **child**,
+  with no public-suffix list (any two-label domain counts as organizational).
+
+  Whoever can run DKIM-signing mail on a subdomain of the recipient's
+  domain — a delegated or tenant subdomain such as
+  =<customer>.mail-provider.example= when the recipient is
+  =alice@mail-provider.example=, or a subdomain of the bot's own domain run
+  by another team — can send a signed report naming any address in the
+  parent domain and mark that binding delivery-failed, which suppresses
+  every reply to it. The parent direction is wider than needed too: a
+  recipient at =alice@tenant.hosting.example= is spoken for by
+  =MAILER-DAEMON@hosting.example=, the shared hosting domain, which is
+  right only when that domain runs the tenant's mail.
+
+** The failed recipient can be named by the bounced message's own headers
+
+   Recorded 2026-12-11 by the final review of the email-relay
+   authentication unit; pre-existing. =parse_dsn_text=
+   (=crates/ah-bot-manager/src/adapters/email/bounce.rs=) reads the failed
+   recipient from every line of the report text: each
+   =Original-Recipient:= line overwrites the one before (the last wins),
+   and a =Final-Recipient:= or =Original-Rcpt-To:= counts until one is
+   seen. The report text (=report_text_of=, =mime.rs=) is the
+   =message/delivery-status= part **and** any =text/rfc822-headers= part,
+   in message order — and the latter is the header section of the message
+   that bounced, written by whoever sent it. So anyone can send a message
+   carrying =Original-Recipient: rfc822;alice@example.com= to an address of
+   =example.com= that does not exist; =example.com='s =MAILER-DAEMON=
+   returns a DKIM-signed report to them whose =text/rfc822-headers= part
+   repeats that line below the reporting MTA's own =Original-Recipient:=,
+   and the report, forwarded unchanged to the bot, passes the
+   bounce-mailbox proof above and marks alice's binding delivery-failed.
+
+* Expected
+
+  =specs/Communication-Channels.md= § "Inbound authentication", "Bounces"
+  says "aligned (equal, parent or child)", so the code matches the spec; the
+  spec is what is too wide. A report proves something about mail to an
+  address only when it comes from a mail system that handled that mail: the
+  recipient's own domain (or its organizational domain, by a public-suffix
+  list) or the bot's sending domain. Proposed: equal or organizational-domain
+  alignment by a public-suffix list, and no child alignment for the
+  recipient's domain.
+
+  The same section marks a binding only when the report "is proven to
+  concern mail sent to that address": a recipient named by the bounced
+  message's own header section, which its sender wrote, proves nothing about
+  where the reporting MTA failed to deliver. Only the reporting MTA's
+  per-recipient fields do.
+
+* Evidence
+
+  Inferred from the code: =domains_aligned= returns true when either domain
+  is a suffix of the other at a label boundary.
+  =email_relay_unsigned_bounce_does_not_silence_a_bound_user= covers an
+  unrelated domain (=evil.example=), not a subdomain.
+
+* Suggested direction
+
+  Resolve organizational domains with the public-suffix list (the inbound-mail
+  authenticator has the same gap, =may_share_organizational_domain=), drop
+  child alignment for the recipient's domain, and add a test with a signed
+  report from =MAILER-DAEMON@tenant.example.com= naming
+  =alice@example.com=. Review finding L4 of the email-relay security fix.
+
+  For the recipient named by the bounced message's headers: read the
+  failed recipient only from the
+  =message/delivery-status= part of an RFC 3464 report
+  ([RFC 3464 §2.3](https://www.rfc-editor.org/rfc/rfc3464#section-2.3):
+  =Original-Recipient= and =Final-Recipient= are per-recipient fields of
+  that part), or from the =message/feedback-report= part of an ARF report,
+  never from =text/rfc822-headers= or a returned =message/rfc822=; and
+  refuse a report whose status part names more than one recipient for the
+  same field rather than letting the last win. Add a test with a signed
+  report whose =text/rfc822-headers= carry an =Original-Recipient:= naming
+  a bound address.

@@ -905,6 +905,14 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///   hosts rule 5, decision 21; migration
 ///   `20261212090100_session_registration_tokens`).
 ///
+/// The voice endpoint registry (Voice-Apps.md § "Pairing and signed
+/// requests"; migration `20261213150000_voice_endpoints`), a home hub's
+/// devices: a multi-tenant server answers `404` on every voice endpoint route,
+/// so no hosted path reads or writes it:
+///
+/// * `voice_endpoints`: each paired endpoint's pinned key, name, surface and
+///   room.
+///
 /// The record of each external thread an agent conducts, with the replies it
 /// received (Communication-Channels.md EML-AREQ3; migration
 /// `20261114000100_email_correspondence`), kept by the same server and no
@@ -985,7 +993,7 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///
 /// The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same posture.
-const UNSERVED_TENANT_TABLES: [&str; 64] = [
+const UNSERVED_TENANT_TABLES: [&str; 65] = [
     "agents",
     "runtimes",
     "operations",
@@ -1037,6 +1045,7 @@ const UNSERVED_TENANT_TABLES: [&str; 64] = [
     "connector_proposal_effects",
     "session_connector_records",
     "session_registration_tokens",
+    "voice_endpoints",
     "email_threads",
     "email_thread_replies",
     "session_wait_state",
