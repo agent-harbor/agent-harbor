@@ -53,9 +53,9 @@ fails the layer's validation. There is **no `concurrency` key** (see
 | `workspace-path`, `working-copy-mode`, `starting-point`                  | strings (REST `workspace_path`, `working_copy_mode`, `fromSnapshot`)                                                | replace                         |
 | `sandbox-profile`                                                        | a [sandbox profile](Sandbox-Profiles.md) name; a revision pins its digest                                           | replace                         |
 | `sandbox`, `sudo`, `secret-shielding`                                    | the `[sandbox]`, `[sudo]`, `[secret-shielding]` tables; `sandbox.profile` is refused (use `sandbox-profile`)        | replace                         |
-| `agent` + `model`, or `agents`                                           | shorthand (`claude`, `claude@1.2`) or the REST `agents` list; exclusive                                             | replace                         |
+| `agent` + `model`, or `agents`                                           | one agent, `<software>` or `<software>@<version>` (`claude`, `claude@1.2`), or the REST `agents` list; exclusive    | replace                         |
 | `task-executor`, `extensions`                                            | REST `taskExecutor`, `extensions` objects                                                                           | replace                         |
-| `auto-answer`                                                            | REST `manager.autoAnswer` categories                                                                                | replace                         |
+| `auto-answer`                                                            | REST `manager.autoAnswer` categories (`questionAutomation`, `autoAnswerTiming` stay launch input)                   | replace                         |
 | `workspace-template`                                                     | a delegated agent's workspace template                                                                              | replace                         |
 | `capabilities`                                                           | **grant**: names from the capability vocabulary                                                                     | intersect                       |
 | `credential-refs`                                                        | **grant**: credential references (never values)                                                                     | intersect                       |
@@ -71,6 +71,16 @@ fails the layer's validation. There is **no `concurrency` key** (see
 | `max-runtime`                                                            | `<n>s`, `<n>m`, `<n>h`, `<n>d`; subsumes `timeout_secs`                                                             | narrow (shorter)                |
 | `delivery`                                                               | `{ mode = metadata-commits \| notify-only \| pr \| branch \| patch, target-branch }`; `metadata-commits` when unset | replace                         |
 | `sub-sessions`                                                           | REST `sub_session_launch` without `supervisor`                                                                      | replace                         |
+
+The `agent` shorthand selects exactly one agent: the launch's REST `agents`
+list is a single entry, `{ software, version, model }` in the flat spelling a
+configuration file uses for an `agents` entry, at version `latest` when none
+is named, with the agent's own default model when `model` is unset, and a
+count of one. `agents` is the list form and launches as written. A shorthand
+with an empty software or version, or a second `@`, or one naming software
+this build does not know, is an `invalid-value` error on `agent` when the
+launch request is rebuilt from the contract; `model` without `agent`, and
+either of them beside `agents`, is `exclusive-fields`.
 
 A field holding a REST object keeps that object's REST spelling, so an inline
 launch and a profile describe it identically; the resolver checks it against
@@ -217,7 +227,8 @@ caller-owned input (`crate::normalize`): rebuilding the request from the
 resolved contract and the input gives the original parameters.
 
 - **`CreateTaskRequest`** (REST, `ah task`, the SDK, the WebUI): every field
-  is classified (the normalizer matches every request field by name, without a `..` rest pattern). The
+  is classified (the normalizer matches every request field, and every field
+  of its `manager` block, by name, without a `..` rest pattern). The
   profile takes `budget`, `repo`, `runtime`, `workspace`, `workspace_path`,
   `working_copy_mode`, `sandbox` (its `profile` becomes `sandbox-profile`),
   `secretShielding`, `sudo`, `agents`, `delivery` (unset is the
@@ -229,7 +240,8 @@ resolved contract and the input gives the original parameters.
   carries a secret; profiles carry references), `contextFiles`,
   `taskContextFiles`, `withDesktop`, `allowDesktopSharing`, `parentSessionId`,
   `priority` (how the caller ranks the work, not how it runs;
-  [Inbox-Prioritization.md](Inbox-Prioritization.md)) and the envelope's
+  [Inbox-Prioritization.md](Inbox-Prioritization.md)), the `manager` block's
+  `questionAutomation` and `autoAnswerTiming` (below) and the envelope's
   `supervisor`. `sub_session_launch` is still refused from a
   tenant of a multi-tenant deployment (`refused-for-tenant`). An empty
   `agents` list (the request field is required) names no agent and sets no
@@ -237,7 +249,20 @@ resolved contract and the input gives the original parameters.
   request's `executionProfile` (the profile it names and its explicit
   overrides) is the launch's selection: neither a profile field nor launch
   input proper, it is carried with the input so a rebuilt request names what
-  the original named.
+  the original named. The `manager` block splits: its `autoAnswer`
+  categories are the profile's `auto-answer`, and its `questionAutomation`
+  (who answers an auto-answerable question) and `autoAnswerTiming` (when the
+  Manager evaluates a waiting item) stay with the caller, as the profile
+  schema has no key for them. The
+  rebuilt request carries both as the launch sent them, so the task, its
+  executor configuration and its sessions' stored `manager` block keep them;
+  a launch that sets neither rebuilds with neither, and the server applies
+  their defaults, `manager` and `elapsed`. A `manager` block is rebuilt when
+  the contract has `auto-answer` or the launch set either setting (with no
+  categories when the contract has none), so neither drops the other.
+  Neither setting is part of the contract or of a published revision; a
+  launch retried under its idempotency key rebuilds them from its own
+  request.
 - **Scheduled tasks**: a `task` target's payload normalizes as a
   `CreateTaskRequest`, and `timeout_secs` becomes `max-runtime`; a
   delegated-agent inbound target keeps its payload and takes its settings from
