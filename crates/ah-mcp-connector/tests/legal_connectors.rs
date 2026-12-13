@@ -50,6 +50,19 @@ const NOTION_PAGE: &str = "5c6a28f4-1d2e-4f3a-9b8c-7d6e5f4a3b21";
 const NOTION_DATABASE: &str = "0f1e2d3c-4b5a-4968-8776-5a4b3c2d1e0f";
 const DOCUSIGN_ACCOUNT: &str = "8f1c2d3e-4a5b-4c6d-8e7f-9a0b1c2d3e4f";
 
+/// The rows of `tests/fixtures/legal/notion-resume.json`.
+const ACME_ROW: &str = "2b6f0c9e-8d1a-4c3b-9e7f-1a2b3c4d5e01";
+const GLOBEX_ROW: &str = "2b6f0c9e-8d1a-4c3b-9e7f-1a2b3c4d5e02";
+const INITECH_ROW: &str = "2b6f0c9e-8d1a-4c3b-9e7f-1a2b3c4d5e03";
+
+/// Acme's `last_edited_time` in that fixture.
+const ACME_EDITED: &str = "2026-11-12T10:00:00.000Z";
+
+/// Globex's `last_edited_time` in that fixture: the newest the first poll
+/// returns, so its checkpoint. Initech is added at that instant after the
+/// first poll.
+const CHECKPOINT: &str = "2026-11-12T10:05:00.000Z";
+
 /// The Markdown `gdocs.documents.markdown` renders from the fixture document.
 const MSA_MARKDOWN: &str = "# Acme Master Services Agreement\n\n## 1. Pricing and Fees\n\n\
      Fees are a flat annual cap of {--USD 120,000--}{++USD 150,000++}.\n\n\
@@ -73,6 +86,32 @@ const CONNECTORS: [(&str, &str); 3] = [
 
 fn invalid(answer: &Value) -> bool {
     answer["error"]["code"] == -32602
+}
+
+/// The parsed JSON body of a request the proxy recorded.
+fn body_json(request: &RecordedRequest) -> Value {
+    serde_json::from_slice(&request.body)
+        .unwrap_or_else(|error| panic!("a JSON body ({error}): {request:?}"))
+}
+
+/// The rows of a `notion.databases.query` answer as a mirror keys them,
+/// `(source_id, last_edited_at)`, in answer order.
+fn row_keys(answer: &Value) -> Vec<(String, String)> {
+    answer["records"]
+        .as_array()
+        .unwrap_or_else(|| panic!("records: {answer}"))
+        .iter()
+        .map(|row| {
+            let field = |name: &str| {
+                row[name].as_str().unwrap_or_else(|| panic!("{name}: {row}")).to_string()
+            };
+            (field("source_id"), field("last_edited_at"))
+        })
+        .collect()
+}
+
+fn row_key(id: &str, edited: &str) -> (String, String) {
+    (id.to_string(), edited.to_string())
 }
 
 /// Each connector lists exactly its packaged Extension's tiers in each mode:
@@ -477,12 +516,12 @@ async fn notion_pages_mirror_to_markdown_and_database_rows_flatten() {
             format!("POST /v1/databases/{NOTION_DATABASE}/query"),
         ]
     );
-    // `edited_after` reached Notion as the inclusive `on_or_after`, at the
-    // instant normalised to UTC (§ Legal and knowledge connector handlers,
-    // "Notion mirror").
+    // `edited_after` reached Notion as the inclusive `on_or_after`
+    // (§ Legal and knowledge connector handlers, "Notion mirror"), at the
+    // instant normalised to UTC.
     let query = requests.last().expect("the database query was sent");
     assert_eq!(
-        json_body(query),
+        body_json(query),
         json!({
             "page_size": 100,
             "sorts": [{"timestamp": "last_edited_time", "direction": "ascending"}],
@@ -492,58 +531,19 @@ async fn notion_pages_mirror_to_markdown_and_database_rows_flatten() {
     );
 }
 
-/// The parsed JSON body of a request the proxy recorded.
-fn json_body(request: &RecordedRequest) -> Value {
-    serde_json::from_slice(&request.body)
-        .unwrap_or_else(|error| panic!("a JSON body ({error}): {request:?}"))
-}
-
-/// The three rows of `tests/fixtures/legal/notion-resume.json`.
-const ACME_ROW: &str = "2b6f0c9e-8d1a-4c3b-9e7f-1a2b3c4d5e01";
-const GLOBEX_ROW: &str = "2b6f0c9e-8d1a-4c3b-9e7f-1a2b3c4d5e02";
-const INITECH_ROW: &str = "2b6f0c9e-8d1a-4c3b-9e7f-1a2b3c4d5e03";
-
-/// Acme's `last_edited_time`.
-const ACME_EDITED: &str = "2026-11-12T10:00:00.000Z";
-
-/// Globex's `last_edited_time`, the newest the first poll saves, so its
-/// checkpoint; Initech is edited at the same instant after that poll.
-const CHECKPOINT: &str = "2026-11-12T10:05:00.000Z";
-
-/// The rows of a `notion.databases.query` answer as a mirror keys them,
-/// `(source_id, last_edited_at)`, in answer order.
-fn row_keys(answer: &Value) -> Vec<(String, String)> {
-    answer["records"]
-        .as_array()
-        .unwrap_or_else(|| panic!("records: {answer}"))
-        .iter()
-        .map(|row| {
-            let field = |name: &str| {
-                row[name].as_str().unwrap_or_else(|| panic!("{name}: {row}")).to_string()
-            };
-            (field("source_id"), field("last_edited_at"))
-        })
-        .collect()
-}
-
-fn row_key(id: &str, edited: &str) -> (String, String) {
-    (id.to_string(), edited.to_string())
-}
-
 /// A mirror that resumes from its checkpoint gets back every row edited at
-/// that instant, and each once (`specs/Department-SaaS-Connectors.md`
-/// § Legal and knowledge connector handlers, "Notion mirror"; the
-/// `notion-mirror` skill, "File"). The first poll saves Acme and Globex and
-/// keeps Globex's `last_edited_at` as its checkpoint; Initech is then edited
-/// at that same instant. The resumed poll passes the checkpoint as
-/// `edited_after`, which the handler sends as Notion's inclusive
-/// `on_or_after`, so Initech comes back. Globex comes back too, once, with
-/// the id and `last_edited_at` the mirror already holds, so the skill's rule
-/// (skip a row whose id and `last_edited_at` it already holds) saves every
-/// row exactly once. The connector keeps no poll state: that rule is the
-/// mirror's. The fixtures also answer the exclusive `after` the handler used
-/// to send, as Notion would (no row is edited after the checkpoint), which is
-/// how a resumed poll missed Initech.
+/// that instant, each once (`specs/Department-SaaS-Connectors.md` § Legal and
+/// knowledge connector handlers, "Notion mirror"). The first poll returns
+/// Acme and Globex, and Globex's `last_edited_at` is its checkpoint; Initech
+/// is then added at that same instant. The resumed poll passes the
+/// checkpoint as `edited_after`, which the handler sends as Notion's
+/// inclusive `on_or_after`, so Initech comes back. Globex comes back too,
+/// once, with the id and `last_edited_at` the first poll returned: the key by
+/// which the `notion-mirror` skill ("File") skips a row the mirror already
+/// holds. The connector keeps no poll state; skipping is the mirror's. The
+/// fixtures also answer the exclusive `after` the handler used to send, as
+/// Notion would (no row is edited after the checkpoint), which is how a
+/// resumed poll missed Initech.
 #[tokio::test]
 async fn a_resumed_notion_poll_returns_rows_edited_at_its_checkpoint_once() {
     let mut s = start_session(
@@ -554,8 +554,8 @@ async fn a_resumed_notion_poll_returns_rows_edited_at_its_checkpoint_once() {
     )
     .await;
 
-    // The first poll reads every row, oldest edit first, and keeps the newest
-    // `last_edited_at` among the rows it saves as its checkpoint.
+    // The first poll reads every row, oldest edit first; its checkpoint is
+    // the newest `last_edited_at` among them.
     let first = s
         .read(
             "notion.databases.query",
@@ -571,10 +571,9 @@ async fn a_resumed_notion_poll_returns_rows_edited_at_its_checkpoint_once() {
         ]
     );
     let checkpoint = saved.iter().map(|(_, edited)| edited.clone()).max().expect("saved rows");
-    assert_eq!(checkpoint, CHECKPOINT);
 
-    // Resumed from the checkpoint: the row edited at that instant since the
-    // first poll is returned, and the checkpoint's own row once.
+    // Resumed from the checkpoint: the row added at that instant since the
+    // first poll is returned, and the checkpoint's own row once, unchanged.
     let resumed = s
         .read(
             "notion.databases.query",
@@ -591,23 +590,6 @@ async fn a_resumed_notion_poll_returns_rows_edited_at_its_checkpoint_once() {
         "{resumed}"
     );
     assert_eq!(resumed["count"], 2);
-
-    // The mirror skips a row whose id and `last_edited_at` it already holds:
-    // Globex is not saved twice, and no row is missed.
-    let mut mirrored = saved.clone();
-    for row in fetched {
-        if !mirrored.contains(&row) {
-            mirrored.push(row);
-        }
-    }
-    assert_eq!(
-        mirrored,
-        [
-            row_key(ACME_ROW, ACME_EDITED),
-            row_key(GLOBEX_ROW, CHECKPOINT),
-            row_key(INITECH_ROW, CHECKPOINT),
-        ]
-    );
 
     // What reached Notion: the full query, then the inclusive filter at the
     // checkpoint, normalised to UTC.
@@ -626,7 +608,7 @@ async fn a_resumed_notion_poll_returns_rows_edited_at_its_checkpoint_once() {
     }
     let sorts = json!([{"timestamp": "last_edited_time", "direction": "ascending"}]);
     assert_eq!(
-        requests.iter().map(json_body).collect::<Vec<_>>(),
+        requests.iter().map(body_json).collect::<Vec<_>>(),
         [
             json!({"page_size": 100, "sorts": sorts}),
             json!({"page_size": 100, "sorts": sorts,
