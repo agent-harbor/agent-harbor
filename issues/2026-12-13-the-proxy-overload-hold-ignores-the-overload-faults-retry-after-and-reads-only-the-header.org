@@ -1,0 +1,81 @@
+#+TITLE: The proxy's overload hold ignores the classified overload's retry_after and reads only the Retry-After header
+
+* Issue
+  :PROPERTIES:
+  :status: filed
+  :recorded: 2026-12-13
+  :observed_in: agent-harbor @ cc20127d2fa7
+  :area: crates/llm-api-proxy/src/proxy.rs, crates/ah-credentials/src/limit_reset.rs
+  :found_by: claude/credentials-dir-mode-validation-q112ns, which made an overloaded answer's body retry_after part of the Overload classification
+  :END:
+
+* Observed
+
+  Read, not run. =ah_credentials::classify_upstream_fault= classifies an
+  overloaded answer as =UpstreamFault::Overload { retry_after }=. Since
+  =a43c6e5c32bd=, =retry_after= is the =Retry-After= header, else the
+  body's =retry_after= (seconds). That covers a 529, a 503 and an
+  overload-shaped 429 such as Anthropic's =overloaded_error=. The proxy
+  drops that value:
+
+  - =crates/llm-api-proxy/src/proxy.rs:4552-4556=, in
+    =send_provider_request_with_credential_switching=, matches
+    =UpstreamFault::Overload { .. }= and calls
+    =overload_retry_wait(status, &message, retry_after)=. Its =retry_after=
+    is the =Error::Provider= field destructured at =:4484-4490=. The request
+    path filled that field from =retry_after_from_headers(response.headers())=
+    (=:3991=, returned at =:3999-4003=; the parser is at =:169-173=), which
+    reads only the header, and only as whole seconds.
+  - So =overload_retry_wait= (=:192=) sees =None= when the hint is only in
+    the body. A 529 then waits the fixed =OVERLOAD_FIXED_WAIT_NO_HEADER=
+    (30 s, =:55=) instead of the hint. A 429 is held only when its body
+    contains "server is temporarily limiting requests". An
+    =overloaded_error= 429 that carries only a body =retry_after= is not
+    held, and =decide_rate_limit_action= (=:6106=) returns
+    =NotACredentialFault=, so the error goes back to the agent.
+  - =crates/llm-api-proxy/src/remote/injection.rs:4542= passes an
+    =Overload= on untouched (=ReplayDecision::PassOn=).
+
+* Expected
+
+  =specs/Credentials-Management.md:7247-7248=: the classification
+  "separates a capacity overload (529, 503, an overload-shaped or bare
+  =Retry-After= 429 — held through by the existing overload path)". So an
+  overloaded 429 is held, whatever its retry hint. How long the hold waits
+  is not specified. Proposed: wait the overload's own =retry_after= (the
+  header, else the body), capped by the existing overload-hold budget, and
+  fall back to the fixed wait only when the answer carries no hint at all.
+
+* Evidence
+
+  Code reading only, at =cc20127d2fa7=. The sites are listed under
+  * Observed. Not demonstrated: no proxy test was run, because
+  =llm-api-proxy= was outside the scope of the branch that found this.
+
+  The test that would demonstrate it: a mock upstream answers one request
+  with 429 and the body
+  ={"type":"error","error":{"type":"overloaded_error","message":"Overloaded","retry_after":2}}=
+  and no =Retry-After= header, then answers 200. Through the proxy, the
+  request should succeed after about 2 s. Today the agent is expected to
+  receive the 429. A 529 with the same body should wait about 2 s, not
+  30 s.
+
+* Suggested direction
+
+  Have the proxy's =Overload= arm use the fault's =retry_after= (or pass it
+  to =overload_retry_wait= in place of the header-only value). Then
+  =overload_retry_wait= treats an =Overload= 429 like a 529: hold with the
+  hint, or the fixed wait when there is none, after its quota-phrase
+  checks. The classification has already decided that the answer is an
+  overload and not an account limit, so the quota-phrase checks matter only
+  for answers it left as =Other=. Keep the existing budget and attempt cap.
+
+* Related
+
+  - Commit =a43c6e5c32bd= on =claude/credentials-dir-mode-validation-q112ns=
+    classified an overloaded 429 or 529 that carries a =retry_after= as an
+    overload, not an account limit, and gave =Overload.retry_after= the
+    body's value.
+  - =specs/Halt-Discovery.md= § "Required behaviour": the 503
+    =server_is_overloaded= hold, which draws on the same overload-hold
+    budget.

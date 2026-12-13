@@ -1,0 +1,86 @@
+#+TITLE: load_registry accepts one alias on two accounts, and an alias that is another account's name, because nothing calls validate_registry
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-13
+  :observed_in: agent-harbor @ cc20127d2fa7
+  :area: crates/ah-credentials/src/storage.rs, crates/ah-credentials/src/validation.rs
+  :found_by: claude/credentials-dir-mode-validation-q112ns, while aligning validate_registry with storage (one account name for several agents)
+  :END:
+
+* Observed
+
+  =load_registry= (=crates/ah-credentials/src/storage.rs=) runs
+  =cleanup_stale_metadata= and =validate_registry_schema=. Those check the
+  JSON schema, each account name's format and two timestamps, but no
+  uniqueness at all. =validate_registry=
+  (=crates/ah-credentials/src/validation.rs=) does check it, but nothing in
+  the workspace calls it. So a registry with colliding aliases saves and
+  loads, and only an explicit =validate_registry= call refuses it.
+
+  A scratch test (not committed) saved and reloaded three accounts: =work=
+  with alias =w=, =personal= with alias =w=, and =team= with alias
+  =personal=. Its output:
+
+  #+begin_example
+  SCRATCH save_registry: Ok(())
+  SCRATCH load_registry: Ok([("work", ["w"]), ("personal", ["w"]), ("team", ["personal"])])
+  SCRATCH validate_registry(loaded): Err(DuplicateAlias("w"))
+  SCRATCH validate_no_conflicts(alias = another account's name): Ok(())
+  #+end_example
+
+  The last line shows the add path's own gap. =validate_no_conflicts= (what
+  =validate_account= and the add path run) admits a new account whose alias
+  is another account's name. =validate_registry= and the registry's
+  =add_alias= (=is_identifier_taken=) both refuse such an alias.
+
+* Expected
+
+  "Aliases must be globally unique across all accounts (unlike names which
+  can be shared across agents). This prevents ambiguity when looking up
+  accounts by alias." (=specs/Credentials-Management.md= § Account
+  Metadata). A registry that breaks this is refused where it is read, with
+  an error that names the alias, rather than resolving an alias to
+  whichever account comes first.
+
+* Evidence
+
+  The scratch test was inserted into =validation.rs='s test module at
+  =cc20127d2fa7=, run once, then reverted:
+  =cargo test -p ah-credentials --lib -- validation::tests::scratch_load_registry_accepts_alias_collisions --exact --nocapture=.
+  It exited 0 in 65 s, with rustc 1.97.0, in an x86_64 Linux container. Its
+  body built the three accounts above, called =storage::save_registry= and
+  =storage::load_registry= on a temporary =storage_path=, called
+  =validate_registry= on the loaded registry, and called
+  =validate_no_conflicts= for a new account =solo= with the alias =work=.
+  The output is quoted under * Observed.
+
+  =grep -rn "validate_registry(" crates/= at the same commit finds no
+  caller outside =validation.rs='s own tests.
+
+* Suggested direction
+
+  Have =load_registry= (and =check_registry_as_loaded=, which mirrors it
+  for edits) call =validate_registry= after the stale-account cleanup. It
+  then fails with a clear error naming the alias: =DuplicateAlias= for an
+  alias two accounts carry or an alias that is another account's name, and
+  =AccountExists= for a repeated (name, agent) pair. Make
+  =validate_no_conflicts= refuse an alias that is another account's name
+  too, so the add path and the load path agree.
+
+  This needs a migration note. A registry that has such a collision today
+  loads, and after the change it would fail to load, which blocks every
+  command that reads accounts. The note should say how to find and fix the
+  collision: name the alias and the accounts that carry it, and remove or
+  rename the alias with the existing commands. It should also say that
+  nothing is rewritten automatically: which account keeps an alias is the
+  user's decision.
+
+* Related
+
+  - Commit =445dc0832a70= on =claude/credentials-dir-mode-validation-q112ns=
+    aligned =validate_registry= with storage: one account name may serve
+    several agents, and only the (name, agent) pair is unique.
+  - The example in =specs/Credentials-Management.md= § Account Metadata gave
+    two accounts the same alias until the same branch corrected it.
