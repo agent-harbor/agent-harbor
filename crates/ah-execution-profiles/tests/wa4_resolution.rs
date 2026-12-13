@@ -928,17 +928,29 @@ fn test_agent_shorthand_selects_one_agent_in_the_rebuilt_launch() {
     );
 
     // A shorthand that is not `<software>` or `<software>@<version>`, or that
-    // names software this build does not know, is refused, naming the field.
-    for agent in ["clade@2.1.0", "@2.1.0", "claude@", "claude@2.1.0@beta"] {
+    // names software this build does not know, is refused, naming the field,
+    // and the message says which of the two it is.
+    let malformed = "must be <software> or <software>@<version>";
+    for (agent, message) in [
+        ("", malformed),
+        ("@2.1.0", malformed),
+        ("claude@", malformed),
+        ("claude@2.1.0@beta", malformed),
+        ("clade@2.1.0", "clade is not an agent this build knows"),
+    ] {
         let refused = agent_selection(&ExecutionProfileBody {
             agent: Some(agent.to_string()),
             ..ExecutionProfileBody::default()
         })
         .expect_err(agent);
         assert_eq!(
-            (refused.field.as_str(), refused.code),
-            ("agent", DiagnosticCode::InvalidValue),
-            "{agent}: {refused:?}"
+            (
+                refused.field.as_str(),
+                refused.code,
+                refused.message.as_str()
+            ),
+            ("agent", DiagnosticCode::InvalidValue, message),
+            "{agent:?}: {refused:?}"
         );
     }
 }
@@ -1026,7 +1038,10 @@ fn test_manager_question_automation_and_timing_survive_the_admission_rebuild() {
     );
 
     // The caller's settings are kept even when the resolved profile carries
-    // no categories: the Manager block is rebuilt with an empty set.
+    // no categories: the Manager block is rebuilt with an empty set. Through
+    // admission a launch that sends a Manager block always contributes
+    // `auto-answer` (an empty list when it names none), so this pins the
+    // rebuild itself, which must not depend on that.
     let rebuilt =
         launch_request(&ExecutionProfileBody::default(), &normalized.input).expect("launches");
     let manager = rebuilt.manager.expect("the caller's Manager settings");
@@ -1062,6 +1077,9 @@ fn test_manager_question_automation_and_timing_survive_the_admission_rebuild() {
         (manager.question_automation, manager.auto_answer_timing),
         (None, None)
     );
+    // Unset reads as the defaults the specification names, as the server
+    // reads them (`ManagerRequest::effective_auto_answer` and the evaluation
+    // scheduler take `unwrap_or_default`).
     assert_eq!(
         manager.question_automation.unwrap_or_default(),
         QuestionAutomationMode::Manager
