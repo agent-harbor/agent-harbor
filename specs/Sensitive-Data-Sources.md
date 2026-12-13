@@ -2314,7 +2314,9 @@ become Markdown; GitHub's and Discord's bodies are Markdown already.
 Attachment text is read from text attachments (any `text/*`, JSON, XML, YAML,
 CSV, source files; HTML as Markdown), at most 1 MiB read and 64 KiB kept,
 and is indexed and searched with the body; binary formats keep their name
-and type only.
+and type only. The 1 MiB bounds the read whatever the attachment's size: a
+larger text attachment is not refused, its first MiB is read and nothing
+past it.
 
 **Bounds on hostile input.** Every platform's content is someone else's to
 write (an e-mail's sender, any member of a Slack channel, whoever made an
@@ -2372,7 +2374,8 @@ condition); an attachment is read only from inside the store's own
 `Attachments` directory. An export's files are read only when they are
 regular files that resolve inside the export: a linked file is refused, and
 so is a path through a directory link that leads out of the export (an
-unzipped archive can carry links); a file above 512 MiB is refused.
+unzipped archive can carry links); a file above 512 MiB is refused, but not
+an attachment, of which only the first MiB is read, whatever its size.
 
 **The sandbox hides the client stores.** The `sensitive-data` set gains the
 local stores of the mail and chat clients (`client_stores.rs`: the Slack,
