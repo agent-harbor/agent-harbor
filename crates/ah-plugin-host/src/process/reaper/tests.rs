@@ -2474,3 +2474,227 @@ fn retiring_reaper(log: &UnitLog) -> Result<(), String> {
     );
     Ok(())
 }
+
+/// Set (to `reaper`) in the child process of
+/// [`a_kill_and_a_retirement_are_confirmed_only_with_the_cgroup_drained_and_removed`].
+#[cfg(target_os = "linux")]
+const CGROUP_ROLE: &str = "AHPH_CGROUP_ROLE";
+
+/// With a generation cgroup (Linux), the reaper's answers cover the cgroup as
+/// well as the tree (specs/Plugin-Framework.md): a kill is confirmed only when
+/// `cgroup.events` also says that the cgroup holds no live process — one that
+/// says it is populated, or whose state cannot be read, leaves the kill
+/// unconfirmed — and a retirement is reported clean only once the cgroup is
+/// removed: one already gone counts as removed, one that cannot be removed
+/// does not. The reaper's command handler and retirement step run in a child
+/// process of this binary standing in for the reaper (as in
+/// [`a_kill_is_confirmed_only_when_the_tree_is_proven_dead`]), on ordinary
+/// directories shaped like the cgroup, which it reads alike. None of them is
+/// directly below the stand-in's own cgroup, so the reaper must never write
+/// their `cgroup.kill`.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_kill_and_a_retirement_are_confirmed_only_with_the_cgroup_drained_and_removed() {
+    let name = "a_kill_and_a_retirement_are_confirmed_only_with_the_cgroup_drained_and_removed";
+    logged(name, |log| {
+        if std::env::var(CGROUP_ROLE).as_deref() == Ok("reaper") {
+            return cgroup_reaper(log);
+        }
+        let (status, output) = crate::test_reaper::rerun(
+            module_path!(),
+            name,
+            &[(CGROUP_ROLE, OsStr::new("reaper"))],
+            Duration::from_secs(120),
+        )?;
+        log.line(format!("reaper stand-in: {status:?}\n{output}"));
+        ensure!(
+            log,
+            status.is_some_and(|status| status.success()),
+            "the reaper stand-in failed: {status:?}"
+        );
+        let judged = crate::test_reaper::ran_exactly_once(&output, module_path!(), name);
+        ensure!(
+            log,
+            judged.is_ok(),
+            "the re-run did not run exactly `{name}` once: {judged:?}"
+        );
+        Ok(())
+    });
+}
+
+/// In the child: kill and retire real trees through the reaper's own steps,
+/// each with a directory shaped like the generation's cgroup.
+#[cfg(target_os = "linux")]
+fn cgroup_reaper(log: &UnitLog) -> Result<(), String> {
+    // A child subreaper, as the real reaper is.
+    // SAFETY: plain syscall, process-wide in this child process only.
+    unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) };
+    // SAFETY: plain syscall.
+    let me = unsafe { libc::getpid() };
+    let me_start = walk::start_time(me).ok_or("no start time for this process")?;
+    let image = File::open("/bin/sh").map_err(|e| e.to_string())?;
+    let identity = FileIdentity::of_fd(image.as_raw_fd()).ok_or("fstat failed")?;
+    let scratch = tempfile::tempdir().map_err(|e| e.to_string())?;
+    // A directory shaped like a cgroup: an empty `cgroup.kill`, and a
+    // `cgroup.events` holding `events` (`None`: none, so the cgroup's state
+    // cannot be read).
+    let shaped = |name: &str, events: Option<&str>| -> Result<std::path::PathBuf, String> {
+        let dir = scratch.path().join(name);
+        std::fs::create_dir(&dir).map_err(|e| e.to_string())?;
+        std::fs::write(dir.join("cgroup.kill"), b"").map_err(|e| e.to_string())?;
+        if let Some(events) = events {
+            std::fs::write(dir.join("cgroup.events"), events).map_err(|e| e.to_string())?;
+        }
+        Ok(dir)
+    };
+    let program = |cgroup: &Path| {
+        serve::Program::new(wire::Launch {
+            identity,
+            script: false,
+            path: b"/bin/sh".to_vec(),
+            argv: vec![b"/bin/sh".to_vec()],
+            envp: Vec::new(),
+            cwd: b"/".to_vec(),
+            data_limit: None,
+            cgroup: Some(cgroup.as_os_str().as_bytes().to_vec()),
+        })
+        .ok_or_else(|| "plan".to_owned())
+    };
+    let alive = |tree: &[(i32, u64)]| -> Vec<i32> {
+        tree.iter()
+            .filter(|(pid, start)| same_alive(*pid, *start))
+            .map(|(pid, _)| *pid)
+            .collect()
+    };
+    // The answer to a kill of a fresh tree with `cgroup`. The tree is dead
+    // after it whatever the answer (the walk reached it), and its root is
+    // reaped here.
+    let kill_with = |cgroup: &Path| -> Result<Option<u8>, String> {
+        let program = program(cgroup)?;
+        let (mut root, tree) = rooted_tree(log)?;
+        let root_pid = i32::try_from(root.id()).map_err(|e| e.to_string())?;
+        let mut guard = Guard::unarmed();
+        ensure!(log, guard.arm(me, me_start), "the guard did not arm");
+        let mut walker = Walker::with_capacity(64 * 1024);
+        let reply = serve::answer(
+            KILL,
+            &program,
+            &mut guard,
+            &mut walker,
+            root_pid,
+            true,
+            Duration::from_millis(500),
+        );
+        let after = alive(&tree);
+        for pid in &after {
+            // Clean-up of this test's own tree (identity checked just above).
+            // SAFETY: plain syscall.
+            unsafe { libc::kill(*pid, libc::SIGKILL) };
+        }
+        let _ = root.wait();
+        log.line(format!(
+            "kill with {}: {:?}; alive after it {after:?}",
+            cgroup.display(),
+            reply.map(char::from)
+        ));
+        ensure!(log, after.is_empty(), "the kill left {after:?} running");
+        Ok(reply)
+    };
+    // The retirement of a fresh tree with `cgroup`: (clean, reaped).
+    let retire_with = |cgroup: &Path| -> Result<(bool, i32), String> {
+        let program = program(cgroup)?;
+        let (root, tree) = rooted_tree(log)?;
+        let root_pid = i32::try_from(root.id()).map_err(|e| e.to_string())?;
+        // The stand-in reaps the root itself (`waitpid(-1)`); dropping the
+        // `Child` handle neither waits for nor kills it.
+        drop(root);
+        let mut guard = Guard::unarmed();
+        ensure!(log, guard.arm(me, me_start), "the guard did not arm");
+        let mut walker = Walker::with_capacity(64 * 1024);
+        let retired = serve::retire(
+            &program,
+            &mut guard,
+            &mut walker,
+            root_pid,
+            true,
+            serve::RETIRE_ROUNDS,
+        );
+        let after = alive(&tree);
+        log.line(format!(
+            "retirement with {}: {retired:?}; alive after it {after:?}",
+            cgroup.display()
+        ));
+        ensure!(
+            log,
+            after.is_empty(),
+            "the retirement left {after:?} running"
+        );
+        Ok(retired)
+    };
+    // A kill: confirmed only when the cgroup holds no live process.
+    let drained = shaped("drained", Some("populated 0\nfrozen 0\n"))?;
+    let populated = shaped("populated", Some("populated 1\nfrozen 0\n"))?;
+    let unreadable = shaped("unreadable", None)?;
+    let drained_kill = kill_with(&drained)?;
+    let populated_kill = kill_with(&populated)?;
+    let unreadable_kill = kill_with(&unreadable)?;
+    ensure!(
+        log,
+        (drained_kill == Some(KILLED)) == provable(),
+        "the kill of a dead tree whose cgroup holds no live process answered {:?} on a host \
+         whose /proc is provable: {}",
+        drained_kill.map(char::from),
+        provable()
+    );
+    ensure!(
+        log,
+        populated_kill == Some(KILL_UNCONFIRMED),
+        "a kill whose cgroup is still populated answered {:?}",
+        populated_kill.map(char::from)
+    );
+    ensure!(
+        log,
+        unreadable_kill == Some(KILL_UNCONFIRMED),
+        "a kill whose cgroup's state cannot be read answered {:?}",
+        unreadable_kill.map(char::from)
+    );
+    for dir in [&drained, &populated, &unreadable] {
+        let switch = std::fs::read(dir.join("cgroup.kill")).map_err(|e| e.to_string())?;
+        ensure!(
+            log,
+            switch.is_empty(),
+            "the reaper wrote {:?} to the cgroup.kill of {}, which is not directly below its own \
+             cgroup",
+            String::from_utf8_lossy(&switch),
+            dir.display()
+        );
+    }
+    // A retirement: clean only once the cgroup is removed. An emptied cgroup
+    // (here an empty directory) is removed; one already gone is as good as
+    // removed; one that cannot be removed (here a directory that is not
+    // empty) is not, and stays.
+    let emptied = scratch.path().join("emptied");
+    std::fs::create_dir(&emptied).map_err(|e| e.to_string())?;
+    let gone = scratch.path().join("gone");
+    let stuck = shaped("stuck", Some("populated 0\nfrozen 0\n"))?;
+    let emptied_retired = retire_with(&emptied)?;
+    let gone_retired = retire_with(&gone)?;
+    let stuck_retired = retire_with(&stuck)?;
+    ensure!(
+        log,
+        emptied_retired.0 && emptied_retired.1 >= 1 && !emptied.exists(),
+        "the retirement with an emptied cgroup was {emptied_retired:?}, the cgroup {}",
+        if emptied.exists() { "left" } else { "removed" }
+    );
+    ensure!(
+        log,
+        gone_retired.0 && gone_retired.1 >= 1,
+        "the retirement with a cgroup that is already gone was {gone_retired:?}"
+    );
+    ensure!(
+        log,
+        !stuck_retired.0 && stuck.is_dir(),
+        "the retirement with a cgroup that cannot be removed was {stuck_retired:?}"
+    );
+    Ok(())
+}
