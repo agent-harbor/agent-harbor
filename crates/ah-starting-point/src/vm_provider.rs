@@ -420,42 +420,80 @@ impl StartingPointProvider for VmStartingPointProvider {
         Ok(sp)
     }
 
+    /// Branch a writable workspace from one of this VM's starting points.
+    ///
+    /// The caller's copy of `starting_point` is not evidence of what it may
+    /// branch (#693). Its metadata can only refuse early (a copy that names
+    /// another VM, or none, is never branchable here); what is branched
+    /// comes from this provider's own records alone, looked up by the
+    /// starting point's id, as `HostFsStartingPointProvider::prepare_workspace`
+    /// does. A copy whose snapshot differs from the one recorded for its id
+    /// is refused rather than silently corrected, because it is either
+    /// stale or forged, and a starting point the provider does not hold
+    /// (never recorded, or deleted) is refused even though its metadata may
+    /// name this VM.
     async fn prepare_workspace(
         &self,
         starting_point: &StartingPoint,
         working_copy_mode: WorkingCopyMode,
     ) -> Result<PreparedWorkspace> {
-        let snap_ref = match &starting_point.storage {
-            StorageBackend::FsSnapshot {
-                snapshot_id,
-                provider_kind,
-                snapshot_meta,
-            } => {
-                match snapshot_meta.get("vm_id") {
-                    Some(vm_id) if vm_id == &self.vm_id => {}
-                    Some(vm_id) => {
-                        anyhow::bail!(
-                            "starting point {} belongs to VM '{}', not '{}'",
-                            starting_point.id,
-                            vm_id,
-                            self.vm_id
-                        );
-                    }
-                    None => {
-                        anyhow::bail!(
-                            "starting point {} is missing VM ownership metadata",
-                            starting_point.id
-                        );
-                    }
-                }
-
-                SnapshotRef {
-                    id: snapshot_id.clone(),
-                    label: Some(starting_point.id.0.clone()),
-                    provider: provider_kind.clone(),
-                    meta: snapshot_meta.clone(),
-                }
+        let StorageBackend::FsSnapshot {
+            snapshot_id: claimed_snapshot_id,
+            provider_kind: claimed_provider_kind,
+            snapshot_meta: claimed_meta,
+        } = &starting_point.storage;
+        match claimed_meta.get("vm_id") {
+            Some(vm_id) if vm_id == &self.vm_id => {}
+            Some(vm_id) => {
+                anyhow::bail!(
+                    "starting point {} belongs to VM '{}', not '{}'",
+                    starting_point.id,
+                    vm_id,
+                    self.vm_id
+                );
             }
+            None => {
+                anyhow::bail!(
+                    "starting point {} is missing VM ownership metadata",
+                    starting_point.id
+                );
+            }
+        }
+
+        let recorded = {
+            let guard = self.records.lock().expect("records mutex poisoned");
+            guard.get(&starting_point.id).cloned()
+        }
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "VM '{}' holds no starting point {}",
+                self.vm_id,
+                starting_point.id
+            )
+        })?;
+        let StorageBackend::FsSnapshot {
+            snapshot_id,
+            provider_kind,
+            snapshot_meta,
+        } = &recorded.storage;
+        if claimed_snapshot_id != snapshot_id || claimed_provider_kind != provider_kind {
+            anyhow::bail!(
+                "starting point {} names snapshot '{}' ({:?}), but VM '{}' recorded snapshot '{}' \
+                 ({:?}) for it",
+                starting_point.id,
+                claimed_snapshot_id,
+                claimed_provider_kind,
+                self.vm_id,
+                snapshot_id,
+                provider_kind
+            );
+        }
+
+        let snap_ref = SnapshotRef {
+            id: snapshot_id.clone(),
+            label: Some(recorded.id.0.clone()),
+            provider: provider_kind.clone(),
+            meta: snapshot_meta.clone(),
         };
         let ws = self
             .fs
@@ -537,6 +575,85 @@ mod tests {
         let message = err.to_string();
         assert!(
             message.contains("is missing VM ownership metadata"),
+            "unexpected error: {message}"
+        );
+    }
+
+    const REPO: &str = "https://example/repo.git";
+
+    fn snapshot_id_of(sp: &StartingPoint) -> String {
+        let StorageBackend::FsSnapshot { snapshot_id, .. } = &sp.storage;
+        snapshot_id.clone()
+    }
+
+    /// #693: a caller's copy of a starting point is not evidence of what it
+    /// may branch. Two sessions' starting points live in one VM. A caller
+    /// that keeps its own starting point's id but swaps in the other
+    /// session's snapshot id and metadata (which name this VM, so a check
+    /// of the caller's metadata passes) must be refused, not handed a
+    /// workspace branched from the other session's snapshot.
+    #[tokio::test]
+    async fn prepare_workspace_refuses_a_starting_point_naming_another_sessions_snapshot() {
+        let provider = build_provider();
+        let theirs = provider.create_clean_clone(REPO, "their-commit").await.unwrap();
+        let mine = provider.create_clean_clone(REPO, "my-commit").await.unwrap();
+        assert_ne!(snapshot_id_of(&theirs), snapshot_id_of(&mine));
+
+        let mut forged = mine.clone();
+        forged.storage = theirs.storage.clone();
+        let err = provider
+            .prepare_workspace(&forged, WorkingCopyMode::CowOverlay)
+            .await
+            .expect_err("a starting point naming another session's snapshot must be refused");
+        let message = format!("{err:#}");
+        assert!(
+            message.contains(&snapshot_id_of(&theirs))
+                && message.contains(&format!("recorded snapshot '{}'", snapshot_id_of(&mine))),
+            "the refusal names the claimed and the recorded snapshot: {message}"
+        );
+
+        // The caller's own starting point, unaltered, still branches, and
+        // from its own snapshot.
+        let workspace = provider
+            .prepare_workspace(&mine, WorkingCopyMode::CowOverlay)
+            .await
+            .expect("an unaltered starting point of this VM branches");
+        assert_eq!(
+            workspace.cleanup_token,
+            format!("stub-branch-cleanup-{}", snapshot_id_of(&mine))
+        );
+    }
+
+    /// #693: only a starting point this provider holds can be branched. One
+    /// it never recorded (another session's snapshot under an id this
+    /// provider never issued) and one it has deleted are refused, although
+    /// their metadata names this VM.
+    #[tokio::test]
+    async fn prepare_workspace_refuses_a_starting_point_the_vm_does_not_hold() {
+        let provider = build_provider();
+        let theirs = provider.create_clean_clone(REPO, "their-commit").await.unwrap();
+
+        let mut unknown = theirs.clone();
+        unknown.id = StartingPointId("vmsp-clean-test-vm-forged".to_string());
+        let err = provider
+            .prepare_workspace(&unknown, WorkingCopyMode::CowOverlay)
+            .await
+            .expect_err("a starting point this VM never recorded must be refused");
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("VM 'test-vm' holds no starting point vmsp-clean-test-vm-forged"),
+            "unexpected error: {message}"
+        );
+
+        let deleted = provider.create_clean_clone(REPO, "deleted-commit").await.unwrap();
+        provider.delete(&deleted.id).await.unwrap();
+        let err = provider
+            .prepare_workspace(&deleted, WorkingCopyMode::CowOverlay)
+            .await
+            .expect_err("a deleted starting point must not be branchable");
+        let message = format!("{err:#}");
+        assert!(
+            message.contains(&format!("holds no starting point {}", deleted.id)),
             "unexpected error: {message}"
         );
     }
