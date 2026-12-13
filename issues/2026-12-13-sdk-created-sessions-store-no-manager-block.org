@@ -1,0 +1,42 @@
+#+TITLE: Sessions the SDK handlers create store no =manager= block, so none of them carries Manager settings
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-13
+  :observed_in: agent-harbor @ 58576902eb
+  :area: crates/ah-rest-server/src/handlers/sdk.rs
+  :kind: gap
+  :severity: low
+  :source: review of the agent-shorthand and Manager-settings fix (ab23b870a5), 2026-12-13
+  :END:
+
+* Observed
+
+  Both places in =crates/ah-rest-server/src/handlers/sdk.rs= that build an
+  =InternalSession= set =manager_request: None=: =admit_sub_session=
+  (:1698@58576902eb) and =record_ask_session= (:3846@58576902eb). A task
+  created through REST stores the =manager= block of its launch request
+  there (=handlers/tasks.rs=), and that stored block is what the session's
+  readers use: its auto-answer categories and question automation
+  (=ManagerRequest::effective_auto_answer=) and its evaluation timing
+  (=evaluation_scheduler.rs=, =timing_mode=: =elapsed= when the session
+  stored none). A session the SDK creates therefore has no auto-answer
+  categories, the default question automation and the default timing,
+  whatever its launch or its parent asked for.
+
+  Severity: low until it is known whether SDK sessions are meant to carry
+  Manager settings; nothing here shows a launch that asked for them.
+
+* Expected
+
+  A session the SDK creates carries the Manager settings it was launched
+  with (its own request's, or its parent's where a sub-session inherits
+  them), or the specification says that SDK sessions have none. Which one
+  is the owner's decision.
+
+* Evidence
+
+  Found by reading code at 58576902eb while fixing the Manager settings the
+  execution-profile rebuild dropped (ab23b870a5); nothing was run. Not fixed there:
+  =ah-rest-server= was out of that task's scope.

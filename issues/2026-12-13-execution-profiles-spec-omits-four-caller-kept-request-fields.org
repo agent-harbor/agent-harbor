@@ -1,0 +1,36 @@
+#+TITLE: The Execution-Profiles spec's list of request fields the caller keeps omits =originFrontEnd=, =allowedTools=, =completionCriteria= and =sandbox.ro-paths=
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-13
+  :observed_in: agent-harbor @ 58576902eb
+  :area: specs/Execution-Profiles.md, crates/ah-execution-profiles/src/normalize.rs
+  :kind: stale
+  :severity: low
+  :source: review of the agent-shorthand and Manager-settings fix (ab23b870a5), 2026-12-13
+  :END:
+
+* Observed
+
+  =normalize_create_task_request= (=crates/ah-execution-profiles/src/normalize.rs=)
+  keeps these =CreateTaskRequest= fields with the caller, as
+  =TaskLaunchInput= fields, and the rebuilt request carries them back:
+  =originFrontEnd= (=origin_front_end=), =allowedTools= (=allowed_tools=),
+  =completionCriteria= (=completion_criteria=) and the =sandbox= table's
+  =ro-paths= (=sandbox_ro_paths=). The "Inline-field normalization" bullet
+  of =specs/Execution-Profiles.md= lists what "the caller keeps" and names
+  none of the four.
+
+  Severity: low. The behaviour is right; the list is incomplete.
+
+* Expected
+
+  The list names every field the normalizer keeps with the caller, the
+  four above included, so that it matches =TaskLaunchInput=.
+
+* Evidence
+
+  Found by comparing =TaskLaunchInput='s fields with the spec's list at
+  58576902eb; nothing was run. Not fixed there: that branch's task was
+  limited to the agent shorthand and the Manager settings.
