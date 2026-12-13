@@ -381,7 +381,7 @@ impl AgentThreads {
         // The report is not trusted when its signature failed. An MTA's report
         // is normally unsigned (`None`/`Neutral`), so that is no proof either:
         // what proves it is about the organization's mail is below.
-        if dkim == EmailDkimResult::Fail {
+        if matches!(dkim, EmailDkimResult::Fail | EmailDkimResult::TempError) {
             return Ok(BounceOutcome::Unauthenticated);
         }
         if bounce.kind == EmailBounceKind::Soft {

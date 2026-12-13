@@ -11,6 +11,26 @@
 //! `"mailgun"`, `"postmark"`) picks the per-provider signature
 //! verifier.
 //!
+//! Authentication (`specs/Communication-Channels.md` § "Inbound
+//! authentication"):
+//!
+//! * The install's relay configuration is read on every request with
+//!   `RelayCredentials::from_install_metadata`, which refuses an unknown
+//!   provider (`400`) and a missing, empty or weak credential (`503`):
+//!   `relay_signing_secret` and `postmark_basic_password` must be at least
+//!   16 printable ASCII characters without spaces. The raw metadata values
+//!   are never handed to a verifier.
+//! * A Mailgun signature covers `timestamp + token`, not the body, so each
+//!   verified token is consumed in the server's token store
+//!   (`InboundEmailApi::mailgun_replay_cache`): spent for the key that
+//!   verified it, in every scope, and charged to the share of the install
+//!   row's tenant (`org_id`). A reused token is refused `401`; a full share
+//!   `503`.
+//! * A message whose DKIM key lookup failed transiently is answered `503`
+//!   and not recorded, so the provider's retry is processed.
+//! * At start-up, [`log_unusable_relay_installs`] logs every relay install
+//!   this webhook would refuse.
+//!
 //! Downstream the parsed `RawEmail` blob feeds the same dispatcher
 //! pipeline as the IMAP-pull path (`dispatch_raw_email`): DKIM verify
 //! → DMARC verdict → command parse → agent invocation.
@@ -23,9 +43,13 @@
 use ah_bot_manager::adapters::email::relay::sendgrid::{
     SENDGRID_SIGNATURE_HEADER, SENDGRID_TIMESTAMP_HEADER,
 };
+use ah_bot_manager::adapters::email::relay::{
+    MailgunReplayScope, RelayConfigError, RelayCredentials, RelayParseError,
+};
+use ah_bot_manager::{ChatOrgInstallStore, EMAIL_CHANNEL_TYPE};
 use ah_bot_manager::{
-    MailgunVerifier, PostmarkAuth, RelayProvider, SendgridVerifier, parse_mailgun_form,
-    parse_postmark_json, parse_sendgrid_form,
+    MailgunVerifier, RelayProvider, SendgridVerifier, parse_mailgun_form, parse_postmark_json,
+    parse_sendgrid_form,
 };
 use axum::{
     Json,
@@ -37,7 +61,9 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-use crate::email_inbound::{dispatch_raw_email, resolve_email_client};
+use crate::email_inbound::{
+    DeliveryInProgress, DkimTemporarilyUnavailable, dispatch_raw_email, resolve_email_client,
+};
 use crate::state::AppState;
 
 /// `POST /api/v1/chat/email/relay-webhook/{secret}`.
@@ -60,32 +86,24 @@ pub async fn relay_webhook(
         }
     };
 
-    // 2. Determine the relay provider.
+    // 2. The install's relay configuration, validated as a whole: the
+    //    provider and its credentials, refused when the relay must not run
+    //    with them (an unknown provider; a missing, empty or weak secret).
+    //    Every request re-reads the install row, so this is the relay's
+    //    start-up check, made before anything in the request is trusted.
     let metadata = install.metadata_json();
-    let provider_raw = metadata.get("relay_provider").and_then(|v| v.as_str()).unwrap_or("");
-    let provider = match RelayProvider::parse(provider_raw) {
-        Some(p) => p,
-        None => {
-            tracing::warn!(
-                install_id = install.id,
-                provider = %provider_raw,
-                "email_relay: install_metadata.relay_provider unknown / unset"
-            );
-            return (StatusCode::BAD_REQUEST, "unknown relay provider").into_response();
-        }
+    let credentials = match RelayCredentials::from_install_metadata(&metadata) {
+        Ok(credentials) => credentials,
+        Err(err) => return refuse_relay_config(install.id, &err),
     };
 
-    // 3. Verify the per-provider signature.
-    let signing_secret = metadata
-        .get("relay_signing_secret")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-
-    // 4. Parse the body into a raw MIME blob per the provider's
-    //    payload shape.
-    let raw_email = match provider {
-        RelayProvider::Sendgrid => {
+    // 3. Authenticate the request with the provider's scheme, then parse the
+    //    body into a raw MIME blob per the provider's payload shape.
+    let raw_email = match &credentials {
+        RelayCredentials::SigningSecret {
+            provider: RelayProvider::Sendgrid,
+            secret,
+        } => {
             // SendGrid: multipart/form-data + X-Twilio headers.
             let timestamp = headers
                 .get(SENDGRID_TIMESTAMP_HEADER)
@@ -96,7 +114,7 @@ pub async fn relay_webhook(
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("");
             if let Err(err) =
-                SendgridVerifier::verify(signing_secret.as_bytes(), timestamp, &body, signature)
+                SendgridVerifier::verify(secret.as_bytes(), timestamp, &body, signature)
             {
                 tracing::warn!(install_id = install.id, error = %err, "email_relay/sendgrid: signature verification failed");
                 return (StatusCode::UNAUTHORIZED, "").into_response();
@@ -116,7 +134,10 @@ pub async fn relay_webhook(
                 }
             }
         }
-        RelayProvider::Mailgun => {
+        RelayCredentials::SigningSecret {
+            provider: RelayProvider::Mailgun,
+            secret,
+        } => {
             let parts = match parse_multipart(&headers, &body) {
                 Ok(p) => p,
                 Err(err) => {
@@ -128,11 +149,34 @@ pub async fn relay_webhook(
             let token = parts.get("token").cloned().unwrap_or_default();
             let sig = parts.get("signature").cloned().unwrap_or_default();
             let now = chrono::Utc::now().timestamp();
-            if let Err(err) =
-                MailgunVerifier::verify(signing_secret.as_bytes(), &ts, &token, &sig, now)
-            {
-                tracing::warn!(install_id = install.id, error = %err, "email_relay/mailgun: signature verification failed");
-                return (StatusCode::UNAUTHORIZED, "").into_response();
+            // Mailgun signs `timestamp + token` only, not the body, so the
+            // token is single use: consumed here, bound to this body, before
+            // the payload is used. It is spent for the key that verified it,
+            // in every scope. The scope charged is the tenant of the install
+            // row this request's URL resolved to — the holder of that key —
+            // never a tenant the request names, so one tenant's requests
+            // cannot fill another's share.
+            let replay = state
+                .inbound_email
+                .mailgun_replay_cache()
+                .scope(MailgunReplayScope::Tenant(&install.org_id));
+            if let Err(err) = MailgunVerifier::verify_and_consume(
+                secret.as_bytes(),
+                &ts,
+                &token,
+                &sig,
+                &body,
+                now,
+                replay,
+            ) {
+                tracing::warn!(install_id = install.id, error = %err, "email_relay/mailgun: request refused");
+                // A full share is not a replay: refuse it as transient, so
+                // Mailgun retries once the tenant's tokens age out.
+                let status = match err {
+                    RelayParseError::ReplayStoreFull(_) => StatusCode::SERVICE_UNAVAILABLE,
+                    _ => StatusCode::UNAUTHORIZED,
+                };
+                return (status, "").into_response();
             }
             match parse_mailgun_form(&parts) {
                 Ok(r) => r,
@@ -142,14 +186,10 @@ pub async fn relay_webhook(
                 }
             }
         }
-        RelayProvider::Postmark => {
+        RelayCredentials::Postmark(postmark) => {
             let auth =
                 headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).unwrap_or("");
-            let expected_user =
-                metadata.get("postmark_basic_user").and_then(|v| v.as_str()).unwrap_or("");
-            let expected_pass =
-                metadata.get("postmark_basic_password").and_then(|v| v.as_str()).unwrap_or("");
-            if let Err(err) = PostmarkAuth::verify(auth, expected_user, expected_pass) {
+            if let Err(err) = postmark.verify(auth) {
                 tracing::warn!(install_id = install.id, error = %err, "email_relay/postmark: auth failed");
                 return (StatusCode::UNAUTHORIZED, "").into_response();
             }
@@ -168,9 +208,21 @@ pub async fn relay_webhook(
                 }
             }
         }
+        RelayCredentials::SigningSecret {
+            provider: RelayProvider::Postmark,
+            ..
+        } => {
+            // `RelayCredentials::from_install_metadata` never pairs Postmark
+            // with a signing secret; refuse rather than guess a scheme.
+            tracing::warn!(
+                install_id = install.id,
+                "email_relay: Postmark credentials carried as a signing secret; refusing"
+            );
+            return (StatusCode::SERVICE_UNAVAILABLE, "").into_response();
+        }
     };
 
-    // 5. Resolve the API client + dispatcher; hand off to the shared
+    // 4. Resolve the API client + dispatcher; hand off to the shared
     //    dispatch pipeline.
     let Some(dispatcher) = state.email_dispatcher.clone() else {
         tracing::info!(
@@ -192,25 +244,38 @@ pub async fn relay_webhook(
         }
     };
     let deliveries = state.chat_webhook_deliveries.clone();
-    // Use a synthetic UID derived from the install + Message-ID hash
-    // so the dedup table can key against it.  When the Message-ID is
-    // present the dedup key uses it directly; the synthetic UID is a
-    // monotonic counter scoped to the process — for tests we use a
-    // simple instant.
+    // A synthetic UID for the audit trail; the dedup key is the message's
+    // own hash (`dispatch_raw_email`).
     let synthetic_uid = synthesize_uid();
-    let install_clone = install.clone();
-    if let Err(err) = dispatch_raw_email(
-        install_clone,
+    // Claim, dispatch and settle run in a task of their own: a provider that
+    // gives up waiting drops this handler, and a dispatch dropped with it
+    // would leave its claim pending, so retries would be refused until the
+    // claim expired and then dispatched a second time. The task always
+    // completes or releases the claim; the answer is its result when the
+    // provider is still connected, and the provider's retry finds the
+    // settled claim when it is not.
+    let dispatch = tokio::spawn(dispatch_raw_email(
+        install.clone(),
         client,
         dispatcher,
         deliveries,
         raw_email.raw,
         synthetic_uid,
-    )
-    .await
-    {
+    ));
+    let outcome = match dispatch.await {
+        Ok(outcome) => outcome,
+        Err(join_err) => Err(anyhow::anyhow!("the dispatch task failed: {join_err}")),
+    };
+    if let Err(err) = outcome {
         tracing::warn!(install_id = install.id, error = %err, "email_relay: dispatch error");
-        return (StatusCode::INTERNAL_SERVER_ERROR, "").into_response();
+        // A transient DKIM verdict, or the same delivery still being
+        // dispatched, is the provider's to retry; nothing was settled.
+        let status = if err.is::<DkimTemporarilyUnavailable>() || err.is::<DeliveryInProgress>() {
+            StatusCode::SERVICE_UNAVAILABLE
+        } else {
+            StatusCode::INTERNAL_SERVER_ERROR
+        };
+        return (status, "").into_response();
     }
 
     (
@@ -376,6 +441,77 @@ fn find_subseq(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         return None;
     }
     haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// Refuse a request to an install whose relay configuration the relay must
+/// not run with (`err`, which names the provider and the `install_metadata`
+/// field, never a value). An unknown provider is the request's `400`, as
+/// before; a missing, empty or weak credential is `503`, so the provider
+/// keeps the message and retries it while the operator rotates the secret —
+/// accepting it would authenticate the request against a key anyone can
+/// guess.
+fn refuse_relay_config(install_id: i64, err: &RelayConfigError) -> Response {
+    tracing::warn!(install_id, error = %err, "email_relay: install relay configuration refused");
+    match err {
+        RelayConfigError::UnknownProvider => {
+            (StatusCode::BAD_REQUEST, "unknown relay provider").into_response()
+        }
+        RelayConfigError::EmptySecret { .. } | RelayConfigError::InvalidSecret { .. } => {
+            (StatusCode::SERVICE_UNAVAILABLE, "").into_response()
+        }
+    }
+}
+
+/// The active Email Channel installs in relay mode whose relay
+/// configuration the webhook refuses (`RelayCredentials::from_install_metadata`),
+/// with the reason — which names the provider and the `install_metadata`
+/// field, never a value. An install is in relay mode when its metadata names
+/// a `relay_provider` or a `transport` other than `imap`.
+pub async fn unusable_relay_installs(
+    installs: &ChatOrgInstallStore,
+) -> Result<Vec<(i64, RelayConfigError)>, String> {
+    let installs = installs
+        .list_active_by_channel_type(EMAIL_CHANNEL_TYPE)
+        .await
+        .map_err(|e| format!("listing email installs: {e}"))?;
+    Ok(installs
+        .into_iter()
+        .filter_map(|install| {
+            let metadata = install.metadata_json();
+            let relay_mode = metadata.get("relay_provider").is_some()
+                || metadata
+                    .get("transport")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|transport| !transport.eq_ignore_ascii_case("imap"));
+            if !relay_mode {
+                return None;
+            }
+            RelayCredentials::from_install_metadata(&metadata)
+                .err()
+                .map(|err| (install.id, err))
+        })
+        .collect())
+}
+
+/// Log, at WARN, every relay install whose webhook refuses its requests
+/// ([`unusable_relay_installs`]), so an operator finds a weak or missing
+/// relay secret at start-up rather than from the provider's retry queue.
+/// Called once when the server starts.
+pub async fn log_unusable_relay_installs(installs: &ChatOrgInstallStore) {
+    match unusable_relay_installs(installs).await {
+        Ok(unusable) => {
+            for (install_id, err) in unusable {
+                tracing::warn!(
+                    install_id,
+                    error = %err,
+                    "email_relay: this install's relay webhook refuses every request until its install_metadata is fixed"
+                );
+            }
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "email_relay: could not check the relay installs at start-up")
+        }
+    }
 }
 
 fn generic_404() -> Response {

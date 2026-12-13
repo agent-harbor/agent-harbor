@@ -26,6 +26,7 @@
 
 mod chat_matrix;
 mod email_fixtures;
+mod inbound_email_support;
 mod irc_fixtures;
 mod matrix_fixtures;
 
@@ -157,9 +158,20 @@ async fn chat_matrix_addressed_only_email() {
         state.chat_org_installs.clone(),
     );
 
+    // Alice is bound, so her mail is dispatched only with a DKIM pass of
+    // example.com: this DNS fixture publishes the fixture DKIM key there
+    // (real DNS would tie the test to the network and to zones nobody can
+    // publish test keys in; the signature and its verification are real).
+    let dkim = StaticDkimResolver::new().with_record(
+        format!(
+            "{}._domainkey.example.com",
+            inbound_email_support::DKIM_SELECTOR
+        ),
+        vec![inbound_email_support::dkim_key_record()],
+    );
     let client = Arc::new(MailpitHttpEmailApiClient::new(
         mailpit.http_api.clone(),
-        Arc::new(StaticDkimResolver::new()),
+        Arc::new(dkim),
     )) as Arc<dyn EmailApiClient>;
     let resolver = Arc::new(SingleResolver {
         client: client.clone(),
@@ -189,12 +201,17 @@ async fn chat_matrix_addressed_only_email() {
     // 2. Bound sender, body does NOT contain `@bot`.  The
     //    addressed-only contract says the message still invokes the
     //    agent — the mailbox-membership is the address signal.
+    let alice_mail = inbound_email_support::unsigned_message(
+        "alice@example.com",
+        "addressed-only contract",
+        "this body has no at-mention but the mailbox is the address",
+    )
+    .replace("To: Alice <alice@gmail.com>", &format!("To: {BOT_EMAIL}"));
     mailpit
-        .inject(
+        .inject_raw(
             "alice@example.com",
             BOT_EMAIL,
-            "addressed-only contract",
-            "this body has no at-mention but the mailbox is the address",
+            inbound_email_support::dkim_sign(&alice_mail, "example.com").as_bytes(),
         )
         .await
         .expect("inject bound");

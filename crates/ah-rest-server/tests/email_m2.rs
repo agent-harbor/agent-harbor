@@ -29,6 +29,7 @@
 //! `email_fixtures/fake_imap.rs` for the listener implementation.
 
 mod email_fixtures;
+mod inbound_email_support;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -152,8 +153,41 @@ async fn seed_email_install(
         .expect("create chat_org_installs row");
 }
 
+/// The DNS fixture: publishes the fixture DKIM key of [`inject_signed`]'s
+/// signatures for the senders' domains. Real DNS would tie the tests to the
+/// network and to zones nobody can publish test keys in; the signatures and
+/// their verification are real.
 fn fixture_resolver() -> Arc<StaticDkimResolver> {
-    Arc::new(StaticDkimResolver::new())
+    let mut resolver = StaticDkimResolver::new();
+    for domain in ["example.com", "acme.com", "mta.example.com"] {
+        resolver = resolver.with_record(
+            format!(
+                "{}._domainkey.{domain}",
+                inbound_email_support::DKIM_SELECTOR
+            ),
+            vec![inbound_email_support::dkim_key_record()],
+        );
+    }
+    Arc::new(resolver)
+}
+
+/// Deliver a message from `from` to the bot through Mailpit's SMTP listener,
+/// DKIM-signed by the sender's domain with the fixture key: the Email
+/// Channel runs `/bind`, `/bind-project` and `/unbind`, and dispatches a
+/// bound sender's mail, only with a DKIM pass
+/// (`specs/Communication-Channels.md` § "Inbound authentication").
+async fn inject_signed(mailpit: &MailpitFixture, from: &str, subject: &str, body: &str) {
+    let raw = inbound_email_support::unsigned_message(from, subject, body)
+        .replace("To: Alice <alice@gmail.com>", &format!("To: {BOT_EMAIL}"));
+    let domain = from.rsplit_once('@').map(|(_, domain)| domain).expect("sender domain");
+    mailpit
+        .inject_raw(
+            from,
+            BOT_EMAIL,
+            inbound_email_support::dkim_sign(&raw, domain).as_bytes(),
+        )
+        .await
+        .expect("inject signed mail");
 }
 
 fn build_production_dispatcher(
@@ -370,10 +404,7 @@ async fn email_user_bind_via_reply_token() {
 
     // Inject an email From alice with Subject `/bind <token>`.
     let subject = format!("/bind {token}");
-    mailpit
-        .inject("alice@example.com", BOT_EMAIL, &subject, "bind me please")
-        .await
-        .expect("inject bind email");
+    inject_signed(&mailpit, "alice@example.com", &subject, "bind me please").await;
 
     // Wait for the binding row to land.
     let chat_bindings = state.chat_bindings.clone();
@@ -495,10 +526,7 @@ async fn email_user_bind_rejects_replayed_token() {
     let token = mint_user_bind_token(&state, "alice@example.com").await;
 
     let subject_1 = format!("/bind {token}");
-    mailpit
-        .inject("alice@example.com", BOT_EMAIL, &subject_1, "bind me #1")
-        .await
-        .expect("inject 1");
+    inject_signed(&mailpit, "alice@example.com", &subject_1, "bind me #1").await;
 
     let chat_bindings = state.chat_bindings.clone();
     let bound = wait_until(Duration::from_secs(10), || {
@@ -512,15 +540,13 @@ async fn email_user_bind_rejects_replayed_token() {
     // Message-ID so the dedup table doesn't block it; we want the
     // JTI seen-set to be the gate.
     let subject_2 = format!("/bind {token}");
-    mailpit
-        .inject(
-            "alice@example.com",
-            BOT_EMAIL,
-            &subject_2,
-            "bind me #2 — replay",
-        )
-        .await
-        .expect("inject 2");
+    inject_signed(
+        &mailpit,
+        "alice@example.com",
+        &subject_2,
+        "bind me #2 (replay)",
+    )
+    .await;
 
     // Wait long enough for the poll loop to consume + classify as
     // replay (no row mutation, no confirmation reply).
@@ -665,15 +691,13 @@ async fn email_project_bind_via_distribution_list() {
     let token = mint_project_bind_token(&state, workspace_id).await;
 
     let subject = format!("/bind-project {token}");
-    mailpit
-        .inject(
-            "team-eng@acme.com",
-            BOT_EMAIL,
-            &subject,
-            "bind us as a project",
-        )
-        .await
-        .expect("inject project-bind");
+    inject_signed(
+        &mailpit,
+        "team-eng@acme.com",
+        &subject,
+        "bind us as a project",
+    )
+    .await;
 
     let chat_project_bindings = state.chat_project_bindings.clone();
     let bound = wait_until(Duration::from_secs(10), || {
@@ -695,15 +719,13 @@ async fn email_project_bind_via_distribution_list() {
     // Now inject a normal email from team-eng — it should route to the
     // project-binding path (inner dispatcher invoked).
     let inner_count_before = inner.seen().len();
-    mailpit
-        .inject(
-            "team-eng@acme.com",
-            BOT_EMAIL,
-            "release update",
-            "please summarize this thread",
-        )
-        .await
-        .expect("inject normal email");
+    inject_signed(
+        &mailpit,
+        "team-eng@acme.com",
+        "release update",
+        "please summarize this thread",
+    )
+    .await;
 
     let inner_clone = inner.clone();
     let dispatched = wait_until(Duration::from_secs(10), || {
@@ -750,25 +772,25 @@ async fn email_hard_bounce_suppresses_outbound() {
         .await
         .expect("pre-bind alice");
 
-    // Inject a synthetic DSN bounce into Mailpit.  The DSN's text body
-    // carries the canonical `Action: failed` + `Status: 5.1.1` +
+    // Inject a synthetic DSN bounce into Mailpit, DKIM-signed by the
+    // reporting MTA's domain: only an authenticated bounce marks a binding
+    // delivery-failed.  The DSN's text body carries the canonical
+    // `Action: failed` + `Status: 5.1.1` +
     // `Final-Recipient: rfc822; alice@example.com` lines.
-    let dsn_body = "This is the mail system at host mta.example.com.\n\n\
-                    Your message could not be delivered.\n\n\
-                    --- DSN ---\n\
-                    Final-Recipient: rfc822; alice@example.com\n\
-                    Action: failed\n\
-                    Status: 5.1.1\n\
-                    Diagnostic-Code: smtp; 550 5.1.1 User unknown\n";
-    mailpit
-        .inject(
-            "MAILER-DAEMON@mta.example.com",
-            BOT_EMAIL,
-            "Undelivered Mail Returned to Sender",
-            dsn_body,
-        )
-        .await
-        .expect("inject DSN");
+    let dsn_body = "This is the mail system at host mta.example.com.\r\n\r\n\
+                    Your message could not be delivered.\r\n\r\n\
+                    --- DSN ---\r\n\
+                    Final-Recipient: rfc822; alice@example.com\r\n\
+                    Action: failed\r\n\
+                    Status: 5.1.1\r\n\
+                    Diagnostic-Code: smtp; 550 5.1.1 User unknown";
+    inject_signed(
+        &mailpit,
+        "MAILER-DAEMON@mta.example.com",
+        "Undelivered Mail Returned to Sender",
+        dsn_body,
+    )
+    .await;
 
     // Wait for the bounce parser to mark alice's binding.
     let chat_bindings = state.chat_bindings.clone();
