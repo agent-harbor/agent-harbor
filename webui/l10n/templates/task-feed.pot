@@ -479,6 +479,7 @@ msgid "Diff"
 msgstr ""
 
 #. an age in minutes, abbreviated
+#. an elapsed time in minutes, abbreviated
 #: webui/app/src/components/changes-sidebar/changes-vm.ts:376
 #: webui/app/src/components/task-feed/task/TaskFeedTasksSection.tsx:73
 msgid "{$minutes}m"
@@ -862,6 +863,8 @@ msgid "{$hours}h {$remainder}m"
 msgstr ""
 
 #. an age in hours, abbreviated
+#. a duration in hours, abbreviated
+#. an elapsed time in hours, abbreviated
 #: webui/app/src/components/changes-sidebar/changes-vm.ts:374
 #: webui/app/src/components/task-feed/session/LiveSessionCard.tsx:337
 #: webui/app/src/components/task-feed/task/TaskFeedTasksSection.tsx:82
