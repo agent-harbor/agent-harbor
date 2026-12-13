@@ -38,13 +38,15 @@
   and =io_bytes: 0= over =window_ms: 668=. Meanwhile =/proc/<pid>/stat=
   showed the command gaining 3 to 4 ticks every 100 ms.
 
-  A progress-aware diagnosis is then left with L1 and L2's instantaneous
-  views: is the process on a CPU, and in a system call, right now? On a
-  loaded host those views miss a command that is runnable but not on a
-  CPU at that moment. The engine then concludes a command that is making
-  progress, and
+  With no progress measured, the engine concludes a busy command whatever
+  L1 and L2 see at that instant. A command seen running has its busy-loop
+  reading set aside for its "0 ms of CPU". One caught waiting on a page is
+  an "unknown blocking reason". The engine thus concludes a command that
+  is making progress, and
   =command_trace_bridge::tests::anti_halting::test_live_monitor_tracks_concurrent_commands_independently=
-  fails (=issues/2026-12-13-three-ah-agents-tests-fail-when-the-host-is-loaded.org=).
+  fails on this host with or without load. At =7568e54478= it failed 3
+  runs out of 3 without load, and 10 rounds out of 10 under load
+  (=issues/2026-12-13-three-ah-agents-tests-fail-when-the-host-is-loaded.org=).
 
 * Expected
 
@@ -68,8 +70,10 @@
     =ProcessNotFound= only when =/proc/<pid>= is gone. With that change the
     samples arrive: a bundle of the busy command measured
     =cpu_time_ms: 90= over 669 ms, and the writes to its disk-backed file
-    count as I/O. The concurrent-commands test then passed in 22 rounds
-    out of 22 under the load of the issue on that test.
+    count as I/O. The concurrent-commands test then passed, loaded or not:
+    - =7568e54478='s version, 10 loaded rounds out of 10;
+    - the version of =3e6f774b51=, 22 loaded rounds out of 22, and 2
+      runs out of 2 without load.
 
     #+begin_src diff
     -            Err(NetworkSampleError::ProcessNotFound(pid)) => {

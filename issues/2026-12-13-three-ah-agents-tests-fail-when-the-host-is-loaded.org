@@ -51,20 +51,29 @@
    which drops the whole sample, CPU and I/O included. See
    =issues/2026-12-13-hang-diag-progress-sampler-fails-every-sample-without-ipv6.org=.
 
-   With no progress measured, a progress-aware diagnosis has only L1 and
-   L2's instantaneous views. Unloaded, they catch the shell on a CPU or in
-   a system call, and the test passes. Under load, the shell is runnable
-   but off-CPU when they look, so the engine concludes it.
+   With no progress measured, the engine concludes the busy command
+   whatever L1 and L2 see at that instant. Seen running, its busy-loop
+   reading is set aside because it "used 0 ms of CPU". Caught in =openat=,
+   waiting on a page of the file it truncates (=folio_wait_bit=), it is an
+   "unknown blocking reason". Load is therefore not what fails the test
+   on this host. Without load it failed 3 runs out of 3 at =7568e54478=,
+   and 3 out of 3 with the test changes of =3e6f774b51=, on the same
+   assertion.
 
    The sampler was patched locally (not committed) to treat a missing
-   =tcp6= as an unavailable metric. With that patch, the same runs see the
-   shell's writes as I/O: =write_bytes= is charged when a page is dirtied.
-   The test then passes (see Evidence).
+   =tcp6= as an unavailable metric. With that patch, the shell's progress
+   is measured: its writes count as I/O, since =write_bytes= is charged
+   when a page is dirtied. The test then passes, loaded or not (see
+   Evidence). This includes =7568e54478='s version of the test under load.
 
-   One part of the test itself is timing-dependent. The command started
-   after the conclusion sent its start and its end on two connections,
-   100 ms apart. A busy host can serve the second connection first, and
-   then the end arrives for a command the bridge does not know.
+   So this host does not reproduce the fleet's failure. The fleet saw the
+   test red only under load, which suggests that its sampler works.
+
+   One part of the test is timing-dependent, found by reading it rather
+   than seen failing. The command started after the conclusion sent its
+   start and its end on two connections, 100 ms apart. A busy host can
+   serve the second connection first, and then the end arrives for a
+   command the bridge does not know.
 
 ** The idle tests count the whole process's reads
 
@@ -120,9 +129,29 @@
       its inotify instance (0 -> 3)").
 
     The last two also measure process-wide counters.
-  - With the test changes below and the local sampler patch, 22 rounds
-    under the same profile (load average 6.5 to 16.3) passed: 22 of 22
-    for each of the three tests.
+  - Without load, the concurrent test (=--exact --test-threads=1=) gave:
+    | build                               | passed |
+    |-------------------------------------+--------|
+    | =7568e54478=                        | 0 of 3 |
+    | =3e6f774b51=                        | 0 of 3 |
+    | =3e6f774b51= with the sampler patch | 2 of 2 |
+    No stress-ng or other busy process ran during these runs. Two
+    leftover busy loops from a sampler probe had occupied 2 of the 4 vCPUs
+    from 09:43 until they were stopped at 10:24. Five earlier runs with
+    them still alive gave the same verdicts (0 of 2, 0 of 2, 1 of 1).
+    They also ran during the loaded runs marked "with the probe loops"
+    below.
+  - Under the stress-ng profile, with the sampler patch:
+    - =7568e54478='s version of the test passed 10 rounds out of 10
+      (load average 4.6 to 12.8);
+    - =3e6f774b51='s passed 22 out of 22, and the two idle tests 22 out of
+      22 each (load average 6.5 to 16.3, with the probe loops).
+  - Under the same profile, without the patch, at =3e6f774b51= (merged as
+    =8eb13a2f3c=): the concurrent test passed 0 rounds out of 22. Each
+    idle test passed 22 out of 22 (load average 11.9 to 16.1, with the
+    probe loops).
+  - Shared-process runs at =3e6f774b51=: both idle tests passed 2 rounds
+    out of 2. The module's two other failures above remained in both.
   - The busy shell's samples came from =/proc/<pid>/stat= (fields 3, 14
     and 15) during loaded runs of the concurrent test.
 
@@ -141,9 +170,14 @@
     (=alone=), as =llm-api-proxy='s =remote::test_process::isolated= does.
 
   Still open:
-  - The concurrent test stays red under load on a host without IPv6 until
-    the sampler issue is fixed. It is right to: the engine concludes a
-    command that is making progress.
+  - The concurrent test stays red on a host without IPv6, loaded or not,
+    until the sampler issue is fixed. It is right to: the engine concludes
+    a command that is making progress.
+  - The fleet's failure of the concurrent test did not reproduce here.
+    With the sampler working, =7568e54478='s test passed under load. The
+    fix removes the one ordering race found by reading the test and widens
+    its bounds. Whether that race was the fleet's failure needs the
+    fleet's log.
   - Confirm on the fleet's loaded VM that the three tests pass. The idle
     tests' process-per-test failure did not reproduce here, and whether
     the fleet's kernel has IPv6 is not known.
