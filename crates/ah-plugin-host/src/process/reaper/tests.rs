@@ -2698,3 +2698,94 @@ fn cgroup_reaper(log: &UnitLog) -> Result<(), String> {
     );
     Ok(())
 }
+
+/// One event record from the event pipe `events` (blocking).
+fn read_event(events: &OwnedFd) -> Result<[u8; EVENT_LEN], String> {
+    let mut record = [0u8; EVENT_LEN];
+    // SAFETY: valid buffer; a blocking read of one atomic record.
+    let read = unsafe { libc::read(events.as_raw_fd(), record.as_mut_ptr().cast(), record.len()) };
+    if usize::try_from(read).ok() != Some(EVENT_LEN) {
+        return Err(format!("no event record: read {read}"));
+    }
+    Ok(record)
+}
+
+/// The largest plan a reaper accepts is `MAX_PLAN` bytes
+/// (specs/Plugin-Framework.md): a well-formed plan of exactly that size gets
+/// past the plan stage (and fails later, at setup: a reaper started by hand
+/// has none of the root's descriptors), while one a byte larger is refused at
+/// the plan stage on its length alone.
+#[test]
+fn a_plan_of_max_plan_bytes_is_accepted_and_a_larger_one_refused() {
+    logged(
+        "a_plan_of_max_plan_bytes_is_accepted_and_a_larger_one_refused",
+        |log| {
+            let image = File::open("/bin/sh").map_err(|e| e.to_string())?;
+            let mut launch = wire::Launch {
+                identity: FileIdentity::of_fd(image.as_raw_fd()).ok_or("fstat failed")?,
+                script: false,
+                path: b"/bin/sh".to_vec(),
+                argv: vec![b"/bin/sh".to_vec()],
+                envp: vec![b"PAD=".to_vec()],
+                cwd: b"/".to_vec(),
+                data_limit: None,
+                cgroup: None,
+            };
+            // The environment entry grows the encoding byte for byte.
+            let base = launch.encode().len();
+            // Hand a reaper a plan of `size` bytes: its exit status and the
+            // first event after its hello (tag, stage).
+            let mut hand = |size: usize| -> Result<(Option<i32>, u8, i32), String> {
+                let padding = size.checked_sub(base).ok_or("a plan below the minimum")?;
+                let entry = launch.envp.first_mut().ok_or("no environment entry")?;
+                entry.resize(b"PAD=".len() + padding, b'x');
+                let plan = launch.encode();
+                ensure!(
+                    log,
+                    plan.len() == size,
+                    "a plan of {} bytes, not {size}",
+                    plan.len()
+                );
+                let (owner, theirs) = socket_pair().map_err(|e| e.to_string())?;
+                let (events_read, events_write) = pipe().map_err(|e| e.to_string())?;
+                let (theirs, events_write) = (high(theirs)?, high(events_write)?);
+                let mut reaper =
+                    reaper_by_hand(Some((theirs.as_raw_fd(), events_write.as_raw_fd())))?;
+                drop((theirs, events_write));
+                let hello = read_event(&events_read)?;
+                ensure!(log, hello[0] == HELLO, "no hello: tag {:#04x}", hello[0]);
+                let mut owner = std::os::unix::net::UnixStream::from(owner);
+                owner.set_nonblocking(false).map_err(|e| e.to_string())?;
+                let length = u32::try_from(plan.len()).map_err(|e| e.to_string())?;
+                // A reaper that refuses the plan stops reading and exits: the
+                // rest of the send then fails (`EPIPE`; a Rust test process
+                // ignores `SIGPIPE`), which is expected.
+                let sent = std::io::Write::write_all(&mut owner, &length.to_le_bytes())
+                    .and_then(|()| std::io::Write::write_all(&mut owner, &plan));
+                let event = read_event(&events_read)?;
+                drop(owner);
+                let status = exit_status(&mut reaper, log);
+                let stage = i32::from_ne_bytes([event[4], event[5], event[6], event[7]]);
+                log.line(format!(
+                    "plan of {size} bytes: sent {sent:?}; event {:#04x} stage {stage}; exit \
+                     {status:?}",
+                    event[0]
+                ));
+                Ok((status, event[0], stage))
+            };
+            let largest = hand(wire::MAX_PLAN)?;
+            let larger = hand(wire::MAX_PLAN + 1)?;
+            ensure!(
+                log,
+                largest.1 == FAILED && largest.2 != STAGE_PLAN,
+                "a plan of MAX_PLAN bytes was refused at the plan stage: {largest:?}"
+            );
+            ensure!(
+                log,
+                larger == (Some(1), FAILED, STAGE_PLAN),
+                "a plan larger than MAX_PLAN was not refused at the plan stage: {larger:?}"
+            );
+            Ok(())
+        },
+    );
+}
