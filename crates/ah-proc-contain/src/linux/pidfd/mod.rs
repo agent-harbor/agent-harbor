@@ -84,6 +84,7 @@ mod wait;
 
 pub use error::PidFdError;
 pub use fd::PidFd;
+pub(crate) use signal::pidfd_send_signal_raw;
 
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 

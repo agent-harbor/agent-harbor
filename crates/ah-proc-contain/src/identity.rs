@@ -17,11 +17,17 @@
 //!
 //! **On Linux** a check opens a pidfd for the pid (`pidfd_open(2)`: `ESRCH`
 //! means no such process) and reads `/proc/<pid>/stat` once, for the start
-//! time and the parent. The pidfd is polled after the read: a process that
-//! exited between the two could have had its pid reused, so the read is then
-//! not taken as its own. Where the kernel has no `pidfd_open` (before 5.3) the
-//! read alone decides. The boot time the start time is counted from is read
-//! from `/proc/stat` once per process.
+//! time and the parent. The pidfd is checked after the read: a process that
+//! was reaped between the two could have had its pid reused, so the read is
+//! then not taken as its own. Exiting alone frees nothing, since a zombie
+//! keeps its pid until it is reaped. A pidfd polls readable as soon as its
+//! process exits, zombie or reaped (`pidfd_open(2)`, NOTES), so a process the
+//! poll finds exited is asked whether it was reaped: `pidfd_send_signal(2)`
+//! with signal 0 sends nothing, and fails with `ESRCH` only once the process
+//! "has terminated and been waited on". Where the kernel has no `pidfd_open`
+//! (before 5.3), or the pidfd cannot answer, the read alone decides. The boot
+//! time the start time is counted from is read from `/proc/stat` once per
+//! process.
 //!
 //! **Elsewhere** (macOS, Windows) the check is `sysinfo`'s, as before.
 //!
@@ -31,8 +37,10 @@
 //! Start times recorded with `sysinfo` (owner markers, the workspace owner
 //! heartbeat's arguments) therefore compare equal to what this reads.
 //!
-//! A zombie (exited, not yet reaped) still has its `/proc` entry and is
-//! reported as running, as `sysinfo` reported it.
+//! A zombie (exited, not yet reaped) still has its pid and its `/proc` entry
+//! and is reported as running, as `sysinfo` reported it, until it is reaped.
+//! A caller that must tell a zombie from a running process reads its state
+//! itself.
 
 /// What one process is: its pid, its parent and its start time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,13 +129,8 @@ mod platform {
         if matches!(pidfd, Pidfd::Gone) {
             return None;
         }
-        let probe = probe_stat(&FsProcReader::new("/proc"), pid, host_boot_time()?)?;
-        match pidfd {
-            // It exited after the pidfd was opened: the read may describe a
-            // process that reused its pid.
-            Pidfd::Open(fd) if fd.exited() => None,
-            _ => Some(probe),
-        }
+        let read = probe_stat(&FsProcReader::new("/proc"), pid, host_boot_time()?)?;
+        pidfd.confirm(read)
     }
 
     /// [`super::probe`] over the procfs tree `reader` reads, without a pidfd
@@ -186,7 +189,7 @@ mod platform {
     }
 
     /// What `pidfd_open(2)` said about a pid.
-    enum Pidfd {
+    pub(super) enum Pidfd {
         Open(OwnedPidfd),
         /// `ESRCH`: no such process.
         Gone,
@@ -196,7 +199,7 @@ mod platform {
     }
 
     impl Pidfd {
-        fn open(pid: u32) -> Self {
+        pub(super) fn open(pid: u32) -> Self {
             let Ok(pid) = libc::pid_t::try_from(pid) else {
                 return Self::Gone;
             };
@@ -214,14 +217,29 @@ mod platform {
                 _ => Self::Unknown,
             }
         }
+
+        /// `read`, a `stat` read of the pid made after this pidfd was opened,
+        /// if it is the read of this pidfd's process. It is not once that
+        /// process has been reaped: its pid was then free to be reused, and
+        /// the read may describe another process. A zombie still holds its
+        /// pid, so its read stands and it counts as running.
+        pub(super) fn confirm(&self, read: ProcessProbe) -> Option<ProcessProbe> {
+            match self {
+                // No process had the pid when the pidfd was opened.
+                Self::Gone => None,
+                Self::Open(fd) if fd.reaped() => None,
+                Self::Open(_) | Self::Unknown => Some(read),
+            }
+        }
     }
 
     /// A pidfd, closed when dropped.
-    struct OwnedPidfd(libc::c_int);
+    pub(super) struct OwnedPidfd(libc::c_int);
 
     impl OwnedPidfd {
-        /// Whether the process has exited: a pidfd polls readable then
-        /// (pidfd_open(2)).
+        /// Whether the process has exited: a pidfd polls readable then, as
+        /// soon as the process is a zombie (pidfd_open(2), NOTES:
+        /// <https://man7.org/linux/man-pages/man2/pidfd_open.2.html>).
         fn exited(&self) -> bool {
             let mut poll = libc::pollfd {
                 fd: self.0,
@@ -231,6 +249,27 @@ mod platform {
             // SAFETY: one valid pollfd, a zero timeout.
             let ready = unsafe { libc::poll(&mut poll, 1, 0) };
             ready > 0 && poll.revents & libc::POLLIN != 0
+        }
+
+        /// Whether the process has been reaped (waited for), which is what
+        /// frees its pid for reuse; exiting does not.
+        ///
+        /// The poll answers for a process that has not exited, so a running
+        /// one costs no more than it did. One that has exited is asked with
+        /// `pidfd_send_signal(2)` and signal 0, which checks the process and
+        /// sends nothing; it fails with `ESRCH` only once the process "has
+        /// terminated and been waited on"
+        /// (<https://man7.org/linux/man-pages/man2/pidfd_send_signal.2.html>).
+        /// Any other answer is not a reap: success (a zombie), `EPERM` (another
+        /// user's process, which exists), or a refused call, where the read
+        /// then decides as it does without a pidfd. The `EPOLLHUP` a pidfd
+        /// reports for a reaped process would answer without a call, but
+        /// older kernels report a reaped process only as readable, as they
+        /// do a zombie.
+        fn reaped(&self) -> bool {
+            self.exited()
+                && crate::linux::pidfd::pidfd_send_signal_raw(self.0, 0)
+                    .is_err_and(|error| error.is_process_gone())
         }
     }
 
@@ -383,6 +422,134 @@ mod tests {
         let pid = child.id();
         child.wait().expect("reap");
         assert!(!is_running(pid), "an exited, reaped child is gone");
+    }
+
+    /// A `sleep` child of this test, killed and reaped when dropped, so a
+    /// failed assertion leaves nothing running or unreaped behind it.
+    struct Sleeper(std::process::Child);
+
+    impl Sleeper {
+        fn spawn() -> std::io::Result<Self> {
+            std::process::Command::new("sleep").arg("60").spawn().map(Self)
+        }
+    }
+
+    impl Drop for Sleeper {
+        fn drop(&mut self) {
+            // Both are no-ops for a child the test has already reaped.
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// Block until this process's child `pid` has exited, and leave it
+    /// unreaped: a zombie. `waitid(2)` with `WNOWAIT` reports the exit and
+    /// leaves the child waitable
+    /// (<https://man7.org/linux/man-pages/man2/waitid.2.html>).
+    fn wait_until_exited_unreaped(pid: u32) {
+        loop {
+            // SAFETY: an all-zero siginfo_t is a valid value; waitid fills it.
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            // SAFETY: a wait for this test's own child, into a siginfo_t this
+            // frame owns; WNOWAIT reaps nothing.
+            let waited =
+                unsafe { libc::waitid(libc::P_PID, pid, &mut info, libc::WEXITED | libc::WNOWAIT) };
+            if waited == 0 {
+                // SAFETY: waitid filled in a SIGCHLD siginfo_t, which sets si_pid.
+                let exited = unsafe { info.si_pid() };
+                assert_eq!(
+                    i64::from(exited),
+                    i64::from(pid),
+                    "waitid reported another child"
+                );
+                return;
+            }
+            let error = std::io::Error::last_os_error();
+            assert_eq!(
+                error.raw_os_error(),
+                Some(libc::EINTR),
+                "waitid({pid}): {error}"
+            );
+        }
+    }
+
+    /// A child that has exited is a zombie until its parent waits for it: it
+    /// keeps its pid, its `/proc` entry, its parent and its start time, and
+    /// the check reports it as running, as the module documentation says and
+    /// as `sysinfo`, which the check replaced, did. Once reaped it is gone.
+    ///
+    /// Serial under `process_state`: a test of that key may reap every child
+    /// of this process (`waitpid(-1, …)`), which would take the zombie.
+    ///
+    /// @spec specs/Auto-Daemonization.md#work-that-runs-once-per-host
+    #[test]
+    #[serial_test::serial(process_state)]
+    fn a_zombie_counts_as_running_until_it_is_reaped() {
+        let own = std::process::id();
+        let mut child = Sleeper::spawn().expect("spawn sleep");
+        let pid = child.0.id();
+        let running = probe(pid).expect("a running child");
+        assert_eq!(running.parent_pid, Some(own), "the child of this process");
+
+        child.0.kill().expect("kill the child");
+        wait_until_exited_unreaped(pid);
+        assert_eq!(
+            probe(pid),
+            Some(running),
+            "a zombie is still the process that started, with its parent and start time"
+        );
+        assert!(
+            is_running(pid),
+            "a zombie (exited, not yet reaped) counts as running"
+        );
+        assert_eq!(start_time(pid), Some(running.start_time));
+        assert_eq!(parent_pid(pid), Some(own));
+        assert!(is_same_process(pid, running.start_time));
+
+        child.0.wait().expect("reap the child");
+        assert_eq!(probe(pid), None, "a reaped child is gone");
+        assert!(!is_running(pid), "a reaped child is not running");
+        assert!(!is_same_process(pid, running.start_time));
+    }
+
+    /// The pid-reuse guard, with the reap placed between the pidfd's opening
+    /// and the check after the read, where a live run cannot place it: a read
+    /// stands while the process holds its pid, running or a zombie, and not
+    /// once it has been reaped, when the pid may already name another process.
+    ///
+    /// Serial under `process_state`, as the test above.
+    #[test]
+    #[serial_test::serial(process_state)]
+    fn a_read_stands_until_its_process_is_reaped() {
+        let mut child = Sleeper::spawn().expect("spawn sleep");
+        let pid = child.0.id();
+        let pidfd = platform::Pidfd::open(pid);
+        assert!(
+            matches!(pidfd, platform::Pidfd::Open(_)),
+            "no pidfd for a running child, so this test would prove nothing"
+        );
+        let read = probe(pid).expect("a running child");
+        assert_eq!(
+            pidfd.confirm(read),
+            Some(read),
+            "a running process holds its pid"
+        );
+
+        child.0.kill().expect("kill the child");
+        wait_until_exited_unreaped(pid);
+        assert_eq!(
+            pidfd.confirm(read),
+            Some(read),
+            "a zombie still holds its pid"
+        );
+
+        child.0.wait().expect("reap the child");
+        assert_eq!(
+            pidfd.confirm(read),
+            None,
+            "a reaped process's pid is free for reuse, so a read made after its pidfd was \
+             opened may be another process's"
+        );
     }
 
     /// The reading RA-M6 records: CPU time per liveness check of this
