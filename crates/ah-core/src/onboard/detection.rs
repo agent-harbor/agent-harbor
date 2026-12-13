@@ -1025,6 +1025,102 @@ mod tests {
         assert!(claude.authenticated && claude.already_synced);
     }
 
+    // Regression test for
+    // issues/2026-11-16-onboarding-agent-detection-does-blocking-file-io-on-the-async-runtime.org:
+    // detection's synchronous file and PATH I/O must not hold the runtime
+    // thread. The user `config.toml` is a FIFO, so reading it blocks until a
+    // writer opens it -- a stand-in for a configuration on a slow or network
+    // filesystem. On a current-thread runtime a second future can only run
+    // while detection is parked off the runtime; the writer opens the FIFO
+    // only once that future has run, or gives up after a bounded wait and
+    // releases the reader so the test always ends.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[serial_test::serial(env)]
+    fn test_detect_agents_does_not_block_the_runtime_while_the_configuration_is_read() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        /// How long the writer waits for the runtime to make progress before
+        /// it concludes the runtime thread is blocked in the FIFO's open().
+        const RUNTIME_PROGRESS_WAIT: Duration = Duration::from_secs(10);
+
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let bin = root.path().join("bin");
+        let ah_home = root.path().join("ah-home");
+        for dir in [&home, &bin, &ah_home] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        // No agent is installed: an empty PATH directory keeps the run free
+        // of version probes, so only configuration and credential I/O remain.
+        let _env = EnvGuard::set(&[
+            ("HOME", home.as_path()),
+            ("AH_HOME", ah_home.as_path()),
+            ("PATH", bin.as_path()),
+        ]);
+        let fifo = ah_home.join("config.toml");
+        let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c_fifo` is a valid NUL-terminated path that outlives the call.
+        let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo: {}", std::io::Error::last_os_error());
+
+        let runtime_progressed = Arc::new(AtomicBool::new(false));
+        let detection_done = Arc::new(AtomicBool::new(false));
+        let writer = {
+            let runtime_progressed = Arc::clone(&runtime_progressed);
+            let detection_done = Arc::clone(&detection_done);
+            let fifo = fifo.clone();
+            std::thread::spawn(move || {
+                let deadline = Instant::now() + RUNTIME_PROGRESS_WAIT;
+                while !runtime_progressed.load(Ordering::SeqCst) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let progressed_in_time = runtime_progressed.load(Ordering::SeqCst);
+                // From here on every reader of the FIFO is released with an
+                // empty configuration: a non-blocking open for writing pairs
+                // with a reader waiting in open(), and closing it at once
+                // gives that reader end-of-file.
+                while !detection_done.load(Ordering::SeqCst) {
+                    if let Ok(file) = std::fs::OpenOptions::new()
+                        .write(true)
+                        .custom_flags(libc::O_NONBLOCK)
+                        .open(&fifo)
+                    {
+                        drop(file);
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                progressed_in_time
+            })
+        };
+
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let agents = runtime.block_on(async {
+            let (agents, ()) = tokio::join!(detect_agents(), async {
+                // Yield once so this future cannot finish before detection
+                // has been polled: the flag then proves detection let go of
+                // the runtime thread.
+                tokio::task::yield_now().await;
+                runtime_progressed.store(true, Ordering::SeqCst);
+            });
+            agents
+        });
+        detection_done.store(true, Ordering::SeqCst);
+        let progressed_in_time = writer.join().unwrap();
+
+        assert!(
+            progressed_in_time,
+            "the runtime made no progress within {RUNTIME_PROGRESS_WAIT:?} while detection \
+             waited for config.toml: detection blocked the runtime thread"
+        );
+        assert_eq!(agents.len(), 6, "every onboarding agent is still reported");
+        assert!(agents.iter().all(|agent| !agent.available));
+    }
+
     #[test]
     #[serial_test::parallel(env)]
     fn services_for_cookie_domains_names_only_the_services_the_domains_cover() {
