@@ -228,6 +228,14 @@ impl VmStartingPointProvider {
     /// the starting point was bootstrapped from. For clean builds, the
     /// build is run via [`BuildRunner::run_build`] before the snapshot is
     /// taken so the resulting snapshot includes build artefacts.
+    ///
+    /// The recorded creation time counts the build step once. A runner
+    /// that blocks for the build (the production wiring to
+    /// `VmOrchestrator::exec`) is already in the wall clock measured around
+    /// it; one that only reports a duration (an in-guest build it does not
+    /// wait for, or [`StubBuildRunner`]) is not. So the build step is the
+    /// longer of the two measures of the same interval, and the rest of
+    /// the creation time is the wall clock after it.
     fn materialise(
         &self,
         kind: StartingPointKind,
@@ -235,13 +243,17 @@ impl VmStartingPointProvider {
         commit: &str,
         build: Option<&BuildConfig>,
     ) -> Result<StartingPoint> {
-        let started = std::time::Instant::now();
-        let (build_dur, disk) = if let Some(build) = build {
+        let build_started = std::time::Instant::now();
+        let (build_step, disk) = if let Some(build) = build {
             let outcome = self.build_runner.run_build(&self.vm_id, build)?;
-            (outcome.duration, outcome.disk_usage_bytes)
+            (
+                build_started.elapsed().max(outcome.duration),
+                outcome.disk_usage_bytes,
+            )
         } else {
-            (Duration::from_millis(0), 0)
+            (Duration::ZERO, 0)
         };
+        let after_build = std::time::Instant::now();
 
         let label = match kind {
             StartingPointKind::CleanClone => format!("clean-clone-{commit}"),
@@ -274,7 +286,7 @@ impl VmStartingPointProvider {
         };
 
         let created_at = chrono::Utc::now();
-        let creation_duration = started.elapsed() + build_dur;
+        let creation_duration = build_step + after_build.elapsed();
         let sp = StartingPoint {
             id: self.next_starting_point_id(id_prefix),
             kind,

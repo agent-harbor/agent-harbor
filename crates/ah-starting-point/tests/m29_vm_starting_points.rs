@@ -18,7 +18,8 @@ use ah_domain_types::fs_snapshots::{SnapshotProviderKind, WorkingCopyMode};
 use ah_domain_types::starting_point::{BuildConfig, StartingPointKind, StorageBackend};
 use ah_fs_snapshots_traits::FsSnapshotProvider;
 use ah_starting_point::{
-    StartingPointProvider, StubBuildRunner, StubFsSnapshotProvider, VmStartingPointProvider,
+    BuildOutcome, BuildRunner, GuestVmId, StartingPointProvider, StubBuildRunner,
+    StubFsSnapshotProvider, VmStartingPointProvider,
 };
 
 fn vm_provider_with(kind: SnapshotProviderKind) -> VmStartingPointProvider {
@@ -184,4 +185,64 @@ async fn vm_provider_storage_stats_aggregate() {
 
     let stats = provider.storage_stats().await.unwrap();
     assert_eq!(stats.starting_point_count, 3);
+}
+
+/// A `BuildRunner` that blocks for the whole build, as the production
+/// wiring to `VmOrchestrator::exec` does, and reports the time it blocked.
+struct BlockingBuildRunner {
+    build: std::time::Duration,
+}
+
+impl BuildRunner for BlockingBuildRunner {
+    fn run_build(&self, _vm_id: &GuestVmId, _build: &BuildConfig) -> anyhow::Result<BuildOutcome> {
+        let started = std::time::Instant::now();
+        std::thread::sleep(self.build);
+        Ok(BuildOutcome {
+            duration: started.elapsed(),
+            disk_usage_bytes: 0,
+        })
+    }
+}
+
+/// A clean build's creation time counts its build step once.
+///
+/// A runner that blocks for the build is already in the wall clock the
+/// provider measures around it, so adding the duration the runner reports
+/// on top counted the build twice, and the auto-selection cost function
+/// (which reads `creation_duration` as its launch-speed score) saw every
+/// clean build as twice as expensive as it was. The bounds below need no
+/// timing tolerance: the recorded time can never be shorter than the build
+/// step, nor longer than the call that produced it.
+#[tokio::test]
+async fn vm_clean_build_counts_a_blocking_build_step_once() {
+    const BUILD_STEP: std::time::Duration = std::time::Duration::from_millis(400);
+    let fs: Arc<dyn FsSnapshotProvider> = Arc::new(StubFsSnapshotProvider::new());
+    let provider = VmStartingPointProvider::new(
+        "vm-mock-1",
+        fs,
+        Arc::new(BlockingBuildRunner { build: BUILD_STEP }),
+    );
+    let build = BuildConfig {
+        build_command: "make".to_string(),
+        env: Default::default(),
+        timeout: Some(std::time::Duration::from_secs(5)),
+    };
+
+    let called = std::time::Instant::now();
+    let sp = provider.create_clean_build("repo", "abc123", &build).await.unwrap();
+    let call = called.elapsed();
+
+    assert!(
+        sp.creation_duration >= BUILD_STEP,
+        "the creation time {:?} covers the {BUILD_STEP:?} build step",
+        sp.creation_duration
+    );
+    assert!(
+        sp.creation_duration <= call,
+        "the creation time {:?} is longer than the {call:?} the whole call took: the \
+         build step was counted twice",
+        sp.creation_duration
+    );
+    let artifact = sp.artifact.as_ref().expect("a clean build records its artifact");
+    assert_eq!(artifact.build_duration, sp.creation_duration);
 }
