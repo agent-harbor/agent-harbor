@@ -52,6 +52,7 @@
 
 pub mod authentication;
 pub mod bounce;
+pub mod bound_sender;
 pub mod client;
 pub mod commands;
 pub mod dkim;
@@ -71,13 +72,17 @@ pub use authentication::{
     MailAuthError, MailAuthVerdict, MailAuthentication, UnauthenticatedReason,
 };
 pub use bounce::{BounceInfo, BounceKind, parse_bounce, parse_dsn_text};
+pub use bound_sender::{
+    BoundSenderDkimDecision, BoundSenderDkimPolicy, DKIM_UNSIGNED_OPT_OUT_KEY, DkimOptOutError,
+};
 pub use client::{
-    DkimResult, EMAIL_CHANNEL_TYPE, EmailApiClient, EmailError, EmailInboxStream,
+    DkimResult, DkimVerification, EMAIL_CHANNEL_TYPE, EmailApiClient, EmailError, EmailInboxStream,
     InboundMessageUid, MailpitHttpEmailApiClient, OutboundEmail, RawEmail, RealEmailApiClient,
 };
 pub use commands::{ParsedCommand, parse_command};
 pub use dkim::{
-    DkimDomainOutcome, StaticDkimResolver, verify_dkim_with_resolver, verify_signatures_for_domain,
+    DKIM_VERIFICATION_DEADLINE, DkimDomainOutcome, StaticDkimResolver,
+    verify_dkim_detailed_with_resolver, verify_dkim_with_resolver, verify_signatures_for_domain,
 };
 pub use dmarc::{
     DmarcAction, DmarcAlignment, DmarcLookup, DmarcOverride, DmarcPolicy, DmarcVerdict,
@@ -86,7 +91,9 @@ pub use dmarc::{
 pub use events::{ParsedEmailEvent, parse_email_event};
 pub use mime::ParsedEmail;
 pub use relay::{
-    MailgunVerifier, PostmarkAuth, RelayParseError, RelayProvider, SendgridVerifier,
-    parse_mailgun_form, parse_postmark_json, parse_sendgrid_form, parsed_into_raw_email,
+    MailgunReplayCache, MailgunReplayScope, MailgunVerifier, PostmarkAuth, PostmarkCredentials,
+    RelayConfigError, RelayCredentials, RelayParseError, RelayProvider, RelaySigningSecret,
+    ScopedMailgunReplayCache, SendgridVerifier, parse_mailgun_form, parse_postmark_json,
+    parse_sendgrid_form, parsed_into_raw_email,
 };
 pub use spf::{SpfRecord, SpfResult};

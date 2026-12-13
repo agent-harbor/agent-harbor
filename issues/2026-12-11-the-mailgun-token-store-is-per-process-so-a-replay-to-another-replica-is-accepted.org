@@ -1,0 +1,51 @@
+#+TITLE: The Mailgun token store is per process, so a replay that reaches another server replica within the window is accepted
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 5067a28bdc
+  :area: crates/ah-bot-manager/src/adapters/email/relay/mailgun.rs, crates/ah-rest-server/src/inbound_email/mod.rs, crates/ah-rest-server/src/handlers/email_relay.rs
+  :END:
+
+* Observed
+
+  =MailgunReplayCache= holds the consumed Mailgun webhook tokens in memory
+  (=Mutex<ReplayState>=). The server keeps one instance, in
+  =InboundEmailApi= (=mailgun_replay_cache=), shared by both Mailgun
+  routes. Its own documentation says: "The cache is per process: share one
+  instance (in an =Arc=) between the handlers of a server; servers behind one
+  webhook URL each refuse the replays they see themselves." A deployment with
+  several AH replicas behind one load balancer therefore accepts a captured
+  request replayed to a replica that did not see the original, for the rest
+  of the ±300-second window, and with any body: Mailgun's signature covers
+  =timestamp + token= only. A server restart empties the store too.
+
+* Expected
+
+  =specs/Communication-Channels.md= § "Inbound authentication", "Mailgun
+  tokens" (proposed 2026-12-11): "a verified token is remembered ... a
+  second request with the same token is refused as a replay, whether or not
+  its body differs". The same section now states the per-process limit
+  explicitly, so the behaviour is documented, but the rule's purpose — a
+  captured signature authenticates one body only — holds only for a single
+  replica.
+
+* Evidence
+
+  Inferred from the code, not measured: =MailgunReplayCache::new= is
+  constructed once per =InboundEmailApi= (=InboundEmailApi::new=), and
+  nothing persists or shares its state.
+
+* Suggested direction
+
+  Record consumed tokens in the database the replicas share, keyed by
+  (scope, token) with the expiry as a column, as the inbound message API
+  already does for its nonces (=DbInboundNonceStore=, =NonceClaim=). The
+  per-tenant bound stays, counted per scope. The trade-off is one write per
+  Mailgun request.
+
+* Related
+
+  =specs/Communication-Channels.md= § "Inbound authentication";
+  =docs/operations/email-cutover.md= § 6.

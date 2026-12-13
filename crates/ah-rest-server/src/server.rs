@@ -586,6 +586,17 @@ impl Server {
                 Some(crate::email_inbound::production_email_dispatcher(&state));
         }
 
+        // Email Channel relay webhooks validate their install's relay secret
+        // on every request and refuse a weak one; say so at start-up, so an
+        // operator finds such an install before its mail waits at the
+        // provider. A log only: it never blocks start-up.
+        {
+            let installs = Arc::clone(&state.chat_org_installs);
+            tokio::spawn(async move {
+                crate::handlers::email_relay::log_unusable_relay_installs(&installs).await;
+            });
+        }
+
         if start_unported_global_supervisors {
             let sweeper = crate::github_inbound::spawn_pause_sweeper(state.clone());
             dependency_tasks.push(task_names::GITHUB_PAUSE_SWEEPER, sweeper.abort_handle());
