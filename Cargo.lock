@@ -4813,6 +4813,7 @@ dependencies = [
 name = "ah-sandbox-windows"
 version = "0.6.19"
 dependencies = [
+ "ah-domain-types",
  "ah-proc-contain",
  "ah-sandbox",
  "ah-sandbox-supervisor-proto",
@@ -4822,6 +4823,7 @@ dependencies = [
  "detours-rs",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
