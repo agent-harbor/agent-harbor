@@ -832,7 +832,7 @@ Appium is session-scoped, supervised by a host-level session manager:
 
 Not covered:
 
-- WebDriverAgentMac itself listens unauthenticated (port 10100 by default) while a Mac2 session is open; only sandboxed agents are kept off it, and whether it binds loopback only is unverified.
+- WebDriverAgentMac itself listens unauthenticated (port 10100 by default) while a Mac2 session is open; only sandboxed agents are kept off it, and whether it binds loopback only is unverified (follow-up SEC-764).
 - A process running unsandboxed as the operator's own user can read the secret from the session's metadata or registry entry and drive the server directly, outside the daemon's consent, audit and kill switch. This is by design: such a process already has the operator's privileges.
 - On Linux, the AT-SPI WebDriver of a session the operator starts explicitly with the `local` backend listens on a fixed loopback port with no authentication (follow-up SEC-734). Only the implicit start is refused there.
 
