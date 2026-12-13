@@ -36,7 +36,7 @@ use ah_local_db::history::SyncAccount;
 use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
 
 use super::{
-    ExportParser, ParsedExport, is_self, list_dir, read_export_attachment, read_export_file,
+    ExportParser, ExportWalk, ParsedExport, is_self, read_export_attachment, read_export_file,
     read_export_prefix,
 };
 use crate::attachments::{attachment, extract_text, is_text};
@@ -187,14 +187,17 @@ fn chat_files(root: &Path, path: &Path) -> Result<Vec<PathBuf>, AdapterError> {
         return Ok(vec![path.to_path_buf()]);
     }
     let mut out = Vec::new();
-    for entry in list_dir(PLATFORM, root, path)? {
+    // One walk for the directory and its folders: the export's bound on
+    // entries holds for all of them together.
+    let mut walk = ExportWalk::new(PLATFORM, root);
+    for entry in walk.list_dir(path)? {
         let Ok(metadata) = std::fs::symlink_metadata(&entry) else {
             continue;
         };
         if metadata.is_file() && entry.extension().and_then(|e| e.to_str()) == Some("txt") {
             out.push(entry);
         } else if metadata.is_dir() {
-            for nested in list_dir(PLATFORM, root, &entry)? {
+            for nested in walk.list_dir(&entry)? {
                 if std::fs::symlink_metadata(&nested).is_ok_and(|m| m.is_file())
                     && nested.extension().and_then(|e| e.to_str()) == Some("txt")
                 {

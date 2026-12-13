@@ -24,7 +24,7 @@ use ah_local_db::history::SyncAccount;
 use chrono::{DateTime, NaiveDateTime, Utc};
 use serde::Deserialize;
 
-use super::{ExportParser, ParsedExport, list_dir, read_export_file, read_export_json};
+use super::{ExportParser, ExportWalk, ParsedExport, read_export_file, read_export_json};
 use crate::attachments::attachment;
 use crate::error::AdapterError;
 use crate::model::{ConversationHead, DraftMessage, assemble, by_day};
@@ -156,7 +156,7 @@ impl ExportParser for DiscordExport {
         };
         let mut conversations = Vec::new();
         let mut found_any = false;
-        for dir in list_dir(PLATFORM, path, &messages_dir)? {
+        for dir in ExportWalk::new(PLATFORM, path).list_dir(&messages_dir)? {
             if !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
                 continue;
             }

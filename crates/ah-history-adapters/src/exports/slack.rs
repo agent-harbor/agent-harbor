@@ -18,7 +18,7 @@ use ah_domain_types::conversation::{
 use ah_local_db::history::SyncAccount;
 use serde::Deserialize;
 
-use super::{ExportParser, ParsedExport, is_self, list_dir, read_export_json};
+use super::{ExportParser, ExportWalk, ParsedExport, is_self, read_export_json};
 use crate::attachments::{attachment, extract_text};
 use crate::error::AdapterError;
 use crate::markdown::slack_to_markdown;
@@ -100,6 +100,9 @@ impl ExportParser for SlackExport {
             .map(|user| &user.id)
             .collect();
         let mut conversations = Vec::new();
+        // One walk for every channel's directory: the export's bound on
+        // entries holds for all of them together.
+        let mut walk = ExportWalk::new(PLATFORM, root);
         for (channel, kind) in &channels {
             let dir_name = channel.name.clone().unwrap_or_else(|| channel.id.clone());
             // A directory name is the export's own; nothing outside the root
@@ -112,7 +115,7 @@ impl ExportParser for SlackExport {
                 continue;
             }
             let mut drafts = Vec::new();
-            for day_file in list_dir(PLATFORM, root, &dir)? {
+            for day_file in walk.list_dir(&dir)? {
                 if day_file.extension().and_then(|e| e.to_str()) != Some("json") {
                     continue;
                 }

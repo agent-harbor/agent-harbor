@@ -19,8 +19,9 @@
 //! store merges what it already holds.
 //!
 //! **Bounds.** No file larger than [`MAX_EXPORT_FILE_BYTES`] is read, and an
-//! export of more than [`MAX_EXPORT_FILES`] files is refused, so a planted or
-//! runaway directory cannot exhaust the daemon. An attachment is read only
+//! export of more than [`MAX_EXPORT_FILES`] files (in all its directories
+//! together, [`ExportWalk`]) is refused, so a planted or runaway directory
+//! cannot exhaust the daemon. An attachment is read only
 //! when its name or type says it is text, and then only its first
 //! [`MAX_ATTACHMENT_BYTES`] ([`read_export_attachment`]).
 
@@ -42,7 +43,8 @@ use crate::model::{decode_position, encode_position, read_prefix};
 
 /// The largest export file read (512 MiB).
 pub const MAX_EXPORT_FILE_BYTES: u64 = 512 * 1024 * 1024;
-/// The most files one export may hold.
+/// The most files one export may hold: the entries of all its directories
+/// together ([`ExportWalk`]), not of each.
 pub const MAX_EXPORT_FILES: usize = 100_000;
 /// Conversations per page.
 pub const CONVERSATIONS_PER_PAGE: usize = 100;
@@ -213,40 +215,59 @@ pub fn read_export_json<T: serde::de::DeserializeOwned>(
         .map_err(|error| AdapterError::malformed(platform, format!("{}: {error}", path.display())))
 }
 
-/// The entries of a directory of the export at `root`, sorted, bounded.
+/// One parse's walk of the directories of the export at `root`.
 ///
-/// # Errors
-///
-/// [`AdapterError::Io`], also for a directory that leads out of the export.
-pub fn list_dir(
+/// It counts every entry it lists, across all the directories of the
+/// export, so [`MAX_EXPORT_FILES`] bounds the export as a whole: an export
+/// of many directories, each under the bound, is refused once their entries
+/// together pass it (a per-directory bound would let a planted or runaway
+/// export hold the bound times its number of directories).
+#[derive(Debug)]
+pub struct ExportWalk<'a> {
     platform: &'static str,
-    root: &Path,
-    dir: &Path,
-) -> Result<Vec<PathBuf>, AdapterError> {
-    ensure_inside(platform, root, dir)?;
-    let entries = std::fs::read_dir(dir).map_err(|error| AdapterError::Io {
-        platform,
-        detail: format!("{}: {error}", dir.display()),
-    })?;
-    let mut paths: Vec<PathBuf> = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(|error| AdapterError::Io {
+    root: &'a Path,
+    listed: usize,
+}
+
+impl<'a> ExportWalk<'a> {
+    /// A walk of the export at `root` that has listed nothing yet. A parse
+    /// makes one and lists every directory it reads through it.
+    pub fn new(platform: &'static str, root: &'a Path) -> Self {
+        Self {
             platform,
-            detail: format!("{}: {error}", dir.display()),
-        })?;
-        paths.push(entry.path());
-        if paths.len() > MAX_EXPORT_FILES {
-            return Err(AdapterError::Io {
-                platform,
-                detail: format!(
-                    "{} holds more than {MAX_EXPORT_FILES} entries",
-                    dir.display()
-                ),
-            });
+            root,
+            listed: 0,
         }
     }
-    paths.sort();
-    Ok(paths)
+
+    /// The entries of `dir`, a directory of the export, sorted.
+    ///
+    /// # Errors
+    ///
+    /// [`AdapterError::Io`]: also for a directory that leads out of the
+    /// export, and once the entries this walk has listed pass
+    /// [`MAX_EXPORT_FILES`].
+    pub fn list_dir(&mut self, dir: &Path) -> Result<Vec<PathBuf>, AdapterError> {
+        let platform = self.platform;
+        let io = |detail: String| AdapterError::Io { platform, detail };
+        ensure_inside(platform, self.root, dir)?;
+        let entries =
+            std::fs::read_dir(dir).map_err(|error| io(format!("{}: {error}", dir.display())))?;
+        let mut paths: Vec<PathBuf> = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|error| io(format!("{}: {error}", dir.display())))?;
+            self.listed += 1;
+            if self.listed > MAX_EXPORT_FILES {
+                return Err(io(format!(
+                    "the export at {} holds more than {MAX_EXPORT_FILES} entries",
+                    self.root.display()
+                )));
+            }
+            paths.push(entry.path());
+        }
+        paths.sort();
+        Ok(paths)
+    }
 }
 
 /// The fingerprint of the files an export read.

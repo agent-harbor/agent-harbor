@@ -557,3 +557,52 @@ fn a_huge_attachment_is_read_only_up_to_its_bound() {
         meter::measure(|| WhatsappExport.parse(whatsapp.path(), &account("whatsapp"), &[])),
     );
 }
+
+/// The bound on an export's entries holds for the whole export, not for each
+/// of its directories ("an export of more than `MAX_EXPORT_FILES` files is
+/// refused", `ah_history_adapters::exports`): a WhatsApp export and a Slack
+/// export whose two folders each hold half the bound and one more entry are
+/// refused, though neither folder passes the bound; with exactly the bound
+/// in all, the WhatsApp export is read.
+#[test]
+fn the_entry_bound_counts_the_whole_export() {
+    use ah_history_adapters::exports::MAX_EXPORT_FILES;
+    let dir = tempfile::tempdir().expect("tempdir");
+    // Two folders, each both a WhatsApp chat folder (`_chat.txt` and its
+    // media) and a Slack channel's directory.
+    write(
+        &dir.path().join("channels.json"),
+        r#"[{"id": "C0GEN", "name": "general"}, {"id": "C0RND", "name": "random"}]"#,
+    );
+    for folder in ["general", "random"] {
+        let folder = dir.path().join(folder);
+        write(
+            &folder.join("_chat.txt"),
+            "20/10/2026, 08:00 - Fixture Bea: the heron landed\n",
+        );
+        for n in 0..MAX_EXPORT_FILES / 2 {
+            std::fs::File::create(folder.join(format!("IMG-{n:06}.jpg"))).expect("media");
+        }
+    }
+    // WhatsApp lists the root (3 entries) and both folders (half the bound
+    // and one each); Slack lists both channel folders.
+    for parser in [&WhatsappExport as &dyn ExportParser, &SlackExport] {
+        let error = parser
+            .parse(dir.path(), &account(parser.platform()), &[])
+            .expect_err("more entries in all than the bound");
+        assert!(
+            matches!(error, AdapterError::Io { .. })
+                && error.to_string().contains(&format!("more than {MAX_EXPORT_FILES} entries")),
+            "{}: {error}",
+            parser.platform()
+        );
+    }
+    // Exactly the bound in all, as WhatsApp counts: read.
+    for n in 0..5 {
+        std::fs::remove_file(dir.path().join(format!("random/IMG-{n:06}.jpg"))).expect("rm");
+    }
+    let export = WhatsappExport
+        .parse(dir.path(), &account("whatsapp"), &[])
+        .expect("an export of exactly the bound is read");
+    assert_eq!(export.conversations.len(), 2, "both chats");
+}
