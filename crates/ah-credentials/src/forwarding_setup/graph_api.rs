@@ -693,6 +693,41 @@ impl Playbook for GraphApiPlaybook {
 mod tests {
     use super::*;
 
+    /// The device code is bearer material: `Debug` shows what the operator
+    /// and the poll need, and redacts the device code (the type's
+    /// documentation).
+    #[test]
+    fn device_code_grant_debug_redacts_the_device_code() {
+        let log = crate::test_utils::TestLog::new("device_code_grant_debug_redaction");
+        let grant = DeviceCodeGrant {
+            device_code: Zeroizing::new("device-code-secret-fixture".to_string()),
+            user_code: "FIXTURE42".to_string(),
+            verification_uri: "https://login.example.test/devicelogin".to_string(),
+            expires_in: Duration::from_secs(900),
+            interval: 5,
+        };
+        let shown = format!("{grant:?}");
+        log.append(format!("Debug output: {shown}"));
+        for fragment in [
+            "DeviceCodeGrant",
+            "device_code: \"<redacted>\"",
+            "verification_uri: \"https://login.example.test/devicelogin\"",
+            "expires_in: 900s",
+            "interval: 5",
+        ] {
+            assert!(
+                shown.contains(fragment),
+                "Debug output must contain {fragment:?}; log: {}",
+                log.path().display()
+            );
+        }
+        assert!(
+            !shown.contains("device-code-secret-fixture"),
+            "Debug output must not contain the device code; log: {}",
+            log.path().display()
+        );
+    }
+
     #[test]
     fn graph_rules_map_to_filters() {
         let rule = json!({
