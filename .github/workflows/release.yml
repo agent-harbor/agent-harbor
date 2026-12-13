@@ -2432,7 +2432,10 @@ jobs:
     # release already published, so it skips this job.
     if: ${{ always() && !cancelled() && inputs.republish_tag == '' }}
     runs-on: [self-hosted, linux, x64]
-    timeout-minutes: 60
+    # Every package, installer and archive is opened: 11 of the 0.6.17
+    # assets (2.5 GB) took 53 minutes on a loaded runner-class host, and a
+    # release publishes about three times as much.
+    timeout-minutes: 240
     permissions:
       contents: read
       actions: read
