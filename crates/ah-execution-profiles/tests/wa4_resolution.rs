@@ -86,6 +86,45 @@ fn codes(diagnostics: &[FieldDiagnostic]) -> Vec<(String, DiagnosticCode)> {
     diagnostics.iter().map(|d| (d.field.clone(), d.code)).collect()
 }
 
+/// A per-test log file (AGENTS.md, "Test writing guidelines"): the test
+/// writes what it observed to its own file and prints nothing on success; on
+/// failure the file's path and size go to stderr, so the log can be opened
+/// without flooding the console. The name is unique (`tempfile` creates it
+/// exclusively) and the file is kept after the test.
+struct TestLog {
+    path: PathBuf,
+    file: std::fs::File,
+}
+
+impl TestLog {
+    fn new(test: &str) -> Self {
+        let dir = std::env::temp_dir().join("ah-execution-profiles-test-logs");
+        std::fs::create_dir_all(&dir).expect("create the test log directory");
+        let (file, path) = tempfile::Builder::new()
+            .prefix(&format!("{test}-"))
+            .suffix(".log")
+            .tempfile_in(&dir)
+            .expect("create the test log file")
+            .keep()
+            .expect("keep the test log file");
+        Self { path, file }
+    }
+
+    fn record(&mut self, line: impl AsRef<str>) {
+        use std::io::Write as _;
+        writeln!(self.file, "{}", line.as_ref()).expect("write the test log");
+    }
+}
+
+impl Drop for TestLog {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let size = self.file.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+            eprintln!("test log: {} ({size} bytes)", self.path.display());
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Grants
 // ---------------------------------------------------------------------------
@@ -860,6 +899,7 @@ fn test_allowed_tools_survive_the_admission_rebuild() {
 /// an agent this build knows". The `agents` list form rebuilds as written.
 #[test]
 fn test_agent_shorthand_selects_one_agent_in_the_rebuilt_launch() {
+    let mut log = TestLog::new("test_agent_shorthand_selects_one_agent_in_the_rebuilt_launch");
     let config = loaded(&[layer(
         Scope::DbWorkspace,
         json!({
@@ -876,19 +916,24 @@ fn test_agent_shorthand_selects_one_agent_in_the_rebuilt_launch() {
     let launch = inline_request(json!({ "agents": [] }));
     let normalized =
         normalize_create_task_request(&launch, Tenancy::SingleTenant).expect("normalizes");
-    let rebuilt_agents = |name: &str| -> Vec<AgentChoice> {
+    let rebuilt_agents = |log: &mut TestLog, name: &str| -> Vec<AgentChoice> {
         let contract = resolve_contract(&LaunchSettings {
             profile: Some(catalog.resolve(name).expect("defined")),
             inline: Some(normalized.profile.clone()),
             ..LaunchSettings::default()
         });
+        log.record(format!("{name}: diagnostics {:?}", contract.diagnostics));
         assert!(
             contract.is_launchable(),
             "{name}: {:?}",
             contract.diagnostics
         );
-        contract
-            .launch_request(&normalized.input)
+        let rebuilt = contract.launch_request(&normalized.input);
+        log.record(format!(
+            "{name}: rebuilt agents {:?}",
+            rebuilt.as_ref().map(|request| &request.agents)
+        ));
+        rebuilt
             .unwrap_or_else(|errors| panic!("the {name} profile's launch rebuilds: {errors:?}"))
             .agents
     };
@@ -899,7 +944,7 @@ fn test_agent_shorthand_selects_one_agent_in_the_rebuilt_launch() {
 
     // The single-object form: one agent at the pinned version.
     assert_eq!(
-        rebuilt_agents("pinned"),
+        rebuilt_agents(&mut log, "pinned"),
         vec![choice(
             json!({ "agent": { "software": "claude", "version": "2.1.0" }, "model": "sonnet" })
         )],
@@ -907,14 +952,14 @@ fn test_agent_shorthand_selects_one_agent_in_the_rebuilt_launch() {
     // Without `@<version>` the version is `latest`; without `model` the
     // agent's own default model (the empty model).
     assert_eq!(
-        rebuilt_agents("unpinned"),
+        rebuilt_agents(&mut log, "unpinned"),
         vec![choice(
             json!({ "agent": { "software": "codex", "version": "latest" }, "model": "" })
         )],
     );
     // The list form: every entry as written.
     assert_eq!(
-        rebuilt_agents("listed"),
+        rebuilt_agents(&mut log, "listed"),
         vec![
             choice(
                 json!({ "agent": { "software": "claude", "version": "2.1.0" }, "model": "sonnet" })
@@ -943,6 +988,7 @@ fn test_agent_shorthand_selects_one_agent_in_the_rebuilt_launch() {
             ..ExecutionProfileBody::default()
         })
         .expect_err(agent);
+        log.record(format!("refused {agent:?}: {refused:?}"));
         assert_eq!(
             (
                 refused.field.as_str(),
@@ -964,6 +1010,8 @@ fn test_agent_shorthand_selects_one_agent_in_the_rebuilt_launch() {
 /// neither rebuilds with neither: the defaults, applied where they are read.
 #[test]
 fn test_manager_question_automation_and_timing_survive_the_admission_rebuild() {
+    let mut log =
+        TestLog::new("test_manager_question_automation_and_timing_survive_the_admission_rebuild");
     let cases = [
         (Some("oracle-consensus"), Some("cache-deadline")),
         (Some("manager"), Some("earliest")),
@@ -987,8 +1035,13 @@ fn test_manager_question_automation_and_timing_survive_the_admission_rebuild() {
                 inline: Some(normalized.profile.clone()),
                 ..LaunchSettings::default()
             });
+            log.record(format!(
+                "sent {manager}: diagnostics {:?}",
+                contract.diagnostics
+            ));
             assert!(contract.is_launchable(), "{:?}", contract.diagnostics);
             let rebuilt = contract.launch_request(&normalized.input).expect("launches");
+            log.record(format!("  rebuilt {:?}", rebuilt.manager));
             assert_eq!(
                 rebuilt.manager, launch.manager,
                 "the rebuild changed the Manager block {manager}"
@@ -1007,6 +1060,7 @@ fn test_manager_question_automation_and_timing_survive_the_admission_rebuild() {
             let ScheduledTaskSpec::Task { task_payload_json } = target else {
                 panic!("a task target stays a task target");
             };
+            log.record(format!("  scheduled {}", task_payload_json["manager"]));
             assert_eq!(
                 task_payload_json["manager"], manager,
                 "the scheduled rebuild changed the Manager block"
@@ -1032,6 +1086,7 @@ fn test_manager_question_automation_and_timing_survive_the_admission_rebuild() {
         .as_ref()
         .map(ManagerRequest::effective_auto_answer)
         .unwrap_or_default();
+    log.record(format!("oracle-consensus effective set: {effective:?}"));
     assert!(
         effective.contains(&AutoAnswerCategory::Questions),
         "{effective:?}"
@@ -1044,6 +1099,7 @@ fn test_manager_question_automation_and_timing_survive_the_admission_rebuild() {
     // rebuild itself, which must not depend on that.
     let rebuilt =
         launch_request(&ExecutionProfileBody::default(), &normalized.input).expect("launches");
+    log.record(format!("no categories: rebuilt {:?}", rebuilt.manager));
     let manager = rebuilt.manager.expect("the caller's Manager settings");
     assert!(manager.auto_answer.is_empty(), "{manager:?}");
     assert_eq!(
@@ -1072,6 +1128,9 @@ fn test_manager_question_automation_and_timing_survive_the_admission_rebuild() {
         .expect("launches")
         .manager
         .expect("the profile's categories");
+    log.record(format!(
+        "profile categories, no Manager block: rebuilt {manager:?}"
+    ));
     assert_eq!(manager.auto_answer, vec![AutoAnswerCategory::Questions]);
     assert_eq!(
         (manager.question_automation, manager.auto_answer_timing),
