@@ -14,6 +14,7 @@ import type {
   InboxManagerDisposition,
   ManagerDispositionKind,
 } from '@agent-harbor/rest-client';
+import { t, type Msg } from '@agent-harbor/webui-shared/l10n';
 
 /** The embedded session view's least height (TDP-AREQ26). */
 const EMBEDDED_VIEW_MIN_HEIGHT_PX = 320;
@@ -46,12 +47,21 @@ export type SessionViewKind = 'activity' | 'terminal' | 'raw-llm';
 /** What a disposition chip says: what the Manager did, or that the operator answered in the terminal. */
 export type ManagerChipKind = ManagerDispositionKind | 'answered_in_terminal';
 
-export const MANAGER_CHIP_LABEL: Record<ManagerChipKind, string> = {
-  answered: 'Answered by the Manager',
-  reframed: 'Reframed by the Manager',
-  passed_on: 'Passed on by the Manager',
-  proposed: 'Proposal by the Manager',
-  answered_in_terminal: "Answered in the agent's terminal",
+/** Each chip's text; `format` it where it is drawn. */
+export const MANAGER_CHIP_LABEL: Record<ManagerChipKind, Msg> = {
+  answered: t({ comment: 'A chip on a question the Manager answered' })`Answered by the Manager`,
+  reframed: t({
+    comment: 'A chip on a question the Manager restated for the operator',
+  })`Reframed by the Manager`,
+  passed_on: t({
+    comment: 'A chip on a question the Manager handed to the operator',
+  })`Passed on by the Manager`,
+  proposed: t({
+    comment: 'A chip on a question for which the Manager drafted an answer',
+  })`Proposal by the Manager`,
+  answered_in_terminal: t({
+    comment: "A chip on a question the operator answered in the agent's own terminal",
+  })`Answered in the agent's terminal`,
 };
 
 /**

@@ -94,6 +94,14 @@ location ([Message API](#message-api-source-text-and-typed-ids)).
 "An ID derived from the system" is read as derived from the source text plus its optional
 context, as in isonim-pm `spec/isonim-i18n.md` §1.2.
 
+Reusing a literal at several call sites does not make it a typed ID: the source-text
+key already makes it one message, which is what "the string literal just produces an
+ID" asks for. A typed ID is for meaning kept in sync independently of the English
+wording, long or structured text, and key letters; different meanings of one English
+text get different contexts ([Which form where](#message-api-source-text-and-typed-ids)).
+_Source: the campaign manager's ruling D-L10N-REUSE, 2026-12-12, under the operator's
+delegation of this spec's approval._
+
 Platform-format surfaces keep their platforms' own APIs, several of which are already
 source-text keyed (`vscode.l10n.t("…")`, Slint's `@tr("…")`, SwiftUI's
 `LocalizedStringKey`); this requirement covers the code Agent Harbor's own runtimes
@@ -420,7 +428,10 @@ Serves: L10N-AREQ1, L10N-AREQ4.
   implementation for JavaScript). They are stored in gettext PO files with this mapping,
   which IsoNim uses too (isonim-pm `spec/isonim-i18n.md` §5):
   - a source-text message: `msgctxt` is its context (absent when it has none), `msgid`
-    its source text; a context may not start with `id:`;
+    its source text; a context may not start with `id:`. A `tn` literal's `msgid` is the
+    whole MessageFormat 2 message it compiles to (`.local $__n = {$count :number}`,
+    `.match $__n`, its `one` and `*` variants), from which the tooling reads back the
+    count name, singular and plural that its key hashes;
   - a typed ID: `msgctxt` is `id:` followed by the ID, `msgid` its English source
     message;
   - `msgstr` is the translation, itself a MessageFormat 2 pattern;
@@ -495,7 +506,11 @@ Nim, Rust and TypeScript in this workspace meets one design three times.
   no named argument binds a local variable of the same name, in Rust (the macro expands
   to that identifier, so an unbound name is an ordinary compile error) and in TypeScript,
   where `${name}` in the template binds `name`. Any interpolation other than a bare
-  identifier is a build error, because translators would see it.
+  identifier is a build error, because translators would see it. In TypeScript a number
+  argument reaches a bare placeholder as its plain `String()` form, so English output
+  stays what the template literal printed ("5234 ms", not "5,234 ms"); a message that
+  wants the locale's number formatting says so (`{$x :number}`). `tn` selects its plural
+  on a local `:number` copy of the count and shows the count plain.
 - **Gender and other selection** in the source-text form. A translation can only select
   on an argument the source declares, so the source declares it:
   - in TypeScript the pattern is MessageFormat 2 and may declare it itself
@@ -507,8 +522,8 @@ Nim, Rust and TypeScript in this workspace meets one design three times.
     does not render, and a Fluent translation selects on it (`{ $gender -> … }`), as
     IsoNim's declared variables do.
 - **Plurals.** `tn` and `tn!` are for a source-text message whose only variation is
-  plural; a message with more than one selector, a select shared by several call sites,
-  or one used from several call sites is a typed ID instead (§ Which form where).
+  plural; a message with more than one selector, or a select shared by several call
+  sites, is a typed ID instead (§ Which form where).
 - **Keys.** A message's key is 64 bits, the same derivation in Nim, Rust and TypeScript
   (isonim-pm `spec/isonim-i18n.md` §7.4):
   - the first eight bytes of SHA-256, read as a big-endian unsigned integer, over the
@@ -578,9 +593,13 @@ Nim, Rust and TypeScript in this workspace meets one design three times.
   as XLIFF 2 for translation tools.
 - **Which form where.** Extraction tasks wrap an existing English literal in `t!` or
   `` t`…` `` when it is a whole sentence or label, including one whose only variation is
-  a plural (`tn`) or a declared gender (`vars`). A message with more than one selector,
-  or used from more than one call site, becomes a typed ID in the namespace's English
-  catalog. Both are reviewed the same way.
+  a plural (`tn`) or a declared gender (`vars`). The same literal written at several call
+  sites is one message: its key is its text and context, so it is translated once. A
+  typed ID in the namespace's English catalog is for a message whose meaning must stay
+  the same across components whatever its English wording, for long or structured text
+  (a message with more than one selector), and for key letters, as in the TUI. Where the
+  same English text means different things, each meaning gets its own context, not an
+  ID. Both forms are reviewed the same way. _Ruling D-L10N-REUSE._
 
 ### Catalog providers selected at build time
 
@@ -677,10 +696,17 @@ to exist at `9f250772a`.
 | `app`          | h    | everything else under `webui/app/src` that holds UI text: `components/` activity-feed, browse-page, dashboard, data-access, fleet-pulse, inbox, markdown, marketplace, onboarding, org-chart, plugins, settings, sidebar, telemetry, ui; `pages/` account-limits, analytics, arena, changes, credentials, dashboard, data-source-audit, inbox, leaderboard, marketplace, notes, onboarding, org-chart, plan, scheduled-tasks, session-analytics, settings, shared-session, welcome, workspace-index; `routes/labs`, `routes/settings`, `routes/welcome.tsx`, `routes/onboarding.tsx`, `routes/[...404].tsx`; `contexts/`, `services/`, `stand-ins/`, `hooks/`, `state/`, `lib/` other than `lib/voice`, and the root `.tsx` files |
 
 Not in any namespace, because they hold no product text: `__tests__/`, `test/`,
-`stories/`, `architecture/`, `assets/`, `styles/`. `viewmodel/` holds state, not text
-([WebUI-Testing-Architecture.md](WebUI-Testing-Architecture.md)), and is in no
-namespace either. Story files render messages from the namespace of the component they
-show.
+`stories/`, `architecture/`, `assets/`, `styles/`, and the runtime itself,
+`webui/shared/src/l10n/`. Story files render messages from the namespace of the
+component they show.
+
+A view-model in `viewmodel/` belongs to the namespace of the area that renders it, mapped
+file by file in `webui/l10n/namespaces.json`; one rendered by several areas belongs to
+the one area other than `app` that renders it, else to `app`. View-models build their
+text outside JSX, where the literal count cannot see it, so an extraction task's review
+reads them. _Source: the campaign manager's ruling D-L10N-VIEWMODEL, 2026-12-12, under
+the operator's delegation; `configure-credentials-vm` is rendered only by
+`components/portal`, so it is `portal`'s by the same rule._
 
 ### Runtimes by surface
 

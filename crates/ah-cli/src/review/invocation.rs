@@ -382,7 +382,15 @@ pub(crate) async fn resolve_per_reviewer_accounts(
     // store, AL9). Like the registry, best effort: without them the policy
     // scores as it does with no telemetry, and the admission stage holds an
     // account with no reading to the smaller of the configured cap and 2.
+    let refusal = crate::daemon::direct_db_open::direct_daemon_db_open_refusal(
+        "reading the accounts' usage windows",
+        crate::daemon::direct_db_open::DirectDbOpen::Primary,
+    );
+    if let Some(refusal) = &refusal {
+        tracing::debug!(%refusal, "account pick: scoring without usage windows");
+    }
     let limits = match ah_local_db::Database::default_daemon_path() {
+        Ok(_) if refusal.is_some() => ah_credentials::StoreLimitSnapshots::default(),
         Ok(path) => ah_credentials::StoreLimitSnapshots::load_daemon_database(&path)
             .await
             .unwrap_or_else(|err| {

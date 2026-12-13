@@ -19,6 +19,7 @@
  */
 
 import { Title } from '@solidjs/meta';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 import { useSearchParams } from '@solidjs/router';
 
 import { DeviceVerificationPageView } from '../../pages/auth/DeviceVerificationPageView';
@@ -37,7 +38,7 @@ export default function DeviceVerificationRoute() {
   }));
   return (
     <>
-      <Title>Approve Device - Agent Harbor</Title>
+      <Title>{format(t`Approve Device - Agent Harbor`)}</Title>
       <DeviceVerificationPageView vm={vm} />
     </>
   );

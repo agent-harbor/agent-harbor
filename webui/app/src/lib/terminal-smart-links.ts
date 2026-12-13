@@ -22,6 +22,7 @@
  * network calls, so every rule below is testable with injected functions.
  */
 
+import { format, t, tn } from '@agent-harbor/webui-shared/l10n';
 import type { LinkTarget } from '@agent-harbor/webui-shared/lib/hit-test';
 import {
   sameSessionHandle,
@@ -638,15 +639,45 @@ function locationOf(target: LinkTarget): string {
 export function describeTerminalLink(link: ResolvedTerminalLink | ResolvedTextLink): string {
   const action = link.action;
   switch (action.kind) {
-    case 'file':
-      return action.targets.length === 1
-        ? `Open ${locationOf(action.targets[0]!)} in the sidebar`
-        : `${action.targets.length} files match ${link.text}: click to choose`;
-    case 'session':
-      return action.label
-        ? `Switch to session ${action.label} (${shortId(action.sessionId)})`
-        : `Switch to session ${shortId(action.sessionId)}`;
-    case 'url':
-      return `Open ${action.url} in a new tab`;
+    case 'file': {
+      if (action.targets.length === 1) {
+        const location = locationOf(action.targets[0]!);
+        return format(
+          t({
+            comment: 'location: a file path, optionally with :line:column',
+          })`Open ${location} in the sidebar`,
+        );
+      }
+      const count = action.targets.length;
+      const text = link.text;
+      return format(
+        tn(
+          '{$count} file matches {$text}: click to choose',
+          '{$count} files match {$text}: click to choose',
+          {
+            count,
+            text,
+          },
+        ),
+      );
+    }
+    case 'session': {
+      const id = shortId(action.sessionId);
+      if (action.label) {
+        const label = action.label;
+        return format(
+          t({
+            comment: 'label: the session name; id: the first eight characters of its id',
+          })`Switch to session ${label} (${id})`,
+        );
+      }
+      return format(
+        t({ comment: 'id: the first eight characters of the session id' })`Switch to session ${id}`,
+      );
+    }
+    case 'url': {
+      const url = action.url;
+      return format(t({ comment: 'url: the link address, verbatim' })`Open ${url} in a new tab`);
+    }
   }
 }

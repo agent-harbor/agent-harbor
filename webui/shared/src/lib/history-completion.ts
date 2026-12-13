@@ -21,6 +21,7 @@
  * component owns the popup and keyboard handling.
  */
 
+import { format, t } from '../l10n';
 import {
   desugarFilterTerm,
   type FilterQueryError,
@@ -94,27 +95,113 @@ export function normalizeHistoryFacets(body: unknown): HistoryFacets {
   };
 }
 
-/** One-line description of each key, shown beside it in the popup. */
+/** The help texts the history search and the session search both show. */
+export type SharedFilterHelp =
+  | 'kind'
+  | 'account'
+  | 'profile'
+  | 'origin'
+  | 'model'
+  | 'after'
+  | 'before'
+  | 'kind:coding'
+  | 'origin:human'
+  | 'origin:ask'
+  | 'has:citations'
+  | 'has:attachments'
+  | 'date:7d'
+  | 'date:30d'
+  | 'date:1y';
+
+/**
+ * A help text both filter languages show (a key's or a value's description,
+ * a date starting point's), in the current locale: one message each.
+ */
+export function sharedFilterHelp(id: SharedFilterHelp): string {
+  switch (id) {
+    case 'kind':
+      return format(t`Coding session or chat`);
+    case 'account':
+      return format(t`Account email or handle`);
+    case 'profile':
+      return format(t`Browser profile`);
+    case 'origin':
+      return format(t`Human chat or agent consultation (ask)`);
+    case 'model':
+      return format(t`Model id prefix`);
+    case 'after':
+      return format(t`Updated on or after a date`);
+    case 'before':
+      return format(t`Updated before a date`);
+    case 'kind:coding':
+      return format(t`Coding sessions`);
+    case 'origin:human':
+      return format(t`Started by a person`);
+    case 'origin:ask':
+      return format(t`Agent consultations (ah ask)`);
+    case 'has:citations':
+      return format(t`A turn cites sources`);
+    case 'has:attachments':
+      return format(t`A turn has an attachment`);
+    case 'date:7d':
+      return format(t`7 days ago`);
+    case 'date:30d':
+      return format(t`30 days ago`);
+    case 'date:1y':
+      return format(t`A year ago`);
+  }
+}
+
+/** One-line description of each key, shown beside it in the popup (getters, read in the current locale). */
 export const HISTORY_KEY_DESCRIPTIONS: Record<HistoryQueryKey, string> = {
-  kind: 'Coding session or chat',
-  provider: 'Provider or coding agent; -provider: excludes',
-  account: 'Account email or handle',
-  profile: 'Browser profile',
-  origin: 'Human chat or agent consultation (ask)',
-  model: 'Model id prefix',
-  after: 'Updated on or after a date',
-  before: 'Updated before a date',
-  has: 'Turns with citations or attachments',
+  get kind() {
+    return sharedFilterHelp('kind');
+  },
+  get provider() {
+    return format(t`Provider or coding agent; -provider: excludes`);
+  },
+  get account() {
+    return sharedFilterHelp('account');
+  },
+  get profile() {
+    return sharedFilterHelp('profile');
+  },
+  get origin() {
+    return sharedFilterHelp('origin');
+  },
+  get model() {
+    return sharedFilterHelp('model');
+  },
+  get after() {
+    return sharedFilterHelp('after');
+  },
+  get before() {
+    return sharedFilterHelp('before');
+  },
+  get has() {
+    return format(t`Turns with citations or attachments`);
+  },
 };
 
-const ENUM_DESCRIPTIONS: Record<string, string> = {
-  'kind:coding': 'Coding sessions',
-  'kind:chat': 'Chats (human only unless origin: is given)',
-  'origin:human': 'Started by a person',
-  'origin:ask': 'Agent consultations (ah ask)',
-  'has:citations': 'A turn cites sources',
-  'has:attachments': 'A turn has an attachment',
-};
+/** The description of an enumerated value (`kind:chat`), or `undefined`. */
+function enumDescription(key: string, value: string): string | undefined {
+  switch (`${key}:${value}`) {
+    case 'kind:coding':
+      return sharedFilterHelp('kind:coding');
+    case 'kind:chat':
+      return format(t`Chats (human only unless origin: is given)`);
+    case 'origin:human':
+      return sharedFilterHelp('origin:human');
+    case 'origin:ask':
+      return sharedFilterHelp('origin:ask');
+    case 'has:citations':
+      return sharedFilterHelp('has:citations');
+    case 'has:attachments':
+      return sharedFilterHelp('has:attachments');
+    default:
+      return undefined;
+  }
+}
 
 /** Chat providers offered even before any of their sessions exist. */
 const KNOWN_CHAT_PROVIDERS = ['chatgpt', 'claude', 'gemini', 'grok'] as const;
@@ -187,7 +274,7 @@ type CompletionTerm = FilterQuerySpan & {
 };
 
 function termAt<T extends FilterQuerySpan>(terms: readonly T[], cursor: number): T | null {
-  return terms.find(t => t.start <= cursor && cursor <= t.end) ?? null;
+  return terms.find(term => term.start <= cursor && cursor <= term.end) ?? null;
 }
 
 /**
@@ -433,7 +520,7 @@ function valueCandidates(
 ): Candidate[] {
   const enumerated = (values: readonly string[]): Candidate[] =>
     values.map(v => {
-      const detail = ENUM_DESCRIPTIONS[`${key}:${v}`];
+      const detail = enumDescription(key, v);
       return detail ? { value: v, detail } : { value: v };
     });
   switch (key) {
@@ -446,10 +533,13 @@ function valueCandidates(
     case 'after':
     case 'before':
       return [
-        { value: '7d', detail: '7 days ago' },
-        { value: '30d', detail: '30 days ago' },
-        { value: '1y', detail: 'A year ago' },
-        { value: localDate(options.now ?? new Date(), options.timeZone), detail: 'Today' },
+        { value: '7d', detail: sharedFilterHelp('date:7d') },
+        { value: '30d', detail: sharedFilterHelp('date:30d') },
+        { value: '1y', detail: sharedFilterHelp('date:1y') },
+        {
+          value: localDate(options.now ?? new Date(), options.timeZone),
+          detail: format(t({ ctx: 'a date starting point' })`Today`),
+        },
       ];
     case 'provider': {
       const seen = new Set(facets.providers.map(p => p.value.toLowerCase()));

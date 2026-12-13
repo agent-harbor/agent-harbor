@@ -853,7 +853,7 @@ for such an agent and for the script:
 | Driving a browser profile it is not granted                            | `403` unless the configuration offers `browser-profile:<name>` and the launch granted it; no browser starts                                                                          |
 | Another session's browser instance or handoffs                         | Unreachable: instances are named by a digest of the session, the listing filters by the raising session                                                                              |
 | The live page through the daemon's proxy                               | Needs the person's UI credential; a session or SDK token, the cookie on a cross-site request, a foreign `Host` or `Origin` are refused                                               |
-| The host's loopback and local network through the daemon's browser     | Refused by the address actually connected to, unless the profile's site modes name the site; the daemon's ports, DevTools and the views never                                        |
+| The host's loopback and local network through the daemon's browser     | Refused by the address actually connected to, unless an operator entry names that exact host; the daemon's ports, DevTools and the views never                                       |
 | A session without the network asking the daemon to browse              | `403`: a session whose sandbox has no network drives no browser                                                                                                                      |
 | A page of its own put in front of the person through the daemon        | Not proxied: only a handoff a running daemon helper attested is served, and in an opaque origin (CSP `sandbox`)                                                                      |
 | Keeping a browser instance past the session's end                      | Stopped when the session ends; a run is stopped as soon as its session ends                                                                                                          |
@@ -963,8 +963,35 @@ in this order, and the first check that fails sends the page to the person
    cannot overshoot either. A daemon that cannot reach the server refuses
    (`cap_unavailable`) rather than spend unreserved, and a ledger that cannot
    be read refuses rather than starts empty. A refusal is audited as
-   `captcha_spend_cap_reached`, naming the cap it would pass. ☐ Planned:
-   [AQ12](../../milestones/2026-11-12-Agent-Driven-Acquisition-Gaps.milestones.org).
+   `captcha_spend_cap_reached`, naming the cap it would pass
+   (`organization` or `user`).
+
+   **How it is built** (AQ12). Steps 3 to 5 are one call from the helper to
+   the daemon that started it, which holds the session's grant: `POST
+/api/v1/browser-helpers/captcha-reservations` with `{ site, attemptId }`
+   (`ah_rest_server::captcha_ledger`). The call names no organization,
+   session, user, provider or cap: the daemon registered the helper with a
+   random id and 256-bit key bound to the organization and session it serves
+   (the handoff attestation of [Handing the page to a person](#handing-the-page-to-a-person)),
+   and the helper sends the id (`X-Ah-Helper-Id`) and the key's HMAC over the
+   route and the body's SHA-256 (`X-Ah-Helper-Mac`). The daemon resolves the
+   provider and its caps from its own layers: the organization's layer in its
+   database (`monthly-cap-minor`, `monthly-cap-per-user-minor`) and its own
+   file layers (the user's `monthly-cap-minor`); the requesting user is the
+   session's owner as its database records it (`local-owner` for a session no
+   user created). It answers `reserved` with the reservation's id, the grant
+   that covers it and the provider to call (its URL, credential name,
+   currency, `max-cost-per-solve-minor` and timeout), or `refused` with the
+   reason. The ledger is three tables of the daemon's database
+   (`captcha_ledger_spend`, `captcha_ledger_reservations`,
+   `captcha_ledger_suspensions`); the reservation's transaction inserts the
+   reservation first (on SQLite that takes the write lock before the spend is
+   read; on PostgreSQL an advisory lock per organization, provider, currency
+   and month serializes it), checks the suspension and each cap, and adds the
+   reservation to the organization's row and the user's. The daemons of an
+   organization share the ledger by sharing that database. A helper the
+   daemon gave no ledger URL, or one whose call fails, refuses
+   `cap_unavailable` and calls no provider.
 
 **What goes to the provider is the page's.** The Electron host, not the
 script, gives the page URL (the top-level page's). A token captcha's
@@ -992,14 +1019,33 @@ provider that fails (`solver_failed`, audited as `captcha_solve_failed`)
 sends the page to the person; the cost it reports is counted, and when it
 reports none (a timeout, a broken connection) the whole reservation stays
 counted, as it does when the run ends mid-solve: the ledger errs on the side
-of spending less. Proposed: a settlement names the reservation it settles,
-and the ledger settles each reservation once, so a settlement sent again (a
-retry after a lost answer) changes nothing. Approved — Zahary Karadjov, 2026-12-03: a reported cost above `max-cost-per-solve-minor`,
+of spending less. A settlement names the reservation it settles (`POST
+/api/v1/browser-helpers/captcha-settlements` with `{ reservationId,
+costMinor?, attemptId }`, attested like the reservation), and the ledger
+settles each reservation once, so a settlement sent again (a retry after a
+lost answer) changes nothing (`already_settled`). Approved — Zahary Karadjov, 2026-12-03: a reported cost above `max-cost-per-solve-minor`,
 of a solve or of a failure, is counted as charged, audited as
 `captcha_overcharged`, and suspends the provider for the organization: every
 later captcha of the month goes to the person (`provider_suspended`) until an
 administrator of the organization re-enables it, which is audited too. The secret and the solution are never logged; the script
 receives the solution, nothing else does.
+
+**Re-enabling a suspended provider.** `POST
+/api/v1/captcha-solvers/{provider}/reenable` with an optional
+`{ "month": "YYYY-MM" }` (this month when absent) lifts the provider's
+suspension for the caller's organization in that month. Only a person
+holding `org.change` may, with the person credential (an agent's
+credential and an API key are refused), as for a change of the capability
+policy. It answers `404` when the provider is not suspended that month, and
+is audited as `captcha_provider_reenabled` with the person. The CLI is
+
+```bash
+ah browser captcha-solver reenable <provider> [--month YYYY-MM] [--json]
+```
+
+which asks the local daemon with the person's credential the daemon mints for
+the command on its control socket. A later overcharge suspends the provider
+again.
 
 **The generic HTTP wire format** (`adapter = "http"`, the only adapter Agent
 Harbor ships; a service with another API sits behind a small bridge that
@@ -1365,14 +1411,21 @@ no pack check, `--pack` alone none of the file's sites.
   version no person approved is not run: it is reported `error` /
   `unapproved` with the approval request the gate raised or found, and the
   site gets no request.
-- **One attempt** is three `ah browser run-script` children on one fresh
+- **One attempt** is two `ah browser run-script` children on one fresh
   durable instance: the suite's flow loads `health_check.url` and judges it
   as a start page (`browser_real_sites_flow.js`, `CFG.health = "start"`); the
   pack's script runs on it (`run-script --pack <pack> <script> --instance
-<id>`, gate and confinement as in [Site packs](#site-packs)); when the
-  script failed or returned `healthy: false`, the flow judges the page it
-  left without loading anything (`CFG.health = "after"`). The instance is
-  stopped after the attempt, as a site's is.
+<id>`, gate and confinement as in [Site packs](#site-packs)). The page the
+  script leaves is judged in that same run, because the run's end sends it
+  to `about:blank`: the suite passes the flow with `CFG.health = "after"` as
+  `--pack-after <file>` (hidden, refused inside an agent session), and the
+  host runs it on the page once the pack's script has ended, however it
+  ended, unless the run timed out: in a sandbox of its own, still confined to
+  the pack's domains and before the run's teardown. It loads nothing. Its
+  result comes back as the run's `site_pack_after` event (`result`, or
+  `error`), which the suite reads when the script failed or returned
+  `healthy: false`. The instance is stopped after the attempt, as a site's
+  is.
 - **Outcomes.** `pass`, `challenge`, `block` and `error` as in the table
   above, plus **`broken`**: the site answered with ordinary pages and the
   pack's script failed on them, or the check's page answered `404` or `410`.
@@ -1776,8 +1829,13 @@ script }` and an empty `script`).
   running: every page and popup of the session is sent to `about:blank`
   (popups are closed), which stops the page's timers, workers and pending
   requests, and every service worker registered during the run is
-  unregistered. Only then is the policy cleared. The run's timeout covers its
-  setup and this teardown, so a hung page cannot keep the profile held.
+  unregistered (Electron cannot unregister one registration, so the service
+  workers of each origin inside the pack's domains that the run reached are
+  cleared). Only then is the policy cleared. The run's timeout covers its
+  setup and this teardown, so a hung page cannot keep the profile held: a
+  page that has not reached `about:blank` within 1.5 s has its window
+  destroyed instead (a durable instance reopens it blank on the next
+  command), and no unload handler of the page can keep it.
 - **What else the run sees.** Before the script runs, a page or popup an
   earlier command left on a host outside the pack's domains is sent to
   `about:blank` (popups are closed). During the run `browser.cookies()` and

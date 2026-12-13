@@ -20,6 +20,8 @@
  * cookie-authenticated write needs.
  */
 
+import { format, t } from '@agent-harbor/webui-shared/l10n';
+
 /** A note waiting on the phone for the hub's acknowledgement. */
 export interface PendingNote {
   /** The client's UUID; the hub's idempotency key (`X-AH-Note-Id`). */
@@ -72,7 +74,9 @@ function request<T>(req: IDBRequest<T>): Promise<T> {
 export function createIndexedDbNoteStore(
   factory: IDBFactory | undefined = globalThis.indexedDB,
 ): NoteStore {
-  if (!factory) throw new Error('IndexedDB is unavailable; notes cannot be kept offline');
+  if (!factory) {
+    throw new Error(format(t`IndexedDB is unavailable; notes cannot be kept offline`));
+  }
   let opening: Promise<IDBDatabase> | undefined;
   const db = () => {
     opening ??= new Promise((resolve, reject) => {
@@ -83,7 +87,8 @@ export function createIndexedDbNoteStore(
         }
       };
       open.onsuccess = () => resolve(open.result);
-      open.onerror = () => reject(open.error ?? new Error('IndexedDB open failed'));
+      // The fallback errors below reach the capture page's "not saved" notice.
+      open.onerror = () => reject(open.error ?? new Error(format(t`IndexedDB open failed`)));
     });
     return opening;
   };
@@ -100,9 +105,9 @@ export function createIndexedDbNoteStore(
     const committed = new Promise<void>((resolve, reject) => {
       store.transaction.oncomplete = () => resolve();
       store.transaction.onerror = () =>
-        reject(store.transaction.error ?? new Error('IndexedDB write failed'));
+        reject(store.transaction.error ?? new Error(format(t`IndexedDB write failed`)));
       store.transaction.onabort = () =>
-        reject(store.transaction.error ?? new Error('IndexedDB write aborted'));
+        reject(store.transaction.error ?? new Error(format(t`IndexedDB write aborted`)));
     });
     op(store);
     await committed;

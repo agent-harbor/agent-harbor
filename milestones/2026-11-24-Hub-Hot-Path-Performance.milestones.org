@@ -447,7 +447,7 @@
 
 *** Deliverables
     - [ ] The roster: the map of =ActiveSession= topics (sharded, no registry-wide lock), entered on a session's first event or registration and left a bounded time after it ends; =GET /sessions?status=running= and the sidebar's first page answered from it, O(N), with no database query.
-    - [ ] History pages: keyset pagination on =(started_at, id)= with a bounded page; the =sessions= cache bounded to the roster, entries =Arc=-shared, no clone of the map and no write lock on a read path (L4).
+    - [X] History pages: keyset pagination on =(started_at, id)= with a bounded page; the =sessions= cache bounded to the roster, entries =Arc=-shared, no clone of the map and no write lock on a read path (L4). Landed in f599f074448a (2026-11-27): keyset pages, the cache bounded to the sessions not ended plus 256 ended ones, and a list that copies only its rows' entries and never writes the cache.
     - [ ] Per-row data stored when it changes, not read per request: cost (L1), reported outcome (L5).
     - [ ] Inbox: the waiting set held in memory and updated from wait-state changes; =GET /inbox= O(waiting items) with no O(H) query; drift repair and =progress()= off the request path; an inbox SSE stream; claims check the one item (L6, L7). FM25's constraints hold (claims keyed by item id with =expiresAt= leases, the origin's wait-start, the new optional item fields); the stream's shape is sent to mgr-substrate@fm-mgr so the evaluation scheduler drops its 15 s poll.
     - [ ] Lifecycle feed: executor and team resolved once at publish into =LifecycleRecord=; the journal epoch and cursor persisted, so a hub restart does not resync every daemon (L9).
@@ -804,3 +804,119 @@
       negative_control: An unset pool renders 0.
       falsifying_mutation: The gauge never set ("the page-cache budget was not exported").
     - measurement: On a production-sized SQLCipher COPY, never production. The copy is synthetic or lane2's last copy, and its size source is named. The hub serves list and show load before (unset) and after (sized). Record per run: the decrypt share in a CPU profile (sha512, aes and pcache under =readDbPage=), =GET /api/v1/sessions= p50 and p99, RssAnon, and each pool's =ah_hub_db_page_cache_used_bytes= and hit rate. Memory reference: the deploy floor is more than 8 GB available on the production host (16.3 GB total, about 12.5 GB available today). The steady RSS increase is at most the configured budget, reached only when every pool's cache is full.
+
+** HHP-M10: A session's updatedAt is when its recording last grew, and old rows learn it without a refold
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :prior_milestones: the column, the fold, the backfill fill and the read rule landed in 0d03995b55bb (fix(sessions): a session's updatedAt is when its recording last grew, 2026-12-08)
+   :complexity: low
+   :END:
+
+   Spec: [[file:../specs/Session-Activity-States.md::### Recording summaries are kept as recordings are written][Session-Activity-States.md § Recording summaries are kept as recordings are written]]: the =latest_record_at= item of "One row per recording", the backfill's fill of old rows, and "A session was updated when its recording last grew". Before it, the list's =updatedAt= was the time of a session's last status: hours or days old for a session that worked or waited on a question, which the fleet's harvest took for stale (the needs-input false-negative sweep, 2026-12-08). The value comes from block headers the fold reads anyway, so the column needs no fold version bump (a bump refolds every row, which a 2-core hub cannot afford: PIN 25.3). An old row is filled from the file time it already keeps: one row update, no recording read, not a refold, so the fold-bump rule (eager refolds only for live sessions) does not govern it.
+
+*** Deliverables
+    - [X] =recording_summaries.latest_record_at= (nullable, both lineages: =20261208120000_recording_summaries_latest_record_at=), written by every fold from the newest block header it reads (0d03995b55bb).
+    - [X] The backfill's fill of rows without it, from =recording_modified_ms=, newest first, paced, at most 100,000 a pass, telling the roster and the recent recordings (0d03995b55bb).
+    - [X] The list and the show take the later of the latest event's time and =latest_record_at= (=LegacySessionEventSummary::latest_activity_at=) (0d03995b55bb).
+    - [X] The spec text above (4a202c6088ef, 2026-12-12).
+    - [X] The two landed tests' revert checks (Verification below), each pinned before its run and run: REVERT-VALID with the pinned message. =m10-revert.sh= (sha256 prefix =689114d66ce55337=) on nixos-ci-bare-002, tree =fda6c5493bf5= (agents' =0d03995b55bb= code), 2026-12-12: each test first ran unmutated ("1 test run: 1 passed"), then mutated ("1 test run: 0 passed, 1 failed" with the pinned message); the file restored and hash-checked after each.
+    - [ ] Forward-merge stage 2 (the frozen hotfix line, tip =1ece439f80656d05= and its predecessors, merged forward into agents) ends at this spec's behavior. The hotfix line has no =latest_record_at= code: no migration for it, no commit whose diff mentions it, and =0d03995b55bb= is not in it (checked against merge base =f7b0ea0c780c=, 37 commits). It does change the files this code lives in, so the merge reconciles them to this spec and lists any difference: =crates/ah-rest-server/src/recording_summaries.rs= and =crates/ah-local-db/src/recording_summaries.rs=, touched by =75a7be85f870= (hff22), =a15c8040d319= (hff24), =09dc6f4c221c= (hff15, the list writes nothing on its read path: the fill is the backfill's, not the list's), =a16940e6d65e= (hff4), =657e5b1b785b= (build C), =f64740a926c9= (HF-warmth, HF-al-view, HF-holders), =871b5a7ca95b= (HF7, HF10, HF11) and =42658c07eb53= (HF1).
+    - [ ] The first mainline deploy to production: the read-only count of =recording_summaries= rows with =latest_record_at IS NULL= reaches 0, and the list's p95 (=GET /api/v1/sessions=) over the fill window is unchanged against the hour before (Verification: production_fill_count).
+
+*** Verification
+    Each =falsifying_mutation= is a revert check pinned before its run, with 3 parts: "1 test run: 0 passed, 1 failed", the named test FAILs, and the quoted message appears.
+    - test_name: a_row_knows_when_its_recording_last_grew_and_an_old_row_learns_it_from_its_file_time
+      file: crates/ah-rest-server/src/recording_summaries.rs
+      description: A fold writes the newest block header time as =latest_record_at=; a row with the column cleared (folded before it) is filled by one backfill pass with its own =recording_modified_ms= without its recording being read or folded again; a later fold's header time takes over.
+      status: passing (0d03995b55bb); revert REVERT-VALID 2026-12-12: baseline "1 test run: 1 passed" (2.0 s), reverted "1 test run: 0 passed, 1 failed" (1.8 s)
+      vacuity_guard: The cleared row's file time and its newest header time differ, so the fill's value is told apart from a refold's.
+      negative_control: A row that has =latest_record_at= keeps it through a backfill pass.
+      falsifying_mutation: The backfill's fill skipped: =RecordingSummaryMaintainer::backfill= ends without =fill_latest_record_at= ("filled with when the file was last written").
+    - test_name: the_list_and_the_show_agree_that_a_session_was_updated_when_its_recording_grew
+      file: crates/ah-rest-server/tests/rest_sessions_legacy_metadata.rs
+      description: A session whose last records after its last status are tool calls and usage lists and shows =updatedAt= as when its recording last grew, the same in the list and the show, not its last status's time.
+      status: passing (0d03995b55bb); revert REVERT-VALID 2026-12-12: baseline "1 test run: 1 passed" (5.0 s), reverted "1 test run: 0 passed, 1 failed" (8.2 s)
+      vacuity_guard: The last status is an hour older than the last record, so the two rules give different times.
+      negative_control: A session whose last record is its last status lists that status's time.
+      falsifying_mutation: The list taking the latest event's time alone: =LegacySessionEventSummary::latest_activity_at= returns =latest_event_at= ("list: updatedAt").
+    - test_name: production_fill_count
+      file: (read-only production check, scripted; no code)
+      description: Before and after the first mainline deploy, =SELECT count(*) FROM recording_summaries WHERE latest_record_at IS NULL= on the production hub, read-only; and the list's p95 over the fill window against the hour before. Expected size: about 31,000 rows (lane2's read-only counts on 2026-12-01: 26,689 v2 and 4,688 v3 summaries), under the fill's 100,000 cap, so one backfill pass.
+      status: pending
+      vacuity_guard: The count before the deploy is above 0 (rows folded before the column exist).
+      negative_control: The count of all rows does not drop during the fill (no row is deleted or rebuilt).
+
+** HHP-M11: The daemon's resync walks the session list by keyset and resumes it after a relaunch
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :prior_milestones: HHP-M3's keyset pages (f599f074448a); the resync's resume within one process and its one-session overlap (#674, #675)
+   :complexity: medium
+   :END:
+
+   Approved by the operator on 2026-12-11 (relayed by agent-upgrades): the keyset-cursor resync, a persisted cursor, short per-page read transactions, and the offset path, riding the next mainline deploy.
+
+   Spec: [[file:../specs/Remote-Mode.md::**Resync walk (daemon)**][Remote-Mode.md § 3.2, "Resync walk (daemon)"]] and [[file:../specs/REST-Service/API.md::#### List Sessions][API.md § List Sessions]] ("Reads and their snapshots": a page asked for by =offset= naming the next by keyset, one read transaction per page, the =path= of =session list answered=). The audit's L3 (resync O(H²/200)) is not closed by HHP-M3's keyset pages: the daemon's resync never sends =after==. Each of its pages is =page=&perPage=200&offset=<read-1>=, which the hub answers by reading every session before the page, and an offset reader keeps getting offset =nextPage=s. A relaunched daemon keeps no resync position and lists from the first page again. The hub's offset window (hff15 on the hotfix line, =session_list_window_skip=) was meant to make those pages cheap, but measured read-only on production 2026-12-11 (hub-perf-obs), 0 of 8,055 offset pages took the window path. Long list reads are what keep the hub's write-ahead log from being checkpointed.
+
+*** Deliverables
+    - [ ] The tests (Verification below) written first, each failing on agents' code for the pinned reason, and each with its revert check pinned before its run.
+    - [ ] The daemon's resync walks by keyset: a first page of =perPage=200=, then =nextPage= as given; each page read once, none overlapping the one before (the 199-session step ends). A server whose =nextPage= does not name =after== is read by =offset= with the one-session overlap, as now (=lifecycle_sync.rs= =read_pages=).
+    - [ ] #675's guarantee kept without the overlap: the server's part of the index rebuilt from the completed walk (a session not read leaves it), then the feed's changes after the =resync= frame's cursor applied (a session deleted after its page was read leaves by its =session_removed=).
+    - [ ] The walk kept in the daemon's local database per server (a migration): the =resync= frame's cursor and epoch, the last page's cursor (or offset), the sessions read; written as each page is read, deleted when the walk completes. A relaunched daemon opens the feed at the stored frame cursor and resumes the walk at the next page; a =resync= answer (another epoch, a cursor past the replay window) discards it.
+    - [ ] The hub: a page asked for by =offset= or =page= names the next page by =after== (=GET /api/v1/sessions=; =session_list_page_window_starts_at_an_offset= changes with it), so a reader that follows =nextPage= reads the sessions before its first page once.
+    - [ ] After forward-merge stage 2 lands (ingest's; the hotfix line's list path merged into agents): each list page read in a read transaction of its own on the read pool, holding its snapshot only for the count and the page's rows, in the merged list path.
+    - [ ] After forward-merge stage 2 lands: why the merged list's offset window answers no production page. Which of =session_list_window_skip='s conditions declines on production's lists (legacy recordings, connected servers' sessions, full reconciliation, the store declining), found read-only. Then the window fixed to cover them, or pages by =offset= and =page= retired in favour of keyset; the choice goes to hub-perf-lead with the finding. =session list answered= gains =path= (=keyset=, =window=, =prefix=, =roster=).
+    - [ ] The spec text above.
+    - [ ] The first deploy of a daemon with this change and a hub after stage 2: production's =session list answered= lines read read-only (Verification: production_resync_paths).
+
+*** Verification
+    Each =falsifying_mutation= is a revert check pinned before its run, with 3 parts: "1 test run: 0 passed, 1 failed", the named test FAILs, and the quoted message appears.
+    - test_name: a_resync_walks_the_session_list_by_keyset
+      file: crates/ah-server/tests/lifecycle_resync_resume.rs
+      description: The stand-in hub (=tests/support/lifecycle_hub.rs=, given keyset pages) lists 1,000 sessions; a resync in pages of 200 sends 5 list requests: the first with no =after=, =page= or =offset=, each later one with the =after== of the previous response's =nextPage=, none with =offset=. The index then holds the 1,000 sessions.
+      status: pending
+      vacuity_guard: The stand-in hub also answers =offset= requests, and its request log tells the two apart.
+      negative_control: A stand-in hub whose =nextPage= names no =after== is read by =offset= with the one-session overlap (=a_server_without_offset_is_read_by_page= and its offset sibling unchanged).
+      falsifying_mutation: =read_pages= asks for every page by =offset=, as on agents ("a resync page was asked for by offset").
+    - test_name: a_deletion_during_a_keyset_walk_loses_no_session_and_keeps_no_deleted_one
+      file: crates/ah-server/tests/lifecycle_resync_resume.rs
+      description: During a keyset walk the stand-in hub deletes a session on a page already read and one on a page not yet read, and creates one above the first page, each publishing its lifecycle change. After the walk and the feed's replay the index holds exactly the hub's sessions.
+      status: pending
+      vacuity_guard: The request log shows the deletion of the read session between two page requests, after its page was read.
+      negative_control: A walk with no change during it ends with the index equal to the list.
+      falsifying_mutation: After the walk the feed resumes at the server's current cursor, not the =resync= frame's ("deleted during the walk: still listed").
+    - test_name: a_relaunched_daemon_resumes_its_resync_walk_where_it_stopped
+      file: crates/ah-server/tests/lifecycle_resync_resume.rs
+      description: A daemon stopped after 3 of 6 pages and relaunched on the same local database sends no list request without =after= after the relaunch: its first is the =after== of page 3's last session. The index ends with every session, and the stored walk is gone.
+      status: pending
+      vacuity_guard: Before the relaunch the request log shows 3 pages read, and the stored walk names page 3's cursor.
+      negative_control: Relaunched after the hub started a new epoch, the daemon discards the stored walk and reads from the first page.
+      falsifying_mutation: The stored walk is not loaded at startup ("relaunched: asked for the first page again").
+    - test_name: a_page_asked_for_by_offset_names_the_next_by_keyset
+      file: crates/ah-rest-server/src/handlers/sessions_tests.rs
+      description: =offset=5&perPage=3= answers sessions 6-8 with =nextPage= =/api/v1/sessions?after=<cursor of session 8>&perPage=3=, and following it answers sessions 9-11.
+      status: pending
+      vacuity_guard: Sessions 8 and 9 differ in =startedAt=, so a cursor at the wrong place lists a different page.
+      negative_control: A page asked for by =after== names the next by =after== as before.
+      falsifying_mutation: An offset page keeps an offset =nextPage=, as on agents ("nextPage of an offset page").
+    - test_name: a_walk_of_the_session_list_does_not_hold_the_wal
+      file: crates/ah-rest-server/tests/session_list_keyset.rs
+      description: After stage 2. A client walks 10,000 sessions by keyset over real HTTP and SQLite while a writer appends; between any two pages a passive checkpoint checkpoints the whole write-ahead log.
+      status: pending
+      vacuity_guard: With a read transaction held open by the test, the same checkpoint leaves frames not checkpointed.
+      negative_control: With no reader, the checkpoint completes.
+      falsifying_mutation: The page's read transaction kept open until the response is written ("checkpoint between pages left frames").
+    - test_name: the_session_list_logs_which_path_answered
+      file: crates/ah-rest-server/tests/session_list_keyset.rs
+      description: After stage 2. =session list answered= carries =path=keyset= for =after==, =window= for an =offset= page of stored rows only, =prefix= for the same page with a legacy recording present, and =roster= for =status=running=.
+      status: pending
+      vacuity_guard: The window and prefix cases ask for the same page and differ only by the legacy recording.
+      negative_control: Every answer logs exactly one =path=.
+      falsifying_mutation: =path= is always =prefix= ("path of an offset page of stored rows").
+    - test_name: production_resync_paths
+      file: (read-only production check, scripted; no code)
+      description: Over 24 h after the deploy, production's =session list answered= lines counted by =path=: the resync pages of the upgraded daemons are =keyset=, and no upgraded daemon relaunched mid-walk asks for a first page before its walk completes.
+      status: pending
+      vacuity_guard: At least one upgraded daemon resyncs in the window.
+      negative_control: Pages from daemons not yet upgraded still log =window= or =prefix=.

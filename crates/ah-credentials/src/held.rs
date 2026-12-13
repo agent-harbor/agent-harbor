@@ -307,7 +307,13 @@ pub fn family_name_conflict<'a>(
 ///   caught by the rule below;
 /// - any other login recorded `rotating-token` or `browser-session`, or
 ///   carrying a refresh token of a provider whose refresh tokens rotate
-///   ([`crate::kind::CredentialKind::refresh_token_rotates`]).
+///   ([`crate::kind::CredentialKind::refresh_token_rotates`]);
+/// - a Muse Code Meta-account login ([`crate::muse_login`]), with or without
+///   a refresh token, while the provider table lists Meta as rotating
+///   (`specs/Credential-Automation.md` CRED-AREQ14). Such a login is never
+///   handed over to the LLM proxy host either: the proxy does not serve Muse,
+///   so it has no [`HeldLoginShape`], and it stays with the device that
+///   imported it.
 ///
 /// A Google login (agy, Gemini CLI), an API key or a minted setup token is
 /// not: it is shareable.
@@ -324,6 +330,9 @@ pub fn is_single_holder_login(
         || (agent == AgentSoftware::Opencode
             && crate::opencode_login::has_rotating_oauth_entry(payload))
         || CredentialKind::refresh_token_rotates(&agent, payload)
+        || (agent == AgentSoftware::Muse
+            && crate::muse_login::is_account_login(payload)
+            && CredentialKind::classify(&agent, payload).requires_executor_scope())
 }
 
 // ---------------------------------------------------------------------------

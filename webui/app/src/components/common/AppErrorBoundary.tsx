@@ -25,6 +25,8 @@
 
 import { ErrorBoundary, Show, createSignal, type JSX } from 'solid-js';
 
+import { format, t } from '@agent-harbor/webui-shared/l10n';
+
 import { classifyAppError, describeAppError } from '~/lib/app-error-kinds';
 import { getLoginRedirectPolicy, getLoginRoute, handleUnauthorized } from '~/lib/auth-redirect';
 
@@ -44,12 +46,12 @@ function UnauthenticatedState() {
   return (
     <div class={SCREEN_CLASS}>
       <section class={PANEL_CLASS} data-testid="app-error-unauthenticated" role="status">
-        <h1 class="text-xl font-semibold text-heading">Sign in required</h1>
+        <h1 class="text-xl font-semibold text-heading">{format(t`Sign in required`)}</h1>
         <p class="mt-3 text-sm text-secondary">
-          Your session is not signed in. Taking you to the sign-in page...
+          {format(t`Your session is not signed in. Taking you to the sign-in page...`)}
         </p>
         <a class={ACTION_CLASS} href={getLoginRoute()}>
-          Sign in
+          {format(t`Sign in`)}
         </a>
       </section>
     </div>
@@ -67,12 +69,16 @@ function RefusedState(props: { reset: () => void }) {
   return (
     <div class={SCREEN_CLASS}>
       <section class={PANEL_CLASS} data-testid="app-error-refused" role="alert">
-        <h1 class="text-xl font-semibold text-heading">The hub refused this request</h1>
+        <h1 class="text-xl font-semibold text-heading">
+          {format(t`The hub refused this request`)}
+        </h1>
         <p class="mt-3 text-sm text-secondary">
-          You are still signed in, but the hub did not accept this request from this page.
+          {format(
+            t`You are still signed in, but the hub did not accept this request from this page.`,
+          )}
         </p>
         <button class={ACTION_CLASS} type="button" onClick={() => props.reset()}>
-          Try again
+          {format(t`Try again`)}
         </button>
       </section>
     </div>
@@ -84,10 +90,13 @@ function StaleAssetsState() {
   return (
     <div class={SCREEN_CLASS}>
       <section class={PANEL_CLASS} data-testid="app-error-stale-assets" role="alert">
-        <h1 class="text-xl font-semibold text-heading">A newer version is available</h1>
+        <h1 class="text-xl font-semibold text-heading">
+          {format(t`A newer version is available`)}
+        </h1>
         <p class="mt-3 text-sm text-secondary">
-          This page was loaded from an older release and part of the application could not be
-          downloaded. Reload to pick up the current version.
+          {format(
+            t`This page was loaded from an older release and part of the application could not be downloaded. Reload to pick up the current version.`,
+          )}
         </p>
         <button
           class={ACTION_CLASS}
@@ -98,7 +107,7 @@ function StaleAssetsState() {
             }
           }}
         >
-          Reload
+          {format(t({ ctx: 'verb' })`Reload`)}
         </button>
       </section>
     </div>
@@ -110,12 +119,12 @@ function UnknownErrorState(props: { error: unknown; reset: () => void }) {
   return (
     <div class={SCREEN_CLASS}>
       <section class={PANEL_CLASS} data-testid="app-error-unknown" role="alert">
-        <h1 class="text-xl font-semibold text-heading">Something went wrong</h1>
+        <h1 class="text-xl font-semibold text-heading">{format(t`Something went wrong`)}</h1>
         <p class="mt-3 text-sm text-secondary" data-testid="app-error-message">
           {describeAppError(props.error)}
         </p>
         <button class={ACTION_CLASS} type="button" onClick={() => props.reset()}>
-          Try again
+          {format(t`Try again`)}
         </button>
       </section>
     </div>

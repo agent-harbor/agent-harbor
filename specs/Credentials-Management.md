@@ -191,6 +191,9 @@ ah credentials add codex
 
 # Add Grok from a deterministic xAI API key fixture
 XAI_API_KEY=xai-... ah credentials add grok metered-xai
+
+# Add a Meta API key for Muse Code, read from stdin (or typed without echo)
+ah credentials add muse meta-key < meta-api-key.txt
 ```
 
 **Process Flow:**
@@ -215,6 +218,12 @@ XAI_API_KEY=xai-... ah credentials add grok metered-xai
   `grok login --device-auth`, but AH's current `credentials add` command surface has no Grok-specific
   device-auth method flag; CI should use the API-key path or run native Grok login separately and
   then import the resulting `auth.json`.
+- **Muse Code**: no login flow runs. `ah credentials add muse NAME` stores a **Meta API key**,
+  read as one line from stdin or, on a terminal, typed without echo (CRED-AREQ11); never from an
+  argument or the environment. It is stored as Muse's own `{"api_key": …}` entry, a static key
+  sealed for every device of the vault, and `ah muse` projects it into the launch home's
+  `.config/muse/auth.json`. A Meta-account login is imported (`ah credentials import muse`), not
+  added. See [Credential-Automation.md](Credential-Automation.md) CRED-AREQ14.
 - **OpenCode**: no acquisition flow (`ah credentials add opencode` is refused); sign in with
   `opencode auth login`, then `ah credentials import opencode` stores one account per login
   OpenCode keeps in `auth.json` (or `OPENCODE_AUTH_CONTENT`): Zen and Go keys, the Copilot login
@@ -428,6 +437,11 @@ ah credentials import claude personal
 # Import Grok credentials from $GROK_HOME/auth.json or ~/.grok/auth.json
 ah credentials import grok work
 
+# Import Muse Code's login from ${XDG_CONFIG_HOME:-~/.config}/muse/auth.json,
+# or from a file of its own
+ah credentials import muse work
+ah credentials import muse work --secret-file "$D/config/muse/auth.json"
+
 # Import with encryption
 ah credentials import --encrypted codex sensitive
 ```
@@ -440,6 +454,27 @@ ah credentials import --encrypted codex sensitive
 - **Grok**: Reads from `$GROK_HOME/auth.json` when set, otherwise `~/.grok/auth.json`; if neither
   exists, `XAI_API_KEY` or `GROK_CODE_XAI_API_KEY` can be imported as deterministic metered xAI
   API-key credentials.
+- **Muse Code**: Reads Muse's file-backend `auth.json`: `$XDG_CONFIG_HOME/muse/auth.json` when
+  `XDG_CONFIG_HOME` is absolute, otherwise `~/.config/muse/auth.json`, or the file
+  `--secret-file` names. It stores the `providers.meta` entry verbatim: a Meta API key (static,
+  sealed for every device) or a Meta-account login (`mechanism: "oauth"` with `obtained_via`),
+  which stays on this device, single holder, until the measurement of CRED-AREQ14 shows that
+  sharing it is safe. Any `schema_version` but 1, and an entry of another shape, are refused. The
+  source file is only read: its contents, mode and mtime are unchanged. Muse's Keychain item
+  (macOS default) and Secret Service item are not read (their names are unknown, Muse.md Q5);
+  when no file login is found the import is refused with the command that signs Muse in once
+  more into a temporary file, leaving the existing login untouched, and imports it:
+
+  ```bash
+  D=$(mktemp -d) && \
+    XDG_CONFIG_HOME="$D/config" XDG_DATA_HOME="$D/data" XDG_CACHE_HOME="$D/cache" TBH_CREDENTIAL_BACKEND=file muse login && \
+    ah credentials import muse NAME --secret-file "$D/config/muse/auth.json"; \
+    rm -r "$D"
+  ```
+
+  `--secret-file` is refused with any other agent. See
+  [Credential-Automation.md](Credential-Automation.md) § Muse Code: an API key and a
+  Meta-account login.
 
 **Key-first onboarding for coding-plan providers (🚧 proposed).** Kimi, GLM and MiniMax token plans
 authenticate with a static key or a long-lived issued token, so the proposed onboarding is key-first:

@@ -2770,6 +2770,19 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                     std::path::PathBuf::from(&lease_db_path),
                 )
                 .with_daemon_ports([bound.port(), session_bound.port()])
+                // Its helpers reserve and settle captcha solves on this
+                // daemon's ledger (`ah_rest_server::captcha_ledger`).
+                .with_ledger_url(format!(
+                    "http://{}",
+                    std::net::SocketAddr::new(
+                        if bound.ip().is_unspecified() {
+                            std::net::IpAddr::from([127, 0, 0, 1])
+                        } else {
+                            bound.ip()
+                        },
+                        bound.port(),
+                    )
+                ))
                 // The proxy of a handoff's view forwards only for a handoff
                 // one of these helpers raised (`ah_rest_server::handoff_hosts`).
                 .with_handoff_hosts(std::sync::Arc::clone(&state.handoff_hosts))

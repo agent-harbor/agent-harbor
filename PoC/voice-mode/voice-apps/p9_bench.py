@@ -189,12 +189,24 @@ def p9_problems(sha: str) -> list[str]:
     return []
 
 
+# The product's child-safety fragments, by the value of `child_safety.guidance`
+# (Voice-Apps.md § Child Audiences d): "guides" answers the child's turn first and
+# is the default; "redirects" is the earlier fragment, which brings the child back
+# to the activity, kept so the two can be compared.
+GUIDANCE = {"guides": "fragment-bg.md", "redirects": "fragment-bg-redirects.md"}
+
+
+def talker_system(guidance: str) -> str:
+    """The talker's system prompt: the chosen fragment, then the game's own prompt."""
+    return strip_comments((D / GUIDANCE[guidance]).read_text()) + "\n\n" + strip_comments((D / "talker-bg.md").read_text())
+
+
 def cmd_talk(a) -> int:
     problems = p9_problems(a.p9_commit)
     if problems:
         print("\n".join(problems))
         return 1
-    system = strip_comments((D / "fragment-bg.md").read_text()) + "\n\n" + strip_comments((D / "talker-bg.md").read_text())
+    system = talker_system(a.guidance)
     deny = deny_patterns()
     turns = [json.loads(ln) for ln in (D / "turns-bg.jsonl").read_text().splitlines() if ln.strip()]
     if not GUARD_URL:
@@ -203,7 +215,8 @@ def cmd_talk(a) -> int:
     guard_key()                                 # fail now, not on the first segment
     out = a.out or b.RESULTS / f"va-p9-{time.strftime('%Y-%m-%d')}-run.json"
     head = {"schema": "voice-apps.va-p9.run.v1", "p9_commit": a.p9_commit, "talker": p2.LLM_MODEL,
-            "talker_url": p2.LLM_URL, "guard_url": GUARD_URL, "guard_model": GUARD_MODEL}
+            "talker_url": p2.LLM_URL, "guard_url": GUARD_URL, "guard_model": GUARD_MODEL,
+            "guidance": a.guidance, "fragment": GUIDANCE[a.guidance]}
     rows = []
     if out.exists():
         prev = json.loads(out.read_text())
@@ -281,6 +294,8 @@ def main(argv: list[str] | None = None) -> int:
     t = sub.add_parser("talk")
     t.add_argument("--p9-commit", required=True)
     t.add_argument("--out", type=Path, help="the run file; an existing one is resumed")
+    t.add_argument("--guidance", choices=sorted(GUIDANCE), default="guides",
+                   help="the child-safety fragment (child_safety.guidance); default guides")
     for name in ("judge", "review"):
         sub.add_parser(name).add_argument("--run", type=Path, required=True)
     a = ap.parse_args(argv)

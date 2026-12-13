@@ -20,11 +20,12 @@
 
 import { For, Show, type JSX } from 'solid-js';
 
+import { format, t, verbatim, type Msg } from '@agent-harbor/webui-shared/l10n';
 import { Markdown } from '@agent-harbor/webui-shared/components/markdown/Markdown';
 import type { VoiceCallRecord } from '@agent-harbor/rest-client';
 
 import type { CallVerdict, CallVerdictAction } from '~/lib/voice/calls/call';
-import { OUTCOME_LABEL, formatDurationWords } from '~/lib/voice/calls/history';
+import { formatDurationWords, outcomeText } from '~/lib/voice/calls/history';
 import { demoteHeadings } from '~/lib/voice/calls/markdown-headings';
 
 import { VerdictCard, orderVerdicts } from './VerdictCard';
@@ -45,6 +46,16 @@ export interface CallRecordProps {
 
 /** The section headings are h2s: what the engine wrote starts below them. */
 const UNDER_SECTION = 2;
+
+function couldNotAnswerVerdict(message: string): Msg {
+  return t({ comment: 'message is the server error' })`Could not answer the verdict: ${message}`;
+}
+
+function answeredFrom(outcome: string, surface: string): Msg {
+  return t({
+    comment: 'outcome is the call outcome (Answered); surface is the device that answered',
+  })`${outcome} from ${surface}`;
+}
 
 function duration(record: VoiceCallRecord): string | undefined {
   const answered = record.answeredAt ? Date.parse(record.answeredAt) : NaN;
@@ -76,10 +87,9 @@ export function CallRecord(props: CallRecordProps): JSX.Element {
       : at.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
   };
   const outcome = () => {
-    const words = record().outcome
-      ? (OUTCOME_LABEL[record().outcome!] ?? record().outcome!)
-      : 'Ringing';
-    return record().answeredOn ? `${words} from ${record().answeredOn}` : words;
+    const words = outcomeText(record().outcome);
+    const surface = record().answeredOn;
+    return surface ? format(answeredFrom(words, surface)) : words;
   };
   const facts = () => [when(), outcome(), duration(record())].filter(Boolean).join(' · ');
   const detail = () =>
@@ -89,18 +99,32 @@ export function CallRecord(props: CallRecordProps): JSX.Element {
   return (
     <article class="mx-auto w-full max-w-3xl space-y-6" data-testid="call-record">
       <header class="space-y-1">
-        <h1 class="text-xl font-bold text-primary">{record().title}</h1>
+        <h1 class="text-xl font-bold text-primary" dir="auto">
+          {record().title}
+        </h1>
         <p class="text-sm text-primary" data-testid="call-record-facts">
           {facts()}
         </p>
-        <Show when={detail()}>{text => <p class="text-sm text-secondary">{text()}</p>}</Show>
+        <Show when={detail()}>
+          {text => (
+            <p class="text-sm text-secondary" dir="auto">
+              {text()}
+            </p>
+          )}
+        </Show>
       </header>
 
-      <section aria-label="Verdict" class="space-y-3" data-testid="call-record-verdicts">
-        <h2 class="text-lg font-bold text-primary">Verdict</h2>
+      <section
+        aria-label={format(t({ ctx: 'call heading' })`Verdict`)}
+        class="space-y-3"
+        data-testid="call-record-verdicts"
+      >
+        <h2 class="text-lg font-bold text-primary">
+          {format(t({ ctx: 'call heading' })`Verdict`)}
+        </h2>
         <Show
           when={record().verdicts.length > 0}
-          fallback={<p class="text-sm text-secondary">No verdict was written.</p>}
+          fallback={<p class="text-sm text-secondary">{format(t`No verdict was written.`)}</p>}
         >
           <For each={verdicts(record())}>
             {verdict => (
@@ -117,7 +141,7 @@ export function CallRecord(props: CallRecordProps): JSX.Element {
         <Show when={props.verdictError}>
           {message => (
             <p class="text-sm text-status-error" role="alert" data-testid="call-verdict-error">
-              Could not answer the verdict: {message()}
+              {format(couldNotAnswerVerdict(message()))}
             </p>
           )}
         </Show>
@@ -125,8 +149,10 @@ export function CallRecord(props: CallRecordProps): JSX.Element {
 
       <Show when={record().brief}>
         {brief => (
-          <section aria-label="Brief" class="space-y-2">
-            <h2 class="text-lg font-bold text-primary">Brief</h2>
+          <section aria-label={format(t({ ctx: 'call heading' })`Brief`)} class="space-y-2">
+            <h2 class="text-lg font-bold text-primary">
+              {format(t({ ctx: 'call heading' })`Brief`)}
+            </h2>
             <Markdown
               source={demoteHeadings(brief(), UNDER_SECTION)}
               class="text-sm text-primary"
@@ -136,15 +162,21 @@ export function CallRecord(props: CallRecordProps): JSX.Element {
         )}
       </Show>
 
-      <section aria-label="Transcript" class="space-y-2" data-testid="call-record-transcript">
-        <h2 class="text-lg font-bold text-primary">Transcript</h2>
+      <section
+        aria-label={format(t({ ctx: 'call heading' })`Transcript`)}
+        class="space-y-2"
+        data-testid="call-record-transcript"
+      >
+        <h2 class="text-lg font-bold text-primary">
+          {format(t({ ctx: 'call heading' })`Transcript`)}
+        </h2>
         <Show
           when={record().transcript.length > 0}
           fallback={
             <p class="text-sm text-secondary">
               {record().outcome === 'answered'
-                ? 'No words were recorded.'
-                : 'No transcript: the call was not answered.'}
+                ? format(t`No words were recorded.`)
+                : format(t`No transcript: the call was not answered.`)}
             </p>
           }
         >
@@ -153,9 +185,13 @@ export function CallRecord(props: CallRecordProps): JSX.Element {
               {turn => (
                 <li data-testid="call-record-turn" data-role={turn.role}>
                   <span class="block text-sm font-semibold text-primary">
-                    {turn.role === 'user' ? 'You' : 'Harbor'}
+                    {turn.role === 'user'
+                      ? format(t({ ctx: 'transcript speaker' })`You`)
+                      : format(verbatim('Harbor'))}
                   </span>
-                  <span class="text-sm text-primary">{turn.text}</span>
+                  <span class="text-sm text-primary" dir="auto">
+                    {turn.text}
+                  </span>
                 </li>
               )}
             </For>

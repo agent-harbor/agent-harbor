@@ -27,6 +27,8 @@
  */
 
 import { For, Show, createSignal, type JSX } from 'solid-js';
+import type { CommentDestination } from '@agent-harbor/webui-shared/components/common/CommentComposer';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 
 import type { Areq, ChangesApi } from './changes-api';
 import {
@@ -119,6 +121,9 @@ function selecting(): boolean {
   return !!selection && !selection.isCollapsed && selection.toString().trim() !== '';
 }
 
+/** The hover hint of an editable title or text. */
+const clickToEdit = () => format(t`Click to edit`);
+
 export function AreqCard(props: AreqCardProps): JSX.Element {
   // After a conflict, the card as the holder has it now (until the ledger's next read).
   const [current, setCurrent] = createSignal<Areq | undefined>();
@@ -164,8 +169,9 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
       setDraftError(e instanceof Error ? e.message : String(e));
     }
   };
-  const destination = () =>
-    a().conversationId ? 'in the conversation it came from' : 'in a new conversation';
+  const fromConversation = () => !!a().conversationId;
+  const destination = (): CommentDestination =>
+    fromConversation() ? 'origin-conversation' : 'new-conversation';
   const paragraphs = () => reflowParagraphs(a().text);
   const excerpt = () => paragraphs().join(' ');
   /** Whether three lines may clamp it (a heuristic: the card's width is not known here). */
@@ -205,8 +211,14 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
       }
       if (outcome.state === 'conflict') {
         lastIntent = undefined;
+        // The holder's explanation, then what the card did about it.
+        const reason = outcome.message;
         setFailure(
-          `${outcome.message} The card now shows it as it is; act again if you still agree.`,
+          format(
+            t({
+              comment: 'reason: why the action conflicted, a sentence',
+            })`${reason} The card now shows it as it is; act again if you still agree.`,
+          ),
         );
         // Shown in place, so the explanation stays with it; without it, read the ledger again.
         if (outcome.current.areq) setCurrent(outcome.current.areq);
@@ -336,7 +348,8 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
               class={`min-w-0 flex-1 text-[15px] font-semibold leading-snug text-heading outline-offset-1 ${editable()}`}
               data-areq-field="title"
               data-testid={`areq-title-${key()}`}
-              title={proposed() ? 'Click to edit' : undefined}
+              dir="auto"
+              title={proposed() ? clickToEdit() : undefined}
               onClick={() => startEditing('title')}
             >
               {a().title}
@@ -355,12 +368,15 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
               value={a().title}
               disabled={busy()}
               data-testid={`areq-title-editor-${key()}`}
-              aria-label="AREQ title"
+              aria-label={format(t`AREQ title`)}
+              dir="auto"
               onInput={e => growToFit(e.currentTarget)}
               onKeyDown={editKeys('title')}
               onBlur={blurSave('title')}
             />
-            <p class="text-[11px] text-muted">Enter saves · Esc cancels</p>
+            <p class="text-[11px] text-muted">
+              {format(t({ comment: 'Enter and Esc are keys' })`Enter saves · Esc cancels`)}
+            </p>
           </div>
         </Show>
         <span
@@ -371,7 +387,7 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
         </span>
         <Show when={a().stuck}>
           <span class="chip chip-error" data-testid={`areq-stuck-${key()}`}>
-            stuck
+            {format(t({ ctx: 'AREQ state' })`stuck`)}
           </span>
         </Show>
       </header>
@@ -388,7 +404,8 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
                 class={`line-clamp-3 cursor-pointer text-(length:--content-prose-size) leading-(--content-prose-line) text-secondary ${long() ? 'prose-columns' : ''}`}
                 data-areq-field="text"
                 data-testid={`areq-excerpt-${key()}`}
-                title="Click to expand"
+                dir="auto"
+                title={format(t`Click to expand`)}
                 onClick={() => {
                   if (!selecting()) setExpanded(true);
                 }}
@@ -401,7 +418,8 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
               class={`prose-columns space-y-1.5 text-(length:--content-prose-size) leading-(--content-prose-line) text-secondary outline-offset-2 ${editable()}`}
               data-areq-field="text"
               data-testid={`areq-text-${key()}`}
-              title={proposed() ? 'Click to edit' : undefined}
+              dir="auto"
+              title={proposed() ? clickToEdit() : undefined}
               onClick={() => startEditing('text')}
             >
               <For each={paragraphs()}>
@@ -418,12 +436,19 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
           value={reflowText(a().text)}
           disabled={busy()}
           data-testid={`areq-editor-${key()}`}
-          aria-label="AREQ text"
+          aria-label={format(t`AREQ text`)}
+          dir="auto"
           onInput={e => growToFit(e.currentTarget)}
           onKeyDown={editKeys('text')}
           onBlur={blurSave('text')}
         />
-        <p class="text-[11px] text-muted">Enter saves · Shift+Enter new line · Esc cancels</p>
+        <p class="text-[11px] text-muted">
+          {format(
+            t({
+              comment: 'Enter, Shift+Enter and Esc are keys',
+            })`Enter saves · Shift+Enter new line · Esc cancels`,
+          )}
+        </p>
       </Show>
 
       {/* The one expand control at every width (RSB-14): a labelled ghost
@@ -432,13 +457,15 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
       <Show when={(expanded() || long()) && editing() !== 'text'}>
         <button
           type="button"
-          class={`${BTN_GHOST} -ml-2 self-start gap-1`}
+          class={`${BTN_GHOST} -ms-2 self-start gap-1`}
           data-testid={`areq-expand-${key()}`}
           aria-expanded={expanded()}
-          title={expanded() ? 'Show less' : 'Show the whole text'}
+          title={expanded() ? format(t`Show less`) : format(t`Show the whole text`)}
           onClick={() => setExpanded(v => !v)}
         >
-          {expanded() ? 'less' : 'more'}
+          {expanded()
+            ? format(t({ ctx: 'collapse text' })`less`)
+            : format(t({ ctx: 'expand text' })`more`)}
           <svg
             class={`h-3.5 w-3.5 transition-transform ${expanded() ? 'rotate-180' : ''}`}
             fill="none"
@@ -461,8 +488,8 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
   return (
     <article
       // Every card has the one hairline frame; a proposed card is told by its
-      // stage chip, not a left-edge bar (RSB-14; Design-System.md, "Borders",
-      // "No left-edge accent bars").
+      // stage chip, not a left edge bar (RSB-14; Design-System.md, "Borders",
+      // "No left edge accent bars").
       class={`${SIDEBAR_CARD} flex min-w-0 flex-col gap-1 p-inset-card`}
       data-testid={`areq-card-${key()}`}
       data-stage={a().stage}
@@ -484,8 +511,10 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
         )}
       </Show>
 
-      <div class="flex min-w-0 items-center gap-1 font-mono text-[11px] text-muted">
-        <span class="flex-none text-secondary">{a().id ?? 'new'}</span>
+      <div class="flex min-w-0 items-center gap-1 font-mono text-[11px] text-muted" dir="ltr">
+        <span class="flex-none text-secondary">
+          {a().id ?? format(t({ ctx: 'an AREQ with no ID yet' })`new`)}
+        </span>
         <span class="min-w-0 truncate" title={`${a().repo} · ${a().specPath ?? ''}`}>
           · {a().repo}
           {a().specPath ? ` · ${a().specPath}` : ''}
@@ -493,18 +522,27 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
       </div>
 
       <Show when={a().origin}>
-        <p class="line-clamp-1 text-[11px] italic text-muted" title={a().origin ?? ''}>
+        <p class="line-clamp-1 text-[11px] italic text-muted" dir="auto" title={a().origin ?? ''}>
           {a().origin}
         </p>
       </Show>
 
       <Show when={a().stage !== 'proposed'}>
         {/* The tag row: 12 px muted (>= 4.5:1), its items apart by "·" as the meta line's. */}
-        <div class="flex flex-wrap gap-x-1.5 gap-y-0.5 text-xs text-muted [&>*+*]:before:mr-1.5 [&>*+*]:before:content-['·']">
+        <div class="flex flex-wrap gap-x-1.5 gap-y-0.5 text-xs text-muted [&>*+*]:before:me-1.5 [&>*+*]:before:content-['·']">
           <Show when={ageInStage(a().stageSince, Date.now())}>
-            {age => <span>{age()} in stage</span>}
+            {age => (
+              <span>
+                {(() => {
+                  const time = age();
+                  return format(
+                    t({ comment: 'time: a compact age such as 3d or 5h' })`${time} in stage`,
+                  );
+                })()}
+              </span>
+            )}
           </Show>
-          <Show when={areqActiveBranch(a())}>{i => <span>{i()}</span>}</Show>
+          <Show when={areqActiveBranch(a())}>{i => <span dir="ltr">{i()}</span>}</Show>
           <Show when={a().milestones.length > 0}>
             <span
               class="font-mono"
@@ -543,6 +581,7 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
           <p
             class="text-[11px] text-status-error-text"
             role="status"
+            dir="auto"
             data-testid={`areq-failure-${key()}`}
           >
             {message()}
@@ -567,7 +606,7 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
             data-testid={`areq-approve-${key()}`}
             onClick={() => act('approve')}
           >
-            Approve
+            {format(t`Approve`)}
           </button>
           <button
             type="button"
@@ -576,7 +615,7 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
             data-testid={`areq-reject-${key()}`}
             onClick={() => act('reject')}
           >
-            Reject
+            {format(t`Reject`)}
           </button>
         </Show>
         <Show when={props.onSendComment}>
@@ -585,12 +624,20 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
             type="button"
             class={BTN_SECONDARY}
             data-testid={`areq-comment-${key()}`}
-            title={`Comment to the Manager ${destination()}: on the selected text, or on the whole AREQ`}
+            title={
+              fromConversation()
+                ? format(
+                    t`Comment to the Manager in the conversation it came from: on the selected text, or on the whole AREQ`,
+                  )
+                : format(
+                    t`Comment to the Manager in a new conversation: on the selected text, or on the whole AREQ`,
+                  )
+            }
             // Keep the selection: a mouse-down on a button would clear it first.
             onMouseDown={e => e.preventDefault()}
             onClick={openComment}
           >
-            Comment
+            {format(t({ ctx: 'verb' })`Comment`)}
           </button>
         </Show>
       </footer>
@@ -604,7 +651,7 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
           >
             <CommentComposer
               quote={d().quote}
-              whole="the whole AREQ"
+              regarding={format(t`Regarding the whole AREQ`)}
               destination={destination()}
               value={draftText()}
               onInput={setDraftText}

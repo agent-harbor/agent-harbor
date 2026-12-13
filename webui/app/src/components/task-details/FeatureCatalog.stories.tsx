@@ -87,7 +87,7 @@ export const Interactive: Story = {
         onRetryEdit={editor.retry}
         onReapplyEdit={editor.reapply}
         onDismissEdit={editor.dismiss}
-        sendDestination="in a new conversation"
+        sendDestination="new-conversation"
       />
     );
   },

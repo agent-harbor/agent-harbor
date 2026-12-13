@@ -12,6 +12,8 @@
 import { Title } from '@solidjs/meta';
 import { For, Show, createEffect, type JSX } from 'solid-js';
 
+import { format, t, tn, verbatim } from '@agent-harbor/webui-shared/l10n';
+
 import { InstructionsCard } from '@agent-harbor/webui-shared/components/task-details/InstructionsCard';
 import {
   LaunchOptionsModal,
@@ -32,6 +34,7 @@ import {
 import { ConversationFeed } from '../../components/task-details/ConversationFeed';
 import { OpenQuestions } from '../../components/task-details/OpenQuestions';
 import { PageTitleCrumbs } from '../../components/layout/PageWorkspaceSwitcher';
+import { aroundLink, LINK_MARK } from '../../components/common/message-link';
 import { SEND_TO_CHOICES, sendToLabel, type HomePageVM } from './home-page-vm';
 import type { Conversation } from './types';
 
@@ -48,20 +51,20 @@ function FiredList(props: { vm: HomePageVM }) {
     <Show when={vm.fired().length > 0}>
       <section
         class="mt-3 rounded-lg border border-bdr-subtle bg-surface-overlay"
-        aria-label="Sent from this page"
+        aria-label={format(t`Sent from this page`)}
         data-testid="home-fired"
       >
         <header class="flex items-center gap-2 border-b border-bdr-subtle px-3 py-1.5 text-xs text-secondary">
-          <span class="font-medium text-heading">Sent from this page</span>
+          <span class="font-medium text-heading">{format(t`Sent from this page`)}</span>
           <span class="tabular-nums">{vm.fired().length}</span>
           <Show when={started() > 0}>
             <button
               type="button"
-              class="ml-auto rounded px-1.5 py-0.5 text-xs text-secondary hover:bg-surface-hover hover:text-primary"
+              class="ms-auto rounded px-1.5 py-0.5 text-xs text-secondary hover:bg-surface-hover hover:text-primary"
               data-testid="home-fired-clear"
               onClick={() => vm.clearFired()}
             >
-              Clear started
+              {format(t`Clear started`)}
             </button>
           </Show>
         </header>
@@ -87,7 +90,7 @@ function FiredList(props: { vm: HomePageVM }) {
                 <Show
                   when={item.state === 'started' && item.href}
                   fallback={
-                    <span class="min-w-0 flex-1 truncate text-primary" title={item.text}>
+                    <span class="min-w-0 flex-1 truncate text-primary" title={item.text} dir="auto">
                       {item.title}
                     </span>
                   }
@@ -97,6 +100,7 @@ function FiredList(props: { vm: HomePageVM }) {
                       href={href()}
                       class="min-w-0 flex-1 truncate text-brand hover:underline"
                       title={item.text}
+                      dir="auto"
                       data-testid="home-fired-link"
                       onClick={event => {
                         if (event.metaKey || event.ctrlKey || event.shiftKey || event.button !== 0)
@@ -111,14 +115,14 @@ function FiredList(props: { vm: HomePageVM }) {
                 </Show>
                 <span class="flex-none text-secondary" data-testid="home-fired-state">
                   {item.state === 'sending'
-                    ? 'Starting…'
+                    ? format(t`Starting…`)
                     : item.state === 'failed'
-                      ? 'Not sent'
+                      ? format(t`Not sent`)
                       : item.kind === 'conversation'
-                        ? 'Conversation started'
+                        ? format(t`Conversation started`)
                         : item.kind === 'scheduled-task'
-                          ? 'Task scheduled'
-                          : 'Task started'}
+                          ? format(t`Task scheduled`)
+                          : format(t`Task started`)}
                 </span>
                 <Show when={item.state === 'failed'}>
                   <button
@@ -127,13 +131,21 @@ function FiredList(props: { vm: HomePageVM }) {
                     data-testid="home-fired-retry"
                     onClick={() => vm.retryFired(item.key)}
                   >
-                    Retry
+                    {format(t`Retry`)}
                   </button>
                 </Show>
                 <button
                   type="button"
                   class="flex h-5 w-5 flex-none items-center justify-center rounded text-muted hover:bg-surface-hover hover:text-primary"
-                  aria-label={`Dismiss ${item.title}`}
+                  aria-label={(() => {
+                    // The message's title: the operator's own text.
+                    const title = item.title;
+                    return format(
+                      t({
+                        comment: 'title: the start of a message the operator sent',
+                      })`Dismiss ${title}`,
+                    );
+                  })()}
                   data-testid="home-fired-dismiss"
                   onClick={() => vm.dismissFired(item.key)}
                 >
@@ -142,7 +154,7 @@ function FiredList(props: { vm: HomePageVM }) {
                 {/* The reason, on its own line under the title (HOME-48). */}
                 <Show when={item.state === 'failed'}>
                   <span
-                    class="order-last min-w-0 basis-full truncate pl-6 text-status-error-text"
+                    class="order-last min-w-0 basis-full truncate ps-6 text-status-error-text"
                     title={item.error}
                     data-testid="home-fired-error"
                   >
@@ -194,9 +206,19 @@ function OriginEventRow(props: { conversation: Conversation }) {
         </svg>
         <span class="min-w-0">
           <span class="text-muted">
-            {props.conversation.origin === 'schedule' ? 'Scheduled' : 'Event'} ·{' '}
+            {props.conversation.origin === 'schedule'
+              ? format(t({ comment: 'A conversation started on a schedule' })`Scheduled`)
+              : format(t({ comment: 'A conversation started on an external event' })`Event`)}{' '}
+            ·{' '}
           </span>
-          <Show when={event()?.url} fallback={<span class="text-primary">{text()}</span>}>
+          <Show
+            when={event()?.url}
+            fallback={
+              <span class="text-primary" dir="auto">
+                {text()}
+              </span>
+            }
+          >
             {url => (
               <a
                 class="text-primary underline decoration-bdr underline-offset-2 hover:text-heading"
@@ -224,10 +246,11 @@ function NewConversationIntro() {
       class="flex flex-col items-center gap-2 px-4 pb-4 text-center"
       data-testid="home-new-conversation"
     >
-      <h1 class="text-xl font-bold text-heading">What should the Manager work on?</h1>
+      <h1 class="text-xl font-bold text-heading">{format(t`What should the Manager work on?`)}</h1>
       <p class="max-w-md text-sm text-secondary">
-        Ask a question, state a requirement or start an initiative. The Manager proposes AREQs for
-        you to approve in the sidebar on the right.
+        {format(
+          t`Ask a question, state a requirement or start an initiative. The Manager proposes AREQs for you to approve in the sidebar on the right.`,
+        )}
       </p>
     </div>
   );
@@ -243,9 +266,13 @@ function ConversationNotFound(props: { onNewConversation: () => void }) {
       class="m-auto flex max-w-md flex-col items-center gap-2 px-4 py-8 text-center"
       data-testid="home-conversation-missing"
     >
-      <h1 class="text-lg font-semibold text-heading">This conversation no longer exists</h1>
+      <h1 class="text-lg font-semibold text-heading">
+        {format(t`This conversation no longer exists`)}
+      </h1>
       <p class="text-sm text-secondary">
-        It may have been removed, or the link is wrong. Start a new conversation with the Manager.
+        {format(
+          t`It may have been removed, or the link is wrong. Start a new conversation with the Manager.`,
+        )}
       </p>
       <button
         type="button"
@@ -253,7 +280,7 @@ function ConversationNotFound(props: { onNewConversation: () => void }) {
         data-testid="home-conversation-missing-new"
         onClick={() => props.onNewConversation()}
       >
-        New Conversation
+        {format(t`New Conversation`)}
       </button>
     </div>
   );
@@ -317,17 +344,20 @@ function ChangesSidebar(props: { vm: HomePageVM }) {
   return (
     <aside
       class="flex h-full min-h-0 flex-col overflow-hidden"
-      aria-label="Changes"
+      aria-label={format(t`Changes`)}
       data-testid="home-changes-sidebar"
     >
       <Show
         when={props.vm.changes}
         fallback={
           <div class="p-4" data-testid="home-changes-placeholder">
-            <h2 class="mb-2 text-xs font-bold tracking-wider text-muted uppercase">Changes</h2>
+            <h2 class="mb-2 text-xs font-bold tracking-wider text-muted uppercase">
+              {format(t`Changes`)}
+            </h2>
             <p class="text-xs text-secondary">
-              Nothing to review yet. The AREQs the Manager proposes and its branches' changes appear
-              here.
+              {format(
+                t`Nothing to review yet. The AREQs the Manager proposes and its branches' changes appear here.`,
+              )}
             </p>
           </div>
         }
@@ -358,7 +388,17 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
   return (
     <div class="flex h-full min-h-0 flex-col">
       <Title>
-        {vm.conversation()?.title ? `${vm.conversation()!.title} — Agent Harbor` : 'Agent Harbor'}
+        {(() => {
+          // The conversation's title, as the Manager or the operator named it.
+          const title = vm.conversation()?.title;
+          return title
+            ? format(
+                t({
+                  comment: 'title: the conversation’s title; the browser tab’s title',
+                })`${title} — Agent Harbor`,
+              )
+            : format(verbatim('Agent Harbor'));
+        })()}
       </Title>
       {/* The task page's top bar (PageTopBar), so the home and conversation pages
           and the task page share one header; the app's own navbar is not drawn
@@ -369,7 +409,7 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
           <>
             <TaskDetailsSidebarToggleButton
               side="left"
-              label="Toggle the conversations and branches sidebar"
+              label={format(t`Toggle the conversations and branches sidebar`)}
               active={vm.layout().isTaskListVisible}
               onClick={() => vm.toggleTree()}
               maximized={vm.fullWidth() === 'left'}
@@ -388,16 +428,24 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
             title={
               vm.conversationId()
                 ? vm.missing()
-                  ? 'Conversation not found'
+                  ? format(t`Conversation not found`)
                   : (vm.conversation()?.title ?? '…')
-                : 'New conversation'
+                : format(t`New conversation`)
             }
           >
             <Show when={vm.conversation()?.origin && vm.conversation()!.origin !== 'operator'}>
               {/* A meta of the title: 11 px sentence case, the secondary text
                   (WUI-HF-2), not a 10 px uppercase tag. */}
               <span class="shrink-0 text-[11px] text-secondary">
-                Started by the Manager ({vm.conversation()!.origin})
+                {(() => {
+                  // The origin's kind as the server names it (schedule, event).
+                  const origin = vm.conversation()!.origin;
+                  return format(
+                    t({
+                      comment: 'origin: what started the conversation, as the server names it',
+                    })`Started by the Manager (${origin})`,
+                  );
+                })()}
               </span>
             </Show>
             <Show when={vm.conversation()?.currentSessionId}>
@@ -405,10 +453,29 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
                 <a
                   class="shrink-0 font-mono text-[11px] text-secondary hover:text-heading"
                   href={`/tasks/${encodeURIComponent(fork())}`}
-                  title="The fork serving the current turn: its terminal and activity"
+                  title={format(t`The fork serving the current turn: its terminal and activity`)}
                   data-testid="home-live-fork"
                 >
-                  live: {fork()}
+                  {(() => {
+                    // The label is translated; only the session id is laid out
+                    // left to right, so the label still follows the page's
+                    // direction. The id is drawn between the halves.
+                    const id = LINK_MARK;
+                    const [before, after] = aroundLink(
+                      format(
+                        t({
+                          comment: 'id: a session id; the session serving the current turn',
+                        })`live: ${id}`,
+                      ),
+                    );
+                    return (
+                      <>
+                        {before}
+                        <bdi dir="ltr">{fork()}</bdi>
+                        {after}
+                      </>
+                    );
+                  })()}
                 </a>
               )}
             </Show>
@@ -426,7 +493,7 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
                     data-testid="home-conversation-settle"
                     onClick={() => vm.settle()}
                   >
-                    Settle
+                    {format(t({ ctx: 'verb' })`Settle`)}
                   </button>
                 }
               >
@@ -436,7 +503,7 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
                   data-testid="home-conversation-reopen"
                   onClick={() => vm.reopen()}
                 >
-                  Reopen
+                  {format(t({ ctx: 'verb' })`Reopen`)}
                 </button>
               </Show>
             </Show>
@@ -455,7 +522,7 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
         right={
           <TaskDetailsSidebarToggleButton
             side="right"
-            label="Toggle the changes sidebar"
+            label={format(t`Toggle the changes sidebar`)}
             active={vm.layout().isFilesVisible}
             onClick={() => vm.toggleChanges()}
             maximized={vm.fullWidth() === 'right'}
@@ -475,12 +542,12 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
         onExpandedChange={vm.setFullWidth}
         onSidebarHide={vm.hideSidebar}
         onSidebarsFit={vm.sidebarsFit}
-        sidebarLabels={{ right: 'Changes' }}
+        sidebarLabels={{ right: format(t`Changes`) }}
         taskList={<WorkspaceSidebar vm={vm.sidebar} />}
         center={
           <section
             class="flex min-h-0 min-w-0 flex-1 flex-col"
-            aria-label="Conversation"
+            aria-label={format(t`Conversation`)}
             data-testid="home-chat"
           >
             <Show when={vm.deploymentNote}>
@@ -515,7 +582,21 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
                   <PageNotice
                     tone="warning"
                     role="note"
-                    text={`${vm.conversation()!.waiting.feedbackRequests} question${vm.conversation()!.waiting.feedbackRequests === 1 ? '' : 's'} wait${vm.conversation()!.waiting.feedbackRequests === 1 ? 's' : ''} in this conversation, but they cannot be shown here: ${vm.questionsUnavailable()} Answer from the inbox.`}
+                    text={(() => {
+                      const count = vm.conversation()?.waiting.feedbackRequests ?? 0;
+                      // Why the questions could not be read: a sentence of its own.
+                      const reason = vm.questionsUnavailable() ?? '';
+                      return format(
+                        tn(
+                          '{$count} question waits in this conversation, but they cannot be shown here: {$reason} Answer from the inbox.',
+                          '{$count} questions wait in this conversation, but they cannot be shown here: {$reason} Answer from the inbox.',
+                          { count, reason },
+                          {
+                            comment: 'reason: why the questions could not be read, a full sentence',
+                          },
+                        ),
+                      );
+                    })()}
                     testId="home-questions-unavailable"
                   />
                 </Show>
@@ -548,7 +629,7 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
                     class="px-3 py-2 text-xs text-muted italic"
                     data-testid="home-awaiting-reply"
                   >
-                    The Manager is working on it…
+                    {format(t`The Manager is working on it…`)}
                   </div>
                 </Show>
               </Show>
@@ -581,7 +662,16 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
                       data-testid="home-send-to-chip"
                     >
                       <span>
-                        Send to: {sendToLabel(target())}
+                        {(() => {
+                          const destination = sendToLabel(target());
+                          return format(
+                            t({
+                              comment:
+                                'destination: where the next message goes, e.g. Manager or Coding task',
+                            })`Send to: ${destination}`,
+                          );
+                        })()}
+                        {/* The model, agent, repository and branch are identifiers: data. */}
                         {vm.sendToModel() ? ` · ${vm.sendToModel()}` : ''}
                         <Show when={target() === CODING_TASK_SEND_TO && vm.codingTask()}>
                           {task => (
@@ -590,20 +680,33 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
                               {task().repository !== 'none'
                                 ? ` · ${vm.launch?.catalog()?.source.repositories.find(r => r.id === task().repository)?.name ?? task().repository}${task().branch ? `@${task().branch}` : ''}`
                                 : ''}
-                              {vm.launchOptions()?.fleetServer
-                                ? ` · on ${vm.launchOptions()!.fleetServer}`
-                                : ''}
+                              {(() => {
+                                const server = vm.launchOptions()?.fleetServer;
+                                return server
+                                  ? ` · ${format(t({ comment: 'server: the fleet server the task runs on' })`on ${server}`)}`
+                                  : '';
+                              })()}
                             </>
                           )}
                         </Show>
                         <Show when={target() === CODING_TASK_SEND_TO && vm.schedule()}>
-                          {state => ` · scheduled ${state().cronExpression} ${state().timezone}`}
+                          {state => {
+                            // A cron expression and an IANA time zone: data.
+                            const cron = state().cronExpression;
+                            const timezone = state().timezone;
+                            return ` · ${format(
+                              t({
+                                comment:
+                                  'cron: a cron expression; timezone: an IANA time zone name',
+                              })`scheduled ${cron} ${timezone}`,
+                            )}`;
+                          }}
                         </Show>
                       </span>
                       <button
                         type="button"
                         class="text-muted hover:text-heading"
-                        aria-label="Clear Send to"
+                        aria-label={format(t`Clear Send to`)}
                         data-testid="home-send-to-clear"
                         onClick={() => vm.clearSendTo()}
                       >
@@ -632,7 +735,9 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
                       showModelSelector={false}
                       onOptionsClick={() => vm.openSettings()}
                       placeholder={
-                        vm.conversationId() ? 'Reply to the Manager…' : 'Message the Manager…'
+                        vm.conversationId()
+                          ? format(t`Reply to the Manager…`)
+                          : format(t`Message the Manager…`)
                       }
                       disabled={vm.sending()}
                       registerPromptTextarea={el => {
@@ -655,7 +760,11 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
       {/* The page status bar, as on the task page: the inbox's ‹ Prev, bell and
           Next › at its right end (operator, 2026-11-18); the inbox draws
           nothing without the app's InboxProvider (tests). */}
-      <PageStatusBar testId="home-status-bar" label="Status" trailing={<StatusBarInbox />} />
+      <PageStatusBar
+        testId="home-status-bar"
+        label={format(t`Status`)}
+        trailing={<StatusBarInbox />}
+      />
 
       <Show when={vm.settingsOpen()}>
         <LaunchOptionsModal
