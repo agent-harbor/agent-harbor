@@ -76,11 +76,17 @@ The `agent` shorthand selects exactly one agent: the launch's REST `agents`
 list is a single entry, `{ software, version, model }` in the flat spelling a
 configuration file uses for an `agents` entry, at version `latest` when none
 is named, with the agent's own default model when `model` is unset, and a
-count of one. `agents` is the list form and launches as written. A shorthand
-with an empty software or version, or a second `@`, or one naming software
-this build does not know, is an `invalid-value` error on `agent` when the
-launch request is rebuilt from the contract; `model` without `agent`, and
-either of them beside `agents`, is `exclusive-fields`.
+count of one. The software is spelled as a configuration file spells it: the
+variant name or an alias from the agent alias registry, matched ignoring case,
+`-` and `_` (`Claude`, `claude-code`); the version is taken as written.
+`agents` is the list form and launches as written. `agent` and `model` are
+separate replace fields, so a contributor that sets only `agent` keeps the
+`model` a lower-precedence one set. A shorthand with an empty software or
+version, or a second `@`, or one naming software this build does not know, is
+an `invalid-value` error on `agent` when admission rebuilds the launch request
+from the contract; preview and publication do not check the shorthand, so a
+profile can be published with one it cannot launch. `model` without `agent`,
+and either of them beside `agents`, is `exclusive-fields`.
 
 A field holding a REST object keeps that object's REST spelling, so an inline
 launch and a profile describe it identically; the resolver checks it against
@@ -257,9 +263,14 @@ resolved contract and the input gives the original parameters.
   rebuilt request carries both as the launch sent them, so the task, its
   executor configuration and its sessions' stored `manager` block keep them;
   a launch that sets neither rebuilds with neither, and the server applies
-  their defaults, `manager` and `elapsed`. A `manager` block is rebuilt when
-  the contract has `auto-answer` or the launch set either setting (with no
-  categories when the contract has none), so neither drops the other.
+  their defaults, `manager` and `elapsed`. The rebuilt `manager` block is
+  left out only when the contract has no `auto-answer` and the launch set
+  neither setting. A launch's `manager` block always contributes
+  `auto-answer`, an empty list when `autoAnswer` names nothing, so a launch
+  that sends one, even with only `questionAutomation` or `autoAnswerTiming`,
+  under a profile that sets `auto-answer` is an `ambiguous-field` error
+  ([inline fields](#merge-and-narrowing-rules)) unless its explicit overrides
+  set `auto-answer`.
   Neither setting is part of the contract or of a published revision; a
   launch retried under its idempotency key rebuilds them from its own
   request.
