@@ -232,7 +232,12 @@ fn assert_owner_only_by_the_system(path: &Path) {
             .lines()
             .find(|line| line.contains(&sandbox))
             .unwrap_or_else(|| panic!("no entry for the sandbox SID {sandbox} in {listing}"));
-        assert!(deny_line.contains("(DENY)"), "{deny_line}");
+        // icacls prints a deny of all access as "(N)" (no access) and a
+        // partial deny as "(DENY)".
+        assert!(
+            deny_line.contains("(N)") || deny_line.contains("(DENY)"),
+            "{deny_line}"
+        );
         assert!(listing.contains("OWNER RIGHTS"), "{listing}");
         for wider in ["Everyone", "BUILTIN\\Users", "Authenticated Users", "(I)"] {
             assert!(!listing.contains(wider), "{wider} in {listing}");
@@ -322,11 +327,8 @@ fn a_file_inheriting_again_is_refused() {
 #[cfg(windows)]
 #[test]
 fn a_missing_sandbox_deny_is_refused() {
-    let sandbox = format!(
-        "*{}",
-        ah_domain_types::windows_state_hiding::sid_string(
-            &ah_domain_types::windows_state_hiding::hidden_sid()
-        )
+    let sandbox = ah_domain_types::windows_state_hiding::sid_string(
+        &ah_domain_types::windows_state_hiding::hidden_sid(),
     );
     let scratch = tempfile::tempdir().expect("tempdir");
     let dir = scratch.path().join("keys");
@@ -335,12 +337,80 @@ fn a_missing_sandbox_deny_is_refused() {
     drop(owner_only::create_new(&file).expect("file"));
     owner_only::open(&file).expect("owner-only, with the deny, first");
 
-    icacls(&file, &["/remove:d", &sandbox]);
+    remove_first_deny(&file);
+    assert!(
+        !icacls(&file, &[]).contains(&sandbox),
+        "the system still lists the sandbox SID on the file"
+    );
     let refused = owner_only::open(&file).expect_err("no sandbox deny on the file");
     assert!(owner_only::is_looser(&refused), "{refused}");
     assert!(refused.to_string().contains("sandbox"), "{refused}");
 
-    icacls(&dir, &["/remove:d", &sandbox]);
+    remove_first_deny(&dir);
+    assert!(
+        !icacls(&dir, &[]).contains(&sandbox),
+        "the system still lists the sandbox SID on the directory"
+    );
     let refused = owner_only::check_dir(&dir).expect_err("no sandbox deny on the directory");
     assert!(owner_only::is_looser(&refused), "{refused}");
+}
+
+/// Delete the first entry of `path`'s DACL, which must be a deny (the
+/// store's sandbox deny), keeping the DACL protected. `icacls /remove:d`
+/// cannot do it: the sandbox SID maps to no account (ERROR_NONE_MAPPED).
+#[cfg(windows)]
+fn remove_first_deny(path: &Path) {
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::{
+        GetNamedSecurityInfoW, SE_FILE_OBJECT, SetNamedSecurityInfoW,
+    };
+    use windows_sys::Win32::Security::{
+        ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, DeleteAce, GetAce,
+        PROTECTED_DACL_SECURITY_INFORMATION,
+    };
+    let name: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    let mut descriptor = std::ptr::null_mut();
+    // SAFETY: a NUL-terminated path; the out parameters point into
+    // `descriptor`, freed below.
+    let read = unsafe {
+        GetNamedSecurityInfoW(
+            name.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut dacl,
+            std::ptr::null_mut(),
+            &mut descriptor,
+        )
+    };
+    assert_eq!(read, 0, "GetNamedSecurityInfoW");
+    let mut first = std::ptr::null_mut();
+    // SAFETY: a valid DACL with at least one entry (checked by the call).
+    assert_ne!(unsafe { GetAce(dacl, 0, &mut first) }, 0, "GetAce");
+    // SAFETY: every entry starts with an ACE_HEADER; 1 is ACCESS_DENIED.
+    assert_eq!(
+        unsafe { (*first.cast::<ACE_HEADER>()).AceType },
+        1,
+        "a deny first"
+    );
+    // SAFETY: index 0 exists; the DACL is ours to change until it is freed.
+    assert_ne!(unsafe { DeleteAce(dacl, 0) }, 0, "DeleteAce");
+    // SAFETY: a NUL-terminated path and a valid DACL.
+    let written = unsafe {
+        SetNamedSecurityInfoW(
+            name.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            dacl,
+            std::ptr::null(),
+        )
+    };
+    assert_eq!(written, 0, "SetNamedSecurityInfoW");
+    // SAFETY: allocated by GetNamedSecurityInfoW.
+    unsafe { LocalFree(descriptor) };
 }
