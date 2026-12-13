@@ -9,8 +9,8 @@
 //!
 //! Read tools search the pages and databases shared with the integration,
 //! read a page's properties, query a database's rows (optionally only those
-//! edited after an instant, the cursor a later poll would keep), and mirror
-//! a page into Markdown: its block tree, read to a bounded depth and size,
+//! edited at or after an instant, the cursor a later poll would keep), and
+//! mirror a page into Markdown: its block tree, read to a bounded depth and size,
 //! rendered by the pure [`blocks_markdown`]. Property values are flattened
 //! by the pure [`property_value`].
 //!
@@ -212,11 +212,11 @@ impl ConnectorHandler for NotionConnector {
             ),
             tool(
                 "notion.databases.query",
-                "The rows of a database (vendor registries, compliance checklists, roadmaps), optionally only those edited after an instant, oldest edit first.",
+                "The rows of a database (vendor registries, compliance checklists, roadmaps), optionally only those edited at or after an instant, oldest edit first.",
                 object_schema(
                     json!({
                         "database_id": id_schema("The database."),
-                        "edited_after": instant_schema("Only rows edited after this instant."),
+                        "edited_after": instant_schema("Only rows edited at or after this instant."),
                         "page_size": limit_schema(PAGE_SIZE, 100),
                         "start_cursor": cursor_schema(),
                     }),
@@ -642,7 +642,8 @@ async fn page_markdown(
 
 /// `POST /v1/databases/{id}/query`
 /// (<https://developers.notion.com/reference/post-database-query>), oldest
-/// edit first, optionally filtered by the `last_edited_time` timestamp.
+/// edit first, optionally only the rows edited at or after `edited_after`
+/// (the `last_edited_time` timestamp filter).
 async fn database_query(
     api: &JsonApi,
     arguments: &Map<String, Value>,
@@ -657,9 +658,21 @@ async fn database_query(
         "sorts": [{"timestamp": "last_edited_time", "direction": "ascending"}],
     });
     if let Some(after) = args.opt_str("edited_after")? {
+        // Inclusive, Notion's `on_or_after`
+        // (<https://developers.notion.com/reference/post-database-query-filter#timestamp>),
+        // as § Legal and knowledge connector handlers ("Notion mirror")
+        // requires: a mirror resumes from the newest `last_edited_at` it
+        // saved, and other rows can carry that same instant (rows edited
+        // together, or one edited at that instant after the poll read). The
+        // exclusive `after` skipped them on every later poll. The rows at the
+        // instant that the mirror already holds come back again, and it skips
+        // each whose id and `last_edited_at` it holds (skill `notion-mirror`,
+        // "File"); the connector keeps no poll state. `rfc3339_utc` drops
+        // fractions of a second, which under an inclusive condition can only
+        // add rows, never drop one.
         body["filter"] = json!({
             "timestamp": "last_edited_time",
-            "last_edited_time": {"after": rfc3339_utc("edited_after", after)?},
+            "last_edited_time": {"on_or_after": rfc3339_utc("edited_after", after)?},
         });
     }
     if let Some(cursor) = args.opt_id("start_cursor")? {

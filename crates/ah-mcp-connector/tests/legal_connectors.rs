@@ -35,7 +35,7 @@
 mod common;
 
 use ah_mcp_connector::connectors::{docusign_pandadoc, google_workspace, notion};
-use ah_mcp_connector::test_support::FixtureSet;
+use ah_mcp_connector::test_support::{FixtureSet, RecordedRequest};
 use common::{Session, assert_reads, legal_fixtures, manifest_tiers};
 use serde_json::{Value, json};
 
@@ -475,6 +475,163 @@ async fn notion_pages_mirror_to_markdown_and_database_rows_flatten() {
             "GET /v1/blocks/9f8e7d6c-5b4a-4321-8fed-cba987654321/children?page_size=100"
                 .to_string(),
             format!("POST /v1/databases/{NOTION_DATABASE}/query"),
+        ]
+    );
+    // `edited_after` reached Notion as the inclusive `on_or_after`, at the
+    // instant normalised to UTC (§ Legal and knowledge connector handlers,
+    // "Notion mirror").
+    let query = requests.last().expect("the database query was sent");
+    assert_eq!(
+        json_body(query),
+        json!({
+            "page_size": 100,
+            "sorts": [{"timestamp": "last_edited_time", "direction": "ascending"}],
+            "filter": {"timestamp": "last_edited_time",
+                       "last_edited_time": {"on_or_after": "2026-11-01T00:00:00Z"}},
+        })
+    );
+}
+
+/// The parsed JSON body of a request the proxy recorded.
+fn json_body(request: &RecordedRequest) -> Value {
+    serde_json::from_slice(&request.body)
+        .unwrap_or_else(|error| panic!("a JSON body ({error}): {request:?}"))
+}
+
+/// The three rows of `tests/fixtures/legal/notion-resume.json`.
+const ACME_ROW: &str = "2b6f0c9e-8d1a-4c3b-9e7f-1a2b3c4d5e01";
+const GLOBEX_ROW: &str = "2b6f0c9e-8d1a-4c3b-9e7f-1a2b3c4d5e02";
+const INITECH_ROW: &str = "2b6f0c9e-8d1a-4c3b-9e7f-1a2b3c4d5e03";
+
+/// Acme's `last_edited_time`.
+const ACME_EDITED: &str = "2026-11-12T10:00:00.000Z";
+
+/// Globex's `last_edited_time`, the newest the first poll saves, so its
+/// checkpoint; Initech is edited at the same instant after that poll.
+const CHECKPOINT: &str = "2026-11-12T10:05:00.000Z";
+
+/// The rows of a `notion.databases.query` answer as a mirror keys them,
+/// `(source_id, last_edited_at)`, in answer order.
+fn row_keys(answer: &Value) -> Vec<(String, String)> {
+    answer["records"]
+        .as_array()
+        .unwrap_or_else(|| panic!("records: {answer}"))
+        .iter()
+        .map(|row| {
+            let field = |name: &str| {
+                row[name].as_str().unwrap_or_else(|| panic!("{name}: {row}")).to_string()
+            };
+            (field("source_id"), field("last_edited_at"))
+        })
+        .collect()
+}
+
+fn row_key(id: &str, edited: &str) -> (String, String) {
+    (id.to_string(), edited.to_string())
+}
+
+/// A mirror that resumes from its checkpoint gets back every row edited at
+/// that instant, and each once (`specs/Department-SaaS-Connectors.md`
+/// § Legal and knowledge connector handlers, "Notion mirror"; the
+/// `notion-mirror` skill, "File"). The first poll saves Acme and Globex and
+/// keeps Globex's `last_edited_at` as its checkpoint; Initech is then edited
+/// at that same instant. The resumed poll passes the checkpoint as
+/// `edited_after`, which the handler sends as Notion's inclusive
+/// `on_or_after`, so Initech comes back. Globex comes back too, once, with
+/// the id and `last_edited_at` the mirror already holds, so the skill's rule
+/// (skip a row whose id and `last_edited_at` it already holds) saves every
+/// row exactly once. The connector keeps no poll state: that rule is the
+/// mirror's. The fixtures also answer the exclusive `after` the handler used
+/// to send, as Notion would (no row is edited after the checkpoint), which is
+/// how a resumed poll missed Initech.
+#[tokio::test]
+async fn a_resumed_notion_poll_returns_rows_edited_at_its_checkpoint_once() {
+    let mut s = start_session(
+        "notion-resume",
+        &["notion", "--mode", "read-only"],
+        legal_fixtures("notion-resume.json"),
+        &[("NOTION_ACCESS_TOKEN", NOTION_TOKEN)],
+    )
+    .await;
+
+    // The first poll reads every row, oldest edit first, and keeps the newest
+    // `last_edited_at` among the rows it saves as its checkpoint.
+    let first = s
+        .read(
+            "notion.databases.query",
+            json!({"database_id": NOTION_DATABASE}),
+        )
+        .await;
+    let saved = row_keys(&first);
+    assert_eq!(
+        saved,
+        [
+            row_key(ACME_ROW, ACME_EDITED),
+            row_key(GLOBEX_ROW, CHECKPOINT)
+        ]
+    );
+    let checkpoint = saved.iter().map(|(_, edited)| edited.clone()).max().expect("saved rows");
+    assert_eq!(checkpoint, CHECKPOINT);
+
+    // Resumed from the checkpoint: the row edited at that instant since the
+    // first poll is returned, and the checkpoint's own row once.
+    let resumed = s
+        .read(
+            "notion.databases.query",
+            json!({"database_id": NOTION_DATABASE, "edited_after": checkpoint}),
+        )
+        .await;
+    let fetched = row_keys(&resumed);
+    assert_eq!(
+        fetched,
+        [
+            row_key(GLOBEX_ROW, CHECKPOINT),
+            row_key(INITECH_ROW, CHECKPOINT)
+        ],
+        "{resumed}"
+    );
+    assert_eq!(resumed["count"], 2);
+
+    // The mirror skips a row whose id and `last_edited_at` it already holds:
+    // Globex is not saved twice, and no row is missed.
+    let mut mirrored = saved.clone();
+    for row in fetched {
+        if !mirrored.contains(&row) {
+            mirrored.push(row);
+        }
+    }
+    assert_eq!(
+        mirrored,
+        [
+            row_key(ACME_ROW, ACME_EDITED),
+            row_key(GLOBEX_ROW, CHECKPOINT),
+            row_key(INITECH_ROW, CHECKPOINT),
+        ]
+    );
+
+    // What reached Notion: the full query, then the inclusive filter at the
+    // checkpoint, normalised to UTC.
+    let requests = s.finish().await;
+    let query = format!("/v1/databases/{NOTION_DATABASE}/query");
+    for request in &requests {
+        assert_eq!(
+            request.tunnel.as_deref(),
+            Some("api.notion.com:443"),
+            "{request:?}"
+        );
+        assert_eq!(
+            (request.method.as_str(), request.path.as_str()),
+            ("POST", query.as_str())
+        );
+    }
+    let sorts = json!([{"timestamp": "last_edited_time", "direction": "ascending"}]);
+    assert_eq!(
+        requests.iter().map(json_body).collect::<Vec<_>>(),
+        [
+            json!({"page_size": 100, "sorts": sorts}),
+            json!({"page_size": 100, "sorts": sorts,
+                   "filter": {"timestamp": "last_edited_time",
+                              "last_edited_time": {"on_or_after": "2026-11-12T10:05:00Z"}}}),
         ]
     );
 }
