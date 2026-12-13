@@ -52,8 +52,10 @@
 //!
 //! The classification also separates the faults that must **not** be waited
 //! out on the account's limit: a capacity **overload** (HTTP 529, 503, or an
-//! overload-shaped 429) is a short server-side backoff on the same account, and
-//! a **401/403** authentication or account failure has no reset time at all.
+//! overload-shaped 429) is a short server-side backoff on the same account,
+//! whatever retry hint it carries (`Retry-After`, or a `retry_after` in its
+//! body, which an account limit's body also uses for its reset), and a
+//! **401/403** authentication or account failure has no reset time at all.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -159,9 +161,11 @@ pub enum UpstreamFault {
     /// permitted alternate exists, otherwise fail closed.
     LimitWithoutReset,
     /// A capacity overload (HTTP 529, 503, or an overload-shaped 429): a short
-    /// server-side backoff on the same account, never an account limit.
+    /// server-side backoff on the same account, never an account limit,
+    /// whatever retry hint it carries.
     Overload {
-        /// The server's `Retry-After` hint.
+        /// The server's retry hint: the `Retry-After` header, else the body's
+        /// `retry_after` (seconds).
         retry_after: Option<Duration>,
     },
     /// A 401 or account-level 403: the credential failed and has no reset time.
@@ -245,7 +249,7 @@ pub fn classify_upstream_fault(
             }
         }
         529 | 503 => UpstreamFault::Overload {
-            retry_after: retry_after(&headers, now_ms),
+            retry_after: overload_retry_after(&headers, body, now_ms),
         },
         429 => classify_429(&headers, body, &lower_body, now_ms, cached),
         _ => UpstreamFault::Other,
@@ -264,15 +268,24 @@ fn classify_429(
     if let Some(reset) = window_header_reset(headers, now_ms) {
         return UpstreamFault::TimeBoundedLimit(reset);
     }
+    let usage_limit = USAGE_LIMIT_BODY_MARKERS.iter().any(|marker| lower_body.contains(marker));
+    let overload = names_overload_lowercase(lower_body);
+    // An overloaded answer (Anthropic `overloaded_error`) is the provider's
+    // transient capacity condition, not the account's usage limit, whatever
+    // retry hint it carries: its `retry_after`, in the body or as the
+    // `Retry-After` header, says when to try again, not when a usage window
+    // resets. So it is decided before the body's reset fields are read, which
+    // would take that `retry_after` for a reset and hold the account back as
+    // limited (or switch away from it) over a passing overload.
+    if overload && !usage_limit {
+        return UpstreamFault::Overload {
+            retry_after: overload_retry_after(headers, body, now_ms),
+        };
+    }
     if let Some(reset) = body_reset(body, now_ms) {
         return UpstreamFault::TimeBoundedLimit(reset);
     }
-    let usage_limit = USAGE_LIMIT_BODY_MARKERS.iter().any(|marker| lower_body.contains(marker));
-    let overload = names_overload_lowercase(lower_body);
     let retry_after = retry_after(headers, now_ms);
-    if overload && !usage_limit {
-        return UpstreamFault::Overload { retry_after };
-    }
     if usage_limit {
         if let Some(wait) = retry_after {
             return UpstreamFault::TimeBoundedLimit(LimitReset {
@@ -379,8 +392,7 @@ fn body_reset(body: &str, now_ms: u64) -> Option<LimitReset> {
             object
                 .get("resets_in_seconds")
                 .or_else(|| object.get("retry_after"))
-                .and_then(serde_json::Value::as_f64)
-                .filter(|secs| secs.is_finite() && *secs >= 0.0)
+                .and_then(json_seconds)
                 .map(|secs| now_ms.saturating_add((secs * 1000.0) as u64))
         });
         if let Some(reset_at_ms) = reset_at_ms {
@@ -403,6 +415,32 @@ fn cached_reset(cached: Option<&RateLimitInfo>, now_ms: u64) -> Option<LimitRese
         exhausted: Vec::new(),
         source: ResetSource::CachedTelemetry,
     })
+}
+
+/// The retry hint of a capacity overload: the `Retry-After` header, else the
+/// body's `retry_after` ([`body_retry_after`]).
+fn overload_retry_after(
+    headers: &LowercaseHeaders<'_>,
+    body: &str,
+    now_ms: u64,
+) -> Option<Duration> {
+    retry_after(headers, now_ms).or_else(|| body_retry_after(body))
+}
+
+/// `retry_after` (seconds, integer or fractional) in a JSON body, at the top
+/// level or under `error`, the places [`body_reset`] reads it from.
+fn body_retry_after(body: &str) -> Option<Duration> {
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    let secs = [Some(&value), value.get("error")]
+        .into_iter()
+        .flatten()
+        .find_map(|object| object.get("retry_after").and_then(json_seconds))?;
+    Duration::try_from_secs_f64(secs).ok()
+}
+
+/// A JSON number of seconds, when it is finite and not negative.
+fn json_seconds(value: &serde_json::Value) -> Option<f64> {
+    value.as_f64().filter(|secs| secs.is_finite() && *secs >= 0.0)
 }
 
 /// `Retry-After` as seconds or an HTTP-date (RFC 9110 §10.2.3).
@@ -653,6 +691,145 @@ mod tests {
             classify_upstream_fault(429, &headers(&[]), "quota exceeded", NOW_MS, None),
             UpstreamFault::LimitWithoutReset
         );
+    }
+
+    /// Anthropic's overloaded answer, with `retry_after` under `error`.
+    const OVERLOADED_WITH_RETRY_AFTER: &str = r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded","retry_after":7}}"#;
+
+    /// An overloaded 429 that carries `retry_after` is the provider's
+    /// transient capacity condition, not the account's usage limit: an
+    /// overload whose retry hint is that `retry_after`, never a time-bounded
+    /// limit that would hold the account back (or switch away from it) until a
+    /// "reset". Both places a body puts it; the `Retry-After` header wins over
+    /// the body; and the account's cached reset does not make it a limit.
+    #[test]
+    fn an_overloaded_429_with_retry_after_is_an_overload_not_an_account_limit() {
+        let _log = crate::test_utils::TestLog::new("limit_reset_overloaded_429_with_retry_after");
+        assert_eq!(
+            classify_upstream_fault(
+                429,
+                &headers(&[]),
+                OVERLOADED_WITH_RETRY_AFTER,
+                NOW_MS,
+                None
+            ),
+            UpstreamFault::Overload {
+                retry_after: Some(Duration::from_secs(7))
+            }
+        );
+        assert_eq!(
+            classify_upstream_fault(
+                429,
+                &headers(&[]),
+                r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"},"retry_after":3.5}"#,
+                NOW_MS,
+                None
+            ),
+            UpstreamFault::Overload {
+                retry_after: Some(Duration::from_millis(3_500))
+            }
+        );
+        assert_eq!(
+            classify_upstream_fault(
+                429,
+                &headers(&[("Retry-After", "2")]),
+                OVERLOADED_WITH_RETRY_AFTER,
+                NOW_MS,
+                None
+            ),
+            UpstreamFault::Overload {
+                retry_after: Some(Duration::from_secs(2))
+            }
+        );
+        let cached = RateLimitInfo {
+            reset_at: DateTime::<Utc>::from_timestamp_millis((NOW_MS + 300_000) as i64),
+            ..RateLimitInfo::default()
+        };
+        assert_eq!(
+            classify_upstream_fault(
+                429,
+                &headers(&[]),
+                OVERLOADED_WITH_RETRY_AFTER,
+                NOW_MS,
+                Some(&cached)
+            ),
+            UpstreamFault::Overload {
+                retry_after: Some(Duration::from_secs(7))
+            }
+        );
+    }
+
+    /// The same answer as a 529 is an overload with the same retry hint: the
+    /// body's `retry_after` when no `Retry-After` header carries one.
+    #[test]
+    fn an_overloaded_529_with_retry_after_is_an_overload_with_that_hint() {
+        let _log = crate::test_utils::TestLog::new("limit_reset_overloaded_529_with_retry_after");
+        assert_eq!(
+            classify_upstream_fault(
+                529,
+                &headers(&[]),
+                OVERLOADED_WITH_RETRY_AFTER,
+                NOW_MS,
+                None
+            ),
+            UpstreamFault::Overload {
+                retry_after: Some(Duration::from_secs(7))
+            }
+        );
+        assert_eq!(
+            classify_upstream_fault(
+                529,
+                &headers(&[("retry-after", "4")]),
+                OVERLOADED_WITH_RETRY_AFTER,
+                NOW_MS,
+                None
+            ),
+            UpstreamFault::Overload {
+                retry_after: Some(Duration::from_secs(4))
+            }
+        );
+    }
+
+    /// The other side of the line: an account limit that carries
+    /// `retry_after` is still a limit. A rate-limit body without an overload
+    /// phrase, a usage-limit body that also says "overloaded", and a window
+    /// header the provider reports exhausted under an overloaded body all
+    /// stay time-bounded limits.
+    #[test]
+    fn an_account_limit_with_retry_after_stays_a_time_bounded_limit() {
+        let _log = crate::test_utils::TestLog::new("limit_reset_account_limit_with_retry_after");
+        let rate_limited = reset_of(classify_upstream_fault(
+            429,
+            &headers(&[]),
+            r#"{"type":"error","error":{"type":"rate_limit_error","message":"Number of requests has exceeded your rate limit","retry_after":60}}"#,
+            NOW_MS,
+            None,
+        ));
+        assert_eq!(rate_limited.wait_from(NOW_MS), Duration::from_secs(60));
+        assert_eq!(rate_limited.source, ResetSource::Body);
+
+        let usage = reset_of(classify_upstream_fault(
+            429,
+            &headers(&[]),
+            r#"{"error":{"type":"usage_limit_reached","message":"servers are not overloaded","retry_after":90}}"#,
+            NOW_MS,
+            None,
+        ));
+        assert_eq!(usage.wait_from(NOW_MS), Duration::from_secs(90));
+        assert_eq!(usage.source, ResetSource::Body);
+
+        let window = reset_of(classify_upstream_fault(
+            429,
+            &headers(&[
+                ("anthropic-ratelimit-unified-5h-status", "rejected"),
+                ("anthropic-ratelimit-unified-5h-reset", &secs(480)),
+            ]),
+            OVERLOADED_WITH_RETRY_AFTER,
+            NOW_MS,
+            None,
+        ));
+        assert_eq!(window.wait_from(NOW_MS), Duration::from_secs(480));
+        assert_eq!(window.source, ResetSource::WindowHeaders);
     }
 
     #[test]
