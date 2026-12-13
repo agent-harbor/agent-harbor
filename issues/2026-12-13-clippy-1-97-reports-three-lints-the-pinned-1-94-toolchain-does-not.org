@@ -1,0 +1,73 @@
+#+TITLE: Clippy 1.97 reports three lints in ah-scenario-format and ah-credentials that the pinned 1.94 toolchain does not
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-13
+  :observed_in: agent-harbor @ 7568e5447
+  :area: crates/ah-scenario-format/src/agent_question/tui.rs, crates/ah-credentials/src/types.rs
+  :END:
+
+* Observed
+
+  With clippy 0.1.97 (Rust 1.97.0, 2026-07-07),
+  =cargo clippy -p ah-scenario-format -p ah-credentials --no-deps --keep-going -- -D warnings=
+  on =origin/agents= =7568e5447= exits 101 with three findings:
+
+  1. =crates/ah-scenario-format/src/agent_question/tui.rs:3604:12=,
+     =clippy::question_mark=: "this block may be rewritten with the =?=
+     operator". The block is the =else if let Some(rest) =
+     rest.strip_prefix("rm ") { (RemovalTool::Rm, rest) } else { return None; }=
+     tail; clippy suggests =let rest = rest.strip_prefix("rm ")?;=.
+  2. =crates/ah-credentials/src/types.rs:80:16=, =clippy::manual_checked_ops=:
+     "manual checked division". The =if= at line 80 tests for a zero
+     =limit= before line 83 divides =record.messages_used.saturating_mul(100)=
+     by it; clippy suggests =checked_div=.
+  3. =crates/ah-credentials/src/types.rs:735:9=, =clippy::unnecessary_sort_by=:
+     "consider using =sort_by_key=". The call is
+     =accounts.sort_by(|a, b| b.last_used.cmp(&a.last_used))=; clippy suggests
+     =accounts.sort_by_key(|b| std::cmp::Reverse(b.last_used))=.
+
+  The repository's pinned toolchain does not report them: the same command
+  with clippy 0.1.94 (Rust 1.94.1) exits 0 on the same commit. Clippy 1.97 is
+  newer than both pins. The Nix flake's =nix/package-sets/rust-toolchain.nix=
+  takes =rust-bin.stable.latest= from its =rust-overlay= input (=flake.lock=
+  node =rust-overlay_2=, rev =55660228072f=, 2026-04-09), whose
+  =manifests/stable/default.nix= reads =latest = "1.94.1"=; =repro.nim= pins
+  Rust 1.94.0 with clippy 0.1.94.
+
+  The findings are identical on =claude/model-defaults-guard-nhup34=
+  (=eb971a6e64=, the model-defaults single-source guard fix), which changes
+  neither file. There, clippy 0.1.97 over the touched crates
+  (=cargo clippy -p ah-domain-types -p ah-scenario-format -p ah-llm-cost --all-targets -- -D warnings=)
+  stops on =tui.rs:3604=, and, with =-A clippy::question_mark=, on
+  =types.rs:80= and =:735= (=ah-credentials= is linted as a workspace path
+  dependency).
+
+* Expected
+
+  The workspace lint (=-D warnings=) passes with clippy 0.1.97 as it does with
+  the pinned 0.1.94, so moving the toolchain to 1.97 or later does not turn
+  these three sites red. Until the toolchain moves, they block nothing: a
+  gate whose clippy step is red only because of them is pre-existing (R1), not
+  a blocker for the change under review.
+
+* Evidence
+
+  Each run on =7568e5447= in a cloud container (=CARGO_BUILD_JOBS=2=):
+
+  | Toolchain                      | Command                                                                                                        | Exit | Time                |
+  |--------------------------------+----------------------------------------------------------------------------------------------------------------+------+---------------------|
+  | clippy 0.1.94 (Rust 1.94.1)    | =cargo +1.94.1 clippy -p ah-scenario-format -p ah-credentials --no-deps --keep-going -- -D warnings=          |    0 | 315 s (cold build)  |
+  | clippy 0.1.97 (Rust 1.97.0)    | =cargo +stable clippy -p ah-scenario-format -p ah-credentials --no-deps --keep-going -- -D warnings=           |  101 | 17 s (warm)         |
+
+  The lint pages: <https://rust-lang.github.io/rust-clippy/rust-1.97.0/index.html#question_mark>,
+  <https://rust-lang.github.io/rust-clippy/rust-1.97.0/index.html#manual_checked_ops>,
+  <https://rust-lang.github.io/rust-clippy/rust-1.97.0/index.html#unnecessary_sort_by>.
+
+* Related
+
+  - Found while verifying the fix of the model-defaults single-source guard
+    (=model_defaults::tests::default_model_ids_have_one_source_of_truth=),
+    branch =claude/model-defaults-guard-nhup34=, which leaves both files
+    unchanged.
