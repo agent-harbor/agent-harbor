@@ -291,3 +291,51 @@ fn a_huge_attachment_is_read_only_up_to_its_bound() {
         "{held} bytes held at once; the attachment must not be read whole"
     );
 }
+
+/// The helper's output and error output are drained at once: a helper that
+/// writes 1 MiB of error output before its page (far more than a pipe holds)
+/// is not left blocked on that write while the daemon waits for the page,
+/// which would hang the sync until the helper's timeout. A failing helper
+/// that does the same ends in an error that keeps the start of its error
+/// output, bounded.
+#[tokio::test]
+async fn a_helper_that_fills_its_error_output_first_does_not_hang() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = chat_db(dir.path());
+    let page = read_store_page(&db, 0, 10).expect("page");
+    let json = dir.path().join("page.json");
+    std::fs::write(&json, serde_json::to_string(&page).expect("json")).expect("write");
+    // Far below the helper's own timeout (`HELPER_TIMEOUT`, two minutes).
+    let patience = std::time::Duration::from_secs(20);
+    let noisy = "yes 'heron error line' | head -c 1048576 >&2";
+    let helper = |script: String| HelperCommand {
+        program: "sh".into(),
+        args: vec!["-c".into(), script.into(), "reader".into()],
+    };
+
+    let adapter = AppleMessagesAdapter::new(
+        helper(format!("{noisy}; cat '{}'", json.display())),
+        db.clone(),
+        "fixture-phone",
+    );
+    let read = tokio::time::timeout(patience, adapter.page(None))
+        .await
+        .expect("the page arrives while the helper writes its error output")
+        .expect("page");
+    assert!(read.complete);
+    assert_eq!(read.conversations.len(), 1, "the page's one chat day");
+
+    let adapter =
+        AppleMessagesAdapter::new(helper(format!("{noisy}; exit 3")), db, "fixture-phone");
+    let error = tokio::time::timeout(patience, adapter.page(None))
+        .await
+        .expect("the failure arrives while the helper writes its error output")
+        .expect_err("a failing helper");
+    let message = error.to_string();
+    assert!(message.contains("heron error line"), "{message}");
+    assert!(
+        message.len() < 8 * 1024,
+        "the error output kept is bounded: {} bytes",
+        message.len()
+    );
+}

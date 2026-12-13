@@ -14,8 +14,10 @@
 //! `ah_foreign_sqlite`'s hardened read-only open, leaving no side file
 //! (the Messages app owns the store), reads one page of messages after a
 //! `ROWID` with fixed SQL ([`read_store_page`]), and prints it as JSON
-//! ([`StorePage`]). The daemon bounds the helper's output and time and
-//! builds the conversations from the page.
+//! ([`StorePage`]). The daemon bounds the helper's output and time, drains
+//! its output and error output at once (so a helper that fills one pipe
+//! while the daemon reads the other cannot hang the sync), and builds the
+//! conversations from the page.
 //!
 //! **What is read.** Each message's text (the `text` column, or, when the
 //! Messages app left it empty, the string inside its `attributedBody`
@@ -62,6 +64,9 @@ pub const MESSAGES_PER_PAGE: usize = 500;
 pub const MAX_HELPER_OUTPUT: usize = 64 * 1024 * 1024;
 /// How long the helper may take for one page.
 pub const HELPER_TIMEOUT: Duration = Duration::from_secs(120);
+/// The most of the helper's error output kept, for the error a failed run
+/// ends with; the rest is read and dropped.
+pub const MAX_HELPER_ERRORS: u64 = 4096;
 /// Seconds between the Unix epoch and Apple's (2001-01-01T00:00:00Z).
 const APPLE_EPOCH_OFFSET: i64 = 978_307_200;
 
@@ -419,6 +424,45 @@ impl HelperCommand {
     }
 }
 
+/// The helper's page: its standard output, at most [`MAX_HELPER_OUTPUT`]
+/// bytes.
+async fn read_helper_page(
+    mut stdout: impl tokio::io::AsyncRead + Unpin,
+) -> Result<Vec<u8>, AdapterError> {
+    use tokio::io::AsyncReadExt as _;
+    let mut out = Vec::new();
+    let mut chunk = vec![0u8; 64 * 1024];
+    loop {
+        let n = stdout.read(&mut chunk).await.map_err(|error| AdapterError::Io {
+            platform: PLATFORM,
+            detail: format!("the reader's output: {error}"),
+        })?;
+        if n == 0 {
+            return Ok(out);
+        }
+        if out.len() + n > MAX_HELPER_OUTPUT {
+            return Err(AdapterError::malformed(
+                PLATFORM,
+                format!("the reader's page is larger than {MAX_HELPER_OUTPUT} bytes"),
+            ));
+        }
+        out.extend_from_slice(&chunk[..n]);
+    }
+}
+
+/// The helper's error output, read to its end so the helper never blocks on
+/// it: the first [`MAX_HELPER_ERRORS`] bytes are kept, the rest dropped. It
+/// only explains a failure, so a pipe that cannot be read ends the draining
+/// with what was kept.
+async fn drain_helper_errors(mut stderr: impl tokio::io::AsyncRead + Unpin) -> Vec<u8> {
+    use tokio::io::AsyncReadExt as _;
+    let mut kept = Vec::new();
+    if (&mut stderr).take(MAX_HELPER_ERRORS).read_to_end(&mut kept).await.is_ok() {
+        let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
+    }
+    kept
+}
+
 /// Run the helper for one page.
 async fn run_helper(
     helper: &HelperCommand,
@@ -426,7 +470,6 @@ async fn run_helper(
     after: i64,
     limit: usize,
 ) -> Result<StorePage, AdapterError> {
-    use tokio::io::AsyncReadExt as _;
     let mut command = tokio::process::Command::new(&helper.program);
     command
         .args(&helper.args)
@@ -443,33 +486,20 @@ async fn run_helper(
     let mut child = command
         .spawn()
         .map_err(|error| AdapterError::Config(format!("the Apple Messages reader: {error}")))?;
-    let mut stdout = child.stdout.take().ok_or_else(|| {
-        AdapterError::Config("the Apple Messages reader has no output".to_string())
-    })?;
-    let mut stderr = child.stderr.take();
+    let missing =
+        |pipe: &str| AdapterError::Config(format!("the Apple Messages reader has no {pipe} pipe"));
+    let stdout = child.stdout.take().ok_or_else(|| missing("output"))?;
+    let stderr = child.stderr.take().ok_or_else(|| missing("error"))?;
     let read = async {
-        let mut out = Vec::new();
-        let mut chunk = [0u8; 64 * 1024];
-        loop {
-            let n = stdout.read(&mut chunk).await.map_err(|error| AdapterError::Io {
-                platform: PLATFORM,
-                detail: format!("the reader's output: {error}"),
-            })?;
-            if n == 0 {
-                break;
-            }
-            if out.len() + n > MAX_HELPER_OUTPUT {
-                return Err(AdapterError::malformed(
-                    PLATFORM,
-                    format!("the reader's page is larger than {MAX_HELPER_OUTPUT} bytes"),
-                ));
-            }
-            out.extend_from_slice(&chunk[..n]);
-        }
-        let mut errors = Vec::new();
-        if let Some(stderr) = stderr.as_mut() {
-            let _ = stderr.take(4096).read_to_end(&mut errors).await;
-        }
+        // Both pipes are drained at once. A pipe holds only so much (64 KiB
+        // on Linux, pipe(7)): a helper that fills its error output while the
+        // daemon waits for the end of its page blocks on that write and
+        // never ends the page, so reading one pipe to its end before the
+        // other would hang the sync until the timeout. A failure to read the
+        // page ends the run at once (the child is killed on drop).
+        let (out, errors) = tokio::try_join!(read_helper_page(stdout), async {
+            Ok(drain_helper_errors(stderr).await)
+        })?;
         let status = child.wait().await.map_err(|error| AdapterError::Io {
             platform: PLATFORM,
             detail: format!("the reader: {error}"),
