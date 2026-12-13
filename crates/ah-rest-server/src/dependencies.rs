@@ -267,11 +267,13 @@ const HUB_WAL_CHECKPOINT_INTERVAL: std::time::Duration = std::time::Duration::fr
 /// (`20261212090000_session_connector_records`), which only the approved-call
 /// executor of connector proposals reads, with their registration tokens
 /// (`20261212090100_session_registration_tokens`), whose route answers 404 on
-/// a multi-tenant server. The feed log itself has hosted
+/// a multi-tenant server, and the voice endpoint registry
+/// (`20261212160000_voice_endpoints`), whose routes answer 404 on a
+/// multi-tenant server. The feed log itself has hosted
 /// writers ([`validate_real_hosted_workspace_feed_events_posture`]), and the
 /// commit sweep's repository baselines and branch tips are the background
 /// login's ([`validate_real_hosted_workspace_feed_sweep_posture`]).
-const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 61] = [
+const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 62] = [
     "agents",
     "runtimes",
     "operations",
@@ -319,6 +321,7 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 61] = [
     "connector_proposals",
     "connector_proposal_effects",
     "session_connector_records",
+    "voice_endpoints",
     "session_registration_tokens",
     "email_threads",
     "email_thread_replies",
@@ -6498,6 +6501,7 @@ impl DefaultServerDependencies {
             background_db,
             badge_service_pool,
             voice_rings: crate::voice_engine::VoiceCalls::new(&config.voice_call),
+            voice_endpoints: std::sync::Arc::new(crate::voice_endpoints::VoiceEndpoints::default()),
             config,
             chat_history_keys,
             session_index: Default::default(),

@@ -228,6 +228,8 @@ pub mod viewer_upgrade;
 pub mod viewing_heartbeat;
 pub mod vm;
 pub mod voice;
+/// `ah voice endpoint`: the endpoint side of voice endpoint pairing (VA-I1).
+pub mod voice_endpoint;
 pub mod webui;
 pub mod webui_sign_in;
 pub mod workspace_cmd;

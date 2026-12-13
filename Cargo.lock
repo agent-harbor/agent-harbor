@@ -1654,6 +1654,7 @@ dependencies = [
  "ah-vm",
  "ah-vm-recipe",
  "ah-voice",
+ "ah-voice-endpoint",
  "ah-workflows",
  "ah-workspace-delta",
  "ah-workspace-template",
@@ -4610,10 +4611,12 @@ dependencies = [
  "ah-third-party-sinks",
  "ah-user-presence",
  "ah-vault",
+ "ah-vault-crypto",
  "ah-vault-sync-client",
  "ah-vcs-activity",
  "ah-vm",
  "ah-voice",
+ "ah-voice-endpoint",
  "ah-workflows",
  "ah-workspace-delta",
  "ah-workspace-template",
@@ -4693,6 +4696,7 @@ dependencies = [
  "tokio-tungstenite 0.23.1",
  "tokio-util",
  "toml 0.8.2",
+ "toml_edit 0.20.2",
  "tower",
  "tower-http",
  "tower_governor",
@@ -5797,6 +5801,24 @@ dependencies = [
  "url",
  "which 7.0.3",
  "whisper-rs",
+]
+
+[[package]]
+name = "ah-voice-endpoint"
+version = "0.6.19"
+dependencies = [
+ "ah-vault-crypto",
+ "base64 0.22.1",
+ "chrono",
+ "getrandom 0.3.4",
+ "hex",
+ "hmac",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 1.0.69",
+ "zeroize",
 ]
 
 [[package]]
