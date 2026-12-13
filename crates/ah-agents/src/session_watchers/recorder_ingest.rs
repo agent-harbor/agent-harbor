@@ -15454,9 +15454,10 @@ mod tests {
             })
         }
 
-        /// Wait until the first pass has run.
+        /// Wait until the first pass has run (generously: a loaded host
+        /// starts the watcher late, not differently).
         async fn first_pass(stats: &DiscoveryStats) -> Result<()> {
-            tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::time::timeout(Duration::from_secs(30), async {
                 while stats.passes() == 0 {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
@@ -16553,15 +16554,97 @@ mod tests {
             .await
         }
 
-        /// This process's read syscalls (`syscr` in `/proc/self/io`). Each
-        /// test runs in a process of its own (nextest), so they are this
-        /// test's.
+        /// This process's read syscalls (`syscr` in `/proc/self/io`). A test
+        /// that counts them runs in a process of its own ([`alone`]), so they
+        /// are this test's.
         #[cfg(target_os = "linux")]
         fn read_syscalls() -> Option<u64> {
             std::fs::read_to_string("/proc/self/io")
                 .ok()?
                 .lines()
                 .find_map(|line| line.strip_prefix("syscr: ")?.trim().parse().ok())
+        }
+
+        /// Set in the child process [`alone`] runs a test in.
+        const ALONE_ENV: &str = "_AH_RECORDER_INGEST_TEST_ALONE";
+
+        /// Whether the calling test, `name` in this module, runs in a process
+        /// of its own: under nextest, which runs every test in one, or in the
+        /// child this starts. Otherwise (libtest runs a binary's tests as
+        /// threads of one process, whose reads [`read_syscalls`] would count
+        /// as this test's) this runs the test alone in a child process of
+        /// the same test binary, fails unless it ran and passed, and returns
+        /// `false`, so the caller returns at once. The test is never skipped.
+        /// (`llm-api-proxy`'s `remote::test_process::isolated` does the same.)
+        fn alone(name: &str) -> Result<bool> {
+            use ah_process_output::ReliableOutput as _;
+            if std::env::var_os(ALONE_ENV).is_some()
+                || std::env::var("NEXTEST_EXECUTION_MODE")
+                    .is_ok_and(|mode| mode == "process-per-test")
+            {
+                return Ok(true);
+            }
+            // The test's path in the binary, without the crate's name.
+            let module = module_path!().split_once("::").map_or("", |(_, rest)| rest);
+            let path = format!("{module}::{name}");
+            let output =
+                std::process::Command::new(std::env::current_exe().context("the test binary")?)
+                    .args([path.as_str(), "--exact", "--test-threads=1"])
+                    .env(ALONE_ENV, "1")
+                    .reliable_output()
+                    .with_context(|| format!("run {path} alone"))?;
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            anyhow::ensure!(
+                output.status.success(),
+                "{path}, run alone, failed: {}\n{stdout}\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            // A path that names no test runs none and succeeds: that must not
+            // pass.
+            anyhow::ensure!(
+                stdout.contains("test result: ok. 1 passed"),
+                "{path} did not run alone:\n{stdout}"
+            );
+            Ok(false)
+        }
+
+        /// Wait until the recording is idle: none of discovery's or the
+        /// followed files' counters has moved for `quiet`. A fixed sleep
+        /// cannot promise that on a loaded host, where the work that follows
+        /// a write (its nudge, discovery's confirmation walk) can run seconds
+        /// late and would then be counted as the idle session's cost.
+        /// Discovery's own waits ([`DiscoveryStats::discovery_wakeups`]) are
+        /// not watched: without a stop notice, which these tests do not
+        /// give, an idle discovery keeps beginning them.
+        async fn settled(stats: &DiscoveryStats, quiet: Duration, within: Duration) -> Result<()> {
+            let counters = || {
+                [
+                    stats.passes(),
+                    stats.directories_read(),
+                    stats.watch_events(),
+                    stats.tail_wakeups(),
+                    stats.forwarder_wakeups(),
+                ]
+            };
+            tokio::time::timeout(within, async {
+                let mut seen = counters();
+                let mut still_since = std::time::Instant::now();
+                loop {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    let now = counters();
+                    if now != seen {
+                        seen = now;
+                        still_since = std::time::Instant::now();
+                    } else if still_since.elapsed() >= quiet {
+                        return;
+                    }
+                }
+            })
+            .await
+            .with_context(|| {
+                format!("the recording did not stay idle for {quiet:?} within {within:?}")
+            })
         }
 
         /// `specs/AHR-Event-Fusion.md` § "Tail wakeups": a recording that
@@ -16571,10 +16654,20 @@ mod tests {
         /// changes, not on a 50 ms poll, and its forwarder waits for an event
         /// or for the recording to stop, not on a 20 Hz tick. A line the agent
         /// appends afterwards is forwarded at once, woken by the nudge: the
-        /// watcher's fallback here is longer than the test.
+        /// watcher's fallback here is far longer than the test.
+        ///
+        /// The idle window starts once the recording has settled
+        /// ([`settled`]), and the waits are bounded generously, so a loaded
+        /// host slows the test down rather than failing it: the forward is
+        /// still told from the fallback, which is `TAIL_FALLBACK` away.
         async fn an_idle_followed_session_costs_no_wakeups(daemon: bool) -> Result<()> {
             const IDLE: Duration = Duration::from_secs(3);
-            const PROMPT: Duration = Duration::from_millis(1500);
+            const TAIL_FALLBACK: Duration = Duration::from_secs(300);
+            const PROMPT: Duration = Duration::from_secs(20);
+            const WAIT: Duration = Duration::from_secs(30);
+            // The confirmation walk's delay, with room for it to run late.
+            const QUIET: Duration =
+                DISCOVERY_CONFIRM_WALK_DELAY.saturating_add(Duration::from_secs(2));
             let log = RecorderIngestTestLog::new(if daemon {
                 "tail-wakeups-daemon"
             } else {
@@ -16598,7 +16691,7 @@ mod tests {
                 prepare_recorder_session_watcher(&AgentType::ClaudeCode, &watcher_env, &workspace)?
                     .with_agent_pid(Some(std::process::id()))
                     .with_native_watch_socket(test_daemon.as_ref().map(|d| d.socket.clone()))
-                    .with_tail_fallback(Duration::from_secs(60));
+                    .with_tail_fallback(TAIL_FALLBACK);
             let stats = plan.discovery_stats();
             let stop = Arc::new(AtomicBool::new(false));
             let mut events =
@@ -16612,11 +16705,11 @@ mod tests {
                 claude_user_message_with_lineage(&workspace, &session_id, false, None, "FIRST"),
             )
             .context("write our transcript")?;
-            let first = next_message(&mut events, Duration::from_secs(8)).await;
+            let first = next_message(&mut events, WAIT).await;
             // The main transcript is marked followed, the nudge of the first
             // write is taken, discovery's confirmation walk runs, and the
             // session goes idle.
-            tokio::time::sleep(DISCOVERY_CONFIRM_WALK_DELAY + Duration::from_secs(1)).await;
+            settled(&stats, QUIET, Duration::from_secs(60)).await?;
             let tail_before = stats.tail_wakeups();
             let ticks_before = stats.forwarder_wakeups();
             #[cfg(target_os = "linux")]
@@ -16633,7 +16726,7 @@ mod tests {
                 &transcript,
                 &claude_user_message_with_lineage(&workspace, &session_id, false, None, "SECOND"),
             )?;
-            let second = next_message(&mut events, Duration::from_secs(8)).await;
+            let second = next_message(&mut events, WAIT).await;
             let second_after = appended_at.elapsed();
             log.append(format!(
                 "first={first:?} idle: tail_wakeups={tail} forwarder_wakeups={ticks} \
@@ -16676,12 +16769,18 @@ mod tests {
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         #[serial_test::parallel(env)]
         async fn an_idle_followed_session_costs_no_wakeups_with_its_own_watch() -> Result<()> {
+            if !alone("an_idle_followed_session_costs_no_wakeups_with_its_own_watch")? {
+                return Ok(());
+            }
             an_idle_followed_session_costs_no_wakeups(false).await
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         #[serial_test::parallel(env)]
         async fn an_idle_followed_session_costs_no_wakeups_through_the_daemon() -> Result<()> {
+            if !alone("an_idle_followed_session_costs_no_wakeups_through_the_daemon")? {
+                return Ok(());
+            }
             an_idle_followed_session_costs_no_wakeups(true).await
         }
 

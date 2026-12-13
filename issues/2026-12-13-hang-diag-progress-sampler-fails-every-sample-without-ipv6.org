@@ -1,0 +1,94 @@
+#+TITLE: The hang diagnostic engine's Linux progress sampler fails every sample on a kernel without IPv6
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-13
+  :observed_in: agent-harbor @ 7568e54478
+  :area: =crates/ah-hang-diag/src/progress/linux/network.rs= (=NetworkSampler::sample=, =map_io_error=); =crates/ah-hang-diag/src/progress/linux/mod.rs= (=LinuxProgressSampler::sample=)
+  :END:
+
+* Observed
+
+  =LinuxProgressSampler::sample= returns =Err(ProcessNotFound)= for a
+  live process on a kernel without IPv6. As a result, the engine measures
+  no progress for any command at all.
+
+  A probe linked against the built =ah-hang-diag= spawned the
+  anti-halting tests' busy loop as its child. Every 200 ms it sampled the
+  child with =LinuxProgressSampler::new()= and read =/proc/<pid>/stat=
+  directly, with no load on the host:
+
+  #+begin_example
+  err process not found: 7234 | /proc stat=Ok("R 18")
+  err process not found: 7234 | /proc stat=Ok("R 39")
+  err process not found: 7234 | /proc stat=Ok("R 59")
+  #+end_example
+
+  This host's kernel (=6.18.44-fc-v1607=) has no IPv6, so =/proc/<pid>/net/=
+  has =tcp= but no =tcp6=. =NetworkSampler::sample= reads both files. A
+  missing file is =ErrorKind::NotFound=, which =map_io_error= maps to
+  =NetworkSampleError::ProcessNotFound=. The =tcp6= arm returns that error,
+  and =LinuxProgressSampler::sample= turns it into
+  =SamplerError::ProcessNotFound= for the whole sample.
+
+  =TreeProgress::sample= skips a pid whose sample fails. Every progress
+  window therefore shows no CPU time, no I/O and no system calls. The
+  evidence bundles read =samples: 3=, =cpu_time_ms: 0=, =syscalls: null=
+  and =io_bytes: 0= over =window_ms: 668=. Meanwhile =/proc/<pid>/stat=
+  showed the command gaining 3 to 4 ticks every 100 ms.
+
+  A progress-aware diagnosis is then left with L1 and L2's instantaneous
+  views: is the process on a CPU, and in a system call, right now? On a
+  loaded host those views miss a command that is runnable but not on a
+  CPU at that moment. The engine then concludes a command that is making
+  progress, and
+  =command_trace_bridge::tests::anti_halting::test_live_monitor_tracks_concurrent_commands_independently=
+  fails (=issues/2026-12-13-three-ah-agents-tests-fail-when-the-host-is-loaded.org=).
+
+* Expected
+
+  =crates/ah-hang-diag/src/progress/real_sampler.rs= ("Degraded Mode")
+  says the sampler "is designed to operate gracefully when some metrics are
+  unavailable" and "continues with the metrics it can collect". A missing
+  =tcp6= (or =tcp=) file is an unavailable metric. It is not a missing
+  process, and it does not discard the CPU, I/O and system-call readings
+  of that sample.
+
+* Evidence
+
+  - =ls /proc/self/net/= on this host lists =tcp= and =udp= but no =tcp6=.
+  - =network.rs= lines 166-176 (the =tcp6= arm) and line 250
+    (=NotFound= mapped to =ProcessNotFound=); =progress/linux/mod.rs= (the
+    network arm of =LinuxProgressSampler::sample=).
+  - The concurrent-commands test's bundles under load: =cpu_time_ms: 0= and
+    =syscalls: null= for the busy command, while =/proc/<pid>/stat= showed
+    it in =R= and gaining ticks steadily.
+  - A local, uncommitted experiment changed only the =tcp6= arm, to return
+    =ProcessNotFound= only when =/proc/<pid>= is gone. With that change the
+    samples arrive: a bundle of the busy command measured
+    =cpu_time_ms: 90= over 669 ms, and the writes to its disk-backed file
+    count as I/O. The concurrent-commands test then passed in 22 rounds
+    out of 22 under the load of the issue on that test.
+
+    #+begin_src diff
+    -            Err(NetworkSampleError::ProcessNotFound(pid)) => {
+    +            // A kernel without IPv6 has no `tcp6`: that is not a missing process.
+    +            Err(NetworkSampleError::ProcessNotFound(pid))
+    +                if !std::path::Path::new(&format!("/proc/{pid}")).exists() =>
+    +            {
+                     return Err(NetworkSampleError::ProcessNotFound(pid));
+                 }
+    #+end_src
+
+* Suggested direction
+
+  Map =NotFound= on a per-process =/proc/<pid>/net/*= file to "metric
+  unavailable", not to =ProcessNotFound=. Decide whether the process is
+  gone from =/proc/<pid>= (or from the =stat= read the CPU sampler already
+  does). A test can make the =tcp6= read fail with =NotFound= for a live
+  process, and check that the CPU and I/O readings still arrive.
+
+* Related
+
+  - =issues/2026-12-13-three-ah-agents-tests-fail-when-the-host-is-loaded.org=

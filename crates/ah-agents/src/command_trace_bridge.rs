@@ -1392,6 +1392,15 @@ mod tests {
         /// Send `requests`, framed as the shim frames them, over one
         /// connection to the bridge.
         pub(super) async fn send(socket: &Path, requests: &[Request]) {
+            send_paced(socket, requests, Duration::ZERO).await;
+        }
+
+        /// [`send`], with `pause` between one request and the next. The
+        /// bridge reads a connection in order, so a later request cannot
+        /// overtake an earlier one, as it can when each goes on a connection
+        /// of its own and the host is too busy to serve the first connection
+        /// before the second.
+        pub(super) async fn send_paced(socket: &Path, requests: &[Request], pause: Duration) {
             let deadline = Instant::now() + Duration::from_secs(10);
             let mut stream = loop {
                 match ah_ipc::connect(socket).await {
@@ -1403,7 +1412,11 @@ mod tests {
                     Err(error) => panic!("connect to the bridge at {}: {error}", socket.display()),
                 }
             };
-            for request in requests {
+            for (index, request) in requests.iter().enumerate() {
+                if index > 0 && !pause.is_zero() {
+                    stream.flush().await.expect("flush");
+                    tokio::time::sleep(pause).await;
+                }
                 let body = encode_ssz(request);
                 let len = u32::try_from(body.len()).expect("frame length");
                 stream.write_all(&len.to_le_bytes()).await.expect("write frame length");
@@ -1908,7 +1921,8 @@ mod tests {
             ));
             send(&socket, &[stuck.start(), busy.start()]).await;
 
-            let concluded = eventually(Duration::from_secs(40), || {
+            // Generous: a loaded host runs the ladder late, not differently.
+            let concluded = eventually(Duration::from_secs(120), || {
                 let bundles = bundles(evidence.path());
                 (!bundles.is_empty()).then_some(bundles)
             })
@@ -1960,12 +1974,17 @@ mod tests {
                 "a command already running at the conclusion is not the recovery: {log}"
             );
 
-            // A command started after the conclusion succeeds: recovery.
+            // A command started after the conclusion succeeds: recovery. Its
+            // start and end go on one connection, so the end cannot reach the
+            // bridge first.
             let next = ShellCommand::spawn("sleep 600; :");
-            send(&socket, &[next.start()]).await;
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            send(&socket, &[next.end(0)]).await;
-            let resumed = tokio::time::timeout(Duration::from_secs(10), recorded.recv())
+            send_paced(
+                &socket,
+                &[next.start(), next.end(0)],
+                Duration::from_millis(100),
+            )
+            .await;
+            let resumed = tokio::time::timeout(Duration::from_secs(60), recorded.recv())
                 .await
                 .ok()
                 .flatten();
@@ -1980,7 +1999,7 @@ mod tests {
 
             // The stalled command ends: its line is retracted.
             send(&socket, &[stuck.end(1)]).await;
-            let deadline = Instant::now() + Duration::from_secs(10);
+            let deadline = Instant::now() + Duration::from_secs(60);
             let retracted = loop {
                 let found =
                     database.events().await.into_iter().find(|event| event.supersedes.is_some());
