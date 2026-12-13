@@ -114,11 +114,7 @@ pub fn validate_account(account: &Account, registry: &AccountRegistry) -> Result
 pub fn validate_no_conflicts(account: &Account, registry: &AccountRegistry) -> Result<()> {
     // Check if account (name, agent) pair conflicts
     if registry.find_account_by_name_and_agent(&account.name, &account.agent).is_some() {
-        return Err(Error::AccountExists(format!(
-            "{} ({})",
-            account.name,
-            account.agent.cli_arg()
-        )));
+        return Err(account_exists(account));
     }
 
     // Check if any alias conflicts (aliases must be globally unique)
@@ -165,21 +161,49 @@ pub fn cleanup_stale_metadata(registry: &mut AccountRegistry) -> Vec<String> {
     removed_accounts
 }
 
-/// Validate the entire registry for consistency
+/// The [`Error::AccountExists`] of `account`'s (name, agent) pair.
+fn account_exists(account: &Account) -> Error {
+    Error::AccountExists(format!("{} ({})", account.name, account.agent.cli_arg()))
+}
+
+/// Validate the entire registry for consistency: every account's name and
+/// agent, and the uniqueness the registry promises
+/// (`specs/Credentials-Management.md` § Account Metadata).
+///
+/// * An account is its (name, agent) pair: "Account uniqueness is determined
+///   by the (name, agent) pair, allowing the same name to be reused across
+///   different agents". One name serving several agents is what storage holds
+///   (`keys/<name>/<agent>.json`, one file per agent) and what adding an
+///   account admits ([`validate_no_conflicts`]), so it is valid here too; only
+///   the same pair twice is a conflict ([`Error::AccountExists`]).
+/// * An alias names one account: "Aliases must be globally unique across all
+///   accounts (unlike names which can be shared across agents)". No two
+///   accounts carry the same alias, and an alias is no other account's name
+///   ([`Error::DuplicateAlias`]). An alias equal to its own account's name,
+///   or listed twice on one account, adds nothing and is allowed.
 pub fn validate_registry(registry: &AccountRegistry) -> Result<()> {
-    let mut seen_identifiers = HashSet::new();
+    let names: HashSet<&str> =
+        registry.accounts.iter().map(|account| account.name.as_str()).collect();
+    let mut accounts: HashSet<(&str, AgentSoftware)> = HashSet::new();
+    let mut aliases: HashSet<&str> = HashSet::new();
 
     for account in &registry.accounts {
         // Validate individual account
         validate_account_name(&account.name)?;
         validate_agent_type(&account.agent)?;
 
-        // Check for duplicate identifiers within the registry
-        for identifier in account.all_identifiers() {
-            if seen_identifiers.contains(identifier) {
-                return Err(Error::DuplicateAlias((*identifier).to_string()));
+        if !accounts.insert((account.name.as_str(), account.agent)) {
+            return Err(account_exists(account));
+        }
+
+        let mut own_aliases: HashSet<&str> = HashSet::new();
+        for alias in &account.aliases {
+            if *alias == account.name || !own_aliases.insert(alias.as_str()) {
+                continue;
             }
-            seen_identifiers.insert(identifier);
+            if names.contains(alias.as_str()) || !aliases.insert(alias.as_str()) {
+                return Err(Error::DuplicateAlias(alias.clone()));
+            }
         }
     }
 
@@ -232,6 +256,132 @@ mod tests {
         // Same name, same agent = conflict
         let account4 = Account::new("blocksense".to_string(), AgentSoftware::Codex);
         assert!(validate_no_conflicts(&account4, &registry).is_err());
+    }
+
+    /// Three agents that can hold credentials, for registries in which one
+    /// name serves several of them.
+    fn three_agents() -> [AgentSoftware; 3] {
+        let agents = AgentSoftware::credential_capable_variants();
+        [agents[0], agents[1], agents[2]]
+    }
+
+    /// One account name may serve several agents: "Account uniqueness is
+    /// determined by the (name, agent) pair" (`specs/Credentials-Management.md`
+    /// § Account Metadata). Adding such accounts one by one admits them, and
+    /// storage saves and loads the registry they make (credentials side by
+    /// side at `keys/<name>/<agent>.json`), so that registry is valid.
+    #[test]
+    fn a_registry_may_use_one_account_name_for_several_agents() {
+        let log = crate::test_utils::TestLog::new("validate_registry_shared_name");
+        let [first, second, third] = three_agents();
+        let mut registry = AccountRegistry::new();
+        for (name, agent) in [
+            ("work", first),
+            ("work", second),
+            ("blocksense", first),
+            ("blocksense", second),
+            ("blocksense", third),
+        ] {
+            let account = Account::new(name.to_string(), agent);
+            validate_account(&account, &registry)
+                .unwrap_or_else(|error| panic!("adding {name} ({agent:?}): {error}"));
+            registry.add_account(account);
+        }
+
+        let storage = tempfile::TempDir::new().expect("create credentials storage directory");
+        let config = crate::config::CredentialsConfig {
+            storage_path: Some(storage.path().to_path_buf()),
+            ..Default::default()
+        };
+        let loaded = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build a runtime")
+            .block_on(async {
+                crate::storage::save_registry(&config, &registry).await?;
+                crate::storage::load_registry(&config).await
+            })
+            .expect("storage saves and loads one name serving several agents");
+        assert_eq!(loaded.accounts.len(), 5, "{loaded:?}");
+
+        for (which, registry) in [("as added", &registry), ("as loaded", &loaded)] {
+            let outcome = validate_registry(registry);
+            log.append(format!(
+                "five accounts under two names, {which}: {outcome:?}"
+            ));
+            assert!(
+                outcome.is_ok(),
+                "a name shared across agents is valid {which}: {outcome:?}"
+            );
+        }
+    }
+
+    /// What stays refused: the same (name, agent) pair twice, an alias two
+    /// accounts carry, and an alias that is another account's name. An alias
+    /// equal to its own account's name is allowed, even when another agent's
+    /// account shares that name.
+    #[test]
+    fn a_registry_refuses_a_repeated_account_and_an_ambiguous_alias() {
+        let log = crate::test_utils::TestLog::new("validate_registry_conflicts");
+        let [first, second, _] = three_agents();
+        let registry_of = |accounts: Vec<Account>| {
+            let mut registry = AccountRegistry::new();
+            for account in accounts {
+                registry.add_account(account);
+            }
+            registry
+        };
+        let with_alias = |name: &str, agent: AgentSoftware, alias: &str| {
+            let mut account = Account::new(name.to_string(), agent);
+            account.add_alias(alias.to_string());
+            account
+        };
+
+        let twice = registry_of(vec![
+            Account::new("work".to_string(), first),
+            Account::new("work".to_string(), second),
+            Account::new("work".to_string(), first),
+        ]);
+        let outcome = validate_registry(&twice);
+        log.append(format!("the same pair twice: {outcome:?}"));
+        assert!(
+            matches!(&outcome, Err(Error::AccountExists(label)) if *label == format!("work ({})", first.cli_arg())),
+            "{outcome:?}"
+        );
+
+        let shared_alias = registry_of(vec![
+            with_alias("work", first, "w"),
+            with_alias("work", second, "w"),
+        ]);
+        let outcome = validate_registry(&shared_alias);
+        log.append(format!("one alias on two accounts: {outcome:?}"));
+        assert!(
+            matches!(&outcome, Err(Error::DuplicateAlias(alias)) if alias == "w"),
+            "{outcome:?}"
+        );
+
+        let alias_is_a_name = registry_of(vec![
+            Account::new("personal".to_string(), first),
+            with_alias("work", second, "personal"),
+        ]);
+        let outcome = validate_registry(&alias_is_a_name);
+        log.append(format!(
+            "an alias that is another account's name: {outcome:?}"
+        ));
+        assert!(
+            matches!(&outcome, Err(Error::DuplicateAlias(alias)) if alias == "personal"),
+            "{outcome:?}"
+        );
+
+        let own_name = registry_of(vec![
+            with_alias("work", first, "work"),
+            Account::new("work".to_string(), second),
+        ]);
+        let outcome = validate_registry(&own_name);
+        log.append(format!(
+            "an alias equal to its own shared name: {outcome:?}"
+        ));
+        assert!(outcome.is_ok(), "{outcome:?}");
     }
 
     #[test]
