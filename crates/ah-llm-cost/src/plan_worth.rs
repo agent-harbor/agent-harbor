@@ -10,6 +10,8 @@
 //! module holds no fit and no prior; the estimate is `ah_account_limits::plan_cost`,
 //! and the join with the stored window readings is the server's.
 
+use ah_domain_types::model_defaults::identifiers;
+
 use crate::live_usage::UsageRecord;
 use crate::mix_rescale::{RequestMix, request_mix};
 use crate::prices::{PriceTable, PricingModifiers};
@@ -34,7 +36,7 @@ pub fn model_class(model: &str) -> Option<&'static str> {
         Some("opus")
     } else if model.contains("sonnet") {
         Some("sonnet")
-    } else if model.contains("gpt-6-sol") || model.starts_with("sol") {
+    } else if model.contains(identifiers::GPT_6_SOL) || model.starts_with("sol") {
         Some("sol")
     } else if model.contains("gemini") && model.contains("pro") {
         Some("gemini-pro")

@@ -126,20 +126,72 @@ pub fn acp_agent(command: &crate::AcpLaunchCommand) -> Option<AgentSoftware> {
 }
 
 /// Historical IDs used only to render existing selections, emulate native
-/// protocol enums and name the model family a provider's limit window is
-/// scoped to (Claude's weekly `opus` and `sonnet` windows). Launch fallbacks
-/// must use `provider_model` instead.
+/// protocol enums, name the model family a provider's limit window is
+/// scoped to (Claude's weekly `opus` and `sonnet` windows) and record what an
+/// agent version's own built-in model catalog offers (the configuration
+/// facet's `MODEL_CATALOGS` and `MODEL_CONTEXT_WINDOWS` in
+/// `ah-scenario-format`, which transcribe each agent's code). Launch
+/// fallbacks must use `provider_model` instead.
 pub mod identifiers {
     pub const CLAUDE_3_5_HAIKU_20241022: &str = "claude-3-5-haiku-20241022";
     pub const CLAUDE_3_5_SONNET_20241022: &str = "claude-3-5-sonnet-20241022";
+    pub const CLAUDE_FABLE_5_2: &str = "claude-fable-5-2";
     pub const CLAUDE_HAIKU_4_5: &str = "claude-haiku-4.5";
+    pub const CLAUDE_HAIKU_5_5: &str = "claude-haiku-5-5";
+    pub const CLAUDE_OPUS_5_5: &str = "claude-opus-5-5";
+    pub const CLAUDE_OPUS_5_5_HIGH: &str = "claude-opus-5-5-high";
+    pub const CLAUDE_OPUS_5_5_LOW: &str = "claude-opus-5-5-low";
+    pub const CLAUDE_OPUS_5_5_MAX: &str = "claude-opus-5-5-max";
+    pub const CLAUDE_OPUS_5_5_MEDIUM: &str = "claude-opus-5-5-medium";
     pub const CLAUDE_SONNET_4: &str = "claude-sonnet-4";
     pub const CLAUDE_SONNET_4_5: &str = "claude-sonnet-4.5";
+    pub const CLAUDE_SONNET_5_5: &str = "claude-sonnet-5-5";
+    pub const CLAUDE_SONNET_5_5_HIGH: &str = "claude-sonnet-5-5-high";
+    pub const CLAUDE_SONNET_5_5_LOW: &str = "claude-sonnet-5-5-low";
+    pub const CLAUDE_SONNET_5_5_MAX: &str = "claude-sonnet-5-5-max";
+    pub const CLAUDE_SONNET_5_5_MEDIUM: &str = "claude-sonnet-5-5-medium";
+    pub const CODEX_AUTO_REVIEW: &str = "codex-auto-review";
     pub const FABLE: &str = "fable";
     pub const GEMINI_2_5_FLASH: &str = "gemini-2.5-flash";
     pub const GEMINI_2_5_FLASH_LITE: &str = "gemini-2.5-flash-lite";
     pub const GEMINI_2_5_PRO: &str = "gemini-2.5-pro";
+    pub const GEMINI_3_1_FLASH_LITE: &str = "gemini-3.1-flash-lite";
+    pub const GEMINI_3_1_PRO_HIGH: &str = "gemini-3.1-pro-high";
+    pub const GEMINI_3_1_PRO_LOW: &str = "gemini-3.1-pro-low";
+    pub const GEMINI_3_1_PRO_PREVIEW: &str = "gemini-3.1-pro-preview";
+    pub const GEMINI_3_1_PRO_PREVIEW_CUSTOMTOOLS: &str = "gemini-3.1-pro-preview-customtools";
+    pub const GEMINI_3_5_FLASH: &str = "gemini-3.5-flash";
+    pub const GEMINI_3_5_FLASH_LITE: &str = "gemini-3.5-flash-lite";
+    pub const GEMINI_3_5_FLASH_LOW: &str = "gemini-3.5-flash-low";
+    pub const GEMINI_3_6_FLASH_HIGH: &str = "gemini-3.6-flash-high";
+    pub const GEMINI_3_6_FLASH_LOW: &str = "gemini-3.6-flash-low";
+    pub const GEMINI_3_6_FLASH_MEDIUM: &str = "gemini-3.6-flash-medium";
+    pub const GEMINI_3_7_FLASH_HIGH: &str = "gemini-3.7-flash-high";
+    pub const GEMINI_3_7_FLASH_LOW: &str = "gemini-3.7-flash-low";
+    pub const GEMINI_3_7_FLASH_MEDIUM: &str = "gemini-3.7-flash-medium";
+    pub const GEMINI_3_8_FLASH: &str = "gemini-3.8-flash";
+    pub const GEMINI_3_8_FLASH_HIGH: &str = "gemini-3.8-flash-high";
+    pub const GEMINI_3_8_FLASH_LOW: &str = "gemini-3.8-flash-low";
+    pub const GEMINI_3_8_FLASH_MEDIUM: &str = "gemini-3.8-flash-medium";
+    pub const GEMINI_3_FLASH: &str = "gemini-3-flash";
+    pub const GEMINI_3_FLASH_PREVIEW: &str = "gemini-3-flash-preview";
     pub const GEMINI_3_PRO_PREVIEW: &str = "gemini-3-pro-preview";
+    pub const GEMINI_4_ARGON_HIGH: &str = "gemini-4-argon-high";
+    pub const GEMINI_4_ARGON_LOW: &str = "gemini-4-argon-low";
+    pub const GEMINI_4_ARGON_MEDIUM: &str = "gemini-4-argon-medium";
+    pub const GEMINI_4_CARBON_HIGH: &str = "gemini-4-carbon-high";
+    pub const GEMINI_4_CARBON_LOW: &str = "gemini-4-carbon-low";
+    pub const GEMINI_4_CARBON_MEDIUM: &str = "gemini-4-carbon-medium";
+    pub const GEMINI_4_HYDROGEN_HIGH: &str = "gemini-4-hydrogen-high";
+    pub const GEMINI_4_HYDROGEN_LOW: &str = "gemini-4-hydrogen-low";
+    pub const GEMINI_4_HYDROGEN_MEDIUM: &str = "gemini-4-hydrogen-medium";
+    pub const GEMINI_4_HYDROGEN_XHIGH: &str = "gemini-4-hydrogen-xhigh";
+    pub const GEMINI_4_NEON_HIGH: &str = "gemini-4-neon-high";
+    pub const GEMINI_4_NEON_LOW: &str = "gemini-4-neon-low";
+    pub const GEMINI_4_NEON_MEDIUM: &str = "gemini-4-neon-medium";
+    pub const GEMINI_4_NEON_XHIGH: &str = "gemini-4-neon-xhigh";
+    pub const GEMMA_4_26B_A4B_IT: &str = "gemma-4-26b-a4b-it";
+    pub const GEMMA_4_31B_IT: &str = "gemma-4-31b-it";
     pub const GPT_5: &str = "gpt-5";
     pub const GPT_5_1: &str = "gpt-5.1";
     pub const GPT_5_1_CODEX: &str = "gpt-5.1-codex";
@@ -152,6 +204,20 @@ pub mod identifiers {
     pub const GPT_5_2_CODEX: &str = "gpt-5.2-codex";
     pub const GPT_5_3_CODEX: &str = "gpt-5.3-codex";
     pub const GPT_5_4: &str = "gpt-5.4";
+    pub const GPT_5_4_MINI: &str = "gpt-5.4-mini";
+    pub const GPT_5_5: &str = "gpt-5.5";
+    pub const GPT_5_6_LUNA: &str = "gpt-5.6-luna";
+    pub const GPT_5_6_SOL: &str = "gpt-5.6-sol";
+    pub const GPT_5_6_TERRA: &str = "gpt-5.6-terra";
+    pub const GPT_6_1_SOL: &str = "gpt-6.1-sol";
+    pub const GPT_6_1_TERRA: &str = "gpt-6.1-terra";
+    pub const GPT_6_2_ASTRA: &str = "gpt-6.2-astra";
+    pub const GPT_6_2_SOL: &str = "gpt-6.2-sol";
+    pub const GPT_6_ASTRA: &str = "gpt-6-astra";
+    pub const GPT_6_LUNA: &str = "gpt-6-luna";
+    pub const GPT_6_SOL: &str = "gpt-6-sol";
+    pub const GPT_DAYBREAK_BLUE_LATEST: &str = "gpt-daybreak-blue-latest";
+    pub const GPT_DAYBREAK_RED_LATEST: &str = "gpt-daybreak-red-latest";
     pub const GROK_BUILD: &str = "grok-build";
     pub const GROK_COMPOSER_2_5_FAST: &str = "grok-composer-2.5-fast";
     pub const HAIKU: &str = "haiku";
@@ -388,6 +454,9 @@ mod tests {
                         // The stand-in agent's warm-up requests, which
                         // name placeholder models a test server reads.
                         "mock-agent/src/bin/mock-agent-usage.rs",
+                        // The capture tests' stand-in agent client, whose one
+                        // request names a placeholder model a test server reads.
+                        "ah-command-trace-e2e-tests/src/bin/proxied_http_client.rs",
                     ]
                     .iter()
                     .any(|prefix| relative.to_string_lossy().starts_with(prefix));
@@ -398,6 +467,16 @@ mod tests {
                             | (
                                 "ah-scenario-format/src/agent_question/capabilities.rs",
                                 "grok-build"
+                            )
+                            // Plan names of the plan-cost priors (`PLAN_MAPPINGS`' `plan`).
+                            | (
+                                "ah-llm-cost/src/plan_priors.rs",
+                                "claude-pro" | "claude-max" | "claude-ultra"
+                            )
+                            // `model_class`'s class keys, which it also matches model ids by.
+                            | (
+                                "ah-llm-cost/src/plan_worth.rs",
+                                "opus" | "sonnet" | "gemini-pro" | "grok-build"
                             )
                     );
                     // Executable, protocol capability, credential-kind and
@@ -500,6 +579,22 @@ mod tests {
                                 | (
                                     "llm-api-proxy/src/remote/shim_link.rs",
                                     "claude-secure-storage"
+                                )
+                                // The provider name its ACP `initialize` advertises.
+                                | ("ah-provider-acp/src/claude_web.rs", "claude-web")
+                                // The session commands directory Claude Code reads (`--add-dir`).
+                                | ("ah-agents/src/agent_config/commands.rs", "claude-add-dir")
+                                // The session language-server plugin directory (`--plugin-dir`).
+                                | ("ah-agents/src/agent_config/lsp.rs", "claude-lsp-plugin")
+                                // The session policy directories Gemini CLI reads (`--policy`).
+                                | (
+                                    "ah-agents/src/agent_config/permissions.rs",
+                                    "gemini-policies" | "gemini-allow-policies"
+                                )
+                                // The session file `GEMINI_CLI_SYSTEM_SETTINGS_PATH` names.
+                                | (
+                                    "ah-agents/src/agent_config/session_settings.rs",
+                                    "gemini-system-settings.json"
                                 )
                     );
                     if !fixture && !non_model && !protocol_identifier {

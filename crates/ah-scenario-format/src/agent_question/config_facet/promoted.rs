@@ -39,6 +39,7 @@
 //! records for them.
 
 use ah_domain_types::AgentSoftware;
+use ah_domain_types::model_defaults::identifiers;
 
 use super::session_settings::{Literal, SessionForm, SettingsDoc, Target, Write};
 use super::{Basis, ConfigFacetEntry, ConfigSupport, NO_PATHS, NativeForm};
@@ -465,18 +466,18 @@ const fn codex_window(model: &'static str, tokens: u64) -> ModelContextWindow {
 /// The context windows the compaction conversions read: Codex 0.167.1's
 /// built-in catalog, and the windows Claude Code 2.1.322 assumes.
 pub const MODEL_CONTEXT_WINDOWS: &[ModelContextWindow] = &[
-    codex_window("codex-auto-review", 272_000),
-    codex_window("gpt-5.5", 272_000),
-    codex_window("gpt-5.6-luna", 272_000),
-    codex_window("gpt-5.6-sol", 272_000),
-    codex_window("gpt-5.6-terra", 272_000),
-    codex_window("gpt-6-astra", 272_000),
-    codex_window("gpt-6-luna", 272_000),
-    codex_window("gpt-6-sol", 272_000),
-    codex_window("gpt-6.1-sol", 272_000),
-    codex_window("gpt-6.1-terra", 500_000),
-    codex_window("gpt-daybreak-blue-latest", 272_000),
-    codex_window("gpt-daybreak-red-latest", 372_000),
+    codex_window(identifiers::CODEX_AUTO_REVIEW, 272_000),
+    codex_window(identifiers::GPT_5_5, 272_000),
+    codex_window(identifiers::GPT_5_6_LUNA, 272_000),
+    codex_window(identifiers::GPT_5_6_SOL, 272_000),
+    codex_window(identifiers::GPT_5_6_TERRA, 272_000),
+    codex_window(identifiers::GPT_6_ASTRA, 272_000),
+    codex_window(identifiers::GPT_6_LUNA, 272_000),
+    codex_window(identifiers::GPT_6_SOL, 272_000),
+    codex_window(identifiers::GPT_6_1_SOL, 272_000),
+    codex_window(identifiers::GPT_6_1_TERRA, 500_000),
+    codex_window(identifiers::GPT_DAYBREAK_BLUE_LATEST, 272_000),
+    codex_window(identifiers::GPT_DAYBREAK_RED_LATEST, 372_000),
     ModelContextWindow {
         agent: AgentSoftware::Claude,
         versions: CLAUDE_V,
