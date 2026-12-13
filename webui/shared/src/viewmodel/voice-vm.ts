@@ -15,7 +15,11 @@
  * not visual presentation values (colors, CSS classes). The View layer maps
  * these to visual properties.
  *
- * **Spec Reference**: specs/Voice-Channel.md
+ * **Spec Reference**:
+ * - specs/Voice-Channel.md § WebUI And Desktop Voice Surfaces: the call states
+ *   (`VoiceCallConnectionState`).
+ * - specs/Voice-Activation.md § Activation Modes: the microphone capture modes
+ *   (`VoiceAudioMode`).
  *
  * **Usage**:
  * ```typescript
@@ -52,7 +56,8 @@ export type VoiceCallConnectionState =
 /**
  * Status of a voice session.
  *
- * This is the spec vocabulary from Voice-Channel.md. Use
+ * This is the call-state vocabulary of Voice-Channel.md § WebUI And Desktop
+ * Voice Surfaces. Use
  * `normalizeVoiceCallConnectionState` only at boundaries that still receive
  * legacy `processing` or `speaking` values.
  */
