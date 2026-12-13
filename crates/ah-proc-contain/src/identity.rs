@@ -430,7 +430,12 @@ mod tests {
     /// On the running system the check agrees with `sysinfo` on this
     /// process's parent and start time (the values markers already store),
     /// and a process that has exited and been reaped is gone.
+    ///
+    /// Serial under `process_state`: a test of that key may reap every child
+    /// of this process (`waitpid(-1, …)`), which would take the child this
+    /// test reaps itself.
     #[test]
+    #[serial_test::serial(process_state)]
     #[allow(clippy::disallowed_methods)] // the reference the helper must match
     fn the_check_agrees_with_sysinfo_and_sees_an_exit() {
         use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
