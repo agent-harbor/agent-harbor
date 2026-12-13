@@ -90,8 +90,9 @@ pub use dmarc::{
 pub use events::{ParsedEmailEvent, parse_email_event};
 pub use mime::ParsedEmail;
 pub use relay::{
-    MailgunReplayCache, MailgunVerifier, PostmarkAuth, PostmarkCredentials, RelayConfigError,
-    RelayCredentials, RelayParseError, RelayProvider, RelaySigningSecret, SendgridVerifier,
-    parse_mailgun_form, parse_postmark_json, parse_sendgrid_form, parsed_into_raw_email,
+    MailgunReplayCache, MailgunReplayScope, MailgunVerifier, PostmarkAuth, PostmarkCredentials,
+    RelayConfigError, RelayCredentials, RelayParseError, RelayProvider, RelaySigningSecret,
+    ScopedMailgunReplayCache, SendgridVerifier, parse_mailgun_form, parse_postmark_json,
+    parse_sendgrid_form, parsed_into_raw_email,
 };
 pub use spf::{SpfRecord, SpfResult};
