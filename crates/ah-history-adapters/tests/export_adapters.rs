@@ -606,3 +606,70 @@ fn the_entry_bound_counts_the_whole_export() {
         .expect("an export of exactly the bound is read");
     assert_eq!(export.conversations.len(), 2, "both chats");
 }
+
+/// An export file is bounded by its read, not by a size checked before it:
+/// a chat file that grows past `MAX_EXPORT_FILE_BYTES` after the parse has
+/// checked its length, while the parse reads it, is refused, and nothing
+/// past the bound is read (Linux) or kept. A writer grows the 256 MiB sparse
+/// file while it is read: first a line far past the bound, then one just
+/// under it.
+#[cfg(unix)]
+#[test]
+fn an_export_file_that_grows_after_its_size_check_is_not_read_past_the_bound() {
+    use ah_history_adapters::exports::MAX_EXPORT_FILE_BYTES;
+    use std::os::unix::fs::FileExt as _;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let chat = dir.path().join("WhatsApp Chat with Fixture Bea.txt");
+    // Large enough that reading it takes far longer than the writer waits.
+    sparse(
+        &chat,
+        b"20/10/2026, 08:00 - Fixture Bea: the heron landed\n",
+        256 * MIB,
+    );
+    let grower = std::fs::OpenOptions::new().write(true).open(&chat).expect("open");
+    let (go, ready) = std::sync::mpsc::channel::<()>();
+    let writer = std::thread::spawn(move || {
+        ready.recv().expect("go");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        // Past the bound first: from then on the file is too large, however
+        // far the parse has read.
+        grower
+            .write_all_at(
+                b"\n20/10/2026, 08:05 - Fixture Bea: past the bound\n",
+                MAX_EXPORT_FILE_BYTES + 64 * MIB,
+            )
+            .expect("grow past the bound");
+        grower
+            .write_all_at(
+                b"\n20/10/2026, 08:04 - Fixture Bea: within the bound\n",
+                MAX_EXPORT_FILE_BYTES - MIB,
+            )
+            .expect("grow under the bound");
+    });
+    go.send(()).expect("go");
+    let (parsed, read, _) =
+        meter::measure(|| WhatsappExport.parse(&chat, &account("whatsapp"), &[]));
+    writer.join().expect("writer");
+    if let Some(read) = read {
+        assert!(
+            read <= MAX_EXPORT_FILE_BYTES + MIB,
+            "{read} bytes read; at most the bound and one byte of the chat file"
+        );
+    }
+    match parsed {
+        // The usual case: the file grew past the bound while it was read.
+        Err(error) => assert!(
+            matches!(error, AdapterError::Io { .. })
+                && error.to_string().contains("is larger than"),
+            "{error}"
+        ),
+        // The writer came after the read: only what the file held then.
+        Ok(export) => {
+            let kept = serde_json::to_string(&export.conversations).expect("json");
+            assert!(
+                !kept.contains("past the bound") && !kept.contains("within the bound"),
+                "the chat file was read past the length it had when it was checked"
+            );
+        }
+    }
+}

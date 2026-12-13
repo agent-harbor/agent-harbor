@@ -132,29 +132,40 @@ fn open_export_file(
     Ok((file, opened.len()))
 }
 
-/// Read a file of the export at `root`, bounded.
+/// Read a file of the export at `root`, whole, when it holds at most
+/// [`MAX_EXPORT_FILE_BYTES`].
+///
+/// The read itself is bounded: the file's length when it is opened only
+/// refuses a file already too large, since the file can grow between that
+/// check and the read (it is the export's, and whoever wrote it may still be
+/// writing). One byte more than the bound is read at most, and its arrival
+/// refuses the file, so nothing past the bound is ever read or kept.
 ///
 /// # Errors
 ///
-/// [`AdapterError::Io`] when it cannot be read, is too large, or is not a
-/// regular file inside the export.
+/// [`AdapterError::Io`] when it cannot be read, is too large (when opened
+/// or by the time it is read), or is not a regular file inside the export.
 pub fn read_export_file(
     platform: &'static str,
     root: &Path,
     path: &Path,
 ) -> Result<Vec<u8>, AdapterError> {
-    use std::io::Read as _;
     let io = |detail: String| AdapterError::Io { platform, detail };
-    let (mut file, length) = open_export_file(platform, root, path)?;
-    if length > MAX_EXPORT_FILE_BYTES {
-        return Err(io(format!(
+    let too_large = || {
+        io(format!(
             "{} is larger than {MAX_EXPORT_FILE_BYTES} bytes",
             path.display()
-        )));
+        ))
+    };
+    let (file, length) = open_export_file(platform, root, path)?;
+    if length > MAX_EXPORT_FILE_BYTES {
+        return Err(too_large());
     }
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)
+    let bytes = read_prefix(file, MAX_EXPORT_FILE_BYTES + 1, length)
         .map_err(|error| io(format!("{}: {error}", path.display())))?;
+    if bytes.len() as u64 > MAX_EXPORT_FILE_BYTES {
+        return Err(too_large());
+    }
     Ok(bytes)
 }
 
