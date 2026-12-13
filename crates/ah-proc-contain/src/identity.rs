@@ -21,13 +21,14 @@
 //! was reaped between the two could have had its pid reused, so the read is
 //! then not taken as its own. Exiting alone frees nothing, since a zombie
 //! keeps its pid until it is reaped. A pidfd polls readable as soon as its
-//! process exits, zombie or reaped (`pidfd_open(2)`, NOTES), so a process the
-//! poll finds exited is asked whether it was reaped: `pidfd_send_signal(2)`
-//! with signal 0 sends nothing, and fails with `ESRCH` only once the process
-//! "has terminated and been waited on". Where the kernel has no `pidfd_open`
-//! (before 5.3), or the pidfd cannot answer, the read alone decides. The boot
-//! time the start time is counted from is read from `/proc/stat` once per
-//! process.
+//! process exits, and newer kernels add a hangup once it is reaped
+//! (`pidfd_open(2)`, NOTES). A process the poll finds exited without a hangup
+//! is asked whether it was reaped: `pidfd_send_signal(2)` with signal 0 sends
+//! nothing, and fails with `ESRCH` only once the process "has terminated and
+//! been waited on". An answer that tells nothing drops the read, as the poll
+//! alone did. Where the kernel has no `pidfd_open` (before 5.3), or that call
+//! is refused, the read alone decides. The boot time the start time is
+//! counted from is read from `/proc/stat` once per process.
 //!
 //! **Elsewhere** (macOS, Windows) the check is `sysinfo`'s, as before.
 //!
@@ -237,10 +238,12 @@ mod platform {
     pub(super) struct OwnedPidfd(libc::c_int);
 
     impl OwnedPidfd {
-        /// Whether the process has exited: a pidfd polls readable then, as
-        /// soon as the process is a zombie (pidfd_open(2), NOTES:
+        /// What a poll of the pidfd reports now (its `revents`), or nothing
+        /// when the poll fails: readable once the process has exited, a
+        /// zombie included, and on newer kernels a hangup as well once it has
+        /// been reaped (pidfd_open(2), NOTES:
         /// <https://man7.org/linux/man-pages/man2/pidfd_open.2.html>).
-        fn exited(&self) -> bool {
+        fn poll(&self) -> libc::c_short {
             let mut poll = libc::pollfd {
                 fd: self.0,
                 events: libc::POLLIN,
@@ -248,29 +251,56 @@ mod platform {
             };
             // SAFETY: one valid pollfd, a zero timeout.
             let ready = unsafe { libc::poll(&mut poll, 1, 0) };
-            ready > 0 && poll.revents & libc::POLLIN != 0
+            if ready > 0 { poll.revents } else { 0 }
         }
 
-        /// Whether the process has been reaped (waited for), which is what
-        /// frees its pid for reuse; exiting does not.
-        ///
-        /// The poll answers for a process that has not exited, so a running
-        /// one costs no more than it did. One that has exited is asked with
-        /// `pidfd_send_signal(2)` and signal 0, which checks the process and
-        /// sends nothing; it fails with `ESRCH` only once the process "has
-        /// terminated and been waited on"
-        /// (<https://man7.org/linux/man-pages/man2/pidfd_send_signal.2.html>).
-        /// Any other answer is not a reap: success (a zombie), `EPERM` (another
-        /// user's process, which exists), or a refused call, where the read
-        /// then decides as it does without a pidfd. The `EPOLLHUP` a pidfd
-        /// reports for a reaped process would answer without a call, but
-        /// older kernels report a reaped process only as readable, as they
-        /// do a zombie.
+        /// Whether the process has been reaped ([`reaped_from`]), asking it
+        /// with `pidfd_send_signal(2)` and signal 0 only if the poll cannot
+        /// tell.
         fn reaped(&self) -> bool {
-            self.exited()
-                && crate::linux::pidfd::pidfd_send_signal_raw(self.0, 0)
-                    .is_err_and(|error| error.is_process_gone())
+            reaped_from(self.poll(), || {
+                crate::linux::pidfd::pidfd_send_signal_raw(self.0, 0)
+            })
         }
+    }
+
+    /// Whether a process has been reaped (waited for), which is what frees
+    /// its pid for reuse; exiting does not. `revents` is what a poll of its
+    /// pidfd reported. `ask` sends it signal 0 with `pidfd_send_signal(2)`,
+    /// which checks the process and sends nothing, and is called only when
+    /// the poll cannot tell, so a running process costs no more than a poll.
+    ///
+    /// - Not readable: it has not exited.
+    /// - A hangup: it has been reaped. pidfd_open(2): "When the task is
+    ///   reaped, these interfaces produce a hangup event (EPOLLHUP)."
+    /// - Readable without a hangup: it has exited. It is a zombie, unless the
+    ///   kernel is older and reports a reaped process only as readable. The
+    ///   call fails with `ESRCH` only once the process "has terminated and
+    ///   been waited on"
+    ///   (<https://man7.org/linux/man-pages/man2/pidfd_send_signal.2.html>).
+    ///   Success, or `EPERM`/`EACCES` from the permission check (another
+    ///   user's process), means it is still there: a zombie. Any other
+    ///   answer tells nothing, so it counts as a reap and the read is
+    ///   dropped, as the poll alone dropped it.
+    ///
+    /// `EPERM` is also what a seccomp filter that refuses the call returns.
+    /// Where the kernel reports the hangup that question is never asked; on
+    /// an older kernel, behind such a filter, a read of a pid that was reaped
+    /// and reused after the pidfd was opened is kept.
+    pub(super) fn reaped_from(
+        revents: libc::c_short,
+        ask: impl FnOnce() -> Result<(), crate::linux::PidFdError>,
+    ) -> bool {
+        if revents & libc::POLLHUP != 0 {
+            return true;
+        }
+        if revents & libc::POLLIN == 0 {
+            return false;
+        }
+        !matches!(
+            ask(),
+            Ok(()) | Err(crate::linux::PidFdError::PermissionDenied)
+        )
     }
 
     impl Drop for OwnedPidfd {
@@ -549,6 +579,47 @@ mod tests {
             None,
             "a reaped process's pid is free for reuse, so a read made after its pidfd was \
              opened may be another process's"
+        );
+    }
+
+    /// The reap decision cell by cell, whatever the running kernel reports
+    /// (the test above sees only its own kernel's poll): what the poll tells
+    /// is not asked; a process that exited without a hangup is asked, and
+    /// only `ESRCH` or an answer that tells nothing drops the read.
+    #[test]
+    fn the_reap_check_asks_only_what_the_poll_cannot_tell() {
+        use crate::linux::PidFdError;
+        let not_asked = || -> Result<(), PidFdError> { panic!("asked although the poll told") };
+        assert!(!platform::reaped_from(0, not_asked), "not exited");
+        assert!(
+            platform::reaped_from(libc::POLLIN | libc::POLLHUP, not_asked),
+            "a hangup is a reap"
+        );
+        assert!(
+            platform::reaped_from(libc::POLLHUP, not_asked),
+            "a hangup is a reap, readable or not"
+        );
+
+        // Readable without a hangup: a zombie, or a process reaped on a
+        // kernel that reports no hangup.
+        let asked = |answer: Result<(), PidFdError>| platform::reaped_from(libc::POLLIN, || answer);
+        assert!(!asked(Ok(())), "it is still there: a zombie");
+        assert!(
+            !asked(Err(PidFdError::PermissionDenied)),
+            "EPERM/EACCES: another user's process, still there"
+        );
+        assert!(asked(Err(PidFdError::ProcessNotFound)), "ESRCH: reaped");
+        assert!(
+            asked(Err(PidFdError::NotSupported)),
+            "a call refused with ENOSYS tells nothing, so the read is dropped"
+        );
+        assert!(
+            asked(Err(PidFdError::InvalidPid)),
+            "EINVAL tells nothing, so the read is dropped"
+        );
+        assert!(
+            asked(Err(PidFdError::IoError("EBADF".to_owned()))),
+            "any other error tells nothing, so the read is dropped"
         );
     }
 
