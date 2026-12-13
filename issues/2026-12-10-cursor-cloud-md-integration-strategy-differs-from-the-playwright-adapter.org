@@ -1,0 +1,41 @@
+#+TITLE: Cursor-Cloud.md's integration strategy (spawn cursor-agent "& prompt", parse the session URL) is not what the cursor-cloud adapter that cites it does
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading in a spec-vs-implementation audit; not measured)
+  :area: scripts/cloud-agents/cursor-cloud-adapter.ts; crates/ah-cli/src/cloud_coding.rs
+  :spec: specs/3rd-Party-Agents/Cursor-Cloud.md § Agent Harbor Integration Strategy
+  :severity: low -- the spec describes an approach the shipped adapter does not use
+  :END:
+
+* Observed
+
+  `scripts/cloud-agents/cursor-cloud-adapter.ts` names the spec as its reference
+  (:21@0abed1535a) and implements the agent "using browser automation via
+  Playwright ... through the web interface at cursor.com/agents"
+  (:7-18@0abed1535a). `cursor-agent` is "For reference only, not used for cloud
+  operations" (:107). `AgentSoftware::CloudCursor` is documented as "Cloud-based
+  Cursor (via browser automation)" (crates/ah-domain-types/src/agent.rs:80-81@0abed1535a).
+  `ah task --agent cursor-cloud` and `ah agent follow-cloud-task` exist
+  (crates/ah-cli/src/cloud_coding.rs:4709, crates/ah-cli/src/lib.rs:1012@0abed1535a).
+
+* Expected
+
+  specs/3rd-Party-Agents/Cursor-Cloud.md:101-104@0abed1535a: "Spawns
+  `cursor-agent \"& <prompt>\"`; Parses cloud session URL from output; Stores
+  session ID/URL for monitoring", and :112-115 "Could poll web interface ... Or
+  use CLI resume commands". The section is phrased as "would", but the feature
+  now exists and the spec was not updated to the chosen design.
+
+* Evidence
+
+  Code reading. The spec should describe the Playwright flow (browser profile
+  path, selectors, how the session id is obtained) and keep the `&` handoff as
+  an alternative.
+
+* Related
+
+  - issues/2026-11-30-the-jules-adapter-retries-a-timed-out-submit-and-the-cursor-adapter-invents-a-session-id.org
+  - issues/2026-11-29-follow-cloud-task-runs-the-cloud-agents-wrapper-of-whatever-tree-it-is-started-in.org

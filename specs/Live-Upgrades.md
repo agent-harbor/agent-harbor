@@ -2434,7 +2434,10 @@ capsule but did not say which binary a restart runs.
 
 - **Recorded agent executable**: the canonical agent executable and version
   in the current epoch's launch capsule (Agent-Session-Supervision.md §3),
-  the one the session's agent last ran.
+  the one the session's agent last ran. Capsules are kept one per profile
+  generation and epoch, immutable, and the obligation names the current one
+  (§3 "Launch capsules", manager decision 2026-12-10, pending the operator's
+  review); a target launch consumes it as its `ContinuationLaunchSpec`.
 - **Current agent executable**: what a new launch of the same agent with
   the same launch environment resolves now (§ Detecting a pending upgrade).
 - **Recorded runner payload** and **current runner payload**: the same pair
@@ -3478,7 +3481,9 @@ cannot be ordered. "Current" is a separate fact, implemented in LU-M2
       a daemon running the bundle's binary, naming the operator action;
     - a client never replaces a bundle daemon with a non-bundle build;
     - the LaunchAgent registration is never pointed at another program
-      while the bundle is installed;
+      while the bundle is installed, neither by its program nor by the
+      `AH_BIN` its environment carries, which names the bundle's daemon
+      binary when it is set;
     - a daemon that is not the bundle's binary, on a Mac where the bundle is
       installed, execs the bundle's binary in place as the first step of a
       fresh start (for example one started by nix-darwin's

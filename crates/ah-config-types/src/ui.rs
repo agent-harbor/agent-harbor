@@ -40,6 +40,14 @@ pub struct UiRoot {
     pub terminal_multiplexer: Option<String>,
     /// Editor
     pub editor: Option<String>,
+    /// The language of Agent Harbor's own interface: a BCP 47 tag, or `auto`
+    /// (the default: the OS locale). Environment `AH_LOCALE`. Not the language
+    /// agents answer in (`agent-config.agents.<agent>.language`).
+    /// See `specs/Localization.md` § "Locale negotiation and fallback".
+    pub locale: Option<String>,
+    /// `[l10n]`: where the `files` catalog provider reads from.
+    /// See `specs/Localization.md` § "Catalog providers selected at build time".
+    pub l10n: Option<L10nSection>,
     /// WebUI service base URL
     pub service_base_url: Option<String>,
     /// Default agent selections for task creation
@@ -176,4 +184,16 @@ pub enum CostRateWindow {
 pub enum Ui {
     Tui,
     Webui,
+}
+
+/// The `[l10n]` section (`specs/Localization.md` § "Catalog providers selected
+/// at build time").
+#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct L10nSection {
+    /// A directory of `<locale>/<namespace>.ftl` catalog files the `files`
+    /// provider reads when the TUI or the launcher starts. Taken only from the
+    /// built-in default (unset) and the system, managed and user files, so a
+    /// repository cannot supply the text Agent Harbor's interface shows.
+    pub dir: Option<String>,
 }

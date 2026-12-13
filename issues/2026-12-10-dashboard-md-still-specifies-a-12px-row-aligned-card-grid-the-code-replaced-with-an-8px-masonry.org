@@ -1,0 +1,41 @@
+#+TITLE: dashboard.md still specifies a 12 px row-aligned card grid with a 4-column cap; the code uses an 8 px masonry with no cap
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/shared/src/components/task-feed/session/SessionCardView.tsx= (=CARD_GRID=)
+  :spec: =specs/Design-System/WebUI/dashboard.md= DASH-32, DASH-35, DASH-45, § 3 Layout and density table
+  :severity: medium -- several numbered layout values disagree with the shipped grid; one of the two must change
+  :END:
+
+* Observed
+
+  =webui/shared/src/components/task-feed/session/SessionCardView.tsx:64@0abed1535a=: =export const CARD_GRID = 'columns-[20rem] gap-2 *:mb-2 *:break-inside-avoid';= —
+  CSS multi-column masonry, 8 px gutters both ways, as many 20 rem columns as fit. It is used by the
+  dashboard tasks and sessions (webui/app/src/components/task-feed/task/TaskFeedTasksSection.tsx:181@0abed1535a, webui/app/src/components/task-feed/session/TaskFeedSessionsSection.tsx:89@0abed1535a) and the widened sidebar
+  (=WorkspaceSidebar.tsx:87-88=). Commit bcac32dd6d (2026-11-24, "masonry card grid again") made this
+  choice deliberately. Consequences: there are no grid rows (cards in one row cannot "align top edges"
+  or have "equal heights"), and at 1920 the grid has 5 columns in the sidebar too. With the sidebar's
+  =px-inset-panel= (8 px) a 640 px sidebar fits one 320 px column, not two. The =WorkspaceSidebar.tsx=
+  header comment (lines 15-23) still describes container queries at 600/900/1200.
+
+* Expected
+
+  DASH-32 (specs/Design-System/WebUI/dashboard.md:216-219@0abed1535a): "two columns at ~640 px, three at ~960, four at ~1280, `gap` 12 px, padding
+  12 px". DASH-35 (specs/Design-System/WebUI/dashboard.md:229-231@0abed1535a): "Cards in one grid row align their top edges". DASH-45
+  (specs/Design-System/WebUI/dashboard.md:299-300@0abed1535a): "Cards in one row of a uniform state have equal heights (±2 px)". § 3 table
+  (specs/Design-System/WebUI/dashboard.md:285-290@0abed1535a): "Dashboard grid (320 px min col, gap 12)" and "4 columns (max), cards widen" at 1920.
+
+* Evidence
+
+  =git show bcac32dd6d=; read of webui/shared/src/components/task-feed/session/SessionCardView.tsx:55-64@0abed1535a. Inferred from code reading at 0abed1535a; nothing was run.
+
+* Reproduction / test idea
+
+  Decide which wins. If the masonry stays, amend DASH-32/35/45 and the § 3 table; if the spec stays, a vitest asserting the grid's =gap= is 12 px and a 1920 px sidebar shows 4 columns.
+
+* Related
+
+  LSB-30 (left-sidebar.md:285, "12 px gaps"); campaign-results.md Open items mentions "dashboard grid row gaps" only as a review note.

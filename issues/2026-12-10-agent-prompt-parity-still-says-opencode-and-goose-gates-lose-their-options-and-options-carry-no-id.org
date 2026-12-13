@@ -1,0 +1,69 @@
+#+TITLE: Agent-Prompt-Parity still says OpenCode's and Goose's gates are read as a bare yes/no and options carry no id; both were fixed before the page was last edited
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/Agent-Prompt-Parity.md, crates/ah-agents/src/native_tui_question.rs, crates/ah-scenario-format/src/agent_question/tui.rs
+  :kind: stale
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Agent-Prompt-Parity.md vs native-TUI question recognizers
+  :END:
+
+* Observed
+  specs/Agent-Prompt-Parity.md says it was "Measured on `origin/agents` at `ff6ab8b3fb` (2026-12-03). Unlanded work
+  is named where it changes a cell and is not counted" (line 24@0abed1535a). Commits a9c276a44 and b94d186b0
+  (2026-12-09) later updated it: E8, E18, E19 and the Claude safety and plan cells. Three changes landed between
+  those two dates, on 2026-12-06 and 2026-12-07, and are neither counted nor named:
+  - 4af631e7d "gates keep their own options, and options carry ids"
+  - 7d4931d4d "carry a gate's heading, text and command"
+  - 8b7ff3ad0 "read options' descriptions, typed answers and keys"
+
+  As a result the page contradicts the code at 0abed1535a:
+  - E2 (line 106): "`recognized_to_contract` ... builds each option with `id: None, description: None, preview: None`".
+    `recognized_to_contract` (crates/ah-agents/src/native_tui_question.rs:167@0abed1535a) now sets
+    `id: Some(format!("opt-{}", index + 1))`.
+  - E13c (line 151): "OpenCode: 'Allow once / Allow always / Reject' read as a confirmation ... 'Allow always' is
+    lost." `recognize_opencode_permission_prompt` (crates/ah-scenario-format/src/agent_question/tui.rs:1999@0abed1535a)
+    returns `RecognizedKind::Choice` with the dialog's buttons as options and `gate: true`. Only the stacked layout
+    under 80 columns (`recognize_opencode_permission_confirmation`) is still a yes/no.
+  - E13f (line 160): "Goose: 'Allow / Deny / Cancel / Always Allow' read as a confirmation ... 'Cancel' and 'Always
+    Allow' are lost." `recognize_goose_tool_confirmation` (tui.rs:2121) returns `RecognizedKind::Choice` with
+    `gate: true`.
+  - E13b (line 148): Cursor's "labels are shortened ('Add to allowlist' ...) and the keys dropped". 4af631e7d keeps
+    the labels as the dialog shows them, including the command, and answers with the keys the dialog shows.
+  - § Matrix summary (line 85): "Three of them (Opencode, Copilot, Goose) are read as a bare yes/no, so their 'always'
+    and 'tell it what to do' options never reach the browser". This is now true of Copilot only
+    (`recognize_copilot_numbered_approval` still returns a bare label).
+  - The R/S/W/D/C cells for OpenCode and Goose permission, and the ✓ / ◐ / ✗ totals (26 / 43 / 311), still follow
+    the old reading.
+
+* Expected
+  The page measures how far the tree is from AQA-AREQ4. It should either be re-measured at a named later commit, or
+  name the landed changes that alter cells, as its own rule does for unlanded work. As it stands, it reports
+  OpenCode's "Allow always" and Goose's "Cancel"/"Always Allow" as impossible to choose from the browser, which is
+  what 4af631e7d fixed.
+
+* Evidence
+  Inferred from reading at 0abed1535a; nothing was run. Read: `recognized_to_contract`,
+  `recognize_opencode_permission_prompt`, `recognize_goose_tool_confirmation`, `recognize_cursor_approval`,
+  `recognize_copilot_numbered_approval`, and the messages of the commits above (`git show --stat`). Compared with
+  `git show ff6ab8b3fb:crates/ah-agents/src/native_tui_question.rs`, where `recognized_to_contract` still had
+  `id: None`. The spec text is unchanged at the GitHub tip f358c1fb7f.
+
+* Suggested direction
+  Re-measure the permission column and E2, E4, E13b, E13c and E13f at a current commit, and update the totals. S
+  may still be ◐: the descriptions the recognizers now read do not reach the contract, because
+  `recognized_to_contract` still sets `description: None`.
+
+* Related
+  - specs/Agent-Question-Automation.md AQA-AREQ4.
+  - 2026-12-10-agent-safety-prompts-marks-a-persons-answer-from-the-browser-proposed-though-it-is-built.org (same
+    batch of prompt-parity work).
+
+* Confirmation
+  Not yet confirmed. Test idea: in crates/ah-scenario-format/tests/agent_question_tui.rs, feed the OpenCode
+  "Permission required" frame and the Goose tool-confirmation frame to `recognize`. Assert `kind` is `Choice` with
+  options `["Allow once", "Allow always", "Reject"]` and `["Allow", "Deny", "Cancel", "Always Allow"]` (or the order
+  on screen), and that `recognized_to_contract` gives ids `opt-1`… for each option. These pass today and contradict
+  E13c, E13f and E2, which shows the page is the side to change. Exact comparison; any platform.

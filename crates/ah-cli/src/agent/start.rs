@@ -1233,6 +1233,7 @@ pub(crate) async fn tui_inject_for_launch(
             agent_version,
             boundary: None,
             reason: Some(reason),
+            idle_backstop: None,
         })
     };
     if proxied {
@@ -1315,6 +1316,7 @@ pub(crate) async fn tui_inject_for_launch(
         agent_version: version,
         boundary: Some(boundary),
         reason: None,
+        idle_backstop: None,
     })
 }
 
@@ -4887,6 +4889,9 @@ const SANDBOX_RUNTIME_PARENT_ENV_VARS: &[&str] = &[
     // The same declaration for the capture's absorbed-hold reason frames
     // (`ah_core::expected_events_client::NOTIFICATION_HOLD_REASON_ENV`).
     "AH_NOTIFICATION_HOLD_REASON",
+    // The same declaration for the capture's login refusals (NI-AREQ3,
+    // `ah_core::expected_events_client::NOTIFICATION_LOGIN_REJECTED_ENV`).
+    "AH_NOTIFICATION_LOGIN_REJECTED",
     // The organization the session was bootstrapped for. Not a control-plane
     // secret — it names the session's own tenant — and the in-session readers
     // of the notification queue (`ah agent notifications`, the notification hook)
@@ -9110,6 +9115,12 @@ impl AgentStartArgs {
         tier: ah_agents::notification_capability::NotificationTier,
     ) -> anyhow::Result<()> {
         use super::notification_prompt::{SectionDelivery, deliver_section, load_section};
+        // A provider-session adapter's agent cannot reach Agent Harbor's
+        // notification readers: no section (Claude-Code-Web.md § "Prompts
+        // and the sandbox").
+        if self.provider_session_adapter() {
+            return Ok(());
+        }
         let Some(section) = load_section(&self.ah_lib, tier)? else {
             tracing::info!(
                 component = "ah-cli",
@@ -10000,6 +10011,8 @@ impl AgentStartArgs {
         // a third-party session's credentialed connector (decision F3). See
         // `refuse_remote_executor_shield_patterns`.
         self.refuse_remote_executor_shield_patterns()?;
+        // M8 E2b: a launch under a grant needs its token.
+        self.refuse_unregistrable_third_party_launch()?;
 
         // Validate before acquiring an external execution boundary, but enter
         // the delegated scope before credentials, workspace preparation, or
@@ -10096,6 +10109,8 @@ impl AgentStartArgs {
         // (`super::launch_wait::LAUNCH_WORKTREE`). Nothing else would: unlike
         // a ZFS clone, a Git worktree has no owner-liveness reaper.
         let _git_worktree_guard = GitWorktreeRemovedOnReturn::new(prepared_workspace.as_ref());
+        // M8 E2b: before any process of the session.
+        self.register_session_connector_record().await?;
         hold_before_spawn_for_tests().await;
 
         // Invariant: an isolated working-copy request must never silently run in
@@ -10649,6 +10664,13 @@ impl AgentStartArgs {
             config.notification_hook.as_ref().map(|hook| hook.agent_version.clone()),
         )
         .await;
+        self.attach_idle_backstop(
+            &mut tui_inject,
+            agent.as_ref(),
+            !one_shot,
+            config.uses_isolated_home(),
+        )
+        .await?;
         let tui_inject_armed =
             tui_inject.as_ref().is_some_and(|decision| decision.boundary.is_some());
         // The launch prompt typed as a user message of its own
@@ -15523,10 +15545,17 @@ impl AgentStartArgs {
                     self.agent,
                     &self.passthrough_args,
                 );
+                // ABG-M1: a fork child's row names its parent; the proxy
+                // starts it on the account the parent holds now, which the
+                // inherited hint does not follow after a runtime switch.
+                let forked_from = session_record
+                    .as_ref()
+                    .and_then(|record| record.forked_from_session_id.clone());
                 let opened = super::remote_llm_proxy::open_capture_session(
                     launch
                         .with_session_context(llm_policy, hint)
                         .with_continued_native_session(continued)
+                        .with_forked_from(forked_from)
                         .with_manager_feed(self.manager_feed.clone())
                         // ASTR-AREQ1: the proxy host chooses the account, so
                         // the strategy of the launch travels to it.
@@ -22243,9 +22272,17 @@ mod launch_transcript;
 #[path = "start_launch_extras.rs"]
 mod launch_extras;
 
+// ANC-AREQ7's idle backstop (M16).
+#[path = "start_idle_backstop.rs"]
+mod idle_backstop;
+
 // The Extension selection a Direct API `agent start` delivers to its server.
 #[path = "start_direct_remote_extensions.rs"]
 mod direct_remote_extensions;
+
+// Registers the session's connector record (M8 E2b).
+#[path = "start_session_registration.rs"]
+mod session_registration;
 
 #[cfg(test)]
 #[path = "start_tests.rs"]

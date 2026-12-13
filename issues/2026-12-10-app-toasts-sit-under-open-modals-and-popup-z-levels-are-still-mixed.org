@@ -1,0 +1,69 @@
+#+TITLE: App toasts sit under open modals, and popup z-levels are still mixed from z-20 to z-60
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =webui/app/src/components/ui/Toast.tsx= (=ToastContainer=), =webui/shared/src/components/common/Modal.tsx=, =webui/app/src/pages/task-details/TaskDetailsPageView.tsx= (recorded-changes overlay), =webui/shared/src/components/task-details/SnapshotBrowser.tsx=, =webui/shared/src/components/activity-feed/activity-feed.css= (=.af-menu=)
+  :spec: =specs/Design-System/WebUI/modals-and-popups.md= POP-4 (One elevation scale)
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  The toast container is =fixed top-4 right-4 z-50 max-w-sm=
+  (=webui/app/src/components/ui/Toast.tsx:148@70a2eb2cae=, =ToastContainer=). Every dialog built on the shared
+  =Modal= puts its backdrop at =z-[60]= (=webui/shared/src/components/common/Modal.tsx:185@70a2eb2cae=). So a toast
+  is drawn under the backdrop of any open modal (Advanced Launch, Output inspection, Template picker, Step-up,
+  API keys, Live session confirm).
+
+  Other popups use their own levels:
+
+  - recorded-changes overlay: =modal-backdrop fixed inset-0 z-40= (=TaskDetailsPageView.tsx:1980@70a2eb2cae=). Every
+    z-50 popover draws over this "modal".
+  - its reclaim and fork confirms: =fixed inset-0 z-50= (=SnapshotBrowser.tsx:458@70a2eb2cae=, =:576@70a2eb2cae=), the popover level.
+  - "All N" questions list: =z-40= (=webui/app/src/components/task-details/QuestionStrip.tsx:573@70a2eb2cae=).
+  - changed-files list: =z-30= (=webui/app/src/components/changes-sidebar/ChangedFilesPanel.tsx:296@70a2eb2cae=).
+  - feature catalog popup: =z-30= (=webui/shared/src/components/task-details/FeatureCatalog.tsx:282@70a2eb2cae=).
+  - terminal link tooltip: =z-20= (=webui/app/src/components/task-details/TerminalPanel.tsx:1436@70a2eb2cae=), not the tooltip level 80.
+  - activity-row context menu: =.af-menu { position: fixed; z-index: 60 }=, the modal level
+    (=activity-feed.css:1248-1250@70a2eb2cae=).
+
+  The shared =Tooltip= is at =z-[80]= (=webui/shared/src/components/common/Tooltip/Tooltip.tsx:294@70a2eb2cae=), as specified.
+
+  Severity: medium. An error toast raised while a modal is open is drawn under
+  the backdrop, dimmed and hidden behind the dialog.
+
+* Expected
+
+  =specs/Design-System/WebUI/modals-and-popups.md:77-82@70a2eb2cae= (POP-4): "Popovers above the shell (z 50), modals
+  and their backdrop above popovers (z 60), toasts above modals (z 70), tooltips topmost (z 80); one shadow token
+  per level (=--shadow-popup=, =--shadow-modal=). A popover opened from a modal is above that modal."
+
+  The spec's own "Today" note (:81-82) names the mix, but its examples (context tooltip z-10, Open in IDE detail
+  z-20, channel menu z-10) are gone. The toast-under-modal case and the sites above are not recorded.
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - =git grep -n -E 'z-(20|30|40|50)|z-\[60\]|z-index: 60' origin/agents -- webui/app/src webui/shared/src= and reads of the lines above.
+  - Inferred from source, not measured.
+  - Repro: open Advanced Launch on the home page, then make the session list refresh fail (=SessionContext.tsx:241@70a2eb2cae=,
+    "Failed to refresh session list"). The toast appears dimmed under the backdrop.
+
+* Related
+
+  - =issues/2026-12-10-error-toasts-vanish-after-5s-and-break-the-toast-rule-and-webui-prd-asks-for-it.org= (the rest of the toast rule, POP-27).
+  - =issues/2026-12-10-the-recorded-changes-overlay-and-its-confirms-are-not-dialogs.org= (POP-40).
+  - =issues/2026-12-10-modals-and-popups-differ-from-modals-and-popups-md-in-small-details.org= (no =--shadow-modal= token).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  - Test idea: render =Modal= and =ToastContainer= together and assert the toast's computed =z-index= is
+    above the backdrop's; a grep test that only the four POP-4 levels appear on popup surfaces.

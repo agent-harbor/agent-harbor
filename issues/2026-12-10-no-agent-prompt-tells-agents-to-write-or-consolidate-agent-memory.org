@@ -1,0 +1,52 @@
+#+TITLE: No agent prompt tells agents to write or consolidate agent memory
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/Agent-Memory.md, packages/loop-driver/src/prompts, ah-lib/agents
+  :kind: divergence
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Agent-Memory.md vs loop-driver and ah-lib prompts
+  :END:
+
+* Observed
+  - =specs/Agent-Memory.md= § "Writing Memory", line 190@0abed1535a: "At the end of a session, an
+    agent writes relevant observations to the appropriate memory files. This is driven by prompt
+    engineering: the agent's system prompt includes instructions to externalize important knowledge
+    before the session ends." § "Consolidation": "The prompt engineering encourages consolidation
+    when the episodes directory contains more than ~10 files or files older than two weeks." § "Crate
+    Architecture", line 281: "*TypeScript loop driver* — contains the Manager Agent's system prompt,
+    which includes instructions for memory writes at session end and consolidation during task
+    execution."
+  - Code: =rg -n -i '\.ah/memory|episodes|consolidat' packages/loop-driver/src ah-lib/agents/manager=
+    finds only =ah-lib/agents/manager/Distill-Operator-Message.md= line 37, which reads
+    =.ah/memory/expertise.md=. =packages/loop-driver/src/prompts/startup-prompt.ts= line 219 mentions
+    "read/write/append/search manager memory" (the Manager's own layer), not =.ah/memory=. The loop
+    driver's cross-milestone memory is =.ah/learned-context.md=
+    (=packages/loop-driver/src/learned-context.ts= line 5), a different file. No prompt names
+    =preferences.md=, =decisions.md=, =procedures.md=, =project-context.md= or =episodes/=.
+
+* Expected
+  Prompts (loop driver and/or the common agent instructions) that tell agents to write the memory
+  files at session end and to consolidate =episodes/= past the stated thresholds; or a spec that says
+  this is not built.
+
+* Evidence
+  Inferred from reading at 0abed1535a; nothing was run. Read: Agent-Memory §§ Writing Memory,
+  Consolidation, Crate Architecture; the loop-driver prompts directory, =learned-context.ts=,
+  =ah-lib/agents/Manager-Agent.md= and =ah-lib/agents/manager/=. No milestone plans it.
+  Re-checked at f358c1fb7f: still present.
+
+* Suggested direction
+  Decide whether =.ah/learned-context.md= replaced =.ah/memory= for the loop driver; if so, update the
+  spec; if not, add the instructions to the loop driver's prompts and to the common agent
+  instructions.
+
+* Related
+  specs/Manager-Agent.md (Memory Layers); specs/Long-Horizon-Task-Execution.md.
+
+* Confirmation
+  Not yet confirmed. Test idea: a loop-driver unit test (=packages/loop-driver=) rendering the
+  Manager's system/startup prompt and asserting it contains an instruction naming =.ah/memory/= and
+  =episodes/=; today the assertion fails. Substring assertion; platform-independent.

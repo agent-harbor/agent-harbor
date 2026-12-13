@@ -3,6 +3,9 @@
 
 fn main() {
     emit_cargo_directive("cargo:rerun-if-changed=build.rs");
+    // The `launcher` namespace's compiled catalogs and typed IDs for the Rust
+    // side (specs/Localization.md § Slint launcher).
+    ah_l10n::build::generate().unwrap_or_else(|error| panic!("{error}"));
     emit_cargo_directive("cargo:rerun-if-changed=ui/launcher.slint");
     emit_cargo_directive("cargo:rerun-if-changed=ui/common.slint");
     emit_cargo_directive("cargo:rerun-if-changed=ui/fleet_popup.slint");
@@ -11,9 +14,28 @@ fn main() {
     // needs to read the accessibility tree in tests (STL-M12's Fleet popup
     // tests); release builds stay without it.
     let debug_info = std::env::var("PROFILE").as_deref() == Ok("debug");
+    // The `.slint` text's catalogs (specs/Localization.md § Slint launcher):
+    // ui/translations/<locale>/LC_MESSAGES/ah-background.po, plus the en-XA and
+    // ar-XB catalogs generated from the @tr() calls (L10N-AREQ5).
+    emit_cargo_directive("cargo:rerun-if-changed=ui/translations");
+    let out_dir = std::path::PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR is set"));
+    let translations = ah_l10n::slint_tr::bundle(
+        &[
+            "ui/launcher.slint",
+            "ui/common.slint",
+            "ui/fleet_popup.slint",
+        ]
+        .map(std::path::PathBuf::from),
+        std::path::Path::new("ui/translations"),
+        &out_dir,
+        "ah-background",
+    )
+    .unwrap_or_else(|error| panic!("Slint translations: {error}"));
     slint_build::compile_with_config(
         "ui/launcher.slint",
-        slint_build::CompilerConfiguration::new().with_debug_info(debug_info),
+        slint_build::CompilerConfiguration::new()
+            .with_debug_info(debug_info)
+            .with_bundled_translations(translations),
     )
     .expect("failed to compile Tier-1 launcher UI");
 

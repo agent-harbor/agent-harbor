@@ -117,6 +117,7 @@ async fn spawn_test_server() -> (String, Arc<dyn SessionStore>, JoinHandle<()>) 
         ahr_event_writers: None,
         tray_metrics: None,
         fleet_balance: None,
+        fleet_remedy_events: Default::default(),
         multi_server_tray: None,
         servers_catalog_observer: None,
         task_context_files: std::sync::Arc::new(

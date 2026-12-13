@@ -1,0 +1,81 @@
+#+TITLE: The TUI reads its theme file from the key =theme=, while Themes.md and TUI-Color-Theme.md name it =tui-theme=, so a documented =tui-theme= is ignored without an error
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =crates/ah-tui/src/tui_config.rs= (=TuiConfig::theme=); =crates/ah-tui/src/theme.rs= (=Theme::from_tui_config=)
+  :spec: =specs/Design-System/Themes.md= THM-8j (The TUI); =specs/TUI-Color-Theme.md= (Custom Color Themes); =specs/Configuration.md= ("=[general]= / TUI keys and =[keymap]=")
+  :kind: contradiction
+  :severity: medium
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  =TuiConfig= is =#[serde(rename_all = "kebab-case")]=
+  (=crates/ah-tui/src/tui_config.rs:10=), and its field is
+  =pub theme: Option<String>,= (=:39=). So the key is =theme=. There is no
+  =alias = "tui-theme"= on it (the only alias in the struct is
+  =output-flavor= at =:62=), and no =tui-theme= or =tui_theme= anywhere under
+  =crates/=.
+
+  =Theme::from_tui_config= reads only =config.theme=
+  (=crates/ah-tui/src/theme.rs:350-363=):
+
+  #+begin_src rust
+  if let Some(path) = config.theme.as_ref() {
+      theme = theme.merge_overrides_from_file(path)?;
+  }
+  #+end_src
+
+  A =tui-theme= key is therefore dropped as unknown, and the default palette
+  is used with no warning.
+
+  Severity: medium. A user who follows either spec gets no custom theme and no
+  message.
+
+* Expected
+
+  Two specs name the key =tui-theme=:
+  - =specs/Design-System/Themes.md:382-385= (THM-8j): the TUI has its own
+    palette with "a TOML override file named by =tui-theme=".
+  - =specs/TUI-Color-Theme.md:17-24=: "Users can specify their preferred
+    theme through the =tui-theme= configuration setting", with the example
+    =[tui]= / =tui-theme = "path/to/my-theme.toml"=.
+
+  =specs/Configuration.md:4771-4779= lists =theme= among the TUI root keys,
+  with =[general].*= hoisted to the root. So the specs contradict each other,
+  and the code follows Configuration.md.
+
+  Proposed: pick one name. Either accept =tui-theme= (an alias of =theme=,
+  or the other way round) or change THM-8j and TUI-Color-Theme.md to =theme=
+  (and fix the =[tui]= table in the example if the key lives at the root or
+  under =[general]=).
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - =git grep -n 'tui-theme\|tui_theme' origin/agents -- crates/ specs/=
+    finds only =Themes.md:385= and =TUI-Color-Theme.md:17,23=.
+  - Inferred from source, not measured.
+
+* Related
+
+  - =issues/2026-12-10-saving-tui-settings-writes-theme-catppuccin-mocha-which-the-theme-loader-reads-as-a-missing-file-path-and-the-tui-falls-back-to-the-default-palette.org=
+    (the Settings dialog writes a name into the same =theme= key).
+  - =issues/2026-12-10-the-tuis-default-palette-is-not-the-catppuccin-mocha-that-tui-color-theme-md-and-themes-md-specify.org=
+
+* Confirmation
+
+  Not yet confirmed.
+
+  - Reproduction: put =tui-theme = "x.toml"= (a file that sets =bg=) in the
+    user config and start =ah tui=; the palette is unchanged. With
+    =theme = "x.toml"= it applies.
+
+  - Test idea: in =crates/ah-tui/tests/theme_loader.rs=, deserialize
+    =TuiConfig= from =tui-theme = "<path>"= and assert
+    =Theme::from_tui_config= applies the file (fails today).

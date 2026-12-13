@@ -14,7 +14,11 @@
 //! the agents' built-in catalogs are the capability model's records, checked
 //! where possible against the installed agent package itself (its binary is
 //! read as a file; no agent is run); the configuration goes through the real
-//! resolver and the plans through the real translator.
+//! resolver and the plans through the real translator. The upkeep test's
+//! synthetic releases are catalog records built in the test, because the
+//! check is defined for a release the records do not cover yet (the upkeep
+//! workflow meets it before a record exists); they go through the same check
+//! the recorded catalogs do, and a sibling test sweeps the recorded ones.
 //!
 //! Each test writes its full output to its own log under
 //! `target/test-logs/ah-agents-sac-m14/` and prints only that path on
@@ -27,7 +31,9 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ah_agents::agent_config::delivery::{AgentHome, DeliveryContext};
-use ah_agents::agent_config::model_tiers::{ModelTiers, TierOrigin, TierUse};
+use ah_agents::agent_config::model_tiers::{
+    ModelTiers, TierOrigin, TierUse, recorded_tier_coverage, tier_coverage,
+};
 use ah_agents::agent_config::report::{ReportLine, ReportResult};
 use ah_agents::agent_config::{
     AgentConfigInputs, AgentConfigPlan, LaunchFacts, TargetAgent, plan_for_launch,
@@ -39,8 +45,10 @@ use ah_config_types::policy_floor::{ConfigScopeTier, ScopeRef, SessionPolicy};
 use ah_config_types::sandbox_profiles::ConfigLayerView;
 use ah_domain_types::AgentSoftware;
 use ah_lib_loader::{AhLib, AssetTier};
+use ah_scenario_format::agent_question::capabilities::VersionScope;
+use ah_scenario_format::agent_question::config_facet::Basis;
 use ah_scenario_format::agent_question::config_facet::model_catalog::{
-    ModelCatalog, model_catalog,
+    CatalogModel, CatalogOffer, ModelCatalog, ModelProvider, model_catalog,
 };
 use ah_world_data::{ModelTier, PROVIDERS_DIR, load_provider_catalog};
 
@@ -997,6 +1005,212 @@ fn sac_m14_world_data_update_without_release() {
                 && refusal.detail.contains("the base copy"),
             || format!("{refusal:?}"),
         )?;
+        Ok(())
+    });
+}
+
+// ---------------------------------------------------------------------------
+// The upkeep's tier-coverage check
+// ---------------------------------------------------------------------------
+
+/// A synthetic Codex release's catalog with a workhorse and a fast model of
+/// the world data's tiers but no `strongest` one (the Codex catalogs before
+/// 0.153.1 lack `gpt-6-astra` the same way).
+const SYNTHETIC_WITHOUT_STRONGEST: &[CatalogModel] = &[
+    CatalogModel {
+        id: "gpt-6.1-sol",
+        aliases: &[],
+        effort_levels: None,
+    },
+    CatalogModel {
+        id: "gpt-6-luna",
+        aliases: &[],
+        effort_levels: None,
+    },
+];
+
+/// The same release with `gpt-6-astra` added: every tier is offered.
+const SYNTHETIC_WITH_STRONGEST: &[CatalogModel] = &[
+    CatalogModel {
+        id: "gpt-6.1-sol",
+        aliases: &[],
+        effort_levels: None,
+    },
+    CatalogModel {
+        id: "gpt-6-luna",
+        aliases: &[],
+        effort_levels: None,
+    },
+    CatalogModel {
+        id: "gpt-6-astra",
+        aliases: &[],
+        effort_levels: None,
+    },
+];
+
+/// A synthetic Antigravity CLI release offering Gemini 4 Hydrogen only under
+/// one of the world data's aliases (`gemini-4-hydrogen-medium`), so `fast`
+/// is matched by alias, as the resolver matches it.
+const SYNTHETIC_AGY: &[CatalogModel] = &[CatalogModel {
+    id: "gemini-4-hydrogen-medium",
+    aliases: &["Gemini 4 Hydrogen (Medium)"],
+    effort_levels: None,
+}];
+
+/// A synthetic catalog record of `agent` from `version`.
+fn synthetic_catalog(
+    agent: AgentSoftware,
+    version: &'static str,
+    provider: ModelProvider,
+    offer: CatalogOffer,
+) -> ModelCatalog {
+    ModelCatalog {
+        agent,
+        versions: VersionScope::From(version),
+        provider,
+        offer,
+        basis: Basis::Documented {
+            source: "a synthetic release of the SAC-M14 upkeep test",
+            date: "2026-12-10",
+        },
+    }
+}
+
+/// The milestone's verification test: a synthetic agent version whose
+/// built-in catalog lacks the world data's tier model is reported by the
+/// upkeep check, with the facet-diff line of
+/// `specs/Agent-Capability-Model.md` § Configuration Facet ("The upkeep
+/// check"); the same release with the model added, an alias match, and an
+/// OpenCode following its provider produce no line.
+#[test]
+fn sac_m14_upkeep_flags_missing_tier_model() {
+    TestLog::new("sac_m14_upkeep_flags_missing_tier_model").run(|log| {
+        let chain = Chain::new();
+        let world = chain.ah_lib();
+        let lines = |catalog: &ModelCatalog, version: &str, model: Option<&str>| -> Vec<String> {
+            tier_coverage(catalog, version, model, &world)
+                .iter()
+                .map(ToString::to_string)
+                .collect()
+        };
+
+        let lacking = synthetic_catalog(
+            AgentSoftware::Codex,
+            "0.999.0",
+            ModelProvider::Fixed("openai"),
+            CatalogOffer::Listed(SYNTHETIC_WITHOUT_STRONGEST),
+        );
+        let reported = lines(&lacking, "0.999.0", None);
+        log.line(format!("without gpt-6-astra: {reported:#?}"));
+        ensure(
+            reported
+                == [
+                    "codex 0.999.0: model tier strongest, world data: gpt-6-astra, not in the \
+                     release's catalog",
+                ],
+            || format!("the missing strongest model is one line: {reported:?}"),
+        )?;
+
+        // Negative control: the same release offering gpt-6-astra.
+        let offering = synthetic_catalog(
+            AgentSoftware::Codex,
+            "0.999.1",
+            ModelProvider::Fixed("openai"),
+            CatalogOffer::Listed(SYNTHETIC_WITH_STRONGEST),
+        );
+        let reported = lines(&offering, "0.999.1", None);
+        log.line(format!("with gpt-6-astra: {reported:#?}"));
+        ensure(reported.is_empty(), || {
+            format!("every tier is offered: {reported:?}")
+        })?;
+
+        // A world-data alias counts, as in the resolver: `fast` is offered
+        // under gemini-4-hydrogen-medium; `balanced` and `strongest` name
+        // models the release lacks, each listing the world data's models.
+        let agy = synthetic_catalog(
+            AgentSoftware::AntiGravity,
+            "9.0.0",
+            ModelProvider::Fixed("google"),
+            CatalogOffer::Listed(SYNTHETIC_AGY),
+        );
+        let reported = lines(&agy, "9.0.0", None);
+        log.line(format!("agy by alias: {reported:#?}"));
+        ensure(
+            reported
+                == [
+                    "antigravity-cli 9.0.0: model tier balanced, world data: gemini-3.5-flash, \
+                     not in the release's catalog",
+                    "antigravity-cli 9.0.0: model tier strongest, world data: gemini-2.5-pro, \
+                     not in the release's catalog",
+                ],
+            || format!("fast is offered by alias, the others are not: {reported:?}"),
+        )?;
+
+        // The tier's preference list is named whole when none is offered.
+        let overlay = with_tier_models(
+            &shipped_catalog("openai"),
+            "strongest",
+            &["gpt-6-astra", "gpt-6.1-terra"],
+        );
+        write_catalog(&chain.overlay, "openai", &overlay);
+        let reported = lines(&lacking, "0.999.0", None);
+        log.line(format!(
+            "two strongest models in the overlay: {reported:#?}"
+        ));
+        ensure(
+            reported
+                == [
+                    "codex 0.999.0: model tier strongest, world data: gpt-6-astra, gpt-6.1-terra, \
+                     not in the release's catalog",
+                ],
+            || format!("the overlay's tier models are named: {reported:?}"),
+        )?;
+
+        // OpenCode follows its provider: it offers every model of it, so it
+        // lacks nothing; with no provider it is not checked, and says so.
+        let opencode =
+            model_catalog(AgentSoftware::Opencode, Some("1.19.5")).ok_or("OpenCode's record")?;
+        let reported = lines(opencode, "1.19.5", Some("anthropic/claude-sonnet-5-5"));
+        log.line(format!("opencode with anthropic: {reported:#?}"));
+        ensure(reported.is_empty(), || {
+            format!("OpenCode offers its provider's models: {reported:?}")
+        })?;
+        let reported = lines(opencode, "1.19.5", None);
+        log.line(format!("opencode with no provider: {reported:#?}"));
+        ensure(
+            reported.len() == 1
+                && reported[0].starts_with("opencode 1.19.5: model tiers not checked: ")
+                && reported[0].contains("names no model"),
+            || format!("an OpenCode with no provider is unchecked: {reported:?}"),
+        )?;
+        Ok(())
+    });
+}
+
+/// The upkeep workflow's sweep: every recorded built-in catalog against the
+/// world data embedded in this build. The expected lines are the current
+/// findings (each one names a release that falls back to the session's model
+/// for a tier); a change to the records or to the world data that adds,
+/// removes or rewords one fails here and names it, which is the upkeep
+/// signal of ACM-AREQ1.
+#[test]
+fn sac_m14_upkeep_tier_coverage_of_recorded_catalogs() {
+    TestLog::new("sac_m14_upkeep_tier_coverage_of_recorded_catalogs").run(|log| {
+        let reported: Vec<String> =
+            recorded_tier_coverage(&AhLib::embedded()).iter().map(ToString::to_string).collect();
+        log.line(format!("{reported:#?}"));
+        let expected = [
+            "codex 0.144.0: model tier strongest, world data: gpt-6-astra, not in the release's catalog",
+            "codex 0.150.0: model tier strongest, world data: gpt-6-astra, not in the release's catalog",
+            "antigravity-cli 1.5.5: model tier fast, world data: gemini-4-hydrogen, gemini-3.1-flash-lite, not in the release's catalog",
+            "antigravity-cli 1.5.5: model tier balanced, world data: gemini-3.5-flash, not in the release's catalog",
+            "antigravity-cli 1.5.5: model tier strongest, world data: gemini-2.5-pro, not in the release's catalog",
+            "antigravity-cli 1.5.18: model tier balanced, world data: gemini-3.5-flash, not in the release's catalog",
+            "antigravity-cli 1.5.18: model tier strongest, world data: gemini-2.5-pro, not in the release's catalog",
+        ];
+        ensure(reported == expected, || {
+            format!("the sweep's lines changed:\n  got      {reported:#?}\n  expected {expected:#?}")
+        })?;
         Ok(())
     });
 }

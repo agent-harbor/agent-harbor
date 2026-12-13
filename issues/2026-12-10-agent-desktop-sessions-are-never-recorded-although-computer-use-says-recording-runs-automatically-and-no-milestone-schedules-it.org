@@ -1,0 +1,71 @@
+#+TITLE: Agent desktop sessions are never recorded, although Computer-Use.md says recording runs automatically while an agent session is active, and no milestone schedules it
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f
+  :area: crates/ah-cli/src/use_cmd/desktop/lifecycle.rs (=DesktopSessionLifecycle=), crates/ah-cli/src/use_cmd/desktop/substrate_session.rs (=AgentOwnedDesktop=), crates/ah-cli/src/agent/start.rs (the =--with-desktop= branch), milestones/Computer-Use/Computer-Use.milestones.org
+  :spec: specs/Computer-Use/Computer-Use.md § Session Recording; § Goals ("Session recording and remote access")
+  :kind: gap
+  :severity: low
+  :source: audit-ah-sac, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  Recording exists only as explicit verbs: =ah desktop record --duration=, =record-start= and
+  =record-stop= (=capture.rs=; =wf-recorder= on native Linux, =screencapture= on macOS, the
+  GuiAssert recorder on the Linux default). Nothing starts a recording for an agent's desktop:
+
+  - =ah agent start --with-desktop= creates the session (=DesktopSessionLifecycle::new_agent_owned=),
+    then adds the session's environment, the desktop MCP server and, with =--use-desktop-skill=,
+    the skill file to the launch. That is the whole desktop branch.
+  - Neither =DesktopSessionLifecycle= (native) nor =AgentOwnedDesktop= (GuiAssert) starts or
+    stops a recorder, and neither does the lifecycle host of =ah desktop session new=.
+
+  No milestone schedules automatic recording: M2.e (Linux screenshot and recording) delivers the
+  on-demand verbs, M3.d the macOS ones, and searching
+  =Computer-Use.milestones.org= and =2026-10-20-GuiAssert-Desktop-Substrate.milestones.org= for
+  "automatic", "session recording" and "archiv" finds no item for it.
+
+* Expected
+
+  Computer-Use.md § Session Recording: "Agent Harbor records video of agent desktop sessions for
+  long-term archival and debugging. Recording runs automatically when an agent session is
+  active." § Goals: "Session recording and remote access: Record video of agent desktop
+  sessions for archival".
+
+  Not specified further (where recordings go, how long they are kept, whether a session can opt
+  out, what the session's =artifactsDir= holds). Proposed: an agent-owned desktop session
+  records from start to end into its =artifactsDir=, with the retention and opt-out written down
+  in the spec, or the section is marked planned and given a milestone.
+
+* Evidence
+
+  Found by reading code at 3ea0520f; nothing was run.
+
+  At agents 3ea0520f, inferred from reading; nothing was run:
+  - =specs/Computer-Use/Computer-Use.md=: lines 27, 981-1003.
+  - =crates/ah-cli/src/agent/start.rs=: lines 10208-10226 (session created), 11037-11086 (the
+    desktop branch: environment, MCP config, skill).
+  - =crates/ah-cli/src/use_cmd/desktop/lifecycle.rs=: lines 66-147 (creation), 266-285 (=Drop=);
+    no recorder.
+  - =crates/ah-cli/src/use_cmd/desktop/substrate_session.rs=: lines 672-720
+    (=AgentOwnedDesktop::start=); no recorder.
+  - =milestones/Computer-Use/Computer-Use.milestones.org= (object store): M2.e (line 1461), M3.d
+    (line 3864); no automatic-recording deliverable.
+
+* Related
+
+  - =issues/2026-12-10-computer-use-makes-rustdesk-the-webui-intervention-path-and-novnc-a-diagnostic-while-interactive-login-requests-serves-logins-through-novnc.org=:
+    the other half of the "Session recording and remote access" goal.
+
+* Confirmation
+
+  Not yet confirmed. A Linux test with a stand-in agent (as GA5a's real-agent =--with-desktop=
+  test does): run =ah agent start --with-desktop= with an agent that sleeps a few seconds and
+  exits, then look in the session's =artifactsDir= and the recorder list (=ah desktop
+  record-stop= finds nothing to stop; no =wf-recorder= or GuiAssert recording was started).
+  Expected per the spec: one finalized recording covering the agent's run. Negative control: an
+  explicit =ah desktop record --duration 2= in the same session produces a recording.

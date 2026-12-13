@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
 import tempfile
 import threading
@@ -33,11 +34,13 @@ import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 
 from agent_harbor import (
     CONTRACT_ERROR_CODES,
     BudgetExhausted,
+    FeedbackSessionRequired,
     LoopStateConflict,
     OperationNotSucceeded,
     OperationRejected,
@@ -89,6 +92,7 @@ class FakeSdkHandler(BaseHTTPRequestHandler):
     # runs before the handler consumes the stream. What a wire-name test asserts
     # on is the body, so the sub-session route keeps its own copies.
     sub_session_bodies: list[dict[str, object]] = []
+    feedback_bodies: list[dict[str, object]] = []
 
     def do_GET(self) -> None:
         self._record()
@@ -188,6 +192,10 @@ class FakeSdkHandler(BaseHTTPRequestHandler):
                 return
             self._json({"id": "session-1", "role": body["role"], "status": "running"})
             return
+        if self.path == "/api/v1/tasks/task-1/feedback":
+            self.feedback_bodies.append(self._read_json())
+            self._json({"id": "fb-1", "taskId": "task-1", "status": "pending"}, status=201)
+            return
         if self.path == "/api/v1/tasks/task-1/milestones/append":
             self._json({"appended": True, "milestoneId": self._read_json()["milestoneId"]})
             return
@@ -252,6 +260,7 @@ class TaskOrchestrationSDKTests(SdkTestCase):
         FakeSdkHandler.memory = {}
         FakeSdkHandler.requests = []
         FakeSdkHandler.sub_session_bodies = []
+        FakeSdkHandler.feedback_bodies = []
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), FakeSdkHandler)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
@@ -295,6 +304,44 @@ class TaskOrchestrationSDKTests(SdkTestCase):
                 for request in FakeSdkHandler.requests
             )
         )
+
+    def test_a_feedback_request_names_the_session_the_sdk_runs_in(self) -> None:
+        with mock.patch.dict(os.environ, {"AH_SESSION_ID": "ses-from-env"}):
+            from_env = TaskOrchestrationSDK(base_url=self.base_url, token="token", task_id="task-1")
+        from_env.feedback.queue({"type": "question", "question": "Ship it?"})
+        # A session the request names itself wins over the environment's.
+        from_env.feedback.ask({"type": "question", "question": "Now?", "sessionId": "ses-own"})
+        from_argument = TaskOrchestrationSDK(
+            base_url=self.base_url, token="token", task_id="task-1", session_id="ses-arg"
+        )
+        from_argument.feedback.queue({"type": "question", "question": "Later?"})
+
+        self.log(json.dumps(FakeSdkHandler.feedback_bodies, indent=2))
+        self.assertEqual(
+            FakeSdkHandler.feedback_bodies,
+            [
+                {"type": "question", "question": "Ship it?", "sessionId": "ses-from-env"},
+                {"type": "question", "question": "Now?", "sessionId": "ses-own"},
+                {"type": "question", "question": "Later?", "sessionId": "ses-arg"},
+            ],
+        )
+
+    def test_a_feedback_request_with_no_session_is_refused_before_the_server_is_called(
+        self,
+    ) -> None:
+        # Blank is no session: a variable a launcher left empty must not be
+        # sent as one.
+        with mock.patch.dict(os.environ, {"AH_SESSION_ID": "  "}):
+            sdk = TaskOrchestrationSDK(base_url=self.base_url, token="token", task_id="task-1")
+
+        with self.assertRaisesRegex(FeedbackSessionRequired, "sessionId"):
+            sdk.feedback.queue({"type": "question", "question": "Ship it?"})
+        with self.assertRaises(FeedbackSessionRequired):
+            sdk.feedback.ask({"type": "question", "question": "Ship it?", "sessionId": ""})
+
+        self.log(json.dumps(FakeSdkHandler.requests, indent=2))
+        self.assertEqual(FakeSdkHandler.requests, [])
+        self.assertEqual(FakeSdkHandler.feedback_bodies, [])
 
     def test_typed_errors(self) -> None:
         sdk = TaskOrchestrationSDK(base_url=self.base_url, token="token", task_id="task-1")

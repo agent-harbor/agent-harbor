@@ -871,7 +871,10 @@ fn rendered_text(vm: &AgentSessionViewModel, width: u16, height: u16) -> String 
 fn test_every_card_is_reachable_by_page_up_in_a_short_terminal() {
     const WIDTH: u16 = 100;
     const HEIGHT: u16 = 30;
-    let events = create_scrollable_timeline(12);
+    // Enough cards that they overflow the screen however short each card is
+    // drawn (a band at rest is one row and a separator).
+    const STEPS: usize = 38;
+    let events = create_scrollable_timeline(STEPS + 2);
     let mut vm = vm_with_events("short-terminal", events, usize::from(HEIGHT) - 4);
     // As the session viewer shows a recording (no task entry), so the keys
     // go to the timeline rather than to the task entry's text area.
@@ -880,10 +883,10 @@ fn test_every_card_is_reachable_by_page_up_in_a_short_terminal() {
     let first_card = "Fix the authentication bug";
     // The last card of the timeline area: the newest row, `cargo test`, is
     // the hero card, which is drawn in its own area below the timeline.
-    let newest_card = "Analyzing step 10 of the fix";
+    let newest_card = format!("Analyzing step {STEPS} of the fix");
     let mut screen = rendered_text(&vm, WIDTH, HEIGHT);
     assert!(
-        screen.contains(newest_card),
+        screen.contains(&newest_card),
         "the newest card is in view:\n{screen}"
     );
     assert!(
@@ -895,7 +898,7 @@ fn test_every_card_is_reachable_by_page_up_in_a_short_terminal() {
     let mut presses = 0;
     while !screen.contains(first_card) {
         assert!(
-            presses < 12,
+            presses < STEPS,
             "the first card never came into view:\n{screen}"
         );
         let before = screen.clone();
@@ -908,35 +911,35 @@ fn test_every_card_is_reachable_by_page_up_in_a_short_terminal() {
         );
     }
     assert!(
-        !screen.contains(newest_card),
+        !screen.contains(&newest_card),
         "scrolled to the top, the newest card is out of view:\n{screen}"
     );
 
     // Every step card was on one of the screens on the way: walk back down.
     let mut seen: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
     let collect = |screen: &str, seen: &mut std::collections::BTreeSet<usize>| {
-        for step in 1..=10 {
+        for step in 1..=STEPS {
             if screen.contains(&format!("Analyzing step {step} of the fix")) {
                 seen.insert(step);
             }
         }
     };
     collect(&screen, &mut seen);
-    for _ in 0..12 {
+    for _ in 0..STEPS {
         vm.handle_key_with_minor_modes(key(KeyCode::PageDown));
         screen = rendered_text(&vm, WIDTH, HEIGHT);
         collect(&screen, &mut seen);
     }
     assert_eq!(
         seen.len(),
-        10,
+        STEPS,
         "every card was shown by some scroll step: {seen:?}"
     );
 
     vm.handle_key_with_minor_modes(key(KeyCode::End));
     screen = rendered_text(&vm, WIDTH, HEIGHT);
     assert!(
-        screen.contains(newest_card),
+        screen.contains(&newest_card),
         "End shows the newest card:\n{screen}"
     );
 }

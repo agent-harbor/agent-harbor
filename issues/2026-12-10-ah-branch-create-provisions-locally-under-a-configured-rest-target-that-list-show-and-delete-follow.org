@@ -1,0 +1,74 @@
+#+TITLE: ah branch create provisions locally under a configured REST target, while list, show and delete go to that server
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/rest_branch_cmd.rs= (=RestBranchCreateArgs::run=, =targets_local_ledger=)
+  :spec: =specs/CLI/snapshot.md= § ah branch, lines 46-49 and 222-227 @0abed1535a
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =RestBranchCreateArgs::run= (=crates/ah-cli/src/rest_branch_cmd.rs:1340=@0abed1535a)
+  sends the request to the server only when =self.rest.remote_server.is_some()=
+  (or with =--executor=). It runs locally for =--server=, =--api-base-url=
+  / =AH_API_BASE_URL=, =AH_REMOTE_SERVER=, =AH_REST_BASE_URL=, a
+  configured =remote-server= and a configured network =service_base_url=
+  (the sources =configured_base_url=, =crates/ah-cli/src/rest_cli.rs:797-805=,
+  reads). =remote_server= is a plain clap option with no =env= binding
+  (=rest_cli.rs:69-70=), and nothing fills it from the environment or
+  configuration before =run=.
+
+  =list=, =show= and =delete= use =targets_local_ledger= (:319). It goes
+  remote for every target that =resolve_target_endpoint=
+  (=crates/ah-cli/src/rest_cli.rs:773-805=) resolves, and it says it is
+  "deliberately *wider* than =create='s =--remote-server=-only check".
+
+  With =AH_REMOTE_SERVER= set or a =remote-server= configured,
+  =ah branch create= therefore provisions a local branch. Then
+  =ah branch list= queries the server and does not show it, and
+  =ah branch delete <id>= / =show <id>= go to the server and fail. The
+  branch can be reached only by unsetting the target. =exec= and =enter=
+  are local only, as specified.
+
+* Expected
+
+  =specs/CLI/snapshot.md:222-227=@0abed1535a: "=list= / =show= / =delete=
+  route local-vs-remote exactly as =create= does. With a REST target
+  (=--remote-server=, =--api-base-url=, =AH_REMOTE_SERVER=,
+  =AH_REST_BASE_URL=, or a configured =remote-server=) they address that
+  server's =/api/v1/branches= endpoints." This contradicts the code's
+  =create= rule, and it also contradicts the spec's own introduction
+  (:46-49): "when =--remote-server= is given, against a server's
+  =/api/v1/branches= endpoints". One routing rule should apply to all four
+  verbs, and both spec passages should state it.
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Inferred from code reading: compare =rest_branch_cmd.rs:1340= with
+  =:319-324= and its doc comment at =:305-318=.
+
+* Related
+
+  - =issues/2026-11-20-ah-snapshot-create-has-no-local-form.org= (resolved;
+    it cites the same routing passages).
+  - Sibling draft from the same audit:
+    =2026-12-10-ah-snapshot-answers-from-the-local-store-when-the-server-is-named-by-server-or-ah-remote-server.org=
+    (the same local-vs-remote target split, for =ah snapshot=).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  =AH_REMOTE_SERVER=http://127.0.0.1:1 ah branch create --fs-snapshots git --json=
+  succeeds locally. Then =AH_REMOTE_SERVER=http://127.0.0.1:1 ah branch list=
+  fails to connect, or lists the server's branches, without the new
+  branch. A CLI test can assert that =create= and =list= pick the same
+  target for each target source.

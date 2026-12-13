@@ -1,0 +1,91 @@
+#+TITLE: Active-Proxy.md names the notifications bootstrap as the only turn the proxy answers itself, and the journal-feed and seed turns it also answers are recorded without provider_original or the ledger schema
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/Active-Proxy.md, crates/llm-api-proxy/src/monitor_bootstrap.rs, crates/llm-api-proxy/src/manager_feed.rs, crates/llm-api-proxy/src/manager_seed.rs
+  :kind: contradiction
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Active-Proxy.md vs llm-api-proxy synthesized-turn ledger
+  :END:
+
+* Observed
+
+  =specs/Active-Proxy.md= § "Audit and observability" → "Synthesized turns"
+  (lines 1165-1172 @0abed1535a):
+
+  #+begin_quote
+  A turn the proxy answers itself has no provider-original item, and its audit
+  record says so rather than leaving the field absent. The one such turn today is
+  the first-response `ah agent notifications` bootstrap [...]
+  It is recorded **before** delivery, in an append-only JSONL ledger, as an
+  `agent-harbor.synthesized-turn.v1` record carrying:
+  - `origin: agent_harbor_synthesized` and `provider_original: null`;
+  #+end_quote
+
+  The same spec then describes other turns the proxy answers itself:
+  § "Journal-feed turns" (lines 1193-1196: "the proxy answers that turn itself
+  with one fixed reply, without calling the provider"; record described at
+  lines 1266-1271) and its seed script (lines 1286-1332: scripted steps, the
+  hand-off and the failure turn, recorded as =manager_seed_turn=,
+  =manager_seed_handoff=, =manager_seed_failed=). The code also answers a
+  monitor re-arm turn: =crates/llm-api-proxy/src/monitor_bootstrap.rs=,
+  =LEDGER_KIND_REARM= = ="monitor_rearm"= (line 150), recorded by
+  =turn_record= like the bootstrap.
+
+  The bootstrap and re-arm records follow the rule:
+  =monitor_bootstrap.rs=, =turn_record= (lines 711-731) writes
+  ="schema": "agent-harbor.synthesized-turn.v1"= and
+  ="provider_original": null=.
+
+  The journal-feed and seed records do not: =crates/llm-api-proxy/src/manager_feed.rs=,
+  =FeedStage::record_answer= (lines 572-580) writes =kind=, =origin=,
+  =reply=, =conversation=, =blocks=, =cached_blocks=, =warm=, =at_ms= and no
+  =schema= or =provider_original=; =crates/llm-api-proxy/src/manager_seed.rs=,
+  =ledger_record= (lines 636-662) likewise. Both are appended to the same
+  =synthesized-turns.jsonl= that holds the schema-bearing records, so a
+  reader that selects records by =schema= or reads =provider_original= to
+  tell provider output from Agent Harbor's misses exactly the turns that
+  stand as assistant turns in upstream requests (§ "Journal-feed turns":
+  "It is the one place where Agent Harbor bytes stand as an assistant turn in
+  an upstream request, and the ledger is how the request audit tells them
+  from the model's own").
+
+* Expected
+
+  § "Synthesized turns": every turn the proxy answers itself has an audit
+  record that says it has no provider-original item, "rather than leaving the
+  field absent"; and the section's list of such turns matches the spec's own
+  later sections.
+
+* Evidence
+
+  Inferred from reading at 0abed1535a; nothing was run. Read the spec
+  sections above and the three ledger writers named. The spec text and the
+  three files are unchanged at =origin/agents= =e7c6710207=.
+
+* Suggested direction
+
+  Either write =schema= and =provider_original: null= in the feed and seed
+  records (cheap, and makes the ledger uniform), or narrow § "Synthesized
+  turns" to the bootstrap and re-arm and say which fields the feed and seed
+  records carry instead. In both cases drop "The one such turn today".
+
+* Related
+
+  =specs/Agent-Notification-Channel.md= (bootstrap and re-arm),
+  =specs/Manager-Agent.md= (FM-AREQ32, FM-AREQ36). No open issue found
+  (searched =issues/= for =synthesized turn=, =provider_original=,
+  =one such turn=).
+
+* Confirmation
+
+  Not yet confirmed. Test idea: in =crates/llm-api-proxy/src/manager_feed.rs='s
+  tests (beside the one at line ~1644 that already reads the ledger and
+  asserts =origin=), assert that the answered feed turn's record has
+  ="schema": "agent-harbor.synthesized-turn.v1"= and a =provider_original=
+  key whose value is =null=; the same in =manager_seed_tests.rs= for a
+  =manager_seed_turn= record. Both fail today (keys absent). Exact
+  comparison; platform-independent.

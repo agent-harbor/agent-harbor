@@ -165,6 +165,7 @@ async fn main() -> anyhow::Result<()> {
         live_mark_event_rx,
         shared_view_banner: None,
         has_native_view: true,
+        recorded_replay: None,
     };
 
     ah_tui::agent_session_loop::run_session_viewer(deps).await

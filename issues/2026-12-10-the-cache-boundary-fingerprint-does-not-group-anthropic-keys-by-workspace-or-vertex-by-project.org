@@ -1,10 +1,13 @@
 #+TITLE: The cache-boundary fingerprint does not group Anthropic API keys by workspace or Vertex by project, so switching keys is charged as a cold reset
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: provisional
   :recorded: 2026-12-10
-  :observed_in: agent-harbor agents 0abed1535a29 (read, not run)
-  :area: =specs/3rd-Party-Agents/Prompt-Caching.md= ("What the audit settles for =upstream_account_fingerprint="); =AccountCredential= resolution in =crates/llm-api-proxy/src/account_cache.rs=; =SessionAccountAffinity= in =crates/ah-domain-types/src/session_account.rs=
+  :observed_in: agent-harbor agents @ 0abed1535a29 (spec-vs-implementation audit, code reading; not run)
+  :area: =specs/3rd-Party-Agents/Prompt-Caching.md= ("What the audit settles for =upstream_account_fingerprint="); =ResolvedCredential::resolve= in =crates/llm-api-proxy/src/account_cache.rs=; =SessionAccountAffinity= in =crates/ah-domain-types/src/session_account.rs=
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-3p-c, spec-vs-implementation audit, 2026-12-10
   :END:
 
 * Observed
@@ -15,12 +18,16 @@
   *project*", and the probe protocol adds that when two accounts share a
   cache "=upstream_account_fingerprint= must group them".
 
-  The proxy's fingerprint (=account_cache.rs=, the request-credential
-  resolution) is, in order: =chatgpt-account-id=, else the
-  =openai-organization= header, else the launcher's account label, else a
-  hash of the =Authorization= / =x-api-key= value itself. Nothing reads
+  The proxy's fingerprint (=ResolvedCredential::resolve= in
+  =account_cache.rs=) is, in order: the active rewrite profile's configured
+  =upstream_account_fingerprint= (an =--account-credential= profile,
+  documented as the organization / workspace ID); else =chatgpt-account-id=,
+  else the =openai-organization= header, else the launcher's account label,
+  else a hash of the =Authorization= / =x-api-key= value. Workspace grouping
+  therefore exists only when someone writes it into a profile; nothing
+  derives it from the key. Nothing reads
   =anthropic-workspace-id= or derives a Vertex project (=grep -rn
-  anthropic-workspace-id crates/= finds nothing). So two Anthropic API keys
+  anthropic-workspace-id crates/= finds nothing). So, with no rewrite profile active, two Anthropic API keys
   of one workspace, or two OpenAI keys whose organization is implicit, get
   different fingerprints, and =AccountCacheTracker= records the switch as
   =cross_account_cache_cold_reset= although the provider serves the cache
@@ -42,11 +49,10 @@
 
 * Evidence
 
+  Inferred from reading at 0abed1535a29 (re-checked at 70a2eb2caeb7); nothing was run.
+
   - =grep -n 'group by \*\*workspace' specs/3rd-Party-Agents/Prompt-Caching.md=
   - =grep -n -B12 -A30 'chatgpt-account-id' crates/llm-api-proxy/src/account_cache.rs=
-  - Test idea: in the =account_cache.rs= tests, resolve two credentials with
-    different =x-api-key= values configured as one workspace and feed
-    =AccountCacheTracker= A then B; the spec expects no cold reset.
 
   Severity: medium (false cold-reset charges skew the cost and affinity
   decisions the audit exists for).
@@ -54,4 +60,12 @@
 * Related
 
   - =milestones/2026-10-15-Repository-Account-Routing-and-Session-Affinity.milestones.org= (RAR).
-  - Audit ledger =Measurements/2026-12-10-spec-impl-audit-ah-3p-c.md= (area 3p-c).
+  - Audit ledger =docs/audits/2026-12-10-spec-impl-audit-ah-3p-c.md= (area 3p-c).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test idea: in the =account_cache.rs= tests, resolve two request credentials (no active profile) with
+  different =x-api-key= values belonging to one Anthropic workspace, and feed
+  =AccountCacheTracker= A then B; the spec expects no cold reset.

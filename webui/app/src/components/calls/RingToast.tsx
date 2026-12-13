@@ -35,6 +35,7 @@ import type { LaterChoice, RingsVM, ShownRing } from '~/lib/voice/calls/rings';
 import { stillRinging } from '~/lib/voice/calls/rings';
 import { createKeyPressGuard } from '~/lib/voice/calls/keys';
 import { IncomingCall } from './IncomingCall';
+import { LargeRingBanner } from './large-screen/LargeRingBanner';
 
 export const LATER_CHOICES: { choice: LaterChoice; label: string }[] = [
   { choice: '15m', label: 'In 15 minutes' },
@@ -52,6 +53,13 @@ export interface RingToastProps {
   document?: Document | undefined;
   /** The clock of the key-press guard, in milliseconds; tests pass their own. */
   now?: (() => number) | undefined;
+  /**
+   * Large-screen mode (WCALL-AREQ9): a ring is a banner across the top, never a
+   * toast, and never moves the focus.
+   */
+  largeScreen?: (() => boolean) | undefined;
+  /** In large-screen mode, the call is on the screen and shows the ring in its own flow. */
+  inCall?: (() => boolean) | undefined;
 }
 
 /** A field that takes typing: the ring never takes the focus from one. */
@@ -127,7 +135,8 @@ export function RingToast(props: RingToastProps) {
         `${item.ring.kind === 'urgent_call' ? 'Urgent call' : 'Call request'}: ${item.ring.title}`,
       );
       queueMicrotask(() => {
-        if (!isTextField(doc().activeElement)) {
+        // In large-screen mode a ring never moves the focus (WCALL-AREQ9).
+        if (!props.largeScreen?.() && !isTextField(doc().activeElement)) {
           const answer = answerButtons
             .get(id)
             ?.querySelector<HTMLButtonElement>('button:not([disabled])');
@@ -195,7 +204,7 @@ export function RingToast(props: RingToastProps) {
       <div class="sr-only" aria-live="assertive" data-testid="call-ring-announcement">
         {announcement()}
       </div>
-      <Show when={props.vm.shown().length > 0}>
+      <Show when={props.vm.shown().length > 0 && !props.largeScreen?.()}>
         <div
           class="pointer-events-none fixed right-4 z-50 flex w-[360px] max-w-[calc(100vw-2rem)] flex-col gap-2"
           style={{ top: 'calc(max(var(--window-titlebar-height, 0px), 2.75rem) + 0.5rem)' }}
@@ -259,6 +268,25 @@ export function RingToast(props: RingToastProps) {
                 </Show>
               );
             }}
+          </For>
+        </div>
+      </Show>
+      <Show when={props.largeScreen?.() && !props.inCall?.() && ringingItems().length > 0}>
+        <div
+          class="fixed inset-x-[5vw] top-[5vh] z-[70] flex flex-col gap-[1vw]"
+          data-display="large"
+          data-testid="large-ring-banners"
+        >
+          <For each={ringingItems()}>
+            {item => (
+              <LargeRingBanner
+                kind={item.ring.kind === 'urgent_call' ? 'urgent' : 'call_request'}
+                title={item.ring.title}
+                whyNow={item.ring.whyNow}
+                answer={() => answerFromHere(item.ring.ringId)}
+                decline={() => void props.vm.decline(item.ring.ringId)}
+              />
+            )}
           </For>
         </div>
       </Show>

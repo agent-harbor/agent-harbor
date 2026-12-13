@@ -15,6 +15,9 @@
 //! when `LD_PRELOAD`/`DYLD_INSERT_LIBRARIES` cannot interpose `connect(2)`.
 //! Configured provider hosts are intercepted; other CONNECT targets are carried
 //! as opaque TCP tunnels so enabling capture does not break unrelated traffic.
+//! A route may name a port ([`route_key`]), and the listener also serves a
+//! plain-HTTP/1.1 request, for an endpoint of a launch's own that serves plain
+//! HTTP; a plain request that no plain-HTTP route takes is relayed unread.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -61,7 +64,6 @@ use tokio_tungstenite::{
 use tokio_util::task::TaskTracker;
 
 use ah_account_limits::UsageEndpoint;
-use ah_config_types::secret_shielding::SecretShieldMode;
 use ah_domain_types::monitor_bootstrap::SYNTHETIC_TOOL_USE_ID_PREFIX;
 
 use crate::account_cache::{
@@ -786,7 +788,83 @@ pub(crate) fn decide_connect(
     target: &str,
     policy: ConnectPolicy,
 ) -> Result<ConnectDecision> {
-    decide_connect_with(|host| routes.contains_key(host), target, policy)
+    let port = authority_host_and_port(target).1;
+    decide_connect_with(
+        |host| lookup_route(routes, host, port).is_some(),
+        target,
+        policy,
+    )
+}
+
+/// The key a route is stored under: its host, lower-cased and without a
+/// trailing dot, and the port when the route names one (`127.0.0.1:8080`,
+/// `[::1]:9000`).
+///
+/// A launch with an endpoint of its own is captured with that endpoint as
+/// its upstream, and where the agent is redirected at the network its route
+/// covers the endpoint's host and port (specs/LLM-Request-Capture.md § "When
+/// capture runs: the default and the opt-outs", HL24). Keying such a route by
+/// host and port leaves the host's other ports, and a route for the host
+/// alone, as they were.
+pub fn route_key(host_or_authority: &str) -> String {
+    match authority_host_and_port(host_or_authority) {
+        (host, Some(port)) => host_and_port_key(&host, port),
+        (host, None) => host,
+    }
+}
+
+fn host_and_port_key(host: &str, port: u16) -> String {
+    if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+/// Split a `Host` value, a `CONNECT` target or a route's host into the host,
+/// lower-cased and without a trailing dot, and the port when one is named.
+/// An IPv6 literal with a port is bracketed (`[::1]:9000`, RFC 3986 §3.2.2).
+pub(crate) fn authority_host_and_port(authority: &str) -> (String, Option<u16>) {
+    let authority = authority.trim();
+    let normalize = |host: &str| host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if let Some((host, tail)) = authority.strip_prefix('[').and_then(|rest| rest.split_once(']')) {
+        let port = tail.strip_prefix(':').and_then(|port| port.parse().ok());
+        return (normalize(host), port);
+    }
+    match authority.rsplit_once(':') {
+        Some((host, port)) if !host.contains(':') => match port.parse() {
+            Ok(port) => (normalize(host), Some(port)),
+            Err(_) => (normalize(authority), None),
+        },
+        _ => (normalize(authority), None),
+    }
+}
+
+/// The route for a request to `host` (as [`authority_host_and_port`] gives
+/// it) on `port`: the route keyed by that host and port, else the one keyed
+/// by the host alone.
+pub(crate) fn lookup_route<'r>(
+    routes: &'r HashMap<String, MitmRoute>,
+    host: &str,
+    port: Option<u16>,
+) -> Option<&'r MitmRoute> {
+    port.and_then(|port| routes.get(&host_and_port_key(host, port)))
+        .or_else(|| routes.get(host))
+}
+
+/// Whether any route names `host`, on any port. A connection redirected by
+/// its destination address carries no port in its TLS SNI, so it is
+/// intercepted when its host has a route and the request inside is routed by
+/// its `Host`.
+fn route_host_is_routed(routes: &HashMap<String, MitmRoute>, host: &str) -> bool {
+    routes.keys().any(|key| authority_host_and_port(key).0 == host)
+}
+
+/// Whether `route` forwards to a plain-HTTP upstream. Only such a route takes
+/// a plain-HTTP request; a provider's production route (HTTPS) does not, so a
+/// plain request is never upgraded to a provider.
+fn route_upstream_is_plain_http(route: &MitmRoute) -> bool {
+    reqwest::Url::parse(&route.upstream_base_url).is_ok_and(|url| url.scheme() == "http")
 }
 
 /// [`decide_connect`] for a listener whose routed hosts are not a
@@ -852,8 +930,15 @@ impl MitmInterceptor {
             bail!("raw TLS MITM requires at least one route");
         }
 
-        let subject_names =
-            config.routes.keys().map(|host| normalize_host(host)).collect::<Vec<_>>();
+        // One name per host: a route with a port and the host's own route
+        // share a certificate name.
+        let mut subject_names = config
+            .routes
+            .keys()
+            .map(|host| authority_host_and_port(host).0)
+            .collect::<Vec<_>>();
+        subject_names.sort();
+        subject_names.dedup();
         let tls_config =
             single_ca_server_config(ca_cert_pem, ca_key_pem, &subject_names, config.enable_http2)?;
 
@@ -867,6 +952,8 @@ impl MitmInterceptor {
         let plaintext_recorder = match config.plaintext_artifacts.as_ref() {
             Some(resolved) => Some(Arc::new(PlaintextRecorder::new(
                 resolved.dir().to_path_buf(),
+                resolved.max_bytes(),
+                resolved.removes_recorded_exchanges(),
             )?)),
             None => None,
         };
@@ -878,7 +965,7 @@ impl MitmInterceptor {
                     config
                         .routes
                         .into_iter()
-                        .map(|(host, route)| (normalize_host(&host), route))
+                        .map(|(host, route)| (route_key(&host), route))
                         .collect(),
                 ),
                 http_client,
@@ -947,8 +1034,15 @@ impl MitmInterceptor {
             bail!("raw TLS MITM requires at least one route");
         }
 
-        let subject_names =
-            config.routes.keys().map(|host| normalize_host(host)).collect::<Vec<_>>();
+        // One name per host: a route with a port and the host's own route
+        // share a certificate name.
+        let mut subject_names = config
+            .routes
+            .keys()
+            .map(|host| authority_host_and_port(host).0)
+            .collect::<Vec<_>>();
+        subject_names.sort();
+        subject_names.dedup();
         let tls_config = multi_ca_server_config(&subject_names, cas, config.enable_http2)?;
 
         let http_client = build_upstream_client(config.upstream_ca_cert_path.as_deref())?;
@@ -956,6 +1050,8 @@ impl MitmInterceptor {
         let plaintext_recorder = match config.plaintext_artifacts.as_ref() {
             Some(resolved) => Some(Arc::new(PlaintextRecorder::new(
                 resolved.dir().to_path_buf(),
+                resolved.max_bytes(),
+                resolved.removes_recorded_exchanges(),
             )?)),
             None => None,
         };
@@ -967,7 +1063,7 @@ impl MitmInterceptor {
                     config
                         .routes
                         .into_iter()
-                        .map(|(host, route)| (normalize_host(&host), route))
+                        .map(|(host, route)| (route_key(&host), route))
                         .collect(),
                 ),
                 http_client,
@@ -1398,10 +1494,14 @@ async fn handle_tcp_mitm_connection(
     if prefix[..read].starts_with(CONNECT_PREFIX) {
         return handle_connect_proxy_connection(stream, acceptor, context).await;
     }
+    // A TLS record starts with 0x16; an HTTP request line with its method.
+    if prefix[..read].first().is_some_and(u8::is_ascii_alphabetic) {
+        return handle_plain_http_connection(stream, context, deadline).await;
+    }
 
     if let Some(sni) = peek_client_hello_sni(&stream, deadline).await? {
         let host = normalize_host(&sni);
-        if !context.routes.contains_key(&host) {
+        if !route_host_is_routed(&context.routes, &host) {
             if let Some(guard) = &context.collection_mode {
                 guard.refuse_connect(&host);
                 return Ok(());
@@ -1413,15 +1513,89 @@ async fn handle_tcp_mitm_connection(
     handle_raw_tls_connection(stream, acceptor, context).await
 }
 
-/// Relay a raw TLS connection, unread, to `port` of `host`.
-async fn relay_unrouted_tls(mut downstream: TcpStream, host: &str, port: u16) -> Result<()> {
+/// One plain-HTTP/1.1 request on the local listener: an endpoint of a
+/// launch's own that serves plain HTTP, such as a local backend, is captured
+/// like any other (specs/LLM-Request-Capture.md § "When capture runs: the
+/// default and the opt-outs": "A plain-HTTP endpoint, such as a local
+/// backend, is proxied the same way").
+///
+/// The request comes from an environment proxy (`HTTP_PROXY`), with an
+/// absolute-form target (RFC 9112 §3.2.2), or from a connection redirected by
+/// its destination, with an origin-form target and a `Host`. Its host and
+/// port (80 when none is named) are read without consuming anything. When a
+/// route with a plain-HTTP upstream takes them, the request is served as a
+/// routed request and captured. Otherwise it is relayed unread to that host
+/// and port, as an unrouted `CONNECT` is tunnelled, so the agent's other
+/// plain-HTTP traffic still works; collection mode refuses it instead.
+async fn handle_plain_http_connection(
+    mut stream: TcpStream,
+    context: MitmProxyContext,
+    deadline: tokio::time::Instant,
+) -> Result<()> {
+    let mut head = vec![0_u8; MAX_HEADER_BYTES];
+    let read = peek_until(
+        &stream,
+        &mut head,
+        deadline,
+        "a plain HTTP request's head",
+        |bytes| find_header_end(bytes).is_some(),
+    )
+    .await?;
+    let (host, port) = plain_http_request_authority(&head[..read])
+        .ok_or_else(|| anyhow!("plain HTTP request names no host"))?;
+    let port = port.unwrap_or(80);
+    let routed =
+        lookup_route(&context.routes, &host, Some(port)).is_some_and(route_upstream_is_plain_http);
+    if !routed {
+        if let Some(guard) = &context.collection_mode {
+            guard.refuse_connect(&host);
+            return Ok(());
+        }
+        return relay_unrouted(stream, &host, port, "plain HTTP").await;
+    }
+    let mut request = read_http11_request(&mut stream).await?;
+    request.target = origin_form_target(&request.target);
+    request.host = host_and_port_key(&host, port);
+    handle_http11_request(&mut stream, request, context).await
+}
+
+/// The host and port a plain-HTTP request head names: the authority of an
+/// absolute-form `http://` target, else its `Host` header.
+fn plain_http_request_authority(head: &[u8]) -> Option<(String, Option<u16>)> {
+    let end = find_header_end(head)?;
+    let text = std::str::from_utf8(&head[..end]).ok()?;
+    let mut lines = text.split("\r\n");
+    let target = lines.next()?.split_whitespace().nth(1)?;
+    if let Some(rest) = target.strip_prefix("http://") {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+        return (!authority.is_empty()).then(|| authority_host_and_port(authority));
+    }
+    lines
+        .filter_map(|line| line.split_once(':'))
+        .find(|(name, _)| name.trim().eq_ignore_ascii_case("host"))
+        .map(|(_, value)| authority_host_and_port(value))
+        .filter(|(host, _)| !host.is_empty())
+}
+
+/// Relay a connection of `kind`, unread, to `port` of `host`.
+async fn relay_unrouted(
+    mut downstream: TcpStream,
+    host: &str,
+    port: u16,
+    kind: &str,
+) -> Result<()> {
     let mut upstream = TcpStream::connect((host, port))
         .await
-        .with_context(|| format!("connect unrouted TLS host {host}:{port}"))?;
+        .with_context(|| format!("connect unrouted {kind} host {host}:{port}"))?;
     tokio::io::copy_bidirectional(&mut downstream, &mut upstream)
         .await
-        .with_context(|| format!("relay unrouted TLS connection to {host}:{port}"))?;
+        .with_context(|| format!("relay unrouted {kind} connection to {host}:{port}"))?;
     Ok(())
+}
+
+/// Relay a raw TLS connection, unread, to `port` of `host`.
+async fn relay_unrouted_tls(downstream: TcpStream, host: &str, port: u16) -> Result<()> {
+    relay_unrouted(downstream, host, port, "TLS").await
 }
 
 /// The largest ClientHello [`peek_client_hello_sni`] waits for: one TLS
@@ -2058,7 +2232,10 @@ pub(crate) trait UpstreamRequestHooks: Send + Sync {
     /// Observe one finished exchange (for per-capture-session logs). `detour`
     /// is the account its last attempt was sent on when that was a detour
     /// ([`ReplayDecision::Detour`]), not the connection's own account.
-    fn record_exchange(&self, capture: &MitmCapture, detour: Option<&str>);
+    /// `login_rejected` is whether the answer passed on to the agent was the
+    /// provider refusing its login
+    /// ([`crate::notification_socket::passes_on_login_rejection`], NI-AREQ3).
+    fn record_exchange(&self, capture: &MitmCapture, detour: Option<&str>, login_rejected: bool);
 
     /// Observe one finished inference exchange with its bodies, for its usage
     /// record (`specs/LLM-Request-Capture.md` LRC-AREQ1): the remote proxy
@@ -3115,6 +3292,42 @@ fn mitm_probe_template(
     )
 }
 
+/// Publish the provider refusing the agent's login (NI-AREQ3,
+/// `specs/Session-Activity-States.md` § An expired login): `capture` is an
+/// answer the MITM passed on, and `body` as much of its body as it kept.
+/// Nothing is sent for any other answer
+/// ([`crate::notification_socket::passes_on_login_rejection`]: the
+/// provider's own `401`, not a local answer, not the organization refusal)
+/// or without a listener. Returns whether the answer was one, for the
+/// capture session's log (remote mode, [`publish_capture`]).
+fn emit_login_rejected(context: &MitmProxyContext, capture: &MitmCapture, body: &[u8]) -> bool {
+    if !crate::notification_socket::passes_on_login_rejection(
+        capture.status,
+        capture.local_answer,
+        body,
+    ) {
+        return false;
+    }
+    let Some(tx) = context.event_tx.as_ref() else {
+        return true;
+    };
+    let session_id = context.cost_capture.attribution.ah_session_id.clone().unwrap_or_default();
+    let event = crate::notification_socket::LoginRejectedData {
+        session_id: session_id.into_bytes(),
+        upstream_request_id: format!(
+            "{}{}@{}",
+            capture.origin_host, capture.path, capture.timing.request_started_at_ns
+        )
+        .into_bytes(),
+        provider_host: capture.origin_host.clone().into_bytes(),
+        received_at_ns: now_unix_nanos(),
+    };
+    if let Err(error) = crate::notification_socket::send_login_rejected_event(tx, event) {
+        tracing::warn!(%error, "Could not publish the login-rejected notification");
+    }
+    true
+}
+
 /// Publish one request's (or WebSocket turn's) absorbed-overload episode:
 /// `attempts` overloads absorbed, `waited` spent retrying. Nothing is sent
 /// for an episode without absorbed overloads or without a listener.
@@ -3380,12 +3593,17 @@ fn traffic_response_head(
 /// Hand a finished exchange to the capture channel and to the connection's
 /// upstream hooks; `detour` is the account a detoured last attempt was
 /// sent on ([`ReplayDecision::Detour`]), which the hooks log it against.
-fn publish_capture(context: &MitmProxyContext, capture: &MitmCapture, detour: Option<&str>) {
+fn publish_capture(
+    context: &MitmProxyContext,
+    capture: &MitmCapture,
+    detour: Option<&str>,
+    login_rejected: bool,
+) {
     if let Some(tx) = &context.capture_tx {
         let _ = tx.send(capture.clone());
     }
     if let Some(hooks) = &context.upstream_hooks {
-        hooks.record_exchange(capture, detour);
+        hooks.record_exchange(capture, detour, login_rejected);
     }
 }
 
@@ -3688,7 +3906,7 @@ where
 
 async fn handle_http11_request<S>(
     stream: &mut S,
-    request: RawHttpRequest,
+    mut request: RawHttpRequest,
     context: MitmProxyContext,
 ) -> Result<()>
 where
@@ -3699,10 +3917,12 @@ where
         write_error_response(stream, 421, "Misdirected Request").await?;
         return Ok(());
     }
-    let route = context
-        .routes
-        .get(&origin_host)
-        .ok_or_else(|| anyhow!("no MITM route configured for host {}", origin_host))?;
+    let route = lookup_route(
+        &context.routes,
+        &origin_host,
+        authority_host_and_port(&request.host).1,
+    )
+    .ok_or_else(|| anyhow!("no MITM route configured for host {}", origin_host))?;
     let (mut upstream_url, inference_endpoint) =
         upstream_url_for_request(route, &origin_host, &request.method, &request.target)?;
     if let Some(hooks) = &context.upstream_hooks {
@@ -3800,6 +4020,10 @@ where
         header_value(&request.headers, "content-encoding"),
     ) {
         OutboundShieldResult::Forward(bytes) => bytes,
+        OutboundShieldResult::ForwardDecoded(bytes) => {
+            declare_uncoded_request_body(&mut request.headers, bytes.len());
+            bytes
+        }
         OutboundShieldResult::Blocked(reason) => {
             write_error_response(stream, 400, &format!("Secret Shielding Blocked: {reason}"))
                 .await?;
@@ -3841,6 +4065,11 @@ where
         FeedStageOutcome::Forward(body) => body,
     };
 
+    // The body as the proxy's own readers see it (the span, the semantic
+    // events, the usage record, the account cache, `requests.jsonl`): decoded
+    // from its `Content-Encoding`. What goes upstream stays `request_body`.
+    let readable = readable_request_body(&request.headers, &request_body);
+
     // OpenTelemetry (M1): the exchange's LLM span, started on the shielded body.
     let (otel_span, mut content_tap) = start_mitm_llm_span(
         &context,
@@ -3848,7 +4077,7 @@ where
         &request.headers,
         &request.method,
         &request.target,
-        &request_body,
+        &readable.bytes,
     );
 
     // RAR1: present the active account's credential material in place of the
@@ -3895,7 +4124,7 @@ where
     // a refused turn is answered on this connection, and nothing is sent
     // upstream.
     if let Some(gate) = context.spend_gate.as_ref().filter(|_| inference_endpoint) {
-        let model = mitm_request_model(&request_body);
+        let model = mitm_request_model(&readable.bytes);
         if let Some(refusal) = crate::spend_gate::admit(gate, &model).await? {
             if let Some(tx) = context.event_tx.as_ref() {
                 crate::spend_gate::send_signals(tx, &refusal.signals);
@@ -3917,7 +4146,7 @@ where
                 &context.completed_tools,
                 &context.consumed_codex_collaboration_messages,
                 &request.target,
-                &request_body,
+                &readable.bytes,
             );
             DeferredRequestToolResultsGuard::new(
                 tx.clone(),
@@ -4033,7 +4262,7 @@ where
         content_tap,
         MitmSpanExchange {
             capture: &capture,
-            request_body: &request_body,
+            request_body: &readable.bytes,
             response_body: &response_summary,
             waits: &overload.waits,
             active_credential: active_credential.as_ref(),
@@ -4041,6 +4270,7 @@ where
     );
     emit_overload_absorbed(&context, &capture, &overload);
     emit_overload_hold(&context, &capture, &overload);
+    let login_rejected = emit_login_rejected(&context, &capture, &response_summary);
     // Account Limits Dashboard AL8: an agent's own usage call.
     record_account_usage_body(
         &context,
@@ -4049,12 +4279,12 @@ where
         &headers,
         &response_summary,
     );
-    publish_capture(&context, &capture, detour.as_deref());
+    publish_capture(&context, &capture, detour.as_deref(), login_rejected);
     publish_usage(
         &context,
         inference_endpoint,
         &capture,
-        &request_body,
+        &readable.bytes,
         &response_summary,
         detour.as_deref(),
     );
@@ -4063,7 +4293,7 @@ where
     // raised go to the session's recorder.
     if let Some(gate) = context.spend_gate.as_ref().filter(|_| inference_endpoint) {
         let dialect = ah_llm_cost::UsageDialect::from_path(&capture.path);
-        let model = mitm_request_model(&request_body);
+        let model = mitm_request_model(&readable.bytes);
         let request_id = uuid::Uuid::now_v7().to_string();
         let turn = crate::spend_gate::WireTurn {
             request_id: &request_id,
@@ -4085,7 +4315,7 @@ where
             &context.completed_tools,
             &context.consumed_codex_collaboration_messages,
             &capture,
-            &request_body,
+            &readable.bytes,
             &response_summary,
             Some(&context.cost_capture),
             traffic
@@ -4100,7 +4330,7 @@ where
             capture: &capture,
             active: active_credential.as_ref(),
             forwarded_headers: &forwarded_headers,
-            request_body: &request_body,
+            request_body: &readable.bytes,
             response_body: &response_summary,
             retry_after: retry_after.as_deref(),
         },
@@ -4112,8 +4342,10 @@ where
         context.request_record_tee.as_ref(),
         inference_endpoint,
         &capture.origin_host,
-        &request_body,
+        &readable.bytes,
+        readable.undecoded_coding.as_deref(),
     );
+    release_plaintext_exchange(&context, plaintext_exchange.as_ref()).await;
     // A cut stream was published above as the exchange it was; its traffic
     // capture is left to publish itself incomplete, and the error ends the
     // connection as it always did.
@@ -4168,7 +4400,7 @@ async fn handle_h2_request(
         .or_else(|| parts.headers.get(http::header::HOST).and_then(|value| value.to_str().ok()))
         .ok_or_else(|| anyhow!("HTTP/2 request is missing :authority"))?;
     let origin_host = normalize_host(authority);
-    let request_headers = parts
+    let mut request_headers = parts
         .headers
         .iter()
         .filter_map(|(name, value)| {
@@ -4185,10 +4417,12 @@ async fn handle_h2_request(
             .context("send h2 misdirected-request response")?;
         return Ok(());
     }
-    let route = context
-        .routes
-        .get(&origin_host)
-        .ok_or_else(|| anyhow!("no MITM route configured for host {}", origin_host))?;
+    let route = lookup_route(
+        &context.routes,
+        &origin_host,
+        authority_host_and_port(authority).1,
+    )
+    .ok_or_else(|| anyhow!("no MITM route configured for host {}", origin_host))?;
     let (mut upstream_url, inference_endpoint) =
         upstream_url_for_request(route, &origin_host, &method, target)?;
     if let Some(hooks) = &context.upstream_hooks {
@@ -4275,6 +4509,10 @@ async fn handle_h2_request(
         header_value(&request_headers, "content-encoding"),
     ) {
         OutboundShieldResult::Forward(bytes) => bytes,
+        OutboundShieldResult::ForwardDecoded(bytes) => {
+            declare_uncoded_request_body(&mut request_headers, bytes.len());
+            bytes
+        }
         OutboundShieldResult::Blocked(reason) => {
             let body = format!("Secret Shielding Blocked: {reason}");
             let response_head = http::Response::builder()
@@ -4329,6 +4567,9 @@ async fn handle_h2_request(
         FeedStageOutcome::Forward(body) => body,
     };
 
+    // The body as the proxy's own readers see it: see the HTTP/1.1 path.
+    let readable = readable_request_body(&request_headers, &request_body);
+
     // OpenTelemetry (M1): see the HTTP/1.1 path.
     let (otel_span, mut content_tap) = start_mitm_llm_span(
         &context,
@@ -4336,7 +4577,7 @@ async fn handle_h2_request(
         &request_headers,
         &method,
         target,
-        &request_body,
+        &readable.bytes,
     );
 
     // RAR1: see the HTTP/1.1 path.
@@ -4379,7 +4620,7 @@ async fn handle_h2_request(
     // Spend circuit-breaker (`specs/Spend-Circuit-Breakers.md` §"Boundary 1"):
     // a refused turn is answered on this stream, and nothing is sent upstream.
     if let Some(gate) = context.spend_gate.as_ref().filter(|_| inference_endpoint) {
-        let model = mitm_request_model(&request_body);
+        let model = mitm_request_model(&readable.bytes);
         if let Some(refusal) = crate::spend_gate::admit(gate, &model).await? {
             if let Some(tx) = context.event_tx.as_ref() {
                 crate::spend_gate::send_signals(tx, &refusal.signals);
@@ -4400,7 +4641,7 @@ async fn handle_h2_request(
                 &context.completed_tools,
                 &context.consumed_codex_collaboration_messages,
                 target,
-                &request_body,
+                &readable.bytes,
             );
             DeferredRequestToolResultsGuard::new(
                 tx.clone(),
@@ -4519,7 +4760,7 @@ async fn handle_h2_request(
         content_tap,
         MitmSpanExchange {
             capture: &capture,
-            request_body: &request_body,
+            request_body: &readable.bytes,
             response_body: &response_summary,
             waits: &overload.waits,
             active_credential: active_credential.as_ref(),
@@ -4527,6 +4768,7 @@ async fn handle_h2_request(
     );
     emit_overload_absorbed(&context, &capture, &overload);
     emit_overload_hold(&context, &capture, &overload);
+    let login_rejected = emit_login_rejected(&context, &capture, &response_summary);
     // Account Limits Dashboard AL8: an agent's own usage call.
     record_account_usage_body(
         &context,
@@ -4535,12 +4777,12 @@ async fn handle_h2_request(
         &headers,
         &response_summary,
     );
-    publish_capture(&context, &capture, detour.as_deref());
+    publish_capture(&context, &capture, detour.as_deref(), login_rejected);
     publish_usage(
         &context,
         inference_endpoint,
         &capture,
-        &request_body,
+        &readable.bytes,
         &response_summary,
         detour.as_deref(),
     );
@@ -4549,7 +4791,7 @@ async fn handle_h2_request(
     // raised go to the session's recorder.
     if let Some(gate) = context.spend_gate.as_ref().filter(|_| inference_endpoint) {
         let dialect = ah_llm_cost::UsageDialect::from_path(&capture.path);
-        let model = mitm_request_model(&request_body);
+        let model = mitm_request_model(&readable.bytes);
         let request_id = uuid::Uuid::now_v7().to_string();
         let turn = crate::spend_gate::WireTurn {
             request_id: &request_id,
@@ -4571,7 +4813,7 @@ async fn handle_h2_request(
             &context.completed_tools,
             &context.consumed_codex_collaboration_messages,
             &capture,
-            &request_body,
+            &readable.bytes,
             &response_summary,
             Some(&context.cost_capture),
             traffic
@@ -4586,7 +4828,7 @@ async fn handle_h2_request(
             capture: &capture,
             active: active_credential.as_ref(),
             forwarded_headers: &forwarded_headers,
-            request_body: &request_body,
+            request_body: &readable.bytes,
             response_body: &response_summary,
             retry_after: retry_after.as_deref(),
         },
@@ -4599,8 +4841,10 @@ async fn handle_h2_request(
         context.request_record_tee.as_ref(),
         inference_endpoint,
         &capture.origin_host,
-        &request_body,
+        &readable.bytes,
+        readable.undecoded_coding.as_deref(),
     );
+    release_plaintext_exchange(&context, plaintext_exchange.as_ref()).await;
     // A cut stream was published above as the exchange it was; its traffic
     // capture is left to publish itself incomplete, and the error ends the
     // connection as it always did.
@@ -4628,11 +4872,17 @@ async fn handle_h2_request(
 /// DATA (`first_tool_bearing_body` skips empty-tools records), with no special
 /// case. The SHIELDED body is what we record (placeholders in place of secrets);
 /// tool schemas themselves are not secrets.
+///
+/// `request_body` is the body decoded from its `Content-Encoding`
+/// ([`readable_request_body`]). A body that could not be decoded is recorded
+/// with a `null` body and its coding as `content_encoding`
+/// (`undecoded_coding`), so the record says why it holds no body.
 fn tee_request_record(
     tee: Option<&RequestRecordTee>,
     inference_endpoint: bool,
     origin_host: &str,
     request_body: &[u8],
+    undecoded_coding: Option<&str>,
 ) {
     let Some(tee) = tee.filter(|_| inference_endpoint) else {
         return;
@@ -4642,17 +4892,23 @@ fn tee_request_record(
     } else {
         WireProtocol::Chat
     };
-    let (tools, full_body) = match serde_json::from_slice::<serde_json::Value>(request_body) {
-        Ok(value) => {
+    // Bytes in a coding that did not decode are not the request, whatever
+    // they parse as.
+    let parsed = match undecoded_coding {
+        Some(_) => None,
+        None => serde_json::from_slice::<serde_json::Value>(request_body).ok(),
+    };
+    let (tools, full_body) = match parsed {
+        Some(value) => {
             let tools =
                 crate::scenario::declared_tool_definitions(&value).cloned().unwrap_or_default();
             (tools, value)
         }
         // Cursor protobuf (or any non-JSON body): record an empty, corpus-exempt
         // entry rather than a special case.
-        Err(_) => (Vec::new(), serde_json::Value::Null),
+        None => (Vec::new(), serde_json::Value::Null),
     };
-    let captured = CapturedRequest::new(
+    let mut captured = CapturedRequest::new(
         tee.agent.clone(),
         tee.version.clone(),
         wire,
@@ -4660,6 +4916,12 @@ fn tee_request_record(
         full_body,
         "",
     );
+    if let Some(coding) = undecoded_coding {
+        captured.extra.insert(
+            "content_encoding".to_string(),
+            serde_json::Value::String(coding.to_string()),
+        );
+    }
     if let Err(error) = tee.recorder.record(&captured) {
         tracing::warn!(error = %error, "failed to tee MITM request into RequestRecorder");
     }
@@ -5481,7 +5743,10 @@ where
         usage_headers: UsageHeaders::default(),
         local_answer: false,
     };
-    publish_capture(&context, &capture, None);
+    publish_capture(&context, &capture, None, false);
+    drop(plaintext_request_body);
+    drop(plaintext_response_body);
+    release_plaintext_exchange(&context, plaintext_exchange.as_ref()).await;
     Ok(())
 }
 
@@ -7091,24 +7356,69 @@ fn emit_rehydration_events(context: &MitmProxyContext, session_id: &str, outcome
     );
 }
 
+/// The per-exchange plaintext writer (`plaintext/<seq>.request.txt`,
+/// `.request.body`, `.response.txt`, `.response.body`).
+///
+/// Its bodies exist for one reader, the recorder's fallback, which rebuilds a
+/// session's `LlmRequest` events from them when none of its live events
+/// reached the recording (`specs/LLM-Request-Capture.md` LRC-AREQ8). So an
+/// exchange's files are removed once its events went to a connected recorder
+/// ([`release_plaintext_exchange`]), and what is left is capped
+/// ([`PlaintextCap`]): past the cap the oldest exchanges are evicted first,
+/// each eviction appended to `body-evictions.ndjson` beside `plaintext/`.
 struct PlaintextRecorder {
     dir: PathBuf,
     next_id: AtomicU64,
+    cap: Option<PlaintextCap>,
+    /// [`release_plaintext_exchange`] removes the files of an exchange whose
+    /// events went to a connected recorder.
+    remove_recorded: bool,
 }
 
+/// LRC-AREQ8's per-session cap on the bodies [`PlaintextRecorder`] keeps.
+///
+/// The directory is measured by listing it, so the files the release removed
+/// and the responses written since are counted as they are on disk. A listing
+/// per request would cost a directory scan per request, so the writer lists
+/// it each time another thirty-second of the cap has been written: the
+/// directory exceeds the cap by at most that much, plus the responses
+/// written since the last listing.
+struct PlaintextCap {
+    max_bytes: u64,
+    /// Bytes written since the directory was last measured.
+    unmeasured: std::sync::Mutex<u64>,
+    /// `body-evictions.ndjson`: one line per evicted exchange.
+    eviction_log: PathBuf,
+}
+
+/// The file name of [`PlaintextCap::eviction_log`], beside `plaintext/`.
+pub const BODY_EVICTIONS_FILE: &str = "body-evictions.ndjson";
+
 struct PlaintextExchange {
+    id: u64,
+    request_head_path: PathBuf,
     request_body_path: PathBuf,
     response_head_path: PathBuf,
     response_body_path: PathBuf,
 }
 
 impl PlaintextRecorder {
-    fn new(dir: PathBuf) -> Result<Self> {
+    fn new(dir: PathBuf, max_bytes: Option<u64>, remove_recorded: bool) -> Result<Self> {
         std::fs::create_dir_all(&dir)
             .with_context(|| format!("create plaintext capture directory {}", dir.display()))?;
+        let eviction_log = dir
+            .parent()
+            .map(|parent| parent.join(BODY_EVICTIONS_FILE))
+            .unwrap_or_else(|| dir.join(BODY_EVICTIONS_FILE));
         Ok(Self {
             dir,
             next_id: AtomicU64::new(1),
+            cap: max_bytes.map(|max_bytes| PlaintextCap {
+                max_bytes,
+                unmeasured: std::sync::Mutex::new(0),
+                eviction_log,
+            }),
+            remove_recorded,
         })
     }
 
@@ -7140,6 +7450,7 @@ impl PlaintextRecorder {
             request_head.push_str("\r\n");
         }
         request_head.push_str("\r\n");
+        let written = (request_head.len() + body.len()) as u64;
 
         tokio::fs::write(&request_head_path, request_head).await.with_context(|| {
             format!(
@@ -7153,16 +7464,178 @@ impl PlaintextRecorder {
                 request_body_path.display()
             )
         })?;
+        self.enforce_cap(id, written).await;
 
         Ok(PlaintextExchange {
+            id,
+            request_head_path,
             request_body_path,
             response_head_path,
             response_body_path,
         })
     }
+
+    /// Count `written` bytes of exchange `current` and, each time another
+    /// thirty-second of the cap has been written, measure the directory and
+    /// evict the oldest exchanges before `current` until it is within the cap
+    /// ([`PlaintextCap`]). Failures are logged: the cap never fails a request.
+    async fn enforce_cap(&self, current: u64, written: u64) {
+        let Some(cap) = self.cap.as_ref() else {
+            return;
+        };
+        {
+            let mut unmeasured = cap.unmeasured.lock().unwrap_or_else(|p| p.into_inner());
+            *unmeasured = unmeasured.saturating_add(written);
+            if *unmeasured < (cap.max_bytes / 32).max(1) {
+                return;
+            }
+            *unmeasured = 0;
+        }
+        let dir = self.dir.clone();
+        let log = cap.eviction_log.clone();
+        let max_bytes = cap.max_bytes;
+        let measured = tokio::task::spawn_blocking(move || {
+            evict_oldest_exchanges(&dir, max_bytes, current, &log)
+        })
+        .await;
+        if let Err(error) = measured {
+            tracing::warn!(%error, "the plaintext capture cap could not be enforced");
+        }
+    }
+}
+
+/// The exchange id a `plaintext/` file belongs to: the leading digits of
+/// `<seq>.request.body` and its siblings.
+fn plaintext_exchange_id(name: &str) -> Option<u64> {
+    let (seq, rest) = name.split_once('.')?;
+    if rest.is_empty() || seq.is_empty() || !seq.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    seq.parse().ok()
+}
+
+/// LRC-AREQ8: measure `dir` and, while it holds more than `max_bytes`, remove
+/// the oldest exchange before `current`, appending
+/// `{"outcome":"body_evicted","seq":N,"bytes":B,"at_ms":T}` to `log` for each.
+/// Returns the evicted ids.
+fn evict_oldest_exchanges(dir: &Path, max_bytes: u64, current: u64, log: &Path) -> Vec<u64> {
+    let mut sizes: std::collections::BTreeMap<u64, (u64, Vec<PathBuf>)> =
+        std::collections::BTreeMap::new();
+    let mut total = 0u64;
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) => {
+            tracing::warn!(dir = %dir.display(), %error, "cannot measure the plaintext capture");
+            return Vec::new();
+        }
+    };
+    for entry in entries.flatten() {
+        let Some(id) = entry.file_name().to_str().and_then(plaintext_exchange_id) else {
+            continue;
+        };
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        total = total.saturating_add(meta.len());
+        let slot = sizes.entry(id).or_default();
+        slot.0 = slot.0.saturating_add(meta.len());
+        slot.1.push(entry.path());
+    }
+    let mut evicted = Vec::new();
+    let mut lines = String::new();
+    for (id, (bytes, files)) in sizes {
+        if total <= max_bytes || id >= current {
+            break;
+        }
+        for file in &files {
+            if let Err(error) = std::fs::remove_file(file) {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(file = %file.display(), %error, "cannot evict a plaintext body");
+                }
+            }
+        }
+        total = total.saturating_sub(bytes);
+        evicted.push(id);
+        lines.push_str(&format!(
+            "{{\"outcome\":\"body_evicted\",\"seq\":{id},\"bytes\":{bytes},\"at_ms\":{}}}\n",
+            Utc::now().timestamp_millis()
+        ));
+    }
+    if !evicted.is_empty() {
+        tracing::info!(
+            dir = %dir.display(),
+            count = evicted.len(),
+            first = evicted.first().copied().unwrap_or_default(),
+            last = evicted.last().copied().unwrap_or_default(),
+            max_bytes,
+            "evicted the oldest plaintext capture bodies past the session's cap"
+        );
+        let appended = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log)
+            .and_then(|mut file| std::io::Write::write_all(&mut file, lines.as_bytes()));
+        if let Err(error) = appended {
+            tracing::warn!(log = %log.display(), %error, "cannot log the evicted plaintext bodies");
+        }
+    }
+    evicted
+}
+
+/// LRC-AREQ8: remove an exchange's `plaintext/` files once its events went to
+/// a connected recorder, when the writer was asked to
+/// (`PlaintextArtifactDir::removing_recorded_exchanges`, which the capture
+/// wrapper does). A connected recorder is a subscriber of the notification
+/// channel: each recorder connection, inbound or to its sink, subscribes. The recorder's fallback reads these files only for a
+/// session none of whose live events reached the recording, so a session
+/// whose recorder is attached never needs them; a session without one keeps
+/// them, within the cap, for the fallback.
+async fn release_plaintext_exchange(
+    context: &MitmProxyContext,
+    exchange: Option<&PlaintextExchange>,
+) {
+    let Some(exchange) = exchange else {
+        return;
+    };
+    if !context
+        .plaintext_recorder
+        .as_ref()
+        .is_some_and(|recorder| recorder.remove_recorded)
+    {
+        return;
+    }
+    if context.event_tx.as_ref().is_none_or(|tx| tx.receiver_count() == 0) {
+        return;
+    }
+    exchange.remove().await;
 }
 
 impl PlaintextExchange {
+    /// Remove the exchange's files. One that is missing (never written, or
+    /// already evicted) is not an error; another failure is logged.
+    async fn remove(&self) {
+        for path in [
+            &self.request_head_path,
+            &self.request_body_path,
+            &self.response_head_path,
+            &self.response_body_path,
+        ] {
+            if let Err(error) = tokio::fs::remove_file(path).await {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(
+                        seq = self.id,
+                        file = %path.display(),
+                        %error,
+                        "cannot remove a recorded plaintext body"
+                    );
+                }
+            }
+        }
+    }
+
     async fn begin_request_body_append(&self) -> Result<tokio::fs::File> {
         tokio::fs::OpenOptions::new()
             .create(true)
@@ -7817,19 +8290,26 @@ fn normalize_prefix_poc(target: &str, headers: &[(String, String)], body: Vec<u8
     }
 }
 
-/// A request body as JSON-readable bytes: decoded from its
-/// `Content-Encoding` when that is a codec this proxy round-trips, the body
-/// itself when it carries none. `None` when it cannot be decoded, which a
-/// rewriting stage answers by forwarding the body untouched.
+/// A request body as JSON-readable bytes for a rewriting stage: decoded from
+/// its `Content-Encoding` when that is a coding the stage re-applies
+/// ([`BodyCodec`]), the body itself when it carries none. `None` when it
+/// carries another coding (a rewrite could not be sent in the coding the
+/// request declares) or does not decode, which a rewriting stage answers by
+/// forwarding the body untouched.
 fn decode_request_body<'a>(
     headers: &[(String, String)],
     body: &'a [u8],
 ) -> Option<(Option<BodyCodec>, std::borrow::Cow<'a, [u8]>)> {
-    let codec = BodyCodec::from_header(header_value(headers, "content-encoding"));
-    let decoded = match codec {
-        Some(codec) => std::borrow::Cow::Owned(codec.decode(body)?),
-        None => std::borrow::Cow::Borrowed(body),
-    };
+    let content_encoding = header_value(headers, "content-encoding");
+    let codec = BodyCodec::from_header(content_encoding);
+    if codec.is_none() && crate::content_coding::declares_content_coding(content_encoding) {
+        return None;
+    }
+    let decoded = crate::content_coding::decode_content_coding(
+        content_encoding,
+        body,
+        MAX_DECODED_REQUEST_BODY_BYTES,
+    )?;
     Some((codec, decoded))
 }
 
@@ -8238,7 +8718,9 @@ async fn warm_feed_turn(
         usage_headers: UsageHeaders::keep(&agent_headers, &owned_header_pairs(&answer_headers)),
         local_answer: false,
     };
-    publish_capture(context, &capture, detour.as_deref());
+    // A refused WebSocket upgrade reaches the agent as the MITM's own `502`,
+    // never as the provider's `401`.
+    publish_capture(context, &capture, detour.as_deref(), false);
     publish_usage(context, true, &capture, &body, &answer, detour.as_deref());
     if let Some(gate) = context.spend_gate.as_ref() {
         let dialect = ah_llm_cost::UsageDialect::from_path(&capture.path);
@@ -8894,19 +9376,40 @@ fn model_from_request_path(path: &str) -> Option<String> {
 }
 
 /// The result of the request-path secret-shielding stage for one inference body.
+#[derive(Debug)]
 enum OutboundShieldResult {
-    /// Forward these (possibly rewritten) body bytes upstream.
+    /// Forward these bytes upstream with the request's own headers: the body
+    /// as the agent sent it, or the shielded rewrite of a body that carried
+    /// no content coding.
     Forward(Vec<u8>),
-    /// `strict` mode: the body could not be fully scanned and was blocked. The
-    /// caller must respond with an error and NOT relay upstream.
+    /// Forward this shielded rewrite of a content-coded body. It is the
+    /// decoded plaintext with the secrets tokenized and carries no coding, so
+    /// the caller removes the request's `Content-Encoding` and declares the
+    /// new length ([`declare_uncoded_request_body`]).
+    ForwardDecoded(Vec<u8>),
+    /// The body could not be fully scanned and was blocked: `strict` mode
+    /// refused a body it could not parse, or the body declares a content
+    /// coding the proxy cannot decode. The caller must respond with an error
+    /// and NOT relay upstream.
     Blocked(String),
 }
 
-/// A content-encoding the outbound request body may carry that we can transcode
-/// (decompress → scan → recompress) so the shielding scan sees the plaintext
-/// while the provider still receives a validly-encoded body. Anything else
-/// (identity, unknown, or a compound list we do not recognize) is left as-is and
-/// scanned verbatim — the entropy backstop is the only line of defense there.
+/// The most bytes a content-coded request body may decode to before the
+/// proxy reads it (the shield, the capture, the request stages): the bound on
+/// a request body as the proxy reads one off the wire, so a coded body is
+/// read up to the size an uncoded one may have. A body decoding to more is
+/// unreadable; decoding it stops one byte past this bound, so a
+/// decompression bomb costs at most that much memory
+/// ([`crate::content_coding::decode_content_coding`]).
+pub(crate) const MAX_DECODED_REQUEST_BODY_BYTES: usize = MAX_BODY_BYTES;
+
+/// A content coding the proxy's request-rewriting stages (the notification
+/// fold, the monitor bootstrap, prefix normalization) re-apply to a body they
+/// rewrote, so the provider still receives the coding the request declares:
+/// `gzip` (`x-gzip`) and `deflate`. A body in any other coding is left as
+/// sent by those stages. Decoding goes through the one bounded decoder,
+/// [`crate::content_coding::decode_content_coding`]; secret shielding does
+/// not re-encode at all (see [`shield_outbound_request_body`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BodyCodec {
     Gzip,
@@ -8915,9 +9418,9 @@ pub(crate) enum BodyCodec {
 
 impl BodyCodec {
     /// Classify a `Content-Encoding` header value. Only the two single-step
-    /// codecs we can round-trip are recognized; `identity`, an empty header, a
-    /// compound list (e.g. `gzip, br`), or any unknown token returns `None` so
-    /// the body is scanned as-is.
+    /// codings the stages re-apply are recognized; `identity`, an empty
+    /// header, a stacked list (e.g. `gzip, br`), or any other token returns
+    /// `None`.
     pub(crate) fn from_header(value: Option<&str>) -> Option<Self> {
         let raw = value?.trim();
         if raw.is_empty() {
@@ -8930,22 +9433,7 @@ impl BodyCodec {
         }
     }
 
-    /// Decompress `body`. Returns `None` when decompression fails (truncated /
-    /// corrupt stream), so the caller can decide (block in strict, scan-as-is in
-    /// `on`).
-    pub(crate) fn decode(self, body: &[u8]) -> Option<Vec<u8>> {
-        use std::io::Read as _;
-        let mut out = Vec::new();
-        let ok = match self {
-            BodyCodec::Gzip => flate2::read::GzDecoder::new(body).read_to_end(&mut out).is_ok(),
-            BodyCodec::Deflate => {
-                flate2::read::ZlibDecoder::new(body).read_to_end(&mut out).is_ok()
-            }
-        };
-        ok.then_some(out)
-    }
-
-    /// Recompress `body` for relay upstream so the provider receives a body that
+    /// Compress `body` for relay upstream so the provider receives a body that
     /// still matches its declared `Content-Encoding`.
     fn encode(self, body: &[u8]) -> std::io::Result<Vec<u8>> {
         use std::io::Write as _;
@@ -8968,24 +9456,31 @@ impl BodyCodec {
 
 /// Apply the request-path secret-shielding stage to an inference request body
 /// before relay: M1 known-value tokenization, the M3 pattern/entropy backstop
-/// for undeclared secrets, and the `strict`-mode fail-closed gate on unscannable
-/// bodies. Emits one `SecretShielded` event per replaced known value and one
-/// `PatternDetection` event per undeclared secret the backstop caught.
+/// for undeclared secrets, the department patterns, and the fail-closed gates
+/// on unscannable bodies. Emits one `SecretShielded` event per replaced known
+/// value and one `PatternDetection` event per undeclared secret the backstop
+/// caught.
 ///
-/// Returns [`OutboundShieldResult::Forward`] with the bytes to relay, or
-/// [`OutboundShieldResult::Blocked`] when `strict` mode refuses an unscannable
-/// body. When no runtime is configured or the body is not an inference endpoint,
+/// When no runtime is configured or the body is not an inference endpoint,
 /// the original bytes are forwarded unchanged.
 ///
-/// `content_encoding` is the request's `Content-Encoding` header value, if any.
-/// When it names a codec we can round-trip (`gzip`/`deflate`), the body is
-/// decompressed, the existing tokenization runs over the plaintext, and the
-/// result is re-compressed before relay so the provider still receives a validly
-/// encoded body — now with secrets tokenized. If decompression fails, in `strict`
-/// mode the request is blocked (fail-closed on an unscannable-after-decompress
-/// body); in `on` mode it falls back to scanning the raw (compressed) bytes
-/// as-is (best-effort) and is forwarded unchanged. An unknown/identity/compound
-/// encoding is always scanned as-is.
+/// `content_encoding` is the request's `Content-Encoding` header value, if
+/// any (<https://www.rfc-editor.org/rfc/rfc9110#section-8.4>). A body that
+/// declares a coding is decoded first, whatever the coding (`zstd`
+/// (<https://www.rfc-editor.org/rfc/rfc8878#section-7.2>), `br`, `gzip`,
+/// `deflate`, or a stacked list of them), so the scan always reads the
+/// plaintext:
+///
+/// - the shield changed nothing: the body is forwarded exactly as the agent
+///   sent it, coding and all ([`OutboundShieldResult::Forward`]);
+/// - the shield rewrote it: the shielded plaintext is forwarded uncoded
+///   ([`OutboundShieldResult::ForwardDecoded`]). One rule for every coding,
+///   with nothing to re-compress and so nothing that can fail after the scan;
+/// - the body does not decode (an unknown coding, a corrupt or truncated
+///   stream, or more than [`MAX_DECODED_REQUEST_BODY_BYTES`] decoded): it is
+///   blocked in every mode. `on` mode forwards a body it could not parse
+///   because the backstop still read its bytes; a coded body the proxy
+///   cannot decode hides everything, from the backstop as well.
 fn shield_outbound_request_body(
     context: &MitmProxyContext,
     inference_endpoint: bool,
@@ -8997,104 +9492,104 @@ fn shield_outbound_request_body(
     else {
         return OutboundShieldResult::Forward(body.to_vec());
     };
-
-    // Compound/gzip limitation handling (M5): if the body carries a codec we can
-    // round-trip, decompress it so the scan sees plaintext, then re-compress the
-    // shielded bytes for relay. Decompression failure is treated like any other
-    // unscannable body: strict blocks, `on` falls back to scanning as-is.
-    if let Some(codec) = BodyCodec::from_header(content_encoding) {
-        match codec.decode(body) {
-            Some(plaintext) => {
-                return shield_decoded_then_reencode(
-                    context, runtime, session_id, &plaintext, codec,
-                );
-            }
-            None => {
-                if runtime.mode() == SecretShieldMode::Strict {
-                    let reason = format!(
-                        "outbound inference body declared Content-Encoding: {} but could not be \
-                         decompressed for scanning; blocked in strict mode to avoid leaking an \
-                         unscanned secret",
-                        content_encoding.unwrap_or("").trim()
-                    );
-                    if let Some(tx) = context.event_tx.as_ref() {
-                        let _ = crate::notification_socket::send_shielding_event(
-                            tx,
-                            crate::request_shield::secret_leak_blocked_notification(
-                                session_id, &reason,
-                            ),
-                        );
-                    }
-                    return OutboundShieldResult::Blocked(reason);
-                }
-                // `on` mode: fall through and scan the compressed bytes as-is
-                // (best-effort). The JSON parse will fail and the runtime forwards
-                // the body unchanged, flagged degraded.
-            }
-        }
+    if !crate::content_coding::declares_content_coding(content_encoding) {
+        return emit_shield_decision(context, session_id, runtime.shield_outbound(body));
     }
-
-    emit_shield_decision(context, session_id, runtime.shield_outbound(body))
+    let Some(plaintext) = crate::content_coding::decode_content_coding(
+        content_encoding,
+        body,
+        MAX_DECODED_REQUEST_BODY_BYTES,
+    ) else {
+        let reason = format!(
+            "outbound inference body declares Content-Encoding: {} but the proxy cannot decode \
+             it (an unknown coding, a corrupt stream, or more than \
+             {MAX_DECODED_REQUEST_BODY_BYTES} bytes decoded); blocked so no secret leaves \
+             unscanned",
+            content_encoding.unwrap_or("").trim()
+        );
+        return emit_shield_decision(context, session_id, ShieldDecision::Blocked { reason });
+    };
+    match emit_shield_decision(context, session_id, runtime.shield_outbound(&plaintext)) {
+        OutboundShieldResult::Forward(shielded) if shielded == *plaintext => {
+            OutboundShieldResult::Forward(body.to_vec())
+        }
+        OutboundShieldResult::Forward(shielded) => {
+            tracing::debug!(
+                content_encoding = content_encoding.unwrap_or(""),
+                "secret-shielding: decoded and shielded a content-coded outbound body; \
+                 forwarding it uncoded"
+            );
+            OutboundShieldResult::ForwardDecoded(shielded)
+        }
+        other => other,
+    }
 }
 
-/// Run the shielding scan over an already-decompressed body, then re-compress the
-/// shielded plaintext with `codec` so the provider receives a valid encoded body
-/// carrying the tokenized secrets. A strict-mode block on the plaintext
-/// propagates; a re-compression failure falls back to forwarding the original
-/// (now plaintext-shielded) bytes uncompressed is NOT done — instead we block in
-/// strict and forward the compressed-shielded bytes in `on` (re-encode never
-/// fails in practice for in-memory writers).
-fn shield_decoded_then_reencode(
-    context: &MitmProxyContext,
-    runtime: &crate::request_shield::RequestShieldRuntime,
-    session_id: &str,
-    plaintext: &[u8],
-    codec: BodyCodec,
-) -> OutboundShieldResult {
-    match emit_shield_decision(context, session_id, runtime.shield_outbound(plaintext)) {
-        OutboundShieldResult::Blocked(reason) => OutboundShieldResult::Blocked(reason),
-        OutboundShieldResult::Forward(shielded_plaintext) => {
-            match codec.encode(&shielded_plaintext) {
-                Ok(recompressed) => {
-                    tracing::debug!(
-                        ?codec,
-                        "secret-shielding: decompressed, scanned, and re-compressed outbound body"
-                    );
-                    OutboundShieldResult::Forward(recompressed)
-                }
-                Err(err) => {
-                    // Re-compression of in-memory bytes effectively never fails; if it
-                    // somehow does, fail closed in strict mode and otherwise forward
-                    // the shielded plaintext uncompressed (still no raw secret leaves;
-                    // the provider may reject the now-mislabeled encoding, which is a
-                    // visible error rather than a silent secret leak).
-                    tracing::warn!(%err, ?codec, "secret-shielding: re-compression failed");
-                    if runtime.mode() == SecretShieldMode::Strict {
-                        let reason =
-                            "outbound inference body could not be re-compressed after shielding; \
-                         blocked in strict mode"
-                                .to_string();
-                        if let Some(tx) = context.event_tx.as_ref() {
-                            let _ = crate::notification_socket::send_shielding_event(
-                                tx,
-                                crate::request_shield::secret_leak_blocked_notification(
-                                    session_id, &reason,
-                                ),
-                            );
-                        }
-                        OutboundShieldResult::Blocked(reason)
-                    } else {
-                        OutboundShieldResult::Forward(shielded_plaintext)
-                    }
-                }
-            }
+/// Declare `headers` for a request body forwarded uncoded after the shield
+/// rewrote its decoded plaintext ([`OutboundShieldResult::ForwardDecoded`]):
+/// every `Content-Encoding` is removed (the body carries no coding; RFC 9110
+/// § 8.4, <https://www.rfc-editor.org/rfc/rfc9110#section-8.4>) and a
+/// `Content-Length` is set to `body_len`
+/// (<https://www.rfc-editor.org/rfc/rfc9110#section-8.6>). The later stages,
+/// the capture and the forwarded request all read these headers. The upstream
+/// client frames the body itself (`Content-Length` and `Transfer-Encoding`
+/// are hop-by-hop here, [`should_forward_request_header`]), on HTTP/1.1 and
+/// HTTP/2 alike, so the length declared here only keeps the recorded head
+/// consistent with the body.
+fn declare_uncoded_request_body(headers: &mut Vec<(String, String)>, body_len: usize) {
+    headers.retain(|(name, _)| !name.eq_ignore_ascii_case("content-encoding"));
+    let mut declared = false;
+    for (name, value) in headers.iter_mut() {
+        if name.eq_ignore_ascii_case("content-length") {
+            *value = body_len.to_string();
+            declared = true;
         }
+    }
+    if !declared {
+        headers.push(("content-length".to_string(), body_len.to_string()));
+    }
+}
+
+/// A request body as the proxy's own readers see it (the semantic events,
+/// `requests.jsonl`, the account cache, the usage record, the telemetry
+/// span): decoded from its `Content-Encoding` through
+/// [`crate::content_coding::decode_content_coding`]. The forwarded bytes
+/// stay the agent's own; only the reading is decoded.
+struct ReadableRequestBody<'a> {
+    /// The decoded body, or the body as sent when it carries no coding or
+    /// cannot be decoded.
+    bytes: std::borrow::Cow<'a, [u8]>,
+    /// The `Content-Encoding` the body declares when it could not be decoded
+    /// (an unknown coding, a corrupt stream, or more than
+    /// [`MAX_DECODED_REQUEST_BODY_BYTES`] decoded), so a record can say why it
+    /// holds no body.
+    undecoded_coding: Option<String>,
+}
+
+fn readable_request_body<'a>(
+    headers: &[(String, String)],
+    body: &'a [u8],
+) -> ReadableRequestBody<'a> {
+    let content_encoding = header_value(headers, "content-encoding");
+    match crate::content_coding::decode_content_coding(
+        content_encoding,
+        body,
+        MAX_DECODED_REQUEST_BODY_BYTES,
+    ) {
+        Some(bytes) => ReadableRequestBody {
+            bytes,
+            undecoded_coding: None,
+        },
+        None => ReadableRequestBody {
+            bytes: std::borrow::Cow::Borrowed(body),
+            undecoded_coding: content_encoding.map(|coding| coding.trim().to_string()),
+        },
     }
 }
 
 /// Emit the shielding observability events for a [`ShieldDecision`] and translate
-/// it into an [`OutboundShieldResult`]. Shared by the plain and the
-/// decompress-then-rescan request paths.
+/// it into an [`OutboundShieldResult`]. Shared by the uncoded and the
+/// decoded request paths, and by the refusal of a body that does not decode.
 fn emit_shield_decision(
     context: &MitmProxyContext,
     session_id: &str,
@@ -9104,7 +9599,7 @@ fn emit_shield_decision(
         ShieldDecision::Blocked { reason } => {
             tracing::warn!(
                 %reason,
-                "secret-shielding: blocked outbound inference request (strict mode, unscannable body)"
+                "secret-shielding: blocked outbound inference request (unscannable body)"
             );
             // Surface a `SecretLeakBlocked` event on the notification socket so
             // the recorder writes a RecAgentEvent into AHR (non-sensitive reason
@@ -10620,6 +11115,7 @@ fn parsed_response_json(response_body: &[u8]) -> Option<serde_json::Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ah_config_types::secret_shielding::SecretShieldMode;
     use std::io::Write;
     use std::time::SystemTime;
     use x509_parser::extensions::ParsedExtension;
@@ -10719,6 +11215,277 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn plain_route(upstream: &str) -> MitmRoute {
+        MitmRoute {
+            upstream_base_url: upstream.to_string(),
+            custom_backend_base_url: None,
+        }
+    }
+
+    /// A route may name a port (an endpoint of a launch's own, HL24): a
+    /// request to that host and port takes it, and any other port of the
+    /// host falls back to the route keyed by the host alone.
+    #[test]
+    fn a_route_with_a_port_is_taken_before_the_hosts_own_route() {
+        let routes = HashMap::from([
+            (
+                route_key("127.0.0.1:8080"),
+                plain_route("http://127.0.0.1:8080"),
+            ),
+            (
+                route_key("127.0.0.1"),
+                plain_route("https://api.anthropic.com"),
+            ),
+            (route_key("[::1]:9000"), plain_route("http://[::1]:9000")),
+            (
+                route_key("Inference.Test.:8443"),
+                plain_route("https://inference.test:8443"),
+            ),
+        ]);
+        let upstream = |host: &str, port: Option<u16>| {
+            lookup_route(&routes, host, port).map(|route| route.upstream_base_url.as_str())
+        };
+        assert_eq!(
+            upstream("127.0.0.1", Some(8080)),
+            Some("http://127.0.0.1:8080")
+        );
+        assert_eq!(
+            upstream("127.0.0.1", Some(9000)),
+            Some("https://api.anthropic.com")
+        );
+        assert_eq!(
+            upstream("127.0.0.1", None),
+            Some("https://api.anthropic.com")
+        );
+        assert_eq!(upstream("::1", Some(9000)), Some("http://[::1]:9000"));
+        assert_eq!(
+            upstream("inference.test", Some(8443)),
+            Some("https://inference.test:8443")
+        );
+        assert_eq!(upstream("inference.test", Some(443)), None);
+        assert_eq!(upstream("inference.test", None), None);
+        assert!(route_host_is_routed(&routes, "inference.test"));
+        assert!(!route_host_is_routed(&routes, "other.test"));
+        assert_eq!(
+            authority_host_and_port("127.0.0.1:8080"),
+            ("127.0.0.1".into(), Some(8080))
+        );
+        assert_eq!(
+            authority_host_and_port("[::1]:9000"),
+            ("::1".into(), Some(9000))
+        );
+        assert_eq!(
+            authority_host_and_port("Example.COM"),
+            ("example.com".into(), None)
+        );
+    }
+
+    /// A `CONNECT` to the host and port of a route with a port is
+    /// intercepted; the same host on another port is tunnelled.
+    #[test]
+    fn connect_to_a_routes_host_and_port_is_intercepted() {
+        let routes = HashMap::from([(
+            route_key("inference.test:8443"),
+            plain_route("https://inference.test:8443"),
+        )]);
+        let decide = |target| decide_connect(&routes, target, ConnectPolicy::TunnelUnrouted);
+        assert_eq!(
+            decide("inference.test:8443").unwrap(),
+            ConnectDecision::Intercept
+        );
+        assert_eq!(
+            decide("inference.test:443").unwrap(),
+            ConnectDecision::Tunnel
+        );
+    }
+
+    /// A one-request HTTP/1.1 server on loopback: it answers `reply` and
+    /// hands back the request bytes it read.
+    async fn one_request_server(
+        reply: &'static str,
+    ) -> (SocketAddr, tokio::task::JoinHandle<Vec<u8>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind server");
+        let addr = listener.local_addr().expect("server address");
+        let task = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut seen = Vec::new();
+            let mut chunk = [0_u8; 4096];
+            loop {
+                let read = stream.read(&mut chunk).await.expect("read request");
+                seen.extend_from_slice(&chunk[..read]);
+                let text = String::from_utf8_lossy(&seen).to_string();
+                if let Some(end) = text.find("\r\n\r\n") {
+                    let length = text[..end]
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok())?
+                        })
+                        .unwrap_or(0);
+                    if seen.len() >= end + 4 + length {
+                        break;
+                    }
+                }
+                if read == 0 {
+                    break;
+                }
+            }
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+                reply.len()
+            );
+            stream.write_all(response.as_bytes()).await.expect("write response");
+            stream.shutdown().await.ok();
+            seen
+        });
+        (addr, task)
+    }
+
+    /// A capture listener with `routes` on loopback, and its capture feed.
+    async fn plain_http_capture_listener(
+        routes: HashMap<String, MitmRoute>,
+        temp: &Path,
+    ) -> (
+        SocketAddr,
+        broadcast::Receiver<MitmCapture>,
+        tokio::task::JoinHandle<Result<()>>,
+    ) {
+        let ca = generate_ca("plain-http-test-ca").expect("generate ca");
+        let (ca_cert_path, ca_key_path) = write_ca_to_dir(&ca, temp).expect("write ca");
+        let (capture_tx, capture_rx) = broadcast::channel(16);
+        let mitm = TlsMitmProxy::bind(TlsMitmConfig {
+            listen_addr: "127.0.0.1:0".parse().expect("listen addr"),
+            ca_cert_path,
+            ca_key_path,
+            routes,
+            upstream_ca_cert_path: None,
+            enable_http2: false,
+            capture_tx: Some(capture_tx),
+            event_tx: None,
+            request_shield_runtime: None,
+            response_rehydrator: None,
+            telemetry: None,
+            shield_event_tx: None,
+            pattern_event_tx: None,
+            allowlist: None,
+            plaintext_artifacts: None,
+            credential_broker: None,
+            request_record_tee: None,
+            capture_attribution: CaptureAttribution::default(),
+            account_cache: AccountCacheCapture::default(),
+            monitor_bootstrap: None,
+            spend_gate: None,
+            notification_injector: None,
+            task_tracker: None,
+            collection_mode: None,
+        })
+        .await
+        .expect("bind mitm");
+        let addr = mitm.local_addr().expect("mitm addr");
+        (addr, capture_rx, tokio::spawn(mitm.run()))
+    }
+
+    /// Send `request` to `listener` on a fresh connection and read the whole
+    /// answer.
+    async fn send_plain(listener: SocketAddr, request: String) -> String {
+        let mut stream = TcpStream::connect(listener).await.expect("connect listener");
+        stream.write_all(request.as_bytes()).await.expect("write request");
+        let mut answer = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            stream.read_to_end(&mut answer),
+        )
+        .await
+        .expect("answer timed out")
+        .expect("read answer");
+        String::from_utf8_lossy(&answer).to_string()
+    }
+
+    /// A plain-HTTP endpoint of a launch's own (LRC § "A launch with its own
+    /// endpoint is captured": "A plain-HTTP endpoint, such as a local
+    /// backend, is proxied the same way"): a request for its host and port
+    /// reaches the listener either as an environment proxy's absolute-form
+    /// request or as a redirected connection's origin-form one, is forwarded
+    /// to the endpoint and is captured.
+    #[tokio::test]
+    async fn a_plain_http_request_for_a_routed_endpoint_is_forwarded_and_captured() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let body = r#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#;
+        for absolute_form in [true, false] {
+            let (endpoint, endpoint_task) = one_request_server(r#"{"id":"chatcmpl-1"}"#).await;
+            let routes = HashMap::from([(
+                route_key(&endpoint.to_string()),
+                plain_route(&format!("http://{endpoint}")),
+            )]);
+            let (listener, mut captures, mitm_task) =
+                plain_http_capture_listener(routes, temp.path()).await;
+            let target = if absolute_form {
+                format!("http://{endpoint}/v1/chat/completions")
+            } else {
+                "/v1/chat/completions".to_string()
+            };
+            let answer = send_plain(
+                listener,
+                format!(
+                    "POST {target} HTTP/1.1\r\nhost: {endpoint}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+                    body.len()
+                ),
+            )
+            .await;
+            assert!(
+                answer.starts_with("HTTP/1.1 200"),
+                "absolute_form={absolute_form}: {answer}"
+            );
+            // The listener re-frames the endpoint's answer (chunked here), so the
+            // body is somewhere after the head, not necessarily at the end.
+            assert!(answer.contains(r#"{"id":"chatcmpl-1"}"#), "{answer}");
+            let seen = String::from_utf8(endpoint_task.await.expect("endpoint task")).unwrap();
+            assert!(
+                seen.starts_with("POST /v1/chat/completions HTTP/1.1"),
+                "{seen}"
+            );
+            assert!(seen.ends_with(body), "{seen}");
+            let capture = tokio::time::timeout(std::time::Duration::from_secs(5), captures.recv())
+                .await
+                .expect("capture timed out")
+                .expect("capture");
+            assert_eq!(capture.path, "/v1/chat/completions");
+            assert_eq!(capture.status, 200);
+            mitm_task.abort();
+        }
+    }
+
+    /// A plain-HTTP request for a host and port that no plain-HTTP route
+    /// names is relayed to it unchanged and not captured, as an unrouted
+    /// `CONNECT` is tunnelled: an environment proxy set for a plain endpoint
+    /// carries the agent's other plain-HTTP traffic too. A route whose
+    /// upstream is HTTPS (a provider's production host) does not take a
+    /// plain request: it is never upgraded to the provider.
+    #[tokio::test]
+    async fn a_plain_http_request_for_an_unrouted_host_is_relayed_unchanged() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (other, other_task) = one_request_server("other").await;
+        let routes = HashMap::from([(
+            route_key("127.0.0.1"),
+            plain_route("https://unused.invalid"),
+        )]);
+        let (listener, mut captures, mitm_task) =
+            plain_http_capture_listener(routes, temp.path()).await;
+        let request = format!("GET http://{other}/status HTTP/1.1\r\nhost: {other}\r\n\r\n");
+        let answer = send_plain(listener, request.clone()).await;
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+        assert!(answer.ends_with("other"), "{answer}");
+        let seen = String::from_utf8(other_task.await.expect("other task")).unwrap();
+        assert_eq!(seen, request);
+        assert!(
+            captures.try_recv().is_err(),
+            "an unrouted request is not captured"
+        );
+        mitm_task.abort();
     }
 
     #[tokio::test]
@@ -12827,7 +13594,13 @@ mod tests {
             Box::pin(async {})
         }
 
-        fn record_exchange(&self, _capture: &MitmCapture, _detour: Option<&str>) {}
+        fn record_exchange(
+            &self,
+            _capture: &MitmCapture,
+            _detour: Option<&str>,
+            _login_rejected: bool,
+        ) {
+        }
 
         fn record_usage(
             &self,
@@ -14135,8 +14908,8 @@ data: [DONE]
         assert_eq!(headers_only.headers()["content-encoding"], "br");
     }
 
-    /// `BodyCodec::from_header` classifies only the round-trippable single-step
-    /// codecs; identity / unknown / compound encodings are scanned as-is.
+    /// `BodyCodec::from_header` classifies only the single-step codings the
+    /// rewriting stages re-apply; identity / other / stacked codings are not.
     #[test]
     fn body_codec_classifies_content_encoding() {
         assert_eq!(BodyCodec::from_header(Some("gzip")), Some(BodyCodec::Gzip));
@@ -14151,28 +14924,80 @@ data: [DONE]
         );
         assert_eq!(BodyCodec::from_header(Some("identity")), None);
         assert_eq!(BodyCodec::from_header(Some("br")), None);
-        // Compound list: not round-trippable, scan as-is.
+        assert_eq!(BodyCodec::from_header(Some("zstd")), None);
+        // Stacked list: not re-applied by a rewriting stage.
         assert_eq!(BodyCodec::from_header(Some("gzip, br")), None);
         assert_eq!(BodyCodec::from_header(Some("")), None);
         assert_eq!(BodyCodec::from_header(None), None);
     }
 
-    /// gzip and deflate encode→decode round-trips losslessly.
+    /// What a stage re-applies with `BodyCodec::encode` decodes back with the
+    /// proxy's one decoder, under the coding's own header name.
     #[test]
-    fn body_codec_encode_decode_round_trip() {
+    fn body_codec_encode_decodes_with_the_shared_decoder() {
         let payload = br#"{"messages":[{"role":"user","content":"hello world payload"}]}"#;
-        for codec in [BodyCodec::Gzip, BodyCodec::Deflate] {
+        for (codec, name) in [(BodyCodec::Gzip, "gzip"), (BodyCodec::Deflate, "deflate")] {
             let encoded = codec.encode(payload).unwrap();
             assert_ne!(
                 encoded.as_slice(),
                 payload.as_slice(),
                 "{codec:?}: not compressed"
             );
-            let decoded = codec.decode(&encoded).unwrap();
-            assert_eq!(decoded, payload, "{codec:?}: round-trip mismatch");
+            let decoded = crate::content_coding::decode_content_coding(
+                Some(name),
+                &encoded,
+                MAX_DECODED_REQUEST_BODY_BYTES,
+            )
+            .unwrap();
+            assert_eq!(decoded.as_ref(), payload, "{codec:?}: round-trip mismatch");
         }
-        // Corrupt stream fails to decode (so strict can fail closed).
-        assert!(BodyCodec::Gzip.decode(b"\x00\x01not a gzip stream").is_none());
+    }
+
+    /// A rewriting stage reads a body only in a coding it re-applies: a
+    /// `zstd` body is left to the stage as unreadable (forwarded untouched),
+    /// a `gzip` one is decoded, an uncoded one is read as it is.
+    #[test]
+    fn decode_request_body_reads_only_codings_a_stage_reapplies() {
+        let payload = br#"{"model":"m"}"#;
+        let headers = |coding: &str| vec![("content-encoding".to_string(), coding.to_string())];
+        let gzipped = BodyCodec::Gzip.encode(payload).unwrap();
+        let (codec, decoded) = decode_request_body(&headers("gzip"), &gzipped).unwrap();
+        assert_eq!(
+            (codec, decoded.as_ref()),
+            (Some(BodyCodec::Gzip), payload.as_slice())
+        );
+        let zstd = zstd::stream::encode_all(payload.as_slice(), 3).unwrap();
+        assert!(decode_request_body(&headers("zstd"), &zstd).is_none());
+        let (codec, decoded) = decode_request_body(&[], payload).unwrap();
+        assert_eq!((codec, decoded.as_ref()), (None, payload.as_slice()));
+        assert!(decode_request_body(&headers("gzip"), b"\x00\x01not gzip").is_none());
+    }
+
+    /// A body forwarded uncoded after shielding loses every
+    /// `Content-Encoding` and declares its own length; other headers stay.
+    #[test]
+    fn declare_uncoded_request_body_drops_the_coding_and_sets_the_length() {
+        let mut headers = vec![
+            ("Content-Encoding".to_string(), "gzip".to_string()),
+            ("content-type".to_string(), "application/json".to_string()),
+            ("Content-Length".to_string(), "12".to_string()),
+            ("content-encoding".to_string(), "zstd".to_string()),
+        ];
+        declare_uncoded_request_body(&mut headers, 345);
+        assert_eq!(
+            headers,
+            vec![
+                ("content-type".to_string(), "application/json".to_string()),
+                ("Content-Length".to_string(), "345".to_string()),
+            ]
+        );
+        // An HTTP/2 request may carry no length; one is declared.
+        let mut headers = vec![("content-encoding".to_string(), "br".to_string())];
+        declare_uncoded_request_body(&mut headers, 7);
+        assert_eq!(
+            headers,
+            vec![("content-length".to_string(), "7".to_string())]
+        );
     }
 
     fn shield_context_with_runtime(
@@ -14412,70 +15237,109 @@ data: [DONE]
         ))
     }
 
-    /// M5 follow-up: a gzip `Content-Encoding` request body with an embedded known
-    /// secret is decompressed, tokenized, and re-compressed before relay. The
-    /// relayed (decompressed-and-rescanned) upstream body contains the placeholder
-    /// and NOT the raw secret or a fragment of it.
+    /// A content-coded request body with an embedded known secret is
+    /// decoded, tokenized, and forwarded uncoded, whatever the coding (`gzip`
+    /// and Copilot CLI's `zstd` among them, and a stacked list): the relayed
+    /// bytes hold the placeholder and NOT the raw secret or a fragment of it.
     #[test]
-    fn gzip_request_body_secret_is_tokenized_and_recompressed() {
+    fn coded_request_body_secret_is_tokenized_and_forwarded_uncoded() {
         let secret = "supersecret-db-password-1234";
         let runtime = runtime_with_secret(SecretShieldMode::On, secret);
         let context = shield_context_with_runtime(runtime);
 
-        // The plaintext request body the agent would send, gzip-compressed (as a
-        // model/tool emitting a compressed payload would).
+        // The plaintext request body the agent would send, compressed.
         let plaintext =
             format!(r#"{{"messages":[{{"role":"user","content":"connect with {secret}"}}]}}"#);
         let gzipped = BodyCodec::Gzip.encode(plaintext.as_bytes()).unwrap();
-        // Sanity: the raw secret bytes are NOT literally present in the compressed
-        // stream (so a naive scan-as-is would miss them).
-        assert!(
-            !gzipped.windows(secret.len()).any(|w| w == secret.as_bytes()),
-            "secret bytes unexpectedly literal in the gzip stream"
-        );
-
-        let result =
-            shield_outbound_request_body(&context, true, "api.test.local", &gzipped, Some("gzip"));
-        let relayed = match result {
-            OutboundShieldResult::Forward(bytes) => bytes,
-            OutboundShieldResult::Blocked(reason) => panic!("unexpected block: {reason}"),
-        };
-
-        // The relayed body is still gzip (valid for the upstream's declared
-        // Content-Encoding) and decompresses to a body holding the placeholder and
-        // never the raw secret or a fragment of it.
-        let decompressed =
-            BodyCodec::Gzip.decode(&relayed).expect("relayed body must still be valid gzip");
-        let text = String::from_utf8(decompressed).unwrap();
-        assert!(
-            !text.contains(secret),
-            "raw secret leaked into the relayed (decompressed) body: {text}"
-        );
-        assert!(
-            !text.contains("supersecretpw") && !text.contains("password-1234"),
-            "secret fragment leaked: {text}"
-        );
-        assert!(
-            text.contains("[AH_TKN_"),
-            "placeholder missing from the relayed (decompressed) body: {text}"
-        );
+        let zstd = zstd::stream::encode_all(plaintext.as_bytes(), 3).unwrap();
+        let gzip_then_zstd = zstd::stream::encode_all(gzipped.as_slice(), 3).unwrap();
+        for (coding, coded) in [
+            ("gzip", &gzipped),
+            ("zstd", &zstd),
+            ("gzip, zstd", &gzip_then_zstd),
+        ] {
+            // Sanity: the raw secret bytes are NOT literally present in the
+            // coded stream (so a naive scan-as-is would miss them).
+            assert!(
+                !coded.windows(secret.len()).any(|w| w == secret.as_bytes()),
+                "{coding}: secret bytes unexpectedly literal in the coded stream"
+            );
+            let relayed = match shield_outbound_request_body(
+                &context,
+                true,
+                "api.test.local",
+                coded,
+                Some(coding),
+            ) {
+                OutboundShieldResult::ForwardDecoded(bytes) => bytes,
+                other => panic!("{coding}: expected an uncoded rewrite, got {other:?}"),
+            };
+            // The relayed body is the shielded plaintext itself.
+            let text = String::from_utf8(relayed).expect("the relayed body is plain text");
+            serde_json::from_str::<serde_json::Value>(&text).expect("the relayed body is JSON");
+            assert!(
+                !text.contains(secret),
+                "{coding}: raw secret leaked into the relayed body: {text}"
+            );
+            assert!(
+                !text.contains("supersecretpw") && !text.contains("password-1234"),
+                "{coding}: secret fragment leaked: {text}"
+            );
+            assert!(
+                text.contains("[AH_TKN_"),
+                "{coding}: placeholder missing from the relayed body: {text}"
+            );
+        }
     }
 
-    /// M5 follow-up: in strict mode, a body that declares `Content-Encoding: gzip`
-    /// but is NOT actually decompressible is blocked (fail-closed on an
-    /// unscannable-after-decompress body) rather than relayed.
+    /// A coded body the shield does not change is forwarded as the agent sent
+    /// it, so the caller keeps its `Content-Encoding`.
     #[test]
-    fn strict_gzip_undecompressible_body_is_blocked() {
-        let runtime = runtime_with_secret(SecretShieldMode::Strict, "a-declared-secret");
+    fn unchanged_coded_request_body_is_forwarded_as_sent() {
+        let runtime = runtime_with_secret(SecretShieldMode::On, "a-declared-secret");
         let context = shield_context_with_runtime(runtime);
-        let bogus = b"\x00\x01 this is not a valid gzip stream at all";
-        match shield_outbound_request_body(&context, true, "api.test.local", bogus, Some("gzip")) {
-            OutboundShieldResult::Blocked(reason) => {
-                assert!(!reason.is_empty());
-                assert!(!reason.contains("declared-secret"));
-            }
-            OutboundShieldResult::Forward(_) => {
-                panic!("strict mode must block an undecompressible gzip body");
+        let coded = zstd::stream::encode_all(
+            br#"{"messages":[{"content":"nothing here"}]}"#.as_slice(),
+            3,
+        )
+        .unwrap();
+        match shield_outbound_request_body(&context, true, "api.test.local", &coded, Some("zstd")) {
+            OutboundShieldResult::Forward(bytes) => assert_eq!(bytes, coded),
+            other => panic!("expected the body as sent, got {other:?}"),
+        }
+    }
+
+    /// A body declaring a coding the proxy cannot decode (an unknown coding,
+    /// a corrupt stream, a decompression bomb) is blocked in `on` mode as in
+    /// `strict`, rather than relayed; the reason names no secret.
+    #[test]
+    fn undecodable_coded_request_body_is_blocked_in_every_mode() {
+        let bomb =
+            zstd::stream::encode_all(vec![b' '; MAX_DECODED_REQUEST_BODY_BYTES + 1].as_slice(), 3)
+                .unwrap();
+        let cases: [(&str, &[u8]); 4] = [
+            ("gzip", b"\x00\x01 this is not a valid gzip stream at all"),
+            ("zstd", b"\x28\xb5\x2f\xfd this is not a valid zstd frame"),
+            ("x-custom", br#"{"messages":[]}"#),
+            ("zstd", bomb.as_slice()),
+        ];
+        for mode in [SecretShieldMode::On, SecretShieldMode::Strict] {
+            let runtime = runtime_with_secret(mode, "a-declared-secret");
+            let context = shield_context_with_runtime(runtime);
+            for (coding, body) in cases {
+                match shield_outbound_request_body(
+                    &context,
+                    true,
+                    "api.test.local",
+                    body,
+                    Some(coding),
+                ) {
+                    OutboundShieldResult::Blocked(reason) => {
+                        assert!(reason.contains(coding), "{mode:?} {coding}: {reason}");
+                        assert!(!reason.contains("declared-secret"));
+                    }
+                    other => panic!("{mode:?} {coding}: must block, got {other:?}"),
+                }
             }
         }
     }

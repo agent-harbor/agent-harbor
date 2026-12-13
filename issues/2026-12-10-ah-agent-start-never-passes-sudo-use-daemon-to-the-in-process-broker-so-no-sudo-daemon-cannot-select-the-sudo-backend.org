@@ -1,0 +1,56 @@
+#+TITLE: ah agent start never passes sudo.use-daemon to the in-process broker, so --no-sudo-daemon cannot select the sudo backend
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: crates/ah-cli/src/agent/sudo.rs (the broker construction from =SudoSettings=); crates/ah-sudo-broker/src/server.rs (=BrokerConfig::new=)
+  :spec: specs/Sandboxing/Sudo-Broker.md § Launch flags (=--no-sudo-daemon=)
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-sandboxing, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =SudoSettings= resolves =use_daemon= from =--no-sudo-daemon=,
+  =AH_SUDO_USE_DAEMON= and =sudo.use-daemon=, and =env_vars= exports it
+  to the agent. The broker that =ah agent start= builds in-process uses
+  =BrokerConfig::new(socket, allowed_commands, allow_dynamic)=, which sets
+  =use_daemon: true=, and only =keepalive_secs= and =arm_sudo= are
+  overridden afterwards. =run_and_audit= then calls
+  =Backend::select(ctx.use_daemon, ..)= with =true=. The flag has no
+  effect on which backend runs a command. Only the standalone
+  =ah-sudo-broker= binary has a =--no-daemon= option.
+
+* Expected
+
+  Sudo-Broker.md § Launch flags: =--no-sudo-daemon= / =sudo.use-daemon = false=
+  / =AH_SUDO_USE_DAEMON= "Force the per-session =sudo -v= backend even if
+  a daemon exists."
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  At agents 3ea0520f05:
+  - specs/Sandboxing/Sudo-Broker.md:425.
+  - crates/ah-cli/src/agent/sudo.rs:97, :125, :134 (=use_daemon= resolved), :482-490 (=BrokerConfig= built without it), :617-620 (exported to the agent only).
+  - crates/ah-sudo-broker/src/server.rs:73-87 (=BrokerConfig::new=: =use_daemon: true=), :767 (=Backend::select=).
+
+* Related
+
+  - issues/2026-12-10-the-sudo-brokers-daemon-backend-asks-for-uid-0-which-the-daemon-refuses-so-approved-commands-fail-where-a-daemon-runs.org (why the opt-out matters).
+  - issues/2026-12-10-sudo-run-as-and-ah-sudo-run-as-never-reach-the-broker-which-always-elevates-to-root.org (another setting dropped at the same place).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Unit test in =crates/ah-cli/src/agent/sudo.rs=: build the session from
+  settings with =use_daemon = false= and assert the broker context's
+  =use_daemon= is =false=; today it is =true=. End to end: with a daemon
+  socket present, =ah agent start --no-sudo-daemon --allowed-sudo-commands 'id *'=
+  and =AH_SUDO_REAL_SUDO= pointing at a fake sudo that logs its argv: the
+  log shows =-n -- id= under the fix, and nothing today.

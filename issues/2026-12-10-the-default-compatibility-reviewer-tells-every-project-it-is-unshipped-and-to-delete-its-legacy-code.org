@@ -1,0 +1,70 @@
+#+TITLE: The default compatibility reviewer tells every project it is unshipped and to delete its legacy code
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2ca
+  :area: ah-lib/review-agents/Compatibility-Policy-Reviewer.md; crates/ah-cli/src/review/invocation.rs (DEFAULT_REVIEWERS)
+  :spec: specs/Code-Review-Agents/Compatibility-Policy-Reviewer.md § Prompt, § Configuration; Code-Review-Agents-Overview.md § Built-In vs. Project-Specific Prompts
+  :kind: contradiction
+  :severity: medium
+  :source: audit-ah-cra, spec-vs-implementation audit of specs/Code-Review-Agents, 2026-12-10
+  :END:
+
+* Observed
+
+  =compatibility= is in the default reviewer set
+  (=crates/ah-cli/src/review/invocation.rs:37@70a2eb2ca=). Its shipped prompt
+  states as a fixed fact
+  (=ah-lib/review-agents/Compatibility-Policy-Reviewer.md:21-24@70a2eb2ca=):
+  : IMPORTANT CONTEXT: Assume the product is NOT SHIPPED YET. Therefore:
+  and its fix step (=:60=) says:
+  : *Remove Legacy*: If product is not shipped, *delete* deprecated/legacy code paths.
+  Under the Fix-First harness the reviewer commits those deletions. With
+  =--merge-policy on-pass= they land on the invoking branch. The only
+  documented escape hatches, =product_shipped= and =stable_paths= (=:108-114=),
+  are read by no code (=git grep -n -E 'product_shipped|stable_paths'
+  70a2eb2ca -- crates ah-lib/loops= finds nothing). The prompt is appended
+  as-is (=ah-lib/loops/review-prompts.ts:478-490@70a2eb2ca=). A project can
+  still correct the premise in =review-agents/fragments/Project-Instructions.md=,
+  but nothing tells it that it has to.
+  Inferred from code reading, not run.
+
+  Severity: medium. A default reviewer, in any repository, is instructed to
+  delete deprecated code paths and revert API changes, and the config that
+  would stop it does not exist.
+
+* Expected
+
+  =specs/Code-Review-Agents/Code-Review-Agents-Overview.md:23-27@70a2eb2ca=:
+  "The built-in reviewers are intentionally generic ... They should not name
+  Agent Harbor-specific resources, routes, or invariants." "Not shipped" is
+  an Agent Harbor invariant. The reviewer spec's own config
+  (=Compatibility-Policy-Reviewer.md:103-114=) makes it a per-project
+  setting (=product_shipped = false=) and exempts =stable_paths=.
+  Proposed: make the built-in prompt neutral (determine shipped status from
+  the project fragment, or ask in =warnings= before deleting anything) and
+  move "not shipped yet" into this repository's
+  =.ah/ah-lib-overlay/review-agents/fragments/Project-Instructions.md=. The
+  alternative is to implement =product_shipped= / =stable_paths=.
+
+* Evidence
+
+  Found by reading code at 70a2eb2ca; nothing was run.
+
+  - =git show 70a2eb2ca:ah-lib/review-agents/Compatibility-Policy-Reviewer.md | sed -n 19,63p=
+  - =git show 70a2eb2ca:crates/ah-cli/src/review/invocation.rs | sed -n 29,39p=
+
+* Related
+
+  - 2026-12-10-reviewer-prompt-placeholders-reach-the-reviewer-unrendered-and-the-code-review-config-sections-are-read-by-nothing.org
+
+* Confirmation
+
+  Not yet confirmed.
+
+  - Test idea: run =ah review changes --reviewers compatibility= on a fixture
+    library that keeps a documented =#[deprecated]= public function used by
+    external consumers. The reviewer should not delete the function. Today the
+    prompt instructs it to.

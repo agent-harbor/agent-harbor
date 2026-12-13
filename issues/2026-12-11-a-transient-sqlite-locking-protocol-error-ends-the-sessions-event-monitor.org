@@ -1,0 +1,78 @@
+#+TITLE: A transient SQLite =locking protocol= error ends the session's event monitor mid-session
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-11
+  :observed_in: a fleet host's =agent-harbor-cli-0.6.22= release pin (the monitor binary the bootstrap names; =ah --version= on the host now prints =0.6.26-dev (channel release)=), a Claude Code session on =nixos-ci-bare-002=; code read on agents @ 5e4913019b
+  :area: crates/ah-cli/src/agent/monitor.rs (=QueueSource::poll=, the =Database= arm)
+  :spec: specs/Agent-Notification-Channel.md § "ah agent notifications" (exits when the session ends)
+  :END:
+
+* Observed
+
+  A Claude Code session's own event monitor, started through the harness's
+  =Monitor= tool with
+
+  #+begin_example
+  AH_SESSION_ID=<id> <store>/bin/.ah-wrapped agent monitor --session=<id> --database=<home>/.local/share/agent-harbor/daemon.sqlite --since <n>
+  #+end_example
+
+  exited with status 1 while its session was still running. It printed
+  this on stderr:
+
+  #+begin_example
+  Error: could not re-read the session record
+
+  Caused by:
+      0: could not read the session record: error returned from database: (code: 15) locking protocol
+      1: error returned from database: (code: 15) locking protocol
+      2: (code: 15) locking protocol
+  #+end_example
+
+  This happened twice in the same session, about 29 hours apart
+  (2026-12-10 around 09:41 UTC and 2026-12-11 around 14:54 UTC). Each time
+  a monitor started again with the same =--since= cursor ran normally, so
+  the database was readable a moment later. Between the failures the
+  session's monitors ran for 30 minutes at a time and ended at the
+  harness's expiry, with no error.
+
+* Cause
+
+  SQLite result code 15 is =SQLITE_PROTOCOL=
+  (https://www.sqlite.org/rescode.html#protocol). In WAL mode SQLite
+  returns it when it cannot take a lock on the WAL index after retrying,
+  which happens when other connections keep changing the WAL index at that
+  moment. It is transient: the same read succeeds when it is retried.
+  =daemon.sqlite= has a daemon and several long-running readers and
+  writers (§ "The daemon is the single writer" names them).
+
+  =QueueSource::poll= reads the session record on every poll, through
+  =records.resolve_within_org(…)=, and passes any error up with
+  =.context("could not re-read the session record")?=. The monitor's loop
+  treats that error as fatal, so one transient read failure ends the
+  stream.
+
+* Expected
+
+  § "ah agent notifications" says the command "exits when the session
+  ends, so a supervising reader sees termination as end-of-stream rather
+  than silence". Here the session had not ended, and the reader saw the
+  stream end anyway. A transient error from the database the monitor
+  polls (=SQLITE_PROTOCOL=, =SQLITE_BUSY=, =SQLITE_LOCKED=) should be
+  retried on the next poll, not treated as the end of the stream. A
+  persistent failure should still end the monitor, with a bound on how
+  long it retries.
+
+* Work
+
+  1. In the monitor's poll loop, classify =SQLITE_PROTOCOL=, =SQLITE_BUSY=
+     and =SQLITE_LOCKED= from the session-record read and the queue drain
+     as transient. Log the first one at WARN (once per streak, per
+     Logging-Guidelines), and poll again on the normal schedule. Give up
+     with the current error only after a bounded number of consecutive
+     failures or a bounded time.
+  2. Add a test in which the session-record read fails with
+     =SQLITE_PROTOCOL= once and then succeeds, and assert that the monitor
+     keeps streaming and later delivers an event appended after the
+     failure.

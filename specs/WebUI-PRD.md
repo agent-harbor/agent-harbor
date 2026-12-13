@@ -801,7 +801,7 @@ a simple, task-focused design with two main areas:
   Next skip it. It needs input once that work has ended and the agent has
   ended its turn with nothing left running.
 
-  Proposed reading, not stated by the operator and pending their decision
+  Decided by the operator, 2026-12-11
   ([NI-OD4](Session-Activity-States.md#ni-od4-a-question-while-sub-agents-run)):
   a session needs input as soon as it asks the operator a question, a
   permission or a login, whatever runs at that time.
@@ -3918,7 +3918,7 @@ page with `?display=large`. A surface in it declares `screen = "large"`
   shows the call held on another of the user's surfaces, with no audio of its own.
   - **Show on…** in the call panel lists the user's online surfaces that have a screen, and
     sends the call to the one chosen.
-  - That surface opens `/calls/{id}?display=large` (WCALL-AREQ7). ☐ The hub tells it
+  - That surface opens `/calls/{id}?display=large` (WCALL-AREQ7). ✓ The hub tells it
     on the ring stream, which each page subscribes to as its surface; a page that is not
     open on that surface then misses it, and **Show on…** can be chosen again.
     _Approved 2026-12-09 by ZK (call-surfaces open decisions of 2026-12-08, item 5)._
@@ -4117,7 +4117,10 @@ TODO: This has to be re-thought. How does it work in [Local-Mode](Local-Mode.md)
 ### Accessibility and i18n
 
 - WCAG AA color contrast; keyboard navigation; ARIA landmarks.
-- Strings externalized for localization; LTR/RTL aware layouts.
+- Strings externalized for localization and layouts right-to-left ready, as
+  [Localization.md](Localization.md) specifies (L10N-AREQ1; runtime in
+  [§ WebUI](Localization.md#webui), right to left in
+  [§ Right-to-left layouts](Localization.md#right-to-left-layouts)).
 - **Keyboard navigation**: Full keyboard control of timeline and dialogs
 - **Screen reader support**: ARIA labels for activity cards and controls
 - **Focus management**: Logical focus order through components

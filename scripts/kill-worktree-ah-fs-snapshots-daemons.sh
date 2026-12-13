@@ -25,11 +25,15 @@
 # killed, and only while each PID still names the process that was recorded
 # (same start time; see scripts/lib/recorded-daemon-process.sh):
 #
-#   $SOCKET_PATH.launched  the daemon start-ah-fs-snapshots-daemon.sh launched,
-#                          if the stop script failed to stop it;
-#   $SOCKET_PATH.children  its descendants (FUSE host, interpose daemon), which
-#                          stop-ah-fs-snapshots-daemon.sh records before it
-#                          signals the daemon.
+#   <records>.launched  the daemon start-ah-fs-snapshots-daemon.sh launched,
+#                       if the stop script failed to stop it;
+#   <records>.children  its descendants (FUSE host, interpose daemon), which
+#                       stop-ah-fs-snapshots-daemon.sh records before it
+#                       signals the daemon;
+#
+# <records> being $SOCKET_PATH, or root's state directory for a daemon the
+# root-owned copies launched (scripts/lib/recorded-daemon-process.sh,
+# ahfsd_record_base).
 #
 # A daemon or FUSE host for this worktree that no record accounts for is
 # reported, not killed, and the script exits 1 so the clean restart stops
@@ -73,8 +77,15 @@ else
   FUSE_RUNTIME_DIR="$(dirname "$SOCKET_PATH")/fuse-runtime"
 fi
 
-DAEMON_RECORD="$SOCKET_PATH.launched"
-CHILDREN_RECORD="$SOCKET_PATH.children"
+# The records sit next to the socket, or, for a daemon root launched through
+# the root-owned copies the agent-iteration sudoers drop-in names, in root's
+# state directory (ahfsd_record_base).
+if ! RECORD_BASE="$(ahfsd_record_base "$SOCKET_PATH" find)"; then
+  echo "ERROR: no root-owned directory for the daemon's launch records; nothing swept." >&2
+  exit 1
+fi
+DAEMON_RECORD="$RECORD_BASE.launched"
+CHILDREN_RECORD="$RECORD_BASE.children"
 
 # The daemon itself, if the stop script left it running. Its descendants join
 # the children record first, so they are reaped with it.

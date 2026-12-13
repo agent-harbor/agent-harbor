@@ -933,6 +933,10 @@ impl SwitchableSession {
         &mut self,
         event: ah_rest_api_contract::SessionEvent,
     ) -> bool {
+        // Agent Harbor's lifecycle records are no card (AAT-AREQ5).
+        if !crate::view_model::hydration::shown_in_timeline(&event) {
+            return false;
+        }
         // A usage record (LRC-AREQ1) takes the same conversion and the same
         // path as every other event: the Activity model's usage ledger.
         let event = ah_core::rest_task_manager::session_event_from_contract(event);
@@ -1785,20 +1789,23 @@ impl SwitchableSession {
 
     /// Open the annotation stage's file mark that an Agent Activity card
     /// shows (`AgentSessionMouseAction::OpenEventMark`): the `mark`-th mark
-    /// of the event-text line that content line `line` of row `card`'s card
-    /// shows. It opens through the routine a native-view file mark opens
-    /// through ([`click_to_open::resolve_open`]), so the two views open a file
-    /// the same way (CLK-AREQ1). Returns `true` when an action was taken.
+    /// of line `line` of the event text row `card`'s card shows
+    /// (`card_event_lines`, before the card wraps it, so the click does not
+    /// depend on the card's width). It opens through the routine a
+    /// native-view file mark opens through ([`click_to_open::resolve_open`]),
+    /// so the two views open a file the same way (CLK-AREQ1). Returns `true`
+    /// when an action was taken.
     pub fn open_event_mark(&mut self, card: usize, line: u16, mark: u16) -> bool {
+        use crate::view::agent_session_view::{card_event_lines, card_line_marks};
         let Some(row) = self.activity.activity().get(card) else {
             return false;
         };
-        let lines = crate::view::agent_session_view::card_event_lines(row);
-        let Some(Some(source)) = lines.get(line as usize) else {
+        let lines = card_event_lines(row, &self.activity);
+        let Some(Some(line)) = lines.text.get(line as usize) else {
             return false;
         };
-        let Some(mark) = self.activity.event_marks().marks_on_line(source).get(mark as usize)
-        else {
+        let marks = card_line_marks(self.activity.event_marks(), line);
+        let Some(mark) = marks.get(mark as usize) else {
             return false;
         };
         if !mark.is_file() {
@@ -2409,6 +2416,8 @@ impl SwitchableSession {
                         cursor = FrameCursor::resolve(Some(palette_cursor), None);
                         apply_frame_cursor(f, cursor);
                     }
+                    // A `terminal` theme's dim roles (TCT-AREQ2).
+                    theme.finish_frame(f.buffer_mut());
                     *frame_cursor = cursor;
                 })?;
             }
@@ -2459,6 +2468,8 @@ impl SwitchableSession {
                         cursor = FrameCursor::resolve(Some(palette_cursor), None);
                     }
                     apply_frame_cursor(f, cursor);
+                    // A `terminal` theme's dim roles (TCT-AREQ2).
+                    theme.finish_frame(f.buffer_mut());
                     *frame_cursor = cursor;
                 })?;
             }

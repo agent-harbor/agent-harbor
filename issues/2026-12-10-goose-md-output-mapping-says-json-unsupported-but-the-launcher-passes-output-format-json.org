@@ -1,0 +1,41 @@
+#+TITLE: Goose.md's output mapping says Goose has no JSON output and falls back to text, but the launcher passes --output-format json / stream-json to goose run
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (spec-vs-implementation audit ah-3p-b, code reading)
+  :area: =crates/ah-agents/src/goose/mod.rs= (=GooseAgent::prepare_launch=)
+  :spec: =specs/3rd-Party-Agents/Goose.md= § Agent Harbor Output Options Mapping, § Known Issues
+  :severity: low -- stale mapping table; integrators reading it expect text where AH requests JSON
+  :classification: DIFFERS
+  :END:
+
+* Observed
+  crates/ah-agents/src/goose/mod.rs:579-589@0abed1535a, inside the =goose run= branch:
+  #+begin_src rust
+  OutputFormat::Json => { cmd.arg("--output-format").arg("json"); }
+  OutputFormat::StreamJson => { cmd.arg("--output-format").arg("stream-json"); }
+  OutputFormat::Text | OutputFormat::BasicText => { cmd.arg("--output-format").arg("text"); }
+  #+end_src
+  Also, an interactive launch WITH a prompt runs =goose run --no-profile --with-builtin developer
+  --interactive ... --text <prompt>= (mod.rs:538-591), not =goose session=; =session= is used only when
+  there is no prompt (mod.rs:593). =--no-profile= is always added in the =run= branch.
+
+* Expected
+  Goose.md:217-218@0abed1535a: "`--output-format=json` | json | Not supported | Fallback to text" and the same
+  for stream-json; Goose.md:250-254 mark every json/stream-json combination ✗ with fallback text;
+  Goose.md:259 "Goose does not have native JSON output support"; Goose.md:325 "No JSON output: JSON output
+  format not supported (text only)". Goose.md:246: animated/text -> "`session` (default)".
+
+* Evidence
+  =rg -n 'output-format' crates/ah-agents/src/goose/mod.rs=; =sed -n 209,264p specs/3rd-Party-Agents/Goose.md=.
+  Inferred from code reading, not executed (whether the pinned goose accepts =--output-format json= was not run).
+
+* Reproduction / test idea
+  Either update Goose.md's table (json / stream-json native via =goose run --output-format=; prompted
+  interactive via =run --interactive=), or, if Goose's JSON is not meant to be used, add a unit test in
+  =crates/ah-agents/src/goose/mod.rs= tests asserting the launcher's json handling matches the spec table.
+
+* Related
+  specs/Output-Modes.md; 2026-12-10-strict-output-spec-is-parsed-but-never-read.org (same section's strict note).

@@ -132,6 +132,8 @@ export default defineConfig({
   workers,
   reporter: [['./reporters/minimal-reporter'], ['junit', { outputFile: 'results.xml' }]],
   use: {
+    // A developer's own locale never changes a test's result (specs/Localization.md § Tests).
+    locale: 'en-US',
     baseURL: process.env.BASE_URL || 'http://localhost:3002',
     trace: 'on',
     headless: process.env.PLAYWRIGHT_HEADLESS !== 'false',

@@ -107,6 +107,23 @@
     =ah <agent>= from =env PATH=<the same PATH without Docker's directory>=;
     the daemon pid changes.
 
+* Recurrence (2026-12-11, m4, app bundle daemon)
+
+  On m4 a strict =ah manager tui= of the app bundle (=ah 0.6.26-dev=)
+  terminated the bundle's launchd-started daemon; its client's =PATH= found
+  =devcontainer=, =docker=, =limactl= and =qemu-img= and the daemon's did
+  not. The identities also differed in their =bin:= part, for the reason
+  recorded in
+  [[file:2026-12-11-a-bundle-daemon-registered-from-a-wrapped-ah-publishes-the-wrapper-as-its-identity-so-clients-replace-it.org][2026-12-11-a-bundle-daemon-registered-from-a-wrapped-ah-publishes-the-wrapper-as-its-identity-so-clients-replace-it]];
+  with that fixed the host-tool difference alone still replaces the daemon,
+  because OD-18's keep applies only to a daemon of the current activation
+  build and a bundle Mac has none. On macOS the replacement cannot help:
+  launchd starts it with the LaunchAgent's environment, not the client's,
+  so it resolves the same tools, and every such launch restarts the daemon
+  (17–20 min each on m4). A rule for macOS is proposed (branch =daemon-identity-spec=) in
+  specs/Live-Upgrades.md § Daemon replacement (LU-M2), "Host tools alone
+  never replace a macOS daemon" (approval: pending).
+
 * Suggested direction
 
   The decided OD-18 fix covers it: strict clients use

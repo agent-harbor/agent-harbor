@@ -211,6 +211,10 @@ pub struct SelectOptions {
     pub postgres_min_memory_mib: u64,
     pub owner: Option<(u32, u32)>,
     pub postgres_url: Option<String>,
+    /// Whether the hub runs as one replica of several (`AH_COORDINATION_MODE`
+    /// is `db-claimed`). With [`Self::postgres_url`] and a PostgreSQL choice,
+    /// the volume is a replica's ([`check_replica_volume`]).
+    pub coordination_db_claimed: bool,
     pub now: String,
 }
 
@@ -911,6 +915,21 @@ pub fn check_volume(
     }
 }
 
+/// The volume rule for one replica of a hub on an external PostgreSQL
+/// (`specs/CLI/server.md` § "ah server hub-select", "A hub replica's volume";
+/// FHA-M8 G7). The selection decides that the volume is a replica's, not the
+/// files on it: the replica's `db/daemon.sqlite` is its per-host file (the
+/// recorder database and keying, until FHA-M4 leaves the state directory
+/// read-only), not SQLite hub data, so it never refuses the PostgreSQL choice.
+/// Only a local cluster counts as data of the chosen database.
+pub fn check_replica_volume(state_dir: &Path) -> VolumeAdoption {
+    if state_dir.join(PG_VERSION_RELATIVE).exists() {
+        VolumeAdoption::Adopted
+    } else {
+        VolumeAdoption::Fresh
+    }
+}
+
 // ---------------------------------------------------------------------------
 // (4) The record
 // ---------------------------------------------------------------------------
@@ -1526,7 +1545,14 @@ fn select_inner(options: &SelectOptions) -> Result<Outcome, Refusal> {
         };
         check_custom_files(Path::new(cert), Path::new(key))?;
     }
-    let adoption = check_volume(&options.state_dir, selection.database)?;
+    let replica_volume = options.coordination_db_claimed
+        && options.postgres_url.is_some()
+        && selection.database == DatabaseBackend::Postgresql;
+    let adoption = if replica_volume {
+        check_replica_volume(&options.state_dir)
+    } else {
+        check_volume(&options.state_dir, selection.database)?
+    };
     check_memory(selection.database, options)?;
     require_postgres_url(selection.database, options.postgres_url.as_deref())?;
     let source = match adoption {

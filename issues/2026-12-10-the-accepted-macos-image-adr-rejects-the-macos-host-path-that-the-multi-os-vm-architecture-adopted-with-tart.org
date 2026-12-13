@@ -1,0 +1,71 @@
+#+TITLE: The accepted macOS image ADR rejects the macOS-host path that the multi-OS VM architecture adopted with Tart
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f
+  :area: specs/Internal/ADR-macOS-Installation-Images.md, specs/Internal/macOS-Multi-Version-Support.md, specs/Internal/Multi-OS-VM-Infrastructure-Architecture.md
+  :spec: specs/Internal/ADR-macOS-Installation-Images.md § Decision Outcome, § Alternatives Considered But Rejected; specs/Internal/Multi-OS-VM-Infrastructure-Architecture.md § 2026-05-31 Update
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-sac, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  ADR-macOS-Installation-Images.md is still "Status: ACCEPTED" (2026-01-28), has no superseded
+  marker and no changelog entry after 2026-01-28. Its § Alternatives Considered But Rejected,
+  Alternative 2 "macOS Host with Apple Virtualization Framework", is rejected because it "Requires
+  macOS host (infrastructure constraint)", and the decision table rules out IPSW restore images
+  because they need Virtualization.framework. macOS-Multi-Version-Support.md repeats the
+  rationale ("Why IPSW doesn't work for our use case") as the single path.
+
+  Multi-OS-VM-Infrastructure-Architecture.md § 2026-05-31 Update says the opposite for the
+  macOS-on-macOS-host case: "Tart is the right macOS-on-macOS-host backend ... supplanting the
+  Lume/Apple-Vision/YAML-keystroke-automation path for that specific case". Tart (a
+  Virtualization.framework front end that installs from IPSW / consumes cirruslabs golden images)
+  is wired in code: =crates/ah-vm-lifecycle= (=manager.rs=, =local_orchestrator.rs=),
+  =crates/ah-cloud-bootstrap=, =crates/ah-cloud-vm/src/carrier.rs=, =crates/ah-vm-computer-use=.
+  =milestones/VM-Recipes-for-Multi-OS-Testing.status.md= says the per-version OCR path now holds
+  "only for the macOS-on-Linux-host case (CI)".
+
+* Expected
+
+  The two documents agree on which macOS image source applies where. Either the ADR is amended
+  (its scope narrowed to macOS-on-Linux-host CI, with a superseding entry pointing at the Tart
+  decision) or the architecture update is withdrawn. As written, an implementer reading the ADR,
+  which both macOS documents cite as the decision of record, would reject the path the project
+  took.
+
+* Evidence
+
+  Found by reading code at 3ea0520f; nothing was run.
+
+  At agents 3ea0520f:
+  - =specs/Internal/ADR-macOS-Installation-Images.md=: line 3 (ACCEPTED), lines 62-77 (decision
+    table), 278-287 (Alternative 2 rejected), 351-363 (changelog ends 2026-01-28).
+  - =specs/Internal/macOS-Multi-Version-Support.md=: lines 19-49.
+  - =specs/Internal/Multi-OS-VM-Infrastructure-Architecture.md=: lines 8-19.
+  - =milestones/VM-Recipes-for-Multi-OS-Testing.status.md= line 12 (read via =git show 3ea0520f:...=).
+  - =rg -l -i '\btart\b' crates= → the crates listed above.
+
+* Suggested direction
+
+  Add a dated "Superseded in part" section to the ADR: the catalog decision stands for
+  macOS-on-Linux-host CI; macOS-on-Apple-Silicon-host uses Tart, citing the architecture update
+  and the Tart campaign. Mirror one sentence in macOS-Multi-Version-Support.md's decision section.
+
+* Related
+
+  - =issues/2026-12-10-the-internal-vm-docs-describe-a-fleets-repository-layout-and-future-windows-and-macos-phases-the-tree-has-moved-past.org=
+
+* Confirmation
+
+  Not yet confirmed.
+
+  A documentation-consistency check, not a code test: a reviewer reading only the ADR is asked
+  "may a macOS guest on a macOS host be built from IPSW through Virtualization.framework?" and
+  answers "no, rejected"; reading the architecture update, "yes, via Tart". The defect is
+  demonstrated when both answers are recorded from the tip text. Negative control: the question
+  "may a macOS guest on a Linux host use the Software Update Catalog?" gets "yes" from both.

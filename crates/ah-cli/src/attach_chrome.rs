@@ -418,7 +418,7 @@ mod tests {
         // in-process palette shows.
         let switch =
             ah_tui::settings::KeyboardOperation::ToggleAgentActivityUi.english_description();
-        assert!(bytes.contains(switch), "{bytes:?}");
+        assert!(bytes.contains(&switch), "{bytes:?}");
         assert!(bytes.contains("Close session, return to dashboard"));
     }
 

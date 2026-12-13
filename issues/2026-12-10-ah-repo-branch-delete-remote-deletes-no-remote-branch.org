@@ -1,0 +1,44 @@
+#+TITLE: =ah repo branch delete --remote= deletes no remote branch, and under =--json= says nothing about it
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/branch.rs= (=delete_branches=)
+  :spec: =specs/CLI/repo.md= § "ah repo branch delete", line 232 @0abed1535a
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =delete_branches= (=crates/ah-cli/src/branch.rs:658-662@0abed1535a=)
+  carries =// TODO: Handle remote branch deletion if args.remote is true=
+  and only prints "Note: Remote branch deletion not yet implemented" in
+  text mode. The command exits =0=. With =--json= the output is
+  ={deleted, errors}= with no mention that the remote branch remains.
+
+* Expected
+
+  =specs/CLI/repo.md:232@0abed1535a=: "=--remote= Also delete the remote
+  branch (requires push access)". Until implemented, the flag should be
+  refused or reported as an error rather than succeed.
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Inferred from code reading (the TODO above).
+
+* Related
+
+  None found.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  With a pushed branch =x=: =ah repo branch delete x --remote --yes --json=;
+  =git ls-remote origin x= still lists it, and the exit status is 0.

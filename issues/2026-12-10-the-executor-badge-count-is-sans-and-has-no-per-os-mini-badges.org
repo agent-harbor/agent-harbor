@@ -1,0 +1,34 @@
+#+TITLE: The executor badge's count is in sans and the badge has no per-OS mini badges
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/app/src/components/layout/ExecutorSummary.tsx= (=ExecutorSummary=)
+  :spec: =specs/Design-System/WebUI/dashboard.md= DASH-38
+  :severity: low -- badge anatomy differs from the numbered requirement
+  :END:
+
+* Observed
+
+  The badge is =<button class="btn btn-secondary h-7 px-2 text-xs">= holding a status glyph and
+  =vm().countText= (=webui/app/src/components/layout/ExecutorSummary.tsx:52-66@0abed1535a=): no
+  =font-mono=, and the per-OS badges appear only inside the dropdown (lines 79-88). The file header
+  (line 7-8) still claims "a badge with total/available counts and per-OS mini badges".
+
+* Expected
+
+  specs/Design-System/WebUI/dashboard.md:241-243@0abed1535a (DASH-38): "`available/total` in mono ≥ 12 px plus per-OS mini badges; status colour paired with the number."
+
+* Evidence
+
+  Read of ExecutorSummary.tsx:50-66@0abed1535a. Inferred from code reading at 0abed1535a; nothing was run.
+
+* Reproduction / test idea
+
+  Story =components-layout-executorsummary--multi-os=: the closed badge shows one mini badge per OS and its count has the mono font.
+
+* Related
+
+  —

@@ -1,0 +1,8 @@
+{
+  "scratch": "<scratch>",
+  "codex": "codex-cli 0.167.1",
+  "ah": "~/.cache/ah/cargo-target/7d511cfa86caa07c/debug/ah",
+  "ah_head": "0e7546702eea9eb32615637ad080c8dd9248c9e1",
+  "login_shell_ah": "~/.cache/ah/cargo-target/7d511cfa86caa07c/debug/ah",
+  "outcome": "fail: the launch exited 1 before its session appeared"
+}

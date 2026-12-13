@@ -172,6 +172,7 @@ async fn main() -> anyhow::Result<()> {
         live_mark_event_rx: None,
         shared_view_banner: None,
         has_native_view: true,
+        recorded_replay: None,
     };
 
     run_session_viewer(deps).await

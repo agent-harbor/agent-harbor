@@ -1,0 +1,67 @@
+#+TITLE: Supervised-daemon-world tests fail under host load when the user-manager probe fails once
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 5aef63e176
+  :area: crates/ah-cli/tests/common/supervised_daemon_world.rs, crates/ah-rest-server/src/executor/managed_launch.rs
+  :END:
+
+* Observed
+
+  On gpu-server-002 at a load average of 41 to 61 (other sessions running
+  tests of the same kind), the five =ah-cli= test binaries that include
+  =common/supervised_daemon_world.rs= (=session_supervision_daemon_runner_unit=,
+  =session_supervision_daemon_loss=, =session_supervision_direct_launcher=,
+  =session_supervision_runner_reports_daemon_loss=,
+  =session_supervision_unrouted_surfaces=) fail some of their tests with one
+  of two messages, and pass when rerun on the same tree:
+
+  - "no systemd user manager answers": the helper's single
+    =systemctl --user show-environment= check fails within about 0.1 s.
+  - "no unit ah-runner-<id>-1.service has a main process": the test finds
+    no runner unit for the session it launched.
+
+  On a clean 5aef63e176 tree, 5 of 19 failed with these two messages (exit
+  100); on the same tree plus the M4 deliverable 3 PostgreSQL test change,
+  6 of 20 did, and all of them passed on rerun. One more failure was seen
+  once, only on the changed tree, and passed on rerun:
+  =pause_without_session_cgroup_stops_the_tree= with "the pause was answered
+  while a process of the tree still ran".
+
+* Expected
+
+  Not specified. Proposed: a test that needs a systemd user manager either
+  waits a bounded time for one to answer before failing with the remedy, or
+  fails for that reason alone; a load spike must not make it report a
+  missing runner unit, since the launch it checks is correct.
+
+* Evidence
+
+  Measured: the runs above, on 2026-12-10, each through
+  =nice -n 10 ~/dotfiles/bin/heavy-slot -- nix develop --command just
+  test-rust-package-focused ah-cli -E 'binary_id(=ah-cli::<binary>)'=; logs
+  of the review are under =/tmp/rev-d3pg.kg1X/= on gpu-server-002.
+
+  Inferred from the code, not observed in a daemon log (the test directories
+  holding those logs were deleted): when the daemon's own user-manager probe
+  fails, =runner_placement= in =managed_launch.rs= starts the runner as the
+  daemon's child instead of as a transient unit, so the test's unit lookup
+  finds none.
+
+* Suggested direction
+
+  Either retry =show-environment= in =require_user_manager= for a few
+  seconds, or have the test read the runner placement the daemon chose (its
+  log or the obligation's identity) and fail with that, rather than with a
+  missing unit. The first hides a slow user manager; the second keeps the
+  test honest about where the runner ran. Whether the daemon itself should
+  retry its probe before placing a runner outside a unit is a product
+  question for Agent-Session-Supervision.md §3.2 rule 3.
+
+* Related
+
+  M4 deliverable 3 (single-owner PostgreSQL admission), whose review found
+  this; Agent-Session-Supervision.md §3.2 rule 3 and Live-Upgrades.md
+  § Who starts the runner.

@@ -87,6 +87,7 @@ manager's **draft answer** is shown on the item once it exists
 | Ended turn awaiting the user | stopped                    | yes           |
 | Permission gate              | stopped                    | yes           |
 | Login request                | stopped or degraded        | yes           |
+| Expired login                | stopped, rotation runs     | yes           |
 | Approval request             | stopped                    | yes           |
 | Async feedback request       | still working              | no            |
 | Budget approval required     | paused by budget           | yes           |
@@ -739,7 +740,10 @@ in `crates/ah-rest-server/src/inbox.rs` with the pure selector in `crates/ah-inb
 - **Kinds.** A question whose options carry ACP permission kinds is a permission
   gate ([Agent-Question-Automation.md → Answering a permission gate](Agent-Question-Automation.md#answering-a-permission-gate));
   any other question or a pending-question refinement is a blocked question; a
-  login request is a login request; any other park is an ended turn. A pending
+  login request is a login request; a park refined as `login_expired` is an
+  expired login, handed to credential rotation
+  ([Session-Activity-States.md § An expired login](Session-Activity-States.md#an-expired-login));
+  any other park is an ended turn. A pending
   question no question event explains is listed as a blocked question, and the
   Manager treats it as a gate. A native agent's tool-approval dialog the recorder
   recognizes is listed as a blocked question until its options are marked.
@@ -754,12 +758,38 @@ in `crates/ah-rest-server/src/inbox.rs` with the pure selector in `crates/ah-inb
   the typical manager review and reframing as the standard blocking questions that the
   harnesses support. If the feedback requests ends up reaching the operator, the
   difference in the operator UI is that it is now pointless to display the agent session
-  as it's likely moved on to other things." Every feedback request names its session
-  (operator, 2026-11-27;
+  as it's likely moved on to other things." Every feedback request an agent sends names
+  its session (operator, 2026-11-27;
   [Agent-Feedback.md → Create the request](Agent-Feedback.md#1-create-the-request)).
+  ☐ A request the server raises may name none (a human-response wait's), and is still an
+  item (operator, 2026-12-04, q6). It has no `session`, names its task (`taskId`), and
+  its id is `feedback:<requestId>`, since no session can carry it. It ranks at the
+  default priority, as it has no session whose priority it could take. **Next** opens it
+  on its task's page, where the parts that need a session (the activity feed, the
+  instructions composer, the terminal) are empty or absent and its form works as usual.
+  _Approved 2026-12-10 by ZK (ah-manager-questions q6: sessionless inbox requests)._
+  ✓ (ah-manager-questions q8, built with the item; _Approved 2026-12-11 by ZK (q8: async feedback inbox listing)._):
+  - **A request the session is held on is listed once.** A blocking question that
+    arrived as a feedback request is parked under the request's id
+    ([Agent-Question-Automation.md → Delivering to a held question](Agent-Question-Automation.md#delivering-to-a-held-question)),
+    so the session's wait already lists it as a `blocked_question` whose `requestId`
+    names it. That request is not listed again as an `async_feedback` item.
+  - **Two items of one session never share an id.** When a request's
+    `<sessionId>@<createdAt ms>` is already the id of another item of that session
+    (its wait, or a request created in the same millisecond), the later one's
+    milliseconds move forward one at a time until the id is free, as for the session's
+    other items. The id keeps its form, so `item_session` still reads the session.
+  - **A request past its `expiresAt` is not listed**, even before it is marked
+    `expired`: it has expired, and an answer to it is refused.
+  - **It is listed where its request is stored.** A server lists the requests it
+    holds, and a fleet's inbox carries them as any other item. An item whose agent
+    keeps working is not a waiting session, so it does not count as one where the
+    server counts its waiting sessions.
+
   ☐ An item the Manager owns while its reframed question is open is not listed; the
   reframed question takes its place, with its priority and entry time
   ([Manager-Agent.md → A sub-agent's question](Manager-Agent.md#a-sub-agents-question-answer-reframe-or-pass-on-fm-areq55)).
+
 - **Entered time.** The first park of the wait; the item's id is the session and
   that time, so it stays the same while the wait is refined.
 - **Time.** The server's warmth clock (`CacheWarmthTracker::clock`), so tests move
@@ -891,7 +921,9 @@ Alt+[ key, listed in the shortcut help
   or, for an async feedback request, its session's page with the request's row
   opened at the top of the central column, where its prepared content
   ([Agent-Feedback.md](Agent-Feedback.md)) is shown
-  ([TDP-AREQ22](WebUI-Task-Details-Page.md#tdp-areq22-outstanding-feedback-requests-are-rows-at-the-top-of-the-central-column)).
+  ([TDP-AREQ22](WebUI-Task-Details-Page.md#tdp-areq22-outstanding-feedback-requests-are-rows-at-the-top-of-the-central-column));
+  ☐ or, for a request that names no session (q6), its task's page the same way.
+  _Approved 2026-12-10 by ZK (ah-manager-questions q6: sessionless inbox requests)._
 - **Prev** walks back through the items visited in this inbox session, as before.
 
 The notifications icon keeps its counter and the two urgency levels. Answering an

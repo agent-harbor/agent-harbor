@@ -68,6 +68,8 @@
 
 * Confirmation
 
+  Not yet confirmed.
+
   Setup: =InvestigatorSettings::default()= (no issue repository). A
   scripted investigator that runs =test -r specs/Halt-Mechanisms.md= and
   =test -d issues= in its working directory and records the results.

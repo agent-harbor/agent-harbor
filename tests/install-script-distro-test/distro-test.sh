@@ -46,6 +46,9 @@ root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 #   - alpine (as of 2026-11-19): https://apk.agent-harbor.com/keys/agent-harbor.rsa.pub answers
 #     404, so the key cannot be installed (IS-M3, the Alpine signing key).
 # alpine has no bash: --dry-run stops at the `apk add bash` it would run first.
+# Debian 11 is not listed: its LTS ended 2026-08-31, and Debian's security pool no
+# longer serves the packages its index names (operator decision, Zahary Karadjov,
+# 2026-12-10).
 installed="Verified: agentharborfs-fuse --help"
 plan="agent-harbor tmux"
 routes="Nothing was installed. Agent Harbor is also available as:"
@@ -53,7 +56,6 @@ EXPECTATIONS=(
   "ubuntu:24.04|installed|${installed}|${plan}"
   "ubuntu:22.04|installed|${installed}|${plan}"
   "debian:12|installed|${installed}|${plan}"
-  "debian:11|installed|${installed}|${plan}"
   "fedora:41|installed|${installed}|${plan}"
   "rockylinux:9|installed|${installed}|${plan}"
   "almalinux:9|installed|${installed}|${plan}"

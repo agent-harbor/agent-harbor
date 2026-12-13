@@ -5169,6 +5169,20 @@ export class ApiClient {
   }
 
   /**
+   * Show on… (`POST /api/v1/voice/calls/{callId}/display`; specs/WebUI-PRD.md
+   * WCALL-AREQ9): sends the call to surface `surfaceId`, which the hub tells
+   * on the ring stream with a `display` event. A call that is unknown or over
+   * (`404`), or a surface that is unknown, has no screen or carries the
+   * call's audio (`422`), rejects.
+   */
+  async showVoiceCallOn(callId: string, surfaceId: string): Promise<void> {
+    await this.request<unknown>(`/voice/calls/${encodeURIComponent(callId)}/display`, {
+      method: 'POST',
+      body: JSON.stringify({ surface: surfaceId }),
+    });
+  }
+
+  /**
    * The user's call records, newest first (`GET /api/v1/voice/call-records`;
    * specs/WebUI-PRD.md WCALL-AREQ7), those that rang at or after `since`
    * (RFC 3339) when given; malformed records are dropped.
