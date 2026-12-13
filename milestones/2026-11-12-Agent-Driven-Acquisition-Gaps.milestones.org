@@ -3508,7 +3508,7 @@ a cost above the reservation without any further effect.
 
 ** AQ13: Daemons on separate machines spend through the organization's server ledger
 :PROPERTIES:
-:status: planned
+:status: completed
 :depends_on: AQ12
 :complexity: medium
 :END:
