@@ -369,6 +369,7 @@ msgid "Why is this rejected? (required)"
 msgstr ""
 
 #. hours: a number of hours (3 h)
+#. hours: a whole number of hours ("h" abbreviates hours)
 #: webui/shared/src/viewmodel/activity-strip-vm.ts:291
 #: webui/shared/src/viewmodel/browser-handoff-vm.ts:205
 msgid "{$hours} h"
@@ -2920,6 +2921,8 @@ msgid "added"
 msgstr ""
 
 #. days, hours: numbers; d and h abbreviate days and hours
+#. days, hours: a span in days and hours, abbreviated (2d 3h)
+#. Time left. days, hours: whole days and hours ("d", "h" abbreviate them)
 #: webui/shared/src/viewmodel/account-limits-vm.ts:1987
 #: webui/shared/src/viewmodel/account-picker-vm.ts:187
 #: webui/shared/src/viewmodel/approval-request-vm.ts:126
@@ -3221,6 +3224,7 @@ msgid ""
 msgstr ""
 
 #. days: a number of days, abbreviated (2d)
+#. Time left. days: whole days ("d" abbreviates days)
 #: webui/shared/src/viewmodel/account-picker-vm.ts:162
 #: webui/shared/src/viewmodel/approval-request-vm.ts:130
 msgid "{$days}d"
@@ -4271,6 +4275,7 @@ msgid "Stop agent"
 msgstr ""
 
 #. a duration: minutes and seconds (m and s are their unit symbols)
+#. A countdown. minutes: whole minutes; seconds: two digits
 #: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:196
 #: webui/shared/src/viewmodel/session-account-affinity-vm.ts:84
 msgid "{$minutes}m {$seconds}s"
@@ -4322,6 +4327,9 @@ msgid "collector rejected or unreachable"
 msgstr ""
 
 #. hours: a number; h abbreviates hours
+#. hours: whole hours since the battle started (abbreviated "h")
+#. hours: whole hours in the past (abbreviated "h")
+#. Snapshot age. hours: whole hours
 #: webui/shared/src/viewmodel/account-limits-vm.ts:2305
 #: webui/shared/src/viewmodel/arena-vm.ts:200
 #: webui/shared/src/viewmodel/credentials-vm.ts:58
@@ -5637,6 +5645,9 @@ msgid "Reviews"
 msgstr ""
 
 #. days: a number; d abbreviates days
+#. days: whole days since the battle started (abbreviated "d")
+#. days: whole days in the past (abbreviated "d")
+#. Snapshot age. days: whole days
 #: webui/shared/src/viewmodel/account-limits-vm.ts:2308
 #: webui/shared/src/viewmodel/arena-vm.ts:208
 #: webui/shared/src/viewmodel/credentials-vm.ts:65
@@ -5714,6 +5725,7 @@ msgid "Spending rate (last {$minutes} min)"
 msgstr ""
 
 #. code: the exit status of a command (a number, or ? when unknown)
+#. code: the exit status of a failed command stage, or ? when unknown
 #: webui/shared/src/components/activity-feed/StagePanel.tsx:151
 #: webui/shared/src/components/task-details/cards/CommandLine.tsx:161
 msgid "exit {$code}"
@@ -5817,6 +5829,10 @@ msgid "Session name"
 msgstr ""
 
 #. minutes: a number; m abbreviates minutes
+#. minutes: a number; m abbreviates minutes (compact)
+#. minutes: a number of minutes, abbreviated (12m)
+#. Time left. minutes: whole minutes ("m" abbreviates minutes)
+#. Compact time left: minutes is a number of minutes, m abbreviates minutes.
 #: webui/shared/src/viewmodel/account-limits-vm.ts:1995
 #: webui/shared/src/viewmodel/account-limits-vm.ts:2275
 #: webui/shared/src/viewmodel/account-picker-vm.ts:152
@@ -5967,6 +5983,7 @@ msgid "Top-level Agent"
 msgstr ""
 
 #. status: a session or task status, e.g. running
+#. status: the raw status key reported by the agent
 #: webui/shared/src/components/task-feed/session/SessionCardView.tsx:82
 #: webui/shared/src/viewmodel/sub-agent-card-vm.ts:71
 msgid "Status: {$status}"
@@ -6190,6 +6207,8 @@ msgid "Documentation referenced by specs"
 msgstr ""
 
 #. percent: a whole number
+#. percent: a whole percentage of a usage limit (42)
+#. percent: a whole-number share of the budget window
 #: webui/shared/src/viewmodel/account-limits-vm.ts:2466
 #: webui/shared/src/viewmodel/account-popup-vm.ts:115
 #: webui/shared/src/viewmodel/budget-approval-vm.ts:279
@@ -6517,6 +6536,7 @@ msgid "{$label}, {$time}"
 msgstr ""
 
 #. seconds: a number; s abbreviates seconds
+#. Snapshot age. seconds: whole seconds
 #: webui/shared/src/viewmodel/account-limits-vm.ts:2297
 #: webui/shared/src/viewmodel/snapshot-vm.ts:147
 msgid "{$seconds}s ago"
@@ -8419,6 +8439,8 @@ msgid "Each machine's CPU now, the most loaded first"
 msgstr ""
 
 #. hours, minutes: numbers; h and m abbreviate hours and minutes
+#. Time left. hours, minutes: whole hours and minutes ("h", "m" abbreviate them)
+#. A countdown. hours: whole hours; minutes: two digits
 #: webui/shared/src/viewmodel/account-limits-vm.ts:1991
 #: webui/shared/src/viewmodel/approval-request-vm.ts:135
 #: webui/shared/src/viewmodel/session-account-affinity-vm.ts:75
@@ -8776,6 +8798,7 @@ msgid ""
 msgstr ""
 
 #. hours, minutes: numbers (minutes as two digits); compact, no space
+#. hours, minutes: a span in hours and minutes, abbreviated without a space (1h12m)
 #: webui/shared/src/viewmodel/account-limits-vm.ts:2282
 #: webui/shared/src/viewmodel/account-popup-vm.ts:148
 msgid "{$hours}h{$minutes}m"
@@ -9436,6 +9459,7 @@ msgid "Milestones"
 msgstr ""
 
 #. seconds: a duration in seconds
+#. seconds: a whole number of seconds ("s" abbreviates seconds)
 #: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:191
 #: webui/shared/src/viewmodel/browser-handoff-vm.ts:183
 msgid "{$seconds} s"
@@ -10019,6 +10043,8 @@ msgid "{$title} ({$host})"
 msgstr ""
 
 #. seconds: a number; s abbreviates seconds (compact)
+#. Time left. seconds: whole seconds ("s" abbreviates seconds)
+#. A countdown. seconds: whole seconds
 #: webui/shared/src/viewmodel/account-limits-vm.ts:2269
 #: webui/shared/src/viewmodel/budget-approval-vm.ts:313
 #: webui/shared/src/viewmodel/session-account-affinity-vm.ts:90
@@ -10467,6 +10493,7 @@ msgid "To the Manager, in a new conversation"
 msgstr ""
 
 #. hours: a number of hours, abbreviated (3h)
+#. Time left. hours: whole hours ("h" abbreviates hours)
 #: webui/shared/src/viewmodel/account-picker-vm.ts:157
 #: webui/shared/src/viewmodel/approval-request-vm.ts:140
 msgid "{$hours}h"
@@ -10680,6 +10707,7 @@ msgid "{$session} ({$status})"
 msgstr ""
 
 #. kind: the delegation event kind (started, completed); detail: its description
+#. kind: the delegation event key (started, step, completed); detail: its description or the sub-agent counts
 #: webui/shared/src/state/types/index.ts:295
 #: webui/shared/src/viewmodel/activity-card-vm.ts:679
 msgid "Delegation {$kind}: {$detail}"
@@ -11276,6 +11304,9 @@ msgid "{$label}…"
 msgstr ""
 
 #. minutes: a number; m abbreviates minutes
+#. minutes: whole minutes since the battle started (abbreviated "m")
+#. minutes: whole minutes in the past (abbreviated "m")
+#. Snapshot age. minutes: whole minutes
 #: webui/shared/src/viewmodel/account-limits-vm.ts:2301
 #: webui/shared/src/viewmodel/arena-vm.ts:192
 #: webui/shared/src/viewmodel/credentials-vm.ts:51
@@ -11317,6 +11348,7 @@ msgid "Open in LLM"
 msgstr ""
 
 #. count: the number of calls in the group that failed
+#. count: tool calls that failed
 #: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1535
 #: webui/shared/src/lib/activity-presentation.ts:1267
 msgid ""
@@ -12031,6 +12063,7 @@ msgid "searching \"{$query}\""
 msgstr ""
 
 #. minutes: a number of minutes (12 min)
+#. minutes: a whole number of minutes ("min" abbreviates minutes)
 #: webui/shared/src/viewmodel/activity-strip-vm.ts:285
 #: webui/shared/src/viewmodel/browser-handoff-vm.ts:191
 msgid "{$minutes} min"
@@ -12365,6 +12398,7 @@ msgid "Model"
 msgstr ""
 
 #. less than one minute, abbreviated
+#. Less than one minute left (abbreviated "m")
 #: webui/shared/src/viewmodel/account-picker-vm.ts:147
 #: webui/shared/src/viewmodel/credentials-vm.ts:346
 msgid "<1m"
