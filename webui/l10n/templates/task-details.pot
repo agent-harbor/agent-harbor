@@ -49,7 +49,7 @@ msgid "Paused by budget: {$headline}"
 msgstr ""
 
 #. Downloads the terminal's text as a .txt file
-#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:968
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:969
 msgid "Text"
 msgstr ""
 
@@ -67,7 +67,7 @@ msgid "Custom Top-Up…"
 msgstr ""
 
 #. model is the model's display name, id its identifier
-#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:999
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:1000
 msgid "Model: {$model} ({$id}). Change the session's model"
 msgstr ""
 
@@ -121,7 +121,7 @@ msgid "Session recording timeline"
 msgstr ""
 
 #. A task's session with no role, by its position (1, 2, …)
-#: webui/app/src/pages/task-details/task-details-page-vm.ts:197
+#: webui/app/src/pages/task-details/task-details-page-vm.ts:198
 msgid "Session {$number}"
 msgstr ""
 
@@ -136,7 +136,7 @@ msgid "Arrow"
 msgstr ""
 
 #. Removes an attachment; name is its file name
-#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:1224
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:1225
 msgid "Remove {$name}"
 msgstr ""
 
@@ -157,7 +157,7 @@ msgid "Annotation tools"
 msgstr ""
 
 #. session names an agent's session, whose view is in the page's centre column
-#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:726
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:727
 msgid "{$session} is shown in the centre column."
 msgstr ""
 
@@ -185,11 +185,11 @@ msgid "Agent activity"
 msgstr ""
 
 #. The right sidebar: the changes
-#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:1565
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:1604
 msgid "Changes"
 msgstr ""
 
-#: webui/app/src/pages/task-details/task-details-page-vm.ts:2135
+#: webui/app/src/pages/task-details/task-details-page-vm.ts:2152
 msgid "The answer was not recorded"
 msgstr ""
 
@@ -199,7 +199,7 @@ msgstr ""
 
 #: webui/app/src/components/task-details/OpenInIdeButton.tsx:402
 #: webui/app/src/components/task-details/OpenedFileReadonly.tsx:47
-#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:2112
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:2151
 msgid "Close"
 msgstr ""
 
@@ -214,7 +214,7 @@ msgctxt "verb"
 msgid "Copy"
 msgstr ""
 
-#: webui/app/src/pages/task-details/task-details-page-vm.ts:188
+#: webui/app/src/pages/task-details/task-details-page-vm.ts:189
 msgid "Startup session"
 msgstr ""
 
@@ -228,12 +228,12 @@ msgid "{$level} (at least {$minimum})"
 msgstr ""
 
 #. text is the plan's progress
-#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:588
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:589
 msgid "{$text} — milestones and sessions"
 msgstr ""
 
 #. The label of the fork selector: a session's forks
-#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:2054
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:2093
 msgctxt "noun"
 msgid "Fork"
 msgstr ""
@@ -243,7 +243,7 @@ msgstr ""
 msgid "{$header}: {$option} was cleared"
 msgstr ""
 
-#: webui/app/src/pages/task-details/task-details-page-vm.ts:1506
+#: webui/app/src/pages/task-details/task-details-page-vm.ts:1523
 msgid "Failed to inspect session diff"
 msgstr ""
 
@@ -251,7 +251,7 @@ msgstr ""
 msgid "Loading file…"
 msgstr ""
 
-#: webui/app/src/pages/task-details/task-details-page-vm.ts:1539
+#: webui/app/src/pages/task-details/task-details-page-vm.ts:1556
 msgid "Failed to inspect session files"
 msgstr ""
 
@@ -278,8 +278,8 @@ msgstr ""
 msgid "Show {$session}"
 msgstr ""
 
-#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:1992
-#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:2001
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:2031
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:2040
 msgid "Session status"
 msgstr ""
 
@@ -292,7 +292,7 @@ msgid "Compare side by side"
 msgstr ""
 
 #. The accessible name of a session's GUI / TUI / LLM view switch; session names it
-#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:717
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:718
 msgid "{$session}: view"
 msgstr ""
 
@@ -367,12 +367,12 @@ msgstr ""
 msgid "shared by {$ownerName}"
 msgstr ""
 
-#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:2065
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:2104
 msgid "Fork: the session's diff, or one of its forks'"
 msgstr ""
 
 #. The label of the session selector
-#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:2029
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:2068
 msgid "Session"
 msgstr ""
 
@@ -413,7 +413,7 @@ msgid "Undo"
 msgstr ""
 
 #. Placeholder of the message box to the Manager agent: typing @ names a file, / a command or workflow
-#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:622
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:623
 msgid "Message the Manager: @ a file, / a command or workflow"
 msgstr ""
 
@@ -422,7 +422,7 @@ msgstr ""
 msgid "Open in {$editor}"
 msgstr ""
 
-#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:905
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:906
 msgid "Watch the terminal without typing into it"
 msgstr ""
 
@@ -438,7 +438,7 @@ msgstr ""
 msgid "Copied SSH command."
 msgstr ""
 
-#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:2105
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:2144
 msgid "Recorded changes"
 msgstr ""
 
@@ -460,13 +460,13 @@ msgid "No activity yet."
 msgstr ""
 
 #. The Manager agent
-#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:1640
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:1679
 #: webui/app/src/pages/task-details/reframed-question-state.ts:248
 msgid "Manager"
 msgstr ""
 
-#: webui/app/src/pages/task-details/task-details-page-vm.ts:2366
-#: webui/app/src/pages/task-details/task-details-page-vm.ts:2382
+#: webui/app/src/pages/task-details/task-details-page-vm.ts:2383
+#: webui/app/src/pages/task-details/task-details-page-vm.ts:2399
 msgid "Export failed"
 msgstr ""
 
@@ -553,11 +553,11 @@ msgid "Manager composing"
 msgstr ""
 
 #. The heading of the spend per model; figure names what the dollars are (API equivalent)
-#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:1043
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:1044
 msgid "By model, with the sub-agents ({$figure})"
 msgstr ""
 
-#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:1167
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:1168
 msgid "Attach files (sent by name only: uploading is not supported yet)"
 msgstr ""
 
@@ -566,11 +566,11 @@ msgid "Approve"
 msgstr ""
 
 #. Read by screen readers; time is the fork point, HH:MM
-#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:814
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:815
 msgid "Composing a fork from {$time}"
 msgstr ""
 
-#: webui/app/src/pages/task-details/task-details-page-vm.ts:1901
+#: webui/app/src/pages/task-details/task-details-page-vm.ts:1918
 msgid "Failed to load diff"
 msgstr ""
 
@@ -595,21 +595,21 @@ msgid "Top sessions"
 msgstr ""
 
 #. A message to the Manager was not sent; error says why
-#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:608
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:609
 msgid "Failed to send: {$error}"
 msgstr ""
 
 #. A milestone's deliverable, by its position
-#: webui/app/src/pages/task-details/task-details-page-vm.ts:1342
+#: webui/app/src/pages/task-details/task-details-page-vm.ts:1359
 msgid "Deliverable {$number} of {$total}"
 msgstr ""
 
-#: webui/app/src/pages/task-details/task-details-page-vm.ts:190
+#: webui/app/src/pages/task-details/task-details-page-vm.ts:191
 msgid "Implementation session"
 msgstr ""
 
 #. HEAD is the Git revision
-#: webui/app/src/pages/task-details/task-details-page-vm.ts:1829
+#: webui/app/src/pages/task-details/task-details-page-vm.ts:1846
 msgid "Compared with HEAD and the current worktree; dirty in-place sessions can include changes that existed before this session."
 msgstr ""
 
@@ -632,7 +632,7 @@ msgid "Exit full screen"
 msgstr ""
 
 #. a file format's name, usually kept as is
-#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:947
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:948
 msgid "HTML"
 msgstr ""
 
@@ -641,12 +641,12 @@ msgid "Its history carries over, but some of the tool history may not be reprodu
 msgstr ""
 
 #. name is a session; opens that session's page
-#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:703
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:704
 msgid "Open {$name}"
 msgstr ""
 
 #. model is the model's display name
-#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:1004
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:1005
 msgid "Model: {$model}. Change the session's model"
 msgstr ""
 
@@ -659,7 +659,7 @@ msgstr ""
 msgid "Proposal by the Manager"
 msgstr ""
 
-#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:823
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:824
 msgid "The fork composer is at the bottom"
 msgstr ""
 
@@ -716,8 +716,8 @@ msgstr ""
 msgid "Earlier candidates"
 msgstr ""
 
-#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:1194
-#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:1196
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:1195
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:1197
 msgid "Record a voice message"
 msgstr ""
 
@@ -726,7 +726,7 @@ msgstr ""
 msgid "{$session}. Press Enter to go into it, Escape to leave it."
 msgstr ""
 
-#: webui/app/src/pages/task-details/task-details-page-vm.ts:1250
+#: webui/app/src/pages/task-details/task-details-page-vm.ts:1267
 msgid "Failed to read the recorded changes"
 msgstr ""
 
@@ -734,7 +734,7 @@ msgstr ""
 msgid "Cancel"
 msgstr ""
 
-#: webui/app/src/pages/task-details/task-details-page-vm.ts:192
+#: webui/app/src/pages/task-details/task-details-page-vm.ts:193
 msgid "Continuation session"
 msgstr ""
 
@@ -752,8 +752,9 @@ msgstr ""
 msgid "Not sent: {$reason}"
 msgstr ""
 
+#. Who asks a question, when unknown
 #: webui/app/src/components/task-details/OpenQuestions.tsx:193
-#: webui/app/src/pages/task-details/task-details-page-vm.ts:2515
+#: webui/app/src/pages/task-details/task-details-page-vm.ts:2532
 msgid "The agent"
 msgstr ""
 
@@ -767,7 +768,7 @@ msgstr ""
 msgid "Not available yet"
 msgstr ""
 
-#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:890
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:891
 msgid "Center panel view"
 msgstr ""
 
@@ -780,11 +781,11 @@ msgstr ""
 msgid "Co-driver message"
 msgstr ""
 
-#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:682
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:683
 msgid "Watching only: what you type is not sent to the session."
 msgstr ""
 
-#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:948
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:949
 msgid "Download the conversation as HTML"
 msgstr ""
 
@@ -810,7 +811,7 @@ msgstr ""
 msgid "Choose {$label}"
 msgstr ""
 
-#: webui/app/src/pages/task-details/task-details-page-vm.ts:2326
+#: webui/app/src/pages/task-details/task-details-page-vm.ts:2343
 msgid "Failed to load file"
 msgstr ""
 
@@ -825,7 +826,7 @@ msgid "Links on screen"
 msgstr ""
 
 #. text is the plan's progress
-#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:591
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:592
 msgid "{$text}. Open the milestones and sessions"
 msgstr ""
 
@@ -834,7 +835,7 @@ msgid "Close manager popup"
 msgstr ""
 
 #. a file format's name, usually kept as is
-#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:956
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:957
 msgid "PDF"
 msgstr ""
 
@@ -866,7 +867,7 @@ msgid "Submit"
 msgstr ""
 
 #. The files show a recorded moment; snapshot is its snapshot id
-#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:596
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:597
 msgid "Read-only snapshot {$snapshot}"
 msgstr ""
 
@@ -894,7 +895,7 @@ msgstr ""
 msgid "Reframed by the Manager"
 msgstr ""
 
-#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:969
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:970
 msgid "Download the terminal's text (scrollback and screen) as .txt"
 msgstr ""
 
@@ -968,8 +969,8 @@ msgstr ""
 msgid "Tokens by category"
 msgstr ""
 
-#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:907
-#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:911
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:908
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:912
 msgid "Watch only"
 msgstr ""
 
@@ -982,7 +983,7 @@ msgstr ""
 msgid "cycles"
 msgstr ""
 
-#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:1946
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:1985
 msgid "Continue from selected timeline moment..."
 msgstr ""
 
@@ -1008,7 +1009,7 @@ msgstr ""
 msgid "GUI"
 msgstr ""
 
-#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:822
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:823
 msgid "Fork cancelled: the composer is back at the bottom"
 msgstr ""
 
@@ -1030,8 +1031,12 @@ msgstr ""
 msgid "Reopen the workspace in devcontainer {$name}."
 msgstr ""
 
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:1300
+msgid "No session yet. This task waits for your answer."
+msgstr ""
+
 #. HEAD is the Git revision; target is the snapshot compared with it
-#: webui/app/src/pages/task-details/task-details-page-vm.ts:1824
+#: webui/app/src/pages/task-details/task-details-page-vm.ts:1841
 msgid "Compared with HEAD and {$target}; dirty in-place sessions can include changes that existed before this session."
 msgstr ""
 
@@ -1063,16 +1068,16 @@ msgid "Save as default"
 msgstr ""
 
 #. A voice clip's length in seconds, abbreviated
-#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:1221
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:1222
 msgid "{$seconds} s"
 msgstr ""
 
-#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:957
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:958
 msgid "Download the conversation as PDF"
 msgstr ""
 
 #. name is a session (its agent or role); the link to its page follows
-#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:693
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:694
 msgid "This view of {$name} is on its own page."
 msgstr ""
 
@@ -1090,7 +1095,7 @@ msgstr ""
 msgid "Failed to build IDE deep link"
 msgstr ""
 
-#: webui/app/src/pages/task-details/task-details-page-vm.ts:2359
+#: webui/app/src/pages/task-details/task-details-page-vm.ts:2376
 msgid "The terminal recorded no text"
 msgstr ""
 
@@ -1099,7 +1104,7 @@ msgid "Browse filesystem at this moment"
 msgstr ""
 
 #. The search box's kind of hit: the workspace's documents
-#: webui/app/src/pages/task-details/task-details-page-vm.ts:2698
+#: webui/app/src/pages/task-details/task-details-page-vm.ts:2715
 msgid "Docs"
 msgstr ""
 
@@ -1185,7 +1190,7 @@ msgstr ""
 msgid "Stop the agent"
 msgstr ""
 
-#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:1168
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:1169
 msgid "Attach files"
 msgstr ""
 
@@ -1193,7 +1198,7 @@ msgstr ""
 msgid "Send"
 msgstr ""
 
-#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:940
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:941
 msgid "Download the conversation as Markdown"
 msgstr ""
 
@@ -1207,7 +1212,7 @@ msgstr ""
 msgid "Cleared: needs {$requirement}"
 msgstr ""
 
-#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:1052
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:1053
 msgid "Spend per model"
 msgstr ""
 
@@ -1228,7 +1233,7 @@ msgstr ""
 msgid "Ask {$approver} to approve it."
 msgstr ""
 
-#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:2068
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:2107
 msgid "Session diff"
 msgstr ""
 
@@ -1241,7 +1246,7 @@ msgstr ""
 msgid "just you"
 msgstr ""
 
-#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:1193
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:1194
 msgid "Stop recording and attach the clip"
 msgstr ""
 
@@ -1285,7 +1290,7 @@ msgid "Links…"
 msgstr ""
 
 #. text is the plan's progress, current the milestone being worked on
-#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:584
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:585
 msgid "{$text} · now {$current} — milestones and sessions"
 msgstr ""
 
@@ -1320,7 +1325,7 @@ msgid "Previous item"
 msgstr ""
 
 #. a file format's name, usually kept as is
-#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:939
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:940
 msgid "Markdown"
 msgstr ""
 
@@ -1416,7 +1421,7 @@ msgstr ""
 msgid "Rendered {$name}"
 msgstr ""
 
-#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:1948
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:1987
 msgid "Message the Manager"
 msgstr ""
 
