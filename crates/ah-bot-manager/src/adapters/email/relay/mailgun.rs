@@ -3,23 +3,53 @@
 
 //! Mailgun Routes inbound webhook parser + signature verifier.
 //!
-//! Mailgun posts inbound emails as `multipart/form-data` with parts:
+//! Mailgun posts inbound emails as `multipart/form-data` (a raw-MIME forward
+//! as `application/x-www-form-urlencoded`) with parts:
 //!   - `body-mime` — the raw MIME blob (when "Forward (raw)" route).
 //!   - `From`, `To`, `subject`, `body-plain`, `body-html`, `Message-Id`,
 //!     `In-Reply-To`, `References` — parsed convenience fields.
 //!
-//! Signature: HMAC-SHA256 over `timestamp + token`.  Headers/fields:
-//!   - `timestamp` — Unix timestamp form field.
-//!   - `token` — random per-request nonce form field.
-//!   - `signature` — hex-encoded HMAC form field.
+//! # Signature
 //!
-//! Replay defense: Mailgun's docs recommend rejecting requests whose
-//! `timestamp` is more than ±2 minutes from the server's clock; M3
-//! enforces a 5-minute window (looser to accommodate test clock skew).
+//! Three form fields authenticate a request
+//! (<https://documentation.mailgun.com/docs/mailgun/user-manual/webhooks/securing-webhooks>):
+//!   - `timestamp` — Unix seconds;
+//!   - `token` — a random 50-character string, new for every request;
+//!   - `signature` — hex HMAC-SHA256, keyed with the account's webhook
+//!     signing key, of `timestamp` and `token` concatenated.
+//!
+//! What the signature covers, and what it cannot:
+//!
+//! * It covers **`timestamp + token` only**: not the body — not `body-mime`,
+//!   `recipient` or `sender`. A captured signature is valid with *any* body
+//!   until its timestamp leaves the window. Mailgun binds the body only for
+//!   a JSON forward, whose whole body takes the token's place in the HMAC
+//!   (<https://documentation.mailgun.com/docs/mailgun/user-manual/receive-forward-store/receive-http>);
+//!   the raw-MIME route Agent Harbor needs, to verify DKIM itself, is a form
+//!   post, which that does not apply to.
+//! * What binds the body instead: the token is **single use**
+//!   ([`MailgunReplayCache`], Mailgun's own replay advice), and the cache
+//!   records the SHA-256 of the body the token was first accepted with, so a
+//!   captured signature carries one body — the first to arrive — and a reuse
+//!   with another body is refused and reported as such. TLS between Mailgun
+//!   and the server protects the body in transit, and downstream the raw
+//!   message's DKIM signature authenticates its author.
+//! * An empty signing key is refused: anyone can compute an HMAC with it.
+//!
+//! # Replay defense
+//!
+//! The timestamp must be within [`MAILGUN_MAX_AGE_SECS`] of the server clock,
+//! either way. Mailgun recommends the check without naming a window, and
+//! warns that its webhook delivery can be delayed, so the window is 5
+//! minutes. [`MailgunVerifier::verify_and_consume`] adds the token replay
+//! cache: a token is remembered until its timestamp leaves that window,
+//! after which the window alone refuses it. [`MailgunVerifier::verify`]
+//! checks the signature and the window only.
 
 use hmac::{Hmac, Mac};
-use sha2::Sha256;
-use std::collections::HashMap;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Mutex, PoisonError};
 
 use super::common::{
     RelayDelivery, RelayParseError, parsed_into_raw_email, split_recipients, text_field,
@@ -30,18 +60,31 @@ use crate::adapters::email::client::RawEmail;
 type HmacSha256 = Hmac<Sha256>;
 
 /// Maximum allowed clock skew between Mailgun's timestamp and the AH
-/// server's clock.  Rejects replays older than this window.
+/// server's clock, either way.  Rejects replays older than this window.
 pub const MAILGUN_MAX_AGE_SECS: i64 = 300;
+
+/// Longest `token` [`MailgunVerifier::verify_and_consume`] accepts. Mailgun's
+/// tokens are 50 characters; the bound keeps a replay-cache entry small.
+pub const MAILGUN_MAX_TOKEN_LEN: usize = 256;
+
+/// How many live tokens a [`MailgunReplayCache::new`] remembers. A token
+/// lives at most twice [`MAILGUN_MAX_AGE_SECS`] (10 minutes), so this holds a
+/// sustained 160 verified requests per second, in a few tens of MiB.
+pub const MAILGUN_REPLAY_CACHE_CAPACITY: usize = 100_000;
 
 /// Signature verifier for Mailgun Routes inbound webhooks.
 pub struct MailgunVerifier;
 
 impl MailgunVerifier {
-    /// Verify the request signature.
+    /// Verify the request signature and the timestamp window.
     ///
     /// `timestamp` + `token` come from form fields; `signature` is the
     /// claimed hex-encoded HMAC.  `now_secs` is the current Unix
-    /// timestamp (caller supplies it for test determinism).
+    /// timestamp (caller supplies it for test determinism).  An empty
+    /// `api_key` refuses every request.
+    ///
+    /// This does not stop a replay within the window: use
+    /// [`Self::verify_and_consume`] for a request that is acted on.
     pub fn verify(
         api_key: &[u8],
         timestamp: &str,
@@ -49,10 +92,57 @@ impl MailgunVerifier {
         signature: &str,
         now_secs: i64,
     ) -> Result<(), RelayParseError> {
+        Self::verify_signature(api_key, timestamp, token, signature, now_secs).map(|_| ())
+    }
+
+    /// Verify a request like [`Self::verify`], then consume its token in
+    /// `replay_cache`, bound to the SHA-256 of `body` (the whole request
+    /// body), so the same token is refused for the rest of its window
+    /// ([`RelayParseError::Replay`]) — with this body or any other.
+    ///
+    /// The token is consumed before the payload is processed, so a request
+    /// that fails later is not accepted again within the window. Mailgun's
+    /// first retry of a failed delivery comes 10 minutes later, past the
+    /// window (<https://documentation.mailgun.com/docs/mailgun/user-manual/receive-forward-store/receive-http>),
+    /// so the cache never refuses a retry the window would have accepted.
+    pub fn verify_and_consume(
+        api_key: &[u8],
+        timestamp: &str,
+        token: &str,
+        signature: &str,
+        body: &[u8],
+        now_secs: i64,
+        replay_cache: &MailgunReplayCache,
+    ) -> Result<(), RelayParseError> {
+        if token.is_empty() || token.len() > MAILGUN_MAX_TOKEN_LEN {
+            return Err(RelayParseError::SignatureFailed(format!(
+                "the token must be 1 to {MAILGUN_MAX_TOKEN_LEN} bytes"
+            )));
+        }
+        let timestamp_secs =
+            Self::verify_signature(api_key, timestamp, token, signature, now_secs)?;
+        replay_cache.consume(token, timestamp_secs, body, now_secs)
+    }
+
+    /// The checks of [`Self::verify`]; returns the parsed timestamp.
+    fn verify_signature(
+        api_key: &[u8],
+        timestamp: &str,
+        token: &str,
+        signature: &str,
+        now_secs: i64,
+    ) -> Result<i64, RelayParseError> {
+        if api_key.is_empty() {
+            return Err(RelayParseError::SignatureFailed(
+                "no signing key is configured: an HMAC keyed with nothing is anyone's".to_string(),
+            ));
+        }
         let ts_int: i64 = timestamp
             .parse()
             .map_err(|_| RelayParseError::SignatureFailed("non-numeric timestamp".to_string()))?;
-        if (now_secs - ts_int).abs() > MAILGUN_MAX_AGE_SECS {
+        // `abs_diff`: the timestamp is unauthenticated here, and
+        // `now - i64::MIN` would overflow.
+        if now_secs.abs_diff(ts_int) > MAILGUN_MAX_AGE_SECS.unsigned_abs() {
             return Err(RelayParseError::SignatureFailed(
                 "timestamp out of window".to_string(),
             ));
@@ -69,7 +159,7 @@ impl MailgunVerifier {
                 "HMAC mismatch".to_string(),
             ));
         }
-        Ok(())
+        Ok(ts_int)
     }
 
     /// Compute the canonical signature.  Used by tests.
@@ -78,6 +168,147 @@ impl MailgunVerifier {
         mac.update(timestamp.as_bytes());
         mac.update(token.as_bytes());
         hex_encode(&mac.finalize().into_bytes())
+    }
+}
+
+/// The tokens of the Mailgun webhook requests already accepted
+/// ([`MailgunVerifier::verify_and_consume`]): Mailgun's replay advice is to
+/// "cache the `token` value locally and do not honor any subsequent request
+/// with the same token" (module documentation, "Signature").
+///
+/// Each token is kept, with the SHA-256 of the request body it was accepted
+/// with, until its timestamp leaves the [`MAILGUN_MAX_AGE_SECS`] window; from
+/// then on the window check refuses it without the cache. Only requests whose
+/// signature verified are recorded, so the cache grows with Mailgun's traffic
+/// and nobody without the signing key can fill it. It is bounded all the
+/// same: a full cache refuses new tokens (fail closed; Mailgun retries later)
+/// rather than forgetting live ones.
+///
+/// One cache can serve every signing key: Mailgun's tokens are random, so
+/// tokens of different accounts do not collide. The cache is per process:
+/// share one instance (in an `Arc`) between the handlers of a server; servers
+/// behind one webhook URL each refuse the replays they see themselves.
+pub struct MailgunReplayCache {
+    capacity: usize,
+    state: Mutex<ReplayState>,
+}
+
+impl std::fmt::Debug for MailgunReplayCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MailgunReplayCache")
+            .field("capacity", &self.capacity)
+            .field("len", &self.len())
+            .finish()
+    }
+}
+
+#[derive(Debug, Default)]
+struct ReplayState {
+    /// Each live token, with its expiry and body digest.
+    tokens: HashMap<String, ReplayEntry>,
+    /// `(expiry, token)`, soonest first, so expired tokens leave in order.
+    by_expiry: BTreeSet<(i64, String)>,
+}
+
+#[derive(Debug)]
+struct ReplayEntry {
+    /// The last Unix second the window accepts the token's timestamp.
+    expires_at: i64,
+    /// SHA-256 of the request body the token was accepted with.
+    body_sha256: [u8; 32],
+}
+
+impl Default for MailgunReplayCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MailgunReplayCache {
+    /// A cache of [`MAILGUN_REPLAY_CACHE_CAPACITY`] tokens.
+    pub fn new() -> Self {
+        Self::with_capacity(MAILGUN_REPLAY_CACHE_CAPACITY)
+    }
+
+    /// A cache of at most `capacity` live tokens.
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            capacity,
+            state: Mutex::new(ReplayState::default()),
+        }
+    }
+
+    /// The number of tokens remembered (expired ones included until the
+    /// next request is recorded).
+    pub fn len(&self) -> usize {
+        self.lock().tokens.len()
+    }
+
+    /// Whether no token is remembered.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Record `token` (of a request stamped `timestamp_secs`, whose
+    /// signature verified) as used for `body`, or refuse it as a replay.
+    fn consume(
+        &self,
+        token: &str,
+        timestamp_secs: i64,
+        body: &[u8],
+        now_secs: i64,
+    ) -> Result<(), RelayParseError> {
+        let body_sha256: [u8; 32] = Sha256::digest(body).into();
+        let mut state = self.lock();
+        state.drop_expired(now_secs);
+        if let Some(entry) = state.tokens.get(token) {
+            return Err(RelayParseError::Replay(
+                if entry.body_sha256 == body_sha256 {
+                    "the token was already used, with the same body"
+                } else {
+                    "the token was already used, with a different body"
+                },
+            ));
+        }
+        if state.tokens.len() >= self.capacity {
+            return Err(RelayParseError::Replay(
+                "the replay cache is full, so the token cannot be recorded",
+            ));
+        }
+        let expires_at = timestamp_secs.saturating_add(MAILGUN_MAX_AGE_SECS);
+        state.tokens.insert(
+            token.to_owned(),
+            ReplayEntry {
+                expires_at,
+                body_sha256,
+            },
+        );
+        state.by_expiry.insert((expires_at, token.to_owned()));
+        Ok(())
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, ReplayState> {
+        // Nothing that runs under this lock panics, so it is not expected
+        // to be poisoned; if it were, the two collections would still be
+        // consistent, and refusing all mail would turn one panic into an
+        // outage.
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl ReplayState {
+    /// Forget the tokens whose timestamp the window refuses at `now_secs`.
+    fn drop_expired(&mut self, now_secs: i64) {
+        while self.by_expiry.first().is_some_and(|(expires_at, _)| *expires_at < now_secs) {
+            let Some((expires_at, token)) = self.by_expiry.pop_first() else {
+                break;
+            };
+            // Only the entry this expiry was recorded for: never a later
+            // entry of the same token.
+            if self.tokens.get(&token).is_some_and(|entry| entry.expires_at == expires_at) {
+                self.tokens.remove(&token);
+            }
+        }
     }
 }
 
@@ -202,6 +433,184 @@ mod tests_unit {
         let now: i64 = 1717584000;
         let sig = MailgunVerifier::compute_signature(key, ts, token);
         assert!(MailgunVerifier::verify(key, ts, token, &sig, now).is_err());
+    }
+
+    /// An HMAC keyed with the empty string is computable by anyone, so an
+    /// install whose `relay_signing_secret` is absent (read as `""`) must
+    /// refuse every request instead of accepting self-signed ones.
+    #[test]
+    fn mailgun_verify_refuses_empty_signing_key() {
+        let ts = "1717584000";
+        let token = "tok-1234";
+        let now: i64 = 1717584010;
+        let forged = MailgunVerifier::compute_signature(b"", ts, token);
+        assert!(
+            MailgunVerifier::verify(b"", ts, token, &forged, now).is_err(),
+            "a request signed with the empty key must not verify"
+        );
+    }
+
+    /// A stale timestamp is refused, and the window check itself survives
+    /// extreme values (it runs before the signature check, so anyone can
+    /// send them) instead of overflowing.
+    #[test]
+    fn mailgun_verify_refuses_stale_and_extreme_timestamps() {
+        let key = b"api-key";
+        let token = "tok";
+        let now: i64 = 1717584000;
+        for ts in [
+            (now - MAILGUN_MAX_AGE_SECS - 1).to_string(),
+            (now + MAILGUN_MAX_AGE_SECS + 1).to_string(),
+            i64::MIN.to_string(),
+            i64::MAX.to_string(),
+        ] {
+            let sig = MailgunVerifier::compute_signature(key, &ts, token);
+            assert!(
+                MailgunVerifier::verify(key, &ts, token, &sig, now).is_err(),
+                "timestamp {ts} is outside the window"
+            );
+        }
+        for ts in [now - MAILGUN_MAX_AGE_SECS, now + MAILGUN_MAX_AGE_SECS] {
+            let ts = ts.to_string();
+            let sig = MailgunVerifier::compute_signature(key, &ts, token);
+            assert!(
+                MailgunVerifier::verify(key, &ts, token, &sig, now).is_ok(),
+                "timestamp {ts} is on the edge of the window"
+            );
+        }
+    }
+
+    /// A signed request for `(ts, token)` with `body`, checked through the
+    /// replay cache.
+    fn consume(
+        cache: &MailgunReplayCache,
+        ts: i64,
+        token: &str,
+        body: &[u8],
+        now: i64,
+    ) -> Result<(), RelayParseError> {
+        let key = b"api-key";
+        let ts = ts.to_string();
+        let sig = MailgunVerifier::compute_signature(key, &ts, token);
+        MailgunVerifier::verify_and_consume(key, &ts, token, &sig, body, now, cache)
+    }
+
+    /// Mailgun's signature covers `timestamp + token` only, so a captured
+    /// request verifies again, with any body, until its timestamp is stale:
+    /// the token is single use.
+    #[test]
+    fn mailgun_replayed_token_is_refused() {
+        let cache = MailgunReplayCache::new();
+        let now: i64 = 1717584000;
+        let token = "a".repeat(50);
+        consume(&cache, now, &token, b"body-mime=first", now).expect("first use");
+        let replay = consume(&cache, now, &token, b"body-mime=first", now + 1);
+        assert!(
+            matches!(replay, Err(RelayParseError::Replay(_))),
+            "the same request again is a replay: {replay:?}"
+        );
+        let swapped = consume(&cache, now, &token, b"body-mime=forged", now + 2);
+        match swapped {
+            Err(RelayParseError::Replay(reason)) => assert!(
+                reason.contains("different body"),
+                "a reuse with another body is reported as such: {reason}"
+            ),
+            other => panic!("a reused token with another body must be refused: {other:?}"),
+        }
+        consume(&cache, now, &"b".repeat(50), b"body-mime=first", now + 3)
+            .expect("another token is another request");
+        assert_eq!(cache.len(), 2);
+    }
+
+    /// A stale timestamp is refused before the token is recorded, and a
+    /// token is forgotten only once its timestamp is stale, so the window
+    /// keeps refusing it after the cache does not.
+    #[test]
+    fn mailgun_stale_timestamp_is_refused_and_bounds_the_replay_cache() {
+        let cache = MailgunReplayCache::new();
+        let now: i64 = 1717584000;
+        let stale = consume(
+            &cache,
+            now - MAILGUN_MAX_AGE_SECS - 1,
+            "tok-stale",
+            b"b",
+            now,
+        );
+        assert!(
+            matches!(stale, Err(RelayParseError::SignatureFailed(_))),
+            "a stale timestamp is refused: {stale:?}"
+        );
+        let future = consume(
+            &cache,
+            now + MAILGUN_MAX_AGE_SECS + 1,
+            "tok-future",
+            b"b",
+            now,
+        );
+        assert!(future.is_err(), "a timestamp too far ahead is refused");
+        assert!(cache.is_empty(), "refused requests leave no token behind");
+
+        consume(&cache, now, "tok-live", b"b", now).expect("fresh");
+        // Still inside the window: the cache refuses the replay.
+        let last_moment = now + MAILGUN_MAX_AGE_SECS;
+        assert!(matches!(
+            consume(&cache, now, "tok-live", b"b", last_moment),
+            Err(RelayParseError::Replay(_))
+        ));
+        // Past the window: the timestamp check refuses it, and the cache
+        // drops the token on its next use.
+        let after = last_moment + 1;
+        assert!(matches!(
+            consume(&cache, now, "tok-live", b"b", after),
+            Err(RelayParseError::SignatureFailed(_))
+        ));
+        consume(&cache, after, "tok-next", b"b", after).expect("fresh");
+        assert_eq!(cache.len(), 1, "the stale token was dropped");
+    }
+
+    /// Only requests whose signature verified are recorded, so nobody
+    /// without the key can fill the cache; a full cache refuses new tokens
+    /// (fail closed) until old ones expire.
+    #[test]
+    fn mailgun_replay_cache_records_only_verified_tokens_and_fails_closed_when_full() {
+        let cache = MailgunReplayCache::with_capacity(1);
+        let now: i64 = 1717584000;
+        let ts = now.to_string();
+        let forged = MailgunVerifier::compute_signature(b"wrong-key", &ts, "tok-forged");
+        assert!(
+            MailgunVerifier::verify_and_consume(
+                b"api-key",
+                &ts,
+                "tok-forged",
+                &forged,
+                b"b",
+                now,
+                &cache
+            )
+            .is_err()
+        );
+        assert!(cache.is_empty(), "a forged request records nothing");
+
+        consume(&cache, now, "tok-1", b"b", now).expect("fits");
+        assert!(matches!(
+            consume(&cache, now, "tok-2", b"b", now),
+            Err(RelayParseError::Replay(_))
+        ));
+        let later = now + MAILGUN_MAX_AGE_SECS + 1;
+        consume(&cache, later, "tok-2", b"b", later).expect("tok-1 expired");
+    }
+
+    /// The token is the cache key: an empty one, or one far longer than
+    /// Mailgun's 50 characters, is refused.
+    #[test]
+    fn mailgun_replay_cache_refuses_malformed_tokens() {
+        let cache = MailgunReplayCache::new();
+        let now: i64 = 1717584000;
+        assert!(consume(&cache, now, "", b"b", now).is_err());
+        let long = "t".repeat(MAILGUN_MAX_TOKEN_LEN + 1);
+        assert!(consume(&cache, now, &long, b"b", now).is_err());
+        assert!(cache.is_empty());
+        consume(&cache, now, &"t".repeat(MAILGUN_MAX_TOKEN_LEN), b"b", now).expect("at the limit");
     }
 
     #[test]

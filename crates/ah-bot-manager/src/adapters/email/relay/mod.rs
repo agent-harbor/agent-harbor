@@ -18,6 +18,16 @@
 //! | Mailgun  | multipart/form-data | HMAC-SHA256 over `timestamp + token` |
 //! | Postmark | application/json    | HTTP Basic Auth                |
 //!
+//! No provider's credential may be empty: an HMAC keyed with nothing is
+//! anyone's, and empty Basic credentials match `Basic Og==`. The verifiers
+//! refuse empty credentials on every request, and
+//! [`RelayCredentials::from_install_metadata`] refuses them when an
+//! install's relay is configured. Mailgun's signature does not cover the
+//! body, so a Mailgun request that is acted on goes through
+//! [`MailgunVerifier::verify_and_consume`] and a shared
+//! [`MailgunReplayCache`] (the `mailgun` module documents what the signature
+//! covers).
+//!
 //! All three providers ship the raw MIME blob inside their payload
 //! (SendGrid as the `email` part, Mailgun as `body-mime`, Postmark as
 //! `RawEmail`).  The relay parsers extract this blob; downstream
@@ -41,9 +51,11 @@ pub mod postmark;
 pub mod sendgrid;
 
 pub use common::{
-    RelayDelivery, RelayParseError, RelayProvider, parse_form_body, parse_multipart_form,
+    POSTMARK_BASIC_PASSWORD_FIELD, POSTMARK_BASIC_USER_FIELD, RELAY_PROVIDER_FIELD,
+    RELAY_SIGNING_SECRET_FIELD, RelayConfigError, RelayCredentials, RelayDelivery, RelayParseError,
+    RelayProvider, RelaySigningSecret, parse_form_body, parse_multipart_form,
     parse_urlencoded_form, parsed_into_raw_email,
 };
-pub use mailgun::{MailgunVerifier, mailgun_delivery, parse_mailgun_form};
-pub use postmark::{PostmarkAuth, parse_postmark_json, postmark_delivery};
+pub use mailgun::{MailgunReplayCache, MailgunVerifier, mailgun_delivery, parse_mailgun_form};
+pub use postmark::{PostmarkAuth, PostmarkCredentials, parse_postmark_json, postmark_delivery};
 pub use sendgrid::{SendgridVerifier, parse_sendgrid_form, sendgrid_delivery};

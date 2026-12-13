@@ -14,11 +14,18 @@
 //! Auth: HTTP Basic Auth, with the credentials configured in the
 //! Postmark account.  The `Authorization: Basic <base64(user:pass)>`
 //! header is required.
+//!
+//! Empty credentials are refused twice: when the relay is configured
+//! ([`PostmarkCredentials::new`]) and on every request
+//! ([`PostmarkAuth::verify`]). Empty ones would match
+//! `Authorization: Basic Og==` — the base64 of `:` — which anyone can send.
 
 use base64::Engine;
+use zeroize::Zeroizing;
 
 use super::common::{
-    RelayDelivery, RelayParseError, parsed_into_raw_email, split_recipients, validate_header_value,
+    POSTMARK_BASIC_PASSWORD_FIELD, POSTMARK_BASIC_USER_FIELD, RelayConfigError, RelayDelivery,
+    RelayParseError, RelayProvider, parsed_into_raw_email, split_recipients, validate_header_value,
 };
 use crate::adapters::email::client::RawEmail;
 
@@ -30,12 +37,19 @@ impl PostmarkAuth {
     ///
     /// `auth_header` is the value of the `Authorization` request
     /// header (the `"Basic <base64>"` form).  `expected_user` +
-    /// `expected_pass` are the credentials configured in Postmark.
+    /// `expected_pass` are the credentials configured in Postmark; when
+    /// either is empty or blank every request is refused, since empty
+    /// credentials would accept `Basic Og==`.
     pub fn verify(
         auth_header: &str,
         expected_user: &str,
         expected_pass: &str,
     ) -> Result<(), RelayParseError> {
+        if expected_user.trim().is_empty() || expected_pass.trim().is_empty() {
+            return Err(RelayParseError::SignatureFailed(
+                "no Postmark Basic credentials are configured (empty user or password)".to_string(),
+            ));
+        }
         let trimmed = auth_header.trim();
         let rest = trimmed.strip_prefix("Basic ").or_else(|| trimmed.strip_prefix("basic "));
         let encoded = match rest {
@@ -67,6 +81,68 @@ impl PostmarkAuth {
             ));
         }
         Ok(())
+    }
+}
+
+/// The Basic credentials a Postmark relay webhook verifies requests with,
+/// refused at configuration time when unusable ([`Self::new`]). `Debug`
+/// shows the user only.
+#[derive(Clone)]
+pub struct PostmarkCredentials {
+    user: String,
+    password: Zeroizing<String>,
+}
+
+impl std::fmt::Debug for PostmarkCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PostmarkCredentials")
+            .field("user", &self.user)
+            .field("password", &"<redacted>")
+            .finish()
+    }
+}
+
+impl PostmarkCredentials {
+    /// Accept `user` and `password` (an install's `postmark_basic_user` and
+    /// `postmark_basic_password`) as the webhook's Basic credentials. An
+    /// empty or blank one is refused, since it would accept `Basic Og==`, and
+    /// so is a user containing `:`, which Basic authentication cannot carry
+    /// ([RFC 7617 §2](https://www.rfc-editor.org/rfc/rfc7617#section-2)).
+    pub fn new(user: &str, password: &str) -> Result<Self, RelayConfigError> {
+        let provider = RelayProvider::Postmark.name();
+        if user.trim().is_empty() {
+            return Err(RelayConfigError::EmptySecret {
+                provider,
+                field: POSTMARK_BASIC_USER_FIELD,
+            });
+        }
+        if password.trim().is_empty() {
+            return Err(RelayConfigError::EmptySecret {
+                provider,
+                field: POSTMARK_BASIC_PASSWORD_FIELD,
+            });
+        }
+        if user.contains(':') {
+            return Err(RelayConfigError::InvalidSecret {
+                provider,
+                field: POSTMARK_BASIC_USER_FIELD,
+                reason: "contains `:`, which a Basic user cannot",
+            });
+        }
+        Ok(Self {
+            user: user.to_owned(),
+            password: Zeroizing::new(password.to_owned()),
+        })
+    }
+
+    /// The configured user.
+    pub fn user(&self) -> &str {
+        &self.user
+    }
+
+    /// Verify a request's `Authorization` header ([`PostmarkAuth::verify`]).
+    pub fn verify(&self, auth_header: &str) -> Result<(), RelayParseError> {
+        PostmarkAuth::verify(auth_header, &self.user, &self.password)
     }
 }
 
@@ -155,6 +231,69 @@ mod tests_unit {
         assert!(PostmarkAuth::verify(&header, user, pass).is_ok());
         assert!(PostmarkAuth::verify(&header, user, "wrong").is_err());
         assert!(PostmarkAuth::verify("Bearer x", user, pass).is_err());
+    }
+
+    /// An install or deployment whose Basic credentials are empty must not
+    /// accept the request that presents empty ones: `Basic Og==` is the
+    /// base64 of `:`, which anyone can send.
+    #[test]
+    fn postmark_auth_refuses_empty_configured_credentials() {
+        let empty_both = "Basic Og==";
+        assert!(
+            PostmarkAuth::verify(empty_both, "", "").is_err(),
+            "`Basic Og==` must not authenticate against empty credentials"
+        );
+        let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
+        let user_only = format!("Basic {}", b64("ah-user:"));
+        assert!(
+            PostmarkAuth::verify(&user_only, "ah-user", "").is_err(),
+            "an empty configured password must refuse every request"
+        );
+        let pass_only = format!("Basic {}", b64(":ah-pass"));
+        assert!(
+            PostmarkAuth::verify(&pass_only, "", "ah-pass").is_err(),
+            "an empty configured user must refuse every request"
+        );
+        let blank = format!("Basic {}", b64(" : "));
+        assert!(
+            PostmarkAuth::verify(&blank, " ", " ").is_err(),
+            "blank configured credentials are empty ones"
+        );
+    }
+
+    /// Start-up refuses empty Postmark credentials, naming the field, so a
+    /// relay that would accept `Basic Og==` never starts.
+    #[test]
+    fn postmark_credentials_refuse_empty_values_at_startup() {
+        for (user, pass, field) in [
+            ("", "", "postmark_basic_user"),
+            ("", "ah-pass", "postmark_basic_user"),
+            ("ah-user", "", "postmark_basic_password"),
+            ("  ", "ah-pass", "postmark_basic_user"),
+        ] {
+            let err = PostmarkCredentials::new(user, pass).expect_err("empty credentials");
+            assert!(
+                matches!(err, RelayConfigError::EmptySecret { .. }),
+                "{err:?}"
+            );
+            let text = err.to_string();
+            assert!(text.contains(field) && text.contains("Postmark"), "{text}");
+        }
+        assert!(matches!(
+            PostmarkCredentials::new("ah:user", "ah-pass"),
+            Err(RelayConfigError::InvalidSecret { .. })
+        ));
+        let creds = PostmarkCredentials::new("ah-user", "ah-pass").expect("usable");
+        assert!(creds.verify("Basic Og==").is_err());
+        let good = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode("ah-user:ah-pass")
+        );
+        assert!(creds.verify(&good).is_ok());
+        assert!(
+            !format!("{creds:?}").contains("ah-pass"),
+            "Debug must not print the password"
+        );
     }
 
     #[test]
