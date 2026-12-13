@@ -268,7 +268,7 @@ const HUB_WAL_CHECKPOINT_INTERVAL: std::time::Duration = std::time::Duration::fr
 /// executor of connector proposals reads, with their registration tokens
 /// (`20261212090100_session_registration_tokens`), whose route answers 404 on
 /// a multi-tenant server, and the voice endpoint registry
-/// (`20261212160000_voice_endpoints`), whose routes answer 404 on a
+/// (`20261213150000_voice_endpoints`), whose routes answer 404 on a
 /// multi-tenant server. The feed log itself has hosted
 /// writers ([`validate_real_hosted_workspace_feed_events_posture`]), and the
 /// commit sweep's repository baselines and branch tips are the background

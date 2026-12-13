@@ -906,7 +906,7 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///   `20261212090100_session_registration_tokens`).
 ///
 /// The voice endpoint registry (Voice-Apps.md § "Pairing and signed
-/// requests"; migration `20261212160000_voice_endpoints`), a home hub's
+/// requests"; migration `20261213150000_voice_endpoints`), a home hub's
 /// devices: a multi-tenant server answers `404` on every voice endpoint route,
 /// so no hosted path reads or writes it:
 ///

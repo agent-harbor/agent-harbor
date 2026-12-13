@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! The voice endpoint registry store (`specs/Voice-Apps.md` § "Pairing and
-//! signed requests"; migration `20261212160000_voice_endpoints`) on both
+//! signed requests"; migration `20261213150000_voice_endpoints`) on both
 //! database backends.
 //!
 //! What it proves: a pinned endpoint is read back by its key and its id as

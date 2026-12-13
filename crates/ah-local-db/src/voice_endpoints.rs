@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! The **voice endpoint registry** (`specs/Voice-Apps.md` § "Pairing and
-//! signed requests"; milestone VA-I1; migration `20261212160000_voice_endpoints`).
+//! signed requests"; milestone VA-I1; migration `20261213150000_voice_endpoints`).
 //!
 //! One row per paired endpoint: the Ed25519 public key the hub pinned when the
 //! user confirmed the pairing, with the endpoint's device name, surface (JSON,
