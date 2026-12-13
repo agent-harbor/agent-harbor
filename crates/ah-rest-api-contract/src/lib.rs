@@ -319,6 +319,8 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             SessionLlmTrafficEvent,
             SessionLlmTrafficCapReachedEvent,
             SessionProxySilenceEvent,
+            SessionProxyOverloadHoldEvent,
+            SessionOverloadResumeEvent,
             SessionInvestigationVerdictEvent,
             ah_domain_types::SessionPriority,
             UpdateSessionRequest,

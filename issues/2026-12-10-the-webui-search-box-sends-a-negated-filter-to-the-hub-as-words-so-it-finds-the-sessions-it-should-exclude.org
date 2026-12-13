@@ -1,0 +1,119 @@
+#+TITLE: The WebUI search box sends a negated filter to the hub as words, so it finds the sessions it should exclude
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 180492580f (spec-vs-implementation audit, code reading; not run)
+  :area: webui/shared/src/lib/session-search-results.ts (=planSearch=, =createSessionsSearchSource=)
+  :spec: specs/Hub-Synced-Session-Search.md § "What the box sends"; § "What is sent, and what is refused"; HSS-AREQ7
+  :kind: contradiction
+  :severity: medium
+  :source: audit-ah-top-4b, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =planSearch= builds the box's =q= from every valid scope and filter term
+  in canonical form, negated filters included, and leaves out only
+  exclusions (=-draft=). =createSessionsSearchSource= sends that =q= and
+  =limit=, and nothing else, to =GET /api/v1/search/sessions=. The unit
+  tests pin it: =title:"flaky test"  -host:home-pc= is sent as
+  =title:"flaky test" -host:home-pc=, and =agent:codex flaky= is sent as
+  =q=agent:codex flaky= with no =agent= parameter.
+
+  The hub does not parse the language. =search_sessions= passes =q= to the
+  session index, whose =QueryPlan::new= takes the words of =q= by
+  =tokenize_words=. That function splits on every character other than a
+  letter, a digit, =_= or =-=, and trims =-= and =_= from each word. Every
+  word must match. So:
+
+  - =-host:home-pc flaky= searches for sessions that hold the words =host=,
+    =home-pc= and =flaky=. It finds the sessions that mention =home-pc=,
+    the ones the person asked to exclude.
+  - =title:flaky= searches for sessions that hold the words =title= and
+    =flaky= anywhere. The search is not narrowed to titles.
+  - =@codex flaky= searches for the words =agent=, =codex= and =flaky=.
+    The hub's own =agent= parameter, which the CLI uses for the same
+    operator, is never sent.
+
+  The box shows no sign that these terms were not honoured: they are
+  valid, so they are not underlined.
+
+  The code does what "What the box sends" prescribes. The spec contradicts
+  itself.
+
+* Expected
+
+  § "What the box sends": "=q= is the query's valid terms in canonical
+  form ... Until the backend work after SDS30 lands, the hub reads =q= as
+  free text." The design detail of 2026-12-05 leaves out an exclusion
+  because "=-draft= sent there would search for =draft=, the opposite of
+  what was asked; left out, the search finds more than was asked, never
+  the opposite."
+
+  The same reasoning applies to =-host:home-pc=, which the spec still has
+  the box send. It also applies, more weakly, to every scope and filter
+  term sent as words.
+
+  § "What is sent, and what is refused" (the CLI, same hub): "An =agent:=
+  filter with one value, not negated, is sent as =agent=." Every other
+  operator is refused as =not_served= because "sending it in =q= would
+  [search for something other than what was asked], because the hub reads
+  =q= as plain words".
+
+  HSS-AREQ7: "A scope filter narrows it."
+
+  Two clients of one hub follow opposite rules for the same terms, and the
+  box's rule breaks the "never the opposite" guarantee the spec gives for
+  it. The spec needs one of three fixes. The box can leave out what the
+  hub cannot honour, as it does for exclusions. Or it can send =agent:= as
+  =agent=, as the CLI does. Or the spec can state that scope and filter
+  terms are searched as words until the hub parses the language.
+
+* Evidence
+
+  - specs/Hub-Synced-Session-Search.md at agents 180492580f: lines
+    218-236 ("What the box sends", design detail 2026-12-05), lines
+    752-773 ("What is sent, and what is refused"), lines 94-97
+    (HSS-AREQ7).
+  - webui/shared/src/lib/session-search-results.ts: lines 118-127
+    (=planSearch=: scopes and filters pushed as =term.canonical=; only
+    =exclusion= is skipped), lines 256-266 (=createSessionsSearchSource=
+    sends ={ q, limit }=).
+  - webui/shared/src/lib/session-search-results.test.ts: lines 50-53
+    (=-host:home-pc= kept in =q=), line 202 (=q: 'agent:codex flaky'=).
+  - crates/ah-rest-server/src/handlers/session_search.rs: lines 84-96
+    (=SessionSearchParams=: =q= and =agent=), lines 230-234 (=q= passed
+    whole as =SessionIndexQuery::query=).
+  - crates/ah-local-db/src/chat_history/session_index.rs: lines 795-803
+    (=QueryPlan::new= takes =tokenize_words(query)=).
+  - crates/ah-local-db/src/chat_history.rs: lines 437-457
+    (=tokenize_words=: =:= separates words, leading =-= trimmed).
+  - crates/ah-local-db/src/history/query.rs: lines 17-19 ("=title:x=,
+    =^x=, =-x= and SQL are just words").
+  - crates/ah-cli/src/session_search_query.rs: =SEARCH_ENDPOINT=
+    (=filter_keys: &["agent"]=) and =plan_hub_request= (every other
+    operator =not_served=).
+
+* Related
+
+  - specs/Hub-Synced-Session-Search.md HSS2 ("Not yet implemented: the
+    search backend, which waits for SDS30").
+  - None of the existing issues records this.
+
+* Confirmation
+
+  Seed a hub with two sessions that both hold the word =flaky=. Session A
+  also mentions =home-pc= in a turn and ran on host =ci-1=. Session B ran
+  on =home-pc= and never names it in its text.
+
+  - In the WebUI box, type =flaky -host:home-pc=. Capture the request: it
+    is =q=flaky -host:home-pc=. The hits are A only, the session that the
+    filter, read correctly, would keep. The negative control is the
+    filter =host:home-pc=, which the person expects to give B. It also
+    gives A, or nothing, depending on the text.
+  - Type =@codex flaky= with A run by =codex= and B by =claude-code=, and
+    neither naming its agent in its text. The request carries no =agent=
+    parameter, and neither session is found. =ah search --sessions --agent
+    codex flaky= against the same hub finds A.

@@ -880,6 +880,15 @@ pub trait ProxySilenceNotifier: Send + Sync {
     /// the same kind and the same correlation id, so the reader's standing
     /// line is updated rather than joined by a second one.
     async fn publish_verdict(&self, verdict: &InvestigationVerdict) -> Result<(), String>;
+    /// Publish the one `overload.resume.exhausted` line of an overload-resume
+    /// episode that took every scheduled attempt without resuming the
+    /// session (HD-AREQ6, `specs/Halt-Discovery.md` → Stop). The same
+    /// recorder-to-channel seam as the silence incident: the recorder owns
+    /// the episode, the launcher knows the queue.
+    async fn publish_overload_resume_exhausted(
+        &self,
+        exhausted: &crate::agent_session_overload_resume::OverloadResumeExhausted,
+    ) -> Result<(), String>;
 }
 
 /// One investigation's verdict, as the recorder hands it to the channel
@@ -1088,6 +1097,33 @@ impl ProxySilenceNotifier for ProductionProxySilenceNotifier {
             }
             Err(error) => Err(error.to_string()),
         }
+    }
+
+    async fn publish_overload_resume_exhausted(
+        &self,
+        exhausted: &crate::agent_session_overload_resume::OverloadResumeExhausted,
+    ) -> Result<(), String> {
+        let event = self
+            .progress
+            .publish_overload_resume_exhausted(
+                &self.org_id,
+                &self.recipient_session,
+                &self.subject_session,
+                exhausted,
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        debug!(
+            component = "ah-notification-routing",
+            operation = "overload_resume",
+            event_id = event.id,
+            recipient_session = %self.recipient_session,
+            subject_session = %self.subject_session,
+            episode = %exhausted.episode_id,
+            attempts = exhausted.attempts,
+            "published an exhausted overload resume"
+        );
+        Ok(())
     }
 
     async fn withdraw_silence(&self, incident_id: &str) -> Result<(), String> {

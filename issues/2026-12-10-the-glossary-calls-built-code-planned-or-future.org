@@ -1,0 +1,118 @@
+#+TITLE: The glossary calls built code planned or future
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 180492580f (spec-vs-implementation audit, code reading; not run)
+  :area: specs/Glossary.md (=Code:= / =Notes:= fields); crates/ah-fleet-balance, crates/ah-domain-types/src/sandbox.rs (=SandboxSpec=, =SandboxBackend=), crates/ah-extensions, crates/ah-cli/src/lint.rs, crates/ah-core/src/*_channel.rs
+  :spec: specs/Glossary.md § Agent Roles → Enabled Practice; § Memory & Knowledge → Manager Journal; § Communication → Communication Channel; § Sandboxing → Sandbox Kind, Sandbox Spec; § Organizations → Team; § Fleet Balance → Capacity Pool, Sustainable Sessions, Binding Resource, Deficit, Perishable Surplus, Compute Acquisition Document, Operator Capacity, Attention Signals
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-top-4b, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  Several Glossary entries say their code is planned, or that it does not
+  exist ("Planned. No code yet.", "(planned)", "Future: ..."). The code is in
+  the tree, and in most cases the owning spec or milestone says it is done:
+
+  - *Enabled Practice*: "Planned; enabled with =extensions.<name>.enabled=.
+    No code yet." The =practice= category is registered in =ah-extensions=,
+    and built-in practices ship with =categories = ["practice"]=. EP1, EP2
+    and EP3 of the Enabled-Practices milestones are completed.
+  - *Manager Journal*: "Planned; ... linted by =ah lint=". =ah lint= validates
+    journal entries against =manager-journal.schema.toml=
+    (=crates/ah-cli/src/lint.rs=; =ah_domain_types::manager_journal=; tests
+    in =crates/ah-cli/tests/manager_journal_lint.rs=).
+  - *Communication Channel*: "Built-in channels: CLI, WebUI, REST API.
+    Future: Slack, email, voice." =SlackChannel=, =EmailChannel=,
+    =TelegramChannel= (=ah-core=) and =VoiceChannel= (=ah-voice=) all
+    implement =CommunicationChannel=. Communication-Channels.md lists the
+    built-ins as CLI, WebUI, REST API, launcher and tray.
+  - *Sandbox Kind* / *Sandbox Spec*: "=SandboxBackend= in =ah-domain-types=
+    (planned)" and "=SandboxSpec= in =ah-domain-types= (planned)". Both types
+    exist in =ah_domain_types::sandbox=. =SandboxSpec= is consumed by
+    =ah-core='s agent executor and task manager and by =ah-cli='s sandbox
+    selection.
+  - *Team*: "=teams= / =team_members= (planned ...)". Both tables are in the
+    genesis migration, for SQLite and Postgres.
+  - *Capacity Pool*, *Sustainable Sessions*, *Binding Resource*, *Deficit*,
+    *Perishable Surplus*: "Planned. No code yet." The =ah-fleet-balance=
+    crate computes all five. FBAL-M1, "the balance model as a library", is
+    completed. The REST server serves the result (=ah_rest_server::fleet_balance=).
+  - *Compute Acquisition Document*: "Planned. Configured by
+    =fleet.compute-acquisition.guide-path=." The REST server reads that key,
+    and =compute_orders= prepares orders from the document.
+  - *Operator Capacity*, *Attention Signals*: "Planned. No code yet."
+    =ah-fleet-balance= computes the operator supply =O=
+    (=crates/ah-fleet-balance/src/operator.rs=) from an =AttentionSignals=
+    input. Operator-Capacity.md itself is still marked proposed, so here the
+    code is ahead of its spec, and the Glossary's "No code yet" is still
+    wrong.
+
+  A reader relying on the Glossary does not look for code that exists. For
+  Team, a reader may also take the shipped tables for a future design.
+
+* Expected
+
+  The Glossary's =Code:= fields describe the tree. An entry whose code exists
+  names that code, as the Workspace Feed and Session Subset entries do. An
+  entry keeps "Planned" only for the parts that are not built: for example,
+  no =Remedy= type exists yet, and the fleet manager is not started by the
+  server.
+
+* Evidence
+
+  At agents 180492580f:
+  - specs/Glossary.md lines 306, 383, 392, 542, 560, 836, 950, 959, 968, 977,
+    985, 1048, 1133, 1144.
+  - Enabled Practice: crates/ah-extensions/src/schema.rs line 586
+    (="practice"= category), crates/ah-extensions/src/builtin.rs line 1634;
+    milestones/2026-10-06-Enabled-Practices.milestones.org lines 76-78 (EP1
+    =:status: completed=) and line 8 (EP1, EP2, EP3 done).
+  - Manager Journal: crates/ah-cli/src/lint.rs lines 22, 90-93;
+    crates/ah-domain-types/src/manager_journal.rs lines 1-15;
+    crates/ah-cli/tests/manager_journal_lint.rs lines 3-14.
+  - Channels: crates/ah-core/src/slack_channel.rs line 137,
+    crates/ah-core/src/email_channel.rs line 96,
+    crates/ah-core/src/telegram_channel.rs line 386,
+    crates/ah-voice/src/channel.rs line 90; specs/Communication-Channels.md
+    line 131.
+  - Sandbox: crates/ah-domain-types/src/sandbox.rs line 1001
+    (=SandboxBackend=), line 1230 (=SandboxSpec=);
+    crates/ah-core/src/agent_executor.rs line 269.
+  - Team: crates/ah-local-db/migrations/20260921000001_genesis.up.sql lines
+    1536, 1549; crates/ah-local-db/migrations/postgres/20260921000001_genesis.up.sql
+    lines 1340, 1352.
+  - Fleet balance: crates/ah-fleet-balance/src/lib.rs lines 4-27,
+    crates/ah-fleet-balance/src/state.rs lines 80-159 (binding resource,
+    deficit), crates/ah-fleet-balance/src/pools.rs lines 1-6,
+    crates/ah-fleet-balance/src/inputs.rs line 224 (=AttentionSignals=);
+    crates/ah-rest-server/src/lib.rs line 104 (=fleet_balance=);
+    milestones/2026-11-18-Fleet-Balance-Feed.milestones.org lines 95-97
+    (FBAL-M1 =:status: completed=).
+  - Compute acquisition: crates/ah-rest-server/src/config.rs lines 763-769;
+    crates/ah-rest-server/src/lib.rs line 66 (=compute_orders=).
+
+* Related
+
+  - 2026-12-10-the-glossary-names-ah-spec-index-summary-as-the-workspace-index-generator-but-the-shipped-command-is-ah-spec-bootstrap-index
+    (draft, same audit): the Workspace Index entry also calls its shipped
+    generator planned.
+  - 2026-12-10-the-glossary-names-code-symbols-and-paths-that-do-not-exist
+    (draft, same audit): the opposite drift, pointers to code that is not
+    there.
+
+* Confirmation
+
+  A documentation check. For each entry above, the symbol, table or
+  configuration key it names or implies has a definition. The check uses
+  =rg 'pub struct SandboxSpec' crates=, =rg 'CREATE TABLE teams'
+  crates/ah-local-db/migrations=, =ls crates/ah-fleet-balance/src=, and
+  =rg compute-acquisition crates/ah-rest-server/src=. An entry that says
+  "No code yet" while a definition exists fails the check. Negative control:
+  Capacity Pool's sibling *Remedy* has no =Remedy= type
+  (=rg 'struct Remedy\b|enum RemedyKind' crates= is empty), so its "No code
+  yet" passes.
