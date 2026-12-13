@@ -515,6 +515,14 @@ jobs:
       - name: Build release binaries
         run: cargo build --release -p ah-cli -p agentharborfs-fuse -p ah-fs-snapshots-daemon -p sbx-helper
 
+      # The release refuses an artifact that names a machine of the internal
+      # fleet (release-fleet-names-gate in release.yml). Scanning the `ah`
+      # every change builds here catches a new fleet name in a string literal
+      # or in embedded ah-lib files at review time, not at release time
+      # (issues/2026-12-13-the-dev-channel-ah-embeds-internal-fleet-host-names-and-milestone-measurement-notes.org).
+      - name: Refuse internal fleet host names in the release ah
+        run: just check-release-fleet-names "${CARGO_TARGET_DIR:-target}/release/ah"
+
       - name: Collect binary size metrics
         run: ./scripts/collect-size-metrics.sh --binaries > binary-sizes.json
 

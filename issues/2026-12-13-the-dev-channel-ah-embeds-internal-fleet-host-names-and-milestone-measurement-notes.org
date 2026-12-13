@@ -6,8 +6,8 @@
   :recorded: 2026-12-13
   :found_by: codetracer-gui, scanning the dev-channel =ah= it meant to ship in CodeTracer's test kit (via agent-upgrades)
   :observed_in: =.#ah-portable= built from =agents= (=ah 0.6.19-dev=, checkout c099218bea10, and 34242f339 on agents 5228363f6), scanned with =grep -a= on nixos-ci-bare-002; the published release 0.6.17 is clean by the same scan
-  :area: crates/ah-scenario-format (agent_question/config_facet.rs, config_facet/agent_specific.rs); crates/ah-agent-activity/src/declaration.rs; crates/ah-agents/src/overload_timing.rs; crates/ah-search-query/src/help.rs; ah-lib/agent-config/one-shot.toml; ah-lib/skills/Session-Search.md; webui/app/src/components/call/CallPanel.tsx; .github/workflows/release.yml
-  :severity: release gate: the next public release would publish these strings
+  :area: crates/ah-scenario-format (agent_question/config_facet.rs, config_facet/agent_specific.rs); crates/ah-agent-activity/src/declaration.rs; crates/ah-agents/src/overload_timing.rs; crates/ah-search-query/src/help.rs; ah-lib/agent-config/one-shot.toml; ah-lib/skills/Session-Search.md; webui/app/src/components/call/CallPanel.tsx; electron-app/src/main/browser-automation; apps/docs.agent-harbor.com; .github/workflows (release, ci, ct-test-kit, sync-docs)
+  :severity: release gate: the next public release would publish these strings; one host name is already public (the 0.6.17 RPM's build host)
   :END:
 
 * Observed
@@ -37,12 +37,40 @@
   (=config_facet/agent_specific.rs=) and =measured on gpu-server-002 (Linux
   x86_64)= (=crates/ah-agents/src/overload_timing.rs=, =CODEX_EVIDENCE=).
 
-  None of this is in the published 0.6.17
+  The Electron app's main-process code, which every desktop package, the
+  AppImage, the DMG and the Windows installers carry, named the operator's
+  Mac mini (=m1-mini=) in the =source= strings of
+  =electron-app/src/main/browser-automation/voice/providers.ts= (the voice
+  services' verification notes) and in comments of the ChatGPT and Grok
+  selector modules; the main process is bundled without minification, so
+  its comments ship too. These strings are in the v0.6.18 and v0.6.19 tags
+  (found by fleet-review-2). The docs site, which sync-docs.yml mirrors to
+  the public repository, used =home-pc= as an =--executor= example
+  (=apps/docs.agent-harbor.com/app/features/minimal-impact-mode/page.mdx=).
+
+  One fleet name is already public. Every RPM records the host that built
+  it in its header (=RPMTAG_BUILDHOST=), and nFPM writes =os.Hostname()=
+  unless the package sets =rpm.buildhost=: the published
+  =agent-harbor-cli-0.6.17-1.x86_64.rpm= on the public repository's v0.6.17
+  release says =gpu-server-002=. Its =.deb=, =.apk= and Arch packages record
+  no host. Found by this issue's gate, scanning the published 0.6.17
+  artifacts below.
+
+  None of the strings above is in the published 0.6.17
   (=agent-harbor-portable-0.6.17-x86_64-linux.tar.gz= on
   downloads.agent-harbor.com): every string entered the tree after it. The
   next public release built from =agents= would have published them.
   Nothing in the release refused them: its checks prove the binary's
   channel and that it serves the web UI, not what it says.
+
+  The first gate (11b27787cb8e) scanned only the tarballs' =ah=, one of
+  eight files in each Linux tarball, and nothing in the nFPM packages
+  (which carry a different =ah=, taken from the Electron app), the
+  AppImage, the DMG, the macOS tarball or the Windows installers; the job
+  that stages macOS in the public Homebrew tap waited only for the macOS
+  build; and the positive control was counted across all scanned files
+  together, so one readable file let an empty or compressed neighbour pass
+  (fleet-review-2, private record =landing/reviews/review-release-fleet-hostname-gate.md=).
 
   Not leaks, checked: the fleet names in =crates/ah-identifiers/src/fixtures.rs=
   sit behind =#[cfg(feature = "fixtures")]=, which only dev-dependencies
@@ -62,41 +90,78 @@
 
 * Resolution
 
+  - Every nFPM package sets =rpm.buildhost: agent-harbor=
+    (=packaging/nfpm/*.yaml=), so no RPM records the machine that built it.
   - The strings above lose their host names; each keeps its date and its
     milestone reference, where the full measurement notes remain. The help
-    example and the Session-Search skill use =-host:laptop=; the call panel
-    says =MiniCPM-o speech-to-speech=.
+    example, the Session-Search skill and the docs site use =laptop= or
+    =workstation=; the call panel says =MiniCPM-o speech-to-speech=; the
+    Electron verification notes and selector comments keep their dates.
   - =scripts/release-fleet-names.txt= lists the fleet's names once, as
     regular expressions (=nixos-ci-bare-N=, =gpu-server-N=, =xps-nixos=,
-    =home-pc=, =macbook-2012=, =eli-pc=).
-    =scripts/check-release-fleet-names.py= scans the raw bytes of the files
-    and directories it is given and exits 1 listing each match with its
-    offset and surrounding text. It also requires a positive control
-    (=agent-harbor=) to occur in what it scanned, so a missing, stripped or
-    compressed artifact fails instead of passing quietly.
-  - release.yml runs it (=just check-release-fleet-names=) on every =ah= a
-    Linux tarball ships, the portable and the musl one, after building them
-    and before any upload, in both tarball jobs. The x86_64 and aarch64
-    builds compile the same sources, so the same strings would be in each.
+    =home-pc=, =macbook-2012=, =eli-pc=, =m1-mini=), matched in any case,
+    with =_= or a space for each =-=, and not inside a longer word. Not the
+    joined spelling: =elipc= occurs in Chromium's Vietnamese locale data,
+    which every Electron package carries.
+  - =scripts/check-release-fleet-names.py= scans each artifact's raw bytes
+    and opens every container in it, to any depth: tar, zip, deb (ar), rpm,
+    cpio, 7z, DMG, MSI, CAB, NSIS installers, squashfs, AppImage, and gzip,
+    xz, bzip2 and zstd streams. It exits 1 listing each match with its
+    location inside the containers and the surrounding text. It fails on a
+    container it cannot open, and on an artifact holding a binary it cannot
+    read (one that looks compressed or encrypted: over 7.5 bits of entropy
+    per byte, and not a container it opens, an image or a font) unless the
+    artifact also contains the positive control (=agent-harbor=). The
+    control is counted per artifact (each file named, or each entry directly
+    under a directory named), so one artifact cannot vouch for another. A
+    binary with its strings in the clear needs no control: electron-builder's
+    =elevate.exe=, published beside the Windows installer, names no Agent
+    Harbor string.
+  - release.yml: the new =release-fleet-names-gate= job downloads every
+    artifact and scans each one the release publishes or stages (the Linux
+    tarballs and nFPM packages, the Electron Linux, macOS and Windows
+    builds, the macOS DMG and CLI tarball, the install scripts); =publish=,
+    =build-and-upload-repos=, =stage-homebrew-tap-release-assets= and
+    =stage-windows-dry-run= need it and require its success, so the
+    Homebrew tap no longer moves when a Linux job fails. The tarball jobs
+    still scan their =ah= before upload, and =generate-install-script=
+    scans the install script before it deploys it itself.
+  - ci.yml scans the release =ah= every change builds, so a fleet name in a
+    string literal or in embedded ah-lib files fails review, not the
+    release; ct-test-kit.yml scans the CodeTracer test kit before uploading
+    it; sync-docs.yml scans what it commits to the public mirror before
+    pushing it.
   - =tests/release_fleet_names_test.py= (=just test-release-fleet-names=,
-    run by ci.yml): the checker on synthetic binary bytes (each listed name
-    refused and located; clean bytes pass; a missing control fails; an
-    empty list is refused), the embedded =ah-lib/= tree is clean, and each
-    tarball job's step scans every =ah= it ships before uploading.
-    =AH_FLEET_NAMES_BINARY=/path/to/ah= also scans a built binary.
+    run by ci.yml): the checker on real bytes and real archives (every
+    promised spelling refused and located; a name in a .deb inside a tarball,
+    in a zip, in a 7z archive and in a gzip stream refused; the control
+    counted per artifact; text and images need none; a broken container
+    fails); a real compiled, optimised and stripped C program with a
+    planted name refused, and passing without it; the embedded ah-lib tree,
+    the Electron main-process code and the public docs sources clean; and
+    each workflow scans what it publishes before publishing it, in a step
+    with no =if:= and no =continue-on-error=; every nFPM package pins its
+    RPM build host, and a real nFPM-built RPM is refused for a fleet build
+    host and passes with =agent-harbor=.
 
-  Red before the fix: the =ah-lib= test (=one-shot.toml=,
-  =Session-Search.md=) and the workflow test (no step in either job) fail,
-  and the checker on the dev =ah-portable= above reports all nine strings.
-  Green after it. Reverting the =one-shot.toml= line alone turns the test
-  red again.
+  Red before the rework, the new tests against 11b27787cb8e: 11 fail with
+  the new checker (the gate job, each publishing job's dependency on it, the
+  install-script, CI, test-kit and docs scans, the Electron and docs
+  sources); 24 with the old one, which also misses every container, the
+  per-artifact control and the widened spellings. Green after it.
+  Reverting the =providers.ts= fix alone turns the Electron test red again.
 
 * Not done here
 
-  - The release's other channels (the nFPM packages, the macOS and Windows
-    builds) embed the same sources; the Linux tarball check refuses a
-    release before any of them is published only because they are built
-    from the same commit. A per-artifact step in those jobs would make each
-    one self-contained.
-  - Hosts named with ordinary words (=m4=, =arch=) cannot be scanned for in
-    raw bytes without false positives and are not listed.
+  - A name assembled at build time from pieces, spelled with another
+    separator, or inside a compressed format the checker does not open
+    (brotli, an image's compressed text chunks) is not found.
+  - Hosts named with ordinary words (=m4=, =m3=, =arch=) cannot be scanned
+    for in raw bytes without false positives and are not listed. Comments in
+    the Electron main-process code still name =m4=; they ship unminified.
+  - The v0.6.18 and v0.6.19 release assets on the private repository carry
+    the strings; the public cask and the public downloads are still 0.6.17.
+    Whether the Nix binary cache serving release builds is public was not
+    checked.
+  - A republish (=republish_tag=) publishes files a release already
+    published, and skips the gate; releases before this fix were not gated.

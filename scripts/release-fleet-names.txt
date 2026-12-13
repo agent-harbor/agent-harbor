@@ -1,18 +1,24 @@
-# Names of Agent Harbor's internal fleet that must never reach a shipped
-# artifact: the `ah` binary, the web UI bundle it embeds, or the ah-lib files
-# it embeds. scripts/check-release-fleet-names.py reads this file; it is the
-# only list. See
-# issues/2026-12-13-the-dev-channel-ah-embeds-internal-fleet-host-names-and-milestone-measurement-notes.org.
+# Names of Agent Harbor's internal fleet that must never reach a published
+# artifact: the `ah` binaries, the Electron app and its installers and
+# packages, the web UI bundle and the ah-lib files `ah` embeds, the CodeTracer
+# test kit, the install scripts and the public docs site.
+# scripts/check-release-fleet-names.py reads this file; it is the only list.
+# See issues/2026-12-13-the-dev-channel-ah-embeds-internal-fleet-host-names-and-milestone-measurement-notes.org.
 #
 # One Python regular expression per line, matched case-insensitively against
-# the raw bytes. Blank lines and lines starting with `#` are ignored.
+# the raw bytes, and only where it is not part of a longer word: no letter or
+# digit just before or just after it. Each `-` in an entry also
+# matches `_` or a space, so `gpu-server-002`, `gpu_server_002` and
+# `GPU Server 002` are all refused. (Not the joined spelling: `elipc` occurs
+# in Chromium's Vietnamese locale data.) Blank lines and lines starting with `#`
+# are ignored.
 #
-# Fleet names belong in specs, milestones, issues, comments and tests, none of
-# which are compiled into a shipped artifact. They do not belong in string
-# literals, embedded config or bundled web UI code.
+# Fleet names belong in specs, milestones, issues, comments and tests. They
+# do not belong in string literals, embedded config, bundled code or the
+# public docs.
 #
-# Not listed: hosts whose names are ordinary words (`m4`, `arch`), which a
-# byte scan cannot tell from other text, and `.home.arpa`, the special-use
+# Not listed: hosts whose names are ordinary words (`m4`, `m3`, `arch`), which
+# a byte scan cannot tell from other text, and `.home.arpa`, the special-use
 # home-network domain (RFC 8375) that the passkey code handles on purpose.
 nixos-ci-bare-[0-9]+
 gpu-server-[0-9]+
@@ -20,3 +26,4 @@ xps-nixos
 home-pc
 macbook-2012
 eli-pc
+m1-mini
