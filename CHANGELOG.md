@@ -82,3 +82,46 @@ new`; `ah plan refine` drives an existing plan to its coherence gate,
   provider.
 - TUI and WebUI Plan forms wired to the iterative mode, including
   live phase-transition events on the task detail page.
+
+### Fixed
+
+- An overloaded answer from the provider (`overloaded_error`, on an HTTP 429
+  or 529) that carries a `retry_after` is now classified as a transient
+  overload, not as the account's usage limit. The account is no longer held
+  back, or switched away from, until a "reset" that was only a retry hint.
+  The overload keeps the hint: the `Retry-After` header, else the body's
+  `retry_after`.
+
+### Security
+
+- **Credential directories are now owner-only (0700)** (audit-mgr #638).
+  A round-robin rotation, the account event log and a vault handover could
+  create the credentials directory, or a directory under it, with the
+  default mode (typically 0755). Any local user could then list it and read
+  every account and agent name in `keys/<account>/<agent>.json`; the files
+  themselves were already 0600. Each credential directory is now created
+  with mode 0700 by `mkdir` itself, and an existing one of yours is
+  tightened to 0700.
+
+- **A credentials directory that belongs to another user is refused**, and
+  left untouched:
+
+  ```text
+  IO error: refusing to use credential directory <path>: it belongs to uid <N>, not to this user (uid <M>), so it cannot be made owner-only (0700); change its owner or point `credentials.storage-path` at a directory of your own
+  ```
+
+  The common case is `sudo ah …` run while `HOME` (or `AH_HOME`) still
+  points at your own directory. That used to chmod your directory and write
+  root-owned files into it, which you could then no longer read. Run `ah`
+  as yourself, or give the root run its own `credentials.storage-path`.
+
+- **A credentials store on a filesystem that ignores Unix modes is
+  refused** (for example a network share mounted with `dir_mode=0777`, or
+  some FUSE filesystems), instead of being silently left open. A new
+  directory fails with the first error below, an existing one with the
+  second:
+
+  ```text
+  IO error: credential directory <path> was created with mode <mode> instead of 700; refusing to use it
+  IO error: credential directory <path> has mode <mode> after it was set to 700
+  ```
