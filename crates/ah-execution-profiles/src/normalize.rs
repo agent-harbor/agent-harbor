@@ -13,8 +13,9 @@
 //! machinery launches with the same parameters it was sent with.
 //!
 //! Every `CreateTaskRequest` field is classified in
-//! [`normalize_create_task_request`], which destructures the request without
-//! `..`: a new field does not compile until it is classified here.
+//! [`normalize_create_task_request`], which destructures the request, and its
+//! Manager block (`ManagerRequest`), without `..`: a new field does not
+//! compile until it is classified here.
 //!
 //! Three shapes are normalized: `CreateTaskRequest` (REST, `ah task`, the SDK
 //! and the WebUI), a scheduled task's target (`ScheduledTaskSpec`, whose task
@@ -27,10 +28,10 @@ use ah_config_types::execution_profiles::{
     ExecutionProfileBody, ProfileBudget, ProfileBudgetUnit, ProfileDelivery, ProfileDeliveryMode,
     ProfileExecutor, ProfileTools, parse_max_runtime, render_max_runtime,
 };
-use ah_domain_types::AutoAnswerCategory;
 use ah_domain_types::delegated_agent::DelegatedAgent;
 use ah_domain_types::executor_features::RequiredFeature;
 use ah_domain_types::scheduled_task::ScheduledTaskSpec;
+use ah_domain_types::{AutoAnswerCategory, AutoAnswerTiming, QuestionAutomationMode};
 use ah_rest_api_contract::fleet::FleetConfig;
 use ah_rest_api_contract::{
     AgentChoice, BudgetUnit, ChannelOrigin, ContextFile, CreateTaskRequest, DeliveryConfig,
@@ -163,6 +164,25 @@ pub struct TaskLaunchInput {
     /// anonymous profile it would fail the profile schema and refuse every
     /// task that names one; carried here, the rebuilt request keeps it.
     pub sandbox_ro_paths: Vec<String>,
+    /// Who answers a blocking question whose category the Manager may
+    /// auto-answer (the Manager block's `questionAutomation`,
+    /// `CreateTaskRequest::manager`). `None` is the default, `manager`.
+    ///
+    /// Launch input rather than a profile field: the profile schema carries
+    /// only the block's categories (`auto-answer`). Carried so a request
+    /// rebuilt from its contract keeps it; dropping it created an
+    /// `oracle-consensus` task as a `manager` one, whose clarifying questions
+    /// then wait in the human Inbox.
+    pub question_automation: Option<QuestionAutomationMode>,
+    /// When the Manager evaluates a waiting item (the Manager block's
+    /// `autoAnswerTiming`, `specs/Inbox-Prioritization.md` §
+    /// "Deadline-anchored timing"). `None` is the default, `elapsed`.
+    ///
+    /// Launch input for the same reason as
+    /// [`question_automation`](Self::question_automation); dropping it
+    /// evaluated a `cache-deadline` or `earliest` task on the elapsed
+    /// schedule.
+    pub auto_answer_timing: Option<AutoAnswerTiming>,
 }
 
 /// A launch split into its anonymous profile and caller-owned input.
@@ -358,16 +378,28 @@ pub fn normalize_create_task_request(
         body.task_executor = Some(to_object(executor));
         sources.push(("task-executor", "taskExecutor"));
     }
+    let mut question_automation = None;
+    let mut auto_answer_timing = None;
     if let Some(manager) = manager {
+        // Exhaustive like the request: a field added to the Manager block
+        // does not compile until it is classified. Its question automation
+        // and timing were added unclassified, and the rebuild dropped them.
+        let ManagerRequest {
+            auto_answer,
+            question_automation: mode,
+            auto_answer_timing: timing,
+        } = manager;
         body.auto_answer = Some(
-            manager
-                .auto_answer
+            auto_answer
                 .iter()
                 .filter_map(|category| serde_json::to_value(category).ok())
                 .filter_map(|value| value.as_str().map(str::to_string))
                 .collect(),
         );
         sources.push(("auto-answer", "manager.autoAnswer"));
+        // Launch input (`TaskLaunchInput::question_automation`).
+        question_automation = *mode;
+        auto_answer_timing = *timing;
     }
     if let Some(extras) = extras {
         body.extensions = Some(to_object(extras));
@@ -460,6 +492,8 @@ pub fn normalize_create_task_request(
             allowed_tools: allowed_tools.clone(),
             completion_criteria: completion_criteria.clone(),
             sandbox_ro_paths,
+            question_automation,
+            auto_answer_timing,
         },
     })
 }
@@ -468,6 +502,13 @@ pub fn normalize_create_task_request(
 /// shorthand (`agent = "claude"` or `"claude@1.2"`). A profile that names
 /// neither selects no agent — the REST request's empty `agents` list, which
 /// task creation answers with its own defaults or refuses.
+///
+/// The shorthand selects exactly one agent. It is `<software>` or
+/// `<software>@<version>`, and it expands to the flat configuration shape of
+/// a single [`AgentChoice`] (`{ software, version, model }`), whose
+/// deserializer resolves the software's spelling and supplies the defaults:
+/// version `latest`, one instance, and the agent's own default model when
+/// `model` is unset.
 pub fn agent_selection(
     profile: &ExecutionProfileBody,
 ) -> Result<Vec<AgentChoice>, FieldDiagnostic> {
@@ -481,6 +522,18 @@ pub fn agent_selection(
         Some((software, version)) => (software, Some(version)),
         None => (agent.as_str(), None),
     };
+    // Both parts named, and one `@` only: an empty version would launch the
+    // agent at no version at all.
+    if software.is_empty()
+        || version.is_some_and(|version| version.is_empty() || version.contains('@'))
+    {
+        return Err(FieldDiagnostic::error(
+            "agent",
+            DiagnosticCode::InvalidValue,
+            "must be <software> or <software>@<version>",
+            Vec::new(),
+        ));
+    }
     let mut flat = serde_json::json!({
         "software": software,
         "model": profile.model.clone().unwrap_or_default(),
@@ -488,14 +541,18 @@ pub fn agent_selection(
     if let Some(version) = version {
         flat["version"] = Value::String(version.to_string());
     }
-    serde_json::from_value(flat).map_err(|_| {
-        FieldDiagnostic::error(
-            "agent",
-            DiagnosticCode::InvalidValue,
-            format!("{software} is not an agent this build knows"),
-            Vec::new(),
-        )
-    })
+    // One choice, carried as the request's list of one. Read as the list
+    // itself, the object never parsed and every shorthand was refused.
+    serde_json::from_value::<AgentChoice>(flat)
+        .map(|choice| vec![choice])
+        .map_err(|_| {
+            FieldDiagnostic::error(
+                "agent",
+                DiagnosticCode::InvalidValue,
+                format!("{software} is not an agent this build knows"),
+                Vec::new(),
+            )
+        })
 }
 
 /// Rebuild a `CreateTaskRequest` from a resolved profile and the caller-owned
@@ -592,9 +649,18 @@ pub fn launch_request(
             from_object::<TaskExecutorRequest>("task-executor", "taskExecutor", object),
         )
     });
-    let manager = profile.auto_answer.as_ref().map(|categories| ManagerRequest {
-        auto_answer: categories
+    // The Manager block: the profile's `auto-answer` categories and the
+    // caller's question automation and timing (`TaskLaunchInput`). It is
+    // rebuilt when either side sets something, so neither drops the other;
+    // unset settings stay unset, which the server reads as their defaults.
+    let manager = (profile.auto_answer.is_some()
+        || input.question_automation.is_some()
+        || input.auto_answer_timing.is_some())
+    .then(|| ManagerRequest {
+        auto_answer: profile
+            .auto_answer
             .iter()
+            .flatten()
             .filter_map(|name| {
                 keep(
                     d,
@@ -610,8 +676,8 @@ pub fn launch_request(
                 )
             })
             .collect(),
-        question_automation: None,
-        auto_answer_timing: None,
+        question_automation: input.question_automation,
+        auto_answer_timing: input.auto_answer_timing,
     });
     let extras = profile.extensions.as_ref().and_then(|object| {
         keep(

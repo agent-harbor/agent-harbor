@@ -24,13 +24,20 @@ use ah_config_types::execution_profiles::{
 };
 use ah_config_types::policy_floor::{ConfigScopeTier, ScopeRef};
 use ah_config_types::sandbox_profiles::{ConfigLayerView, EffectiveConfig, NetworkSetting};
+use ah_domain_types::scheduled_task::ScheduledTaskSpec;
+use ah_domain_types::{AutoAnswerCategory, AutoAnswerTiming, QuestionAutomationMode};
 use ah_execution_profiles::binding::{parse_binding, resolve_binding, source_credential};
 use ah_execution_profiles::merge::network_within;
 use ah_execution_profiles::narrow::{ParentUsage, narrow_child};
-use ah_execution_profiles::normalize::{Tenancy, normalize_create_task_request};
+use ah_execution_profiles::normalize::{
+    Tenancy, agent_selection, launch_request, normalize_create_task_request,
+    normalize_scheduled_task, scheduled_launch,
+};
 use ah_execution_profiles::validate::validate_binding_table;
 use ah_execution_profiles::{ExecutionProfileCatalog, LaunchSettings, resolve_contract};
-use ah_rest_api_contract::{CreateTaskRequest, DiagnosticCode, FieldDiagnostic, FieldOrigin};
+use ah_rest_api_contract::{
+    AgentChoice, CreateTaskRequest, DiagnosticCode, FieldDiagnostic, FieldOrigin, ManagerRequest,
+};
 use config_core::{InjectedLayer, Scope, load_all_with_injected, paths::Paths};
 use proptest::prelude::*;
 use serde_json::{Value, json};
@@ -842,4 +849,225 @@ fn test_allowed_tools_survive_the_admission_rebuild() {
             "the rebuilt request dropped the list"
         );
     }
+}
+
+/// The `agent` shorthand selects one agent (`specs/Execution-Profiles.md`,
+/// "Profile schema"): `claude@2.1.0` names its software and version, `model`
+/// its model, and the launch rebuilt from a profile that sets them names that
+/// one agent. The shorthand expands to the flat configuration shape of a
+/// single `AgentChoice`, which was read as a list of them, so every shorthand,
+/// with a version or without, was refused when the launch was rebuilt as "not
+/// an agent this build knows". The `agents` list form rebuilds as written.
+#[test]
+fn test_agent_shorthand_selects_one_agent_in_the_rebuilt_launch() {
+    let config = loaded(&[layer(
+        Scope::DbWorkspace,
+        json!({
+            "pinned": { "agent": "claude@2.1.0", "model": "sonnet" },
+            "unpinned": { "agent": "codex" },
+            "listed": { "agents": [
+                { "software": "claude", "version": "2.1.0", "model": "sonnet" },
+                { "software": "codex", "model": "gpt-5", "count": 2 },
+            ] },
+        }),
+    )]);
+    let catalog = ExecutionProfileCatalog::from_config(&config);
+    // The launch names no agent, so the selection is its profile's.
+    let launch = inline_request(json!({ "agents": [] }));
+    let normalized =
+        normalize_create_task_request(&launch, Tenancy::SingleTenant).expect("normalizes");
+    let rebuilt_agents = |name: &str| -> Vec<AgentChoice> {
+        let contract = resolve_contract(&LaunchSettings {
+            profile: Some(catalog.resolve(name).expect("defined")),
+            inline: Some(normalized.profile.clone()),
+            ..LaunchSettings::default()
+        });
+        assert!(
+            contract.is_launchable(),
+            "{name}: {:?}",
+            contract.diagnostics
+        );
+        contract
+            .launch_request(&normalized.input)
+            .unwrap_or_else(|errors| panic!("the {name} profile's launch rebuilds: {errors:?}"))
+            .agents
+    };
+    // Expected choices in the native shape, so they are not read through the
+    // flat shape the shorthand expands to.
+    let choice =
+        |value: Value| -> AgentChoice { serde_json::from_value(value).expect("an agent choice") };
+
+    // The single-object form: one agent at the pinned version.
+    assert_eq!(
+        rebuilt_agents("pinned"),
+        vec![choice(
+            json!({ "agent": { "software": "claude", "version": "2.1.0" }, "model": "sonnet" })
+        )],
+    );
+    // Without `@<version>` the version is `latest`; without `model` the
+    // agent's own default model (the empty model).
+    assert_eq!(
+        rebuilt_agents("unpinned"),
+        vec![choice(
+            json!({ "agent": { "software": "codex", "version": "latest" }, "model": "" })
+        )],
+    );
+    // The list form: every entry as written.
+    assert_eq!(
+        rebuilt_agents("listed"),
+        vec![
+            choice(
+                json!({ "agent": { "software": "claude", "version": "2.1.0" }, "model": "sonnet" })
+            ),
+            choice(json!({
+                "agent": { "software": "codex", "version": "latest" },
+                "model": "gpt-5",
+                "count": 2,
+            })),
+        ],
+    );
+
+    // A shorthand that is not `<software>` or `<software>@<version>`, or that
+    // names software this build does not know, is refused, naming the field.
+    for agent in ["clade@2.1.0", "@2.1.0", "claude@", "claude@2.1.0@beta"] {
+        let refused = agent_selection(&ExecutionProfileBody {
+            agent: Some(agent.to_string()),
+            ..ExecutionProfileBody::default()
+        })
+        .expect_err(agent);
+        assert_eq!(
+            (refused.field.as_str(), refused.code),
+            ("agent", DiagnosticCode::InvalidValue),
+            "{agent}: {refused:?}"
+        );
+    }
+}
+
+/// The Manager block's `questionAutomation` and `autoAnswerTiming` survive
+/// the admission rebuild. They are the caller's launch input, carried beside
+/// the profile's `auto-answer` categories; neither was classified, and the
+/// rebuild wrote both as unset, so a task that asked for `oracle-consensus` or
+/// `cache-deadline` was created with the defaults (`manager`, `elapsed`) and
+/// its clarifying questions waited in the human Inbox. A launch that sets
+/// neither rebuilds with neither: the defaults, applied where they are read.
+#[test]
+fn test_manager_question_automation_and_timing_survive_the_admission_rebuild() {
+    let cases = [
+        (Some("oracle-consensus"), Some("cache-deadline")),
+        (Some("manager"), Some("earliest")),
+        (Some("oracle-consensus"), None),
+        (None, Some("elapsed")),
+        (None, None),
+    ];
+    for categories in [json!(["permissions"]), json!([])] {
+        for (mode, timing) in cases {
+            let mut manager = json!({ "autoAnswer": categories });
+            if let Some(mode) = mode {
+                manager["questionAutomation"] = json!(mode);
+            }
+            if let Some(timing) = timing {
+                manager["autoAnswerTiming"] = json!(timing);
+            }
+            let launch = inline_request(json!({ "manager": manager }));
+            let normalized =
+                normalize_create_task_request(&launch, Tenancy::SingleTenant).expect("normalizes");
+            let contract = resolve_contract(&LaunchSettings {
+                inline: Some(normalized.profile.clone()),
+                ..LaunchSettings::default()
+            });
+            assert!(contract.is_launchable(), "{:?}", contract.diagnostics);
+            let rebuilt = contract.launch_request(&normalized.input).expect("launches");
+            assert_eq!(
+                rebuilt.manager, launch.manager,
+                "the rebuild changed the Manager block {manager}"
+            );
+
+            // A scheduled task's payload is split and rebuilt the same way.
+            let (profile, input) = normalize_scheduled_task(
+                &ScheduledTaskSpec::Task {
+                    task_payload_json: serde_json::to_value(&launch).expect("encodes"),
+                },
+                None,
+                Tenancy::SingleTenant,
+            )
+            .expect("normalizes");
+            let (target, _) = scheduled_launch(&profile.body, &input).expect("rebuilds");
+            let ScheduledTaskSpec::Task { task_payload_json } = target else {
+                panic!("a task target stays a task target");
+            };
+            assert_eq!(
+                task_payload_json["manager"], manager,
+                "the scheduled rebuild changed the Manager block"
+            );
+        }
+    }
+
+    // The zero-human mode reaches the server: `oracle-consensus` puts
+    // `questions` into the set the task's Manager may answer.
+    let launch = inline_request(json!({ "manager": {
+        "autoAnswer": ["permissions"],
+        "questionAutomation": "oracle-consensus",
+    } }));
+    let normalized =
+        normalize_create_task_request(&launch, Tenancy::SingleTenant).expect("normalizes");
+    let contract = resolve_contract(&LaunchSettings {
+        inline: Some(normalized.profile.clone()),
+        ..LaunchSettings::default()
+    });
+    let rebuilt = contract.launch_request(&normalized.input).expect("launches");
+    let effective = rebuilt
+        .manager
+        .as_ref()
+        .map(ManagerRequest::effective_auto_answer)
+        .unwrap_or_default();
+    assert!(
+        effective.contains(&AutoAnswerCategory::Questions),
+        "{effective:?}"
+    );
+
+    // The caller's settings are kept even when the resolved profile carries
+    // no categories: the Manager block is rebuilt with an empty set.
+    let rebuilt =
+        launch_request(&ExecutionProfileBody::default(), &normalized.input).expect("launches");
+    let manager = rebuilt.manager.expect("the caller's Manager settings");
+    assert!(manager.auto_answer.is_empty(), "{manager:?}");
+    assert_eq!(
+        manager.question_automation,
+        Some(QuestionAutomationMode::OracleConsensus)
+    );
+
+    // A profile's categories under a launch with no Manager block: the
+    // settings stay unset, so the defaults (`manager`, `elapsed`) apply.
+    let config = loaded(&[layer(
+        Scope::DbWorkspace,
+        json!({ "triage": { "auto-answer": ["questions"] } }),
+    )]);
+    let catalog = ExecutionProfileCatalog::from_config(&config);
+    let launch = inline_request(json!({}));
+    let normalized =
+        normalize_create_task_request(&launch, Tenancy::SingleTenant).expect("normalizes");
+    let contract = resolve_contract(&LaunchSettings {
+        profile: Some(catalog.resolve("triage").expect("defined")),
+        inline: Some(normalized.profile.clone()),
+        ..LaunchSettings::default()
+    });
+    assert!(contract.is_launchable(), "{:?}", contract.diagnostics);
+    let manager = contract
+        .launch_request(&normalized.input)
+        .expect("launches")
+        .manager
+        .expect("the profile's categories");
+    assert_eq!(manager.auto_answer, vec![AutoAnswerCategory::Questions]);
+    assert_eq!(
+        (manager.question_automation, manager.auto_answer_timing),
+        (None, None)
+    );
+    assert_eq!(
+        manager.question_automation.unwrap_or_default(),
+        QuestionAutomationMode::Manager
+    );
+    assert_eq!(
+        manager.auto_answer_timing.unwrap_or_default(),
+        AutoAnswerTiming::Elapsed
+    );
 }

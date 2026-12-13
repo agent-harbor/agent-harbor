@@ -605,6 +605,8 @@ mod tests {
             allowed_tools: None,
             sandbox_ro_paths: Vec::new(),
             completion_criteria: None,
+            question_automation: None,
+            auto_answer_timing: None,
         }
     }
 
