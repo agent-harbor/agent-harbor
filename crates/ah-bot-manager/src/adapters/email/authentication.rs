@@ -1084,4 +1084,165 @@ mod tests_unit {
         assert_eq!(domains.len(), MAX_DKIM_SIGNATURES);
         assert_eq!(domains[0], "d0.example");
     }
+
+    /// A bare LF anywhere in the header section is refused, even where both
+    /// parsers and the body hash agree on where the body starts (a field
+    /// folded at a bare LF); so is a header section that is a bare-LF blank
+    /// line, and an empty header section above a later CRLFCRLF, where the
+    /// body hash starts below text the parsers read as the body.
+    ///
+    /// Falsifying mutations: in `has_header_body_separator_mismatch`, the
+    /// `b'\n'` arm deleted or its `&&` as `||` (the folded field is
+    /// accepted); `index > 0` as `index >= 0` (the bare-LF header section
+    /// panics); the two body-offset comparisons joined with `&&` (the empty
+    /// header section is accepted).
+    #[test]
+    fn header_body_separator_mismatch_refuses_every_bare_lf() {
+        for raw in [
+            "From: a@example.com\r\nSubject: hi\n there\r\n\r\nbody\r\n",
+            "\nbody\r\n",
+            "\r\n/unbind\r\n\r\nbody\r\n",
+        ] {
+            let parsed = mailparse::parse_mail(raw.as_bytes()).unwrap();
+            assert!(has_header_body_separator_mismatch(&parsed), "{raw:?}");
+        }
+    }
+
+    /// A domain is lowercased, trimmed and stripped of its trailing dot, and
+    /// accepted only as a plausible host name: labels of 1 to 63 letters,
+    /// digits, `-` and `_`, at most 253 bytes in all.
+    ///
+    /// Falsifying mutations: in `normalize_domain`, either `&&` of the
+    /// name-level conditions as `||` (the 254-byte name is accepted), either
+    /// `&&` of the label conditions as `||` (the 64-byte label, or the empty
+    /// one, is accepted), and `b == b'-'` or `b == b'_'` as `!=` (a space is
+    /// accepted).
+    #[test]
+    fn normalize_domain_accepts_plausible_host_names_only() {
+        assert_eq!(
+            normalize_domain(" Mail-1.Example.COM. ").as_deref(),
+            Some("mail-1.example.com")
+        );
+        assert_eq!(
+            normalize_domain("_dmarc.example.com").as_deref(),
+            Some("_dmarc.example.com")
+        );
+        let label = |c: &str, len: usize| c.repeat(len);
+        let longest_label = format!("{}.example", label("a", 63));
+        assert_eq!(
+            normalize_domain(&longest_label).as_deref(),
+            Some(longest_label.as_str())
+        );
+        assert_eq!(
+            normalize_domain(&format!("{}.example", label("a", 64))),
+            None
+        );
+        let longest_name = format!(
+            "{}.{}.{}.{}",
+            label("a", 63),
+            label("b", 63),
+            label("c", 63),
+            label("d", 61)
+        );
+        assert_eq!(longest_name.len(), 253);
+        assert_eq!(
+            normalize_domain(&longest_name).as_deref(),
+            Some(longest_name.as_str())
+        );
+        assert_eq!(normalize_domain(&format!("{longest_name}d")), None);
+        for domain in [
+            "",
+            ".",
+            "example..com",
+            ".example.com",
+            "exa mple.com",
+            "ex/ample.com",
+            "exa:mple.com",
+            "ex\u{e4}mple.com",
+        ] {
+            assert_eq!(normalize_domain(domain), None, "{domain:?}");
+        }
+    }
+
+    /// Each reason has its stable identifier.
+    ///
+    /// Falsifying mutations: `UnauthenticatedReason::as_str` returning `""`
+    /// or `"xyzzy"`.
+    #[test]
+    fn unauthenticated_reasons_have_stable_identifiers() {
+        for (reason, id) in [
+            (
+                UnauthenticatedReason::NoSingleFromDomain,
+                "no_single_from_domain",
+            ),
+            (UnauthenticatedReason::NoDkimSignature, "no_dkim_signature"),
+            (
+                UnauthenticatedReason::NoAlignedDkimSignature,
+                "no_aligned_dkim_signature",
+            ),
+            (
+                UnauthenticatedReason::AlignedDkimFailed,
+                "aligned_dkim_failed",
+            ),
+            (
+                UnauthenticatedReason::TooManyDkimSignatures,
+                "too_many_dkim_signatures",
+            ),
+            (
+                UnauthenticatedReason::MalformedHeaderField,
+                "malformed_header_field",
+            ),
+            (
+                UnauthenticatedReason::HeaderBodySeparatorMismatch,
+                "header_body_separator_mismatch",
+            ),
+            (
+                UnauthenticatedReason::HeaderFieldsDisagree,
+                "header_fields_disagree",
+            ),
+        ] {
+            assert_eq!(reason.as_str(), id);
+        }
+    }
+
+    /// A message authenticated only through a signature with a body-length
+    /// tag passes DKIM, but no domain is vouched for: it is labelled
+    /// `body_length_limited` and reports no rejection.
+    ///
+    /// Falsifying mutation: `MailAuthentication::body_length_limited`
+    /// returning `false`.
+    #[test]
+    fn a_body_length_limited_pass_vouches_for_no_domain() {
+        let limited = MailAuthentication {
+            from_domain: Some("example.com".to_string()),
+            dkim: vec![DkimSignatureCheck {
+                domain: "example.com".to_string(),
+                outcome: DkimCheckOutcome::Pass,
+            }],
+            dmarc_policy: None,
+            alignment: DmarcAlignment::Relaxed,
+            verdict: MailAuthVerdict::Authenticated {
+                domain: "example.com".to_string(),
+                body_length_limited: true,
+            },
+        };
+        assert!(limited.body_length_limited());
+        assert_eq!(limited.authenticated_domain(), None);
+        assert_eq!(limited.verdict_label(), "body_length_limited");
+        assert!(!limited.dmarc_rejects());
+    }
+
+    /// The authenticator's `Debug` names the type and shows nothing of its
+    /// resolver.
+    ///
+    /// Falsifying mutation: `<InboundMailAuthenticator as Debug>::fmt`
+    /// writing nothing.
+    #[test]
+    fn inbound_mail_authenticator_debug_hides_the_resolver() {
+        let authenticator = InboundMailAuthenticator::unavailable("no resolver configured");
+        assert_eq!(
+            format!("{authenticator:?}"),
+            "InboundMailAuthenticator { .. }"
+        );
+    }
 }

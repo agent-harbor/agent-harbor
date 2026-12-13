@@ -34,6 +34,8 @@ use super::dkim::{
 };
 use super::mime::ParsedEmail;
 
+mod inbound_authentication;
+
 /// Private key (PKCS#8 PEM) the test-suite uses to sign fixtures.
 /// 1024-bit RSA — fast to verify, weak enough we'd never use it in
 /// production but plenty for proving the verifier round-trips.
@@ -109,6 +111,17 @@ fn sign_email(
     signed_headers: &[&str],
     canonicalization: Canonicalization,
 ) -> Vec<u8> {
+    sign_email_as(raw_email, TEST_DOMAIN, signed_headers, canonicalization)
+}
+
+/// [`sign_email`] with the signature made for `signing_domain` (`d=`) by the
+/// same fixture key, under `TEST_SELECTOR`.
+fn sign_email_as(
+    raw_email: &str,
+    signing_domain: &str,
+    signed_headers: &[&str],
+    canonicalization: Canonicalization,
+) -> Vec<u8> {
     let private_key = DkimPrivateKey::Rsa(
         rsa::RsaPrivateKey::from_pkcs8_pem(TEST_DKIM_PRIVATE_KEY_PEM)
             .expect("parse test PKCS#8 private key"),
@@ -123,7 +136,7 @@ fn sign_email(
         .with_header_canonicalization(canonicalization.clone())
         .with_body_canonicalization(canonicalization)
         .with_selector(TEST_SELECTOR)
-        .with_signing_domain(TEST_DOMAIN)
+        .with_signing_domain(signing_domain)
         .with_private_key(private_key)
         .with_logger(&logger)
         .build()
