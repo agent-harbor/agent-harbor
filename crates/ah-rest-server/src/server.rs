@@ -1621,6 +1621,32 @@ impl Server {
                 "/voice/surfaces/:surface_id",
                 put(handlers::voice_rings::declare_surface),
             )
+            // Voice endpoint pairing and the registry (VA-I1; Voice-Apps.md §
+            // "Pairing and signed requests"). The endpoint's own two routes
+            // bypass tenant resolution (`is_endpoint_request`).
+            .route(
+                handlers::voice_endpoints::PAIRINGS_ROUTE,
+                post(handlers::voice_endpoints::start_pairing)
+                    .get(handlers::voice_endpoints::list_pairings),
+            )
+            .route(
+                handlers::voice_endpoints::PAIRING_ROUTE,
+                get(handlers::voice_endpoints::pairing_status)
+                    .delete(handlers::voice_endpoints::cancel_pairing),
+            )
+            .route(
+                handlers::voice_endpoints::CONFIRM_ROUTE,
+                post(handlers::voice_endpoints::confirm_pairing),
+            )
+            .route(
+                handlers::voice_endpoints::ENDPOINTS_ROUTE,
+                get(handlers::voice_endpoints::list_endpoints),
+            )
+            .route(
+                handlers::voice_endpoints::ENDPOINT_ROUTE,
+                patch(handlers::voice_endpoints::update_endpoint)
+                    .delete(handlers::voice_endpoints::unpair_endpoint),
+            )
             // An answered call, on the call engine (VCP-M1b; `crate::voice_engine`).
             .route(
                 "/voice/calls/:call_id/events",
