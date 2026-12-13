@@ -18,13 +18,18 @@ use ah_domain_types::fs_snapshots::{SnapshotProviderKind, WorkingCopyMode};
 use ah_domain_types::starting_point::{BuildConfig, StartingPointKind, StorageBackend};
 use ah_fs_snapshots_traits::FsSnapshotProvider;
 use ah_starting_point::{
-    BuildOutcome, BuildRunner, GuestVmId, StartingPointProvider, StubBuildRunner,
-    StubFsSnapshotProvider, VmStartingPointProvider,
+    BuildOutcome, BuildRunner, GuestVmId, StartingPointOwner, StartingPointProvider,
+    StubBuildRunner, StubFsSnapshotProvider, VmStartingPointProvider,
 };
 
 fn vm_provider_with(kind: SnapshotProviderKind) -> VmStartingPointProvider {
     let fs: Arc<dyn FsSnapshotProvider> = Arc::new(StubFsSnapshotProvider::with_kind(kind));
-    VmStartingPointProvider::new("vm-mock-1", fs, Arc::new(StubBuildRunner::default()))
+    VmStartingPointProvider::new(
+        "vm-mock-1",
+        StartingPointOwner::new("session-1"),
+        fs,
+        Arc::new(StubBuildRunner::default()),
+    )
 }
 
 /// Helper to extract the in-guest FS snapshot ID from a starting point.
@@ -219,6 +224,7 @@ async fn vm_clean_build_counts_a_blocking_build_step_once() {
     let fs: Arc<dyn FsSnapshotProvider> = Arc::new(StubFsSnapshotProvider::new());
     let provider = VmStartingPointProvider::new(
         "vm-mock-1",
+        StartingPointOwner::new("session-1"),
         fs,
         Arc::new(BlockingBuildRunner { build: BUILD_STEP }),
     );

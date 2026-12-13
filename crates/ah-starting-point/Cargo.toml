@@ -38,6 +38,8 @@ tempfile = { workspace = true, optional = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
+# SEC-693: random (v4) ids for the VM provider's starting points.
+uuid = { workspace = true }
 wait-timeout = { workspace = true }
 
 [dev-dependencies]

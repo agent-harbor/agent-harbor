@@ -75,7 +75,8 @@ pub use local_image_adapter::{
 pub use provider::StartingPointProvider;
 pub use stub_provider::{StubFsSnapshotProvider, StubSnapshotPresence};
 pub use vm_provider::{
-    BuildOutcome, BuildRunner, GuestVmId, StubBuildRunner, VmSnapshotRef, VmStartingPointProvider,
+    BuildOutcome, BuildRunner, GuestVmId, StartingPointOwner, StubBuildRunner, VmSnapshotRef,
+    VmStartingPointProvider,
 };
 
 #[cfg(any(test, feature = "test-support"))]

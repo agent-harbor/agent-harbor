@@ -44,6 +44,19 @@
 //! re-branching from the recorded snapshot inside the same VM (or a
 //! VM cloned from the same image).
 //!
+//! # Ownership (SEC-693)
+//!
+//! One VM hosts the starting points of every session that runs in it, so a
+//! provider instance is the handle of one [`StartingPointOwner`] (a session
+//! or a user), and [`VmStartingPointProvider::for_owner`] opens another
+//! owner's handle on the same VM. Each starting point is recorded with the
+//! owner whose handle created it, and every use (`get`, `list`, `find`,
+//! `storage_stats`, `prepare_workspace`, `delete`) compares that owner with
+//! the handle's: another owner's starting point is treated as absent, even
+//! when the caller presents its exact id and metadata. Starting-point ids are
+//! random, not sequential, so one cannot be guessed from another, and two
+//! provider instances for one VM never issue the same id.
+//!
 //! # Cross-backend support
 //!
 //! The same provider works against every Layer 1 backend. The choice of
@@ -54,10 +67,8 @@
 //! - `Git` — universal fallback when no CoW filesystem is available.
 
 use std::collections::HashMap;
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicU64, Ordering},
-};
+use std::fmt;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ah_domain_types::fs_snapshots::{SnapshotProviderKind, WorkingCopyMode};
@@ -75,6 +86,33 @@ use crate::provider::StartingPointProvider;
 /// chosen to avoid a hard dependency on `ah-vm::VmId` (which is just a
 /// `String` alias today, but may grow).
 pub type GuestVmId = String;
+
+/// The session or user a VM's starting points belong to (SEC-693).
+///
+/// Opaque. The layer that knows who is calling (the session's executor)
+/// names it when it opens a handle with [`VmStartingPointProvider::new`] or
+/// [`VmStartingPointProvider::for_owner`]; this crate never derives it from
+/// the starting-point metadata a caller presents.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct StartingPointOwner(String);
+
+impl StartingPointOwner {
+    /// Name an owner.
+    pub fn new(owner: impl Into<String>) -> Self {
+        Self(owner.into())
+    }
+
+    /// The owner's name.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for StartingPointOwner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
 
 /// Reference to a snapshot that lives *inside* a specific VM.
 ///
@@ -146,6 +184,8 @@ impl BuildRunner for StubBuildRunner {
 ///
 /// Holds:
 /// - The target VM's identifier (passed to the build runner for routing).
+/// - The owner (session or user) this handle acts for; see the module's
+///   "Ownership" section (SEC-693).
 /// - An in-guest [`FsSnapshotProvider`] used for all snapshot work.
 /// - A [`BuildRunner`] used to invoke project builds inside the VM.
 /// - An in-memory metadata store keyed by `StartingPointId` so calls are
@@ -158,17 +198,28 @@ pub struct VmStartingPointProvider {
     pub fs: Arc<dyn FsSnapshotProvider>,
     /// In-guest build runner.
     pub build_runner: Arc<dyn BuildRunner>,
-    /// In-memory metadata store of materialised starting points.
-    records: Arc<Mutex<HashMap<StartingPointId, StartingPoint>>>,
-    /// Monotonic counter used to derive synthetic starting-point IDs when
-    /// no caller-supplied ID is provided.
-    next_id: AtomicU64,
+    /// The session or user this handle records and sees starting points
+    /// for (SEC-693).
+    owner: StartingPointOwner,
+    /// In-memory metadata store of the VM's materialised starting points,
+    /// each with its owner. Shared by every owner's handle on this VM.
+    records: Arc<Mutex<HashMap<StartingPointId, OwnedStartingPoint>>>,
+}
+
+/// A recorded starting point and the owner whose handle created it.
+#[derive(Debug, Clone)]
+struct OwnedStartingPoint {
+    owner: StartingPointOwner,
+    starting_point: StartingPoint,
 }
 
 impl VmStartingPointProvider {
-    /// Create a new VM-backed provider.
+    /// Create a new VM-backed provider: `owner`'s handle on a VM whose
+    /// starting points nothing has recorded yet. Other sessions of the same
+    /// VM get their handles from [`Self::for_owner`].
     pub fn new(
         vm_id: impl Into<GuestVmId>,
+        owner: StartingPointOwner,
         fs: Arc<dyn FsSnapshotProvider>,
         build_runner: Arc<dyn BuildRunner>,
     ) -> Self {
@@ -176,27 +227,94 @@ impl VmStartingPointProvider {
             vm_id: vm_id.into(),
             fs,
             build_runner,
+            owner,
             records: Arc::new(Mutex::new(HashMap::new())),
-            next_id: AtomicU64::new(1),
         }
     }
 
     /// Convenience constructor wiring the [`StubBuildRunner`].
     pub fn with_stub_build_runner(
         vm_id: impl Into<GuestVmId>,
+        owner: StartingPointOwner,
         fs: Arc<dyn FsSnapshotProvider>,
     ) -> Self {
-        Self::new(vm_id, fs, Arc::new(StubBuildRunner::default()))
+        Self::new(vm_id, owner, fs, Arc::new(StubBuildRunner::default()))
     }
 
+    /// Another owner's handle on the same VM (SEC-693).
+    ///
+    /// It shares this VM's records, in-guest filesystem and build runner,
+    /// and records and sees only `owner`'s starting points: neither handle
+    /// can get, list, find, branch or delete what the other created.
+    #[must_use]
+    pub fn for_owner(&self, owner: StartingPointOwner) -> Self {
+        Self {
+            vm_id: self.vm_id.clone(),
+            fs: Arc::clone(&self.fs),
+            build_runner: Arc::clone(&self.build_runner),
+            owner,
+            records: Arc::clone(&self.records),
+        }
+    }
+
+    /// The owner this handle acts for.
+    pub fn owner(&self) -> &StartingPointOwner {
+        &self.owner
+    }
+
+    /// A fresh starting-point id, random rather than sequential (SEC-693):
+    /// an id says nothing about the ids issued before or after it, so one
+    /// session cannot guess another's, and two provider instances for one
+    /// VM (two host processes, say) never issue the same id.
     fn next_starting_point_id(&self, prefix: &str) -> StartingPointId {
-        let n = self.next_id.fetch_add(1, Ordering::Relaxed);
-        StartingPointId(format!("{prefix}-{}-{n}", self.vm_id))
+        StartingPointId(format!(
+            "{prefix}-{}-{}",
+            self.vm_id,
+            uuid::Uuid::new_v4().simple()
+        ))
     }
 
-    fn record(&self, sp: StartingPoint) {
+    /// Record `sp` as this handle's owner's. An id already recorded (for
+    /// any owner) is refused rather than overwritten, so no record can
+    /// change hands; with random ids that takes a forged id.
+    fn record(&self, sp: StartingPoint) -> Result<()> {
         let mut guard = self.records.lock().expect("records mutex poisoned");
-        guard.insert(sp.id.clone(), sp);
+        if guard.contains_key(&sp.id) {
+            anyhow::bail!(
+                "VM '{}' already recorded starting point {}",
+                self.vm_id,
+                sp.id
+            );
+        }
+        guard.insert(
+            sp.id.clone(),
+            OwnedStartingPoint {
+                owner: self.owner.clone(),
+                starting_point: sp,
+            },
+        );
+        Ok(())
+    }
+
+    /// This handle's own record of `id`: `None` when the VM holds no such
+    /// starting point, and when it holds another owner's (SEC-693), so a
+    /// caller cannot tell the two apart.
+    fn own_record(&self, id: &StartingPointId) -> Option<StartingPoint> {
+        let guard = self.records.lock().expect("records mutex poisoned");
+        guard
+            .get(id)
+            .filter(|record| record.owner == self.owner)
+            .map(|record| record.starting_point.clone())
+    }
+
+    /// Copies of this handle's own records, in no particular order.
+    fn own_records(&self) -> Vec<StartingPoint> {
+        let guard = self.records.lock().expect("records mutex poisoned");
+        guard
+            .values()
+            .filter(|record| record.owner == self.owner)
+            .map(|record| record.starting_point.clone())
+            .collect()
     }
 
     /// Take an in-VM snapshot and wrap it as a [`VmSnapshotRef`].
@@ -310,7 +428,7 @@ impl VmStartingPointProvider {
             use_count: 0,
         };
 
-        self.record(sp.clone());
+        self.record(sp.clone())?;
         Ok(sp)
     }
 }
@@ -318,9 +436,8 @@ impl VmStartingPointProvider {
 #[async_trait]
 impl StartingPointProvider for VmStartingPointProvider {
     async fn list(&self, repo_url: &str) -> Result<Vec<StartingPoint>> {
-        let guard = self.records.lock().expect("records mutex poisoned");
         let mut out: Vec<StartingPoint> =
-            guard.values().filter(|sp| sp.repo_url == repo_url).cloned().collect();
+            self.own_records().into_iter().filter(|sp| sp.repo_url == repo_url).collect();
         // Newest first, mirroring HostFsStartingPointProvider semantics.
         out.sort_by(|a, b| b.created_at.cmp(&a.created_at));
         Ok(out)
@@ -332,9 +449,9 @@ impl StartingPointProvider for VmStartingPointProvider {
         commit: &str,
         kind: Option<StartingPointKind>,
     ) -> Result<Option<StartingPoint>> {
-        let guard = self.records.lock().expect("records mutex poisoned");
-        let mut candidates: Vec<&StartingPoint> = guard
-            .values()
+        let own = self.own_records();
+        let mut candidates: Vec<&StartingPoint> = own
+            .iter()
             .filter(|sp| {
                 sp.repo_url == repo_url
                     && sp.base_commit == commit
@@ -349,17 +466,14 @@ impl StartingPointProvider for VmStartingPointProvider {
     }
 
     async fn get(&self, id: &StartingPointId) -> Result<StartingPoint> {
-        let guard = self.records.lock().expect("records mutex poisoned");
-        guard
-            .get(id)
-            .cloned()
+        self.own_record(id)
             .ok_or_else(|| anyhow::anyhow!("starting point {} not found", id))
     }
 
     async fn storage_stats(&self) -> Result<StorageStats> {
-        let guard = self.records.lock().expect("records mutex poisoned");
-        let total_size_bytes: u64 = guard.values().map(|sp| sp.disk_usage_bytes).sum();
-        let starting_point_count = guard.len() as u64;
+        let own = self.own_records();
+        let total_size_bytes: u64 = own.iter().map(|sp| sp.disk_usage_bytes).sum();
+        let starting_point_count = own.len() as u64;
         Ok(StorageStats {
             total_size_bytes,
             starting_point_count,
@@ -428,18 +542,21 @@ impl StartingPointProvider for VmStartingPointProvider {
             last_used_at: None,
             use_count: 0,
         };
-        self.record(sp.clone());
+        self.record(sp.clone())?;
         Ok(sp)
     }
 
     /// Branch a writable workspace from one of this VM's starting points.
     ///
     /// The caller's copy of `starting_point` is not evidence of what it may
-    /// branch (#693). Its metadata can only refuse early (a copy that names
+    /// branch (SEC-693). Its metadata can only refuse early (a copy that names
     /// another VM, or none, is never branchable here); what is branched
     /// comes from this provider's own records alone, looked up by the
-    /// starting point's id, as `HostFsStartingPointProvider::prepare_workspace`
-    /// does. A copy whose snapshot differs from the one recorded for its id
+    /// starting point's id among those recorded for this handle's owner, as
+    /// `HostFsStartingPointProvider::prepare_workspace` looks it up in its
+    /// tenant's store. Another owner's starting point is refused like one
+    /// the VM never held, even presented exactly as its owner holds it.
+    /// A copy whose snapshot differs from the one recorded for its id
     /// is refused rather than silently corrected, because it is either
     /// stale or forged, and a starting point the provider does not hold
     /// (never recorded, or deleted) is refused even though its metadata may
@@ -472,15 +589,12 @@ impl StartingPointProvider for VmStartingPointProvider {
             }
         }
 
-        let recorded = {
-            let guard = self.records.lock().expect("records mutex poisoned");
-            guard.get(&starting_point.id).cloned()
-        }
-        .ok_or_else(|| {
+        let recorded = self.own_record(&starting_point.id).ok_or_else(|| {
             anyhow::anyhow!(
-                "VM '{}' holds no starting point {}",
+                "VM '{}' holds no starting point {} for '{}'",
                 self.vm_id,
-                starting_point.id
+                starting_point.id,
+                self.owner
             )
         })?;
         let StorageBackend::FsSnapshot {
@@ -522,9 +636,12 @@ impl StartingPointProvider for VmStartingPointProvider {
 
     async fn delete(&self, id: &StartingPointId) -> Result<()> {
         let mut guard = self.records.lock().expect("records mutex poisoned");
-        if guard.remove(id).is_none() {
+        // Another owner's starting point is as absent as one never recorded
+        // (SEC-693): it is neither deleted nor reported as existing.
+        if !guard.get(id).is_some_and(|record| record.owner == self.owner) {
             anyhow::bail!("starting point {} not found", id);
         }
+        guard.remove(id);
         Ok(())
     }
 }
@@ -534,9 +651,14 @@ mod tests {
     use super::*;
     use crate::stub_provider::StubFsSnapshotProvider;
 
+    fn session(name: &str) -> StartingPointOwner {
+        StartingPointOwner::new(name)
+    }
+
+    /// Session A's handle on a fresh VM `test-vm`.
     fn build_provider() -> VmStartingPointProvider {
         let fs: Arc<dyn FsSnapshotProvider> = Arc::new(StubFsSnapshotProvider::new());
-        VmStartingPointProvider::with_stub_build_runner("test-vm", fs)
+        VmStartingPointProvider::with_stub_build_runner("test-vm", session("session-a"), fs)
     }
 
     #[tokio::test]
@@ -555,8 +677,11 @@ mod tests {
     #[tokio::test]
     async fn prepare_workspace_rejects_starting_point_from_another_vm() {
         let fs: Arc<dyn FsSnapshotProvider> = Arc::new(StubFsSnapshotProvider::new());
-        let owner = VmStartingPointProvider::with_stub_build_runner("owner-vm", fs.clone());
-        let attacker = VmStartingPointProvider::with_stub_build_runner("attacker-vm", fs);
+        // One session on two VMs: only the VM differs.
+        let owner =
+            VmStartingPointProvider::with_stub_build_runner("owner-vm", session("s"), fs.clone());
+        let attacker =
+            VmStartingPointProvider::with_stub_build_runner("attacker-vm", session("s"), fs);
 
         let sp = owner.create_clean_clone("https://example/repo.git", "abc123").await.unwrap();
         let err = attacker
@@ -598,16 +723,17 @@ mod tests {
         snapshot_id.clone()
     }
 
-    /// #693: a caller's copy of a starting point is not evidence of what it
-    /// may branch. Two sessions' starting points live in one VM. A caller
+    /// SEC-693: a caller's copy of a starting point is not evidence of what
+    /// it may branch. Two sessions' starting points live in one VM. A caller
     /// that keeps its own starting point's id but swaps in the other
     /// session's snapshot id and metadata (which name this VM, so a check
     /// of the caller's metadata passes) must be refused, not handed a
     /// workspace branched from the other session's snapshot.
     #[tokio::test]
     async fn prepare_workspace_refuses_a_starting_point_naming_another_sessions_snapshot() {
-        let provider = build_provider();
-        let theirs = provider.create_clean_clone(REPO, "their-commit").await.unwrap();
+        let session_a = build_provider();
+        let provider = session_a.for_owner(session("session-b"));
+        let theirs = session_a.create_clean_clone(REPO, "their-commit").await.unwrap();
         let mine = provider.create_clean_clone(REPO, "my-commit").await.unwrap();
         assert_ne!(snapshot_id_of(&theirs), snapshot_id_of(&mine));
 
@@ -636,7 +762,7 @@ mod tests {
         );
     }
 
-    /// #693: only a starting point this provider holds can be branched. One
+    /// SEC-693: only a starting point this provider holds can be branched. One
     /// it never recorded (another session's snapshot under an id this
     /// provider never issued) and one it has deleted are refused, although
     /// their metadata names this VM.
@@ -668,5 +794,98 @@ mod tests {
             message.contains(&format!("holds no starting point {}", deleted.id)),
             "unexpected error: {message}"
         );
+    }
+
+    /// SEC-693: one VM's provider serves every session the VM hosts, so each
+    /// starting point is recorded with its owner and compared on every use.
+    /// Session B presenting session A's starting point exactly as A holds it
+    /// (its id, snapshot id and metadata, which name this VM and match the
+    /// record) is refused as if the VM held no such starting point, and B
+    /// can neither get, list, find, count nor delete it. A still can.
+    #[tokio::test]
+    async fn another_session_cannot_use_a_sessions_starting_point() {
+        let session_a = build_provider();
+        let session_b = session_a.for_owner(session("session-b"));
+        let theirs = session_a.create_clean_clone(REPO, "their-commit").await.unwrap();
+
+        let err = session_b
+            .prepare_workspace(&theirs, WorkingCopyMode::CowOverlay)
+            .await
+            .expect_err("session B must not branch session A's starting point");
+        let message = format!("{err:#}");
+        assert!(
+            message.contains(&format!(
+                "VM 'test-vm' holds no starting point {} for 'session-b'",
+                theirs.id
+            )),
+            "unexpected error: {message}"
+        );
+        assert!(
+            session_b.get(&theirs.id).await.is_err(),
+            "B must not get A's starting point"
+        );
+        assert!(
+            session_b.list(REPO).await.unwrap().is_empty(),
+            "B must list none of A's"
+        );
+        assert!(session_b.find(REPO, "their-commit", None).await.unwrap().is_none());
+        assert_eq!(
+            session_b.storage_stats().await.unwrap().starting_point_count,
+            0
+        );
+        assert!(
+            session_b.delete(&theirs.id).await.is_err(),
+            "B must not delete A's starting point"
+        );
+
+        // B's attempts left A's starting point as it was: A still gets,
+        // lists and branches it, from its own snapshot.
+        assert_eq!(session_a.get(&theirs.id).await.unwrap().id, theirs.id);
+        assert_eq!(session_a.list(REPO).await.unwrap().len(), 1);
+        let workspace = session_a
+            .prepare_workspace(&theirs, WorkingCopyMode::CowOverlay)
+            .await
+            .expect("session A branches its own starting point");
+        assert_eq!(
+            workspace.cleanup_token,
+            format!("stub-branch-cleanup-{}", snapshot_id_of(&theirs))
+        );
+    }
+
+    /// SEC-693: starting-point ids are random, not sequential. Two provider
+    /// instances for one VM (two host processes) used to issue the same ids
+    /// (`vmsp-clean-test-vm-1`, ...), and every id told the next. Each id now
+    /// ends in 128 random bits (32 hex digits), and consecutive ids differ in
+    /// most of those digits: a counter changes one or two of them, while two
+    /// random suffixes agreeing in more than 24 of 32 digits has a chance
+    /// below 1e-20.
+    #[tokio::test]
+    async fn starting_point_ids_are_random_not_sequential() {
+        let first = build_provider();
+        let second = build_provider();
+        let mut ids = Vec::new();
+        for provider in [&first, &first, &first, &second, &second] {
+            ids.push(provider.create_clean_clone(REPO, "abc123").await.unwrap().id);
+        }
+
+        let suffixes: Vec<&str> = ids
+            .iter()
+            .map(|id| id.0.strip_prefix("vmsp-clean-test-vm-").expect("the id keeps its prefix"))
+            .collect();
+        for (id, suffix) in ids.iter().zip(&suffixes) {
+            assert!(
+                suffix.len() == 32 && suffix.chars().all(|c| c.is_ascii_hexdigit()),
+                "{id} must end in 32 hex digits"
+            );
+        }
+        for (i, a) in suffixes.iter().enumerate() {
+            for b in &suffixes[i + 1..] {
+                let differing = a.chars().zip(b.chars()).filter(|(x, y)| x != y).count();
+                assert!(
+                    differing >= 8,
+                    "ids must not follow one another: {a} and {b} differ in {differing} digits"
+                );
+            }
+        }
     }
 }
