@@ -98,25 +98,32 @@
     =workstation=; the call panel says =MiniCPM-o speech-to-speech=; the
     Electron verification notes and selector comments keep their dates.
   - =scripts/release-fleet-names.txt= lists the fleet's names once, as
-    regular expressions (=nixos-ci-bare-N=, =gpu-server-N=, =xps-nixos=,
-    =home-pc=, =macbook-2012=, =eli-pc=, =m1-mini=), matched in any case,
-    with =_= or a space for each =-=, and not inside a longer word. Not the
-    joined spelling: =elipc= occurs in Chromium's Vietnamese locale data,
-    which every Electron package carries.
+    regular expressions (=nixos-ci-bare-N=, =win-ci-bare-N=, =gpu-server-N=,
+    =high-mem-server=, =xps-nixos=, =home-pc=, =macbook-2009= and
+    =-2012=, =eli-pc=, =eli-gpu-laptop=, =m1-mini=), matched in any case,
+    with =_=, a space or nothing for each =-=, and not inside a longer word.
+    =eli-pc= requires its separator: =elipc= occurs in Chromium's Vietnamese
+    locale data, which every Electron package carries.
   - =scripts/check-release-fleet-names.py= scans each artifact's raw bytes
     and opens every container in it, to any depth: tar, zip, deb (ar), rpm,
     cpio, 7z, DMG, MSI, CAB, NSIS installers, squashfs, AppImage, and gzip,
     xz, bzip2 and zstd streams. It exits 1 listing each match with its
     location inside the containers and the surrounding text. It fails on a
-    container it cannot open, and on an artifact holding a binary it cannot
+    container it cannot open, and on any file, at any depth, that it cannot
     read (one that looks compressed or encrypted: over 7.5 bits of entropy
-    per byte, and not a container it opens, an image or a font) unless the
-    artifact also contains the positive control (=agent-harbor=). The
-    control is counted per artifact (each file named, or each entry directly
-    under a directory named), so one artifact cannot vouch for another. A
-    binary with its strings in the clear needs no control: electron-builder's
-    =elevate.exe=, published beside the Windows installer, names no Agent
-    Harbor string.
+    per byte, and not a container it opens, an image or a font) unless that
+    file itself contains the positive control (=agent-harbor=): package
+    metadata naming Agent Harbor does not vouch for a compressed binary
+    beside it. Measured on the published 0.6.17 MSI, NSIS installer, DMG
+    and Electron .deb, the only such files are Chromium's prebuilt resource
+    bundles (=chrome_100_percent.pak=, =chrome_200_percent.pak=,
+    =resources.pak=) and the MSI's =MsiFileHash= table: none is built from
+    Agent Harbor's sources, and each is named, with its reason, in
+    =scripts/release-fleet-names-unreadable-allowed.txt=. Any other file
+    that looks compressed or encrypted fails. A binary with its strings in
+    the clear needs no control:
+    electron-builder's =elevate.exe=, published beside the Windows installer,
+    names no Agent Harbor string.
   - release.yml: the new =release-fleet-names-gate= job downloads every
     artifact and scans each one the release publishes or stages (the Linux
     tarballs and nFPM packages, the Electron Linux, macOS and Windows
@@ -126,11 +133,18 @@
     Homebrew tap no longer moves when a Linux job fails. The tarball jobs
     still scan their =ah= before upload, and =generate-install-script=
     scans the install script before it deploys it itself.
+  - =publish-release.yml=, which promotes earlier runs' artifacts to both
+    GitHub releases, R2 and the Homebrew tap, scans =dist/= (everything it
+    publishes) before its first publishing step, so a run whose gate failed
+    cannot be promoted.
   - ci.yml scans the release =ah= every change builds, so a fleet name in a
     string literal or in embedded ah-lib files fails review, not the
-    release; ct-test-kit.yml scans the CodeTracer test kit before uploading
+    release, and the .deb and .rpm packages its package job builds, which
+    carry the embedded web UI and the Electron app; ct-test-kit.yml scans the CodeTracer test kit before uploading
     it; sync-docs.yml scans what it commits to the public mirror before
-    pushing it.
+    pushing it, and no longer copies the private commit's message into the
+    public commit. The other public channels are
+    issues/2026-12-13-public-channels-outside-the-release-publish-without-a-fleet-name-scan.org.
   - =tests/release_fleet_names_test.py= (=just test-release-fleet-names=,
     run by ci.yml): the checker on real bytes and real archives (every
     promised spelling refused and located; a name in a .deb inside a tarball,

@@ -135,6 +135,11 @@ def assert_unconditional(test: unittest.TestCase, step: str, where: str) -> None
     test.assertNotIn("continue-on-error", step, f"{where}: the fleet-name scan's failure is ignored")
 
 
+def code_of(step: str) -> str:
+    """A step without its comment lines, which may mention what they do not run."""
+    return "\n".join(line for line in step.splitlines() if not line.lstrip().startswith("#"))
+
+
 def first(steps: list[str], pattern: str) -> int | None:
     return next((i for i, step in enumerate(steps) if re.search(pattern, step)), None)
 
@@ -161,7 +166,9 @@ class CheckerTest(unittest.TestCase):
 
     def test_every_listed_name_in_every_promised_spelling_is_refused(self) -> None:
         samples = ["nixos-ci-bare-004", "gpu-server-002", "xps-nixos", "home-pc", "macbook-2012", "eli-pc", "m1-mini",
-                   "gpu_server_002", "GPU Server 002", "nixos_ci_bare_3", "M1 Mini", "Home_PC"]
+                   "gpu_server_002", "GPU Server 002", "nixos_ci_bare_3", "M1 Mini", "Home_PC",
+                   "gpuserver002", "homepc", "xpsnixos", "m1mini", "highmemserver", "high-mem-server",
+                   "eli-gpu-laptop", "macbook-2009", "win-ci-bare-001", "eli_pc"]
         for sample in samples:
             with self.subTest(sample=sample):
                 result = run_check(str(self.write("sample.txt", f"measured on {sample}, 2026".encode())))
@@ -170,9 +177,9 @@ class CheckerTest(unittest.TestCase):
                 self.assertIn(f": {sample}  …", result.stderr)
 
     def test_a_name_inside_a_longer_word_is_not_refused(self) -> None:
-        # Nor a joined spelling: `elipC` is Vietnamese text in Chromium's
+        # Nor `eli-pc` joined: `elipC` is Vietnamese text in Chromium's
         # locale data, which every Electron package carries.
-        for sample in ("chrome-pcm", "deli-pc", "gpu-server-002x", "elipCông", "gpuserver002"):
+        for sample in ("chrome-pcm", "deli-pc", "gpu-server-002x", "elipCông", "elipc"):
             with self.subTest(sample=sample):
                 result = run_check(str(self.write("sample.txt", sample.encode())))
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -236,6 +243,38 @@ class CheckerTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("ah-helper", result.stderr)
         self.assertIn("ok: ", result.stdout)
+
+    def test_package_metadata_does_not_vouch_for_a_compressed_binary(self) -> None:
+        # The control is required of each unreadable file itself: a .deb's
+        # control file always names Agent Harbor, and must not let a
+        # compressed or encrypted binary beside it pass unread.
+        deb = ar({"debian-binary": b"2.0\n", "control.tar.gz": tar_gz({"control": b"Package: agent-harbor\n"}),
+                  "data.tar.xz": tar_xz({"usr/bin/ah": b"\x7fELF\x00agent-harbor\x00",
+                                         "usr/lib/agent-harbor/blob.bin": b"\x00" + os.urandom(16384)})})
+        result = run_check(str(self.write("agent-harbor_1_amd64.deb", deb)))
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertRegex(result.stderr, r"unreadable: .*usr/lib/agent-harbor/blob\.bin")
+
+    def test_only_the_reviewed_third_party_files_are_allowed_unread(self) -> None:
+        # Chromium's resource bundles look compressed (measured on 0.6.17's
+        # MSI, NSIS installer, DMG and Electron .deb) and are not built from
+        # Agent Harbor's sources; the same bytes under any other name fail.
+        blob = b"\x05\x00\x00\x00" + os.urandom(16384)
+        self.write("app/resources.pak", blob)
+        self.write("app/chrome_100_percent.pak", blob)
+        self.write("app/!MsiFileHash", blob)
+        self.assertEqual(run_check(str(self.tmp / "app")).returncode, 0)
+        self.write("other/resources.pak.bak", blob)
+        self.write("other/app.asar", blob)
+        result = run_check(str(self.tmp / "other"))
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("resources.pak.bak", result.stderr)
+        self.assertIn("app.asar", result.stderr)
+
+    def test_an_unreadable_file_holding_the_control_passes(self) -> None:
+        packed = b"\x00" + os.urandom(16384) + b"agent-harbor" + os.urandom(16384)
+        result = run_check(str(self.write("ah.packed", packed)))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_a_compressed_binary_is_opened_not_waved_through(self) -> None:
         artifact = self.write("ah.gz", gzip.compress(b"\x7fELF\x00agent-harbor\x00gpu-server-002\x00"))
@@ -429,6 +468,25 @@ class ReleaseWorkflowTest(unittest.TestCase):
         self.assertLessEqual(uploaders, needs_of(self.jobs[GATE_JOB]), "the gate runs before an artifact it scans exists")
         self.assertNotIn("continue-on-error", self.jobs[GATE_JOB])
 
+    def test_publish_release_scans_everything_it_publishes_first(self) -> None:
+        # publish-release.yml promotes earlier runs' artifacts, which may not
+        # have passed release.yml's gate: it scans dist/, which every one of
+        # its publishing steps reads, before the first of them.
+        (name, body), = jobs(WORKFLOWS / "publish-release.yml").items()
+        steps = steps_of(body)
+        (index, scanned, step), = check_steps(steps)
+        assert_unconditional(self, step, "publish-release.yml")
+        self.assertEqual(scanned, ["dist"])
+        downloaded = first(steps, r"gh run download")
+        publishing = [i for i, s in enumerate(steps)
+                      if PUBLISHES.search(code_of(s)) or "stage-homebrew-tap" in code_of(s)]
+        self.assertTrue(downloaded is not None and downloaded < index, "the scan runs before the download")
+        self.assertTrue(publishing and index < min(publishing), "something is published before the scan")
+        for i in publishing:
+            sources = re.findall(r"(?:dist/\*|--(?:artifact|tarball|dmg)-dir ([^\s;]+))", steps[i])
+            self.assertTrue(sources, f"publishing step {i} names no source")
+            self.assertTrue(all(source in ("", "dist") for source in sources), f"step {i} publishes from {sources}")
+
     def test_every_job_that_publishes_requires_the_gate(self) -> None:
         publishers = {name for name, body in self.jobs.items() if PUBLISHES.search(body) or "homebrew-tap" in name}
         self.assertLessEqual({"publish", "build-and-upload-repos", "stage-homebrew-tap-release-assets",
@@ -464,17 +522,41 @@ class OtherPublishingWorkflowsTest(unittest.TestCase):
         assert_unconditional(self, step, f"{workflow} {name}")
         return steps, index, scanned
 
+    def ci_checks(self) -> dict[str, tuple[list[str], int, list[str]]]:
+        found = {}
+        for name, body in jobs(WORKFLOWS / "ci.yml").items():
+            steps = steps_of(body)
+            for index, scanned, step in check_steps(steps):
+                assert_unconditional(self, step, f"ci.yml {name}")
+                found[name] = (steps, index, scanned)
+        return found
+
     def test_ci_scans_the_ah_every_change_builds(self) -> None:
-        steps, index, scanned = self.only_check("ci.yml")
-        built = first(steps, r"cargo build --release -p ah-cli")
-        self.assertTrue(built is not None and built < index)
+        (steps, index, scanned), = [c for c in self.ci_checks().values()
+                                    if first(c[0], r"cargo build --release -p ah-cli") is not None]
+        self.assertLess(first(steps, r"cargo build --release -p ah-cli"), index)
         self.assertTrue(any(arg.endswith('/release/ah"') or arg.endswith("/release/ah") for arg in scanned), scanned)
+
+    def test_ci_scans_the_packages_it_builds_with_the_web_ui_and_electron_app(self) -> None:
+        # The release ah above has no web UI bundle; the packages carry it.
+        steps, index, scanned = self.ci_checks()["build-linux-packages"]
+        for build in (r"just build-webui-csr-embed", r"just build-electron-linux-x64", r"just bundle-deb-all",
+                      r"just bundle-rpm-all"):
+            built = first(steps, build)
+            self.assertTrue(built is not None and built < index, build)
+        self.assertLessEqual({"dist/*.deb", "dist/*.rpm"}, set(scanned))
+        upload = first(steps, r"actions/upload-artifact")
+        self.assertTrue(upload is None or index < upload)
 
     def test_the_test_kit_is_scanned_before_upload(self) -> None:
         steps, index, scanned = self.only_check("ct-test-kit.yml")
         built, upload = first(steps, r"nix build .*ah-test-kit-tarball -o"), first(steps, r"upload-ct-test-kit")
         self.assertTrue(built is not None and upload is not None and built < index < upload)
         self.assertEqual(scanned, ["dist"])
+
+    def test_the_public_docs_commit_carries_no_private_commit_message(self) -> None:
+        # The private commit's message is not scanned, so it is not copied.
+        self.assertNotIn("head_commit.message", (WORKFLOWS / "sync-docs.yml").read_text())
 
     def test_the_public_docs_are_scanned_before_they_are_pushed(self) -> None:
         steps, index, scanned = self.only_check("sync-docs.yml")

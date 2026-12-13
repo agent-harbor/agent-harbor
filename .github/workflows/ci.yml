@@ -3109,6 +3109,14 @@ jobs:
       - name: Build all lightweight Alpine packages
         run: just bundle-apk-all
 
+      # The packages carry the `ah` with its embedded web UI and the Electron
+      # app, which the release `ah` scanned in the lint job lacks. The .deb
+      # files hold what the Arch and Alpine packages hold; the .rpm files add
+      # their header, which records a build host. The release scans every
+      # package (release.yml, release-fleet-names-gate).
+      - name: Refuse internal fleet host names in the packages
+        run: nix shell --inputs-from . nixpkgs#python3 nixpkgs#just nixpkgs#_7zz nixpkgs#libarchive nixpkgs#zstd -c just check-release-fleet-names dist/*.deb dist/*.rpm
+
       - name: Upload packages as artifacts
         uses: actions/upload-artifact@v4
         with:

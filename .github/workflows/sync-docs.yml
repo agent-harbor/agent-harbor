@@ -119,10 +119,11 @@ jobs:
           git config user.name "agent-harbor-bot"
           git config user.email "bot@agent-harbor.com"
           git add docs/ README.md llms.txt llms-full.txt
+          # The private commit's message is not copied: it is not scanned, and
+          # may name what the public mirror must not (release-fleet-names.txt).
           git commit -m "sync: update docs site content from private repo
 
-          Source commit: ${{ github.sha }}
-          Triggered by: ${{ github.event.head_commit.message || 'manual dispatch' }}"
+          Source commit: ${{ github.sha }}"
           git push
 
       - name: Dry run summary

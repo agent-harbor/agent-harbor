@@ -18,15 +18,19 @@ text, when it finds any.
 
 It fails closed:
 - a container it recognises but cannot open is an error, not a pass;
-- a binary the scan cannot read, one whose bytes look compressed or
+- a file the scan cannot read, one whose bytes look compressed or
   encrypted (over UNREADABLE_BITS bits of entropy per byte) and that is not
   a container it opens or an image or font, which carry no program strings,
-  fails the artifact holding it unless that artifact also contains a
-  positive control (`agent-harbor`, in any case, unless `--control` says
-  otherwise): proof that the scan reads Agent Harbor's own strings in it.
-  The control is counted per artifact: one artifact does not vouch for
-  another. Text, and binaries whose strings lie in the clear (a third-party
-  helper such as electron-builder's elevate.exe), are read as they are.
+  fails the check unless that same file contains a positive control
+  (`agent-harbor`, in any case, unless `--control` says otherwise): proof
+  that the scan reads Agent Harbor's own strings in it. The control is
+  checked per file, at every depth: package metadata naming Agent Harbor
+  does not vouch for a compressed binary beside it. The few such files that
+  are not built from Agent Harbor's sources (Chromium's resource bundles)
+  are listed by name in scripts/release-fleet-names-unreadable-allowed.txt.
+  Text, and binaries
+  whose strings lie in the clear (a third-party helper such as
+  electron-builder's elevate.exe), are read as they are.
 
 Each file named is one artifact, and so is each entry directly under each
 directory named (a subdirectory there, such as electron-builder's unpacked
@@ -68,6 +72,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_NAMES = ROOT / "scripts" / "release-fleet-names.txt"
+DEFAULT_ALLOWED = ROOT / "scripts" / "release-fleet-names-unreadable-allowed.txt"
 DEFAULT_CONTROL = "agent-harbor"
 #: Bytes of surrounding text printed with each match.
 CONTEXT = 60
@@ -97,15 +102,30 @@ class Result:
     matches: list[Match] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     control: int = 0
+    #: Files that look compressed or encrypted and hold no control string.
+    unreadable: list[str] = field(default_factory=list)
+    #: Such files the allowed list names.
+    allowed: list[str] = field(default_factory=list)
     files: int = 0
     containers: int = 0
 
 
-def widen_separators(entry: str) -> str:
-    """``entry`` with each ``-`` outside a character class also matching ``_`` or a space.
+def load_allowed(path: Path) -> re.Pattern[str] | None:
+    """The allowed unreadable base names as one pattern, or None if the list is empty."""
+    patterns = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if line and not line.startswith("#"):
+            re.compile(line)
+            patterns.append(f"(?:{line})")
+    return re.compile("|".join(patterns)) if patterns else None
 
-    Not "or nothing": joined spellings collide with ordinary text (`elipc`
-    occurs in Chromium's Vietnamese locale data).
+
+def widen_separators(entry: str) -> str:
+    """``entry`` with each ``-`` outside a character class also matching ``_``, a space or nothing.
+
+    A separator the list writes as a character class (``eli[-_ ]pc``) is left
+    as written: it is required where the joined spelling is ordinary text.
     """
     out, in_class, escaped = [], False, False
     for char in entry:
@@ -122,7 +142,7 @@ def widen_separators(entry: str) -> str:
             in_class = False
             out.append(char)
         elif char == "-" and not in_class:
-            out.append("[-_ ]")
+            out.append("[-_ ]?")
         else:
             out.append(char)
     return "".join(out)
@@ -357,28 +377,33 @@ def _ar(src: Path, dest: Path) -> None:
 # --- scanning -----------------------------------------------------------------
 
 def scan_file(path: Path, location: str, names: re.Pattern[bytes], control: bytes, result: Result, depth: int,
-              workdir: Path) -> bool:
-    """Scan one file and every container in it.
+              workdir: Path, allowed: re.Pattern[str] | None = None) -> None:
+    """Scan one file and every container in it, into ``result``.
 
-    Returns whether it is, or holds, a binary whose strings cannot be read
-    in the clear, which calls for the control.
+    A file that is neither a container nor an image or font, and whose bytes
+    look compressed or encrypted, must hold the control itself: a fleet name
+    in it would not be seen, and no other file can vouch for it.
     """
     data = path.read_bytes()
     result.files += 1
-    result.control += len(re.findall(re.escape(control), data, re.IGNORECASE))
+    found = len(re.findall(re.escape(control), data, re.IGNORECASE))
+    result.control += found
     for m in names.finditer(data):
         start, end = max(0, m.start() - CONTEXT), min(len(data), m.end() + CONTEXT)
         result.matches.append(Match(location, m.start(), m.group().decode(errors="replace"), printable(data[start:end])))
     head = data[:SNIFF]
     kind = kind_of(path, head, len(data))
     if kind is None:
-        binary = b"\x00" in head and not head.startswith(MEDIA_MAGIC)
-        return binary and entropy(data) > UNREADABLE_BITS
+        if not found and not head.startswith(MEDIA_MAGIC) and entropy(data) > UNREADABLE_BITS:
+            if allowed is not None and allowed.fullmatch(path.name):
+                result.allowed.append(location)
+            else:
+                result.unreadable.append(f"{location} ({entropy(data):.2f} bits/byte)")
+        return
     del data
-    opaque = False
     if depth >= MAX_DEPTH:
         result.errors.append(f"{location}: containers nested deeper than {MAX_DEPTH}")
-        return opaque
+        return
     dest = Path(tempfile.mkdtemp(prefix=f"{kind}-", dir=workdir))
     try:
         open_container(kind, path, dest)
@@ -387,30 +412,31 @@ def scan_file(path: Path, location: str, names: re.Pattern[bytes], control: byte
         if not inner:
             result.errors.append(f"{location}: the {kind} container holds no files")
         for member in inner:
-            opaque |= scan_file(member, f"{location}!{member.relative_to(dest)}", names, control, result, depth + 1,
-                                workdir)
+            scan_file(member, f"{location}!{member.relative_to(dest)}", names, control, result, depth + 1, workdir,
+                      allowed)
     except Exception as err:  # noqa: BLE001 - every failure to open is reported, and fails the check
         result.errors.append(f"{location}: cannot open it as {kind}: {err}")
     finally:
         shutil.rmtree(dest, ignore_errors=True)
-    return opaque
 
 
-def check_artifact(path: Path, names: re.Pattern[bytes], control: bytes, workdir: Path) -> tuple[Result, bool]:
-    """Scan one artifact; returns what was found and whether it holds a binary."""
+def check_artifact(path: Path, names: re.Pattern[bytes], control: bytes, workdir: Path,
+                   allowed: re.Pattern[str] | None = None) -> Result:
+    """Scan one artifact: a file, or a directory with everything under it."""
     result = Result()
-    opaque = False
     for file in files_in(path):
-        opaque |= scan_file(file, str(file), names, control, result, 0, workdir)
+        scan_file(file, str(file), names, control, result, 0, workdir, allowed)
     if result.files == 0:
         result.errors.append(f"{path}: an empty directory")
-    return result, opaque
+    return result
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("paths", nargs="+", type=Path, help="artifacts: files, or directories whose files are each an artifact")
     parser.add_argument("--names", type=Path, default=DEFAULT_NAMES, help="the fleet-name list (default: %(default)s)")
+    parser.add_argument("--allowed", type=Path, default=DEFAULT_ALLOWED,
+                        help="base names of unreadable files allowed without the control (default: %(default)s)")
     parser.add_argument("--control", default=DEFAULT_CONTROL,
                         help="a string an artifact holding unreadable data must contain, in any case "
                              "(default: %(default)s)")
@@ -421,6 +447,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     try:
         names = load_names(args.names)
+        allowed = load_allowed(args.allowed)
         artifacts = artifacts_under(args.paths)
     except (OSError, ValueError, re.error) as err:
         print(f"check-release-fleet-names: {err}", file=sys.stderr)
@@ -433,23 +460,28 @@ def main(argv: list[str] | None = None) -> int:
     failed = False
     with tempfile.TemporaryDirectory(prefix="fleet-names-") as work:
         for artifact in artifacts:
-            result, opaque = check_artifact(artifact, names, control, Path(work))
+            result = check_artifact(artifact, names, control, Path(work), allowed)
             problems = []
             if result.matches:
                 problems.append(f"{len(result.matches)} fleet host name(s)")
             if result.errors:
                 problems.append(f"{len(result.errors)} container(s) that could not be opened")
-            if opaque and result.control == 0:
-                problems.append(f"it holds data that looks compressed or encrypted and no control string "
-                                f"{args.control!r}, so a clean result would prove nothing")
+            if result.unreadable:
+                problems.append(f"{len(result.unreadable)} file(s) that look compressed or encrypted and hold no "
+                                f"control string {args.control!r}, so a fleet name in them would not be seen")
             if not problems:
+                note = f"; {len(result.allowed)} allowed unreadable file(s)" if result.allowed else ""
                 print(f"ok: {artifact} ({result.files} file(s), {result.containers} container(s) opened; "
-                      f"control seen {result.control} time(s))")
+                      f"control seen {result.control} time(s){note})")
                 continue
             failed = True
             print(f"FAIL: {artifact}: {'; '.join(problems)}", file=sys.stderr)
             for error in result.errors:
                 print(f"  cannot open: {error}", file=sys.stderr)
+            for unreadable in result.unreadable[:SHOWN_PER_ARTIFACT]:
+                print(f"  unreadable: {unreadable}", file=sys.stderr)
+            if len(result.unreadable) > SHOWN_PER_ARTIFACT:
+                print(f"  {len(result.unreadable) - SHOWN_PER_ARTIFACT} more unreadable file(s) not shown", file=sys.stderr)
             for m in result.matches[:SHOWN_PER_ARTIFACT]:
                 print(f"  {m.location} @ {m.offset}: {m.name}  …{m.context}…", file=sys.stderr)
             if len(result.matches) > SHOWN_PER_ARTIFACT:
