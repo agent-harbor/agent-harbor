@@ -4811,6 +4811,7 @@ organization's layer, is ignored and reported.
 | `captcha-solver.monthly-cap-minor`          | integer | The most spent per calendar month (UTC), in minor units: the organization's or the user's cap, by layer             | none    |
 | `captcha-solver.monthly-cap-per-user-minor` | integer | The most each member of the organization spends per calendar month (UTC), in minor units; organization's layer only | none    |
 | `captcha-solver.max-cost-per-solve-minor`   | integer | Reserved against each cap before each solve, from 1 to the smallest cap; required                                   | none    |
+| `captcha-solver.ledger-server`              | string  | The `[servers.<name>]` entry whose ledger the daemon reserves and settles on; organization's or user's layer        | none    |
 | `captcha-solver.timeout-secs`               | integer | How long one solve may take (1 to 600)                                                                              | 120     |
 
 ```toml
@@ -4827,6 +4828,27 @@ max-cost-per-solve-minor = 300
 A configured provider with no cap in any layer, a reservation above a cap, a URL
 that is not allowed or a credential that is not a vault reference is an error
 (the captcha then goes to the person), never a provider without a cap.
+
+`ledger-server` names the server that keeps the organization's captcha ledger
+for this daemon: its `[servers.<name>]` catalog entry (a name, never a URL).
+Absent, the daemon keeps the ledger in its own database. Set, the daemon still
+checks the session's grant itself, then forwards each reservation and
+settlement to that server, with its own credential for that entry and its
+device id. That server reserves only for a session whose mirror it holds from
+that device (`direct_sessions`), counts it under the user that mirror records,
+and reads the provider, the organization's cap and the per-member cap from its
+own organization layer; the daemon sends the user's own cap, which can only
+lower that user's cap. A daemon that cannot reach the server refuses
+(`cap_unavailable`) and never reserves in its own tables
+([Browser-Command.md §"Solving a captcha"](Browser-Automation/Browser-Command.md#solving-a-captcha), step 5).
+
+Only the organization's and the user's layers may set `ledger-server`. Once the
+organization's layer names one, no other layer may unset it or name another:
+such a value is ignored and reported, so a user's configuration cannot take the
+daemon back to its own ledger and spend past the organization's cap. The user's
+layer sets it only where the organization's layer is silent. In any other layer
+it is ignored and reported. A section that sets only `ledger-server` and caps
+names no provider and replaces none.
 
 ### `[workspace-feed]` Section (server)
 

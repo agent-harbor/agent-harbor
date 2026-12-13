@@ -670,6 +670,7 @@ pub(crate) async fn decide(context: &CaptchaContext, params: &Value) -> CaptchaD
                 "no_capability" => HandOffReason::NoCapability,
                 "cancel_window" => HandOffReason::CancelWindow,
                 "cap_reached" => HandOffReason::CapReached,
+                "cap_unavailable" => HandOffReason::CapUnavailable,
                 _ => HandOffReason::ProviderUnavailable,
             };
             return refuse(context, &site, &attempt_id, reason, message);

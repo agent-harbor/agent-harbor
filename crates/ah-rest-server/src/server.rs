@@ -5640,6 +5640,16 @@ fn captcha_ledger_routes() -> Router<AppState> {
             "/captcha-solvers/:provider/reenable",
             post(crate::captcha_ledger::post_reenable),
         )
+        // AQ13: a daemon of the organization forwards its helpers'
+        // reservations and settlements here, with its own credential.
+        .route(
+            "/captcha-ledger/reservations",
+            post(crate::captcha_ledger::post_hub_reservation),
+        )
+        .route(
+            "/captcha-ledger/settlements",
+            post(crate::captcha_ledger::post_hub_settlement),
+        )
 }
 
 /// The routes a person's terminal command registers its handoff view

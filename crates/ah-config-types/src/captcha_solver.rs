@@ -98,6 +98,10 @@ pub struct CaptchaSolverSection {
     /// How long one solve may take.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u64>,
+    /// The `[servers.<name>]` entry whose ledger the daemon reserves on
+    /// ([`resolve_ledger_server`]); absent, the daemon's own ledger.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ledger_server: Option<String>,
 }
 
 /// A configured provider, validated.
@@ -158,6 +162,84 @@ impl CaptchaCaps {
 pub const ORGANIZATION_LAYER_TAGS: &[&str] = &["db-org"];
 /// The layer tags whose `monthly-cap-minor` is the user's own cap.
 pub const USER_LAYER_TAGS: &[&str] = &["user"];
+
+/// The keys a section may set without naming a provider: each is read from
+/// its own layer ([`resolve_captcha_caps`], [`resolve_ledger_server`]).
+const NON_PROVIDER_KEYS: &[&str] = &[
+    "monthly-cap-minor",
+    "monthly-cap-per-user-minor",
+    "ledger-server",
+];
+
+/// The longest `[servers.<name>]` name `ledger-server` may give.
+pub const MAX_LEDGER_SERVER_NAME_LEN: usize = 64;
+
+/// The server whose ledger the daemon reserves on (`ledger-server`), from the
+/// layers lowest precedence first, and one message per value ignored.
+///
+/// Only the organization's layer ([`ORGANIZATION_LAYER_TAGS`]) and the
+/// user's ([`USER_LAYER_TAGS`]) may set it. Once the organization's layer
+/// names one, no other layer may unset it or name another: a user's
+/// configuration could otherwise take the daemon back to its own ledger and
+/// spend past the organization's cap (manager decision of 2026-12-13). The
+/// user's layer sets it only where the organization's is silent; a section
+/// of the user's layer without the key leaves it as it is.
+///
+/// # Errors
+///
+/// A value that is not a catalog name (letters, digits, `-`, `_`, `.`).
+pub fn resolve_ledger_server<'a>(
+    layers: impl IntoIterator<Item = (ScopeRef, &'a Value)>,
+) -> Result<(Option<String>, Vec<String>), String> {
+    let mut organization: Option<String> = None;
+    let mut user: Option<String> = None;
+    let mut ignored = Vec::new();
+    for (scope, document) in layers {
+        let Some(raw) = document.get(CAPTCHA_SOLVER_KEY).and_then(|s| s.get("ledger-server"))
+        else {
+            continue;
+        };
+        let tag = scope.tag.as_str();
+        let name = raw
+            .as_str()
+            .map(str::trim)
+            .filter(|name| {
+                !name.is_empty()
+                    && name.len() <= MAX_LEDGER_SERVER_NAME_LEN
+                    && name
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            })
+            .ok_or_else(|| {
+                format!(
+                    "[{CAPTCHA_SOLVER_KEY}] ledger-server in the {tag} layer must name a \
+                     [servers.<name>] entry"
+                )
+            })?
+            .to_string();
+        if ORGANIZATION_LAYER_TAGS.contains(&tag) {
+            organization = Some(name);
+        } else if USER_LAYER_TAGS.contains(&tag) && data_source_layer_may_widen(&scope) {
+            user = Some(name);
+        } else {
+            ignored.push(format!(
+                "[{CAPTCHA_SOLVER_KEY}] ledger-server in the {tag} layer is ignored: only the \
+                 organization's or the user's configuration names the ledger's server"
+            ));
+        }
+    }
+    match (organization, user) {
+        (Some(organization), Some(user)) if user != organization => {
+            ignored.push(format!(
+                "[{CAPTCHA_SOLVER_KEY}] ledger-server \"{user}\" in the user layer is ignored: \
+                 the organization's configuration names \"{organization}\""
+            ));
+            Ok((Some(organization), ignored))
+        }
+        (Some(organization), _) => Ok((Some(organization), ignored)),
+        (None, user) => Ok((user, ignored)),
+    }
+}
 
 /// The provider the layers configure, if any, and the sections ignored.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -364,10 +446,10 @@ pub fn resolve_captcha_solver<'a>(
         };
         // A section that sets only caps names no provider and replaces none:
         // its caps are read from its layer ([`resolve_captcha_caps`]).
-        if section.as_object().is_some_and(|keys| {
-            keys.keys()
-                .all(|key| key == "monthly-cap-minor" || key == "monthly-cap-per-user-minor")
-        }) {
+        if section
+            .as_object()
+            .is_some_and(|keys| keys.keys().all(|key| NON_PROVIDER_KEYS.contains(&key.as_str())))
+        {
             continue;
         }
         if !data_source_layer_may_widen(&scope) {
@@ -604,6 +686,36 @@ mod tests {
             "{:?}",
             resolved.ignored
         );
+    }
+
+    #[test]
+    fn the_organizations_ledger_server_cannot_be_unset_or_redirected_by_a_user() {
+        let organization = json!({ CAPTCHA_SOLVER_KEY: { "ledger-server": "hub" } });
+        let elsewhere = json!({ CAPTCHA_SOLVER_KEY: { "ledger-server": "other" } });
+        let silent = json!({ CAPTCHA_SOLVER_KEY: { "monthly-cap-minor": 100 } });
+        let (server, ignored) =
+            resolve_ledger_server([org(&organization), user(&elsewhere)]).unwrap();
+        assert_eq!(server.as_deref(), Some("hub"));
+        assert!(
+            ignored.iter().any(|m| m.contains("\"other\" in the user layer")),
+            "{ignored:?}"
+        );
+        let (server, ignored) = resolve_ledger_server([org(&organization), user(&silent)]).unwrap();
+        assert_eq!(server.as_deref(), Some("hub"));
+        assert!(ignored.is_empty());
+        // Where the organization is silent, the user's layer names it.
+        let (server, _) = resolve_ledger_server([user(&elsewhere)]).unwrap();
+        assert_eq!(server.as_deref(), Some("other"));
+        // Another layer never does.
+        let (server, ignored) = resolve_ledger_server([(
+            ScopeRef::new("command-line", ConfigScopeTier::InvokingUser),
+            &elsewhere,
+        )])
+        .unwrap();
+        assert_eq!(server, None);
+        assert_eq!(ignored.len(), 1);
+        let bad = json!({ CAPTCHA_SOLVER_KEY: { "ledger-server": "https://hub.example" } });
+        assert!(resolve_ledger_server([org(&bad)]).is_err());
     }
 
     #[test]
